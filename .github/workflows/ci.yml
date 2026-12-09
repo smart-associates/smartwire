@@ -520,6 +520,10 @@ jobs:
       - run: ruby smartwire-ruby/test/keepalive_257_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_298_test.rb
       - run: ruby smartwire-ruby/test/connect_298_test.rb
+      # (#817) a server error carries its SQLSTATE from error-rules.json; drift check
+      - run: ruby smartwire-ruby/test/sqlstate_817_test.rb
+      # (#816) each_row streams; early end drains, never closes mid-answer; timeout counts only the server wait
+      - run: ruby smartwire-ruby/test/stream_816_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
