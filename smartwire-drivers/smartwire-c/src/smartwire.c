@@ -25,6 +25,7 @@
 
 #include "smartwire.h"
 
+#include <ctype.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -1400,9 +1401,22 @@ static int ext_inside(const char *root, const char *resolved)
     return strncmp(resolved, root, rlen) == 0 && resolved[rlen] == '/';
 }
 
+/* (#466) A relative name resolves against local_data_dir, not the process
+ * working directory: all drivers use the same rule. Returns path unchanged
+ * when it is absolute or local_data_dir is unset; a name too long for buf
+ * stays relative and the containment check refuses it. */
+static const char *ext_rel_to_root(const smartwire_conn *c, const char *path, char *buf, size_t len)
+{
+    if (!c->local_data_dir || path[0] == '/') return path;
+    if (snprintf(buf, len, "%s/%s", c->local_data_dir, path) >= (int)len) return path;
+    return buf;
+}
+
 static int ext_path_allowed(smartwire_conn *c, const char *path)
 {
     if (!c->local_data_dir) return 0;          /* unset: behaviour unchanged */
+    char relbuf[PATH_MAX];
+    path = ext_rel_to_root(c, path, relbuf, sizeof relbuf);
 
     char root[PATH_MAX];
     if (!realpath(c->local_data_dir, root)) {
@@ -1568,7 +1582,11 @@ static int ext_open_beneath(const char *root, const char *path, int flags, int *
 static FILE *ext_open_checked(smartwire_conn *c, const char *path, int load, int *violation)
 {
     *violation = 0;
-    if (!c->local_data_dir) return fopen(path, load ? "rb" : "ab");
+    /* (#466, owner decision) An unload replaces the file: append made a
+     * repeated export duplicate the rows. */
+    if (!c->local_data_dir) return fopen(path, load ? "rb" : "wb");
+    char relbuf[PATH_MAX];
+    path = ext_rel_to_root(c, path, relbuf, sizeof relbuf);
 
     char root[PATH_MAX];
     if (!realpath(c->local_data_dir, root)) {
@@ -1580,7 +1598,7 @@ static FILE *ext_open_checked(smartwire_conn *c, const char *path, int load, int
     int escape = 0;
     int fd = ext_open_beneath(root, path,
                               load ? (O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-                                   : (O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC),
+                                   : (O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC),
                               &escape);
     if (fd < 0) {
         if (escape) {
@@ -1621,7 +1639,12 @@ static FILE *ext_open_checked(smartwire_conn *c, const char *path, int load, int
         close(fd);
         return NULL;
     }
-    FILE *f = fdopen(fd, load ? "rb" : "ab");
+    /* (#466) Truncate only after every check: a refused file keeps its content. */
+    if (!load && S_ISREG(st.st_mode) && ftruncate(fd, 0) != 0) {
+        int e = errno; close(fd); errno = e;
+        return NULL;
+    }
+    FILE *f = fdopen(fd, load ? "rb" : "wb");
     if (!f) { int e = errno; close(fd); errno = e; }
     return f;
 }
@@ -2687,6 +2710,71 @@ fail:
  * refused call must not leave the notices, results or error of the call
  * before it readable as its own. Returns -2 for a re-entrant call from a
  * notice callback (nothing is changed: the running call owns the state). */
+/* (#488) The library sets DateStyle ISO at connect and parses ISO date text
+ * only. After a SQL SET DATESTYLE the server sends dates in another text
+ * form, and the reads fail or give wrong values. The connect bootstrap sends
+ * this exact string (pointer compare), every other SET DATESTYLE is refused
+ * before the send. */
+static const char SW_ISO_DATESTYLE[] = "set DateStyle to 'ISO'";
+
+static size_t sw_skip_blank(const char *q, size_t i, size_t n)
+{
+    while (i < n) {
+        if (isspace((unsigned char)q[i]) || q[i] == ';') i++;
+        else if (q[i] == '-' && q[i + 1] == '-') { const char *e = strchr(q + i, '\n'); i = e ? (size_t)(e - q) + 1 : n; }
+        else if (q[i] == '/' && q[i + 1] == '*') { const char *e = strstr(q + i + 2, "*/"); i = e ? (size_t)(e - q) + 2 : n; }
+        else break;
+    }
+    return i;
+}
+
+static size_t sw_word(const char *q, size_t i, size_t n, char *w, size_t wl)
+{
+    size_t k = 0;
+    i = sw_skip_blank(q, i, n);
+    while (i < n && (isalnum((unsigned char)q[i]) || q[i] == '_')) {
+        if (k + 1 < wl) w[k++] = (char)toupper((unsigned char)q[i]);
+        i++;
+    }
+    w[k] = 0;
+    return i;
+}
+
+/* 1 when a statement of q is SET [SESSION | LOCAL] DATESTYLE. Statements
+ * split at a ';' outside literals, quoted identifiers and comments. */
+static int sw_sets_datestyle(const char *q)
+{
+    size_t n = strlen(q), i = 0;
+    int start = 1;
+    char w[16];
+    while (i < n) {
+        if (start) {
+            i = sw_skip_blank(q, i, n);
+            if (i >= n) return 0;
+            start = 0;
+            size_t j = sw_word(q, i, n, w, sizeof w);
+            if (strcmp(w, "SET") == 0) {
+                j = sw_word(q, j, n, w, sizeof w);
+                if (strcmp(w, "SESSION") == 0 || strcmp(w, "LOCAL") == 0) sw_word(q, j, n, w, sizeof w);
+                if (strcmp(w, "DATESTYLE") == 0) return 1;
+            }
+        }
+        char ch = q[i];
+        if (ch == '\'' || ch == '"') {
+            size_t j = i + 1;
+            while (j < n) {
+                if (q[j] == ch) { if (q[j + 1] == ch) { j += 2; continue; } break; }
+                j++;
+            }
+            i = j + 1;
+        } else if (ch == ';') { start = 1; i++; }
+        else if (ch == '-' && q[i + 1] == '-') { const char *e = strchr(q + i, '\n'); i = e ? (size_t)(e - q) + 1 : n; }
+        else if (ch == '/' && q[i + 1] == '*') { const char *e = strstr(q + i + 2, "*/"); i = e ? (size_t)(e - q) + 2 : n; }
+        else i++;
+    }
+    return 0;
+}
+
 static int sw_begin_call(smartwire_conn *c, const char *sql)
 {
     if (c->busy) return -2;
@@ -2695,6 +2783,12 @@ static int sw_begin_call(smartwire_conn *c, const char *sql)
     results_clear(c);
     notices_clear(c);
     if (!sql) { nz_set_err(c, "SQL text is NULL: nothing was sent"); return -1; }
+    if (sql != SW_ISO_DATESTYLE && sw_sets_datestyle(sql)) {
+        nz_set_err(c, "SET DATESTYLE is refused: the library reads DATE and TIMESTAMP text in "
+                   "the ISO style only, and another DateStyle makes it decode dates wrongly "
+                   "(#488); format a date in SQL with TO_CHAR; nothing was sent");
+        return -1;
+    }
     return 0;
 }
 
@@ -4113,7 +4207,7 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     /* 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
      * keep the stored encoding) + ISO dates. */
     smartwire_result *r1 = smartwire_query(c, "set nz_encoding to 'utf8'");
-    smartwire_result *r2 = smartwire_query(c, "set DateStyle to 'ISO'");
+    smartwire_result *r2 = smartwire_query(c, SW_ISO_DATESTYLE);
     if (!r1 || !r2) {
         if (r1) smartwire_result_free(r1);
         if (r2) smartwire_result_free(r2);
