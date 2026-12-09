@@ -158,8 +158,13 @@ final class SmartWireConnection implements Connection {
         if (w.drainAfterOom(drainDeadlineMs)) {
             LOG.warning("the result did not fit in the Java heap; the driver cancelled the statement and read the"
                 + " rest of the answer, the connection stays open");
+            // #473 review: a COMMIT, ROLLBACK or BEGIN of the text can run after the
+            // point of the error; the drain read its tag, so the transaction
+            // state follows it. Name the tags, so the caller knows what ran.
+            String ran = w.drainTags.isEmpty() ? ""
+                : "; after the point of the error the server completed: " + String.join(", ", w.drainTags);
             return new OutOfMemoryRecovered("the result does not fit in the Java heap (use LIMIT or Statement.setMaxRows);"
-                + " the driver cancelled the statement, and the connection stays open: " + e, e);
+                + " the driver cancelled the statement, and the connection stays open" + ran + ": " + e, e);
         }
         return internalWireError(w, e);
     }
