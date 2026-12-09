@@ -1104,6 +1104,23 @@ sub _run_query {
                 if (!$present) { push @row, undef; next }
                 my $incl = unpack('l>', substr($body, $pos, 4)); $pos += 4;
                 my $v = substr($body, $pos, $incl - 4); $pos += $incl - 4;
+                my $oid = $res->{columns}[$i]{oid};
+                if ($oid == 16) {
+                    # (#666) The text row path (a query with no FROM) must give
+                    # the value the table path gives for the same type. NPS
+                    # sends BOOLEAN as t/f; the table path gives true/false.
+                    $v = 'true'  if $v eq 't';
+                    $v = 'false' if $v eq 'f';
+                }
+                elsif ($oid == 2568 || $oid == 2569) {
+                    # (#666) VARBINARY (2569: a hex literal) comes as the text
+                    # X'00FF'. The table path gives the raw bytes. A text in
+                    # another form dies: wrong bytes must never look like data.
+                    Carp::croak("VARBINARY text is not X'..': $v")
+                        unless $v =~ /\A[Xx]'((?:[0-9A-Fa-f]{2})*)'\z/;
+                    push @row, pack('H*', $1);
+                    next;
+                }
                 utf8::decode($v);    # UTF-8 session: every 'D' value is UTF-8
                 push @row, $v;
             }
