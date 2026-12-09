@@ -45,6 +45,13 @@ class _netezzaNumeric_smartwire(sqltypes.Numeric):
         # precision (#499).
         return self.precision is not None
 
+    def bind_processor(self, dialect):
+        # #678: SQLAlchemy turns a Decimal into a float when the dialect has
+        # no native Decimal support. A float keeps 15 to 17 digits, so
+        # NUMERIC(18,0) and NUMERIC(38,10) values lost digits on INSERT with
+        # no error. The driver sends a Decimal exactly, so keep it as it is.
+        return None
+
     def result_processor(self, dialect, coltype):
         if self.asdecimal:
             if coltype == 701:
@@ -164,6 +171,9 @@ def _typed_url_options(query):
 
 class NetezzaDialect_smartwire(NetezzaDialect):
     supports_statement_cache = True
+    # #678: the driver binds a Decimal without loss. With False, SQLAlchemy
+    # sent every Numeric bind as a float and cut the digits.
+    supports_native_decimal = True
     if _BindTyping is not None:  # SQLAlchemy 2.0 only (#499)
         bind_typing = _BindTyping.RENDER_CASTS
     # smartwire-python #337: the driver now raises IntegrityError, DataError
