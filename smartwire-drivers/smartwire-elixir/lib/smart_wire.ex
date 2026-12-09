@@ -1297,6 +1297,17 @@ defmodule SmartWire do
         digest = :crypto.hash(alg, salt <> password)
         b64 = digest |> Base.encode64() |> String.trim_trailing("=")
         send_msg(conn, b64 <> <<0>>)
+      # #753: NPS asks for Kerberos (code 1 Kerberos 4, code 2 Kerberos 5) for a
+      # Kerberos-mapped user, and also for a user that does not exist. The text
+      # "unsupported auth code 2" named neither cause. Say what the server asks
+      # for, that this driver lacks it, and who supports it.
+      code in [1, 2] ->
+        raise Error,
+          message:
+            "the server asks for Kerberos (GSS) login (authentication code #{code}), " <>
+              "which this driver does not support (see the Kerberos section of the Elixir README); " <>
+              "use the C, Python, Python-async, JDBC, .NET, Rust, Ruby, Julia or PHP driver for " <>
+              "Kerberos. NPS also asks for it when the user does not exist on the server"
       true -> raise Error, message: "unsupported auth code #{code}"
     end
     auth_response(conn, nil)

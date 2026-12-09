@@ -670,6 +670,9 @@ jobs:
       # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
       - run: elixir test/tls_cert_level_752_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      # (#753) a Kerberos-mapped user gets a text that names Kerberos
+      - run: elixir test/kerberos_text_753_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/forward_secrecy_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_outcome_254_test.exs
