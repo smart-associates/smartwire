@@ -56,7 +56,8 @@ s.next; s.first(10); s.close
   driver never sends a cancel, in or out of a transaction. It reads the rest
   of the rows and drops them, and never closes the socket in the middle of
   an answer (NPS 7.2 restarts). The connection stays usable. When the server
-  sends nothing for `drain_seconds` (default 10), the driver closes the
+  sends nothing for `drain_seconds` (a `connect` option, default 60 s; the
+  limit restarts at each message), the driver closes the
   connection. To stop a long statement, use `c.cancel` or `timeout:`.
 - Inside the `each_row` block, every other statement on the connection
   raises `SmartWire::Error` ("busy") and sends nothing.
@@ -70,8 +71,10 @@ s.next; s.first(10); s.close
   closed before the end of the stream"), never `StopIteration`.
 - When the rest of a stream does not arrive (no data for `drain_seconds`),
   the early end (`break`, `RowStream#close`) raises
-  `SmartWire::ConnectionLostError`. The driver closed the connection, and
-  the server rolls back an open transaction.
+  `SmartWire::ConnectionLostError`. The driver closed the connection. The
+  server may still run the statement, and it rolls back an open transaction.
+  `SmartWire::Client.drain_seconds` (class setting, default 10) is a
+  different limit: the drain after a cancel.
 - A network fault in the stream raises `SmartWire::ConnectionLostError` and
   marks the connection closed.
 - A SQL text that gives two row sets raises `SmartWire::Error` at the second

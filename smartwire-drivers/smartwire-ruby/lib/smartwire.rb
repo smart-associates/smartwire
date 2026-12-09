@@ -547,7 +547,8 @@ module SmartWire
                      kerberos: false, ssl_verify: 'none', ssl_root_cert: nil,
                      local_data_dir: nil, require_forward_secrecy: false,
                      connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
-                     tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4)
+                     tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
+                     drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS)
       # (#748) A port outside 1..65535 reaches the OS wrapped (70000 became
       # 4464) or as a raw SocketError, so the login went to another service.
       # Refuse it here, before any network I/O. A String is refused too.
@@ -573,7 +574,14 @@ module SmartWire
         raise Error, "connect_timeout must be a positive number of seconds or nil, got #{connect_timeout.inspect}"
       end
 
+      # (#816) Owner decision: the no-data limit of the drain after an early
+      # end of a stream is a connection option, default 60 s.
+      unless drain_seconds.is_a?(Numeric) && drain_seconds.positive?
+        raise Error, "drain_seconds must be a positive number of seconds, got #{drain_seconds.inspect}"
+      end
+
       client = new
+      client.instance_variable_set(:@stream_drain_seconds, drain_seconds)
       client.instance_variable_set(:@keepalive,
                                    tcp_keepalive ? [tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count] : nil)
       client.send(:do_connect, host, port, database, user, password, security_level, kerberos,
@@ -581,6 +589,16 @@ module SmartWire
     end
 
     DEFAULT_CONNECT_TIMEOUT = 30
+    DEFAULT_STREAM_DRAIN_SECONDS = 60
+
+    # (#816) drain_seconds (connect option, default 60): after an early end
+    # of a stream (break, an exception in the block, RowStream#close), the
+    # driver reads the rest of the answer and drops it. When the server
+    # sends nothing for this many seconds (the limit restarts at each
+    # message), the driver closes the connection. A slow server that keeps
+    # sending never hits it. Client.drain_seconds (class setting) is a
+    # different limit: the drain after a cancel (#188).
+    def drain_seconds = @stream_drain_seconds || DEFAULT_STREAM_DRAIN_SECONDS
     # Ruby 3.0 raises Errno::ETIMEDOUT for a TCP connect_timeout; Ruby 3.2
     # and later raise IO::TimeoutError.
     TCP_TIMEOUT_ERRORS = [Errno::ETIMEDOUT, (IO::TimeoutError if defined?(IO::TimeoutError))].compact.freeze
@@ -745,7 +763,7 @@ module SmartWire
       return unless @streaming && @open_stream.equal?(stream)
 
       ok = begin
-        !(@busy && @s) || drain_until(nil, idle: self.class.drain_seconds)
+        !(@busy && @s) || drain_until(nil, idle: drain_seconds)
       rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
         warn "smartwire: WARNING - the read of the rest of the stream failed (#{e.message})"
         false
@@ -762,10 +780,11 @@ module SmartWire
     # silent success here would hide a lost transaction.
     def stream_lost!
       warn 'smartwire: WARNING - the rest of the stream did not arrive within ' \
-           "#{self.class.drain_seconds} s of a message; closing the connection"
+           "#{drain_seconds} s of a message (drain_seconds); closing the connection"
       close_quietly
-      raise ConnectionLostError, "the rest of the stream did not arrive within #{self.class.drain_seconds} s " \
-                                 'of a message; the connection is closed and the server rolls back an open transaction'
+      raise ConnectionLostError, "the rest of the stream did not arrive within drain_seconds (#{drain_seconds} s) " \
+                                 'of a message; the connection is closed. The server may still run the statement, ' \
+                                 'and it rolls back an open transaction'
     end
 
     # (#816) The body of each_row. stream is the RowStream that runs it, or nil.
@@ -1299,7 +1318,7 @@ module SmartWire
       return unless @busy && @s
 
       ok = begin
-        drain_until(nil, idle: self.class.drain_seconds)
+        drain_until(nil, idle: drain_seconds)
       rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
         warn "smartwire: WARNING - the read of the rest of the stream failed (#{e.message})"
         false

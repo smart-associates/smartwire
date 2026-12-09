@@ -216,7 +216,7 @@ silent = FakeNps.new do |sql, c, _f|
   end
 end
 [false, true].each do |tx|
-  conn = connect(silent)
+  conn = connect(silent, drain_seconds: 4)
   conn.query('BEGIN') if tx
   s = conn.each_row('SILENT')
   s.next
@@ -231,11 +231,34 @@ end
   puts "ok #816 silent server (tx=#{tx}): close ended after #{secs.round(2)} s, connection closed"
 end
 # The block form on a silent server: break raises ConnectionLostError too.
-conn = connect(silent)
+conn = connect(silent, drain_seconds: 4)
 berr = begin; conn.each_row('SILENT') { |_| break }; nil; rescue SmartWire::Error => e; e; end
-check(berr.is_a?(SmartWire::ConnectionLostError), "silent block break: ConnectionLostError expected, got #{berr.inspect}")
+check(berr.is_a?(SmartWire::ConnectionLostError) && berr.message.include?('may still run the statement') &&
+      berr.message.include?('rolls back an open transaction'), "silent block break: ConnectionLostError expected, got #{berr.inspect}")
 puts 'ok #816 silent server: break raises ConnectionLostError, never a silent success'
 silent.close
+
+# 16. (#816 owner) drain_seconds is a connection option, default 60, and
+# restarts at each message: a slow server (gaps 1.5 s < limit 2 s, total
+# 6 s > limit) drains with no error.
+check(SmartWire::Client.connect(host: '127.0.0.1', port: fake.port, database: 'D', user: 'u', password: 'p').drain_seconds == 60,
+      'drain_seconds default must be 60')
+slow = FakeNps.new do |sql, c, _f|
+  next c.write(row_desc + data_row(42) + done + ready) if sql == 'SELECT 42'
+
+  c.write(row_desc + (1..3).map { |i| data_row(i) }.join)
+  4.times { |k| sleep 1.5; c.write(data_row(100 + k)) }
+  c.write(done + ready)
+end
+conn = connect(slow, drain_seconds: 2)
+t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+serr = begin; conn.each_row('SLOW') { |_| break }; nil; rescue StandardError => e; e; end
+secs = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+check(serr.nil? && secs > 5 && ok42?(conn), "slow server: no error and a usable connection, got #{serr.inspect} after #{secs.round(1)} s")
+puts "ok #816 slow server (gaps 1.5 s, limit 2 s): drained with no error after #{secs.round(1)} s"
+err = begin; SmartWire::Client.connect(host: '127.0.0.1', port: slow.port, database: 'D', user: 'u', password: 'p', drain_seconds: 0); rescue SmartWire::Error => e; e; end
+check(err.is_a?(SmartWire::Error) && err.message.include?('drain_seconds'), "drain_seconds 0 must be refused, got #{err.inspect}")
+slow.close
 
 fake.close
 finish!

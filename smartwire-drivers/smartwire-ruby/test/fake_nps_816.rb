@@ -105,7 +105,7 @@ class FakeNps
   end
 end
 
-def connect(fake) = SmartWire::Client.connect(host: '127.0.0.1', port: fake.port, database: 'D', user: 'u', password: 'p')
+def connect(fake, **kw) = SmartWire::Client.connect(host: '127.0.0.1', port: fake.port, database: 'D', user: 'u', password: 'p', **kw)
 
 def finish!
   if $failures.zero?
