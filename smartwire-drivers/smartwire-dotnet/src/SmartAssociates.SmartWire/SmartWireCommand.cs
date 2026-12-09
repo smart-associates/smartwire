@@ -229,16 +229,88 @@ public sealed class SmartWireCommand : DbCommand
     /// <summary>Cancel the current run of THIS command (9.6.4): a
     /// CancelRequest with this connection's pid and key, on a new socket.
     /// Does nothing when this command runs nothing.</summary>
-    public override void Cancel()
+    public override void Cancel() => TryCancel();
+
+    /// <summary>Cancel() that tells whether a cancel request went out.</summary>
+    private bool TryCancel()
     {
         long run = Interlocked.Read(ref _currentRun);
-        if (_conn is null || run == 0) return;
+        if (_conn is null || run == 0) return false;
         // The mark is set before the send: the server error can arrive
         // before CancelRunning returns (as for the timeout timer).
         Interlocked.Exchange(ref _cancelledRun, run);
         bool sent = false;
         try { sent = _conn.Wire.CancelRunning(run); }
         finally { if (!sent) Interlocked.CompareExchange(ref _cancelledRun, 0, run); }
+        return sent;
+    }
+
+    // #743: the DbCommand base class ran the Async methods inline, so the
+    // caller got the Task only after the statement ended, every await held
+    // a thread-pool thread, and under load the pool could not run the timer
+    // that cancels the statement. Each async call now runs the unchanged
+    // sync path on its own dedicated thread (LongRunning), so the call
+    // returns at once and the pool stays free. The wire protocol stays
+    // strictly request/response with sync reads under the connection lock:
+    // an async rewrite of it would change the risk-class cancel and drain
+    // code, and this keeps one tested path.
+    public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken)
+        => RunAsync(ExecuteNonQuery, cancellationToken);
+
+    public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken)
+        => RunAsync(ExecuteScalar, cancellationToken);
+
+    protected override Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken)
+        => RunAsync(() => ExecuteDbDataReader(behavior), cancellationToken);
+
+    private Task<T> RunAsync<T>(Func<T> body, CancellationToken ct)
+    {
+        // A token that is already cancelled sends nothing.
+        if (ct.IsCancellationRequested) return Task.FromCanceled<T>(ct);
+        return Task.Factory.StartNew(() =>
+        {
+            int done = 0;
+            Timer? retry = null;
+            var gate = new object();
+            // #743: the token sends the same server cancel as Cancel(). The
+            // statement may not run yet when the token fires (the run starts
+            // inside the connection lock), so retry every 50 ms until the
+            // cancel goes out or the call ends. The sync path then reads the
+            // server's error and the ReadyForQuery, so the connection stays
+            // usable; the client socket is never closed (#188).
+            void Fire()
+            {
+                if (Volatile.Read(ref done) == 1) return;
+                bool sent;
+                try { sent = TryCancel(); }
+                catch (Exception e)
+                {
+                    string w = $"smartwire: WARNING - the cancellation token fired but the cancel could not be sent, so the statement runs on: {e.Message}";
+                    Console.Error.WriteLine(w);
+                    SessionSettings.Debug?.Invoke(w);
+                    return;
+                }
+                if (!sent && Volatile.Read(ref done) == 0)
+                    lock (gate) { if (Volatile.Read(ref done) == 0) (retry ??= new Timer(_ => Fire())).Change(50, Timeout.Infinite); }
+            }
+            using var reg = ct.Register(Fire);
+            try
+            {
+                return body();
+            }
+            // #743: a token cancel is an OperationCanceledException (the Task
+            // is Canceled), as ADO.NET callers expect. Before, it was a
+            // SmartWireException and the Task was Faulted.
+            catch (SmartWireException e) when (ct.IsCancellationRequested
+                && e.Message.StartsWith("statement cancelled", StringComparison.Ordinal))
+            {
+                throw new OperationCanceledException($"the cancellation token cancelled the statement; {e.Message}", e, ct);
+            }
+            finally
+            {
+                lock (gate) { Volatile.Write(ref done, 1); retry?.Dispose(); }
+            }
+        }, ct, TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
     }
     public override void Prepare() { /* client-side binding: nothing to prepare */ }
     protected override DbParameter CreateDbParameter() => new SmartWireParameter();
