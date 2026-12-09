@@ -91,8 +91,162 @@ error. Empty for every other error.
 struct SmartWireError <: Exception
     msg::String
     results::Vector{Result}
+    # (#817) NPS sends no SQLSTATE: its error frame is only the text
+    # "ERROR:  ...". For a server error the first active row of
+    # error-rules.json whose text matches gives `sqlstate` (see
+    # sqlstate_for), and `sqlstate_rule` is the rule_order of that row. The
+    # message stays the server text, so a caller that reads the text sees no
+    # change. A text that matches no row, and a client-side error, give
+    # `nothing`. A stream timeout (#816) gives "57014".
+    sqlstate::Union{String,Nothing}
+    sqlstate_rule::Union{Int,Nothing}
 end
-SmartWireError(msg::AbstractString) = SmartWireError(String(msg), Result[])
+SmartWireError(msg::AbstractString, results::Vector{Result}=Result[]) =
+    SmartWireError(String(msg), results, nothing, nothing)
+
+# (#817) The error for a server text `srv` that the message `msg` contains:
+# the code comes from the server text only, never from the words the driver
+# adds to the message.
+function server_error(msg::AbstractString, results::Vector{Result}, srv)
+    srv === nothing && return SmartWireError(msg, results)
+    occursin(srv, msg) || return SmartWireError(msg, results)
+    row = sqlstate_row(srv)
+    row === nothing && return SmartWireError(msg, results)
+    SmartWireError(String(msg), results, row.sqlstate, row.rule_order)
+end
+
+# ---- #817: the SQLSTATE table (error-rules.json) ------------------------------
+# A copy of the table of the sync Python driver (#337); test/sqlstate_817_test.jl
+# checks that the two files hold the same rows. The table is data: a new row
+# changes the result with no code change. The standard library of Julia has no
+# JSON reader, and this driver uses only the standard library, so a small
+# reader for the JSON subset of the file follows.
+
+# Reads one JSON value at b[i]. Returns (value, next index).
+function json_value(b::Vector{UInt8}, i::Int)
+    i = json_ws(b, i)
+    i > length(b) && error("error-rules.json: unexpected end")
+    ch = b[i]
+    if ch == UInt8('{')
+        d = Dict{String,Any}()
+        i = json_ws(b, i + 1)
+        b[i] == UInt8('}') && return (d, i + 1)
+        while true
+            k, i = json_value(b, i)
+            k isa String || error("error-rules.json: a key must be a string")
+            i = json_ws(b, i)
+            b[i] == UInt8(':') || error("error-rules.json: ':' expected at byte $i")
+            v, i = json_value(b, i + 1)
+            d[k] = v
+            i = json_ws(b, i)
+            b[i] == UInt8('}') && return (d, i + 1)
+            b[i] == UInt8(',') || error("error-rules.json: ',' expected at byte $i")
+            i += 1
+        end
+    elseif ch == UInt8('[')
+        a = Any[]
+        i = json_ws(b, i + 1)
+        b[i] == UInt8(']') && return (a, i + 1)
+        while true
+            v, i = json_value(b, i)
+            push!(a, v)
+            i = json_ws(b, i)
+            b[i] == UInt8(']') && return (a, i + 1)
+            b[i] == UInt8(',') || error("error-rules.json: ',' expected at byte $i")
+            i += 1
+        end
+    elseif ch == UInt8('"')
+        out = IOBuffer()
+        i += 1
+        while true
+            i > length(b) && error("error-rules.json: unterminated string")
+            c = b[i]
+            if c == UInt8('"')
+                return (String(take!(out)), i + 1)
+            elseif c == UInt8('\\')
+                e = b[i+1]
+                if e == UInt8('u')
+                    print(out, Char(parse(UInt32, String(b[i+2:i+5]); base=16)))
+                    i += 6
+                    continue
+                end
+                write(out, get(Dict(UInt8('n') => UInt8('\n'), UInt8('t') => UInt8('\t'),
+                                    UInt8('r') => UInt8('\r'), UInt8('b') => 0x08,
+                                    UInt8('f') => 0x0c), e, e))
+                i += 2
+            else
+                write(out, c)
+                i += 1
+            end
+        end
+    elseif ch == UInt8('t') && b[i:i+3] == b"true"
+        return (true, i + 4)
+    elseif ch == UInt8('f') && b[i:i+4] == b"false"
+        return (false, i + 5)
+    elseif ch == UInt8('n') && b[i:i+3] == b"null"
+        return (nothing, i + 4)
+    else
+        j = i
+        while j <= length(b) && b[j] in b"+-0123456789.eE"
+            j += 1
+        end
+        j == i && error("error-rules.json: unexpected byte at $i")
+        t = String(b[i:j-1])
+        return (something(tryparse(Int, t), tryparse(Float64, t)), j)
+    end
+end
+
+function json_ws(b::Vector{UInt8}, i::Int)
+    while i <= length(b) && b[i] in (0x20, 0x09, 0x0a, 0x0d)
+        i += 1
+    end
+    i
+end
+
+const RuleRow = NamedTuple{(:rule_order, :is_active, :match, :sqlstate),Tuple{Int,Bool,String,String}}
+
+"""
+    SmartWire.parse_rules(json_text) -> Vector of rule rows
+
+(#817) The rows of an error-rules.json text, sorted by rule_order. A broken
+file throws: an empty table would make every server error read as "no
+SQLSTATE".
+"""
+function parse_rules(src::AbstractString)::Vector{RuleRow}
+    doc, _ = json_value(Vector{UInt8}(src), 1)
+    rows = RuleRow[]
+    for r in doc["rules"]
+        push!(rows, (rule_order = Int(r["rule_order"]), is_active = r["is_active"] === true,
+                     match = String(r["match"]), sqlstate = String(r["sqlstate"])))
+    end
+    sort!(rows; by = r -> r.rule_order)
+end
+
+const RULES_FILE = joinpath(@__DIR__, "error-rules.json")
+include_dependency(RULES_FILE)
+"(#817) The SQLSTATE rows, in rule_order. A caller can add a row at run time (keep the order)."
+const ERROR_RULES = parse_rules(read(RULES_FILE, String))
+
+# (#817) The first active row whose match is in the server text (any case),
+# or nothing. Same rule as _server_error in the Python core.py: the text
+# loses its trailing NUL and blanks first.
+function sqlstate_row(text::AbstractString, rules=ERROR_RULES)
+    low = lowercase(rstrip(rstrip(String(text), '\0')))
+    for r in rules
+        r.is_active && occursin(lowercase(r.match), low) && return r
+    end
+    nothing
+end
+
+"""
+    SmartWire.sqlstate_for(server_text[, rules]) -> String or nothing
+
+(#817) The SQLSTATE that error-rules.json gives for a server error text.
+"""
+function sqlstate_for(text::AbstractString, rules=ERROR_RULES)
+    r = sqlstate_row(text, rules)
+    r === nothing ? nothing : r.sqlstate
+end
 Base.showerror(io::IO, e::SmartWireError) = print(io, "SmartWireError: ", e.msg)
 
 mutable struct Connection
@@ -149,11 +303,14 @@ mutable struct Connection
     # while it rolls back. Only the client can know that the transaction failed.
     in_tx::Bool
     tx_failed::Bool
+    # (#817) The first server error text of the running call, or nothing.
+    server_err::Union{String,Nothing}
 
     Connection(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed) =
         new(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed,
             nothing, false, Int32(0), Int32(0), ReentrantLock(), 0, 0, 0, nothing,
-            false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1, false, false)
+            false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1, false, false,
+            nothing)
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -1256,6 +1413,7 @@ function run_call(c::Connection, sql::String; own_datestyle::Bool=false)::Vector
     was_tx = c.in_tx
     results, err = run_statement(c, sql)
     err === nothing && return results
+    srv = c.server_err     # (#817) internal_rollback! below resets it
     # The server answered COMMIT itself with an error while the transaction is
     # still open by the tags. NPS ends the transaction there; send ROLLBACK
     # (as JDBC #140 and C #153), so client and server agree that it is over.
@@ -1264,7 +1422,7 @@ function run_call(c::Connection, sql::String; own_datestyle::Bool=false)::Vector
         err *= why === nothing ? "; the transaction is rolled back" :
             "; the ROLLBACK after it failed too ($why); the connection is closed"
     end
-    throw(SmartWireError(batch_note(c, sql, err, results, was_tx), results))
+    throw(server_error(batch_note(c, sql, err, results, was_tx), results, srv))
 end
 
 # Words that start a statement whose text changes the commit state. A text with
@@ -1347,6 +1505,7 @@ query_msg(sql::String) = vcat(UInt8['P', 0xFF, 0xFF, 0xFF, 0xFF], Vector{UInt8}(
 # so the connection stays in step, and run_call decides what the caller sees.
 function run_query(c::Connection, sql::String)
     c.tx_tag = nothing
+    c.server_err = nothing
     # (#266 review) A load failure is recorded for the call that had it. The
     # 'Z' branch and the error path below report and clear it. Clear it here
     # too, so that no reason of an earlier call can fail a healthy statement.
@@ -1517,6 +1676,8 @@ function run_query(c::Connection, sql::String)
                 # fails, or the connection desyncs one message per statement.
                 # The loop does that.
                 emsg = strip(split(String(body), '\0')[1])
+                # (#817) The first server text: its SQLSTATE goes on the error.
+                c.server_err === nothing && (c.server_err = String(emsg))
                 err === nothing && (err = String(emsg))
                 ignored = nothing                   # (#282) the statement is over
                 c.in_tx && (c.tx_failed = true)     # (#237)
@@ -1650,7 +1811,7 @@ function run_query(c::Connection, sql::String)
         end
         c.closed && !endswith(msg, "the connection is closed") &&
             (msg *= "; the connection is closed")
-        throw(SmartWireError(msg))
+        throw(server_error(msg, Result[], c.server_err))
     finally
         c.at_boundary = false
         unload_io === nothing || Base.close(unload_io)  # never leak on error
