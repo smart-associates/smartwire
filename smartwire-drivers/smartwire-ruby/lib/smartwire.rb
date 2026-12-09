@@ -29,10 +29,18 @@ module SmartWire
   # The one error type: the server's message (or a clear client-side one)
   # verbatim — never a generic wrapper hiding the actual problem.
   class Error < StandardError
-    # (#237) The SQLSTATE that the driver gives this error, or nil. NPS sends
-    # no SQLSTATE on the wire; the driver sets one only for its own
-    # transaction errors below.
-    def sqlstate = nil
+    # (#237, #817) The SQLSTATE of this error, or nil. NPS sends no SQLSTATE
+    # on the wire (only the text "ERROR:  ..."). The driver sets one for its
+    # own transaction errors below. For a server error the first active row
+    # of error-rules.json that matches the text gives it (see
+    # SmartWire.error_rule); a text that matches no row gives nil. The
+    # message stays the server text: the code is a separate attribute, so a
+    # caller that matches the text sees no change.
+    def sqlstate = @sqlstate
+    attr_writer :sqlstate
+    # (#817) The rule_order of the error-rules.json row that gave #sqlstate,
+    # or nil.
+    attr_accessor :sqlstate_rule
 
     # (#237) Client#query_multi: the results of the statements before the
     # one that failed (the server ran them). nil for other errors.
@@ -72,6 +80,36 @@ module SmartWire
   # Error, so callers see no change. The driver uses it to let the deadline
   # pass through code that otherwise reads a failed read as "no more text".
   class ConnectTimeoutError < Error
+  end
+
+  # (#817) The rows of error-rules.json: a copy of the table of the sync
+  # Python driver (a drift test keeps the two files the same). NPS sends no
+  # SQLSTATE, so these rows map the server text to one. Data, not code: a
+  # new row changes the result with no change here. Active rows only, in
+  # rule_order. A caller can add a row at run time (then keep the order).
+  # A missing or broken file fails the require: an empty table
+  # would make every server error read as "no SQLSTATE".
+  ERROR_RULES = begin
+    require 'json'
+    JSON.parse(File.read(File.join(__dir__, 'smartwire', 'error-rules.json')))['rules']
+        .select { |r| r['is_active'] }.sort_by { |r| r['rule_order'] }
+  end
+
+  # (#817) The first active rule whose 'match' is a case-insensitive
+  # substring of the server text, or nil.
+  def self.error_rule(text)
+    t = text.to_s.downcase
+    ERROR_RULES.find { |r| t.include?(r['match'].downcase) }
+  end
+
+  # (#817) Set the SQLSTATE of err from the server text. Returns err.
+  def self.tag_sqlstate(err, server_text)
+    rule = error_rule(server_text)
+    if rule && err.sqlstate.nil?
+      err.sqlstate = rule['sqlstate']
+      err.sqlstate_rule = rule['rule_order']
+    end
+    err
   end
 
   # (#252) Index just after the /* */ comment that starts at byte i of the
@@ -800,6 +838,7 @@ module SmartWire
           else
             err = batch_note(emsg, sql, results, was_tx)
           end
+          SmartWire.tag_sqlstate(err, emsg) # (#817) the code beside the unchanged text
           err.results = results
           raise err
         when 'N' # notice
@@ -1494,7 +1533,7 @@ module SmartWire
         when 'M'
           version = read_byte.ord - '0'.ord
           send_msg([HSV2_CLIENT_BEGIN, version].pack('n n'))
-        when 'E' then raise Error, "version negotiation: authentication failed: #{read_error_body} (frame 'E')"
+        when 'E' then raise SmartWire.tag_sqlstate(Error.new("version negotiation: authentication failed: #{read_error_body} (frame 'E')"), @last_error_text)
         else raise Error, format('version negotiation: byte 0x%02x', r.ord)
         end
       end
@@ -1536,7 +1575,7 @@ module SmartWire
         send_msg([HSV2_SSL_CONNECT, 0].pack('n N'))
         upgrade_tls
       when 'E'
-        raise Error, "secure_session: authentication failed: #{read_error_body} (frame 'E', security_level #{security_level})"
+        raise SmartWire.tag_sqlstate(Error.new("secure_session: authentication failed: #{read_error_body} (frame 'E', security_level #{security_level})"), @last_error_text)
       else
         raise Error, format('secure_session: byte 0x%02x (security_level %d)', sec.ord, security_level)
       end
@@ -1560,7 +1599,7 @@ module SmartWire
       # base64 with trailing '=' stripped.
       t = read_byte
       t = read_byte if t == 'N'
-      raise Error, "auth: authentication failed: #{read_error_body} (frame 'E')" if t == 'E'
+      raise SmartWire.tag_sqlstate(Error.new("auth: authentication failed: #{read_error_body} (frame 'E')"), @last_error_text) if t == 'E'
       raise Error, "auth: expected 'R' got #{t.inspect}" unless t == 'R'
       case (code = read_i32)
       when AUTH_REQ_KRB5, AUTH_REQ_GSS
@@ -1610,8 +1649,8 @@ module SmartWire
           # (#238) Read the whole 'E' in its real form. The old code split the
           # framed form at its first NUL (a marker byte) and reported an empty
           # reason, so a wrong database name read as "authentication failed: ".
-          raise Error, "authentication failed for user '#{user}' on database '#{database}': " \
-                       "#{read_error_body}"
+          raise SmartWire.tag_sqlstate(Error.new("authentication failed for user '#{user}' on database '#{database}': " \
+                                                 "#{read_error_body}"), @last_error_text)
         end
       end
 
@@ -1982,7 +2021,7 @@ module SmartWire
         send_msg(token)
         loop do
           tag = read_byte
-          raise Error, "GSS auth: authentication failed: #{read_error_body} (frame 'E')" if tag == 'E'
+          raise SmartWire.tag_sqlstate(Error.new("GSS auth: authentication failed: #{read_error_body} (frame 'E')"), @last_error_text) if tag == 'E'
           raise Error, format("GSS auth: expected 'R' continuation, got 0x%02x", tag.ord) unless tag == 'R'
 
           code = read_i32
@@ -2028,6 +2067,7 @@ module SmartWire
     def read_error_body
       text = read_handshake_error
       text = text.force_encoding('UTF-8').scrub.split("\0").first.to_s.strip
+      @last_error_text = text # (#817) the server text that error-rules.json reads
       return text unless text.empty?
 
       'the server gave no reason (check the database name, the user name and the password)'
@@ -2072,7 +2112,7 @@ module SmartWire
     def expect_n(step)
       r = read_byte
       return if r == 'N'
-      raise Error, "#{step}: authentication failed: #{read_error_body} (frame 'E')" if r == 'E'
+      raise SmartWire.tag_sqlstate(Error.new("#{step}: authentication failed: #{read_error_body} (frame 'E')"), @last_error_text) if r == 'E'
       raise Error, format('%s: expected N got 0x%02x', step, r.ord)
     end
 
