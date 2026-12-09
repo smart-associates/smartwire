@@ -32,7 +32,7 @@ First, a fix is done only after it runs live on both appliance generations, NPS 
 
 Second, the differential test. We keep one corpus of tables, rows and expected values, and the expected values come from the SQL literals, never from a driver run. The Python, JDBC and Go drivers read the same corpus on every appliance, and a comparator lines the answers up; for the other drivers we ran the same probe of every data type by hand and compared each answer with the server's own text. If two drivers return different values for the same NUMERIC column on NPS 7.2, one of them is wrong, and the matrix shows which. A defect that hides in one language has a hard time hiding from the others.
 
-The pace this allows is the point. Since 7 December 2026, the project has closed 259 GitHub issues and merged 284 pull requests. Every one of them is public in the [SmartWire repository](https://github.com/smart-associates/smartwire).
+The pace this allows is the point. Between 7 and 9 December 2026, the project closed 308 GitHub issues and merged 342 pull requests (counted with `gh` on 9 December). Every one of them is public in the [SmartWire repository](https://github.com/smart-associates/smartwire).
 
 ## What we found in IBM's drivers
 
@@ -59,6 +59,55 @@ Some defects were simpler and almost as bad. Parameterised queries failed outrig
 
 We checked the nzgo defects against every IBM release tag from v11.0.0 to v12.0.12. Unless our technical write-up says otherwise, each one is present in all of them. nzpyida has had no upstream commit since November 2023.
 
+## Then we looked at our own drivers
+
+IBM's code was the first target. Ours was the second, and the sweeps on 9 December were aimed at it. A driver that reads a column correctly in the test it was written for can still be wrong for a value nobody thought to try.
+
+The first sweep was about silent wrong data. For each driver we took 178 values and compared what the driver returned with what `nzsql` showed for the same value, on both appliances. Python, Go, Rust, C, Ruby, Perl and PHP came back clean. The other drivers did not:
+
+- Python async rounded a `REAL` read from a table to six digits, so 16777216 came back as 16777200, and a bind wrote the changed value (#788).
+- .NET lost one trailing blank per emoji in an `NCHAR` (#789), and Julia padded an `NCHAR` with an emoji to the wrong width (#790).
+- R lost the microseconds of a `TIMESTAMP` far from the year 2000, and `9999-12-31 23:59:59.999999` came back as the year 10000 (#791).
+- JDBC returned `ST_GEOMETRY` as a String of raw bytes, and threw on a valid timestamp that falls inside a daylight-saving gap of the JVM's time zone (#792, #805).
+- Elixir failed a whole query when a table held a `DOUBLE` or `REAL` Infinity, and named a protocol fault instead of the value (#793).
+
+None of these raised an error that pointed at the cause. All of them are fixed and closed.
+
+The second sweep covered bulk loads and the integrations. Loads and unloads of 100,000 rows came back byte for byte identical in Python, JDBC, Go and .NET. The integrations were less tidy. SQLAlchemy hid the server's error behind "the transaction was rolled back" when a pandas `to_sql` failed (#806), and could not create a column named `first`, `last`, `rows`, `range` or a few other words it forgot to quote (#807). The Arrow reader returned `VARBINARY` as a Python repr string (#808). A `VARBINARY` column stopped an Airbyte sync (#809) and ended a Singer tap with a raw traceback (#810).
+
+The worst of that group was in the Singer tap (#811). An incremental run asked for rows with a key greater than the saved bookmark. A row written later with a key equal to the bookmark was never sent, in that run or any later one. With a date or timestamp key, two loads on one day are enough.
+
+## Results that do not fit in memory
+
+Eleven of our drivers read a whole `SELECT` result into memory before the application saw the first row. On a small table nobody notices. On a large one the JDBC driver ran out of memory at a 64 MB heap, and PHP failed at its default memory limit, on one million narrow rows (#816).
+
+We decided to stream in all eleven, and to give each one a proper SQLSTATE on its errors while we were in the code (#817). The appliance does not send one, so each driver maps the server's text to a code with a shared rule table. Streaming means the driver reads a row from the socket when the application asks for it. Closing a result early must read and drop the rest, never close the socket in the middle of an answer, because on NPS 7.2 that restarts the appliance.
+
+Here are the measurements, from the pull requests. Every one is a live run of about one million rows on NPS 11.2. We did not run them on NPS 7.2, so none of these numbers is a two-appliance result.
+
+| Driver | Pull request | Before | After | Status on 9 December |
+|---|---|---|---|---|
+| Rust | #818 | peak memory +86 MB | +0 KiB | merged |
+| .NET | #821 | heap growth 81,136 KiB | 32 KiB | merged |
+| JDBC | #824 | OutOfMemoryError at -Xmx64m | 24 MB peak heap at -Xmx64m | merged |
+| C | #819 | 347 MB peak | 4 MB | in review |
+| PHP | #820 | fatal error, memory limit 128M | PHP peak 2 MB | in review |
+| Ruby | #825 | 153.6 MB peak | 30.6 MB | in review |
+| Python async | #826 | 136 MB peak | 21 MB | in review |
+| Perl | #827 | 182 MB peak | 17.6 MB | in review |
+
+Three are merged and five are open pull requests. Julia, Elixir and R do not have a pull request yet, and neither does Go for the SQLSTATE half. We are telling you because a streaming claim for a driver that has not shipped it would be exactly the kind of thing this article is about.
+
+The .NET numbers show a second effect. Cancelling after 1,000 rows took 13,485 ms before, because the driver had read every row first. Afterwards it took 85 ms.
+
+## How the method caught its own mistakes
+
+The reviewer agents did not rubber-stamp our work. On the streaming pull requests they found a timeout design that several of them shared: the clock kept running while the application worked on a row, so a slow consumer lost rows to a timeout the server never caused. The .NET review found it first, and the fix went into C (the commit is in #819), Rust (#823) and JDBC, which now times each batch on its own (#824), with a test that fails without it.
+
+In JDBC a review found that a cancel between batches was lost, the kind of fault that leaves a tool like DBeaver hanging on a large result. The fix ran live: a cancel between batches of a million rows gave the server's cancel error (57014) after 11,306 rows, and closing the result early took 3 ms. In C, a review found a path where a result that had been cut off looked complete. Now closing the connection with a stream open makes the stream fail, so the application never reads a short result as a whole one. Each fix came with a test that fails without it, and went in before the merge.
+
+We also changed a rule after a live run. In Perl, NPS 7.2 refused connections for about 30 seconds after a cancel during an early close. We could not prove the cancel was the cause, so we took the safe choice: an early close now only reads and drops the rest, and a cancel stays only for an explicit cancel and for a timeout.
+
 ## Why wrong data is the worst kind of bug
 
 A crash is easy. You see it, you file it, someone fixes it.
@@ -71,7 +120,7 @@ They are also exactly the bugs that a small manual test plan misses. You find th
 
 If your pipelines use nzpy, nzgo, nzalchemy or nzpyida against a Netezza appliance, check them against the list. Our full technical write-up, [What we fixed in IBM's open-source Netezza drivers](ibm-netezza-drivers-what-we-fixed.md), gives every defect with the file and line in the IBM source, so your own engineers can verify each claim rather than take our word for it.
 
-Every fix has a regression test that fails on the old code. Every fix ran live on NPS 7.2 and NPS 11.2 before we called it done, and the few that still owe a live proof say so in plain words. The issues, the pull requests and the reviews are public.
+Every fix has a regression test that fails on the old code. Every fix ran live on NPS 7.2 and NPS 11.2 before we called it done, with one exception we have said above: the streaming memory runs were on NPS 11.2 only, and the pull requests that carry them say what is still owed. The issues, the pull requests and the reviews are public.
 
 We used AI because the alternative was not a slower, more careful version of the same testing. The alternative was not testing most of it at all, which is where these drivers had been for years.
 
