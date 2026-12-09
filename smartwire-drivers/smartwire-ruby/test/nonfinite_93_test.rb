@@ -17,7 +17,7 @@ refused.each do |v|
     nil
   end
 end
-{ 7 => ' 7', 12.5 => ' 12.5', -2.5 => ' -2.5', BigDecimal('123.45') => ' 123.45',
+{ 7 => ' 7', 12.5 => " CAST('12.5' AS DOUBLE PRECISION)", -2.5 => " CAST('-2.5' AS DOUBLE PRECISION)", BigDecimal('123.45') => ' 123.45',
   BigDecimal('-0.001') => ' -0.001' }.each do |v, want|
   got = client.send(:literal, v)
   (fail_count += 1; warn "FAILED literal(#{v.inspect}) = #{got.inspect}, want #{want.inspect}") unless got == want

@@ -1967,7 +1967,13 @@ literal(v::Bool) = v ? "true" : "false"
 literal(v::Integer) = " " * string(v)
 function literal(v::AbstractFloat)
     isfinite(v) || throw(SmartWireError("NaN and infinity have no SQL literal: $v"))
-    " " * string(v isa Union{Float16,Float32} ? Float64(v) : v)
+    # #677: NPS reads a bare number as NUMERIC first. A Float64 with 17 digits
+    # and a large or small exponent (1.2345678901234567e38, floatmax(),
+    # floatmin()) then fails with "make_const: numeric value out of range".
+    # The cast sends the shortest round-trip text to the float8 input, which
+    # reads it back bit for bit. JDBC does the same (#268/#358). A Float32
+    # goes as its exact Float64 value, which a REAL column stores unchanged.
+    " CAST('" * string(v isa Union{Float16,Float32} ? Float64(v) : v) * "' AS DOUBLE PRECISION)"
 end
 literal(v::Real) = throw(SmartWireError(
     "a $(typeof(v)) parameter has no SQL literal; convert it to an Integer, a finite float or a string"))
