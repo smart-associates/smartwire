@@ -120,6 +120,7 @@ jobs:
           python test/connect_cleanup_233_test.py
           python test/unload_datestyle_keepalive_466_test.py
           python test/nofrom_varbinary_672_test.py
+          python test/hostile_frames_739_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -186,6 +187,7 @@ jobs:
           python test/cancel_text_572_test.py
           python test/stream_error_661_test.py
           python test/float_bind_662_test.py
+          python test/hostile_frames_739_test.py
           python test/executemany_671_test.py
           python test/bc_midnight_file_errors_676_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
