@@ -588,6 +588,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/connect_error_273_test.php
       # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
       - run: php -d ffi.enable=1 smartwire-php/test/tls_cert_level_752_test.php
+      # (#816) stream(): rows one at a time, flat memory, break drains, busy refusal
+      - run: php -d ffi.enable=1 smartwire-php/test/stream_816_test.php
 
   other-runtimes:
     needs: changes

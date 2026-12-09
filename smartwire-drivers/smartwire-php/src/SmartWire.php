@@ -210,6 +210,11 @@ final class SmartWire
         const char *smartwire_tls_cipher(const smartwire_conn *c);
         int smartwire_tls_forward_secret(const smartwire_conn *c);
         void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
+        typedef struct smartwire_stream smartwire_stream;
+        smartwire_stream *smartwire_stream_open(smartwire_conn *c, const char *sql);
+        int smartwire_stream_next(smartwire_stream *s);
+        const smartwire_result *smartwire_stream_result(const smartwire_stream *s);
+        int smartwire_stream_close(smartwire_stream *s);
         C;
 
     /** (#134) SMARTWIRE_REQUIRE_FORWARD_SECRECY in smartwire.h */
@@ -469,6 +474,77 @@ final class SmartWire
     public function query(string $sql): array
     {
         return $this->queryResult($sql)->getRows();
+    }
+
+    /**
+     * (#816) Run a SQL statement and give its rows one at a time, keyed by
+     * column name as query() gives them. query() holds the WHOLE result in
+     * PHP memory (1M one-column rows: about 800 MB, which fails at the
+     * default memory_limit of 128M). stream() reads one row from the socket
+     * for each row the foreach takes, so the memory stays flat:
+     *
+     *   foreach ($nz->stream('SELECT id, name FROM big_table') as $row) { ... }
+     *
+     * - It is a generator: the SQL is sent when the foreach starts.
+     * - A break out of the foreach (or unset() of the generator) reads the
+     *   rest of the answer and drops it. libsmartwire never closes the socket
+     *   mid-answer (NPS 7.2 restarts when a client does, #188). Outside a
+     *   transaction, when the rest takes longer than about 1 s, it cancels
+     *   the statement first. Inside a transaction it sends no cancel.
+     * - While the stream is open, every other query call on this connection
+     *   throws "a stream is open on this connection".
+     * - It gives the rows of ONE statement. It takes no parameters: put
+     *   literal values in the SQL text with care, or use queryParams().
+     * - The query timeout counts to the end of the stream.
+     * @return \Generator<int, array<string,?string>>
+     * @throws SmartWireException as query() does, also in the middle of the
+     *         rows: the rows before the error were already given.
+     */
+    public function stream(string $sql): \Generator
+    {
+        $this->notices = [];
+        $this->requireOpen();
+        self::refuseNulInSql($sql);
+        $ffi = self::$ffi;
+        $s = $ffi->smartwire_stream_open($this->conn, $sql);
+        if (self::isNullPtr($s)) {
+            try {
+                throw self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, []);
+            } finally {
+                $this->takeNotices();
+            }
+        }
+        $conn = $this->conn;
+        try {
+            $res = $ffi->smartwire_stream_result($s);
+            $ncols = $ffi->smartwire_ncols($res);
+            $names = [];
+            for ($c = 0; $c < $ncols; $c++) {
+                $names[$c] = self::cstr($ffi->smartwire_col_name($res, $c));
+            }
+            // (#235) Rows keyed by name: two columns with the same name throw,
+            // as getRows() does. The finally block drains the answer.
+            (new SmartWireResult([], $names, null, -1))->getRows();
+            while (($rc = $ffi->smartwire_stream_next($s)) === 1) {
+                yield array_combine($names, self::rowValues($res, 0, $ncols));
+            }
+            if ($rc < 0 && $this->conn !== null) {
+                throw self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, []);
+            }
+        } finally {
+            // Before the end this reads the rest of the answer (or cancels,
+            // then reads it). After close() libsmartwire already did that,
+            // and this only frees the stream.
+            $crc = $ffi->smartwire_stream_close($s);
+            if ($crc !== 0 && $this->conn === $conn && $conn !== null) {
+                error_log('SmartWire WARNING: the close of a stream ' . ($crc < 0
+                    ? 'failed, and the connection is closed: ' : 'read an error in the rest of the answer: ')
+                    . self::cstr($ffi->smartwire_error($conn)));
+            }
+            if ($this->conn !== null) {
+                $this->takeNotices();
+            }
+        }
     }
 
     /**
@@ -761,6 +837,24 @@ final class SmartWire
         return $this->toResult($res);
     }
 
+    /** (#816) The values of row $r of a smartwire_result*, by column position. */
+    private static function rowValues($res, int $r, int $ncols): array
+    {
+        $ffi = self::$ffi;
+        $row = [];
+        for ($c = 0; $c < $ncols; $c++) {
+            // (#532) smartwire_value is declared as void*, so PHP never
+            // converts it to a string at the first NUL byte. The byte
+            // length comes from smartwire_value_len(): a VARBINARY
+            // x'00ff00' must not become "". NULL (SQL NULL) is null.
+            $v = $ffi->smartwire_value($res, $r, $c);
+            $len = $ffi->smartwire_value_len($res, $r, $c);
+            $row[] = ($v === null || \FFI::isNull($v) || $len < 0)
+                ? null : ($len === 0 ? '' : \FFI::string($v, (int) $len));
+        }
+        return $row;
+    }
+
     /** (#175) Copy one smartwire_result* into a SmartWireResult and free it. */
     private function toResult($res): SmartWireResult
     {
@@ -776,18 +870,7 @@ final class SmartWire
             // only the last of two columns with the same name, in silence.
             $rows = [];
             for ($r = 0; $r < $nrows; $r++) {
-                $row = [];
-                for ($c = 0; $c < $ncols; $c++) {
-                    // (#532) smartwire_value is declared as void*, so PHP never
-                    // converts it to a string at the first NUL byte. The byte
-                    // length comes from smartwire_value_len(): a VARBINARY
-                    // x'00ff00' must not become "". NULL (SQL NULL) is null.
-                    $v = $ffi->smartwire_value($res, $r, $c);
-                    $len = $ffi->smartwire_value_len($res, $r, $c);
-                    $row[] = ($v === null || \FFI::isNull($v) || $len < 0)
-                        ? null : ($len === 0 ? '' : \FFI::string($v, (int) $len));
-                }
-                $rows[] = $row;
+                $rows[] = self::rowValues($res, $r, $ncols);
             }
             return new SmartWireResult($rows, $names, self::cstr($ffi->smartwire_result_tag($res)),
                                        (int) $ffi->smartwire_result_update_count($res));
