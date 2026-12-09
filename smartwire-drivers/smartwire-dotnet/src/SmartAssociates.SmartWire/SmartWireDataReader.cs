@@ -2,84 +2,401 @@ using System.Collections;
 using System.Data;
 using System.Data.Common;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
+using System.Threading.Channels;
 using SmartAssociates.SmartWire.Protocol;
 
 namespace SmartAssociates.SmartWire;
 
 /// <summary>
-/// Forward-only, read-only reader over the decoded result sets of one SQL
-/// text, in server order (#155: <see cref="NextResult"/> moves to the next
-/// one). The wire layer already produced every value as a correctly-decoded
-/// string (or null for SQL NULL); the typed getters parse on demand using the
-/// invariant culture, so results do not change with the host's locale.
+/// #816: the bounded buffer between the producer thread (which runs the
+/// statement and reads the socket) and the data reader. The producer blocks
+/// when the buffer is full, so the socket is read only as fast as the caller
+/// reads rows, and memory stays flat. After a cancel request for the run, or
+/// after the reader is closed, the producer drops the rest and reads the
+/// socket on to the server's 'Z' at full speed: the socket is never closed
+/// under a running answer (NPS 7.2 restarts then, #188), and the drain
+/// deadline of #188 is never used up by a slow or idle caller.
+/// </summary>
+internal sealed class RowStream : IRowSink
+{
+    internal const int Capacity = 1024;
+    private readonly Channel<object> _ch;
+    private readonly WireProtocol? _wire;
+    private long _affected = -1;
+    internal volatile bool Discard;
+    /// <summary>A row or result set was dropped because a cancel was sent.</summary>
+    internal volatile bool DroppedAfterCancel;
+    internal Exception? EndError;
+    internal readonly ManualResetEventSlim Finished = new();
+    internal readonly ManualResetEventSlim Started = new();
+    internal volatile int ProducerThreadId = -1;
+
+    internal RowStream(WireProtocol? wire, bool unbounded = false)
+    {
+        _wire = wire;
+        _ch = unbounded
+            ? Channel.CreateUnbounded<object>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true })
+            : Channel.CreateBounded<object>(new BoundedChannelOptions(Capacity) { SingleReader = true, SingleWriter = true });
+    }
+
+    internal ChannelReader<object> Reader => _ch.Reader;
+    internal WireProtocol? Wire => _wire;
+    /// <summary>The sum of the INSERT, UPDATE and DELETE counts so far, else -1.</summary>
+    internal long Affected => Interlocked.Read(ref _affected);
+
+    private bool Dropping()
+    {
+        if (Discard) return true;
+        if (_wire is { LastCancelled: true }) { DroppedAfterCancel = true; return true; }
+        return false;
+    }
+
+    private void Put(object ev)
+    {
+        if (_ch.Writer.TryWrite(ev)) return;
+        // PR #821 review: the query timeout counts only the time spent
+        // waiting for the server, never the time the producer waits for the
+        // caller (as SqlClient). Pause the timeout while the buffer is full.
+        Clock?.Pause();
+        try
+        {
+            while (!_ch.Writer.TryWrite(ev))
+            {
+                if (Dropping()) return;
+                // Wake every 100 ms to see a cancel or a close of the reader.
+                using var cts = new CancellationTokenSource(100);
+                try { _ch.Writer.WaitToWriteAsync(cts.Token).AsTask().Wait(); }
+                catch (AggregateException) { /* the 100 ms passed */ }
+            }
+        }
+        finally { Clock?.Resume(); }
+    }
+
+    /// <summary>The query timeout of the running statement, or null.</summary>
+    internal volatile PausableDeadline? Clock;
+    /// <summary>PR #821 review: Connection.Close ended the session of this
+    /// reader; the reader refuses use, so buffered rows never read as a
+    /// complete result.</summary>
+    internal volatile bool ConnectionClosed;
+    /// <summary>The error text when rows were dropped after a query timeout.</summary>
+    internal volatile string? DropReason;
+
+    public void Set(NpsResult header) { if (!Dropping()) Put(header); }
+    public void Row(Func<string?[]> decode) { if (!Dropping()) Put(decode()); }
+    public void Done(long updateCount)
+    {
+        if (updateCount < 0) return;
+        long cur = Affected;
+        Interlocked.Exchange(ref _affected, Math.Max(cur, 0) + updateCount);
+    }
+
+    internal void Add(object ev) => _ch.Writer.TryWrite(ev);
+
+    internal void Finish()
+    {
+        Finished.Set();
+        _ch.Writer.TryComplete();
+    }
+}
+
+/// <summary>
+/// PR #821 review: a one-shot timer that can pause. The query timeout of a
+/// streamed statement pauses while the producer waits for the caller to
+/// read, so it counts only the time spent waiting for the server.
+/// </summary>
+internal sealed class PausableDeadline
+{
+    private readonly Timer _timer;
+    private readonly object _lk = new();
+    private readonly System.Diagnostics.Stopwatch _sinceResume = System.Diagnostics.Stopwatch.StartNew();
+    private long _remainingMs;
+    private bool _paused, _stopped;
+
+    internal PausableDeadline(TimerCallback fire, int ms)
+    {
+        _remainingMs = ms;
+        _timer = new Timer(fire, null, ms, Timeout.Infinite);
+    }
+
+    internal void Pause()
+    {
+        lock (_lk)
+        {
+            if (_paused || _stopped) return;
+            _remainingMs -= _sinceResume.ElapsedMilliseconds;
+            _paused = true;
+            _timer.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+    }
+
+    internal void Resume()
+    {
+        lock (_lk)
+        {
+            if (!_paused || _stopped) return;
+            _paused = false;
+            _sinceResume.Restart();
+            _timer.Change(Math.Max(_remainingMs, 1), Timeout.Infinite);
+        }
+    }
+
+    internal void Stop()
+    {
+        lock (_lk) { _stopped = true; _timer.Dispose(); }
+    }
+}
+
+/// <summary>
+/// Forward-only, read-only reader over the result sets of one SQL text, in
+/// server order (#155: <see cref="NextResult"/> moves to the next one).
+/// #816: the rows come from the socket as Read() advances, through a
+/// bounded buffer (<see cref="RowStream"/>); the reader never holds the
+/// whole result. Until the reader reaches the end of the last result set or
+/// is closed, the connection is busy: another command on it gets a clear
+/// error. Close or Dispose before the end reads the rest of the answer and
+/// drops it (no cancel, so an open transaction is kept). The wire layer
+/// produces every value as a decoded string (or null for SQL NULL); the
+/// typed getters parse on demand using the invariant culture.
 /// </summary>
 public sealed class SmartWireDataReader : DbDataReader
 {
     private static readonly NpsResult NoSet = new();
-    private readonly List<NpsResult> _sets;
-    private int _set;
-    private NpsResult _r;
-    private int _row = -1;
-    private readonly int _affected;
+    private readonly RowStream _s;
+    private readonly SmartWireCommand? _cmd;
+    private readonly Func<bool>? _cancel;
+    private readonly IReadOnlyList<string>? _fixedNotices;
+    private NpsResult _r = NoSet;
+    private string?[]? _cur;
+    private object? _peek;
+    private bool _ended, _setHadRow, _errorSeen;
+    private readonly int? _fixedAffected;
 
+    /// <summary>A reader over result sets that are already in memory.</summary>
     internal SmartWireDataReader(List<NpsResult> sets, int recordsAffected, IReadOnlyList<string> notices)
     {
-        _sets = sets;
-        _r = sets.Count > 0 ? sets[0] : NoSet;
-        _affected = recordsAffected;
-        Notices = notices;
+        _s = new RowStream(null, unbounded: true);
+        foreach (var set in sets)
+        {
+            _s.Add(set);
+            foreach (var row in set.Rows) _s.Add(row);
+        }
+        _s.Finish();
+        _fixedAffected = recordsAffected;
+        _fixedNotices = notices;
+        Start();
+    }
+
+    internal SmartWireDataReader(RowStream s, SmartWireCommand cmd, Func<bool> cancel)
+    {
+        _s = s; _cmd = cmd; _cancel = cancel;
+    }
+
+    /// <summary>Move to the first result set; an error before it throws here.</summary>
+    internal void Start()
+    {
+        try
+        {
+            while (true)
+            {
+                Take(block: true);
+                if (_ended) return;
+                if (_peek is NpsResult set) { _r = set; _peek = null; return; }
+                _peek = null; // a row before any set: not possible on the wire
+            }
+        }
+        catch
+        {
+            CloseCore(false);
+            throw;
+        }
+    }
+
+    /// <summary>Fill the one-event look-ahead. At the end, throw the error
+    /// of the statement, if any.</summary>
+    private void Take(bool block)
+    {
+        if (_peek is not null || _ended) { if (_ended) ThrowEnd(); return; }
+        while (true)
+        {
+            if (_s.Reader.TryRead(out var ev)) { _peek = ev; return; }
+            if (!block) return;
+            if (!_s.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+            {
+                _ended = true;
+                ThrowEnd();
+                return;
+            }
+        }
+    }
+
+    private void ThrowEnd()
+    {
+        _s.Finished.Wait();
+        ReleaseConnection();
+        if (_s.EndError is { } e) { _errorSeen = true; ExceptionDispatchInfo.Capture(e).Throw(); }
+        // A cancel request reached the run and rows were dropped: the end is
+        // not the real end of the result, so it must never read as success.
+        if (_s.DroppedAfterCancel)
+        {
+            _errorSeen = true;
+            throw new SmartWireException(_s.DropReason
+                ?? "statement cancelled: the driver sent a cancel request, and the rest of the rows was dropped", "57014");
+        }
     }
 
     /// <summary>The NOTICE texts of the statement (#155): the EXPLAIN plan,
-    /// a SHOW answer. A text with only notices gives FieldCount 0.</summary>
-    public IReadOnlyList<string> Notices { get; }
+    /// a SHOW answer. A text with only notices gives FieldCount 0. #816: the
+    /// list is complete when the answer has ended (at once for a text with
+    /// no result set; else after the last row or Close).</summary>
+    public IReadOnlyList<string> Notices =>
+        _fixedNotices ?? (_s.Finished.IsSet && _cmd is not null ? _cmd.Notices : Array.Empty<string>());
 
     public override int FieldCount => _r.Columns.Count;
-    public override bool HasRows => _r.Rows.Count > 0;
+    public override bool HasRows
+    {
+        get
+        {
+            if (_setHadRow) return true;
+            if (ReferenceEquals(_r, NoSet) || _closed) return false;
+            Take(block: true);
+            return _peek is string?[];
+        }
+    }
     private bool _closed;
     // #438: IsClosed was always false, and Read() after Close() returned
     // false with no error. A closed reader now says so and refuses use.
     public override bool IsClosed => _closed;
-    public override void Close() => _closed = true;
+
+    /// <summary>Read the rest of the answer and drop it. A server error in
+    /// the rest that the caller has not seen yet is thrown here.</summary>
+    public override void Close() => CloseCore(true);
+
+    /// <summary>Dispose never throws: a late server error goes to stderr and
+    /// to the debug log. The connection's transaction state has it already.</summary>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) CloseCore(false);
+        base.Dispose(disposing);
+    }
+
+    private void CloseCore(bool throwError)
+    {
+        if (_closed) return;
+        _closed = true;
+        _s.Discard = true;
+        _peek = null;
+        _cur = null;
+        // Take the rest of the buffer, so a blocked producer sees the discard.
+        while (_s.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+            while (_s.Reader.TryRead(out _)) { }
+        _s.Finished.Wait();
+        _ended = true;
+        ReleaseConnection();
+        if (_s.EndError is { } e && !_errorSeen)
+        {
+            _errorSeen = true;
+            if (throwError) ExceptionDispatchInfo.Capture(e).Throw();
+            string w = $"smartwire: WARNING - the statement of a closed data reader failed after the rows that were read: {e.Message}";
+            Console.Error.WriteLine(w);
+            SessionSettings.Debug?.Invoke(w);
+        }
+    }
+
+    /// <summary>#816: the reader reached its end or was closed: the
+    /// connection takes the next command again.</summary>
+    private void ReleaseConnection() => _s.Wire?.ReaderEnded(_s);
+
+    /// <summary>PR #821 review: true once the producer thread has ended.</summary>
+    internal bool ProducerDone => _s.Finished.IsSet;
+
     private void Open()
     {
         if (_closed) throw new InvalidOperationException("the data reader is closed");
+        if (_s.ConnectionClosed)
+            throw new SmartWireException("the connection of this data reader is closed; the rest of the result is lost");
     }
     /// <summary>The sum of the INSERT, UPDATE and DELETE counts of the text;
-    /// -1 when no statement has a count (SELECT only).</summary>
-    public override int RecordsAffected => _affected;
+    /// -1 when no statement has a count (SELECT only). #816: final after the
+    /// last row is read or the reader is closed.</summary>
+    public override int RecordsAffected =>
+        _fixedAffected ?? (int)Math.Min(_s.Affected, int.MaxValue);
     public override int Depth => 0;
 
     public override bool Read()
     {
         Open();
-        if (_row + 1 >= _r.Rows.Count) { _row = _r.Rows.Count; return false; }
-        _row++;
-        return true;
+        if (ReferenceEquals(_r, NoSet)) return false;
+        Take(block: true);
+        return Step();
     }
 
-    /// <summary>Move to the next result set of a multi-statement text.</summary>
+    private bool Step()
+    {
+        if (_peek is string?[] row) { _cur = row; _peek = null; _setHadRow = true; return true; }
+        _cur = null;
+        return false;
+    }
+
+    /// <summary>#816: ReadAsync does real I/O. It waits for the next row
+    /// without a thread. The token covers the wait: it sends the server
+    /// cancel for THIS run only (the #743 run id), and the producer reads
+    /// the answer on to 'Z', so the connection stays usable.</summary>
+    public override async Task<bool> ReadAsync(CancellationToken cancellationToken)
+    {
+        Open();
+        if (ReferenceEquals(_r, NoSet)) return false;
+        if (cancellationToken.IsCancellationRequested)
+        {
+            if (!_s.Finished.IsSet) _cancel?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        Take(block: false);
+        if (_peek is null && !_ended)
+        {
+            using (cancellationToken.Register(() => { try { _cancel?.Invoke(); } catch (Exception e) { Warn(e); } }))
+            {
+                while (_peek is null && !_ended)
+                {
+                    if (!await _s.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false)) _ended = true;
+                    else Take(block: false);
+                }
+            }
+        }
+        if (_ended && _peek is null) ThrowEnd();
+        return Step();
+    }
+
+    private static void Warn(Exception e)
+    {
+        string w = $"smartwire: WARNING - the cancellation token fired but the cancel could not be sent, so the statement runs on: {e.Message}";
+        Console.Error.WriteLine(w);
+        SessionSettings.Debug?.Invoke(w);
+    }
+
+    /// <summary>Move to the next result set of a multi-statement text. The
+    /// rest of the current set is read and dropped.</summary>
     public override bool NextResult()
     {
         Open();
-        if (_set + 1 >= _sets.Count)
+        _cur = null;
+        if (ReferenceEquals(_r, NoSet)) return false;
+        while (true)
         {
-            _set = _sets.Count;
-            _r = NoSet;
-            _row = -1;
-            return false;
+            Take(block: true);
+            if (_ended && _peek is null) { _r = NoSet; return false; }
+            var ev = _peek!;
+            _peek = null;
+            if (ev is NpsResult set) { _r = set; _setHadRow = false; return true; }
         }
-        _r = _sets[++_set];
-        _row = -1;
-        return true;
     }
 
     private string? Cell(int ordinal)
     {
         Open();
-        if (_row < 0 || _row >= _r.Rows.Count)
+        if (_cur is null)
             throw new SmartWireException("no current row (call Read() first)");
-        return _r.Rows[_row][ordinal];
+        return _cur[ordinal];
     }
     private string Required(int ordinal) =>
         Cell(ordinal) ?? throw new SmartWireException($"column {ordinal} is NULL — check IsDBNull first");

@@ -71,10 +71,21 @@ _OID_DATE, _OID_TIME = 1082, 1083
 _OID_TIMESTAMPS = (1114, 1184)
 _OID_CHAR, _OID_BPCHAR, _OID_VARCHAR = 18, 1042, 1043
 _OID_NCHAR, _OID_NVARCHAR, _OID_TEXT = 2522, 2530, 25
+# #808: BYTEINT (one signed byte) and the binary types. Measured on NPS 7.2
+# and 11.2: BYTEINT 2500; VARBINARY and BINARY 2568; a hex literal 2569;
+# ST_GEOMETRY 2552.
+_OID_BYTEINT = 2500
+_OID_BINARIES = (2568, 2569, 2552)
 
 
 def _arrow_type(oid: int) -> pa.DataType:
     """Map an NPS type OID to the Arrow type we materialise it as."""
+    # #808: without these two cases both types fell to string, and VARBINARY
+    # became the Python repr text "b'\\x00..'", which no one can decode.
+    if oid == _OID_BYTEINT:
+        return pa.int8()
+    if oid in _OID_BINARIES:
+        return pa.binary()
     if oid == _OID_INT2:
         return pa.int16()
     if oid == _OID_INT4:
@@ -160,8 +171,16 @@ def _parse(oid: int, v: Optional[str]) -> Any:
     so BC values survive; _to_table casts the ints to the Arrow type."""
     if v is None:
         return None
-    if oid in (_OID_INT2, _OID_INT4, _OID_INT8):
+    if oid in (_OID_BYTEINT, _OID_INT2, _OID_INT4, _OID_INT8):
         return int(v)
+    if oid in _OID_BINARIES:
+        # The table path gives bytes. The no-FROM path gives the text X'00FF'.
+        if isinstance(v, (bytes, bytearray)):
+            return bytes(v)
+        if len(v) >= 3 and v[:2] in ("X'", "x'") and v[-1] == "'":
+            return bytes.fromhex(v[2:-1])
+        # Wrong bytes must never look like data: fail and name the column.
+        raise ValueError("VARBINARY text is not X'..': %r" % (v[:40],))
     if oid in (_OID_FLOAT4, _OID_FLOAT8):
         return float(v)
     if oid == _OID_NUMERIC:
