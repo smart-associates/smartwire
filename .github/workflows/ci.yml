@@ -597,6 +597,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tx_state_237_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/multistmt_counts_716_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/rowcount_total_635_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/recover_stream_237_test.jl
