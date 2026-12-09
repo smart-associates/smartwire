@@ -203,10 +203,12 @@ jobs:
           python test/describe_436_test.py
           python test/covar_corr_probe_542_test.py
           python test/odbc_probe_437_test.py
+          python test/series_iloc_681_test.py
           pip install pytest
           python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/empty_sql_159_test.py test/nextset_173_test.py test/autocommit_per_connection_232_test.py test/odbc_autocommit_259_test.py test/manual_commit_helpers_303_test.py
           pip install "pandas<3"
           python test/upload_test.py
+          python test/series_iloc_681_test.py  # #681: on pandas 2 too
           python test/quoting_test.py
           python test/percent_state_test.py
           python test/procedure_list_test.py
@@ -224,6 +226,7 @@ jobs:
           python smartwire-airbyte/test/connect_options_55_test.py
           python smartwire-airbyte/test/source_445_test.py
           python smartwire-airbyte/test/destination_445_test.py
+          python smartwire-airbyte/test/date_bc_680_test.py
           python smartwire-arrow/test/connect_options_55_test.py
           python smartwire-arrow/test/types_443_test.py
           python smartwire-singer/test/numeric_ps_577_test.py
