@@ -29,8 +29,55 @@ defmodule SmartWire do
   """
 
   defmodule Error do
-    @moduledoc "The server's error text (or a clear client-side message) verbatim."
-    defexception [:message]
+    @moduledoc """
+    The server's error text (or a clear client-side message) verbatim.
+
+    `sqlstate` (#817): NPS sends no SQLSTATE, so the driver maps the server
+    text with the rows of `error-rules.json` (a copy of the Python driver's
+    file), as the Python driver does: the first active row in `rule_order`
+    whose `match` is in the text, case ignored. `rule` is the `rule_order`
+    of that row. With no match both are nil. The message is never changed.
+    """
+    defexception [:message, :sqlstate, :rule]
+
+    # WHY compile time: OTP 26 has no JSON module and the driver has no
+    # dependencies. The file has one rule per line, so a strict line regex
+    # reads it. A row that the regex cannot read stops the compile: a silent
+    # short table would map fewer errors and nobody would see it.
+    @rules_path Path.join(__DIR__, "smart_wire/error-rules.json")
+    @external_resource @rules_path
+    @rules_text File.read!(@rules_path)
+    @rules (for [_, order, active, match, code] <-
+                  Regex.scan(
+                    ~r/"rule_order":\s*(\d+),\s*"is_active":\s*(true|false),\s*"match":\s*"((?:[^"\\]|\\.)*)",\s*"sqlstate":\s*"([^"]*)"/,
+                    @rules_text
+                  ) do
+              {String.to_integer(order), active == "true",
+               match |> String.replace("\\\"", "\"") |> String.replace("\\\\", "\\") |> String.downcase(),
+               code}
+            end)
+           |> Enum.sort_by(&elem(&1, 0))
+    if length(@rules) != length(Regex.scan(~r/"rule_order"/, @rules_text)),
+      do: raise("error-rules.json: a row does not have the expected form")
+
+    @doc false
+    def rules, do: @rules
+
+    @doc "The `{sqlstate, rule_order}` for a server text, or `{nil, nil}` (#817)."
+    def map_sqlstate(text) when is_binary(text) do
+      low = String.downcase(text)
+
+      case Enum.find(@rules, fn {_, active, m, _} -> active and String.contains?(low, m) end) do
+        {order, _, _, code} -> {code, order}
+        nil -> {nil, nil}
+      end
+    end
+
+    @doc false
+    def server(text) do
+      {code, rule} = map_sqlstate(text)
+      %__MODULE__{message: text, sqlstate: code, rule: rule}
+    end
   end
 
   defmodule Result do
@@ -493,8 +540,58 @@ defmodule SmartWire do
                        "in the ISO style only, and another DateStyle makes it decode dates " <>
                        "wrongly (#488); format a date in SQL with TO_CHAR. Nothing was sent."
   def query_multi(conn, sql) do
+    case query_multi_struct(conn, sql) do
+      {:error, %Error{message: m}} -> {:error, m}
+      ok -> ok
+    end
+  end
+
+  @doc """
+  As `query/2`, but it raises `SmartWire.Error` on failure (#817). The error
+  has the message that `query/2` returns, plus `sqlstate` and `rule`.
+  """
+  def query!(conn, sql) do
+    case query_multi_struct(conn, sql) do
+      {:ok, results} -> pick_result(results)
+      {:error, e} -> raise e
+    end
+  end
+
+  @doc "As `query_multi/2`, but it raises `SmartWire.Error` on failure (#817)."
+  def query_multi!(conn, sql) do
+    case query_multi_struct(conn, sql) do
+      {:ok, results} -> results
+      {:error, e} -> raise e
+    end
+  end
+
+  @doc "As `execute/2`, but it returns the count and raises `SmartWire.Error` on failure (#817)."
+  def execute!(conn, sql), do: max(query!(conn, sql).update_count, 0)
+
+  defp query_multi_struct(conn, sql) do
     # (#488) The user entry only: the connect itself sends DateStyle ISO.
-    if sets_datestyle?(sql), do: {:error, @datestyle_refused}, else: query_multi_sent(conn, sql)
+    if sets_datestyle?(sql) do
+      {:error, error_struct(@datestyle_refused, nil)}
+    else
+      Process.delete({__MODULE__, :sqlstate})
+
+      case query_multi_sent(conn, sql) do
+        {:error, msg} -> {:error, error_struct(msg, Process.delete({__MODULE__, :sqlstate}))}
+        ok -> (Process.delete({__MODULE__, :sqlstate}); ok)
+      end
+    end
+  end
+
+  # (#817) The code of the first server error of the call, mapped from the
+  # server text. A driver error with no server error keeps the code that the
+  # driver wrote in its own text, such as "(SQLSTATE 25P02)".
+  defp error_struct(msg, {code, rule}) when code != nil, do: %Error{message: msg, sqlstate: code, rule: rule}
+
+  defp error_struct(msg, _) do
+    case Regex.run(~r/\(SQLSTATE ([0-9A-Z]{5})\)/, msg) do
+      [_, code] -> %Error{message: msg, sqlstate: code}
+      nil -> %Error{message: msg}
+    end
   end
 
   defp query_multi_sent(conn, sql) do
@@ -1953,9 +2050,14 @@ defmodule SmartWire do
         drain_to_ready(conn)
         Process.put({__MODULE__, :server_err}, true)
 
+        # (#817) Keep the code of the FIRST server error of the call: a later
+        # ROLLBACK that the driver sends must not replace it.
+        e = Error.server(emsg)
+        unless Process.get({__MODULE__, :sqlstate}), do: Process.put({__MODULE__, :sqlstate}, {e.sqlstate, e.rule})
+
         case Process.get({__MODULE__, :ext_load_err}) do
-          nil -> raise Error, message: emsg
-          local -> raise Error, message: load_failure_message(local, emsg)
+          nil -> raise e
+          local -> raise %{e | message: load_failure_message(local, emsg)}
         end
 
       x when x in [?N, ?P, ?L] ->

@@ -719,6 +719,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/nonfinite_793_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/sqlstate_817_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r

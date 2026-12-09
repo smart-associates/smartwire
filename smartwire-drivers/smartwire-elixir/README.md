@@ -159,6 +159,26 @@ driver closes the socket before any authentication byte and returns
 for TLS as level 2 does, level 1 is refused before any network I/O, and a
 server that declines TLS is refused before any authentication byte.
 
+## SQLSTATE of a server error (#817)
+
+NPS sends no SQLSTATE. The driver maps the server text with the rows of
+`lib/smart_wire/error-rules.json`, a byte-equal copy of the Python driver's
+table. The first active row in `rule_order` whose `match` is in the text
+(case ignored) gives the code. With no match the code is `nil`. The text
+stays unchanged.
+
+`query/2`, `query_multi/2` and `execute/2` keep `{:error, message}`. Use
+`query!/2`, `query_multi!/2` or `execute!/2` to get the code: they raise
+`%SmartWire.Error{message, sqlstate, rule}`.
+
+```elixir
+try do
+  SmartWire.query!(conn, "SELECT 1/0")
+rescue
+  e in SmartWire.Error -> {e.sqlstate, e.message}   # {"22012", "ERROR:  Divide by 0"}
+end
+```
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
