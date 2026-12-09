@@ -169,6 +169,7 @@ jobs:
           python test/text_row_types_490_test.py
           python test/data_errors_491_test.py
           python test/param_types_492_test.py
+          python test/surrogate_612_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.

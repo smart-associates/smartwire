@@ -3595,6 +3595,9 @@ class Connection():
                 "got %d parameters but the statement has %d ? placeholders"
                 % (len(args), bound))
         query = ''.join(out)
+        # #612: refuse a text that UTF-8 cannot encode before the describe
+        # below sends anything.
+        _encode_sql(query)
 
         if statement.find('select') == 0 or statement.find('SELECT') == 0:
             # The "<query> ANALYZE" round-trip is a prepare/describe that
@@ -4150,6 +4153,14 @@ class Connection():
             # s.9.6.1: never leave a timeout unenforced in silence.
             self._require_cancel_key("query_timeout")
 
+        # #612: encode BEFORE the read below. The read takes the 4 bytes of
+        # the previous answer; an encode error after it (a lone surrogate
+        # such as '\udcff' from os.fsdecode) left the stream 4 bytes out of
+        # step, and the next execute() waited for ever. Nothing is sent or
+        # read when the text cannot be encoded.
+        if isinstance(query, str):
+            query = _encode_sql(query)
+
         if self.status == CONN_EXECUTING:
             self._read(4)
 
@@ -4162,9 +4173,6 @@ class Connection():
         if self.commandNumber > 100000:
             self.commandNumber = 1
 
-        if query is not None:
-            if isinstance(query, str):
-                query = query.encode('utf8')
         buf.extend(query + NULL_BYTE)
         # The command tags of this SQL text (#146, #154).
         self._last_tx_tag = None
@@ -6210,6 +6218,20 @@ def _unit(value, name, plural, before):
     # one ("-1 mon +1 day"), as in the PostgreSQL "postgres" interval style.
     text = "%s%d %s" % ("+" if before and value > 0 else "", value, name)
     return text if value in (1, -1) else text + plural
+
+
+def _encode_sql(query):
+    """#612: the UTF-8 bytes of a SQL text, or InterfaceError before any I/O.
+
+    A lone surrogate ('\udcff', from os.fsdecode or surrogateescape) has no
+    UTF-8 form. The caller must call this before it reads or sends."""
+    try:
+        return query.encode('utf8')
+    except UnicodeEncodeError as e:
+        raise InterfaceError(
+            "the SQL text or a parameter has a character that UTF-8 cannot "
+            "encode (%r at position %d); nothing was sent"
+            % (e.object[e.start:e.end], e.start)) from None
 
 
 def _interval_literal(months, days, microseconds):
