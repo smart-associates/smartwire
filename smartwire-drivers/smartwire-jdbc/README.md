@@ -264,13 +264,11 @@ fake server: 1,000,000 one-column rows read in a 64 MB heap (`-Xmx64m`).
 - The result set is `TYPE_FORWARD_ONLY`. The driver changes a request for a
   scrollable type to `TYPE_FORWARD_ONLY` and adds a warning to the connection.
 - When you close a result set or its statement before the last row, the
-  driver never closes the socket in the middle of an answer, because that
-  restarts NPS 7.2 (#188). In auto-commit mode, for an SQL text of one
-  SELECT, the driver sends a cancel and then reads the rest of the answer
-  to its end. The close then takes a short time. Inside a transaction a
-  cancel would abort the transaction, so the driver only reads the rest
-  and drops it. That close takes time that grows with the unread rows. To
-  stop a large query there, use `LIMIT` or `Statement.setMaxRows`.
+  driver reads the rest of the answer and drops it. It never sends a cancel
+  for a close (#828), and it never closes the socket in the middle of an
+  answer, because that restarts NPS 7.2 (#188). The time of the close grows
+  with the unread rows. To stop a large query, use `LIMIT`,
+  `Statement.setMaxRows` or `Statement.cancel()`.
 - `Statement.cancel()` also works between two `next()` calls. The driver
   sends the cancel, and the next `next()` throws SQLSTATE 57014.
 - When a second statement runs on the connection while a result set is
