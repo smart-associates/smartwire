@@ -172,10 +172,12 @@ Behaviour changes that came with libsmartwire 0.2.8 (#153):
 
 - `query()` of a multi-statement text returns the rows of the LAST statement
   that returns rows (a SELECT, also with 0 rows). If no statement returns
-  rows, it returns the result of the last statement. `updateCount()` is the
-  last non-negative row count of any statement: `INSERT ... (1 row); SELECT
-  ...` gives the SELECT rows and `updateCount() === 1`. This is the old
-  behaviour for every text that worked before. The change: two
+  rows, it returns the result of the last statement. `updateCount()` and
+  `execute()` give the TOTAL of the row counts of the INSERT, UPDATE and
+  DELETE statements (#635): `INSERT 3 rows; UPDATE 2 rows; SELECT 1` gives
+  5. A text with none of them gives the last non-negative row count of any
+  statement. Before #635 it was the last count only (here 2). `INSERT ...
+  (1 row); SELECT ...` gives the SELECT rows and `updateCount() === 1`. The change: two
   row-returning statements (`SELECT 1; SELECT 2`) failed before with "row
   descriptor 'T' after 1 row(s)" and left the connection out of step. Now
   `query()` returns the rows of the last SELECT only. Use `queryMulti()` to
