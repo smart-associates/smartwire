@@ -48,6 +48,8 @@ builds it each week, scans it with Grype and runs a smoke test.
 
 - Types map NPS OID ↔ JSON-Schema; `password` is an Airbyte secret; SQL NULL
   round-trips as JSON null.
+- BYTEINT is a JSON integer. VARBINARY and BINARY are base64 text with the
+  schema `{"type": ["null","string"], "contentEncoding": "base64"}` (#809).
 - The destination creates tables from the configured catalog, honours
   `overwrite`/`append` sync modes, and loads with injection-safe batched
   INSERTs (portable to NPS 7). Numeric lands at the destination's default
