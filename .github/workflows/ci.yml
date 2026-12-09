@@ -608,6 +608,9 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/forward_secrecy_134_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: julia --project=. test/tls_cert_level_752_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tls_floor_179_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tx_state_237_test.jl

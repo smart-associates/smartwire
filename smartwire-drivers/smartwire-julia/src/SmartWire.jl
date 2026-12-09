@@ -585,6 +585,17 @@ function connect(; host::String, database::String, user::String,
         security_level == 1 && throw(SmartWireError(FS_NEEDS_TLS))
         security_level == 0 && (security_level = 2)
     end
+    # (#752) A certificate check (ssl_verify ca/full or ssl_root_cert) needs a
+    # TLS session. Level 1 never asks for TLS, so the two options contradict
+    # each other: refuse before any I/O. Before, the server answered 'N' and
+    # the error blamed an on-path attacker. Level 0 asks for TLS like level 2,
+    # or the server answers 'N' to level 0 even when it offers TLS.
+    if lowercase(strip(ssl_verify)) != "none" || ssl_root_cert !== nothing
+        security_level == 1 && throw(SmartWireError("ssl_verify or ssl_root_cert needs TLS, " *
+            "but security_level=1 allows only cleartext; use security_level 2 or 3, or remove " *
+            "the certificate setting. No connection was opened."))
+        security_level == 0 && (security_level = 2)
+    end
     if tcp_keepalive
         for (n, v) in (("tcp_keepalive_idle", tcp_keepalive_idle),
                        ("tcp_keepalive_interval", tcp_keepalive_interval),
