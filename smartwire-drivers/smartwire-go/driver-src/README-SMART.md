@@ -90,7 +90,7 @@ phantom v13/v14 tags without go.mod that break `go get`, IBM #57).
 
 ## Verified E2E (July 2026)
 
-NPS 7.2.1.11 (devnz) and NPS 11.2.1.10 (devcp4d): connect, plain + `?`
+NPS 7.2.1.11 (the NPS 7.2 lab appliance) and NPS 11.2.1.10 (the NPS 11.2 lab appliance): connect, plain + `?`
 parameterised queries, injection-safe escaping (`O'Brien`), nil/bool,
 quoted identifiers, NVARCHAR + VARCHAR multilingual round-trip, and
 external-table unload + reload round-trip — all on BOTH generations.
@@ -304,6 +304,7 @@ Verified live on NPS 7.2 and 11.2, both client types: the error in about
 - **Transactions.** NPS sends ReadyForQuery with no transaction status byte, so the driver keeps the state from the command tags (BEGIN, COMMIT, ROLLBACK, `*ABORT STATE*`) and from server errors. After an error in a transaction, every statement except ROLLBACK returns a `*smartwire.Error` with `Code` `25P02`, and the driver sends nothing. `Tx.Commit` (or `COMMIT` as SQL text) of such a transaction sends ROLLBACK and returns `Code` `40000`. `errors.Is(err, smartwire.ErrInFailedTransaction)` is true for both. Before, the statements and the commit returned nil and the data was lost.
 - **Empty and comment-only SQL.** `Query("-- c")` returns rows with no columns. Before, it panicked with a nil pointer.
 - **Exec of a statement that returns rows** (`Exec("SELECT 1")`) reads and discards the rows; `RowsAffected` is 0. Before, it failed with "Unknown response for simple exec: 'P'" and closed the connection.
+- **A failed multi-statement Exec names the statements that ran (#716).** Go has no batch API; a text of several statements is the batch. When statement k fails, `Exec` returns a `*smartwire.BatchError` (use `errors.As`). Its text says which statement failed, how many statements ran and how many rows they changed, and whether they are committed (autocommit: committed; inside a transaction: not committed, the transaction is aborted). `SetsRun` and `RowsRun` hold the counts; `Unwrap` gives the server error. A failure of statement 1 stays the plain server error.
 - **Multi-statement queries.** `Query("SELECT 1; SELECT 2")` returns each result set: use `rows.NextResultSet()`. An error in a later statement is returned after the rows of the earlier ones.
 - **Notices.** The notices of the last statement (EXPLAIN plans, SHOW answers, GROOM progress, at most 100) are available through `sql.Conn.Raw(func(dc any) error { n = dc.(smartwire.NoticeReader).Notices(); return nil })`, and `Connector.SetNoticeHandler` gets each notice. **Behaviour change:** `Query` no longer returns a notice as a one-row result set in a column named `NOTICE`; it returns no columns, and the text is in the notices.
 

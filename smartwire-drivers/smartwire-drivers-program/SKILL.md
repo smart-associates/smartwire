@@ -38,8 +38,8 @@ These cost real debugging in the three forks; bake them in from line one:
 ## Reference implementations to cross-check
 `../smartwire-python/` (Python), `../smartwire-go/driver-src/` (Go),
 `../smartwire-sqlalchemy/` (SQLAlchemy) — the fork sources and wheels as
-distributed here. Lab: devnz <appliance-ip> (NPS 7.2.1.11), devcp4d <appliance-ip>
-(NPS 11.2.1.10), Striper <appliance-ip>; admin/password.
+distributed here. Lab: the NPS 7.2 lab appliance (NPS 7.2.1.11), the NPS 11.2 lab appliance
+(NPS 11.2.1.10), a second NPS 7.2 appliance; the lab admin login (local config only).
 
 ## Policy
 Same as the driver forks: Smart Associates internal/commercial assets. When

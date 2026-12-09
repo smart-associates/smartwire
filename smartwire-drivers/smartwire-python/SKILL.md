@@ -10,12 +10,13 @@ Any Python project connecting to Netezza with smartwire-python, on any NPS gener
 cannot do client-side external tables on NPS 7.x, and legacy SQL written
 with `REMOTESOURCE 'odbc'` breaks on NPS 11.x.
 
-## Canonical version: `1.17.6+smart.56`
+## Canonical version: `1.17.6+smart.61`
+## Canonical version: `1.17.6+smart.60`
 This is THE Python build to use in every Smart Associates project until a
 newer `+smart.N` supersedes it. Never `pip install nzpy` from PyPI.
 
 ## Where to get it
-- **This skill ships it**: `wheels/smartwire_python-1.17.6+smart.56-py3-none-any.whl`
+- **This skill ships it**: `wheels/smartwire_python-1.17.6+smart.61-py3-none-any.whl`
   (alongside this SKILL.md) — copy into any project.
 - Fork source: the out-of-tree fork repo `smartwire-python-smart`, branch
   `smart/remotesource-nps7`. The wheel above is what that repo's `dist/`
@@ -116,8 +117,7 @@ NPS 7.2.1.11 and 11.2.1.10.
   wheel; refresh `pg_smf/vendor/wheels/` and every `smartwire-python==` pin.
 - Re-run the E2E matrix after any rebase: unload+load with
   `REMOTESOURCE 'python'` on an NPS 7.2 box AND an NPS 11 box
-  (lab: devnz <appliance-ip> = 7.2.1.11-P2, devcp4d <appliance-ip> = 11.2.1.10,
-  Striper <appliance-ip> = 7.2.1.11-P4; DB creds admin/password).
+  (the lab hosts are in the local, untracked test configuration).
 - The `+smart` local version can never be published to / resolved from
   PyPI — installs must reference the wheel file (or a find-links dir).
 
@@ -188,7 +188,7 @@ explicit encodings, so host locale does not affect driver fidelity).
 
 ## Performance: verified no impact vs stock
 Interleaved 3-round benchmark, stock upstream vs smart.4, against Striper
-(physical NPS 7.2.1.11-P4, WAN) and devnz (NPS 7.2.1.11-P2, LAN):
+(physical NPS 7.2.1.11-P4, WAN) and the NPS 7.2 lab appliance (NPS 7.2.1.11-P2, LAN):
 simple-query loops, 100KB-SQL statements (worst case for the per-execute
 REMOTESOURCE regex scan), and 9.7k-row fetches are all **within ±1–4%
 noise, both directions**. Parameterized queries: stock CRASHES on NPS 7

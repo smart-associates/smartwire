@@ -54,7 +54,10 @@ public class WireCaps150Test {
         WireConnection w = new WireConnection();
         set(w, "sock", new Socket());
         set(w, "out", new ByteArrayOutputStream());
-        set(w, "in", new ByteArrayInputStream(s.toByteArray()));
+        set(w, "in", new ByteArrayInputStream(s.toByteArray()) {
+            // #740: a real server sends the next answer only after the next
+            // query, so nothing waits after a 'Z'. This script holds all answers.
+            @Override public synchronized int available() { return 0; } });
         return w;
     }
 

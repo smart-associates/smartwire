@@ -23,8 +23,8 @@ binds the system OpenSSL directly (~10 FFI functions, no crates).
   user explicitly says. The blog says "coming soon".
 
 ## Status — COMPLETE & live-tested (2026-07-22)
-All verified on BOTH devnz <appliance-ip> (NPS 7.2, CP_VERSION 3, MD5) and
-devcp4d <appliance-ip> (NPS 11.2, CP_VERSION 5, SHA-256):
+All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, CP_VERSION 3, MD5) and
+the NPS 11.2 lab appliance (NPS 11.2, CP_VERSION 5, SHA-256):
 - connect/auth/bootstrap; version negotiation walks 6 → server pick.
 - `query()` — both result formats: PG-style 'D' rows AND dbos 'X'/'Y' tuples
   (full type matrix: int1/2/4/8, float4/8, numeric ≤38 digits via i128,
@@ -57,7 +57,7 @@ cargo run --features tls --example tls_e2e  # TLS live, both gens
 Connect + query + params on NPS 7.2 AND NPS 11; multilingual round-trip
 (incl. LATIN9 CHAR/VARCHAR); external tables both gens; injection-safe
 params; TLS; container-safe (no OS user lookups, no C libs in core).
-Lab: devnz <appliance-ip>, devcp4d <appliance-ip>; admin/password; clean up
+Lab: the NPS 7.2 lab appliance, the NPS 11.2 lab appliance; the lab admin login (local config only); clean up
 rust_* test tables after E2E.
 
 ---

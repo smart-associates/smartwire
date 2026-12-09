@@ -206,8 +206,17 @@ defmodule SmartWire do
         do: :ok,
         else: {:error, "security_level must be 0, 1, 2 or 3, got #{inspect(level)}; nothing was sent"}
 
+    # (#755) :gen_tcp.connect/4 crashes with function_clause on a port outside
+    # 0..65535, and that crash term came back as the error. Port 0 is not a
+    # server port. Refuse here, before any network I/O, with a plain text.
+    port_ok =
+      if is_integer(port) and port in 1..65535,
+        do: :ok,
+        else: {:error, "port must be an integer from 1 to 65535 (got #{inspect(port)}); nothing was sent"}
+
     # (#257) Checked before any network I/O, as the security level.
-    with :ok <- level_ok,
+    with :ok <- port_ok,
+         :ok <- level_ok,
          :ok <- if(require_fs and level == 1, do: {:error, @fs_needs_tls}, else: :ok),
          {:ok, keepalive_opts} <- keepalive_options(opts),
          {:ok, sock} <-
@@ -474,6 +483,9 @@ defmodule SmartWire do
 
   defp query_multi_sent(conn, sql) do
     begin_statement(conn)
+    # (#716) The session state before the text: only a session that was in
+    # autocommit before the text can say "committed" afterwards.
+    was_idle = not tx_open?(conn) and not tx_failed?(conn)
 
     try do
       result = run_query(conn, sql)
@@ -494,7 +506,7 @@ defmodule SmartWire do
             {:error, "#{e.message}; the connection is closed"}
 
           !Process.get({__MODULE__, :cancelled}) ->
-            {:error, e.message}
+            {:error, batch_note(e.message, sql, conn, was_idle)}
 
           Process.get({__MODULE__, :busy}) ->
             # the drain did not reach 'Z': the stream is out of step
@@ -520,6 +532,61 @@ defmodule SmartWire do
         end
     after
       end_statement(conn)
+    end
+  end
+
+  # (#716) When statement k of a text fails after statements 1..k-1 ran, the
+  # error must name k, give the rows of 1..k-1 and say if they are committed.
+  # The bare server text hides that rows are already in the table (autocommit)
+  # or still open in a transaction. WHY so strict: a wrong "committed" is worse
+  # than none. The note is added only when ALL of these hold: the stream is in
+  # step (the caller checked), the text splits, it holds no transaction
+  # control statement, the error is a plain statement error (no SQLSTATE
+  # 40000 or other COMMIT outcome, no closed connection), and the results
+  # match the statement list. Else the plain error stays. A failure of
+  # statement 1 keeps the plain error: nothing ran before it.
+  @batch_control ~w(BEGIN START COMMIT END ROLLBACK ABORT)
+  @batch_dml ~w(INSERT UPDATE DELETE)
+
+  defp batch_note(msg, sql, conn, was_idle) do
+    done = Process.get({__MODULE__, :results}, [])
+    n = length(done)
+    kws = statement_keywords(sql)
+    c = co()
+
+    cond do
+      n == 0 or not is_list(kws) or c.commit_err != nil or c.count_bad -> msg
+      n >= length(kws) or Enum.any?(kws, &(String.upcase(&1) in @batch_control)) -> msg
+      String.contains?(msg, "SQLSTATE 40000") or String.contains?(msg, "the connection is closed") -> msg
+      true ->
+        open = tx_open?(conn)
+        failed = tx_failed?(conn)
+
+        state =
+          cond do
+            was_idle and not open and not failed -> "committed"
+            not was_idle and failed -> "not committed, the transaction is aborted: send ROLLBACK"
+            not was_idle and open -> "not committed, the transaction is open"
+            true -> nil
+          end
+
+        if state do
+          rows =
+            [Enum.reverse(done), kws]
+            |> Enum.zip()
+            |> Enum.reduce(0, fn {r, kw}, acc ->
+              if String.upcase(kw) in @batch_dml and is_integer(r.update_count) and r.update_count > 0,
+                do: acc + r.update_count,
+                else: acc
+            end)
+
+          "#{msg}; statement #{n + 1} failed; " <>
+            if(n > 1, do: "statements 1-#{n} ran", else: "statement 1 ran") <>
+            " (#{rows} row#{if rows != 1, do: "s"}) and " <>
+            if(n > 1, do: "are ", else: "is ") <> state
+        else
+          msg
+        end
     end
   end
 
@@ -2087,7 +2154,16 @@ defmodule SmartWire do
   def literal(nil), do: "NULL"
   def literal(true), do: "true"
   def literal(false), do: "false"
-  def literal(v) when is_integer(v) or is_float(v), do: " " <> to_string(v)
+  def literal(v) when is_integer(v), do: " " <> Integer.to_string(v)
+
+  # #677: NPS reads a bare number as NUMERIC first. A float with 17 digits and
+  # a large or small exponent (1.2345678901234567e38, 1.7976931348623157e308)
+  # then fails with "make_const: numeric value out of range". The cast sends
+  # the shortest round-trip text to the float8 input, which reads it back bit
+  # for bit. JDBC does the same (#268/#358). Elixir has no NaN or infinity
+  # float, so every float here is finite.
+  def literal(v) when is_float(v),
+    do: " CAST('" <> :erlang.float_to_binary(v, [:short]) <> "' AS DOUBLE PRECISION)"
 
   # The simple-query wire message is the SQL text followed by a single
   # trailing NUL, so the appliance reads the query as a NUL-terminated

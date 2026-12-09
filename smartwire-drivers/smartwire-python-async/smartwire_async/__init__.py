@@ -79,7 +79,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.16"
+__version__ = "0.3.21"
 __all__ = ["connect", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -580,6 +580,24 @@ _TYPED_OID = {
     16: lambda s: s == "t", 1700: Decimal, 1082: _typed_date,
     1083: _typed_time, 1114: _typed_timestamp, 1184: _typed_timestamp,
 }
+
+
+# #672: on the 'D' row path (a query with no FROM) NPS sends VARBINARY,
+# ST_GEOMETRY and a hex literal as the text X'00FF'. The table path gives
+# bytes (#449), so this path decodes too, also with text_values=True: the
+# table path gives bytes there as well. As sync #490.
+_BINARY_TEXT_OIDS = {2568, 2569, 2552}
+
+
+def _binary_text(text: str) -> bytes:
+    """#672: the bytes of the server text X'hex'. Another form raises: wrong
+    bytes must never look like data."""
+    if len(text) < 3 or text[:2] not in ("X'", "x'") or text[-1] != "'":
+        raise _TypedValueError(f"VARBINARY text is not X'..': {text[:40]!r}")
+    try:
+        return bytes.fromhex(text[2:-1])
+    except ValueError:
+        raise _TypedValueError(f"VARBINARY text is not X'..': {text[:40]!r}") from None
 
 
 def _typed_text(oid: int, text: str) -> Any:
@@ -1258,6 +1276,13 @@ class Connection:
         self._ext_load_error = None
         self._ext_refused = None
         await self._stop_load_guard()
+        # #739: after 'Z' the server sends nothing until the next query.
+        # Bytes that wait here (for example a second 'Z') would be read as
+        # the start of this answer, and every later call would get the
+        # answer of the call before it.
+        if getattr(self._r, "_buffer", None):
+            await self._malformed(f"{bytes(self._r._buffer[:1])!r} after "
+                                  "ReadyForQuery, before the next query")
         self._w.write(b"P\xff\xff\xff\xff" + sql.encode() + b"\0")
         await self._w.drain()
 
@@ -1350,20 +1375,40 @@ class Connection:
                     n = len(res.columns)
                     bm = body[:(n + 7) // 8]
                     p = len(bm)
+                    end = len(body)
+                    # #739: every length comes from the server. A short
+                    # bitmap, a value length below 4 or past the body, or
+                    # bytes after the last value is a malformed row. Before,
+                    # cut or shifted values read as a success, or a raw
+                    # struct.error was raised.
+                    if p < (n + 7) // 8:
+                        await self._malformed("data row shorter than its null bitmap")
                     row: List[Optional[str]] = [None] * n
                     for i in range(n):
                         if not (bm[i // 8] >> (7 - i % 8)) & 1:
                             continue
+                        if p + 4 > end:
+                            await self._malformed(f"data row ends before column {i + 1}")
                         incl = struct.unpack(">i", body[p:p + 4])[0]
+                        if incl < 4 or p + incl > end:
+                            await self._malformed(f"column {i + 1} value length {incl} does "
+                                                  f"not fit the row ({end - p} bytes left)")
                         p += 4
                         # on our UTF-8 session every 'D' value is UTF-8
                         row[i] = body[p:p + incl - 4].decode()
                         p += incl - 4
-                        if not self._text_values:
+                        if res.columns[i][1] in _BINARY_TEXT_OIDS:
+                            try:
+                                row[i] = _binary_text(row[i])
+                            except _TypedValueError as exc:
+                                type_error = type_error or str(exc)
+                        elif not self._text_values:
                             try:
                                 row[i] = _typed_text(res.columns[i][1], row[i])
                             except _TypedValueError as exc:
                                 type_error = type_error or str(exc)
+                    if p != end:
+                        await self._malformed(f"data row has {end - p} bytes after its last column")
                     res.rows.append(row)
                 elif ch == "X":        # dbos tuple descriptor (real tables)
                     self._dbos = _Dbos(await self._read_body(), self._text_values)
@@ -1592,13 +1637,51 @@ class Connection:
         the count of its last statement."""
         # #635: execute() used query(), which raises for a text with more
         # than one statement. The owner rule is one total for one execute.
-        results = await self.query_all(sql)
-        dml = [r.update_count for r in results
-               if r.command_tag.split(" ", 1)[0] in ("INSERT", "UPDATE", "DELETE")
-               and r.update_count >= 0]
+        # #716: the state before the text decides what "committed" may mean.
+        was_in_tx = self._in_tx
+        try:
+            results = await self.query_all(sql)
+        except SmartWireError as e:
+            self._explain_batch_failure(e, sql, was_in_tx)
+            raise
+        dml = _dml_counts(results)
         if dml:
             return sum(dml)
         return max(results[-1].update_count, 0) if results else 0
+
+    def _explain_batch_failure(self, e: "SmartWireError", sql: str, was_in_tx: bool) -> None:
+        """#716: add to the error of a failed multi-statement text which
+        statement failed, how many ran (and their rows), and the commit state.
+        Before, the error was the bare server text: the caller could not tell
+        that statements 1..k-1 had run, and whether they were committed.
+
+        The commit state is a safety claim, so the text says "committed" ONLY
+        when the session was in autocommit before and is still after the text,
+        and the error is a normal statement error. It says "NOT committed" only
+        when a transaction was open before and is still open (or aborted). Any
+        other case keeps the plain error: a 40000, 25P02 or 08007 error, a
+        closed connection, text with COMMIT, ROLLBACK, ABORT, END or BEGIN, text
+        that cannot be split, and a failure of statement 1."""
+        if e.sqlstate is not None or self._closed or not e.results:
+            return
+        count = _statement_count(sql)
+        ran = len(e.results)
+        if count == 0 or ran >= count or _has_tx_control(sql):
+            return
+        if not was_in_tx and not self._in_tx:
+            fate = " and are committed"
+        elif was_in_tx and self._in_tx:
+            fate = (" and are NOT committed: the transaction is aborted, call rollback()"
+                    if self._tx_failed else
+                    " and are NOT committed: they are in the open transaction")
+        else:
+            return
+        rows = sum(_dml_counts(e.results))
+        before = "statement 1" if ran == 1 else f"statements 1-{ran}"
+        e.failed_statement = ran + 1
+        e.execute_rowcount = rows
+        e.args = (f"{e.args[0] if e.args else ''} [statement {ran + 1} failed; {before} ran"
+                  f" ({rows} row{'' if rows == 1 else 's'}){fate}]",)
 
     async def query_params(self, sql: str, params: Sequence) -> Result:
         """Injection-safe '?' binding by client-side interpolation (NPS's
@@ -2138,7 +2221,14 @@ def _literal(v) -> str:
     if isinstance(v, float):
         if v != v or v in (float("inf"), float("-inf")):
             raise SmartWireError(f"parameter {v!r} is not a finite number")
-        return " " + float.__repr__(v)    # #476: as for int
+        # #677: NPS reads a bare number as NUMERIC first. A float with 17
+        # digits and a large or small exponent (1.2345678901234567e+38,
+        # sys.float_info.max) then fails with "make_const: numeric value out
+        # of range". The cast sends the shortest round-trip text to the
+        # float8 input, which reads it back bit for bit. JDBC does the same
+        # (#268/#358). #476: float.__repr__, as for int, so a subclass with
+        # its own __repr__ cannot put other text into the SQL.
+        return " CAST('" + float.__repr__(v) + "' AS DOUBLE PRECISION)"
     if isinstance(v, (bytes, bytearray, memoryview)):
         # #449: bytes go as a hex literal, as in the sync driver. str(v)
         # would send the text "b'..'" and store the wrong data.
@@ -2203,6 +2293,26 @@ def _statement_count(sql: str) -> int:
     except SmartWireError:
         return 0
     return sum(1 for k in [0] + [k + 1 for k in cuts] if _first_keyword(sql[k:]))
+
+
+def _dml_counts(results) -> List[int]:
+    """The row counts of the INSERT, UPDATE and DELETE results (#635)."""
+    return [r.update_count for r in results
+            if r.command_tag.split(" ", 1)[0] in ("INSERT", "UPDATE", "DELETE")
+            and r.update_count >= 0]
+
+
+def _has_tx_control(sql: str) -> bool:
+    """#716: True when a statement of the text starts with COMMIT, END,
+    ROLLBACK, ABORT, BEGIN or START, or when the text cannot be split. Such
+    a text can change the transaction state itself, so no commit claim is
+    safe for it."""
+    try:
+        starts = [0] + [k + 1 for k in _code_positions(sql, ";")]
+    except SmartWireError:
+        return True
+    return any(_first_keyword(sql[k:]) in ("COMMIT", "END", "ROLLBACK", "ABORT", "BEGIN", "START")
+               for k in starts)
 
 
 def _tx_end_statements(sql: str) -> Tuple[int, int]:

@@ -248,6 +248,39 @@ public final class WireConnection {
      * (version negotiation, secure_session, expectN, GSS continuation) so
      * none of them repeat the same mistake.
      */
+    /**
+     * #686: the server refused the login and gave its reason (wrong password,
+     * missing database). The connection layer maps the text to a SQLSTATE.
+     */
+    public static final class LoginRejectedException extends IOException {
+        public LoginRejectedException(String serverText){ super(serverText); }
+    }
+
+    /**
+     * #686: the text of a handshake ERROR frame. NPS sends a rejected login as
+     * a bare NUL-terminated string after the 'E' (NPS 7.2 and 11.2); other
+     * versions send a 4-byte pad and a length. Decide on ONE byte, then read
+     * byte-wise: a fixed-size read blocks for a shorter text until the server
+     * closes the socket, and the text is lost. Same rule as the Python driver.
+     */
+    String readHandshakeError() throws IOException {
+        int first=in.read();
+        if(first>=32 && first<127){
+            java.io.ByteArrayOutputStream buf=new java.io.ByteArrayOutputStream();
+            buf.write(first);
+            while(buf.size()<65536){
+                int b;
+                try { b=in.read(); } catch(IOException e){ break; }   // the server closed after the text
+                if(b<=0) break;
+                buf.write(b);
+            }
+            return new String(buf.toByteArray(), StandardCharsets.UTF_8).trim();
+        }
+        if(first<0) throw new EOFException("the server closed the connection after an error frame with no text");
+        readN(3);   // rest of the pad
+        return new String(readN(readI32()), StandardCharsets.UTF_8).trim();
+    }
+
     private String readErrorBody() throws IOException {
         return new String(readN(readI32()), StandardCharsets.UTF_8).trim();
     }
@@ -887,7 +920,11 @@ public final class WireConnection {
 
         // 6. authenticate
         int t=readByte(); if(t=='N') t=readByte();
-        if(t!='R'){ byte[] e=readN(200); throw new IOException("auth: not 'R' ("+(char)t+"): "+new String(e,StandardCharsets.UTF_8).trim()); }
+        // #686: read the whole error text. readN(200) waited for 200 bytes; the
+        // NPS text is shorter, the server closed the socket, and the reason
+        // ("Password authentication failed ...") was lost in an EOFException.
+        if(t=='E') throw new LoginRejectedException(readHandshakeError());
+        if(t!='R') throw new IOException("auth: the server sent '"+(char)t+"' where it must send 'R'");
         int code=readI32();
         // With Kerberos requested, a password code is a downgrade: refuse it
         // before the password or its salted hash is written (#57).
@@ -928,7 +965,7 @@ public final class WireConnection {
                 backendKey=((k[4]&0xFF)<<24)|((k[5]&0xFF)<<16)|((k[6]&0xFF)<<8)|(k[7]&0xFF);
                 haveBackendKey=true; }
             else if(r=='Z'){ break; }
-            else if(r=='E'){ byte[] e=readN(500); throw new IOException("auth-resp 'E': "+new String(e,StandardCharsets.UTF_8).trim()); }
+            else if(r=='E'){ throw new LoginRejectedException(readHandshakeError()); }   // #686: was readN(500)
             else if(r=='N'){ /* notice */ }
         }
         // Session bootstrap. Setting nz_encoding to 'utf8' makes the server
@@ -1597,6 +1634,13 @@ public final class WireConnection {
             switch(r){
             case 'Z': {               // ReadyForQuery: len (always 0) + empty body
                 readN(readI32());
+                // #740: the server sends nothing after its 'Z' until the next
+                // query. Bytes that wait here (for example a duplicate 'Z')
+                // mean the read position is unknown. Without this check each
+                // later query read the answer of the query before it, as a
+                // success. A comment-only query gets a lone 'Z' (#149), so the
+                // next answer cannot show a stray 'Z'; only this check can.
+                if(in.available()>0) throw malformed(in.available()+" unread bytes after the 'Z' (for example a duplicate 'Z'); the protocol position is unknown");
                 setReading(false);    // #188: in step; the drain deadline no longer applies
                 synced=true;
                 // #320 (choice): a load that the driver refused locally and that
@@ -1620,6 +1664,10 @@ public final class WireConnection {
             }
             case 'T': {                // row descriptor: col count, then per-col name/oid/len/mod/fmt
                 rbuf=readN(readI32()); rpos=0;
+                // #740: a statement ends with its 'C'. A second descriptor
+                // before that 'C' replaced the first row set, and its rows
+                // were lost with no error.
+                if(cur!=null) throw malformed("second 'T' row descriptor before the 'C' of the first result");
                 int n=gI16(); String[] nm=new String[n]; int[] oids=new int[n]; int[] mods=new int[n];
                 // #281: keep the type modifier: it holds the length of
                 // CHAR/VARCHAR and the precision and scale of NUMERIC.
@@ -1649,6 +1697,9 @@ public final class WireConnection {
                     byte[] v=new byte[vlen]; System.arraycopy(rbuf,rpos,v,0,vlen); rpos+=vlen;
                     row[i]= decodeText(cur.oids[i], v);
                 }
+                // #740: bytes after the last value are values the descriptor
+                // does not have. A silent drop gives a wrong row as a success.
+                if(rpos!=rbuf.length) throw malformed("'D' row has "+(rbuf.length-rpos)+" bytes after its "+n+" values");
                 cur.rows.add(row); stored++;
                 break;
             }

@@ -235,6 +235,16 @@ sub connect {
     Carp::croak("security_level must be 0, 1, 2 or 3 (got '$lvl')")
         unless $lvl =~ /\A\s*([0-3])\s*\z/;
     $lvl = $1 + 0;
+    # #749: an unchecked port reached the OS wrapped (70000 became 4464), so
+    # the login went to another service. An undefined port means the default;
+    # any other value must be a whole number from 1 to 65535. Refuse it here,
+    # before any I/O.
+    my $port = 5480;
+    if (defined $o{port}) {
+        Carp::croak("port must be an integer from 1 to 65535 (got '$o{port}'); nothing was sent")
+            unless $o{port} =~ /\A\s*([0-9]{1,6})\s*\z/ && $1 >= 1 && $1 <= 65535;
+        $port = $1 + 0;
+    }
     if ($require_fs) {
         # #134: the option needs TLS. Level 1 (only unsecured) never asks for
         # it: refuse before any I/O. Level 0 asks for TLS like level 2.
@@ -257,14 +267,14 @@ sub connect {
         # which lets a man-in-the-middle choose these paths.
         local_data_dir => $o{local_data_dir},
         ext_refused    => undef,
-        port           => $o{port} // 5480,
+        port           => $port,
         rbuf => '', rpos => 0,     # read buffer (#188)
         busy => 0, running => 0,   # statement state (#188)
     }, $class;
 
     my $sock = IO::Socket::INET->new(
         PeerAddr => $o{host},
-        PeerPort => $o{port} // 5480,
+        PeerPort => $port,
         Proto    => 'tcp',
     ) or Carp::croak("connect $o{host}: $!");
     $sock->sockopt(Socket::TCP_NODELAY(), 1);
@@ -1532,8 +1542,19 @@ sub _literal {
     # U+FF11) in a utf8-flagged string, and those must stay quoted text.
     my $is_num = $type eq 'number' ? 1 : $type eq 'text' ? 0 : _is_perl_number($v);
     # #533: a Perl double with no integer value: all its digits, not 15.
-    if ($is_num && !ref $v && _is_perl_double($v)) { $v = _fmt_double($v); $v =~ s/^Infinity\z/Inf/ }
-    return " $v" if $is_num && $v =~ /^-?(?:[0-9]+|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/;
+    my $is_dbl = $is_num && !ref $v && _is_perl_double($v);
+    if ($is_dbl) { $v = _fmt_double($v); $v =~ s/^Infinity\z/Inf/ }
+    if ($is_num && $v =~ /^-?(?:[0-9]+|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/) {
+        # #677: NPS reads a bare number as NUMERIC first. A double with 17
+        # digits and a large or small exponent (1.2345678901234567e+38,
+        # DBL_MAX, DBL_MIN) then fails with "make_const: numeric value out of
+        # range". The cast sends the text to the float8 input, which reads it
+        # back bit for bit. JDBC does the same (#268/#358). A Perl double
+        # and any number text with an exponent go as the cast; an integer
+        # and a plain decimal stay bare, so NUMERIC keeps its exact digits.
+        return " CAST('$v' AS DOUBLE PRECISION)" if $is_dbl || $v =~ /[eE]/;
+        return " $v";
+    }
     # The simple-query wire message is the SQL text followed by a single
     # trailing NUL, so the appliance reads the query as a NUL-terminated
     # string. A parameter value containing "\0" would truncate the rendered

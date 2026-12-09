@@ -28,8 +28,7 @@ from one process at a time (wrap in your own GenServer/pool for sharing).
   Kerberos-capable driver).
 
 ## Status — COMPLETE & live-tested (2026-07-22)
-All verified on BOTH devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d
-<appliance-ip> (NPS 11.2, SHA-256):
+All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 lab appliance (NPS 11.2, SHA-256):
 - Both result formats (PG 'D' + dbos 'X'/'Y' full type matrix via binary
   pattern matching; numeric ≤38 via Elixir bignums; LATIN9 char/varchar;
   UTF-8 n-types); error-drain on 'E'.
@@ -53,8 +52,7 @@ mix compile                # library build
 
 ## Acceptance bar (met)
 Connect + query + params on NPS 7.2 AND 11.2; multilingual round-trip incl.
-LATIN9; external tables both gens; injection-safe params; TLS. Lab: devnz
-<appliance-ip> / devcp4d <appliance-ip>, DEVELOPMENT, admin/password; clean up
+LATIN9; external tables both gens; injection-safe params; TLS. Lab: the NPS 7.2 lab appliance / the NPS 11.2 lab appliance, DEVELOPMENT, the lab admin login (local config only); clean up
 elixir_* test tables after E2E.
 
 ---
