@@ -299,6 +299,62 @@ sub execute {
     return $n <= 0 ? '0E0' : $n;
 }
 
+# DBI execute_array and execute_for_fetch (#716). The DBI default goes on
+# with the next set after a failure. In autocommit the later sets then run and
+# commit, and the caller sees no count and no failed set number. This version
+# stops at the first failed set k. The rows of sets 1..k-1 stay in rows() and
+# in ArrayTupleStatus, and the error names set k and says whether the sets
+# before it are committed (autocommit) or open in the transaction.
+sub execute_for_fetch {
+    my ($sth, $fetch, $status) = @_;
+    my $dbh = $sth->{Database};
+    my (@counts, $failed_at, @err);
+    my $sets = 0;
+    my $total = 0;
+    while (my $tuple = $fetch->()) {
+        $sets++;
+        # Raise the error once, below, with the full text, not inside execute.
+        my $rv = do {
+            local $sth->{RaiseError} = 0;
+            local $sth->{PrintError} = 0;
+            local $sth->{HandleError} = undef;
+            $sth->execute(@$tuple);
+        };
+        if (!defined $rv) {
+            $failed_at = $sets;
+            @err = ($sth->err, $sth->errstr, $sth->state);
+            last;
+        }
+        my $n = $rv eq '0E0' ? 0 : $rv;
+        push @counts, $n;
+        $total += $n if $n > 0;
+    }
+    if (ref $status eq 'ARRAY') {
+        @$status = @counts;
+        push @$status, [@err] if defined $failed_at;
+    }
+    $sth->{nz_total}  = $total;
+    $sth->{nz_result} = undef;
+    if (defined $failed_at) {
+        my $client = $dbh->{sw_client};
+        my $ran = $failed_at - 1;
+        my $before = !$ran ? 'no earlier set ran'
+            : sprintf('%s ran (%d row%s)', $ran == 1 ? 'set 1' : "sets 1-$ran", $total, $total == 1 ? '' : 's');
+        my $tx = $dbh->{sw_autocommit_off}
+              || ($client && $client->transaction_status ne 'idle');
+        my $fate = !$ran ? ''
+            : !$tx ? ' and are committed'
+            : ' and are NOT committed: the transaction is '
+              . (($client && $client->transaction_status eq 'failed') ? 'aborted, roll back' : 'still open');
+        # Clear the error of the failed set, or DBI joins it to the new text.
+        $sth->set_err(undef, undef);
+        DBD::SmartWire::db::_set_err($sth,
+            "batch failed at set $failed_at: $err[1]; $before$fate");
+        return wantarray ? (undef, $total) : undef;
+    }
+    return wantarray ? ($sets, $total) : $sets;
+}
+
 sub fetchrow_arrayref {
     my $sth = shift;
     my $res = $sth->{nz_result} or return undef;

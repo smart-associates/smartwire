@@ -60,13 +60,17 @@ class IdaSeries(smartwire_pyida.IdaDataFrame):
 
     def min(self):
         result = super(IdaSeries, self).min()
-        #import pdb; pdb.set_trace()
-        return result[0]
+        # Smart Associates (#681): read by position. The result is indexed by
+        # the column name; result[0] is a label read on pandas 3 (KeyError)
+        # and a deprecated positional read on pandas 2 (FutureWarning).
+        return result.iloc[0]
         
     def max(self):
         result = super(IdaSeries, self).max()
-        #import pdb; pdb.set_trace()
-        return result[0]
+        # Smart Associates (#681): read by position. The result is indexed by
+        # the column name; result[0] is a label read on pandas 3 (KeyError)
+        # and a deprecated positional read on pandas 2 (FutureWarning).
+        return result.iloc[0]
 
     def _clone(self):
         """

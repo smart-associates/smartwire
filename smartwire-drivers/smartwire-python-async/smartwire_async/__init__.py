@@ -79,7 +79,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.17"
+__version__ = "0.3.20"
 __all__ = ["connect", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -2161,7 +2161,14 @@ def _literal(v) -> str:
     if isinstance(v, float):
         if v != v or v in (float("inf"), float("-inf")):
             raise SmartWireError(f"parameter {v!r} is not a finite number")
-        return " " + float.__repr__(v)    # #476: as for int
+        # #677: NPS reads a bare number as NUMERIC first. A float with 17
+        # digits and a large or small exponent (1.2345678901234567e+38,
+        # sys.float_info.max) then fails with "make_const: numeric value out
+        # of range". The cast sends the shortest round-trip text to the
+        # float8 input, which reads it back bit for bit. JDBC does the same
+        # (#268/#358). #476: float.__repr__, as for int, so a subclass with
+        # its own __repr__ cannot put other text into the SQL.
+        return " CAST('" + float.__repr__(v) + "' AS DOUBLE PRECISION)"
     if isinstance(v, (bytes, bytearray, memoryview)):
         # #449: bytes go as a hex literal, as in the sync driver. str(v)
         # would send the text "b'..'" and store the wrong data.

@@ -113,6 +113,12 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
 - With `options(warn = 2)`, the warnings of the cancel and close steps
   become messages, so that they cannot stop a close halfway.
 
+## BOOLEAN and VARBINARY with no FROM (#669)
+
+A query with no FROM clause gives the same value as the table path: BOOLEAN
+is `"true"` or `"false"`, VARBINARY is lower-case hex text (`"00ff"`). A
+VARBINARY text that is not `X'<hex>'` is an error.
+
 ## TCP keepalive (#257)
 
 The R driver does not set TCP keepalive, and it has no `tcp_keepalive_idle`,

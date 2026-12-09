@@ -45,7 +45,7 @@ def main():
     assert L(dt.datetime(2024, 1, 2, 3, 4, 5)) == "'2024-01-02 03:04:05'"
     # int and float subclasses go as their number, never their repr.
     assert L(E.A) == " 1", L(E.A)
-    assert L(F(1.5)) == " 1.5", L(F(1.5))
+    assert L(F(1.5)) == " CAST('1.5' AS DOUBLE PRECISION)", L(F(1.5))
     assert L(True) == "true" and L(7) == " 7"
     print("all ok")
 
