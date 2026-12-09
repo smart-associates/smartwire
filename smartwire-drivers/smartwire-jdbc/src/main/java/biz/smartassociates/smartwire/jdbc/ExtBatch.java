@@ -408,7 +408,7 @@ final class ExtBatch {
         byte[] b = new byte[16];
         RNG.nextBytes(b);
         StringBuilder t = new StringBuilder("swmem-");
-        for (byte x : b) t.append(String.format("%02x", x & 0xFF));
+        for (byte x : b) t.append(String.format(java.util.Locale.ROOT, "%02x", x & 0xFF));
         return t.toString();
     }
 

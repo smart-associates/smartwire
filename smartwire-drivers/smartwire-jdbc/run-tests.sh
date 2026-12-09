@@ -86,6 +86,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Types544Test
   biz.smartassociates.smartwire.jdbc.Float507Test
   biz.smartassociates.smartwire.jdbc.NString479Test
+  biz.smartassociates.smartwire.jdbc.Locale474Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -171,6 +172,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Float507E2E:SMARTWIRE_TEST_HOSTS"
   # #479: N setters into NVARCHAR; RETURN_GENERATED_KEYS refused before the INSERT.
   "biz.smartassociates.smartwire.jdbc.NString479E2E:SMARTWIRE_TEST_HOSTS"
+  # #474: TIME ms and BC binds, and date/time reads, under ar-SA and th-TH-TH.
+  "biz.smartassociates.smartwire.jdbc.Locale474E2E:SMARTWIRE_TEST_HOSTS"
   # #473: OutOfMemoryError mid-result cancels and drains (NPS 11.2 only; needs java -Xmx64m, so run it by hand).
   # #478: SET DATESTYLE GERMAN and RESET DATESTYLE refused; ISO runs; dates still read.
   "biz.smartassociates.smartwire.jdbc.DateStyle478E2E:SMARTWIRE_TEST_HOSTS"

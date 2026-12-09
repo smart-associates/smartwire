@@ -400,9 +400,12 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         if (v instanceof Date) return "DATE '" + Temporal.dateText((Date) v) + "'";
         // #358: Time.toString() has no fraction, so 10:11:12.345 was sent as
         // 10:11:12. java.sql.Time holds milliseconds; send them.
+        // #474: every String.format of a value uses Locale.ROOT. The default
+        // locale wrote Arabic-Indic or Thai digits (ar-SA, th-TH), and NPS
+        // refused the literal ("Bad time external representation").
         if (v instanceof Time) {
             int ms = (int) Math.floorMod(((Time) v).getTime(), 1000L);
-            return "TIME '" + v + (ms != 0 ? String.format(".%03d", ms) : "") + "'";
+            return "TIME '" + v + (ms != 0 ? String.format(java.util.Locale.ROOT, ".%03d", ms) : "") + "'";
         }
         if (v instanceof Timestamp) return "TIMESTAMP '" + escape(Temporal.isBc((Timestamp) v)
             ? Temporal.timestampText((Timestamp) v) : timestampText((Timestamp) v)) + "'";
