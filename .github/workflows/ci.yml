@@ -106,6 +106,7 @@ jobs:
           python test/connect_options_447_test.py
           python test/date_bc_452_test.py
           python test/typed_values_453_test.py
+          python test/float_bind_677_test.py
           python test/maxerrors_477_test.py
           python test/params_476_test.py
           python test/interval_real_475_test.py
@@ -204,10 +205,12 @@ jobs:
           python test/describe_436_test.py
           python test/covar_corr_probe_542_test.py
           python test/odbc_probe_437_test.py
+          python test/series_iloc_681_test.py
           pip install pytest
           python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/empty_sql_159_test.py test/nextset_173_test.py test/autocommit_per_connection_232_test.py test/odbc_autocommit_259_test.py test/manual_commit_helpers_303_test.py
           pip install "pandas<3"
           python test/upload_test.py
+          python test/series_iloc_681_test.py  # #681: on pandas 2 too
           python test/quoting_test.py
           python test/percent_state_test.py
           python test/procedure_list_test.py
@@ -225,6 +228,7 @@ jobs:
           python smartwire-airbyte/test/connect_options_55_test.py
           python smartwire-airbyte/test/source_445_test.py
           python smartwire-airbyte/test/destination_445_test.py
+          python smartwire-airbyte/test/date_bc_680_test.py
           python smartwire-arrow/test/connect_options_55_test.py
           python smartwire-arrow/test/types_443_test.py
           python smartwire-singer/test/numeric_ps_577_test.py
@@ -329,6 +333,8 @@ jobs:
           python smartwire-drivers/smartwire-sqlalchemy/test/bind_casts_499_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/alembic_497_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/table_options_500_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/decimal_bind_678_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/interval_read_679_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
@@ -471,11 +477,15 @@ jobs:
       - run: ruby smartwire-ruby/test/tls_floor_179_test.rb
       - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
+      - run: ruby smartwire-ruby/test/float_bind_677_test.rb
+      # (#665) no-FROM BOOLEAN and VARBINARY match the table path
+      - run: ruby smartwire-ruby/test/text_row_types_665_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_298_test.rb
       - run: ruby smartwire-ruby/test/connect_298_test.rb
       - run: ruby smartwire-ruby/test/commit_timeout_298_test.rb
       - run: ruby smartwire-ruby/test/tx_state_237_test.rb
       - run: ruby smartwire-ruby/test/bind_time_multi_487_test.rb
+      - run: ruby smartwire-ruby/test/batch_counts_716_test.rb
       - run: ruby smartwire-ruby/test/decode_types_486_test.rb
       - run: ruby smartwire-ruby/test/rowcount_total_635_test.rb
       - run: ruby smartwire-ruby/test/load_log_519_test.rb
@@ -503,6 +513,7 @@ jobs:
       - run: sudo apt-get install -y libdbi-perl
       - run: perl smartwire-perl/test/tx_state_237_test.pl
       - run: perl smartwire-perl/test/rowcount_total_635_test.pl
+      - run: perl smartwire-perl/test/batch_failure_716_test.pl
       - run: perl smartwire-perl/test/security_level_238_test.pl
       # (#256) COMMIT answered with ROLLBACK (40000), a lost COMMIT (08007)
       - run: perl smartwire-perl/test/commit_outcome_256_test.pl
@@ -523,6 +534,7 @@ jobs:
       - run: perl smartwire-perl/test/decode_485_test.pl
       # (#533) DOUBLE read and bound with all digits
       - run: perl smartwire-perl/test/double_533_test.pl
+      - run: perl smartwire-perl/test/float_bind_677_test.pl
       # (#466, #488, #450) unload replaces the file, SET DATESTYLE refused, tcp_keepalive values
       - run: perl smartwire-perl/test/unload_datestyle_466_test.pl
       # (#520) a load log outside local_data_dir never fails the load
@@ -533,6 +545,8 @@ jobs:
       - run: perl smartwire-perl/test/forward_secrecy_134_test.pl
       - run: make -C smartwire-c all
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
+      # (#664) no-FROM BOOLEAN and VARBINARY match the table path
+      - run: php -d ffi.enable=1 smartwire-php/test/text_row_types_664_test.php
       # (#175) multi-statement results, notices, transaction status, SQLSTATE
       - run: php -d ffi.enable=1 smartwire-php/test/multi_result_test.php
       - run: php -d ffi.enable=1 smartwire-php/test/rowcount_total_635_test.php
@@ -561,6 +575,8 @@ jobs:
       - run: julia --project=. test/unit_tests.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/values_456_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/float_bind_677_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/logfile_522_test.jl
         working-directory: smartwire-drivers/smartwire-julia
@@ -617,6 +633,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/numeric_literal_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/float_bind_677_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/local_data_dir_51_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/exttab_parent_swap_122_test.exs
@@ -635,6 +653,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/rowcount_total_635_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/multistmt_counts_716_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/security_level_238_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/forward_secrecy_134_test.exs
@@ -651,6 +671,9 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_wording_302_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      # (#668) no-FROM BOOLEAN and VARBINARY match the table path
+      - run: elixir test/text_row_types_668_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/auth_error_273_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
@@ -659,6 +682,8 @@ jobs:
       - run: Rscript test/logfile_524_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/values_455_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/float_bind_677_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/local_data_dir_51_test.R
         working-directory: smartwire-drivers/smartwire-r
@@ -671,6 +696,8 @@ jobs:
       - run: Rscript test/cancel_close_263_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/rowcount_total_635_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/batch_counts_716_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/decode_drain_454_test.R
         working-directory: smartwire-drivers/smartwire-r

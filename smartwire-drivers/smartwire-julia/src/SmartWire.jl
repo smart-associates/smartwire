@@ -1398,7 +1398,7 @@ function run_query(c::Connection, sql::String)
                     present == 0x01 || continue
                     incl = ntoh(reinterpret(Int32, body[p:p+3])[1]); p += 4
                     # on our UTF-8 session every 'D'-format value is UTF-8
-                    row[i] = String(body[p:p+incl-5]); p += incl - 4
+                    row[i] = text_row_value(String(body[p:p+incl-5]), columns[i][2]); p += incl - 4
                 end
                 push!(rows, row)
             elseif r == 'X' # dbos tuple descriptor (real-table scans)
@@ -1967,7 +1967,13 @@ literal(v::Bool) = v ? "true" : "false"
 literal(v::Integer) = " " * string(v)
 function literal(v::AbstractFloat)
     isfinite(v) || throw(SmartWireError("NaN and infinity have no SQL literal: $v"))
-    " " * string(v isa Union{Float16,Float32} ? Float64(v) : v)
+    # #677: NPS reads a bare number as NUMERIC first. A Float64 with 17 digits
+    # and a large or small exponent (1.2345678901234567e38, floatmax(),
+    # floatmin()) then fails with "make_const: numeric value out of range".
+    # The cast sends the shortest round-trip text to the float8 input, which
+    # reads it back bit for bit. JDBC does the same (#268/#358). A Float32
+    # goes as its exact Float64 value, which a REAL column stores unchanged.
+    " CAST('" * string(v isa Union{Float16,Float32} ? Float64(v) : v) * "' AS DOUBLE PRECISION)"
 end
 literal(v::Real) = throw(SmartWireError(
     "a $(typeof(v)) parameter has no SQL literal; convert it to an Integer, a finite float or a string"))
@@ -2513,6 +2519,21 @@ varying(rec, pos) = rec[pos+3 : pos+le16(rec, pos)]
 const LATIN9 = Dict{UInt8,Char}(0xA4=>'€', 0xA6=>'Š', 0xA8=>'š', 0xB4=>'Ž',
                                 0xB8=>'ž', 0xBC=>'Œ', 0xBD=>'œ', 0xBE=>'Ÿ')
 latin9(bytes) = String([get(LATIN9, b, Char(b)) for b in bytes])
+
+# (#667) The text row path (a query with no FROM) must give the value the table
+# path gives for the same type. NPS sends BOOLEAN as t/f and VARBINARY (OID
+# 2568, and 2569 for a hex literal) as the text X'00FF'. A VARBINARY text in
+# another form throws: wrong bytes must never look like data.
+function text_row_value(text::String, oid)
+    if oid == 16
+        return text == "t" ? "true" : text == "f" ? "false" : text
+    elseif oid == 2568 || oid == 2569
+        m = match(r"^[Xx]'((?:[0-9A-Fa-f]{2})*)'$", text)
+        m === nothing && throw(SmartWireError("VARBINARY text is not X'..': $(first(text, 40))"))
+        return String(hex2bytes(m.captures[1]))
+    end
+    text
+end
 
 function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int)
     rec_len = be32(body, 0)
