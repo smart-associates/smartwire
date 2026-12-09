@@ -41,6 +41,29 @@ public class DstGap792Test {
             try { rs.getTimestamp(3); fail("2024-02-30 read as a Timestamp"); }
             catch (SQLException e) { expect("an invalid date still throws 22007", "22007".equals(e.getSQLState())); }
         }
+        // #805: a DATE whose midnight does not exist (Sao Paulo started DST at 00:00).
+        TimeZone.setDefault(TimeZone.getTimeZone("America/Sao_Paulo"));
+        FakeWire d = new FakeWire();
+        d.P().T(new String[]{"D"}, new int[]{1082}).D("2018-11-04").C("SELECT").Z();
+        try (Statement st = d.connection().createStatement(); ResultSet rs = st.executeQuery("SELECT ...")) {
+            rs.next();
+            Date wantD = Date.valueOf(java.time.LocalDate.of(2018, 11, 4));
+            try { expect("getDate in a midnight gap = Date.valueOf (got " + rs.getDate(1) + ")", wantD.equals(rs.getDate(1))); }
+            catch (SQLException e) { fail("getDate threw: " + e); }
+            expect("getObject of the DATE gives the same Date", wantD.equals(rs.getObject(1)));
+            expect("getObject(LocalDate.class) stays exact", java.time.LocalDate.of(2018, 11, 4).equals(rs.getObject(1, java.time.LocalDate.class)));
+        }
+        // #805: the Berlin gap of 2004.
+        TimeZone.setDefault(TimeZone.getTimeZone("Europe/Berlin"));
+        FakeWire b = new FakeWire();
+        b.P().T(new String[]{"TS"}, new int[]{1184}).D("2004-03-28 02:30:00").C("SELECT").Z();
+        try (Statement st = b.connection().createStatement(); ResultSet rs = st.executeQuery("SELECT ...")) {
+            rs.next();
+            Timestamp wantB = Timestamp.valueOf(LocalDateTime.of(2004, 3, 28, 2, 30));
+            try { expect("Berlin 2004-03-28 02:30 = Timestamp.valueOf (got " + rs.getTimestamp(1) + ")", wantB.equals(rs.getTimestamp(1))); }
+            catch (SQLException e) { fail("Berlin getTimestamp threw: " + e); }
+            expect("Berlin getObject gives the same Timestamp", wantB.equals(rs.getObject(1)));
+        }
         System.out.println("PASS DstGap792Test: " + checks + " checks");
     }
 
