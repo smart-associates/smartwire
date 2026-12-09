@@ -1066,6 +1066,15 @@ impl Connection {
         if opts.require_forward_secrecy && opts.security_level == 1 {
             return Err(Error(format!("{FS_NEEDS_TLS} (security_level 1 never attempts TLS; no connection was opened)")));
         }
+        // (#752) A certificate check (ssl_verify ca/full or ssl_root_cert)
+        // needs a TLS session. Level 1 never asks for TLS, so the two
+        // options contradict: refuse here with a configuration error. Before,
+        // the server answered 'N' and the error blamed an on-path attacker.
+        if tls_verification_requested(opts) && opts.security_level == 1 {
+            return Err(Error("ssl_verify or ssl_root_cert needs TLS, but security_level=1 allows \
+                              only cleartext; use security_level 2 or 3, or remove the certificate \
+                              setting (no connection was opened)".into()));
+        }
         // (#257) Bad keepalive values fail before any socket opens.
         if opts.tcp_keepalive {
             keepalive::validate(opts.tcp_keepalive_idle, opts.tcp_keepalive_interval, opts.tcp_keepalive_count)
@@ -1104,7 +1113,10 @@ impl Connection {
         // (#134) require_forward_secrecy ASKS for TLS: "prefer unsecured" (0)
         // is sent as "prefer secured" (2), or the server answers 'N' to the
         // unsecured preference and the option refuses a server with TLS.
-        let level = if opts.require_forward_secrecy && opts.security_level == 0 { 2 } else { opts.security_level };
+        // (#752) A certificate check asks for TLS the same way: at level 0
+        // the server answers 'N' to the unsecured preference.
+        let level = if (opts.require_forward_secrecy || tls_verification_requested(opts))
+            && opts.security_level == 0 { 2 } else { opts.security_level };
         #[cfg(unix)]
         let fd = { use std::os::fd::AsRawFd; tcp.as_raw_fd() };
         #[cfg(not(unix))]
@@ -5814,6 +5826,36 @@ mod tests {
         let e = Connection::connect(&o).err().expect("refused");
         assert!(e.0.contains("require_forward_secrecy needs a TLS session"), "{}", e.0);
         assert!(l.accept().is_err(), "no connection was even opened");
+    }
+
+    /// (#752) A certificate check at security_level 1 is refused before any
+    /// network I/O, with a configuration error (no on-path attacker text).
+    #[test]
+    fn certificate_check_with_level_1_refuses_before_any_io() {
+        for (verify, root) in [("ca", None), ("full", None), ("none", Some("/x.pem"))] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.set_nonblocking(true).unwrap();
+            let mut o = opts_for(l.local_addr().unwrap().port());
+            o.security_level = 1;
+            o.ssl_verify = verify.into();
+            o.ssl_root_cert = root.map(String::from);
+            let e = Connection::connect(&o).err().expect("refused");
+            assert!(e.0.contains("needs TLS, but security_level=1"), "{}", e.0);
+            assert!(!e.0.contains("on-path"), "{}", e.0);
+            assert!(l.accept().is_err(), "no connection was even opened");
+        }
+    }
+
+    /// (#752) A certificate check at level 0 asks for TLS (prefer secured),
+    /// as require_forward_secrecy does, or the server answers 'N'.
+    #[test]
+    fn certificate_check_at_level_0_asks_for_tls() {
+        let (port, h) = serve_ssl_answer_eof();
+        let mut o = opts_for(port);
+        o.ssl_verify = "ca".into();
+        let _ = Connection::connect(&o);
+        let (asked, _, _) = h.join().unwrap();
+        assert_eq!(asked, 2, "the certificate check must ask for TLS");
     }
 
     // ---- (#234) ---------------------------------------------------------------
