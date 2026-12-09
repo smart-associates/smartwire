@@ -1134,9 +1134,6 @@ final class SmartWireConnection implements Connection {
         }
     }
 
-    /** #816: true when the session is in auto-commit mode with no open transaction. */
-    boolean outsideTransaction() { return autoCommit && !inTx; }
-
     /** #816: the SQLException for an error that ended a streamed answer. */
     SQLException streamError(IOException e, boolean cancelled) {
         String m = String.valueOf(e.getMessage());
@@ -1183,9 +1180,6 @@ final class SmartWireConnection implements Connection {
 
     /** #249: first keyword END (END, END WORK, END TRANSACTION): NPS runs it as COMMIT. */
     static boolean isEnd(String sql) { return firstKeyword(sql, "END"); }
-
-    /** #816: the first keyword of the text is kw (after blanks and comments). */
-    static boolean firstKeywordIs(String sql, String kw) { return firstKeyword(sql, kw); }
 
     private static boolean firstKeyword(String sql, String kw) {
         if (sql == null) return false;

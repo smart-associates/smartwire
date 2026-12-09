@@ -576,32 +576,10 @@ class SmartWireStatement implements Statement {
 
     /** #816: a ResultSet closed before its end: read the rest of its set and drop it (never close the socket). */
     SQLException discardStream(WireConnection.Result r) {
-        // Review of PR #824: in auto-commit mode, outside a transaction, a
-        // text of one SELECT can stop at once: send a cancel, then read to
-        // the 'Z' (#188, safe on NPS 7.2). The close then takes bounded time.
-        // In a transaction a cancel would abort it, so the driver only reads
-        // the rest there.
-        if (!r.cancelSent && connection.outsideTransaction() && singleSelect(resultSql) && wire != null && wire.hasBackendKey()) {
-            r.closeCancel = true;
-            try { connection.cancelStream(this, r); }
-            catch (SQLException e) {
-                r.closeCancel = false;
-                SmartWireConnection.LOG.warning("the cancel of a closed result set failed, the driver reads the rest: " + e.getMessage());
-            }
-        }
+        // #828 (owner rule): an early close never sends a cancel. It reads the
+        // rest of the answer and drops it. Only Statement.cancel() and the
+        // query timeout send a cancel.
         return connection.streamMore(this, r, WireConnection.RESUME_DISCARD, 0, 0, true);
-    }
-
-    /**
-     * #816: a text of one SELECT and nothing after it. A ';' anywhere but at
-     * the end (also inside a literal or a comment) reads as "more than one",
-     * so the check only errs to the side of no cancel.
-     */
-    static boolean singleSelect(String sql) {
-        if (sql == null || !SmartWireConnection.firstKeywordIs(sql, "SELECT")) return false;
-        String t = sql.trim();
-        while (t.endsWith(";")) t = t.substring(0, t.length() - 1).trim();
-        return t.indexOf(';') < 0 && !t.contains("--") && !t.contains("/*");
     }
 
     SQLException streamError(IOException e) { return connection.streamError(e, false); }
