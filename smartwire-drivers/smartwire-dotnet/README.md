@@ -223,8 +223,10 @@ at most 1024 rows. Memory stays flat: 1M rows need no more memory than 10.
   a long result early, call `cmd.Cancel()` first.
 - `DrainTimeout` (connection-string key, seconds, default 60) limits that
   drain. The limit starts again at each message from the server, so a slow
-  but live answer does not fail. When the server sends nothing for this
-  time, the driver closes the connection, and `Close` throws an error. The
+  but live answer does not fail. The limit counts whole messages: one very
+  wide row on a slow link must arrive within the limit. When the server
+  sends nothing for this time, the driver closes the connection. The reader's `Close`, and
+  `Connection.Close` with an open reader, then throw an error. The
   server may still run the statement, and it rolls back an open transaction.
 - The `CancellationToken` of `ReadAsync` covers the wait for a row. It sends
   the server cancel for this statement only. The driver then reads the

@@ -1334,9 +1334,26 @@ public sealed class WireProtocol : IDisposable
         {
             reader.Discard = true;
             StartIdleDrain();
-            Monitor.Enter(_ioLock);
-            try { Dispose(); }
-            finally { Monitor.Exit(_ioLock); }
+            // PR #839 review: a bounded wait. The watchdog closes the socket
+            // after DrainTimeout with no data; the margin covers the end of
+            // the producer. A server that still trickles past it is closed
+            // under (with a warning), as in the cancel path below.
+            bool held = Monitor.TryEnter(_ioLock, DrainTimeout + TimeSpan.FromSeconds(5));
+            if (!held)
+            {
+                string w = $"smartwire: WARNING - close: the drain of the open data reader did not end within {DrainTimeout.TotalSeconds:0.###} s + 5 s; closing under it";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }
+            try
+            {
+                Dispose();
+                // PR #839 review: the DrainTimeout expiry must reach the
+                // caller of Close, not only the reader's end error.
+                lock (_runLock)
+                    if (_idleTimedOut) CloseDrainError = new SmartWireException(IdleDrainError(DrainTimeout));
+            }
+            finally { if (held) Monitor.Exit(_ioLock); }
             return;
         }
         if (runId != 0)
@@ -1365,6 +1382,10 @@ public sealed class WireProtocol : IDisposable
     /// <summary>PR #194 review: Close() runs. The server rolls back an open
     /// transaction when the session ends, so no ROLLBACK is sent then.</summary>
     internal volatile bool ClosePending;
+
+    /// <summary>#816, PR #839 review: Close drained an open data reader and
+    /// the DrainTimeout passed. Connection.Close throws it after the close.</summary>
+    internal SmartWireException? CloseDrainError;
 
     /// <summary>Cancel requests sent or in progress (guarded by _runLock).</summary>
     private int _cancelsInFlight;

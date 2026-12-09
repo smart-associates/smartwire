@@ -229,12 +229,12 @@ public sealed class SmartWireConnection : DbConnection
         }
     }
 
-    /// <summary>The session query_timeout in seconds (0 = no limit): the
-    /// default <see cref="SmartWireCommand.CommandTimeout"/> of every command
-    /// on this connection (#102).</summary>
     /// <summary>#816: the no-data limit, in seconds, of the drain after an
     /// early end of a data reader (connection-string key DrainTimeout).</summary>
     public int DrainTimeoutSeconds => (int)Wire.DrainTimeout.TotalSeconds;
+    /// <summary>The session query_timeout in seconds (0 = no limit): the
+    /// default <see cref="SmartWireCommand.CommandTimeout"/> of every command
+    /// on this connection (#102).</summary>
     public int SessionQueryTimeout { get; private set; }
     internal string? SessionQueryTimeoutSource { get; private set; }
 
@@ -268,7 +268,12 @@ public sealed class SmartWireConnection : DbConnection
         }
     }
 
-    public override void Close()
+    /// <summary>#816: Close throws when it drained an open data reader and
+    /// the DrainTimeout passed (the connection is closed then). Dispose
+    /// writes that error to stderr as a WARNING and never throws.</summary>
+    public override void Close() => CloseCore(true);
+
+    private void CloseCore(bool throwError)
     {
         // F2 addendum 4: a statement on another thread is cancelled and
         // drained first; the socket is never closed under it at once.
@@ -281,11 +286,20 @@ public sealed class SmartWireConnection : DbConnection
         _state = ConnectionState.Closed;
         // The server rolls back an open transaction when the session ends.
         WireClosed();
+        // PR #839 review: a DrainTimeout expiry must not read as a clean close.
+        if (Wire.CloseDrainError is { } e)
+        {
+            Wire.CloseDrainError = null;
+            if (throwError) throw e;
+            string w = "smartwire: WARNING - " + e.Message;
+            Console.Error.WriteLine(w);
+            SessionSettings.Debug?.Invoke(w);
+        }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) Close();
+        if (disposing) CloseCore(false);
         base.Dispose(disposing);
     }
 
