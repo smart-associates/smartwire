@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.57`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.58`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.57-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.58-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.58 (December 2026) — every float parameter binds as DOUBLE PRECISION (#662)
+
+- #662: **Behaviour change.** A `float`, `numpy.float64` or `numpy.float32` parameter now renders as `CAST('<repr>' AS DOUBLE PRECISION)`, as JDBC does after #268 and #358. Before, it rendered bare. NPS reads a bare number as a NUMERIC constant first, so a float with 17 digits and a large or small exponent (`1.2345678901234567e+38`, `sys.float_info.max`, `sys.float_info.min`) failed with `make_const: numeric value out of range`. Now each finite float is stored and reads back bit for bit. A `numpy.float32` goes as its exact double value, which a REAL column stores unchanged. The type of the parameter is now always DOUBLE PRECISION: `SELECT ? / 3` with `1.0` gives a double, not NUMERIC. Upstream: nzpy 1.17 renders the float with `str()` bare and has the same defect.
 
 ## smart.57 (December 2026) — an error of a later statement keeps the rows of set 1 (#661)
 
