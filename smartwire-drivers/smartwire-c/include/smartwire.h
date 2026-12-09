@@ -397,8 +397,10 @@ void smartwire_close(smartwire_conn *c);
  *   - the result of the LAST statement that returns rows (a SELECT, also
  *     with 0 rows); if no statement returns rows, the result of the last
  *     statement. "SELECT 7; COMMIT" gives the row 7.
- *   - smartwire_update_count() is the LAST non-negative row count of any
- *     statement. "INSERT ... (1 row); SELECT ..." gives 1.
+ *   - smartwire_update_count() is the TOTAL of the row counts of the INSERT,
+ *     UPDATE and DELETE statements (#635): "INSERT 3 rows; UPDATE 2 rows;
+ *     SELECT 1" gives 5. A text with none of them gives the LAST non-negative
+ *     row count of any statement. (Before #635 it was always the last one.)
  * This is what the library did before 0.2.8 whenever the call worked
  * (measured live). The change: two row-returning statements ("SELECT 1;
  * SELECT 2") failed before with "row descriptor 'T' after 1 row(s)" and left
