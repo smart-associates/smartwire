@@ -20,13 +20,13 @@ public class Hold598E2E {
         for (String h : hosts.split(",")) {
             String l = "appliance " + (++n);
             try (Connection c = DriverManager.getConnection("jdbc:smartwire://" + h + ":5480/SWTEST?user=" + user, p)) {
-                c.setHoldability(ResultSet.HOLD_CURSORS_OVER_COMMIT);
-                check(l, "setHoldability(HOLD) warning", c.getWarnings() != null && c.getHoldability() == ResultSet.CLOSE_CURSORS_AT_COMMIT);
+                c.setHoldability(ResultSet.CLOSE_CURSORS_AT_COMMIT);   // #691: HOLD is the supported value
+                check(l, "setHoldability(CLOSE) warning", c.getWarnings() != null && c.getHoldability() == ResultSet.HOLD_CURSORS_OVER_COMMIT);
                 c.clearWarnings();
                 try (PreparedStatement ps = c.prepareStatement("SELECT 1", ResultSet.TYPE_SCROLL_SENSITIVE, ResultSet.CONCUR_UPDATABLE)) {
                     check(l, "prepareStatement downgrade warning", c.getWarnings() != null);
                 }
-                check(l, "getResultSetHoldability = 2", c.getMetaData().getResultSetHoldability() == ResultSet.CLOSE_CURSORS_AT_COMMIT);
+                check(l, "getResultSetHoldability = 1", c.getMetaData().getResultSetHoldability() == ResultSet.HOLD_CURSORS_OVER_COMMIT);
                 Statement s = c.createStatement();
                 s.closeOnCompletion();
                 s.executeQuery("SELECT 1").close();

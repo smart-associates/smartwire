@@ -21,7 +21,9 @@ public class Locate510Test {
                     for (int i = 0; i + 1 < f.length(); i++)
                         if (f.charAt(i) == '$' && Character.isDigit(f.charAt(i + 1))) {
                             int d = f.charAt(i + 1) - '0';
-                            if (d != last + 1) throw new AssertionError(e.getKey() + " reorders or repeats its arguments: " + f);
+                            // #689: a repeat of the same argument is allowed; Escapes
+                            // refuses a '?' marker in a repeated argument.
+                            if (d != last + 1 && d != last) throw new AssertionError(e.getKey() + " reorders its arguments: " + f);
                             last = d;
                         }
                     n++;
