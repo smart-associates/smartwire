@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.56`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.57`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.56-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.57-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.57 (December 2026) — an error of a later statement keeps the rows of set 1 (#661)
+
+- #661: with streaming (#408), the error of statement k of a multi-statement text (`SELECT id FROM t; SELECT 1/0`) raised while the caller read set 1. `fetchall()` lost the rows it had read, and a second `fetchall()` returned a partial result as success. Now the complete sets before the failed statement are delivered completely. The error raises at `nextset()` after the last complete set, or at the first fetch after the last complete set has ended (`fetchall()` returns every row; the next fetch raises). With `fetch_size = 0` the error still raises at `execute()`. Upstream: nzpy 1.17 reads the whole answer at `execute()` and does not stream, so it does not have this defect.
 
 ## smart.56 (December 2026) — check whether a lost session still runs (#258)
 

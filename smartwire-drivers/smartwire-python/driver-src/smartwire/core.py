@@ -1248,6 +1248,15 @@ class Cursor():
         # #408: an error of this cursor's result that came while the driver
         # read the rest for another statement. The next fetch raises it.
         self._stream_error = None
+        # #661: the error of a later statement k of a multi-statement text
+        # that came while the caller read an earlier, complete set. It
+        # belongs to statement k, not to the set the caller reads. It
+        # raises after the last complete set ends (see __next__, nextset).
+        self._deferred_error = None
+        self._deferred_armed = False
+        # #661: set by the reader when a statement failed after at least
+        # one complete set of the same execute().
+        self._sets_before_error = False
 
     @property
     def fetch_size(self):
@@ -1691,9 +1700,17 @@ class Cursor():
         # so that the sets after it are known.
         self._end_own_stream()
         if not self._pending_sets:
+            # #661: no complete set follows, so the deferred error of the
+            # failed statement is the answer: raise it here, once.
+            if self._deferred_error is not None:
+                exc, self._deferred_error = self._deferred_error, None
+                self._deferred_armed = False
+                self._cached_rows.clear()
+                raise exc
             return None
         self.ps, self._cached_rows, self._row_count = \
             self._pending_sets.popleft()
+        self._deferred_armed = False
         return True
 
     def close(self):
@@ -1746,6 +1763,18 @@ class Cursor():
             if self._stream_error is not None:
                 exc, self._stream_error = self._stream_error, None
                 raise exc
+            if self._deferred_error is not None and not self._pending_sets:
+                # #661: the last complete set has ended. The first empty
+                # fetch ends normally, so that fetchall() returns every row
+                # it read. The fetch after it raises the error of the
+                # failed statement. Before, the error raised inside the
+                # fetchall() of set 1 and the rows it had read were lost.
+                if self._deferred_armed:
+                    exc, self._deferred_error = self._deferred_error, None
+                    self._deferred_armed = False
+                    raise exc
+                self._deferred_armed = True
+                break
             # #408: the buffer is empty. When this cursor's result is still
             # open on the socket, read the next batch; an error that the
             # server sent after the rows raises here.
@@ -1755,6 +1784,15 @@ class Cursor():
                     break
             except (OSError, EOFError) as e:
                 raise _as_operational(e, self._c) from e
+            except DatabaseError as e:
+                # #661: a later statement failed after the set of this
+                # fetch was complete. The rows of the complete sets are
+                # now in the cursor; deliver them first.
+                if not self._sets_before_error:
+                    raise
+                self._sets_before_error = False
+                self._deferred_error = e
+                self._deferred_armed = False
         if self.ps is None:
             raise ProgrammingError("A query hasn't been issued.")
         elif len(self.ps['row_desc']) == 0:
@@ -1769,6 +1807,9 @@ class Cursor():
         self._cached_rows.clear()
         self._pending_sets = deque()
         self._stream_error = None
+        self._deferred_error = None
+        self._deferred_armed = False
+        self._sets_before_error = False
         self.notices.clear()
 
 
@@ -3820,7 +3861,17 @@ class Connection():
                 # #495: the type only; the text can carry values.
                 self.log.warning("the open result failed while the driver "
                                  "read its rest: %s", type(exc).__name__)
-                own._stream_error = None if discard else exc
+                if (getattr(own, "_sets_before_error", False)
+                        and isinstance(exc, DatabaseError)):
+                    # #661: a later statement failed after complete sets.
+                    # Keep the error also for nextset() of the own cursor:
+                    # before, nextset() dropped it and returned None. A new
+                    # execute() clears it.
+                    own._sets_before_error = False
+                    own._deferred_error = exc
+                    own._deferred_armed = False
+                else:
+                    own._stream_error = None if discard else exc
 
     def _abort_stream(self):
         """#408 with #188: close() with an open result. Cancel the query and
@@ -4215,6 +4266,7 @@ class Connection():
         cursor._cached_rows = deque()
         cursor._pending_sets = deque()
         cursor._done_sets = []
+        cursor._sets_before_error = False
 
         # #343: the DEBUG log of the send must not show bound values (they
         # can be passwords, tokens or personal data). Prepare puts the values
@@ -4456,6 +4508,9 @@ class Connection():
         if done:
             cursor.ps, cursor._cached_rows, cursor._row_count = done[0]
             cursor._pending_sets = deque(done[1:])
+            # #661: tell the cursor that the error of this answer belongs to
+            # a statement after complete sets, not to the set it reads.
+            cursor._sets_before_error = bool(failed)
             # #635: the owner rule is one row count for one execute(): the
             # total of the INSERT, UPDATE and DELETE statements. Only those
             # statements have a count (-1 is none). Before, rowcount was the
