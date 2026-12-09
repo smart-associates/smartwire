@@ -1,0 +1,34 @@
+package smartwire
+
+import (
+	"strings"
+	"testing"
+)
+
+// #750 part 1: a URL with an unknown scheme and a ?query went to the
+// key=value parser, and the "unknown connection key" error showed the whole
+// URL with the password.
+func TestURLWithQueryDoesNotEchoPassword750(t *testing.T) {
+	for _, dsn := range []string{
+		"smartwire://SWPW:" + canary527 + "@host/SWTEST?sslmod=x",
+		"smartwire://SWPW:" + canary527 + "@host/SWTEST?sslmode=require&securityLevel=1",
+		"netezza://u:" + canary527 + "@h:5480/db?a=b",
+		"host=h u:" + canary527 + "@x?k=v",
+	} {
+		_, err := NewConnector(dsn)
+		if err == nil {
+			t.Errorf("expected an error for a URL with scheme %q", strings.SplitN(dsn, ":", 2)[0])
+			continue
+		}
+		if strings.Contains(err.Error(), canary527) {
+			t.Errorf("the error echoes the password (scheme %q)", strings.SplitN(dsn, ":", 2)[0])
+		}
+	}
+}
+
+// A value that holds "://" is not a URL and must still parse.
+func TestValueWithSchemeTextStillParses750(t *testing.T) {
+	if _, err := NewConnector("password='a://b' host=h port=5480"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}

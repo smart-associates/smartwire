@@ -78,6 +78,16 @@ func NewConnector(dsn string) (*Connector, error) {
 		}
 	}
 
+	// #750: a URL with a scheme that the driver does not know (for example
+	// smartwire://u:secret@h/db?k=v) is not a key=value string. Refuse it here,
+	// with an error that does not show the URL, because it holds the password.
+	// Only a "://" before the first "=" marks a URL: a key=value value (for
+	// example password='a://b') can hold "://" too.
+	if first := strings.Fields(dsn); len(first) > 0 {
+		if i := strings.Index(first[0], "://"); i > 0 && !strings.Contains(first[0][:i], "=") {
+			return nil, errMissingEquals(first[0])
+		}
+	}
 	if err := parseOpts(dsn, o); err != nil {
 		return nil, err
 	}

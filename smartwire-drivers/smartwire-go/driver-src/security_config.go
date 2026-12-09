@@ -55,6 +55,13 @@ func checkConnKeys(o values) error {
 	}
 	sort.Strings(unknown)
 	k := unknown[0]
+	// #750: a key name can be a part of a URL or a password, for example
+	// "smartwire://u:secret@h/db?sslmod" from a URL with a ?query. The error
+	// shows the key only when it looks like a key name, never other text.
+	if !safeToShow(k) {
+		return fmterrorf("unknown connection key; the key is not shown because it can contain a password; " +
+			"a URL must start with postgres:// or postgresql://")
+	}
 	hint := ""
 	if s := nearestConnKey(k); s != "" {
 		hint = " (did you mean \"" + s + "\"?)"
