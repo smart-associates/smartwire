@@ -484,6 +484,8 @@ jobs:
       - run: ruby smartwire-ruby/test/tls_floor_179_test.rb
       - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: ruby smartwire-ruby/test/tls_cert_level_752_test.rb
       - run: ruby smartwire-ruby/test/float_bind_677_test.rb
       # (#665) no-FROM BOOLEAN and VARBINARY match the table path
       - run: ruby smartwire-ruby/test/text_row_types_665_test.rb
@@ -569,6 +571,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/commit_sqlstate_286_test.php
       # (#273) a refused connect shows the server reason (framed and bare 'E')
       - run: php -d ffi.enable=1 smartwire-php/test/connect_error_273_test.php
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: php -d ffi.enable=1 smartwire-php/test/tls_cert_level_752_test.php
 
   other-runtimes:
     needs: changes
