@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.48`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.49`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.48-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.49-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.49 (December 2026) — a lone surrogate is refused before any I/O (#612)
+
+- #612: a SQL text or a parameter with a character that UTF-8 cannot encode (a lone surrogate such as `'\udcff'` from `os.fsdecode()`) raises `InterfaceError` before the driver reads or sends anything, also before the describe of `Prepare`. Before, a raw `UnicodeEncodeError` came after the driver had read 4 bytes of the previous answer, so the next `execute()` waited for ever and `query_timeout` did not fire. Upstream: nzpy 1.17 `core.py:1814` reads 4 bytes before the encode at line 1828.
 
 ## smart.48 (December 2026) — SET DATESTYLE refused, relative unload name, tcp_keepalive values (#488, #466, #450)
 
