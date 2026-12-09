@@ -19,6 +19,7 @@
 
 require 'socket'
 require 'timeout'
+require 'date' # (#487) DateTime parameters in literal
 require 'digest'
 require 'base64'
 require 'openssl'
@@ -106,6 +107,13 @@ module SmartWire
   # unterminated literal or comment, a body with no END_PROC, or BEGIN_PROC
   # in any other statement. The caller then uses a smaller rule.
   def self.statement_heads(sql)
+    words = statement_words(sql)
+    words&.map(&:first)
+  end
+
+  # (#488) The first words (at most 4, upper case; '' for a literal) of each
+  # statement, with the split rules of statement_heads. nil when unsure.
+  def self.statement_words(sql)
     s = sql.to_s.b
     n = s.bytesize
     heads = []
@@ -135,7 +143,7 @@ module SmartWire
         i = skip_block_comment(s, i) or return nil
       elsif c == 59 # ;
         unless in_proc
-          heads << words.first unless words.empty?
+          heads << words unless words.empty?
           words = []
         end
         i += 1
@@ -162,8 +170,27 @@ module SmartWire
     end
     return nil if in_proc
 
-    heads << words.first unless words.empty?
+    heads << words unless words.empty?
     heads
+  end
+
+  # (#488) The driver sets DateStyle ISO at connect and parses ISO date text
+  # only. A SQL SET DATESTYLE changes the text of every later DATE and
+  # TIMESTAMP. The driver refuses it before the send.
+  DATESTYLE_REFUSED = 'SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text in the ISO ' \
+                      'style only, and another DateStyle makes it decode dates wrongly (#488); format ' \
+                      'a date in SQL with TO_CHAR'
+
+  # (#488) True when a statement of sql is SET [SESSION | LOCAL] DATESTYLE.
+  # When the split is not sure, any such text counts: the check can only
+  # refuse too much, never too little.
+  def self.sets_datestyle?(sql)
+    words = statement_words(sql)
+    return sql.to_s.b.match?(/\bSET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b/i) if words.nil?
+
+    words.any? do |w|
+      w[0] == 'SET' && (w[1] == 'DATESTYLE' || (%w[SESSION LOCAL].include?(w[1]) && w[2] == 'DATESTYLE'))
+    end
   end
 
   # #134: true when a TLS session with this protocol and OpenSSL cipher name
@@ -389,9 +416,13 @@ module SmartWire
 
         raise Error, "#{name} must be an Integer from 1 to #{top}, got #{v.inspect}"
       end
-      unless [true, false].include?(tcp_keepalive)
-        raise Error, "tcp_keepalive must be true or false, got #{tcp_keepalive.inspect}"
-      end
+      # (#450) A URL or a config file gives a string. Accept the same words
+      # as every driver, in any case, and refuse anything else.
+      tcp_keepalive = case tcp_keepalive.is_a?(String) ? tcp_keepalive.strip.downcase : tcp_keepalive
+                      when true, 'true', '1', 'yes', 'on' then true
+                      when false, 'false', '0', 'no', 'off' then false
+                      else raise Error, "tcp_keepalive must be true or false, got #{tcp_keepalive.inspect}"
+                      end
       unless connect_timeout.nil? || (connect_timeout.is_a?(Numeric) && connect_timeout.positive?)
         raise Error, "connect_timeout must be a positive number of seconds or nil, got #{connect_timeout.inspect}"
       end
@@ -452,10 +483,13 @@ module SmartWire
     #   sent. COMMIT then sends ROLLBACK in its place and raises
     #   TransactionRolledBackError (SQLSTATE 40000). A COMMIT that the server
     #   answers with an error also ends with ROLLBACK and that error.
-    # - A multi-statement text gives ONE result: the result of the LAST
-    #   statement that returns rows; nil when no statement returns rows. Use
-    #   #query_multi to read the result of every statement. If any statement
-    #   fails, the call raises the first error.
+    # - A multi-statement text gives the ONE row set it returns, or nil when
+    #   no statement returns rows. (#487) When two or more statements return
+    #   rows, the call raises Error and Error#results holds every result in
+    #   order: one return value cannot carry them, and a silent drop of a row
+    #   set reads as a complete answer. The server ran all the statements.
+    #   Use #query_multi to read the result of every statement. If any
+    #   statement fails, the call raises the first error.
     #
     # Timeout and interrupt (#188): an asynchronous exception (Timeout::Error
     # from Timeout.timeout, Interrupt, Thread#raise) reaches the driver only
@@ -469,7 +503,18 @@ module SmartWire
     # the connection. In an external-table exchange the position is not
     # known, so there the driver closes at once.
     def query(sql)
-      execute(sql).reverse.find(&:row_set?)
+      raise Error, DATESTYLE_REFUSED if SmartWire.sets_datestyle?(sql)
+
+      results = execute(sql)
+      sets = results.select(&:row_set?)
+      if sets.size > 1
+        e = Error.new("the SQL text gave #{sets.size} row sets and query returns one; " \
+                      'the server ran every statement; Error#results holds all results ' \
+                      '(use query_multi to read them)')
+        e.results = results
+        raise e
+      end
+      sets.first
     end
 
     # (#237) Run a SQL text and return one Result per statement, in order
@@ -480,6 +525,8 @@ module SmartWire
     # statements before it (with autocommit, those are committed). The rules
     # of #query for empty SQL and failed transactions apply.
     def query_multi(sql)
+      raise Error, DATESTYLE_REFUSED if SmartWire.sets_datestyle?(sql)
+
       execute(sql)
     end
 
@@ -1191,6 +1238,8 @@ module SmartWire
     public
 
     # DDL/DML helper: the affected-row count (0 when the tag carries none).
+    # For a multi-statement text this is the count of the LAST statement
+    # (#487); use #query_multi for the count of each statement.
     def do(sql)
       query(sql)
       [last_update_count, 0].max
@@ -1509,7 +1558,7 @@ module SmartWire
       # are statements: the #188 rules apply, not the handshake deadline.
       @io_deadline = nil
       query("set nz_encoding to 'utf8'")
-      query("set DateStyle to 'ISO'")
+      execute("set DateStyle to 'ISO'") # (#488) the driver's own SET passes
       self
     end
 
@@ -1984,6 +2033,11 @@ module SmartWire
     def literal(v)
       case v
       when nil then 'NULL'
+      # (#487) Time#to_s and DateTime#to_s drop the fraction of a second, and
+      # the server refuses the ISO "T" form of DateTime. Send the wall-clock
+      # time with all six digits of microseconds. NPS TIMESTAMP has no zone,
+      # so the offset is not sent (the server ignored it before too).
+      when Time, DateTime then "'#{v.strftime('%Y-%m-%d %H:%M:%S.%6N')}'"
       when true then 'true'
       when false then 'false'
       when Integer then ' ' + v.to_s
@@ -2043,6 +2097,10 @@ module SmartWire
         return ext_refuse("external-table containment: local_data_dir " \
                           "#{@local_data_dir.inspect} cannot be resolved: #{e.message}")
       end
+      # (#466) A relative name resolves against local_data_dir, not the
+      # process working directory. All drivers use the same rule.
+      candidate = File.join(root, candidate) unless candidate.start_with?(File::SEPARATOR) ||
+                                                    File.absolute_path?(candidate)
       base = File.basename(candidate)
       if base.empty? || ['.', '..'].include?(base)
         return ext_refuse("external-table path refused: the server asked for " \
@@ -2147,7 +2205,12 @@ module SmartWire
 
     def open_ext_file(path, write, inside_root_check)
       if @local_data_dir.nil? || @local_data_dir.empty?
-        return File.open(path, write ? 'ab' : 'rb')
+        # (#466, owner decision) An unload replaces the file: append made a
+        # repeated export duplicate the rows. A FIFO cannot be truncated.
+        f = File.open(path, write ? (File::WRONLY | File::CREAT) : File::RDONLY, 0o666)
+        f.truncate(0) if write && f.stat.file?
+        f.binmode
+        return f
       end
 
       nofollow = ext_nofollow_flag
@@ -2166,7 +2229,7 @@ module SmartWire
                                 'and local_data_dir forbids following links'
         end
       end
-      flags = write ? (File::WRONLY | File::CREAT | File::APPEND) : File::RDONLY
+      flags = write ? (File::WRONLY | File::CREAT) : File::RDONLY
       f = begin
         walked = ext_walk_open(path, flags | nofollow)
         # (#122) No walk (no /proc/self/fd, as on macOS): a write below a
@@ -2216,6 +2279,8 @@ module SmartWire
         f.close
         raise ExtPathRefused, "external-table path refused: #{path.inspect}: #{e.message}"
       end
+      # (#466) Truncate only after the checks: a refused file keeps its data.
+      f.truncate(0) if write && f.stat.file?
       f.binmode
       f
     end
@@ -2411,8 +2476,28 @@ module SmartWire
       # A refusal must NOT return early: the log stream is already in flight and
       # abandoning it mid-message desyncs the connection. Drain to the terminator
       # either way and write nothing.
-      log_to = checked_ext_path(File.join(dir, name + suffix))
-      f = open_ext_write(log_to)
+      log_path = File.join(dir, name + suffix)
+      # (#519) The server sends the log AFTER the load has committed. Its
+      # log directory (/tmp by default) lies outside local_data_dir, and a
+      # containment refusal here failed a load whose rows were stored: a
+      # retry loaded them twice. Write the same base name inside
+      # local_data_dir. A log file is a courtesy: when it cannot be written,
+      # skip it with a WARNING and never fail the load. (Go #333.)
+      if @local_data_dir && !@local_data_dir.empty?
+        log_path = File.join(@local_data_dir, File.basename(log_path))
+      end
+      prev = @ext_refused
+      begin
+        log_to = checked_ext_path(log_path)
+        f = open_ext_write(log_to)
+      rescue SystemCallError => e
+        @ext_refused ||= e.message
+        f = File.open(File::NULL, 'ab')
+      end
+      if @ext_refused != prev
+        warn "WARNING: smartwire: the server's log file #{log_path.inspect} was not written: #{@ext_refused}"
+        @ext_refused = prev
+      end
       begin
         loop do
           n = read_i32
@@ -2500,7 +2585,7 @@ module SmartWire
           when C::SW_INT then rec[pos, 4].unpack1('l<').to_s
           when C::SW_INT8 then rec[pos, 8].unpack1('q<').to_s
           when C::SW_DOUBLE then trim_float(rec[pos, 8].unpack1('E'))
-          when C::SW_FLOAT then trim_float(rec[pos, 4].unpack1('e'))
+          when C::SW_FLOAT then fmt_real(rec[pos, 4].unpack1('e'))
           when C::SW_BOOL then rec.getbyte(pos).zero? ? 'false' : 'true'
           when C::SW_CHAR then latin9(rec[pos, flen])
           when C::SW_VARCHAR, C::SW_VARFIXEDCHAR
@@ -2511,29 +2596,23 @@ module SmartWire
           when C::SW_NCHAR, C::SW_NVARCHAR, C::SW_JSON, C::SW_JSONB, C::SW_JSONPATH
             len = rec[pos, 2].unpack1('v') - 2
             s = rec[pos + 2, len].force_encoding('UTF-8')
-            s = s.ljust(flen / 4) if @type[i] == C::SW_NCHAR # size = bytes, 4/char
+            # (#486) The dbos size of NCHAR(n) is n, the character count
+            # (live 7.2 and 11.2), not a byte count: pad to n characters.
+            s = s.ljust(flen) if @type[i] == C::SW_NCHAR
             s
           when C::SW_BINARY, C::SW_VARBINARY, C::SW_GEOMETRY
             len = rec[pos, 2].unpack1('v') - 2
             rec[pos + 2, len] # raw bytes, unmodified
           when C::SW_DATE # int32 days since 2000-01-01
             jd = rec[pos, 4].unpack1('l<') + date2j(2000, 1, 1)
-            format('%04d-%02d-%02d', *j2date(jd))
+            fmt_date(*j2date(jd))
           when C::SW_TIME then fmt_time(rec[pos, 8].unpack1('q<'))
           when C::SW_TIMESTAMP # int64 µs since 2000-01-01
             us = rec[pos, 8].unpack1('q<')
             days, rem = us.divmod(86_400_000_000) # Ruby divmod floors: rem >= 0
-            format('%04d-%02d-%02d %s', *j2date(days + date2j(2000, 1, 1)), fmt_time(rem))
+            fmt_date(*j2date(days + date2j(2000, 1, 1)), fmt_time(rem))
           when C::SW_INTERVAL # int64 µs + int32 months
-            us = rec[pos, 8].unpack1('q<')
-            months = rec[pos + 8, 4].unpack1('l<')
-            s = +''
-            s << "#{months / 12} years #{months % 12} mons " unless months.zero?
-            days = us / 86_400_000_000
-            rem = us % 86_400_000_000
-            s << "#{days} days " unless days.zero?
-            s << fmt_time(rem.abs)
-            s
+            fmt_interval(rec[pos, 8].unpack1('q<'), rec[pos + 8, 4].unpack1('l<'))
           when C::SW_TIMETZ # int64 µs + int32 zone seconds (west positive)
             us = rec[pos, 8].unpack1('q<')
             zone = rec[pos + 8, 4].unpack1('l<')
@@ -2574,6 +2653,54 @@ module SmartWire
     def trim_float(f)
       s = f.to_s
       s.end_with?('.0') ? s[0..-3] : s
+    end
+
+    # (#486) REAL is a float4. Float#to_s prints the float8 that holds it
+    # (0.1 gave 0.10000000149011612). Print the shortest text that reads
+    # back as the same float4, as the server and the other drivers do.
+    def fmt_real(f)
+      return trim_float(f) unless f.finite?
+
+      (1..9).each do |digits|
+        t = Float(format("%.#{digits}g", f))
+        return trim_float(t) if [t].pack('e').unpack1('e') == f
+      end
+      trim_float(f)
+    end
+
+    # (#486) Year 0 and below of the proleptic calendar are years BC: year 0
+    # is 1 BC. The server writes "0044-03-15 BC"; a minus year such as
+    # "-043-03-15" is not the server text and is one year off.
+    def fmt_date(year, month, day, time = nil)
+      bc = year <= 0
+      s = format('%04d-%02d-%02d', bc ? 1 - year : year, month, day)
+      s << ' ' << time if time
+      bc ? "#{s} BC" : s
+    end
+
+    # (#486) The server text of an INTERVAL (the "postgres" style of NPS):
+    # years, months and days each with their own sign, truncated toward
+    # zero; a "+" marks a positive part after a negative one; the time part
+    # comes last, and alone when every other part is zero. The old text
+    # floored the parts ("-1 hour" gave "-1 days 23:00:00"), so the caller
+    # had to add the parts up and could not parse it as the server text.
+    def fmt_interval(us, months)
+      day_us = 86_400_000_000
+      parts = []
+      before = false
+      [[months.abs / 12 * (months <=> 0), 'year'], [months.abs % 12 * (months <=> 0), 'mon'],
+       [us.abs / day_us * (us <=> 0), 'day']].each do |v, unit|
+        next if v.zero?
+
+        parts << "#{before && v.positive? ? '+' : ''}#{v} #{unit}#{v.abs == 1 ? '' : 's'}"
+        before = v.negative?
+      end
+      rem = us.abs % day_us * (us <=> 0)
+      if parts.empty? || !rem.zero?
+        sign = rem.negative? ? '-' : (before ? '+' : '')
+        parts << sign + fmt_time(rem.abs)
+      end
+      parts.join(' ')
     end
 
     def fmt_decimal(v, scale)

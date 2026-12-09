@@ -171,6 +171,10 @@ func TestExecOfSelectDiscardsTheRows152(t *testing.T) {
 		wireSelect("A", "1"), wireReady(),
 		wireSelect("X", "1"), wireTag("INSERT 0 1"), wireSelect("Y", "2"), wireReady(),
 		wireTagReady("INSERT 0 1"))
+	// #530: RowsAffected is the total of the INSERT, UPDATE and DELETE
+	// statements, so the second text gives 1 (before #530: 0, the count of
+	// the last statement).
+	want := map[string]int64{"SELECT 1;": 0, "SELECT 1; INSERT INTO t VALUES (1); SELECT 2": 1}
 	for _, q := range []string{"SELECT 1;", "SELECT 1; INSERT INTO t VALUES (1); SELECT 2"} {
 		var n int64 = -1
 		err := guarded(t, q, cn, func() error {
@@ -184,8 +188,8 @@ func TestExecOfSelectDiscardsTheRows152(t *testing.T) {
 		if err != nil || cn.bad {
 			t.Fatalf("Exec(%q): err=%v bad=%v", q, err, cn.bad)
 		}
-		if n != 0 {
-			t.Fatalf("Exec(%q): RowsAffected %d, want 0 (the last statement is a SELECT)", q, n)
+		if n != want[q] {
+			t.Fatalf("Exec(%q): RowsAffected %d, want %d", q, n, want[q])
 		}
 	}
 	var n int64

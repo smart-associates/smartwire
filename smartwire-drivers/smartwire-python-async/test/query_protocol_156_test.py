@@ -195,6 +195,7 @@ async def with_conn(fn):
     port = server.sockets[0].getsockname()[1]
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     conn = Connection(reader, writer, "test-host", "SWTEST", "test-user")
+    conn._text_values = True   # #453: these tests check the protocol, not types
     try:
         await asyncio.wait_for(fn(conn, nps), 10)
     finally:

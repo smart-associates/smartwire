@@ -27,6 +27,20 @@ type NZLogger struct {
 
 var elog *NZLogger = &NZLogger{}
 
+// #525: the loggers were nil until the first Initialize, which runs at the
+// end of parseOpts. A malformed DSN as the first use of the driver called
+// elog.Fatalf before that and the process crashed with a nil pointer panic.
+// The package now starts with discard loggers, and every log call checks for
+// nil, because Debug, Info and Fatal are exported and a caller can reset them.
+func init() { Init() }
+
+func loggerOr(l *log.Logger) *log.Logger {
+	if l == nil {
+		return log.New(ioutil.Discard, "", 0)
+	}
+	return l
+}
+
 /* Create logger handler with some predefined prefix setting,
  * this will be overwritten in actual logging.
  * Mostly this setting is not used
@@ -146,54 +160,54 @@ func prefixString() string {
 /* Wrappers to print functions to change pefix format */
 func (elog NZLogger) Debugf(fname string, s string, args ...interface{}) {
 	prefixStr := prefixString() + "[DEBUG] " + fname + " "
-	Debug.SetFlags(0)
-	Debug.SetPrefix(prefixStr)
+	loggerOr(Debug).SetFlags(0)
+	loggerOr(Debug).SetPrefix(prefixStr)
 
-	Debug.Printf(s, args...)
+	loggerOr(Debug).Printf(s, args...)
 }
 
 /* Used for adding debug log without format */
 func (elog NZLogger) Debugln(args ...interface{}) {
 	prefixStr := prefixString() + "[DEBUG] "
-	Debug.SetFlags(0)
-	Debug.SetPrefix(prefixStr)
+	loggerOr(Debug).SetFlags(0)
+	loggerOr(Debug).SetPrefix(prefixStr)
 
-	Debug.Println(args...)
+	loggerOr(Debug).Println(args...)
 }
 
 /* Info logger adds messages for client */
 func (elog NZLogger) Infof(fname string, s string, args ...interface{}) {
 	prefixStr := prefixString() + "[INFO] " + fname + " "
-	Info.SetFlags(0)
-	Info.SetPrefix(prefixStr)
+	loggerOr(Info).SetFlags(0)
+	loggerOr(Info).SetPrefix(prefixStr)
 
-	Info.Printf(s, args...)
+	loggerOr(Info).Printf(s, args...)
 }
 
 func (elog NZLogger) Infoln(args ...interface{}) {
 	prefixStr := prefixString() + "[INFO] "
-	Info.SetFlags(0)
-	Info.SetPrefix(prefixStr)
+	loggerOr(Info).SetFlags(0)
+	loggerOr(Info).SetPrefix(prefixStr)
 
-	Info.Println(args...)
+	loggerOr(Info).Println(args...)
 }
 
 /* Fatal logs error and returns error*/
 func (elog NZLogger) Fatalf(fname string, s string, args ...interface{}) error {
 	prefixStr := prefixString() + "[FATAL] " + fname + " "
-	Fatal.SetFlags(0)
-	Fatal.SetPrefix(prefixStr)
+	loggerOr(Fatal).SetFlags(0)
+	loggerOr(Fatal).SetPrefix(prefixStr)
 
-	Fatal.Printf(s, args...)
+	loggerOr(Fatal).Printf(s, args...)
 	return fmt.Errorf(s, args...)
 }
 
 func (elog NZLogger) Fatalln(fname string, args ...interface{}) error {
 	prefixStr := prefixString() + "[FATAL] " + fname + " "
-	Fatal.SetFlags(0)
-	Fatal.SetPrefix(prefixStr)
+	loggerOr(Fatal).SetFlags(0)
+	loggerOr(Fatal).SetPrefix(prefixStr)
 
-	Fatal.Println(args...)
+	loggerOr(Fatal).Println(args...)
 	// Fatalln's args are values, not a format string + operands, so the
 	// returned error must be rendered the same way Println just rendered
 	// them. `fmt.Errorf("", args...)` produced an error whose whole text was
