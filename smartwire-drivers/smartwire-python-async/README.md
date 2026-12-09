@@ -114,9 +114,14 @@ print(rows.result.command_tag)
 - A close before the end (the end of `async with`, or `await rows.aclose()`)
   sends no cancel request. It reads the rest of the answer and drops it.
   The socket never closes in the middle of an answer (NPS 7.2 restarts,
-  #188). After the first message, a server that sends nothing for 10 s
-  costs the connection, and `aclose()` raises `SmartWireError` with
-  sqlstate `08006`. To stop a long query early, cancel your task or use
+  #188). The connect option `drain_timeout` (default 60 s) limits the
+  time with no message from the server. The limit starts again at each
+  message, and it also applies before the first message. When it passes,
+  the driver closes the connection and `aclose()` raises `SmartWireError`
+  with sqlstate `08006`: the server may still run the statement, and it
+  rolls back an open transaction. A sort longer than `drain_timeout` fails
+  this way: raise the option when you expect long sorts, for example
+  `connect(..., drain_timeout=600)`. To stop a long query early, cancel your task or use
   `timeout`.
 - `conn.close()` with an open stream reads the rest the same way, with no
   cancel request. The next read of the stream raises "the connection was

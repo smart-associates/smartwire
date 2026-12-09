@@ -894,37 +894,35 @@ class _StreamCore:
                 return
             # An early close: read the rest and drop it. No cancel (owner
             # decision, #816: a cancel would roll back an open transaction),
-            # and no close mid-answer (#188).
-            # The drain may take long while rows arrive. A server that sends
-            # nothing for _DRAIN_SECONDS is silent: the timer wakes this wait
-            # (a check between messages never runs on a silent socket), and
-            # the connection closes as the last resort. The server rolls the
-            # transaction back.
+            # and no close mid-answer (#188) while the server talks. Owner
+            # decision: when the server sends no message for drain_timeout
+            # seconds (a connection option, 60 s by default), close and
+            # raise. The limit starts again at each message, and it also
+            # applies before the first message (a long sort). A timer wakes
+            # the wait: a check between messages never runs on a silent
+            # socket.
+            limit = c._drain_timeout
             try:
                 while True:
                     seen = self._progress
                     try:
-                        await asyncio.wait_for(asyncio.shield(work), _DRAIN_SECONDS)
+                        await asyncio.wait_for(asyncio.shield(work), limit)
                         break
                     except asyncio.TimeoutError:
-                        # Review: _progress counts every message, so notices
-                        # and other frames keep the drain alive. Before the
-                        # first message the server may still sort, and it
-                        # sends nothing: wait on (TCP keepalive finds a dead
-                        # link), never close mid-answer (#188).
-                        if self._progress == seen and seen > 0:
-                            _log.warning("smartwire_async: the server sent nothing for %.0f s"
+                        if self._progress == seen:
+                            _log.warning("smartwire_async: the server sent no message for %g s"
                                          " while the closed stream drained; closing the"
-                                         " connection", _DRAIN_SECONDS)
+                                         " connection", limit)
                             work.cancel()      # out of step: _run closes the connection
                             with contextlib.suppress(BaseException):
                                 await work
-                            # Review: the caller must learn this; a log line
-                            # only is a failure that reads as success.
+                            # The caller must learn this; a log line only is
+                            # a failure that reads as success.
                             self._drain_error = SmartWireError(
-                                f"the server sent nothing for {_DRAIN_SECONDS:g} s while the"
-                                " closed stream drained: the connection is closed, and the"
-                                " server rolls back an open transaction", sqlstate="08006")
+                                f"the server sent no message for {limit:g} s (drain_timeout) while"
+                                " the closed stream drained: the connection is closed. The server"
+                                " may still run the statement, and it rolls back an open"
+                                " transaction", sqlstate="08006")
                             break
             except asyncio.CancelledError:
                 raise
@@ -998,9 +996,11 @@ class RowStream:
     An early close (the end of `async with`, or aclose()) never sends a
     cancel request (owner decision, #816): it reads the rest of the answer
     and drops it. It never closes the socket in the middle of an answer
-    (NPS 7.2 restarts, #188). After the first message, a server that sends
-    nothing for _DRAIN_SECONDS costs the connection, and aclose() raises
-    SmartWireError with sqlstate 08006. conn.close() with an open stream
+    (NPS 7.2 restarts, #188). A server that sends no message for
+    drain_timeout seconds (a connect() option, 60 s by default; the limit
+    starts again at each message and also applies before the first one)
+    costs the connection, and aclose() raises SmartWireError with sqlstate
+    08006. conn.close() with an open stream
     drains the same way. A cancel of the caller's task (outside a
     transaction) and the query timeout send the cancel request, then drain.
 
@@ -1132,6 +1132,8 @@ class Connection:
     _in_step = True
     _backend_key: Optional[Tuple[int, int]] = None
     _stream: Optional["_StreamCore"] = None
+    # #816: the no-message limit of a drain after an early stream end.
+    _drain_timeout = 60.0
 
     @property
     def in_transaction(self) -> bool:
@@ -3147,7 +3149,8 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                   tcp_keepalive_idle: int = 60,
                   tcp_keepalive_interval: int = 15,
                   tcp_keepalive_count: int = 4,
-                  text_values: bool = False) -> Connection:
+                  text_values: bool = False,
+                  drain_timeout: float = 60.0) -> Connection:
     """Open a connection. security_level: 0 prefer unsecured (default),
     1 only unsecured, 2 prefer TLS, 3 only TLS. Any other value raises
     SmartWireError before any network I/O (#233). A failed or cancelled
@@ -3213,7 +3216,15 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     user is not Kerberos-mapped on this appliance). Kerberos is a RUNTIME
     capability only (ctypes against the system libgssapi_krb5.so.2) — it
     adds no new hard dependency; a host with no Kerberos runtime still
-    connects with a password identically to before."""
+    connects with a password identically to before.
+
+    drain_timeout (#816, default 60 s): after an early end of a stream
+    (aclose(), the end of `async with`, conn.close(), a dropped stream), the
+    driver reads the rest of the answer with no cancel. When the server
+    sends no message for drain_timeout seconds, the driver closes the
+    connection and raises. The limit starts again at each message. It also
+    applies before the first message: a sort longer than drain_timeout
+    then fails. Raise it when you expect long sorts."""
     # #233: a security option must fail closed, before any network I/O.
     # Unchecked, 9 hung for ever, -1 gave a CLEARTEXT session and "2" a
     # struct.error. Only the integers 0 to 3 pass. bool is an int subclass
@@ -3254,6 +3265,9 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     # #751: an empty or a non-text TLS option must fail here, never turn
     # the certificate check off.
     ssl_verify, ssl_root_cert = _check_tls_options(ssl_verify, ssl_root_cert)
+    if isinstance(drain_timeout, bool) or not isinstance(drain_timeout, (int, float)) \
+            or not drain_timeout > 0 or drain_timeout != drain_timeout:
+        raise ValueError(f"drain_timeout must be a number of seconds above 0, not {drain_timeout!r}")
     keepalive_tuning = _check_keepalive_options(
         (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
     if require_forward_secrecy and security_level == 1:
@@ -3293,6 +3307,7 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         c = Connection(reader, writer, host, database, user)
         c.port = port
         c._text_values = text_values         # #453
+        c._drain_timeout = float(drain_timeout)   # #816
         c._local_data_dir = local_data_dir   # GH #5; None = unrestricted
         c._ext_refused = None
         await _login(c, reader, writer, host=host, database=database, user=user,

@@ -403,73 +403,84 @@ async def t_dropped_stream_drains(conn, nps):
 
 
 async def t_notices_keep_drain_alive(conn, nps):
-    old = smartwire_async._DRAIN_SECONDS
-    smartwire_async._DRAIN_SECONDS = 0.5
-    try:
-        s = conn.stream("NOTICES")
-        await s.__anext__()
-        dt, err = await timed_close(s)      # 1.6 s of notices, no rows
-        check(err is None and not conn._closed, f"notices keep the drain alive: {err!r} {dt:.1f} s")
-        check((await conn.query("ONE")).rows == [["7"]], "the connection works")
-    finally:
-        smartwire_async._DRAIN_SECONDS = old
+    conn._drain_timeout = 0.5
+    s = conn.stream("NOTICES")
+    await s.__anext__()
+    dt, err = await timed_close(s)      # 1.6 s of notices, no rows
+    check(err is None and not conn._closed, f"notices keep the drain alive: {err!r} {dt:.1f} s")
+    check((await conn.query("ONE")).rows == [["7"]], "the connection works")
 
 
-async def t_close_during_sort_waits(conn, nps):
-    old = smartwire_async._DRAIN_SECONDS
-    smartwire_async._DRAIN_SECONDS = 0.3
+async def t_slow_server_within_drain_limit(conn, nps):
+    # Gaps (50 ms) below the limit (0.3 s), total (1 s) above it: no error.
+    conn._drain_timeout = 0.3
+    s = conn.stream("SLOWROWS 20")
+    await s.__anext__()
+    dt, err = await timed_close(s)
+    check(err is None and not conn._closed, f"a slow but live server drains: {err!r} {dt:.1f} s")
+    check(dt > 0.5, f"the drain read the whole answer: {dt:.2f} s")
+    check((await conn.query("ONE")).rows == [["7"]], "the connection works")
+
+
+async def t_close_during_sort_fails(conn, nps):
+    conn._drain_timeout = 0.3
     try:
         async with conn.stream("SORT"):
             pass                            # close before the first message
-        check(not conn._closed, "a server that has not answered yet is never cut mid-answer")
-        check(ncancels(nps) == 0, "no cancel")
-        check((await conn.query("ONE")).rows == [["7"]], "the connection works")
-    finally:
-        smartwire_async._DRAIN_SECONDS = old
+        check(False, "a sort longer than drain_timeout must fail (owner rule)")
+    except SmartWireError as e:
+        check(e.sqlstate == "08006" and "may still run" in str(e) and "rolls back" in str(e),
+              f"the error names the risks: {e}")
+        check(conn._closed and ncancels(nps) == 0, "the connection is closed, with no cancel")
 
 
 async def t_close_silent_server_in_tx(conn, nps):
-    old = smartwire_async._DRAIN_SECONDS
-    smartwire_async._DRAIN_SECONDS = 0.5
-    try:
-        await conn.begin()
-        s = conn.stream("DEAF 5")
-        for _ in range(5):
-            await s.__anext__()
-        dt, err = await timed_close(s)
-        check(dt < 1.5, f"the close ends near the grace time on a silent server: {dt:.2f} s")
-        check(err is not None and err.sqlstate == "08006" and "rolls back" in str(err),
-              f"the caller gets the failed drain as an error: {err!r}")
-        check(ncancels(nps) == 0, "inside a transaction no cancel")
-        check(conn._closed, "a silent server costs the connection, as the last resort")
-    finally:
-        smartwire_async._DRAIN_SECONDS = old
+    conn._drain_timeout = 0.5
+    await conn.begin()
+    s = conn.stream("DEAF 5")
+    for _ in range(5):
+        await s.__anext__()
+    dt, err = await timed_close(s)
+    check(dt < 1.5, f"the close ends near the grace time on a silent server: {dt:.2f} s")
+    check(err is not None and err.sqlstate == "08006" and "rolls back" in str(err),
+          f"the caller gets the failed drain as an error: {err!r}")
+    check(ncancels(nps) == 0, "inside a transaction no cancel")
+    check(conn._closed, "a silent server costs the connection, as the last resort")
 
 
 async def t_close_deaf_server(conn, nps):
-    old = smartwire_async._DRAIN_SECONDS
-    smartwire_async._DRAIN_SECONDS = 0.5
-    try:
-        s = conn.stream("DEAF 5")
-        for _ in range(5):
-            await s.__anext__()
-        dt, err = await timed_close(s)
-        check(dt < 1.5, f"the close ends near the grace time on a silent server: {dt:.2f} s")
-        check(err is not None and err.sqlstate == "08006", f"aclose raises: {err!r}")
-        check(ncancels(nps) == 0, "owner rule: an early close sends no cancel")
-        check(conn._closed, "then the connection closes")
-    finally:
-        smartwire_async._DRAIN_SECONDS = old
+    conn._drain_timeout = 0.5
+    s = conn.stream("DEAF 5")
+    for _ in range(5):
+        await s.__anext__()
+    dt, err = await timed_close(s)
+    check(dt < 1.5, f"the close ends near the grace time on a silent server: {dt:.2f} s")
+    check(err is not None and err.sqlstate == "08006", f"aclose raises: {err!r}")
+    check(ncancels(nps) == 0, "owner rule: an early close sends no cancel")
+    check(conn._closed, "then the connection closes")
+
+
+async def t_drain_option_checked():
+    for bad in (0, -1, "60", True, float("nan")):
+        try:
+            await smartwire_async.connect(host="127.0.0.1", database="d", user="u",
+                                          drain_timeout=bad)
+            check(False, f"drain_timeout={bad!r} must be refused")
+        except ValueError:
+            check(True, "refused before any I/O")
+    check(Connection._drain_timeout == 60.0, "the default is 60 s (owner decision)")
 
 
 async def main():
+    await t_drain_option_checked()
     for t in (t_reads_all_rows, t_plain_async_for, t_bounded_buffer,
               t_early_close_drains_no_cancel, t_early_close_in_tx_drains,
               t_busy_while_open, t_task_cancel, t_slow_consumer_not_timed_out,
               t_slow_server_within_budget, t_stall_times_out, t_network_fault,
               t_hostile_frame, t_server_error_mid_stream, t_two_statements_refused,
               t_conn_close_mid_stream, t_close_silent_server_in_tx, t_close_deaf_server,
-              t_dropped_stream_drains, t_task_cancel_in_caller_code, t_notices_keep_drain_alive, t_close_during_sort_waits):
+              t_dropped_stream_drains, t_task_cancel_in_caller_code,
+              t_slow_server_within_drain_limit, t_notices_keep_drain_alive, t_close_during_sort_fails):
         await with_conn(t)
 
 
