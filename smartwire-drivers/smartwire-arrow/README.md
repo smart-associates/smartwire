@@ -51,6 +51,13 @@ with the column name; the read never returns a partial table.
 SQL NULL becomes Arrow null in every column. Column names come through as
 the appliance reports them.
 
+## Behaviour changes in 0.2.9 (#443)
+
+TIMESTAMP columns map to `timestamp[us]`, whether the server reports type OID
+1114 or 1184. DATE and TIMESTAMP values go through epoch counts, so a BC value
+is exact in `date32` and `timestamp[us]`. Before, a TIMESTAMP with OID 1184 was
+not mapped and a BC date was wrong.
+
 ## Scope
 
 `query_duckdb` gives you DuckDB SQL over Netezza data today by registering

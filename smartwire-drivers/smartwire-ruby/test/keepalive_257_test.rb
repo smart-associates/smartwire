@@ -150,7 +150,7 @@ end
 before = fake.accepts
 [[:tcp_keepalive_idle, 0], [:tcp_keepalive_idle, 32_768], [:tcp_keepalive_interval, -1],
  [:tcp_keepalive_count, 128], [:tcp_keepalive_count, '4'], [:tcp_keepalive_idle, 1.5],
- [:tcp_keepalive_idle, nil], [:tcp_keepalive, 'yes']].each do |name, v|
+ [:tcp_keepalive_idle, nil], [:tcp_keepalive, 'maybe']].each do |name, v|
   k, e = outcome { connect(fake, name => v) }
   check(k == :err && e.is_a?(SmartWire::Error) && e.message.include?(name.to_s),
         "bad #{name}=#{v.inspect}: must raise Error that names the option, got #{k} #{e.inspect}")
