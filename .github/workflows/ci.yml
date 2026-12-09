@@ -471,6 +471,7 @@ jobs:
       - run: ruby smartwire-ruby/test/commit_outcome_298_test.rb
       - run: ruby smartwire-ruby/test/connect_298_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
+      - run: perl smartwire-perl/test/rowcount_total_635_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
       - run: perl smartwire-perl/test/local_data_dir_51_test.pl

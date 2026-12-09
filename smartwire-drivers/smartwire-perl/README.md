@@ -109,7 +109,12 @@ my $all = $c->query_multi('SELECT 1 AS a; SELECT 2 AS b');
 ```
 
 `query` of a text with several statements gives only the last result that
-has columns (DBI `execute` and `do` do the same). Use `query_multi` to get
+has columns (DBI `execute` and `do` do the same). The row count of such a
+text (`do`, `last_update_count`, DBI `do` and `rows`) is the TOTAL of its
+INSERT, UPDATE and DELETE statements: `insert 3 rows; update 2 rows; select 1`
+gives 5. A text with none of them keeps the count of the last statement
+(#635). Before #635 `last_update_count` was the count of the last statement
+that had one. Use `query_multi` to get
 every result. The server stops at the first failed statement, and
 `query_multi` then fails with "statement K of the text failed: ...". The
 statements before it ran, and outside a transaction they are committed.
