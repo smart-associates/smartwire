@@ -342,6 +342,8 @@ public class SmartWireDriver implements Driver {
             // here would make every pinned connection fail on the name check.
             case "localDataDir": p.localDataDir = v; break;
             case "sslRootCert":
+                // #463: an empty value (a tool template) is "not set".
+                if (v == null || v.isEmpty()) { p.sslRootCert = null; break; }
                 p.sslRootCert = v;
                 if ("none".equals(p.sslVerify)) p.sslVerify = "ca";
                 break;

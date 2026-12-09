@@ -74,6 +74,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Lob403Test
   biz.smartassociates.smartwire.jdbc.Cancel465Test
   biz.smartassociates.smartwire.jdbc.LoginTimeout464Test
+  biz.smartassociates.smartwire.jdbc.proto.Tls463Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -143,6 +144,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Cancel465E2E:SMARTWIRE_TEST_HOSTS"
   # #464: DriverManager.setLoginTimeout(3) bounds a dead-host connect; a login to each appliance works.
   "biz.smartassociates.smartwire.jdbc.LoginTimeout464E2E:SMARTWIRE_TEST_HOSTS"
+  # #463: sslVerify=ca with no securityLevel asks for TLS; wrong cert refused; missing file named; empty sslRootCert unset.
+  "biz.smartassociates.smartwire.jdbc.Tls463E2E:SMARTWIRE_TEST_CERTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
