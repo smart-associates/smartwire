@@ -1068,7 +1068,8 @@ func parseOpts(name string, o values) error {
 			o["additionalLogFile"] = v
 		}
 	}
-	err := elog.Initialize(o["logLevel"], o["logPath"], o["additionalLogFile"])
+	// #742: a DSN configures the process-wide logger once; see logger.go.
+	err := elog.configureFromDSN(o["logLevel"], o["logPath"], o["additionalLogFile"])
 	if err != nil {
 		return err
 	}
