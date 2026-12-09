@@ -1,0 +1,89 @@
+# Regression test (#522): with local_data_dir set, a good external-table load
+# raised "path refused" at the end, after the server had committed the rows.
+# The server sends its load log (.nzlog) for a directory of its own (/tmp by
+# default), outside local_data_dir. The driver now writes the log under the
+# same base name INSIDE local_data_dir, and skips a log that it cannot write
+# with a warning. The load never fails for the log (Go #333 / PR #361 rule).
+# Offline: a loopback socket plays the appliance.
+# Run: julia --project=. test/logfile_522_test.jl
+include("../src/SmartWire.jl")
+using .SmartWire
+using Sockets
+using Logging, Test
+
+failures = 0
+function check(ok::Bool, msg::String)
+    global failures
+    ok && return
+    failures += 1
+    println(stderr, "FAILED: $msg")
+end
+
+pk(v::Integer) = UInt8[(v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF]
+
+# The body of an 'e' message after its type and marker: log directory (NUL
+# counted), log file name, type 1 (.nzlog), one chunk, end of stream.
+function logbody(dir, name, content)
+    d = Vector{UInt8}(dir)
+    vcat(pk(length(d) + 1), d, 0x00, Vector{UInt8}(name), 0x00, pk(1),
+         pk(length(content)), Vector{UInt8}(content), pk(0))
+end
+
+function receive(dir, body)
+    server = listen(Sockets.localhost, 0)
+    port = getsockname(server)[2]
+    t = @async begin
+        conn = accept(server)
+        write(conn, body); flush(conn)
+        read(conn)
+        close(conn)
+    end
+    sock = Sockets.connect(Sockets.localhost, port)
+    c = SmartWire.Connection(sock, C_NULL, C_NULL, "h", "SYSTEM", "u", dir, nothing, false)
+    err = nothing
+    logger = Test.TestLogger()
+    try
+        Logging.with_logger(logger) do
+            SmartWire.ext_receive_log(c)
+        end
+    catch e
+        err = e
+    end
+    # the stream is in step: the next byte is the one after the log message
+    close(sock)
+    timedwait(() -> istaskdone(t), 10.0)
+    close(server)
+    (err, c, logger)
+end
+
+base = mktempdir()
+root = realpath(mkpath(joinpath(base, "root")))
+
+# 1. The log lands inside local_data_dir; no refusal.
+(err, c, _) = receive(root, logbody("/tmp", "SWXD_L.SWTEST", "load log text\n"))
+check(err === nothing, "log of a good load: no error, got $err")
+check(c.ext_refused === nothing, "log of a good load: no refusal recorded, got $(c.ext_refused)")
+check(isfile(joinpath(root, "SWXD_L.SWTEST.nzlog")) &&
+      read(joinpath(root, "SWXD_L.SWTEST.nzlog"), String) == "load log text\n",
+      "the log is written inside local_data_dir")
+check(!isfile("/tmp/SWXD_L.SWTEST.nzlog"), "nothing is written in the server's directory")
+println("ok log_written_inside_local_data_dir")
+
+# 2. A log that cannot be written: a warning, no error, no refusal.
+mkpath(joinpath(root, "BLOCK.SWTEST.nzlog"))      # a directory with the log's name
+(err, c, logger) = receive(root, logbody("/tmp", "BLOCK.SWTEST", "x"))
+check(err === nothing, "unwritable log: no error, got $err")
+check(c.ext_refused === nothing, "unwritable log: no refusal, got $(c.ext_refused)")
+check(any(r -> occursin("log file", string(r.message)), logger.logs),
+      "unwritable log: a warning names the log file")
+println("ok unwritable_log_is_a_warning")
+
+# 3. A name with a path part cannot leave local_data_dir.
+(err, c, _) = receive(root, logbody("/tmp", "../evil", "x"))
+check(err === nothing && c.ext_refused === nothing, "path part: no error")
+check(isfile(joinpath(root, "evil.nzlog")) && !isfile(joinpath(base, "evil.nzlog")),
+      "a log name with a path part stays inside local_data_dir")
+println("ok log_name_cannot_escape")
+
+failures == 0 || (println(stderr, "$failures FAILED"); exit(1))
+println("all ok")

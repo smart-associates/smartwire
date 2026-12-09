@@ -169,6 +169,16 @@ actual `kerberos=True` connect attempt fails there, with a clear message.
 auth without it (or vice versa), you get an actionable error rather than
 a silent fallback.
 
+## Behaviour changes in 0.2.9
+
+- **VARBINARY, BINARY and ST_GEOMETRY return `bytes` (#449).** Before, they
+  returned Latin-1 text. A `bytes` parameter goes to the server as an `x'..'`
+  literal.
+- **Connect checks (#447).** A port outside 1 to 65535, or a string, boolean or
+  float port, raises before any network call. `password=None` raises
+  `SmartWireError`. A login that fails before the handshake ends (a Kerberos
+  error or a TCP reset) raises `SmartWireError` and closes the socket.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
