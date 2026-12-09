@@ -1,8 +1,9 @@
 # smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.61`)
 
 A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
-open-source Python DB-API driver for IBM Netezza (NPS), carrying fixes for
-six defects we hit using it in production. Verified live against classic
+open-source Python DB-API driver for IBM Netezza (NPS), carrying many fixes
+for defects we hit using it in production. `driver-src/README-SMART.md` lists
+every fix by release. Verified live against classic
 **NPS 7.2** (MD5 auth) and current **NPS 11.2** (SHA-256 auth).
 
 ## What this build fixes
@@ -201,8 +202,9 @@ pip install wheels/smartwire_python-1.17.6+smart.61-py3-none-any.whl
 Add `--no-deps` on air-gapped hosts that already have `scramp` and
 `looseversion`.
 
-**Migrating from `nzpy`:** the API is identical — every method, exception and
-DB-API name behaves exactly as before — but the **import name has changed**,
+**Migrating from `nzpy`:** the method, exception and DB-API names are the
+same, but a few results differ (see "Behaviour changes in 0.2.9"), and the
+**import name has changed**,
 because this build is distributed under a Smart Associates name rather than
 upstream's (see [`../../NOTICE`](../../NOTICE) for why). One line per module:
 
@@ -218,6 +220,11 @@ Nothing else in calling code changes.
 cur.execute("""CREATE EXTERNAL TABLE '/data/out.dat'
     USING (REMOTESOURCE 'python' DELIMITER '|') AS SELECT * FROM big_table""")
 ```
+
+A relative file name resolves against `local_data_dir` when you set that
+option, not against the working directory. `local_data_dir=<dir>` confines
+every client file of a load or unload to that directory. An unload to an
+existing file replaces the file.
 
 Write it once, in one dialect. The driver rewrites the `REMOTESOURCE` value
 to `odbc`, which every appliance generation accepts from this driver.
@@ -251,6 +258,21 @@ interval with `SIO_KEEPALIVE_VALS` and cannot set the count (Windows uses
 `SO_KEEPALIVE` only. A link that keepalive finds dead is a lost connection:
 the statement raises, and a COMMIT in flight raises
 `CommitOutcomeUnknownError`.
+
+## Dates and `connect()` options
+
+- `SET DATESTYLE` raises `NotSupportedError` before the driver sends it. The
+  driver reads only ISO date text (#488).
+- `datestyle` is a `connect()` key. The default `'ISO'` is the only value the
+  driver reads. `'MDY'` and `'DMY'` make the connect send `set DateStyle` to
+  `US` or `EUROPEAN`, which the driver does not support. Do not use them.
+- `application_name` and `max_prepared_statements` are accepted for
+  compatibility with upstream nzpy. The driver stores them and does not use
+  them.
+- `pgOptions` is sent to the server in the startup message. `logOptions`
+  (`LogOptions.Inherit` by default, or `LogOptions.Logfile`) chooses where
+  driver log records go.
+- `securityLevel` is an integer, 0 to 3. `security_level` is not a key.
 
 ## Behaviour changes in 0.2.9
 
@@ -294,8 +316,9 @@ distribution and travels with the wheel at
 `smartwire_python-1.17.6+smart.61.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
-`setup.py`); `kerberos.py` is a wholly new file;
-every changed hunk is commented, and `README-SMART.md` documents each
+`setup.py`). Four files are new: `kerberos.py`, `session.py`,
+`error-rules.json` and `session-settings.json`.
+Every changed hunk is commented, and `README-SMART.md` documents each
 change in full.
 
 The `+smart.N` local version segment marks this as a modified build and
