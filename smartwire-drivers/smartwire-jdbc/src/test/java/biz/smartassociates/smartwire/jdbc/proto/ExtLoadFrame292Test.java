@@ -179,6 +179,7 @@ public class ExtLoadFrame292Test {
             String m = failing(w, "SELECT 1 FROM EXTERNAL '" + missing + "'");
             expect("watchdog 2: the error has the local reason", m.contains(missing), m);
             expect("watchdog 2: the error says why the driver closed", m.contains("two cancel"), m);
+            nps.closeSeen.await(5, java.util.concurrent.TimeUnit.SECONDS);
             expect("watchdog 2: two cancels before the close", nps.cancels.size() == 2, String.valueOf(nps.cancels.size()));
             expect("watchdog 2: the second cancel came before the close",
                 nps.secondCancelAt > 0 && nps.closedAt >= nps.secondCancelAt, nps.secondCancelAt + " / " + nps.closedAt);
@@ -236,6 +237,9 @@ public class ExtLoadFrame292Test {
         volatile byte[] frame = new byte[0];
         volatile String stray;
         volatile long secondCancelAt, closedAt;
+        // The client close and the server's read of EOF run on two threads. The test must wait
+        // for the server thread to see the close, or it reads closedAt before the thread sets it.
+        final java.util.concurrent.CountDownLatch closeSeen = new java.util.concurrent.CountDownLatch(1);
         volatile Socket session;
 
         Nps(String file, int block, Path logDir, Answer answer) throws IOException {
@@ -328,6 +332,7 @@ public class ExtLoadFrame292Test {
                     // Wait for the client's close; the cancels change nothing.
                     try { while (in.read() >= 0) { } } catch (IOException e) { }
                     closedAt = System.nanoTime();
+                    closeSeen.countDown();
                     return;
                 }
                 if (answer == Answer.AFTER_CANCEL) cancelSeen.acquire();
@@ -362,6 +367,7 @@ public class ExtLoadFrame292Test {
                 }
             } catch (Exception e) {
                 closedAt = System.nanoTime();
+                closeSeen.countDown();
             }
         }
 
