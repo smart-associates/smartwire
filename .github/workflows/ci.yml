@@ -623,3 +623,5 @@ jobs:
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/decode_drain_454_test.R
         working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/unload_datestyle_466_test.R
+        working-directory: smartwire-drivers/smartwire-r
