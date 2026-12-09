@@ -493,10 +493,10 @@ final class SmartWire
      *
      * - It is a generator: the SQL is sent when the foreach starts.
      * - A break out of the foreach (or unset() of the generator) reads the
-     *   rest of the answer and drops it. libsmartwire never closes the socket
-     *   mid-answer (NPS 7.2 restarts when a client does, #188). Outside a
-     *   transaction, when the rest takes longer than about 1 s, it cancels
-     *   the statement first. Inside a transaction it sends no cancel.
+     *   rest of the answer and drops it. It sends no cancel (owner
+     *   decision): the time of the break grows with the rows that are left.
+     *   libsmartwire never closes the socket mid-answer (NPS 7.2 restarts
+     *   when a client does, #188).
      * - While the stream is open, every other query call on this connection
      *   throws "a stream is open on this connection".
      * - It gives the rows of ONE statement. It takes no parameters: put
