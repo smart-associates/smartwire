@@ -30,7 +30,7 @@ Two rules keep this honest.
 
 First, a fix is done only after it runs live on both appliance generations, NPS 7.2 and NPS 11.2. A unit test against a mock proves the code does what the author thought. Only the real server proves the author thought correctly. Where a live proof is still owed, the issue says so, and it stays labelled until the proof passes.
 
-Second, the differential test. We keep one corpus of tables, rows and expected values, and the expected values come from the SQL literals, never from a driver run. Every driver reads the same corpus on every appliance, and a comparator lines the answers up. If the Go driver and the Rust driver return different values for the same NUMERIC column on NPS 7.2, one of them is wrong, and the matrix shows which. A defect that hides in one language cannot hide from all the others.
+Second, the differential test. We keep one corpus of tables, rows and expected values, and the expected values come from the SQL literals, never from a driver run. The Python, JDBC and Go drivers read the same corpus on every appliance, and a comparator lines the answers up; for the other drivers we ran the same probe of every data type by hand and compared each answer with the server's own text. If two drivers return different values for the same NUMERIC column on NPS 7.2, one of them is wrong, and the matrix shows which. A defect that hides in one language has a hard time hiding from the others.
 
 The pace this allows is the point. Since 7 December 2026, the project has closed 259 GitHub issues and merged 284 pull requests. Every one of them is public in the [SmartWire repository](https://github.com/smart-associates/smartwire).
 
