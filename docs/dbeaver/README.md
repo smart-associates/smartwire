@@ -32,3 +32,5 @@ neighbouring drivers in that plugin.
 7. Read CONTRIBUTING.md of DBeaver. State the AI use in the pull request, as that file requires.
 8. Test in a DBeaver build: the driver must download from Central and connect to a lab appliance.
 9. Open the pull request, and link the issue.
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

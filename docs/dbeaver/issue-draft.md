@@ -27,3 +27,5 @@ The contribution follows CONTRIBUTING.md. I will send a pull request that
 adds the `dataSourceType` and the driver entry to the generic plugin and
 the icons. AI-use disclosure: Claude Code helped to write the draft and the
 plugin.xml fragment. A human reviewed and tested it.
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
