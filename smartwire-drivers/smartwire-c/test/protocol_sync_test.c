@@ -138,6 +138,9 @@ static void build_script(void)
         fr_s(f, 'C', "INSERT 0 1"); fr_s(f, 'C', "INSERT 0 2"); fr_Z(f);
     f = answer("INSERT INTO SWC_T VALUES (1); DROP TABLE SWC_T");
         fr_s(f, 'C', "INSERT 0 1"); fr_s(f, 'C', "DROP TABLE"); fr_Z(f);
+    f = answer("INSERT INTO SWC_T SELECT 3; UPDATE SWC_T SET v=1; SELECT 6 AS d");
+        fr_s(f, 'C', "INSERT 0 3"); fr_s(f, 'C', "UPDATE 2");
+        fr_select(f, "D", "6"); fr_Z(f);
     f = answer("SELECT a FROM SWC_T WHERE a < 0; SELECT 9 AS c; COMMIT");
         fr_s(f, 'P', "blank");
         { unsigned char tt[] = {0, 1, 'A', 0, 0,0,0,23, 0,4, 0xff,0xff,0xff,0xff, 0};
@@ -346,10 +349,16 @@ static void old_api_cases(void)
           smartwire_update_count(C));
     smartwire_result_free(r);
     r = smartwire_query(C, "INSERT INTO SWC_T VALUES (1); INSERT INTO SWC_T SELECT a FROM SWC_T");
-    CHECK(r && smartwire_update_count(C) == 2, "R1_two_inserts_last_count");
+    CHECK(r && smartwire_update_count(C) == 3, "R1_two_inserts_total_635 [%lld]",
+          smartwire_update_count(C));
     smartwire_result_free(r);
     r = smartwire_query(C, "INSERT INTO SWC_T VALUES (1); DROP TABLE SWC_T");
     CHECK(r && smartwire_update_count(C) == 1, "R1_insert_then_ddl_keeps_count");
+    smartwire_result_free(r);
+    /* (#635) the total of INSERT 3 + UPDATE 2, then a SELECT: 5, not 0 or 2 */
+    r = smartwire_query(C, "INSERT INTO SWC_T SELECT 3; UPDATE SWC_T SET v=1; SELECT 6 AS d");
+    CHECK(r && smartwire_nrows(r) == 1 && smartwire_update_count(C) == 5,
+          "R635_insert_update_select_total [%lld]", smartwire_update_count(C));
     smartwire_result_free(r);
     CHECK(q_value("SELECT a FROM SWC_T WHERE a < 0; SELECT 9 AS c; COMMIT", "9"),
           "R1_last_row_returning_statement");

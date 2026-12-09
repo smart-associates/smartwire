@@ -98,12 +98,15 @@ jobs:
           python test/abandon_log_288_test.py
           python test/forward_secrecy_134_test.py
           python test/tls_floor_179_test.py
+          python test/execute_total_635_test.py
           python test/varbinary_bytes_449_test.py
           python test/connect_options_447_test.py
           python test/date_bc_452_test.py
           python test/typed_values_453_test.py
           python test/maxerrors_477_test.py
           python test/params_476_test.py
+          python test/interval_real_475_test.py
+          python test/logdir_513_test.py
           python test/auth_error_273_test.py
           python test/tcp_keepalive_257_test.py
           python test/extab_error_292_test.py
@@ -167,6 +170,7 @@ jobs:
           python test/text_row_types_490_test.py
           python test/data_errors_491_test.py
           python test/param_types_492_test.py
+          python test/surrogate_612_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -178,6 +182,7 @@ jobs:
           python test/upload_test.py
           python test/quoting_test.py
           python test/connection_test.py
+          python test/log_default_636_test.py
           python test/identifier_lint_test.py
           python test/percent_state_test.py
           python test/procedure_list_test.py
@@ -458,6 +463,7 @@ jobs:
       - run: ruby smartwire-ruby/test/tx_state_237_test.rb
       - run: ruby smartwire-ruby/test/bind_time_multi_487_test.rb
       - run: ruby smartwire-ruby/test/decode_types_486_test.rb
+      - run: ruby smartwire-ruby/test/rowcount_total_635_test.rb
       - run: ruby smartwire-ruby/test/load_log_519_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_252_test.rb
       - run: ruby smartwire-ruby/test/commit_ignored_282_test.rb
