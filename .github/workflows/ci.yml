@@ -175,6 +175,7 @@ jobs:
           python test/password_attr_511_test.py
           python test/log_text_495_test.py
           python test/log_default_567_test.py
+          python test/default_port_750_test.py
           python test/log_handler_563_test.py
           python test/tz_nat_406_test.py
           python test/interval_sign_489_test.py
