@@ -11,6 +11,7 @@ cannot do client-side external tables on NPS 7.x, and legacy SQL written
 with `REMOTESOURCE 'odbc'` breaks on NPS 11.x.
 
 ## Canonical version: `1.17.6+smart.61`
+## Canonical version: `1.17.6+smart.60`
 This is THE Python build to use in every Smart Associates project until a
 newer `+smart.N` supersedes it. Never `pip install nzpy` from PyPI.
 

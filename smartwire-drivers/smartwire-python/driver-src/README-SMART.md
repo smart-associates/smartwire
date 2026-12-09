@@ -65,6 +65,14 @@ against:
 ## smart.61 (December 2026) — malformed server frames raise an error (#739)
 
 - #739: the result reader accepted malformed server frames. A value length past the row body or below 4, a row with too few or too many values, an unknown message type and a second `'Z'` gave cut, shifted or missing rows, or the answer of another query, as a success, or a raw `struct.error`. Now each case raises `ConnectionClosedError` (a `smartwire.Error` subclass) and closes the connection, because the read position is unknown. An external-table parser abort `'x'` with no `'E'` now raises `OperationalError` after `'Z'`; the connection stays usable. Before, `execute()` returned with no error. Upstream: nzpy 1.17 has the same reader and the same defects.
+## smart.60 (December 2026) — BC TIMESTAMP at midnight; one error class for client file errors (#676)
+
+- #676: in typed mode, NPS sends a TIMESTAMP at midnight with no FROM clause as a date text with no time part (`0001-01-01 BC`). The driver returned that text as a str. Now a BC value raises `DataError`, as every other BC value does, and an AD value of that form is the `datetime` at midnight.
+- #676: **Behaviour change.** Every OS error of a client-side file of a load or unload (open, read, write or close of the data file or of a load log file) raises the new `smartwire.ClientFileError`. It is an `OperationalError`, with `sqlstate` 58P01 for a missing file or directory and 58030 for other OS errors, `sqlstate_source` "client" and `os_error`. It is also a `ProgrammingError`, so code that caught the old load error still catches it. A `local_data_dir` refusal is not an OS error and stays `ProgrammingError`. Upstream: nzpy 1.17 raises the raw OSError in the middle of the exchange.
+
+## smart.59 (December 2026) — executemany() reports the sets that ran before a failure (#671)
+
+- #671: `executemany()` runs one statement per parameter set. When set k fails, sets 1 to k-1 already ran, and under autocommit they are committed. Before, `rowcount` was -1 and the error said nothing of them, and the #612 refusal text said "nothing was sent". Now `rowcount` is the row total of the sets that ran. The error text ends with `[executemany: parameter set k failed; sets 1 to k-1 ran (N rows); they are committed (autocommit)]` (or "not committed" in a transaction, with what to call). The error has the attributes `executemany_failed_set` (1-based) and `executemany_rowcount`. The #612 refusal now says "this statement was not sent". Upstream: nzpy 1.17 also loops over `execute()` and leaves rowcount -1 after a failure.
 
 ## smart.58 (December 2026) — every float parameter binds as DOUBLE PRECISION (#662)
 
