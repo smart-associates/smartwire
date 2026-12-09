@@ -2898,6 +2898,16 @@ class Connection():
     # The signature of _init, for inspect.signature(Connection.__init__).
     __init__.__wrapped__ = _init
 
+    @property
+    def session_id(self):
+        """The server session id of this connection: the backend pid that
+        the server sent at login, the value of _V_SESSION.PID (#258). None
+        when the server sent none. It stays readable after the connection
+        is lost or closed, so that a caller can ask smartwire.session_state()
+        whether the old session still runs. The cancel key is not exposed."""
+        key_data = self._backend_key_data
+        return None if key_data is None else key_data[0]
+
     def _apply_session_settings(self):
         """Run the active 'set' rows in rule_order (s.6). A failure closes
         the connection; a failed statement is never skipped."""
