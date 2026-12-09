@@ -103,15 +103,31 @@ puts 'ok #816 exception in the block: drained, exception unchanged'
 s = conn.each_row('ENDLESS')
 first = 10.times.map { s.next[0] }
 check(first == (1..10).map(&:to_s), "next: #{first.inspect}")
-before = fake.seen.size
-err = begin; conn.query('SELECT 42'); nil; rescue SmartWire::Error => e; e; end
-check(err&.message&.start_with?('busy') && fake.seen.size == before, "busy: a clear error and nothing sent, got #{err.inspect}")
 s.close
 check(s.closed? && fake.cancels.empty? && ok42?(conn), 'close: no cancel, the next query must work')
+# (#816 review) Inside the block a second statement is busy: nothing sent.
+berr = nil
+conn.each_row('R20') do |_|
+  before = fake.seen.size
+  berr = begin; conn.query('SELECT 42'); nil; rescue SmartWire::Error => e; e; end
+  check(fake.seen.size == before, 'busy: nothing may be sent')
+  break
+end
+check(berr&.message&.start_with?('busy') && ok42?(conn), "busy in the block: a clear error, got #{berr.inspect}")
+# (#816 review) A RowStream that the caller stops reading (or drops): the
+# next statement on the connection drains it (no cancel); the stream then
+# raises, never a normal end.
+s = conn.each_row('ENDLESS')
+3.times { s.next }
+check(ok42?(conn), 'superseded: the next query must drain the open stream and work')
+err = begin; s.next; nil; rescue StopIteration => e; e; rescue SmartWire::Error => e; e; end
+check(err.is_a?(SmartWire::Error) && err.message.include?('later statement'), "superseded: #{err.inspect}")
+s = conn.each_row('ENDLESS'); s.next; s = nil # dropped
+check(ok42?(conn), 'dropped: the next query must work')
 check(conn.each_row('R1000').first(3).map { |r| r[0] } == %w[1 2 3] && ok42?(conn), 'first(3) must end the stream')
 check(conn.each_row('R20').to_a.size == 20, 'to_a reads every row')
 check(fake.cancels.empty?, "RowStream: no CancelRequest on early ends, got #{fake.cancels.size}")
-puts 'ok #816 RowStream: next, busy error, close drains (no cancel), first(3), to_a'
+puts 'ok #816 RowStream: next, close drains (no cancel), first(3), to_a; busy in the block; a stopped or dropped stream is drained by the next query'
 
 # 7. Slow consumer, fast server, short timeout: every row, no timeout.
 k = 0
@@ -171,6 +187,24 @@ t.join
 check(err.is_a?(SmartWire::Error), "close in another thread: a SmartWire::Error expected, got #{err.class} #{err.inspect}")
 puts "ok #816 close from another thread ends the block form with #{err.class}"
 
+# 14b. (#816 review) Client#close from another thread while a RowStream is
+# open: no FiberError, the rest is drained on the socket (no cancel), and
+# the stream then raises.
+conn = connect(fake)
+s = conn.each_row('ENDLESS')
+s.next
+c0 = fake.cancels.size
+err = Thread.new { begin; conn.close; nil; rescue Exception => e; e; end }.value # rubocop:disable Lint/RescueException
+check(err.nil? && fake.cancels.size == c0, "close from another thread: no error and no cancel, got #{err.inspect}")
+check(conn.instance_variable_get(:@s).nil?, 'close from another thread: the socket must be closed')
+err = begin; s.next; nil; rescue StopIteration => e; e; rescue SmartWire::Error => e; e; end
+check(err.is_a?(SmartWire::ConnectionLostError), "close from another thread: the stream must raise, got #{err.inspect}")
+s2 = connect(fake).each_row('ENDLESS')
+s2.next
+err = Thread.new { begin; s2.close; nil; rescue Exception => e; e; end }.value # rubocop:disable Lint/RescueException
+check(err.nil? && s2.closed?, "RowStream#close from another thread: no FiberError, got #{err.inspect}")
+puts 'ok #816 close of an open RowStream from another thread: drained, no FiberError, no cancel'
+
 # 15. (#816 review) A silent server: closing the stream ends near the grace
 # time (drain_seconds = 4), because the deadline wakes the socket wait.
 silent = FakeNps.new do |sql, c, _f|
@@ -187,13 +221,20 @@ end
   s = conn.each_row('SILENT')
   s.next
   t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  s.close
+  # (#816 review) A lost rest is never a silent success: close raises.
+  cerr = begin; s.close; nil; rescue SmartWire::Error => e; e; end
   secs = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+  check(cerr.is_a?(SmartWire::ConnectionLostError), "silent (tx=#{tx}): close must raise ConnectionLostError, got #{cerr.inspect}")
   check(secs.between?(3.5, 6.0), "silent (tx=#{tx}): close must end near 4 s, took #{secs.round(2)} s")
   err = begin; conn.query('SELECT 42'); nil; rescue SmartWire::Error => e; e; end
   check(err&.message == 'connection is closed', "silent (tx=#{tx}): the connection must be closed, got #{err.inspect}")
   puts "ok #816 silent server (tx=#{tx}): close ended after #{secs.round(2)} s, connection closed"
 end
+# The block form on a silent server: break raises ConnectionLostError too.
+conn = connect(silent)
+berr = begin; conn.each_row('SILENT') { |_| break }; nil; rescue SmartWire::Error => e; e; end
+check(berr.is_a?(SmartWire::ConnectionLostError), "silent block break: ConnectionLostError expected, got #{berr.inspect}")
+puts 'ok #816 silent server: break raises ConnectionLostError, never a silent success'
 silent.close
 
 fake.close

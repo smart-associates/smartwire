@@ -58,12 +58,20 @@ s.next; s.first(10); s.close
   an answer (NPS 7.2 restarts). The connection stays usable. When the server
   sends nothing for `drain_seconds` (default 10), the driver closes the
   connection. To stop a long statement, use `c.cancel` or `timeout:`.
-- While a stream is open, every other statement on the connection raises
-  `SmartWire::Error` ("busy") and sends nothing. End the stream first. Call
-  `RowStream#close` when you stop early with `next`.
-- `c.close` closes an open `RowStream` first. A later `next` on it raises
-  `SmartWire::ConnectionLostError` ("the connection was closed before the
-  end of the stream"), never `StopIteration`.
+- Inside the `each_row` block, every other statement on the connection
+  raises `SmartWire::Error` ("busy") and sends nothing.
+- A `RowStream` that you stop reading (or drop) stays open until the next
+  statement on the connection. That statement first reads the rest of the
+  stream and drops it (no cancel). A later `next` on the stream raises
+  `SmartWire::Error` ("a later statement ... ended this row stream").
+  Call `RowStream#close` when you stop early. Any thread may call it.
+- `c.close` drains an open `RowStream` first, from any thread. A later
+  `next` on it raises `SmartWire::ConnectionLostError` ("the connection was
+  closed before the end of the stream"), never `StopIteration`.
+- When the rest of a stream does not arrive (no data for `drain_seconds`),
+  the early end (`break`, `RowStream#close`) raises
+  `SmartWire::ConnectionLostError`. The driver closed the connection, and
+  the server rolls back an open transaction.
 - A network fault in the stream raises `SmartWire::ConnectionLostError` and
   marks the connection closed.
 - A SQL text that gives two row sets raises `SmartWire::Error` at the second

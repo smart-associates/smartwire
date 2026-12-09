@@ -335,18 +335,12 @@ module SmartWire
   class RowStream
     include Enumerable
 
-    # The internal signal that ends a stream from #close.
-    class Stop < StandardError; end
-
     def initialize(client, sql, timeout)
       @client = client
-      @state = :new # :new, :open, :done, :closed
-      @stop = false
+      @state = :new # :new, :open, :done, :closed, :lost, :superseded
+      @reading = false
       @enum = Enumerator.new do |y|
-        client.send(:stream_rows, sql, timeout, self) do |row|
-          y << row
-          raise Stop, 'stream closed' if @stop
-        end
+        client.send(:stream_rows, sql, timeout, self) { |row| y << row }
       end
     end
 
@@ -354,22 +348,30 @@ module SmartWire
     def columns = @client.stream_columns
 
     LOST = 'the connection was closed before the end of the stream'
+    SUPERSEDED = 'a later statement on the connection ended this row stream before its end; ' \
+                 'the driver read and dropped the rest of the rows'
 
     def next
-      # (#816) A stream that the connection close ended is never a normal
-      # end of rows: the caller did not get every row.
+      # (#816) A stream that something else ended is never a normal end of
+      # rows: the caller did not get every row.
       raise ConnectionLostError, LOST if @state == :lost
+      raise Error, SUPERSEDED if @state == :superseded
       raise Error, 'the row stream is closed' if @state == :closed
 
       @state = :open
-      @enum.next
+      @reading = true
+      begin
+        @enum.next
+      ensure
+        @reading = false
+      end
     rescue StopIteration
       @state = :done
       raise
     rescue Exception # rubocop:disable Lint/RescueException
       # An error ends the stream: the driver drained the answer, or closed
       # the connection when that failed.
-      @state = :done unless %i[closed lost].include?(@state)
+      @state = :done if %i[new open].include?(@state)
       raise
     end
 
@@ -384,23 +386,31 @@ module SmartWire
       close unless done
     end
 
-    # End the stream. A no-op when it has not started or has ended.
-    def close(lost: false)
-      was_open = @state == :open
-      if was_open
-        @stop = true
-        begin
-          @enum.next # resumes the block, which raises Stop: the driver drains
-        rescue Stop, StopIteration
-          nil
-        end
+    # End the stream. A no-op when it has not started or has ended. The
+    # driver reads the rest of the answer from the socket and drops it (no
+    # cancel). It does not resume the suspended reader, so any thread may
+    # call close. When the rest does not arrive (drain_seconds without
+    # data), the driver closes the connection and raises
+    # ConnectionLostError: an open transaction is then lost.
+    def close
+      if @state == :open
+        @state = :closed
+        @client.send(:end_open_stream, self)
       end
-      # (#816) Client#close ended an open stream: #next raises from now on.
-      @state = lost && was_open ? :lost : :closed
+      @state = :closed if %i[new open done].include?(@state)
       nil
     end
 
-    def closed? = %i[closed lost].include?(@state)
+    def closed? = !%i[new open].include?(@state)
+
+    # True while a thread reads a row through #next.
+    def reading? = @reading
+
+    private
+
+    def mark_ended(state)
+      @state = state if %i[new open].include?(@state)
+    end
   end
 
   class Client
@@ -712,9 +722,55 @@ module SmartWire
     BUSY_MSG = 'busy: a row stream (each_row) is open on this connection; end it first ' \
                '(leave the block, read to the end, or RowStream#close); nothing was sent'
 
+    # (#816) Before a new statement: an open RowStream that no thread reads
+    # (its owner stopped calling #next, or dropped it) is ended here: the
+    # driver reads the rest of its answer from the socket and drops it, and
+    # the stream raises at its next #next. A stream in use (inside the
+    # each_row block, or a #next that runs) gives the busy error, and
+    # nothing is sent.
+    def settle_open_stream
+      return unless @streaming
+      raise Error, BUSY_MSG unless @open_stream && !@open_stream.reading? && !@stream_fiber.equal?(Fiber.current)
+
+      @open_stream.send(:mark_ended, :superseded)
+      end_open_stream(@open_stream)
+    end
+
+    # (#816) Read the rest of the answer of an open RowStream from the socket
+    # and drop it. No cancel (owner decision). The suspended reader is never
+    # resumed (a fiber cannot resume in another thread). The stream sits at
+    # a message boundary: it stopped after a whole row. Then the statement
+    # ends here. When the rest does not arrive, close and raise.
+    def end_open_stream(stream)
+      return unless @streaming && @open_stream.equal?(stream)
+
+      ok = begin
+        !(@busy && @s) || drain_until(nil, idle: self.class.drain_seconds)
+      rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
+        warn "smartwire: WARNING - the read of the rest of the stream failed (#{e.message})"
+        false
+      end
+      @streaming = false
+      @stream_fiber = @open_stream = @wait_budget = nil
+      finish_statement
+      return if ok
+
+      stream_lost!
+    end
+
+    # (#816) The rest of a stream did not arrive: close, and say so. A
+    # silent success here would hide a lost transaction.
+    def stream_lost!
+      warn 'smartwire: WARNING - the rest of the stream did not arrive within ' \
+           "#{self.class.drain_seconds} s of a message; closing the connection"
+      close_quietly
+      raise ConnectionLostError, "the rest of the stream did not arrive within #{self.class.drain_seconds} s " \
+                                 'of a message; the connection is closed and the server rolls back an open transaction'
+    end
+
     # (#816) The body of each_row. stream is the RowStream that runs it, or nil.
     def stream_rows(sql, timeout, stream, &blk)
-      raise Error, BUSY_MSG if @streaming
+      settle_open_stream
       raise Error, DATESTYLE_REFUSED if SmartWire.sets_datestyle?(sql)
       unless timeout.nil? || (timeout.is_a?(Numeric) && timeout.positive?)
         raise Error, "timeout must be a positive number of seconds or nil, got #{timeout.inspect}"
@@ -751,7 +807,7 @@ module SmartWire
       raise Error, 'connection is closed' unless @s # (#29) a load error ends the session
       # (#816) A second statement while a stream is open would interleave two
       # answers on one socket. Refuse it; send nothing.
-      raise Error, BUSY_MSG if @streaming && sink.nil?
+      settle_open_stream if sink.nil?
 
       Thread.handle_interrupt(Object => :on_blocking) do
         @cancel_mutex.synchronize do
@@ -1241,14 +1297,14 @@ module SmartWire
       @stream_stopped = true
       @wait_budget = nil
       return unless @busy && @s
-      return if drain_until(nil, idle: self.class.drain_seconds)
 
-      warn 'smartwire: WARNING - the rest of the stream did not arrive within ' \
-           "#{self.class.drain_seconds} s of a message; closing the connection"
-      close_quietly
-    rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
-      warn "smartwire: WARNING - the read of the rest of the stream failed (#{e.message}); closing the connection"
-      close_quietly
+      ok = begin
+        drain_until(nil, idle: self.class.drain_seconds)
+      rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
+        warn "smartwire: WARNING - the read of the rest of the stream failed (#{e.message})"
+        false
+      end
+      stream_lost! unless ok
     end
 
     # (#252) The COMMIT and ROLLBACK statements of a SQL text:
@@ -1609,7 +1665,17 @@ module SmartWire
         # block. An open RowStream outside its block is closed (drained) first.
         raise Error, 'close inside the each_row block: leave the block first (break); nothing was closed' if @stream_fiber.equal?(Fiber.current)
 
-        @open_stream&.close(lost: true)
+        # An open RowStream that no thread reads: drain it on the socket
+        # (from any thread), then close. A failed drain already closed.
+        if @open_stream && !@open_stream.reading?
+          st = @open_stream
+          st.send(:mark_ended, :lost)
+          begin
+            end_open_stream(st)
+          rescue ConnectionLostError
+            nil # the connection is closed, which is what close asked for
+          end
+        end
       end
       wait_other_statement
       @s&.close

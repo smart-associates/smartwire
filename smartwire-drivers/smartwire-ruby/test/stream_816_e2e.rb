@@ -66,6 +66,20 @@ hosts.each_with_index do |host, hi|
     check(got == (0..9).to_a && r.rows == [['7']], "#{tag}: RowStream close: #{got.inspect} #{r&.rows.inspect}")
     puts "ok #{tag}: RowStream next x10 then close, next query = 7"
 
+    # 2b. A stopped RowStream: the next query drains it; then a RowStream
+    # closed from another thread.
+    s = c.each_row('SELECT x FROM T816B_N ORDER BY x')
+    10.times { s.next }
+    r = c.query('SELECT 9')
+    e = begin; s.next; nil; rescue StopIteration, SmartWire::Error => x; x; end
+    check(r.rows == [['9']] && e.is_a?(SmartWire::Error), "#{tag}: superseded: #{r&.rows.inspect} #{e.inspect}")
+    s = c.each_row('SELECT x FROM T816B_N ORDER BY x')
+    s.next
+    e = Thread.new { begin; s.close; nil; rescue Exception => x; x; end }.value # rubocop:disable Lint/RescueException
+    r = c.query('SELECT 6')
+    check(e.nil? && r.rows == [['6']], "#{tag}: close from another thread: #{e.inspect} #{r&.rows.inspect}")
+    puts "ok #{tag}: stopped RowStream drained by the next query; RowStream#close from another thread"
+
     # 3. Inside a transaction: break drains (no cancel); the transaction lives.
     c.query('BEGIN')
     c.query('INSERT INTO T816B_D VALUES (99)')
