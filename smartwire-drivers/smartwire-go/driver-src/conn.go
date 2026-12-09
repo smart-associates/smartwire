@@ -2980,7 +2980,9 @@ func EncodeTimeSpan(tm *timeStamp, fsec float64) (str string) {
 		/* fractional seconds? */
 		if fsec != 0 {
 			fsec += float64(tm.tm_sec)
-			str = str + fmt.Sprintf(":%09.6f", math.Abs(fsec))
+			// #673: the server drops trailing zeros of the fraction
+			// ("06.5", not "06.500000"); the table path gives the same text.
+			str = str + strings.TrimRight(fmt.Sprintf(":%09.6f", math.Abs(fsec)), "0")
 			is_nonzero = true
 
 			/* otherwise, integer seconds only? */
