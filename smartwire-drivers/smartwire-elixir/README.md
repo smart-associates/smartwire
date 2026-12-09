@@ -161,6 +161,12 @@ server that declines TLS is refused before any authentication byte.
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
 | Kerberos authentication | ❌ honestly refused - see "Kerberos" below |
 
+## BOOLEAN and VARBINARY with no FROM (#668)
+
+A query with no FROM clause gives the same value as the table path: BOOLEAN
+is `"true"` or `"false"`, VARBINARY is a binary of the raw bytes. A VARBINARY
+text that is not `X'<hex>'` is an error.
+
 ## Kerberos
 
 **Not supported, on purpose.** Kerberos authentication requires calling

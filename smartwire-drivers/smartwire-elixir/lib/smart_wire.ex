@@ -1802,14 +1802,15 @@ defmodule SmartWire do
           whole_frame(conn, "D", fn ->
             bm_bytes = div(n + 7, 8)
             <<bm::binary-size(bm_bytes), rest::binary>> = body
+            oids = res.columns |> Enum.map(&elem(&1, 1)) |> List.to_tuple()
 
-            Enum.reduce(0..(n - 1), {[], rest}, fn i, {acc, bin} ->
+            Enum.reduce(0..(n - 1)//1, {[], rest}, fn i, {acc, bin} ->
               present = Bitwise.band(Bitwise.bsr(:binary.at(bm, div(i, 8)), 7 - rem(i, 8)), 1)
               if present == 1 do
                 <<incl::signed-32, bin::binary>> = bin
                 vlen = incl - 4
                 <<v::binary-size(vlen), bin::binary>> = bin
-                {[v | acc], bin}
+                {[text_row_value(v, elem(oids, i)) | acc], bin}
               else
                 {[nil | acc], bin}
               end
@@ -1909,6 +1910,26 @@ defmodule SmartWire do
         recover_at_boundary(conn, "unexpected message type #{other}")
     end
   end
+
+  # (#668) The text row path (a query with no FROM) must give the value the
+  # table path gives for the same type. NPS sends BOOLEAN as t/f and VARBINARY
+  # (OID 2568, and 2569 for a hex literal) as the text X'00FF'. A VARBINARY
+  # text in another form raises: wrong bytes must never look like data. The
+  # caller runs this inside whole_frame/3, so the raise is a recovered error.
+  defp text_row_value("t", 16), do: "true"
+  defp text_row_value("f", 16), do: "false"
+
+  defp text_row_value(v, oid) when oid in [2568, 2569] do
+    with <<q, ?', rest::binary>> when q in [?X, ?x] <- v,
+         true <- byte_size(rest) >= 1 and :binary.last(rest) == ?',
+         {:ok, bytes} <- Base.decode16(binary_part(rest, 0, byte_size(rest) - 1), case: :mixed) do
+      bytes
+    else
+      _ -> raise ArgumentError, "VARBINARY text is not X'..': #{inspect(binary_part(v, 0, min(byte_size(v), 40)))}"
+    end
+  end
+
+  defp text_row_value(v, _oid), do: v
 
   # (#237 review, the rule of Python _recover_stream and #188) A failure at a
   # message boundary: the statement may still run on the server, and a close
