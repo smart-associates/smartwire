@@ -176,6 +176,11 @@ conn.execute("INSERT INTO big_table SELECT * FROM EXTERNAL '/data/in.dat' \
     (id int, name varchar(100)) USING (REMOTESOURCE 'odbc' DELIMITER '|')")?;
 ```
 
+An unload refuses to replace a local file that exists (#656). The statement
+fails with an error that names the file, and the file keeps its content. Set
+`ConnectOpts::unload_overwrite = true` to replace the file. An existing FIFO
+still receives the rows.
+
 ## TLS
 
 ```rust

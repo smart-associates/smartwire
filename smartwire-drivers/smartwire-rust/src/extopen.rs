@@ -82,6 +82,33 @@ fn violation(msg: String) -> OpenFail { OpenFail::Violation(msg) }
 /// create) under the allowed directory `root`. Call only when `local_data_dir`
 /// is set.
 pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail> {
+    open_checked_mode(path, load, root, false)
+}
+
+/// (#656) The refusal for an unload whose file exists already.
+pub fn exists_refusal(path: &str) -> OpenFail {
+    violation(format!(
+        "external-table path refused: the unload file {path:?} exists already; the driver does \
+         not overwrite an existing file. Remove the file, choose a new name, or set the \
+         connection option unload_overwrite = true (GH #656)"))
+}
+
+/// (#656) True when `path` names a FIFO (not followed through a link).
+pub fn is_fifo(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::symlink_metadata(path).map(|m| m.file_type().is_fifo()).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    { let _ = path; false }
+}
+
+/// `open_checked`. With `exclusive` set, a write creates the file with
+/// O_EXCL (#656): the server names the unload file, so it must never replace
+/// a client file that exists. An existing FIFO still opens, because a reader
+/// waits on it and it holds no data.
+pub fn open_checked_mode(path: &str, load: bool, root: &str, exclusive: bool) -> Result<File, OpenFail> {
     let p = Path::new(path);
 
     // 1. a link at the final component
@@ -97,7 +124,9 @@ pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail
     let mut oo = OpenOptions::new();
     // (#466) A write opens without append; step 7 truncates after the checks,
     // so a refused file (a hard link) keeps its content.
-    if load { oo.read(true); } else { oo.create(true).write(true); }
+    if load { oo.read(true); }
+    else if exclusive { oo.create_new(true).write(true); }
+    else { oo.create(true).write(true); }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -134,7 +163,7 @@ pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail
              write the file directly in local_data_dir")));
     }
     #[cfg(target_os = "macos")]
-    let opened = darwin::open_beneath(path, root, load)?;
+    let opened = darwin::open_beneath(path, root, load, exclusive)?;
     #[cfg(not(target_os = "macos"))]
     let opened = oo.open(open_at);
     #[cfg(target_os = "macos")]
@@ -147,6 +176,10 @@ pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail
                 return Err(violation(format!(
                     "external-table path refused: {path:?} is a symbolic link (GH #51); \
                      local_data_dir does not allow links to be followed")));
+            }
+            if exclusive && e.kind() == io::ErrorKind::AlreadyExists {
+                if is_fifo(path) { return open_checked_mode(path, load, root, false); }
+                return Err(exists_refusal(path));
             }
             return Err(OpenFail::Io(e));
         }
@@ -348,6 +381,7 @@ mod darwin {
     const O_APPEND: i32 = 0x0008;
     const O_NOFOLLOW: i32 = 0x0100;
     const O_CREAT: i32 = 0x0200;
+    const O_EXCL: i32 = 0x0800;
     const O_DIRECTORY: i32 = 0x0010_0000;
     const O_CLOEXEC: i32 = 0x0100_0000;
 
@@ -365,7 +399,7 @@ mod darwin {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    pub fn open_beneath(path: &str, root: &str, load: bool) -> Result<std::io::Result<File>, OpenFail> {
+    pub fn open_beneath(path: &str, root: &str, load: bool, exclusive: bool) -> Result<std::io::Result<File>, OpenFail> {
         let p = Path::new(path);
         let base = match p.file_name() { Some(b) => b, None => return Ok(File::open(p)) };
         let parent = match p.parent() {
@@ -386,7 +420,8 @@ mod darwin {
                 .map_err(|_| swapped())?;
         }
         let leaf = if load { O_RDONLY | O_NOFOLLOW | O_CLOEXEC }
-                   else { O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC };
+                   else { O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC
+                          | if exclusive { O_EXCL } else { 0 } };   // #656
         Ok(at(&dir, base, leaf))
     }
 }
