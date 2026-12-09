@@ -270,6 +270,9 @@ sub execute {
     my @bind = @params ? @params : @{ $sth->{nz_params} // [] };
     my $dbh    = $sth->{Database};
     my $client = $dbh->{sw_client};
+    # #816: a new execute ends the open stream of this handle first.
+    $sth->finish if $sth->{nz_stream};
+    my $stream;
     my $res    = eval {
         # #481: AutoCommit off and no open transaction: open one first, unless
         # the statement itself starts or ends a transaction.
@@ -278,8 +281,18 @@ sub execute {
                      qw(BEGIN START COMMIT END ROLLBACK ABORT)) {
             $client->query('BEGIN');
         }
-        @bind ? $client->query_params($sth->{Statement}, @bind)
-              : $client->query($sth->{Statement});
+        my $sql = @bind ? Smart::Wire::Client::render_params($sth->{Statement}, @bind)
+                        : $sth->{Statement};
+        # #816: a one-statement text streams: fetch reads each row from the
+        # socket when the caller asks for it. A text of more statements
+        # keeps the old way (the whole answer is read first).
+        my $heads = Smart::Wire::Client::_statement_heads($sth->{Statement});
+        if ($heads && @$heads == 1) {
+            my $st = $client->query_stream($sql);
+            $stream = $st if $st->columns;
+            $st->columns ? { columns => $st->columns, stream => 1 } : undef;
+        }
+        else { $client->query($sql) }
     };
     if ($@) {
         (my $e = $@) =~ s/ at \S+ line \d+.*//s;
@@ -287,6 +300,8 @@ sub execute {
     }
     $sth->{nz_result} = $res;
     $sth->{nz_pos}    = 0;
+    $sth->{nz_stream} = $stream;
+    $sth->{nz_fetched} = 0;
     # #635: the count of this execute, kept here: the next query of the
     # connection changes last_update_count.
     $sth->{nz_total}  = $client->last_update_count;
@@ -296,6 +311,10 @@ sub execute {
             unless $sth->FETCH('NUM_OF_FIELDS');
         $sth->{NAME} = [ map { $_->{name} } @{ $res->{columns} } ];
         $sth->STORE(Active => 1);
+        # #816: the row count of a streamed result is not known before the
+        # last fetch; DBI defines -1 as "not known". rows() counts the rows
+        # fetched so far.
+        return -1 if $stream;
         # #635: a text with INSERT, UPDATE or DELETE statements gives the
         # TOTAL of their counts (so does do()), as the Go driver. Only a text
         # with none of them gives the number of rows of the result.
@@ -365,7 +384,25 @@ sub execute_for_fetch {
 
 sub fetchrow_arrayref {
     my $sth = shift;
+    if (my $st = $sth->{nz_stream}) {
+        my $row = eval { $st->next_row };
+        if (my $e = $@) {
+            # The driver's error text; a lost link has closed the connection.
+            $e =~ s/ at \S+ line \d+.*//s;
+            $sth->{nz_stream} = undef;
+            $sth->STORE(Active => 0);
+            return DBD::SmartWire::db::_set_err($sth, $e);
+        }
+        unless ($row) {
+            $sth->{nz_stream} = undef;
+            $sth->STORE(Active => 0);
+            return undef;
+        }
+        $sth->{nz_fetched}++;
+        return $sth->_set_fbav($row);
+    }
     my $res = $sth->{nz_result} or return undef;
+    return undef if $res->{stream};    # the stream has ended
     if ($sth->{nz_pos} >= @{ $res->{rows} }) {
         $sth->STORE(Active => 0);
         return undef;
@@ -380,13 +417,26 @@ sub rows {
     # #635: a text with INSERT, UPDATE or DELETE statements gives the total
     # of their counts, also when it ends with a SELECT (DBI do() returns this).
     return $sth->{nz_total} if defined $sth->{nz_total} && $sth->{nz_total} >= 0;
+    return $sth->{nz_fetched} if $res && $res->{stream};    # #816: rows fetched so far
     return $res ? scalar @{ $res->{rows} }
                 : $sth->{Database}{sw_client}->last_update_count;
 }
 
+# #816: an early finish (also from DESTROY, and so after a die in the fetch
+# loop) ends an open stream without a close mid-answer and without a cancel:
+# it reads and discards the rest of the rows (see
+# Smart::Wire::Client::query_stream).
 sub finish {
     my $sth = shift;
+    my $st = delete $sth->{nz_stream};
     $sth->STORE(Active => 0);
+    if ($st) {
+        my $ok = eval { $st->finish; 1 };
+        if (!$ok) {
+            (my $e = $@) =~ s/ at \S+ line \d+.*//s;
+            return DBD::SmartWire::db::_set_err($sth, $e);
+        }
+    }
     return 1;
 }
 
@@ -403,11 +453,11 @@ sub STORE {
 }
 
 sub DESTROY {
-    # Results are fully prefetched (no server cursor to release), so an
-    # abandoned handle just needs deactivating — otherwise DBI warns
+    # #816: an abandoned handle with an open stream ends it by the finish
+    # rules (drain, never a close mid-answer). Otherwise DBI warns
     # "handle cleared whilst still active" at destroy time.
     my $sth = shift;
-    $sth->finish if $sth->FETCH('Active');
+    $sth->finish if $sth->FETCH('Active') || $sth->{nz_stream};
 }
 
 1;

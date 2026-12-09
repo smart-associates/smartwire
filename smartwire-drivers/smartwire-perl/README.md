@@ -82,6 +82,38 @@ driver has no other thread. `disconnect` from an alarm handler while a
 statement runs sends the cancel request, and the connection closes when the
 statement has ended.
 
+Streamed results (#816): DBI `fetchrow_*` reads each row from the socket
+when you ask for it, so memory stays flat for any row count (measured live:
+1,000,000 one-column rows on NPS 11.2). This applies to a SQL text of ONE statement. A
+text of more statements reads its whole answer first, as before.
+`fetchall_*` and `selectall_*` still work and keep all rows in memory, as
+they must. For a streamed SELECT, `execute` returns -1 (the row count is not
+known yet) and `rows` gives the rows fetched so far. The native API has the
+same form: `my $st = $client->query_stream($sql); while (my $row =
+$st->next_row) { ... }`. `$client->query` still reads the whole answer.
+
+- An early end (`$sth->finish`, the handle going out of scope, a `die` in
+  the fetch loop) never closes the socket mid-answer, because NPS 7.2
+  restarts when a client does that (#188). It also sends no cancel: it
+  reads and discards the rest of the rows. In a live test, NPS 7.2
+  restarted at an early end that sent a cancel to a backend that waited to
+  send rows. So an
+  early end of a big result takes the time to read its rest. Put a
+  `LIMIT` in the SQL when you need only the first rows.
+- If the server sends nothing for 10 s during an early end, the driver
+  sends the cancel request, closes the connection, and `finish` fails with
+  the reason.
+- One connection carries one answer at a time. A second statement on the
+  connection while a stream is open first reads the rest of that stream
+  into the memory of its handle, so no row is lost. The memory cost is
+  then that of a whole result.
+- A lost link during a fetch fails the fetch with the driver error, and
+  the connection is closed. A `disconnect` while a stream is open ends the
+  stream by the rules above, and the next fetch fails with "the connection
+  was closed before the end of the stream".
+- An alarm timeout around a fetch counts only that fetch: the time between
+  your fetches is your own.
+
 SQLSTATE (#817): NPS sends a server error as text only. The driver maps the
 text to a SQLSTATE in `$h->state` and `$DBI::state` (for example 42P01 for
 "relation does not exist"). The error text stays unchanged. The map is the

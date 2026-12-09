@@ -569,6 +569,8 @@ jobs:
       - run: perl smartwire-perl/test/kerberos_text_753_test.pl
       # (#817) DBI state carries the SQLSTATE of a server error
       - run: perl smartwire-perl/test/sqlstate_817_test.pl
+      # (#816) DBI fetch reads rows from the socket as the caller asks
+      - run: perl smartwire-perl/test/stream_816_test.pl
       - run: make -C smartwire-c all
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#664) no-FROM BOOLEAN and VARBINARY match the table path
