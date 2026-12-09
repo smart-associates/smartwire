@@ -35,6 +35,48 @@ c.query_params('SELECT * FROM customers WHERE name = ?', ["O'Brien"])
 n = c.do('UPDATE customers SET active = false WHERE id = 42')  # row count
 ```
 
+## Large results: stream the rows (#816)
+
+`c.query(sql)` reads the WHOLE result into memory before it returns. For a
+large result, use `c.each_row(sql)`. It reads each row from the socket when
+your block asks for it, so memory stays flat (1,000,000 rows: see the PR).
+
+```ruby
+n = c.each_row('SELECT id, name FROM big', timeout: 60) { |row| out << row }
+c.stream_columns                  # the columns of the row set
+s = c.each_row('SELECT ...')      # no block: a SmartWire::RowStream (Enumerable)
+s.next; s.first(10); s.close
+```
+
+- `timeout:` counts only the time that the driver waits for the server. The
+  time that your block uses does not count. When the time is used, the
+  driver cancels the statement, reads the answer to the end and raises
+  `SmartWire::QueryTimeoutError` (`sqlstate` 57014).
+- Early end (`break`, an exception in the block, `RowStream#close`): the
+  driver never closes the socket in the middle of an answer (NPS 7.2
+  restarts). Outside a transaction it cancels the statement and reads the
+  rest. Inside a transaction it does not cancel: it reads the rest of the
+  rows and drops them. The connection stays usable.
+- While a stream is open, every other statement on the connection raises
+  `SmartWire::Error` ("busy") and sends nothing. End the stream first. Call
+  `RowStream#close` when you stop early with `next`.
+- `c.close` closes an open `RowStream` first. A later `next` on it raises
+  `SmartWire::ConnectionLostError` ("the connection was closed before the
+  end of the stream"), never `StopIteration`.
+- A network fault in the stream raises `SmartWire::ConnectionLostError` and
+  marks the connection closed.
+- A SQL text that gives two row sets raises `SmartWire::Error` at the second
+  one. Use `query_multi`.
+
+## SQLSTATE of a server error (#817)
+
+NPS sends no SQLSTATE. `SmartWire::Error#sqlstate` comes from the first
+active row, in `rule_order`, of `lib/smartwire/error-rules.json` (a copy of
+the table of the sync Python driver) whose `match` text is in the server
+message (any case). No match gives `nil`. `Error#sqlstate_rule` names the
+row. The message stays the server text. Example: "relation does not exist"
+gives `42P01`, "Query was cancelled" gives `57014`.
+
 ## BOOLEAN and VARBINARY with no FROM (#665)
 
 A query with no FROM clause gives the same value as the table path: BOOLEAN

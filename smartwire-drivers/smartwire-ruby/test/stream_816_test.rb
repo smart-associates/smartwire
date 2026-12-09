@@ -1,0 +1,199 @@
+#!/usr/bin/env ruby
+# Test for #816: Client#each_row gives the rows as the driver reads them from
+# the socket (a block, or a RowStream without a block). An early end (break,
+# an exception in the block, RowStream#close) reads the rest of the answer
+# and never closes the socket mid-answer (#188); inside a transaction it
+# never cancels. The each_row timeout counts only the wait for the server.
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+require 'smartwire'
+require_relative 'fake_nps_816'
+
+SmartWire::Client.drain_seconds = 4
+CANCELLED = server_error('ERROR:  Query was cancelled.')
+
+# Rows until the client cancels; then the cancel answer. One writer thread.
+def rows_until_cancel(c, f, limit = 1_000_000)
+  base = f.cancels.size
+  c.write(row_desc)
+  i = 0
+  while f.cancels.size == base && i < limit
+    c.write((1..50).map { data_row(i += 1) }.join)
+    sleep 0.002
+  end
+  c.write(f.cancels.size == base ? done + ready : CANCELLED)
+end
+
+gate = Queue.new
+fake = FakeNps.new do |sql, c, f|
+  case sql
+  when 'R1000' then c.write(row_desc + (1..1000).map { |i| data_row(i) }.join + done + ready)
+  when 'GATED' # 5 rows, then wait until the client has row 5
+    c.write(row_desc + (1..5).map { |i| data_row(i) }.join)
+    gate.pop
+    c.write((6..8).map { |i| data_row(i) }.join + done + ready)
+  when 'ENDLESS' then rows_until_cancel(c, f)
+  when 'R200' then c.write(row_desc + (1..200).map { |i| data_row(i) }.join + done + ready)
+  when 'BEGIN' then c.write(done('BEGIN') + ready)
+  when 'ROLLBACK' then c.write(done('ROLLBACK') + ready)
+  when 'R20' then c.write(row_desc + (1..20).map { |i| data_row(i) }.join + done + ready)
+  when 'STALL' # 3 rows, then silence until the cancel arrives
+    base = f.cancels.size
+    c.write(row_desc + (1..3).map { |i| data_row(i) }.join)
+    80.times { break if f.cancels.size > base; sleep 0.1 }
+    c.write(CANCELLED)
+  when 'TWO' then c.write(row_desc + data_row(1) + done + row_desc + data_row(2) + done + ready)
+  when 'CUT' then c.write(row_desc + (1..5).map { |i| data_row(i) }.join); sleep 0.2; c.close
+  else c.write(row_desc + data_row(42) + done + ready)
+  end
+end
+
+def ok42?(conn)
+  r = conn.query('SELECT 42')
+  r.rows == [['42']]
+rescue StandardError
+  false
+end
+
+conn = connect(fake)
+
+# 1. Block form: every row, in order; returns the count; columns.
+got = []
+n = conn.each_row('R1000') { |r| got << r[0].to_i }
+check(n == 1000 && got == (1..1000).to_a, "block: 1000 rows in order expected, got n=#{n} size=#{got.size}")
+check(conn.stream_columns&.map(&:name) == ['x'], "columns: #{conn.stream_columns.inspect}")
+puts 'ok #816 each_row block: 1000 rows in order, count, columns'
+
+# 2. Rows reach the block before the server ends the answer (true streaming).
+seen = []
+err = begin
+  Timeout.timeout(10) { conn.each_row('GATED') { |r| seen << r[0]; gate << true if r[0] == '5' } }
+  nil
+rescue Exception => e # rubocop:disable Lint/RescueException
+  e
+end
+check(err.nil? && seen.size == 8, "gated: row 5 must arrive before the server sends the rest; got #{err.inspect} #{seen.inspect}")
+puts 'ok #816 rows arrive before the server ends the answer'
+
+# 3. break after 10 rows outside a transaction: cancel, drain, usable.
+k = 0
+conn.each_row('ENDLESS') { |_| break if (k += 1) == 10 }
+check(k == 10, "break: 10 rows expected, got #{k}")
+check(fake.cancels.size == 1, "break: one CancelRequest expected, got #{fake.cancels.size}")
+check(ok42?(conn) && !fake.main_eof, 'break: the next query must work on the same socket')
+puts 'ok #816 break outside a transaction: cancel + drain, next query = 42'
+
+# 4. break inside a transaction: no cancel; the rest is read and dropped.
+conn.query('BEGIN')
+k = 0
+conn.each_row('R200') { |_| break if (k += 1) == 10 }
+check(fake.cancels.size == 1, "tx: no CancelRequest inside a transaction, got #{fake.cancels.size}")
+check(ok42?(conn), 'tx: the next query must work after the drain')
+conn.query('ROLLBACK')
+puts 'ok #816 break inside a transaction: no cancel, rest drained'
+
+# 5. An exception in the block: drained, the same exception reaches the caller.
+err = begin; conn.each_row('ENDLESS') { |_| raise ArgumentError, 'mine' }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+check(err.is_a?(ArgumentError) && err.message == 'mine', "exception: own exception expected, got #{err.inspect}")
+check(fake.cancels.size == 2 && ok42?(conn), 'exception: cancel + drain, next query works')
+err = begin; conn.each_row('ENDLESS') { |_| raise SmartWire::Error, 'own error type' }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+check(err&.message == 'own error type' && ok42?(conn), "exception of the driver type: kept and drained, got #{err.inspect}")
+puts 'ok #816 exception in the block: drained, exception unchanged'
+
+# 6. RowStream: next, busy, close; Enumerable first(); Client#close drains.
+s = conn.each_row('ENDLESS')
+first = 10.times.map { s.next[0] }
+check(first == (1..10).map(&:to_s), "next: #{first.inspect}")
+before = fake.seen.size
+err = begin; conn.query('SELECT 42'); nil; rescue SmartWire::Error => e; e; end
+check(err&.message&.start_with?('busy') && fake.seen.size == before, "busy: a clear error and nothing sent, got #{err.inspect}")
+s.close
+check(s.closed? && ok42?(conn), 'close: the next query must work')
+check(conn.each_row('R1000').first(3).map { |r| r[0] } == %w[1 2 3] && ok42?(conn), 'first(3) must end the stream')
+check(conn.each_row('R20').to_a.size == 20, 'to_a reads every row')
+puts 'ok #816 RowStream: next, busy error, close drains, first(3), to_a'
+
+# 7. Slow consumer, fast server, short timeout: every row, no timeout.
+k = 0
+err = begin; conn.each_row('R20', timeout: 0.5) { |_| k += 1; sleep 0.1 }; nil; rescue StandardError => e; e; end
+check(err.nil? && k == 20, "slow consumer: 20 rows and no timeout expected, got #{k} #{err.inspect}")
+puts 'ok #816 timeout counts only the server wait: slow consumer reads all 20 rows (2 s > 0.5 s)'
+
+# 8. A server stall: QueryTimeoutError 57014, cancel, usable.
+c0 = fake.cancels.size
+err = begin; conn.each_row('STALL', timeout: 0.5) { |_| nil }; nil; rescue StandardError => e; e; end
+check(err.is_a?(SmartWire::QueryTimeoutError) && err.sqlstate == '57014', "stall: 57014 expected, got #{err.inspect}")
+check(fake.cancels.size == c0 + 1 && ok42?(conn), 'stall: one cancel and the next query works')
+puts 'ok #816 server stall: QueryTimeoutError 57014, cancel + drain, next query = 42'
+
+# 9. A caller Timeout.timeout while the block sleeps: drained, usable.
+err = begin; Timeout.timeout(0.3) { conn.each_row('ENDLESS') { |_| sleep 1 } }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+check(err.is_a?(Timeout::Error) && ok42?(conn), "caller timeout: Timeout::Error and a usable connection, got #{err.inspect}")
+puts 'ok #816 caller Timeout.timeout in the block: drained, next query = 42'
+
+# 10. Two row sets: a clear error, the connection stays usable.
+err = begin; conn.each_row('TWO') { |_| nil }; nil; rescue StandardError => e; e; end
+check(err.is_a?(SmartWire::Error) && err.message.include?('one row set') && ok42?(conn), "two sets: #{err.inspect}")
+puts 'ok #816 two row sets: clear error, connection usable'
+
+# 11. Client#close with an open RowStream: drained first, no error.
+s = conn.each_row('ENDLESS')
+s.next
+c0 = fake.cancels.size
+err = begin; conn.close; nil; rescue StandardError => e; e; end
+check(err.nil? && fake.cancels.size == c0 + 1 && s.closed?, "close with open stream: #{err.inspect}")
+puts 'ok #816 Client#close drains an open RowStream first'
+
+# 12. A network fault mid-stream: a SmartWire::Error, the connection is closed.
+conn = connect(fake)
+err = begin; conn.each_row('CUT') { |_| nil }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+check(err.is_a?(SmartWire::Error), "cut: a SmartWire::Error expected, got #{err.class}: #{err.inspect}")
+err2 = begin; conn.query('SELECT 42'); nil; rescue SmartWire::Error => e; e; end
+check(err2&.message == 'connection is closed', "cut: the connection must be marked closed, got #{err2.inspect}")
+puts 'ok #816 network fault mid-stream: SmartWire::Error, connection closed'
+
+# 13. (#816 review) Client#close while a RowStream is open: the stream ends
+# with an error, never as a normal end of rows.
+conn = connect(fake)
+s = conn.each_row('ENDLESS')
+s.next
+conn.close
+err = begin; s.next; nil; rescue StopIteration => e; e; rescue SmartWire::Error => e; e; end
+check(err.is_a?(SmartWire::ConnectionLostError) && err.message.include?('closed before the end of the stream'),
+      "closed stream: an error expected, got #{err.inspect}")
+puts 'ok #816 a RowStream after Client#close raises, never StopIteration'
+
+# 14. Client#close from another thread while the block form streams.
+conn = connect(fake)
+t = Thread.new { sleep 0.3; conn.close }
+err = begin; conn.each_row('ENDLESS') { |_| sleep 0.01 }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+t.join
+check(err.is_a?(SmartWire::Error), "close in another thread: a SmartWire::Error expected, got #{err.class} #{err.inspect}")
+puts "ok #816 close from another thread ends the block form with #{err.class}"
+
+# 15. (#816 review) A silent server: closing the stream ends near the grace
+# time (drain_seconds = 4), because the deadline wakes the socket wait.
+silent = FakeNps.new do |sql, c, _f|
+  if sql == 'BEGIN'
+    c.write(done('BEGIN') + ready)
+  else
+    c.write(row_desc + (1..3).map { |i| data_row(i) }.join)
+    sleep 30 # never answers, not even the cancel
+  end
+end
+[false, true].each do |tx|
+  conn = connect(silent)
+  conn.query('BEGIN') if tx
+  s = conn.each_row('SILENT')
+  s.next
+  t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  s.close
+  secs = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+  check(secs.between?(3.5, 6.0), "silent (tx=#{tx}): close must end near 4 s, took #{secs.round(2)} s")
+  err = begin; conn.query('SELECT 42'); nil; rescue SmartWire::Error => e; e; end
+  check(err&.message == 'connection is closed', "silent (tx=#{tx}): the connection must be closed, got #{err.inspect}")
+  puts "ok #816 silent server (tx=#{tx}): close ended after #{secs.round(2)} s, connection closed"
+end
+silent.close
+
+fake.close
+finish!
