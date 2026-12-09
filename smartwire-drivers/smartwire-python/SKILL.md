@@ -57,6 +57,8 @@ never the problem — the backend-driven unload/load protocol is identical.
 
 `Cursor.execute` rewrites `REMOTESOURCE 'python'|'odbc'|'jdbc'` to what the
 connected server accepts from a python client:
+(This applies only to a session that announces PYTHON. The default session
+announces ODBC and sends `odbc` on every generation, with no probe.)
 - NPS major ≥ 11 → `'python'`
 - NPS major < 11 → `'odbc'`
 
