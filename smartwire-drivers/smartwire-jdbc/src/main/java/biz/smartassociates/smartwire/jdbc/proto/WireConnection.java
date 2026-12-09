@@ -248,6 +248,39 @@ public final class WireConnection {
      * (version negotiation, secure_session, expectN, GSS continuation) so
      * none of them repeat the same mistake.
      */
+    /**
+     * #686: the server refused the login and gave its reason (wrong password,
+     * missing database). The connection layer maps the text to a SQLSTATE.
+     */
+    public static final class LoginRejectedException extends IOException {
+        public LoginRejectedException(String serverText){ super(serverText); }
+    }
+
+    /**
+     * #686: the text of a handshake ERROR frame. NPS sends a rejected login as
+     * a bare NUL-terminated string after the 'E' (NPS 7.2 and 11.2); other
+     * versions send a 4-byte pad and a length. Decide on ONE byte, then read
+     * byte-wise: a fixed-size read blocks for a shorter text until the server
+     * closes the socket, and the text is lost. Same rule as the Python driver.
+     */
+    String readHandshakeError() throws IOException {
+        int first=in.read();
+        if(first>=32 && first<127){
+            java.io.ByteArrayOutputStream buf=new java.io.ByteArrayOutputStream();
+            buf.write(first);
+            while(buf.size()<65536){
+                int b;
+                try { b=in.read(); } catch(IOException e){ break; }   // the server closed after the text
+                if(b<=0) break;
+                buf.write(b);
+            }
+            return new String(buf.toByteArray(), StandardCharsets.UTF_8).trim();
+        }
+        if(first<0) throw new EOFException("the server closed the connection after an error frame with no text");
+        readN(3);   // rest of the pad
+        return new String(readN(readI32()), StandardCharsets.UTF_8).trim();
+    }
+
     private String readErrorBody() throws IOException {
         return new String(readN(readI32()), StandardCharsets.UTF_8).trim();
     }
@@ -887,7 +920,11 @@ public final class WireConnection {
 
         // 6. authenticate
         int t=readByte(); if(t=='N') t=readByte();
-        if(t!='R'){ byte[] e=readN(200); throw new IOException("auth: not 'R' ("+(char)t+"): "+new String(e,StandardCharsets.UTF_8).trim()); }
+        // #686: read the whole error text. readN(200) waited for 200 bytes; the
+        // NPS text is shorter, the server closed the socket, and the reason
+        // ("Password authentication failed ...") was lost in an EOFException.
+        if(t=='E') throw new LoginRejectedException(readHandshakeError());
+        if(t!='R') throw new IOException("auth: the server sent '"+(char)t+"' where it must send 'R'");
         int code=readI32();
         // With Kerberos requested, a password code is a downgrade: refuse it
         // before the password or its salted hash is written (#57).
@@ -928,7 +965,7 @@ public final class WireConnection {
                 backendKey=((k[4]&0xFF)<<24)|((k[5]&0xFF)<<16)|((k[6]&0xFF)<<8)|(k[7]&0xFF);
                 haveBackendKey=true; }
             else if(r=='Z'){ break; }
-            else if(r=='E'){ byte[] e=readN(500); throw new IOException("auth-resp 'E': "+new String(e,StandardCharsets.UTF_8).trim()); }
+            else if(r=='E'){ throw new LoginRejectedException(readHandshakeError()); }   // #686: was readN(500)
             else if(r=='N'){ /* notice */ }
         }
         // Session bootstrap. Setting nz_encoding to 'utf8' makes the server

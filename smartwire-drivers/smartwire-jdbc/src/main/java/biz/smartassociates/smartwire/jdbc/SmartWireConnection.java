@@ -231,7 +231,7 @@ final class SmartWireConnection implements Connection {
             // A failed handshake must not leave its socket open (#134 review: assert EOF).
             try { wire.close(); } catch (IOException | RuntimeException ce) { LOG.warning("close after the failed connect: " + ce); }
             throw new SQLException("Connection to " + p.host + ":" + p.port
-                + "/" + p.database + " failed: " + describe(e), e);
+                + "/" + p.database + " failed: " + describe(e), connectSqlState(e), e);
         }
         applySettings(settings);
     }
@@ -559,6 +559,23 @@ final class SmartWireConnection implements Connection {
                 catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
             }
         }
+    }
+
+    /**
+     * #686: the SQLSTATE of a connect failure. Pools (HikariCP) and Spring
+     * classify on it; before, it was null. A server refusal maps by its text
+     * (NPS sends no SQLSTATE in the handshake): 28P01 wrong password, 3D000
+     * missing database, 28000 any other refused login. Every other failure
+     * is 08001: the client could not establish the connection.
+     */
+    static String connectSqlState(Throwable e) {
+        if (e instanceof biz.smartassociates.smartwire.jdbc.proto.WireConnection.LoginRejectedException) {
+            String m = String.valueOf(e.getMessage()).toLowerCase(java.util.Locale.ROOT);
+            if (m.contains("password authentication failed")) return "28P01";
+            if (m.contains("database") && m.contains("does not exist")) return "3D000";
+            return "28000";
+        }
+        return "08001";
     }
 
     /** A human-readable reason for a connect failure, never the string "null".
