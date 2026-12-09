@@ -111,9 +111,11 @@ typedef struct {
     int user_cancelled;        /* smartwire_cancel() ran during the statement */
     int resent;                /* the second CancelRequest went out (addendum 4) */
     /* (#816) smartwire_stream_close() reads the rest and drops it, with no
-     * cancel (owner decision). A wait of more than idle_ms for data fails
-     * the read, so a silent server cannot block the close. 0 = no limit. */
+     * cancel (owner decision). A wait of more than idle_ms for the next data
+     * fails the read, so a silent server cannot block the close. The limit
+     * starts again at each read. 0 = no limit. */
     int idle_ms;
+    int idle_expired;          /* the limit passed: close with no cancel */
     unsigned start_epoch;
 } sw_qstate;
 
@@ -220,6 +222,8 @@ struct smartwire_conn {
      * query call on the connection is refused: the socket still carries the
      * rest of the stream's answer. */
     struct smartwire_stream *stream;
+    /* (#816) The drain timeout of an early stream end, in ms; 0 = none. */
+    int drain_timeout_ms;
 };
 #define SW_MAX_NOTICES 100
 
@@ -534,8 +538,11 @@ static int sw_wait_io(smartwire_conn *c, short ev)
         if (!q->drain_at && q->timeout_at && q->timeout_at < until) until = q->timeout_at;
         if (q->idle_ms) {
             if (now >= wait_start + q->idle_ms) {
-                nz_set_err(c, "the server sent no data for %d ms while the library read the rest "
-                              "of a closed stream", q->idle_ms);
+                nz_set_err(c, "the server sent no data for %d ms (the drain timeout) while the "
+                              "library read the rest of a stream that was closed early; the "
+                              "library closed the connection. The server may still run the "
+                              "statement, and it rolls back an open transaction", q->idle_ms);
+                q->idle_expired = 1;
                 return -1;
             }
             if (wait_start + q->idle_ms < until) until = wait_start + q->idle_ms;
@@ -2135,7 +2142,9 @@ static void sw_err_append(smartwire_conn *c, const char *fmt, const char *arg)
 static void sw_abandon(smartwire_conn *c)
 {
     if (c->fd >= 0) {
-        if (c->have_key) {
+        /* (#816, owner decision) The drain of an early stream end sends no
+         * cancel, also when its drain timeout passes. */
+        if (c->have_key && !(c->q && c->q->idle_expired)) {
             char why[256];
             if (sw_cancel_request(c, why, sizeof why))
                 sw_err_append(c, " (the cancel before the close failed: %s)", why);
@@ -3344,9 +3353,6 @@ struct smartwire_stream {
     long long caller_since;    /* when control went back to the caller; 0 = never */
 };
 
-/* (#816) The longest wait for data while smartwire_stream_close() reads the
- * rest of an answer. Rows that keep coming are read to the end. */
-static int sw_stream_idle_ms = 10000;
 
 static void sw_stream_finish(smartwire_stream *s, int rc)
 {
@@ -3395,9 +3401,9 @@ static int sw_stream_drain(smartwire_stream *s)
     /* (#816, owner decision) An early close NEVER sends a cancel, in or
      * out of a transaction: it reads the rest of the answer and drops it.
      * Only smartwire_cancel() and the query timeout cancel a statement. A
-     * server that sends nothing for sw_stream_idle_ms fails the read; the
+     * server that sends nothing for c->drain_timeout_ms fails the read; the
      * connection is then given up as after any broken read (#264). */
-    s->q.idle_ms = sw_stream_idle_ms;
+    s->q.idle_ms = c->drain_timeout_ms;
     c->q = &s->q;
     int r = sw_read_answer(c, &s->rd);
     c->q = NULL;
@@ -4447,6 +4453,7 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     if (!c) { close(fd); snprintf(errbuf, errlen, "out of memory"); return NULL; }
     c->fd = fd;
     c->update_count = -1;
+    c->drain_timeout_ms = 60000;       /* (#816) owner default: 60 s */
     c->peer = peer;                    /* (#188) the cancel socket dials this */
     c->peerlen = peerlen;
     pthread_mutex_init(&c->cancel_mu, NULL);
@@ -5038,6 +5045,11 @@ int smartwire_tls_forward_secret(const smartwire_conn *c)
 }
 
 void smartwire_free_string(char *s) { free(s); }
+
+void smartwire_set_drain_timeout(smartwire_conn *c, int timeout_ms)
+{
+    if (c) c->drain_timeout_ms = timeout_ms > 0 ? timeout_ms : 0;
+}
 
 void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms)
 {

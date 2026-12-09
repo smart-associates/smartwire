@@ -596,9 +596,11 @@ void smartwire_result_free(smartwire_result *r);
  *     answer and drops it, so the time of the close grows with the rows
  *     that are left. To stop a long statement, call smartwire_cancel()
  *     (from another thread) or set a query timeout. When the server sends
- *     no data for 10 s during the close, the close fails with an error and
- *     the connection is closed, as after any broken read (a CancelRequest
- *     goes out before that socket close, #264).
+ *     no data for the drain timeout (smartwire_set_drain_timeout(), default
+ *     60 s, counted again from each read), the library closes the
+ *     connection, with no cancel, and the close returns -1. The error says
+ *     that the server may still run the statement and rolls back an open
+ *     transaction.
  *     It returns 0 when the connection is ready again, 1 when the server
  *     reported an error in the rest of the answer (read smartwire_error()),
  *     and -1 when the read failed and the connection is closed.
@@ -618,6 +620,11 @@ void smartwire_result_free(smartwire_result *r);
  *     after smartwire_close(). Never NULL.
  */
 typedef struct smartwire_stream smartwire_stream;
+
+/* (#816) The drain timeout of an early stream end: the longest wait for the
+ * next data while smartwire_stream_close() (or smartwire_close()) reads the
+ * rest of an answer. Default 60000 ms; 0 or less = no limit. */
+void smartwire_set_drain_timeout(smartwire_conn *c, int timeout_ms);
 
 smartwire_stream *smartwire_stream_open(smartwire_conn *c, const char *sql);
 int smartwire_stream_next(smartwire_stream *s);
