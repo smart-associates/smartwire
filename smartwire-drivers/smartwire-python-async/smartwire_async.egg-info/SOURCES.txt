@@ -1,8 +1,0 @@
-README.md
-pyproject.toml
-smartwire_async/__init__.py
-smartwire_async/_kerberos.py
-smartwire_async.egg-info/PKG-INFO
-smartwire_async.egg-info/SOURCES.txt
-smartwire_async.egg-info/dependency_links.txt
-smartwire_async.egg-info/top_level.txt
