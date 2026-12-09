@@ -42,7 +42,7 @@ strip = fn opts ->
 end
 
 for opts <- [[security_level: 2, ssl_verify: "ca"],
-             [security_level: 1, ssl_verify: " FULL "],
+             [security_level: 2, ssl_verify: " FULL "],
              [security_level: 0, ssl_root_cert: "/nonexistent/ca.pem"]] do
   {res, a} = strip.(opts)
   check.(match?({:error, m} when is_binary(m), res) and

@@ -484,6 +484,8 @@ jobs:
       - run: ruby smartwire-ruby/test/tls_floor_179_test.rb
       - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: ruby smartwire-ruby/test/tls_cert_level_752_test.rb
       - run: ruby smartwire-ruby/test/float_bind_677_test.rb
       # (#665) no-FROM BOOLEAN and VARBINARY match the table path
       - run: ruby smartwire-ruby/test/text_row_types_665_test.rb
@@ -550,6 +552,10 @@ jobs:
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl
       - run: perl smartwire-perl/test/forward_secrecy_134_test.pl
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: perl smartwire-perl/test/tls_cert_level_752_test.pl
+      # (#753) a Kerberos-mapped user gets a text that names Kerberos
+      - run: perl smartwire-perl/test/kerberos_text_753_test.pl
       - run: make -C smartwire-c all
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#664) no-FROM BOOLEAN and VARBINARY match the table path
@@ -569,6 +575,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/commit_sqlstate_286_test.php
       # (#273) a refused connect shows the server reason (framed and bare 'E')
       - run: php -d ffi.enable=1 smartwire-php/test/connect_error_273_test.php
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: php -d ffi.enable=1 smartwire-php/test/tls_cert_level_752_test.php
 
   other-runtimes:
     needs: changes
@@ -599,6 +607,9 @@ jobs:
       - run: julia --project=. test/tls_ctx_free_196_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/forward_secrecy_134_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: julia --project=. test/tls_cert_level_752_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tls_floor_179_test.jl
         working-directory: smartwire-drivers/smartwire-julia
@@ -668,6 +679,12 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/port_range_755_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: elixir test/tls_cert_level_752_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#753) a Kerberos-mapped user gets a text that names Kerberos
+      - run: elixir test/kerberos_text_753_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/forward_secrecy_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/commit_outcome_254_test.exs
@@ -713,4 +730,7 @@ jobs:
       - run: Rscript test/decode_drain_454_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/unload_datestyle_466_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#753) a Kerberos-mapped user gets a text that names Kerberos
+      - run: Rscript test/kerberos_text_753_test.R
         working-directory: smartwire-drivers/smartwire-r
