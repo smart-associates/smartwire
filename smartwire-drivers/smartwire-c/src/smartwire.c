@@ -35,6 +35,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdarg.h>
@@ -281,6 +282,61 @@ static int sw_poll_until(int fd, short ev, long long until)
     }
 }
 
+/* (#746) A write to a socket that the peer closed raises SIGPIPE, and the
+ * default action ends the host process. The library must return an error
+ * instead. Plain sockets send with MSG_NOSIGNAL (Linux, BSD). macOS has no
+ * MSG_NOSIGNAL, so every socket gets SO_NOSIGPIPE. OpenSSL writes with its
+ * own write() call, so on the other systems the TLS calls run with SIGPIPE
+ * blocked, and a SIGPIPE that the call raised is removed before the mask is
+ * restored. A SIGPIPE that was pending before the call stays pending. */
+#ifdef MSG_NOSIGNAL
+#define SW_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define SW_SEND_FLAGS 0
+#endif
+
+static void sw_nosigpipe_fd(int fd)
+{
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#else
+    (void)fd;
+#endif
+}
+
+#if !defined(SMARTWIRE_NO_TLS) && !defined(SO_NOSIGPIPE)
+typedef struct { sigset_t old; int was_pending; } sw_sigpipe_guard;
+
+static void sw_sigpipe_block(sw_sigpipe_guard *g)
+{
+    sigset_t s, p;
+    sigemptyset(&s); sigaddset(&s, SIGPIPE);
+    sigemptyset(&p);
+    g->was_pending = sigpending(&p) == 0 && sigismember(&p, SIGPIPE) == 1;
+    pthread_sigmask(SIG_BLOCK, &s, &g->old);
+}
+
+static void sw_sigpipe_unblock(sw_sigpipe_guard *g)
+{
+    if (!g->was_pending) {
+        sigset_t s, p;
+        sigemptyset(&s); sigaddset(&s, SIGPIPE);
+        sigemptyset(&p);
+        if (sigpending(&p) == 0 && sigismember(&p, SIGPIPE) == 1) {
+            struct timespec zero = {0, 0};
+            while (sigtimedwait(&s, NULL, &zero) < 0 && errno == EINTR) {}
+        }
+    }
+    pthread_sigmask(SIG_SETMASK, &g->old, NULL);
+}
+#define SW_SIGPIPE_BEGIN { sw_sigpipe_guard sw_sg; sw_sigpipe_block(&sw_sg);
+#define SW_SIGPIPE_END     sw_sigpipe_unblock(&sw_sg); }
+#else
+#define SW_SIGPIPE_BEGIN {
+#define SW_SIGPIPE_END   }
+#endif
+
 /* Send the 16-byte CancelRequest (int32 16, int32 80877102, pid, key) in
  * PLAINTEXT on a NEW socket, then read that socket to EOF: the server closes
  * it after it applied the cancel (libpq does the same). Only then may the
@@ -298,6 +354,7 @@ static int sw_cancel_request(const smartwire_conn *c, char *err, size_t errlen)
     long long until = sw_now_ms() + sw_cancel_io_ms;
     int fd = socket(c->peer.ss_family, SOCK_STREAM, 0);
     if (fd < 0) { snprintf(err, errlen, "cancel socket: %s", strerror(errno)); return -1; }
+    sw_nosigpipe_fd(fd);
     int fl = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     const char *step = "connect";
@@ -313,7 +370,7 @@ static int sw_cancel_request(const smartwire_conn *c, char *err, size_t errlen)
     put_i32(m, 16); put_i32(m + 4, 80877102); put_i32(m + 8, c->be_pid); put_i32(m + 12, c->be_key);
     step = "write";
     for (size_t off = 0; off < sizeof m; ) {
-        ssize_t w = write(fd, m + off, sizeof m - off);
+        ssize_t w = send(fd, m + off, sizeof m - off, SW_SEND_FLAGS);
         if (w > 0) { off += (size_t)w; continue; }
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && !sw_poll_until(fd, POLLOUT, until)) continue;
@@ -455,9 +512,12 @@ static int raw_write(smartwire_conn *c, const void *buf, size_t n)
 #ifndef SMARTWIRE_NO_TLS
     if (c->ssl) {
         while (n) {
-            int w = SSL_write(c->ssl, buf, (int)n);
+            int w, e;
+            SW_SIGPIPE_BEGIN
+            w = SSL_write(c->ssl, buf, (int)n);
+            e = w <= 0 ? SSL_get_error(c->ssl, w) : 0;
+            SW_SIGPIPE_END
             if (w <= 0) {
-                int e = SSL_get_error(c->ssl, w);
                 if (e == SSL_ERROR_WANT_WRITE && !sw_wait_io(c, POLLOUT)) continue;
                 if (e == SSL_ERROR_WANT_READ && !sw_wait_io(c, POLLIN)) continue;
                 if (!*c->err || (e != SSL_ERROR_WANT_WRITE && e != SSL_ERROR_WANT_READ))
@@ -470,7 +530,7 @@ static int raw_write(smartwire_conn *c, const void *buf, size_t n)
     }
 #endif
     while (n) {
-        ssize_t w = write(c->fd, buf, n);
+        ssize_t w = send(c->fd, buf, n, SW_SEND_FLAGS);
         if (w < 0) {
             if (errno == EINTR) continue;
             if ((errno == EAGAIN || errno == EWOULDBLOCK) && !sw_wait_io(c, POLLOUT)) continue;
@@ -3894,7 +3954,13 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
                  !host ? "host" : !database ? "database" : "user");
         return NULL;
     }
-    if (port <= 0) port = 5480;
+    /* (#747) A port outside 1..65535 was passed to getaddrinfo as text: 70000
+     * became 4464, and zero or less became 5480 here. The login then went to
+     * another service. Refuse it before any I/O, and never pick a default. */
+    if (port < 1 || port > 65535) {
+        snprintf(errbuf, errlen, "port must be an integer from 1 to 65535 (got %d); nothing was sent", port);
+        return NULL;
+    }
     /* (#494) Refuse a level outside 0..3 before any I/O. -1 used to connect
      * in cleartext without an error (the caller lost encryption without
      * notice), and 4 or more reached the server, which answered with a byte
@@ -3964,6 +4030,7 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     memcpy(&peer, ai->ai_addr, peerlen);
     freeaddrinfo(ai);
     int one = 1;
+    sw_nosigpipe_fd(fd);
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     /* (#257) Keepalive is on unless the caller turns it off. An idle link
      * that dies is found by the OS, and the next read fails instead of
@@ -4127,7 +4194,11 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
                 FAIL("could not set the expected certificate hostname \"%s\"", host);
         }
         SSL_set_fd(c->ssl, fd);
-        if (SSL_connect(c->ssl) != 1) {
+        int sslc;
+        SW_SIGPIPE_BEGIN
+        sslc = SSL_connect(c->ssl);
+        SW_SIGPIPE_END
+        if (sslc != 1) {
             long vr = SSL_get_verify_result(c->ssl);
             /* Only a REAL verify error is a certificate problem. A handshake
              * that failed for another reason (no shared cipher, protocol
