@@ -100,6 +100,14 @@ func textDecode(parameterStatus *parameterStatus, s []byte, typ oid.Oid) (interf
 		return string(s), nil
 	case oid.T_nvarchar, oid.T_text, oid.T_name, oid.T_oid, oid.T_json, oid.T_jsonb, oid.T_jsonpath:
 		return string(s), nil
+	case oid.T_nchar, oid.T_interval:
+		// #673: a string, as the DBOS tuple path gives for a table column.
+		// Before, the text path gave []byte, so v.(string) panicked.
+		return string(s), nil
+	case oid.T_varbinary, oid.T_st_geometry:
+		// #673: a 'D' text row carries VARBINARY as the text X'00FF'. The
+		// table path gives the decoded bytes, so this path decodes too.
+		return parseHexLiteral(s)
 	case oid.T_numeric:
 		// GH #428: a string, as the DBOS tuple path gives for a table
 		// NUMERIC. Before, the text path gave []byte.
@@ -660,4 +668,17 @@ func decodeLatin9(s []byte) string {
 		}
 	}
 	return string(r)
+}
+
+// parseHexLiteral decodes the server text X'hex' of a VARBINARY into bytes.
+// A text in another form is an error: it must never pass as data.
+func parseHexLiteral(s []byte) ([]byte, error) {
+	if len(s) < 3 || (s[0] != 'X' && s[0] != 'x') || s[1] != '\'' || s[len(s)-1] != '\'' {
+		return nil, fmt.Errorf("smartwire: unexpected VARBINARY text %q", s)
+	}
+	out := make([]byte, hex.DecodedLen(len(s)-3))
+	if _, err := hex.Decode(out, s[2:len(s)-1]); err != nil {
+		return nil, fmt.Errorf("smartwire: bad VARBINARY text %q: %v", s, err)
+	}
+	return out, nil
 }
