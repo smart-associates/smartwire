@@ -109,6 +109,9 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             case 2530: return Types.NVARCHAR;              // nvarchar
             case 25: return Types.LONGVARCHAR;             // text
             case 2568: return Types.VARBINARY;             // varbinary (measured: NPS 7.2 and 11.2)
+            // #792: ST_GEOMETRY is raw bytes: getObject gives byte[], and
+            // getColumns already reports VARBINARY for it, so the two agree.
+            case WireConnection.OID_GEOMETRY: return Types.VARBINARY;
             default: return Types.OTHER;
         }
     }
@@ -141,6 +144,7 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             case 2530: return "NATIONAL CHARACTER VARYING";
             case 25: return "TEXT";
             case 2568: return "BINARY VARYING";
+            case WireConnection.OID_GEOMETRY: return "ST_GEOMETRY";     // #792: the DDL name
             default: return "OTHER";
         }
     }

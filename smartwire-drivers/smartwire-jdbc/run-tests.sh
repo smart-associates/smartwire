@@ -78,6 +78,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Oom473Test
   biz.smartassociates.smartwire.jdbc.DateStyle478Test
   biz.smartassociates.smartwire.jdbc.Url509Test
+  biz.smartassociates.smartwire.jdbc.Geometry792Test
   biz.smartassociates.smartwire.jdbc.Locate510Test
   biz.smartassociates.smartwire.jdbc.Meta504Test
   biz.smartassociates.smartwire.jdbc.Meta506Test

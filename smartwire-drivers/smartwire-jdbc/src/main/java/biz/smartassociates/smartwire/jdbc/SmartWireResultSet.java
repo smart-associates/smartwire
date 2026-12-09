@@ -431,6 +431,9 @@ final class SmartWireResultSet extends UnsupportedResultSet {
             case 1114: case 1184: return getTimestamp(c);              // timestamp
             case 1266: return offsetTime(c, v);                        // timetz
             case WireConnection.OID_VARBINARY: return getBytes(c);     // #331: byte[], as getColumnClassName says
+            // #792: ST_GEOMETRY holds raw bytes too. The default branch gave a
+            // String with one char per byte, and a tool that wrote it back failed.
+            case WireConnection.OID_GEOMETRY: return getBytes(c);
             default: return v;                                         // text, interval as String
         }
     }
