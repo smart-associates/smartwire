@@ -651,6 +651,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/rowcount_total_635_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/multistmt_counts_716_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/security_level_238_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/forward_secrecy_134_test.exs
