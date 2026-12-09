@@ -1174,7 +1174,9 @@ class Connection:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            if isinstance(e, SmartWireError) and e.sqlstate in ("40000", "08007"):
+            # #817: only a driver code, never a code mapped from server text.
+            if isinstance(e, SmartWireError) and e.sqlstate_source is None \
+                    and e.sqlstate in ("40000", "08007"):
                 raise
             done = getattr(e, "results", None)
             tags = self._tx_end_tags
@@ -1638,7 +1640,9 @@ class Connection:
             # _exec has classified a ROLLBACK tag or the notice "COMMIT
             # ignored" (40000) and a lost link before the tag (08007), see
             # _run_commit_text.
-            if isinstance(e, SmartWireError) and e.sqlstate in ("40000", "08007"):
+            # #817: only a driver code, never a code mapped from server text.
+            if isinstance(e, SmartWireError) and e.sqlstate_source is None \
+                    and e.sqlstate in ("40000", "08007"):
                 raise
             if self._exec_seq == seq:
                 # Review S4: COMMIT was not sent (the connection is busy or
@@ -1745,7 +1749,10 @@ class Connection:
         other case keeps the plain error: a 40000, 25P02 or 08007 error, a
         closed connection, text with COMMIT, ROLLBACK, ABORT, END or BEGIN, text
         that cannot be split, and a failure of statement 1."""
-        if e.sqlstate is not None or self._closed or not e.results:
+        # #817: a server error can now carry a SQLSTATE from error-rules.json
+        # (sqlstate_source "rule"). Only a driver code (40000, 25P02, 08007)
+        # keeps the plain error.
+        if (e.sqlstate is not None and e.sqlstate_source is None) or self._closed or not e.results:
             return
         count = _statement_count(sql)
         ran = len(e.results)
