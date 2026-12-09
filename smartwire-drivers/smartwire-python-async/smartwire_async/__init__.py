@@ -37,6 +37,8 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import json as _json
+import uuid as _uuid
 import logging
 import operator
 import os as _os
@@ -76,7 +78,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.10"
+__version__ = "0.3.11"
 __all__ = ["connect", "Connection", "Result", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -2015,16 +2017,37 @@ def _literal(v) -> str:
         return "true" if v else "false"
     if isinstance(v, int):
         # Leading space (#46): '100-?' with -1 gives '100- -1', not '--'.
-        return " " + repr(v)
+        # #476: int.__repr__, not repr(v): an IntEnum or another subclass
+        # with its own __repr__ put "<E.A: 1>" into the SQL text.
+        return " " + int.__repr__(v)
     if isinstance(v, float):
         if v != v or v in (float("inf"), float("-inf")):
             raise SmartWireError(f"parameter {v!r} is not a finite number")
-        return " " + repr(v)
+        return " " + float.__repr__(v)    # #476: as for int
     if isinstance(v, (bytes, bytearray, memoryview)):
         # #449: bytes go as a hex literal, as in the sync driver. str(v)
         # would send the text "b'..'" and store the wrong data.
         return "x'" + bytes(v).hex() + "'"
-    s = str(v)
+    if isinstance(v, (dict, list)):
+        # #476: str(v) sent the Python repr ("{'a': 1, 'b': None}"). The
+        # airbyte and singer connectors bind JSON object and array record
+        # values, so a dict or list goes as JSON text. NaN has no JSON form.
+        try:
+            s = _json.dumps(v, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as e:
+            raise SmartWireError(f"parameter of type {type(v).__name__} has no JSON form: {e}")
+    elif isinstance(v, _dt.datetime) and v.utcoffset() is not None:
+        # #476, the sync #406 rule: NPS TIMESTAMP has no time zone, and
+        # str(v) gave the offset to a cast that dropped it.
+        raise SmartWireError(
+            "parameter is a timezone-aware datetime; NPS TIMESTAMP has no time zone and would"
+            " drop the offset. Convert it first, for example"
+            " value.astimezone(datetime.timezone.utc).replace(tzinfo=None)")
+    elif isinstance(v, (str, Decimal, _dt.date, _dt.time, _uuid.UUID)):
+        s = str(v)
+    else:
+        # #476: str() of another object is its repr, never its SQL value.
+        raise SmartWireError(f"unsupported parameter type {type(v).__name__}")
     # The simple-query wire message is the SQL text followed by a single
     # trailing NUL, so the appliance reads the query as a NUL-terminated
     # string. A parameter value containing '\0' would truncate the rendered
