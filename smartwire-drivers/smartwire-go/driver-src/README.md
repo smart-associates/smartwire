@@ -1,16 +1,29 @@
 # nzgo - a pure Go language driver for IBM Performance Server for PostgreSQL
 This project provides a native Go language database driver for IBM Performance Server for PostgreSQL.
 
-[![Go Reference](https://pkg.go.dev/badge/biz.smartassociates/smartwire-go/v12.svg)](https://pkg.go.dev/biz.smartassociates/smartwire-go/v12)
-
 ## Install
 
-`go get biz.smartassociates/smartwire-go/v12`
+The module path `biz.smartassociates/smartwire-go/v12` is not on a public
+server, so `go get` fails with "no such host". Point your module at the
+`driver-src` folder of this repository with a `replace` directive. Run these
+commands in your own module:
+
+```bash
+go mod edit -require=biz.smartassociates/smartwire-go/v12@v12.0.12 \
+            -replace=biz.smartassociates/smartwire-go/v12=/path/to/smartwire-drivers/smartwire-go/driver-src
+go mod tidy
+```
+
+Go ignores the version after `@` when a `replace` directive names a folder.
+`go mod tidy` adds the one dependency of the driver (`golang-jwt/jwt/v5`) to
+your `go.mod`. Go 1.21 or later is needed. Then import the driver as shown
+below. Or vendor the `driver-src` folder into your own tree.
 
 ## Docs
 
-For detailed documentation and basic usage examples, please see the package
-documentation at <https://godoc.org/biz.smartassociates/smartwire-go/v12>.
+For detailed documentation and basic usage examples, run `go doc -all
+biz.smartassociates/smartwire-go/v12` in a module that uses the driver. The
+module path has no public documentation page.
 
 ## Tests
 

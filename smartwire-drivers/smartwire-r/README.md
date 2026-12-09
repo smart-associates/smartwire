@@ -8,6 +8,16 @@ raw-bytes digest and enterprise networks often cannot reach CRAN.
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) from the same code path.
 
+## Install
+
+There is no CRAN package. Copy or reference the file `R/smartwire.R` of this
+driver, and `source()` it with the full path when your script is in another
+folder:
+
+```r
+source("/path/to/smartwire-drivers/smartwire-r/R/smartwire.R")
+```
+
 ## Quick start
 
 ```r
