@@ -1225,7 +1225,17 @@ public final class WireConnection {
         // char and back, so the String cell holds the bytes without loss. The
         // DBOS path (NZ_BINARY) already did the same. The result set turns the
         // cell into byte[] (getBytes) or hex (getString).
-        if(oid==OID_VARBINARY) return new String(v, StandardCharsets.ISO_8859_1);
+        // #674: a text row (a query with no FROM) carries VARBINARY as the
+        // literal X'00FF' (measured on NPS 7.2 and 11.2), so getBytes gave the
+        // 7 bytes of the text. Decode X'hex' as for ST_GEOMETRY; any other
+        // form keeps its bytes.
+        if(oid==OID_VARBINARY) return geometryCell(v);
+        // #674: a text row carries BOOLEAN as t/f; the DBOS tuple path gives
+        // true/false. getString must give the same text on both paths.
+        if(oid==16 && v.length==1){
+            if(v[0]=='t') return "true";
+            if(v[0]=='f') return "false";
+        }
         // #354: a computed ST_GEOMETRY value comes in a text row as the
         // literal X'01FF80' (measured), a table column comes as raw bytes in
         // a dbos tuple. Before, the text was decoded as UTF-8, and getBytes
