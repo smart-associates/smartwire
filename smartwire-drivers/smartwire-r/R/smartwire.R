@@ -549,8 +549,8 @@ sw_transaction_status <- function(con) {
 # check sw_update_count(con).
 # (#237) A multi-statement text gives ONE result: the rows of the LAST
 # statement that returns rows (a SELECT, also with 0 rows), or NULL when no
-# statement returns rows. sw_update_count(con) is then the LAST non-negative
-# row count of any statement. Use sw_query_multi() for every result. When any
+# statement returns rows. sw_update_count(con) is then the TOTAL of the
+# INSERT, UPDATE and DELETE counts (#635), or -1 when there is none. Use sw_query_multi() for every result. When any
 # statement fails, the call fails with the first error.
 sw_query <- function(con, sql) {
   .sw_refuse_datestyle(sql)
@@ -1066,7 +1066,11 @@ sw_query_multi <- function(con, sql) {
       st$results[[length(st$results) + 1L]] <- list(
         data = if (is.null(st$cols)) NULL else .sw_frame(st$cols, st$oids, st$rows),
         tag = tag, update_count = count)
-      if (!is.na(count) && count >= 0L) con$update_count <- count
+      # (#635) One call gives ONE count: the TOTAL of its INSERT, UPDATE and
+      # DELETE statements (owner rule, as the Go driver). Only those have a
+      # count (>= 0). Before, it was the count of the last of them, so
+      # "insert 3; update 2; select 1" gave 2. With none, -1 stays.
+      if (!is.na(count) && count >= 0L) con$update_count <- max(con$update_count, 0L) + count
     }
     st$cols <- NULL; st$oids <- NULL; st$rows <- list()
   } else if (ch == "E") {
@@ -1090,10 +1094,13 @@ sw_query_multi <- function(con, sql) {
   invisible()
 }
 
-# Affected-row count from the last statement's command tag (-1 if none).
+# Affected-row count of the last call: the total of its INSERT, UPDATE and
+# DELETE counts (#635); -1 if none.
 sw_update_count <- function(con) con$update_count
 
-# DDL/DML helper: the affected-row count (0 when the tag carries none).
+# DDL/DML helper: the affected-row count (0 when the tag carries none). For a
+# text with several statements it is the total of the INSERT, UPDATE and DELETE
+# counts (#635).
 sw_execute <- function(con, sql) {
   sw_query(con, sql)
   max(con$update_count, 0L)
