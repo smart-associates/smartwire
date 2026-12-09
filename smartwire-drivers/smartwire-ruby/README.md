@@ -80,8 +80,11 @@ cancel inside a transaction leaves it failed when the server answers the
 cancel with an error. If the statement finished before the cancel arrived,
 the transaction stays open and the statement is part of it: call `ROLLBACK`
 after a timeout when you do not want it. Empty or blank SQL raises
-`SmartWire::Error` and sends nothing. `c.query` gives the result of the LAST
-statement that returns rows; `c.query_multi(sql)` gives one `Result` per
+`SmartWire::Error` and sends nothing. `c.query` gives the one row set of the
+text. When two or more statements return rows, `c.query` raises
+`SmartWire::Error` (#487): the server ran every statement, and
+`error.results` holds all the results. `c.do` gives the count of the last
+statement. `c.query_multi(sql)` gives one `Result` per
 statement, in order, each with `tag` and `update_count`. If a statement fails,
 the call raises its error, and `error.results` holds the results of the
 statements before it.

@@ -194,7 +194,7 @@ sw_connect <- function(host, database, user, password,
   # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples keep
   # the stored encoding — see decode paths) + ISO dates.
   sw_query(con, "set nz_encoding to 'utf8'")
-  sw_query(con, "set DateStyle to 'ISO'")
+  .sw_run(con, "set DateStyle to 'ISO'")  # (#488) past the user guard
   con$query_timeout <- query_timeout
   # (#263) R closes the socket of an unreachable connection in garbage
   # collection, also while a statement runs (for example after an interrupt).
@@ -468,7 +468,7 @@ sw_close <- function(con) {
 # Each statement that runs gets one tag 'C', so the tags tell which
 # statement the server answers. A NULL makes the driver miss a check, never
 # invent one.
-.sw_statement_keywords <- function(sql) {
+.sw_statement_keywords <- function(sql, starts = FALSE) {
   b <- .sw_utf8_bytes(sql)
   b[b >= as.raw(0x80) | b == as.raw(0)] <- as.raw(0x5F)  # one ASCII char per byte
   s <- rawToChar(b)
@@ -485,8 +485,10 @@ sw_close <- function(con) {
     if (is.na(kw) && to >= from) {
       t <- sub("^[ \t\r\n\f\v]+", "", substr(s, from, to))
       if (nzchar(t)) {
-        w <- regmatches(t, regexpr("^[A-Za-z_][A-Za-z0-9_]*", t))
-        kw <<- if (length(w)) toupper(w) else ""
+        # (#488) starts = TRUE gives the code text of the segment from its
+        # first word, for a check of more than one word.
+        w <- regmatches(t, regexpr(if (starts) "^[A-Za-z_].*" else "^[A-Za-z_][A-Za-z0-9_]*", t))
+        kw <<- if (length(w)) (if (starts) w else toupper(w)) else ""
       }
     }
   }
@@ -551,6 +553,7 @@ sw_transaction_status <- function(con) {
 # row count of any statement. Use sw_query_multi() for every result. When any
 # statement fails, the call fails with the first error.
 sw_query <- function(con, sql) {
+  .sw_refuse_datestyle(sql)
   rs <- .sw_run(con, sql)
   for (r in rev(rs)) if (!is.null(r$data)) return(r$data)
   invisible(NULL)
@@ -572,7 +575,30 @@ sw_query <- function(con, sql) {
 #     e$results
 #   })
 # The rules of sw_query() for empty SQL and failed transactions apply here too.
-sw_query_multi <- function(con, sql) .sw_run(con, sql)
+sw_query_multi <- function(con, sql) {
+  .sw_refuse_datestyle(sql)
+  .sw_run(con, sql)
+}
+
+# (#488) The driver sets DateStyle ISO at connect and parses ISO date text
+# only. After a SQL SET DATESTYLE the server sends dates in another form, and
+# the reads go wrong. So the user entry points refuse the statement before
+# the send. When the text cannot be split, any SET DATESTYLE text counts: the
+# check can only refuse too much, never too little.
+.SW_DATESTYLE_RE <- "^SET\\s+((SESSION|LOCAL)\\s+)?DATESTYLE\\b"
+.sw_sets_datestyle <- function(sql) {
+  if (!is.character(sql) || length(sql) != 1L || is.na(sql)) return(FALSE)
+  k <- .sw_statement_keywords(sql, starts = TRUE)
+  if (is.null(k))
+    return(grepl("\\bSET\\s+((SESSION|LOCAL)\\s+)?DATESTYLE\\b", sql, ignore.case = TRUE, perl = TRUE))
+  any(grepl(.SW_DATESTYLE_RE, k, ignore.case = TRUE, perl = TRUE))
+}
+.sw_refuse_datestyle <- function(sql)
+  if (.sw_sets_datestyle(sql))
+    stop(.sw_error(paste("SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP",
+                         "text in the ISO style only, and another DateStyle makes it",
+                         "decode dates wrongly (#488); format a date in SQL with",
+                         "TO_CHAR. Nothing was sent.")))
 
 # Every error of sw_query()/sw_query_multi() has this class. results = the
 # results of the statements before the failure; sqlstate = the SQLSTATE where
@@ -1148,11 +1174,22 @@ sw_query_params <- function(con, sql, params) {
   # a bare identifier on the server. NA (not NaN) is still NULL.
   if (is.numeric(v) && length(v) == 1 && (is.nan(v) || is.infinite(v)))
     stop("NaN and infinity have no SQL literal: ", format(v), call. = FALSE)
-  if (is.null(v) || (length(v) == 1 && is.na(v))) return("NULL")
+  if (is.null(v)) return("NULL")
+  # (#455) Bytes go as a hex literal. Before, a raw vector of 2 bytes made two
+  # values and R sent only the first one.
+  if (is.raw(v)) return(paste0("x'", paste(sprintf("%02x", as.integer(v)), collapse = ""), "'"))
+  # (#455) One parameter is one value. A vector or a list would be cut to its
+  # first item with a warning, and a wrong value would reach the server.
+  if (length(v) != 1L || is.list(v))
+    stop("a parameter must be one value or NULL; got ", class(v)[1], " of length ", length(v),
+         call. = FALSE)
+  if (is.na(v)) return("NULL")
   if (is.logical(v)) return(if (v) "true" else "false")
   # (#46) Give numbers a leading space so a leading '-' can never join a '-' in
   # the caller's template and form a '--' comment ("100-?" with -1).
-  if (is.numeric(v)) return(paste0(" ", format(v, scientific = FALSE)))
+  # (#455) format() keeps 7 digits only: 0.123456789012345 became 0.1234568.
+  # A double goes as the shortest text that reads back as the same double.
+  if (is.numeric(v)) return(paste0(" ", if (is.integer(v)) format(v) else .trim_float(v)))
   paste0("'", gsub("'", "''", as.character(v)), "'")
 }
 
@@ -1396,6 +1433,9 @@ sw_query_params <- function(con, sql, params) {
   if (!dir.exists(root))
     return(.ext_refuse(con, sprintf(
       "external-table containment: local_data_dir '%s' does not exist", root)))
+  # (#466) A relative name resolves against local_data_dir, not the working
+  # directory of R. All drivers use the same rule.
+  if (!grepl("^(/|[A-Za-z]:[/\\\\]|\\\\\\\\)", candidate)) candidate <- file.path(root, candidate)
   base <- basename(candidate)
   if (!nzchar(base) || base %in% c(".", ".."))
     return(.ext_refuse(con, sprintf(
@@ -1479,11 +1519,26 @@ sw_query_params <- function(con, sql, params) {
 # refusal does; the statement fails at ReadyForQuery.
 .open_ext_write <- function(con, target) {
   if (is.null(target)) return(file(nullfile(), "ab"))
-  tryCatch(.open_ext_file(con, target, "ab"), error = function(e) {
+  tryCatch(.ext_truncate(.open_ext_file(con, target, "ab"), target), error = function(e) {
     if (!grepl("^external-table path refused", conditionMessage(e))) stop(e)
     .ext_refuse(con, conditionMessage(e))
     file(nullfile(), "ab")
   })
+}
+
+# (#466, owner decision) An unload replaces the file: append made a repeated
+# export duplicate the rows. The truncate comes after the #51 checks, so a
+# refused file keeps its content. A FIFO cannot be truncated and is empty, so
+# a failure on an empty file is no loss; on a file with data it is an error.
+.ext_truncate <- function(fh, path) {
+  force(fh)  # a refusal of the open must raise here, not inside the tryCatch
+  ok <- tryCatch({ seek(fh, 0, rw = "write"); truncate(fh); TRUE },
+                 error = function(e) e)
+  if (!isTRUE(ok) && !identical(suppressWarnings(file.info(path)$size), 0)) {
+    try(close(fh), silent = TRUE)
+    stop("cannot empty the unload file '", path, "': ", conditionMessage(ok), call. = FALSE)
+  }
+  fh
 }
 
 .ext_unload_init <- function(con) {
@@ -1604,8 +1659,28 @@ sw_query_params <- function(con, sql, params) {
   # A refusal must NOT return early: the log stream is already in flight and
   # abandoning it mid-message desyncs the connection. Drain to the terminator
   # either way and write nothing.
-  log_to <- .checked_ext_path(con, file.path(dir, paste0(rawToChar(name), suffix)))
-  fh <- .open_ext_write(con, log_to)
+  log_path <- file.path(dir, paste0(rawToChar(name), suffix))
+  # (#524) With local_data_dir set, the server's log directory (/tmp by
+  # default) lies outside it. Containment would refuse it and fail a load that
+  # the server had already committed, so a retry would load the rows twice.
+  # Write the same base name INSIDE local_data_dir instead. A log file is a
+  # courtesy: when it cannot be written, skip it with a warning and never fail
+  # the load (the Go #333 rule).
+  if (!is.null(con$local_data_dir)) log_path <- file.path(con$local_data_dir, basename(log_path))
+  prev_refused <- con$ext_refused
+  log_to <- .checked_ext_path(con, log_path)
+  fh <- tryCatch(.open_ext_write(con, log_to), error = function(e) {
+    # An open that fails (a directory with that name, no rights): the log
+    # stream is in flight, so drain it into the null device below.
+    con$ext_refused <- prev_refused
+    .sw_warn("the server's log file '", log_path, "' was not written: ", conditionMessage(e))
+    file(nullfile(), "ab")
+  })
+  if (!identical(con$ext_refused, prev_refused)) {
+    why <- con$ext_refused
+    con$ext_refused <- prev_refused         # a log problem must not fail the load
+    .sw_warn("the server's log file '", log_path, "' was not written: ", why)
+  }
   repeat {
     n <- .unpack_i32(.sw_read(con, 4))
     if (n == 0) break                      # zero length = end of file stream
@@ -1735,7 +1810,10 @@ sw_query_params <- function(con, sql, params) {
       } else if (t == .SW$T_DOUBLE) {
         .trim_float(readBin(rec[(pos + 1):(pos + 8)], "double", 1, 8, endian = "little"))
       } else if (t == .SW$T_FLOAT) {
-        .trim_float(readBin(rec[(pos + 1):(pos + 4)], "double", 1, 4, endian = "little"))
+        # (#455) REAL is a 4-byte float: print the shortest text that reads
+        # back as the same float ("0.1"), not the widened double.
+        .trim_float(readBin(rec[(pos + 1):(pos + 4)], "double", 1, 4, endian = "little"),
+                    single = TRUE)
       } else if (t == .SW$T_BOOL) {
         if (as.integer(rec[pos + 1]) == 0) "false" else "true"
       } else if (t == .SW$T_CHAR) {
@@ -1752,8 +1830,10 @@ sw_query_params <- function(con, sql, params) {
                           .SW$T_JSONB, .SW$T_JSONPATH)) {
         len <- .le16(rec, pos) - 2L                  # UTF-8 on the wire
         s <- if (len > 0L) .r_utf8(rec[(pos + 3):(pos + 2 + len)]) else ""
-        if (t == .SW$T_NCHAR) {                      # pad in CHARS (size=bytes, 4/char)
-          want <- flen %/% 4L
+        if (t == .SW$T_NCHAR) {                      # pad in CHARS (size = n chars)
+          # (#455) Measured live on NPS 7.2 and 11.2: the size of NCHAR(n) is n
+          # characters, not 4 * n bytes. flen %/% 4 padded NCHAR(6) to 1.
+          want <- flen
           if (nchar(s) < want) s <- paste0(s, strrep(" ", want - nchar(s)))
         }
         s
@@ -1765,7 +1845,7 @@ sw_query_params <- function(con, sql, params) {
                             collapse = "") else ""
       } else if (t == .SW$T_DATE) {                  # int32 days since 2000-01-01
         ymd <- .j2date(.le32(rec, pos) + .date2j(2000, 1, 1))
-        sprintf("%04d-%02d-%02d", ymd[1], ymd[2], ymd[3])
+        .fmt_date(ymd)
       } else if (t == .SW$T_TIME) {
         .fmt_time_us(rec, pos)
       } else if (t == .SW$T_TIMESTAMP) {             # int64 µs since 2000-01-01
@@ -1773,15 +1853,10 @@ sw_query_params <- function(con, sql, params) {
         days <- floor(us / 86400e6)
         rem <- us - days * 86400e6
         ymd <- .j2date(days + .date2j(2000, 1, 1))
-        sprintf("%04d-%02d-%02d %s", ymd[1], ymd[2], ymd[3], .fmt_time(rem))
+        .fmt_date(ymd, .fmt_time(rem))
       } else if (t == .SW$T_INTERVAL) {              # int64 µs + int32 months
         us <- .le64_num(rec, pos); months <- .le32(rec, pos + 8L)
-        s <- ""
-        if (months != 0)
-          s <- sprintf("%d years %d mons ", months %/% 12, months %% 12)
-        days <- trunc(us / 86400e6); rem <- us - days * 86400e6
-        if (days != 0) s <- paste0(s, days, " days ")
-        paste0(s, .fmt_time(abs(rem)))
+        .fmt_interval(us, months)
       } else if (t == .SW$T_TIMETZ) {                # int64 µs + int32 zone secs
         us <- .le64_num(rec, pos); zone <- .le32(rec, pos + 8L)
         zh <- abs(zone) %/% 3600; zm <- (abs(zone) %% 3600) %/% 60
@@ -1870,9 +1945,47 @@ sw_query_params <- function(con, sql, params) {
   s
 }
 
-.trim_float <- function(v) {
-  s <- format(v, scientific = FALSE, trim = TRUE, digits = 15)
-  sub("\\.0$", "", s)
+# (#455) The shortest text that reads back as the same number: 17 digits at
+# most for a double, 9 for a single (REAL). digits = 15 lost the last digits of
+# 1.0000000000000002, and a plain format() printed 1.5e300 with 300 digits.
+# Plain notation between 1e-4 and 1e15, exponent form outside.
+.f32 <- function(x)
+  readBin(writeBin(x, raw(), size = 4L, endian = "little"), "numeric", size = 4L,
+          endian = "little")
+.trim_float <- function(v, single = FALSE) {
+  if (!is.finite(v)) return(format(v))
+  for (d in seq_len(if (single) 9L else 17L)) {
+    s <- sprintf(paste0("%.", d, "g"), v)
+    back <- as.numeric(s)
+    if (if (single) .f32(back) == v else back == v) break
+  }
+  if (grepl("e", s, fixed = TRUE) && abs(v) >= 1e-4 && abs(v) < 1e15)
+    s <- format(back, digits = d, scientific = FALSE, trim = TRUE)
+  s
+}
+
+# (#455) A date as the server prints it: a year before 1 is "0044-03-15 BC"
+# (the year in ymd is astronomical: 0 is 1 BC). A time of day goes before BC.
+.fmt_date <- function(ymd, time = NULL) {
+  bc <- ymd[1] <= 0
+  d <- sprintf("%04.0f-%02.0f-%02.0f", if (bc) 1 - ymd[1] else ymd[1], ymd[2], ymd[3])
+  paste0(d, if (!is.null(time)) paste0(" ", time), if (bc) " BC")
+}
+
+# (#455) An interval as NPS prints it: "-1 day -02:00:00", "1 year 2 mons".
+# Each part keeps its own sign; the time part was printed with abs() before.
+.fmt_interval <- function(us, months) {
+  parts <- character(0)
+  if (months != 0) {
+    y <- trunc(months / 12); m <- months - y * 12
+    if (y != 0) parts <- c(parts, sprintf("%.0f %s", y, if (abs(y) == 1) "year" else "years"))
+    if (m != 0) parts <- c(parts, sprintf("%.0f %s", m, if (abs(m) == 1) "mon" else "mons"))
+  }
+  days <- trunc(us / 86400e6); rem <- us - days * 86400e6
+  if (days != 0) parts <- c(parts, sprintf("%.0f %s", days, if (abs(days) == 1) "day" else "days"))
+  if (rem != 0 || !length(parts))
+    parts <- c(parts, paste0(if (rem < 0) "-", .fmt_time(abs(rem))))
+  paste(parts, collapse = " ")
 }
 
 .fmt_decimal <- function(digits_str, scale, neg) {

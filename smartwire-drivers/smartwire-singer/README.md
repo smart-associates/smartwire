@@ -54,6 +54,16 @@ IBM Netezza engineering. Part of our native-drivers programme.
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
 
+## Behaviour changes in 0.2.9 (#444)
+
+- The tap writes ISO 8601 dates and timestamps with astronomical years, and
+  writes NaN and Infinity as `null`. It filters rows by the incremental
+  bookmark.
+- The target checks each value against the schema type and refuses a number
+  with too many decimals.
+- A target run loads in one transaction. A failed load rolls back and reports
+  the error.
+
 ## Value and load rules
 
 Tap:

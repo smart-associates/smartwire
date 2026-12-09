@@ -100,8 +100,8 @@ hosts.each_with_index do |host, n|
     rs = c.query_multi('select 1 as a; select 2 as b')
     check(rs.map { |x| [x.columns.map(&:name), x.rows] } == [[['A'], [['1']]], [['B'], [['2']]]],
           "query_multi gives both results in order (#{rs.map(&:rows).inspect})")
-    r = c.query('select 1 as a; select 2 as b')
-    check(r.columns.map(&:name) == ['B'] && r.rows == [['2']], 'query gives the last row set (documented)')
+    k, e = outcome { c.query('select 1 as a; select 2 as b') }
+    check(k == :err && e.results&.map(&:rows) == [[['1']], [['2']]], 'query with two row sets raises with both results (#487)')
     rs = c.query_multi("insert into SW237_RB_T values (3,'c'); select count(*) from SW237_RB_T")
     check(rs.size == 2 && rs[0].update_count == 1 && rs[1].rows == [['2']],
           "query_multi: INSERT count 1, then the count 2 (#{rs.map(&:tag).inspect})")

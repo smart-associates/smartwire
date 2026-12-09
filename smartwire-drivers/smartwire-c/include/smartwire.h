@@ -531,6 +531,11 @@ int smartwire_col_oid(const smartwire_result *r, int col);
  * check the indexes against smartwire_nrows() and smartwire_ncols(). */
 const char *smartwire_value(const smartwire_result *r, int row, int col);
 
+/* (#532, additive) Byte length of the value, or -1 for SQL NULL or an index
+ * out of range. A BINARY or VARBINARY value can hold a NUL byte, and
+ * smartwire_value() then looks short: read the bytes with this length. */
+long long smartwire_value_len(const smartwire_result *r, int row, int col);
+
 void smartwire_result_free(smartwire_result *r);
 
 #ifdef __cplusplus
