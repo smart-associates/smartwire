@@ -349,7 +349,10 @@ The JDK supports them on Linux and macOS (Java 11 and later) and on Windows
 from Java 22. Where the JDK or the platform cannot set a value, keepalive
 stays on with the operating-system value for it (Windows: 2 hours idle). The
 driver then logs one WARNING that names the value. A Java runtime without
-the `jdk.net` module gives the same result.
+the `jdk.net` module gives the same result. On the Java module path, the jar is an automatic
+module and the module system does not resolve `jdk.net` for it (#599). Add
+`--add-modules jdk.net` to the `java` command to use the three values there.
+The WARNING names this cause.
 
 A connection that keepalive finds dead is a lost connection: the statement
 in flight fails with SQLSTATE 08006, and a COMMIT in flight reports that its
