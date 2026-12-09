@@ -27,7 +27,7 @@ import java.sql.*;
  *  10. a server stall in a later batch still times out (57014), and the server text stays in the message;
  *  11. the timeout is per batch read: many fast batches whose total wait exceeds it still read every row;
  *  12. Statement.cancel() between two batches sends the cancel; the next read throws 57014;
- *  13. an early close in auto-commit mode of one SELECT sends a cancel, then drains, with no error;
+ *  13. #828: an early close in auto-commit mode of one SELECT sends no cancel; it drains, with no error;
  *  14. an early close inside a transaction sends no cancel (a cancel would abort the transaction).
  */
 public class Stream816Test {
@@ -430,10 +430,15 @@ public class Stream816Test {
     }
 
     static void earlyCloseAutoCommitCancels() throws Exception {
+        // #828 (owner rule): an early close never cancels, also in auto-commit
+        // mode with one SELECT. It reads the rest of the answer and drops it.
         FakeWire f = new FakeWire().P().T("N");
-        for (int i = 0; i < 15; i++) f.D(String.valueOf(i));
-        f.E("Query was cancelled.").Z().select("X", "ok").Z();
+        for (int i = 0; i < 25; i++) f.D(String.valueOf(i));
+        f.C("SELECT").Z();
+        int end = f.size();
+        f.select("X", "ok").Z();
         WireConnection w = f.wire();
+        Counting in = count(w);
         try (CancelServer cs = new CancelServer()) {
             cs.attach(w);
             SmartWireConnection c = conn(w);
@@ -444,10 +449,12 @@ public class Stream816Test {
             SQLException err = null;
             try { rs.close(); check(!st.getMoreResults() && st.getUpdateCount() == -1, "no further result after the close"); }
             catch (SQLException e) { err = e; }
-            check(cs.seen.get() == 1 && err == null, "an early close in auto-commit mode sent a cancel (seen "
-                + cs.seen.get() + ") and gave no error (" + (err == null ? "none" : err.getMessage()) + ")");
+            Thread.sleep(200);
+            check(cs.seen.get() == 0 && err == null && in.n == end, "#828: an early close in auto-commit mode sends no cancel (seen "
+                + cs.seen.get() + "), reads the rest (" + in.n + " of " + end + ") and gives no error ("
+                + (err == null ? "none" : err.getMessage()) + ")");
             ResultSet r2 = st.executeQuery("select 'ok'");
-            check(r2.next() && "ok".equals(r2.getString(1)) && w.isOpen(), "the session works after the cancelled close");
+            check(r2.next() && "ok".equals(r2.getString(1)) && w.isOpen(), "the session works after the close");
             c.close();
         }
     }
