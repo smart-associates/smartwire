@@ -138,7 +138,9 @@ final class ResultSource {
             if (row == null) continue;
             // Only a plain table is writable; NPS refuses DML on a view.
             boolean table = "TABLE".equalsIgnoreCase(row[2]);
-            out[i] = new Col(p.table, row[3], row[4], "t".equalsIgnoreCase(row[1]), table);
+            // #765: ATTNOTNULL is a BOOLEAN column. Since #674 its text cell is
+            // "true"/"false", so a check for "t" only read every column as nullable.
+            out[i] = new Col(p.table, row[3], row[4], SmartWireDatabaseMetaData.isTrue(row[1]), table);
         }
         return out;
     }

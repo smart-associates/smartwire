@@ -42,9 +42,19 @@ except ImportError:  # pragma: no cover - dev-checkout convenience
     sys.path.insert(0, os.path.join(
         os.path.dirname(__file__), "..", "..",
         "smartwire-python-async"))
-    import smartwire_async
+    try:
+        import smartwire_async
+    except ImportError:
+        # #785: smartwire_async is not on PyPI, so pip cannot fetch it as a
+        # dependency. Name the package and the install command, and drop the
+        # chained traceback, which hides the fix.
+        raise ImportError(
+            "smartwire-arrow needs the smartwire_async package, which is not installed. "
+            "It is not on PyPI. Install it from the smartwire repository: "
+            "pip install /path/to/smartwire-drivers/smartwire-python-async"
+        ) from None
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 __all__ = ["to_arrow", "to_polars", "register_duckdb", "query_duckdb",
            "connect", "fetch_arrow"]
 
@@ -61,10 +71,21 @@ _OID_DATE, _OID_TIME = 1082, 1083
 _OID_TIMESTAMPS = (1114, 1184)
 _OID_CHAR, _OID_BPCHAR, _OID_VARCHAR = 18, 1042, 1043
 _OID_NCHAR, _OID_NVARCHAR, _OID_TEXT = 2522, 2530, 25
+# #808: BYTEINT (one signed byte) and the binary types. Measured on NPS 7.2
+# and 11.2: BYTEINT 2500; VARBINARY and BINARY 2568; a hex literal 2569;
+# ST_GEOMETRY 2552.
+_OID_BYTEINT = 2500
+_OID_BINARIES = (2568, 2569, 2552)
 
 
 def _arrow_type(oid: int) -> pa.DataType:
     """Map an NPS type OID to the Arrow type we materialise it as."""
+    # #808: without these two cases both types fell to string, and VARBINARY
+    # became the Python repr text "b'\\x00..'", which no one can decode.
+    if oid == _OID_BYTEINT:
+        return pa.int8()
+    if oid in _OID_BINARIES:
+        return pa.binary()
     if oid == _OID_INT2:
         return pa.int16()
     if oid == _OID_INT4:
@@ -150,8 +171,16 @@ def _parse(oid: int, v: Optional[str]) -> Any:
     so BC values survive; _to_table casts the ints to the Arrow type."""
     if v is None:
         return None
-    if oid in (_OID_INT2, _OID_INT4, _OID_INT8):
+    if oid in (_OID_BYTEINT, _OID_INT2, _OID_INT4, _OID_INT8):
         return int(v)
+    if oid in _OID_BINARIES:
+        # The table path gives bytes. The no-FROM path gives the text X'00FF'.
+        if isinstance(v, (bytes, bytearray)):
+            return bytes(v)
+        if len(v) >= 3 and v[:2] in ("X'", "x'") and v[-1] == "'":
+            return bytes.fromhex(v[2:-1])
+        # Wrong bytes must never look like data: fail and name the column.
+        raise ValueError("VARBINARY text is not X'..': %r" % (v[:40],))
     if oid in (_OID_FLOAT4, _OID_FLOAT8):
         return float(v)
     if oid == _OID_NUMERIC:
@@ -183,6 +212,11 @@ async def _fetch(host: str, database: str, user: str, password: str,
     try:
         res = (await conn.query_params(sql, params) if params
                else await conn.query(sql))
+        # #577: (name, oid, precision, scale), so NUMERIC(p,s) maps to
+        # decimal128(p,s). An older driver has no column_info: 2 items.
+        info = getattr(res, "column_info", None)
+        if info and len(info) == len(res.columns):
+            return [(c.name, c.type_oid, c.precision, c.scale) for c in info], res.rows
         return res.columns, res.rows
     finally:
         await conn.close()
@@ -192,8 +226,14 @@ def _to_table(columns, rows) -> pa.Table:
     """Build a typed pyarrow.Table from the driver's (columns, rows)."""
     arrays = []
     names = []
-    for c, (name, oid) in enumerate(columns):
+    for c, column in enumerate(columns):
+        name, oid = column[0], column[1]
         typ = _arrow_type(oid)
+        # #577: the declared NUMERIC(p,s), when the driver sent it.
+        exact = (oid == _OID_NUMERIC and len(column) >= 4 and column[2] is not None
+                 and column[3] is not None and 1 <= column[2] <= 38)
+        if exact:
+            typ = pa.decimal128(column[2], column[3])
         try:
             col = [_parse(oid, row[c]) for row in rows]
         except ValueError as e:
@@ -208,10 +248,14 @@ def _to_table(columns, rows) -> pa.Table:
             continue
         try:
             arrays.append(pa.array(col, type=typ))
-        except (pa.ArrowInvalid, pa.ArrowTypeError):
-            # Numeric scale/precision can vary per column; fall back to a
-            # string column rather than lose the query. (A future refinement
-            # is to derive decimal scale from atttypmod.)
+        except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
+            if exact:
+                # #577: the declared type holds every value; a failure here
+                # is a defect, never a silent string column.
+                raise ValueError("smartwire_arrow: column %r NUMERIC(%d,%d): %s"
+                                 % (name, column[2], column[3], e)) from e
+            # No declared size (a driver before #577): a value that does not
+            # fit decimal128(38,10) gives a string column, not a lost query.
             arrays.append(pa.array([None if v is None else str(v) for v in col],
                                    type=pa.string()))
         names.append(name)

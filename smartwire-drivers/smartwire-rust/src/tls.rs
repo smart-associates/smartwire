@@ -152,7 +152,7 @@ impl SslVerify {
             "none" => Ok(SslVerify::None),
             "ca" => Ok(SslVerify::Ca),
             "full" => Ok(SslVerify::Full),
-            other => Err(Error(format!(
+            other => Err(Error::new(format!(
                 "ssl_verify must be none, ca or full (got {other:?}). Use ca with \
                  ssl_root_cert for a self-signed appliance certificate; full also \
                  checks the hostname and cannot pass against a stock appliance \
@@ -209,7 +209,7 @@ impl SslStream {
                             -> Result<SslStream> {
         unsafe {
             let ctx = SSL_CTX_new(TLS_client_method());
-            if ctx.is_null() { return Err(Error("SSL_CTX_new failed".into())); }
+            if ctx.is_null() { return Err(Error::new("SSL_CTX_new failed")); }
             // (#179) Level 1 accepts the RSA-1024 key of a stock NPS 7.x
             // certificate. This governs PARAMETER STRENGTH, not whether we
             // verify; ssl_verify below decides that. The cipher list repeats
@@ -219,7 +219,7 @@ impl SslStream {
             // (#179) Never offer TLS 1.0 or 1.1: both appliances refuse them.
             if SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, std::ptr::null_mut()) != 1 {
                 SSL_CTX_free(ctx);
-                return Err(Error("could not set the TLS 1.2 minimum protocol version".into()));
+                return Err(Error::new("could not set the TLS 1.2 minimum protocol version"));
             }
             // Naming a certificate to trust and then not verifying against it is
             // never intended, so a root cert on its own implies Ca.
@@ -237,10 +237,10 @@ impl SslStream {
                 match root_cert {
                     Some(path) => {
                         let cpath = std::ffi::CString::new(path)
-                            .map_err(|_| Error("ssl_root_cert path contains a NUL byte".into()))?;
+                            .map_err(|_| Error::new("ssl_root_cert path contains a NUL byte"))?;
                         if SSL_CTX_load_verify_locations(ctx, cpath.as_ptr(), std::ptr::null()) != 1 {
                             SSL_CTX_free(ctx);
-                            return Err(Error(format!(
+                            return Err(Error::new(format!(
                                 "ssl_root_cert={path:?} could not be loaded as a PEM \
                                  certificate (check the path is readable and holds a \
                                  PEM-encoded X.509 certificate)")));
@@ -254,9 +254,9 @@ impl SslStream {
                     None => {
                         if SSL_CTX_set_default_verify_paths(ctx) != 1 {
                             SSL_CTX_free(ctx);
-                            return Err(Error(
+                            return Err(Error::new(
                                 "ssl_verify was requested with no ssl_root_cert and the \
-                                 system trust store could not be loaded".into()));
+                                 system trust store could not be loaded"));
                         }
                     }
                 }
@@ -277,7 +277,7 @@ impl SslStream {
                                 // skipping the hostname check (the C port
                                 // treats this as fatal for the same reason).
                                 SSL_CTX_free(ctx);
-                                return Err(Error(format!(
+                                return Err(Error::new(format!(
                                     "could not set the expected certificate hostname {:?}", host)));
                             }
                         }
@@ -285,14 +285,14 @@ impl SslStream {
                 }
             }
             let ssl = SSL_new(ctx);
-            if ssl.is_null() { SSL_CTX_free(ctx); return Err(Error("SSL_new failed".into())); }
+            if ssl.is_null() { SSL_CTX_free(ctx); return Err(Error::new("SSL_new failed")); }
             // SNI is harmless and helps any middlebox; ignore failure.
             if let Ok(chost) = std::ffi::CString::new(host) {
                 SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, chost.as_ptr() as *mut c_void);
             }
             if SSL_set_fd(ssl, fd) != 1 {
                 SSL_free(ssl); SSL_CTX_free(ctx);
-                return Err(Error("SSL_set_fd failed".into()));
+                return Err(Error::new("SSL_set_fd failed"));
             }
             // (#179) The error queue must hold only this handshake's reasons.
             ERR_clear_error();
@@ -324,14 +324,14 @@ impl SslStream {
                     format!("TLS handshake failed (SSL_get_error {code}; OpenSSL: {})", reasons.join("; "))
                 };
                 SSL_free(ssl); SSL_CTX_free(ctx);
-                return Err(Error(detail));
+                return Err(Error::new(detail));
             }
             // (#40) Defence in depth: in ca/full modes the peer must have
             // presented a certificate that verified. An anonymous handshake
             // sends none, and SSL_VERIFY_PEER does not reject that.
             if effective != SslVerify::None && !peer_verified(ssl) {
                 SSL_free(ssl); SSL_CTX_free(ctx);
-                return Err(Error(format!(
+                return Err(Error::new(format!(
                     "TLS peer {host} presented no verifiable certificate; refusing an \
                      unauthenticated session")));
             }
@@ -344,7 +344,7 @@ impl SslStream {
             if !info.forward_secret {
                 if require_fs {
                     SSL_free(ssl); SSL_CTX_free(ctx);
-                    return Err(Error(format!(
+                    return Err(Error::new(format!(
                         "TLS session without forward secrecy ({} {}) refused because \
                          require_forward_secrecy is set: a recorded session could be decrypted \
                          later with the server's RSA key. The connection is closed; no \
@@ -630,8 +630,8 @@ pub(crate) mod tests {
             for mode in [SslVerify::None, SslVerify::Ca] {
                 let root = if mode == SslVerify::Ca { Some(cert.as_str()) } else { None };
                 let e = tls_to(&a, &mode, root).err().expect("a session below TLS 1.2 must be refused");
-                assert!(e.0.contains("set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart"),
-                        "{args:?} {mode:?}: {}", e.0);
+                assert!(e.message().contains("set enable_tls_v12 = true in postgresql.conf (NPS 7.x) and restart"),
+                        "{args:?} {mode:?}: {}", e.message());
             }
         }
         let _ = std::fs::remove_dir_all(dir);
@@ -668,8 +668,8 @@ pub(crate) mod tests {
         let e = SslStream::connect_verified(fd, "localhost", Box::new(tcp), &SslVerify::None, None, false)
             .err().expect("a non-TLS reply must fail the handshake");
         h.join().unwrap();
-        assert!(!e.0.contains("enable_tls_v12"), "{}", e.0);
-        assert!(e.0.contains("non-TLS"), "{}", e.0);
+        assert!(!e.message().contains("enable_tls_v12"), "{}", e.message());
+        assert!(e.message().contains("non-TLS"), "{}", e.message());
     }
 
     /// (#214 review) The context itself carries the TLS 1.2 minimum. (On
@@ -763,10 +763,10 @@ pub(crate) mod tests {
                    ("TLSv1.2", "AES256-SHA256", false));
         assert!(st.fs_warned, "one warning for this connection");
         let e = tls_to_fs(&a, &SslVerify::None, None, true).err().expect("refused with the option");
-        assert!(e.0.contains("TLSv1.2") && e.0.contains("AES256-SHA256") && e.0.contains("forward secrecy"), "{}", e.0);
+        assert!(e.message().contains("TLSv1.2") && e.message().contains("AES256-SHA256") && e.message().contains("forward secrecy"), "{}", e.message());
         // a verified (pinned) session follows the same rule
         let e = tls_to_fs(&a, &SslVerify::Ca, Some(&cert), true).err().expect("refused in ca mode too");
-        assert!(e.0.contains("AES256-SHA256"), "{}", e.0);
+        assert!(e.message().contains("AES256-SHA256"), "{}", e.message());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -782,7 +782,7 @@ pub(crate) mod tests {
             a.extend(args);
             for require in [false, true] {
                 let st = tls_to_fs(&a, &SslVerify::None, None, require)
-                    .unwrap_or_else(|e| panic!("{args:?} require={require}: {}", e.0));
+                    .unwrap_or_else(|e| panic!("{args:?} require={require}: {}", e.message()));
                 assert_eq!(st.info.protocol, proto);
                 assert!(st.info.forward_secret, "{args:?}: {}", st.info.cipher);
                 assert!(!st.fs_warned, "{args:?}: no warning");

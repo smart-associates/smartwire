@@ -38,7 +38,7 @@ def main():
           "ordinary quote-doubling must still work")
     check(_literal(None) == "NULL", "None must render as NULL")
     # (#46) numbers render with a leading space: "100-?" with -1 cannot form "--"
-    check(_literal(-1) == " -1" and _literal(2.5) == " 2.5", "numbers need a leading space")
+    check(_literal(-1) == " -1" and _literal(2.5) == " CAST('2.5' AS DOUBLE PRECISION)", "numbers need a leading space")
     check("--" not in "100-" + _literal(-1), "100-? with -1 must not form --")
     try:
         _literal(float("nan"))

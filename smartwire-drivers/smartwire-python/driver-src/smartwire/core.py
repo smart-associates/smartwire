@@ -607,6 +607,26 @@ class CommitOutcomeUnknownError(OperationalError):
     sqlstate = "08007"
 
 
+class ClientFileError(OperationalError, ProgrammingError):
+    """#676: a client-side file of an external-table load or unload could
+    not be opened, read, written or closed (an OS error on this machine).
+    Before, a load raised ProgrammingError with sqlstate None and an
+    unload raised another class, so one handler could not catch both. It
+    is an OperationalError; it is also a ProgrammingError, so that code
+    that caught the old load error still catches it. sqlstate is 58P01
+    (undefined_file) for a missing file or directory and 58030 (io_error)
+    for every other OS error; sqlstate_source is "client". os_error is the
+    OSError. A local_data_dir refusal is not an OS error and stays a
+    ProgrammingError."""
+    sqlstate_source = "client"
+
+    def __init__(self, message, os_error):
+        super().__init__(message)
+        self.os_error = os_error
+        self.sqlstate = ("58P01" if isinstance(os_error, FileNotFoundError)
+                         else "58030")
+
+
 # Review NOTE1: errno values that come from a socket, not from a file.
 _SOCKET_ERRNOS = frozenset(
     getattr(errno, n) for n in (
@@ -1248,6 +1268,15 @@ class Cursor():
         # #408: an error of this cursor's result that came while the driver
         # read the rest for another statement. The next fetch raises it.
         self._stream_error = None
+        # #661: the error of a later statement k of a multi-statement text
+        # that came while the caller read an earlier, complete set. It
+        # belongs to statement k, not to the set the caller reads. It
+        # raises after the last complete set ends (see __next__, nextset).
+        self._deferred_error = None
+        self._deferred_armed = False
+        # #661: set by the reader when a statement failed after at least
+        # one complete set of the same execute().
+        self._sets_before_error = False
 
     @property
     def fetch_size(self):
@@ -1605,11 +1634,54 @@ class Cursor():
         self.clear()
         rowcounts = []
         for parameters in param_sets:
-            self.execute(operation, parameters)
+            try:
+                self.execute(operation, parameters)
+            except Exception as exc:
+                # #671: the sets before the failed one ran, and under
+                # autocommit they are committed. Before, rowcount was -1
+                # and the error said nothing of them, so a retry of the
+                # whole batch inserted duplicates. Now rowcount is the total
+                # of the sets that ran, and the error says which set failed
+                # and what happened to the sets before it.
+                done = -1 if -1 in rowcounts else sum(rowcounts)
+                self._row_count = done
+                if isinstance(exc, Error):
+                    self._executemany_error(exc, len(rowcounts), done)
+                raise
             rowcounts.append(self._row_count)
 
         self._row_count = -1 if -1 in rowcounts else sum(rowcounts)
         return self
+
+    def _executemany_error(self, exc, ran, rows):
+        """#671: add to exc the index of the failed parameter set
+        (executemany_failed_set, 1-based) and the row total of the sets
+        before it (executemany_rowcount), and say both in its text."""
+        exc.executemany_failed_set = ran + 1
+        exc.executemany_rowcount = rows
+        if ran == 0:
+            done = "no set ran before it"
+        else:
+            c = self._c
+            what = "%d rows" % rows if rows != -1 else "row count unknown"
+            if c is None or getattr(c, "_sock", None) is None:
+                state = ("the connection is closed; under autocommit they "
+                         "are committed, in a transaction they are rolled "
+                         "back")
+            elif getattr(c, "autocommit", False):
+                state = "they are committed (autocommit)"
+            elif getattr(c, "_tx_failed", False):
+                state = ("they are not committed: the error aborted the "
+                         "transaction, call rollback()")
+            else:
+                state = ("they are not committed: they are in the open "
+                         "transaction, call commit() or rollback()")
+            done = "sets 1 to %d ran (%s); %s" % (ran, what, state)
+        note = "executemany: parameter set %d failed; %s" % (ran + 1, done)
+        if exc.args and isinstance(exc.args[0], str):
+            exc.args = ("%s [%s]" % (exc.args[0], note),) + exc.args[1:]
+        else:
+            exc.args = exc.args + (note,)
 
     def fetchone(self):
         """Fetch the next row of a query result set.
@@ -1691,9 +1763,17 @@ class Cursor():
         # so that the sets after it are known.
         self._end_own_stream()
         if not self._pending_sets:
+            # #661: no complete set follows, so the deferred error of the
+            # failed statement is the answer: raise it here, once.
+            if self._deferred_error is not None:
+                exc, self._deferred_error = self._deferred_error, None
+                self._deferred_armed = False
+                self._cached_rows.clear()
+                raise exc
             return None
         self.ps, self._cached_rows, self._row_count = \
             self._pending_sets.popleft()
+        self._deferred_armed = False
         return True
 
     def close(self):
@@ -1746,6 +1826,18 @@ class Cursor():
             if self._stream_error is not None:
                 exc, self._stream_error = self._stream_error, None
                 raise exc
+            if self._deferred_error is not None and not self._pending_sets:
+                # #661: the last complete set has ended. The first empty
+                # fetch ends normally, so that fetchall() returns every row
+                # it read. The fetch after it raises the error of the
+                # failed statement. Before, the error raised inside the
+                # fetchall() of set 1 and the rows it had read were lost.
+                if self._deferred_armed:
+                    exc, self._deferred_error = self._deferred_error, None
+                    self._deferred_armed = False
+                    raise exc
+                self._deferred_armed = True
+                break
             # #408: the buffer is empty. When this cursor's result is still
             # open on the socket, read the next batch; an error that the
             # server sent after the rows raises here.
@@ -1755,6 +1847,15 @@ class Cursor():
                     break
             except (OSError, EOFError) as e:
                 raise _as_operational(e, self._c) from e
+            except DatabaseError as e:
+                # #661: a later statement failed after the set of this
+                # fetch was complete. The rows of the complete sets are
+                # now in the cursor; deliver them first.
+                if not self._sets_before_error:
+                    raise
+                self._sets_before_error = False
+                self._deferred_error = e
+                self._deferred_armed = False
         if self.ps is None:
             raise ProgrammingError("A query hasn't been issued.")
         elif len(self.ps['row_desc']) == 0:
@@ -1769,6 +1870,9 @@ class Cursor():
         self._cached_rows.clear()
         self._pending_sets = deque()
         self._stream_error = None
+        self._deferred_error = None
+        self._deferred_armed = False
+        self._sets_before_error = False
         self.notices.clear()
 
 
@@ -2148,6 +2252,11 @@ CONN_CANCELLED = 4
 EXTAB_SOCK_DATA = 1  # block of records
 EXTAB_SOCK_ERROR = 2  # error message
 _MAX_EXT_BLOCK = 16 << 20  # #83: load block size 1..16 MiB, as async #71
+# #739: the message types that the answer reader knows. Any other type
+# has a body of unknown length.
+_ANSWER_CODES = frozenset((b"C", b"Z", b"L", b"0", b"A", b"P", b"E", b"T",
+                           b"D", b"X", b"Y", b"u", b"U", b"l", b"x", b"e",
+                           b"N", b"I"))
 _MAX_EXT_NAME = 65536      # #123: external-table file name and log dir cap, as #95/#115
 EXTAB_SOCK_DONE = 3  # normal wrap-up
 EXTAB_SOCK_FLUSH = 4  # Flush the current buffer/data
@@ -2231,6 +2340,9 @@ class Connection():
     # built without __init__ (offline tests) has the unrestricted behaviour.
     _local_data_dir = None
     _extab_refused = None
+    # #739: the server sent an external-table parser abort ('x').
+    _extab_parser_abort = False
+    _extab_file_error = None
     # #342: the typed table results; connect(text_values=True) sets it.
     _text_values = False
     # #292: the local reason of a failed load and the guard of its answer.
@@ -2897,6 +3009,16 @@ class Connection():
             raise
     # The signature of _init, for inspect.signature(Connection.__init__).
     __init__.__wrapped__ = _init
+
+    @property
+    def session_id(self):
+        """The server session id of this connection: the backend pid that
+        the server sent at login, the value of _V_SESSION.PID (#258). None
+        when the server sent none. It stays readable after the connection
+        is lost or closed, so that a caller can ask smartwire.session_state()
+        whether the old session still runs. The cancel key is not exposed."""
+        key_data = self._backend_key_data
+        return None if key_data is None else key_data[0]
 
     def _apply_session_settings(self):
         """Run the active 'set' rows in rule_order (s.6). A failure closes
@@ -3633,7 +3755,17 @@ class Connection():
                 f = float(arg)
                 if not math.isfinite(f):
                     raise InterfaceError("parameter %r is not a finite number" % arg)
-                return ' ' + repr(f)
+                # #662: NPS reads a bare number as a NUMERIC constant first.
+                # A float with 17 digits and a large or small exponent
+                # (1.2345678901234567e+38, sys.float_info.max) has more than
+                # 38 digits in plain form, and NPS refused it with
+                # "make_const: numeric value out of range". The quoted text
+                # of the cast goes to the float8 input, which reads the
+                # shortest repr back bit for bit. The same rule as JDBC
+                # #268/#358: every float goes as the cast, so the type is
+                # always DOUBLE PRECISION. float() of a numpy.float32 is its
+                # exact double, which a REAL column stores unchanged.
+                return " CAST('" + repr(f) + "' AS DOUBLE PRECISION)"
             raise InterfaceError(
                 "unsupported parameter type %s: pass str, int, float, "
                 "Decimal, bool, bytes, a date or time type, timedelta, "
@@ -3810,7 +3942,17 @@ class Connection():
                 # #495: the type only; the text can carry values.
                 self.log.warning("the open result failed while the driver "
                                  "read its rest: %s", type(exc).__name__)
-                own._stream_error = None if discard else exc
+                if (getattr(own, "_sets_before_error", False)
+                        and isinstance(exc, DatabaseError)):
+                    # #661: a later statement failed after complete sets.
+                    # Keep the error also for nextset() of the own cursor:
+                    # before, nextset() dropped it and returned None. A new
+                    # execute() clears it.
+                    own._sets_before_error = False
+                    own._deferred_error = exc
+                    own._deferred_armed = False
+                else:
+                    own._stream_error = None if discard else exc
 
     def _abort_stream(self):
         """#408 with #188: close() with an open result. Cancel the query and
@@ -4191,6 +4333,8 @@ class Connection():
 
         self.error = None
         self._extab_refused = None
+        self._extab_parser_abort = False
+        self._extab_file_error = None
         # #292: the connection stays open after a failed load, so a reason
         # of an earlier call must never fail this statement.
         self._extab_load_error = None
@@ -4205,6 +4349,7 @@ class Connection():
         cursor._cached_rows = deque()
         cursor._pending_sets = deque()
         cursor._done_sets = []
+        cursor._sets_before_error = False
 
         # #343: the DEBUG log of the send must not show bound values (they
         # can be passwords, tokens or personal data). Prepare puts the values
@@ -4240,6 +4385,7 @@ class Connection():
 
         if self.status == CONN_EXECUTING:
             self._read(4)
+            self._check_idle_stream()
 
         buf = bytearray(b'P\xFF\xFF\xFF\xFF')
 
@@ -4368,13 +4514,24 @@ class Connection():
             server_text = _server_text(server) if server is not None \
                 else "no server error"
             self.error = None
-            raise ProgrammingError(
-                "external table load failed: %s%s; server: %s"
-                % (load_error, " (client path %r)" % where if where else "",
-                   server_text)) from load_error
+            text = ("external table load failed: %s%s; server: %s"
+                    % (load_error, " (client path %r)" % where if where
+                       else "", server_text))
+            if isinstance(load_error, OSError):
+                # #676: an OS error of the client file is a ClientFileError
+                # with a sqlstate, as the unload file errors are.
+                raise ClientFileError(text, load_error) from load_error
+            raise ProgrammingError(text) from load_error
 
         if self.error is not None:
             refused, self._extab_refused = self._extab_refused, None
+            file_error, self._extab_file_error = self._extab_file_error, None
+            if refused is not None and file_error is not None:
+                # #676: the refusal is a local file OS error (unload).
+                server_text = self.error.rstrip("\x00 \n")
+                self.error = None
+                raise ClientFileError("%s; server: %s"
+                                      % (refused, server_text), file_error)
             if refused is not None:
                 # #230: the server answers a refused load file with
                 # "Transaction rolled back by client". Without the client's
@@ -4400,8 +4557,23 @@ class Connection():
             # #337: the class and SQLSTATE come from error-rules.json.
             raise _server_error(self.error)
 
+        if self._extab_parser_abort:
+            # #739: the server aborted the external-table load ('x') and
+            # sent no error. Before, execute() returned as a success. JDBC
+            # raises for the same frames. The stream is at 'Z', so the
+            # connection stays usable.
+            self._extab_parser_abort = False
+            self._extab_refused = None
+            raise OperationalError("external table: the server aborted the "
+                                   "load (parser abort)")
+
         if self._extab_refused is not None:
             refused, self._extab_refused = self._extab_refused, None
+            file_error, self._extab_file_error = self._extab_file_error, None
+            if file_error is not None:
+                # #676: a local file OS error; the server statement ran.
+                self._client_refused = True
+                raise ClientFileError(refused, file_error)
             # The server statement succeeded; only the client refused the
             # file (#37). The transaction is intact (#154).
             self._client_refused = True
@@ -4446,6 +4618,9 @@ class Connection():
         if done:
             cursor.ps, cursor._cached_rows, cursor._row_count = done[0]
             cursor._pending_sets = deque(done[1:])
+            # #661: tell the cursor that the error of this answer belongs to
+            # a statement after complete sets, not to the set it reads.
+            cursor._sets_before_error = bool(failed)
             # #635: the owner rule is one row count for one execute(): the
             # total of the INSERT, UPDATE and DELETE statements. Only those
             # statements have a count (-1 is none). Before, rowcount was the
@@ -4482,6 +4657,11 @@ class Connection():
             response = self._read(1)
             self._pos_known = False
             self.log.debug("Backend response: %s", response)
+            if response not in _ANSWER_CODES:
+                # #739: an unknown type has a body of unknown length. Before,
+                # the reader skipped 4 bytes and read the body as message
+                # types: rows were lost and the call read as a success.
+                self._malformed_frame("unknown message type %r" % response)
             self._read(4)
 
             if response == COMMAND_COMPLETE:
@@ -4595,7 +4775,7 @@ class Connection():
                     self.log.warning("unload: cannot open the file %r: %s",
                                      fname, exc)
                     self._ext_refuse("unload: cannot open the file %r: %s"
-                                     % (fname, exc))
+                                     % (fname, exc), exc)
                     fh = _DiscardFile()
                     self._write(bytearray(i_pack(0)))
                     self._flush()
@@ -4615,7 +4795,12 @@ class Connection():
 
             if response == b"x":  # handle Ext Tbl parser abort
                 self._read(4)
-                self.log.warning("Error operation cancel")
+                self._pos_known = True
+                # #739: before, only a warning; execute() returned as a
+                # success. execute raises after 'Z'.
+                self.log.warning("external table: the server aborted the "
+                                 "load (parser abort)")
+                self._extab_parser_abort = True
 
             if response == b"e":
 
@@ -4721,6 +4906,39 @@ class Connection():
                 self._malformed_dbos("external table file name of %d bytes "
                                      "or more" % _MAX_EXT_NAME)
             name += b
+
+    def _malformed_frame(self, msg):
+        """#739: a frame that breaks the protocol leaves the read position
+        unknown. Close the connection and raise ConnectionClosedError, so
+        that no later call reads another query's answer."""
+        self._close_quietly()
+        raise ConnectionClosedError("malformed server message: " + msg)
+
+    def _check_idle_stream(self):
+        """#739: after 'Z' the server sends nothing until the next query.
+        Bytes that wait here (for example a second 'Z') would be read as
+        the start of the next answer, and every later call would get the
+        answer of the call before it. Look without a wait; data closes the
+        connection."""
+        import ssl
+        f, sock = self._sock, self._usock
+        if not isinstance(f, _ExactFile) or not isinstance(sock, socket.socket):
+            return  # a test double with no socket
+        old = sock.gettimeout()
+        try:
+            sock.settimeout(0)
+            try:
+                waiting = f.peek(1)
+            except (BlockingIOError, ssl.SSLWantReadError):
+                waiting = b""
+        finally:
+            try:
+                sock.settimeout(old)
+            except OSError:
+                pass
+        if waiting:
+            self._malformed_frame("%r after ReadyForQuery, before the next "
+                                  "query" % bytes(waiting[:1]))
 
     def _malformed_dbos(self, msg):
         """#72: a malformed DBOS descriptor or row leaves the stream in an
@@ -5155,7 +5373,7 @@ class Connection():
                 self._ext_refuse(
                     "unload: the file %r is incomplete: the close failed: "
                     "%s; the server finished the statement, but the driver "
-                    "could not write all rows" % (fname, e))
+                    "could not write all rows" % (fname, e), e)
 
         return
 
@@ -5165,7 +5383,7 @@ class Connection():
         and returns the sink for the rest of the data."""
         self._ext_refuse(
             "unload: cannot write the file %r: %s; the driver cancelled the "
-            "statement and the file is incomplete" % (fname, exc))
+            "statement and the file is incomplete" % (fname, exc), exc)
         try:
             fh.close()
         except Exception as close_exc:
@@ -5182,14 +5400,18 @@ class Connection():
                              "data and discards it", cancel_exc)
         return _DiscardFile()
 
-    def _ext_refuse(self, message):
+    def _ext_refuse(self, message, os_error=None):
         # Record a containment refusal (#37). It cannot be raised where it
         # happens: the external-table exchange is mid-conversation, and an
         # early raise leaves the connection out of phase. execute raises it
         # after the server sends ReadyForQuery. The first reason is kept.
+        # #676: os_error is the OSError of a local file; execute raises
+        # ClientFileError for it, ProgrammingError for a refusal.
         self.log.warning("%s", message)
         if self._extab_refused is None:
             self._extab_refused = message
+            self._extab_file_error = (os_error if isinstance(os_error, OSError)
+                                      else None)
 
     def _inside_root(self, resolved):
         root = os.path.realpath(self._local_data_dir)
@@ -5742,7 +5964,7 @@ class Connection():
                     what, fullpath, exc,
                     " and committed its rows (autocommit is on)"
                     if getattr(self, "autocommit", False) else
-                    " (commit or roll back the open transaction)"))
+                    " (commit or roll back the open transaction)"), exc)
 
         if self._local_data_dir:
             fh, fullpath = self._log_file(fullpath, cursor)
@@ -5871,16 +6093,36 @@ class Connection():
         bitmap = decimalToBinary(dec, bitmaplen * 8)
         bitmap.reverse()
 
+        # #739: every length comes from the server. A value length below 4
+        # or past the body, a body too short for its values, or bytes after
+        # the last value is a malformed row. Before, the reader returned
+        # cut, shifted or missing values as a success, or a raw
+        # struct.error. The connection closes: the server and the client
+        # no longer agree on the row layout.
+        end = len(data)
+        if end < bitmaplen:
+            self._malformed_frame("data row of %d bytes is shorter than its "
+                                  "null bitmap (%d)" % (end, bitmaplen))
         data_idx = bitmaplen
         row = []
         for i, func in enumerate(cursor.ps['input_funcs']):
             if bitmap[i] == 0:
                 row.append(None)
             else:
+                if data_idx + 4 > end:
+                    self._malformed_frame("data row ends before column %d"
+                                          % (i + 1))
                 vlen = i_unpack(data, data_idx)[0]
+                if vlen < 4 or data_idx + vlen > end:
+                    self._malformed_frame("column %d value length %d does "
+                                          "not fit the row (%d bytes left)"
+                                          % (i + 1, vlen, end - data_idx))
                 data_idx += 4
                 row.append(func(data, data_idx, vlen - 4))
                 data_idx += vlen - 4
+        if data_idx != end:
+            self._malformed_frame("data row has %d bytes after its last "
+                                  "column" % (end - data_idx))
 
         cursor._cached_rows.append(row)
 
@@ -6274,8 +6516,12 @@ def _typed_date(text):
     return date(int(text[:4]), int(text[5:7]), int(text[8:10]))
 
 
+# #676: the time part is optional. NPS sends a TIMESTAMP at midnight with
+# no FROM clause as a date text ('0001-01-01 BC', measured on 7.2 and
+# 11.2). Before, that text did not match, and a BC value came back as a str
+# instead of DataError.
 _TS_TEXT_RE = re.compile(
-    r"^(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,6}))?)?"
+    r"^(\d{4,})-(\d\d)-(\d\d)(?: (\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,6}))?)?)?"
     r"( BC)?$")
 
 
@@ -6292,7 +6538,8 @@ def _typed_timestamp(text):
                         "with text_values=True" % text)
     frac = (m.group(7) or "").ljust(6, "0")
     return Datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
-                    int(m.group(4)), int(m.group(5)), int(m.group(6) or 0),
+                    int(m.group(4) or 0), int(m.group(5) or 0),
+                    int(m.group(6) or 0),
                     int(frac or 0))
 
 
@@ -6348,13 +6595,15 @@ def _encode_sql(query):
     """#612: the UTF-8 bytes of a SQL text, or InterfaceError before any I/O.
 
     A lone surrogate ('\udcff', from os.fsdecode or surrogateescape) has no
-    UTF-8 form. The caller must call this before it reads or sends."""
+    UTF-8 form. The caller must call this before it reads or sends.
+    #671: the text says "this statement", not "nothing": in executemany()
+    the sets before this one were sent."""
     try:
         return query.encode('utf8')
     except UnicodeEncodeError as e:
         raise InterfaceError(
             "the SQL text or a parameter has a character that UTF-8 cannot "
-            "encode (%r at position %d); nothing was sent"
+            "encode (%r at position %d); this statement was not sent"
             % (e.object[e.start:e.end], e.start)) from None
 
 

@@ -34,7 +34,7 @@ fn run(host: &str) -> smartwire_rs::Result<()> {
                1234567890123456789.98765, true, '2026-07-22', '13:45:06', \
                '2026-07-22 13:45:06.5', 'ab', 'café €', '数据 €', NULL)")?;
     assert_eq(host, "insert count", &n.to_string(), "1")?;
-    let rows = c.query("SELECT * FROM rust_e2e_t")?.ok_or(smartwire_rs::Error("no rows".into()))?;
+    let rows = c.query("SELECT * FROM rust_e2e_t")?.ok_or(smartwire_rs::Error::new("no rows"))?;
     let r = &rows.rows[0];
     let want = ["7", "9000000000", "2.25", "1234.567", "1234567890123456789.98765",
                 "true", "2026-07-22", "13:45:06", "2026-07-22 13:45:06.5",
@@ -42,13 +42,13 @@ fn run(host: &str) -> smartwire_rs::Result<()> {
     for (i, w) in want.iter().enumerate() {
         assert_eq(host, &format!("col{}", i + 1), r[i].as_deref().unwrap_or("<null>"), w)?;
     }
-    if r[12].is_some() { return Err(smartwire_rs::Error("col13 expected NULL".into())); }
+    if r[12].is_some() { return Err(smartwire_rs::Error::new("col13 expected NULL")); }
 
     // -- injection-safe params --
     let rows = c.query_params(
         "SELECT ?::varchar(40) AS a, ?::int AS b",
         &[Value::Text("o'brien; DROP TABLE x--".into()), Value::Int(2026)],
-    )?.ok_or(smartwire_rs::Error("no param rows".into()))?;
+    )?.ok_or(smartwire_rs::Error::new("no param rows"))?;
     assert_eq(host, "param str", rows.rows[0][0].as_deref().unwrap(), "o'brien; DROP TABLE x--")?;
     assert_eq(host, "param int", rows.rows[0][1].as_deref().unwrap(), "2026")?;
 
@@ -75,7 +75,7 @@ fn run(host: &str) -> smartwire_rs::Result<()> {
 
 fn assert_eq(host: &str, what: &str, got: &str, want: &str) -> smartwire_rs::Result<()> {
     if got != want {
-        return Err(smartwire_rs::Error(format!("[{host}] {what}: want [{want}] got [{got}]")));
+        return Err(smartwire_rs::Error::new(format!("[{host}] {what}: want [{want}] got [{got}]")));
     }
     Ok(())
 }

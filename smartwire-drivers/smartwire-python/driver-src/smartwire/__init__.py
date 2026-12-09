@@ -11,13 +11,14 @@ from smartwire.core import (ArrayContentNotHomogenousError,
                        Interval, LogOptions, NotSupportedError,
                        OperationalError, PGEnum, QueryTimeoutError, PGJson, PGJsonb,
                        TransactionAbortedError, TransactionRolledBackError,
-                       CommitOutcomeUnknownError,
+                       CommitOutcomeUnknownError, ClientFileError,
                        PGText, PGTsvector, PGVarchar, ProgrammingError,
                        Time, TimeFromTicks, Timestamp, TimestampFromTicks,
                        Warning)
 
 from ._version import get_versions
 import logging as _logging
+import collections as _collections
 
 # #567: a library adds only a NullHandler and leaves levels and handlers to
 # the application (Python logging HOWTO, "Configuring Logging for a
@@ -58,7 +59,10 @@ del get_versions
 __author__ = "Mathieu Fenniak"
 
 
-def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
+# #750: the default port is the NPS port 5480. It was 5432 (the PostgreSQL
+# port), so a call or a SQLAlchemy URL without a port got "Connection
+# refused" on every appliance.
+def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
             password=None, ssl=None, securityLevel=0, timeout=None,
             application_name=None, max_prepared_statements=1000,
             datestyle='ISO', logLevel=-1, tcp_keepalive=True,
@@ -128,6 +132,90 @@ def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
                       tcp_keepalive_interval=tcp_keepalive_interval,
                       tcp_keepalive_count=tcp_keepalive_count,
                       text_values=text_values)
+
+
+# #258: the result of session_state().
+SESSION_RUNNING = "running"
+SESSION_GONE = "gone"
+SESSION_UNKNOWN = "unknown"
+
+SessionCheck = _collections.namedtuple(
+    "SessionCheck", ["state", "status", "command", "reason"])
+SessionCheck.__doc__ = """The result of session_state(). state is
+'running', 'gone' or 'unknown'. status and command come from the one
+_V_SESSION row when state is 'running' (status 'active' means a statement
+still runs), else None. reason says why when state is 'unknown'."""
+
+
+def session_state(session_id, **connect_options):
+    """Tell whether a server session still runs (#258).
+
+    Use it after a connection broke during a statement, for example after
+    CommitOutcomeUnknownError (08007). Pass the old connection's
+    `session_id` and the same options that you gave to connect() (the
+    driver keeps no password, so you pass them again). The function opens a
+    NEW connection, reads the one _V_SESSION row of that session id, closes
+    the connection and returns a SessionCheck:
+
+    - 'running': the row exists. A status of 'active' means that the
+      server still runs a statement of the old session.
+    - 'gone': no row, and the new connection can see its own row, so the
+      view is readable. The old session ended on the server.
+    - 'unknown': the helper could not tell. It could not connect, a query
+      failed, or the user cannot read its own session row.
+
+    It never raises for a server or network problem (the answer is
+    'unknown', and a WARNING is logged). It cannot prove that a COMMIT
+    landed. It reads one row by id (no scan of the view) and never stops
+    a session. The server may reuse a session id after a long time.
+    """
+    if isinstance(session_id, bool) or not isinstance(session_id, int):
+        raise ProgrammingError(
+            "session_id must be an integer, the session_id of the lost "
+            "connection (got %r)" % (session_id,))
+    log = _logging.getLogger("smartwire")
+    try:
+        conn = connect(**connect_options)
+    except Error as exc:
+        log.warning("session_state(%s): cannot connect: %s", session_id, exc)
+        return SessionCheck(SESSION_UNKNOWN, None, None,
+                            "cannot connect: %s" % (exc,))
+    try:
+        conn.autocommit = True
+        cur = conn.cursor()
+        # The ids are integers (checked here and by the server), so they go
+        # into the text and no value is bound.
+        cur.execute("select status, command from _v_session where pid = %d"
+                    % session_id)
+        row = cur.fetchone()
+        if row is not None:
+            return SessionCheck(SESSION_RUNNING, row[0], row[1], None)
+        # No row can also mean "this user may not see sessions". Read the
+        # own row of the new connection: if it is missing, the view is
+        # not readable, and "gone" would be a false answer.
+        own = conn.session_id
+        if own is None:
+            return SessionCheck(SESSION_UNKNOWN, None, None,
+                                "the server sent no session id at login")
+        cur.execute("select count(*) from _v_session where pid = %d" % own)
+        if cur.fetchone()[0] < 1:
+            log.warning("session_state(%s): the user cannot read its own "
+                        "_V_SESSION row", session_id)
+            return SessionCheck(SESSION_UNKNOWN, None, None,
+                                "the user cannot read its own _V_SESSION "
+                                "row, so a missing row proves nothing")
+        return SessionCheck(SESSION_GONE, None, None, None)
+    except Error as exc:
+        log.warning("session_state(%s): the check failed: %s",
+                    session_id, exc)
+        return SessionCheck(SESSION_UNKNOWN, None, None,
+                            "the check failed: %s" % (exc,))
+    finally:
+        try:
+            conn.close()
+        except Exception as exc:
+            log.warning("session_state(%s): close failed: %s",
+                        session_id, exc)
 
 
 apilevel = "2.0"
@@ -208,7 +296,9 @@ __all__ = [
     "Warning", "DataError", "DatabaseError", "connect", "InterfaceError",
     "ProgrammingError", "Error", "OperationalError", "IntegrityError",
     "InternalError", "NotSupportedError", "QueryTimeoutError",
-    "CommitOutcomeUnknownError", "TransactionAbortedError",
+    "CommitOutcomeUnknownError", "ClientFileError", "TransactionAbortedError",
+    "session_state", "SessionCheck", "SESSION_RUNNING", "SESSION_GONE",
+    "SESSION_UNKNOWN",
     "TransactionRolledBackError", "ArrayContentNotHomogenousError",
     "ArrayDimensionsNotConsistentError", "ArrayContentNotSupportedError",
     "Connection", "Cursor", "Binary", "Date", "DateFromTicks", "Time",

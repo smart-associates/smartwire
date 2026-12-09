@@ -10,6 +10,15 @@ Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) - with both exercised concurrently on a single
 event loop, because that is the point.
 
+## Install
+
+`smartwire_async` is not on PyPI. Install it from the folder of this driver.
+It has no dependencies.
+
+```bash
+pip install /path/to/smartwire-drivers/smartwire-python-async
+```
+
 ## Quick start
 
 ```python
@@ -216,3 +225,10 @@ NCHAR(n) is padded to n characters. A BC DATE or TIMESTAMP raises
 `SmartWireError` (sqlstate 22008), because Python dates cannot hold it; the
 connection stays usable. `connect(..., text_values=True)` gives every value
 as `str`, the form of 0.3.8 and older. This is a breaking change.
+
+## Column sizes (0.3.14, #577)
+
+`Result.column_info` holds one `Column` per result column: `name`,
+`type_oid`, `precision` and `scale` (NUMERIC), and `length` (CHAR, VARCHAR,
+NCHAR, NVARCHAR, VARBINARY). A size the server did not send is `None`.
+`Result.columns` keeps its `(name, type_oid)` pairs.

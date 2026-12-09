@@ -40,7 +40,8 @@ public class Meta404Test {
         DatabaseMetaData m = new SmartWireDatabaseMetaData(g.connection(), null);
         empty("getFunctions", m.getFunctions(null, null, "%"), "FUNCTION_NAME", 6);
         empty("getFunctionColumns", m.getFunctionColumns(null, null, "%", "%"), "COLUMN_NAME", 17);
-        empty("getClientInfoProperties", m.getClientInfoProperties(), "NAME", 4);
+        // #691: getClientInfoProperties lists ApplicationName now (ClientInfo691Test), so it is not empty.
+        empty("getColumnPrivileges", m.getColumnPrivileges(null, null, "T", "%"), "COLUMN_NAME", 8);
         empty("getBestRowIdentifier", m.getBestRowIdentifier(null, null, "T", DatabaseMetaData.bestRowSession, true), "COLUMN_NAME", 8);
         empty("getVersionColumns", m.getVersionColumns(null, null, "T"), "COLUMN_NAME", 8);
         // #423: getTablePrivileges reads the grants now (Privs423Test), so it is no longer empty.

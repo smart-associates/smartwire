@@ -35,6 +35,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdarg.h>
@@ -281,6 +282,61 @@ static int sw_poll_until(int fd, short ev, long long until)
     }
 }
 
+/* (#746) A write to a socket that the peer closed raises SIGPIPE, and the
+ * default action ends the host process. The library must return an error
+ * instead. Plain sockets send with MSG_NOSIGNAL (Linux, BSD). macOS has no
+ * MSG_NOSIGNAL, so every socket gets SO_NOSIGPIPE. OpenSSL writes with its
+ * own write() call, so on the other systems the TLS calls run with SIGPIPE
+ * blocked, and a SIGPIPE that the call raised is removed before the mask is
+ * restored. A SIGPIPE that was pending before the call stays pending. */
+#ifdef MSG_NOSIGNAL
+#define SW_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define SW_SEND_FLAGS 0
+#endif
+
+static void sw_nosigpipe_fd(int fd)
+{
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#else
+    (void)fd;
+#endif
+}
+
+#if !defined(SMARTWIRE_NO_TLS) && !defined(SO_NOSIGPIPE)
+typedef struct { sigset_t old; int was_pending; } sw_sigpipe_guard;
+
+static void sw_sigpipe_block(sw_sigpipe_guard *g)
+{
+    sigset_t s, p;
+    sigemptyset(&s); sigaddset(&s, SIGPIPE);
+    sigemptyset(&p);
+    g->was_pending = sigpending(&p) == 0 && sigismember(&p, SIGPIPE) == 1;
+    pthread_sigmask(SIG_BLOCK, &s, &g->old);
+}
+
+static void sw_sigpipe_unblock(sw_sigpipe_guard *g)
+{
+    if (!g->was_pending) {
+        sigset_t s, p;
+        sigemptyset(&s); sigaddset(&s, SIGPIPE);
+        sigemptyset(&p);
+        if (sigpending(&p) == 0 && sigismember(&p, SIGPIPE) == 1) {
+            struct timespec zero = {0, 0};
+            while (sigtimedwait(&s, NULL, &zero) < 0 && errno == EINTR) {}
+        }
+    }
+    pthread_sigmask(SIG_SETMASK, &g->old, NULL);
+}
+#define SW_SIGPIPE_BEGIN { sw_sigpipe_guard sw_sg; sw_sigpipe_block(&sw_sg);
+#define SW_SIGPIPE_END     sw_sigpipe_unblock(&sw_sg); }
+#else
+#define SW_SIGPIPE_BEGIN {
+#define SW_SIGPIPE_END   }
+#endif
+
 /* Send the 16-byte CancelRequest (int32 16, int32 80877102, pid, key) in
  * PLAINTEXT on a NEW socket, then read that socket to EOF: the server closes
  * it after it applied the cancel (libpq does the same). Only then may the
@@ -298,6 +354,7 @@ static int sw_cancel_request(const smartwire_conn *c, char *err, size_t errlen)
     long long until = sw_now_ms() + sw_cancel_io_ms;
     int fd = socket(c->peer.ss_family, SOCK_STREAM, 0);
     if (fd < 0) { snprintf(err, errlen, "cancel socket: %s", strerror(errno)); return -1; }
+    sw_nosigpipe_fd(fd);
     int fl = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     const char *step = "connect";
@@ -313,7 +370,7 @@ static int sw_cancel_request(const smartwire_conn *c, char *err, size_t errlen)
     put_i32(m, 16); put_i32(m + 4, 80877102); put_i32(m + 8, c->be_pid); put_i32(m + 12, c->be_key);
     step = "write";
     for (size_t off = 0; off < sizeof m; ) {
-        ssize_t w = write(fd, m + off, sizeof m - off);
+        ssize_t w = send(fd, m + off, sizeof m - off, SW_SEND_FLAGS);
         if (w > 0) { off += (size_t)w; continue; }
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && !sw_poll_until(fd, POLLOUT, until)) continue;
@@ -455,9 +512,12 @@ static int raw_write(smartwire_conn *c, const void *buf, size_t n)
 #ifndef SMARTWIRE_NO_TLS
     if (c->ssl) {
         while (n) {
-            int w = SSL_write(c->ssl, buf, (int)n);
+            int w, e;
+            SW_SIGPIPE_BEGIN
+            w = SSL_write(c->ssl, buf, (int)n);
+            e = w <= 0 ? SSL_get_error(c->ssl, w) : 0;
+            SW_SIGPIPE_END
             if (w <= 0) {
-                int e = SSL_get_error(c->ssl, w);
                 if (e == SSL_ERROR_WANT_WRITE && !sw_wait_io(c, POLLOUT)) continue;
                 if (e == SSL_ERROR_WANT_READ && !sw_wait_io(c, POLLIN)) continue;
                 if (!*c->err || (e != SSL_ERROR_WANT_WRITE && e != SSL_ERROR_WANT_READ))
@@ -470,7 +530,7 @@ static int raw_write(smartwire_conn *c, const void *buf, size_t n)
     }
 #endif
     while (n) {
-        ssize_t w = write(c->fd, buf, n);
+        ssize_t w = send(c->fd, buf, n, SW_SEND_FLAGS);
         if (w < 0) {
             if (errno == EINTR) continue;
             if ((errno == EAGAIN || errno == EWOULDBLOCK) && !sw_wait_io(c, POLLOUT)) continue;
@@ -2495,6 +2555,15 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             size_t off = bml;
             char **row = calloc(n ? (size_t)n : 1, sizeof(char *));
             if (!row) { free(body); nz_set_err(c, "out of memory"); goto fail; }
+            /* (#663) A VARBINARY value decodes to bytes, so it needs a byte
+             * length (it can hold a NUL). Allocate lens only for such rows. */
+            size_t *tlens = NULL;
+            for (int i = 0; i < n; i++)
+                if (res->oids[i] == 2568 || res->oids[i] == 2569) {
+                    tlens = calloc((size_t)n, sizeof(size_t));
+                    if (!tlens) { free(row); free(body); nz_set_err(c, "out of memory"); goto fail; }
+                    break;
+                }
             for (int i = 0; i < n; i++) {
                 int present = (bm[i / 8] >> (7 - i % 8)) & 1;
                 if (!present) continue;                 /* stays NULL = SQL NULL */
@@ -2505,7 +2574,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 int32_t incl = blen - off >= 4 ? be32(body + off) : -1;
                 if (incl < 4 || (size_t)(incl - 4) > blen - off - 4) {
                     for (int k = 0; k < i; k++) free(row[k]);
-                    free(row); free(body);
+                    free(row); free(tlens); free(body);
                     nz_set_err(c, "row value length %d out of range", incl);
                     goto fail;
                 }
@@ -2514,15 +2583,57 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 row[i] = malloc((size_t)incl - 3);
                 if (!row[i]) {
                     for (int k = 0; k < i; k++) free(row[k]);
-                    free(row); free(body); nz_set_err(c, "out of memory"); goto fail;
+                    free(row); free(tlens); free(body); nz_set_err(c, "out of memory"); goto fail;
                 }
                 memcpy(row[i], body + off, (size_t)incl - 4);
                 row[i][incl - 4] = 0;
                 off += (size_t)incl - 4;
+                size_t vlen = (size_t)incl - 4;
+                /* (#663) The text row path (a query with no FROM) must give
+                 * the value the table path gives for the same type. NPS sends
+                 * BOOLEAN as t/f and VARBINARY as the text X'00FF'. */
+                if (res->oids[i] == 16 && vlen == 1 && (row[i][0] == 't' || row[i][0] == 'f')) {
+                    const char *w = row[i][0] == 't' ? "true" : "false";
+                    char *nv = realloc(row[i], strlen(w) + 1);
+                    if (!nv) {
+                        for (int k = 0; k <= i; k++) free(row[k]);
+                        free(row); free(tlens); free(body); nz_set_err(c, "out of memory"); goto fail;
+                    }
+                    row[i] = nv; strcpy(row[i], w); vlen = strlen(w);
+                } else if (res->oids[i] == 2568 || res->oids[i] == 2569) {
+                    /* Wrong bytes must never look like data: a text that is
+                     * not X'<hex>' is a protocol error. */
+                    size_t hl = vlen >= 3 ? vlen - 3 : 0;
+                    int ok = vlen >= 3 && (row[i][0] == 'X' || row[i][0] == 'x') &&
+                             row[i][1] == '\'' && row[i][vlen - 1] == '\'' && hl % 2 == 0;
+                    for (size_t k = 0; ok && k < hl; k++) {
+                        char h = row[i][2 + k];
+                        ok = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+                    }
+                    if (!ok) {
+                        for (int k = 0; k <= i; k++) free(row[k]);
+                        free(row); free(tlens); free(body);
+                        nz_set_err(c, "protocol error: VARBINARY text value is not X'<hex>'");
+                        goto fail;
+                    }
+                    for (size_t k = 0; k < hl / 2; k++) {
+                        unsigned v = 0;
+                        for (int q = 0; q < 2; q++) {
+                            char h = row[i][2 + 2 * k + (size_t)q];
+                            v = v * 16 + (unsigned)(h <= '9' ? h - '0' : (h | 32) - 'a' + 10);
+                        }
+                        row[i][k] = (char)v;
+                    }
+                    vlen = hl / 2;
+                    row[i][vlen] = 0;
+                }
+                if (tlens) tlens[i] = vlen;
             }
-            if (result_add_row(res, row, NULL)) {
+            if (tlens)   /* a NULL cell has length -1 by value_len, not this array */
+                for (int i = 0; i < n; i++) if (!row[i]) tlens[i] = 0;
+            if (result_add_row(res, row, tlens)) {
                 for (int k = 0; k < n; k++) free(row[k]);
-                free(row); free(body); nz_set_err(c, "out of memory"); goto fail;
+                free(row); free(tlens); free(body); nz_set_err(c, "out of memory"); goto fail;
             }
             free(body);
         } else if (r == 'X') {                          /* dbos descriptor */
@@ -3843,7 +3954,13 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
                  !host ? "host" : !database ? "database" : "user");
         return NULL;
     }
-    if (port <= 0) port = 5480;
+    /* (#747) A port outside 1..65535 was passed to getaddrinfo as text: 70000
+     * became 4464, and zero or less became 5480 here. The login then went to
+     * another service. Refuse it before any I/O, and never pick a default. */
+    if (port < 1 || port > 65535) {
+        snprintf(errbuf, errlen, "port must be an integer from 1 to 65535 (got %d); nothing was sent", port);
+        return NULL;
+    }
     /* (#494) Refuse a level outside 0..3 before any I/O. -1 used to connect
      * in cleartext without an error (the caller lost encryption without
      * notice), and 4 or more reached the server, which answered with a byte
@@ -3887,6 +4004,26 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
      * do TLS. So ask for TLS like "prefer secured" (2). */
     if ((flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY) && security_level == 0)
         security_level = 2;
+    /* (#752) A certificate check (ssl_verify other than "none", or an
+     * ssl_root_cert) needs a TLS session. Level 1 never asks for TLS, so the
+     * two options contradict each other: refuse here, before any network
+     * I/O. Before, the server answered 'N' and the error blamed an on-path
+     * attacker. At level 0 ask for TLS like "prefer secured" (2), or the
+     * server answers 'N' even when it offers TLS. */
+    {
+        int cert_check = (ssl_verify && *ssl_verify && strcmp(ssl_verify, "none") != 0)
+                         || ssl_root_cert;
+        if (cert_check && security_level == 1) {
+            snprintf(errbuf, errlen, "ssl_verify or ssl_root_cert needs TLS, but "
+                     "security_level=1 allows only cleartext; use security_level 2 "
+                     "or 3, or remove the certificate setting (no connection was opened)");
+            return NULL;
+        }
+#ifndef SMARTWIRE_NO_TLS
+        if (cert_check && security_level == 0)
+            security_level = 2;
+#endif
+    }
 #ifdef SMARTWIRE_NO_TLS
     /* Accepted and ignored in the zero-dependency build: there is no TLS path
      * to verify, and the server-requires-TLS case already fails explicitly
@@ -3913,6 +4050,7 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     memcpy(&peer, ai->ai_addr, peerlen);
     freeaddrinfo(ai);
     int one = 1;
+    sw_nosigpipe_fd(fd);
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     /* (#257) Keepalive is on unless the caller turns it off. An idle link
      * that dies is found by the OS, and the next read fails instead of
@@ -4076,7 +4214,11 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
                 FAIL("could not set the expected certificate hostname \"%s\"", host);
         }
         SSL_set_fd(c->ssl, fd);
-        if (SSL_connect(c->ssl) != 1) {
+        int sslc;
+        SW_SIGPIPE_BEGIN
+        sslc = SSL_connect(c->ssl);
+        SW_SIGPIPE_END
+        if (sslc != 1) {
             long vr = SSL_get_verify_result(c->ssl);
             /* Only a REAL verify error is a certificate problem. A handshake
              * that failed for another reason (no shared cipher, protocol

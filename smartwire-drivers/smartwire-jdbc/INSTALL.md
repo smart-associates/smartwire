@@ -22,10 +22,15 @@ auto-configuration step.
 
 ## 3. Install
 
+The file names in the `installers/` folder of the repository start with the
+platform: `redhat_fedora-` for rpm, `ubuntu_debian-` for deb, `macos-` for pkg
+and `windows-` for msi. In the commands below, `<version>` is the version in
+the name of the file that you have. Run `ls installers/` to see it.
+
 ### RPM (RHEL/Rocky/AlmaLinux/Fedora)
 
 ```bash
-sudo rpm -i smartwire-jdbc-0.2.8.rpm
+sudo rpm -i redhat_fedora-smartwire-jdbc-<version>.rpm
 ```
 
 **Expected output**: no error lines; the command returns to a prompt with
@@ -35,32 +40,32 @@ exit code 0. Verify with:
 rpm -q smartwire-jdbc
 ```
 
-Expected: `smartwire-jdbc-0.1.0-<release>.<dist>.x86_64` (some build number
+Expected: `smartwire-jdbc-<version>-<release>.<dist>.x86_64` (some build number
 after the second hyphen — not literally `-1` on every release, see the
 packaging release checklist).
 
 ### DEB (Debian/Ubuntu)
 
 ```bash
-sudo dpkg -i smartwire-jdbc-0.2.8.deb
+sudo dpkg -i ubuntu_debian-smartwire-jdbc-<version>.deb
 ```
 
-**Expected output**: `Setting up smartwire-jdbc (0.1.0) ...` with no `Errors
+**Expected output**: `Setting up smartwire-jdbc (<version>) ...` with no `Errors
 were encountered` line. Verify with:
 
 ```bash
 dpkg -l smartwire-jdbc
 ```
 
-Expected: a line starting `ii  smartwire-jdbc  0.1.0`. The leading `ii` (not
+Expected: a line starting `ii  smartwire-jdbc  <version>`. The leading `ii` (not
 `iF` or `rc`) means fully installed and configured.
 
 ### MSI (Windows)
 
-Double-click `smartwire-jdbc-0.2.8.msi`, or silently:
+Double-click `windows-smartwire-jdbc-<version>.msi`, or silently:
 
 ```powershell
-msiexec /i smartwire-jdbc-0.2.8.msi /qn /norestart /l*v install.log
+msiexec /i windows-smartwire-jdbc-<version>.msi /qn /norestart /l*v install.log
 ```
 
 **Expected output** (silent install): the command returns immediately;
@@ -119,7 +124,7 @@ Connection c = DriverManager.getConnection(
     "jdbc:smartwire://your-appliance-host:5480/DEVELOPMENT?user=admin&password=yourpassword");
 
 try (Statement st = c.createStatement();
-     ResultSet rs = st.executeQuery("SELECT CURRENT_DB, CURRENT_USER")) {
+     ResultSet rs = st.executeQuery("SELECT CURRENT_CATALOG, CURRENT_USER")) {
     while (rs.next()) {
         System.out.println(rs.getString(1) + " / " + rs.getString(2));
     }

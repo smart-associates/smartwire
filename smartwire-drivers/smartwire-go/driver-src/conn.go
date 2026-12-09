@@ -580,8 +580,13 @@ type conn struct {
 	// #182: the cancel key came in the 'K' message. stmtRunning mirrors
 	// respOpen for the watchCancel goroutine (it must not read respOpen),
 	// so that a cancel request goes out only while a statement runs.
-	haveCancelKey   bool
-	stmtRunning     atomic.Bool
+	haveCancelKey bool
+	stmtRunning   atomic.Bool
+	// #741: sockDead is true after a read on the socket failed with EOF, a
+	// reset or a closed socket. No answer to 'Z' can arrive then, so Close
+	// must not cancel and drain: the drain only held the pool slot for
+	// cancelDrainTimeout.
+	sockDead        atomic.Bool
 	tlsCancelWarned atomic.Bool
 
 	// openRows: the rows that own the open response (GH #152 review).
@@ -1063,7 +1068,8 @@ func parseOpts(name string, o values) error {
 			o["additionalLogFile"] = v
 		}
 	}
-	err := elog.Initialize(o["logLevel"], o["logPath"], o["additionalLogFile"])
+	// #742: a DSN configures the process-wide logger once; see logger.go.
+	err := elog.configureFromDSN(o["logLevel"], o["logPath"], o["additionalLogFile"])
 	if err != nil {
 		return err
 	}
@@ -1274,9 +1280,11 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 	}
 	res = emptyRows
 	var total rowTotal
+	sets := 0
 	for {
 		typ, _, tag, err := cn.nextRespMsg()
 		if err != nil {
+			err = cn.batchFailure(err, sets, total.sum)
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return emptyRows, commandTag, err
 		}
@@ -1286,6 +1294,7 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 			if perr != nil {
 				return emptyRows, t, perr
 			}
+			sets++
 			res, commandTag = total.add(r, t), t
 		case 'Z':
 			if after != nil {
@@ -1295,6 +1304,43 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 		}
 	}
 }
+
+// batchFailure tells the caller of a multi-statement Exec what ran before the
+// failure (#716). The server stops at the failed statement, but database/sql
+// gets only the error, so a caller could not know that the earlier statements
+// ran, nor that they are committed in autocommit mode. The note names the
+// failed statement and says if the earlier ones are committed. A failure of
+// the first statement is left as it is: nothing ran.
+func (cn *conn) batchFailure(err error, sets int, rows int64) error {
+	if sets == 0 {
+		return err
+	}
+	state := "committed"
+	switch cn.txnStatus {
+	case txnStatusInFailedTransaction:
+		state = "not committed: the transaction is aborted, roll it back"
+	case txnStatusIdleInTransaction:
+		state = "not committed: the transaction is open"
+	}
+	return &BatchError{Err: err, SetsRun: sets, RowsRun: rows,
+		Note: fmt.Sprintf("statement %d failed; statements 1 to %d ran (%d rows changed), %s", sets+1, sets, rows, state)}
+}
+
+// BatchError is the error of a multi-statement Exec that failed after one or
+// more statements ran (#716). SetsRun is the count of statements that ran and
+// RowsRun the rows of their INSERT, UPDATE and DELETE statements. Err is the
+// server error; errors.Is and errors.As see through it.
+type BatchError struct {
+	Err     error
+	SetsRun int
+	RowsRun int64
+	Note    string
+}
+
+func (e *BatchError) Error() string {
+	return strings.TrimRight(e.Err.Error(), "\n") + " [" + e.Note + "]"
+}
+func (e *BatchError) Unwrap() error { return e.Err }
 
 /* This is for unloading data recvd via named pipe spawned by datawriter */
 func (cn *conn) receiveAndWriteDatatoExternal(filename string, file *os.File) error {
@@ -1836,7 +1882,9 @@ func (cn *conn) Close() (err error) {
 	// the socket under a running query restarts NPS 7.2, so cancel it and
 	// wait for its answer to 'Z' first; close at once only after the drain
 	// deadline.
-	if cn.stmtRunning.Load() && cn.haveCancelKey {
+	// #741: on a dead socket the statement cannot answer, and the server
+	// already lost the session, so skip the cancel and close at once.
+	if cn.stmtRunning.Load() && cn.haveCancelKey && !cn.sockDead.Load() {
 		if !cn.cancelAndDrain() {
 			elog.Fatalf(chopPath(funName()), "the running statement did not end within %v after the cancel; closing the connection", cancelDrainTimeout)
 		}
@@ -2234,6 +2282,7 @@ func (cn *conn) recvSingleByte() (t byte, err error) {
 			return data[0], nil
 		}
 		if err != nil {
+			cn.markDeadOnReadError(err)
 			elog.Fatalf(chopPath(funName()), "single byte read failed: %v", err)
 			return data[0], err
 		}
@@ -2256,6 +2305,7 @@ func (cn *conn) recv_n_bytes(n int) (r readBuf, err error) {
 		for totalRead < n {
 			nread, err := cn.c.Read(data[totalRead:]) // it reads max 1024bytes in one go. Which also has handhsake data. If large data read is getting processed this is very imp
 			if err != nil {
+				cn.markDeadOnReadError(err)
 				// #526: keep the cause (io.EOF, a reset) for the caller.
 				elog.Fatalln(chopPath(funName()), "Error reading n bytes : ", n, err)
 				return data, err
@@ -2980,7 +3030,9 @@ func EncodeTimeSpan(tm *timeStamp, fsec float64) (str string) {
 		/* fractional seconds? */
 		if fsec != 0 {
 			fsec += float64(tm.tm_sec)
-			str = str + fmt.Sprintf(":%09.6f", math.Abs(fsec))
+			// #673: the server drops trailing zeros of the fraction
+			// ("06.5", not "06.500000"); the table path gives the same text.
+			str = str + strings.TrimRight(fmt.Sprintf(":%09.6f", math.Abs(fsec)), "0")
 			is_nonzero = true
 
 			/* otherwise, integer seconds only? */
@@ -4511,7 +4563,14 @@ func nzInterpolate(query string, arg []driver.Value) (string, error) {
 			if math.IsNaN(f) || math.IsInf(f, 0) {
 				return "", fmt.Errorf("parameter value %v is not a finite number; NaN and infinity have no SQL literal", v)
 			}
-			return fmt.Sprintf(" %v", v), nil
+			// (#677) NPS reads a bare number as NUMERIC first. A double with 17
+			// digits and a large or small exponent (1.2345678901234567e+38,
+			// MaxFloat64, SmallestNonzeroNormal) then fails with "make_const:
+			// numeric value out of range". The cast sends the shortest
+			// round-trip text to the float8 input, which reads it back bit for
+			// bit. JDBC does the same (#268/#358). A float32 goes as its exact
+			// double value, which a REAL column stores unchanged.
+			return " CAST('" + strconv.FormatFloat(f, 'g', -1, 64) + "' AS DOUBLE PRECISION)", nil
 		case time.Time:
 			return "'" + v.Format("2006-01-02 15:04:05.999999-07") + "'", nil
 		case string:

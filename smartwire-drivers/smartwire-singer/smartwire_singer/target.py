@@ -35,7 +35,17 @@ except ImportError:  # dev-checkout convenience
     sys.path.insert(0, os.path.join(
         os.path.dirname(__file__), "..", "..",
         "smartwire-python-async"))
-    import smartwire_async
+    try:
+        import smartwire_async
+    except ImportError:
+        # #785: smartwire_async is not on PyPI, so pip cannot fetch it as a
+        # dependency. Name the package and the install command, and drop the
+        # chained traceback, which hides the fix.
+        raise ImportError(
+            "smartwire-singer needs the smartwire_async package, which is not installed. "
+            "It is not on PyPI. Install it from the smartwire repository: "
+            "pip install /path/to/smartwire-drivers/smartwire-python-async"
+        ) from None
 
 _DEFAULT_BATCH = 1000
 
@@ -72,6 +82,23 @@ def _types_of(prop: Dict[str, Any]) -> List[str]:
     return [t for t in types if t != "null"]
 
 
+def _declared_numeric(prop: Dict[str, Any]) -> Optional[str]:
+    """#577: "numeric(p,s)" from the x-precision and x-scale keys that
+    tap-smartwire and source-smartwire write for an NPS NUMERIC(p,s).
+    None when the schema has no valid pair: the column is then numeric(38,10)."""
+    p, s = prop.get("x-precision"), prop.get("x-scale")
+    if (isinstance(p, int) and isinstance(s, int) and not isinstance(p, bool)
+            and not isinstance(s, bool) and 1 <= p <= 38 and 0 <= s <= p):
+        return "numeric(%d,%d)" % (p, s)
+    return None
+
+
+def _numeric_scale(typ: str) -> Optional[int]:
+    """#577: the scale of a "numeric(p,s)" column type, else None."""
+    m = re.match(r"^numeric\((\d+),(\d+)\)$", typ)
+    return int(m.group(2)) if m else None
+
+
 def _sql_type(prop: Dict[str, Any], width: int = _MAX_NVARCHAR) -> str:
     """JSON-Schema property -> an NPS column type.
 
@@ -83,7 +110,7 @@ def _sql_type(prop: Dict[str, Any], width: int = _MAX_NVARCHAR) -> str:
     if "integer" in types and "number" not in types and "string" not in types:
         return "bigint"
     if "number" in types or "integer" in types:
-        return _NUM_TYPE
+        return _declared_numeric(prop) or _NUM_TYPE
     if "boolean" in types and len(types) == 1:
         return "boolean"
     if fmt == "date":
@@ -141,13 +168,14 @@ def _bind(col: str, typ: str, v: Any) -> Any:
     silence and never puts a long value into the error text."""
     if v is None:
         return None
-    if typ == _NUM_TYPE and not isinstance(v, bool):
+    scale = _numeric_scale(typ)          # #577: the column's own scale
+    if scale is not None and not isinstance(v, bool):
         d = _decimal.Decimal(str(v))
-        ctx = _decimal.Context(prec=100)   # NUMERIC(38,10) needs 38 digits
+        ctx = _decimal.Context(prec=100)   # NUMERIC(38,x) needs 38 digits
         if d.is_finite() and d != d.quantize(
-                _decimal.Decimal(1).scaleb(-_NUM_SCALE), context=ctx):
+                _decimal.Decimal(1).scaleb(-scale), context=ctx):
             raise ValueError(f"column {col}: value {str(v)[:40]} needs more than "
-                             f"{_NUM_SCALE} decimal places of {_NUM_TYPE}")
+                             f"{scale} decimal places of {typ}")
         return d
     if typ == "timestamp" and isinstance(v, str):
         return _nps_timestamp(v)

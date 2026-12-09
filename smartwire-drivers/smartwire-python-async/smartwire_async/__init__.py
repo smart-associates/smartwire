@@ -79,8 +79,8 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.15"
-__all__ = ["connect", "Connection", "Result", "SmartWireError"]
+__version__ = "0.3.23"
+__all__ = ["connect", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
 
@@ -197,6 +197,41 @@ _COMMIT_UNKNOWN = ("the connection was lost during COMMIT ({}): the commit outco
 
 
 @dataclass
+class Column:
+    """#577: one result column with its declared size. precision and scale
+    are set for NUMERIC; length (characters, or bytes for VARBINARY) for
+    CHAR, VARCHAR, NCHAR, NVARCHAR and VARBINARY. None means the server
+    sent no size, never zero."""
+    name: str
+    type_oid: int
+    precision: Optional[int] = None
+    scale: Optional[int] = None
+    length: Optional[int] = None
+
+
+# #577: OIDs whose atttypmod is a length (measured on NPS 7.2 and 11.2).
+_LENGTH_OIDS = {1042, 1043, 2522, 2530, 2568}
+
+
+def _column_info(name: str, oid: int, typmod: int, varlena64: bool) -> Column:
+    """#577: decode atttypmod. NPS adds a header to it: 12 on NPS 7.2 and
+    16 when the session uses 64-bit varlena (NPS 11.2, CP_VERSION 5), as
+    measured: VARCHAR(7) is 19 and 23, NUMERIC(5,2) is (5 << 16) + 14 and
+    + 18. A value below the header gives None, never a guess."""
+    off = 16 if varlena64 else 12
+    col = Column(name, oid)
+    if oid == 1700 and typmod >= off:
+        col.precision = typmod >> 16
+        scale = (typmod & 0xFFFF) - off
+        col.scale = scale if 0 <= scale <= col.precision else None
+        if col.scale is None:
+            col.precision = None
+    elif oid in _LENGTH_OIDS and typmod >= off:
+        col.length = typmod - off
+    return col
+
+
+@dataclass
 class Result:
     """A decoded result set. `columns` is [(name, type_oid)]; `rows` holds
     lists of typed values (#453): int (BYTEINT to BIGINT), float (REAL, DOUBLE),
@@ -214,6 +249,9 @@ class Result:
     update_count: int = -1
     command_tag: str = ""
     notices: List[str] = field(default_factory=list)
+    # #577: the columns with precision, scale and length, in column order.
+    # `columns` keeps its (name, type_oid) pairs for old callers.
+    column_info: List[Column] = field(default_factory=list)
 
 
 class _Dbos:
@@ -320,7 +358,7 @@ class _Dbos:
             # a double gave '1.100000023841858'. The server prints 6
             # significant digits ('1.1', '123457', '1e+30').
             f = struct.unpack_from("<f", rec, p)[0]
-            return f"{f:.6g}" if math.isfinite(f) else repr(f)
+            return _real_text(f)
         if t == _T_BOOL:
             return "true" if rec[p] else "false"
         if t == _T_CHAR:                       # fixed width, LATIN9
@@ -423,6 +461,33 @@ def _add_notices(keep: List[str], new: List[str]) -> None:
     total = sum(len(t) for t in keep)
     while total > _MAX_NOTICE_CHARS:
         total -= len(keep.pop(0))
+
+
+def _real_text(f: float) -> str:
+    """Shortest text that reads back to the same float32 (issue #788).
+
+    The #475 fix used 6 significant digits. That changed the value:
+    16777216 read as 16777200. A float32 needs up to 9 digits, so try 1 to 9
+    and keep the first text that round-trips to the same float32.
+    """
+    if not math.isfinite(f):
+        return repr(f)
+    for digits in range(1, 10):
+        t = f"{f:.{digits}g}"
+        try:
+            back = struct.unpack("<f", struct.pack("<f", float(t)))[0]
+        except OverflowError:
+            continue  # a short text can round above the float32 maximum
+        if back == f:
+            return t
+    return f"{f:.9g}"
+
+
+def _real_value(s: str) -> float:
+    """Typed REAL: the float32 value as a double, as the sync driver gives it.
+    The text is shortest-form ('123456.79'); float() alone would give a
+    different double than the stored float32 (issue #788)."""
+    return struct.unpack("<f", struct.pack("<f", float(s)))[0]
 
 
 def _trim_float(s: str) -> str:
@@ -531,7 +596,7 @@ def _typed_timestamp(text: str) -> Any:
 # prints its own text first, so both maps read text.
 _TYPED_DBOS = {
     _T_INT1: int, _T_INT2: int, _T_INT: int, _T_INT8: int,
-    _T_DOUBLE: float, _T_FLOAT: float, _T_BOOL: lambda s: s == "true",
+    _T_DOUBLE: float, _T_FLOAT: _real_value, _T_BOOL: lambda s: s == "true",
     _T_NUMERIC: Decimal, _T_DATE: _typed_date, _T_TIME: _typed_time,
     _T_TIMESTAMP: _typed_timestamp,
 }
@@ -542,6 +607,24 @@ _TYPED_OID = {
     16: lambda s: s == "t", 1700: Decimal, 1082: _typed_date,
     1083: _typed_time, 1114: _typed_timestamp, 1184: _typed_timestamp,
 }
+
+
+# #672: on the 'D' row path (a query with no FROM) NPS sends VARBINARY,
+# ST_GEOMETRY and a hex literal as the text X'00FF'. The table path gives
+# bytes (#449), so this path decodes too, also with text_values=True: the
+# table path gives bytes there as well. As sync #490.
+_BINARY_TEXT_OIDS = {2568, 2569, 2552}
+
+
+def _binary_text(text: str) -> bytes:
+    """#672: the bytes of the server text X'hex'. Another form raises: wrong
+    bytes must never look like data."""
+    if len(text) < 3 or text[:2] not in ("X'", "x'") or text[-1] != "'":
+        raise _TypedValueError(f"VARBINARY text is not X'..': {text[:40]!r}")
+    try:
+        return bytes.fromhex(text[2:-1])
+    except ValueError:
+        raise _TypedValueError(f"VARBINARY text is not X'..': {text[:40]!r}") from None
 
 
 def _typed_text(oid: int, text: str) -> Any:
@@ -600,6 +683,8 @@ class Connection:
         self._dbos: Optional[_Dbos] = None
         # #453: True gives every value as str (the form of 0.3.8 and older).
         self._text_values = False
+        # #577: the session uses 64-bit varlena (set by the handshake).
+        self._varlena64 = False
         # (#29) A load whose client file cannot be read: the ERROR frame is
         # sent, then query() reads the server's answer and raises this. The
         # server ends the session, so _closed fails every later call at once.
@@ -672,7 +757,19 @@ class Connection:
     async def _send(self, payload: bytes) -> None:
         # wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes
         self._w.write(struct.pack(">i", len(payload) + 4) + payload)
-        await self._w.drain()
+        await self._drain()
+
+    async def _drain(self) -> None:
+        """Flush the written bytes. Every send on the session socket must
+        use this, never self._w.drain() directly."""
+        try:
+            await self._w.drain()
+        except ConnectionError as e:
+            # #744: the server or the network reset the link before or during
+            # the send (an appliance restart, a firewall). The client closed
+            # nothing. Same handling as a reset during a read.
+            self._abandon(peer_closed=True)
+            raise SmartWireError(f"connection lost while sending: {e}") from e
 
     async def _read_n(self, n: int) -> bytes:
         try:
@@ -682,6 +779,13 @@ class Connection:
             # cause, so the log does not blame the client for the close.
             self._abandon(peer_closed=True)    # #156: the server is gone; fail later calls at once
             raise SmartWireError("connection closed mid-message") from e
+        except ConnectionError as e:
+            # #744: a TCP reset (an appliance restart, a firewall) is also a
+            # close by the server or the network, not by the client. Raise
+            # the driver's error class, so that the caller's SmartWireError
+            # handler catches it, and log the real cause.
+            self._abandon(peer_closed=True)
+            raise SmartWireError(f"connection lost mid-message: {e}") from e
 
     async def _read_byte(self) -> int:
         return (await self._read_n(1))[0]
@@ -817,7 +921,7 @@ class Connection:
 
     async def _write_lp(self, payload: bytes) -> None:
         self._w.write(struct.pack(">i", len(payload)) + payload)
-        await self._w.drain()
+        await self._drain()
 
     async def _read_lp(self) -> bytes:
         n = await self._read_i32()
@@ -1218,8 +1322,15 @@ class Connection:
         self._ext_load_error = None
         self._ext_refused = None
         await self._stop_load_guard()
+        # #739: after 'Z' the server sends nothing until the next query.
+        # Bytes that wait here (for example a second 'Z') would be read as
+        # the start of this answer, and every later call would get the
+        # answer of the call before it.
+        if getattr(self._r, "_buffer", None):
+            await self._malformed(f"{bytes(self._r._buffer[:1])!r} after "
+                                  "ReadyForQuery, before the next query")
         self._w.write(b"P\xff\xff\xff\xff" + sql.encode() + b"\0")
-        await self._w.drain()
+        await self._drain()
 
         # #156: multi-statement SQL sends T/D/C for each statement before one
         # 'Z'. A CommandComplete 'C' ends one statement: it closes the
@@ -1300,28 +1411,50 @@ class Connection:
                         z = body.index(0, p)
                         name = body[p:z].decode()
                         p = z + 1
-                        oid = struct.unpack(">i", body[p:p + 4])[0]
+                        oid, typmod = struct.unpack(">i2xi", body[p:p + 10])
                         p += 4 + 2 + 4 + 1   # oid, typlen, atttypmod, format
                         res.columns.append((name, oid))
+                        # #577: keep the declared size (it was skipped).
+                        res.column_info.append(_column_info(name, oid, typmod, self._varlena64))
                 elif ch == "D":        # PG-style row: bitmap + len-prefixed values
                     body = await self._read_body()
                     n = len(res.columns)
                     bm = body[:(n + 7) // 8]
                     p = len(bm)
+                    end = len(body)
+                    # #739: every length comes from the server. A short
+                    # bitmap, a value length below 4 or past the body, or
+                    # bytes after the last value is a malformed row. Before,
+                    # cut or shifted values read as a success, or a raw
+                    # struct.error was raised.
+                    if p < (n + 7) // 8:
+                        await self._malformed("data row shorter than its null bitmap")
                     row: List[Optional[str]] = [None] * n
                     for i in range(n):
                         if not (bm[i // 8] >> (7 - i % 8)) & 1:
                             continue
+                        if p + 4 > end:
+                            await self._malformed(f"data row ends before column {i + 1}")
                         incl = struct.unpack(">i", body[p:p + 4])[0]
+                        if incl < 4 or p + incl > end:
+                            await self._malformed(f"column {i + 1} value length {incl} does "
+                                                  f"not fit the row ({end - p} bytes left)")
                         p += 4
                         # on our UTF-8 session every 'D' value is UTF-8
                         row[i] = body[p:p + incl - 4].decode()
                         p += incl - 4
-                        if not self._text_values:
+                        if res.columns[i][1] in _BINARY_TEXT_OIDS:
+                            try:
+                                row[i] = _binary_text(row[i])
+                            except _TypedValueError as exc:
+                                type_error = type_error or str(exc)
+                        elif not self._text_values:
                             try:
                                 row[i] = _typed_text(res.columns[i][1], row[i])
                             except _TypedValueError as exc:
                                 type_error = type_error or str(exc)
+                    if p != end:
+                        await self._malformed(f"data row has {end - p} bytes after its last column")
                     res.rows.append(row)
                 elif ch == "X":        # dbos tuple descriptor (real tables)
                     self._dbos = _Dbos(await self._read_body(), self._text_values)
@@ -1550,13 +1683,51 @@ class Connection:
         the count of its last statement."""
         # #635: execute() used query(), which raises for a text with more
         # than one statement. The owner rule is one total for one execute.
-        results = await self.query_all(sql)
-        dml = [r.update_count for r in results
-               if r.command_tag.split(" ", 1)[0] in ("INSERT", "UPDATE", "DELETE")
-               and r.update_count >= 0]
+        # #716: the state before the text decides what "committed" may mean.
+        was_in_tx = self._in_tx
+        try:
+            results = await self.query_all(sql)
+        except SmartWireError as e:
+            self._explain_batch_failure(e, sql, was_in_tx)
+            raise
+        dml = _dml_counts(results)
         if dml:
             return sum(dml)
         return max(results[-1].update_count, 0) if results else 0
+
+    def _explain_batch_failure(self, e: "SmartWireError", sql: str, was_in_tx: bool) -> None:
+        """#716: add to the error of a failed multi-statement text which
+        statement failed, how many ran (and their rows), and the commit state.
+        Before, the error was the bare server text: the caller could not tell
+        that statements 1..k-1 had run, and whether they were committed.
+
+        The commit state is a safety claim, so the text says "committed" ONLY
+        when the session was in autocommit before and is still after the text,
+        and the error is a normal statement error. It says "NOT committed" only
+        when a transaction was open before and is still open (or aborted). Any
+        other case keeps the plain error: a 40000, 25P02 or 08007 error, a
+        closed connection, text with COMMIT, ROLLBACK, ABORT, END or BEGIN, text
+        that cannot be split, and a failure of statement 1."""
+        if e.sqlstate is not None or self._closed or not e.results:
+            return
+        count = _statement_count(sql)
+        ran = len(e.results)
+        if count == 0 or ran >= count or _has_tx_control(sql):
+            return
+        if not was_in_tx and not self._in_tx:
+            fate = " and are committed"
+        elif was_in_tx and self._in_tx:
+            fate = (" and are NOT committed: the transaction is aborted, call rollback()"
+                    if self._tx_failed else
+                    " and are NOT committed: they are in the open transaction")
+        else:
+            return
+        rows = sum(_dml_counts(e.results))
+        before = "statement 1" if ran == 1 else f"statements 1-{ran}"
+        e.failed_statement = ran + 1
+        e.execute_rowcount = rows
+        e.args = (f"{e.args[0] if e.args else ''} [statement {ran + 1} failed; {before} ran"
+                  f" ({rows} row{'' if rows == 1 else 's'}){fate}]",)
 
     async def query_params(self, sql: str, params: Sequence) -> Result:
         """Injection-safe '?' binding by client-side interpolation (NPS's
@@ -1863,7 +2034,7 @@ class Connection:
         target = self._checked_ext_path(path)
         f = self._open_ext_append(target)
         self._w.write(b"\0\0\0\0")                # ack: file open, start sending
-        await self._w.drain()
+        await self._drain()
         return f
 
     async def _ext_unload_data(self, f) -> None:
@@ -1891,7 +2062,7 @@ class Connection:
         name = await self._read_ext_cname()
         await self._read_n(4)                     # host version
         self._w.write(struct.pack(">i", 1))       # client version = 1
-        await self._w.drain()
+        await self._drain()
         await self._read_n(4)                     # format (unused)
         block = await self._read_i32()
         load_from = self._checked_ext_path(bytes(name).decode())
@@ -1951,11 +2122,11 @@ class Connection:
                 if not data:
                     break                         # EOF (#71: never spin on b"")
                 self._w.write(struct.pack(">ii", _EXTAB_DATA, len(data)) + data)
-                await self._w.drain()
+                await self._drain()
                 if len(data) < block:
                     break                         # short block = EOF
         self._w.write(struct.pack(">i", _EXTAB_DONE))
-        await self._w.drain()
+        await self._drain()
 
     async def _ext_load_failed(self, e: OSError, load_from: str) -> None:
         # (#29, #292) The server waits for an answer: the 12-byte ERROR frame,
@@ -1972,7 +2143,7 @@ class Connection:
         path, the errno) stays in the local error: sent to a hostile server it
         would let that server probe the client file system (#51)."""
         self._w.write(_EXTAB_ERROR_FRAME)
-        await self._w.drain()
+        await self._drain()
         await self._start_load_guard()
 
     async def _start_load_guard(self) -> None:
@@ -2096,7 +2267,14 @@ def _literal(v) -> str:
     if isinstance(v, float):
         if v != v or v in (float("inf"), float("-inf")):
             raise SmartWireError(f"parameter {v!r} is not a finite number")
-        return " " + float.__repr__(v)    # #476: as for int
+        # #677: NPS reads a bare number as NUMERIC first. A float with 17
+        # digits and a large or small exponent (1.2345678901234567e+38,
+        # sys.float_info.max) then fails with "make_const: numeric value out
+        # of range". The cast sends the shortest round-trip text to the
+        # float8 input, which reads it back bit for bit. JDBC does the same
+        # (#268/#358). #476: float.__repr__, as for int, so a subclass with
+        # its own __repr__ cannot put other text into the SQL.
+        return " CAST('" + float.__repr__(v) + "' AS DOUBLE PRECISION)"
     if isinstance(v, (bytes, bytearray, memoryview)):
         # #449: bytes go as a hex literal, as in the sync driver. str(v)
         # would send the text "b'..'" and store the wrong data.
@@ -2161,6 +2339,26 @@ def _statement_count(sql: str) -> int:
     except SmartWireError:
         return 0
     return sum(1 for k in [0] + [k + 1 for k in cuts] if _first_keyword(sql[k:]))
+
+
+def _dml_counts(results) -> List[int]:
+    """The row counts of the INSERT, UPDATE and DELETE results (#635)."""
+    return [r.update_count for r in results
+            if r.command_tag.split(" ", 1)[0] in ("INSERT", "UPDATE", "DELETE")
+            and r.update_count >= 0]
+
+
+def _has_tx_control(sql: str) -> bool:
+    """#716: True when a statement of the text starts with COMMIT, END,
+    ROLLBACK, ABORT, BEGIN or START, or when the text cannot be split. Such
+    a text can change the transaction state itself, so no commit claim is
+    safe for it."""
+    try:
+        starts = [0] + [k + 1 for k in _code_positions(sql, ";")]
+    except SmartWireError:
+        return True
+    return any(_first_keyword(sql[k:]) in ("COMMIT", "END", "ROLLBACK", "ABORT", "BEGIN", "START")
+               for k in starts)
 
 
 def _tx_end_statements(sql: str) -> Tuple[int, int]:
@@ -2325,6 +2523,39 @@ def _forward_secret(protocol: str, cipher: str) -> bool:
     return c.startswith(("ECDHE-", "DHE-", "EDH-"))
 
 
+def _check_tls_options(ssl_verify, ssl_root_cert):
+    """#751: check ssl_verify and ssl_root_cert before any network I/O and
+    return them normalised as (mode, root_cert).
+
+    Before, an empty value read as "not set": ssl_root_cert="" or
+    ssl_verify="" (a config file with an unset variable) gave a TLS session
+    with NO certificate check, and the caller did not know. A bool raised a
+    raw AttributeError. A wrong value must fail, never weaken the check, so
+    only None means "not set"."""
+    if ssl_verify is None:
+        mode = "none"
+    elif isinstance(ssl_verify, str) and ssl_verify.strip().lower() in ("none", "ca", "full"):
+        mode = ssl_verify.strip().lower()
+    else:
+        raise SmartWireError(
+            f'ssl_verify must be "none", "ca" or "full" (got {ssl_verify!r}); no connection'
+            ' was opened. Use "ca" with ssl_root_cert for a self-signed appliance'
+            ' certificate.')
+    root = ssl_root_cert
+    if root is not None:
+        if isinstance(root, _os.PathLike):
+            root = _os.fspath(root)
+        if not isinstance(root, str) or not root.strip():
+            raise SmartWireError(
+                f"ssl_root_cert must be the path of a PEM file, or None for no certificate"
+                f" (got {ssl_root_cert!r}); no connection was opened")
+        # Naming a certificate to trust and then not verifying against it is
+        # never what anyone means, so a root cert on its own implies "ca".
+        if mode == "none":
+            mode = "ca"
+    return mode, root
+
+
 def _build_ssl_context(ssl_verify, ssl_root_cert):
     """Build the client SSL context for the requested verification mode."""
     mode = (ssl_verify or "none").strip().lower()
@@ -2487,6 +2718,10 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
       full -- "ca" plus hostname/IP checking.
     ssl_root_cert: PEM file holding the appliance certificate or its CA;
       setting it implies ssl_verify="ca" (never "full").
+    A certificate check needs TLS (#752): with security_level=0 the
+      driver asks for TLS as level 2 does; security_level=1 raises
+      SmartWireError before any network I/O. An empty or non-text value of
+      either option raises SmartWireError (#751); None means "not set".
 
     local_data_dir (GH #5): confine external-table local file I/O to this
       directory. None (the default) leaves behaviour unchanged. Honest threat
@@ -2565,6 +2800,9 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     # #450: a truth test made any non-empty string ("no", "off") turn
     # keepalive ON. Accept a bool or true/false/1/0/yes/no/on/off only.
     tcp_keepalive = _keepalive_flag(tcp_keepalive)
+    # #751: an empty or a non-text TLS option must fail here, never turn
+    # the certificate check off.
+    ssl_verify, ssl_root_cert = _check_tls_options(ssl_verify, ssl_root_cert)
     keepalive_tuning = _check_keepalive_options(
         (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
     if require_forward_secrecy and security_level == 1:
@@ -2575,6 +2813,21 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         # the option would refuse a server that offers TLS. Ask for TLS, as
         # level 2 ("prefer secured") does.
         security_level = 2
+    if ssl_verify != "none":
+        # #752: a certificate check (ssl_verify "ca"/"full", or ssl_root_cert,
+        # which implies "ca") needs a TLS session. Before, the driver sent
+        # level 0 or 1, the server correctly answered 'N', and the error
+        # blamed an on-path attacker. Level 1 contradicts the check: refuse
+        # before any network I/O. Level 0 asks for TLS, as level 2 does (the
+        # same rule as #134 above and JDBC #463). The 'N' guard in _login
+        # still refuses cleartext, so this never weakens the check.
+        if security_level == 1:
+            raise SmartWireError(
+                f"ssl_verify={ssl_verify}{' with ssl_root_cert' if ssl_root_cert else ''} needs"
+                " TLS, but security_level=1 allows only cleartext; use security_level 2 or 3,"
+                " or remove the certificate options. No connection was opened.")
+        if security_level == 0:
+            security_level = 2
     reader, writer = await asyncio.open_connection(host, port)
     c = None
     try:
@@ -2770,6 +3023,7 @@ async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.St
     if hs_version == _CP_VERSION_5:
         await c._send(struct.pack(">hh", _HSV2_64BIT_VARLENA, 1))
         await c._expect_n("64BIT_VARLENA")
+        c._varlena64 = True                       # #577: typmod header is 16
     await c._send(struct.pack(">h", _HSV2_CLIENT_DONE) + b"\0")  # no ack
 
     # 5. authenticate: 'R' + int32 code; MD5/SHA-256 of salt||password,

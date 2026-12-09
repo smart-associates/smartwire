@@ -7,6 +7,17 @@ No ODBC, no native client packages, nothing to compile.
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) from the same code path.
 
+## Install
+
+There is no gem. Put the `lib` folder of this driver on the Ruby load path.
+Without it, `require 'smartwire'` fails with `cannot load such file -- smartwire`.
+
+```bash
+ruby -I /path/to/smartwire-drivers/smartwire-ruby/lib your_script.rb
+# or, for every Ruby command in the shell:
+export RUBYLIB=/path/to/smartwire-drivers/smartwire-ruby/lib
+```
+
 ## Quick start
 
 ```ruby
@@ -23,6 +34,12 @@ c.query_params('SELECT * FROM customers WHERE name = ?', ["O'Brien"])
 
 n = c.do('UPDATE customers SET active = false WHERE id = 42')  # row count
 ```
+
+## BOOLEAN and VARBINARY with no FROM (#665)
+
+A query with no FROM clause gives the same value as the table path: BOOLEAN
+is `"true"` or `"false"`, VARBINARY is a binary String of the raw bytes. A
+VARBINARY text that is not `X'<hex>'` raises `SmartWire::Error`.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 

@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.19`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.22`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -72,8 +72,8 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install smartwire_python-1.17.6+smart.55-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.19-py3-none-any.whl
+pip install smartwire_python-1.17.6+smart.62-py3-none-any.whl   # the driver first
+pip install smartwire_sqlalchemy-11.1.1+smart.22-py3-none-any.whl
 ```
 
 ```python
@@ -83,7 +83,7 @@ engine = create_engine("smartwire://user:pass@host:5480/DB")
 
 ## Verified E2E (July 2026)
 
-SQLAlchemy 2.0.51 AND 1.4.54, on NPS 7.2.1.11 (devnz) and NPS 11.2.1.10 (devcp4d):
+SQLAlchemy 2.0.51 AND 1.4.54, on NPS 7.2.1.11 (the NPS 7.2 lab appliance) and NPS 11.2.1.10 (the NPS 11.2 lab appliance):
 full reflection matrix, Core + ORM DML, and a multilingual round-trip
 (Cyrillic, Arabic, Hebrew, Chinese simplified + traditional, Japanese,
 Korean, Greek, Danish æøå, emoji) through parameterised inserts and
@@ -166,6 +166,37 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   Tests: `test/transactions_157_driver_test.py` (the real
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
+
+## smart.22 (December 2026) - commit error keeps the server reason, more quoted keywords (#806, #807)
+
+- `DataFrame.to_sql` swallowed the server error of a failed statement and then
+  committed. The driver `commit()` of a failed transaction raised
+  `TransactionRolledBackError` with no reason. The dialect now keeps the first
+  server error of the transaction and chains it as `__cause__`; its text is in
+  the message. Tests: `test/commit_error_806_test.py`.
+- `NPS_EXTRA_RESERVED_WORDS` (`base.py`) adds the words that NPS refuses as a
+  bare column name and the PostgreSQL list lacks (`dec`, `first`, `last`,
+  `rows`, `range`, `partition`, `nulls`, `minus`, `exclude` and more),
+  measured on NPS 11.2 and 7.2. Tests: `test/reserved_words_807_test.py`,
+  live `test/bulk_806_807_live.py`.
+
+## smart.21 (December 2026) - Interval gives timedelta (#679)
+
+- An `Interval` column gave the text `'3 days 04:00:00'`. It now gives
+  `datetime.timedelta`, also for negative parts and for a reflected
+  `INTERVAL` column. An interval with a year or a month has no fixed length
+  in a `timedelta`: the read raises `ValueError`, it does not guess.
+  Upstream: nzalchemy a844fbe has the same defect. Tests:
+  `test/interval_read_679_test.py`, `test/interval_read_679_live.py`.
+
+## smart.20 (December 2026) - Decimal binds stay exact (#678)
+
+- A `Decimal` bound to a `Numeric` column was sent as a float, so
+  NUMERIC(18,0) and NUMERIC(38,10) values with more than 15 to 17 digits
+  lost digits on INSERT with no error. The dialect now sets
+  `supports_native_decimal = True` and the Numeric type keeps the `Decimal`.
+  Upstream: nzalchemy a844fbe has the same defect. Tests:
+  `test/decimal_bind_678_test.py`, `test/decimal_bind_678_live.py`.
 
 ## smart.19 (December 2026) — table options and CreateTableAs binds (#500)
 

@@ -19,6 +19,7 @@
 # read->write round-trip all exercised on the appliance.
 
 import argparse
+import base64 as _base64
 import asyncio
 import decimal as _decimal
 import json
@@ -38,7 +39,8 @@ except ImportError:  # dev-checkout convenience
     import smartwire_async
 
 # PG-style OID → JSON-Schema (Airbyte uses JSON-Schema for stream types).
-_INT = {21, 23, 20}
+# #809: BYTEINT is OID 2500 (measured on NPS 7.2 and 11.2). It was typed string.
+_INT = {2500, 21, 23, 20}
 _FLOAT = {700, 701}
 _NUMERIC = {1700}
 _NUM = _FLOAT | _NUMERIC
@@ -46,6 +48,10 @@ _BOOL = {16}
 _DATE = {1082}
 # NPS reports TIMESTAMP with OID 1184, not 1114 (Issue #445). Accept both.
 _TS = {1114, 1184}
+# #809: VARBINARY and BINARY 2568, hex literal 2569, ST_GEOMETRY 2552. The
+# connector emits the bytes as base64 text. Airbyte has no binary type; its
+# convention is a string with contentEncoding base64.
+_BINARY = {2568, 2569, 2552}
 
 
 
@@ -79,7 +85,31 @@ def _json_schema(oid: int) -> Dict[str, Any]:
         return {"type": ["null", "string"], "format": "date"}
     if oid in _TS:
         return {"type": ["null", "string"], "format": "date-time"}
+    if oid in _BINARY:
+        return {"type": ["null", "string"], "contentEncoding": "base64"}
     return {"type": ["null", "string"]}
+
+
+def _sized(schema: Dict[str, Any], col: Any) -> Dict[str, Any]:
+    """#577: add the declared size of the column, when the driver sent it.
+    NUMERIC(p,s) gets x-precision and x-scale (JSON Schema validators
+    ignore unknown keys; the smartwire targets create NUMERIC(p,s) from
+    them). A character column gets maxLength."""
+    p, s, n = (getattr(col, "precision", None), getattr(col, "scale", None),
+               getattr(col, "length", None))
+    if p is not None and s is not None:
+        schema["x-precision"], schema["x-scale"] = p, s
+    elif (n is not None and "string" in schema.get("type", [])
+            and "format" not in schema and "contentEncoding" not in schema):
+        # A binary column has no maxLength: n counts bytes, not base64 text.
+        schema["maxLength"] = n
+    return schema
+
+
+def _schema_props(res) -> Dict[str, Any]:
+    """#577: one JSON Schema property per result column, with sizes."""
+    info = getattr(res, "column_info", None) or [None] * len(res.columns)
+    return {col: _sized(_json_schema(oid), ci) for (col, oid), ci in zip(res.columns, info)}
 
 
 class _ExactNumber(str):
@@ -255,7 +285,7 @@ def cmd_discover(cfg: Dict[str, Any]) -> int:
         try:
             for s in _streams(cfg):
                 res = await c.query(_probe_sql(s["sql"]))
-                props = {col: _json_schema(oid) for col, oid in res.columns}
+                props = _schema_props(res)
                 streams.append({
                     "name": s["name"],
                     "json_schema": {"type": "object", "properties": props},
@@ -277,6 +307,37 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _iso_date(text: str) -> str:
+    """NPS date text -> ISO 8601. A BC date gets the astronomical year, as
+    tap-smartwire does (#444): '0044-03-15 BC' and the table-scan form
+    '-043-03-15' both give '-0043-03-15'; 1 BC is year '0000'. The old
+    text '0044-03-15 BC' is not a valid value of format "date" (#680)."""
+    text = text.strip()
+    bc = text.endswith(" BC")
+    if bc:
+        text = text[:-3].strip()
+    neg = text.startswith("-")
+    y, rest = text.lstrip("-").split("-", 1)
+    year = int(y)
+    if bc:
+        year = 1 - year
+    elif neg:
+        year = -year
+    if year >= 0:
+        return "%04d-%s" % (year, rest)
+    return "-%04d-%s" % (-year, rest)
+
+
+def _to_nps_date(v: str) -> str:
+    """Inverse of _iso_date: ISO 8601 with an astronomical year -> NPS text,
+    so a sync from this source loads back as the same BC date (#680)."""
+    if v.startswith("-") or v.startswith("0000-"):
+        y, rest = v.lstrip("-").split("-", 1)
+        year = -int(y) if v.startswith("-") else 0
+        return "%04d-%s BC" % (1 - year, rest)
+    return v
+
+
 def _coerce(oid: int, v: Optional[str]) -> Any:
     if v is None:
         return None
@@ -292,10 +353,22 @@ def _coerce(oid: int, v: Optional[str]) -> Any:
         return None if math.isnan(f) or math.isinf(f) else f
     if oid in _BOOL:
         return v.strip() in ("t", "true", "1", "T", "TRUE")
+    if oid in _DATE:
+        return _iso_date(v)
     if oid in _TS:
         # format date-time promises ISO 8601 / RFC 3339 text, which needs
         # a "T" between the date and the time. NPS sends a space.
         return v.replace(" ", "T", 1)
+    if oid in _BINARY:
+        # #809: the driver gives bytes (table path) or the text X'00FF' (no
+        # FROM). json.dumps cannot write bytes: the sync stopped.
+        if isinstance(v, (bytes, bytearray)):
+            raw = bytes(v)
+        elif len(v) >= 3 and v[:2] in ("X'", "x'") and v[-1] == "'":
+            raw = bytes.fromhex(v[2:-1])
+        else:
+            raise ValueError("VARBINARY text is not X'..': %r" % (v[:40],))
+        return _base64.b64encode(raw).decode("ascii")
     return v
 
 
@@ -370,13 +443,30 @@ def _column_types(props: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
     return {c: _sql_type(p, default) for c, p in props.items()}
 
 
+def _declared_numeric(prop: Dict[str, Any]) -> Optional[str]:
+    """#577: "numeric(p,s)" from the x-precision and x-scale keys that
+    tap-smartwire and source-smartwire write for an NPS NUMERIC(p,s).
+    None when the schema has no valid pair: the column is then numeric(38,10)."""
+    p, s = prop.get("x-precision"), prop.get("x-scale")
+    if (isinstance(p, int) and isinstance(s, int) and not isinstance(p, bool)
+            and not isinstance(s, bool) and 1 <= p <= 38 and 0 <= s <= p):
+        return "numeric(%d,%d)" % (p, s)
+    return None
+
+
+def _numeric_scale(typ: str) -> Optional[int]:
+    """#577: the scale of a "numeric(p,s)" column type, else None."""
+    m = _re.match(r"^numeric\((\d+),(\d+)\)$", typ)
+    return int(m.group(2)) if m else None
+
+
 def _sql_type(prop: Dict[str, Any], width: int = _MAX_NVARCHAR) -> str:
     t = _base_type(prop)
     fmt = prop.get("format")
     if t == "integer":
         return "bigint"
     if t == "number":
-        return _NUM_TYPE
+        return _declared_numeric(prop) or _NUM_TYPE
     if t == "boolean":
         return "boolean"
     if fmt == "date":
@@ -419,17 +509,19 @@ def _bind_value(col: str, typ: str, v: Any) -> Any:
     silence and never puts a long value into the error text."""
     if v is None:
         return None
-    if typ == _NUM_TYPE and not isinstance(v, bool):
+    scale = _numeric_scale(typ)          # #577: the column's own scale
+    if scale is not None and not isinstance(v, bool):
         d = _decimal.Decimal(str(v))
-        # The default context has 28 digits; NUMERIC(38,10) needs 38.
-        ctx = _decimal.Context(prec=100)
-        if d.is_finite() and d != d.quantize(_decimal.Decimal(1).scaleb(-_NUM_SCALE),
-                                              context=ctx):
+        ctx = _decimal.Context(prec=100)   # NUMERIC(38,x) needs 38 digits
+        if d.is_finite() and d != d.quantize(
+                _decimal.Decimal(1).scaleb(-scale), context=ctx):
             raise ValueError(f"column {col}: value {str(v)[:40]} needs more than "
-                             f"{_NUM_SCALE} decimal places of {_NUM_TYPE}")
+                             f"{scale} decimal places of {typ}")
         return d
     if typ == "timestamp" and isinstance(v, str):
         return _to_nps_timestamp(v)
+    if typ == "date" and isinstance(v, str):
+        return _to_nps_date(v)
     if typ.startswith("nvarchar(") and isinstance(v, str):
         width = int(typ[9:-1])
         if len(v) > width:

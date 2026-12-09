@@ -18,6 +18,7 @@
 
 import argparse
 import asyncio
+import base64
 import datetime as _dt
 import decimal as _decimal
 import json
@@ -33,16 +34,31 @@ except ImportError:  # dev-checkout convenience
     sys.path.insert(0, os.path.join(
         os.path.dirname(__file__), "..", "..",
         "smartwire-python-async"))
-    import smartwire_async
+    try:
+        import smartwire_async
+    except ImportError:
+        # #785: smartwire_async is not on PyPI, so pip cannot fetch it as a
+        # dependency. Name the package and the install command, and drop the
+        # chained traceback, which hides the fix.
+        raise ImportError(
+            "smartwire-singer needs the smartwire_async package, which is not installed. "
+            "It is not on PyPI. Install it from the smartwire repository: "
+            "pip install /path/to/smartwire-drivers/smartwire-python-async"
+        ) from None
 
 # PG-style type OIDs → JSON-Schema types for the Singer SCHEMA message.
-_INT = {21, 23, 20}
+# #810: BYTEINT is OID 2500 (measured on NPS 7.2 and 11.2). It was typed string.
+_INT = {2500, 21, 23, 20}
 _NUM = {700, 701, 1700}
 _BOOL = {16}
 _DATE = {1082}
 _TIME = {1083}
 # NPS reports TIMESTAMP with OID 1184, not 1114 (Issue #444). Accept both.
 _TS = {1114, 1184}
+# #810: VARBINARY and BINARY 2568, hex literal 2569, ST_GEOMETRY 2552. They
+# travel as base64 text: JSON has no bytes type, and the tap stopped with a
+# TypeError after the SCHEMA message.
+_BINARY = {2568, 2569, 2552}
 
 
 def _json_schema(oid: int) -> Dict[str, Any]:
@@ -65,7 +81,31 @@ def _json_schema(oid: int) -> Dict[str, Any]:
         return {"type": ["string", "null"], "format": "date"}
     if oid in _TS:
         return {"type": ["string", "null"], "format": "date-time"}
+    if oid in _BINARY:
+        return {"type": ["string", "null"], "contentEncoding": "base64"}
     return {"type": ["string", "null"]}
+
+
+def _sized(schema: Dict[str, Any], col: Any) -> Dict[str, Any]:
+    """#577: add the declared size of the column, when the driver sent it.
+    NUMERIC(p,s) gets x-precision and x-scale (JSON Schema validators
+    ignore unknown keys; the smartwire targets create NUMERIC(p,s) from
+    them). A character column gets maxLength."""
+    p, s, n = (getattr(col, "precision", None), getattr(col, "scale", None),
+               getattr(col, "length", None))
+    if p is not None and s is not None:
+        schema["x-precision"], schema["x-scale"] = p, s
+    elif (n is not None and "string" in schema.get("type", [])
+            and "format" not in schema and "contentEncoding" not in schema):
+        # A binary column has no maxLength: n counts bytes, not base64 text.
+        schema["maxLength"] = n
+    return schema
+
+
+def _schema_props(res) -> Dict[str, Any]:
+    """#577: one JSON Schema property per result column, with sizes."""
+    info = getattr(res, "column_info", None) or [None] * len(res.columns)
+    return {col: _sized(_json_schema(oid), ci) for (col, oid), ci in zip(res.columns, info)}
 
 
 def _emit(msg: Dict[str, Any]) -> None:
@@ -134,6 +174,15 @@ def _record_value(oid: int, v: Optional[str]) -> Any:
         return _iso_date(v)
     if oid in _TS:
         return _iso_timestamp(v)
+    if oid in _BINARY:
+        # The driver gives bytes (table path) or the text X'00FF' (no FROM).
+        if isinstance(v, (bytes, bytearray)):
+            raw = bytes(v)
+        elif len(v) >= 3 and v[:2] in ("X'", "x'") and v[-1] == "'":
+            raw = bytes.fromhex(v[2:-1])
+        else:
+            raise ValueError("VARBINARY text is not X'..': %r" % (v[:40],))
+        return base64.b64encode(raw).decode("ascii")
     return v   # dates/times/strings as ISO text (matches the schema format)
 
 
@@ -227,7 +276,7 @@ async def _run(cfg: Dict[str, Any], discover: bool,
             name, sql, rkey = p["stream"], p["sql"], p["replication_key"]
             params: List[Any] = []
             if rkey and not discover:
-                # INCREMENTAL: rows after the bookmark, in key order, so the
+                # INCREMENTAL: rows from the bookmark on, in key order, so the
                 # last row gives the next bookmark.
                 rk = _ident(rkey)
                 body = sql.strip().rstrip(";")
@@ -235,12 +284,19 @@ async def _run(cfg: Dict[str, Any], discover: bool,
                 bm = bookmarks.get(name, {})
                 if bm.get("replication_key") == rkey and \
                         bm.get("replication_key_value") is not None:
-                    sql += f" WHERE {rk} > ?"
+                    # #811: ">=", the Singer convention (an inclusive
+                    # bookmark). With ">" a row written later with the same
+                    # key value as the bookmark was never read. The same rows
+                    # arrive again at each run; a target that upserts on
+                    # key_properties drops the repeats. A row with a NULL key
+                    # never matches a comparison: it is read only by a run
+                    # with no bookmark (documented in the README).
+                    sql += f" WHERE {rk} >= ?"
                     params.append(bm["replication_key_value"])
                 sql += f" ORDER BY {rk}"
             res = await (conn.query_params(sql, params) if params
                          else conn.query(sql))
-            props = {col: _json_schema(oid) for col, oid in res.columns}
+            props = _schema_props(res)
             schema = {"type": "object", "properties": props}
             if discover:
                 meta = {"selected-by-default": True,

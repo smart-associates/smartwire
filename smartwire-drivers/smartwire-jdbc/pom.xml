@@ -261,6 +261,11 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.CancelDrain188Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- #816: 1,000,000 streamed rows must fit in a 64 MB heap -->
+                <java classname="biz.smartassociates.smartwire.jdbc.Stream816Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true">
+                    <jvmarg value="-Xmx64m"/>
+                </java>
                 <java classname="biz.smartassociates.smartwire.jdbc.Review208Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.proto.ForwardSecrecy134Test"

@@ -379,7 +379,8 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
                 // precision of a number, the text length of a date or time).
                 if (size == null) size = fixedSize(fmt);
                 if (digits == null) digits = fixedDigits(fmt);
-                boolean notNull = "t".equalsIgnoreCase(r[4]);
+                // #765: ATTNOTNULL is BOOLEAN; since #674 the cell is "true"/"false", not "t"/"f".
+                boolean notNull = isTrue(r[4]);
                 return new String[]{ r[6], r[5], r[0], r[1],
                     // #505: TYPE_NAME without the size; COLUMN_SIZE and
                     // DECIMAL_DIGITS carry it. "NUMERIC(18,4)" made a tool write
@@ -590,7 +591,19 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             "CHAR_OCTET_LENGTH","ORDINAL_POSITION","IS_NULLABLE","SPECIFIC_NAME"}, java.util.Collections.emptyList());
     }
     @Override public ResultSet getClientInfoProperties() {
-        return local(new String[]{"NAME","MAX_LEN","DEFAULT_VALUE","DESCRIPTION"}, java.util.Collections.emptyList());
+        // #691: ApplicationName, the session's CLIENT_APPLICATION_NAME.
+        return local(new String[]{"NAME","MAX_LEN","DEFAULT_VALUE","DESCRIPTION"}, java.util.Collections.singletonList(
+            new String[]{SmartWireConnection.APP_INFO, "512", null, "CLIENT_APPLICATION_NAME of the session (printable ASCII)"}));
+    }
+    /**
+     * #691: NPS keeps no column grants in a catalog view this driver reads, so
+     * the result is empty with the JDBC columns. It threw
+     * SQLFeatureNotSupportedException before; DBeaver calls it for the
+     * column permission view. getTablePrivileges gives the table grants.
+     */
+    @Override public ResultSet getColumnPrivileges(String c, String s, String t, String col) {
+        return local(new String[]{"TABLE_CAT","TABLE_SCHEM","TABLE_NAME","COLUMN_NAME","GRANTOR","GRANTEE","PRIVILEGE","IS_GRANTABLE"},
+            java.util.Collections.emptyList());
     }
     private static final String[] ROW_ID_COLUMNS = {"SCOPE","COLUMN_NAME","DATA_TYPE","TYPE_NAME","COLUMN_SIZE",
         "BUFFER_LENGTH","DECIMAL_DIGITS","PSEUDO_COLUMN"};
@@ -749,7 +762,8 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         return local(cols, rows);
     }
 
-    private static boolean isTrue(String v) {
+    /** A catalog BOOLEAN cell: "t" from a text cast, "true" from a BOOLEAN column (#674, #765). */
+    static boolean isTrue(String v) {
         return v != null && (v.equalsIgnoreCase("t") || v.equalsIgnoreCase("true"));
     }
 

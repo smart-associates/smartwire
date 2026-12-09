@@ -18,7 +18,7 @@ Executables (custom Python code that runs inside the database).
 | Source | `driver-src/` |
 | Driver | `smartwire-python`, imported as `import smartwire as nzpy` |
 | Sample data | upstream's `ae/datasets/` (15 MB of CSV files) is not in this fork |
-| Release | `smartwire-pyida` 1.2+smart.18: `wheels/smartwire_pyida-1.2+smart.18-py3-none-any.whl`, built from `driver-src/pyproject.toml`. Not on PyPI |
+| Release | `smartwire-pyida` 1.2+smart.19: `wheels/smartwire_pyida-1.2+smart.19-py3-none-any.whl`, built from `driver-src/pyproject.toml`. Not on PyPI |
 | Python | 3.9 or later |
 
 ## Install
@@ -27,14 +27,17 @@ Both wheels are in `wheels/`; neither is on PyPI, so install them from there
 (a package named `smartwire` on PyPI would be someone else's):
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.22-py3-none-any.whl \
-            wheels/smartwire_pyida-1.2+smart.18-py3-none-any.whl
+pip install wheels/smartwire_python-*.whl \
+            wheels/smartwire_pyida-1.2+smart.19-py3-none-any.whl
 ```
 
-`pip install 'wheels/smartwire_pyida-1.2+smart.18-py3-none-any.whl[odbc]'` adds
+The `*` in the smartwire-python wheel name stands for its version. If your shell
+does not expand `*` (Windows), write the full file name that `dir wheels` shows.
+
+`pip install 'wheels/smartwire_pyida-1.2+smart.19-py3-none-any.whl[odbc]'` adds
 pyodbc for an ODBC connection. pandas, numpy, six and lazy come from PyPI.
 
-`pip install 'wheels/smartwire_pyida-1.2+smart.18-py3-none-any.whl[jdbc]'` adds
+`pip install 'wheels/smartwire_pyida-1.2+smart.19-py3-none-any.whl[jdbc]'` adds
 JayDeBeApi and JPype for a JDBC connection. Two jars work:
 
 ```python
@@ -88,6 +91,7 @@ Executable functions (see below), and the upstream documentation prose in
 | The three notebooks in `smartwire_pyida/ae/client code examples/` have placeholders for the Watson Studio project id and project access token, and a first cell that says so | Upstream committed a real project id and access token (IBM's, public in the upstream repository). We cannot revoke it; we do not redistribute it. It remains in the history of this repository at the fork-point commit `fe1fae7` |
 | The distribution is `smartwire-pyida` and the import name `smartwire_pyida`; `pyproject.toml` replaces upstream's `setup.py`, `setup.cfg`, `MANIFEST.in` and `VERSION`; the wheel names Smart Associates Limited as author and declares `BSD-3-Clause` | Upstream's metadata named the package `nzpyida` and IBM Corp. (with two IBM engineers' addresses) as author of what is now our modified build. Release name decided by Huw (#13). The wheel leaves out upstream's test suites and example scripts |
 | An uploaded column name goes through `quote_identifier` in `utils.py` | A `"` in a DataFrame column name changed the DDL. NPS refuses a `"` in a name, so the upload now fails with the server's own message |
+| 1.2+smart.19 (#681): `IdaSeries.min()` and `.max()` read the result with `.iloc[0]`, not `result[0]` | Upstream nzpyida 3d889d0 has `result[0]`: a FutureWarning on pandas 2 and a KeyError on pandas 3, because the result is indexed by the column name. Offline proof: test/series_iloc_681_test.py, on pandas 2 and pandas 3 |
 | 1.2+smart.18 (#636): an `IdaDataBase` on the nzpy path no longer passes `logLevel=0`, so the driver logger keeps the application's level (the driver default, #567). Before, pyida forced DEBUG and wrote SQL text to the application's log | Upstream has no logLevel default; the forced default came from the fork. Offline proof: test/log_default_636_test.py |
 | 1.2+smart.17 (#542): the COVAR_SAMP and CORR install checks in `cov` and `corr` call the function with constant arguments, not `select count(*) from _V_OBJECT`. Only a "does not exist" answer means not installed; other errors propagate | Upstream read `_V_OBJECT` (nzpyida 3d889d0 statistics.py:737 and :874), so a least-privilege user got a permission error before the statistic ran. Offline proof: test/covar_corr_probe_542_test.py. Live: on NPS 11.2 the probe returns `Function 'COVAR_SAMP(INT4, INT4)' does not exist` and `Permission denied on "_T_OBJECT"` for `_V_OBJECT` |
 | 1.2+smart.17 (#437): an ODBC `IdaDataBase` detects Netezza with `select count(*) from _v_dual`, not `_V_OBJECT` | Upstream read `_V_OBJECT` (nzpyida 3d889d0 base.py), so a user with no right on `_T_OBJECT` could not connect: the Db2 probe failed too and the constructor raised. Offline proof: test/odbc_probe_437_test.py; live: a user with no `_V_OBJECT` right reads `_v_dual` on NPS 7.2 and 11.2 (the lab has no 64-bit ODBC driver, so the constructor itself runs offline) |

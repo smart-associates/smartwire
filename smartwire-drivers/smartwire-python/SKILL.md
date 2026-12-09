@@ -10,12 +10,12 @@ Any Python project connecting to Netezza with smartwire-python, on any NPS gener
 cannot do client-side external tables on NPS 7.x, and legacy SQL written
 with `REMOTESOURCE 'odbc'` breaks on NPS 11.x.
 
-## Canonical version: `1.17.6+smart.55`
+## Canonical version: `1.17.6+smart.62`
 This is THE Python build to use in every Smart Associates project until a
 newer `+smart.N` supersedes it. Never `pip install nzpy` from PyPI.
 
 ## Where to get it
-- **This skill ships it**: `wheels/smartwire_python-1.17.6+smart.55-py3-none-any.whl`
+- **This skill ships it**: `wheels/smartwire_python-1.17.6+smart.62-py3-none-any.whl`
   (alongside this SKILL.md) — copy into any project.
 - Fork source: the out-of-tree fork repo `smartwire-python-smart`, branch
   `smart/remotesource-nps7`. The wheel above is what that repo's `dist/`
@@ -56,6 +56,8 @@ never the problem — the backend-driven unload/load protocol is identical.
 
 `Cursor.execute` rewrites `REMOTESOURCE 'python'|'odbc'|'jdbc'` to what the
 connected server accepts from a python client:
+(This applies only to a session that announces PYTHON. The default session
+announces ODBC and sends `odbc` on every generation, with no probe.)
 - NPS major ≥ 11 → `'python'`
 - NPS major < 11 → `'odbc'`
 
@@ -116,8 +118,7 @@ NPS 7.2.1.11 and 11.2.1.10.
   wheel; refresh `pg_smf/vendor/wheels/` and every `smartwire-python==` pin.
 - Re-run the E2E matrix after any rebase: unload+load with
   `REMOTESOURCE 'python'` on an NPS 7.2 box AND an NPS 11 box
-  (lab: devnz <appliance-ip> = 7.2.1.11-P2, devcp4d <appliance-ip> = 11.2.1.10,
-  Striper <appliance-ip> = 7.2.1.11-P4; DB creds admin/password).
+  (the lab hosts are in the local, untracked test configuration).
 - The `+smart` local version can never be published to / resolved from
   PyPI — installs must reference the wheel file (or a find-links dir).
 
@@ -188,7 +189,7 @@ explicit encodings, so host locale does not affect driver fidelity).
 
 ## Performance: verified no impact vs stock
 Interleaved 3-round benchmark, stock upstream vs smart.4, against Striper
-(physical NPS 7.2.1.11-P4, WAN) and devnz (NPS 7.2.1.11-P2, LAN):
+(physical NPS 7.2.1.11-P4, WAN) and the NPS 7.2 lab appliance (NPS 7.2.1.11-P2, LAN):
 simple-query loops, 100KB-SQL statements (worst case for the per-execute
 REMOTESOURCE regex scan), and 9.7k-row fetches are all **within ±1–4%
 noise, both directions**. Parameterized queries: stock CRASHES on NPS 7
@@ -209,3 +210,7 @@ customer value story without internal test detail.
 ## Large results stream (#408, smart.37)
 
 `execute()` returns after the first `cursor.fetch_size` rows (default 1000; 0 reads all in `execute()`). Each fetch reads the next batch. `cursor.rowcount` is -1 after a SELECT in every mode, also with `fetch_size = 0` and after the last row: NPS sends no row count for a SELECT (as before #408). INSERT, UPDATE and DELETE give their count. `commit()`, `rollback()` and `close()` may run on another thread (for example a SQLAlchemy pool reset) when the owner thread does not read at that time.
+
+## Check a lost session (#258, smart.56)
+
+`conn.session_id` is the server session id (`_V_SESSION.PID`). After a lost connection, `smartwire.session_state(session_id, **connect_options)` opens a new connection with the options you pass, reads that one `_V_SESSION` row and returns `SessionCheck(state, status, command, reason)`. `state` is `running` (row found; `status` `active` = a statement still runs), `gone` (no row and the own row is readable) or `unknown` (connect or read failed, or the view is not readable; never `gone`). It stops nothing and cannot prove a COMMIT landed.

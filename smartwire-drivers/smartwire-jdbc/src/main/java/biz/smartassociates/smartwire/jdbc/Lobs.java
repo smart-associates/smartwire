@@ -55,7 +55,9 @@ final class Lobs {
     }
 
     /** A growable in-memory Clob. */
-    static final class MemClob implements Clob {
+    // #688: an NClob too (NClob adds no method to Clob), so getNClob and
+    // createNClob give the same in-memory value as getClob and createClob.
+    static final class MemClob implements java.sql.NClob {
         private StringBuilder v;
         MemClob(String s) { v = new StringBuilder(s == null ? "" : s); }
         private StringBuilder open() throws SQLException {

@@ -235,11 +235,36 @@ sub connect {
     Carp::croak("security_level must be 0, 1, 2 or 3 (got '$lvl')")
         unless $lvl =~ /\A\s*([0-3])\s*\z/;
     $lvl = $1 + 0;
+    # #749: an unchecked port reached the OS wrapped (70000 became 4464), so
+    # the login went to another service. An undefined port means the default;
+    # any other value must be a whole number from 1 to 65535. Refuse it here,
+    # before any I/O.
+    my $port = 5480;
+    if (defined $o{port}) {
+        Carp::croak("port must be an integer from 1 to 65535 (got '$o{port}'); nothing was sent")
+            unless $o{port} =~ /\A\s*([0-9]{1,6})\s*\z/ && $1 >= 1 && $1 <= 65535;
+        $port = $1 + 0;
+    }
     if ($require_fs) {
         # #134: the option needs TLS. Level 1 (only unsecured) never asks for
         # it: refuse before any I/O. Level 0 asks for TLS like level 2.
         Carp::croak(FS_NEEDS_TLS) if $lvl == 1;
         $lvl = 2 if $lvl == 0;
+    }
+    # #752: a certificate check (ssl_verify ca/full or ssl_root_cert) needs a
+    # TLS session. Level 1 never asks for TLS, so the two options contradict
+    # each other: refuse before any I/O. Before, the server answered 'N' and
+    # the error blamed an on-path attacker. Level 0 asks for TLS like level 2,
+    # or the server answers 'N' to level 0 even when it offers TLS.
+    {
+        my $vm = lc($o{ssl_verify} // 'none');
+        $vm =~ s/^\s+|\s+$//g;
+        if ($vm ne 'none' || defined $o{ssl_root_cert}) {
+            Carp::croak("ssl_verify or ssl_root_cert needs TLS, but security_level=1 allows only "
+                . "cleartext; use security_level 2 or 3, or remove the certificate setting. "
+                . "No connection was opened.") if $lvl == 1;
+            $lvl = 2 if $lvl == 0;
+        }
     }
     my $self = bless {
         host     => $o{host},
@@ -257,14 +282,14 @@ sub connect {
         # which lets a man-in-the-middle choose these paths.
         local_data_dir => $o{local_data_dir},
         ext_refused    => undef,
-        port           => $o{port} // 5480,
+        port           => $port,
         rbuf => '', rpos => 0,     # read buffer (#188)
         busy => 0, running => 0,   # statement state (#188)
     }, $class;
 
     my $sock = IO::Socket::INET->new(
         PeerAddr => $o{host},
-        PeerPort => $o{port} // 5480,
+        PeerPort => $port,
         Proto    => 'tcp',
     ) or Carp::croak("connect $o{host}: $!");
     $sock->sockopt(Socket::TCP_NODELAY(), 1);
@@ -444,6 +469,16 @@ sub connect {
             : Digest::SHA::sha256($salt . $o{password});
         (my $b64 = MIME::Base64::encode_base64($digest, '')) =~ s/=+$//;
         $self->_send($b64 . "\0");
+    }
+    elsif ($code == 1 || $code == 2) {
+        # #753: NPS asks for Kerberos (code 1 Kerberos 4, code 2 Kerberos 5)
+        # for a Kerberos-mapped user, and also for a user that does not exist.
+        # The text "unsupported auth code 2" named neither cause. Say what the
+        # server asks for, that this driver lacks it, and who supports it.
+        Carp::croak("the server asks for Kerberos (GSS) login (authentication code $code), "
+            . "which this driver does not support (see the Kerberos section of the Perl README); "
+            . "use the C, Python, Python-async, JDBC, .NET, Rust, Ruby, Julia or PHP driver for "
+            . "Kerberos. NPS also asks for it when the user does not exist on the server");
     }
     elsif ($code != AUTH_REQ_OK) {
         Carp::croak("unsupported auth code $code");
@@ -679,7 +714,8 @@ sub _expect_n {
 #     tag => 'SELECT 1', update_count => -1 }
 # (undef value = SQL NULL); DDL/DML give undef — check last_update_count.
 # A multi-statement text gives the LAST result that has columns (with none,
-# undef); last_update_count is the last count of any statement. Use
+# undef); last_update_count is the total of the INSERT, UPDATE and DELETE
+# counts of the text (#635), or -1 when it has none. Use
 # query_multi() to get every result (#237).
 #
 # Timeout and interrupt (#188): a die while a statement runs (the usual
@@ -1103,6 +1139,23 @@ sub _run_query {
                 if (!$present) { push @row, undef; next }
                 my $incl = unpack('l>', substr($body, $pos, 4)); $pos += 4;
                 my $v = substr($body, $pos, $incl - 4); $pos += $incl - 4;
+                my $oid = $res->{columns}[$i]{oid};
+                if ($oid == 16) {
+                    # (#666) The text row path (a query with no FROM) must give
+                    # the value the table path gives for the same type. NPS
+                    # sends BOOLEAN as t/f; the table path gives true/false.
+                    $v = 'true'  if $v eq 't';
+                    $v = 'false' if $v eq 'f';
+                }
+                elsif ($oid == 2568 || $oid == 2569) {
+                    # (#666) VARBINARY (2569: a hex literal) comes as the text
+                    # X'00FF'. The table path gives the raw bytes. A text in
+                    # another form dies: wrong bytes must never look like data.
+                    Carp::croak("VARBINARY text is not X'..': $v")
+                        unless $v =~ /\A[Xx]'((?:[0-9A-Fa-f]{2})*)'\z/;
+                    push @row, pack('H*', $1);
+                    next;
+                }
                 utf8::decode($v);    # UTF-8 session: every 'D' value is UTF-8
                 push @row, $v;
             }
@@ -1140,7 +1193,12 @@ sub _run_query {
             my $count = -1;
             if    ($tag =~ /^INSERT \d+ (\d+)/)      { $count = $1 }
             elsif ($tag =~ /^(?:UPDATE|DELETE) (\d+)/) { $count = $1 }
-            $self->{last_update_count} = $count if $count >= 0;
+            # #635: one call gives ONE count, the TOTAL of its INSERT, UPDATE
+            # and DELETE statements (owner rule, as the Go driver). Only
+            # those statements have a count. Before, it was the count of the
+            # last of them, so "insert 3; update 2; select 1" gave 2.
+            $self->{last_update_count} = ($self->{last_update_count} < 0 ? 0 : $self->{last_update_count}) + $count
+                if $count >= 0;
             # #237: each CommandComplete ends one statement (live NPS 7.2 and
             # 11.2: "SELECT 1; SELECT 2" gives T D C T D C Z). The old code
             # kept only the last row descriptor, so earlier results were lost.
@@ -1417,6 +1475,8 @@ sub _close_quietly {
 }
 
 # DDL/DML helper: returns the affected-row count (0 when the tag has none).
+# For a multi-statement text it is the TOTAL of its INSERT, UPDATE and DELETE
+# counts (#635).
 sub do {
     my ($self, $sql) = @_;
     $self->query($sql);
@@ -1507,8 +1567,19 @@ sub _literal {
     # U+FF11) in a utf8-flagged string, and those must stay quoted text.
     my $is_num = $type eq 'number' ? 1 : $type eq 'text' ? 0 : _is_perl_number($v);
     # #533: a Perl double with no integer value: all its digits, not 15.
-    if ($is_num && !ref $v && _is_perl_double($v)) { $v = _fmt_double($v); $v =~ s/^Infinity\z/Inf/ }
-    return " $v" if $is_num && $v =~ /^-?(?:[0-9]+|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/;
+    my $is_dbl = $is_num && !ref $v && _is_perl_double($v);
+    if ($is_dbl) { $v = _fmt_double($v); $v =~ s/^Infinity\z/Inf/ }
+    if ($is_num && $v =~ /^-?(?:[0-9]+|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/) {
+        # #677: NPS reads a bare number as NUMERIC first. A double with 17
+        # digits and a large or small exponent (1.2345678901234567e+38,
+        # DBL_MAX, DBL_MIN) then fails with "make_const: numeric value out of
+        # range". The cast sends the text to the float8 input, which reads it
+        # back bit for bit. JDBC does the same (#268/#358). A Perl double
+        # and any number text with an exponent go as the cast; an integer
+        # and a plain decimal stay bare, so NUMERIC keeps its exact digits.
+        return " CAST('$v' AS DOUBLE PRECISION)" if $is_dbl || $v =~ /[eE]/;
+        return " $v";
+    }
     # The simple-query wire message is the SQL text followed by a single
     # trailing NUL, so the appliance reads the query as a NUL-terminated
     # string. A parameter value containing "\0" would truncate the rendered

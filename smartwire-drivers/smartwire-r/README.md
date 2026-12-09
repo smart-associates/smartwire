@@ -8,6 +8,16 @@ raw-bytes digest and enterprise networks often cannot reach CRAN.
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) from the same code path.
 
+## Install
+
+There is no CRAN package. Copy or reference the file `R/smartwire.R` of this
+driver, and `source()` it with the full path when your script is in another
+folder:
+
+```r
+source("/path/to/smartwire-drivers/smartwire-r/R/smartwire.R")
+```
+
 ## Quick start
 
 ```r
@@ -112,6 +122,12 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
   server.
 - With `options(warn = 2)`, the warnings of the cancel and close steps
   become messages, so that they cannot stop a close halfway.
+
+## BOOLEAN and VARBINARY with no FROM (#669)
+
+A query with no FROM clause gives the same value as the table path: BOOLEAN
+is `"true"` or `"false"`, VARBINARY is lower-case hex text (`"00ff"`). A
+VARBINARY text that is not `X'<hex>'` is an error.
 
 ## TCP keepalive (#257)
 

@@ -196,7 +196,11 @@ defmodule SmartWire do
 
     # #134: the option needs TLS. Level 1 (only unsecured) never asks for it:
     # refuse before any I/O. Level 0 asks for TLS like level 2.
-    level = if require_fs and level == 0, do: 2, else: level
+    # (#752) A certificate check (:ssl_verify ca/full or :ssl_root_cert) needs
+    # TLS the same way: at level 0 the server answers 'N' to the unsecured
+    # preference, so ask for TLS like level 2. Level 1 is refused below.
+    cert_check = tls_verification_requested?(opts)
+    level = if (require_fs or cert_check) and level == 0, do: 2, else: level
 
     # (#238) Only 0..3 exist. Any other value went to the server as is (-1 as
     # 0xFFFFFFFF), after the TCP connect and the database name. Refuse it
@@ -206,9 +210,30 @@ defmodule SmartWire do
         do: :ok,
         else: {:error, "security_level must be 0, 1, 2 or 3, got #{inspect(level)}; nothing was sent"}
 
+    # (#755) :gen_tcp.connect/4 crashes with function_clause on a port outside
+    # 0..65535, and that crash term came back as the error. Port 0 is not a
+    # server port. Refuse here, before any network I/O, with a plain text.
+    port_ok =
+      if is_integer(port) and port in 1..65535,
+        do: :ok,
+        else: {:error, "port must be an integer from 1 to 65535 (got #{inspect(port)}); nothing was sent"}
+
     # (#257) Checked before any network I/O, as the security level.
-    with :ok <- level_ok,
+    with :ok <- port_ok,
+         :ok <- level_ok,
          :ok <- if(require_fs and level == 1, do: {:error, @fs_needs_tls}, else: :ok),
+         # (#752) Level 1 never asks for TLS, so a certificate check contradicts
+         # it: a configuration error before any network I/O. Before, the server
+         # answered 'N' and the error blamed an on-path attacker.
+         :ok <-
+           if(cert_check and level == 1,
+             do:
+               {:error,
+                "ssl_verify or ssl_root_cert needs TLS, but security_level=1 allows only " <>
+                  "cleartext; use security_level 2 or 3, or remove the certificate setting. " <>
+                  "No connection was opened."},
+             else: :ok
+           ),
          {:ok, keepalive_opts} <- keepalive_options(opts),
          {:ok, sock} <-
            :gen_tcp.connect(String.to_charlist(host), port,
@@ -474,6 +499,9 @@ defmodule SmartWire do
 
   defp query_multi_sent(conn, sql) do
     begin_statement(conn)
+    # (#716) The session state before the text: only a session that was in
+    # autocommit before the text can say "committed" afterwards.
+    was_idle = not tx_open?(conn) and not tx_failed?(conn)
 
     try do
       result = run_query(conn, sql)
@@ -494,7 +522,7 @@ defmodule SmartWire do
             {:error, "#{e.message}; the connection is closed"}
 
           !Process.get({__MODULE__, :cancelled}) ->
-            {:error, e.message}
+            {:error, batch_note(e.message, sql, conn, was_idle)}
 
           Process.get({__MODULE__, :busy}) ->
             # the drain did not reach 'Z': the stream is out of step
@@ -520,6 +548,61 @@ defmodule SmartWire do
         end
     after
       end_statement(conn)
+    end
+  end
+
+  # (#716) When statement k of a text fails after statements 1..k-1 ran, the
+  # error must name k, give the rows of 1..k-1 and say if they are committed.
+  # The bare server text hides that rows are already in the table (autocommit)
+  # or still open in a transaction. WHY so strict: a wrong "committed" is worse
+  # than none. The note is added only when ALL of these hold: the stream is in
+  # step (the caller checked), the text splits, it holds no transaction
+  # control statement, the error is a plain statement error (no SQLSTATE
+  # 40000 or other COMMIT outcome, no closed connection), and the results
+  # match the statement list. Else the plain error stays. A failure of
+  # statement 1 keeps the plain error: nothing ran before it.
+  @batch_control ~w(BEGIN START COMMIT END ROLLBACK ABORT)
+  @batch_dml ~w(INSERT UPDATE DELETE)
+
+  defp batch_note(msg, sql, conn, was_idle) do
+    done = Process.get({__MODULE__, :results}, [])
+    n = length(done)
+    kws = statement_keywords(sql)
+    c = co()
+
+    cond do
+      n == 0 or not is_list(kws) or c.commit_err != nil or c.count_bad -> msg
+      n >= length(kws) or Enum.any?(kws, &(String.upcase(&1) in @batch_control)) -> msg
+      String.contains?(msg, "SQLSTATE 40000") or String.contains?(msg, "the connection is closed") -> msg
+      true ->
+        open = tx_open?(conn)
+        failed = tx_failed?(conn)
+
+        state =
+          cond do
+            was_idle and not open and not failed -> "committed"
+            not was_idle and failed -> "not committed, the transaction is aborted: send ROLLBACK"
+            not was_idle and open -> "not committed, the transaction is open"
+            true -> nil
+          end
+
+        if state do
+          rows =
+            [Enum.reverse(done), kws]
+            |> Enum.zip()
+            |> Enum.reduce(0, fn {r, kw}, acc ->
+              if String.upcase(kw) in @batch_dml and is_integer(r.update_count) and r.update_count > 0,
+                do: acc + r.update_count,
+                else: acc
+            end)
+
+          "#{msg}; statement #{n + 1} failed; " <>
+            if(n > 1, do: "statements 1-#{n} ran", else: "statement 1 ran") <>
+            " (#{rows} row#{if rows != 1, do: "s"}) and " <>
+            if(n > 1, do: "are ", else: "is ") <> state
+        else
+          msg
+        end
     end
   end
 
@@ -1214,6 +1297,17 @@ defmodule SmartWire do
         digest = :crypto.hash(alg, salt <> password)
         b64 = digest |> Base.encode64() |> String.trim_trailing("=")
         send_msg(conn, b64 <> <<0>>)
+      # #753: NPS asks for Kerberos (code 1 Kerberos 4, code 2 Kerberos 5) for a
+      # Kerberos-mapped user, and also for a user that does not exist. The text
+      # "unsupported auth code 2" named neither cause. Say what the server asks
+      # for, that this driver lacks it, and who supports it.
+      code in [1, 2] ->
+        raise Error,
+          message:
+            "the server asks for Kerberos (GSS) login (authentication code #{code}), " <>
+              "which this driver does not support (see the Kerberos section of the Elixir README); " <>
+              "use the C, Python, Python-async, JDBC, .NET, Rust, Ruby, Julia or PHP driver for " <>
+              "Kerberos. NPS also asks for it when the user does not exist on the server"
       true -> raise Error, message: "unsupported auth code #{code}"
     end
     auth_response(conn, nil)
@@ -1802,14 +1896,15 @@ defmodule SmartWire do
           whole_frame(conn, "D", fn ->
             bm_bytes = div(n + 7, 8)
             <<bm::binary-size(bm_bytes), rest::binary>> = body
+            oids = res.columns |> Enum.map(&elem(&1, 1)) |> List.to_tuple()
 
-            Enum.reduce(0..(n - 1), {[], rest}, fn i, {acc, bin} ->
+            Enum.reduce(0..(n - 1)//1, {[], rest}, fn i, {acc, bin} ->
               present = Bitwise.band(Bitwise.bsr(:binary.at(bm, div(i, 8)), 7 - rem(i, 8)), 1)
               if present == 1 do
                 <<incl::signed-32, bin::binary>> = bin
                 vlen = incl - 4
                 <<v::binary-size(vlen), bin::binary>> = bin
-                {[v | acc], bin}
+                {[text_row_value(v, elem(oids, i)) | acc], bin}
               else
                 {[nil | acc], bin}
               end
@@ -1909,6 +2004,26 @@ defmodule SmartWire do
         recover_at_boundary(conn, "unexpected message type #{other}")
     end
   end
+
+  # (#668) The text row path (a query with no FROM) must give the value the
+  # table path gives for the same type. NPS sends BOOLEAN as t/f and VARBINARY
+  # (OID 2568, and 2569 for a hex literal) as the text X'00FF'. A VARBINARY
+  # text in another form raises: wrong bytes must never look like data. The
+  # caller runs this inside whole_frame/3, so the raise is a recovered error.
+  defp text_row_value("t", 16), do: "true"
+  defp text_row_value("f", 16), do: "false"
+
+  defp text_row_value(v, oid) when oid in [2568, 2569] do
+    with <<q, ?', rest::binary>> when q in [?X, ?x] <- v,
+         true <- byte_size(rest) >= 1 and :binary.last(rest) == ?',
+         {:ok, bytes} <- Base.decode16(binary_part(rest, 0, byte_size(rest) - 1), case: :mixed) do
+      bytes
+    else
+      _ -> raise ArgumentError, "VARBINARY text is not X'..': #{inspect(binary_part(v, 0, min(byte_size(v), 40)))}"
+    end
+  end
+
+  defp text_row_value(v, _oid), do: v
 
   # (#237 review, the rule of Python _recover_stream and #188) A failure at a
   # message boundary: the statement may still run on the server, and a close
@@ -2066,7 +2181,16 @@ defmodule SmartWire do
   def literal(nil), do: "NULL"
   def literal(true), do: "true"
   def literal(false), do: "false"
-  def literal(v) when is_integer(v) or is_float(v), do: " " <> to_string(v)
+  def literal(v) when is_integer(v), do: " " <> Integer.to_string(v)
+
+  # #677: NPS reads a bare number as NUMERIC first. A float with 17 digits and
+  # a large or small exponent (1.2345678901234567e38, 1.7976931348623157e308)
+  # then fails with "make_const: numeric value out of range". The cast sends
+  # the shortest round-trip text to the float8 input, which reads it back bit
+  # for bit. JDBC does the same (#268/#358). Elixir has no NaN or infinity
+  # float, so every float here is finite.
+  def literal(v) when is_float(v),
+    do: " CAST('" <> :erlang.float_to_binary(v, [:short]) <> "' AS DOUBLE PRECISION)"
 
   # The simple-query wire message is the SQL text followed by a single
   # trailing NUL, so the appliance reads the query as a NUL-terminated

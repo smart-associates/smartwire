@@ -5,13 +5,15 @@
 from . import processors
 from .base import NetezzaExecutionContext, NetezzaDialect, log
 from sqlalchemy import exc, types as sqltypes, util
+import datetime
 import decimal
+import re
 import socket
 try:
     from sqlalchemy.engine.interfaces import BindTyping as _BindTyping
 except ImportError:  # SQLAlchemy 1.4 has no bind typing
     _BindTyping = None
-from .base import DATETIME
+from .base import DATETIME, INTERVAL
 
 def _decimal_or_none(value):
     return None if value is None else decimal.Decimal(value)
@@ -44,6 +46,13 @@ class _netezzaNumeric_smartwire(sqltypes.Numeric):
         # cut the decimals of the value, so cast only a Numeric that has a
         # precision (#499).
         return self.precision is not None
+
+    def bind_processor(self, dialect):
+        # #678: SQLAlchemy turns a Decimal into a float when the dialect has
+        # no native Decimal support. A float keeps 15 to 17 digits, so
+        # NUMERIC(18,0) and NUMERIC(38,10) values lost digits on INSERT with
+        # no error. The driver sends a Decimal exactly, so keep it as it is.
+        return None
 
     def result_processor(self, dialect, coltype):
         if self.asdecimal:
@@ -83,6 +92,46 @@ class _netezzaDate_smartwire(sqltypes.Date):
 class _netezzaTime_smartwire(sqltypes.Time):
     def result_processor(self, dialect, coltype):
         return _from_text(processors.str_to_time)
+
+# #679: NPS sends an interval as text, '-3 days -04:00:00'. The column gave
+# that str, so date arithmetic raised TypeError. Parse it to a timedelta.
+_INTERVAL_TIME = re.compile(r"^(-?)(\d+):(\d{2}):(\d{2})(?:\.(\d+))?$")
+_INTERVAL_DAYS = re.compile(r"^(-?\d+) days?$")
+
+
+def _interval_to_timedelta(value):
+    if value is None or isinstance(value, datetime.timedelta):
+        return value
+    text = str(value).strip()
+    days = 0
+    rest = text
+    m = re.match(r"^(-?\d+ days?)\s*(.*)$", text)
+    if m:
+        days = int(_INTERVAL_DAYS.match(m.group(1)).group(1))
+        rest = m.group(2)
+    delta = datetime.timedelta(days=days)
+    if rest:
+        m = _INTERVAL_TIME.match(rest)
+        if not m:
+            # A year or a month has no fixed length in a timedelta. Raise;
+            # a guess of 30 days would give wrong data with no sign of it.
+            raise ValueError(
+                "cannot convert interval %r to datetime.timedelta" % text)
+        sign = -1 if m.group(1) else 1
+        micro = int((m.group(5) or "0").ljust(6, "0")[:6])
+        delta += sign * datetime.timedelta(
+            hours=int(m.group(2)), minutes=int(m.group(3)),
+            seconds=int(m.group(4)), microseconds=micro)
+    elif not m:
+        raise ValueError(
+            "cannot convert interval %r to datetime.timedelta" % text)
+    return delta
+
+
+class _netezzaInterval_smartwire(INTERVAL):
+    def result_processor(self, dialect, coltype):
+        return _interval_to_timedelta
+
 
 class NetezzaExecutionContext_smartwire(NetezzaExecutionContext):
     pass
@@ -164,6 +213,9 @@ def _typed_url_options(query):
 
 class NetezzaDialect_smartwire(NetezzaDialect):
     supports_statement_cache = True
+    # #678: the driver binds a Decimal without loss. With False, SQLAlchemy
+    # sent every Numeric bind as a float and cut the digits.
+    supports_native_decimal = True
     if _BindTyping is not None:  # SQLAlchemy 2.0 only (#499)
         bind_typing = _BindTyping.RENDER_CASTS
     # smartwire-python #337: the driver now raises IntegrityError, DataError
@@ -194,6 +246,8 @@ class NetezzaDialect_smartwire(NetezzaDialect):
             sqltypes.Time: _netezzaTime_smartwire,
             sqltypes.DateTime: _netezzaDateTime_smartwire,
             sqltypes.String: _netezzaString_smartwire,
+            sqltypes.Interval: _netezzaInterval_smartwire,
+            INTERVAL: _netezzaInterval_smartwire,
             # Enum is a String. Without its own entry it adapted to
             # _netezzaString_smartwire, whose constructor refuses the Enum
             # arguments (TypeError '_enums'). Keep Enum as Enum (#435).
@@ -330,6 +384,11 @@ class NetezzaDialect_smartwire(NetezzaDialect):
         except OSError as e:
             self._wrap_lost_socket(e, getattr(cursor, "_c", None))
             raise
+        except Exception as e:
+            self._remember_error(cursor, e)
+            raise
+        else:
+            self._forget_error(cursor)
 
     def do_execute_no_params(self, cursor, statement, context=None):
         try:
@@ -337,6 +396,11 @@ class NetezzaDialect_smartwire(NetezzaDialect):
         except OSError as e:
             self._wrap_lost_socket(e, getattr(cursor, "_c", None))
             raise
+        except Exception as e:
+            self._remember_error(cursor, e)
+            raise
+        else:
+            self._forget_error(cursor)
 
     def do_executemany(self, cursor, statement, parameters, context=None):
         try:
@@ -344,8 +408,56 @@ class NetezzaDialect_smartwire(NetezzaDialect):
         except OSError as e:
             self._wrap_lost_socket(e, getattr(cursor, "_c", None))
             raise
+        except Exception as e:
+            self._remember_error(cursor, e)
+            raise
+        else:
+            self._forget_error(cursor)
+
+    # #806: pandas to_sql swallows the server error of a failed statement and
+    # then commits. The driver commit() of a failed transaction raises
+    # TransactionRolledBackError with no reason, and that error replaced the
+    # real one. The dialect keeps the first server error of the transaction on
+    # the DBAPI connection and chains it to the commit error.
+    @staticmethod
+    def _remember_error(cursor, e):
+        raw = getattr(cursor, "_c", None)
+        if raw is not None and getattr(raw, "_sw_first_error", None) is None:
+            try:
+                raw._sw_first_error = e
+            except AttributeError:
+                pass  # a connection class without a __dict__
+
+    @staticmethod
+    def _forget_error(cursor):
+        raw = getattr(cursor, "_c", None)
+        if raw is not None and getattr(raw, "_sw_first_error", None) is not None:
+            raw._sw_first_error = None
+
+    @staticmethod
+    def _unwrap(dbapi_connection):
+        # The pool can pass its proxy; an attribute set on the proxy would
+        # not reach the driver connection.
+        return getattr(dbapi_connection, "dbapi_connection", dbapi_connection)
 
     def do_commit(self, dbapi_connection):
+        dbapi_connection = self._unwrap(dbapi_connection)
+        first = getattr(dbapi_connection, "_sw_first_error", None)
+        try:
+            self._do_commit(dbapi_connection)
+        except Exception as e:
+            rolled = getattr(getattr(self._dbapi_module(), "core", None),
+                             "TransactionRolledBackError", None)
+            if (first is not None and rolled is not None
+                    and type(e) is rolled):
+                dbapi_connection._sw_first_error = None
+                raise rolled("%s [first error: %s]" % (e, first)) from first
+            raise
+        else:
+            if first is not None:
+                dbapi_connection._sw_first_error = None
+
+    def _do_commit(self, dbapi_connection):
         try:
             dbapi_connection.commit()
         except OSError as e:
@@ -366,6 +478,9 @@ class NetezzaDialect_smartwire(NetezzaDialect):
             raise
 
     def do_rollback(self, dbapi_connection):
+        dbapi_connection = self._unwrap(dbapi_connection)
+        if getattr(dbapi_connection, "_sw_first_error", None) is not None:
+            dbapi_connection._sw_first_error = None
         try:
             dbapi_connection.rollback()
         except OSError as e:

@@ -8,6 +8,17 @@ build step, installs where `Pkg.add` cannot reach.
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) from the same code path.
 
+## Install
+
+There is no registry package, and `Pkg.add` and `Pkg.develop` do not work for
+this folder. Load the source file with `include`, and give the full path to it
+when your script is in another folder:
+
+```julia
+include("/path/to/smartwire-drivers/smartwire-julia/src/SmartWire.jl")
+using .SmartWire
+```
+
 ## Quick start
 
 ```julia
@@ -130,6 +141,12 @@ IBM Netezza engineering. Driver #8 (the final one) of our native-drivers
 programme: Python, Go, Java/JDBC, Rust, .NET, Perl, Ruby, Elixir, R, Julia.
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
+
+## BOOLEAN and VARBINARY with no FROM (#667)
+
+A query with no FROM clause gives the same value as the table path: BOOLEAN
+is `"true"` or `"false"`, VARBINARY is a `String` of the raw bytes. A
+VARBINARY text that is not `X'<hex>'` throws `SmartWireError`.
 
 ## TCP keepalive (#257)
 

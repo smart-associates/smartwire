@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.55`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.62`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -13,8 +13,8 @@ root-caused. It is not nzpy's transfer code (that is fine); it is the
 
 | Server | `REMOTESOURCE 'python'` | `REMOTESOURCE 'odbc'/'jdbc'` from nzpy |
 |---|---|---|
-| NPS 7.2.1.11 (devnz, Striper) | ✗ rejected — literal unknown ("invalid value") | ✓ works — cross-check doesn't know client type 13 (python), so no restriction matches |
-| NPS 11.2.1.10 (devcp4d) | ✓ works | ✗ rejected — "not defined to load/unload using a python client" |
+| NPS 7.2.1.11 (the NPS 7.2 lab appliance, Striper) | ✗ rejected — literal unknown ("invalid value") | ✓ works — cross-check doesn't know client type 13 (python), so no restriction matches |
+| NPS 11.2.1.10 (the NPS 11.2 lab appliance) | ✓ works | ✗ rejected — "not defined to load/unload using a python client" |
 
 No single literal works on both generations. The accepted-literal list is
 compiled into the appliance backend (`et::ETOptions::setRemoteSource` in
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.55-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.62-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -57,10 +57,38 @@ Round-trip unload (`CREATE EXTERNAL TABLE '<local file>' USING (REMOTESOURCE
 'python' ...) AS SELECT`) + load (`INSERT ... SELECT * FROM EXTERNAL`)
 against:
 
-- devnz — NPS 7.2.1.11-P2 ✓
+- the NPS 7.2 lab appliance — NPS 7.2.1.11-P2 ✓
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
-- devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
+- the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.62 (December 2026) — the default port is 5480 (#750)
+
+- #750: `connect()` had `port=5432`, the PostgreSQL port. A call or a SQLAlchemy URL without a port gave `InterfaceError: ('communication error', ConnectionRefusedError(111, ...))` on every NPS appliance. Now the default is 5480, the NPS port. Code that passes `port` is not affected. Upstream: nzpy 1.17 has `port=5432`.
+
+## smart.61 (December 2026) — malformed server frames raise an error (#739)
+
+- #739: the result reader accepted malformed server frames. A value length past the row body or below 4, a row with too few or too many values, an unknown message type and a second `'Z'` gave cut, shifted or missing rows, or the answer of another query, as a success, or a raw `struct.error`. Now each case raises `ConnectionClosedError` (a `smartwire.Error` subclass) and closes the connection, because the read position is unknown. An external-table parser abort `'x'` with no `'E'` now raises `OperationalError` after `'Z'`; the connection stays usable. Before, `execute()` returned with no error. Upstream: nzpy 1.17 has the same reader and the same defects.
+## smart.60 (December 2026) — BC TIMESTAMP at midnight; one error class for client file errors (#676)
+
+- #676: in typed mode, NPS sends a TIMESTAMP at midnight with no FROM clause as a date text with no time part (`0001-01-01 BC`). The driver returned that text as a str. Now a BC value raises `DataError`, as every other BC value does, and an AD value of that form is the `datetime` at midnight.
+- #676: **Behaviour change.** Every OS error of a client-side file of a load or unload (open, read, write or close of the data file or of a load log file) raises the new `smartwire.ClientFileError`. It is an `OperationalError`, with `sqlstate` 58P01 for a missing file or directory and 58030 for other OS errors, `sqlstate_source` "client" and `os_error`. It is also a `ProgrammingError`, so code that caught the old load error still catches it. A `local_data_dir` refusal is not an OS error and stays `ProgrammingError`. Upstream: nzpy 1.17 raises the raw OSError in the middle of the exchange.
+
+## smart.59 (December 2026) — executemany() reports the sets that ran before a failure (#671)
+
+- #671: `executemany()` runs one statement per parameter set. When set k fails, sets 1 to k-1 already ran, and under autocommit they are committed. Before, `rowcount` was -1 and the error said nothing of them, and the #612 refusal text said "nothing was sent". Now `rowcount` is the row total of the sets that ran. The error text ends with `[executemany: parameter set k failed; sets 1 to k-1 ran (N rows); they are committed (autocommit)]` (or "not committed" in a transaction, with what to call). The error has the attributes `executemany_failed_set` (1-based) and `executemany_rowcount`. The #612 refusal now says "this statement was not sent". Upstream: nzpy 1.17 also loops over `execute()` and leaves rowcount -1 after a failure.
+
+## smart.58 (December 2026) — every float parameter binds as DOUBLE PRECISION (#662)
+
+- #662: **Behaviour change.** A `float`, `numpy.float64` or `numpy.float32` parameter now renders as `CAST('<repr>' AS DOUBLE PRECISION)`, as JDBC does after #268 and #358. Before, it rendered bare. NPS reads a bare number as a NUMERIC constant first, so a float with 17 digits and a large or small exponent (`1.2345678901234567e+38`, `sys.float_info.max`, `sys.float_info.min`) failed with `make_const: numeric value out of range`. Now each finite float is stored and reads back bit for bit. A `numpy.float32` goes as its exact double value, which a REAL column stores unchanged. The type of the parameter is now always DOUBLE PRECISION: `SELECT ? / 3` with `1.0` gives a double, not NUMERIC. Upstream: nzpy 1.17 renders the float with `str()` bare and has the same defect.
+
+## smart.57 (December 2026) — an error of a later statement keeps the rows of set 1 (#661)
+
+- #661: with streaming (#408), the error of statement k of a multi-statement text (`SELECT id FROM t; SELECT 1/0`) raised while the caller read set 1. `fetchall()` lost the rows it had read, and a second `fetchall()` returned a partial result as success. Now the complete sets before the failed statement are delivered completely. The error raises at `nextset()` after the last complete set, or at the first fetch after the last complete set has ended (`fetchall()` returns every row; the next fetch raises). With `fetch_size = 0` the error still raises at `execute()`. Upstream: nzpy 1.17 reads the whole answer at `execute()` and does not stream, so it does not have this defect.
+
+## smart.56 (December 2026) — check whether a lost session still runs (#258)
+
+- #258: new, optional. `Connection.session_id` is the server session id (the backend pid of the login, `_V_SESSION.PID`). `smartwire.session_state(session_id, **connect_options)` opens a NEW connection with the options that you pass (the driver keeps no password, so you pass them again), reads the one `_V_SESSION` row of that id (no scan of the view), closes the connection and returns `SessionCheck(state, status, command, reason)`. `state` is `running` (a row exists; `status` `active` means a statement still runs), `gone` (no row, and the new connection reads its own row) or `unknown` (connect or read failed, or the user cannot read its own row; the reason says why, a WARNING is logged, no exception). It stops nothing and cannot prove that a COMMIT landed: `CommitOutcomeUnknownError` stays "outcome unknown". Upstream: nzpy 1.17 has no such helper.
 
 ## smart.55 (December 2026) — rowcount of a multi-statement text (#635)
 
@@ -219,7 +247,7 @@ against:
    11.2.1.10 that Netezza treats them literally in string literals.
 
 E2E (July 2026): parameterized SELECT/INSERT + nasty-string round-trips
-(`O'Brien`, `back\slash`, unicode) PASS on devnz 7.2 and devcp4d 11.2;
+(`O'Brien`, `back\slash`, unicode) PASS on the NPS 7.2 lab appliance 7.2 and the NPS 11.2 lab appliance 11.2;
 full external-table matrix re-verified on all three lab systems.
 
 ## smart.3 additions (July 2026) — from the upstream issue tracker review
@@ -332,7 +360,7 @@ offline probe before and after:
 - **bytes parameters are hex-encoded.** They were interpolated RAW into
   `x'...'`: a 0x27 byte closed the literal (direct SQL injection) and a 0x00
   byte truncated the statement on the wire, bypassing the NUL guard.
-- **No silent TLS downgrade.** `security_level=3` now fails closed when the
+- **No silent TLS downgrade.** `securityLevel=3` now fails closed when the
   server (or an on-path attacker) answers 'N'; a broken TLS configuration
   (e.g. an unreadable ca_certs pin file) raises instead of silently retrying
   in cleartext when verification was configured.

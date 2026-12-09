@@ -411,6 +411,13 @@ module SmartWire
                      local_data_dir: nil, require_forward_secrecy: false,
                      connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
                      tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4)
+      # (#748) A port outside 1..65535 reaches the OS wrapped (70000 became
+      # 4464) or as a raw SocketError, so the login went to another service.
+      # Refuse it here, before any network I/O. A String is refused too.
+      unless port.is_a?(Integer) && port.between?(1, 65_535)
+        raise Error, "port must be an Integer from 1 to 65535, got #{port.inspect}; nothing was sent"
+      end
+
       # (#257) Refuse a bad value before any network I/O.
       [[:tcp_keepalive_idle, tcp_keepalive_idle, 32_767], [:tcp_keepalive_interval, tcp_keepalive_interval, 32_767],
        [:tcp_keepalive_count, tcp_keepalive_count, 127]].each do |name, v, top|
@@ -640,6 +647,7 @@ module SmartWire
       dml_total = nil
       @dbos = nil # descriptor is per-statement
       @tx_tag = nil
+      was_tx = @in_tx # (#716) the transaction state before this text
 
       loop do
         r = next_message_type(sql)
@@ -707,7 +715,7 @@ module SmartWire
             incl = body[pos, 4].unpack1('l>')
             pos += 4
             # on our UTF-8 session every 'D'-format value is UTF-8
-            row[i] = body[pos, incl - 4].force_encoding('UTF-8')
+            row[i] = text_row_value(body[pos, incl - 4].force_encoding('UTF-8'), res.columns[i].oid)
             pos += incl - 4
           end
           res.rows << row
@@ -790,7 +798,7 @@ module SmartWire
             err = Error.new("#{@ext_refused}; server: #{emsg}")
             @ext_refused = nil
           else
-            err = Error.new(emsg)
+            err = batch_note(emsg, sql, results, was_tx)
           end
           err.results = results
           raise err
@@ -1039,6 +1047,36 @@ module SmartWire
       warn "smartwire: WARNING - the connection was lost after the server answered COMMIT (#{e.message}); " \
            'the transaction is committed'
       true
+    end
+
+    # (#716) A plain "value too large" from statement 3 of a text hides that
+    # statements 1-2 ran, and whether they are stored. Name the failed
+    # statement, the rows of the earlier ones and the commit state. Say
+    # "committed" only when it is certain: autocommit before the text and
+    # now, and no transaction word in the text. A COMMIT that the server
+    # rolled back, a guard error, a lost link or a text that cannot be
+    # split never reach here with a claim: the plain error stays.
+    def batch_note(emsg, sql, results, was_tx)
+      plain = Error.new(emsg)
+      n = results.size
+      return plain if n.zero?
+
+      heads = SmartWire.statement_heads(sql)
+      return plain if heads.nil? || heads.size < n + 1
+      return plain if heads.any? { |h| %w[COMMIT ROLLBACK ABORT END].include?(h) }
+
+      has_begin = heads.any? { |h| %w[BEGIN START].include?(h) }
+      state =
+        if @in_tx && (was_tx || has_begin)
+          @tx_failed ? 'not committed, the transaction is aborted: send ROLLBACK' : 'not committed, the transaction is open'
+        elsif !@in_tx && !was_tx && !has_begin
+          'committed'
+        end
+      return plain unless state
+
+      rows = results.sum { |r| r.update_count.to_i.positive? ? r.update_count : 0 }
+      Error.new("#{emsg}; statement #{n + 1} failed; statement#{n > 1 ? "s 1-#{n}" : ' 1'} ran " \
+                "(#{rows} row#{'s' unless rows == 1}) and #{n > 1 ? 'are' : 'is'} #{state}")
     end
 
     def note_tx_tag(tag)
@@ -1417,6 +1455,20 @@ module SmartWire
         # any I/O. Level 0 asks for TLS like level 2 (prefer secured).
         raise Error, FS_NEEDS_TLS if security_level == 1
 
+        security_level = 2 if security_level.zero?
+      end
+      # (#752) A certificate check (ssl_verify ca/full or ssl_root_cert) needs
+      # a TLS session. Level 1 never asks for TLS, so the two options
+      # contradict each other: refuse before any network I/O. Before, the
+      # server answered 'N' and the error blamed an on-path attacker. Level 0
+      # asks for TLS like level 2, or the server answers 'N' to level 0 even
+      # when it offers TLS.
+      if tls_verification_requested?
+        if security_level == 1
+          raise Error, 'ssl_verify or ssl_root_cert needs TLS, but security_level=1 allows only ' \
+                       'cleartext; use security_level 2 or 3, or remove the certificate setting. ' \
+                       'No connection was opened.'
+        end
         security_level = 2 if security_level.zero?
       end
       begin
@@ -1805,6 +1857,23 @@ module SmartWire
     def read_i32 = read_n(4).unpack1('l>')
     def read_body = read_n(read_i32)
 
+    # (#665) The text row path (a query with no FROM) must give the value the
+    # table path gives for the same type. NPS sends BOOLEAN as t/f and
+    # VARBINARY (OID 2568, and 2569 for a hex literal) as the text X'00FF'.
+    # A VARBINARY text in another form raises: wrong bytes must never look
+    # like data.
+    def text_row_value(text, oid)
+      case oid
+      when 16 then { 't' => 'true', 'f' => 'false' }.fetch(text, text)
+      when 2568, 2569
+        m = /\A[Xx]'((?:\h\h)*)'\z/.match(text)
+        raise Error, "VARBINARY text is not X'..': #{text[0, 40].inspect}" unless m
+
+        [m[1]].pack('H*')
+      else text
+      end
+    end
+
     # ---- Kerberos -------------------------------------------------------
     # ★ THE TWO LENGTH CONVENTIONS. In the sendauth exchange below, each
     # int32 length counts ONLY the bytes that follow it. Every other
@@ -2055,7 +2124,13 @@ module SmartWire
         # NaN and infinity have no SQL literal; to_s gives NaN / Infinity,
         # which the server reads as an identifier (#93).
         raise Error, "parameter value #{v} is not finite and has no SQL literal" unless v.finite?
-        ' ' + v.to_s
+        # #677: NPS reads a bare number as NUMERIC first. A float with 17
+        # digits and a large or small exponent (1.2345678901234567e+38,
+        # Float::MAX, Float::MIN) then fails with "make_const: numeric value
+        # out of range". The cast sends the shortest round-trip text to the
+        # float8 input, which reads it back bit for bit. JDBC does the same
+        # (#268/#358). Float#to_s is the shortest text that round-trips.
+        " CAST('#{v}' AS DOUBLE PRECISION)"
       when Numeric
         # Only a finite BigDecimal renders bare. Rational and Complex render
         # as expressions (1/3, 1+2i), so they are refused (#93).

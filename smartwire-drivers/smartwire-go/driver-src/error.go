@@ -41,6 +41,11 @@ type Error struct {
 	File             string
 	Line             string
 	Routine          string
+
+	// raw is the exact server text of an error from the server's text frame
+	// (#817); Error() returns it without the "pq: " prefix, as before.
+	raw    string
+	hasRaw bool
 }
 
 // ErrorCode is a five-character error code.
@@ -446,6 +451,9 @@ func (err *Error) Get(k byte) (v string) {
 }
 
 func (err Error) Error() string {
+	if err.hasRaw {
+		return err.raw
+	}
 	return "pq: " + err.Message
 }
 

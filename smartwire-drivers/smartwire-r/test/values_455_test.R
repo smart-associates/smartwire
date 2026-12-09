@@ -65,8 +65,8 @@ eq(dbos_one(.SW$T_NCHAR, 3L, varying(charToRaw("abc"))), "abc", "nchar_full")
 eq(dbos_one(.SW$T_NVARCHAR, 6L, varying(charToRaw("abc"))), "abc", "nvarchar_not_padded")
 
 # Parameters
-eq(.sw_literal(0.123456789012345), " 0.123456789012345", "param_double_precision")
-eq(.sw_literal(123456789.123456), " 123456789.123456", "param_double_large")
+eq(.sw_literal(0.123456789012345), " CAST('0.123456789012345' AS DOUBLE PRECISION)", "param_double_precision")
+eq(.sw_literal(123456789.123456), " CAST('123456789.123456' AS DOUBLE PRECISION)", "param_double_large")
 eq(.sw_literal(5L), " 5", "param_integer")
 eq(.sw_literal(-1), " -1", "param_negative_keeps_space")
 eq(.sw_literal(NULL), "NULL", "param_null")

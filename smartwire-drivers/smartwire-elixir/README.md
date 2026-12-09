@@ -12,6 +12,17 @@ needs OTP 23. The TLS client offers TLS 1.3 (#134), which OTP supports from
 OTP 22. We test on OTP 26 (CI and the live tests). We did not test OTP 27
 or OTP 28.
 
+## Install
+
+There is no Hex package. Add this folder to the `deps` of your `mix.exs` as a
+path dependency, then run `mix deps.get`:
+
+```elixir
+defp deps do
+  [{:smart_wire, path: "/path/to/smartwire-drivers/smartwire-elixir"}]
+end
+```
+
 ## Quick start
 
 ```elixir
@@ -160,6 +171,12 @@ server that declines TLS is refused before any authentication byte.
 | TLS (`security_level:` 2/3, incl. NPS 7 legacy TLS + weak certs) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
 | Kerberos authentication | ❌ honestly refused - see "Kerberos" below |
+
+## BOOLEAN and VARBINARY with no FROM (#668)
+
+A query with no FROM clause gives the same value as the table path: BOOLEAN
+is `"true"` or `"false"`, VARBINARY is a binary of the raw bytes. A VARBINARY
+text that is not `X'<hex>'` is an error.
 
 ## Kerberos
 

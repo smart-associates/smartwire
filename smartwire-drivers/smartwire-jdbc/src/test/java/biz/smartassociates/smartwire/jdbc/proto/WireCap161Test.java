@@ -31,7 +31,10 @@ public class WireCap161Test {
             WireConnection w = new WireConnection();
             set(w, "sock", client);
             set(w, "out", new BufferedOutputStream(client.getOutputStream()));
-            set(w, "in", new ByteArrayInputStream(s.toByteArray()));
+            set(w, "in", new ByteArrayInputStream(s.toByteArray()) {
+            // #740: a real server sends the next answer only after the next
+            // query, so nothing waits after a 'Z'. This script holds all answers.
+            @Override public synchronized int available() { return 0; } });
             w.maxRows = 2;
             WireConnection.Result r1 = w.query("SELECT A FROM T");
             check("maxRows 2 stores 2 of 5 rows", r1.rows.size() == 2, String.valueOf(r1.rows.size()));
