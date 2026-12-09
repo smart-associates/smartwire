@@ -1194,7 +1194,7 @@ public final class WireConnection {
         public IOException failure;
         /** #816: the driver sent a cancel request for this set (Statement.cancel, an early close, Connection.close). */
         public volatile boolean cancelSent;
-        /** #816: the cancel came from an early close in auto-commit mode; its "cancelled" error is expected. */
+        /** #816: the cancel came from Connection.close(); its "cancelled" error is expected. #828: a ResultSet or Statement close never cancels. */
         public volatile boolean closeCancel;
     }
 
