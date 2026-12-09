@@ -216,3 +216,10 @@ NCHAR(n) is padded to n characters. A BC DATE or TIMESTAMP raises
 `SmartWireError` (sqlstate 22008), because Python dates cannot hold it; the
 connection stays usable. `connect(..., text_values=True)` gives every value
 as `str`, the form of 0.3.8 and older. This is a breaking change.
+
+## Column sizes (0.3.14, #577)
+
+`Result.column_info` holds one `Column` per result column: `name`,
+`type_oid`, `precision` and `scale` (NUMERIC), and `length` (CHAR, VARCHAR,
+NCHAR, NVARCHAR, VARBINARY). A size the server did not send is `None`.
+`Result.columns` keeps its `(name, type_oid)` pairs.
