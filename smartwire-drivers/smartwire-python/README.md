@@ -237,6 +237,40 @@ interval with `SIO_KEEPALIVE_VALS` and cannot set the count (Windows uses
 the statement raises, and a COMMIT in flight raises
 `CommitOutcomeUnknownError`.
 
+## Behaviour changes in 0.2.9
+
+These changes alter what your code receives. Read them before you upgrade.
+
+- **Table results are typed (#342).** For a query on a table, NUMERIC, DATE,
+  TIME and TIMESTAMP columns return `Decimal`, `date`, `time` and `datetime`,
+  as a query with no table does. Before, a table gave strings. Connect with
+  `text_values=True` to get the old strings. `cursor.description` has seven
+  items. NCHAR(n) is padded to n characters in every mode (#376).
+- **BC dates (#340).** A DATE or TIMESTAMP keeps a four-digit year and the
+  ` BC` marker. A BC value in typed mode raises `DataError`, not a wrong AD
+  date. The years 1 to 99 come back as real dates.
+- **VARBINARY and ST_GEOMETRY return `bytes` (#341).** All 256 byte values
+  stay intact. Before, the driver decoded them as text.
+- **Error classes (#337, #409).** A server error maps to a PEP 249 class with
+  a `sqlstate`, and the NUL byte at the end of the text is gone. A failed
+  login is `OperationalError` (28P01). Input format, numeric overflow,
+  invalid date, square root of a negative number and log of zero are
+  `DataError`.
+- **Cursor rules (#407).** `arraysize` stays set after `clear()`. A negative
+  fetch size raises `ProgrammingError`. A closed cursor or connection raises
+  `InterfaceError`.
+- **TIMETZ keeps its offset (#375).** A table value reads as `23:59:59+00`,
+  as a query with no table does.
+- **Parameters (#406).** A timezone-aware `datetime` parameter raises
+  `InterfaceError`, so that the offset is never lost without notice. `pandas.NaT` binds as
+  NULL.
+- **Negative INTERVAL (#489).** A negative INTERVAL from a table keeps its
+  sign (`-3 mons`, `-00:00:01`).
+- **Logs (#343, #392).** The DEBUG log holds no bound value and no result
+  value, only types and lengths.
+- **Streaming (#408).** `execute()` returns after the first batch of rows. See
+  "Large results stream".
+
 ## Licence and attribution
 
 This is a derivative work of IBM/nzpy, used and redistributed under the
