@@ -731,3 +731,6 @@ jobs:
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/unload_datestyle_466_test.R
         working-directory: smartwire-drivers/smartwire-r
+      # (#753) a Kerberos-mapped user gets a text that names Kerberos
+      - run: Rscript test/kerberos_text_753_test.R
+        working-directory: smartwire-drivers/smartwire-r
