@@ -532,6 +532,8 @@ jobs:
       - run: perl smartwire-perl/test/forward_secrecy_134_test.pl
       - run: make -C smartwire-c all
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
+      # (#664) no-FROM BOOLEAN and VARBINARY match the table path
+      - run: php -d ffi.enable=1 smartwire-php/test/text_row_types_664_test.php
       # (#175) multi-statement results, notices, transaction status, SQLSTATE
       - run: php -d ffi.enable=1 smartwire-php/test/multi_result_test.php
       - run: php -d ffi.enable=1 smartwire-php/test/rowcount_total_635_test.php
