@@ -47,3 +47,18 @@ func TestDefaultPortIs5480_750(t *testing.T) {
 		t.Fatalf("default port = %q, want 5480", got)
 	}
 }
+
+// #750 part 3: an empty sslrootcert (a template with an unset variable) gave
+// TLS with no certificate verification. It must be an error at once.
+func TestEmptyRootCertIsRefused750(t *testing.T) {
+	for _, dsn := range []string{
+		"host=h port=5480 dbname=db user=u securityLevel=3 sslrootcert=''",
+		"host=h port=5480 dbname=db user=u sslrootcert=",
+		"host=h port=5480 dbname=db user=u sslmode=require sslrootcert='  '",
+	} {
+		_, err := NewConnector(dsn)
+		if err == nil || !strings.Contains(err.Error(), "sslrootcert") {
+			t.Errorf("%q: want an error that names sslrootcert, got %v", dsn, err)
+		}
+	}
+}

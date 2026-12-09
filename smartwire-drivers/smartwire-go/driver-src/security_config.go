@@ -133,6 +133,13 @@ func tlsDemanded(o values) bool {
 // checkSecurityConfig refuses an invalid sslmode or securityLevel, and a
 // combination that contradicts itself, before any network I/O.
 func checkSecurityConfig(o values) error {
+	// #750: an empty sslrootcert (for example a template with an unset
+	// variable) must not read as "no sslrootcert". That gave TLS with no
+	// certificate verification: a silent downgrade of what the caller asked for.
+	if p, ok := o["sslrootcert"]; ok && strings.TrimSpace(p) == "" {
+		return fmterrorf("sslrootcert is empty: give the path of the root certificate file, " +
+			"or remove the sslrootcert key to encrypt without verification")
+	}
 	mode := o["sslmode"]
 	if mode != "" {
 		ok := false
