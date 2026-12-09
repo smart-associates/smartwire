@@ -61,7 +61,10 @@ final class Escapes {
         fn(STRING, "LCASE", null, "LOWER($1)");
         fn(STRING, "LEFT", null, null, "SUBSTR($1, 1, $2)");
         fn(STRING, "LENGTH", null, "LENGTH(RTRIM($1))");   // JDBC LENGTH excludes trailing blanks
-        fn(STRING, "LOCATE", null, null, "STRPOS($2, $1)");
+        // #510: keep the argument order. The '?' markers keep their text order
+        // when this form is applied, so STRPOS($2, $1) swapped the bound values.
+        // POSITION(a IN b) takes the needle first, as JDBC LOCATE does.
+        fn(STRING, "LOCATE", null, null, "POSITION($1 IN $2)");
         fn(STRING, "LTRIM", null, "LTRIM($1)");
         fn(STRING, "OCTET_LENGTH", null, "OCTET_LENGTH($1)");
         fn(STRING, "REPEAT", null, null, "REPEAT($1, $2)");

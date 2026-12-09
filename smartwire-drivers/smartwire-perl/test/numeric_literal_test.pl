@@ -6,10 +6,11 @@ use FindBin;
 use lib "$FindBin::Bin/../lib";
 use Smart::Wire::Client;
 my $failures = 0;
-my %want = ('-1' => ' -1', '5' => ' 5', '-2.5' => ' -2.5', "5\n" => "'5\n'");
-for my $v (sort keys %want) {
+# (#484) Perl numbers go bare; a string always goes quoted.
+for my $c ([-1, ' -1'], [5, ' 5'], [-2.5, ' -2.5'], ["5\n", "'5\n'"]) {
+    my ($v, $want) = @$c;
     my $got = Smart::Wire::Client::_literal($v);
-    if ($got ne $want{$v}) { warn "FAILED _literal(" . quotemeta($v) . ") = $got\n"; $failures++ }
+    if ($got ne $want) { warn "FAILED _literal(" . quotemeta($v) . ") = $got\n"; $failures++ }
 }
 # (#113) Unicode decimal digits in a utf8-flagged string are text, not numbers.
 for my $v ("\x{0661}\x{0662}", "\x{FF11}", "\x{1D7CE}", "-\x{0661}.5") {

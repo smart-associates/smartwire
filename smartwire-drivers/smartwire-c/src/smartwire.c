@@ -25,6 +25,7 @@
 
 #include "smartwire.h"
 
+#include <ctype.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -222,6 +223,7 @@ struct smartwire_result {
     char **names;
     int32_t *oids;
     char ***rows;  /* rows[r][c] — malloc'd UTF-8, NULL = SQL NULL */
+    size_t **lens; /* (#532) lens[r][c] = byte length; lens[r] NULL = use strlen */
     char *tag;     /* (#153) command tag of this statement, NULL if none */
     long long update_count;   /* (#153) from the tag; -1 when it has none */
 };
@@ -1156,7 +1158,11 @@ static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
     case T_DATE: {
         long y, m, dd;
         j2date(le32(rec + pos) + date2j(2000, 1, 1), &y, &m, &dd);
-        snprintf(t, sizeof t, "%04ld-%02ld-%02ld", y, m, dd);
+        /* #493: j2date returns the astronomical year (0 = 1 BC, -43 = 44 BC).
+         * The server prints "yyyy-mm-dd BC"; "%04ld" gave "-043" and "0000",
+         * which no parser reads and which lost the era. */
+        if (y > 0) snprintf(t, sizeof t, "%04ld-%02ld-%02ld", y, m, dd);
+        else snprintf(t, sizeof t, "%04ld-%02ld-%02ld BC", 1 - y, m, dd);
         return buf_puts(b, t);
     }
     case T_TIME: fmt_time_us(b, le64(rec + pos)); return 0;
@@ -1166,21 +1172,31 @@ static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
         if (rem < 0) { rem += 86400000000LL; days--; }
         long y, m, dd;
         j2date((long)days + date2j(2000, 1, 1), &y, &m, &dd);
-        snprintf(t, sizeof t, "%04ld-%02ld-%02ld ", y, m, dd);
+        /* #493: BC years print as 1 - y, with the era after the time. */
+        snprintf(t, sizeof t, "%04ld-%02ld-%02ld ", y > 0 ? y : 1 - y, m, dd);
         buf_puts(b, t);
         fmt_time_us(b, rem);
+        if (y <= 0) buf_puts(b, " BC");
         return 0;
     }
     case T_INTERVAL: {
         long long us = le64(rec + pos);
         int32_t months = le32(rec + pos + 8);
-        if (months) {
-            snprintf(t, sizeof t, "%d years %d mons ", months / 12, months % 12);
-            buf_puts(b, t);
-        }
+        /* #493: write each part with its own sign, as the server does
+         * ("-1 year -2 days -00:00:01"). The old code printed the absolute
+         * value of the time part, so a negative interval changed value. It
+         * also wrote "1 years" and "1 mons"; the server writes the singular. */
+        int y = months / 12, mo = months % 12;
         long long days = us / 86400000000LL, rem = us % 86400000000LL;
-        if (days) { snprintf(t, sizeof t, "%lld days ", days); buf_puts(b, t); }
-        fmt_time_us(b, rem < 0 ? -rem : rem);
+        int any = 0;
+        if (y) { snprintf(t, sizeof t, "%d %s", y, (y == 1 || y == -1) ? "year" : "years"); buf_puts(b, t); any = 1; }
+        if (mo) { if (any) buf_putc(b, ' '); snprintf(t, sizeof t, "%d %s", mo, (mo == 1 || mo == -1) ? "mon" : "mons"); buf_puts(b, t); any = 1; }
+        if (days) { if (any) buf_putc(b, ' '); snprintf(t, sizeof t, "%lld %s", days, (days == 1 || days == -1) ? "day" : "days"); buf_puts(b, t); any = 1; }
+        if (rem || !any) {
+            if (any) buf_putc(b, ' ');
+            if (rem < 0) buf_putc(b, '-');
+            fmt_time_us(b, rem < 0 ? -rem : rem);
+        }
         return 0;
     }
     case T_TIMETZ: {
@@ -1242,14 +1258,21 @@ static smartwire_result *result_new(void)
     return r;
 }
 
-static int result_add_row(smartwire_result *r, char **row)
+/* lens may be NULL: every value then ends at its first NUL (text rows).
+ * (#532) A binary value can hold a NUL byte, so the binary-format rows pass
+ * the true length of each value. */
+static int result_add_row(smartwire_result *r, char **row, size_t *lens)
 {
     if (r->nrows == r->cap) {
         int cap = r->cap ? r->cap * 2 : 64;
         char ***nr = realloc(r->rows, sizeof(char **) * (size_t)cap);
         if (!nr) return -1;
-        r->rows = nr; r->cap = cap;
+        r->rows = nr;
+        size_t **nl = realloc(r->lens, sizeof(size_t *) * (size_t)cap);
+        if (!nl) return -1;
+        r->lens = nl; r->cap = cap;
     }
+    r->lens[r->nrows] = lens;
     r->rows[r->nrows++] = row;
     return 0;
 }
@@ -1260,8 +1283,10 @@ void smartwire_result_free(smartwire_result *r)
     for (int i = 0; i < r->nrows; i++) {
         for (int c = 0; c < r->ncols; c++) free(r->rows[i][c]);
         free(r->rows[i]);
+        free(r->lens[i]);
     }
     free(r->rows);
+    free(r->lens);
     for (int c = 0; c < r->ncols; c++) free(r->names[c]);
     free(r->names);
     free(r->oids);
@@ -1287,6 +1312,14 @@ const char *smartwire_value(const smartwire_result *r, int row, int col)
 {
     return r && row >= 0 && row < r->nrows && col >= 0 && col < r->ncols
            ? r->rows[row][col] : NULL;
+}
+/* (#532) Byte length of a value, so a caller can read a VARBINARY that holds a
+ * NUL byte. -1 for SQL NULL or an index out of range. */
+long long smartwire_value_len(const smartwire_result *r, int row, int col)
+{
+    if (!r || row < 0 || row >= r->nrows || col < 0 || col >= r->ncols ||
+        !r->rows[row][col]) return -1;
+    return r->lens[row] ? (long long)r->lens[row][col] : (long long)strlen(r->rows[row][col]);
 }
 long long smartwire_update_count(const smartwire_conn *c) { return c ? c->update_count : -1; }
 const char *smartwire_error(const smartwire_conn *c)
@@ -1400,9 +1433,22 @@ static int ext_inside(const char *root, const char *resolved)
     return strncmp(resolved, root, rlen) == 0 && resolved[rlen] == '/';
 }
 
+/* (#466) A relative name resolves against local_data_dir, not the process
+ * working directory: all drivers use the same rule. Returns path unchanged
+ * when it is absolute or local_data_dir is unset; a name too long for buf
+ * stays relative and the containment check refuses it. */
+static const char *ext_rel_to_root(const smartwire_conn *c, const char *path, char *buf, size_t len)
+{
+    if (!c->local_data_dir || path[0] == '/') return path;
+    if (snprintf(buf, len, "%s/%s", c->local_data_dir, path) >= (int)len) return path;
+    return buf;
+}
+
 static int ext_path_allowed(smartwire_conn *c, const char *path)
 {
     if (!c->local_data_dir) return 0;          /* unset: behaviour unchanged */
+    char relbuf[PATH_MAX];
+    path = ext_rel_to_root(c, path, relbuf, sizeof relbuf);
 
     char root[PATH_MAX];
     if (!realpath(c->local_data_dir, root)) {
@@ -1568,7 +1614,11 @@ static int ext_open_beneath(const char *root, const char *path, int flags, int *
 static FILE *ext_open_checked(smartwire_conn *c, const char *path, int load, int *violation)
 {
     *violation = 0;
-    if (!c->local_data_dir) return fopen(path, load ? "rb" : "ab");
+    /* (#466, owner decision) An unload replaces the file: append made a
+     * repeated export duplicate the rows. */
+    if (!c->local_data_dir) return fopen(path, load ? "rb" : "wb");
+    char relbuf[PATH_MAX];
+    path = ext_rel_to_root(c, path, relbuf, sizeof relbuf);
 
     char root[PATH_MAX];
     if (!realpath(c->local_data_dir, root)) {
@@ -1580,7 +1630,7 @@ static FILE *ext_open_checked(smartwire_conn *c, const char *path, int load, int
     int escape = 0;
     int fd = ext_open_beneath(root, path,
                               load ? (O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-                                   : (O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC),
+                                   : (O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC),
                               &escape);
     if (fd < 0) {
         if (escape) {
@@ -1621,7 +1671,12 @@ static FILE *ext_open_checked(smartwire_conn *c, const char *path, int load, int
         close(fd);
         return NULL;
     }
-    FILE *f = fdopen(fd, load ? "rb" : "ab");
+    /* (#466) Truncate only after every check: a refused file keeps its content. */
+    if (!load && S_ISREG(st.st_mode) && ftruncate(fd, 0) != 0) {
+        int e = errno; close(fd); errno = e;
+        return NULL;
+    }
+    FILE *f = fdopen(fd, load ? "rb" : "wb");
     if (!f) { int e = errno; close(fd); errno = e; }
     return f;
 }
@@ -1864,20 +1919,46 @@ static int ext_receive_log(smartwire_conn *c)
     const char *suffix = type == 1 ? ".nzlog" : type == 2 ? ".nzbad"
                        : type == 3 ? ".nzstats" : ".log";
     char path[1024];
-    snprintf(path, sizeof path, "%s/%s%s", dir, name.p ? name.p : "", suffix);
-    free(dir); free(name.p);
-    /* GH #5. A refusal must NOT return early: the log-file stream is already in
-     * flight, and abandoning it mid-message leaves the connection one message
-     * out of phase for every later statement. So drain to the terminator
-     * either way, write nothing, and report the refusal afterwards — c->err was
-     * set by ext_path_allowed(). */
-    int refused = ext_path_allowed(c, path) != 0;
-    if (refused) ext_refuse(c);
     FILE *f = NULL;
-    if (!refused) {
-        int violation;
-        f = ext_open_checked(c, path, 0, &violation);   /* GH #51 */
-        if (violation) ext_refuse(c);                   /* drain, write nothing */
+    if (c->local_data_dir) {
+        /* #516: the server names its own log directory (default /tmp), which
+         * is never inside local_data_dir. Refusing it failed a load that the
+         * server had already committed, and a caller that retried loaded the
+         * rows twice. A log file is not data: write it under the same base
+         * name inside local_data_dir, and when that is refused or fails, skip
+         * it with a notice and a warning. The load result stays a success.
+         * Same rule as Python #230 and Go #333. */
+        const char *base = name.p ? name.p : "";
+        const char *sl = strrchr(base, '/');
+        if (sl) base = sl + 1;
+        char root[PATH_MAX], why[512] = "";
+        char keep[sizeof c->err];
+        memcpy(keep, c->err, sizeof keep);
+        path[0] = 0;
+        if (!*base) snprintf(why, sizeof why, "the server sent no log file name");
+        else if (!realpath(c->local_data_dir, root))
+            snprintf(why, sizeof why, "local_data_dir \"%s\" cannot be resolved: %s",
+                     c->local_data_dir, strerror(errno));
+        else if (snprintf(path, sizeof path, "%s/%s%s", root, base, suffix) >= (int)sizeof path)
+            snprintf(why, sizeof why, "the log file path is too long");
+        else {
+            int violation = 0;
+            f = ext_open_checked(c, path, 0, &violation);
+            if (!f) snprintf(why, sizeof why, "%s",
+                             violation ? c->err : strerror(errno));
+        }
+        memcpy(c->err, keep, sizeof keep);              /* a skipped log is not an error */
+        if (!f) {
+            char msg[768];
+            snprintf(msg, sizeof msg, "load log file skipped: %s", why);
+            notice_add(c, msg);
+            fprintf(stderr, "smartwire: WARNING - %s\n", msg);
+        }
+        free(dir); free(name.p);
+    } else {
+        snprintf(path, sizeof path, "%s/%s%s", dir, name.p ? name.p : "", suffix);
+        free(dir); free(name.p);
+        f = ext_open_checked(c, path, 0, &(int){0});
     }
     for (;;) {
         int32_t n;
@@ -2439,7 +2520,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 row[i][incl - 4] = 0;
                 off += (size_t)incl - 4;
             }
-            if (result_add_row(res, row)) {
+            if (result_add_row(res, row, NULL)) {
                 for (int k = 0; k < n; k++) free(row[k]);
                 free(row); free(body); nz_set_err(c, "out of memory"); goto fail;
             }
@@ -2477,7 +2558,8 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             size_t rlen = (size_t)len - 4;
             int n = res->ncols;
             char **row = calloc(n ? (size_t)n : 1, sizeof(char *));
-            if (!row) { free(body); nz_set_err(c, "out of memory"); goto fail; }
+            size_t *lens = calloc(n ? (size_t)n : 1, sizeof(size_t));
+            if (!row || !lens) { free(row); free(lens); free(body); nz_set_err(c, "out of memory"); goto fail; }
             int lim = n < c->dbos.num_fields ? n : c->dbos.num_fields;
             for (int i = 0; i < lim; i++) {
                 int ph = c->dbos.fphys[i];
@@ -2485,7 +2567,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 if (c->dbos.nulls_allowed) {
                     if (ph < 0 || !rec_has(rlen, 2 + (size_t)ph / 8, 1)) {
                         for (int k = 0; k < i; k++) free(row[k]);
-                        free(row); free(body);
+                        free(row); free(lens); free(body);
                         nz_set_err(c, "protocol error: dbos tuple 'Y' null bit for "
                                       "field %d (physical %d) is outside its "
                                       "%zu-byte record", i + 1, ph, rlen);
@@ -2499,7 +2581,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 if (derr) {
                     free(vb.p);
                     for (int k = 0; k < i; k++) free(row[k]);
-                    free(row); free(body);
+                    free(row); free(lens); free(body);
                     if (derr == DBOS_RANGE)
                         nz_set_err(c, "protocol error: dbos tuple 'Y' field %d "
                                       "(type %d) runs past the end of its %zu-byte "
@@ -2509,10 +2591,11 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                     goto fail;
                 }
                 row[i] = vb.p ? vb.p : strdup("");
+                lens[i] = vb.p ? vb.len : 0;
             }
-            if (result_add_row(res, row)) {
+            if (result_add_row(res, row, lens)) {
                 for (int k = 0; k < n; k++) free(row[k]);
-                free(row); free(body); nz_set_err(c, "out of memory"); goto fail;
+                free(row); free(lens); free(body); nz_set_err(c, "out of memory"); goto fail;
             }
             free(body);
         } else if (r == 'C') {                          /* CommandComplete tag */
@@ -2687,6 +2770,71 @@ fail:
  * refused call must not leave the notices, results or error of the call
  * before it readable as its own. Returns -2 for a re-entrant call from a
  * notice callback (nothing is changed: the running call owns the state). */
+/* (#488) The library sets DateStyle ISO at connect and parses ISO date text
+ * only. After a SQL SET DATESTYLE the server sends dates in another text
+ * form, and the reads fail or give wrong values. The connect bootstrap sends
+ * this exact string (pointer compare), every other SET DATESTYLE is refused
+ * before the send. */
+static const char SW_ISO_DATESTYLE[] = "set DateStyle to 'ISO'";
+
+static size_t sw_skip_blank(const char *q, size_t i, size_t n)
+{
+    while (i < n) {
+        if (isspace((unsigned char)q[i]) || q[i] == ';') i++;
+        else if (q[i] == '-' && q[i + 1] == '-') { const char *e = strchr(q + i, '\n'); i = e ? (size_t)(e - q) + 1 : n; }
+        else if (q[i] == '/' && q[i + 1] == '*') { const char *e = strstr(q + i + 2, "*/"); i = e ? (size_t)(e - q) + 2 : n; }
+        else break;
+    }
+    return i;
+}
+
+static size_t sw_word(const char *q, size_t i, size_t n, char *w, size_t wl)
+{
+    size_t k = 0;
+    i = sw_skip_blank(q, i, n);
+    while (i < n && (isalnum((unsigned char)q[i]) || q[i] == '_')) {
+        if (k + 1 < wl) w[k++] = (char)toupper((unsigned char)q[i]);
+        i++;
+    }
+    w[k] = 0;
+    return i;
+}
+
+/* 1 when a statement of q is SET [SESSION | LOCAL] DATESTYLE. Statements
+ * split at a ';' outside literals, quoted identifiers and comments. */
+static int sw_sets_datestyle(const char *q)
+{
+    size_t n = strlen(q), i = 0;
+    int start = 1;
+    char w[16];
+    while (i < n) {
+        if (start) {
+            i = sw_skip_blank(q, i, n);
+            if (i >= n) return 0;
+            start = 0;
+            size_t j = sw_word(q, i, n, w, sizeof w);
+            if (strcmp(w, "SET") == 0) {
+                j = sw_word(q, j, n, w, sizeof w);
+                if (strcmp(w, "SESSION") == 0 || strcmp(w, "LOCAL") == 0) sw_word(q, j, n, w, sizeof w);
+                if (strcmp(w, "DATESTYLE") == 0) return 1;
+            }
+        }
+        char ch = q[i];
+        if (ch == '\'' || ch == '"') {
+            size_t j = i + 1;
+            while (j < n) {
+                if (q[j] == ch) { if (q[j + 1] == ch) { j += 2; continue; } break; }
+                j++;
+            }
+            i = j + 1;
+        } else if (ch == ';') { start = 1; i++; }
+        else if (ch == '-' && q[i + 1] == '-') { const char *e = strchr(q + i, '\n'); i = e ? (size_t)(e - q) + 1 : n; }
+        else if (ch == '/' && q[i + 1] == '*') { const char *e = strstr(q + i + 2, "*/"); i = e ? (size_t)(e - q) + 2 : n; }
+        else i++;
+    }
+    return 0;
+}
+
 static int sw_begin_call(smartwire_conn *c, const char *sql)
 {
     if (c->busy) return -2;
@@ -2695,6 +2843,12 @@ static int sw_begin_call(smartwire_conn *c, const char *sql)
     results_clear(c);
     notices_clear(c);
     if (!sql) { nz_set_err(c, "SQL text is NULL: nothing was sent"); return -1; }
+    if (sql != SW_ISO_DATESTYLE && sw_sets_datestyle(sql)) {
+        nz_set_err(c, "SET DATESTYLE is refused: the library reads DATE and TIMESTAMP text in "
+                   "the ISO style only, and another DateStyle makes it decode dates wrongly "
+                   "(#488); format a date in SQL with TO_CHAR; nothing was sent");
+        return -1;
+    }
     return 0;
 }
 
@@ -3671,6 +3825,29 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         return NULL;
     }
     if (port <= 0) port = 5480;
+    /* (#494) Refuse a level outside 0..3 before any I/O. -1 used to connect
+     * in cleartext without an error (the caller lost encryption without
+     * notice), and 4 or more reached the server, which answered with a byte
+     * that names neither the cause nor the valid range. */
+    if (security_level < 0 || security_level > 3) {
+        snprintf(errbuf, errlen,
+                 "smartwire connect: security_level must be 0 to 3 (got %d)",
+                 security_level);
+        return NULL;
+    }
+    /* (#494) A named root certificate that cannot be read is a caller error at
+     * every level. At level 0 or 1 the client never asks for TLS, so the old
+     * code reached the server, got 'N' and blamed the server or an attacker
+     * for what was a missing file. */
+    if (ssl_root_cert) {
+        FILE *rf = fopen(ssl_root_cert, "r");
+        if (!rf) {
+            snprintf(errbuf, errlen, "ssl_root_cert=\"%s\" cannot be read: %s",
+                     ssl_root_cert, strerror(errno));
+            return NULL;
+        }
+        fclose(rf);
+    }
     /* (#257) Check the keepalive values before any network I/O. kopts is
      * NULL for the positional entry points: the defaults. */
     sw_keepalive ka;
@@ -3985,7 +4162,9 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         if (why)
             FAIL("server (or an on-path attacker) refused TLS ('N') but %s "
                  "requires a secured session; refusing to continue in "
-                 "cleartext", why);
+                 "cleartext%s", why,
+                 (security_level < 2 && strcmp(why, "security_level 3"))
+                 ? " (security_level 0 or 1 never asks for TLS; use 2 or 3)" : "");
         /* (#134 amendment) the same for require_forward_secrecy, before
          * the USER message */
         if (flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY) FAIL("%s", SW_FS_NEEDS_TLS);
@@ -4113,7 +4292,7 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     /* 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
      * keep the stored encoding) + ISO dates. */
     smartwire_result *r1 = smartwire_query(c, "set nz_encoding to 'utf8'");
-    smartwire_result *r2 = smartwire_query(c, "set DateStyle to 'ISO'");
+    smartwire_result *r2 = smartwire_query(c, SW_ISO_DATESTYLE);
     if (!r1 || !r2) {
         if (r1) smartwire_result_free(r1);
         if (r2) smartwire_result_free(r2);

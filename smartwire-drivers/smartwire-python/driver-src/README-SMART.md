@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.39`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.47`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.39-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.47-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -62,9 +62,45 @@ against:
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
 
+## smart.47 (December 2026) — timedelta, Interval and the PG wrapper types bind as parameters (#492)
+
+- #492: a `datetime.timedelta` or a `smartwire.Interval` parameter renders as a typed literal (`interval '0 days -23:59:55'`, `interval '-3 mons 2 days 00:00:01'`). `PGJson` and `PGJsonb` render as the quoted JSON text, `PGEnum` and `PGTsvector` as the quoted text, with the same quote and NUL guard as `str`. `PGJson(value)` is the typed form of `json.dumps(value)` for a dict (#480). NPS 7.2 has no JSON type: cast where the server has one. Before, `execute()` refused all of them. Upstream: nzpy 76434bb `nzpy/core.py:1793` rendered them with `str(arg)` unquoted (invalid SQL).
+
+## smart.46 (December 2026) — per-connection log file and level (#563)
+
+- #563: the log level, the propagate choice (`LogOptions.Inherit`) and the `LogOptions.Logfile` handler belong to each connection. `close()`, and a failed connect, close the log file. Before, every connect added a `RotatingFileHandler` to the logger that all connections to one database share, and nothing removed it: one file descriptor per connection, and each record written once per earlier connection. The last connection's level also changed all the others. `connection.log` keeps `debug()`, `info()`, `warning()`, `setLevel()`, `addHandler()` and `removeHandler()`.
+
+## smart.45 (December 2026) — the default sets no DEBUG level (#567)
+
+- #567: `connect()` has `logLevel=-1` as the default (`None` also works) and sets no level, so the driver logger follows the application's logging configuration. Before, the default `logLevel=0` set DEBUG, and every SQL text reached the application's handlers also when the application logged at WARNING. An explicit `logLevel` (0 = DEBUG, 1 = INFO, 2 = WARNING, or a `logging` level) still sets the level. The `smartwire` logger has a `NullHandler`.
+
+## smart.44 (December 2026) — no notice or error text in the DEBUG log (#495)
+
+- #495: the DEBUG log writes the length (and the SQLSTATE for an error) of each server notice and error, not the text. RAISE NOTICE, RAISE EXCEPTION and conversion errors carry row and bound values, as #343 and #392. The full text stays in `cursor.notices` and in the exception. A notice in `cursor.notices` has no trailing newline. Upstream: nzpy 76434bb `core.py:1879`, `1966`, `1975`.
+
+## smart.43 (December 2026) — no password on the connection object (#511)
+
+- #511: `Connection.password` is gone. The password goes to the handshake as an argument only. Before, the attribute held it for the life of the object, also after `close()`, and nothing read it after the login.
+
+## smart.42 (December 2026) — a dict parameter is refused (#480)
+
+- #480: a `dict` parameter raises `NotSupportedError` and nothing is sent. Before, the driver stored the Python repr (`{'a': 1}`), which is not JSON. Pass `json.dumps(value)` for JSON text. Upstream: nzpy 76434bb `core.py:1781`. The negative INTERVAL month sign of #480 is fixed under #489.
+
+## smart.41 (December 2026) — overflow, precision, log and NaN errors are DataError (#491)
+
+- #491: four new rows in `error-rules.json` (rule_order 56, 57, 78, 79): `overflow in N bit arithmetic` (8, 16, 32, 64) and `Precision range error` give `DataError` 22003, `can't take log of a negative number` gives 2201E, `Float8 result is a NaN` gives 22000. Before, they were `ProgrammingError` with no SQLSTATE. The texts are live-proven on NPS 7.2 and 11.2. Upstream: nzpy 76434bb raises ProgrammingError for every server error; the rule table is our design (#337).
+
+## smart.40 (December 2026) — BYTEINT and VARBINARY typed with no FROM (#490)
+
+- #490: a query with no FROM gives BYTEINT (OID 2500) as `int` and VARBINARY (OID 2568) and a hex literal (OID 2569, for example `SELECT ?` with `bytes`) as `bytes`, in both `text_values` modes, as the table path does. Before, they were `str` (`'5'`, `"X'00FF27'"`). A server text that is not `X'..'` raises `InterfaceError`. Note: on this path NPS sends `'-inf'::float8` as `Infinity`; the driver cannot correct the server text. Upstream: nzpy 76434bb `nzpy/core.py:1336-1337`.
+
 ## smart.39 (December 2026) — a negative INTERVAL from a table keeps its sign (#489)
 
 - #489: an INTERVAL column from a table now gives the same text as the server (`iv::varchar`). Before, the month and time parts were split with a floor division, so `-3 mons` read as `9 mons` and `-00:00:01` read as `-1 day +23:59:59`. The time part is now always `HH:MM:SS` with the fraction only when it is not zero (`01:00:00`, not `01:00`), as the server writes it. Upstream: nzpy 76434bb `nzpy/core.py:2933-2934`.
+
+## smart.39 (December 2026) — cancel is an OperationalError; query_timeout is checked (#448)
+
+- #448: a statement that `cancel()` stops raises `ServerOperationalError` (an `OperationalError`, SQLSTATE 57014, rule 120 of `error-rules.json`; it is also a `ProgrammingError` for one release, as the other #337 classes). `connection.query_timeout` and `cursor.query_timeout` must be a finite number of seconds in the range of the `query_timeout` catalog row (0 to 2147483; 0 means no limit). Another value raises `ProgrammingError` at `execute()`, and nothing is sent. The timeout message names its source: `cursor.query_timeout`, `connection.query_timeout` or the session setting.
 
 ## smart.38 (December 2026) — every connect and execute failure is a smartwire.Error (#446)
 
