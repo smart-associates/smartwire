@@ -1615,13 +1615,51 @@ class Connection:
         the count of its last statement."""
         # #635: execute() used query(), which raises for a text with more
         # than one statement. The owner rule is one total for one execute.
-        results = await self.query_all(sql)
-        dml = [r.update_count for r in results
-               if r.command_tag.split(" ", 1)[0] in ("INSERT", "UPDATE", "DELETE")
-               and r.update_count >= 0]
+        # #716: the state before the text decides what "committed" may mean.
+        was_in_tx = self._in_tx
+        try:
+            results = await self.query_all(sql)
+        except SmartWireError as e:
+            self._explain_batch_failure(e, sql, was_in_tx)
+            raise
+        dml = _dml_counts(results)
         if dml:
             return sum(dml)
         return max(results[-1].update_count, 0) if results else 0
+
+    def _explain_batch_failure(self, e: "SmartWireError", sql: str, was_in_tx: bool) -> None:
+        """#716: add to the error of a failed multi-statement text which
+        statement failed, how many ran (and their rows), and the commit state.
+        Before, the error was the bare server text: the caller could not tell
+        that statements 1..k-1 had run, and whether they were committed.
+
+        The commit state is a safety claim, so the text says "committed" ONLY
+        when the session was in autocommit before and is still after the text,
+        and the error is a normal statement error. It says "NOT committed" only
+        when a transaction was open before and is still open (or aborted). Any
+        other case keeps the plain error: a 40000, 25P02 or 08007 error, a
+        closed connection, text with COMMIT, ROLLBACK, ABORT, END or BEGIN, text
+        that cannot be split, and a failure of statement 1."""
+        if e.sqlstate is not None or self._closed or not e.results:
+            return
+        count = _statement_count(sql)
+        ran = len(e.results)
+        if count == 0 or ran >= count or _has_tx_control(sql):
+            return
+        if not was_in_tx and not self._in_tx:
+            fate = " and are committed"
+        elif was_in_tx and self._in_tx:
+            fate = (" and are NOT committed: the transaction is aborted, call rollback()"
+                    if self._tx_failed else
+                    " and are NOT committed: they are in the open transaction")
+        else:
+            return
+        rows = sum(_dml_counts(e.results))
+        before = "statement 1" if ran == 1 else f"statements 1-{ran}"
+        e.failed_statement = ran + 1
+        e.execute_rowcount = rows
+        e.args = (f"{e.args[0] if e.args else ''} [statement {ran + 1} failed; {before} ran"
+                  f" ({rows} row{'' if rows == 1 else 's'}){fate}]",)
 
     async def query_params(self, sql: str, params: Sequence) -> Result:
         """Injection-safe '?' binding by client-side interpolation (NPS's
@@ -2233,6 +2271,26 @@ def _statement_count(sql: str) -> int:
     except SmartWireError:
         return 0
     return sum(1 for k in [0] + [k + 1 for k in cuts] if _first_keyword(sql[k:]))
+
+
+def _dml_counts(results) -> List[int]:
+    """The row counts of the INSERT, UPDATE and DELETE results (#635)."""
+    return [r.update_count for r in results
+            if r.command_tag.split(" ", 1)[0] in ("INSERT", "UPDATE", "DELETE")
+            and r.update_count >= 0]
+
+
+def _has_tx_control(sql: str) -> bool:
+    """#716: True when a statement of the text starts with COMMIT, END,
+    ROLLBACK, ABORT, BEGIN or START, or when the text cannot be split. Such
+    a text can change the transaction state itself, so no commit claim is
+    safe for it."""
+    try:
+        starts = [0] + [k + 1 for k in _code_positions(sql, ";")]
+    except SmartWireError:
+        return True
+    return any(_first_keyword(sql[k:]) in ("COMMIT", "END", "ROLLBACK", "ABORT", "BEGIN", "START")
+               for k in starts)
 
 
 def _tx_end_statements(sql: str) -> Tuple[int, int]:
