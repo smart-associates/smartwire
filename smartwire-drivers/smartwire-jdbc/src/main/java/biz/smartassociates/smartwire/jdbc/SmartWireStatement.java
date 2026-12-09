@@ -26,6 +26,8 @@ class SmartWireStatement implements Statement {
     private final WireConnection wire;
     private SmartWireResultSet currentResultSet;
     private long updateCount = -1;   // #598: long, see getLargeUpdateCount
+    /** #635: the row count of the whole SQL text for executeUpdate, or -1 for a text of one statement. */
+    private long textCount = -1;
     /** #150: the results after the current one, in order. */
     private final java.util.ArrayDeque<WireConnection.Step> moreResults = new java.util.ArrayDeque<>();
     /** #151: the notices of the last execute, as SQLWarnings; cleared at the next execute. */
@@ -341,6 +343,7 @@ class SmartWireStatement implements Statement {
             runSteps = null;   // review M4: the results move to moreResults; keep no second reference
             if (steps != null && !steps.isEmpty()) {
                 // #150: the first result now, the others through getMoreResults().
+                if (steps.size() > 1) textCount = textCount(steps);
                 WireConnection.Step first = steps.remove(0);
                 moreResults.addAll(steps);
                 return show(first);
@@ -383,7 +386,30 @@ class SmartWireStatement implements Statement {
             throw new SQLException("executeUpdate: a statement of the SQL text returned a result set (the text ran);"
                 + " use execute() or executeQuery() for statements that return rows", "07000");
         }
+        // #635 (owner rule, the same in every driver): executeUpdate of a text
+        // with several statements returns the total count, not the first one.
+        if (textCount >= 0) return textCount;
         return updateCount < 0 ? 0 : updateCount;
+    }
+
+    /**
+     * #635: the sum of the INSERT, UPDATE, DELETE and MERGE counts of the text.
+     * A text with no such statement gives the count of its last statement.
+     */
+    static long textCount(java.util.List<WireConnection.Step> steps) {
+        long total = 0;
+        boolean dml = false;
+        for (WireConnection.Step s : steps) {
+            String t = s.tag == null ? "" : s.tag.toUpperCase(java.util.Locale.ROOT);
+            if (s.rows == null && (t.startsWith("INSERT ") || t.startsWith("UPDATE ")
+                    || t.startsWith("DELETE ") || t.startsWith("MERGE "))) {
+                total += Math.max(s.updateCount, 0);
+                dml = true;
+            }
+        }
+        if (dml) return total;
+        WireConnection.Step last = steps.get(steps.size() - 1);
+        return Math.max(last.updateCount, 0);
     }
 
     /** A procedure call returns a row and still allows executeUpdate (CallableStatement). */
@@ -418,6 +444,7 @@ class SmartWireStatement implements Statement {
         moreResults.clear();
         currentResultSet = null;
         updateCount = -1;
+        textCount = -1;
     }
 
     @Override public ResultSet getResultSet() { return currentResultSet; }

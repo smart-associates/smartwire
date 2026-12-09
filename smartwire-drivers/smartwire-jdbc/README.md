@@ -202,6 +202,12 @@ try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders VALUES (?,
   A COMMIT or ROLLBACK inside a multi-statement text ends the transaction:
   in manual-commit mode, the statements after it in the same text run in
   auto-commit, and `rollback()` cannot undo them. The driver logs a warning.
+- `executeUpdate` and `executeLargeUpdate` of a text with several statements
+  return the total row count of its INSERT, UPDATE, DELETE and MERGE
+  statements (#635). For example, `INSERT` 3 rows and `UPDATE` 2 rows
+  return 5. A text with no such statement returns the count of its last
+  statement. `execute()`, `getUpdateCount()` and `getMoreResults()` still
+  give one count for each statement, as JDBC specifies.
 - `setAutoCommit(true)` commits an open transaction.
 - Closing the connection with an open transaction rolls it back.
 - NPS runs every transaction as SERIALIZABLE. `setTransactionIsolation`
