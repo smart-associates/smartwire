@@ -665,6 +665,7 @@ jobs:
       - run: elixir test/multistmt_counts_716_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/security_level_238_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/port_range_755_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
