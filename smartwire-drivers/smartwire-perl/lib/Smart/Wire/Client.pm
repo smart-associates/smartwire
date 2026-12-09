@@ -934,8 +934,9 @@ sub query_multi {
 # memory cost is then that of query().
 # An early finish (finish, the stream going out of scope, a die in the loop
 # of the caller) never closes the socket mid-answer (NPS 7.2 restarts,
-# #188) and never cancels: it reads and discards the rest of the rows. Only
-# a server that sends nothing for $DRAIN_SECONDS gets a cancel and a close.
+# #188) and never cancels: it reads and discards the rest of the rows. A
+# server that sends nothing for $DRAIN_SECONDS (the wait restarts at each
+# message) gets a close, with no cancel, and finish raises an error.
 sub query_stream {
     my ($self, $sql) = @_;
     my $heads = defined $sql ? _statement_heads($sql) : undef;
@@ -2564,10 +2565,11 @@ sub finish {
     };
     my $err = $ok ? '' : $@;
     if (!$ok && $c->{deadline_hit}) {
-        # The server stayed silent for the whole grace time, so it is not
-        # blocked on a send. Send a cancel (#188: never a close without
-        # one), then close: the connection position is not known any more.
-        $c->_send_cancel if defined $c->{backend_pid};
+        # The server sent nothing for the whole grace time. Owner rule
+        # (#816): an early end never sends a cancel, also here. A cancel
+        # goes only with an explicit cancel call or the query timeout. Close:
+        # the connection position is not known any more, and the caller gets
+        # an error, never a normal end.
         warn "smartwire: WARNING - the server did not end the statement within $DRAIN_SECONDS s "
            . "after an early finish of a streamed result; closing the connection\n";
         $c->_close_quietly;

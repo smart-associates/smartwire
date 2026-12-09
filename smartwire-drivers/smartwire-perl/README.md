@@ -100,9 +100,10 @@ $st->next_row) { ... }`. `$client->query` still reads the whole answer.
   send rows. So an
   early end of a big result takes the time to read its rest. Put a
   `LIMIT` in the SQL when you need only the first rows.
-- If the server sends nothing for 10 s during an early end, the driver
-  sends the cancel request, closes the connection, and `finish` fails with
-  the reason.
+- If the server sends nothing for 10 s during an early end (the 10 s
+  restart at each message), the driver closes the connection and `finish`
+  fails with the reason. It sends no cancel, also in this case. Only
+  `$sth->cancel` (or `$client->cancel`) and the query timeout send a cancel.
 - One connection carries one answer at a time. A second statement on the
   connection while a stream is open first reads the rest of that stream
   into the memory of its handle, so no row is lost. The memory cost is

@@ -348,7 +348,9 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 170; kill 'KILL', getppid();
     check(!$dbh->{sw_client}{s}, 'silent: the connection is closed after the grace time');
     my $rep = report($pid, $r);
     my @ev = map { /^(cancel|eof)/ ? $1 : () } @$rep;
-    check("@ev" eq 'cancel eof', "silent: one cancel, then the close (got '@ev')");
+    # Owner rule (#816): an early end never sends a cancel, also after the
+    # no-data deadline. Only an explicit cancel or the query timeout cancels.
+    check("@ev" eq 'eof', "silent: no cancel, only the close (got '@ev')");
 }
 
 kill 'KILL', $watchdog; waitpid($watchdog, 0);
