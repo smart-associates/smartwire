@@ -91,7 +91,7 @@ defmodule SmartWire do
   end
 
   defstruct [:transport, :sock, :host, :database, :user, :local_data_dir,
-             :port, :peer, :backend, :state, timeout: 30_000]
+             :port, :peer, :backend, :state, timeout: 30_000, drain_timeout: 60_000]
 
   # ---- HSV2 handshake opcodes / auth codes / the master key ----------------
 
@@ -143,7 +143,7 @@ defmodule SmartWire do
   # an option of another driver: it was ignored, so `ssl_verfy: "full"` or
   # `securitylevl: 3` connected with no certificate check and no error.
   @connect_keys [:host, :port, :database, :user, :password, :security_level,
-                 :require_forward_secrecy, :local_data_dir, :timeout, :tcp_keepalive,
+                 :require_forward_secrecy, :local_data_dir, :timeout, :drain_timeout, :tcp_keepalive,
                  :tcp_keepalive_idle, :tcp_keepalive_interval, :tcp_keepalive_count,
                  :ssl_verify, :ssl_root_cert]
 
@@ -293,6 +293,9 @@ defmodule SmartWire do
                          database: database, user: user,
                          local_data_dir: Keyword.get(opts, :local_data_dir),
                          port: port, timeout: Keyword.get(opts, :timeout, 30_000),
+                         # (#816, owner 2026-12-09) the no-data limit of the drain
+                         # after an early end of a stream, in ms
+                         drain_timeout: Keyword.get(opts, :drain_timeout, 60_000),
                          # running statement number, cancels in flight, statement counter,
                          # and (#237) the transaction state: open (1/0), failed (1/0)
                          state: :atomics.new(6, signed: true)}
@@ -474,12 +477,21 @@ defmodule SmartWire do
 
   def close(conn), do: close_now(conn)
 
-  defp close_stream(%{state: st}) do
+  defp close_stream(%{state: st} = conn) do
     case Process.get({__MODULE__, :stream, st}) do
       {reader, ref, mon} ->
-        stream_halt(%{reader: reader, ref: ref, mon: mon, st: st})
         # The next read of this stream must be an error, never an end.
         Process.put({__MODULE__, :stream_closed, ref}, true)
+
+        try do
+          stream_halt(%{reader: reader, ref: ref, mon: mon, st: st})
+        rescue
+          e in Error ->
+            # The drain failed and closed the socket: finish the close, then
+            # report it (#816).
+            close_now(conn)
+            reraise e, __STACKTRACE__
+        end
 
       nil ->
         until = System.monotonic_time(:millisecond) + drain_ms()
@@ -1340,7 +1352,8 @@ defmodule SmartWire do
 
   defp stream_open(%{state: st} = conn, sql, opts) do
     batch = Keyword.get(opts, :batch_size, 1000)
-    conn = %{conn | timeout: Keyword.get(opts, :timeout, conn.timeout)}
+    conn = %{conn | timeout: Keyword.get(opts, :timeout, conn.timeout),
+                    drain_timeout: Keyword.get(opts, :drain_timeout, conn.drain_timeout)}
 
     refuse =
       cond do
@@ -1431,12 +1444,13 @@ defmodule SmartWire do
   end
 
   defp stream_after(s) do
-    if not s.done and !Process.get({__MODULE__, :stream_done, s.ref}) do
-      stream_halt(s)
+    try do
+      if not s.done and !Process.get({__MODULE__, :stream_done, s.ref}), do: stream_halt(s)
+    after
+      Process.delete({__MODULE__, :stream_done, s.ref})
+      Process.delete({__MODULE__, :stream_closed, s.ref})
     end
 
-    Process.delete({__MODULE__, :stream_done, s.ref})
-    Process.delete({__MODULE__, :stream_closed, s.ref})
     :ok
   end
 
@@ -1444,12 +1458,15 @@ defmodule SmartWire do
   defp stream_halt(s) do
     send(s.reader, {s.ref, :halt})
 
-    case stream_wait(s) do
-      {:error, e} -> Logger.error("smartwire: early end of a stream: #{e.message}")
+    reply = stream_wait(s)
+    stream_forget(s)
+
+    # (#816, owner 2026-12-09) A failed drain is an error for the caller,
+    # not only a log line.
+    case reply do
+      {:error, e} -> raise e
       _ -> :ok
     end
-
-    stream_forget(s)
   end
 
   # ---- the stream reader process ----------------------------------------------
@@ -1627,9 +1644,15 @@ defmodule SmartWire do
     if Process.get({__MODULE__, :busy}), do: drain_rest(rd.conn), else: :ok
   end
 
+  # (#816, owner 2026-12-09) The caller must know what a close mid-answer means.
+  defp drain_fail_text(why),
+    do:
+      "the drain after the early end of a stream failed: #{why}; the connection is closed. " <>
+        "The server may still run the statement, and it rolls back an open transaction"
+
   defp drain_rest(conn) do
     Process.delete({__MODULE__, :resend_at})
-    Process.put({__MODULE__, :deadline}, System.monotonic_time(:millisecond) + drain_ms())
+    Process.put({__MODULE__, :deadline}, System.monotonic_time(:millisecond) + conn.drain_timeout)
 
     try do
       r = read_byte(conn)
@@ -1660,8 +1683,7 @@ defmodule SmartWire do
         true ->
           # A message that the drain cannot frame: the position is lost.
           close_now(conn)
-          {:error, %Error{message: "the drain after the early end of a stream read the unknown " <>
-                                     "message type #{r}; the connection is closed"}}
+          {:error, %Error{message: drain_fail_text("it read the unknown message type #{r}")}}
       end
     rescue
       e ->
@@ -1670,10 +1692,8 @@ defmodule SmartWire do
         close_now(conn)
         inner = Exception.message(e)
         # The deadline text of on_timeout/2 speaks of a cancel; none was sent.
-        why = if String.contains?(inner, "after the cancel"), do: "the server sent no data for #{drain_ms()} ms", else: inner
-
-        {:error,
-         %Error{message: "the drain after the early end of a stream failed: #{why}; the connection is closed"}}
+        why = if String.contains?(inner, "after the cancel"), do: "the server sent no data for #{conn.drain_timeout} ms (drain_timeout)", else: inner
+        {:error, %Error{message: drain_fail_text(why)}}
     after
       Process.delete({__MODULE__, :deadline})
     end

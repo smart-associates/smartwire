@@ -68,6 +68,13 @@ defmodule S816 do
 
   # The server stops sending for good (no 'Z').
   def script("HANG"), do: {:exchange, head() <> rows(1, 3), fn _s -> Process.sleep(3_000) end}
+  # Rows with 400 ms gaps, 2 s in total.
+  def script("TRICKLE"),
+    do: {:exchange, head() <> row(1), fn s ->
+      for i <- 2..6, do: (Process.sleep(400); put(s, row(i)))
+      put(s, ctag("SELECT 6") <> z())
+      ev(:answer_complete)
+    end}
   def script("DROP"), do: {:exchange, head() <> rows(1, 3), fn s -> :gen_tcp.close(s) end}
   def script("ERRMID"),
     do: {:send, head() <> rows(1, 2) <> msg("E", "ERROR:  Divide by 0\n" <> <<0>>)}
@@ -207,17 +214,34 @@ check.(match?(%{__struct__: SmartWire.Error}, r), "drop: an Error expected, got 
 check.(match?({:error, _}, SmartWire.query(c3, "SELECT 9")), "drop: the next query must fail")
 IO.puts("ok #816 connection lost mid-stream: #{r.message}")
 
-# 13. A drain with no data: close after the drain time, with no cancel.
-Application.put_env(:smart_wire, :cancel_drain_ms, 600)
+# 13. A drain with no data: close after drain_timeout (an option), with no
+# cancel, and the early end raises an error that says what the close means.
 reset.()
-{:ok, c4} = ScriptedNps.connect(port)
+{:ok, c4} = ScriptedNps.connect(port, drain_timeout: 600)
 t0 = System.monotonic_time(:millisecond)
-SmartWire.stream(c4, "HANG", batch_size: 1) |> Enum.take(1)
+r = raised.(fn -> SmartWire.stream(c4, "HANG", batch_size: 1) |> Enum.take(1) end)
 el = System.monotonic_time(:millisecond) - t0
-check.(el >= 550 and el < 3_000, "hang: the drain must end at the no-data deadline, took #{el} ms")
+check.(el >= 550 and el < 3_000, "hang: the drain must end at the no-data limit, took #{el} ms")
+check.(match?(%{__struct__: SmartWire.Error}, r) and String.contains?(r.message, "the connection is closed") and
+         String.contains?(r.message, "may still run the statement") and String.contains?(r.message, "rolls back an open transaction"),
+  "hang: the early end must raise the drain error, got #{inspect(r)}")
 check.(cancels.() == 0, "hang: no cancel in the drain")
 check.(match?({:error, _}, SmartWire.query(c4, "SELECT 9")), "hang: the connection must be closed")
-IO.puts("ok #816 drain with no data: closed after #{el} ms, no cancel")
+IO.puts("ok #816 drain with no data: closed after #{el} ms with an error, no cancel")
+
+# 14. A slow but live server: each gap is below the limit, the total is above
+# it. The limit restarts at each message, so the drain ends with no error.
+reset.()
+{:ok, c5} = ScriptedNps.connect(port)
+t0 = System.monotonic_time(:millisecond)
+r = try do SmartWire.stream(c5, "TRICKLE", batch_size: 1, drain_timeout: 600) |> Enum.take(1) rescue e -> e end
+el = System.monotonic_time(:millisecond) - t0
+check.(r == [["1"]], "trickle: take 1 must give the row and no error, got #{inspect(r)}")
+check.(el >= 1_500, "trickle: the drain must read the whole slow answer (#{el} ms)")
+check.(cancels.() == 0 and :answer_complete in S816.evs(), "trickle: no cancel, whole answer read")
+check.(q9.(c5), "trickle: the next query must work")
+SmartWire.close(c5)
+IO.puts("ok #816 slow live server (gaps 400 ms < limit 600 ms, total #{el} ms): drained, no error")
 
 SmartWire.close(c)
 IO.puts("ALL #816 STREAM TESTS PASSED")

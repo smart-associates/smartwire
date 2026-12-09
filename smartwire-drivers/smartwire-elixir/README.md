@@ -182,9 +182,14 @@ Rules:
   expires, the driver sends a cancel request and drains the answer.
 - An early end (`Enum.take/2`, a halt, an exception in your code, an exit of
   your process, or `close/1` of the connection) sends NO cancel request. The
-  driver reads the rest of the answer and drops it. When the server sends
-  nothing for 10 s during that drain, the driver closes the connection and
-  logs an error. It never closes the socket in the middle of an answer
+  driver reads the rest of the answer and drops it. `drain_timeout:` (ms,
+  default 60000; a `connect/1` option and a `stream/3` option) is the limit
+  for a wait with no data. It restarts at each message, so a slow answer
+  that still comes is read to its end. When the limit passes, the driver
+  closes the connection and the early end raises `SmartWire.Error`: the
+  server may still run the statement, and it rolls back an open
+  transaction. An exit of your process has no caller for the error: the
+  driver logs it. It never closes the socket in the middle of an answer
   while data still comes: a close there restarts NPS 7.2 (#188).
 - While a stream is open, every other statement on the connection returns
   `{:error, "busy: ..."}` and the driver sends nothing.
