@@ -234,7 +234,7 @@ fake.close
 puts "ok #237 EmptyQueryResponse 'I' read to 'Z'"
 
 # 6. Multi-statement SQL: query_multi returns every result in order; query
-# returns the last row set (documented); an error in the middle raises and
+# raises with all results when two statements return rows (#487); an error in the middle raises and
 # keeps the results before it.
 two = rows('A', '1') + rows('B', '2') + Z
 fake = FakeNps.new(BASE.merge(
@@ -250,7 +250,8 @@ check(k == :ok && rs.size == 2 && rs.map { |x| x.columns.map(&:name) } == [['A']
       rs.map(&:rows) == [[['1']], [['2']]] && rs.map(&:tag) == %w[SELECT SELECT],
       "multi: two results in order expected, got #{k} #{rs.inspect}")
 k, r = outcome { c.query('select 1 as a; select 2 as b') }
-check(k == :ok && r.columns.map(&:name) == ['B'] && r.rows == [['2']], "multi: query gives the last row set, got #{r.inspect}")
+check(k == :err && r.results&.size == 2 && r.results.map(&:rows) == [[['1']], [['2']]],
+      "multi (#487): query with two row sets raises with both results, got #{k} #{r.inspect}")
 k, rs = outcome { c.query_multi('insert into T values (1); select 2 as b') }
 check(k == :ok && rs.size == 2 && rs[0].update_count == 1 && rs[0].columns.empty? && rs[0].tag == 'INSERT 0 1' &&
       rs[1].rows == [['2']], "multi: DML result then row set expected, got #{k} #{rs.inspect}")

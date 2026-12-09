@@ -25,4 +25,4 @@ COPY smartwire-drivers/smartwire-python-async/smartwire_async ./smartwire_async
 ENV PYTHONPATH=/airbyte/integration_code
 ENTRYPOINT ["python", "-m", "smartwire_airbyte"]
 LABEL io.airbyte.name=smart-associates/source-destination-smartwire \
-      io.airbyte.version=0.1.0
+      io.airbyte.version=0.1.1

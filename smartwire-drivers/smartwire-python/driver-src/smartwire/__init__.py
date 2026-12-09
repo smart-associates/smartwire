@@ -17,6 +17,12 @@ from smartwire.core import (ArrayContentNotHomogenousError,
                        Warning)
 
 from ._version import get_versions
+import logging as _logging
+
+# #567: a library adds only a NullHandler and leaves levels and handlers to
+# the application (Python logging HOWTO, "Configuring Logging for a
+# Library").
+_logging.getLogger("smartwire").addHandler(_logging.NullHandler())
 
 __version__ = get_versions()['version']
 del get_versions
@@ -55,12 +61,17 @@ __author__ = "Mathieu Fenniak"
 def connect(user, host='localhost', unix_sock=None, port=5432, database=None,
             password=None, ssl=None, securityLevel=0, timeout=None,
             application_name=None, max_prepared_statements=1000,
-            datestyle='ISO', logLevel=0, tcp_keepalive=True,
+            datestyle='ISO', logLevel=-1, tcp_keepalive=True,
             char_varchar_encoding='latin9', logOptions=LogOptions.Inherit,
             pgOptions=None, kerberos=False, local_data_dir=None, session=None,
             require_forward_secrecy=False, tcp_keepalive_idle=60,
             tcp_keepalive_interval=15, tcp_keepalive_count=4,
             text_values=False):
+    # logLevel (#567): -1 (the default) or None sets no level: the driver
+    # logger follows the application's logging configuration (WARNING when
+    # the application configures nothing). The default is an int, so that
+    # the SQLAlchemy dialect still types ?logLevel= as int (#277). 0 = DEBUG, 1 = INFO, 2 = WARNING, or
+    # a logging level, sets that level for the driver logger.
     # text_values (#342): False (the default) gives table results typed:
     # Decimal for NUMERIC, date, time and datetime for DATE, TIME and
     # TIMESTAMP, as a query with no table gives. True gives the str form of
