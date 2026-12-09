@@ -3314,6 +3314,7 @@ struct smartwire_stream {
     int in_tx_before;
     int done;                  /* the answer was read to its end, or failed */
     int rc;                    /* 0, or -1: the stream failed */
+    long long caller_since;    /* when control went back to the caller; 0 = never */
 };
 
 /* After this time of smartwire_stream_close() without the end of the answer,
@@ -3340,10 +3341,17 @@ static void sw_stream_finish(smartwire_stream *s, int rc)
 static int sw_stream_pump(smartwire_stream *s)
 {
     smartwire_conn *c = s->c;
+    /* The query timeout counts only the time the library waits for the
+     * server. The time the caller held a row is not the server's: move the
+     * deadline on by it, so a slow consumer never loses rows to a timeout
+     * while the server has already sent them. */
+    if (s->caller_since && s->q.timeout_at && !s->q.drain_at)
+        s->q.timeout_at += sw_now_ms() - s->caller_since;
+    s->caller_since = 0;
     c->q = &s->q;
     int r = sw_read_answer(c, &s->rd);
     c->q = NULL;
-    if (r == 1) return 1;
+    if (r == 1) { s->caller_since = sw_now_ms(); return 1; }
     sw_stream_finish(s, r);
     return s->rc;
 }
@@ -3355,6 +3363,9 @@ static int sw_stream_drain(smartwire_stream *s)
 {
     smartwire_conn *c = s->c;
     s->rd.discard = 1;
+    if (s->caller_since && s->q.timeout_at && !s->q.drain_at)     /* as sw_stream_pump() */
+        s->q.timeout_at += sw_now_ms() - s->caller_since;
+    s->caller_since = 0;
     /* A cancel inside a transaction makes the transaction fail. So inside a
      * transaction the close reads the rest, and sends no cancel. */
     if (!c->in_tx && !s->in_tx_before && c->have_key)

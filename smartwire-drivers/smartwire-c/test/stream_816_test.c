@@ -146,9 +146,16 @@ static void serve(int fd, int logfd, int ctl)
             fr_T(&f, "N"); fr_D(&f, 1); put(fd, &f);
             char go;
             if (read(ctl, &go, 1) != 1) _exit(1);       /* wait for the test */
+            usleep(50 * 1000);                          /* the client must wait (poll) */
             fr_rows(&f, 2, LAZY_ROWS); fr_s(&f, 'C', "SELECT"); fr_Z(&f);
+        } else if (strcmp(sql, "SMALL5") == 0) {
+            fr_T(&f, "N"); fr_rows(&f, 1, 5); fr_s(&f, 'C', "SELECT"); fr_Z(&f);
         } else if (strcmp(sql, "BIG") == 0) {
             fr_T(&f, "N"); fr_rows(&f, 1, BIG_ROWS); fr_s(&f, 'C', "SELECT"); fr_Z(&f);
+        } else if (strcmp(sql, "STALL") == 0) {
+            fr_T(&f, "N"); fr_D(&f, 1); put(fd, &f);
+            sleep(3);                                   /* a real server stall */
+            fr_s(&f, 'C', "SELECT"); fr_Z(&f);
         } else if (strcmp(sql, "SELECT 1") == 0) {
             fr_T(&f, "ONE"); fr_D(&f, 1); fr_s(&f, 'C', "SELECT"); fr_Z(&f);
         } else if (strcmp(sql, "ERR MID") == 0) {
@@ -346,7 +353,33 @@ int main(void)
     C->in_tx = 0;
     sw_stream_grace_ms = 1000;
 
-    /* 10. smartwire_close() with an open stream reads the rest first. */
+    /* 10. The query timeout counts only the waits for the server. The
+     * caller holds row 1 for 300 ms (timeout 200 ms), then the server sends
+     * the rest at once: the next read must wait a moment, and a deadline
+     * that counted the caller's time would fire there. */
+    int fl0 = fcntl(C->fd, F_GETFL, 0);
+    fcntl(C->fd, F_SETFL, fl0 | O_NONBLOCK);              /* reads poll and check deadlines */
+    C->nonblocking = 1;
+    smartwire_set_query_timeout(C, 200);
+    s = smartwire_stream_open(C, "LAZY");
+    n = 0;
+    rc = smartwire_stream_next(s);
+    if (rc == 1) n++;
+    usleep(300 * 1000);
+    assert(write(ctlw, "g", 1) == 1);
+    while (s && (rc = smartwire_stream_next(s)) == 1) n++;
+    /* A timeout would send a CancelRequest, which this fake does not answer
+     * during LAZY: the caller would wait 5 s for it and see "timed out". */
+    CHECK(s && rc == 0 && n == LAZY_ROWS && !strstr(smartwire_error(C), "timed out") &&
+          s->q.timed_out == 0, "slow consumer: every row, no timeout (%ld, rc %d: %s)",
+          n, rc, smartwire_error(C));
+    smartwire_stream_close(s);
+    smartwire_set_query_timeout(C, 0);
+    fcntl(C->fd, F_SETFL, fl0);
+    C->nonblocking = 0;
+    CHECK(in_step(), "slow consumer: the connection is in step");
+
+    /* 11. smartwire_close() with an open stream reads the rest first. */
     s = smartwire_stream_open(C, "BIG");
     smartwire_stream_next(s);
     stop();
@@ -358,9 +391,29 @@ int main(void)
     for (const char *p = sentlog; (p = strstr(p, "CANCEL\n")); p++) ncancel++;
     CHECK(ncancel == 1, "log: exactly one CancelRequest (ENDLESS), none for the small "
           "answers and none inside the transaction (%d)", ncancel);
-    CHECK(nsel == 7, "log: only the 7 in-step queries reached the server, the refused "
+    CHECK(nsel == 8, "log: only the 8 in-step queries reached the server, the refused "
           "ones did not (%d)", nsel);
 
+    /* 12. A real server stall still times out (own connection; the drain
+     * deadline is short, and this fake answers no cancel). */
+    start();
+    C->have_key = 0;
+    /* as after a real login: a non-blocking socket, so the reads poll and
+     * check the deadlines */
+    fcntl(C->fd, F_SETFL, fcntl(C->fd, F_GETFL, 0) | O_NONBLOCK);
+    C->nonblocking = 1;
+    sw_drain_ms = 300;
+    smartwire_set_query_timeout(C, 200);
+    s = smartwire_stream_open(C, "STALL");
+    r1 = smartwire_stream_next(s);
+    t0 = sw_now_ms();
+    r2 = smartwire_stream_next(s);
+    took = sw_now_ms() - t0;
+    CHECK(r1 == 1 && r2 == -1 && strstr(smartwire_error(C), "timed out") && took < 2000,
+          "server stall: the timeout fires (%d %d, %lld ms: %s)", r1, r2, took, smartwire_error(C));
+    smartwire_stream_close(s);
+    stop();
+    sw_drain_ms = 10000;
     if (failures) { printf("stream_816_test: %d FAILED\n", failures); return 1; }
     printf("stream_816_test: all passed\n");
     return 0;

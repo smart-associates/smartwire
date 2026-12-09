@@ -600,9 +600,11 @@ void smartwire_result_free(smartwire_result *r);
  *     It returns 0 when the connection is ready again, 1 when the server
  *     reported an error in the rest of the answer (read smartwire_error()),
  *     and -1 when the read failed and the connection is closed.
- *   - The query timeout (smartwire_set_query_timeout()) counts from
- *     smartwire_stream_open() to the end of the stream, the time of the
- *     caller between two smartwire_stream_next() calls included.
+ *   - The query timeout (smartwire_set_query_timeout()) counts only the time
+ *     that the library waits for the server, from smartwire_stream_open() to
+ *     the end of the stream. The time of the caller between two
+ *     smartwire_stream_next() calls does not count, so a slow consumer does
+ *     not lose rows to the timeout.
  *   - smartwire_close() with an open stream reads the rest of the stream as
  *     smartwire_stream_close() does. The caller must still call
  *     smartwire_stream_close() to free the stream.
