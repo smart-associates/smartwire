@@ -1081,7 +1081,8 @@ throw `SmartWireError` (the connection remains usable).
 A multi-statement string gives ONE result (#237), by the rule of the C
 driver: the result of the LAST statement that returns rows (a SELECT, also
 with 0 rows); if no statement returns rows, the result of the last statement.
-`update_count` is the LAST non-negative row count of any statement. Use
+`update_count` is the TOTAL of the INSERT, UPDATE and DELETE counts of the text
+(#635), or -1 when it has none. Use
 `query_multi` to read the result of every statement.
 
 Transactions (#237): NPS does not report the transaction state, so the
@@ -1107,9 +1108,13 @@ the transaction and rolled it back.
 function query(c::Connection, sql::String)::Result
     results = run_call(c, sql)
     isempty(results) && return Result(Tuple{String,Int32}[], Vector{Union{String,Missing}}[], -1)
+    # (#635) One call gives ONE count: the TOTAL of its INSERT, UPDATE and
+    # DELETE statements (owner rule, as the Go driver). Only those statements
+    # have a count (>= 0). Before, it was the count of the last of them, so
+    # "insert 3; update 2; select 1" gave 2. With none, -1 stays.
     count = -1
     for r in results
-        r.update_count >= 0 && (count = r.update_count)
+        r.update_count >= 0 && (count = max(count, 0) + r.update_count)
     end
     i = findlast(r -> !isempty(r.columns), results)
     pick = results[something(i, length(results))]
@@ -1869,7 +1874,7 @@ function drain_cancelled!(c::Connection, secs::Real; resend::Bool, rollback::Boo
     end
 end
 
-"DDL/DML helper: the affected-row count (0 when the tag carries none)."
+"DDL/DML helper: the affected-row count (0 when the tag carries none). For a text with several statements it is the total of the INSERT, UPDATE and DELETE counts (#635)."
 execute(c::Connection, sql::String) = max(query(c, sql).update_count, 0)
 
 """
