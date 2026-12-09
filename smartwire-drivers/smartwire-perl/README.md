@@ -82,6 +82,14 @@ driver has no other thread. `disconnect` from an alarm handler while a
 statement runs sends the cancel request, and the connection closes when the
 statement has ended.
 
+SQLSTATE (#817): NPS sends a server error as text only. The driver maps the
+text to a SQLSTATE in `$h->state` and `$DBI::state` (for example 42P01 for
+"relation does not exist"). The error text stays unchanged. The map is the
+rows of the sync Python driver's `error-rules.json` (a byte copy is in
+`Smart::Wire::ErrorRules`; a test checks it): the first active row in
+`rule_order` whose text is in the error wins. With no match, DBI gives its
+default S1000.
+
 Transactions (#237): the channel is auto-commit. Open a transaction with
 `$dbh->do('BEGIN')`; `$dbh->commit` and `$dbh->rollback` then end it (with no
 open transaction they warn "commit ineffective with AutoCommit enabled", as

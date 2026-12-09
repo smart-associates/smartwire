@@ -32,6 +32,7 @@ use strict;
 use warnings;
 use DBI ();
 use Smart::Wire::Client ();
+use Smart::Wire::ErrorRules ();
 
 our $VERSION = '0.2.8';
 our $drh;    # singleton driver handle
@@ -146,9 +147,16 @@ sub prepare {
 # #256: the error carries its SQLSTATE in $dbh->state: 40000 when the server
 # rolled the transaction back, 08007 when the link failed before the answer
 # to COMMIT (the outcome is not known).
+#
+# #817: a server error has no SQLSTATE of its own (NPS sends only text). The
+# rows of Smart::Wire::ErrorRules (a copy of the Python driver's
+# error-rules.json) map the text to one; the text itself stays unchanged.
+# With no match, DBI gives its default state (S1000). A code that the
+# driver itself wrote in the text, "(SQLSTATE xxxxx)", wins.
 sub _set_err {
     my ($h, $e) = @_;
     my ($state) = $e =~ /\(SQLSTATE ([0-9A-Z]{5})\)/;
+    $state //= Smart::Wire::ErrorRules::sqlstate_for($e);
     return $h->set_err($DBI::stderr, $e, $state);
 }
 sub _end_tx {
