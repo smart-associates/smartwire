@@ -79,7 +79,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.19"
+__version__ = "0.3.20"
 __all__ = ["connect", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -580,6 +580,24 @@ _TYPED_OID = {
     16: lambda s: s == "t", 1700: Decimal, 1082: _typed_date,
     1083: _typed_time, 1114: _typed_timestamp, 1184: _typed_timestamp,
 }
+
+
+# #672: on the 'D' row path (a query with no FROM) NPS sends VARBINARY,
+# ST_GEOMETRY and a hex literal as the text X'00FF'. The table path gives
+# bytes (#449), so this path decodes too, also with text_values=True: the
+# table path gives bytes there as well. As sync #490.
+_BINARY_TEXT_OIDS = {2568, 2569, 2552}
+
+
+def _binary_text(text: str) -> bytes:
+    """#672: the bytes of the server text X'hex'. Another form raises: wrong
+    bytes must never look like data."""
+    if len(text) < 3 or text[:2] not in ("X'", "x'") or text[-1] != "'":
+        raise _TypedValueError(f"VARBINARY text is not X'..': {text[:40]!r}")
+    try:
+        return bytes.fromhex(text[2:-1])
+    except ValueError:
+        raise _TypedValueError(f"VARBINARY text is not X'..': {text[:40]!r}") from None
 
 
 def _typed_text(oid: int, text: str) -> Any:
@@ -1359,7 +1377,12 @@ class Connection:
                         # on our UTF-8 session every 'D' value is UTF-8
                         row[i] = body[p:p + incl - 4].decode()
                         p += incl - 4
-                        if not self._text_values:
+                        if res.columns[i][1] in _BINARY_TEXT_OIDS:
+                            try:
+                                row[i] = _binary_text(row[i])
+                            except _TypedValueError as exc:
+                                type_error = type_error or str(exc)
+                        elif not self._text_values:
                             try:
                                 row[i] = _typed_text(res.columns[i][1], row[i])
                             except _TypedValueError as exc:
