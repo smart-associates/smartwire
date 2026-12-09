@@ -208,7 +208,7 @@ DEB_SCRIPT_MODE = 0o755
 
 def deb_control_scripts(name):
     """Maintainer scripts every .deb carries in DEBIAN/, besides control (#69)."""
-    return {"postinst": _deb_postinst_script(name == "smartwire-jdbc", deb_setup_dir(name))}
+    return {"postinst": _deb_postinst_script(name == "smartwire-jdbc", deb_setup_dir(name), name)}
 
 
 def _build_deb(driver, fmt, control, out_dir):
@@ -478,7 +478,7 @@ def _preinstall_script(driver):
     return "#!/bin/sh\nset -e\n\n" + "\n\n".join(checks) + "\n\nexit 0\n"
 
 
-def _deb_postinst_script(ship_dbeaver_registration, setup_dir):
+def _deb_postinst_script(ship_dbeaver_registration, setup_dir, package="smartwire"):
     """dpkg postinst: same Kerberos-always, DBeaver-print-only shape as the
     rpm %post block (see the rpm.spec.j2 comment for the full reasoning on
     why DBeaver registration is a printed command here, not an attempted
@@ -491,6 +491,13 @@ def _deb_postinst_script(ship_dbeaver_registration, setup_dir):
         "set -e",
         "",
         '"%s/setup-kerberos.sh" --configure || true' % setup_dir,
+        "",
+        # A package that ships /etc/ld.so.conf.d/<package>.conf puts
+        # /usr/local/lib on the loader path. The cache must be rebuilt, or a
+        # linked program cannot find the library at run time (Issue #782).
+        'if [ -f "/etc/ld.so.conf.d/%s.conf" ]; then' % package,
+        "  ldconfig || true",
+        "fi",
     ]
     if ship_dbeaver_registration:
         lines += [

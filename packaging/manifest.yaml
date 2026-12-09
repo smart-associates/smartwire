@@ -40,10 +40,12 @@ drivers:
         - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.so", dest: "/usr/local/lib/libsmartwire.so", mode: "0755"}
         - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.a", dest: "/usr/local/lib/libsmartwire.a", mode: "0644"}
         - {src: "smartwire-drivers/smartwire-c/include/smartwire.h", dest: "/usr/local/include/smartwire.h", mode: "0644"}
+        - {src: "packaging/templates/ld.so.conf", dest: "/etc/ld.so.conf.d/smartwire.conf", mode: "0644"}
       deb:
         - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.so", dest: "/usr/local/lib/libsmartwire.so", mode: "0755"}
         - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.a", dest: "/usr/local/lib/libsmartwire.a", mode: "0644"}
         - {src: "smartwire-drivers/smartwire-c/include/smartwire.h", dest: "/usr/local/include/smartwire.h", mode: "0644"}
+        - {src: "packaging/templates/ld.so.conf", dest: "/etc/ld.so.conf.d/smartwire.conf", mode: "0644"}
       pkg:
         - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.dylib", dest: "/usr/local/lib/libsmartwire.dylib", mode: "0755"}
         - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.a", dest: "/usr/local/lib/libsmartwire.a", mode: "0644"}
@@ -170,8 +172,10 @@ drivers:
       # a crate literally named "smartwire".
       rpm:
         - {src: "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.so", dest: "/usr/local/lib/libsmartwire_rs.so", mode: "0755"}
+        - {src: "packaging/templates/ld.so.conf", dest: "/etc/ld.so.conf.d/smartwire-rust.conf", mode: "0644"}
       deb:
         - {src: "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.so", dest: "/usr/local/lib/libsmartwire_rs.so", mode: "0755"}
+        - {src: "packaging/templates/ld.so.conf", dest: "/etc/ld.so.conf.d/smartwire-rust.conf", mode: "0644"}
       # pkg builds on the macOS CI leg (needs the Apple toolchain/SDK to
       # produce .dylib), not on this Linux build host — not a defect.
       pkg:

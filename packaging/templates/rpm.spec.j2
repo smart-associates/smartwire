@@ -104,6 +104,15 @@ install -D -m 0755 %{_sourcedir}/smartwire-drivers/smartwire-jdbc/setup/setup-db
     one command to run themselves. -#}
 %post
 /usr/local/share/smartwire/setup/setup-kerberos.sh --configure || :
+{# A package that ships /etc/ld.so.conf.d/*.conf adds /usr/local/lib to the
+    loader path. ldconfig must run once to rebuild the cache; without it a
+    program linked with -lsmartwire fails at run time with "cannot open shared
+    object file" on RHEL (Issue #782). -#}
+{% set ld = namespace(conf=false) %}
+{% for p in payloads if p.dest.startswith("/etc/ld.so.conf.d/") %}{% set ld.conf = true %}{% endfor %}
+{% if ld.conf %}
+/sbin/ldconfig || :
+{% endif %}
 {% if name == "smartwire-jdbc" %}
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
   echo "note: DBeaver's driver configuration is per-user and cannot be safely"
