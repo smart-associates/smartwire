@@ -2,6 +2,10 @@
 
 ## 0.2.9 (December 2026)
 
+- **Changed: executeUpdate of a multi-statement text returns the total count
+  (#635).** It returned the count of the first statement only. All smartwire
+  drivers now follow the same rule. `execute()` and `getMoreResults()` stay
+  per statement.
 - **Fixed: a remote unload appended to an existing file (#466).** A second
   unload to the same file doubled the rows. An unload now replaces the file,
   as the Python driver does. The driver empties the file only after the
