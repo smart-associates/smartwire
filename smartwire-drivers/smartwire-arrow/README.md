@@ -48,7 +48,9 @@ Inside an async app (FastAPI etc.) use `await na.fetch_arrow_async(...)`.
 
 | Netezza type | Arrow type |
 |---|---|
-| byteint/smallint/int/bigint | int16 / int32 / int64 |
+| byteint | int8 |
+| smallint/int/bigint | int16 / int32 / int64 |
+| varbinary, binary | binary (bytes) |
 | real / double | float32 / float64 |
 | numeric | decimal128 (exact) |
 | boolean | bool |
