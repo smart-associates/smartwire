@@ -81,6 +81,8 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Locate510Test
   biz.smartassociates.smartwire.jdbc.Meta504Test
   biz.smartassociates.smartwire.jdbc.Meta506Test
+  biz.smartassociates.smartwire.jdbc.Meta505Test
+  biz.smartassociates.smartwire.jdbc.Meta545Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -156,6 +158,10 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Meta504E2E:SMARTWIRE_TEST_HOSTS"
   # #506: ResultSetMetaData source table, writability, nullability and type names.
   "biz.smartassociates.smartwire.jdbc.Meta506E2E:SMARTWIRE_TEST_HOSTS"
+  # #505: TYPE_NAME without size and in getTypeInfo; external tables in getTables.
+  "biz.smartassociates.smartwire.jdbc.Meta505E2E:SMARTWIRE_TEST_HOSTS"
+  # #545: NULL sort flags; every metadata cell has the class its metadata names.
+  "biz.smartassociates.smartwire.jdbc.Meta545E2E:SMARTWIRE_TEST_HOSTS"
   # #473: OutOfMemoryError mid-result cancels and drains (NPS 11.2 only; needs java -Xmx64m, so run it by hand).
   # #478: SET DATESTYLE GERMAN and RESET DATESTYLE refused; ISO runs; dates still read.
   "biz.smartassociates.smartwire.jdbc.DateStyle478E2E:SMARTWIRE_TEST_HOSTS"
