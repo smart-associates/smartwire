@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.55`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.56`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.55-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.56-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - devcp4d — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.56 (December 2026) — check whether a lost session still runs (#258)
+
+- #258: new, optional. `Connection.session_id` is the server session id (the backend pid of the login, `_V_SESSION.PID`). `smartwire.session_state(session_id, **connect_options)` opens a NEW connection with the options that you pass (the driver keeps no password, so you pass them again), reads the one `_V_SESSION` row of that id (no scan of the view), closes the connection and returns `SessionCheck(state, status, command, reason)`. `state` is `running` (a row exists; `status` `active` means a statement still runs), `gone` (no row, and the new connection reads its own row) or `unknown` (connect or read failed, or the user cannot read its own row; the reason says why, a WARNING is logged, no exception). It stops nothing and cannot prove that a COMMIT landed: `CommitOutcomeUnknownError` stays "outcome unknown". Upstream: nzpy 1.17 has no such helper.
 
 ## smart.55 (December 2026) — rowcount of a multi-statement text (#635)
 
