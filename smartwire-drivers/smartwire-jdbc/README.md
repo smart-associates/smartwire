@@ -264,10 +264,15 @@ fake server: 1,000,000 one-column rows read in a 64 MB heap (`-Xmx64m`).
 - The result set is `TYPE_FORWARD_ONLY`. The driver changes a request for a
   scrollable type to `TYPE_FORWARD_ONLY` and adds a warning to the connection.
 - When you close a result set or its statement before the last row, the
-  driver reads the rest of the answer and drops it. It never closes the
-  socket in the middle of an answer, because that restarts NPS 7.2 (#188).
-  The time of the close grows with the unread rows. To stop a large query,
-  use `LIMIT`, `Statement.setMaxRows` or `Statement.cancel()`.
+  driver never closes the socket in the middle of an answer, because that
+  restarts NPS 7.2 (#188). In auto-commit mode, for an SQL text of one
+  SELECT, the driver sends a cancel and then reads the rest of the answer
+  to its end. The close then takes a short time. Inside a transaction a
+  cancel would abort the transaction, so the driver only reads the rest
+  and drops it. That close takes time that grows with the unread rows. To
+  stop a large query there, use `LIMIT` or `Statement.setMaxRows`.
+- `Statement.cancel()` also works between two `next()` calls. The driver
+  sends the cancel, and the next `next()` throws SQLSTATE 57014.
 - When a second statement runs on the connection while a result set is
   open, the driver first reads the rest of the open set into memory. The
   open set stays readable. Memory then grows with the rest of that set, as
@@ -280,11 +285,14 @@ fake server: 1,000,000 one-column rows read in a 64 MB heap (`-Xmx64m`).
 - `Connection.close()` reads the rest of an open set before it closes the
   socket.
 - The return row of a `CallableStatement` does not stream.
-- `Statement.setQueryTimeout` counts only the time the driver waits for
-  the server: the execute and each later batch read. The time of your code
-  between two `next()` calls never counts, so a slow reader of a finished
-  query reads every row. A server stall in a batch read times out with
-  SQLSTATE 57014. `Statement.cancel()` also reaches a batch read.
+- `Statement.setQueryTimeout` applies to the execute and to EACH later
+  batch read on its own. One read can wait up to the timeout. The total
+  time of many batch reads can be longer. The time of your code between
+  two `next()` calls never counts, so a slow reader of a finished query
+  reads every row. A server stall in one batch read times out with
+  SQLSTATE 57014. In `executeBatch`, the deadline of the batch stays the limit.
+- Do not use one Connection from two threads at the same time. The rows
+  of an open result set are not safe for use by two threads.
 - The server error text stays unchanged in the message. The SQLSTATE is a
   separate field (`SQLException.getSQLState()`).
 

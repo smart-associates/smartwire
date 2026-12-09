@@ -29,6 +29,7 @@ public class Stream816E2E {
         String pwd = System.getenv("SMARTWIRE_TEST_PASSWORD");
         if (hosts == null || user == null || pwd == null) { System.out.println("set SMARTWIRE_TEST_HOSTS, _USER, _PASSWORD"); System.exit(2); }
         boolean big = a.length > 0 && a[0].equals("big");
+        boolean cancel = a.length > 0 && a[0].equals("cancel");   // NPS 11.2 only
         Properties p = new Properties();
         p.setProperty("password", pwd);
         int n = 0;
@@ -37,7 +38,7 @@ public class Stream816E2E {
             try (Connection c = DriverManager.getConnection("jdbc:smartwire://" + h + ":5480/SWTEST?user=" + user, p)) {
                 setup(c);
                 try {
-                    if (big) big(c, l); else small(c, l);
+                    if (big) big(c, l); else if (cancel) cancel(c, l); else small(c, l);
                 } finally {
                     try (Statement s = c.createStatement()) {
                         s.execute("DROP TABLE t816_n IF EXISTS");
@@ -81,6 +82,16 @@ public class Stream816E2E {
             try (ResultSet r2 = s.executeQuery("SELECT COUNT(*) FROM t816_n")) {
                 check(l, "the next query on the session reads its own answer", r2.next() && r2.getLong(1) == 1000);
             }
+            // Inside a transaction: the close reads the rest (no cancel), the transaction stays usable.
+            c.setAutoCommit(false);
+            ResultSet tx = s.executeQuery("SELECT x FROM t816_n ORDER BY x");
+            for (int i = 0; i < 10; i++) tx.next();
+            tx.close();
+            try (ResultSet r2 = s.executeQuery("SELECT COUNT(*) FROM t816_n")) {
+                check(l, "close after 10 rows in a transaction; the transaction goes on", r2.next() && r2.getLong(1) == 1000);
+            }
+            c.commit();
+            c.setAutoCommit(true);
 
             s.setFetchSize(50);
             ResultSet open = s.executeQuery("SELECT x FROM t816_n ORDER BY x");
@@ -112,6 +123,29 @@ public class Stream816E2E {
             try (ResultSet r = s.executeQuery("SELECT 1")) { check(l, "the session works after the error", r.next()); }
             try (ResultSet r = s.executeQuery("SELECT * FROM no_such_tab_816")) { check(l, "#817 missing table", false); }
             catch (SQLException e) { check(l, "#817: a missing table gives SQLSTATE 42P01 (" + e.getSQLState() + ")", "42P01".equals(e.getSQLState())); }
+        }
+    }
+
+    static void cancel(Connection c, String l) throws SQLException {
+        try (Statement s = c.createStatement()) {
+            s.setFetchSize(1000);
+            ResultSet rs = s.executeQuery("SELECT a.x*1000+b.x FROM t816_n a CROSS JOIN t816_n b");
+            rs.next();
+            s.cancel();
+            long rows = 1; SQLException err = null;
+            try { while (rs.next()) rows++; } catch (SQLException e) { err = e; }
+            check(l, "Statement.cancel() between batches: next() throws 57014 (rows " + rows + ", "
+                + (err == null ? "no error" : err.getSQLState() + ": " + err.getMessage()) + ")",
+                err != null && "57014".equals(err.getSQLState()) && rows < 1_000_000);
+            rs.close();
+            try (ResultSet r = s.executeQuery("SELECT 1")) { check(l, "the session works after the cancel", r.next()); }
+            // Early close in auto-commit mode of the same 1M-row SELECT: a cancel, then a short drain.
+            ResultSet r2 = s.executeQuery("SELECT a.x*1000+b.x FROM t816_n a CROSS JOIN t816_n b");
+            for (int i = 0; i < 10; i++) r2.next();
+            long t0 = System.nanoTime();
+            r2.close();
+            System.out.println(l + ": early close of the 1M-row SELECT after 10 rows took " + (System.nanoTime() - t0) / 1_000_000 + " ms");
+            try (ResultSet r = s.executeQuery("SELECT 1")) { check(l, "the session works after the early close", r.next()); }
         }
     }
 

@@ -1192,6 +1192,10 @@ public final class WireConnection {
         public java.util.List<Step> tail;
         /** #816: the error that ended the answer of a streamed set after it left the caller's hands, or null. */
         public IOException failure;
+        /** #816: the driver sent a cancel request for this set (Statement.cancel, an early close, Connection.close). */
+        public volatile boolean cancelSent;
+        /** #816: the cancel came from an early close in auto-commit mode; its "cancelled" error is expected. */
+        public volatile boolean closeCancel;
     }
 
     /**

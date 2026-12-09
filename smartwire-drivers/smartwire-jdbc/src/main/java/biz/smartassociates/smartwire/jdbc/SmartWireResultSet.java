@@ -85,6 +85,9 @@ final class SmartWireResultSet extends UnsupportedResultSet {
             throw new SQLException("the driver read no new row of a streamed result set", "XX000");
     }
 
+    /** #816: the set of this cursor while rows of it wait on the socket, or null. */
+    WireConnection.Result streamResult() { return result.more ? result : null; }
+
     /** #816: true when this cursor reads r. */
     boolean resultIs(WireConnection.Result r) { return result == r; }
 

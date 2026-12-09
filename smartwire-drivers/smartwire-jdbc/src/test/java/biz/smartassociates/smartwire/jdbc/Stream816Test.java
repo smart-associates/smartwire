@@ -24,7 +24,11 @@ import java.sql.*;
  *   7. Connection.close reads the rest of an open set before the socket closes;
  *   8. #740: a hostile row in a later batch still closes the session with an error;
  *   9. the query timeout counts only server wait: a slow reader of a fast server reads every row;
- *  10. a server stall in a later batch still times out (57014), and the server text stays in the message.
+ *  10. a server stall in a later batch still times out (57014), and the server text stays in the message;
+ *  11. the timeout is per batch read: many fast batches whose total wait exceeds it still read every row;
+ *  12. Statement.cancel() between two batches sends the cancel; the next read throws 57014;
+ *  13. an early close in auto-commit mode of one SELECT sends a cancel, then drains, with no error;
+ *  14. an early close inside a transaction sends no cancel (a cancel would abort the transaction).
  */
 public class Stream816Test {
     static int fails;
@@ -44,6 +48,10 @@ public class Stream816Test {
         hostileRowInLaterBatch();
         slowReaderKeepsRows();
         stallInBatchTimesOut();
+        manyFastBatchesUnderTimeout();
+        cancelBetweenBatches();
+        earlyCloseAutoCommitCancels();
+        earlyCloseInTransactionDoesNotCancel();
         System.out.println(fails == 0 ? "Stream816Test: ALL PASS" : "Stream816Test: " + fails + " FAIL");
         if (fails != 0) System.exit(1);
     }
@@ -341,6 +349,127 @@ public class Stream816Test {
         check(w.isOpen(), "the session stays open after the cancel and drain");
         cancelSrv.close();
         c.close();
+    }
+
+    /** A cancel socket: counts each CancelRequest that arrives. */
+    static final class CancelServer implements AutoCloseable {
+        final java.net.ServerSocket srv;
+        final java.util.concurrent.atomic.AtomicInteger seen = new java.util.concurrent.atomic.AtomicInteger();
+        CancelServer() throws IOException {
+            srv = new java.net.ServerSocket(0, 5, java.net.InetAddress.getLoopbackAddress());
+            Thread t = new Thread(() -> {
+                while (!srv.isClosed()) {
+                    try (Socket s = srv.accept()) { s.getInputStream().read(new byte[16]); seen.incrementAndGet(); }
+                    catch (IOException ignore) { }
+                }
+            });
+            t.setDaemon(true); t.start();
+        }
+        void attach(WireConnection w) throws Exception {
+            set(w, "haveBackendKey", true);
+            set(w, "peerAddr", srv.getInetAddress());
+            set(w, "peerPort", srv.getLocalPort());
+        }
+        @Override public void close() throws IOException { srv.close(); }
+    }
+
+    static void manyFastBatchesUnderTimeout() throws Exception {
+        FakeWire f = new FakeWire().P().T("N");
+        java.util.List<Integer> starts = new java.util.ArrayList<>();
+        for (int i = 0; i < 300; i++) { if (i % 10 == 0) starts.add(f.size()); f.D(String.valueOf(i)); }
+        f.C("SELECT").Z();
+        WireConnection w = f.wire();
+        // The server waits 100 ms before each batch: 30 x 100 ms = 3 s of server wait in all.
+        Field fi = WireConnection.class.getDeclaredField("in"); fi.setAccessible(true);
+        InputStream raw = (InputStream) fi.get(w);
+        fi.set(w, new InputStream() {
+            int pos;
+            @Override public int read() throws IOException {
+                if (starts.contains(pos)) { try { Thread.sleep(100); } catch (InterruptedException e) { throw new IOException(e); } }
+                int c = raw.read(); if (c >= 0) pos++; return c;
+            }
+            @Override public int read(byte[] b, int o, int l) throws IOException {
+                if (l == 0) return 0; int c = read(); if (c < 0) return -1; b[o] = (byte) c; return 1;
+            }
+        });
+        set(w, "haveBackendKey", true);
+        SmartWireConnection c = conn(w);
+        Statement st = c.createStatement();
+        st.setQueryTimeout(1);
+        st.setFetchSize(10);
+        int got = 0; SQLException err = null;
+        try (ResultSet rs = st.executeQuery("select n from t816_fast")) { while (rs.next()) got++; }
+        catch (SQLException e) { err = e; }
+        check(err == null && got == 300, "30 batches with 3 s of server wait in all, 1 s timeout per read: all 300 rows (rows "
+            + got + ", error " + (err == null ? "none" : err.getMessage()) + ")");
+        c.close();
+    }
+
+    static void cancelBetweenBatches() throws Exception {
+        FakeWire f = new FakeWire().P().T("N");
+        for (int i = 0; i < 15; i++) f.D(String.valueOf(i));
+        f.E("Query was cancelled.").Z().select("X", "ok").Z();
+        WireConnection w = f.wire();
+        try (CancelServer cs = new CancelServer()) {
+            cs.attach(w);
+            SmartWireConnection c = conn(w);
+            Statement st = c.createStatement();
+            st.setFetchSize(10);
+            ResultSet rs = st.executeQuery("select n from t816_c");
+            rs.next();
+            st.cancel();
+            check(cs.seen.get() == 1, "Statement.cancel() between batches sent the cancel request (seen " + cs.seen.get() + ")");
+            int got = 1; SQLException err = null;
+            try { while (rs.next()) got++; } catch (SQLException e) { err = e; }
+            check(err != null && "57014".equals(err.getSQLState()), "the read after the cancel throws 57014 ("
+                + (err == null ? "no error, rows " + got : err.getSQLState() + ": " + err.getMessage()) + ")");
+            ResultSet r2 = st.executeQuery("select 'ok'");
+            check(r2.next() && "ok".equals(r2.getString(1)) && w.isOpen(), "the session works after the cancel");
+            c.close();
+        }
+    }
+
+    static void earlyCloseAutoCommitCancels() throws Exception {
+        FakeWire f = new FakeWire().P().T("N");
+        for (int i = 0; i < 15; i++) f.D(String.valueOf(i));
+        f.E("Query was cancelled.").Z().select("X", "ok").Z();
+        WireConnection w = f.wire();
+        try (CancelServer cs = new CancelServer()) {
+            cs.attach(w);
+            SmartWireConnection c = conn(w);
+            Statement st = c.createStatement();
+            st.setFetchSize(10);
+            ResultSet rs = st.executeQuery("select n from t816_c");
+            for (int i = 0; i < 3; i++) rs.next();
+            SQLException err = null;
+            try { rs.close(); check(!st.getMoreResults() && st.getUpdateCount() == -1, "no further result after the close"); }
+            catch (SQLException e) { err = e; }
+            check(cs.seen.get() == 1 && err == null, "an early close in auto-commit mode sent a cancel (seen "
+                + cs.seen.get() + ") and gave no error (" + (err == null ? "none" : err.getMessage()) + ")");
+            ResultSet r2 = st.executeQuery("select 'ok'");
+            check(r2.next() && "ok".equals(r2.getString(1)) && w.isOpen(), "the session works after the cancelled close");
+            c.close();
+        }
+    }
+
+    static void earlyCloseInTransactionDoesNotCancel() throws Exception {
+        FakeWire f = new FakeWire().P().C("BEGIN").Z().P().T("N");
+        for (int i = 0; i < 25; i++) f.D(String.valueOf(i));
+        f.C("SELECT").Z();
+        WireConnection w = f.wire();
+        try (CancelServer cs = new CancelServer()) {
+            cs.attach(w);
+            SmartWireConnection c = conn(w);
+            c.setAutoCommit(false);
+            Statement st = c.createStatement();
+            st.setFetchSize(10);
+            ResultSet rs = st.executeQuery("select n from t816_c");
+            rs.next();
+            rs.close();
+            Thread.sleep(200);
+            check(cs.seen.get() == 0 && w.isOpen() && !w.hasOpenStream(),
+                "an early close inside a transaction reads the rest and sends no cancel (seen " + cs.seen.get() + ")");
+        }
     }
 
     static void set(Object o, String f, Object v) throws Exception {

@@ -127,8 +127,6 @@ class SmartWireStatement implements Statement {
         final long deadline = batchDeadlineNanos;
         final long timeoutMs = deadline != 0 ? Math.max(1, (deadline - System.nanoTime()) / 1_000_000L) : timeout * 1000L;
         final long run = connection.beginRun(this);
-        final long started = System.nanoTime();
-        streamTimeoutMs = timeoutMs;   // #816: the budget of the later batch reads
         java.util.concurrent.ScheduledFuture<?> timer = null;
         try {
             if (timeout > 0) {
@@ -162,7 +160,6 @@ class SmartWireStatement implements Statement {
             } finally {
                 notices = connection.statementNotices();   // #151: also the notices before an error
             }
-            streamTimeoutMs -= (System.nanoTime() - started) / 1_000_000L;   // #816: only server wait counts
             runSteps = connection.lastSteps();
             // #816: a streamed set is always the last result known now.
             streamed = null;
@@ -566,22 +563,45 @@ class SmartWireStatement implements Statement {
         // time the driver waits for the server: the execute, plus each batch
         // read. The time of the application between next() calls never counts,
         // so a slow reader of a finished query reads every row.
+        // Review of PR #824: the timeout applies to EACH batch read on its own
+        // (one read may wait up to setQueryTimeout seconds), not as one total
+        // budget: a total ran out over many fast batches and cancelled sound
+        // reads. Inside executeBatch, the batch deadline stays the limit.
         long budget = 0;
-        if (queryTimeout > 0 || batchDeadlineNanos != 0) budget = Math.max(1, streamTimeoutMs);
-        long t0 = System.nanoTime();
-        try {
-            return connection.streamMore(this, r, WireConnection.RESUME_NEXT, effectiveFetchSize(fetch), keepFrom, true, budget);
-        } finally {
-            streamTimeoutMs -= (System.nanoTime() - t0) / 1_000_000L;
-        }
+        long deadline = batchDeadlineNanos;
+        if (deadline != 0) budget = Math.max(1, (deadline - System.nanoTime()) / 1_000_000L);
+        else if (queryTimeout > 0) budget = queryTimeout * 1000L;
+        return connection.streamMore(this, r, WireConnection.RESUME_NEXT, effectiveFetchSize(fetch), keepFrom, true, budget);
     }
-
-    /** #816: the rest of the query timeout for the batch reads of the streamed set, in ms. */
-    private long streamTimeoutMs;
 
     /** #816: a ResultSet closed before its end: read the rest of its set and drop it (never close the socket). */
     SQLException discardStream(WireConnection.Result r) {
+        // Review of PR #824: in auto-commit mode, outside a transaction, a
+        // text of one SELECT can stop at once: send a cancel, then read to
+        // the 'Z' (#188, safe on NPS 7.2). The close then takes bounded time.
+        // In a transaction a cancel would abort it, so the driver only reads
+        // the rest there.
+        if (!r.cancelSent && connection.outsideTransaction() && singleSelect(resultSql) && wire != null && wire.hasBackendKey()) {
+            r.closeCancel = true;
+            try { connection.cancelStream(this, r); }
+            catch (SQLException e) {
+                r.closeCancel = false;
+                SmartWireConnection.LOG.warning("the cancel of a closed result set failed, the driver reads the rest: " + e.getMessage());
+            }
+        }
         return connection.streamMore(this, r, WireConnection.RESUME_DISCARD, 0, 0, true);
+    }
+
+    /**
+     * #816: a text of one SELECT and nothing after it. A ';' anywhere but at
+     * the end (also inside a literal or a comment) reads as "more than one",
+     * so the check only errs to the side of no cancel.
+     */
+    static boolean singleSelect(String sql) {
+        if (sql == null || !SmartWireConnection.firstKeywordIs(sql, "SELECT")) return false;
+        String t = sql.trim();
+        while (t.endsWith(";")) t = t.substring(0, t.length() - 1).trim();
+        return t.indexOf(';') < 0 && !t.contains("--") && !t.contains("/*");
     }
 
     SQLException streamError(IOException e) { return connection.streamError(e, false); }
@@ -618,7 +638,12 @@ class SmartWireStatement implements Statement {
     @Override public void cancel() throws SQLException {
         if (closed) throw new SQLException("Statement is closed");
         if (batchActive) batchCancelled = true;   // review L4: also between two batch statements
-        connection.cancelRunning(this);
+        if (connection.cancelRunning(this)) return;
+        // #816: no read runs now, but a streamed set of this statement can
+        // still have rows on the socket (the caller is between two next() calls).
+        WireConnection.Result s = streamed;
+        if (s == null && currentResultSet != null) s = currentResultSet.streamResult();
+        if (s != null && s.more) connection.cancelStream(this, s);
     }
 
     @Override public <T> T unwrap(Class<T> iface) throws SQLException {
