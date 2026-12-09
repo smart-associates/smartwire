@@ -42,7 +42,7 @@ internal static class Culture439
                 Eq('\'', "''''");
                 Eq(-5, " -5");
                 Eq(-1.5m, " -1.5");
-                Eq(-2.5d, " -2.5");
+                Eq(-2.5d, " CAST('-2.5' AS DOUBLE PRECISION)");
                 Eq(new System.Numerics.BigInteger(-12), " -12");
                 Eq(Guid.Empty, "'00000000-0000-0000-0000-000000000000'");
                 string unk;

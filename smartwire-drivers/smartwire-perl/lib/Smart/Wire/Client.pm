@@ -1532,8 +1532,19 @@ sub _literal {
     # U+FF11) in a utf8-flagged string, and those must stay quoted text.
     my $is_num = $type eq 'number' ? 1 : $type eq 'text' ? 0 : _is_perl_number($v);
     # #533: a Perl double with no integer value: all its digits, not 15.
-    if ($is_num && !ref $v && _is_perl_double($v)) { $v = _fmt_double($v); $v =~ s/^Infinity\z/Inf/ }
-    return " $v" if $is_num && $v =~ /^-?(?:[0-9]+|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/;
+    my $is_dbl = $is_num && !ref $v && _is_perl_double($v);
+    if ($is_dbl) { $v = _fmt_double($v); $v =~ s/^Infinity\z/Inf/ }
+    if ($is_num && $v =~ /^-?(?:[0-9]+|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z/) {
+        # #677: NPS reads a bare number as NUMERIC first. A double with 17
+        # digits and a large or small exponent (1.2345678901234567e+38,
+        # DBL_MAX, DBL_MIN) then fails with "make_const: numeric value out of
+        # range". The cast sends the text to the float8 input, which reads it
+        # back bit for bit. JDBC does the same (#268/#358). A Perl double
+        # and any number text with an exponent go as the cast; an integer
+        # and a plain decimal stay bare, so NUMERIC keeps its exact digits.
+        return " CAST('$v' AS DOUBLE PRECISION)" if $is_dbl || $v =~ /[eE]/;
+        return " $v";
+    }
     # The simple-query wire message is the SQL text followed by a single
     # trailing NUL, so the appliance reads the query as a NUL-terminated
     # string. A parameter value containing "\0" would truncate the rendered

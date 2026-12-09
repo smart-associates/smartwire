@@ -119,7 +119,7 @@ end
 # ---- Regression test (#46): numbers render with a leading space -----------
 let
     @assert SmartWire.literal(-1) == " -1"
-    @assert SmartWire.literal(2.5) == " 2.5"
+    @assert SmartWire.literal(2.5) == " CAST('2.5' AS DOUBLE PRECISION)"
     @assert !occursin("--", "100-" * SmartWire.literal(-1))
     println("ok numeric_literals_have_a_leading_space")
 end
@@ -134,8 +134,8 @@ let
         end
         @assert threw "literal($v) must be refused"
     end
-    @assert SmartWire.literal(12.5) == " 12.5"
-    @assert SmartWire.literal(1.5f0) == " 1.5"
+    @assert SmartWire.literal(12.5) == " CAST('12.5' AS DOUBLE PRECISION)"
+    @assert SmartWire.literal(1.5f0) == " CAST('1.5' AS DOUBLE PRECISION)"
     @assert SmartWire.literal(big(7)) == " 7"
     @assert SmartWire.literal(true) == "true"
     println("ok literal_refuses_non_finite_93")
