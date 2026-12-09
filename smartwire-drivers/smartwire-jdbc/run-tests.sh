@@ -76,6 +76,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.LoginTimeout464Test
   biz.smartassociates.smartwire.jdbc.proto.Tls463Test
   biz.smartassociates.smartwire.jdbc.Oom473Test
+  biz.smartassociates.smartwire.jdbc.DateStyle478Test
   biz.smartassociates.smartwire.jdbc.Url509Test
   biz.smartassociates.smartwire.jdbc.Locate510Test
 )
@@ -150,6 +151,8 @@ LIVE_TESTS=(
   # #463: sslVerify=ca with no securityLevel asks for TLS; wrong cert refused; missing file named; empty sslRootCert unset.
   "biz.smartassociates.smartwire.jdbc.Tls463E2E:SMARTWIRE_TEST_CERTS"
   # #473: OutOfMemoryError mid-result cancels and drains (NPS 11.2 only; needs java -Xmx64m, so run it by hand).
+  # #478: SET DATESTYLE GERMAN and RESET DATESTYLE refused; ISO runs; dates still read.
+  "biz.smartassociates.smartwire.jdbc.DateStyle478E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="
