@@ -10,6 +10,15 @@ Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) - with both exercised concurrently on a single
 event loop, because that is the point.
 
+## Install
+
+`smartwire_async` is not on PyPI. Install it from the folder of this driver.
+It has no dependencies.
+
+```bash
+pip install /path/to/smartwire-drivers/smartwire-python-async
+```
+
 ## Quick start
 
 ```python

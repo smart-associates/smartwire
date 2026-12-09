@@ -21,6 +21,24 @@ too, and fixed them because they were worth fixing.
 | Quoted identifiers | The whole statement was lowercased for a keyword check, so `"MyTable"` became `"mytable"` and the query failed | Only a throwaway copy is lowercased; the executed SQL is untouched |
 | External tables on NPS 7.x | Failed outright, same compiled-in `REMOTESOURCE` client literal list as the Python driver | The literal is adapted to the server generation; load and unload verified on both |
 
+## Install
+
+The module path `biz.smartassociates/smartwire-go/v12` is not on a public
+server, so `go get` fails with "no such host". Point your module at the
+`driver-src` folder of this repository with a `replace` directive. Run these
+commands in your own module:
+
+```bash
+go mod edit -require=biz.smartassociates/smartwire-go/v12@v12.0.12 \
+            -replace=biz.smartassociates/smartwire-go/v12=/path/to/smartwire-drivers/smartwire-go/driver-src
+go mod tidy
+```
+
+Go ignores the version after `@` when a `replace` directive names a folder.
+`go mod tidy` adds the one dependency of the driver (`golang-jwt/jwt/v5`) to
+your `go.mod`. Go 1.21 or later is needed. Then import the driver as shown
+in the next section. Or vendor the `driver-src` folder into your own tree.
+
 ## Use
 
 ```go
