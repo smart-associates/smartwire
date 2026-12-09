@@ -11,6 +11,7 @@ Types528.Run();
 Log518.Run();
 Lexer80.Run();
 Tls39.Run();
+Tls752.Run();
 Kerberos42.Run();
 Sendauth107.Run();
 RemoteSource107.Run();

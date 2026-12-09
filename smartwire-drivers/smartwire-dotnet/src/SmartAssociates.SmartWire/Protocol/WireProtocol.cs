@@ -714,6 +714,15 @@ public sealed class WireProtocol : IDisposable
         if (RequireForwardSecrecy && securityLevel == 1)
             throw new SmartWireException(NoTlsForForwardSecrecy
                 + " SecurityLevel=1 (only unsecured) never tries TLS; use SecurityLevel=2 or 3.");
+        // #752: a certificate check (SslVerify ca/full or SslRootCert) needs
+        // a TLS session. SecurityLevel 1 never asks for TLS, so the two options
+        // contradict each other: refuse before any network I/O. Before, the
+        // server answered 'N' and the error blamed an on-path attacker.
+        bool certCheck = SslVerify != "none" || !string.IsNullOrEmpty(SslRootCert);
+        if (certCheck && securityLevel == 1)
+            throw new SmartWireException("SslVerify or SslRootCert needs TLS, but SecurityLevel=1 "
+                + "allows only cleartext; use SecurityLevel=2 or 3, or remove the certificate "
+                + "setting. No connection was opened.");
         _tcp = new TcpClient();
         _tcp.Connect(host, port);
         // F2 addendum 4: the cancel dials this address, not a new DNS lookup.
@@ -753,7 +762,9 @@ public sealed class WireProtocol : IDisposable
         // #134 amendment 2: with RequireForwardSecrecy, "prefer unsecured"
         // (0, the default) asks for TLS like "prefer secured" (2); NPS
         // answers 'N' to level 0 even when it offers TLS.
-        if (RequireForwardSecrecy && securityLevel == 0) securityLevel = 2;
+        // #752: a certificate check asks for TLS the same way; at level 0 the
+        // server answers 'N' even when it offers TLS.
+        if ((RequireForwardSecrecy || certCheck) && securityLevel == 0) securityLevel = 2;
         Send(Cat(I16(HSV2_SSL_NEGOTIATE), I32(securityLevel)));
         byte sec = ReadByte();
         // #134 amendment: cleartext is worse than a TLS session without
