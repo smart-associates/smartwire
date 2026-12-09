@@ -13,7 +13,7 @@ sub is_ { my ($got, $want, $l) = @_; return if $got eq $want; warn "FAILED $l: g
 my $L = \&Smart::Wire::Client::_literal;
 is_($L->($_), "'$_'", "string $_") for '02134', '0.50', '1e5', '-0', '5', '-1';
 is_($L->(5), ' 5', 'integer');
-is_($L->(-2.5), ' -2.5', 'float');
+is_($L->(-2.5), " CAST('-2.5' AS DOUBLE PRECISION)", 'float');
 my $n = 7; my $tmp = $n + 1;
 is_($L->($n), ' 7', 'integer used in arithmetic');
 is_($L->(9**9**9), "'Inf'", 'infinity is never bare');

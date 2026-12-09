@@ -530,6 +530,7 @@ jobs:
       - run: perl smartwire-perl/test/decode_485_test.pl
       # (#533) DOUBLE read and bound with all digits
       - run: perl smartwire-perl/test/double_533_test.pl
+      - run: perl smartwire-perl/test/float_bind_677_test.pl
       # (#466, #488, #450) unload replaces the file, SET DATESTYLE refused, tcp_keepalive values
       - run: perl smartwire-perl/test/unload_datestyle_466_test.pl
       # (#520) a load log outside local_data_dir never fails the load
