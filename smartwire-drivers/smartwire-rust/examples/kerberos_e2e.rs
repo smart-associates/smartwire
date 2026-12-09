@@ -21,7 +21,7 @@ fn main() {
             run_password(&host)
         }
         "negative" => run_negative(),
-        other => Err(smartwire_rs::Error(format!("unknown mode {other}"))),
+        other => Err(smartwire_rs::Error::new(format!("unknown mode {other}"))),
     };
     match result {
         Ok(()) => println!("[{mode}] [OK]"),
@@ -36,10 +36,10 @@ fn main() {
 /// database user must equal the principal that owns the active ticket.
 fn run_identity() -> smartwire_rs::Result<()> {
     let host = std::env::var("SMARTWIRE_KRB_HOST")
-        .map_err(|_| smartwire_rs::Error("SMARTWIRE_KRB_HOST not set".into()))?;
+        .map_err(|_| smartwire_rs::Error::new("SMARTWIRE_KRB_HOST not set"))?;
     let db = std::env::var("SMARTWIRE_KRB_DB").unwrap_or_else(|_| "SYSTEM".into());
     let user = std::env::var("SMARTWIRE_KRB_USER")
-        .map_err(|_| smartwire_rs::Error("SMARTWIRE_KRB_USER not set".into()))?;
+        .map_err(|_| smartwire_rs::Error::new("SMARTWIRE_KRB_USER not set"))?;
 
     let opts = ConnectOpts::new_kerberos(&host, &db, &user);
     let mut conn = Connection::connect(&opts)?;
@@ -47,14 +47,14 @@ fn run_identity() -> smartwire_rs::Result<()> {
 
     let rows = conn
         .query("SELECT CURRENT_USER")?
-        .ok_or_else(|| smartwire_rs::Error("no rows from CURRENT_USER".into()))?;
+        .ok_or_else(|| smartwire_rs::Error::new("no rows from CURRENT_USER"))?;
     let current_user = rows.rows[0][0].as_deref().unwrap_or("<null>");
     println!("CURRENT_USER = {current_user}");
 
     // The appliance folds unquoted identifiers to upper case; compare
     // case-insensitively against the principal we asked to connect as.
     if !current_user.eq_ignore_ascii_case(&user) {
-        return Err(smartwire_rs::Error(format!(
+        return Err(smartwire_rs::Error::new(format!(
             "identity mismatch: connected as ticket principal '{user}' but CURRENT_USER \
              reports '{current_user}'"
         )));
@@ -69,12 +69,12 @@ fn run_identity() -> smartwire_rs::Result<()> {
 fn run_password(host: &str) -> smartwire_rs::Result<()> {
     let user = std::env::var("SMARTWIRE_PW_USER").unwrap_or_else(|_| "admin".into());
     let password = std::env::var("SMARTWIRE_PW_PASSWORD")
-        .map_err(|_| smartwire_rs::Error("SMARTWIRE_PW_PASSWORD not set".into()))?;
+        .map_err(|_| smartwire_rs::Error::new("SMARTWIRE_PW_PASSWORD not set"))?;
     let db = std::env::var("SMARTWIRE_PW_DB").unwrap_or_else(|_| "SYSTEM".into());
     let mut conn = Connection::connect(&ConnectOpts::new(host, &db, &user, &password))?;
     let rows = conn
         .query("SELECT CURRENT_USER")?
-        .ok_or_else(|| smartwire_rs::Error("no rows from CURRENT_USER".into()))?;
+        .ok_or_else(|| smartwire_rs::Error::new("no rows from CURRENT_USER"))?;
     println!("password auth OK, CURRENT_USER = {:?}", rows.rows[0][0]);
     Ok(())
 }
@@ -85,21 +85,21 @@ fn run_password(host: &str) -> smartwire_rs::Result<()> {
 /// only overrides the env var for its own process.)
 fn run_negative() -> smartwire_rs::Result<()> {
     let host = std::env::var("SMARTWIRE_KRB_HOST")
-        .map_err(|_| smartwire_rs::Error("SMARTWIRE_KRB_HOST not set".into()))?;
+        .map_err(|_| smartwire_rs::Error::new("SMARTWIRE_KRB_HOST not set"))?;
     let db = std::env::var("SMARTWIRE_KRB_DB").unwrap_or_else(|_| "SYSTEM".into());
     let user = std::env::var("SMARTWIRE_KRB_USER")
-        .map_err(|_| smartwire_rs::Error("SMARTWIRE_KRB_USER not set".into()))?;
+        .map_err(|_| smartwire_rs::Error::new("SMARTWIRE_KRB_USER not set"))?;
     std::env::set_var("KRB5CCNAME", "FILE:/tmp/smartwire_e2e_cc_bogus_does_not_exist");
 
     let opts = ConnectOpts::new_kerberos(&host, &db, &user);
     match Connection::connect(&opts) {
-        Ok(_) => Err(smartwire_rs::Error(
-            "expected Kerberos connect to fail with a bogus ticket cache, but it succeeded".into(),
+        Ok(_) => Err(smartwire_rs::Error::new(
+            "expected Kerberos connect to fail with a bogus ticket cache, but it succeeded",
         )),
         Err(e) => {
             println!("got expected failure: {e}");
-            if !e.0.to_lowercase().contains("kinit") {
-                return Err(smartwire_rs::Error(format!(
+            if !e.message().to_lowercase().contains("kinit") {
+                return Err(smartwire_rs::Error::new(format!(
                     "error message does not mention kinit (not actionable enough): {e}"
                 )));
             }

@@ -98,6 +98,53 @@ for r in conn.query_all("INSERT INTO t VALUES (2); SELECT * FROM t")? {
   message, a server cancel) closes the connection. The server then rolls
   back an open transaction.
 
+## Streaming rows (#816)
+
+`query()` reads the whole result into memory. `query_iter()` reads the rows
+from the socket one at a time, as you iterate, so memory stays flat for any
+count of rows. Measured on NPS 11.2 with 1,000,000 one-column rows: `query()`
+raised the peak memory by about 86 MB; `query_iter()` did not raise it.
+
+```rust
+let mut rows = conn.query_iter("SELECT id, name FROM big_table")?;
+println!("{} columns", rows.columns().len());
+for row in rows.by_ref().take(10) {
+    let row = row?;               // Vec<Option<String>>, None = SQL NULL
+    println!("{:?}", row[0]);
+}
+rows.finish()?;                   // or drop(rows)
+```
+
+- The iterator borrows the connection mutably. The compiler refuses a second
+  statement on the connection while the iterator lives.
+- A server error ends the iteration with an `Err` item. Then the iterator
+  gives `None`, and the connection stays usable.
+- A drop (or `finish()`) before the last row reads the rest of the answer and
+  drops it. The driver never closes the socket in the middle of an answer:
+  on NPS 7.2 that restarts the system (#188). To stop a long answer fast,
+  call `rows.cancel_handle()` and `cancel()` before the drop.
+- `finish()` gives the outcome of the rest of the answer. A drop cannot.
+- The iterator streams ONE result set. SQL with two or more gives an error
+  item after the rows of the first. All statements ran. Use `query_all()`.
+- The query timeout covers the whole iteration, from `query_iter()` to the
+  last row.
+
+## SQLSTATE of an error (#817)
+
+`Error::sqlstate()` gives the SQLSTATE, and `Error::message()` gives the text.
+NPS sends no SQLSTATE, so the driver maps the server text with the rows of
+`src/error-rules.json`. That file is the same table as the sync Python driver
+(#337), and a test fails when the two differ. For example, "relation does not
+exist" gives `42P01` and "Divide by 0" gives `22012`. A text that no row
+matches gives `None`. The text stays exactly as the server sent it: the code
+is not added to it. Driver codes (for example `[25P02] ...`) stay in the text,
+as before.
+
+**Breaking change in 0.2.9:** `Error` was the tuple struct `Error(pub String)`.
+It is now a struct with private fields. Replace `Error(text)` with
+`Error::new(text)`, and `e.0` with `e.message()` (or `e.to_string()`).
+`Display` prints the same text as before.
+
 ## BOOLEAN with no FROM (#670)
 
 A query with no FROM clause gives BOOLEAN as `"true"` or `"false"`, as the

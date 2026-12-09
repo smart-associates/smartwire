@@ -34,7 +34,7 @@ fn main() {
                 check("default connect + SELECT 1", select1(&mut c), String::new());
                 info
             }
-            Err(e) => { check("default connect", false, e.0); None }
+            Err(e) => { check("default connect", false, e.message().to_string()); None }
         };
         let Some(info) = info else { failed += 1; continue };
         println!("[{host}] session {} {} forward_secret={}", info.protocol, info.cipher, info.forward_secret);
@@ -45,9 +45,9 @@ fn main() {
         match (Connection::connect(&o), info.forward_secret) {
             (Ok(mut c), true) => check("require_forward_secrecy connects (forward secret)", select1(&mut c), String::new()),
             (Err(e), false) => check("require_forward_secrecy refuses (no forward secrecy), names protocol and cipher",
-                                      e.0.contains(&info.protocol) && e.0.contains(&info.cipher), e.0),
+                                      e.message().to_string().contains(&info.protocol) && e.message().to_string().contains(&info.cipher), e.message().to_string()),
             (Ok(_), false) => check("require_forward_secrecy", false, "connected without forward secrecy".into()),
-            (Err(e), true) => check("require_forward_secrecy", false, e.0),
+            (Err(e), true) => check("require_forward_secrecy", false, e.message().to_string()),
         }
         o.require_forward_secrecy = false;
 
@@ -57,7 +57,7 @@ fn main() {
             o.ssl_root_cert = Some(pem.to_string());
             match Connection::connect(&o) {
                 Ok(mut c) => check("ssl_verify=ca with the pinned certificate", select1(&mut c), String::new()),
-                Err(e) => check("ssl_verify=ca with the pinned certificate", false, e.0),
+                Err(e) => check("ssl_verify=ca with the pinned certificate", false, e.message().to_string()),
             }
         }
         println!("[{host}] passed {pass} failed {fail}");
