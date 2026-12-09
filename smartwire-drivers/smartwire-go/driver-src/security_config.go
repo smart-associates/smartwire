@@ -1,8 +1,10 @@
 package smartwire
 
 import (
+	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -131,8 +133,10 @@ func checkSecurityConfig(o values) error {
 			ok = ok || mode == m
 		}
 		if !ok {
-			return fmterrorf("unsupported sslmode %q (from the DSN or PGSSLMODE); allowed values: %s",
-				mode, strings.Join(sslModes, ", "))
+			// #527: a value with "=" or other odd text can be the password
+			// that a parse fault put here; it is not shown.
+			return fmterrorf("unsupported sslmode %s (from the DSN or PGSSLMODE); allowed values: %s",
+				shownValue(mode), strings.Join(sslModes, ", "))
 		}
 	}
 	// Review of PR #272 (B1): the value is trimmed once and written back,
@@ -146,8 +150,8 @@ func checkSecurityConfig(o values) error {
 	switch level {
 	case "", "0", "1", "2", "3":
 	default:
-		return fmterrorf("invalid securityLevel %q; allowed values: 0, 1, 2 or 3 "+
-			"(0 prefer unsecured, 1 only unsecured, 2 prefer secured, 3 only secured)", level)
+		return fmterrorf("invalid securityLevel %s; allowed values: 0, 1, 2 or 3 "+
+			"(0 prefer unsecured, 1 only unsecured, 2 prefer secured, 3 only secured)", shownValue(level))
 	}
 	if mode == "disable" {
 		if level == "2" || level == "3" {
@@ -210,4 +214,38 @@ func requestedSecurityLevel(o values) string {
 		return "2"
 	}
 	return level
+}
+
+// shownValue quotes a DSN value for an error text, or says that it is not
+// shown when it can be a part of a password (#527).
+func shownValue(v string) string {
+	if safeToShow(v) {
+		return fmt.Sprintf("%q", v)
+	}
+	return "(value not shown: it can contain a password)"
+}
+
+// checkConnValues refuses a number key with a value that cannot work, before
+// the dial (#531). Before, a negative connect_timeout became an expired
+// deadline ("i/o timeout" at once), a bad port gave a dial error that did
+// not name the key, and a bad extra_float_digits went to the server as is.
+func checkConnValues(o values) error {
+	intIn := func(key string, lo, hi int64) error {
+		v, ok := o[key]
+		if !ok {
+			return nil
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil || n < lo || n > hi {
+			return fmterrorf("invalid %s %s; allowed values: an integer from %d to %d", key, shownValue(v), lo, hi)
+		}
+		return nil
+	}
+	if err := intIn("port", 1, 65535); err != nil {
+		return err
+	}
+	if err := intIn("connect_timeout", 0, 1<<31-1); err != nil {
+		return err
+	}
+	return intIn("extra_float_digits", -15, 3)
 }

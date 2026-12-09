@@ -17,7 +17,7 @@ public class Escape400Test {
         eq("fn UCASE", c.nativeSQL("SELECT {fn UCASE('a')}"), "SELECT UPPER('a')");
         eq("fn NOW", c.nativeSQL("SELECT {fn NOW()}"), "SELECT NOW()");
         eq("fn nested", c.nativeSQL("SELECT {fn UCASE({fn LTRIM(' a')})}"), "SELECT UPPER(LTRIM(' a'))");
-        eq("fn args with commas", c.nativeSQL("SELECT {fn LOCATE('a,b', SUBSTR(x, 1, 2))}"), "SELECT STRPOS(SUBSTR(x, 1, 2), 'a,b')");
+        eq("fn args with commas", c.nativeSQL("SELECT {fn LOCATE('a,b', SUBSTR(x, 1, 2))}"), "SELECT POSITION('a,b' IN SUBSTR(x, 1, 2))");
         eq("fn LOG is natural", c.nativeSQL("{fn LOG(2)}"), "LN(2)");
         eq("fn unknown name as written", c.nativeSQL("{fn ISNULL(x)}"), "ISNULL(x)");
         eq("d", c.nativeSQL("SELECT {d '2020-01-02'}"), "SELECT DATE '2020-01-02'");

@@ -7,13 +7,44 @@ from .base import NetezzaExecutionContext, NetezzaDialect, log
 from sqlalchemy import exc, types as sqltypes, util
 import decimal
 import socket
+try:
+    from sqlalchemy.engine.interfaces import BindTyping as _BindTyping
+except ImportError:  # SQLAlchemy 1.4 has no bind typing
+    _BindTyping = None
 from .base import DATETIME
 
 def _decimal_or_none(value):
     return None if value is None else decimal.Decimal(value)
 
 
+# #499: the driver sends bind parameters untyped, so NPS reads them as
+# VARCHAR. sum(case(..., 1)) then fails with "SUM(VARCHAR)" and ? + ? with
+# "operator '+' for types 'VARCHAR'". The dialect renders
+# CAST(? AS <type>) for these numeric types (bind_typing RENDER_CASTS).
+class _netezzaInteger_smartwire(sqltypes.Integer):
+    render_bind_cast = True
+
+
+class _netezzaBigInteger_smartwire(sqltypes.BigInteger):
+    render_bind_cast = True
+
+
+class _netezzaSmallInteger_smartwire(sqltypes.SmallInteger):
+    render_bind_cast = True
+
+
+class _netezzaFloat_smartwire(sqltypes.Float):
+    render_bind_cast = True
+
+
 class _netezzaNumeric_smartwire(sqltypes.Numeric):
+    @property
+    def render_bind_cast(self):
+        # NPS reads NUMERIC with no precision as NUMERIC(18,0). A cast would
+        # cut the decimals of the value, so cast only a Numeric that has a
+        # precision (#499).
+        return self.precision is not None
+
     def result_processor(self, dialect, coltype):
         if self.asdecimal:
             if coltype == 701:
@@ -133,6 +164,8 @@ def _typed_url_options(query):
 
 class NetezzaDialect_smartwire(NetezzaDialect):
     supports_statement_cache = True
+    if _BindTyping is not None:  # SQLAlchemy 2.0 only (#499)
+        bind_typing = _BindTyping.RENDER_CASTS
     # smartwire-python #337: the driver now raises IntegrityError, DataError
     # and OperationalError for server errors. The owner kept one release of
     # compatibility: SQLAlchemy picks the first class name along the MRO,
@@ -150,11 +183,21 @@ class NetezzaDialect_smartwire(NetezzaDialect):
         NetezzaDialect.colspecs,
         {
             sqltypes.Numeric: _netezzaNumeric_smartwire,
+            # Float is a Numeric. Without its own entry it adapted to the
+            # Numeric colspec (#499).
+            sqltypes.Float: _netezzaFloat_smartwire,
+            sqltypes.Integer: _netezzaInteger_smartwire,
+            sqltypes.BigInteger: _netezzaBigInteger_smartwire,
+            sqltypes.SmallInteger: _netezzaSmallInteger_smartwire,
             sqltypes.TIMESTAMP: _netezzaTimestamp_smartwire,
             sqltypes.Date: _netezzaDate_smartwire, 
             sqltypes.Time: _netezzaTime_smartwire,
             sqltypes.DateTime: _netezzaDateTime_smartwire,
             sqltypes.String: _netezzaString_smartwire,
+            # Enum is a String. Without its own entry it adapted to
+            # _netezzaString_smartwire, whose constructor refuses the Enum
+            # arguments (TypeError '_enums'). Keep Enum as Enum (#435).
+            sqltypes.Enum: sqltypes.Enum,
             sqltypes.CHAR: _netezzaString_smartwire,
             sqltypes.VARCHAR: _netezzaString_smartwire
         }

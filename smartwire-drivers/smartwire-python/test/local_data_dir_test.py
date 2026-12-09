@@ -71,7 +71,7 @@ def _e_frame(directory, name, data):
 
 def _run(conn):
     try:
-        conn.execute(mock.MagicMock(), "select 1", None)
+        conn.execute(mock.MagicMock(query_timeout=None), "select 1", None)
     except core.ProgrammingError as exc:
         return exc
     return None
