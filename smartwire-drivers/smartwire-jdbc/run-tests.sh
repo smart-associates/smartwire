@@ -81,6 +81,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Locate510Test
   biz.smartassociates.smartwire.jdbc.Meta504Test
   biz.smartassociates.smartwire.jdbc.Meta506Test
+  biz.smartassociates.smartwire.jdbc.Nullable765Test
   biz.smartassociates.smartwire.jdbc.Meta505Test
   biz.smartassociates.smartwire.jdbc.Meta545Test
   biz.smartassociates.smartwire.jdbc.Types544Test
@@ -121,6 +122,10 @@ LIVE_TESTS=(
   "JarTest:SMARTWIRE_TEST_HOSTS"
   "KrbE2E:SMARTWIRE_TEST_KRB_HOST"
   # #102: session settings applied, SHOWn back, the timeout default (the cancel itself: CancelDrainE2E).
+  # #765: it logs in with the Kerberos ticket, not SMARTWIRE_TEST_USER/_PASSWORD. Set all of
+  # SMARTWIRE_LIVE_HOSTS (host names that match the appliance keytabs), SMARTWIRE_LIVE_USER
+  # (the Kerberos user), SMARTWIRE_LIVE_DATABASE=SWTEST and SMARTWIRE_LIVE_EXTRA=kerberos=true,
+  # with KRB5CCNAME on a valid ticket. With the hosts set and no user it FAILS on purpose.
   "biz.smartassociates.smartwire.jdbc.SessionSettingsE2E:SMARTWIRE_LIVE_HOSTS"
   # #149 #150 #151 #141 #138: empty SQL, multiple results, warnings, no user, batches.
   "StatementE2E:SMARTWIRE_TEST_HOSTS"

@@ -4004,6 +4004,26 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
      * do TLS. So ask for TLS like "prefer secured" (2). */
     if ((flags & SMARTWIRE_REQUIRE_FORWARD_SECRECY) && security_level == 0)
         security_level = 2;
+    /* (#752) A certificate check (ssl_verify other than "none", or an
+     * ssl_root_cert) needs a TLS session. Level 1 never asks for TLS, so the
+     * two options contradict each other: refuse here, before any network
+     * I/O. Before, the server answered 'N' and the error blamed an on-path
+     * attacker. At level 0 ask for TLS like "prefer secured" (2), or the
+     * server answers 'N' even when it offers TLS. */
+    {
+        int cert_check = (ssl_verify && *ssl_verify && strcmp(ssl_verify, "none") != 0)
+                         || ssl_root_cert;
+        if (cert_check && security_level == 1) {
+            snprintf(errbuf, errlen, "ssl_verify or ssl_root_cert needs TLS, but "
+                     "security_level=1 allows only cleartext; use security_level 2 "
+                     "or 3, or remove the certificate setting (no connection was opened)");
+            return NULL;
+        }
+#ifndef SMARTWIRE_NO_TLS
+        if (cert_check && security_level == 0)
+            security_level = 2;
+#endif
+    }
 #ifdef SMARTWIRE_NO_TLS
     /* Accepted and ignored in the zero-dependency build: there is no TLS path
      * to verify, and the server-requires-TLS case already fails explicitly
