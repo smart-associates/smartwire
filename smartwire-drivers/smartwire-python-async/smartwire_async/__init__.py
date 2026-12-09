@@ -729,12 +729,18 @@ class Connection:
 
     async def _send(self, payload: bytes) -> None:
         # wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes
+        self._w.write(struct.pack(">i", len(payload) + 4) + payload)
+        await self._drain()
+
+    async def _drain(self) -> None:
+        """Flush the written bytes. Every send on the session socket must
+        use this, never self._w.drain() directly."""
         try:
-            self._w.write(struct.pack(">i", len(payload) + 4) + payload)
             await self._w.drain()
         except ConnectionError as e:
             # #744: the server or the network reset the link before or during
-            # the send. Same handling as a reset during a read.
+            # the send (an appliance restart, a firewall). The client closed
+            # nothing. Same handling as a reset during a read.
             self._abandon(peer_closed=True)
             raise SmartWireError(f"connection lost while sending: {e}") from e
 
@@ -888,7 +894,7 @@ class Connection:
 
     async def _write_lp(self, payload: bytes) -> None:
         self._w.write(struct.pack(">i", len(payload)) + payload)
-        await self._w.drain()
+        await self._drain()
 
     async def _read_lp(self) -> bytes:
         n = await self._read_i32()
@@ -1297,7 +1303,7 @@ class Connection:
             await self._malformed(f"{bytes(self._r._buffer[:1])!r} after "
                                   "ReadyForQuery, before the next query")
         self._w.write(b"P\xff\xff\xff\xff" + sql.encode() + b"\0")
-        await self._w.drain()
+        await self._drain()
 
         # #156: multi-statement SQL sends T/D/C for each statement before one
         # 'Z'. A CommandComplete 'C' ends one statement: it closes the
@@ -2001,7 +2007,7 @@ class Connection:
         target = self._checked_ext_path(path)
         f = self._open_ext_append(target)
         self._w.write(b"\0\0\0\0")                # ack: file open, start sending
-        await self._w.drain()
+        await self._drain()
         return f
 
     async def _ext_unload_data(self, f) -> None:
@@ -2029,7 +2035,7 @@ class Connection:
         name = await self._read_ext_cname()
         await self._read_n(4)                     # host version
         self._w.write(struct.pack(">i", 1))       # client version = 1
-        await self._w.drain()
+        await self._drain()
         await self._read_n(4)                     # format (unused)
         block = await self._read_i32()
         load_from = self._checked_ext_path(bytes(name).decode())
@@ -2089,11 +2095,11 @@ class Connection:
                 if not data:
                     break                         # EOF (#71: never spin on b"")
                 self._w.write(struct.pack(">ii", _EXTAB_DATA, len(data)) + data)
-                await self._w.drain()
+                await self._drain()
                 if len(data) < block:
                     break                         # short block = EOF
         self._w.write(struct.pack(">i", _EXTAB_DONE))
-        await self._w.drain()
+        await self._drain()
 
     async def _ext_load_failed(self, e: OSError, load_from: str) -> None:
         # (#29, #292) The server waits for an answer: the 12-byte ERROR frame,
@@ -2110,7 +2116,7 @@ class Connection:
         path, the errno) stays in the local error: sent to a hostile server it
         would let that server probe the client file system (#51)."""
         self._w.write(_EXTAB_ERROR_FRAME)
-        await self._w.drain()
+        await self._drain()
         await self._start_load_guard()
 
     async def _start_load_guard(self) -> None:

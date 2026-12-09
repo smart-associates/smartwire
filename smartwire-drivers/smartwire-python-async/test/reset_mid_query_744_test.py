@@ -54,6 +54,36 @@ async def peer_resets(reader, writer):
     writer.transport.abort()
 
 
+async def reset_before_send():
+    """The server resets an idle connection; the next query sends into the
+    dead socket. Live on NPS 11.2 this raised a raw ConnectionResetError
+    from the query send (a write that does not use _send)."""
+    async def idle_reset(reader, writer):
+        sock = writer.get_extra_info("socket")
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.transport.abort()
+
+    server = await asyncio.start_server(idle_reset, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    conn = Connection(reader, writer, "127.0.0.1", "SWTEST", "test-user")
+    conn.port = port
+    try:
+        await asyncio.sleep(0.2)          # the RST arrives; the link is idle
+        err = None
+        try:
+            await asyncio.wait_for(conn.query("SELECT 9"), 10)
+        except Exception as e:      # noqa: BLE001
+            err = e
+        check(isinstance(err, SmartWireError),
+              f"a query on a reset idle link raises SmartWireError, not {type(err).__name__}: {err!r}")
+        check(conn._closed, "the connection is closed after the reset")
+    finally:
+        await conn.close()
+        server.close()
+        await server.wait_closed()
+
+
 async def main():
     server = await asyncio.start_server(peer_resets, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
@@ -89,6 +119,7 @@ async def main():
         await conn.close()
         server.close()
         await server.wait_closed()
+    await reset_before_send()
     print(f"[OK] reset_mid_query_744_test: {checks} checks passed")
 
 
