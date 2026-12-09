@@ -1,6 +1,7 @@
 package smartwire
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -30,5 +31,19 @@ func TestURLWithQueryDoesNotEchoPassword750(t *testing.T) {
 func TestValueWithSchemeTextStillParses750(t *testing.T) {
 	if _, err := NewConnector("password='a://b' host=h port=5480"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// #750 part 2: with no port key, the driver must use the NPS port 5480 (as
+// doc.go says), not the PostgreSQL port 5432.
+func TestDefaultPortIs5480_750(t *testing.T) {
+	t.Setenv("PGPORT", "")
+	os.Unsetenv("PGPORT")
+	c, err := NewConnector("host=h dbname=db user=u")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.opts["port"]; got != "5480" {
+		t.Fatalf("default port = %q, want 5480", got)
 	}
 }

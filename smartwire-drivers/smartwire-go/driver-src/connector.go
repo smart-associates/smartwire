@@ -63,7 +63,9 @@ func NewConnector(dsn string) (*Connector, error) {
 	// * Environment variables
 	// * Explicitly passed connection information
 	o["host"] = "localhost"
-	o["port"] = "5432"
+	// #750: the NPS port is 5480 (doc.go and all other drivers). 5432 sent
+	// the login, with the password, to whatever listens there, often PostgreSQL.
+	o["port"] = "5480"
 	// N.B.: Extra float digits should be set to 3, but that breaks
 	// Postgres 8.4 and older, where the max is 2.
 	o["extra_float_digits"] = "2"
