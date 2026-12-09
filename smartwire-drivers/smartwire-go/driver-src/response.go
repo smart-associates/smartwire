@@ -239,6 +239,7 @@ func (cn *conn) startStatement(query string) (send string, after error, err erro
 	}
 	cn.respGen++
 	cn.respErr = nil
+	cn.respSrvErr = nil
 	cn.respAbort = false
 	cn.commitIgnored = ""
 	kw := firstKeyword(query)
@@ -451,6 +452,7 @@ func (cn *conn) nextRespMsg1() (typ byte, body readBuf, tag string, err error) {
 			}
 			if cn.respErr == nil {
 				cn.respErr = errors.New(msg)
+				cn.respSrvErr = cn.respErr // #716: batchFailure trusts only this one
 			}
 		case 'l':
 			if err := cn.xferTable(); err != nil {

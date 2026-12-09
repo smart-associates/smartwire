@@ -565,10 +565,13 @@ type conn struct {
 	// respGen: the number of the current statement; rows of an earlier
 	// statement are stale. respErr: the first 'E' of the open response.
 	// respAbort: the open response had the tag "*ABORT STATE*".
-	respOpen  bool
-	respGen   uint64
-	respErr   error
-	respAbort bool
+	respOpen bool
+	respGen  uint64
+	respErr  error
+	// respSrvErr is respErr when it is the plain error of a server 'E'
+	// message (#716). A guard, COMMIT or cancel error is never this value.
+	respSrvErr error
+	respAbort  bool
 	// respCommit: the statement is COMMIT or END as text, or Tx.Commit, and
 	// its first command tag is not read yet (#250).
 	respCommit bool
@@ -1275,10 +1278,11 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 	res = emptyRows
 	var total rowTotal
 	sets := 0
+	txnBefore := cn.isInTransaction()
 	for {
 		typ, _, tag, err := cn.nextRespMsg()
 		if err != nil {
-			err = cn.batchFailure(err, sets, total.sum)
+			err = cn.batchFailure(err, sets, total.sum, txnBefore)
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return emptyRows, commandTag, err
 		}
@@ -1305,16 +1309,24 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 // ran, nor that they are committed in autocommit mode. The note names the
 // failed statement and says if the earlier ones are committed. A failure of
 // the first statement is left as it is: nothing ran.
-func (cn *conn) batchFailure(err error, sets int, rows int64) error {
-	if sets == 0 {
+func (cn *conn) batchFailure(err error, sets int, rows int64, txnBefore bool) error {
+	// Only a plain server statement error is annotated. A COMMIT that the
+	// server rolled back, a guard error, a cancel and a dead connection
+	// leave the state unknown, so the caller gets the error as it is.
+	if sets == 0 || cn.bad || cn.respSrvErr == nil || err != cn.respSrvErr {
 		return err
 	}
-	state := "committed"
+	var state string
 	switch cn.txnStatus {
 	case txnStatusInFailedTransaction:
 		state = "not committed: the transaction is aborted, roll it back"
 	case txnStatusIdleInTransaction:
 		state = "not committed: the transaction is open"
+	default:
+		if txnBefore {
+			return err // a COMMIT or ROLLBACK of the text ran: the state is unknown
+		}
+		state = "committed"
 	}
 	return &BatchError{Err: err, SetsRun: sets, RowsRun: rows,
 		Note: fmt.Sprintf("statement %d failed; statements 1 to %d ran (%d rows changed), %s", sets+1, sets, rows, state)}
