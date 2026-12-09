@@ -96,6 +96,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.NoFrom674Test
   biz.smartassociates.smartwire.jdbc.TimeBind685Test
   biz.smartassociates.smartwire.jdbc.proto.ConnectErrors686Test
+  biz.smartassociates.smartwire.jdbc.NChar688Test
   biz.smartassociates.smartwire.jdbc.RowCountTotal635Test
 )
 
