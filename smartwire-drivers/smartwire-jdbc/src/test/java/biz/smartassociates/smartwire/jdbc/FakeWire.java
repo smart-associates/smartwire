@@ -130,6 +130,9 @@ final class FakeWire {
         return this;
     }
 
+    /** #473: the scripted server bytes, for a test that sends them on a real socket. */
+    byte[] serverBytes() { return server.toByteArray(); }
+
     /** #184: every byte the client wrote, in order. */
     byte[] sentBytes() { synchronized (sent) { return sent.toByteArray(); } }
 
