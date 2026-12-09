@@ -75,7 +75,10 @@ client"). The connection stays open.
 Empty SQL and multi-statement strings (#237): an empty or blank SQL text
 throws and sends nothing. `query` with several statements returns ONE result:
 the last statement that returns rows, or else the last statement.
-`update_count` is the last row count of any statement. `query_multi(conn, sql)`
+`update_count` (and `execute`) is the TOTAL of the row counts of the INSERT,
+UPDATE and DELETE statements (#635): `insert 3 rows; update 2 rows; select 1`
+gives 5. A text with none of them gives -1 (`execute`: 0). Before #635 it was
+the count of the last statement that had one. `query_multi(conn, sql)`
 returns one `Result` per statement, in order. When statement k fails, the
 `SmartWireError` holds the results of statements 1 to k-1 in its `results`
 field.
