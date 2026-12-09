@@ -607,6 +607,26 @@ class CommitOutcomeUnknownError(OperationalError):
     sqlstate = "08007"
 
 
+class ClientFileError(OperationalError, ProgrammingError):
+    """#676: a client-side file of an external-table load or unload could
+    not be opened, read, written or closed (an OS error on this machine).
+    Before, a load raised ProgrammingError with sqlstate None and an
+    unload raised another class, so one handler could not catch both. It
+    is an OperationalError; it is also a ProgrammingError, so that code
+    that caught the old load error still catches it. sqlstate is 58P01
+    (undefined_file) for a missing file or directory and 58030 (io_error)
+    for every other OS error; sqlstate_source is "client". os_error is the
+    OSError. A local_data_dir refusal is not an OS error and stays a
+    ProgrammingError."""
+    sqlstate_source = "client"
+
+    def __init__(self, message, os_error):
+        super().__init__(message)
+        self.os_error = os_error
+        self.sqlstate = ("58P01" if isinstance(os_error, FileNotFoundError)
+                         else "58030")
+
+
 # Review NOTE1: errno values that come from a socket, not from a file.
 _SOCKET_ERRNOS = frozenset(
     getattr(errno, n) for n in (
@@ -2315,6 +2335,7 @@ class Connection():
     # built without __init__ (offline tests) has the unrestricted behaviour.
     _local_data_dir = None
     _extab_refused = None
+    _extab_file_error = None
     # #342: the typed table results; connect(text_values=True) sets it.
     _text_values = False
     # #292: the local reason of a failed load and the guard of its answer.
@@ -4305,6 +4326,7 @@ class Connection():
 
         self.error = None
         self._extab_refused = None
+        self._extab_file_error = None
         # #292: the connection stays open after a failed load, so a reason
         # of an earlier call must never fail this statement.
         self._extab_load_error = None
@@ -4483,13 +4505,24 @@ class Connection():
             server_text = _server_text(server) if server is not None \
                 else "no server error"
             self.error = None
-            raise ProgrammingError(
-                "external table load failed: %s%s; server: %s"
-                % (load_error, " (client path %r)" % where if where else "",
-                   server_text)) from load_error
+            text = ("external table load failed: %s%s; server: %s"
+                    % (load_error, " (client path %r)" % where if where
+                       else "", server_text))
+            if isinstance(load_error, OSError):
+                # #676: an OS error of the client file is a ClientFileError
+                # with a sqlstate, as the unload file errors are.
+                raise ClientFileError(text, load_error) from load_error
+            raise ProgrammingError(text) from load_error
 
         if self.error is not None:
             refused, self._extab_refused = self._extab_refused, None
+            file_error, self._extab_file_error = self._extab_file_error, None
+            if refused is not None and file_error is not None:
+                # #676: the refusal is a local file OS error (unload).
+                server_text = self.error.rstrip("\x00 \n")
+                self.error = None
+                raise ClientFileError("%s; server: %s"
+                                      % (refused, server_text), file_error)
             if refused is not None:
                 # #230: the server answers a refused load file with
                 # "Transaction rolled back by client". Without the client's
@@ -4517,6 +4550,11 @@ class Connection():
 
         if self._extab_refused is not None:
             refused, self._extab_refused = self._extab_refused, None
+            file_error, self._extab_file_error = self._extab_file_error, None
+            if file_error is not None:
+                # #676: a local file OS error; the server statement ran.
+                self._client_refused = True
+                raise ClientFileError(refused, file_error)
             # The server statement succeeded; only the client refused the
             # file (#37). The transaction is intact (#154).
             self._client_refused = True
@@ -4713,7 +4751,7 @@ class Connection():
                     self.log.warning("unload: cannot open the file %r: %s",
                                      fname, exc)
                     self._ext_refuse("unload: cannot open the file %r: %s"
-                                     % (fname, exc))
+                                     % (fname, exc), exc)
                     fh = _DiscardFile()
                     self._write(bytearray(i_pack(0)))
                     self._flush()
@@ -5273,7 +5311,7 @@ class Connection():
                 self._ext_refuse(
                     "unload: the file %r is incomplete: the close failed: "
                     "%s; the server finished the statement, but the driver "
-                    "could not write all rows" % (fname, e))
+                    "could not write all rows" % (fname, e), e)
 
         return
 
@@ -5283,7 +5321,7 @@ class Connection():
         and returns the sink for the rest of the data."""
         self._ext_refuse(
             "unload: cannot write the file %r: %s; the driver cancelled the "
-            "statement and the file is incomplete" % (fname, exc))
+            "statement and the file is incomplete" % (fname, exc), exc)
         try:
             fh.close()
         except Exception as close_exc:
@@ -5300,14 +5338,18 @@ class Connection():
                              "data and discards it", cancel_exc)
         return _DiscardFile()
 
-    def _ext_refuse(self, message):
+    def _ext_refuse(self, message, os_error=None):
         # Record a containment refusal (#37). It cannot be raised where it
         # happens: the external-table exchange is mid-conversation, and an
         # early raise leaves the connection out of phase. execute raises it
         # after the server sends ReadyForQuery. The first reason is kept.
+        # #676: os_error is the OSError of a local file; execute raises
+        # ClientFileError for it, ProgrammingError for a refusal.
         self.log.warning("%s", message)
         if self._extab_refused is None:
             self._extab_refused = message
+            self._extab_file_error = (os_error if isinstance(os_error, OSError)
+                                      else None)
 
     def _inside_root(self, resolved):
         root = os.path.realpath(self._local_data_dir)
@@ -5860,7 +5902,7 @@ class Connection():
                     what, fullpath, exc,
                     " and committed its rows (autocommit is on)"
                     if getattr(self, "autocommit", False) else
-                    " (commit or roll back the open transaction)"))
+                    " (commit or roll back the open transaction)"), exc)
 
         if self._local_data_dir:
             fh, fullpath = self._log_file(fullpath, cursor)
@@ -6392,8 +6434,12 @@ def _typed_date(text):
     return date(int(text[:4]), int(text[5:7]), int(text[8:10]))
 
 
+# #676: the time part is optional. NPS sends a TIMESTAMP at midnight with
+# no FROM clause as a date text ('0001-01-01 BC', measured on 7.2 and
+# 11.2). Before, that text did not match, and a BC value came back as a str
+# instead of DataError.
 _TS_TEXT_RE = re.compile(
-    r"^(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,6}))?)?"
+    r"^(\d{4,})-(\d\d)-(\d\d)(?: (\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,6}))?)?)?"
     r"( BC)?$")
 
 
@@ -6410,7 +6456,8 @@ def _typed_timestamp(text):
                         "with text_values=True" % text)
     frac = (m.group(7) or "").ljust(6, "0")
     return Datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
-                    int(m.group(4)), int(m.group(5)), int(m.group(6) or 0),
+                    int(m.group(4) or 0), int(m.group(5) or 0),
+                    int(m.group(6) or 0),
                     int(frac or 0))
 
 
