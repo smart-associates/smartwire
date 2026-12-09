@@ -3475,6 +3475,22 @@ class Connection():
                     "Convert it first, for example "
                     "value.astimezone(datetime.timezone.utc)"
                     ".replace(tzinfo=None)" % pos)
+            # #613: numpy.timedelta64 is a numpy integer, so the number path
+            # below bound a nanosecond value as a bare integer (silent wrong
+            # data) and raised a raw TypeError for the other units.
+            # numpy.datetime64 was refused. Both render as typed literals.
+            if (type(arg).__module__ == 'numpy'
+                    and type(arg).__name__ in ('timedelta64', 'datetime64')):
+                return _numpy_time_literal(arg, pos)
+            # #613: pandas.Timedelta keeps nanoseconds that the timedelta
+            # fields below do not show. NPS INTERVAL stops at microseconds,
+            # so the driver refuses a value that would lose them.
+            if (isinstance(arg, datetime.timedelta)
+                    and type(arg).__module__.startswith('pandas')
+                    and getattr(arg, 'nanoseconds', 0)):
+                raise InterfaceError(
+                    "parameter %d (%r) has nanoseconds; NPS INTERVAL keeps "
+                    "only microseconds" % (pos, arg))
             # #492: the exported Interval and timedelta render as a typed
             # INTERVAL literal; the text has only digits, signs, spaces and
             # colons. Before, both were refused, so smartwire.Interval was
@@ -6232,6 +6248,54 @@ def _encode_sql(query):
             "the SQL text or a parameter has a character that UTF-8 cannot "
             "encode (%r at position %d); nothing was sent"
             % (e.object[e.start:e.end], e.start)) from None
+
+
+# #613: the length of one numpy time unit in attoseconds (exact integers).
+_NUMPY_UNIT_AS = {
+    'as': 1, 'fs': 10 ** 3, 'ps': 10 ** 6, 'ns': 10 ** 9, 'us': 10 ** 12,
+    'ms': 10 ** 15, 's': 10 ** 18, 'm': 60 * 10 ** 18, 'h': 3600 * 10 ** 18,
+    'D': 86400 * 10 ** 18, 'W': 7 * 86400 * 10 ** 18,
+}
+
+
+def _numpy_time_literal(arg, pos):
+    """#613: the SQL literal of a numpy.timedelta64 or numpy.datetime64.
+
+    NaT gives NULL, as pandas.NaT does (#406). A timedelta64 gives an
+    INTERVAL literal, a datetime64 a quoted date or timestamp. A value
+    below microseconds, or a timedelta64 in months or years (no fixed
+    length), raises InterfaceError: the driver never drops data in silence.
+    """
+    import numpy  # the caller passed a numpy value, so numpy is present
+    if numpy.isnat(arg):
+        return 'NULL'
+    is_delta = type(arg).__name__ == 'timedelta64'
+    unit, step = numpy.datetime_data(arg.dtype)
+    if not is_delta and unit in ('Y', 'M'):
+        # A calendar unit of a date converts exactly to days.
+        arg = arg.astype('datetime64[D]')
+        unit, step = 'D', 1
+    if unit not in _NUMPY_UNIT_AS:
+        raise InterfaceError(
+            "parameter %d (%r) is in the unit '%s', which has no fixed "
+            "length; convert it to days or a smaller unit" % (pos, arg, unit))
+    micros, rest = divmod(int(arg.astype('int64')) * step
+                          * _NUMPY_UNIT_AS[unit], 10 ** 12)
+    if rest:
+        raise InterfaceError(
+            "parameter %d (%r) has a part below one microsecond, which NPS "
+            "does not keep" % (pos, arg))
+    if is_delta:
+        return _interval_literal(None, 0, micros)
+    try:
+        value = Datetime(1970, 1, 1) + Timedelta(microseconds=micros)
+    except OverflowError:
+        raise InterfaceError(
+            "parameter %d (%r) is outside the Python datetime range"
+            % (pos, arg)) from None
+    if unit in ('D', 'W'):
+        return "'" + str(value.date()) + "'"
+    return "'" + str(value) + "'"
 
 
 def _interval_literal(months, days, microseconds):
