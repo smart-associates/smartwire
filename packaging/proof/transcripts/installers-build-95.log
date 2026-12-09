@@ -1,0 +1,77 @@
+Installers, build 95 (SMARTWIRE_BUILD_NUMBER=95), 2026-12-09, version 0.2.8,
+from branch build/installers-main-20261209 at origin/main 661753ad.
+Hosts are not named here (see test_no_internal_identifiers_in_repo.py).
+
+Why: this is not a release. On main, verify_installers.py (the CI check
+"committed installers match committed driver outputs and SHA256SUMS (#58)")
+reported 18 checked, 10 failures. Since build 94, three committed payloads
+changed: smartwire-c/include/smartwire.h (libnz), smartwire-jdbc/dist/
+smartwirejdbc.jar (jdbc) and smartwire-php/src/SmartWire.php (php). The C,
+Rust and .NET sources also changed (0.2.9 fixes), so their build outputs
+changed. All 18 installers were rebuilt to keep one build number. Build 95
+was never used before. No version was changed.
+
+JDBC: the committed jar matches a clean rebuild (check_jdbc_jar.py, 82
+entries); it was not changed.
+
+Linux (rpm, deb): python3 build.py --driver <d> --format <rpm|deb>, d in
+libnz php jdbc dotnet rust, and --format msi for jdbc dotnet rust (the
+.wxs). All 13 exit 0 (about 7 minutes). rpm Release: 95.
+  verify_artifact.py: 10 of 10 OK.
+
+Windows (msi): the 3 .wxs and the 8 referenced files (including
+packaging/templates/license.rtf) went to the Windows host as one zip over
+WinRM stdin. Zip SHA-256 and all 11 file SHA-256 matched on arrival.
+The first WiX run used powershell -EncodedCommand. Microsoft Defender
+detected that command line as Trojan:Win32/Commando.C!ml (a machine-learning
+detection of the command line, not of a file) and WinRM returned "Access is
+denied". The owner allowed the detection in Defender. WiX then ran from an
+uploaded build.ps1 with powershell -NoProfile -ExecutionPolicy Bypass -File.
+No Defender exclusion was added and real-time protection stayed on.
+wix build -arch x64 -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext
+(WiX 5.0.2): all 3 exit 0. Downloaded .msi SHA-256 equal the Windows ones.
+  verify_artifact.py: jdbc OK (2 files), dotnet OK (1), rust OK (1).
+
+macOS (pkg): from a tar of the tracked files of the working tree (with the
+Linux pins in place) plus the Linux-built .NET assembly; tar SHA-256 checked
+on arrival; a git index built from the Linux file list (1480 files). Run
+under caffeinate:
+  libnz, php, rust: python3 build.py --driver <d> --format pkg
+  jdbc, dotnet:     python3 build.py --driver <d> --format pkg --skip-build
+  All 5 exit 0. verify_artifact.py on the Mac: 5 of 5 OK.
+  Downloaded .pkg SHA-256 equal the Mac ones.
+
+packaging/native-outputs.json: linux and portable on the Linux host, darwin
+on the Mac host with the Linux result in place (update_native_pins.py). The
+linux, portable and _note sections of the Mac result equal the Linux ones.
+update_native_pins.py --check: no change.
+
+publish.py --prune: 18 published, 0 missing. sha256sum -c SHA256SUMS: 18 OK.
+verify_installers.py --strict: 18 checked, 0 failures, 0 unverified.
+verify_installers.py (the CI mode): 18 checked, 0 failures, 0 unverified.
+test_native_pins_92.py: 6 passed.
+
+Artifacts (bytes):
+  macos-smartwire-0.2.8.pkg                      168264
+  macos-smartwire-dotnet-0.2.8.pkg               122798
+  macos-smartwire-jdbc-0.2.8.pkg                 337690
+  macos-smartwire-php-0.2.8.pkg                   55474
+  macos-smartwire-rust-0.2.8.pkg                  42009
+  redhat_fedora-smartwire-0.2.8.rpm               91338
+  redhat_fedora-smartwire-dotnet-0.2.8.rpm       104928
+  redhat_fedora-smartwire-jdbc-0.2.8.rpm         324931
+  redhat_fedora-smartwire-php-0.2.8.rpm           43328
+  redhat_fedora-smartwire-rust-0.2.8.rpm         193003
+  ubuntu_debian-smartwire-0.2.8.deb               78264
+  ubuntu_debian-smartwire-dotnet-0.2.8.deb        92188
+  ubuntu_debian-smartwire-jdbc-0.2.8.deb         319264
+  ubuntu_debian-smartwire-php-0.2.8.deb           35840
+  ubuntu_debian-smartwire-rust-0.2.8.deb         172456
+  windows-smartwire-dotnet-0.2.8.msi             835584
+  windows-smartwire-jdbc-0.2.8.msi              1089536
+  windows-smartwire-rust-0.2.8.msi              1249280
+
+No build process was left on the Windows or the Mac host.
+
+Not done: an install and uninstall test of every package on each platform;
+live appliance and Kerberos checks of the installed packages.
