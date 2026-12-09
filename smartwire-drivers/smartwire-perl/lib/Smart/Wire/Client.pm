@@ -235,6 +235,16 @@ sub connect {
     Carp::croak("security_level must be 0, 1, 2 or 3 (got '$lvl')")
         unless $lvl =~ /\A\s*([0-3])\s*\z/;
     $lvl = $1 + 0;
+    # #749: an unchecked port reached the OS wrapped (70000 became 4464), so
+    # the login went to another service. An undefined port means the default;
+    # any other value must be a whole number from 1 to 65535. Refuse it here,
+    # before any I/O.
+    my $port = 5480;
+    if (defined $o{port}) {
+        Carp::croak("port must be an integer from 1 to 65535 (got '$o{port}'); nothing was sent")
+            unless $o{port} =~ /\A\s*([0-9]{1,6})\s*\z/ && $1 >= 1 && $1 <= 65535;
+        $port = $1 + 0;
+    }
     if ($require_fs) {
         # #134: the option needs TLS. Level 1 (only unsecured) never asks for
         # it: refuse before any I/O. Level 0 asks for TLS like level 2.
@@ -257,14 +267,14 @@ sub connect {
         # which lets a man-in-the-middle choose these paths.
         local_data_dir => $o{local_data_dir},
         ext_refused    => undef,
-        port           => $o{port} // 5480,
+        port           => $port,
         rbuf => '', rpos => 0,     # read buffer (#188)
         busy => 0, running => 0,   # statement state (#188)
     }, $class;
 
     my $sock = IO::Socket::INET->new(
         PeerAddr => $o{host},
-        PeerPort => $o{port} // 5480,
+        PeerPort => $port,
         Proto    => 'tcp',
     ) or Carp::croak("connect $o{host}: $!");
     $sock->sockopt(Socket::TCP_NODELAY(), 1);

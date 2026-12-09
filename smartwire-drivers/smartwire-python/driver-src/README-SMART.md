@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.60`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.61`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.60-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.61-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -62,6 +62,9 @@ against:
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
 
+## smart.61 (December 2026) — malformed server frames raise an error (#739)
+
+- #739: the result reader accepted malformed server frames. A value length past the row body or below 4, a row with too few or too many values, an unknown message type and a second `'Z'` gave cut, shifted or missing rows, or the answer of another query, as a success, or a raw `struct.error`. Now each case raises `ConnectionClosedError` (a `smartwire.Error` subclass) and closes the connection, because the read position is unknown. An external-table parser abort `'x'` with no `'E'` now raises `OperationalError` after `'Z'`; the connection stays usable. Before, `execute()` returned with no error. Upstream: nzpy 1.17 has the same reader and the same defects.
 ## smart.60 (December 2026) — BC TIMESTAMP at midnight; one error class for client file errors (#676)
 
 - #676: in typed mode, NPS sends a TIMESTAMP at midnight with no FROM clause as a date text with no time part (`0001-01-01 BC`). The driver returned that text as a str. Now a BC value raises `DataError`, as every other BC value does, and an AD value of that form is the `datetime` at midnight.

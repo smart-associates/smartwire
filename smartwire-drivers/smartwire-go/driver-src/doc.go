@@ -38,6 +38,10 @@ logLevel=OFF can be used to turn off logging. It will turn of both internal and 
 
 These logger configuration parameters should be mentinoed in connection string.
 
+The log is process-wide. A connection string with no logLevel does not change
+it. The first connection string with a logLevel sets it, and a later connection
+string with a different logLevel, logPath or additionalLogFile gets an error.
+
 # SecurityLevel
 
 The level of security (SSL/TLS) that the driver uses for the connection to the data store.

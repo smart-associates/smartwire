@@ -79,7 +79,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.20"
+__version__ = "0.3.21"
 __all__ = ["connect", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -1276,6 +1276,13 @@ class Connection:
         self._ext_load_error = None
         self._ext_refused = None
         await self._stop_load_guard()
+        # #739: after 'Z' the server sends nothing until the next query.
+        # Bytes that wait here (for example a second 'Z') would be read as
+        # the start of this answer, and every later call would get the
+        # answer of the call before it.
+        if getattr(self._r, "_buffer", None):
+            await self._malformed(f"{bytes(self._r._buffer[:1])!r} after "
+                                  "ReadyForQuery, before the next query")
         self._w.write(b"P\xff\xff\xff\xff" + sql.encode() + b"\0")
         await self._w.drain()
 
@@ -1368,11 +1375,24 @@ class Connection:
                     n = len(res.columns)
                     bm = body[:(n + 7) // 8]
                     p = len(bm)
+                    end = len(body)
+                    # #739: every length comes from the server. A short
+                    # bitmap, a value length below 4 or past the body, or
+                    # bytes after the last value is a malformed row. Before,
+                    # cut or shifted values read as a success, or a raw
+                    # struct.error was raised.
+                    if p < (n + 7) // 8:
+                        await self._malformed("data row shorter than its null bitmap")
                     row: List[Optional[str]] = [None] * n
                     for i in range(n):
                         if not (bm[i // 8] >> (7 - i % 8)) & 1:
                             continue
+                        if p + 4 > end:
+                            await self._malformed(f"data row ends before column {i + 1}")
                         incl = struct.unpack(">i", body[p:p + 4])[0]
+                        if incl < 4 or p + incl > end:
+                            await self._malformed(f"column {i + 1} value length {incl} does "
+                                                  f"not fit the row ({end - p} bytes left)")
                         p += 4
                         # on our UTF-8 session every 'D' value is UTF-8
                         row[i] = body[p:p + incl - 4].decode()
@@ -1387,6 +1407,8 @@ class Connection:
                                 row[i] = _typed_text(res.columns[i][1], row[i])
                             except _TypedValueError as exc:
                                 type_error = type_error or str(exc)
+                    if p != end:
+                        await self._malformed(f"data row has {end - p} bytes after its last column")
                     res.rows.append(row)
                 elif ch == "X":        # dbos tuple descriptor (real tables)
                     self._dbos = _Dbos(await self._read_body(), self._text_values)
