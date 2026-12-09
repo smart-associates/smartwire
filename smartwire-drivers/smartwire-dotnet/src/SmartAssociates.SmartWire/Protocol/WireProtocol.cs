@@ -40,6 +40,15 @@ public sealed record NpsStatementResult(NpsResult? ResultSet, long UpdateCount, 
 /// protocol is strictly request/response). The public ADO.NET surface
 /// (SmartWireConnection/Command/DataReader) wraps this class.
 /// </summary>
+/// <summary>#816: takes the rows of a streamed query. Row may block until
+/// the reader has room; decode runs only for a row that the sink keeps.</summary>
+internal interface IRowSink
+{
+    void Set(NpsResult header);
+    void Row(Func<string?[]> decode);
+    void Done(long updateCount);
+}
+
 public sealed class WireProtocol : IDisposable
 {
     // ---- HSV2 handshake opcodes / auth codes / the master key --------------
@@ -714,6 +723,15 @@ public sealed class WireProtocol : IDisposable
         if (RequireForwardSecrecy && securityLevel == 1)
             throw new SmartWireException(NoTlsForForwardSecrecy
                 + " SecurityLevel=1 (only unsecured) never tries TLS; use SecurityLevel=2 or 3.");
+        // #752: a certificate check (SslVerify ca/full or SslRootCert) needs
+        // a TLS session. SecurityLevel 1 never asks for TLS, so the two options
+        // contradict each other: refuse before any network I/O. Before, the
+        // server answered 'N' and the error blamed an on-path attacker.
+        bool certCheck = SslVerify != "none" || !string.IsNullOrEmpty(SslRootCert);
+        if (certCheck && securityLevel == 1)
+            throw new SmartWireException("SslVerify or SslRootCert needs TLS, but SecurityLevel=1 "
+                + "allows only cleartext; use SecurityLevel=2 or 3, or remove the certificate "
+                + "setting. No connection was opened.");
         _tcp = new TcpClient();
         _tcp.Connect(host, port);
         // F2 addendum 4: the cancel dials this address, not a new DNS lookup.
@@ -753,7 +771,9 @@ public sealed class WireProtocol : IDisposable
         // #134 amendment 2: with RequireForwardSecrecy, "prefer unsecured"
         // (0, the default) asks for TLS like "prefer secured" (2); NPS
         // answers 'N' to level 0 even when it offers TLS.
-        if (RequireForwardSecrecy && securityLevel == 0) securityLevel = 2;
+        // #752: a certificate check asks for TLS the same way; at level 0 the
+        // server answers 'N' even when it offers TLS.
+        if ((RequireForwardSecrecy || certCheck) && securityLevel == 0) securityLevel = 2;
         Send(Cat(I16(HSV2_SSL_NEGOTIATE), I32(securityLevel)));
         byte sec = ReadByte();
         // #134 amendment: cleartext is worse than a TLS session without
@@ -870,7 +890,9 @@ public sealed class WireProtocol : IDisposable
                 // #273: a wrong database name comes here in the framed form, a
                 // bad password in the bare form. Read both, never past the
                 // frame, within one deadline.
-                throw new SmartWireException("authentication failed: " + ReadErrorBody());
+                // #817: a bad password gives 28P01 (error-rules.json).
+                string body = ReadErrorBody();
+                throw new SmartWireException("authentication failed: " + body, ErrorRules.SqlStateFor(body));
             }
         }
 
@@ -1064,11 +1086,19 @@ public sealed class WireProtocol : IDisposable
     /// Run a SQL statement. Returns an NpsResult for row-returning statements,
     /// null for DDL/DML (check <see cref="LastUpdateCount"/>).
     /// </summary>
-    public NpsResult? Query(string sql)
+    public NpsResult? Query(string sql) => Query(sql, null);
+
+    /// <summary>#816: with a sink, each row goes to the sink as it is read
+    /// (the sink can block, so the caller's reader paces the socket reads),
+    /// and no row is kept in the result.</summary>
+    internal NpsResult? Query(string sql, IRowSink? sink)
     {
         // #155 rule F: one statement at a time. A second caller fails before
         // its write, so two replies never interleave on the stream.
-        if (!Monitor.TryEnter(_ioLock)) throw new SmartWireException(BusyError);
+        CheckNoReader();
+        if (!Monitor.TryEnter(_ioLock)) throw Busy();
+        _sink = sink;
+        if (sink is not null) StreamOpen = true;
         try
         {
             // #155 rule G: reset before any refusal, so a refusal never
@@ -1135,8 +1165,40 @@ public sealed class WireProtocol : IDisposable
             }
             return result;
         }
-        finally { Monitor.Exit(_ioLock); }
+        finally { _sink = null; StreamOpen = false; Monitor.Exit(_ioLock); }
     }
+
+    /// <summary>#816: the sink of the running query, or null.</summary>
+    private IRowSink? _sink;
+    /// <summary>#816: a data reader streams the running query.</summary>
+    internal volatile bool StreamOpen;
+    internal const string ReaderOpenError =
+        "connection busy: a data reader is open on this connection; read it to the end or close it before you run another command";
+    /// <summary>#816: the busy error, with the reason when a reader holds the connection.</summary>
+    internal SmartWireException Busy() => new(StreamOpen || OpenReader is not null ? ReaderOpenError : BusyError);
+
+    /// <summary>#816: the stream of the open data reader. It keeps the
+    /// connection busy until the reader reaches its end or is closed, also
+    /// when the whole answer is already in the reader's buffer (as the
+    /// ADO.NET providers do). Only the reader's own producer thread may run
+    /// a statement then (the ROLLBACK after a cancelled BEGIN or COMMIT).</summary>
+    internal RowStream? OpenReader { get => Volatile.Read(ref _openReader); set => Volatile.Write(ref _openReader, value); }
+    private RowStream? _openReader;
+
+    internal void CheckNoReader()
+    {
+        if (OpenReader is { } o && o.ProducerThreadId != Environment.CurrentManagedThreadId)
+            throw new SmartWireException(ReaderOpenError);
+    }
+
+    internal void ClaimReader(RowStream s)
+    {
+        if (Interlocked.CompareExchange(ref _openReader, s, null) is not null)
+            throw new SmartWireException(ReaderOpenError);
+    }
+
+    internal void ReaderEnded(RowStream s) => Interlocked.CompareExchange(ref _openReader, null, s);
+    internal static bool IsBusy(SmartWireException e) => e.Message is BusyError or ReaderOpenError;
 
     private const string LateDrainClose =
         "the drain deadline closed the connection just as the cancelled statement ended; the connection is closed";
@@ -1594,6 +1656,7 @@ public sealed class WireProtocol : IDisposable
                             }
                             return t;
                         });
+                        _sink?.Set(res);
                         break;
                     }
                     case 'D': // PG-style row: null bitmap (MSB first) + len-prefixed values
@@ -1601,7 +1664,8 @@ public sealed class WireProtocol : IDisposable
                         var body = ReadN(ReadI32());
                         if (res is null) throw new SmartWireException("'D' before 'T'");
                         int n = res.Columns.Count;
-                        res.Rows.Add(Malformed("'D' data row", () =>
+                        var cur = res;
+                        Func<string?[]> decode = () => Malformed("'D' data row", () =>
                         {
                             var p = new Cursor(body);
                             var bm = p.Take((n + 7) / 8);
@@ -1613,10 +1677,12 @@ public sealed class WireProtocol : IDisposable
                                 int inclLen = p.I32(); // includes its own 4 bytes
                                 // on our UTF-8 session every 'D'-format value is UTF-8
                                 row[i] = Encoding.UTF8.GetString(p.Take(inclLen - 4));
-                                if (res.Columns[i].Oid is 2568 or 2552) row[i] = BinaryText(row[i]!);
+                                if (cur.Columns[i].Oid is 2568 or 2552) row[i] = BinaryText(row[i]!);
                             }
                             return row;
-                        }));
+                        });
+                        // #816: a streaming reader takes the row; else keep it.
+                        if (_sink is { } sk) sk.Row(decode); else res.Rows.Add(decode());
                         break;
                     }
                     case 'X': // dbos tuple descriptor (real-table scans)
@@ -1632,7 +1698,8 @@ public sealed class WireProtocol : IDisposable
                         if (_dbos is null) throw new SmartWireException("'Y' before 'X'");
                         var desc = _dbos;
                         int cols = res.Columns.Count;
-                        res.Rows.Add(Malformed("'Y' dbos tuple", () => desc.DecodeTuple(body, cols)));
+                        Func<string?[]> decodeY = () => Malformed("'Y' dbos tuple", () => desc.DecodeTuple(body, cols));
+                        if (_sink is { } sk) sk.Row(decodeY); else res.Rows.Add(decodeY());
                         break;
                     }
                     case 'C': // CommandComplete: tag like "INSERT 0 5"
@@ -1648,6 +1715,7 @@ public sealed class WireProtocol : IDisposable
                         _stmtCommitIgnored = null;
                         if (tag == "*ABORT STATE*") SawAbortState = true;
                         LastResults.Add(new NpsStatementResult(res, LastUpdateCount, tag));
+                        _sink?.Done(LastUpdateCount);
                         res = null;
                         break;
                     }
@@ -1667,7 +1735,7 @@ public sealed class WireProtocol : IDisposable
                             string local = _extRefused;
                             _extRefused = null;
                             _extLoadFailed = false;
-                            throw new SmartWireException($"{local}; server: {emsg}");
+                            throw new SmartWireException($"{local}; server: {emsg}", ErrorRules.SqlStateFor(emsg));
                         }
                         // #155: a containment refusal of this statement goes
                         // into this error; it must not fail the next statement.
@@ -1676,7 +1744,8 @@ public sealed class WireProtocol : IDisposable
                             emsg += "; the driver also refused: " + _extRefused;
                             _extRefused = null;
                         }
-                        throw new SmartWireException(emsg);
+                        // #817: NPS sends no SQLSTATE; map the server text.
+                        throw new SmartWireException(emsg, ErrorRules.SqlStateFor(emsg));
                     }
                     case 'N': // notice: kept, SHOW answers with one (#102)
                         AddNotice(ReadN(ReadI32()));

@@ -150,6 +150,9 @@ final class SmartWireCallableStatement extends UnsupportedCallableStatement {
     // Review L6: a procedure call returns a row (the return value or a
     // REFTABLE), which a batch refuses, so a call batch is not supported.
     // Refuse it before anything is added or sent.
+    /** #816: capture() reads the return row with second cursors over the same rows, so the set never streams. */
+    @Override boolean streams() { return false; }
+
     @Override public void addBatch() throws SQLException { throw unsupported("CallableStatement.addBatch"); }
     @Override public int[] executeBatch() throws SQLException { throw unsupported("CallableStatement.executeBatch"); }
 

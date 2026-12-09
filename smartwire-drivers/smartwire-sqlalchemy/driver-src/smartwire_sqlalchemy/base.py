@@ -216,6 +216,23 @@ RESERVED_WORDS = set(
     ]
 )
 
+# #807: more words that NPS refuses as a bare column name ("expecting an
+# identifier found a keyword"). Measured on NPS 11.2 and NPS 7.2 with
+# CREATE TABLE (<word> INT): each word fails bare and works when quoted. The
+# PostgreSQL list above does not cover them. This is data: to add a word,
+# add it here. The system columns (rowid, createxid, deletexid, datasliceid)
+# are not keywords and quoting does not help them, so they are not listed.
+NPS_EXTRA_RESERVED_WORDS = frozenset(
+    """abort allocate bit character cluster coalesce copy current
+    current_path deallocate dec decode distribute exclude exists explain
+    external extract first following genstats global identifier_case inout
+    last load local lock merge minus move nowait nulls nvl out partition
+    position preceding precision preserve public range reclaim reset
+    restart reuse rows setof show transaction trim unbounded vacuum
+    write""".split()
+)
+RESERVED_WORDS = RESERVED_WORDS | NPS_EXTRA_RESERVED_WORDS
+
 class BOOL(sqltypes.TypeEngine):
     __visit_name__ = "BOOL"
 

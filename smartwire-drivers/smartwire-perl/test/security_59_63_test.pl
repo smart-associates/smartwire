@@ -44,7 +44,7 @@ sub strip_session {
 }
 
 for my $o ({ security_level => 2, ssl_verify => 'ca' },
-           { security_level => 1, ssl_verify => ' FULL ' },
+           { security_level => 2, ssl_verify => ' FULL ' },
            { security_level => 0, ssl_root_cert => '/nonexistent/ca.pem' }) {
     my ($err, $after) = strip_session(%$o);
     my $d = join(',', map { "$_=$o->{$_}" } sort keys %$o);

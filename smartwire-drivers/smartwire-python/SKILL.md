@@ -10,12 +10,12 @@ Any Python project connecting to Netezza with smartwire-python, on any NPS gener
 cannot do client-side external tables on NPS 7.x, and legacy SQL written
 with `REMOTESOURCE 'odbc'` breaks on NPS 11.x.
 
-## Canonical version: `1.17.6+smart.60`
+## Canonical version: `1.17.6+smart.62`
 This is THE Python build to use in every Smart Associates project until a
 newer `+smart.N` supersedes it. Never `pip install nzpy` from PyPI.
 
 ## Where to get it
-- **This skill ships it**: `wheels/smartwire_python-1.17.6+smart.60-py3-none-any.whl`
+- **This skill ships it**: `wheels/smartwire_python-1.17.6+smart.62-py3-none-any.whl`
   (alongside this SKILL.md) — copy into any project.
 - Fork source: the out-of-tree fork repo `smartwire-python-smart`, branch
   `smart/remotesource-nps7`. The wheel above is what that repo's `dist/`
@@ -56,6 +56,8 @@ never the problem — the backend-driven unload/load protocol is identical.
 
 `Cursor.execute` rewrites `REMOTESOURCE 'python'|'odbc'|'jdbc'` to what the
 connected server accepts from a python client:
+(This applies only to a session that announces PYTHON. The default session
+announces ODBC and sends `odbc` on every generation, with no probe.)
 - NPS major ≥ 11 → `'python'`
 - NPS major < 11 → `'odbc'`
 

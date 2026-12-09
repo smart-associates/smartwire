@@ -585,6 +585,17 @@ function connect(; host::String, database::String, user::String,
         security_level == 1 && throw(SmartWireError(FS_NEEDS_TLS))
         security_level == 0 && (security_level = 2)
     end
+    # (#752) A certificate check (ssl_verify ca/full or ssl_root_cert) needs a
+    # TLS session. Level 1 never asks for TLS, so the two options contradict
+    # each other: refuse before any I/O. Before, the server answered 'N' and
+    # the error blamed an on-path attacker. Level 0 asks for TLS like level 2,
+    # or the server answers 'N' to level 0 even when it offers TLS.
+    if lowercase(strip(ssl_verify)) != "none" || ssl_root_cert !== nothing
+        security_level == 1 && throw(SmartWireError("ssl_verify or ssl_root_cert needs TLS, " *
+            "but security_level=1 allows only cleartext; use security_level 2 or 3, or remove " *
+            "the certificate setting. No connection was opened."))
+        security_level == 0 && (security_level = 2)
+    end
     if tcp_keepalive
         for (n, v) in (("tcp_keepalive_idle", tcp_keepalive_idle),
                        ("tcp_keepalive_interval", tcp_keepalive_interval),
@@ -2574,6 +2585,11 @@ function text_row_value(text::String, oid)
     text
 end
 
+# (#790) Pad with blanks to n CHARACTERS. Base `rpad` pads to the display
+# width (`textwidth`): an emoji counts 2 and U+FEFF counts 0, so the value got
+# the wrong number of blanks. The server field size is a character count.
+padchars(s::AbstractString, n::Integer) = length(s) >= n ? String(s) : String(s) * " "^(n - length(s))
+
 function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int)
     rec_len = be32(body, 0)
     rec = body[5:4+rec_len]
@@ -2597,12 +2613,12 @@ function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int)
             elseif t == T_CHAR;   latin9(rec[pos+1:pos+flen])   # fixed width, LATIN9
             elseif t == T_VARCHAR || t == T_VARFIXEDCHAR
                 s = latin9(varying(rec, pos))
-                t == T_VARFIXEDCHAR ? rpad(s, flen) : s
+                t == T_VARFIXEDCHAR ? padchars(s, flen) : s
             elseif t in (T_NCHAR, T_NVARCHAR, T_JSON, T_JSONB, T_JSONPATH)
                 s = String(varying(rec, pos))                    # UTF-8 on the wire
                 # (#456) Measured live on NPS 7.2 and 11.2: the size of NCHAR(n) is n
                 # characters, not 4 * n bytes. flen ÷ 4 padded NCHAR(6) to 1.
-                t == T_NCHAR ? rpad(s, flen) : s
+                t == T_NCHAR ? padchars(s, flen) : s
             elseif t in (T_BINARY, T_VARBINARY, T_GEOMETRY)
                 String(copy(varying(rec, pos)))                  # raw bytes
             elseif t == T_DATE                                   # days since 2000-01-01

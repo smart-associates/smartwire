@@ -64,7 +64,11 @@ final class Escapes {
         // #510: keep the argument order. The '?' markers keep their text order
         // when this form is applied, so STRPOS($2, $1) swapped the bound values.
         // POSITION(a IN b) takes the needle first, as JDBC LOCATE does.
-        fn(STRING, "LOCATE", null, null, "POSITION($1 IN $2)");
+        // #689: LOCATE(needle, text, start), the JDBC 3-argument form. Live on
+        // NPS 7.2 and 11.2: ('b','abcb',3) gives 4; no match gives 0. $3
+        // comes twice; function() refuses a '?' in it, so no bound value moves.
+        fn(STRING, "LOCATE", null, null, "POSITION($1 IN $2)",
+            "NVL(NULLIF(POSITION($1 IN SUBSTR($2, $3)), 0) + ($3) - 1, 0)");
         fn(STRING, "LTRIM", null, "LTRIM($1)");
         fn(STRING, "OCTET_LENGTH", null, "OCTET_LENGTH($1)");
         fn(STRING, "REPEAT", null, null, "REPEAT($1, $2)");
@@ -97,8 +101,42 @@ final class Escapes {
         fn(SYSTEM, "USER", "CURRENT_USER");
     }
 
+    /**
+     * #689: mapped but not listed. JDBC lists RAND(integer), a seeded RAND;
+     * NPS RANDOM() takes no seed, so only {fn RAND()} works, and a tool must
+     * not offer RAND as listed.
+     */
+    static final java.util.Set<String> UNLISTED = java.util.Collections.singleton("RAND");
+
+    /** #689: the JDBC interval names of TIMESTAMPADD and TIMESTAMPDIFF, with the NPS interval unit. */
+    static final Map<String, String> TSI = new LinkedHashMap<>();
+    /** #689: TIMESTAMPDIFF in seconds, as a divisor; month units use MONTHS_BETWEEN. */
+    static final Map<String, Integer> TSI_SECONDS = new LinkedHashMap<>();
+    /** #689: the JDBC type names of {fn CONVERT(value, SQL_type)}, with the NPS type. */
+    static final Map<String, String> CONVERT = new LinkedHashMap<>();
+    static {
+        String[][] tsi = {{"SECOND", "1 SECOND"}, {"MINUTE", "1 MINUTE"}, {"HOUR", "1 HOUR"}, {"DAY", "1 DAY"},
+            {"WEEK", "7 DAY"}, {"MONTH", "1 MONTH"}, {"QUARTER", "3 MONTH"}, {"YEAR", "1 YEAR"}};
+        for (String[] t : tsi) TSI.put("SQL_TSI_" + t[0], t[1]);
+        TSI_SECONDS.put("SQL_TSI_SECOND", 1); TSI_SECONDS.put("SQL_TSI_MINUTE", 60);
+        TSI_SECONDS.put("SQL_TSI_HOUR", 3600); TSI_SECONDS.put("SQL_TSI_DAY", 86400); TSI_SECONDS.put("SQL_TSI_WEEK", 604800);
+        String[][] cv = {{"BIGINT", "BIGINT"}, {"INTEGER", "INTEGER"}, {"SMALLINT", "SMALLINT"}, {"TINYINT", "BYTEINT"},
+            {"BIT", "BOOLEAN"}, {"BOOLEAN", "BOOLEAN"}, {"CHAR", "CHAR"}, {"VARCHAR", "VARCHAR(64000)"},
+            {"LONGVARCHAR", "VARCHAR(64000)"}, {"WCHAR", "NCHAR"}, {"WVARCHAR", "NVARCHAR(16000)"},
+            {"WLONGVARCHAR", "NVARCHAR(16000)"}, {"DECIMAL", "NUMERIC"}, {"NUMERIC", "NUMERIC"},
+            {"DOUBLE", "DOUBLE PRECISION"}, {"FLOAT", "DOUBLE PRECISION"}, {"REAL", "REAL"},
+            {"DATE", "DATE"}, {"TIME", "TIME"}, {"TIMESTAMP", "TIMESTAMP"},
+            {"VARBINARY", "VARBINARY(64000)"}, {"BINARY", "VARBINARY(64000)"}};
+        for (String[] t : cv) CONVERT.put("SQL_" + t[0], t[1]);
+    }
+
     /** The comma list of names for DatabaseMetaData. */
-    static String names(Map<String, String[]> m) { return String.join(",", m.keySet()); }
+    static String names(Map<String, String[]> m) {
+        List<String> out = new ArrayList<>();
+        for (String k : m.keySet()) if (!UNLISTED.contains(k)) out.add(k);
+        if (m == TIMEDATE) { out.add("TIMESTAMPADD"); out.add("TIMESTAMPDIFF"); }   // #689
+        return String.join(",", out);
+    }
 
     /** Translate every escape of the text. Text without '{' comes back as the same object. */
     static String translate(String sql) throws SQLException {
@@ -205,6 +243,8 @@ final class Escapes {
             args = splitArgs(t.substring(t.indexOf('(') + 1, t.length() - 1));
         }
         String key = name.toUpperCase(Locale.ROOT);
+        if (key.equals("TIMESTAMPADD") || key.equals("TIMESTAMPDIFF") || key.equals("CONVERT"))
+            return special(key, args);
         String[] forms = NUMERIC.get(key);
         if (forms == null) forms = STRING.get(key);
         if (forms == null) forms = TIMEDATE.get(key);
@@ -213,6 +253,12 @@ final class Escapes {
         String form = args.size() < forms.length ? forms[args.size()] : null;
         if (form == null)
             throw new SQLException("{fn " + name + "} with " + args.size() + " argument(s) is not supported", "42601");
+        // #689: an argument that a form repeats must not hold a '?' marker:
+        // the markers bind in text order, so the repeat would shift every
+        // later bound value.
+        for (int d = 1; d <= args.size(); d++)
+            if (form.indexOf("$" + d) != form.lastIndexOf("$" + d) && args.get(d - 1).indexOf('?') >= 0)
+                throw new SQLException("{fn " + name + "}: argument " + d + " must be a literal or a column, not a '?' marker", "42601");
         StringBuilder out = new StringBuilder();
         for (int i = 0; i < form.length(); i++) {
             char c = form.charAt(i);
@@ -221,6 +267,34 @@ final class Escapes {
             } else out.append(c);
         }
         return out.toString();
+    }
+
+    /**
+     * #689: TIMESTAMPADD(interval, count, ts), TIMESTAMPDIFF(interval, ts1, ts2)
+     * and CONVERT(value, type). The first or last argument is a JDBC keyword
+     * (SQL_TSI_DAY, SQL_INTEGER), never a value. Each form was run live on
+     * NPS 7.2 and 11.2; the argument order stays the text order (#510).
+     */
+    private static String special(String key, List<String> args) throws SQLException {
+        if (args.size() != (key.equals("CONVERT") ? 2 : 3))
+            throw new SQLException("{fn " + key + "} with " + args.size() + " argument(s) is not supported", "42601");
+        if (key.equals("CONVERT")) {
+            String type = CONVERT.get(args.get(1).trim().toUpperCase(Locale.ROOT));
+            if (type == null) throw new SQLException("{fn CONVERT}: type " + args.get(1) + " is not supported", "42601");
+            return "CAST(" + args.get(0) + " AS " + type + ")";
+        }
+        String unit = args.get(0).trim().toUpperCase(Locale.ROOT);
+        if (!TSI.containsKey(unit))
+            throw new SQLException("{fn " + key + "}: interval " + args.get(0) + " is not supported", "42601");
+        if (key.equals("TIMESTAMPADD"))
+            return "(" + args.get(2) + " + (" + args.get(1) + ") * INTERVAL '" + TSI.get(unit) + "')";
+        // TIMESTAMPDIFF: whole units from ts1 to ts2, truncated toward zero.
+        // -(f(ts1) - f(ts2)) keeps ts1 before ts2 in the text.
+        Integer secs = TSI_SECONDS.get(unit);
+        if (secs != null)
+            return "CAST(-(EXTRACT(EPOCH FROM " + args.get(1) + ") - EXTRACT(EPOCH FROM " + args.get(2) + ")) / " + secs + " AS BIGINT)";
+        int months = unit.equals("SQL_TSI_YEAR") ? 12 : unit.equals("SQL_TSI_QUARTER") ? 3 : 1;
+        return "CAST(TRUNC(-MONTHS_BETWEEN(" + args.get(1) + ", " + args.get(2) + ")" + (months == 1 ? "" : " / " + months) + ") AS BIGINT)";
     }
 
     /** Split at top-level commas (outside parentheses, literals and comments). */

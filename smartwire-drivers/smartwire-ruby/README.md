@@ -7,6 +7,17 @@ No ODBC, no native client packages, nothing to compile.
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) from the same code path.
 
+## Install
+
+There is no gem. Put the `lib` folder of this driver on the Ruby load path.
+Without it, `require 'smartwire'` fails with `cannot load such file -- smartwire`.
+
+```bash
+ruby -I /path/to/smartwire-drivers/smartwire-ruby/lib your_script.rb
+# or, for every Ruby command in the shell:
+export RUBYLIB=/path/to/smartwire-drivers/smartwire-ruby/lib
+```
+
 ## Quick start
 
 ```ruby

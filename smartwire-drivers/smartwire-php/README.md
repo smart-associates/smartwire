@@ -3,7 +3,7 @@
 Connect PHP to IBM Netezza (NPS) without the clunky PDO_ODBC bridge: a thin
 FFI layer over **smartwire**, our open-source C client library. No ODBC driver
 manager, no DSN, no compiled PHP extension - enable `ext-ffi`, install the
-`smartassociates-libnz` package, and query.
+`smartwire` C library package, and query.
 
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth).
@@ -11,18 +11,42 @@ Verified live against classic **NPS 7.2** (MD5 auth) and current
 ## Requirements
 - PHP ≥ 8.0 with `ext-ffi` enabled (`ffi.enable=1` in php.ini, or
   `php -d ffi.enable=1`).
-- The `smartassociates-libnz` package installed for your platform (or pass
-  an explicit path to `connect()`). See below.
+- The `smartwire` C library package installed for your platform (or pass
+  an explicit path to `connect()`). See `../smartwire-c/INSTALL.md`.
 
 This driver is an FFI binding over `smartwire` — install the
-`smartassociates-libnz` package for your platform first. The driver finds the
+`smartwire` C library package for your platform first. The driver finds the
 library automatically at `/usr/local/lib/libsmartwire.{so,dylib}` or
 `C:\Program Files\Smart Associates\Netezza\bin\smartwire.dll`. For a
 non-standard prefix, set `SMARTWIRE_LIB` to the library's full path.
 
+## Install
+
+The package is not on Packagist. Use one of two ways.
+
+1. Install the `smartwire-php` OS package (see `INSTALL.md`). It puts the file
+   at `/usr/local/lib/smartwire/SmartWire.php`. Start your script with
+   `require '/usr/local/lib/smartwire/SmartWire.php';`.
+2. With Composer, add this folder as a path repository in the `composer.json`
+   of your project, then run `composer update`:
+
+```json
+{
+  "repositories": [{"type": "path", "url": "/path/to/smartwire-drivers/smartwire-php"}],
+  "require": {"smart-associates/smartwire": "*@dev"}
+}
+```
+
+The Composer package name is `smart-associates/smartwire`. Composer then loads
+the class through `vendor/autoload.php`, so the example needs no `require` of
+`SmartWire.php`.
+
 ## Quick start
 
 ```php
+<?php
+// Without Composer: require '/usr/local/lib/smartwire/SmartWire.php';
+// With Composer:    require 'vendor/autoload.php';
 use SmartAssociates\SmartWire\SmartWire;
 
 $nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret');

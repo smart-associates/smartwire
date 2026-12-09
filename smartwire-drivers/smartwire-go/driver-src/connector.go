@@ -63,7 +63,9 @@ func NewConnector(dsn string) (*Connector, error) {
 	// * Environment variables
 	// * Explicitly passed connection information
 	o["host"] = "localhost"
-	o["port"] = "5432"
+	// #750: the NPS port is 5480 (doc.go and all other drivers). 5432 sent
+	// the login, with the password, to whatever listens there, often PostgreSQL.
+	o["port"] = "5480"
 	// N.B.: Extra float digits should be set to 3, but that breaks
 	// Postgres 8.4 and older, where the max is 2.
 	o["extra_float_digits"] = "2"
@@ -78,6 +80,16 @@ func NewConnector(dsn string) (*Connector, error) {
 		}
 	}
 
+	// #750: a URL with a scheme that the driver does not know (for example
+	// smartwire://u:secret@h/db?k=v) is not a key=value string. Refuse it here,
+	// with an error that does not show the URL, because it holds the password.
+	// Only a "://" before the first "=" marks a URL: a key=value value (for
+	// example password='a://b') can hold "://" too.
+	if first := strings.Fields(dsn); len(first) > 0 {
+		if i := strings.Index(first[0], "://"); i > 0 && !strings.Contains(first[0][:i], "=") {
+			return nil, errMissingEquals(first[0])
+		}
+	}
 	if err := parseOpts(dsn, o); err != nil {
 		return nil, err
 	}

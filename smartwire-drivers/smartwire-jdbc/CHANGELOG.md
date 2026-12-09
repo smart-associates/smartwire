@@ -2,6 +2,69 @@
 
 ## 0.2.9 (December 2026)
 
+These changes came after the 0.2.8 release (PR #236). The driver version
+string still says 0.2.8 until the 0.2.9 release changes it.
+
+- **Fixed: a large result no longer needs memory for all its rows (#816).**
+  A result set reads its rows in batches of the fetch size (default 1000)
+  as `next()` advances. 1,000,000 rows run in `-Xmx64m`. An early close reads
+  the rest and never closes the socket mid-answer. A second statement while a
+  set is open reads the rest of that set into memory first. An error after
+  some rows comes from `next()` with its SQLSTATE (#817).
+- **Fixed: NOT NULL columns read as nullable (#765).** The catalog sends
+  ATTNOTNULL as BOOLEAN, and since #674 the driver gives a BOOLEAN text cell
+  as `true`/`false`. `ResultSetMetaData.isNullable` and `getColumns`
+  `NULLABLE`/`IS_NULLABLE` compared with `t` only. They now read both forms.
+- **Fixed: SQL `SET DATESTYLE` to a style the driver cannot read is refused
+  (#478).** `SET DATESTYLE TO 'EUROPEAN'` and `RESET DATESTYLE` throw SQLSTATE
+  0A000, and nothing goes to the server. `SET DATESTYLE TO ISO` runs. Before,
+  every later `getDate` and `getTimestamp` of the connection failed.
+- **Added: JDBC escape syntax (#400, #510, #689).** The driver translates
+  `{fn ...}`, `{d}`, `{t}`, `{ts}`, `{oj}`, `{escape}`, `{limit}` and `{call}`.
+  Bound values of `{fn LOCATE(?, ?)}` keep their order (#510). Each escape
+  function that `DatabaseMetaData` lists now runs (#689).
+- **Fixed: connect errors (#686, #509, #597, #463, #464).** A failed connect
+  keeps the login reason and has an SQLSTATE (#686). A malformed URL error no
+  longer echoes the password (#509). The URL parser reads IPv6 hosts, `%xx`
+  escapes, the port and a missing database (#597). A certificate check
+  without `securityLevel` asks for TLS (#463).
+  `DriverManager.setLoginTimeout` bounds the connect and the login (#464).
+- **Fixed: timeouts, cancels and memory (#465, #473).** A timeout and a cancel
+  on NPS 11.2 give the right SQLSTATE (#465). An `OutOfMemoryError` in the
+  middle of a result cancels and drains the query before any close (#473).
+- **Fixed: wrong rows read as success (#740).** Three malformed server
+  answers now throw instead of giving wrong rows.
+- **Fixed: values (#474, #479, #507, #544, #633, #674, #685, #688).** Locale
+  digits no longer enter SQL text or decoded values (#474), and case changes
+  use `Locale.ROOT` (#633). The N setters (#479) and the ResultSet
+  `getNString`, `getNCharacterStream`, `getNClob` and `createNClob` (#688)
+  work. A computed FLOAT4 NaN or infinity reads correctly (#507). Literal and
+  NULL result columns have a real type, not OTHER (#544). A query with no
+  FROM gives VARBINARY bytes and BOOLEAN text as a table query does (#674).
+  `setObject` of `LocalTime`, `OffsetTime` and the WITH_TIMEZONE targets
+  works (#685).
+- **Fixed: metadata (#228, #229, #404, #423, #504, #505, #506, #545).**
+  Types, sizes, foreign keys and versions (#228); result types of BYTEINT,
+  TIMESTAMP, INTERVAL and TIMETZ (#229); `getIndexInfo`, empty answers and
+  `PreparedStatement.getMetaData` (#404); `getTablePrivileges` reads the NPS
+  grants (#423); REMARKS and COLUMN_DEF (#504); TYPE_NAME without the size
+  and the `getTypeInfo` rows (#505); the ResultSetMetaData source table,
+  writability, nullability and type names (#506); the NULL sort flags and
+  column types of the metadata result sets (#545).
+- **Fixed: JDBC API contract (#349, #359, #401, #402, #403, #598, #599).**
+  Pool and tool contract (#349); `java.time`, `Calendar` and BC dates (#359);
+  the JDBC 4.2 Large methods (#401); `isLast`, close, fetch size (#402);
+  stream and LOB methods (#403); `setHoldability` no longer ignores
+  HOLD_CURSORS_OVER_COMMIT in silence (#598); the update count above
+  2147483647 rows; the `jdk.net` warning and `getParentLogger` (#599).
+- **Fixed: transactions and loads (#249, #282, #350, #351).** The commit
+  outcome after a lost connection (#249); the COMMIT ignored notice (#282);
+  a committed load with a log file outside `localDataDir` (#350); non-ASCII
+  load paths and a socket close on an unload write error (#351).
+- **Fixed: binary and float values (#268, #320, #331, #354, #405).** Extreme
+  float binds (#268); VARBINARY read and write without loss (#331, #320);
+  ST_GEOMETRY bytes and `getBinaryStream` (#354); `setTimestamp` rounds to
+  microseconds half to even, as the server does (#405).
 - **Changed: executeUpdate of a multi-statement text returns the total count
   (#635).** It returned the count of the first statement only. All smartwire
   drivers now follow the same rule. `execute()` and `getMoreResults()` stay
@@ -24,9 +87,6 @@
   the licence, the developer and SCM data and the module name. A release
   profile builds the sources jar and the javadoc jar and signs the artefacts
   with GPG.
-
-## 0.2.8 (December 2026)
-
 - **Fixed: three PreparedStatement setters changed the value or its type (#358).**
   `setTime` now sends the milliseconds (before: `10:11:12.345` was stored as
   `10:11:12`). `setDouble` now always sends `CAST('<text>' AS DOUBLE
@@ -85,6 +145,9 @@
   server answer to its end and keeps the session. The error gives the local
   reason and the server text. When the server does not end the load, the
   driver sends a cancel at 5 s, a second cancel at 10 s, and then closes.
+
+## 0.2.8 (December 2026)
+
 - **New, opt-in: batch fast path (#184).** The connection property
   `batchExternalTable=true` (default `false`) sends a `PreparedStatement`
   batch of `INSERT INTO t [(cols)] VALUES (?, ..., ?)` as one external-table

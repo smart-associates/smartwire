@@ -55,6 +55,13 @@ func checkConnKeys(o values) error {
 	}
 	sort.Strings(unknown)
 	k := unknown[0]
+	// #750: a key name can be a part of a URL or a password, for example
+	// "smartwire://u:secret@h/db?sslmod" from a URL with a ?query. The error
+	// shows the key only when it looks like a key name, never other text.
+	if !safeToShow(k) {
+		return fmterrorf("unknown connection key; the key is not shown because it can contain a password; " +
+			"a URL must start with postgres:// or postgresql://")
+	}
 	hint := ""
 	if s := nearestConnKey(k); s != "" {
 		hint = " (did you mean \"" + s + "\"?)"
@@ -126,6 +133,13 @@ func tlsDemanded(o values) bool {
 // checkSecurityConfig refuses an invalid sslmode or securityLevel, and a
 // combination that contradicts itself, before any network I/O.
 func checkSecurityConfig(o values) error {
+	// #750: an empty sslrootcert (for example a template with an unset
+	// variable) must not read as "no sslrootcert". That gave TLS with no
+	// certificate verification: a silent downgrade of what the caller asked for.
+	if p, ok := o["sslrootcert"]; ok && strings.TrimSpace(p) == "" {
+		return fmterrorf("sslrootcert is empty: give the path of the root certificate file, " +
+			"or remove the sslrootcert key to encrypt without verification")
+	}
 	mode := o["sslmode"]
 	if mode != "" {
 		ok := false

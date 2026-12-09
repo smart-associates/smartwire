@@ -163,6 +163,9 @@ internal static class Wire155
                         }
                         return; // the socket closes, the COMMIT gets no answer
                     }
+                    // #816: answers that the fake writes row by row, so a
+                    // test can see when the client reads them.
+                    if (Stream816.Answer(this, ns, sql)) continue;
                     lock (_lk) _busy = true;
                     if (sql == "SLOW") Thread.Sleep(1500);
                     if (sql == "SLOWISH" && EndOnCancel) _cancelArrived.Wait(10000);
@@ -337,6 +340,15 @@ internal static class Wire155
         }
 
         public void Dispose() => _l.Stop();
+
+        /// <summary>#816: mark the statement as running (a cancel hits it).</summary>
+        internal void SetBusy(bool on) { lock (_lk) _busy = on; }
+        /// <summary>#816: true once a cancel hit the running statement; clears it.</summary>
+        internal bool TakeCancelHit() { lock (_lk) { bool h = _cancelHit; _cancelHit = false; return h; } }
+        /// <summary>#816: opened by a test; GATED waits on it.</summary>
+        public readonly ManualResetEventSlim Gate = new();
+        /// <summary>#816: the rows that the fake wrote for the last MANY.</summary>
+        public volatile int RowsWritten;
     }
 
     // ---- frames ----------------------------------------------------------

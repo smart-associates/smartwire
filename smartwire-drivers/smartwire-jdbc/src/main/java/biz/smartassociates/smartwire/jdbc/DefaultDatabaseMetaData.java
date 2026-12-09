@@ -14,7 +14,7 @@ import java.sql.SQLFeatureNotSupportedException;
  */
 abstract class DefaultDatabaseMetaData implements DatabaseMetaData {
     static SQLFeatureNotSupportedException unsupported(String what) {
-        return new SQLFeatureNotSupportedException("netezza-jdbc: DatabaseMetaData." + what + " not supported yet");
+        return new SQLFeatureNotSupportedException("netezza-jdbc: DatabaseMetaData." + what + " not supported yet", "0A000");   // #691
     }
 
     @Override public boolean allProceduresAreCallable() throws java.sql.SQLException { return false; }
@@ -174,8 +174,8 @@ abstract class DefaultDatabaseMetaData implements DatabaseMetaData {
     @Override public java.sql.ResultSet getSuperTypes(java.lang.String p1, java.lang.String p2, java.lang.String p3) throws java.sql.SQLException { throw unsupported("getSuperTypes"); }
     @Override public java.sql.ResultSet getSuperTables(java.lang.String p1, java.lang.String p2, java.lang.String p3) throws java.sql.SQLException { throw unsupported("getSuperTables"); }
     @Override public java.sql.ResultSet getAttributes(java.lang.String p1, java.lang.String p2, java.lang.String p3, java.lang.String p4) throws java.sql.SQLException { throw unsupported("getAttributes"); }
-    @Override public boolean supportsResultSetHoldability(int p1) throws java.sql.SQLException { return p1 == java.sql.ResultSet.CLOSE_CURSORS_AT_COMMIT; }   // #349: as Connection.getHoldability
-    @Override public int getResultSetHoldability() throws java.sql.SQLException { return java.sql.ResultSet.CLOSE_CURSORS_AT_COMMIT; }   // #349: 0 is no valid constant
+    @Override public boolean supportsResultSetHoldability(int p1) throws java.sql.SQLException { return p1 == java.sql.ResultSet.HOLD_CURSORS_OVER_COMMIT; }   // #691   // #349: as Connection.getHoldability
+    @Override public int getResultSetHoldability() throws java.sql.SQLException { return java.sql.ResultSet.HOLD_CURSORS_OVER_COMMIT; }   // #691   // #349: 0 is no valid constant
     @Override public int getDatabaseMajorVersion() throws java.sql.SQLException { return 0; }
     @Override public int getDatabaseMinorVersion() throws java.sql.SQLException { return 0; }
     @Override public int getJDBCMajorVersion() throws java.sql.SQLException { return 0; }

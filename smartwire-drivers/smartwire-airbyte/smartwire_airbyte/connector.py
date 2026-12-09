@@ -19,6 +19,7 @@
 # read->write round-trip all exercised on the appliance.
 
 import argparse
+import base64 as _base64
 import asyncio
 import decimal as _decimal
 import json
@@ -38,7 +39,8 @@ except ImportError:  # dev-checkout convenience
     import smartwire_async
 
 # PG-style OID → JSON-Schema (Airbyte uses JSON-Schema for stream types).
-_INT = {21, 23, 20}
+# #809: BYTEINT is OID 2500 (measured on NPS 7.2 and 11.2). It was typed string.
+_INT = {2500, 21, 23, 20}
 _FLOAT = {700, 701}
 _NUMERIC = {1700}
 _NUM = _FLOAT | _NUMERIC
@@ -46,6 +48,10 @@ _BOOL = {16}
 _DATE = {1082}
 # NPS reports TIMESTAMP with OID 1184, not 1114 (Issue #445). Accept both.
 _TS = {1114, 1184}
+# #809: VARBINARY and BINARY 2568, hex literal 2569, ST_GEOMETRY 2552. The
+# connector emits the bytes as base64 text. Airbyte has no binary type; its
+# convention is a string with contentEncoding base64.
+_BINARY = {2568, 2569, 2552}
 
 
 
@@ -79,6 +85,8 @@ def _json_schema(oid: int) -> Dict[str, Any]:
         return {"type": ["null", "string"], "format": "date"}
     if oid in _TS:
         return {"type": ["null", "string"], "format": "date-time"}
+    if oid in _BINARY:
+        return {"type": ["null", "string"], "contentEncoding": "base64"}
     return {"type": ["null", "string"]}
 
 
@@ -91,7 +99,9 @@ def _sized(schema: Dict[str, Any], col: Any) -> Dict[str, Any]:
                getattr(col, "length", None))
     if p is not None and s is not None:
         schema["x-precision"], schema["x-scale"] = p, s
-    elif n is not None and "string" in schema.get("type", []) and "format" not in schema:
+    elif (n is not None and "string" in schema.get("type", [])
+            and "format" not in schema and "contentEncoding" not in schema):
+        # A binary column has no maxLength: n counts bytes, not base64 text.
         schema["maxLength"] = n
     return schema
 
@@ -349,6 +359,16 @@ def _coerce(oid: int, v: Optional[str]) -> Any:
         # format date-time promises ISO 8601 / RFC 3339 text, which needs
         # a "T" between the date and the time. NPS sends a space.
         return v.replace(" ", "T", 1)
+    if oid in _BINARY:
+        # #809: the driver gives bytes (table path) or the text X'00FF' (no
+        # FROM). json.dumps cannot write bytes: the sync stopped.
+        if isinstance(v, (bytes, bytearray)):
+            raw = bytes(v)
+        elif len(v) >= 3 and v[:2] in ("X'", "x'") and v[-1] == "'":
+            raw = bytes.fromhex(v[2:-1])
+        else:
+            raise ValueError("VARBINARY text is not X'..': %r" % (v[:40],))
+        return _base64.b64encode(raw).decode("ascii")
     return v
 
 

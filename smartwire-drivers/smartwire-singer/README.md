@@ -9,6 +9,20 @@ tools, both pure Python on our `smartwire_async` driver (no ODBC):
 
 Verified live against **NPS 7.2** and **NPS 11.2**.
 
+## Install
+
+`smartwire_async` is not on PyPI, so `pip` does not fetch it as a dependency.
+Install it first, then smartwire-singer. Run the command from the
+`smartwire-drivers` folder of the repository:
+
+```bash
+pip install ./smartwire-python-async ./smartwire-singer
+```
+
+This puts `tap-smartwire` and `target-smartwire` on the path. If
+`smartwire_async` is missing, both tools stop with an `ImportError` that names
+it and shows this command.
+
 ## Use
 
 ```bash
@@ -73,8 +87,16 @@ Tap:
 - `--catalog` runs only the selected streams. A selected stream that is not
   in the config is an error. `--state` continues from the bookmark.
 - A stream with `replication_key` is INCREMENTAL: the tap reads rows with a
-  key above the bookmark, in key order. `key_properties` comes from the
-  config or the catalog.
+  key at or above the bookmark (`>=`), in key order. `key_properties` comes
+  from the config or the catalog. The bookmark is inclusive, as the Singer
+  convention says, so a row that arrives later with the bookmark's key value
+  is not lost. The rows with the bookmark's key value come again at each run:
+  use a target that upserts on `key_properties` (target-smartwire does).
+- A row with a NULL replication key is read by the first run, which has no
+  bookmark. Later runs do not read it, because NULL matches no comparison.
+  This is the Singer convention: use a key column without NULL.
+- BYTEINT is a JSON integer. VARBINARY and BINARY are base64 text with the
+  schema `{"type": ["string","null"], "contentEncoding": "base64"}`.
 
 Target:
 - A schema that allows `number` gives NUMERIC(38,10). A value with more

@@ -16,5 +16,8 @@
     <!-- #102: exact copy of smartwire-drivers/session-settings.json;
          tests/SessionSettingsTest fails when the two differ. -->
     <EmbeddedResource Include="session-settings.json" LogicalName="SmartAssociates.SmartWire.session-settings.json" />
+    <!-- #817: exact copy of smartwire-python/driver-src/smartwire/error-rules.json;
+         tests/AuthSecurityTest (SqlState817) fails when the two differ. -->
+    <EmbeddedResource Include="error-rules.json" LogicalName="SmartAssociates.SmartWire.error-rules.json" />
   </ItemGroup>
 </Project>
