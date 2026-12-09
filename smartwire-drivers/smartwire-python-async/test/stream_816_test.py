@@ -4,10 +4,9 @@ Before the fix, query() read the whole result into memory, so 1M rows
 cost about 138 MB. conn.stream(sql) must give the rows as the caller reads
 them, with a bounded buffer. The rules (owner, 2026-12-09, and the wave-1
 reviews):
-  - an early close drains the rest, or cancels then drains; it never
-    closes the socket mid-answer (NPS 7.2 restarts, #188);
-  - inside a transaction an early close never cancels (a cancel rolls the
-    transaction back): it drains;
+  - an early close never cancels (owner decision): it reads the rest and
+    drops it; it never closes the socket mid-answer (NPS 7.2 restarts,
+    #188); a silent server ends the drain at the grace time;
   - a second call while a stream is open fails with "connection busy";
   - a task cancel during a stream cancels and drains;
   - the timeout counts only the time spent waiting for the server: a slow
@@ -197,11 +196,11 @@ async def t_bounded_buffer(conn, nps):
     check(n == 200000, f"every row: {n}")
 
 
-async def t_early_close_cancels_then_drains(conn, nps):
-    async with conn.stream("ROWS 500000") as s:
+async def t_early_close_drains_no_cancel(conn, nps):
+    async with conn.stream("ROWS 100000") as s:
         for _ in range(10):
             await s.__anext__()
-    check(ncancels(nps) == 1, f"the early close sent one cancel: {nps.events}")
+    check(ncancels(nps) == 0, f"owner rule: an early close sends no cancel: {nps.events}")
     check(("eof",) not in nps.events, "the socket stays open (#188)")
     check((await conn.query("ONE")).rows == [["7"]], "the next query gets its own answer")
 
@@ -381,8 +380,8 @@ async def t_close_deaf_server(conn, nps):
         for _ in range(5):
             await s.__anext__()
         dt = await timed_close(s)
-        check(dt < 1.5, f"the close ends near the grace time when the cancel is lost: {dt:.2f} s")
-        check(ncancels(nps) >= 1, "the cancel went first")
+        check(dt < 1.5, f"the close ends near the grace time on a silent server: {dt:.2f} s")
+        check(ncancels(nps) == 0, "owner rule: an early close sends no cancel")
         check(conn._closed, "then the connection closes")
     finally:
         smartwire_async._DRAIN_SECONDS = old
@@ -390,7 +389,7 @@ async def t_close_deaf_server(conn, nps):
 
 async def main():
     for t in (t_reads_all_rows, t_plain_async_for, t_bounded_buffer,
-              t_early_close_cancels_then_drains, t_early_close_in_tx_drains,
+              t_early_close_drains_no_cancel, t_early_close_in_tx_drains,
               t_busy_while_open, t_task_cancel, t_slow_consumer_not_timed_out,
               t_slow_server_within_budget, t_stall_times_out, t_network_fault,
               t_hostile_frame, t_server_error_mid_stream, t_two_statements_refused,

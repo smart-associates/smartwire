@@ -726,11 +726,12 @@ class RowStream:
     When the limit is reached, the driver cancels the statement, drains the
     answer and raises SmartWireError with sqlstate 57014.
 
-    An early close (the end of `async with`, or aclose()) sends the cancel
-    request, then drains the rest of the answer. Inside a transaction it
-    sends no cancel, because a cancel rolls the transaction back: it reads
-    the rest. It never closes the socket in the middle of an answer (NPS
-    7.2 restarts, #188). A cancel of the caller's task does the same.
+    An early close (the end of `async with`, or aclose()) never sends a
+    cancel request (owner decision, #816): it reads the rest of the answer
+    and drops it. It never closes the socket in the middle of an answer
+    (NPS 7.2 restarts, #188); only a server that sends nothing for
+    _DRAIN_SECONDS costs the connection. A cancel of the caller's task and
+    the query timeout send the cancel request, then drain.
 
     The connection stays busy until the stream ends or closes. A `break`
     out of a plain `async for` leaves the stream open: call aclose() or use
@@ -892,8 +893,9 @@ class RowStream:
             if cancel:
                 await c._cancel_and_drain(work)    # resets _busy and _work
                 return
-            # Inside a transaction: read the rest, never cancel (a cancel
-            # rolls the transaction back), never close mid-answer (#188).
+            # An early close: read the rest and drop it. No cancel (owner
+            # decision, #816: a cancel would roll back an open transaction),
+            # and no close mid-answer (#188).
             # The drain may take long while rows arrive. A server that sends
             # nothing for _DRAIN_SECONDS is silent: the timer wakes this wait
             # (a check between messages never runs on a silent socket), and
@@ -935,8 +937,8 @@ class RowStream:
         await asyncio.shield(self._begin_stop(cancel))
 
     async def aclose(self) -> None:
-        """End the stream. Before its end: cancel and drain, or drain only
-        inside a transaction (see the class text). Safe to call twice."""
+        """End the stream. Before its end: read the rest of the answer and
+        drop it, with no cancel (see the class text). Safe to call twice."""
         if not self._started or self._work is None:
             self._finished = True
             return
@@ -953,7 +955,7 @@ class RowStream:
             except Exception as e:
                 _log.info("smartwire_async: the closed stream ended with: %s", e)
             return
-        await self._stop(cancel=not self._conn._in_tx)
+        await self._stop(cancel=False)    # owner decision (#816): never a cancel
 
 
 class Connection:

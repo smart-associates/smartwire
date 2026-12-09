@@ -112,10 +112,10 @@ print(rows.result.command_tag)
 - While a stream is open, the connection is busy: another call raises
   "connection busy". Read the stream to its end, or close it.
 - A close before the end (the end of `async with`, or `await rows.aclose()`)
-  sends the cancel request, then reads the rest of the answer. Inside a
-  transaction it sends no cancel, because a cancel rolls the transaction
-  back: it reads the rest. The socket never closes in the middle of an
-  answer (NPS 7.2 restarts, #188).
+  sends no cancel request. It reads the rest of the answer and drops it.
+  The socket never closes in the middle of an answer (NPS 7.2 restarts,
+  #188). Only a server that sends nothing for 10 s costs the connection.
+  To stop a long query early, cancel your task or use `timeout`.
 - A cancel of your task during a stream cancels and drains the same way.
 - `timeout` counts only the time that you wait for the server. Your own
   time between two rows does not count. When it expires, the driver

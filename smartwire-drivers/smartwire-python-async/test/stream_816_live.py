@@ -56,6 +56,7 @@ async def setup(c):
 async def early_close(c, host, in_tx):
     if in_tx:
         await c.begin()
+    sent = c.cancels_sent
     s = c.stream("select x from t816a_n order by x")
     got = [ (await s.__anext__())[0] for _ in range(10)]
     t = time.monotonic()
@@ -63,7 +64,9 @@ async def early_close(c, host, in_tx):
     dt = time.monotonic() - t
     r = await c.query("select count(*) from t816a_n")
     mode = "in a transaction" if in_tx else "autocommit"
-    report(got == list(range(10)) and r.rows == [[1000]] and not c._closed, host,
+    # Owner rule (#816): an early close never sends a cancel.
+    report(got == list(range(10)) and r.rows == [[1000]] and not c._closed
+           and c.cancels_sent == sent, host,
            f"early close after 10 rows ({mode}, {dt:.2f} s, cancels {c.cancels_sent}),"
            f" next query {r.rows}")
     if in_tx:
