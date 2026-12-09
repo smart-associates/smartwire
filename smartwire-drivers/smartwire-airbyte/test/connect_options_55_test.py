@@ -27,7 +27,9 @@ async def _record(**kw):
 smartwire_async.connect = _record
 CFG = dict(host="h", database="d", user="u", password="p", security_level=2,
            ssl_verify="full", ssl_root_cert="/pin.pem", local_data_dir="/data")
-WANT = {"ssl_verify": "full", "ssl_root_cert": "/pin.pem", "local_data_dir": "/data"}
+WANT = {"ssl_verify": "full", "ssl_root_cert": "/pin.pem", "local_data_dir": "/data",
+        # #453: the connector parses text; it must ask for the text form.
+        "text_values": True}
 
 
 def check(label, coro):
@@ -46,6 +48,6 @@ from smartwire_airbyte import connector  # noqa: E402
 check("airbyte", connector._connect(CFG))
 props = connector._SPEC["connectionSpecification"]["properties"]
 if props is not None:
-    for k in WANT:
+    for k in (k for k in WANT if k != "text_values"):   # #453: fixed, not a user option
         assert k in props, "spec lacks " + k
     print("ok   airbyte spec offers ssl_verify, ssl_root_cert, local_data_dir")

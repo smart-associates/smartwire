@@ -128,7 +128,7 @@ defmodule SmartWire.Dbos do
         trim_float(v)
       @sw_float ->
         <<_::binary-size(pos), v::little-float-32, _::binary>> = rec
-        trim_float(v)
+        trim_single(v)
       @sw_bool ->
         if :binary.at(rec, pos) == 0, do: "false", else: "true"
       @sw_char ->
@@ -138,13 +138,15 @@ defmodule SmartWire.Dbos do
         if t == @sw_varfixedchar, do: String.pad_trailing(s, flen), else: s
       t when t in [@sw_nchar, @sw_nvarchar, @sw_json, @sw_jsonb, @sw_jsonpath] ->
         s = varying(rec, pos) # UTF-8 on the wire
-        if t == @sw_nchar, do: String.pad_trailing(s, div(flen, 4)), else: s
+        # (#457) Measured live on NPS 7.2 and 11.2: the size of NCHAR(n) is n
+        # characters, not 4 * n bytes. div(flen, 4) padded NCHAR(6) to 1.
+        if t == @sw_nchar, do: String.pad_trailing(s, flen), else: s
       t when t in [@sw_binary, @sw_varbinary, @sw_geometry] ->
         varying(rec, pos) # raw bytes, unmodified
       @sw_date ->
         <<_::binary-size(pos), days::little-signed-32, _::binary>> = rec
         {y, m, dd} = j2date(days + date2j(2000, 1, 1))
-        pad4(y) <> "-" <> pad2(m) <> "-" <> pad2(dd)
+        fmt_date(y, m, dd, nil)
       @sw_time ->
         <<_::binary-size(pos), us::little-signed-64, _::binary>> = rec
         fmt_time(us)
@@ -153,15 +155,10 @@ defmodule SmartWire.Dbos do
         days = Integer.floor_div(us, 86_400_000_000)
         rem_us = us - days * 86_400_000_000
         {y, m, dd} = j2date(days + date2j(2000, 1, 1))
-        pad4(y) <> "-" <> pad2(m) <> "-" <> pad2(dd) <> " " <> fmt_time(rem_us)
+        fmt_date(y, m, dd, fmt_time(rem_us))
       @sw_interval ->
         <<_::binary-size(pos), us::little-signed-64, months::little-signed-32, _::binary>> = rec
-        prefix = if months != 0,
-          do: "#{div(months, 12)} years #{rem(months, 12)} mons ", else: ""
-        days = div(us, 86_400_000_000)
-        rem_us = rem(us, 86_400_000_000)
-        mid = if days != 0, do: "#{days} days ", else: ""
-        prefix <> mid <> fmt_time(abs(rem_us))
+        fmt_interval(us, months)
       @sw_timetz ->
         <<_::binary-size(pos), us::little-signed-64, zone::little-signed-32, _::binary>> = rec
         zh = div(abs(zone), 3600)
@@ -210,6 +207,48 @@ defmodule SmartWire.Dbos do
   defp trim_float(v) do
     s = to_string(v)
     if String.ends_with?(s, ".0"), do: binary_part(s, 0, byte_size(s) - 2), else: s
+  end
+
+  # (#457) The shortest text that reads back as the same single-precision
+  # float. The 4 bytes widen to a double, and to_string() of that gave
+  # 0.10000000149011612 for 0.1.
+  defp trim_single(v) do
+    Enum.find_value(1..9, fn d ->
+      {cand, ""} = v |> :erlang.float_to_binary([{:scientific, d - 1}]) |> Float.parse()
+      <<back::float-32>> = <<cand::float-32>>
+      if back == v, do: trim_float(cand)
+    end) || trim_float(v)
+  end
+
+  # (#457) A date as the server prints it: a year before 1 is "0044-03-15 BC"
+  # (j2date gives an astronomical year, 0 is 1 BC). The time of day goes before
+  # BC. pad4(-43) gave "0-43-03-15", which no caller can parse.
+  defp fmt_date(y, m, d, time) do
+    bc = y <= 0
+    base = pad4(if bc, do: 1 - y, else: y) <> "-" <> pad2(m) <> "-" <> pad2(d)
+    base <> if(time, do: " " <> time, else: "") <> if(bc, do: " BC", else: "")
+  end
+
+  # (#457) An interval as NPS prints it: "-1 day -02:00:00", "1 year 2 mons".
+  # Each part keeps its own sign. The time part went through abs() before, so
+  # the caller read -1 day +2 h.
+  defp fmt_interval(us, months) do
+    y = div(months, 12)
+    mo = rem(months, 12)
+    days = div(us, 86_400_000_000)
+    rem_us = rem(us, 86_400_000_000)
+
+    parts =
+      [{y, "year"}, {mo, "mon"}, {days, "day"}]
+      |> Enum.reject(fn {n, _} -> n == 0 end)
+      |> Enum.map(fn {n, unit} -> "#{n} #{unit}#{if abs(n) == 1, do: "", else: "s"}" end)
+
+    parts =
+      if rem_us != 0 or parts == [],
+        do: parts ++ [(if rem_us < 0, do: "-", else: "") <> fmt_time(abs(rem_us))],
+        else: parts
+
+    Enum.join(parts, " ")
   end
 
   defp fmt_decimal(v, 0), do: to_string(v)

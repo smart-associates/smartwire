@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`11.1.1+smart.11`)
+# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`11.1.1+smart.19`)
 
 A maintained build of **[IBM/nzalchemy](https://github.com/IBM/nzalchemy)**,
 the open-source SQLAlchemy dialect for IBM Netezza, brought up to
@@ -28,7 +28,7 @@ SQLAlchemy 2.0 and 1.4, including a multilingual round-trip through the ORM.
 
 ```bash
 pip install wheels/smartwire_python-1.17.6+smart.24-py3-none-any.whl
-pip install wheels/smartwire_sqlalchemy-11.1.1+smart.11-py3-none-any.whl
+pip install wheels/smartwire_sqlalchemy-11.1.1+smart.19-py3-none-any.whl
 ```
 
 ```python
@@ -86,6 +86,14 @@ applies.
 engine = create_engine(
     "smartwire://alice:pw@nps-host:5480/SALES?securityLevel=2&tcp_keepalive_idle=30")
 ```
+
+## Behaviour changes in 0.2.9
+
+- A NULL in a NUMERIC column returns `None`. Before, it raised `TypeError`
+  (#338).
+- Reflection works for a normal user. It reads column comments and lowercases
+  column names without a read on the system tables that need extra rights
+  (#339).
 
 ## When to use the dialect, and when to use the driver directly
 

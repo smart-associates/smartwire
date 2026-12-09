@@ -34,20 +34,21 @@ public class Meta228Test {
 
     static void columns() throws Exception {
         FakeWire f = new FakeWire();
-        String[] cols = {"NAME", "ATTNAME", "FORMAT_TYPE", "ATTNUM", "ATTNOTNULL", "SCHEMA", "DATABASE"};
+        String[] cols = {"NAME", "ATTNAME", "FORMAT_TYPE", "ATTNUM", "ATTNOTNULL", "SCHEMA", "DATABASE", "DESCRIPTION", "COLDEFAULT"};
+        // #504: getColumns also reads DESCRIPTION and COLDEFAULT, so the fake catalog answers with 9 columns.
         String[][] rows = {
-            {"T", "ID", "INTEGER", "1", "t", "ADMIN", "TEST"},
-            {"T", "NM", "CHARACTER VARYING(20)", "2", "f", "ADMIN", "TEST"},
-            {"T", "AMT", "NUMERIC(10,2)", "3", "f", "ADMIN", "TEST"},
-            {"T", "D", "DATE", "4", "f", "ADMIN", "TEST"},
-            {"T", "TS", "TIMESTAMP", "5", "f", "ADMIN", "TEST"},
-            {"T", "TM", "TIME", "6", "f", "ADMIN", "TEST"},
-            {"T", "TZ", "TIME WITH TIME ZONE", "7", "f", "ADMIN", "TEST"},
-            {"T", "B1", "BYTEINT", "8", "f", "ADMIN", "TEST"},
-            {"T", "I8", "BIGINT", "9", "f", "ADMIN", "TEST"},
-            {"T", "F", "REAL", "10", "f", "ADMIN", "TEST"},
-            {"T", "DD", "DOUBLE PRECISION", "11", "f", "ADMIN", "TEST"},
-            {"T", "BO", "BOOLEAN", "12", "f", "ADMIN", "TEST"},
+            {"T", "ID", "INTEGER", "1", "t", "ADMIN", "TEST", null, null},
+            {"T", "NM", "CHARACTER VARYING(20)", "2", "f", "ADMIN", "TEST", null, null},
+            {"T", "AMT", "NUMERIC(10,2)", "3", "f", "ADMIN", "TEST", null, null},
+            {"T", "D", "DATE", "4", "f", "ADMIN", "TEST", null, null},
+            {"T", "TS", "TIMESTAMP", "5", "f", "ADMIN", "TEST", null, null},
+            {"T", "TM", "TIME", "6", "f", "ADMIN", "TEST", null, null},
+            {"T", "TZ", "TIME WITH TIME ZONE", "7", "f", "ADMIN", "TEST", null, null},
+            {"T", "B1", "BYTEINT", "8", "f", "ADMIN", "TEST", null, null},
+            {"T", "I8", "BIGINT", "9", "f", "ADMIN", "TEST", null, null},
+            {"T", "F", "REAL", "10", "f", "ADMIN", "TEST", null, null},
+            {"T", "DD", "DOUBLE PRECISION", "11", "f", "ADMIN", "TEST", null, null},
+            {"T", "BO", "BOOLEAN", "12", "f", "ADMIN", "TEST", null, null},
         };
         answer(f, cols, rows);
         DatabaseMetaData md = new SmartWireDatabaseMetaData(f.connection(), null);

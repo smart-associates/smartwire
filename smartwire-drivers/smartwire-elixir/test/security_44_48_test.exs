@@ -185,11 +185,14 @@ IO.puts("ok 'e' inside local_data_dir written")
 for {label, dir} <- [{"outside", outside}, {"sibling sharing the prefix", sibling},
                      {"symlink pointing out", allowed <> "/escape"}] do
   {res, _} = run.(opts, log_script.(dir, "evil"))
-  check.(match?({:error, "external-table path refused" <> _}, res),
-         "'e' #{label}: statement must fail with a refusal, got #{inspect(res)}")
+  # (#523) The 'e' frame is the server's load LOG, a courtesy file. A log
+  # directory outside local_data_dir is no longer a refusal that fails a
+  # committed load: the log is redirected inside. Like Go #333, the guard is
+  # that nothing is written outside. DATA paths ('u', 'l') are still refused.
+  check.(match?({:ok, _}, res), "'e' #{label}: the load must not fail for a log, got #{inspect(res)}")
   check.(not File.exists?(outside <> "/evil.nzlog") and not File.exists?(sibling <> "/evil.nzlog"),
          "'e' #{label}: nothing may be written outside")
-  IO.puts("ok 'e' #{label} refused, nothing written")
+  IO.puts("ok 'e' #{label} redirected inside, nothing written outside")
 end
 
 # Without the option the old behaviour is unchanged (no containment).
