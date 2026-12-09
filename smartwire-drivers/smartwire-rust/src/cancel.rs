@@ -187,7 +187,7 @@ impl CancelHandle {
         }
         self.run.cv.notify_all();
         r.map(|_| true)
-            .map_err(|e| Error(format!("cancel request to {} failed: {e}", self.target.addr)))
+            .map_err(|e| Error::new(format!("cancel request to {} failed: {e}", self.target.addr)))
     }
 }
 

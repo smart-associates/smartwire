@@ -94,31 +94,52 @@ const EXTAB_SOCK_DONE: i32 = 3;
 /// no error text (#51); the local reason stays in the local error.
 const EXTAB_ERROR_FRAME: [u8; 12] = [0, 0, 0, 2, 0, 2, b'E', b'R', 0, 2, b'O', b'R'];
 
-/// Driver error: one honest string, source-chained where relevant.
-#[derive(Debug)]
-pub struct Error(pub String);
+/// Driver error: the message and, when known, the SQLSTATE.
+///
+/// (#817) The message is the text as before: the server text unchanged, or
+/// the driver text. A driver code stays in the text in brackets
+/// (`"[25P02] ..."`), as before. A server code is NOT added to the text: it
+/// is in [`Error::sqlstate`] only, the model of the sync Python driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error {
+    message: String,
+    sqlstate: Option<String>,
+}
 impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.0) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.message) }
 }
 impl std::error::Error for Error {}
 impl Error {
-    /// (#158) The SQLSTATE of a driver error that has one, for example
-    /// `"25P02"` (statement refused in an aborted transaction) or `"40000"`
-    /// (COMMIT of a failed transaction rolled back). The message starts with
-    /// the code in brackets: `"[25P02] ..."`.
-    ///
-    /// (#817) A server error gets its code from the rows of
-    /// `src/error-rules.json` (the same table as the sync Python driver), for
-    /// example `"42P01"` for "relation does not exist". NPS itself sends no
-    /// SQLSTATE. A server text that no row matches gives `None`.
-    pub fn sqlstate(&self) -> Option<&str> {
-        let s = self.0.strip_prefix('[')?;
-        let code = s.get(..5)?;
-        (s[5..].starts_with("] ") && code.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(code)
+    /// An error with this message. A message that starts with a code in
+    /// brackets (`"[57014] ..."`) gets that code as its SQLSTATE.
+    pub fn new(message: impl Into<String>) -> Error {
+        let message = message.into();
+        let sqlstate = bracket_code(&message).map(str::to_string);
+        Error { message, sqlstate }
     }
+    /// (#817) An error with a SQLSTATE that is not in the text.
+    pub(crate) fn with_sqlstate(message: impl Into<String>, sqlstate: Option<&str>) -> Error {
+        let mut e = Error::new(message);
+        if e.sqlstate.is_none() { e.sqlstate = sqlstate.map(str::to_string); }
+        e
+    }
+    /// The text of the error, as `Display` prints it.
+    pub fn message(&self) -> &str { &self.message }
+    /// (#158, #817) The SQLSTATE, for example `"25P02"` (statement refused
+    /// in an aborted transaction), `"40000"` (COMMIT of a failed transaction
+    /// rolled back) or `"42P01"` (the server said "relation does not
+    /// exist"). NPS sends no SQLSTATE: the driver maps the server text with
+    /// the rows of `src/error-rules.json` (the table of the sync Python
+    /// driver). `None` when no code is known.
+    pub fn sqlstate(&self) -> Option<&str> { self.sqlstate.as_deref() }
+}
+fn bracket_code(m: &str) -> Option<&str> {
+    let s = m.strip_prefix('[')?;
+    let code = s.get(..5)?;
+    (s[5..].starts_with("] ") && code.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(code)
 }
 impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self { Error(format!("io: {e}")) }
+    fn from(e: std::io::Error) -> Self { Error::new(format!("io: {e}")) }
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -144,7 +165,7 @@ impl Rows {
     /// `Ok(None)` is SQL NULL. A value that is not in that form is an error.
     pub fn get_bytes(&self, row: usize, col: usize) -> Result<Option<Vec<u8>>> {
         let cell = self.rows.get(row).and_then(|r| r.get(col))
-            .ok_or_else(|| Error(format!("no value at row {row}, column {col}")))?;
+            .ok_or_else(|| Error::new(format!("no value at row {row}, column {col}")))?;
         match cell { None => Ok(None), Some(t) => parse_binary(t).map(Some) }
     }
 
@@ -249,7 +270,7 @@ impl QueryIter<'_> {
         match r {
             Ok(results) if sets > 1 => {
                 self.conn.results = results;
-                Err(Error(format!(
+                Err(Error::new(format!(
                     "query_iter: the SQL returned {sets} result sets and query_iter() streams one; all \
                      its statements were executed (their changes took effect as usual). Read the \
                      other results with take_partial_results() (without their rows), and use \
@@ -381,7 +402,7 @@ impl Value {
             Value::Int(i) => Ok(format!(" {i}")),
             // (#93) NaN and infinity have no SQL literal: format! gives
             // NaN / inf / -inf, which the server reads as identifiers.
-            Value::Float(f) if !f.is_finite() => Err(Error(format!(
+            Value::Float(f) if !f.is_finite() => Err(Error::new(format!(
                 "parameter value {f} is not a finite number; NaN and infinity have no SQL literal"))),
             // (#677) NPS reads a bare number as NUMERIC first. Rust prints an
             // f64 in plain decimal, so f64::MAX has 309 digits and a 17-digit
@@ -392,7 +413,7 @@ impl Value {
             Value::Float(f) => Ok(format!(" CAST('{f:e}' AS DOUBLE PRECISION)")),
             Value::Text(s) => {
                 if s.contains('\0') {
-                    return Err(Error("parameter value contains a NUL byte, which would truncate the query on the wire".into()));
+                    return Err(Error::new("parameter value contains a NUL byte, which would truncate the query on the wire"));
                 }
                 Ok(format!("'{}'", s.replace('\'', "''")))
             }
@@ -716,9 +737,9 @@ fn is_single_commit(sql: &str) -> bool {
 /// before anything is sent.
 fn refuse_set_datestyle(sql: &str) -> Result<()> {
     if sets_datestyle(sql) {
-        return Err(Error("[0A000] SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP \
+        return Err(Error::new("[0A000] SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP \
                           text in the ISO style only, and another DateStyle makes it decode \
-                          dates wrongly (#488); format a date in SQL with TO_CHAR; nothing was sent".into()));
+                          dates wrongly (#488); format a date in SQL with TO_CHAR; nothing was sent"));
     }
     Ok(())
 }
@@ -807,7 +828,7 @@ fn first_keyword_is(sql: &str, kw: &str) -> bool {
 pub const MAX_NOTICES: usize = 100;
 /// (#158) Notices keep at most this many bytes per call; older ones drop.
 pub const MAX_NOTICE_BYTES: usize = 1 << 20;
-fn malformed(what: impl std::fmt::Display) -> Error { Error(format!("{MALFORMED}{what}")) }
+fn malformed(what: impl std::fmt::Display) -> Error { Error::new(format!("{MALFORMED}{what}")) }
 /// Bounds-checked sub-slice b[o..o+n].
 fn sl(b: &[u8], o: usize, n: usize) -> Result<&[u8]> {
     o.checked_add(n).and_then(|e| b.get(o..e))
@@ -1020,9 +1041,9 @@ impl Connection {
             b'N' => Ok(()),
             b'E' => {
                 let msg = self.read_error_body()?;
-                Err(Error(format!("{step}: authentication failed: {msg} (frame 'E')")))
+                Err(Error::new(format!("{step}: authentication failed: {msg} (frame 'E')")))
             }
-            other => Err(Error(format!("{step}: expected 'N' got 0x{other:02x}"))),
+            other => Err(Error::new(format!("{step}: expected 'N' got 0x{other:02x}"))),
         }
     }
 
@@ -1046,7 +1067,7 @@ impl Connection {
     fn krb_read_lp(&mut self) -> Result<Vec<u8>> {
         let len = self.read_i32()?;
         if !(0..=(1 << 20)).contains(&len) {
-            return Err(Error(format!("Kerberos: implausible field length {len} from server")));
+            return Err(Error::new(format!("Kerberos: implausible field length {len} from server")));
         }
         self.read_n(len as usize)
     }
@@ -1080,7 +1101,7 @@ impl Connection {
         // and then a permanent hang.
         let ack = self.read_byte()?;
         if ack != 0 {
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "Kerberos: server rejected the sendauth handshake (ack byte 0x{ack:02x}) \
                  — the appliance may not have Kerberos enabled for this database/user")));
         }
@@ -1093,7 +1114,7 @@ impl Connection {
         // not coming.
         let status = self.read_i32()?;
         if status != 0 {
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "Kerberos: appliance rejected the AP-REQ (status {status}) — the ticket is \
                  for the wrong service principal, or the appliance's keytab does not match \
                  the KDC")));
@@ -1104,7 +1125,7 @@ impl Connection {
             // else means the framing above drifted — fail loudly here
             // instead of feeding garbage to GSSAPI and blaming Kerberos for
             // a wire bug.
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "Kerberos: expected a bare AP-REP (tag 0x6f), got {} bytes starting 0x{:02x}",
                 aprep.len(), aprep.first().copied().unwrap_or(0))));
         }
@@ -1114,12 +1135,12 @@ impl Connection {
         // blob tagged 0x6f, so "the server accepted our AP-REQ" proves
         // nothing. Only a verified AP-REP shows the server holds the keytab.
         let wrapped = kerberos::wrap_gss_aprep(&aprep);
-        let (_out, complete) = ctx.step(&wrapped).map_err(|e| Error(format!(
+        let (_out, complete) = ctx.step(&wrapped).map_err(|e| Error::new(format!(
             "Kerberos: AP-REP mutual-auth verification failed: {e}")))?;
         if !ctx.mutual_authenticated(complete) {
-            return Err(Error(
+            return Err(Error::new(
                 "Kerberos: AP-REP verified but the context is not complete with mutual \
-                 authentication; the server is not proven to be the appliance".into()));
+                 authentication; the server is not proven to be the appliance"));
         }
         Ok(()) // caller reads the standard 'R' + AUTH_REQ_OK next
     }
@@ -1145,10 +1166,10 @@ impl Connection {
             let t = self.read_byte()?;
             if t == b'E' {
                 let msg = self.read_error_body()?;
-                return Err(Error(format!("GSS auth: authentication failed: {msg} (frame 'E')")));
+                return Err(Error::new(format!("GSS auth: authentication failed: {msg} (frame 'E')")));
             }
             if t != b'R' {
-                return Err(Error(format!("GSS auth: expected 'R' continuation, got 0x{t:02x}")));
+                return Err(Error::new(format!("GSS auth: expected 'R' continuation, got 0x{t:02x}")));
             }
             let code = self.read_i32()?;
             // Context established. The caller's post-auth loop copes with
@@ -1158,14 +1179,14 @@ impl Connection {
                 // (#42) Accept only a completed, mutually authenticated
                 // context: otherwise a rogue server passes as the appliance.
                 if !ctx.mutual_authenticated(complete) {
-                    return Err(Error(
+                    return Err(Error::new(
                         "GSS auth: the server sent AUTH_OK but the GSS context is not \
-                         complete with mutual authentication; refusing the session".into()));
+                         complete with mutual authentication; refusing the session"));
                 }
                 return Ok(());
             }
             if code != AUTH_REQ_GSS_CONTINUE {
-                return Err(Error(format!("GSS auth: unexpected auth code {code} (expected 8 or 0)")));
+                return Err(Error::new(format!("GSS auth: unexpected auth code {code} (expected 8 or 0)")));
             }
             let input = self.krb_read_lp()?;
             let (out, done) = ctx.step(&input)?;
@@ -1186,30 +1207,30 @@ impl Connection {
         // an unknown level in its own way: 9 gave a misleading "malformed
         // server message", and -1 connected in cleartext with no sign.
         if !(0..=3).contains(&opts.security_level) {
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "security_level {} is not valid: use 0 to 3 (0 prefer unsecured, 1 only unsecured, \
                  2 prefer secured, 3 only secured); no connection was opened", opts.security_level)));
         }
         // (#134) security_level 1 never attempts TLS: refuse at once.
         if opts.require_forward_secrecy && opts.security_level == 1 {
-            return Err(Error(format!("{FS_NEEDS_TLS} (security_level 1 never attempts TLS; no connection was opened)")));
+            return Err(Error::new(format!("{FS_NEEDS_TLS} (security_level 1 never attempts TLS; no connection was opened)")));
         }
         // (#752) A certificate check (ssl_verify ca/full or ssl_root_cert)
         // needs a TLS session. Level 1 never asks for TLS, so the two
         // options contradict: refuse here with a configuration error. Before,
         // the server answered 'N' and the error blamed an on-path attacker.
         if tls_verification_requested(opts) && opts.security_level == 1 {
-            return Err(Error("ssl_verify or ssl_root_cert needs TLS, but security_level=1 allows \
+            return Err(Error::new("ssl_verify or ssl_root_cert needs TLS, but security_level=1 allows \
                               only cleartext; use security_level 2 or 3, or remove the certificate \
-                              setting (no connection was opened)".into()));
+                              setting (no connection was opened)"));
         }
         // (#257) Bad keepalive values fail before any socket opens.
         if opts.tcp_keepalive {
             keepalive::validate(opts.tcp_keepalive_idle, opts.tcp_keepalive_interval, opts.tcp_keepalive_count)
-                .map_err(Error)?;
+                .map_err(Error::new)?;
         }
         let tcp = TcpStream::connect((opts.host.as_str(), opts.port))
-            .map_err(|e| Error(format!("connect {}:{}: {e}", opts.host, opts.port)))?;
+            .map_err(|e| Error::new(format!("connect {}:{}: {e}", opts.host, opts.port)))?;
         tcp.set_nodelay(true).ok();
         // (#257) Keepalive, so that a dead peer is found without a statement.
         // A setting that the platform refuses is a warning, never silent.
@@ -1231,13 +1252,13 @@ impl Connection {
         // A connection without the clone could not enforce a query timeout,
         // so the failure is an error, not a silent loss of the timeout.
         let ctl = tcp.try_clone()
-            .map_err(|e| Error(format!("connect {}:{}: cannot clone the socket for the query timeout: {e}",
+            .map_err(|e| Error::new(format!("connect {}:{}: cannot clone the socket for the query timeout: {e}",
                                        opts.host, opts.port)))?;
         // (#134) Every refusal and every other failure below closes the
         // socket: the guard shuts it down unless the connect succeeds. (A
         // TLS session that drops its stream must not leave the fd open.)
         let mut guard = ShutdownOnError(Some(tcp.try_clone()
-            .map_err(|e| Error(format!("connect {}:{}: cannot clone the socket: {e}", opts.host, opts.port)))?));
+            .map_err(|e| Error::new(format!("connect {}:{}: cannot clone the socket: {e}", opts.host, opts.port)))?));
         // (#134) require_forward_secrecy ASKS for TLS: "prefer unsecured" (0)
         // is sent as "prefer secured" (2), or the server answers 'N' to the
         // unsecured preference and the option refuses a server with TLS.
@@ -1252,7 +1273,7 @@ impl Connection {
         // (#273) A second clone sets the receive timeout of the handshake
         // error reader. Dropped when the login ends.
         let hs_ctl: Option<Box<dyn cancel::SockCtl>> = Some(Box::new(ctl.try_clone()
-            .map_err(|e| Error(format!("connect {}:{}: cannot clone the socket for the error reader: {e}",
+            .map_err(|e| Error::new(format!("connect {}:{}: cannot clone the socket for the error reader: {e}",
                                        opts.host, opts.port)))?));
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
@@ -1276,9 +1297,9 @@ impl Connection {
                 }
                 b'E' => {
                     let msg = c.read_error_body()?;
-                    return Err(Error(format!("version negotiation: authentication failed: {msg} (frame 'E')")));
+                    return Err(Error::new(format!("version negotiation: authentication failed: {msg} (frame 'E')")));
                 }
-                other => return Err(Error(format!("version negotiation: bad byte 0x{other:02x}"))),
+                other => return Err(Error::new(format!("version negotiation: bad byte 0x{other:02x}"))),
             }
         };
 
@@ -1294,7 +1315,7 @@ impl Connection {
                 // (#134) The caller asked for forward secrecy, and cleartext
                 // has none: refuse before the USER message.
                 if opts.require_forward_secrecy {
-                    return Err(Error(FS_NEEDS_TLS.into()));
+                    return Err(Error::new(FS_NEEDS_TLS));
                 }
                 // The answer arrives in CLEARTEXT, before any TLS exists: an
                 // on-path attacker can flip 'S' to 'N' and strip the
@@ -1304,11 +1325,11 @@ impl Connection {
                 // (#39) A requested certificate verification needs TLS too:
                 // ssl_verify ca/full or a root certificate make 'N' fatal.
                 if opts.security_level >= 3 || tls_verification_requested(opts) {
-                    return Err(Error(
+                    return Err(Error::new(
                         "server (or an on-path attacker) refused TLS ('N') but \
                          security_level 3 or a certificate verification setting \
                          (ssl_verify ca/full, ssl_root_cert) requires a secured \
-                         session; refusing to continue in cleartext".into()));
+                         session; refusing to continue in cleartext"));
                 }
             }
             b'S' => {
@@ -1320,10 +1341,10 @@ impl Connection {
             }
             b'E' => {
                 let msg = c.read_error_body()?;
-                return Err(Error(format!(
+                return Err(Error::new(format!(
                     "secure_session: authentication failed: {msg} (frame 'E', securityLevel {level})")));
             }
-            other => return Err(Error(format!("secure_session: bad byte 0x{other:02x}"))),
+            other => return Err(Error::new(format!("secure_session: bad byte 0x{other:02x}"))),
         }
 
         // 4. HSV2 handshake: user, protocol (3,5), pid, CLIENT TYPE (the
@@ -1348,10 +1369,10 @@ impl Connection {
         if t == b'N' { t = c.read_byte()?; }
         if t == b'E' {
             let msg = c.read_error_body()?;
-            return Err(Error(format!("auth: authentication failed: {msg} (frame 'E')")));
+            return Err(Error::new(format!("auth: authentication failed: {msg} (frame 'E')")));
         }
         if t != b'R' {
-            return Err(Error(format!("auth: expected 'R' got 0x{t:02x}")));
+            return Err(Error::new(format!("auth: expected 'R' got 0x{t:02x}")));
         }
         let code = c.read_i32()?;
         // A Kerberos-mapped user is offered AUTH_REQ_KRB5 or AUTH_REQ_GSS
@@ -1361,7 +1382,7 @@ impl Connection {
         // a password would hide the fact that the password was never used.
         if code == AUTH_REQ_KRB5 || code == AUTH_REQ_GSS {
             if !opts.kerberos {
-                return Err(Error(format!(
+                return Err(Error::new(format!(
                     "server requires Kerberos authentication for user '{}' (auth code {code}) \
                      — set ConnectOpts::new_kerberos() instead of a password", opts.user)));
             }
@@ -1377,11 +1398,11 @@ impl Connection {
             // (#42) AUTH_REQ_OK is refused too: code 0 with no Kerberos
             // exchange means the server never proved its identity.
             if code == AUTH_REQ_OK {
-                return Err(Error(format!(
+                return Err(Error::new(format!(
                     "Kerberos requested but the server sent AUTH_OK for user '{}' without \
                      any Kerberos exchange; refusing an unauthenticated server", opts.user)));
             }
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "Kerberos requested but the server offered password auth code {code} for user \
                  '{}' — this user is not Kerberos-mapped on this appliance", opts.user)));
         } else {
@@ -1402,7 +1423,7 @@ impl Connection {
                     let stripped = digest.trim_end_matches('=');
                     c.send(&[stripped.as_bytes(), &[0]].concat())?;
                 }
-                other => return Err(Error(format!("unsupported auth code {other}"))),
+                other => return Err(Error::new(format!("unsupported auth code {other}"))),
             }
         }
         // consume the auth response stream up to ReadyForQuery
@@ -1422,7 +1443,7 @@ impl Connection {
                 b'Z' => break,
                 b'E' => {
                     let msg = c.read_error_body()?;
-                    return Err(Error(format!("authentication failed: {msg}")));
+                    return Err(Error::new(format!("authentication failed: {msg}")));
                 }
                 _ => {}
             }
@@ -1443,7 +1464,7 @@ impl Connection {
     /// honestly rather than silently continue unencrypted.
     #[cfg(not(feature = "tls"))]
     fn upgrade_tls(&mut self, _host: &str, _verify: &str, _root: Option<&str>, _require_fs: bool) -> Result<()> {
-        Err(Error("server requires TLS: rebuild with the 'tls' feature (OpenSSL)".into()))
+        Err(Error::new("server requires TLS: rebuild with the 'tls' feature (OpenSSL)"))
     }
 
     #[cfg(feature = "tls")]
@@ -1491,7 +1512,7 @@ impl Connection {
             // literals, procedure bodies). So the statements DID run: say so,
             // and keep every result for take_partial_results().
             self.results = results;
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "query: the SQL returned {sets} result sets and query() returns one; all its \
                  statements were executed (their changes took effect as usual). Read every \
                  result with take_partial_results(), and use query_all() for such SQL")));
@@ -1574,7 +1595,7 @@ impl Connection {
             Err(e) => {
                 // Nothing was sent: end the call without a stream check.
                 return Err(self.run_end(call, sql, Err(e)).err()
-                    .unwrap_or_else(|| Error("query_iter: the refused call gave no error".into())));
+                    .unwrap_or_else(|| Error::new("query_iter: the refused call gave no error")));
             }
         };
         let mut it = QueryIter { conn: self, sql: sql_owned, call: Some(call), st: None,
@@ -1621,13 +1642,13 @@ impl Connection {
     /// already open, `25P02` when the open one failed (roll it back first).
     pub fn begin(&mut self) -> Result<()> {
         self.notices.clear();   // per call, also when refused
-        if self.tx_failed { return Err(Error(TX_ABORTED.into())); }
+        if self.tx_failed { return Err(Error::new(TX_ABORTED)); }
         if self.in_tx {
-            return Err(Error("[25001] begin: a transaction is already open; nothing was sent".into()));
+            return Err(Error::new("[25001] begin: a transaction is already open; nothing was sent"));
         }
         self.run("BEGIN")?;
         if !self.in_tx {
-            return Err(Error("[25000] begin: the server did not answer BEGIN; no transaction is open".into()));
+            return Err(Error::new("[25000] begin: the server did not answer BEGIN; no transaction is open"));
         }
         Ok(())
     }
@@ -1647,9 +1668,9 @@ impl Connection {
         self.notices.clear();   // per call, also when refused
         // (review of #289) After a lost link, say so: "no transaction is
         // open" (25000) would hide that the connection is gone.
-        if self.closed { return Err(Error("connection closed".into())); }
+        if self.closed { return Err(Error::new("connection closed")); }
         if !self.in_tx {
-            return Err(Error("[25000] commit: no transaction is open; nothing was sent".into()));
+            return Err(Error::new("[25000] commit: no transaction is open; nothing was sent"));
         }
         if self.tx_failed { return Err(self.roll_back_failed_tx()); }
         match self.run("COMMIT") {
@@ -1661,13 +1682,13 @@ impl Connection {
                 // The state is unknown: end it, so the next statement starts clean.
                 if self.in_tx {
                     if let Err(re) = self.run("ROLLBACK") {
-                        return Err(Error(format!("[40000] COMMIT failed: {e}; the ROLLBACK after it failed too: {re}")));
+                        return Err(Error::new(format!("[40000] COMMIT failed: {e}; the ROLLBACK after it failed too: {re}")));
                     }
                 }
-                Err(Error(format!("[40000] COMMIT failed, the transaction is rolled back: {e}")))
+                Err(Error::new(format!("[40000] COMMIT failed, the transaction is rolled back: {e}")))
             }
-            Ok(_) if self.in_tx => Err(Error(
-                "[40000] COMMIT did not end the transaction: the server sent no COMMIT tag".into())),
+            Ok(_) if self.in_tx => Err(Error::new(
+                "[40000] COMMIT did not end the transaction: the server sent no COMMIT tag")),
             Ok(_) => Ok(()),
         }
     }
@@ -1679,7 +1700,7 @@ impl Connection {
         if !self.in_tx { return Ok(()); }
         self.run("ROLLBACK")?;
         if self.in_tx {
-            return Err(Error("[25000] ROLLBACK did not end the transaction: the server sent no ROLLBACK tag".into()));
+            return Err(Error::new("[25000] ROLLBACK did not end the transaction: the server sent no ROLLBACK tag"));
         }
         Ok(())
     }
@@ -1722,7 +1743,7 @@ impl Connection {
             }
             // Do not send it: the server would ignore it and answer with
             // no error, so any answer would read as success.
-            return Err(Error(TX_ABORTED.into()));
+            return Err(Error::new(TX_ABORTED));
         }
         self.server_error = false;
         self.last_tx_tag = None;
@@ -1763,8 +1784,8 @@ impl Connection {
         } else { None };
         if self.closed && timed_out {
             if let (Err(e), Some(head)) = (&result, &cancel_head) {
-                result = Err(Error(format!(
-                    "{head}; the answer did not end in time, so the driver closed the connection. Server: {}", e.0)));
+                result = Err(Error::new(format!(
+                    "{head}; the answer did not end in time, so the driver closed the connection. Server: {}", e.message())));
             }
         }
         // A closed connection has no transaction: the server rolls it back,
@@ -1802,10 +1823,10 @@ impl Connection {
             }
             let rb = self.run("ROLLBACK");
             if let Err(e) = result {
-                let e = match &cancel_head { Some(h) => format!("{h}. Server detail: {}", e.0), None => e.0 };
-                return Err(Error(match rb {
+                let e = match &cancel_head { Some(h) => format!("{h}. Server detail: {}", e.message()), None => e.message().to_string() };
+                return Err(Error::new(match rb {
                     Ok(_) => format!("{e}. The open transaction was rolled back."),
-                    Err(re) => format!("{e}. The ROLLBACK of the open transaction failed: {}", re.0),
+                    Err(re) => format!("{e}. The ROLLBACK of the open transaction failed: {}", re.message()),
                 }));
             }
         }
@@ -1822,12 +1843,12 @@ impl Connection {
             } else {
                 "the open transaction is still open"
             };
-            result = Err(Error(format!("{head}; {state}; the connection is usable. Server detail: {}", e.0)));
+            result = Err(Error::new(format!("{head}; {state}; the connection is usable. Server detail: {}", e.message())));
         }
         if std::mem::take(&mut self.saw_abort_state) && result.is_ok() {
             if self.in_tx { self.tx_failed = true; }
             self.results.clear();
-            return Err(Error(format!("[25P02] the server ignored the statement: {}", &TX_ABORTED[8..])));
+            return Err(Error::new(format!("[25P02] the server ignored the statement: {}", &TX_ABORTED[8..])));
         }
         result
     }
@@ -1850,17 +1871,17 @@ impl Connection {
             && (self.results.is_empty()
                 || (is_single_commit(sql) && head(self.results.last()).as_deref() == Some("COMMIT"))));
         if let Some(why) = self.commit_answer.take().or_else(|| ignored.map(|n| commit_ignored_error(&n))) {
-            return Err(Error(format!("{why}; then the connection was lost: {}", e.0)));
+            return Err(Error::new(format!("{why}; then the connection was lost: {}", e.message())));
         }
         if !starts_with_commit { return Err(e); }
         let first_tag = head(self.results.first());
         if first_tag.as_deref() == Some("COMMIT") {
             if is_single_commit(sql) { return Ok(std::mem::take(&mut self.results)); }
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "[08006] the server committed (its COMMIT tag arrived), then the connection was lost \
-                 before the answer ended; the outcome of the statements after the COMMIT is unknown: {}", e.0)));
+                 before the answer ended; the outcome of the statements after the COMMIT is unknown: {}", e.message())));
         }
-        Err(Error(format!("{COMMIT_UNKNOWN}. Cause: {}", e.0)))
+        Err(Error::new(format!("{COMMIT_UNKNOWN}. Cause: {}", e.message())))
     }
 
     /// COMMIT of a failed transaction: send ROLLBACK, because the server
@@ -1868,8 +1889,8 @@ impl Connection {
     /// returned error says that nothing was committed.
     fn roll_back_failed_tx(&mut self) -> Error {
         match self.run("ROLLBACK") {
-            Ok(_) => Error("[40000] the transaction was rolled back, not committed: a statement in it failed".into()),
-            Err(e) => Error(format!(
+            Ok(_) => Error::new("[40000] the transaction was rolled back, not committed: a statement in it failed"),
+            Err(e) => Error::new(format!(
                 "[40000] the transaction was not committed (a statement in it failed), and the ROLLBACK failed: {e}")),
         }
     }
@@ -1885,21 +1906,21 @@ impl Connection {
     /// connection stays as it was.
     fn precheck(&mut self, sql: &str) -> Result<()> {
         self.results.clear();
-        if self.closed { return Err(Error("connection closed".into())); } // (#29)
+        if self.closed { return Err(Error::new("connection closed")); } // (#29)
         // (#158) Refuse empty or blank SQL on the client and send nothing.
         // There is nothing to run, and an empty query is almost always a
         // caller defect (an unset variable, a failed template), so it must
         // not read as a successful statement.
         if sql.trim().is_empty() {
-            return Err(Error("empty SQL: the statement is empty or only blanks; nothing was sent".into()));
+            return Err(Error::new("empty SQL: the statement is empty or only blanks; nothing was sent"));
         }
         // (#158) The simple-query message ends the SQL text at the first NUL,
         // so the server would run only the part before it ("\0" alone gives
         // an EmptyQueryResponse). Refuse instead of running a different
         // statement than the caller wrote.
         if sql.contains('\0') {
-            return Err(Error("SQL contains a NUL byte: the server would ignore the text after it; \
-                              nothing was sent".into()));
+            return Err(Error::new("SQL contains a NUL byte: the server would ignore the text after it; \
+                              nothing was sent"));
         }
         Ok(())
     }
@@ -1916,16 +1937,16 @@ impl Connection {
         // position is unknown: close it.
         if let Some(why) = self.ext_load_error.take() {
             let server = match &result {
-                Err(e) => format!(" Server: {}", e.0),
+                Err(e) => format!(" Server: {}", e.message()),
                 Ok(_) => String::new(),
             };
             if !self.reached_ready {
                 self.close_stream();
-                return Err(Error(format!("{why}.{server} The server did not finish its answer, \
+                return Err(Error::new(format!("{why}.{server} The server did not finish its answer, \
                                           so the driver closed the connection.")));
             }
             self.results.clear();
-            return Err(Error(format!("{why}.{server}")));
+            return Err(Error::new(format!("{why}.{server}")));
         }
         // (#65, #158) An error before 'Z' (a malformed message, an unknown
         // message type, 'D' before 'T', a server cancel, an I/O error) leaves
@@ -2085,10 +2106,10 @@ impl Connection {
                     // surfaced. (#247) So can a rolled-back COMMIT; when both
                     // happened, the error reports both, the COMMIT first.
                     return match (self.commit_answer.take(), self.ext_refused.take()) {
-                        (Some(c), Some(r)) => Err(Error(format!(
+                        (Some(c), Some(r)) => Err(Error::new(format!(
                             "{c}; the client also refused an external-table path: {r}"))),
-                        (Some(c), None) => Err(Error(c)),
-                        (None, Some(r)) => Err(Error(r)),
+                        (Some(c), None) => Err(Error::new(c)),
+                        (None, Some(r)) => Err(Error::new(r)),
                         (None, None) => Ok(Step::Done),
                     };
                 }
@@ -2135,7 +2156,7 @@ impl Connection {
                 }
                 b'D' => { // PG-style data row: null bitmap (MSB first) + len-prefixed values
                     let body = self.read_body()?;
-                    let rs = st.rows.as_mut().ok_or_else(|| Error("'D' before 'T'".into()))?;
+                    let rs = st.rows.as_mut().ok_or_else(|| Error::new("'D' before 'T'"))?;
                     let n = rs.columns.len();
                     let bm_bytes = (n + 7) / 8;
                     let mut p = Cursor::new(&body);
@@ -2170,8 +2191,8 @@ impl Connection {
                 }
                 b'Y' => { // dbos data tuple
                     let body = self.read_body()?;
-                    let rs = st.rows.as_mut().ok_or_else(|| Error("'Y' before 'T'".into()))?;
-                    let d = self.dbos.as_ref().ok_or_else(|| Error("'Y' before 'X'".into()))?;
+                    let rs = st.rows.as_mut().ok_or_else(|| Error::new("'Y' before 'T'"))?;
+                    let d = self.dbos.as_ref().ok_or_else(|| Error::new("'Y' before 'X'"))?;
                     let row = d.decode_tuple(&body, rs.columns.len())?;
                     if st.stream { return Ok(st.yield_row(row)); }
                     rs.rows.push(row);
@@ -2215,13 +2236,10 @@ impl Connection {
                           // per statement (found live on the JDBC port).
                     let body = self.read_body()?;
                     let mut msg = String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string();
-                    // (#817) NPS sends no SQLSTATE field. Put the code from
-                    // error-rules.json in front of the text, in the same
-                    // "[XXXXX] " form as the driver codes, so that
-                    // Error::sqlstate() gives it. No matching rule: no code.
-                    if let Some(code) = crate::sqlstate::for_server_text(&msg) {
-                        msg = format!("[{code}] {msg}");
-                    }
+                    // (#817) NPS sends no SQLSTATE field. Map the server text
+                    // with error-rules.json and keep the code beside the text,
+                    // not in it: the text stays as the server sent it.
+                    let code = crate::sqlstate::for_server_text(&msg);
                     self.server_error = true;
                     // (#158) A path refusal recorded earlier in this statement
                     // belongs to it. Left set, it failed the NEXT query.
@@ -2239,7 +2257,7 @@ impl Connection {
                     self.drain_to_ready()?;
                     self.commit_answer = None;
                     self.reached_ready = true;
-                    return Err(Error(msg));
+                    return Err(Error::with_sqlstate(msg, code));
                 }
                 b'N' => { // (#158) notice: keep the text. EXPLAIN and SHOW
                           // answer ONLY with notices, so skipping them lost
@@ -2258,7 +2276,7 @@ impl Connection {
                 b'u' => st.unload_file = Some(self.ext_unload_init()?),
                 b'U' => {
                     let f = st.unload_file.take()
-                        .ok_or_else(|| Error("external table: 'U' before 'u'".into()))?;
+                        .ok_or_else(|| Error::new("external table: 'U' before 'u'"))?;
                     self.ext_unload_data(f)?;
                 }
                 b'l' => self.ext_load_file()?,
@@ -2269,11 +2287,11 @@ impl Connection {
                     // 'Z' and keep the connection. Without a failed load,
                     // 'x' is still a parser abort (#237).
                     if self.ext_load_error.is_none() {
-                        return Err(Error("external table: cancelled by server (parser abort)".into()));
+                        return Err(Error::new("external table: cancelled by server (parser abort)"));
                     }
                 }
                 b'e' => self.ext_receive_log_file()?,
-                other => return Err(Error(format!("unexpected message type 0x{other:02x}"))),
+                other => return Err(Error::new(format!("unexpected message type 0x{other:02x}"))),
             }
         }
         Ok(Step::More)
@@ -2355,7 +2373,7 @@ impl Connection {
                     self.ext_refuse(why);
                     Self::open_null_device("unload")?
                 }
-                Err(OpenFail::Io(e)) => return Err(Error(format!("unload: cannot open {target}: {e}"))),
+                Err(OpenFail::Io(e)) => return Err(Error::new(format!("unload: cannot open {target}: {e}"))),
             },
             None => Self::open_null_device("unload")?,
         };
@@ -2367,7 +2385,7 @@ impl Connection {
     /// The null device, where refused output goes so the protocol continues.
     fn open_null_device(what: &str) -> Result<std::fs::File> {
         std::fs::OpenOptions::new().create(true).append(true).open("/dev/null")
-            .map_err(|e| Error(format!("{what}: cannot open /dev/null: {e}")))
+            .map_err(|e| Error::new(format!("{what}: cannot open /dev/null: {e}")))
     }
 
     /// 'U' — unload data blocks: int32 status; DATA carries int32 len + bytes,
@@ -2386,7 +2404,7 @@ impl Connection {
                 EXTAB_SOCK_ERROR => {
                     let msg = self.read_prefixed16()?;
                     let obj = self.read_prefixed16()?;
-                    return Err(Error(format!("external table unload failed: {msg} ({obj})")));
+                    return Err(Error::new(format!("external table unload failed: {msg} ({obj})")));
                 }
                 _ => return Ok(()), // unknown status ends the stream (reference behaviour)
             }
@@ -2794,7 +2812,7 @@ fn year_bc(y: i64) -> (i64, &'static str) {
 fn parse_binary(t: &str) -> Result<Vec<u8>> {
     let h = t.strip_prefix("X'").and_then(|r| r.strip_suffix('\''))
         .filter(|h| h.len() % 2 == 0 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| Error(format!("not a binary value: {t:?}")))?;
+        .ok_or_else(|| Error::new(format!("not a binary value: {t:?}")))?;
     Ok((0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect())
 }
 
@@ -2906,7 +2924,7 @@ fn render_params(sql: &str, params: &[Value]) -> Result<String> {
                 i += 1;
                 loop {
                     if i >= b.len() {
-                        return Err(Error(format!("unterminated {} in SQL text",
+                        return Err(Error::new(format!("unterminated {} in SQL text",
                             if q == b'\'' { "string literal" } else { "quoted identifier" })));
                     }
                     if b[i] == q {
@@ -2924,10 +2942,10 @@ fn render_params(sql: &str, params: &[Value]) -> Result<String> {
                 let mut depth = 0usize;
                 loop {
                     if i >= b.len() {
-                        return Err(Error("unterminated block comment in SQL text".into()));
+                        return Err(Error::new("unterminated block comment in SQL text"));
                     }
                     if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-                        if depth > 0 { return Err(Error("nested block comment in SQL text (refused: the server's nesting rule is not assumed)".into())); }
+                        if depth > 0 { return Err(Error::new("nested block comment in SQL text (refused: the server's nesting rule is not assumed)")); }
                         depth += 1; i += 2; }
                     else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
                         depth -= 1; i += 2;
@@ -2938,7 +2956,7 @@ fn render_params(sql: &str, params: &[Value]) -> Result<String> {
             b'?' => {
                 out.push_str(&sql[seg..i]);
                 let v = params.get(p)
-                    .ok_or_else(|| Error(format!("parameter {} not supplied", p + 1)))?;
+                    .ok_or_else(|| Error::new(format!("parameter {} not supplied", p + 1)))?;
                 out.push_str(&v.literal()?);
                 p += 1;
                 i += 1;
@@ -2949,7 +2967,7 @@ fn render_params(sql: &str, params: &[Value]) -> Result<String> {
     }
     out.push_str(&sql[seg..]);
     if p != params.len() {
-        return Err(Error(format!("{} parameters supplied but {} placeholders", params.len(), p)));
+        return Err(Error::new(format!("{} parameters supplied but {} placeholders", params.len(), p)));
     }
     Ok(out)
 }
@@ -3165,7 +3183,7 @@ mod tests {
             let mut c = fake_conn(client);
             let err = c.query_params("SELECT * FROM t WHERE price < ?", &[Value::Float(f)])
                 .err().expect("non-finite float must be refused");
-            assert!(err.0.contains("not a finite number"), "{}", err.0);
+            assert!(err.message().contains("not a finite number"), "{}", err.message());
             server.set_nonblocking(true).unwrap();
             let mut got = [0u8; 16];
             assert!(server.read(&mut got).is_err(), "no query bytes may be sent for {f}");
@@ -3187,8 +3205,8 @@ mod tests {
             });
             let err = if log { c.ext_receive_log_file() } else { c.ext_load_file() }
                 .expect_err("over-long name must fail");
-            assert!(err.0.starts_with(MALFORMED), "{}", err.0);
-            assert!(err.0.contains("65536"), "{}", err.0);
+            assert!(err.message().starts_with(MALFORMED), "{}", err.message());
+            assert!(err.message().contains("65536"), "{}", err.message());
             drop(t.join().unwrap());
         }
     }
@@ -3288,7 +3306,7 @@ mod tests {
         // silently passed through (NUL-truncation injection vector).
         let err = Value::Text("evil\0 OR 1=1".into()).literal()
             .expect_err("embedded NUL must be rejected");
-        assert!(err.0.contains("NUL"), "error should mention NUL: {}", err.0);
+        assert!(err.message().contains("NUL"), "error should mention NUL: {}", err.message());
     }
 
     /// Regression test for the "auth error swallowed to a frame letter"
@@ -3592,7 +3610,7 @@ mod tests {
         for e in [c.query("SET DATESTYLE TO 'GERMAN'").err(), c.query_all("set datestyle to sql").err(),
                   c.execute("set datestyle to sql").err()] {
             let e = e.expect("SET DATESTYLE must be refused");
-            assert!(e.0.contains("DATESTYLE") && e.0.contains("#488"), "{}", e.0);
+            assert!(e.message().contains("DATESTYLE") && e.message().contains("#488"), "{}", e.message());
         }
         drop(c);
         let mut sent = Vec::new();
@@ -3616,7 +3634,7 @@ mod tests {
         write_error_body(&mut server, server_msg);
 
         let err = c.expect_n("USER").expect_err("expect_n should fail on 'E'");
-        let msg = err.0;
+        let msg = err.message();
         assert!(msg.contains("AUTH LOCAL"), "must contain the server's own wording: {msg}");
         assert!(msg.contains("authentication failed"), "must say authentication failed: {msg}");
         assert!(msg.contains("'E'"), "frame letter kept as secondary context: {msg}");
@@ -3631,7 +3649,7 @@ mod tests {
         server.write_all(&[b'Z']).unwrap();
 
         let err = c.expect_n("USER").expect_err("expect_n should fail on 'Z'");
-        assert!(err.0.contains("expected 'N'"), "non-error frame must keep the old report: {}", err.0);
+        assert!(err.message().contains("expected 'N'"), "non-error frame must keep the old report: {}", err.message());
     }
 
     // ---- (#677) a double binds as CAST('<text>' AS DOUBLE PRECISION) ----
@@ -3709,7 +3727,7 @@ mod tests {
             o.ssl_verify = verify.into();
             o.ssl_root_cert = root.map(String::from);
             let err = match Connection::connect(&o) { Err(e) => e, Ok(_) => panic!("connected") };
-            assert!(err.0.contains("refused TLS"), "{verify}/{root:?}: {}", err.0);
+            assert!(err.message().contains("refused TLS"), "{verify}/{root:?}: {}", err.message());
             let rest = h.join().unwrap();
             assert!(rest.is_empty(), "client sent bytes after 'N': {rest:?}");
         }
@@ -3789,7 +3807,7 @@ mod tests {
         for (what, set, want) in cases {
             let mut o = opts_for(serve_login_with_set_answers());
             set(&mut o);
-            let c = Connection::connect(&o).unwrap_or_else(|e| panic!("{what}: {}", e.0));
+            let c = Connection::connect(&o).unwrap_or_else(|e| panic!("{what}: {}", e.message()));
             let got = keepalive::read_back(c.fd);
             if want.0 == 0 {
                 assert_eq!(got.0, 0, "{what}: keepalive must be off");
@@ -3809,7 +3827,7 @@ mod tests {
         let mut o = opts_for(l.local_addr().unwrap().port());
         o.tcp_keepalive_count = 0;
         let e = Connection::connect(&o).err().expect("refused");
-        assert!(e.0.contains("tcp_keepalive_count") && e.0.contains("no connection was opened"), "{}", e.0);
+        assert!(e.message().contains("tcp_keepalive_count") && e.message().contains("no connection was opened"), "{}", e.message());
         assert!(l.accept().is_err(), "no connection may reach the server");
     }
 
@@ -3841,7 +3859,7 @@ mod tests {
             let mut o = opts_for(serve_auth(tail));
             o.database = "NOSUCHDB".into();
             let e = Connection::connect(&o).err().expect("refused");
-            assert_eq!(e.0, format!("authentication failed: {text}"), "{what}");
+            assert_eq!(e.message(), format!("authentication failed: {text}"), "{what}");
         }
     }
 
@@ -3854,7 +3872,7 @@ mod tests {
             let mut tail = vec![b'R', 0, 0, 0, 0, b'E'];
             tail.extend(shape);
             let e = Connection::connect(&opts_for(serve_auth(tail))).err().expect("refused");
-            assert!(e.0.contains("the server gave no reason") && e.0.contains("database name"), "{what}: {}", e.0);
+            assert!(e.message().contains("the server gave no reason") && e.message().contains("database name"), "{what}: {}", e.message());
         }
     }
 
@@ -3882,7 +3900,7 @@ mod tests {
         let mut g = vec![0u8, 0, 0, 0];                       // marker
         g.extend_from_slice(&((MAX_HS_ERROR as i32) + 1).to_be_bytes());
         srv.write_all(&g).unwrap();
-        assert!(c.read_error_body().unwrap_err().0.contains("out of range"));
+        assert!(c.read_error_body().unwrap_err().message().contains("out of range"));
     }
 
     /// (#273) ONE deadline: a server that sends part of the text and keeps
@@ -3903,7 +3921,7 @@ mod tests {
         let t = std::time::Instant::now();
         let e = Connection::connect(&opts_for(port)).err().expect("refused");
         let took = t.elapsed();
-        assert_eq!(e.0, "authentication failed: FATAL 1:  Datab", "{}", e.0);
+        assert_eq!(e.message(), "authentication failed: FATAL 1:  Datab", "{}", e.message());
         assert!(took >= std::time::Duration::from_secs(4) && took < std::time::Duration::from_secs(7), "{took:?}");
         h.join().unwrap();
     }
@@ -3917,7 +3935,7 @@ mod tests {
         let mut o = ConnectOpts::new_kerberos("127.0.0.1", "db", "u");
         o.port = port;
         let err = match Connection::connect(&o) { Err(e) => e, Ok(_) => panic!("connected") };
-        assert!(err.0.contains("without any Kerberos exchange"), "{}", err.0);
+        assert!(err.message().contains("without any Kerberos exchange"), "{}", err.message());
     }
 
     /// A GSS context whose answers the test controls.
@@ -3925,7 +3943,7 @@ mod tests {
     impl KrbCtx for FakeCtx {
         fn step(&mut self, _i: &[u8]) -> Result<(Vec<u8>, bool)> {
             let i = self.n; self.n += 1;
-            if self.fail_step == Some(i) { return Err(Error("bad AP-REP".into())); }
+            if self.fail_step == Some(i) { return Err(Error::new("bad AP-REP")); }
             Ok(self.steps[i.min(self.steps.len() - 1)].clone())
         }
         fn mutual_authenticated(&self, complete: bool) -> bool { complete && self.mutual }
@@ -3964,7 +3982,7 @@ mod tests {
         let mut ctx = FakeCtx { steps: vec![(fake_initial_token(), false)], mutual: true,
                                 fail_step: Some(1), n: 0 };
         let err = c.krb_auth_sendauth_with(&mut ctx).expect_err("must fail");
-        assert!(err.0.contains("mutual-auth verification failed"), "{}", err.0);
+        assert!(err.message().contains("mutual-auth verification failed"), "{}", err.message());
     }
 
     /// (#42) A verified AP-REP without the mutual flag is fatal too.
@@ -4003,7 +4021,7 @@ mod tests {
         let mut ctx = FakeCtx { steps: vec![(vec![1, 2], false)], mutual: true,
                                 fail_step: None, n: 0 };
         let err = c.krb_auth_gss_with(&mut ctx).expect_err("must fail");
-        assert!(err.0.contains("mutual authentication"), "{}", err.0);
+        assert!(err.message().contains("mutual authentication"), "{}", err.message());
     }
 
     /// (#42) GSS path: complete but not mutual is fatal; complete+mutual passes.
@@ -4092,8 +4110,8 @@ mod tests {
             (p1, p2, ver, frame, true)
         });
         let err = c.query("SELECT 1").expect_err("the load must fail");
-        assert!(err.0.contains("No such file"), "the local reason: {}", err.0);
-        assert!(err.0.contains("Transaction rolled back by client"), "the server text: {}", err.0);
+        assert!(err.message().contains("No such file"), "the local reason: {}", err.message());
+        assert!(err.message().contains("Transaction rolled back by client"), "the server text: {}", err.message());
         assert!(!c.closed, "the connection must stay open");
         assert_eq!(first_value(c.query("SELECT 7")), "7", "the next query runs in step");
         let (p1, p2, ver, frame, no_stray) = h.join().unwrap();
@@ -4114,7 +4132,7 @@ mod tests {
         let (_server, mut c) = scripted(&input);
         c.begin().unwrap();
         let e = c.query("SELECT 1").unwrap_err();
-        assert!(e.0.contains("No such file"), "{}", e.0);
+        assert!(e.message().contains("No such file"), "{}", e.message());
         assert!(!c.closed && c.in_transaction() && c.transaction_failed());
         let _ = std::fs::remove_file(std::env::temp_dir().join(format!("{LOAD_LOG_NAME}.nzlog")));
     }
@@ -4144,8 +4162,8 @@ mod tests {
             (r1, r2, at1, at2)
         });
         let e = c.query("SELECT 1").expect_err("no answer must fail");
-        assert!(e.0.contains("No such file"), "{}", e.0);
-        assert!(e.0.contains("closed the connection"), "{}", e.0);
+        assert!(e.message().contains("No such file"), "{}", e.message());
+        assert!(e.message().contains("closed the connection"), "{}", e.message());
         assert!(c.closed, "the guard closes at the full deadline");
         let (r1, r2, at1, at2) = h.join().unwrap();
         assert_eq!((r1, r2), (CANCEL_REQ, CANCEL_REQ));
@@ -4212,8 +4230,8 @@ mod tests {
             // 1. A missing file, autocommit.
             let t0 = std::time::Instant::now();
             let e = c.query(&load(&missing)).unwrap_err();
-            println!("[{host}] missing file: {}", e.0);
-            assert!(e.0.contains("No such file") && e.0.contains("Transaction rolled back by client"), "{host}: {}", e.0);
+            println!("[{host}] missing file: {}", e.message());
+            assert!(e.message().contains("No such file") && e.message().contains("Transaction rolled back by client"), "{host}: {}", e.message());
             assert!(!c.closed, "{host}: the session stays open");
             assert_eq!(first_value(c.query("SELECT 7")), "7", "{host}: the same session runs on");
             assert_eq!(count(&mut c), "0", "{host}: no row stored");
@@ -4234,8 +4252,8 @@ mod tests {
             o2.local_data_dir = Some(root.to_string_lossy().into_owned());
             let mut c2 = Connection::connect(&o2).unwrap();
             let e = c2.query(&load(&good)).unwrap_err();
-            println!("[{host}] refused: {}", e.0);
-            assert!(e.0.contains("outside") && e.0.contains("Transaction rolled back by client"), "{host}: {}", e.0);
+            println!("[{host}] refused: {}", e.message());
+            assert!(e.message().contains("outside") && e.message().contains("Transaction rolled back by client"), "{host}: {}", e.message());
             assert!(!c2.closed, "{host}");
             assert_eq!(first_value(c2.query("SELECT 8")), "8", "{host}: usable after the refusal");
 
@@ -4321,12 +4339,12 @@ mod tests {
             let t = std::time::Instant::now();
             let opts = ConnectOpts::new(host, "SW273_NO_SUCH_DB", &env("SMARTWIRE_TEST_USER"), &env("SMARTWIRE_TEST_PASSWORD"));
             let e = Connection::connect(&opts).err().expect("a wrong database must be refused");
-            println!("[{host}] wrong database: {}", e.0);
-            assert_eq!(e.0, "authentication failed: FATAL 1:  Database \"SW273_NO_SUCH_DB\" does not exist.", "{host}");
+            println!("[{host}] wrong database: {}", e.message());
+            assert_eq!(e.message(), "authentication failed: FATAL 1:  Database \"SW273_NO_SUCH_DB\" does not exist.", "{host}");
             let opts = ConnectOpts::new(host, "SWTEST", &env("SMARTWIRE_TEST_USER"), "not-the-password");
             let e = Connection::connect(&opts).err().expect("a wrong password must be refused");
-            println!("[{host}] wrong password: {}", e.0);
-            assert!(e.0.contains("authentication failed: ") && !e.0.ends_with("failed: "), "{host}: {}", e.0);
+            println!("[{host}] wrong password: {}", e.message());
+            assert!(e.message().contains("authentication failed: ") && !e.message().ends_with("failed: "), "{host}: {}", e.message());
             assert!(t.elapsed().as_secs() < 10, "{host}: no deadline wait");
         }
     }
@@ -4364,9 +4382,9 @@ mod tests {
         server.shutdown(std::net::Shutdown::Write).unwrap();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.query("SELECT 1")));
         let err = r.expect("query must not panic").expect_err("query must fail");
-        assert!(err.0.contains(want), "want {want:?} in: {}", err.0);
-        assert!(c.closed, "connection must be closed after: {}", err.0);
-        assert_eq!(c.query("SELECT 1").expect_err("closed").0, "connection closed");
+        assert!(err.message().contains(want), "want {want:?} in: {}", err.message());
+        assert!(c.closed, "connection must be closed after: {}", err.message());
+        assert_eq!(c.query("SELECT 1").expect_err("closed").message(), "connection closed");
         server
     }
 
@@ -4476,7 +4494,7 @@ mod tests {
             server.shutdown(std::net::Shutdown::Write).unwrap();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.query("SELECT 1")));
             let err = r.expect("must not panic").expect_err("the load must fail");
-            assert!(err.0.contains("bad block size"), "{bs}: {}", err.0);
+            assert!(err.message().contains("bad block size"), "{bs}: {}", err.message());
             assert!(c.closed);
             drop(c);
             let mut got = Vec::new();
@@ -4624,7 +4642,7 @@ mod tests {
         input.extend(select_answer("3"));
         let (_server, mut c) = scripted(&input);
         let e = c.query("SELECT 1; SELECT 2").expect_err("two result sets must not read as one");
-        assert!(e.0.contains("query_all"), "{}", e.0);
+        assert!(e.message().contains("query_all"), "{}", e.message());
         assert_eq!(first_value(c.query("SELECT 3")), "3");
     }
 
@@ -4693,7 +4711,7 @@ mod tests {
         input.extend(select_answer("5"));
         let (_server, mut c) = scripted(&input);
         let e = c.query_all("SELECT 1; INSERT ...; SELECT 1/0; SELECT 9").expect_err("must fail");
-        assert!(e.0.contains("Divide by 0"), "{}", e.0);
+        assert!(e.message().contains("Divide by 0"), "{}", e.message());
         let part = c.take_partial_results();
         assert_eq!(part.len(), 2);
         assert_eq!(part[0].rows.as_ref().unwrap().rows[0][0].as_deref(), Some("1"));
@@ -4790,7 +4808,7 @@ mod tests {
         assert!(it.next().unwrap().is_ok());
         assert!(it.next().unwrap().is_ok());
         let e = it.next().unwrap().expect_err("the error must reach the caller");
-        assert_eq!(e.sqlstate(), Some("22012"), "{}", e.0);
+        assert_eq!(e.sqlstate(), Some("22012"), "{}", e.message());
         assert!(it.next().is_none());
         drop(it);
         assert_eq!(first_value(c.query("SELECT 42")), "42");
@@ -4811,7 +4829,7 @@ mod tests {
         let got: Vec<Result<Vec<Option<String>>>> = c.query_iter("SELECT 1; SELECT 2").unwrap().collect();
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(got[0].as_ref().unwrap()[0].as_deref(), Some("1"));
-        assert!(got[1].as_ref().unwrap_err().0.contains("2 result sets"), "{got:?}");
+        assert!(got[1].as_ref().unwrap_err().message().contains("2 result sets"), "{got:?}");
         assert_eq!(first_value(c.query("SELECT 42")), "42");
     }
 
@@ -4860,13 +4878,15 @@ mod tests {
         input.extend(select_answer("1"));
         let (_server, mut c) = scripted(&input);
         let e = c.query("select * from no_such_tab_xyz").expect_err("must fail");
-        assert_eq!(e.sqlstate(), Some("42P01"), "{}", e.0);
-        assert!(e.0.contains("relation does not exist"), "the server text stays: {}", e.0);
+        assert_eq!(e.sqlstate(), Some("42P01"), "{}", e.message());
+        // The text stays exactly as the server sent it: the code is beside it.
+        assert_eq!(e.to_string(), "ERROR:  relation does not exist SWTEST.ADMIN.NO_SUCH_TAB_XYZ");
+        assert_eq!(e.message(), e.to_string());
         let e = c.query("select 1/0").expect_err("must fail");
-        assert_eq!(e.sqlstate(), Some("22012"), "{}", e.0);
+        assert_eq!(e.sqlstate(), Some("22012"), "{}", e.message());
         // A text that no rule matches has no code: never a guessed one.
         let e = c.query("select x").expect_err("must fail");
-        assert_eq!(e.sqlstate(), None, "{}", e.0);
+        assert_eq!(e.sqlstate(), None, "{}", e.message());
         assert_eq!(first_value(c.query("SELECT 1")), "1");
     }
 
@@ -4901,10 +4921,10 @@ mod tests {
         assert!(c.query("SELECT 1/0").is_err());
         for sql in ["SELECT 5", "INSERT INTO t VALUES (2)", " /* c */ select 7"] {
             let e = c.query(sql).expect_err("a statement in an aborted transaction must fail");
-            assert!(e.0.starts_with("[25P02]"), "{sql}: {}", e.0);
+            assert!(e.message().starts_with("[25P02]"), "{sql}: {}", e.message());
         }
         let e = c.execute("COMMIT").expect_err("COMMIT of a failed transaction must fail");
-        assert!(e.0.starts_with("[40000]"), "{}", e.0);
+        assert!(e.message().starts_with("[40000]"), "{}", e.message());
         assert_eq!(first_value(c.query("SELECT 6")), "6", "the rollback ended the failed state");
         assert_eq!(sent_queries(server, c),
                    ["BEGIN", "INSERT INTO t VALUES (1)", "SELECT 1/0", "ROLLBACK", "SELECT 6"]);
@@ -4921,7 +4941,7 @@ mod tests {
         let (_server, mut c) = scripted(&input);
         c.execute("BEGIN").unwrap();
         let e = c.query("SELECT 5").expect_err("*ABORT STATE* must not read as success");
-        assert!(e.0.starts_with("[25P02]"), "{}", e.0);
+        assert!(e.message().starts_with("[25P02]"), "{}", e.message());
         c.execute("ROLLBACK").expect("ROLLBACK is allowed in a failed transaction");
         assert_eq!(first_value(c.query("SELECT 1")), "1");
     }
@@ -4934,7 +4954,7 @@ mod tests {
         input.extend(failed_answer("ERROR:  bad"));
         let (server, mut c) = scripted(&input);
         assert!(c.query("BEGIN; SELECT bad").is_err());
-        assert!(c.query("SELECT 1").unwrap_err().0.starts_with("[25P02]"));
+        assert!(c.query("SELECT 1").unwrap_err().message().starts_with("[25P02]"));
         assert_eq!(sent_queries(server, c), ["BEGIN; SELECT bad"]);
     }
 
@@ -5070,7 +5090,7 @@ mod tests {
         let d = contained(&mut c);
         c.begin().unwrap();
         let e = c.execute("CREATE EXTERNAL TABLE '/etc/swr158_out.dat' ...").expect_err("refused");
-        assert!(e.0.contains("refused"), "{}", e.0);
+        assert!(e.message().contains("refused"), "{}", e.message());
         assert!(!c.transaction_failed());
         c.commit().expect("the server statement succeeded, the transaction commits");
         let _ = std::fs::remove_dir_all(d);
@@ -5091,7 +5111,7 @@ mod tests {
         let d = contained(&mut c);
         c.begin().unwrap();
         let e = c.execute("CREATE EXTERNAL TABLE ...").expect_err("must fail");
-        assert!(e.0.contains("unload failed"), "{}", e.0);
+        assert!(e.message().contains("unload failed"), "{}", e.message());
         assert!(c.transaction_failed());
         c.rollback().expect("ROLLBACK must not get the old refusal");
         assert_eq!(first_value(c.query("SELECT 1")), "1");
@@ -5106,7 +5126,7 @@ mod tests {
         input.extend(two_selects());
         let (_server, mut c) = scripted(&input);
         let e = c.query("INSERT ...; SELECT 1; SELECT 2").expect_err("two sets");
-        assert!(e.0.contains("executed"), "{}", e.0);
+        assert!(e.message().contains("executed"), "{}", e.message());
         let r = c.take_partial_results();
         assert_eq!(r.len(), 3);
         assert_eq!(r[0].update_count, 1);
@@ -5131,10 +5151,10 @@ mod tests {
             let (_server, mut c) = scripted(&input);
             c.begin().unwrap();
             let e = c.query("SELECT 1").expect_err(want);
-            assert!(e.0.contains(want), "want {want:?}: {}", e.0);
+            assert!(e.message().contains(want), "want {want:?}: {}", e.message());
             assert!(c.closed, "{want}: the connection must close");
             assert!(!c.in_transaction() && !c.transaction_failed(), "{want}: tx state cleared");
-            assert_eq!(c.query("SELECT 1").unwrap_err().0, "connection closed", "{want}");
+            assert_eq!(c.query("SELECT 1").unwrap_err().message(), "connection closed", "{want}");
         }
     }
 
@@ -5147,7 +5167,7 @@ mod tests {
         }
         assert!(c.closed);
         assert!(!c.in_transaction());
-        assert_eq!(c.query("SELECT 1").unwrap_err().0, "connection closed");
+        assert_eq!(c.query("SELECT 1").unwrap_err().message(), "connection closed");
     }
 
     /// Guard drop in a failed transaction sends ROLLBACK.
@@ -5175,8 +5195,8 @@ mod tests {
         let (server, mut c) = scripted(&input);
         c.begin().unwrap();
         let e = c.commit().unwrap_err();
-        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.0);
-        assert!(e.0.contains("commit refused"), "{}", e.0);
+        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.message());
+        assert!(e.message().contains("commit refused"), "{}", e.message());
         assert!(!c.in_transaction() && !c.transaction_failed());
         assert_eq!(sent_queries(server, c), ["BEGIN", "COMMIT", "ROLLBACK"]);
     }
@@ -5192,9 +5212,9 @@ mod tests {
             let (server, mut c) = scripted(&answer(&["BEGIN"]));   // then EOF
             c.begin().unwrap();
             let e = if api { c.commit().unwrap_err() } else { c.execute("commit work").unwrap_err() };
-            assert_eq!(e.sqlstate(), Some("08007"), "api={api}: {}", e.0);
-            assert!(e.0.contains("commit outcome unknown"), "api={api}: {}", e.0);
-            assert!(!e.0.contains("rolled back"), "api={api}: {}", e.0);
+            assert_eq!(e.sqlstate(), Some("08007"), "api={api}: {}", e.message());
+            assert!(e.message().contains("commit outcome unknown"), "api={api}: {}", e.message());
+            assert!(!e.message().contains("rolled back"), "api={api}: {}", e.message());
             assert!(c.closed && !c.in_transaction());
             let want = if api { "COMMIT" } else { "commit work" };
             assert_eq!(sent_queries(server, c), ["BEGIN", want], "api={api}: no ROLLBACK on a dead socket");
@@ -5219,8 +5239,8 @@ mod tests {
         let (_server, mut c) = scripted(&input);
         c.begin().unwrap();
         let e = c.query_all("COMMIT; INSERT INTO t VALUES (1)").unwrap_err();
-        assert_eq!(e.sqlstate(), Some("08006"), "{}", e.0);
-        assert!(e.0.contains("committed"), "{}", e.0);
+        assert_eq!(e.sqlstate(), Some("08006"), "{}", e.message());
+        assert!(e.message().contains("committed"), "{}", e.message());
     }
 
     /// (#247) The server answers COMMIT with the tag ROLLBACK: 40000
@@ -5235,8 +5255,8 @@ mod tests {
             let (server, mut c) = scripted(&input);
             c.begin().unwrap();
             let e = match sql { None => c.commit().unwrap_err(), Some(s) => c.execute(s).unwrap_err() };
-            assert_eq!(e.sqlstate(), Some("40000"), "{sql:?}: {}", e.0);
-            assert!(e.0.contains("rolled back, not committed"), "{sql:?}: {}", e.0);
+            assert_eq!(e.sqlstate(), Some("40000"), "{sql:?}: {}", e.message());
+            assert!(e.message().contains("rolled back, not committed"), "{sql:?}: {}", e.message());
             assert!(!c.in_transaction() && !c.transaction_failed() && !c.closed, "{sql:?}");
             assert_eq!(first_value(c.query("SELECT 7")), "7", "{sql:?}: in step");
             let sent = sent_queries(server, c);
@@ -5275,8 +5295,8 @@ mod tests {
                 let (server, mut c) = scripted(&input);
                 c.begin().unwrap();
                 let e = match sql { None => c.commit().unwrap_err(), Some(s) => c.execute(s).unwrap_err() };
-                assert_eq!(e.sqlstate(), Some("40000"), "{sql:?}: {}", e.0);
-                assert!(e.0.contains("rolled back, not committed") && e.0.contains(n), "{sql:?}: {}", e.0);
+                assert_eq!(e.sqlstate(), Some("40000"), "{sql:?}: {}", e.message());
+                assert!(e.message().contains("rolled back, not committed") && e.message().contains(n), "{sql:?}: {}", e.message());
                 assert!(!c.in_transaction() && !c.transaction_failed() && !c.closed, "{sql:?}");
                 assert_eq!(c.notices(), [n], "{sql:?}: the notice stays readable");
                 assert_eq!(first_value(c.query("SELECT 8")), "8", "{sql:?}: in step");
@@ -5309,8 +5329,8 @@ mod tests {
         let (_server, mut c) = scripted(&input);
         c.begin().unwrap();
         let e = c.query_all("COMMIT; BEGIN; COMMIT").unwrap_err();
-        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.0);
-        assert!(e.0.contains("COMMIT ignored"), "{}", e.0);
+        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.message());
+        assert!(e.message().contains("COMMIT ignored"), "{}", e.message());
         assert_eq!(c.take_partial_results().len(), 3, "every statement ran");
     }
 
@@ -5323,8 +5343,8 @@ mod tests {
         let (_server, mut c) = scripted(&input);
         c.begin().unwrap();
         let e = c.commit().unwrap_err();
-        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.0);
-        assert!(e.0.contains("COMMIT ignored"), "{}", e.0);
+        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.message());
+        assert!(e.message().contains("COMMIT ignored"), "{}", e.message());
     }
 
     // ---- (#247, #282 review of PR #289) -------------------------------------
@@ -5342,8 +5362,8 @@ mod tests {
             let (_server, mut c) = scripted(&input);
             c.begin().unwrap();
             let e = c.query_all("COMMIT; SELECT x").unwrap_err();
-            assert_eq!(e.sqlstate(), Some("40000"), "{what}: {}", e.0);
-            assert!(e.0.contains("rolled back, not committed"), "{what}: {}", e.0);
+            assert_eq!(e.sqlstate(), Some("40000"), "{what}: {}", e.message());
+            assert!(e.message().contains("rolled back, not committed"), "{what}: {}", e.message());
             assert!(c.closed, "{what}");
         }
     }
@@ -5359,8 +5379,8 @@ mod tests {
         let (_server, mut c) = scripted(&input);
         c.begin().unwrap();
         let e = c.query_all("INSERT INTO t VALUES (1); COMMIT").unwrap_err();
-        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.0);
-        assert!(e.0.contains("COMMIT ignored"), "{}", e.0);
+        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.message());
+        assert!(e.message().contains("COMMIT ignored"), "{}", e.message());
     }
 
     /// A connection that closed BEFORE the call sends nothing: a text COMMIT
@@ -5373,9 +5393,9 @@ mod tests {
         assert!(c.query("SELECT 1").is_err());
         assert!(c.closed);
         let e = c.execute("COMMIT").unwrap_err();
-        assert_eq!(e.0, "connection closed");
+        assert_eq!(e.message(), "connection closed");
         let e = c.commit().unwrap_err();
-        assert_eq!(e.0, "connection closed");
+        assert_eq!(e.message(), "connection closed");
     }
 
     /// A "COMMIT ignored" notice of the SECOND statement before a lost link
@@ -5389,7 +5409,7 @@ mod tests {
         let (_server, mut c) = scripted(&input);
         c.begin().unwrap();
         let e = c.query_all("COMMIT; COMMIT").unwrap_err();
-        assert_eq!(e.sqlstate(), Some("08006"), "{}", e.0);
+        assert_eq!(e.sqlstate(), Some("08006"), "{}", e.message());
     }
 
     /// A notice counts only when the tag of ITS statement is COMMIT: an
@@ -5420,7 +5440,7 @@ mod tests {
             input.extend(ready());
             let (_server, mut c) = scripted(&input);
             c.query_all("BEGIN; COMMIT; SELECT 1")
-                .unwrap_or_else(|e| panic!("{what}: the notice is not the COMMIT's: {}", e.0));
+                .unwrap_or_else(|e| panic!("{what}: the notice is not the COMMIT's: {}", e.message()));
         }
     }
 
@@ -5434,7 +5454,7 @@ mod tests {
         let (_server, mut c) = scripted(&input);
         c.begin().unwrap();
         let e = c.commit().unwrap_err();
-        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.0);
+        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.message());
     }
 
     /// A rolled-back COMMIT and an external-table refusal in the same call:
@@ -5451,8 +5471,8 @@ mod tests {
         c.begin().unwrap();
         let e = c.query_all("COMMIT; CREATE EXTERNAL TABLE '/etc/swr247_out.dat' ...").unwrap_err();
         let _ = std::fs::remove_dir_all(d);
-        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.0);
-        assert!(e.0.contains("refused"), "{}", e.0);
+        assert_eq!(e.sqlstate(), Some("40000"), "{}", e.message());
+        assert!(e.message().contains("refused"), "{}", e.message());
     }
 
     /// A bare COMMIT with comments is still one COMMIT statement.
@@ -5494,9 +5514,9 @@ mod tests {
                 assert!(c.transaction_failed(), "{host}");
                 c.tx_failed = false;   // hide the failure: COMMIT goes to the server
                 let e = if api { c.commit().unwrap_err() } else { c.execute("COMMIT").unwrap_err() };
-                println!("[{host}] api={api}: {}", e.0);
-                assert_eq!(e.sqlstate(), Some("40000"), "{host} api={api}: {}", e.0);
-                assert!(e.0.to_ascii_lowercase().contains("commit ignored"), "{host} api={api}: {}", e.0);
+                println!("[{host}] api={api}: {}", e.message());
+                assert_eq!(e.sqlstate(), Some("40000"), "{host} api={api}: {}", e.message());
+                assert!(e.message().to_ascii_lowercase().contains("commit ignored"), "{host} api={api}: {}", e.message());
                 assert!(!c.in_transaction() && !c.closed, "{host} api={api}");
                 let n = other.query(&format!("SELECT COUNT(*) FROM {T}")).unwrap().unwrap();
                 assert_eq!(n.rows[0][0].as_deref(), Some("0"), "{host} api={api}: no row is committed");
@@ -5545,7 +5565,7 @@ mod tests {
         let (_server, mut c) = scripted(&input);
         assert!(c.query("SELECT ''").expect("'I' is no error").is_none());
         assert_eq!(first_value(c.query("SELECT 42")), "42");
-        assert!(c.query("SELECT x").unwrap_err().0.contains("ERROR:  x"));
+        assert!(c.query("SELECT x").unwrap_err().message().contains("ERROR:  x"));
         assert!(!c.closed, "the drain read the 'I' frame");
         assert_eq!(first_value(c.query("SELECT 43")), "43");
     }
@@ -5557,7 +5577,7 @@ mod tests {
         let (server, mut c) = scripted(&select_answer("1"));
         for sql in ["\0", "SELECT 1\0; SELECT 2"] {
             let e = c.query(sql).expect_err("NUL must be refused");
-            assert!(e.0.contains("NUL"), "{sql:?}: {}", e.0);
+            assert!(e.message().contains("NUL"), "{sql:?}: {}", e.message());
         }
         assert_eq!(first_value(c.query("SELECT 1")), "1");
         assert_eq!(sent_queries(server, c), ["SELECT 1"]);
@@ -5594,7 +5614,7 @@ mod tests {
         assert!(c.notices().is_empty(), "begin() refusal");
         c.closed = true;
         c.notices.push("NOTICE:  old".into());
-        assert_eq!(c.query("SELECT 1").unwrap_err().0, "connection closed");
+        assert_eq!(c.query("SELECT 1").unwrap_err().message(), "connection closed");
         assert!(c.notices().is_empty(), "connection closed refusal");
     }
 
@@ -5611,7 +5631,7 @@ mod tests {
         }
         assert!(c.closed, "the drop must close after a failed ROLLBACK");
         assert!(!c.in_transaction());
-        assert_eq!(c.query("SELECT 1").unwrap_err().0, "connection closed");
+        assert_eq!(c.query("SELECT 1").unwrap_err().message(), "connection closed");
     }
 
     // ---- (#134) require_forward_secrecy: nothing after the handshake ----------
@@ -5702,7 +5722,7 @@ mod tests {
         // RSA key exchange + option: refused, and NO application data left the client
         let (r, app) = app_records_after_tls(&rsa, true);
         let e = r.err().expect("must be refused");
-        assert!(e.0.contains("TLSv1.2") && e.0.contains("AES256-SHA256"), "{}", e.0);
+        assert!(e.message().contains("TLSv1.2") && e.message().contains("AES256-SHA256"), "{}", e.message());
         assert_eq!(app, 0, "no authentication message may be sent");
         // control: without the option the client goes on and sends USER
         let (_r, app) = app_records_after_tls(&rsa, false);
@@ -5781,8 +5801,8 @@ mod tests {
         });
         c.set_query_timeout(Some(std::time::Duration::from_millis(300)));
         let e = c.query("CALL SWR_SPIN()").expect_err("the timeout must fail the query");
-        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.0);
-        assert!(e.0.contains("Query was cancelled"), "{}", e.0);
+        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.message());
+        assert!(e.message().contains("Query was cancelled"), "{}", e.message());
         assert!(!c.closed, "cancel and drain, never close");
         assert_eq!(first_value(c.query("SELECT 42")), "42");
         let (p1, p2, req) = h.join().unwrap();
@@ -5808,7 +5828,7 @@ mod tests {
         });
         c.set_query_timeout(Some(std::time::Duration::from_millis(300)));
         let e = c.query("CALL SWR_SPIN()").unwrap_err();
-        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.0);
+        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.message());
         assert!(!c.closed && !c.in_transaction());
         assert_eq!(first_value(c.query("SELECT 42")), "42");
         h.join().unwrap();
@@ -5873,8 +5893,8 @@ mod tests {
         let t = std::time::Instant::now();
         let e = c.query("CALL SWR_SPIN()").expect_err("the drain must give up");
         let took = t.elapsed();
-        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.0);
-        assert!(e.0.contains("closed"), "{}", e.0);
+        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.message());
+        assert!(e.message().contains("closed"), "{}", e.message());
         assert!(c.closed, "the drain failed, so the connection closes");
         assert!(took >= std::time::Duration::from_millis(1100) && took < std::time::Duration::from_secs(3),
                 "timeout 0.2 s + drain deadline 1 s, got {took:?}");
@@ -5903,8 +5923,8 @@ mod tests {
         });
         c.set_query_timeout(Some(std::time::Duration::from_millis(300)));
         let e = c.query("BEGIN; CALL SWR_SPIN()").unwrap_err();
-        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.0);
-        assert!(e.0.contains("rolled back"), "{}", e.0);
+        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.message());
+        assert!(e.message().contains("rolled back"), "{}", e.message());
         assert!(!c.in_transaction() && !c.transaction_failed());
         assert_eq!(first_value(c.query("SELECT 42")), "42");
         assert_eq!(h.join().unwrap(), ("ROLLBACK".to_string(), "SELECT 42".to_string()));
@@ -5932,7 +5952,7 @@ mod tests {
             handle.cancel()
         });
         let e = c.query("CALL SWR_SPIN()").unwrap_err();
-        assert!(e.0.contains("Query was cancelled"), "{}", e.0);
+        assert!(e.message().contains("Query was cancelled"), "{}", e.message());
         assert!(!c.closed);
         assert!(canceller.join().unwrap().expect("the cancel request was sent and confirmed"));
         assert_eq!(first_value(c.query("SELECT 42")), "42");
@@ -6025,7 +6045,7 @@ mod tests {
             handle.cancel()
         });
         let e = c.query("BEGIN; CALL SWR_SPIN()").unwrap_err();
-        assert!(e.0.contains("rolled back"), "{}", e.0);
+        assert!(e.message().contains("rolled back"), "{}", e.message());
         assert!(!c.in_transaction());
         assert!(matches!(canceller.join().unwrap(), Ok(true)));
         assert_eq!(h.join().unwrap(), "ROLLBACK");
@@ -6056,7 +6076,7 @@ mod tests {
         let t = std::time::Instant::now();
         let e = c.query("BEGIN; CALL SWR_SPIN()").unwrap_err();
         let took = t.elapsed();
-        assert!(e.0.contains("ROLLBACK of the open transaction failed"), "{}", e.0);
+        assert!(e.message().contains("ROLLBACK of the open transaction failed"), "{}", e.message());
         assert!(took < std::time::Duration::from_millis(2000),
                 "timeout 0.3 s + one drain deadline of 1 s, got {took:?}");
         drop(c);
@@ -6126,9 +6146,9 @@ mod tests {
         });
         c.set_query_timeout(Some(std::time::Duration::from_millis(300)));
         let e = c.query("CALL SWR_SPIN()").expect_err("the call ends with the cancel error");
-        assert!(!c.closed, "a lost cancel must not close the connection mid-query: {}", e.0);
-        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.0);
-        assert!(e.0.contains("Query was cancelled"), "{}", e.0);
+        assert!(!c.closed, "a lost cancel must not close the connection mid-query: {}", e.message());
+        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.message());
+        assert!(e.message().contains("Query was cancelled"), "{}", e.message());
         assert_eq!(first_value(c.query("SELECT 42")), "42");
         let (p2, gap, req1, req2) = h.join().unwrap();
         assert_eq!(p2.as_deref(), Some("SELECT 42"));
@@ -6165,7 +6185,7 @@ mod tests {
         });
         let e = c.query("BEGIN; CALL SWR_SPIN()").unwrap_err();
         assert!(canceller.join().unwrap().is_err(), "the cancel request failed");
-        assert!(!e.0.contains("rolled back"), "{}", e.0);
+        assert!(!e.message().contains("rolled back"), "{}", e.message());
         assert!(c.in_transaction() && c.transaction_failed(), "the caller keeps the failed transaction");
         assert!(!h.join().unwrap(), "no ROLLBACK may be sent for a cancel that was not sent");
     }
@@ -6234,7 +6254,7 @@ mod tests {
             o.security_level = level;
             o.require_forward_secrecy = true;
             let e = Connection::connect(&o).err().expect("cleartext must be refused");
-            assert!(e.0.contains("require_forward_secrecy needs a TLS session"), "{level}: {}", e.0);
+            assert!(e.message().contains("require_forward_secrecy needs a TLS session"), "{level}: {}", e.message());
             let (asked, rest, eof) = h.join().unwrap();
             assert_eq!(asked, 2, "{level}: the option asks for TLS (prefer secured)");
             assert!(rest.is_empty(), "{level}: no login byte may reach the server");
@@ -6256,7 +6276,7 @@ mod tests {
         o.security_level = 1;
         o.require_forward_secrecy = true;
         let e = Connection::connect(&o).err().expect("refused");
-        assert!(e.0.contains("require_forward_secrecy needs a TLS session"), "{}", e.0);
+        assert!(e.message().contains("require_forward_secrecy needs a TLS session"), "{}", e.message());
         assert!(l.accept().is_err(), "no connection was even opened");
     }
 
@@ -6272,8 +6292,8 @@ mod tests {
             o.ssl_verify = verify.into();
             o.ssl_root_cert = root.map(String::from);
             let e = Connection::connect(&o).err().expect("refused");
-            assert!(e.0.contains("needs TLS, but security_level=1"), "{}", e.0);
-            assert!(!e.0.contains("on-path"), "{}", e.0);
+            assert!(e.message().contains("needs TLS, but security_level=1"), "{}", e.message());
+            assert!(!e.message().contains("on-path"), "{}", e.message());
             assert!(l.accept().is_err(), "no connection was even opened");
         }
     }
@@ -6310,8 +6330,8 @@ mod tests {
             let e = rx.recv_timeout(std::time::Duration::from_secs(3))
                 .unwrap_or_else(|_| panic!("{level}: connect did not refuse at once"))
                 .expect("refused");
-            assert!(e.0.contains("security_level") && e.0.contains("0 to 3") && e.0.contains(&level.to_string()),
-                    "{level}: {}", e.0);
+            assert!(e.message().contains("security_level") && e.message().contains("0 to 3") && e.message().contains(&level.to_string()),
+                    "{level}: {}", e.message());
             assert!(l.accept().is_err(), "{level}: no connection was opened");
         }
     }
@@ -6353,18 +6373,18 @@ mod tests {
         const HINT: &str = "ERROR:  Current transaction block is aborted.  Must issue ROLLBACK to continue.";
         for timeout in [false, true] {
             let (e, mut c) = cancelled_with(failed_answer(HINT), timeout, false, "CALL SW234_SPIN()");
-            assert_eq!(e.sqlstate(), Some("57014"), "timeout={timeout}: {}", e.0);
-            assert!(e.0.contains("cancel"), "timeout={timeout}: {}", e.0);
-            assert!(e.0.contains("no transaction is open, so no ROLLBACK is needed"), "timeout={timeout}: {}", e.0);
-            assert!(e.0.contains("Server detail: ERROR:  Current transaction block"), "timeout={timeout}: {}", e.0);
+            assert_eq!(e.sqlstate(), Some("57014"), "timeout={timeout}: {}", e.message());
+            assert!(e.message().contains("cancel"), "timeout={timeout}: {}", e.message());
+            assert!(e.message().contains("no transaction is open, so no ROLLBACK is needed"), "timeout={timeout}: {}", e.message());
+            assert!(e.message().contains("Server detail: ERROR:  Current transaction block"), "timeout={timeout}: {}", e.message());
             assert!(!c.in_transaction() && !c.closed);
             assert_eq!(first_value(c.query("SELECT 42")), "42");
         }
         // The caller's own transaction: the cancel aborted it.
         for timeout in [false, true] {
             let (e, c) = cancelled_with(failed_answer("ERROR:  Query was cancelled."), timeout, true, "CALL SW234_SPIN()");
-            assert_eq!(e.sqlstate(), Some("57014"), "timeout={timeout}: {}", e.0);
-            assert!(e.0.contains("the open transaction is aborted: roll it back"), "timeout={timeout}: {}", e.0);
+            assert_eq!(e.sqlstate(), Some("57014"), "timeout={timeout}: {}", e.message());
+            assert!(e.message().contains("the open transaction is aborted: roll it back"), "timeout={timeout}: {}", e.message());
             assert!(c.in_transaction() && c.transaction_failed());
         }
     }
@@ -6397,7 +6417,7 @@ END_PROC;";
                 let mut o = opts.clone();
                 o.security_level = level;
                 let e = Connection::connect(&o).err().expect("refused");
-                assert!(e.0.contains("0 to 3"), "{host} {level}: {}", e.0);
+                assert!(e.message().contains("0 to 3"), "{host} {level}: {}", e.message());
             }
             let mut c = Connection::connect(&opts).unwrap();
             c.execute(PROC).unwrap();
@@ -6417,9 +6437,9 @@ END_PROC;";
                 }
                 let e = c.query(&format!("CALL SW247_SPIN({n})")).unwrap_err();
                 c.set_query_timeout(None);
-                println!("[{host}] timeout={timeout}: {}", e.0);
-                assert_eq!(e.sqlstate(), Some("57014"), "{host} timeout={timeout}: {}", e.0);
-                assert!(e.0.contains("cancel") && e.0.contains("no transaction is open"), "{host}: {}", e.0);
+                println!("[{host}] timeout={timeout}: {}", e.message());
+                assert_eq!(e.sqlstate(), Some("57014"), "{host} timeout={timeout}: {}", e.message());
+                assert!(e.message().contains("cancel") && e.message().contains("no transaction is open"), "{host}: {}", e.message());
                 assert!(!c.in_transaction() && !c.closed, "{host}");
                 assert_eq!(first_value(c.query("SELECT 42")), "42", "{host}: usable");
             }
@@ -6448,7 +6468,7 @@ END_PROC;";
         let (server, mut c) = scripted(&input);
         for sql in ["", "   ", "\n\t "] {
             let e = c.query(sql).expect_err("empty SQL must be refused");
-            assert!(e.0.contains("empty"), "{sql:?}: {}", e.0);
+            assert!(e.message().contains("empty"), "{sql:?}: {}", e.message());
             assert!(c.execute(sql).is_err(), "{sql:?}: execute");
         }
         assert_eq!(first_value(c.query("SELECT 42")), "42");

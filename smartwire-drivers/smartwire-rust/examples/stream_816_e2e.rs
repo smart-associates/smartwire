@@ -37,7 +37,7 @@ fn main() {
             "drop" => Ok(()),
             m => { println!("unknown mode {m}"); std::process::exit(2) }
         };
-        if let Err(e) = r { ck.bad("run", &e.0); }
+        if let Err(e) = r { ck.bad("run", &e.message()); }
         if let Ok(mut c) = Connection::connect(&opts) {
             let _ = c.execute("DROP TABLE T816R_SMALL IF EXISTS");
             if mode == "drop" { let _ = c.execute("DROP TABLE T816R_BIG IF EXISTS"); let _ = c.execute("DROP TABLE T816R_TEN IF EXISTS"); }
@@ -94,11 +94,11 @@ fn small(opts: &ConnectOpts, ck: &mut Checks) -> Result<()> {
 
     // (#817) SQLSTATE of a server error.
     match c.query("SELECT * FROM T816R_NO_SUCH_TABLE") {
-        Err(e) => ck.check("missing table: 42P01", e.sqlstate() == Some("42P01"), || e.0.clone()),
+        Err(e) => ck.check("missing table: 42P01", e.sqlstate() == Some("42P01"), || e.message().to_string().clone()),
         Ok(r) => ck.bad("missing table", &format!("no error: {r:?}")),
     }
     match c.query_iter("SELECT * FROM T816R_NO_SUCH_TABLE") {
-        Err(e) => ck.check("query_iter, missing table: 42P01", e.sqlstate() == Some("42P01"), || e.0.clone()),
+        Err(e) => ck.check("query_iter, missing table: 42P01", e.sqlstate() == Some("42P01"), || e.message().to_string().clone()),
         Ok(_) => ck.bad("query_iter, missing table", "no error"),
     }
     c.execute("DROP TABLE T816R_SMALL")?;

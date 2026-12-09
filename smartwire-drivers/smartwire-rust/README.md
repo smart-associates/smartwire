@@ -131,13 +131,19 @@ rows.finish()?;                   // or drop(rows)
 
 ## SQLSTATE of an error (#817)
 
-`Error::sqlstate()` gives the SQLSTATE. NPS sends no SQLSTATE, so the driver
-maps the server text with the rows of `src/error-rules.json`. That file is the
-same table as the sync Python driver (#337), and a test fails when the two
-differ. For example, "relation does not exist" gives `42P01` and "Divide by 0"
-gives `22012`. A text that no row matches gives `None`. The error text starts
-with the code in brackets, for example `[42P01] ERROR:  relation does not
-exist ...`.
+`Error::sqlstate()` gives the SQLSTATE, and `Error::message()` gives the text.
+NPS sends no SQLSTATE, so the driver maps the server text with the rows of
+`src/error-rules.json`. That file is the same table as the sync Python driver
+(#337), and a test fails when the two differ. For example, "relation does not
+exist" gives `42P01` and "Divide by 0" gives `22012`. A text that no row
+matches gives `None`. The text stays exactly as the server sent it: the code
+is not added to it. Driver codes (for example `[25P02] ...`) stay in the text,
+as before.
+
+**Breaking change in 0.2.9:** `Error` was the tuple struct `Error(pub String)`.
+It is now a struct with private fields. Replace `Error(text)` with
+`Error::new(text)`, and `e.0` with `e.message()` (or `e.to_string()`).
+`Display` prints the same text as before.
 
 ## BOOLEAN with no FROM (#670)
 

@@ -236,7 +236,7 @@ fn load() -> Result<&'static GssApi> {
             )),
         })
     });
-    loaded.as_ref().map_err(|e| Error(e.clone()))
+    loaded.as_ref().map_err(|e| Error::new(e.clone()))
 }
 
 /// Collect one GSSAPI status chain into a string (the mech-specific chain
@@ -289,18 +289,18 @@ fn gss_fail(gssapi: &GssApi, what: &str, major: OmUint32, minor: OmUint32) -> Er
         || gtext.contains("No credentials")
         || mtext.contains("not found in cache")
     {
-        Error(format!("no Kerberos ticket — run kinit and retry ({what}: {mtext})"))
+        Error::new(format!("no Kerberos ticket — run kinit and retry ({what}: {mtext})"))
     } else if mtext.contains("expired") || gtext.contains("expired") {
-        Error(format!("Kerberos ticket expired — run kinit and retry ({what}: {mtext})"))
+        Error::new(format!("Kerberos ticket expired — run kinit and retry ({what}: {mtext})"))
     } else if mtext.contains("Server not found") {
-        Error(format!(
+        Error::new(format!(
             "Kerberos: SPN netezza/<host> is not in the KDC — the host must be the \
              appliance FQDN exactly as it appears in the appliance's own keytab ({what}: {mtext})"
         ))
     } else if mtext.contains("Clock skew") {
-        Error(format!("Kerberos: clock skew between this host and the KDC is too great ({what}: {mtext})"))
+        Error::new(format!("Kerberos: clock skew between this host and the KDC is too great ({what}: {mtext})"))
     } else {
-        Error(format!("Kerberos {what} failed: {gtext} / {mtext}"))
+        Error::new(format!("Kerberos {what} failed: {gtext} / {mtext}"))
     }
 }
 
@@ -438,14 +438,14 @@ const WINDOWS_UNSUPPORTED: &str =
 #[cfg(windows)]
 impl GssContext {
     pub fn begin(_host: &str) -> Result<Self> {
-        Err(Error(WINDOWS_UNSUPPORTED.to_string()))
+        Err(Error::new(WINDOWS_UNSUPPORTED.to_string()))
     }
 
     /// Unreachable in practice — `begin` always fails first — but present so the
     /// Windows build type-checks against the same call sites as the Unix one,
     /// which is what stops the two drifting apart unnoticed.
     pub fn step(&mut self, _input: &[u8]) -> Result<(Vec<u8>, bool)> {
-        Err(Error(WINDOWS_UNSUPPORTED.to_string()))
+        Err(Error::new(WINDOWS_UNSUPPORTED.to_string()))
     }
 
     pub fn mutual_authenticated(&self, _complete: bool) -> bool { false }
@@ -489,25 +489,25 @@ fn asn1_len(b: &[u8], pos: &mut usize) -> Option<usize> {
 pub fn strip_gss_wrapper(tok: &[u8]) -> Result<&[u8]> {
     let mut p = 1usize;
     if tok.len() < 2 || tok[0] != 0x60 {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "Kerberos: GSS token starts with 0x{:02x}, expected 0x60 (InitialContextToken)",
             tok.first().copied().unwrap_or(0)
         )));
     }
     if asn1_len(tok, &mut p).is_none() {
-        return Err(Error("Kerberos: bad GSS token length".into()));
+        return Err(Error::new("Kerberos: bad GSS token length"));
     }
     if p >= tok.len() || tok[p] != 0x06 {
-        return Err(Error("Kerberos: GSS token has no mech OID".into()));
+        return Err(Error::new("Kerberos: GSS token has no mech OID"));
     }
     p += 1;
     let oidlen = match asn1_len(tok, &mut p) {
         Some(n) if p + n + 2 <= tok.len() => n,
-        _ => return Err(Error("Kerberos: truncated GSS token".into())),
+        _ => return Err(Error::new("Kerberos: truncated GSS token")),
     };
     p += oidlen + 2; // mech OID, then the 2-byte token id
     if tok[p] != 0x6e {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "Kerberos: stripped token starts with 0x{:02x}, not the AP-REQ tag 0x6e — \
              the GSS wrapper parse is wrong",
             tok[p]
@@ -563,7 +563,7 @@ mod tests {
     #[test]
     fn strip_gss_wrapper_rejects_bad_tag() {
         let err = strip_gss_wrapper(&[0x30, 0x00]).unwrap_err();
-        assert!(err.0.contains("expected 0x60"));
+        assert!(err.message().contains("expected 0x60"));
     }
 
     #[test]
