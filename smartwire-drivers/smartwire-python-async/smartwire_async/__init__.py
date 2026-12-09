@@ -729,8 +729,14 @@ class Connection:
 
     async def _send(self, payload: bytes) -> None:
         # wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes
-        self._w.write(struct.pack(">i", len(payload) + 4) + payload)
-        await self._w.drain()
+        try:
+            self._w.write(struct.pack(">i", len(payload) + 4) + payload)
+            await self._w.drain()
+        except ConnectionError as e:
+            # #744: the server or the network reset the link before or during
+            # the send. Same handling as a reset during a read.
+            self._abandon(peer_closed=True)
+            raise SmartWireError(f"connection lost while sending: {e}") from e
 
     async def _read_n(self, n: int) -> bytes:
         try:
@@ -740,6 +746,13 @@ class Connection:
             # cause, so the log does not blame the client for the close.
             self._abandon(peer_closed=True)    # #156: the server is gone; fail later calls at once
             raise SmartWireError("connection closed mid-message") from e
+        except ConnectionError as e:
+            # #744: a TCP reset (an appliance restart, a firewall) is also a
+            # close by the server or the network, not by the client. Raise
+            # the driver's error class, so that the caller's SmartWireError
+            # handler catches it, and log the real cause.
+            self._abandon(peer_closed=True)
+            raise SmartWireError(f"connection lost mid-message: {e}") from e
 
     async def _read_byte(self) -> int:
         return (await self._read_n(1))[0]
