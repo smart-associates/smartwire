@@ -125,6 +125,10 @@ build/nchar_pad_376_test: test/nchar_pad_376_test.c src/smartwire.c include/smar
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/nchar_pad_376_test.c $(LDLIBS)
 
+build/datetime_493_test: test/datetime_493_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/datetime_493_test.c $(LDLIBS)
+
 build/extab_error_292_test: test/extab_error_292_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/extab_error_292_test.c $(LDLIBS) -lpthread
@@ -259,7 +263,7 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
        build/ext_abandon_287_test build/auth_error_273_test \
        build/read_until_tls_307_test build/poll_error_307_test build/float_roundtrip_308_test \
        build/extab_error_292_test build/keepalive_257_test build/nchar_pad_376_test \
-       build/unload_datestyle_466_test
+       build/datetime_493_test build/unload_datestyle_466_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
@@ -271,7 +275,8 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
 	./build/read_until_tls_307_test && ./build/poll_error_307_test && \
 	./build/float_roundtrip_308_test && \
 	./build/extab_error_292_test && ./build/keepalive_257_test && \
-	./build/nchar_pad_376_test && ./build/unload_datestyle_466_test
+	./build/nchar_pad_376_test && ./build/datetime_493_test && \
+	./build/unload_datestyle_466_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.
