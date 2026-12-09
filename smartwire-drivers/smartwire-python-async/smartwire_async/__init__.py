@@ -2490,6 +2490,39 @@ def _forward_secret(protocol: str, cipher: str) -> bool:
     return c.startswith(("ECDHE-", "DHE-", "EDH-"))
 
 
+def _check_tls_options(ssl_verify, ssl_root_cert):
+    """#751: check ssl_verify and ssl_root_cert before any network I/O and
+    return them normalised as (mode, root_cert).
+
+    Before, an empty value read as "not set": ssl_root_cert="" or
+    ssl_verify="" (a config file with an unset variable) gave a TLS session
+    with NO certificate check, and the caller did not know. A bool raised a
+    raw AttributeError. A wrong value must fail, never weaken the check, so
+    only None means "not set"."""
+    if ssl_verify is None:
+        mode = "none"
+    elif isinstance(ssl_verify, str) and ssl_verify.strip().lower() in ("none", "ca", "full"):
+        mode = ssl_verify.strip().lower()
+    else:
+        raise SmartWireError(
+            f'ssl_verify must be "none", "ca" or "full" (got {ssl_verify!r}); no connection'
+            ' was opened. Use "ca" with ssl_root_cert for a self-signed appliance'
+            ' certificate.')
+    root = ssl_root_cert
+    if root is not None:
+        if isinstance(root, _os.PathLike):
+            root = _os.fspath(root)
+        if not isinstance(root, str) or not root.strip():
+            raise SmartWireError(
+                f"ssl_root_cert must be the path of a PEM file, or None for no certificate"
+                f" (got {ssl_root_cert!r}); no connection was opened")
+        # Naming a certificate to trust and then not verifying against it is
+        # never what anyone means, so a root cert on its own implies "ca".
+        if mode == "none":
+            mode = "ca"
+    return mode, root
+
+
 def _build_ssl_context(ssl_verify, ssl_root_cert):
     """Build the client SSL context for the requested verification mode."""
     mode = (ssl_verify or "none").strip().lower()
@@ -2730,6 +2763,9 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     # #450: a truth test made any non-empty string ("no", "off") turn
     # keepalive ON. Accept a bool or true/false/1/0/yes/no/on/off only.
     tcp_keepalive = _keepalive_flag(tcp_keepalive)
+    # #751: an empty or a non-text TLS option must fail here, never turn
+    # the certificate check off.
+    ssl_verify, ssl_root_cert = _check_tls_options(ssl_verify, ssl_root_cert)
     keepalive_tuning = _check_keepalive_options(
         (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
     if require_forward_secrecy and security_level == 1:
