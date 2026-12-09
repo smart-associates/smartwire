@@ -169,6 +169,129 @@ pub struct TlsInfo {
     pub forward_secret: bool,
 }
 
+/// (#816) The state of one call between `run_begin` and `run_end`.
+struct RunCall {
+    was_closed: bool,
+    call: u64,
+    timer: Option<std::rc::Rc<std::cell::RefCell<cancel::TimerState>>>,
+}
+
+/// (#816) The read state of one answer, kept between messages so that a
+/// row iterator can stop after each row and go on later.
+struct ReadState {
+    /// The result set of the statement being read ('T' seen, 'C' not yet).
+    rows: Option<Rows>,
+    dml_total: Option<i64>,
+    unload_file: Option<std::fs::File>,
+    answers_commit: bool,
+    last_tag_commit: bool,
+    /// Give the rows of the first result set to the caller, one at a time.
+    stream: bool,
+    /// Drop the rows (the drain after the caller stopped early).
+    discard: bool,
+    /// The count of result sets ('T' messages) so far.
+    sets: usize,
+}
+
+impl ReadState {
+    /// In stream mode only the first result set goes to the caller. The
+    /// rows of a later set, and all rows of a drain, are dropped and not
+    /// kept, so memory stays flat.
+    fn yield_row(&self, row: Vec<Option<String>>) -> Step {
+        if self.sets == 1 && !self.discard { Step::Row(row) } else { Step::More }
+    }
+}
+
+/// (#816) What one message of the answer gave.
+enum Step { More, Header, Row(Vec<Option<String>>), Done }
+
+/// (#816) The rows of one query, read from the socket as the caller
+/// iterates; see [`Connection::query_iter`]. Each item is one row, `None`
+/// for SQL NULL, in the same text form as [`Rows::rows`].
+pub struct QueryIter<'a> {
+    conn: &'a mut Connection,
+    sql: String,
+    call: Option<RunCall>,
+    st: Option<ReadState>,
+    columns: Vec<Column>,
+    done: bool,
+}
+
+impl QueryIter<'_> {
+    /// The columns of the result set; empty for a statement with no rows.
+    pub fn columns(&self) -> &[Column] { &self.columns }
+
+    /// A handle that cancels this query, also from another thread; see
+    /// [`CancelHandle`]. Cancel, then drop the iterator, to stop a long
+    /// answer without a read of all its rows.
+    pub fn cancel_handle(&self) -> Option<CancelHandle> { self.conn.cancel_handle() }
+
+    /// Read the rest of the answer, drop its rows, and give the outcome:
+    /// the error of the statement, if the rest had one. A drop does the
+    /// same work but cannot report the outcome.
+    pub fn finish(mut self) -> Result<()> {
+        let mut last = Ok(());
+        while let Some(item) = self.next_inner(true) {
+            if let Err(e) = item { last = Err(e); }
+        }
+        last
+    }
+
+    /// The end of the call: tags, transaction state, timer, and the check
+    /// for a second result set. Runs once.
+    fn complete(&mut self, r: Result<()>) -> Result<()> {
+        self.done = true;
+        let Some(call) = self.call.take() else { return r; };
+        let sets = self.st.as_ref().map_or(0, |s| s.sets);
+        let r = self.conn.finish_answer(r);
+        let r = self.conn.run_end(call, &self.sql, r);
+        self.st = None;
+        match r {
+            Ok(results) if sets > 1 => {
+                self.conn.results = results;
+                Err(Error(format!(
+                    "query_iter: the SQL returned {sets} result sets and query_iter() streams one; all \
+                     its statements were executed (their changes took effect as usual). Read the \
+                     other results with take_partial_results() (without their rows), and use \
+                     query_all() for such SQL")))
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn next_inner(&mut self, discard: bool) -> Option<Result<Vec<Option<String>>>> {
+        if self.done { return None; }
+        loop {
+            let st = self.st.as_mut()?;
+            st.discard |= discard;
+            match self.conn.read_step(st) {
+                Ok(Step::Row(row)) => return Some(Ok(row)),
+                Ok(Step::More) | Ok(Step::Header) => {}
+                Ok(Step::Done) => return self.complete(Ok(())).err().map(Err),
+                Err(e) => return self.complete(Err(e)).err().map(Err),
+            }
+        }
+    }
+}
+
+impl Iterator for QueryIter<'_> {
+    type Item = Result<Vec<Option<String>>>;
+    fn next(&mut self) -> Option<Self::Item> { self.next_inner(false) }
+}
+
+impl std::iter::FusedIterator for QueryIter<'_> {}
+
+impl Drop for QueryIter<'_> {
+    /// (#188, #816) Read the answer to its end. Never close the socket in
+    /// the middle of an answer: NPS 7.2 restarts. A failed drain leaves the
+    /// state that `query` leaves: a lost stream closes the connection, and
+    /// a server error in an open transaction marks it failed.
+    fn drop(&mut self) {
+        while self.next_inner(true).is_some() {}
+    }
+}
+
 /// (#158) The result of ONE statement of the SQL text that
 /// [`Connection::query_all`] ran, in statement order.
 #[derive(Debug, Default)]
@@ -1397,6 +1520,84 @@ impl Connection {
         self.run(sql)
     }
 
+    /// (#816) Run a query and read its rows from the socket one at a time,
+    /// as the caller iterates. Memory stays flat for any count of rows:
+    /// the driver keeps no row after it gave it to the caller. Use
+    /// [`Connection::query`] to get the whole result at once.
+    ///
+    /// The returned [`QueryIter`] borrows the connection mutably, so the
+    /// compiler refuses a second statement on the connection while the
+    /// iterator lives. The column list is known before the first row:
+    /// [`QueryIter::columns`]. A server error ends the iteration with an
+    /// `Err` item; then the iterator gives `None`.
+    ///
+    /// A drop before the last row reads the rest of the answer and drops it.
+    /// The driver never closes the socket in the middle of an answer: on
+    /// NPS 7.2 that restarts the system (#188). To stop a long answer fast,
+    /// cancel it with [`QueryIter::cancel_handle`] before the drop. Use
+    /// [`QueryIter::finish`] to see the outcome of the rest of the answer.
+    ///
+    /// The iterator streams ONE result set. When the SQL text gives two or
+    /// more, the last item is an error after the rows of the first set, as
+    /// with `query`; all statements ran. The query timeout
+    /// ([`Connection::set_query_timeout`]) covers the whole iteration, from
+    /// this call to the last row.
+    ///
+    /// ```no_run
+    /// # use smartwire_rs::{Connection, ConnectOpts};
+    /// # let mut conn = Connection::connect(&ConnectOpts::new("h", "d", "u", "p")).unwrap();
+    /// let mut rows = conn.query_iter("SELECT id FROM big_table").unwrap();
+    /// for row in rows.by_ref().take(10) {
+    ///     println!("{:?}", row.unwrap()[0]);
+    /// }
+    /// rows.finish().unwrap(); // or drop(rows): both read the rest
+    /// ```
+    ///
+    /// A second statement while the iterator lives does not compile:
+    ///
+    /// ```compile_fail,E0499
+    /// # use smartwire_rs::{Connection, ConnectOpts};
+    /// # let mut conn = Connection::connect(&ConnectOpts::new("h", "d", "u", "p")).unwrap();
+    /// let mut rows = conn.query_iter("SELECT 1").unwrap();
+    /// conn.query("SELECT 2").unwrap();
+    /// rows.next();
+    /// ```
+    pub fn query_iter(&mut self, sql: &str) -> Result<QueryIter<'_>> {
+        refuse_set_datestyle(sql)?;
+        let call = self.run_begin(sql)?;
+        let sql_owned = sql.to_string();
+        let st = match self.precheck(sql) {
+            Ok(()) => {
+                self.reached_ready = false;
+                self.send_query(sql, true)
+            }
+            Err(e) => {
+                // Nothing was sent: end the call without a stream check.
+                return Err(self.run_end(call, sql, Err(e)).err()
+                    .unwrap_or_else(|| Error("query_iter: the refused call gave no error".into())));
+            }
+        };
+        let mut it = QueryIter { conn: self, sql: sql_owned, call: Some(call), st: None,
+                                 columns: Vec::new(), done: false };
+        match st {
+            Ok(st) => it.st = Some(st),
+            Err(e) => return Err(it.complete(Err(e)).unwrap_err()),
+        }
+        // Read up to the column list (or the end of an answer with no rows).
+        loop {
+            let st = it.st.as_mut().expect("set above");
+            match it.conn.read_step(st) {
+                Ok(Step::Header) => {
+                    it.columns = st.rows.as_ref().map(|r| r.columns.clone()).unwrap_or_default();
+                    return Ok(it);
+                }
+                Ok(Step::More) | Ok(Step::Row(_)) => {}
+                Ok(Step::Done) => { it.complete(Ok(()))?; return Ok(it); }
+                Err(e) => return Err(it.complete(Err(e)).unwrap_err()),
+            }
+        }
+    }
+
     /// (#158) After [`Connection::query_all`] (or `query`) failed: the
     /// results of the statements that completed before the failure, or every
     /// result when `query` refused SQL with more than one result set. Empty
@@ -1502,6 +1703,15 @@ impl Connection {
 
     /// (#158) Run `sql` and follow the transaction state from its tags.
     fn run(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
+        let call = self.run_begin(sql)?;
+        let result = self.run_untracked(sql);
+        self.run_end(call, sql, result)
+    }
+
+    /// The start of one call: the transaction refusals, then the cancel
+    /// and timeout state. (#816) Split from `run` so that a row iterator
+    /// can hold the call open while the caller reads the rows.
+    fn run_begin(&mut self, sql: &str) -> Result<RunCall> {
         // (#158) Notices belong to one call: clear them before any refusal,
         // or a refused call shows the notices of the call before it.
         self.notices.clear();
@@ -1525,7 +1735,13 @@ impl Connection {
         // A local handle: a close inside the call drops self.timer.
         let timer = self.timer.clone();
         if let Some(t) = &timer { t.borrow_mut().start(self.query_timeout); }
-        let mut result = self.run_untracked(sql);
+        Ok(RunCall { was_closed, call, timer })
+    }
+
+    /// The end of one call: cancel and timeout outcome, transaction state.
+    fn run_end(&mut self, rc: RunCall, sql: &str, mut result: Result<Vec<StatementResult>>)
+        -> Result<Vec<StatementResult>> {
+        let RunCall { was_closed, call, timer } = rc;
         let (timed_out, cancel_sent, cancel_error) = match &timer {
             Some(t) => t.borrow_mut().finish(),
             None => (false, false, None),
@@ -1659,6 +1875,15 @@ impl Connection {
     }
 
     fn run_untracked(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
+        self.precheck(sql)?;
+        self.reached_ready = false;
+        let result = self.query_inner(sql);
+        self.finish_answer(result)
+    }
+
+    /// The client-side refusals of a call. They send nothing, so the
+    /// connection stays as it was.
+    fn precheck(&mut self, sql: &str) -> Result<()> {
         self.results.clear();
         if self.closed { return Err(Error("connection closed".into())); } // (#29)
         // (#158) Refuse empty or blank SQL on the client and send nothing.
@@ -1676,8 +1901,13 @@ impl Connection {
             return Err(Error("SQL contains a NUL byte: the server would ignore the text after it; \
                               nothing was sent".into()));
         }
-        self.reached_ready = false;
-        let result = self.query_inner(sql).map(|()| std::mem::take(&mut self.results));
+        Ok(())
+    }
+
+    /// After the answer was read (or failed): take the results, and close
+    /// the connection when the stream position is unknown.
+    fn finish_answer(&mut self, result: Result<()>) -> Result<Vec<StatementResult>> {
+        let result = result.map(|()| std::mem::take(&mut self.results));
         // (#29, #292) The load could not read its client file. The cause is
         // the local reason. The server answered the 12-byte ERROR frame with
         // its own text ("Transaction rolled back by client") and 'Z', so the
@@ -1788,6 +2018,14 @@ impl Connection {
 
     /// Send `sql` and read every answer up to 'Z' into `self.results`.
     fn query_inner(&mut self, sql: &str) -> Result<()> {
+        let mut st = self.send_query(sql, false)?;
+        loop {
+            if let Step::Done = self.read_step(&mut st)? { return Ok(()); }
+        }
+    }
+
+    /// Send the simple-query message and set up the state of its answer.
+    fn send_query(&mut self, sql: &str, stream: bool) -> Result<ReadState> {
         // ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message.
         let mut msg = Vec::with_capacity(sql.len() + 6);
         msg.push(b'P');
@@ -1796,43 +2034,49 @@ impl Connection {
         msg.push(0);
         self.s.write_all(&msg)?;
         self.s.flush()?;
-
-        // The result set of the statement being read ('T' seen, 'C' not yet).
-        let mut rows: Option<Rows> = None;
         self.last_update_count = -1;
-        // (#635) Owner rule: one call gives ONE row count, the total of its
-        // INSERT, UPDATE and DELETE statements. Before, it was the count of
-        // the last statement, so "insert ...; update ...; select 1" gave
-        // -1 and execute() gave 0. None = the text has no such statement:
-        // then the count of the last statement stays.
-        let mut dml_total: Option<i64> = None;
         self.dbos = None; // descriptor is per-statement
-        let mut unload_file: Option<std::fs::File> = None;
-        // (#247) The first command tag answers a text that starts with
-        // COMMIT. A ROLLBACK tag there means that the server rolled back.
-        let mut answers_commit = first_keyword_is(sql, "COMMIT");
-        // The last command tag of this call was COMMIT (for the check at 'Z').
-        let mut last_tag_commit = false;
         self.commit_answer = None;
         self.commit_ignored = None;
+        Ok(ReadState {
+            rows: None,
+            // (#635) Owner rule: one call gives ONE row count, the total of its
+            // INSERT, UPDATE and DELETE statements. Before, it was the count of
+            // the last statement, so "insert ...; update ...; select 1" gave
+            // -1 and execute() gave 0. None = the text has no such statement:
+            // then the count of the last statement stays.
+            dml_total: None,
+            unload_file: None,
+            // (#247) The first command tag answers a text that starts with
+            // COMMIT. A ROLLBACK tag there means that the server rolled back.
+            answers_commit: first_keyword_is(sql, "COMMIT"),
+            // The last command tag of this call was COMMIT (for the check at 'Z').
+            last_tag_commit: false,
+            stream, discard: false, sets: 0,
+        })
+    }
 
-        loop {
+    /// (#816) Read ONE message of the answer and act on it. In stream mode
+    /// a row of the first result set is returned to the caller and not kept;
+    /// `discard` drops the rows (the drain after an early drop).
+    fn read_step(&mut self, st: &mut ReadState) -> Result<Step> {
+        {
             let r = self.read_byte()?;
             self.read_n(4)?; // 4-byte marker follows every control byte
             match r {
                 b'Z' => { // ReadyForQuery: length (always 0) + empty body
                     self.read_body()?;
                     self.reached_ready = true;
-                    if let Some(t) = dml_total { self.last_update_count = t; }
+                    if let Some(t) = st.dml_total { self.last_update_count = t; }
                     // Rows with no 'C' tag still belong to the caller.
-                    if let Some(rs) = rows.take() {
+                    if let Some(rs) = st.rows.take() {
                         self.results.push(StatementResult { rows: Some(rs), tag: String::new(), update_count: -1 });
                     }
                     // (#282, review of #289) A "COMMIT ignored" notice that
                     // came AFTER the last tag, when that tag was COMMIT: the
                     // check works in either order.
                     if let Some(n) = self.commit_ignored.take() {
-                        if last_tag_commit && self.commit_answer.is_none() {
+                        if st.last_tag_commit && self.commit_answer.is_none() {
                             self.commit_answer = Some(commit_ignored_error(&n));
                         }
                     }
@@ -1845,7 +2089,7 @@ impl Connection {
                             "{c}; the client also refused an external-table path: {r}"))),
                         (Some(c), None) => Err(Error(c)),
                         (None, Some(r)) => Err(Error(r)),
-                        (None, None) => Ok(()),
+                        (None, None) => Ok(Step::Done),
                     };
                 }
                 // EmptyQueryResponse, for SQL that is empty for the server.
@@ -1858,14 +2102,14 @@ impl Connection {
                     self.read_body()?;
                     // (#293) A new statement began without a 'C' tag, so the
                     // COMMIT tag no longer owns a later notice.
-                    last_tag_commit = false;
+                    st.last_tag_commit = false;
                 }
                 b'T' => { // row descriptor: i16 count, per col name/oid/len/mod/fmt
                     let body = self.read_body()?;
                     // (#293) A statement that returns rows starts here. A
                     // "commit ignored" text after this point is its own
                     // notice, not the answer of an earlier COMMIT.
-                    last_tag_commit = false;
+                    st.last_tag_commit = false;
                     let mut p = Cursor::new(&body);
                     let n = p.i16()?;
                     if n < 0 { return Err(malformed(format!("negative column count {n}"))); }
@@ -1880,14 +2124,18 @@ impl Connection {
                     // (#158) Each 'T' starts the result set of a new
                     // statement. Overwriting `rows` dropped the earlier sets
                     // of multi-statement SQL in silence.
-                    if let Some(rs) = rows.take() {
+                    if let Some(rs) = st.rows.take() {
                         self.results.push(StatementResult { rows: Some(rs), tag: String::new(), update_count: -1 });
                     }
-                    rows = Some(Rows { columns: cols, rows: Vec::new() });
+                    st.rows = Some(Rows { columns: cols, rows: Vec::new() });
+                    // (#816) Stream mode: the first 'T' gives the caller the
+                    // column list before the first row.
+                    st.sets += 1;
+                    if st.stream && st.sets == 1 && !st.discard { return Ok(Step::Header); }
                 }
                 b'D' => { // PG-style data row: null bitmap (MSB first) + len-prefixed values
                     let body = self.read_body()?;
-                    let rs = rows.as_mut().ok_or_else(|| Error("'D' before 'T'".into()))?;
+                    let rs = st.rows.as_mut().ok_or_else(|| Error("'D' before 'T'".into()))?;
                     let n = rs.columns.len();
                     let bm_bytes = (n + 7) / 8;
                     let mut p = Cursor::new(&body);
@@ -1913,6 +2161,7 @@ impl Connection {
                         }
                         row.push(Some(text));
                     }
+                    if st.stream { return Ok(st.yield_row(row)); }
                     rs.rows.push(row);
                 }
                 b'X' => { // dbos tuple descriptor (real-table scans)
@@ -1921,9 +2170,11 @@ impl Connection {
                 }
                 b'Y' => { // dbos data tuple
                     let body = self.read_body()?;
-                    let rs = rows.as_mut().ok_or_else(|| Error("'Y' before 'T'".into()))?;
+                    let rs = st.rows.as_mut().ok_or_else(|| Error("'Y' before 'T'".into()))?;
                     let d = self.dbos.as_ref().ok_or_else(|| Error("'Y' before 'X'".into()))?;
-                    rs.rows.push(d.decode_tuple(&body, rs.columns.len())?);
+                    let row = d.decode_tuple(&body, rs.columns.len())?;
+                    if st.stream { return Ok(st.yield_row(row)); }
+                    rs.rows.push(row);
                 }
                 b'C' => { // CommandComplete: tag like "INSERT 0 5" / "UPDATE 3"
                     let body = self.read_body()?;
@@ -1933,11 +2184,11 @@ impl Connection {
                     // BEGIN/COMMIT/ROLLBACK of the call, so an INSERT after
                     // a COMMIT still shows "COMMIT" there (review of #289).
                     let head = tag.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
-                    last_tag_commit = head == "COMMIT";
+                    st.last_tag_commit = head == "COMMIT";
                     // (#247) A COMMIT answered with ROLLBACK did not commit.
                     // Before, the tag only ended the transaction state, so a
                     // text COMMIT and commit() reported success.
-                    if std::mem::take(&mut answers_commit) && head == "ROLLBACK"
+                    if std::mem::take(&mut st.answers_commit) && head == "ROLLBACK"
                         && self.commit_answer.is_none() {
                         self.commit_answer = Some(COMMIT_GOT_ROLLBACK.into());
                     }
@@ -1947,15 +2198,15 @@ impl Connection {
                     // the tag ROLLBACK there. Only the notice of THIS
                     // statement counts: the tag ends its scope.
                     if let Some(n) = self.commit_ignored.take() {
-                        if last_tag_commit && self.commit_answer.is_none() {
+                        if st.last_tag_commit && self.commit_answer.is_none() {
                             self.commit_answer = Some(commit_ignored_error(&n));
                         }
                     }
                     // (#158) The tag ends one statement: keep its result.
                     self.results.push(StatementResult {
-                        rows: rows.take(), tag, update_count: self.last_update_count });
+                        rows: st.rows.take(), tag, update_count: self.last_update_count });
                     if matches!(head.as_str(), "INSERT" | "UPDATE" | "DELETE") {
-                        dml_total = Some(dml_total.unwrap_or(0) + self.last_update_count.max(0));
+                        st.dml_total = Some(st.dml_total.unwrap_or(0) + self.last_update_count.max(0));
                     }
                     self.dbos = None; // the next statement sends its own descriptor
                 }
@@ -2004,9 +2255,9 @@ impl Connection {
                     self.read_body()?;
                 }
                 // ---- external-table data channel (REMOTESOURCE 'odbc') ----
-                b'u' => unload_file = Some(self.ext_unload_init()?),
+                b'u' => st.unload_file = Some(self.ext_unload_init()?),
                 b'U' => {
-                    let f = unload_file.take()
+                    let f = st.unload_file.take()
                         .ok_or_else(|| Error("external table: 'U' before 'u'".into()))?;
                     self.ext_unload_data(f)?;
                 }
@@ -2025,6 +2276,7 @@ impl Connection {
                 other => return Err(Error(format!("unexpected message type 0x{other:02x}"))),
             }
         }
+        Ok(Step::More)
     }
 
     /// Read a length-framed message body ([int32 len][body]).
@@ -4448,6 +4700,151 @@ mod tests {
         assert_eq!(part[1].update_count, 1);
         assert!(c.take_partial_results().is_empty(), "taken once");
         assert_eq!(first_value(c.query("SELECT 5")), "5");
+    }
+
+    // ---- (#816) streaming rows ---------------------------------------------
+
+    fn int_rows(from: usize, to: usize) -> Vec<u8> {
+        let vals: Vec<String> = (from..=to).map(|i| i.to_string()).collect();
+        select_rows(&vals.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    /// The iterator gives the rows in order and the column list before the
+    /// first row. After the end, the connection answers the next query.
+    #[test]
+    fn query_iter_yields_rows_816() {
+        let mut input = one_int_column();
+        input.extend(int_rows(1, 3));
+        input.extend(tag("SELECT"));
+        input.extend(ready());
+        input.extend(select_answer("42"));
+        let (_server, mut c) = scripted(&input);
+        let mut it = c.query_iter("SELECT a FROM t").unwrap();
+        assert_eq!(it.columns().len(), 1);
+        let got: Vec<String> = it.by_ref().map(|r| r.unwrap()[0].clone().unwrap()).collect();
+        assert_eq!(got, ["1", "2", "3"]);
+        assert!(it.next().is_none(), "fused after the end");
+        drop(it);
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+    }
+
+    /// The rows come from the socket as the caller asks for them. The
+    /// server here holds the rest of the answer back until the caller got
+    /// row 1. A driver that read the whole answer first would wait for the
+    /// rest, hit the read timeout, and fail.
+    #[test]
+    fn query_iter_reads_lazily_816() {
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let mut w = server.try_clone().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut first = one_int_column();
+            first.extend(int_rows(1, 1));
+            let _ = w.write_all(&first);
+            rx.recv().unwrap();
+            let mut rest = int_rows(2, 2);
+            rest.extend(tag("SELECT"));
+            rest.extend(ready());
+            let _ = w.write_all(&rest);
+        });
+        let mut c = fake_conn(client);
+        let mut it = c.query_iter("SELECT a FROM t").unwrap();
+        assert_eq!(it.next().unwrap().unwrap()[0].as_deref(), Some("1"));
+        tx.send(()).unwrap();
+        assert_eq!(it.next().unwrap().unwrap()[0].as_deref(), Some("2"));
+        assert!(it.next().is_none());
+        drop(server);
+    }
+
+    /// A drop before the end reads the rest of the answer to 'Z' (#188:
+    /// never close the socket in the middle of an answer). The connection
+    /// stays open and in step.
+    #[test]
+    fn query_iter_early_drop_drains_816() {
+        let mut input = one_int_column();
+        input.extend(int_rows(1, 1000));
+        input.extend(tag("SELECT"));
+        input.extend(ready());
+        input.extend(select_answer("42"));
+        let (_server, mut c) = scripted(&input);
+        {
+            let it = c.query_iter("SELECT a FROM t").unwrap();
+            assert_eq!(it.take(10).count(), 10);
+        }
+        assert!(!c.closed, "the drop must not close the connection");
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+    }
+
+    /// A server error in the middle of the rows ends the iterator with the
+    /// error (with its SQLSTATE), and the connection stays in step.
+    #[test]
+    fn query_iter_error_mid_stream_816() {
+        let mut input = one_int_column();
+        input.extend(int_rows(1, 2));
+        input.extend(error("ERROR:  Divide by 0"));
+        input.extend(ready());
+        input.extend(select_answer("42"));
+        let (_server, mut c) = scripted(&input);
+        let mut it = c.query_iter("SELECT 1/(a-3) FROM t").unwrap();
+        assert!(it.next().unwrap().is_ok());
+        assert!(it.next().unwrap().is_ok());
+        let e = it.next().unwrap().expect_err("the error must reach the caller");
+        assert_eq!(e.sqlstate(), Some("22012"), "{}", e.0);
+        assert!(it.next().is_none());
+        drop(it);
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+    }
+
+    /// The iterator streams ONE result set. SQL with two gives an error
+    /// after the rows of the first, as query() does, and stays in step.
+    #[test]
+    fn query_iter_refuses_second_result_set_816() {
+        let mut input = select_answer("1");
+        input.truncate(input.len() - ready().len());
+        input.extend(one_int_column());
+        input.extend(int_rows(2, 2));
+        input.extend(tag("SELECT"));
+        input.extend(ready());
+        input.extend(select_answer("42"));
+        let (_server, mut c) = scripted(&input);
+        let got: Vec<Result<Vec<Option<String>>>> = c.query_iter("SELECT 1; SELECT 2").unwrap().collect();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].as_ref().unwrap()[0].as_deref(), Some("1"));
+        assert!(got[1].as_ref().unwrap_err().0.contains("2 result sets"), "{got:?}");
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+    }
+
+    /// A statement with no rows gives an empty iterator and its tag; the
+    /// client-side refusals send nothing.
+    #[test]
+    fn query_iter_no_rows_and_refusals_816() {
+        let mut input = answer(&["INSERT 0 3"]);
+        input.extend(select_answer("42"));
+        let (server, mut c) = scripted(&input);
+        assert!(c.query_iter("   ").is_err());
+        let mut it = c.query_iter("INSERT INTO t SELECT 1").unwrap();
+        assert!(it.columns().is_empty());
+        assert!(it.next().is_none());
+        drop(it);
+        assert_eq!(c.last_update_count, 3);
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        assert_eq!(sent_queries(server, c), ["INSERT INTO t SELECT 1", "SELECT 42"]);
+    }
+
+    /// finish() drains the rest and gives the outcome of the statement.
+    #[test]
+    fn query_iter_finish_reports_816() {
+        let mut input = one_int_column();
+        input.extend(int_rows(1, 5));
+        input.extend(error("ERROR:  Divide by 0"));
+        input.extend(ready());
+        let (_server, mut c) = scripted(&input);
+        let mut it = c.query_iter("SELECT a FROM t").unwrap();
+        it.next().unwrap().unwrap();
+        let e = it.finish().expect_err("the drain met the server error");
+        assert_eq!(e.sqlstate(), Some("22012"));
+        assert!(!c.closed);
     }
 
     // ---- (#817) SQLSTATE of a server error ----------------------------------

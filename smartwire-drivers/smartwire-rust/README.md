@@ -98,6 +98,47 @@ for r in conn.query_all("INSERT INTO t VALUES (2); SELECT * FROM t")? {
   message, a server cancel) closes the connection. The server then rolls
   back an open transaction.
 
+## Streaming rows (#816)
+
+`query()` reads the whole result into memory. `query_iter()` reads the rows
+from the socket one at a time, as you iterate, so memory stays flat for any
+count of rows. Measured on NPS 11.2 with 1,000,000 one-column rows: `query()`
+raised the peak memory by about 86 MB; `query_iter()` did not raise it.
+
+```rust
+let mut rows = conn.query_iter("SELECT id, name FROM big_table")?;
+println!("{} columns", rows.columns().len());
+for row in rows.by_ref().take(10) {
+    let row = row?;               // Vec<Option<String>>, None = SQL NULL
+    println!("{:?}", row[0]);
+}
+rows.finish()?;                   // or drop(rows)
+```
+
+- The iterator borrows the connection mutably. The compiler refuses a second
+  statement on the connection while the iterator lives.
+- A server error ends the iteration with an `Err` item. Then the iterator
+  gives `None`, and the connection stays usable.
+- A drop (or `finish()`) before the last row reads the rest of the answer and
+  drops it. The driver never closes the socket in the middle of an answer:
+  on NPS 7.2 that restarts the system (#188). To stop a long answer fast,
+  call `rows.cancel_handle()` and `cancel()` before the drop.
+- `finish()` gives the outcome of the rest of the answer. A drop cannot.
+- The iterator streams ONE result set. SQL with two or more gives an error
+  item after the rows of the first. All statements ran. Use `query_all()`.
+- The query timeout covers the whole iteration, from `query_iter()` to the
+  last row.
+
+## SQLSTATE of an error (#817)
+
+`Error::sqlstate()` gives the SQLSTATE. NPS sends no SQLSTATE, so the driver
+maps the server text with the rows of `src/error-rules.json`. That file is the
+same table as the sync Python driver (#337), and a test fails when the two
+differ. For example, "relation does not exist" gives `42P01` and "Divide by 0"
+gives `22012`. A text that no row matches gives `None`. The error text starts
+with the code in brackets, for example `[42P01] ERROR:  relation does not
+exist ...`.
+
 ## BOOLEAN with no FROM (#670)
 
 A query with no FROM clause gives BOOLEAN as `"true"` or `"false"`, as the

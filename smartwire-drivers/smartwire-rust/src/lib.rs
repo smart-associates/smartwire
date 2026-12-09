@@ -66,4 +66,4 @@ mod sqlstate;
 mod tls;
 
 pub use cancel::CancelHandle;
-pub use conn::{Column, ConnectOpts, Connection, Error, Result, Rows, StatementResult, TlsInfo, Transaction, Value, MAX_NOTICES, MAX_NOTICE_BYTES};
+pub use conn::{Column, ConnectOpts, Connection, Error, QueryIter, Result, Rows, StatementResult, TlsInfo, Transaction, Value, MAX_NOTICES, MAX_NOTICE_BYTES};
