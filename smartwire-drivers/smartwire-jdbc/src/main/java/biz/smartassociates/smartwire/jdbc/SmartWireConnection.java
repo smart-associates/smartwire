@@ -662,6 +662,10 @@ final class SmartWireConnection implements Connection {
         closed = true;
         closeObjects();   // #402: JDBC: the close of a connection releases its statements and result sets
         if (wire == null) return;   // test connection (#140)
+        // #816: a streamed set that no open statement holds still has rows on
+        // the socket. Read them first: a close mid-answer restarts NPS 7.2 (#188).
+        WireConnection.Result open = wire.openResult();
+        if (open != null) streamMore(null, open, WireConnection.RESUME_DISCARD, 0, 0, false);
         try { wire.close(); } catch (Exception e) { throw new SQLException("Close failed: " + e.getMessage(), e); }
     }
 
@@ -985,6 +989,12 @@ final class SmartWireConnection implements Connection {
             throw new IOException("query error: ERROR:  " + SmartWireStatement.QUERY_CANCELLED
                 + ". (the call was cancelled before this statement; the driver did not send it)");
         lastSent = sql;
+        // #816: a streamed set of an earlier statement is still on the socket.
+        // Read its rest into memory first, and follow its transaction tags.
+        if (wire != null) {
+            WireConnection.Result open = wire.openResult();
+            if (open != null) streamMore(null, open, WireConnection.RESUME_BUFFER, 0, 0, false);
+        }
         WireConnection.Result r;
         try {
             r = sender.send(sql);
@@ -1002,6 +1012,64 @@ final class SmartWireConnection implements Connection {
                 + " earlier statement in it failed; call rollback()", "25P02");
         }
         return r;
+    }
+
+    /**
+     * #816: read more of the streamed set r (see WireConnection.resume).
+     * asRun: register the read as a run of st, so Statement.cancel() reaches
+     * a read that waits on the server. A read inside another run (the start
+     * of a new query) must not replace that run. Returns the error that ended
+     * the answer, mapped to a SQLException, or null. The error stays on
+     * r.failure too, so a later read of the set throws it.
+     */
+    SQLException streamMore(SmartWireStatement st, WireConnection.Result r, int mode, int fetch, int keepFrom, boolean asRun) {
+        if (wire == null) return null;
+        synchronized (queryLock) {
+            if (wire.openResult() != r) return null;
+            long id = asRun ? beginRun(st) : 0;
+            IOException err = null;
+            try {
+                wire.resume(r, mode, fetch, keepFrom);
+            } catch (OutOfMemoryError e) {
+                err = outOfMemory(wire, e);
+            } catch (RuntimeException | LinkageError e) {
+                err = internalWireError(wire, e);
+            } catch (IOException e) {
+                err = e;
+            }
+            SQLException mapped = null;
+            try {
+                if (err != null) {
+                    r.failure = err;
+                    // As tracked0: the server ended the answer with an error.
+                    if (inTx) txFailed = true;
+                    track();
+                    if (inTx) txFailed = true;
+                    if (!sender.open()) { inTx = false; txFailed = false; }
+                    if (asRun) awaitCancels();
+                    mapped = streamError(err, asRun && wasCancelled(id));
+                } else if (!r.more) {
+                    // The tags of the statements after the set (for example a COMMIT).
+                    if (track()) txFailed = true;
+                }
+            } finally {
+                if (asRun) { endRun(id); awaitCancels(); }
+            }
+            return mapped;
+        }
+    }
+
+    /** #816: the SQLException for an error that ended a streamed answer. */
+    SQLException streamError(IOException e, boolean cancelled) {
+        String m = String.valueOf(e.getMessage());
+        if (cancelled && SmartWireStatement.cancelText(m))
+            return new SQLException("Query failed: the statement was cancelled (server: " + m + ")", "57014", e);
+        if (e instanceof OutOfMemoryRecovered) return new SQLException("Query failed: " + m, "53200", e);
+        if (e instanceof InternalWireError || isClosed())
+            return new SQLNonTransientConnectionException("Query failed: " + m
+                + (m.contains("the connection is closed") ? "" : "; the connection is closed"), "08006", e);
+        if (serverAnswered(e)) return SqlStates.exception("Query failed: " + m, m, e);
+        return new SQLException("Query failed: " + m, e);
     }
 
     private boolean cancelledCurrentRun() {
