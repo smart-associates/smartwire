@@ -1204,7 +1204,9 @@ class Cursor():
         This read-only attribute contains the number of rows that the last
         ``execute()`` or ``executemany()`` method produced (for query
         statements like ``SELECT``) or affected (for modification statements
-        like ``UPDATE``).
+        like ``UPDATE``). For a text with several statements it is, after
+        ``execute()``, the total of its INSERT, UPDATE and DELETE statements
+        (#635); ``nextset()`` gives the count of each later statement.
         The value is -1 if:
         - No ``execute()`` or ``executemany()`` method has been performed yet
           on the cursor.
@@ -4444,6 +4446,16 @@ class Connection():
         if done:
             cursor.ps, cursor._cached_rows, cursor._row_count = done[0]
             cursor._pending_sets = deque(done[1:])
+            # #635: the owner rule is one row count for one execute(): the
+            # total of the INSERT, UPDATE and DELETE statements. Only those
+            # statements have a count (-1 is none). Before, rowcount was the
+            # count of the first statement, so a caller that checked it
+            # after "insert ...; update ...; select ..." saw a wrong number.
+            # A text with no such statement keeps -1. nextset() still gives
+            # the own count of each later statement.
+            counts = [d[2] for d in done if d[2] != -1]
+            if counts:
+                cursor._row_count = sum(counts)
 
     def connNextResultSet(self, cursor):
         """Read the whole answer to 'Z'."""
