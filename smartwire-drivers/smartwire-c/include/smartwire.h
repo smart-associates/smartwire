@@ -516,6 +516,19 @@ long long smartwire_update_count(const smartwire_conn *c);
  * (#275) For a NULL handle: a static text that says the handle is NULL. */
 const char *smartwire_error(const smartwire_conn *c);
 
+/* (0.2.9, #817) The SQLSTATE of the last error on this connection, as a
+ * 5-character string, or "" when it has none. Never NULL; "" for a NULL
+ * handle. smartwire_error() keeps the text unchanged.
+ *   - A server error: NPS sends no SQLSTATE, so the library maps the server
+ *     text with the rows of the sync Python driver's error-rules.json, for
+ *     example "relation does not exist" gives "42P01". A text that matches
+ *     no row gives "": the library never guesses.
+ *   - A code the library makes itself, written in its error text as
+ *     "(SQLSTATE 25P02)", "(SQLSTATE 40000)" or "(SQLSTATE 08007)".
+ *   - A client error (I/O, protocol, refusal) gives "".
+ * The pointer is valid until the next call on the connection. */
+const char *smartwire_sqlstate(const smartwire_conn *c);
+
 /* ---- result accessors ---- */
 
 int smartwire_ncols(const smartwire_result *r);

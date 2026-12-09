@@ -126,6 +126,12 @@ struct smartwire_conn {
 #endif
     long long update_count;
     char err[512];
+    /* (#817) The last server error text (cut) and its SQLSTATE from the
+     * rules; "" when no rule matched. smartwire_sqlstate() gives the code
+     * only while c->err still holds that text. */
+    char srv_err[256];
+    char srv_state[6];
+    char state_out[6];
     nz_dbos dbos;  /* valid while dbos.ftype != NULL */
     /* GH #5: owned copy — the caller's opts struct may be stack memory that is
      * gone by the time an external-table statement runs. NULL = unrestricted. */
@@ -1902,6 +1908,7 @@ static const unsigned char EXT_ERROR_FRAME[12] = {
     0, 0, 0, EXTAB_ERROR, 0, 2, 'E', 'R', 0, 2, 'O', 'R'
 };
 static void sw_abandon(smartwire_conn *c);
+static void sw_note_server_error(smartwire_conn *c, const char *text);   /* (#817) */
 static void sw_close_broken(smartwire_conn *c);
 
 static int ext_load_error(smartwire_conn *c)
@@ -2175,6 +2182,7 @@ static int sw_recover(smartwire_conn *c)
         } else if (r == 'E' && !*srv) {
             body[strcspn((char *)body, "\r\n")] = 0;
             snprintf(srv, sizeof srv, "%s", (char *)body);
+            sw_note_server_error(c, srv);                        /* (#817) */
         }
         free(body);
         if (r == 'Z') { at_z = 1; break; }
@@ -2283,6 +2291,67 @@ static int sw_contains_ci(const char *hay, const char *needle)
 
 #define SW_ABORTED_MSG "the transaction is aborted because an earlier statement " \
                        "failed; roll back (SQLSTATE 25P02)"
+
+/* (#817) NPS sends no SQLSTATE in its error frame (live, 7.2 and 11.2): the
+ * frame holds only the text. These rows map the text to a SQLSTATE. They are
+ * a copy of the active rows of the sync Python driver's error-rules.json, in
+ * rule_order; `make check` fails when the copy is stale. First match wins (a
+ * case-insensitive substring). No match gives no code: never a guess. */
+/* BEGIN GENERATED sqlstate rules (tools/gen_sqlstate_rules.py) */
+static const struct { int rule_order; const char *match; const char *sqlstate; }
+sw_sqlstate_rules[] = {
+    { 10, "field cannot contain null values", "23502" },
+    { 20, "cannot insert a duplicate key", "23505" },
+    { 30, "divide by 0", "22012" },
+    { 40, "too large for column", "22001" },
+    { 50, "out of range", "22003" },
+    { 55, "numeric overflow", "22003" },
+    { 56, "bit arithmetic", "22003" },
+    { 57, "precision range error", "22003" },
+    { 60, "pg_atoi: error in", "22P02" },
+    { 65, "input format", "22P02" },
+    { 70, "external representation", "22007" },
+    { 75, "invalid date.", "22007" },
+    { 76, "can't take sqrt of a negative number", "2201F" },
+    { 77, "can't take log of zero", "2201E" },
+    { 78, "can't take log of a negative number", "2201E" },
+    { 79, "result is a nan", "22000" },
+    { 80, "password authentication failed", "28P01" },
+    { 90, "relation does not exist", "42P01" },
+    { 100, "already exists", "42P07" },
+    { 110, "expecting a keyword", "42601" },
+    { 120, "query was cancelled", "57014" },
+};
+/* END GENERATED sqlstate rules */
+
+/* (#817) Remember a server error text and its SQLSTATE. */
+static void sw_note_server_error(smartwire_conn *c, const char *text)
+{
+    snprintf(c->srv_err, sizeof c->srv_err, "%s", text);
+    c->srv_state[0] = 0;
+    for (size_t i = 0; i < sizeof sw_sqlstate_rules / sizeof sw_sqlstate_rules[0]; i++)
+        if (sw_contains_ci(text, sw_sqlstate_rules[i].match)) {
+            snprintf(c->srv_state, sizeof c->srv_state, "%s", sw_sqlstate_rules[i].sqlstate);
+            break;
+        }
+}
+
+const char *smartwire_sqlstate(const smartwire_conn *c)
+{
+    if (!c || !c->err[0]) return "";
+    smartwire_conn *m = (smartwire_conn *)c;     /* state_out is a cache */
+    /* A code the library made itself is in its text: "(SQLSTATE 25P02)". */
+    const char *p = strstr(c->err, "(SQLSTATE ");
+    if (p && strlen(p) >= 16 && p[15] == ')') {
+        memcpy(m->state_out, p + 10, 5);
+        m->state_out[5] = 0;
+        return m->state_out;
+    }
+    /* A server error: only while the error still holds the server text, so
+     * a later client error never gets the code of an old server error. */
+    if (c->srv_state[0] && c->srv_err[0] && strstr(c->err, c->srv_err)) return c->srv_state;
+    return "";
+}
 
 /* Record the FIRST statement error of a call; later ones are consequences. */
 static void sw_stmt_error(smartwire_conn *c, int *have_err, const char *fmt, const char *arg)
@@ -2905,6 +2974,7 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
             if (!body) goto fail;
             char *nl = (char *)body;
             nl[strcspn(nl, "\r\n")] = 0;
+            if (!rd->have_err) sw_note_server_error(c, nl);      /* (#817) */
             /* (#292) After our load ERROR frame, this is the server's own
              * text. The local reason stays first in the error; the two
              * join at 'Z'. */

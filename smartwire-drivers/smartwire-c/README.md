@@ -169,6 +169,10 @@ smartwire_stream_close(s);
 
 The full rules are in `include/smartwire.h`.
 
+## SQLSTATE of an error (#817)
+
+`smartwire_sqlstate(c)` gives the SQLSTATE of the last error, or `""` when it has none. NPS sends no SQLSTATE, so the library maps the server text with the rows of the sync Python driver's `error-rules.json` (for example, "relation does not exist" gives `42P01`). A text that matches no row gives `""`. The codes that the library makes itself (`25P02`, `40000`, `08007`) also come from this call. `smartwire_error()` keeps the text unchanged. After a change of `error-rules.json`, run `python3 tools/gen_sqlstate_rules.py`; `make check` fails while the copy is stale.
+
 ## Timeout and cancel (#188)
 
 ```c
