@@ -86,62 +86,6 @@ static void put(int fd, fbuf *f)
 /* The cancel listener of the fake server (loopback TCP). */
 static int cancel_lfd = -1;
 
-/* "ENDLESS": rows until a CancelRequest comes on the cancel listener, then
- * the error NPS sends for a cancelled statement and 'Z'. The main socket is
- * written without blocking, so the fake can always accept the cancel. */
-static void serve_endless(int fd, int logfd)
-{
-    fbuf f = {0};
-    fr_T(&f, "N");
-    long next = 1;
-    size_t off = 0;
-    int fl = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    for (;;) {
-        if (off == f.n) { f.n = 0; off = 0; fr_rows(&f, next, next + 99); next += 100; }
-        struct pollfd p[2] = { { cancel_lfd, POLLIN, 0 }, { fd, POLLOUT, 0 } };
-        if (poll(p, 2, 5000) <= 0) _exit(2);
-        if (p[0].revents & POLLIN) {
-            int cfd = accept(cancel_lfd, NULL, NULL);
-            unsigned char m[16];
-            if (cfd < 0 || read_full(cfd, m, 16)) _exit(3);
-            dprintf(logfd, "CANCEL\n");
-            close(cfd);                                 /* EOF: the cancel is applied */
-            break;
-        }
-        if (p[1].revents & POLLOUT) {
-            ssize_t w = write(fd, f.b + off, f.n - off);
-            if (w > 0) off += (size_t)w;
-            else if (w < 0 && errno != EAGAIN) _exit(4);
-        }
-    }
-    fcntl(fd, F_SETFL, fl);
-    /* the rows already in the buffer go out first, as on a real socket */
-    fbuf rest = {0};
-    size_t left = f.n - off;
-    while (left) { ssize_t w = write(fd, f.b + off, left); if (w <= 0) _exit(5); off += (size_t)w; left -= (size_t)w; }
-    fr_s(&rest, 'E', "ERROR:  Query was cancelled.\n"); fr_Z(&rest);
-    put(fd, &rest);
-}
-
-/* "STALLC" and "STALLX": one row, then the server is silent until a
- * CancelRequest comes; then the error text and 'Z'. */
-static void serve_stall(int fd, int logfd, const char *errtext)
-{
-    fbuf f = {0};
-    fr_T(&f, "N"); fr_D(&f, 1); put(fd, &f);
-    struct pollfd p = { cancel_lfd, POLLIN, 0 };
-    if (poll(&p, 1, 8000) <= 0) { dprintf(logfd, "NO CANCEL\n"); }
-    else {
-        int cfd = accept(cancel_lfd, NULL, NULL);
-        unsigned char m[16];
-        if (cfd < 0 || read_full(cfd, m, 16)) _exit(3);
-        dprintf(logfd, "CANCEL\n");
-        close(cfd);
-    }
-    fr_s(&f, 'E', errtext); fr_Z(&f); put(fd, &f);
-}
-
 static void serve(int fd, int logfd, int ctl)
 {
     fbuf f = {0};
@@ -156,12 +100,6 @@ static void serve(int fd, int logfd, int ctl)
         }
         sql[n] = 0;
         dprintf(logfd, "%s\n", sql);
-        if (strcmp(sql, "STALLC") == 0) { serve_stall(fd, logfd, "ERROR:  Query was cancelled.\n"); continue; }
-        if (strcmp(sql, "STALLX") == 0) { serve_stall(fd, logfd, "ERROR:  disk full; cancel not done\n"); continue; }
-        if (strcmp(sql, "ENDLESS") == 0) {
-            serve_endless(fd, logfd);
-            continue;
-        }
         if (strcmp(sql, "LAZY") == 0) {
             fr_T(&f, "N"); fr_D(&f, 1); put(fd, &f);
             char go;
@@ -170,6 +108,11 @@ static void serve(int fd, int logfd, int ctl)
             fr_rows(&f, 2, LAZY_ROWS); fr_s(&f, 'C', "SELECT"); fr_Z(&f);
         } else if (strcmp(sql, "SMALL5") == 0) {
             fr_T(&f, "N"); fr_rows(&f, 1, 5); fr_s(&f, 'C', "SELECT"); fr_Z(&f);
+        } else if (strcmp(sql, "SLOWBIG") == 0) {
+            /* 30 x 100 rows, 50 ms apart: 1.5 s of rows that keep coming */
+            fr_T(&f, "N"); put(fd, &f);
+            for (int k = 0; k < 30; k++) { fr_rows(&f, k * 100 + 1, k * 100 + 100); put(fd, &f); usleep(50 * 1000); }
+            fr_s(&f, 'C', "SELECT"); fr_Z(&f);
         } else if (strcmp(sql, "BIG") == 0) {
             fr_T(&f, "N"); fr_rows(&f, 1, BIG_ROWS); fr_s(&f, 'C', "SELECT"); fr_Z(&f);
         } else if (strcmp(sql, "STALL") == 0) {
@@ -344,59 +287,33 @@ int main(void)
           smartwire_update_count(C) == 7, "INSERT: no rows, the count is 7");
     smartwire_stream_close(s);
 
-    /* 8. Early close of an answer that does not end: after the grace time
-     * the close sends a CancelRequest and reads to 'Z'; the socket stays. */
-    sw_stream_grace_ms = 100;
-    s = smartwire_stream_open(C, "ENDLESS");
+    /* 8. (This fake accepts no CancelRequest: one would add a 5 s wait.)
+     * Early close of a large answer that keeps coming, slowly, for
+     * longer than the old 1 s grace time: no cancel (owner decision), the
+     * rest is read and dropped, the connection stays in step. */
+    int flc = fcntl(C->fd, F_GETFL, 0);
+    fcntl(C->fd, F_SETFL, flc | O_NONBLOCK);              /* as after a real login */
+    C->nonblocking = 1;
+    s = smartwire_stream_open(C, "SLOWBIG");
     for (int i = 0; s && i < 10; i++) smartwire_stream_next(s);
     long long t0 = sw_now_ms();
     rc = smartwire_stream_close(s);
     long long took = sw_now_ms() - t0;
-    CHECK(rc == 0 && !C->closed && C->fd >= 0 && smartwire_error(C)[0] == 0,
-          "ENDLESS: the close cancels, drains and keeps the socket (rc %d, %lld ms: %s)",
+    CHECK(rc == 0 && !C->closed && C->fd >= 0 && smartwire_error(C)[0] == 0 && took >= 1000 &&
+          took < 3000,
+          "SLOWBIG: the close reads the rest, keeps the socket (rc %d, %lld ms: %s)",
           rc, took, smartwire_error(C));
-    CHECK(in_step(), "ENDLESS: the connection is in step");
-
-    /* 8b. A server that stays silent: the close cancels after the grace time
-     * (100 ms), not after a read timeout, and keeps the connection. */
-    int flc = fcntl(C->fd, F_GETFL, 0);
-    fcntl(C->fd, F_SETFL, flc | O_NONBLOCK);              /* as after a real login */
-    C->nonblocking = 1;
-    s = smartwire_stream_open(C, "STALLC");
-    smartwire_stream_next(s);
-    t0 = sw_now_ms();
-    rc = smartwire_stream_close(s);
-    took = sw_now_ms() - t0;
-    CHECK(rc == 0 && took < 1000 && smartwire_error(C)[0] == 0,
-          "STALLC: the close cancels a silent server near the grace time (rc %d, %lld ms: %s)",
-          rc, took, smartwire_error(C));
-    CHECK(in_step(), "STALLC: the connection is in step");
-    /* 8c. After our cancel, an error that only NAMES a cancel is a real
-     * error: the close reports it (1). */
-    s = smartwire_stream_open(C, "STALLX");
-    smartwire_stream_next(s);
-    rc = smartwire_stream_close(s);
-    CHECK(rc == 1 && strstr(smartwire_error(C), "disk full"),
-          "STALLX: a real error after the cancel is kept (rc %d: %s)", rc, smartwire_error(C));
-    CHECK(in_step(), "STALLX: the connection is in step");
+    CHECK(in_step(), "SLOWBIG: the connection is in step");
     fcntl(C->fd, F_SETFL, flc);
     C->nonblocking = 0;
 
-    /* 9. Inside a transaction the close sends no cancel (a cancel fails the
-     * transaction): it reads the rest. */
-    sw_stream_grace_ms = 0;
+    /* 9. Inside a transaction: the same, and the transaction stays good. */
     C->in_tx = 1;
     s = smartwire_stream_open(C, "BIG");
     smartwire_stream_next(s);
-    t0 = sw_now_ms();
     rc = smartwire_stream_close(s);
-    took = sw_now_ms() - t0;
-    /* This fake does not accept a cancel during "BIG": a CancelRequest would
-     * wait for its 5 s deadline. */
-    CHECK(rc == 0 && C->in_tx == 1 && C->tx_failed == 0 && took < 2000,
-          "BIG in a transaction: drained, no cancel (%lld ms)", took);
+    CHECK(rc == 0 && C->in_tx == 1 && C->tx_failed == 0, "BIG in a transaction: drained");
     C->in_tx = 0;
-    sw_stream_grace_ms = 1000;
 
     /* 10. The query timeout counts only the waits for the server. The
      * caller holds row 1 for 300 ms (timeout 200 ms), then the server sends
@@ -438,10 +355,28 @@ int main(void)
     for (const char *p = sentlog; (p = strstr(p, "SELECT 1\n")); p++) nsel++;
     int ncancel = 0;
     for (const char *p = sentlog; (p = strstr(p, "CANCEL\n")); p++) ncancel++;
-    CHECK(ncancel == 3, "log: one CancelRequest each for ENDLESS, STALLC and STALLX, none for the small "
-          "answers and none inside the transaction (%d)", ncancel);
-    CHECK(nsel == 10, "log: only the 10 in-step queries reached the server, the refused "
+    CHECK(ncancel == 0, "log: no early close sent a CancelRequest (%d)", ncancel);
+    CHECK(nsel == 8, "log: only the 8 in-step queries reached the server, the refused "
           "ones did not (%d)", nsel);
+
+    /* 13. A silent server during an early close: the close does not wait
+     * forever. After the no-data limit it fails, with an error, and the
+     * connection is closed (no cancel key here: nothing is sent). */
+    start();
+    C->have_key = 0;
+    fcntl(C->fd, F_SETFL, fcntl(C->fd, F_GETFL, 0) | O_NONBLOCK);
+    C->nonblocking = 1;
+    sw_stream_idle_ms = 300;
+    s = smartwire_stream_open(C, "STALL");
+    smartwire_stream_next(s);
+    t0 = sw_now_ms();
+    rc = smartwire_stream_close(s);
+    took = sw_now_ms() - t0;
+    CHECK(rc == -1 && C->closed && strstr(smartwire_error(C), "sent no data") && took < 1000,
+          "silent server: the close fails after the no-data limit (rc %d, %lld ms: %s)",
+          rc, took, smartwire_error(C));
+    stop();
+    sw_stream_idle_ms = 10000;
 
     /* 12. A real server stall still times out (own connection; the drain
      * deadline is short, and this fake answers no cancel). */

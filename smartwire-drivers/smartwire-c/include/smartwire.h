@@ -591,13 +591,14 @@ void smartwire_result_free(smartwire_result *r);
  *     returns NULL with the error "a stream is open on this connection".
  *     smartwire_cancel() is allowed, from any thread.
  *   - smartwire_stream_close() before the end does NOT close the socket
- *     mid-answer (NPS 7.2 restarts when a client does, #188). It reads the
- *     rest of the answer and drops it. When no transaction is open, and after
- *     about 1 s the library still waits for the server (no data is there to
- *     read), it sends a CancelRequest and then reads to the end. Data that
- *     keeps coming is read, not cancelled. Inside a transaction it sends no cancel, because
- *     a cancel makes the transaction fail. So do not put a statement that
- *     changes data after the SELECT in the SQL text of a stream.
+ *     mid-answer (NPS 7.2 restarts when a client does, #188), and it sends
+ *     NO cancel, in or out of a transaction. It reads the rest of the
+ *     answer and drops it, so the time of the close grows with the rows
+ *     that are left. To stop a long statement, call smartwire_cancel()
+ *     (from another thread) or set a query timeout. When the server sends
+ *     no data for 10 s during the close, the close fails with an error and
+ *     the connection is closed, as after any broken read (a CancelRequest
+ *     goes out before that socket close, #264).
  *     It returns 0 when the connection is ready again, 1 when the server
  *     reported an error in the rest of the answer (read smartwire_error()),
  *     and -1 when the read failed and the connection is closed.

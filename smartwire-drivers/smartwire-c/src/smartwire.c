@@ -110,10 +110,10 @@ typedef struct {
     int timed_out;             /* the timeout sent the cancel */
     int user_cancelled;        /* smartwire_cancel() ran during the statement */
     int resent;                /* the second CancelRequest went out (addendum 4) */
-    /* (#816) smartwire_stream_close(): when the library still waits for the
-     * server at this time, it sends the CancelRequest. 0 = never. */
-    long long close_cancel_at;
-    int close_cancel_sent;
+    /* (#816) smartwire_stream_close() reads the rest and drops it, with no
+     * cancel (owner decision). A wait of more than idle_ms for data fails
+     * the read, so a silent server cannot block the close. 0 = no limit. */
+    int idle_ms;
     unsigned start_epoch;
 } sw_qstate;
 
@@ -479,18 +479,6 @@ static int sw_check_deadlines(smartwire_conn *c)
         q->user_cancelled = 1;
         q->drain_at = now + sw_drain_ms;
     }
-    /* (#816) A stream close that still waits for the server after its grace
-     * time: cancel, then read to 'Z' within the drain deadline. This runs
-     * only when no data is in the read buffer (sw_wait_io() is about to
-     * wait), so a 'C' and 'Z' that are already here end the close without
-     * a cancel. Never a socket close under a running statement (#188). */
-    if (!q->drain_at && q->close_cancel_at && now >= q->close_cancel_at) {
-        char why[256];
-        q->close_cancel_sent = 1;
-        (void)sw_cancel_request(c, why, sizeof why);
-        q->drain_at = sw_now_ms() + sw_drain_ms;
-        return 0;
-    }
     if (!q->drain_at && q->timeout_at && now >= q->timeout_at) {
         char why[256];
         q->timed_out = 1;
@@ -535,6 +523,7 @@ static int sw_wait_io(smartwire_conn *c, short ev)
             if (errno != EINTR) { nz_set_err(c, "poll: %s", strerror(errno)); return -1; }
         }
     }
+    long long wait_start = sw_now_ms();          /* (#816) for q->idle_ms */
     for (;;) {
         if (sw_check_deadlines(c)) return -1;
         long long now = sw_now_ms();
@@ -543,7 +532,14 @@ static int sw_wait_io(smartwire_conn *c, short ev)
         if (q->drain_at && !q->resent && q->drain_at - sw_drain_ms / 2 < until)
             until = q->drain_at - sw_drain_ms / 2;
         if (!q->drain_at && q->timeout_at && q->timeout_at < until) until = q->timeout_at;
-        if (!q->drain_at && q->close_cancel_at && q->close_cancel_at < until) until = q->close_cancel_at;
+        if (q->idle_ms) {
+            if (now >= wait_start + q->idle_ms) {
+                nz_set_err(c, "the server sent no data for %d ms while the library read the rest "
+                              "of a closed stream", q->idle_ms);
+                return -1;
+            }
+            if (wait_start + q->idle_ms < until) until = wait_start + q->idle_ms;
+        }
         if (until < now) until = now;
         struct pollfd p = { c->fd, ev, 0 };
         int r = poll(&p, 1, (int)(until - now));
@@ -3348,10 +3344,9 @@ struct smartwire_stream {
     long long caller_since;    /* when control went back to the caller; 0 = never */
 };
 
-/* After this time of smartwire_stream_close() without the end of the answer,
- * the close cancels the statement (only when no transaction is open). A small
- * answer is read to its end within it, so it gets no cancel. */
-static int sw_stream_grace_ms = 1000;
+/* (#816) The longest wait for data while smartwire_stream_close() reads the
+ * rest of an answer. Rows that keep coming are read to the end. */
+static int sw_stream_idle_ms = 10000;
 
 static void sw_stream_finish(smartwire_stream *s, int rc)
 {
@@ -3397,25 +3392,18 @@ static int sw_stream_drain(smartwire_stream *s)
     if (s->caller_since && s->q.timeout_at && !s->q.drain_at)     /* as sw_stream_pump() */
         s->q.timeout_at += sw_now_ms() - s->caller_since;
     s->caller_since = 0;
-    /* A cancel inside a transaction makes the transaction fail. So inside a
-     * transaction the close reads the rest, and sends no cancel. */
-    if (!c->in_tx && !s->in_tx_before && c->have_key)
-        s->q.close_cancel_at = sw_now_ms() + sw_stream_grace_ms;
+    /* (#816, owner decision) An early close NEVER sends a cancel, in or
+     * out of a transaction: it reads the rest of the answer and drops it.
+     * Only smartwire_cancel() and the query timeout cancel a statement. A
+     * server that sends nothing for sw_stream_idle_ms fails the read; the
+     * connection is then given up as after any broken read (#264). */
+    s->q.idle_ms = sw_stream_idle_ms;
     c->q = &s->q;
     int r = sw_read_answer(c, &s->rd);
     c->q = NULL;
     sw_stream_finish(s, r);
     if (c->closed) return -1;
     if (s->rc == 0) return 0;
-    /* The server ends a cancelled statement with an error: that is the
-     * answer to our own cancel, not a failure the caller must see. Key on
-     * the SQLSTATE of that answer (57014, "query was cancelled"), never on
-     * a word: another error that names a cancel stays an error. */
-    if (s->q.close_cancel_sent && strcmp(smartwire_sqlstate(c), "57014") == 0) {
-        c->err[0] = 0;
-        s->rc = 0;
-        return 0;
-    }
     return 1;
 }
 

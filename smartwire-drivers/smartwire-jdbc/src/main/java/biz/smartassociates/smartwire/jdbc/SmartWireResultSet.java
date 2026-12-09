@@ -51,15 +51,57 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     @Override
     public boolean next() throws SQLException {
         checkOpen();
-        if (rowIndex + 1 >= result.rows.size()) { rowIndex = result.rows.size(); return false; }
+        // #816: a streamed set holds one batch; read the next one from the
+        // socket when the cursor passes the end of the buffer.
+        while (rowIndex + 1 >= result.rows.size()) {
+            if (!result.more) {
+                rowIndex = result.rows.size();
+                // An error after the last row must never read as the end of the set.
+                if (result.failure != null) throw failure();
+                return false;
+            }
+            fetch(result.rows.size());
+        }
         rowIndex++;
         return true;
     }
+
+    /** #816: the error that ended the answer, as the caller gets it. */
+    private SQLException failure() {
+        if (streamFailure != null) return streamFailure;
+        return statement != null ? statement.streamError(result.failure)
+            : new SQLException("Query failed: " + result.failure.getMessage(), result.failure);
+    }
+    private SQLException streamFailure;
+
+    /** #816: drop the buffered rows before keepFrom and read the next batch. */
+    private void fetch(int keepFrom) throws SQLException {
+        if (statement == null) throw new SQLException("the result set has rows on the socket but no statement", "XX000");
+        long before = result.consumed;
+        SQLException e = statement.fetchMore(result, fetchSize, keepFrom);
+        if (e != null) streamFailure = e;
+        rowIndex -= (int) (result.consumed - before);
+        if (result.more && result.rows.size() <= rowIndex + 1)
+            throw new SQLException("the driver read no new row of a streamed result set", "XX000");
+    }
+
+    /** #816: the set of this cursor while rows of it wait on the socket, or null. */
+    WireConnection.Result streamResult() { return result.more ? result : null; }
+
+    /** #816: true when this cursor reads r. */
+    boolean resultIs(WireConnection.Result r) { return result == r; }
 
     @Override public void close() {
         boolean was = closed;
         closed = true;
         if (!was && statement != null) statement.resultSetClosed(this);   // #349: closeOnCompletion
+        // #816: rows of the set still on the socket: read and drop them. A
+        // close of the socket mid-answer restarts NPS 7.2 (#188), and the
+        // next statement needs the session in step.
+        if (result.more && statement != null) {
+            SQLException e = statement.discardStream(result);
+            if (e != null) SmartWireConnection.LOG.warning("the rest of a closed result set ended with an error: " + e.getMessage());
+        }
         // Review M4: drop the rows; the column names and types stay for the metadata.
         if (!result.rows.isEmpty()) result = result.shape();
     }
@@ -470,7 +512,7 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     @Override public int getConcurrency() { return CONCUR_READ_ONLY; }
     @Override public int getFetchDirection() { return FETCH_FORWARD; }
     @Override public void setFetchDirection(int d) { }
-    /** #402: the hint of the caller; the driver buffers every row anyway. */
+    /** #402, #816: the batch size of a streamed set; 0 = the driver default. */
     private int fetchSize;
     @Override public int getFetchSize() throws SQLException { checkOpen(); return fetchSize; }
     @Override public void setFetchSize(int rows) throws SQLException {
@@ -480,15 +522,20 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     }
     @Override public String getCursorName() throws SQLException { throw unsupported("getCursorName"); }
     @Override public boolean isBeforeFirst() { return rowIndex < 0 && !result.rows.isEmpty(); }
-    @Override public boolean isAfterLast() { return rowIndex >= result.rows.size() && !result.rows.isEmpty(); }
-    @Override public boolean isFirst() { return rowIndex == 0; }
+    @Override public boolean isAfterLast() {
+        return !result.more && rowIndex >= result.rows.size() && (result.consumed > 0 || !result.rows.isEmpty());
+    }
+    @Override public boolean isFirst() { return rowIndex == 0 && result.consumed == 0; }
     // #402: with no rows, "size - 1" is -1 and equals the before-first index, so
     // an empty result said "last". JDBC: false for an empty result, error when closed.
     @Override public boolean isLast() throws SQLException {
         checkOpen();
-        return !result.rows.isEmpty() && rowIndex == result.rows.size() - 1;
+        if (rowIndex < 0 || rowIndex != result.rows.size() - 1) return false;
+        // #816: the last buffered row; read on (keep this row) to see whether more come.
+        while (result.more && rowIndex == result.rows.size() - 1) fetch(rowIndex);
+        return rowIndex == result.rows.size() - 1;
     }
-    @Override public int getRow() { return rowIndex < 0 || rowIndex >= result.rows.size() ? 0 : rowIndex + 1; }
+    @Override public int getRow() { return rowIndex < 0 || rowIndex >= result.rows.size() ? 0 : (int) Math.min(Integer.MAX_VALUE, result.consumed + rowIndex + 1); }
     @Override public int getHoldability() { return HOLD_CURSORS_OVER_COMMIT; }   // #691
 
     @Override public <T> T unwrap(Class<T> iface) throws SQLException {

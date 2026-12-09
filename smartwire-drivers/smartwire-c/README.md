@@ -164,7 +164,7 @@ smartwire_stream_close(s);
 
 - A stream gives the rows of one statement.
 - While a stream is open, every other query call on the connection fails with "a stream is open on this connection". Nothing is sent.
-- `smartwire_stream_close()` before the end never closes the socket mid-answer (NPS 7.2 restarts when a client does that, #188). It reads the rest of the answer and drops it. When no transaction is open, and after about 1 s the library still waits for the server, it sends a CancelRequest and then reads to the end. Inside a transaction it sends no cancel, because a cancel makes the transaction fail.
+- `smartwire_stream_close()` before the end never closes the socket mid-answer (NPS 7.2 restarts when a client does that, #188). It reads the rest of the answer and drops it, and it sends no cancel, in or out of a transaction. To stop a long statement, use `smartwire_cancel()` or a query timeout. When the server sends no data for 10 s during the close, the close fails and the connection is closed.
 - `smartwire_close()` with an open stream reads the rest and drops it. The stream then fails: `smartwire_stream_next()` returns -1, and `smartwire_stream_error()` says that the connection was closed before the end of the stream.
 - The query timeout counts only the time that the library waits for the server. The time of the caller between two `smartwire_stream_next()` calls does not count.
 
