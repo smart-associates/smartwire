@@ -106,6 +106,7 @@ jobs:
           python test/connect_options_447_test.py
           python test/date_bc_452_test.py
           python test/typed_values_453_test.py
+          python test/float_bind_677_test.py
           python test/maxerrors_477_test.py
           python test/params_476_test.py
           python test/interval_real_475_test.py
