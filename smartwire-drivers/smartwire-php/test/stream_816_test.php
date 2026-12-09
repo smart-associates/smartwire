@@ -182,12 +182,12 @@ try {
     $got = [];
     $e = raises(function () use ($nz, &$got) { foreach ($nz->stream('ERR MID') as $r) $got[] = $r['N']; });
     check($got === ['1', '2'] && $e !== null && str_contains($e->getMessage(), 'Divide by 0')
-          , 'error after two rows: throws with the server text (' . msg($e) . ')');
+          && $e->getSqlState() === '22012', 'error after two rows: throws with 22012 (' . msg($e) . ')');
     check(in_step($nz), 'error after rows: the connection is in step');
 
     /* 5. an error before the first row */
     $e = raises(function () use ($nz) { foreach ($nz->stream('ERR FIRST') as $r) {} });
-    check($e !== null && str_contains($e->getMessage(), 'relation does not exist'), 'error before rows: throws (' . msg($e) . ')');
+    check($e !== null && $e->getSqlState() === '42P01', 'error before rows: throws with 42P01 (' . msg($e) . ')');
     check(in_step($nz), 'error before rows: the connection is in step');
 
     /* 6. close() of the connection with an open stream, then the generator ends */

@@ -35,8 +35,12 @@ namespace SmartAssociates\SmartWire;
  * library turned into a ROLLBACK. (#286) '40000' also for a COMMIT that the
  * server answered with ROLLBACK or ignored, and '08007' when the answer to
  * COMMIT broke off: the COMMIT may or may not have taken effect, so check
- * the data before a retry. It is null for other errors: NPS sends no
- * SQLSTATE in its error messages. getResults() gives the results of the
+ * the data before a retry. (#817) For a server error it is the SQLSTATE
+ * that libsmartwire maps from the server text with the rows of
+ * error-rules.json ('42P01' for a missing table, '22012' for divide by 0).
+ * NPS sends no SQLSTATE itself, so a text that matches no row gives null:
+ * the driver never guesses. The message keeps the server text unchanged.
+ * getResults() gives the results of the
  * statements before the failed one of a queryMulti() call.
  */
 class SmartWireException extends \RuntimeException
@@ -215,6 +219,7 @@ final class SmartWire
         int smartwire_stream_next(smartwire_stream *s);
         const smartwire_result *smartwire_stream_result(const smartwire_stream *s);
         int smartwire_stream_close(smartwire_stream *s);
+        const char *smartwire_sqlstate(const smartwire_conn *c);
         C;
 
     /** (#134) SMARTWIRE_REQUIRE_FORWARD_SECRECY in smartwire.h */
@@ -509,7 +514,8 @@ final class SmartWire
         $s = $ffi->smartwire_stream_open($this->conn, $sql);
         if (self::isNullPtr($s)) {
             try {
-                throw self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, []);
+                throw self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, [],
+                                    $this->libSqlState());
             } finally {
                 $this->takeNotices();
             }
@@ -529,7 +535,8 @@ final class SmartWire
                 yield array_combine($names, self::rowValues($res, 0, $ncols));
             }
             if ($rc < 0 && $this->conn !== null) {
-                throw self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, []);
+                throw self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, [],
+                                    $this->libSqlState());
             }
         } finally {
             // Before the end this reads the rest of the answer (or cancels,
@@ -573,7 +580,7 @@ final class SmartWire
             }
             $err = self::cstr($ffi->smartwire_error($this->conn));
             if ($err !== null && $err !== '') {
-                throw self::failure($err, $sql, $results);
+                throw self::failure($err, $sql, $results, $this->libSqlState());
             }
             if ($results === []) {
                 // smartwire always gives at least one result on success.
@@ -832,9 +839,16 @@ final class SmartWire
         // surface as either PHP null or a CData NULL pointer — treat both as
         // the error signal and read smartwire's message.
         if (self::isNullPtr($res)) {
-            throw self::failure((string) self::cstr(self::$ffi->smartwire_error($this->conn)), $sql, []);
+            throw self::failure((string) self::cstr(self::$ffi->smartwire_error($this->conn)), $sql, [],
+                                $this->libSqlState());
         }
         return $this->toResult($res);
+    }
+
+    /** (#817) The SQLSTATE that libsmartwire gives for the last error ("" = none). */
+    private function libSqlState(): ?string
+    {
+        return $this->conn === null ? null : self::cstr(self::$ffi->smartwire_sqlstate($this->conn));
     }
 
     /** (#816) The values of row $r of a smartwire_result*, by column position. */
@@ -960,7 +974,8 @@ final class SmartWire
     ];
 
     /** (#175) A SmartWireException with the SQLSTATE of a libsmartwire transaction error. */
-    private static function failure(string $err, string $sql, array $results): SmartWireException
+    private static function failure(string $err, string $sql, array $results,
+                                    ?string $libState = null): SmartWireException
     {
         $state = self::DRIVER_SQLSTATES[$err] ?? null;
         if ($state === null) {
@@ -970,6 +985,11 @@ final class SmartWire
                     break;
                 }
             }
+        }
+        // (#817) A server error: the SQLSTATE that libsmartwire mapped from
+        // the server text (smartwire_sqlstate(); "" = no rule matched).
+        if ($state === null && $libState !== null && $libState !== '') {
+            $state = $libState;
         }
         return new SmartWireException("$err (sql: $sql)", $state, $results);
     }
