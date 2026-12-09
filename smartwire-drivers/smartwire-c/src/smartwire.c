@@ -2340,16 +2340,20 @@ const char *smartwire_sqlstate(const smartwire_conn *c)
 {
     if (!c || !c->err[0]) return "";
     smartwire_conn *m = (smartwire_conn *)c;     /* state_out is a cache */
-    /* A code the library made itself is in its text: "(SQLSTATE 25P02)". */
+    /* A code the library made itself is in its text: "(SQLSTATE 25P02)".
+     * A server text can hold user data (a value in the error), so a code
+     * INSIDE the server text never counts: the library writes its own code
+     * before the server text that it quotes. */
+    const char *srv = c->srv_err[0] ? strstr(c->err, c->srv_err) : NULL;
     const char *p = strstr(c->err, "(SQLSTATE ");
-    if (p && strlen(p) >= 16 && p[15] == ')') {
+    if (p && (!srv || p < srv) && strlen(p) >= 16 && p[15] == ')') {
         memcpy(m->state_out, p + 10, 5);
         m->state_out[5] = 0;
         return m->state_out;
     }
     /* A server error: only while the error still holds the server text, so
      * a later client error never gets the code of an old server error. */
-    if (c->srv_state[0] && c->srv_err[0] && strstr(c->err, c->srv_err)) return c->srv_state;
+    if (c->srv_state[0] && srv) return c->srv_state;
     return "";
 }
 

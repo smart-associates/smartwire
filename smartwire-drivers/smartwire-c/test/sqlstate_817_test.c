@@ -34,6 +34,8 @@ static void serve(int fd)
             fr(fd, 'E', "ERROR:  relation does not exist SWTEST.ADMIN.NO_SUCH_TAB_XYZ\n");
         else if (!strcmp(sql, "DIV"))
             fr(fd, 'E', "ERROR:  Divide by 0\n");
+        else if (!strcmp(sql, "USERDATA"))
+            fr(fd, 'E', "ERROR:  bad value 'x (SQLSTATE 25P02)'\n");
         else if (!strcmp(sql, "UNKNOWN"))
             fr(fd, 'E', "ERROR:  something no rule knows\n");
         else if (!strcmp(sql, "BEGIN"))
@@ -75,6 +77,9 @@ int main(void)
 
     CHECK(smartwire_query(c, "UNKNOWN") == NULL && strcmp(smartwire_sqlstate(c), "") == 0,
           "no rule matches: empty, never a guess (%s)", smartwire_sqlstate(c));
+
+    CHECK(smartwire_query(c, "USERDATA") == NULL && strcmp(smartwire_sqlstate(c), "") == 0,
+          "a code inside the server text (user data) never counts (%s)", smartwire_sqlstate(c));
 
     smartwire_result *r = smartwire_query(c, "SELECT 1");
     CHECK(r && strcmp(smartwire_sqlstate(c), "") == 0, "success clears the code");
