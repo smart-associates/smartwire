@@ -147,6 +147,28 @@ if (c) printf("%s %s forward_secret=%d\n", smartwire_tls_protocol(c),
   allocates that struct, so a new field would break programs that were built
   against an older header. An unknown flag bit fails the connect.
 
+## Large results: streams (#816)
+
+`smartwire_query()` reads the WHOLE result into memory before it returns. Its memory grows with the row count: 1,000,000 one-column rows need about 343 MB. For a large result, use a stream. A stream reads one row from the socket for each `smartwire_stream_next()` call, so the memory stays flat.
+
+```c
+smartwire_stream *s = smartwire_stream_open(c, "SELECT id FROM big_table");
+if (!s) { fprintf(stderr, "%s\n", smartwire_error(c)); return 1; }
+const smartwire_result *row = smartwire_stream_result(s);   /* owned by the stream */
+int rc;
+while ((rc = smartwire_stream_next(s)) == 1)
+    printf("%s\n", smartwire_value(row, 0, 0));
+if (rc < 0) fprintf(stderr, "%s\n", smartwire_error(c));
+smartwire_stream_close(s);
+```
+
+- A stream gives the rows of one statement.
+- While a stream is open, every other query call on the connection fails with "a stream is open on this connection". Nothing is sent.
+- `smartwire_stream_close()` before the end never closes the socket mid-answer (NPS 7.2 restarts when a client does that, #188). It reads the rest of the answer and drops it. When no transaction is open and the rest takes longer than about 1 s, it sends a CancelRequest first. Inside a transaction it sends no cancel, because a cancel makes the transaction fail.
+- The query timeout counts from `smartwire_stream_open()` to the end of the stream.
+
+The full rules are in `include/smartwire.h`.
+
 ## Timeout and cancel (#188)
 
 ```c
