@@ -2685,6 +2685,10 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
       full -- "ca" plus hostname/IP checking.
     ssl_root_cert: PEM file holding the appliance certificate or its CA;
       setting it implies ssl_verify="ca" (never "full").
+    A certificate check needs TLS (#752): with security_level=0 the
+      driver asks for TLS as level 2 does; security_level=1 raises
+      SmartWireError before any network I/O. An empty or non-text value of
+      either option raises SmartWireError (#751); None means "not set".
 
     local_data_dir (GH #5): confine external-table local file I/O to this
       directory. None (the default) leaves behaviour unchanged. Honest threat
@@ -2776,6 +2780,21 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         # the option would refuse a server that offers TLS. Ask for TLS, as
         # level 2 ("prefer secured") does.
         security_level = 2
+    if ssl_verify != "none":
+        # #752: a certificate check (ssl_verify "ca"/"full", or ssl_root_cert,
+        # which implies "ca") needs a TLS session. Before, the driver sent
+        # level 0 or 1, the server correctly answered 'N', and the error
+        # blamed an on-path attacker. Level 1 contradicts the check: refuse
+        # before any network I/O. Level 0 asks for TLS, as level 2 does (the
+        # same rule as #134 above and JDBC #463). The 'N' guard in _login
+        # still refuses cleartext, so this never weakens the check.
+        if security_level == 1:
+            raise SmartWireError(
+                f"ssl_verify={ssl_verify}{' with ssl_root_cert' if ssl_root_cert else ''} needs"
+                " TLS, but security_level=1 allows only cleartext; use security_level 2 or 3,"
+                " or remove the certificate options. No connection was opened.")
+        if security_level == 0:
+            security_level = 2
     reader, writer = await asyncio.open_connection(host, port)
     c = None
     try:
