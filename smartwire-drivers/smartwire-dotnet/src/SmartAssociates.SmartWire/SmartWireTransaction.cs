@@ -44,7 +44,7 @@ public sealed class SmartWireTransaction : DbTransaction
         if (_done)
             throw new InvalidOperationException($"{op}: this transaction has already ended; begin a new one");
         if (!Monitor.TryEnter(_conn.Wire.IoLock))
-            throw new SmartWireException(Protocol.WireProtocol.BusyError);
+            throw _conn.Wire.Busy();
         _done = true;
     }
 
@@ -107,7 +107,7 @@ public sealed class SmartWireTransaction : DbTransaction
             // ADO.NET: a transaction disposed without Commit rolls back.
             // Dispose must not throw, so a failure goes to stderr.
             try { Rollback(); }
-            catch (SmartWireException e) when (e.Message == Protocol.WireProtocol.BusyError)
+            catch (SmartWireException e) when (Protocol.WireProtocol.IsBusy(e))
             {
                 // Another thread runs a statement: nothing is sent, and the
                 // transaction stays open and usable (Commit or Rollback later).

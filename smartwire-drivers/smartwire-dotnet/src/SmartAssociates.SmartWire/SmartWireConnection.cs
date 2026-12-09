@@ -510,7 +510,7 @@ public sealed class SmartWireConnection : DbConnection
     internal T Tracked<T>(string sql, Func<string, T> send)
     {
         // #155 rule F: one statement at a time, refused before any state change.
-        if (!Monitor.TryEnter(Wire.IoLock)) throw new SmartWireException(WireProtocol.BusyError);
+        if (!Monitor.TryEnter(Wire.IoLock)) throw Wire.Busy();
         try
         {
             _notices = Array.Empty<string>();
@@ -901,7 +901,7 @@ public sealed class SmartWireConnection : DbConnection
         {
             Tracked("COMMIT", TxSend);
         }
-        catch (SmartWireException e) when (e.Message == WireProtocol.BusyError || e.SqlState == "08007"
+        catch (SmartWireException e) when (WireProtocol.IsBusy(e) || e.SqlState == "08007"
                                            || (e.SqlState == "40000" && !_inTx))
         {
             // busy: refused before the send. 08007: see Tracked (#248).

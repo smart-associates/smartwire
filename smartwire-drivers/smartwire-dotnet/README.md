@@ -199,6 +199,44 @@ the other quote character, or double the quote: `Password='"abc"'`.
   returns a reader with `FieldCount` 0. Before, it threw "statement
   returned no result set".
 
+## Streaming results (#816)
+
+`ExecuteReader` returns at the first result set. The reader reads the rows
+from the socket as `Read()` or `ReadAsync()` moves on, through a buffer of
+at most 1024 rows. Memory stays flat: 1M rows need no more memory than 10.
+
+- An error before the first result set throws from `ExecuteReader`. An
+  error after some rows throws from `Read`, with its `SqlState`.
+- Until the reader reaches the end of the last result set or is closed, the
+  connection is busy. Another command on it throws `SmartWireException`
+  "connection busy: a data reader is open on this connection". Nothing is
+  sent, and the reader goes on.
+- `Close` or `Dispose` before the end reads the rest of the answer and drops
+  it. The driver sends no cancel, so an open transaction stays usable, and it
+  never closes the socket under a running answer (NPS 7.2 restarts then,
+  #188). `Close` throws a server error in the rest; `Dispose` writes it to
+  stderr as a WARNING. The transaction state has it in both cases. To stop
+  a long result early, call `cmd.Cancel()` first.
+- The `CancellationToken` of `ReadAsync` covers the wait for a row. It sends
+  the server cancel for this statement only. The driver then reads the
+  answer to its end, and the connection stays usable.
+- `CommandTimeout` covers the statement until the server has sent its last
+  row. When it expires, the driver cancels the statement and drops the rest;
+  the next `Read` throws "query timeout expired" with `SqlState` 57014.
+  After any cancel, the reader never ends as a success.
+- `RecordsAffected` and the reader's `Notices` are complete after the last
+  row is read or the reader is closed.
+- `ExecuteScalar` and `ExecuteNonQuery` still read the whole answer.
+
+## SQLSTATE of a server error (#817)
+
+NPS sends no SQLSTATE, only the error text. `SmartWireException.SqlState`
+(the `DbException.SqlState` override) gives the code that the rows of
+`error-rules.json` give for the text: for example 42P01 for "relation does
+not exist" and 22012 for "Divide by 0". The message keeps the server text
+unchanged. A text that matches no row gives `null`. The file is a copy of
+the Python driver's `error-rules.json`; a test checks that the two are equal.
+
 ## Parameter values (#439)
 
 The driver writes each `@name` value into the SQL text. The text never

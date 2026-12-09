@@ -93,14 +93,31 @@ public sealed class SmartWireCommand : DbCommand
     /// (#155: NextResult). A text with no result set (INSERT, EXPLAIN,
     /// SHOW) gives a reader with FieldCount 0; its notices are in
     /// <see cref="SmartWireDataReader.Notices"/>.</summary>
+    // #816: the reader held the whole result: this method read every row
+    // into a list before it returned. Now a producer thread runs the
+    // unchanged statement path (transaction tracking, timeout, cancel,
+    // drain) with a row sink, and the reader takes the rows from a bounded
+    // buffer. The producer holds the connection lock until the server's
+    // 'Z', so a second command on the connection gets a clear busy error
+    // (ReaderOpenError). The method returns at the first result set (or the
+    // end), so an error before the first row still throws here.
     protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
     {
-        var results = Run(Render());
-        long n = AffectedRows(results);
-        return new SmartWireDataReader(
-            results.Select(s => s.ResultSet).OfType<Protocol.NpsResult>().ToList(),
-            n >= 0 ? (int)Math.Min(n, int.MaxValue) : -1,
-            Notices);
+        string sql = Render();
+        var run = t_asyncRun ?? new System.Runtime.CompilerServices.StrongBox<long>();
+        var conn = Conn;
+        var sink = new RowStream(conn.Wire);
+        var th = new Thread(() =>
+        {
+            t_asyncRun = run;
+            try { Run(sql, sink); }
+            catch (Exception e) { sink.EndError = e; }
+            finally { sink.Finish(); }
+        }) { IsBackground = true, Name = "smartwire-reader" };
+        th.Start();
+        var reader = new SmartWireDataReader(sink, this, () => TryCancel(Interlocked.Read(ref run.Value)));
+        reader.Start(); // waits for the first result set; throws an early error
+        return reader;
     }
 
     /// <summary>Sum of the counts of the statements that have one, else -1.</summary>
@@ -117,7 +134,7 @@ public sealed class SmartWireCommand : DbCommand
 
     /// <summary>Run one SQL text through the connection's transaction
     /// tracking (#155) and return the answer of every statement in it.</summary>
-    private List<Protocol.NpsStatementResult> Run(string sql)
+    private List<Protocol.NpsStatementResult> Run(string sql, Protocol.IRowSink? sink = null)
     {
         // #155: NPS answers an empty or blank text with EmptyQueryResponse.
         // Refuse it here with a clear error and send nothing.
@@ -139,7 +156,7 @@ public sealed class SmartWireCommand : DbCommand
         try
         {
             // Copy the results while the connection lock is held.
-            return conn.Tracked(sql, s => { RunTimed(s); return new List<Protocol.NpsStatementResult>(wire.LastResults); });
+            return conn.Tracked(sql, s => { RunTimed(s, sink); return new List<Protocol.NpsStatementResult>(wire.LastResults); });
         }
         finally
         {
@@ -149,7 +166,7 @@ public sealed class SmartWireCommand : DbCommand
 
     /// <summary>Run one statement under the timeout (#102). The timer
     /// cancels only the statement that this call starts.</summary>
-    private Protocol.NpsResult? RunTimed(string sql)
+    private Protocol.NpsResult? RunTimed(string sql, Protocol.IRowSink? sink)
     {
         var wire = Conn.Wire;
         int timeout = CommandTimeout;
@@ -159,7 +176,7 @@ public sealed class SmartWireCommand : DbCommand
         Interlocked.Exchange(ref _currentRun, runId);
         try
         {
-            if (timeout == 0) return wire.Query(sql);
+            if (timeout == 0) return wire.Query(sql, sink);
             int fired = 0;
             using var timer = new Timer(_ =>
             {
@@ -178,7 +195,7 @@ public sealed class SmartWireCommand : DbCommand
             }, null, timeout * 1000, Timeout.Infinite);
             try
             {
-                return wire.Query(sql);
+                return wire.Query(sql, sink);
             }
             // A timeout only when the timer fired AND the server reports the
             // cancel: during a failed cancel the flag is set, and an unrelated

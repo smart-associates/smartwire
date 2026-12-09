@@ -40,6 +40,15 @@ public sealed record NpsStatementResult(NpsResult? ResultSet, long UpdateCount, 
 /// protocol is strictly request/response). The public ADO.NET surface
 /// (SmartWireConnection/Command/DataReader) wraps this class.
 /// </summary>
+/// <summary>#816: takes the rows of a streamed query. Row may block until
+/// the reader has room; decode runs only for a row that the sink keeps.</summary>
+internal interface IRowSink
+{
+    void Set(NpsResult header);
+    void Row(Func<string?[]> decode);
+    void Done(long updateCount);
+}
+
 public sealed class WireProtocol : IDisposable
 {
     // ---- HSV2 handshake opcodes / auth codes / the master key --------------
@@ -1077,11 +1086,18 @@ public sealed class WireProtocol : IDisposable
     /// Run a SQL statement. Returns an NpsResult for row-returning statements,
     /// null for DDL/DML (check <see cref="LastUpdateCount"/>).
     /// </summary>
-    public NpsResult? Query(string sql)
+    public NpsResult? Query(string sql) => Query(sql, null);
+
+    /// <summary>#816: with a sink, each row goes to the sink as it is read
+    /// (the sink can block, so the caller's reader paces the socket reads),
+    /// and no row is kept in the result.</summary>
+    internal NpsResult? Query(string sql, IRowSink? sink)
     {
         // #155 rule F: one statement at a time. A second caller fails before
         // its write, so two replies never interleave on the stream.
-        if (!Monitor.TryEnter(_ioLock)) throw new SmartWireException(BusyError);
+        if (!Monitor.TryEnter(_ioLock)) throw Busy();
+        _sink = sink;
+        if (sink is not null) StreamOpen = true;
         try
         {
             // #155 rule G: reset before any refusal, so a refusal never
@@ -1148,8 +1164,18 @@ public sealed class WireProtocol : IDisposable
             }
             return result;
         }
-        finally { Monitor.Exit(_ioLock); }
+        finally { _sink = null; StreamOpen = false; Monitor.Exit(_ioLock); }
     }
+
+    /// <summary>#816: the sink of the running query, or null.</summary>
+    private IRowSink? _sink;
+    /// <summary>#816: a data reader streams the running query.</summary>
+    internal volatile bool StreamOpen;
+    internal const string ReaderOpenError =
+        "connection busy: a data reader is open on this connection; read it to the end or close it before you run another command";
+    /// <summary>#816: the busy error, with the reason when a reader holds the connection.</summary>
+    internal SmartWireException Busy() => new(StreamOpen ? ReaderOpenError : BusyError);
+    internal static bool IsBusy(SmartWireException e) => e.Message is BusyError or ReaderOpenError;
 
     private const string LateDrainClose =
         "the drain deadline closed the connection just as the cancelled statement ended; the connection is closed";
@@ -1607,6 +1633,7 @@ public sealed class WireProtocol : IDisposable
                             }
                             return t;
                         });
+                        _sink?.Set(res);
                         break;
                     }
                     case 'D': // PG-style row: null bitmap (MSB first) + len-prefixed values
@@ -1614,7 +1641,8 @@ public sealed class WireProtocol : IDisposable
                         var body = ReadN(ReadI32());
                         if (res is null) throw new SmartWireException("'D' before 'T'");
                         int n = res.Columns.Count;
-                        res.Rows.Add(Malformed("'D' data row", () =>
+                        var cur = res;
+                        Func<string?[]> decode = () => Malformed("'D' data row", () =>
                         {
                             var p = new Cursor(body);
                             var bm = p.Take((n + 7) / 8);
@@ -1626,10 +1654,12 @@ public sealed class WireProtocol : IDisposable
                                 int inclLen = p.I32(); // includes its own 4 bytes
                                 // on our UTF-8 session every 'D'-format value is UTF-8
                                 row[i] = Encoding.UTF8.GetString(p.Take(inclLen - 4));
-                                if (res.Columns[i].Oid is 2568 or 2552) row[i] = BinaryText(row[i]!);
+                                if (cur.Columns[i].Oid is 2568 or 2552) row[i] = BinaryText(row[i]!);
                             }
                             return row;
-                        }));
+                        });
+                        // #816: a streaming reader takes the row; else keep it.
+                        if (_sink is { } sk) sk.Row(decode); else res.Rows.Add(decode());
                         break;
                     }
                     case 'X': // dbos tuple descriptor (real-table scans)
@@ -1645,7 +1675,8 @@ public sealed class WireProtocol : IDisposable
                         if (_dbos is null) throw new SmartWireException("'Y' before 'X'");
                         var desc = _dbos;
                         int cols = res.Columns.Count;
-                        res.Rows.Add(Malformed("'Y' dbos tuple", () => desc.DecodeTuple(body, cols)));
+                        Func<string?[]> decodeY = () => Malformed("'Y' dbos tuple", () => desc.DecodeTuple(body, cols));
+                        if (_sink is { } sk) sk.Row(decodeY); else res.Rows.Add(decodeY());
                         break;
                     }
                     case 'C': // CommandComplete: tag like "INSERT 0 5"
@@ -1661,6 +1692,7 @@ public sealed class WireProtocol : IDisposable
                         _stmtCommitIgnored = null;
                         if (tag == "*ABORT STATE*") SawAbortState = true;
                         LastResults.Add(new NpsStatementResult(res, LastUpdateCount, tag));
+                        _sink?.Done(LastUpdateCount);
                         res = null;
                         break;
                     }
