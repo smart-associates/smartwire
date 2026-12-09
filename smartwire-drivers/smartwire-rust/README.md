@@ -132,8 +132,9 @@ rows.finish()?;                   // or drop(rows)
 - `finish()` gives the outcome of the rest of the answer. A drop cannot.
 - The iterator streams ONE result set. SQL with two or more gives an error
   item after the rows of the first. All statements ran. Use `query_all()`.
-- The query timeout covers the whole iteration, from `query_iter()` to the
-  last row.
+- The query timeout counts only the time that the driver waits for the
+  server (#822). The clock stops while your code holds a row, so a slow
+  consumer gets every row. A server that stalls still times out.
 
 ## SQLSTATE of an error (#817)
 

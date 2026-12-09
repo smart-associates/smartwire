@@ -252,6 +252,9 @@ pub(crate) struct TimerState {
     /// (#816) While such a drain runs: the read fails at this instant. The
     /// driver moves it forward at each message from the server.
     idle_end: Option<Instant>,
+    /// (#822) The caller holds control (a row iterator gave it a row): the
+    /// deadlines stand still from this instant until `resume`.
+    paused_at: Option<Instant>,
 }
 
 impl TimerState {
@@ -259,7 +262,7 @@ impl TimerState {
         TimerState { phase: Phase::Off, target, ctl, cur: None, drain: DRAIN_DEADLINE,
                      timed_out: false, cancel_error: None, cancel_sent: false, resend_at: None,
                      drain_end: None, next_cap: None, cap: None, load_guard: false,
-                     drain_idle: DEFAULT_DRAIN_TIMEOUT, idle_end: None }
+                     drain_idle: DEFAULT_DRAIN_TIMEOUT, idle_end: None, paused_at: None }
     }
 
     fn set_timeout(&mut self, d: Option<Duration>) {
@@ -281,6 +284,7 @@ impl TimerState {
         self.resend_at = None;
         self.drain_end = None;
         self.load_guard = false;
+        self.paused_at = None;
         self.cap = self.next_cap.take();
         let now = Instant::now();
         self.phase = match (self.cap, timeout) {
@@ -295,6 +299,7 @@ impl TimerState {
     /// timed out, whether a cancel request was really sent, and the cancel
     /// error when no request was sent.
     pub(crate) fn finish(&mut self) -> (bool, bool, Option<String>) {
+        self.paused_at = None;
         self.phase = Phase::Off;
         self.idle_end = None;
         self.load_guard = false;
@@ -403,6 +408,30 @@ impl TimerState {
     }
 
     fn deadline_runs(&self) -> bool { self.phase != Phase::Off || self.idle_end.is_some() }
+
+    /// (#822) The caller now holds control. The timeout counts only the time
+    /// that the driver waits for the server, so the clock stops here. No
+    /// read happens while paused.
+    pub(crate) fn pause(&mut self) {
+        if self.phase != Phase::Off && self.paused_at.is_none() {
+            self.paused_at = Some(Instant::now());
+        }
+    }
+
+    /// (#822) The driver waits for the server again: move every deadline
+    /// of this call later by the time the caller held control.
+    pub(crate) fn resume(&mut self) {
+        let Some(at) = self.paused_at.take() else { return; };
+        let d = at.elapsed();
+        self.phase = match self.phase {
+            Phase::Query(e) => Phase::Query(e + d),
+            Phase::Drain(e) => Phase::Drain(e + d),
+            Phase::Off => Phase::Off,
+        };
+        for t in [&mut self.resend_at, &mut self.drain_end, &mut self.cap] {
+            if let Some(i) = t.as_mut() { *i += d; }
+        }
+    }
 }
 
 /// The query stream with deadlines: it retries a read that timed out (it

@@ -283,6 +283,8 @@ impl QueryIter<'_> {
 
     fn next_inner(&mut self, discard: bool) -> Option<Result<Vec<Option<String>>>> {
         if self.done { return None; }
+        // (#822) The driver waits for the server again: the clock runs.
+        if let Some(t) = &self.conn.timer { t.borrow_mut().resume(); }
         loop {
             let st = self.st.as_mut()?;
             st.discard |= discard;
@@ -292,7 +294,12 @@ impl QueryIter<'_> {
                 if let Some(t) = &self.conn.timer { t.borrow_mut().idle_restart(); }
             }
             match self.conn.read_step(st) {
-                Ok(Step::Row(row)) => return Some(Ok(row)),
+                Ok(Step::Row(row)) => {
+                    // (#822) The caller holds control until the next call:
+                    // its time between rows is not query time.
+                    if let Some(t) = &self.conn.timer { t.borrow_mut().pause(); }
+                    return Some(Ok(row));
+                }
                 Ok(Step::More) | Ok(Step::Header) => {}
                 Ok(Step::Done) => return self.complete(Ok(())).err().map(Err),
                 Err(e) => return self.complete(Err(e)).err().map(Err),
@@ -1581,9 +1588,10 @@ impl Connection {
     ///
     /// The iterator streams ONE result set. When the SQL text gives two or
     /// more, the last item is an error after the rows of the first set, as
-    /// with `query`; all statements ran. The query timeout
-    /// ([`Connection::set_query_timeout`]) covers the whole iteration, from
-    /// this call to the last row.
+    /// with `query`; all statements ran. (#822) The query timeout
+    /// ([`Connection::set_query_timeout`]) counts only the time that the
+    /// driver waits for the server. The clock stops while the caller holds
+    /// a row, so a slow consumer of a finished answer gets every row.
     ///
     /// ```no_run
     /// # use smartwire_rs::{Connection, ConnectOpts};
@@ -1635,6 +1643,8 @@ impl Connection {
             match it.conn.read_step(st) {
                 Ok(Step::Header) => {
                     it.columns = st.rows.as_ref().map(|r| r.columns.clone()).unwrap_or_default();
+                    // (#822) The caller holds control until the first next().
+                    if let Some(t) = &it.conn.timer { t.borrow_mut().pause(); }
                     return Ok(it);
                 }
                 Ok(Step::More) | Ok(Step::Row(_)) => {}
@@ -5918,6 +5928,67 @@ mod tests {
         (cs, [f(0), f(4), f(8), f(12)])
     }
     const CANCEL_REQ: [i32; 4] = [16, 80877102, 77, 4242];
+
+    /// (#822) The query timeout counts only the wait for the server. The
+    /// server sends the whole answer at once; the caller takes 50 ms per
+    /// row for 20 rows (1 s) under a 200 ms timeout. Every row arrives, and
+    /// the driver sends no cancel request.
+    #[test]
+    fn query_iter_slow_consumer_keeps_rows_822() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        c.set_query_timeout(Some(std::time::Duration::from_millis(200)));
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            let mut f = one_int_column();
+            f.extend(int_rows(1, 20));
+            f.extend(tag("SELECT"));
+            f.extend(ready());
+            srv.write_all(&f).unwrap();
+            srv
+        });
+        let mut n = 0;
+        for r in c.query_iter("SELECT a FROM t").unwrap() {
+            r.expect("a slow consumer must not time out");
+            n += 1;
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(n, 20);
+        let _srv = h.join().unwrap();
+        assert!(l.accept().is_err(), "no cancel request may be sent");
+    }
+
+    /// (#822) A real server stall in the middle of the rows still times
+    /// out: the driver cancels, drains, and the iterator ends with 57014.
+    #[test]
+    fn query_iter_server_stall_times_out_822() {
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        c.set_query_timeout(Some(std::time::Duration::from_millis(200)));
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            let mut f = one_int_column();
+            f.extend(int_rows(1, 2));
+            srv.write_all(&f).unwrap();                 // then the server stalls
+            let (cs, req) = accept_cancel(&l);
+            drop(cs);
+            srv.write_all(&failed_answer("ERROR:  Query was cancelled.")).unwrap();
+            (srv, req)
+        });
+        let t = std::time::Instant::now();
+        let got: Vec<_> = c.query_iter("SELECT a FROM t").unwrap().collect();
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got[0].is_ok() && got[1].is_ok());
+        let e = got[2].as_ref().unwrap_err();
+        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.message());
+        assert!(t.elapsed() < std::time::Duration::from_secs(3));
+        let (_srv, req) = h.join().unwrap();
+        assert_eq!(req, CANCEL_REQ);
+        assert!(!c.closed, "a cancel never closes the connection");
+    }
 
     /// A query timeout sends the CancelRequest on a new socket, then drains
     /// the cancelled query to 'Z'. The connection stays open and in step.
