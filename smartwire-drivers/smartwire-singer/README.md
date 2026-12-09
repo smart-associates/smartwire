@@ -9,6 +9,20 @@ tools, both pure Python on our `smartwire_async` driver (no ODBC):
 
 Verified live against **NPS 7.2** and **NPS 11.2**.
 
+## Install
+
+`smartwire_async` is not on PyPI, so `pip` does not fetch it as a dependency.
+Install it first, then smartwire-singer. Run the command from the
+`smartwire-drivers` folder of the repository:
+
+```bash
+pip install ./smartwire-python-async ./smartwire-singer
+```
+
+This puts `tap-smartwire` and `target-smartwire` on the path. If
+`smartwire_async` is missing, both tools stop with an `ImportError` that names
+it and shows this command.
+
 ## Use
 
 ```bash

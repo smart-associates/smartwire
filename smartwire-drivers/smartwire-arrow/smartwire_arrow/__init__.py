@@ -42,7 +42,17 @@ except ImportError:  # pragma: no cover - dev-checkout convenience
     sys.path.insert(0, os.path.join(
         os.path.dirname(__file__), "..", "..",
         "smartwire-python-async"))
-    import smartwire_async
+    try:
+        import smartwire_async
+    except ImportError:
+        # #785: smartwire_async is not on PyPI, so pip cannot fetch it as a
+        # dependency. Name the package and the install command, and drop the
+        # chained traceback, which hides the fix.
+        raise ImportError(
+            "smartwire-arrow needs the smartwire_async package, which is not installed. "
+            "It is not on PyPI. Install it from the smartwire repository: "
+            "pip install /path/to/smartwire-drivers/smartwire-python-async"
+        ) from None
 
 __version__ = "0.1.3"
 __all__ = ["to_arrow", "to_polars", "register_duckdb", "query_duckdb",

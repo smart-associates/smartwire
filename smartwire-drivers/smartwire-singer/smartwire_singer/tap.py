@@ -33,7 +33,17 @@ except ImportError:  # dev-checkout convenience
     sys.path.insert(0, os.path.join(
         os.path.dirname(__file__), "..", "..",
         "smartwire-python-async"))
-    import smartwire_async
+    try:
+        import smartwire_async
+    except ImportError:
+        # #785: smartwire_async is not on PyPI, so pip cannot fetch it as a
+        # dependency. Name the package and the install command, and drop the
+        # chained traceback, which hides the fix.
+        raise ImportError(
+            "smartwire-singer needs the smartwire_async package, which is not installed. "
+            "It is not on PyPI. Install it from the smartwire repository: "
+            "pip install /path/to/smartwire-drivers/smartwire-python-async"
+        ) from None
 
 # PG-style type OIDs → JSON-Schema types for the Singer SCHEMA message.
 _INT = {21, 23, 20}
