@@ -472,6 +472,8 @@ jobs:
       - run: ruby smartwire-ruby/test/tls_floor_179_test.rb
       - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
+      # (#665) no-FROM BOOLEAN and VARBINARY match the table path
+      - run: ruby smartwire-ruby/test/text_row_types_665_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_298_test.rb
       - run: ruby smartwire-ruby/test/connect_298_test.rb
       - run: ruby smartwire-ruby/test/commit_timeout_298_test.rb
