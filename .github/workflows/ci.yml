@@ -644,6 +644,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/cancel_close_263_test.R
         working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/rowcount_total_635_test.R
+        working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/decode_drain_454_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/unload_datestyle_466_test.R
