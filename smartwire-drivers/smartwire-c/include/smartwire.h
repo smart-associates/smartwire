@@ -592,9 +592,10 @@ void smartwire_result_free(smartwire_result *r);
  *     smartwire_cancel() is allowed, from any thread.
  *   - smartwire_stream_close() before the end does NOT close the socket
  *     mid-answer (NPS 7.2 restarts when a client does, #188). It reads the
- *     rest of the answer and drops it. When no transaction is open and the
- *     rest takes longer than about 1 s, it sends a CancelRequest first and
- *     then reads to the end. Inside a transaction it sends no cancel, because
+ *     rest of the answer and drops it. When no transaction is open, and after
+ *     about 1 s the library still waits for the server (no data is there to
+ *     read), it sends a CancelRequest and then reads to the end. Data that
+ *     keeps coming is read, not cancelled. Inside a transaction it sends no cancel, because
  *     a cancel makes the transaction fail. So do not put a statement that
  *     changes data after the SELECT in the SQL text of a stream.
  *     It returns 0 when the connection is ready again, 1 when the server
@@ -606,8 +607,14 @@ void smartwire_result_free(smartwire_result *r);
  *     smartwire_stream_next() calls does not count, so a slow consumer does
  *     not lose rows to the timeout.
  *   - smartwire_close() with an open stream reads the rest of the stream as
- *     smartwire_stream_close() does. The caller must still call
+ *     smartwire_stream_close() does. The rows that were not read are lost,
+ *     so the stream FAILS: smartwire_stream_next() returns -1 and
+ *     smartwire_stream_error() gives "the connection was closed before the
+ *     end of the stream". The caller must still call
  *     smartwire_stream_close() to free the stream.
+ *   - smartwire_stream_error() gives the error of the stream: the text of
+ *     smartwire_error() while the connection exists, or the reason above
+ *     after smartwire_close(). Never NULL.
  */
 typedef struct smartwire_stream smartwire_stream;
 
@@ -615,6 +622,7 @@ smartwire_stream *smartwire_stream_open(smartwire_conn *c, const char *sql);
 int smartwire_stream_next(smartwire_stream *s);
 const smartwire_result *smartwire_stream_result(const smartwire_stream *s);
 int smartwire_stream_close(smartwire_stream *s);
+const char *smartwire_stream_error(const smartwire_stream *s);
 
 #ifdef __cplusplus
 }

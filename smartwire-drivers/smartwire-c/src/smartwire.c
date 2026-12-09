@@ -110,6 +110,10 @@ typedef struct {
     int timed_out;             /* the timeout sent the cancel */
     int user_cancelled;        /* smartwire_cancel() ran during the statement */
     int resent;                /* the second CancelRequest went out (addendum 4) */
+    /* (#816) smartwire_stream_close(): when the library still waits for the
+     * server at this time, it sends the CancelRequest. 0 = never. */
+    long long close_cancel_at;
+    int close_cancel_sent;
     unsigned start_epoch;
 } sw_qstate;
 
@@ -129,7 +133,7 @@ struct smartwire_conn {
     /* (#817) The last server error text (cut) and its SQLSTATE from the
      * rules; "" when no rule matched. smartwire_sqlstate() gives the code
      * only while c->err still holds that text. */
-    char srv_err[256];
+    char *srv_err;             /* the full server text (malloc), or NULL */
     char srv_state[6];
     char state_out[6];
     nz_dbos dbos;  /* valid while dbos.ftype != NULL */
@@ -246,8 +250,6 @@ typedef struct {
     long long rows_out;        /* rows handed out from sres */
     int skip_rows;             /* a later row-returning statement: drop its rows */
     int discard;               /* smartwire_stream_close(): drop all that comes */
-    long long cancel_at;       /* discard: send the cancel at this time; 0 = never */
-    int cancel_sent;
 } sw_rd;
 #define SW_MAX_NOTICE_BYTES (1024 * 1024)
 
@@ -477,6 +479,18 @@ static int sw_check_deadlines(smartwire_conn *c)
         q->user_cancelled = 1;
         q->drain_at = now + sw_drain_ms;
     }
+    /* (#816) A stream close that still waits for the server after its grace
+     * time: cancel, then read to 'Z' within the drain deadline. This runs
+     * only when no data is in the read buffer (sw_wait_io() is about to
+     * wait), so a 'C' and 'Z' that are already here end the close without
+     * a cancel. Never a socket close under a running statement (#188). */
+    if (!q->drain_at && q->close_cancel_at && now >= q->close_cancel_at) {
+        char why[256];
+        q->close_cancel_sent = 1;
+        (void)sw_cancel_request(c, why, sizeof why);
+        q->drain_at = sw_now_ms() + sw_drain_ms;
+        return 0;
+    }
     if (!q->drain_at && q->timeout_at && now >= q->timeout_at) {
         char why[256];
         q->timed_out = 1;
@@ -529,6 +543,7 @@ static int sw_wait_io(smartwire_conn *c, short ev)
         if (q->drain_at && !q->resent && q->drain_at - sw_drain_ms / 2 < until)
             until = q->drain_at - sw_drain_ms / 2;
         if (!q->drain_at && q->timeout_at && q->timeout_at < until) until = q->timeout_at;
+        if (!q->drain_at && q->close_cancel_at && q->close_cancel_at < until) until = q->close_cancel_at;
         if (until < now) until = now;
         struct pollfd p = { c->fd, ev, 0 };
         int r = poll(&p, 1, (int)(until - now));
@@ -2327,13 +2342,35 @@ sw_sqlstate_rules[] = {
 /* (#817) Remember a server error text and its SQLSTATE. */
 static void sw_note_server_error(smartwire_conn *c, const char *text)
 {
-    snprintf(c->srv_err, sizeof c->srv_err, "%s", text);
+    free(c->srv_err);
+    c->srv_err = strdup(text);          /* NULL on no memory: then no code */
     c->srv_state[0] = 0;
     for (size_t i = 0; i < sizeof sw_sqlstate_rules / sizeof sw_sqlstate_rules[0]; i++)
         if (sw_contains_ci(text, sw_sqlstate_rules[i].match)) {
             snprintf(c->srv_state, sizeof c->srv_state, "%s", sw_sqlstate_rules[i].sqlstate);
             break;
         }
+}
+
+/* (#817) Where c->err holds the last server text, or NULL. c->err has a
+ * fixed size, so a long text (with a prefix of the library) can be cut at
+ * its end: then the cut part must equal the start of the full server text,
+ * and at least 16 bytes of it must be there. */
+static const char *sw_find_server_text(const smartwire_conn *c)
+{
+    if (!c->srv_err || !c->srv_err[0]) return NULL;
+    size_t m = strlen(c->srv_err);
+    size_t elen = strlen(c->err);
+    int cut = elen + 1 >= sizeof c->err;
+    for (const char *p = strchr(c->err, c->srv_err[0]); p; p = strchr(p + 1, c->srv_err[0])) {
+        size_t n = strlen(p);
+        if (n >= m) {
+            if (strncmp(p, c->srv_err, m) == 0) return p;
+        } else if (cut && n >= 16 && strncmp(p, c->srv_err, n) == 0) {
+            return p;
+        }
+    }
+    return NULL;
 }
 
 const char *smartwire_sqlstate(const smartwire_conn *c)
@@ -2344,7 +2381,7 @@ const char *smartwire_sqlstate(const smartwire_conn *c)
      * A server text can hold user data (a value in the error), so a code
      * INSIDE the server text never counts: the library writes its own code
      * before the server text that it quotes. */
-    const char *srv = c->srv_err[0] ? strstr(c->err, c->srv_err) : NULL;
+    const char *srv = sw_find_server_text(c);
     const char *p = strstr(c->err, "(SQLSTATE ");
     if (p && (!srv || p < srv) && strlen(p) >= 16 && p[15] == ')') {
         memcpy(m->state_out, p + 10, 5);
@@ -2557,16 +2594,6 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
 {
     const char *sql = rd->sql;
     for (;;) {
-        /* (#816) smartwire_stream_close() reads the rest of a large answer.
-         * When that takes longer than the grace time and no transaction is
-         * open, cancel the statement and drain to ReadyForQuery. Never close
-         * the socket under a running statement: NPS 7.2 restarts (#188). */
-        if (rd->discard && rd->cancel_at && !rd->cancel_sent && sw_now_ms() >= rd->cancel_at) {
-            char why[256];
-            rd->cancel_sent = 1;
-            if (sw_cancel_request(c, why, sizeof why) == 0 && c->q && !c->q->drain_at)
-                c->q->drain_at = sw_now_ms() + sw_drain_ms;
-        }
         int r = read_byte(c);
         if (r < 0) goto fail;
         unsigned char marker[4];
@@ -3306,6 +3333,9 @@ smartwire_result *smartwire_next_result(smartwire_conn *c)
  * stays flat. The reader is the same code as for smartwire_query()
  * (sw_read_answer() in stream mode), so every protocol rule stays the same.
  */
+#define SW_STREAM_CLOSED "the connection was closed before the end of the stream: " \
+                         "the rest of the rows was read and dropped"
+
 struct smartwire_stream {
     smartwire_conn *c;         /* NULL after smartwire_close() drained it */
     sw_qstate q;               /* the deadlines of the stream's statement */
@@ -3314,6 +3344,7 @@ struct smartwire_stream {
     int in_tx_before;
     int done;                  /* the answer was read to its end, or failed */
     int rc;                    /* 0, or -1: the stream failed */
+    char err[256];             /* (#816) why the stream failed when c is gone */
     long long caller_since;    /* when control went back to the caller; 0 = never */
 };
 
@@ -3369,7 +3400,7 @@ static int sw_stream_drain(smartwire_stream *s)
     /* A cancel inside a transaction makes the transaction fail. So inside a
      * transaction the close reads the rest, and sends no cancel. */
     if (!c->in_tx && !s->in_tx_before && c->have_key)
-        s->rd.cancel_at = sw_now_ms() + sw_stream_grace_ms;
+        s->q.close_cancel_at = sw_now_ms() + sw_stream_grace_ms;
     c->q = &s->q;
     int r = sw_read_answer(c, &s->rd);
     c->q = NULL;
@@ -3377,8 +3408,10 @@ static int sw_stream_drain(smartwire_stream *s)
     if (c->closed) return -1;
     if (s->rc == 0) return 0;
     /* The server ends a cancelled statement with an error: that is the
-     * answer to our own cancel, not a failure the caller must see. */
-    if (s->rd.cancel_sent && sw_contains_ci(c->err, "cancel")) {
+     * answer to our own cancel, not a failure the caller must see. Key on
+     * the SQLSTATE of that answer (57014, "query was cancelled"), never on
+     * a word: another error that names a cancel stays an error. */
+    if (s->q.close_cancel_sent && strcmp(smartwire_sqlstate(c), "57014") == 0) {
         c->err[0] = 0;
         s->rc = 0;
         return 0;
@@ -3428,6 +3461,13 @@ int smartwire_stream_next(smartwire_stream *s)
     if (s->done || !s->c) return s->rc ? -1 : 0;
     if (s->c->busy) return -1;                        /* from a notice callback */
     return sw_stream_pump(s);
+}
+
+const char *smartwire_stream_error(const smartwire_stream *s)
+{
+    if (!s) return "stream is NULL";
+    if (s->err[0]) return s->err;
+    return s->c ? smartwire_error(s->c) : "";
 }
 
 const smartwire_result *smartwire_stream_result(const smartwire_stream *s)
@@ -4919,8 +4959,12 @@ void smartwire_close(smartwire_conn *c)
      * the stream with smartwire_stream_close(). */
     if (c->stream) {
         smartwire_stream *s = c->stream;
-        int drc = sw_stream_drain(s);
-        s->rc = drc < 0 ? -1 : 0;
+        (void)sw_stream_drain(s);
+        /* The caller did not read to the end: the rows that were drained
+         * are lost. That must never read as a complete result, so the
+         * stream fails. */
+        s->rc = -1;
+        snprintf(s->err, sizeof s->err, "%s", SW_STREAM_CLOSED);
         s->c = NULL;
     }
     pthread_mutex_lock(&c->cancel_mu);
@@ -4944,6 +4988,7 @@ void smartwire_close(smartwire_conn *c)
     results_clear(c);                                   /* (#153) */
     notices_clear(c);
     free(c->local_data_dir);
+    free(c->srv_err);                                   /* (#817) */
     pthread_cond_destroy(&c->cancel_cv);
     pthread_mutex_destroy(&c->cancel_mu);
     free(c);

@@ -1,5 +1,12 @@
 // #180: the TLS checks run again in a child process with no system cipher list.
 if (args.Length > 0 && args[0] == "--tls-child") return Tls180.Child();
+// Run one group only (for a quick local check): --only Stream816
+if (args.Length > 1 && args[0] == "--only")
+{
+    typeof(T).Assembly.GetType(args[1])!.GetMethod("Run")!.Invoke(null, null);
+    Console.WriteLine($"AuthSecurityTest {args[1]}: {T.Checks} checks, {T.Failures} failures");
+    return T.Failures == 0 ? 0 : 1;
+}
 
 Literal46.Run();
 Culture439.Run();
@@ -33,6 +40,8 @@ Split290.Run();
 Fix466.Run();
 Decimal675.Run();
 Float677.Run();
+SqlState817.Run();
+Stream816.Run();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;
