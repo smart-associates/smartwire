@@ -112,6 +112,7 @@ LIVE_TESTS=(
   "DbosE2E:SMARTWIRE_TEST_HOSTS"
   "MetaE2E:SMARTWIRE_TEST_HOSTS"
   "biz.smartassociates.smartwire.jdbc.Escape400E2E:SMARTWIRE_TEST_HOSTS"
+  "biz.smartassociates.smartwire.jdbc.Read792E2E:SMARTWIRE_TEST_HOSTS"
   "PrepE2E:SMARTWIRE_TEST_HOSTS"
   "ExtTabE2E:SMARTWIRE_TEST_HOSTS"
   "LiveConnectTest:SMARTWIRE_TEST_HOSTS"
