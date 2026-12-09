@@ -115,8 +115,8 @@ installs (Rust, JVM, Go already pure). Decide per target.
    the shared-C-core multiplier for the data-science trio.
 
 ## Non-negotiable acceptance bar (every driver)
-- Connect + query + `?` params on **NPS 7.2 AND NPS 11** (lab devnz +
-  devcp4d).
+- Connect + query + `?` params on **NPS 7.2 AND NPS 11** (lab the NPS 7.2 lab appliance +
+  the NPS 11.2 lab appliance).
 - Multilingual round-trip (Cyrillic/Arabic/Hebrew/CJK/Danish/emoji) byte-
   exact, incl. the LATIN9 CHAR/VARCHAR case.
 - External-table unload + reload on both generations.

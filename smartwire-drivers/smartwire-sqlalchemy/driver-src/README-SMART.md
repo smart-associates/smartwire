@@ -72,7 +72,7 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install smartwire_python-1.17.6+smart.56-py3-none-any.whl   # the driver first
+pip install smartwire_python-1.17.6+smart.61-py3-none-any.whl   # the driver first
 pip install smartwire_sqlalchemy-11.1.1+smart.21-py3-none-any.whl
 ```
 
@@ -83,7 +83,7 @@ engine = create_engine("smartwire://user:pass@host:5480/DB")
 
 ## Verified E2E (July 2026)
 
-SQLAlchemy 2.0.51 AND 1.4.54, on NPS 7.2.1.11 (devnz) and NPS 11.2.1.10 (devcp4d):
+SQLAlchemy 2.0.51 AND 1.4.54, on NPS 7.2.1.11 (the NPS 7.2 lab appliance) and NPS 11.2.1.10 (the NPS 11.2 lab appliance):
 full reflection matrix, Core + ORM DML, and a multilingual round-trip
 (Cyrillic, Arabic, Hebrew, Chinese simplified + traditional, Japanese,
 Korean, Greek, Danish æøå, emoji) through parameterised inserts and

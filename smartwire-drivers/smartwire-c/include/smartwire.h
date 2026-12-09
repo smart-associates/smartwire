@@ -112,7 +112,7 @@ smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const cha
  */
 typedef struct {
     const char *host;          /* appliance host; FQDN required when kerberos=1 */
-    int         port;          /* 5480 */
+    int         port;          /* 1..65535; 0 or more than 65535 is refused (#747) */
     const char *database;
     const char *user;
     const char *password;      /* ignored when kerberos = 1 */

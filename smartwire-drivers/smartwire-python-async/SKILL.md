@@ -56,7 +56,7 @@ Kerberos claim for NPS 11.2 (lab user there isn't Kerberos-mapped).
   user explicitly says. The blog says "coming soon".
 
 ## Status — COMPLETE & live-tested (2026-07-22)
-Both devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d <appliance-ip> (NPS 11.2,
+Both the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 lab appliance (NPS 11.2,
 SHA-256), run concurrently on one event loop: full type matrix (D + dbos),
 injection-safe params, update counts, external tables round-trip + log
 files, TLS levels 2+3 (4 concurrent TLS sessions), error-drain on 'E'.

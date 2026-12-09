@@ -30,7 +30,7 @@ adds only the Arrow typing layer. No ODBC.
 - **PyPI publication is GATED** — nothing outside our GitHub until told.
 
 ## Status — COMPLETE & live-tested (2026-07-22)
-Both devnz <appliance-ip> (NPS 7.2) and devcp4d <appliance-ip> (NPS 11.2): typed
+Both the NPS 7.2 lab appliance (NPS 7.2) and the NPS 11.2 lab appliance (NPS 11.2): typed
 Arrow materialisation (int32/decimal128/bool/date32, NULL numeric), and a
 DuckDB GROUP BY aggregation over Netezza data (EMEA sum=300.75/n=2,
 APAC sum=50.00/n=2 with NULL excluded). NOTE: Polars API is provided

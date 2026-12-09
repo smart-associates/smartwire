@@ -29,7 +29,7 @@ tap-smartwire | target-snowflake), or run under Meltano. No ODBC.
   until told.
 
 ## Status — COMPLETE & live-tested (2026-07-22)
-Both devnz <appliance-ip> (NPS 7.2) and devcp4d <appliance-ip> (NPS 11.2): full
+Both the NPS 7.2 lab appliance (NPS 7.2) and the NPS 11.2 lab appliance (NPS 11.2): full
 tap → Singer messages → target round-trip reproduces a 3-row table incl a
 NULL numeric and bool; SCHEMA/RECORD×3/STATE message shape asserted.
 

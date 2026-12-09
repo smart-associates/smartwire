@@ -102,6 +102,7 @@ jobs:
           python test/forward_secrecy_134_test.py
           python test/tls_floor_179_test.py
           python test/execute_total_635_test.py
+          python test/batch_failure_716_test.py
           python test/varbinary_bytes_449_test.py
           python test/connect_options_447_test.py
           python test/date_bc_452_test.py
@@ -118,6 +119,8 @@ jobs:
           python test/commit_outcome_246_test.py
           python test/connect_cleanup_233_test.py
           python test/unload_datestyle_keepalive_466_test.py
+          python test/nofrom_varbinary_672_test.py
+          python test/hostile_frames_739_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -182,6 +185,11 @@ jobs:
           python test/option_checks_615_test.py
           python test/type_objects_614_test.py
           python test/cancel_text_572_test.py
+          python test/stream_error_661_test.py
+          python test/float_bind_662_test.py
+          python test/hostile_frames_739_test.py
+          python test/executemany_671_test.py
+          python test/bc_midnight_file_errors_676_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -596,6 +604,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tx_state_237_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/multistmt_counts_716_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/rowcount_total_635_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/recover_stream_237_test.jl
@@ -655,6 +665,7 @@ jobs:
       - run: elixir test/multistmt_counts_716_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/security_level_238_test.exs
+      - run: elixir test/port_range_755_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/forward_secrecy_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
