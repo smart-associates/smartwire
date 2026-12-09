@@ -130,5 +130,14 @@ def main():
     print("all #739 checks passed")
 
 
+def test_streamreader_has_private_buffer():
+    # The idle-stream guard reads StreamReader._buffer. If a Python release
+    # renames it, the guard turns off in silence. This test makes that loud.
+    import asyncio
+    assert hasattr(asyncio.StreamReader(), "_buffer")
+
+
 if __name__ == "__main__":
+    test_streamreader_has_private_buffer()
     main()
+
