@@ -61,6 +61,7 @@ mod hash;
 mod keepalive;
 mod kerberos;
 mod latin9;
+mod sqlstate;
 #[cfg(feature = "tls")]
 mod tls;
 

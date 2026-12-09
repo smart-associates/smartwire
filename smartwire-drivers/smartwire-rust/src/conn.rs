@@ -105,7 +105,12 @@ impl Error {
     /// (#158) The SQLSTATE of a driver error that has one, for example
     /// `"25P02"` (statement refused in an aborted transaction) or `"40000"`
     /// (COMMIT of a failed transaction rolled back). The message starts with
-    /// the code in brackets: `"[25P02] ..."`. Server errors give `None`.
+    /// the code in brackets: `"[25P02] ..."`.
+    ///
+    /// (#817) A server error gets its code from the rows of
+    /// `src/error-rules.json` (the same table as the sync Python driver), for
+    /// example `"42P01"` for "relation does not exist". NPS itself sends no
+    /// SQLSTATE. A server text that no row matches gives `None`.
     pub fn sqlstate(&self) -> Option<&str> {
         let s = self.0.strip_prefix('[')?;
         let code = s.get(..5)?;
@@ -1959,6 +1964,13 @@ impl Connection {
                           // per statement (found live on the JDBC port).
                     let body = self.read_body()?;
                     let mut msg = String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string();
+                    // (#817) NPS sends no SQLSTATE field. Put the code from
+                    // error-rules.json in front of the text, in the same
+                    // "[XXXXX] " form as the driver codes, so that
+                    // Error::sqlstate() gives it. No matching rule: no code.
+                    if let Some(code) = crate::sqlstate::for_server_text(&msg) {
+                        msg = format!("[{code}] {msg}");
+                    }
                     self.server_error = true;
                     // (#158) A path refusal recorded earlier in this statement
                     // belongs to it. Left set, it failed the NEXT query.
@@ -4436,6 +4448,29 @@ mod tests {
         assert_eq!(part[1].update_count, 1);
         assert!(c.take_partial_results().is_empty(), "taken once");
         assert_eq!(first_value(c.query("SELECT 5")), "5");
+    }
+
+    // ---- (#817) SQLSTATE of a server error ----------------------------------
+
+    /// NPS sends no SQLSTATE in its error frame. The driver maps the text
+    /// with the rows of error-rules.json, so a caller can tell a missing
+    /// table from a value that is too long without a parse of English text.
+    #[test]
+    fn server_error_carries_sqlstate_817() {
+        let mut input = failed_answer("ERROR:  relation does not exist SWTEST.ADMIN.NO_SUCH_TAB_XYZ");
+        input.extend(failed_answer("ERROR:  Divide by 0"));
+        input.extend(failed_answer("ERROR:  something with no rule"));
+        input.extend(select_answer("1"));
+        let (_server, mut c) = scripted(&input);
+        let e = c.query("select * from no_such_tab_xyz").expect_err("must fail");
+        assert_eq!(e.sqlstate(), Some("42P01"), "{}", e.0);
+        assert!(e.0.contains("relation does not exist"), "the server text stays: {}", e.0);
+        let e = c.query("select 1/0").expect_err("must fail");
+        assert_eq!(e.sqlstate(), Some("22012"), "{}", e.0);
+        // A text that no rule matches has no code: never a guessed one.
+        let e = c.query("select x").expect_err("must fail");
+        assert_eq!(e.sqlstate(), None, "{}", e.0);
+        assert_eq!(first_value(c.query("SELECT 1")), "1");
     }
 
     // ---- (#158 B) transactions ---------------------------------------------
