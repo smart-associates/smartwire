@@ -680,6 +680,11 @@ public class SessionSettingsTest {
                     } else if (sql.equals("NOTICES")) {
                         for (int i = 1; i <= 150; i++) msg(out, 'N', "NOTICE:  n" + i);
                         msg(out, 'C', "SET VARIABLE");
+                    } else if (sql.equals("SLOW11")) {
+                        // #465: NPS 11.2 answers a cancelled scan with this text.
+                        if (cancelled.await(20, java.util.concurrent.TimeUnit.SECONDS))
+                            msg(out, 'E', "ERROR:  Transaction rolled back by client");
+                        else msg(out, 'C', "SELECT");
                     } else if (sql.equals("SLOW")) {
                         // Runs until a CancelRequest arrives (at most 20 s).
                         if (cancelled.await(20, java.util.concurrent.TimeUnit.SECONDS))

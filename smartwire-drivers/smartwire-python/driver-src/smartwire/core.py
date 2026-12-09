@@ -83,6 +83,103 @@ class LogOptions(enum.IntFlag):
     Logfile = enum.auto()  # add
 
 
+class _ConnectionLog(object):
+    """#563: the log of one connection. Before, each connection set the
+    level and the propagate flag of the logger that all connections to one
+    database share, and added a file handler to it that close() never
+    removed: one leaked file descriptor per connection, each record written
+    once per earlier connection, and the last connection's level applied
+    to all. Now the level, the propagate flag and the handlers belong to
+    this object; the shared logger only gives the name and, with
+    LogOptions.Inherit, passes records to the application's handlers.
+    close() closes the handlers of this connection."""
+
+    def __init__(self, database, level, options):
+        self.logger = logging.getLogger(
+            "smartwire.Connection[" + database + "}]")
+        self.name = self.logger.name
+        self.level = logging.NOTSET if level is None else level
+        self.propagate = bool(options & LogOptions.Inherit)
+        self.handlers = []
+        if options & LogOptions.Logfile:
+            h = logging.handlers.RotatingFileHandler(
+                'smartwire.log', maxBytes=1024 ** 3 * 10)
+            h.setFormatter(logging.Formatter(
+                '%(asctime)s (%(process)s) [%(name)s:%(filename)s:'
+                '%(lineno)s] %(levelname)s: %(message)s',
+                datefmt='%Y-%m-%d %H:%M:%S.000000 %Z'))
+            self.handlers.append(h)
+
+    def setLevel(self, level):
+        self.level = level
+
+    def addHandler(self, handler):
+        if handler not in self.handlers:
+            self.handlers.append(handler)
+
+    def removeHandler(self, handler):
+        if handler in self.handlers:
+            self.handlers.remove(handler)
+
+    def isEnabledFor(self, level):
+        if self.level != logging.NOTSET:
+            return level >= self.level
+        # #567: no level of its own: the application's configuration.
+        return self.logger.isEnabledFor(level)
+
+    def log(self, level, msg, *args, exc_info=None, extra=None,
+            stack_info=False, stacklevel=1):
+        if not self.isEnabledFor(level):
+            return
+        if exc_info and not isinstance(exc_info, tuple):
+            exc_info = (sys.exc_info() if not isinstance(exc_info,
+                                                         BaseException)
+                        else (type(exc_info), exc_info,
+                              exc_info.__traceback__))
+        try:
+            fn, lno, func, sinfo = self.logger.findCaller(stack_info,
+                                                         stacklevel + 1)
+        except (TypeError, ValueError):
+            fn, lno, func, sinfo = "(unknown file)", 0, "(unknown)", None
+        record = self.logger.makeRecord(self.name, level, fn, lno, msg,
+                                        args, exc_info, func, extra, sinfo)
+        for h in list(self.handlers):
+            if record.levelno >= h.level:
+                h.handle(record)
+        if self.propagate and not self.logger.disabled:
+            # The shared logger's own handlers and the application's.
+            self.logger.handle(record)
+
+    def debug(self, msg, *args, **kw):
+        self.log(logging.DEBUG, msg, *args, **kw)
+
+    def info(self, msg, *args, **kw):
+        self.log(logging.INFO, msg, *args, **kw)
+
+    def warning(self, msg, *args, **kw):
+        self.log(logging.WARNING, msg, *args, **kw)
+
+    warn = warning
+
+    def error(self, msg, *args, **kw):
+        self.log(logging.ERROR, msg, *args, **kw)
+
+    def exception(self, msg, *args, exc_info=True, **kw):
+        self.log(logging.ERROR, msg, *args, exc_info=exc_info, **kw)
+
+    def critical(self, msg, *args, **kw):
+        self.log(logging.CRITICAL, msg, *args, **kw)
+
+    def close(self):
+        """Close and drop the handlers of this connection."""
+        handlers, self.handlers = self.handlers, []
+        for h in handlers:
+            try:
+                h.close()
+            except Exception:
+                pass
+
+
 class Interval():
     """An Interval represents a measurement of time.  In PostgreSQL, an
     interval is defined in the measure of months, days, and microseconds; as
@@ -519,6 +616,22 @@ def _socket_error(exc):
 class _StreamAbandoned(Exception):
     """#408: close() stops an open result. The rule F recovery cancels the
     query and drains the answer to ReadyForQuery."""
+
+
+def _check_query_timeout(value, source):
+    """#448: query_timeout must be a finite number of seconds in the range
+    of the query_timeout row of the session-settings catalog (the same
+    limits as the session-setting path). 0 means no limit."""
+    row = session_settings.load_catalog().get("query_timeout") or {}
+    low = row.get("min", 0)
+    high = row.get("max")
+    if (isinstance(value, bool) or not isinstance(value, numbers.Real)
+            or not math.isfinite(value) or value < low
+            or (high is not None and value > high)):
+        raise ProgrammingError(
+            "query_timeout (from %s) must be a number of seconds from %s to "
+            "%s (0 means no limit), not %r; the statement was not sent"
+            % (source, low, high, value))
 
 
 def _as_operational(exc, conn=None):
@@ -961,6 +1074,19 @@ def bytea_send(v):
 # bytea
 def bytea_recv(data, offset, length):
     return data[offset:offset + length]
+
+
+def varbinary_text_in(data, offset, length):
+    # #490: on the text-row path (a query with no FROM) NPS sends VARBINARY
+    # as the text X'00FF27'. Give bytes, as the table path does (#341). A
+    # text in another form raises: wrong bytes must never look like data.
+    text = bytes(data[offset:offset + length])
+    if len(text) < 3 or text[:2] not in (b"X'", b"x'") or text[-1:] != b"'":
+        raise InterfaceError("VARBINARY text is not X'..': %r" % text[:40])
+    try:
+        return bytes.fromhex(text[2:-1].decode("ascii"))
+    except ValueError:
+        raise InterfaceError("VARBINARY text is not X'..': %r" % text[:40])
 
 
 def uuid_send(v):
@@ -2090,7 +2216,7 @@ class Connection():
             error.__name__, stacklevel=3)
         return error
 
-    def __init__(
+    def _init(
             self, user, host, unix_sock, port, database, password, ssl,
             securityLevel, timeout, application_name,
             max_prepared_statements, datestyle, logLevel, tcp_keepalive,
@@ -2191,7 +2317,18 @@ class Connection():
         self.max_prepared_statements = int(max_prepared_statements)
 
         # honor logging.* log level constants if specified
-        if logLevel not in (logging.DEBUG, logging.ERROR,
+        # #567: the SQLAlchemy dialect types URL options by the default in
+        # the connect() signature; with the default None, ?logLevel=40
+        # arrives as the str '40'. Accept a decimal str, refuse other text.
+        if isinstance(logLevel, str):
+            if not logLevel.strip().isdigit():
+                raise ProgrammingError(
+                    "logLevel must be None, 0, 1, 2 or a logging level, not "
+                    "%r; no connection was opened" % (logLevel,))
+            logLevel = int(logLevel.strip())
+        if logLevel is None or logLevel == -1:
+            logLevel = None     # #567: no level set; see below
+        elif logLevel not in (logging.DEBUG, logging.ERROR,
                             logging.CRITICAL, logging.FATAL,
                             logging.WARN, logging.WARNING):
             if logLevel == 0:
@@ -2211,22 +2348,13 @@ class Connection():
         # end. An empty name lets the server give its reason.
         if database is None:
             database = ""
-        self.log = logging.getLogger(
-            "smartwire.Connection[" + database + "}]")
-        self.log.setLevel(logLevel)
-
-        if logOptions & LogOptions.Logfile:
-            h = logging.handlers.\
-                RotatingFileHandler('smartwire.log', maxBytes=1024 ** 3 * 10)
-            fmt = logging.Formatter(
-                '%(asctime)s (%(process)s) [%(name)s:%(filename)s:'
-                '%(lineno)s] %(levelname)s: %(message)s',
-                datefmt='%Y-%m-%d %H:%M:%S.000000 %Z')
-            h.setFormatter(fmt)
-            self.log.addHandler(h)
-        if not logOptions & LogOptions.Inherit:
-            # don't send log messages to the parent loggers
-            self.log.propagate = False
+        # #567: before, the default logLevel=0 set DEBUG, and every SQL
+        # text reached the application's handlers even when the
+        # application logged at WARNING. Only an explicit logLevel sets a
+        # level now. #563: the level, the propagate flag and the log file
+        # belong to this connection (_ConnectionLog), not to the logger
+        # that all connections to the database share.
+        self.log = _ConnectionLog(database, logLevel, logOptions)
 
         if user is None:
             raise InterfaceError(
@@ -2237,10 +2365,10 @@ class Connection():
         else:
             self.user = user
 
-        if isinstance(password, str):
-            self.password = password.encode('utf8')
-        else:
-            self.password = password
+        # #511: the password is not kept on the connection. Before,
+        # Connection.password held it for the life of the object, also
+        # after close(), and nothing read it after the login. The handshake
+        # gets it as an argument only.
 
         self.autocommit = True
 
@@ -2443,6 +2571,14 @@ class Connection():
                 2275: (FC_BINARY, text_recv),  # cstring
                 2950: (FC_BINARY, uuid_recv),  # uuid
                 3802: (FC_TEXT, json_in),  # jsonb
+                # #490: NPS BYTEINT and VARBINARY. Without a row the default
+                # text_recv gave '5' and "X'00FF27'" as str on the path with
+                # no FROM; the table path gives int and bytes.
+                2500: (FC_TEXT, int2_recv),  # BYTEINT
+                2568: (FC_TEXT, varbinary_text_in),  # VARBINARY
+                # The type of a hex literal (SELECT x'01' and SELECT ? with
+                # bytes). Live on 7.2 and 11.2 it equals a VARBINARY value.
+                2569: (FC_TEXT, varbinary_text_in),  # hex literal
             })
 
         self.py_types = {
@@ -2652,6 +2788,18 @@ class Connection():
         self.in_transaction = False
         self.query_timeout = self._session_query_timeout
         self._apply_session_settings()
+
+    def __init__(self, *args, **kwargs):
+        try:
+            self._init(*args, **kwargs)
+        except BaseException:
+            # #563: a failed connect must not leave its log file open.
+            log = self.__dict__.get("log")
+            if isinstance(log, _ConnectionLog):
+                log.close()
+            raise
+    # The signature of _init, for inspect.signature(Connection.__init__).
+    __init__.__wrapped__ = _init
 
     def _apply_session_settings(self):
         """Run the active 'set' rows in rule_order (s.6). A failure closes
@@ -3162,6 +3310,10 @@ class Connection():
         finally:
             self._usock.close()
             self._sock = None
+            # #563: close the log file of this connection.
+            log = self.__dict__.get("log")
+            if isinstance(log, _ConnectionLog):
+                log.close()
             # The server rolls back an open transaction when the session
             # ends; close() never commits.
             self.in_transaction = False
@@ -3279,8 +3431,37 @@ class Connection():
                     "Convert it first, for example "
                     "value.astimezone(datetime.timezone.utc)"
                     ".replace(tzinfo=None)" % pos)
+            # #492: the exported Interval and timedelta render as a typed
+            # INTERVAL literal; the text has only digits, signs, spaces and
+            # colons. Before, both were refused, so smartwire.Interval was
+            # dead public API.
+            if isinstance(arg, datetime.timedelta):
+                # Python keeps days negative and seconds positive
+                # (-1 day, +5 s); one signed total gives '-23:59:55'.
+                return _interval_literal(
+                    None, 0, (arg.days * 86400 + arg.seconds) * 1000000
+                    + arg.microseconds)
+            if isinstance(arg, Interval):
+                return _interval_literal(arg.months, arg.days,
+                                         arg.microseconds)
+            # #492: PGJson, PGJsonb, PGEnum and PGTsvector render as a quoted
+            # text literal (the JSON text for PGJson and PGJsonb), through
+            # the same quote and NUL guard as str below. NPS 7.2 has no JSON
+            # type; the caller casts where the server has one.
+            if isinstance(arg, (PGJson, PGJsonb)):
+                arg = dumps(arg.value)
+            elif isinstance(arg, PGType):
+                arg = str(arg.value)
+            # #480: str() of a dict is its Python repr ("{'a': 1}"), not
+            # JSON. The server stored that text, which no reader expects.
+            # The driver cannot know the wanted form, so it refuses.
+            if isinstance(arg, dict):
+                raise NotSupportedError(
+                    "parameter %d is a dict; NPS has no JSON type here and "
+                    "str() would store the Python repr. Pass "
+                    "json.dumps(value) for JSON text" % pos)
             if isinstance(arg, (str, datetime.time, datetime.date,
-                                datetime.datetime, dict)):
+                                datetime.datetime)):
                 # This interpolated text is what actually executes, so quote
                 # characters in the value MUST be escaped — upstream nzpy
                 # doesn't, and a value like "O'Brien" produced broken SQL
@@ -3334,7 +3515,8 @@ class Connection():
                 return ' ' + repr(f)
             raise InterfaceError(
                 "unsupported parameter type %s: pass str, int, float, "
-                "Decimal, bool, bytes, a date or time type, dict or None"
+                "Decimal, bool, bytes, a date or time type, timedelta, "
+                "Interval, PGJson, PGJsonb, PGEnum, PGTsvector or None"
                 % type(arg).__name__)
 
         # ONE left-to-right pass with quote tracking, the same semantics as
@@ -3501,8 +3683,9 @@ class Connection():
                     raise
                 own._stream_error = exc
             except Exception as exc:
+                # #495: the type only; the text can carry values.
                 self.log.warning("the open result failed while the driver "
-                                 "read its rest: %r", exc)
+                                 "read its rest: %s", type(exc).__name__)
                 own._stream_error = None if discard else exc
 
     def _abort_stream(self):
@@ -3868,6 +4051,18 @@ class Connection():
         except StopIteration as stop:
             return stop.value
 
+    def _timeout_source(self, cursor):
+        """#448: where the query_timeout of this statement comes from. The
+        session-setting source applies only while the connection still has
+        the value of the session setting."""
+        if getattr(cursor, "query_timeout", None) is not None:
+            return "cursor.query_timeout"
+        source = getattr(self, "_query_timeout_source", None)
+        if source and getattr(self, "query_timeout", 0) == getattr(
+                self, "_session_query_timeout", None):
+            return source
+        return "connection.query_timeout"
+
     def _execute_wire_gen(self, cursor, query, vals, stream_rows):
 
         self.error = None
@@ -3892,16 +4087,20 @@ class Connection():
         # into the SQL text, so log the SQL before Prepare and only the type
         # and length of each value.
         log_text = query
+        # #448: check the timeout before anything is sent (Prepare can send
+        # a describe). Before, -1 or nan cancelled every statement at once,
+        # and a str killed the timer thread, so no timeout ran.
+        timeout = getattr(cursor, "query_timeout", None)
+        if timeout is None:
+            timeout = getattr(self, "query_timeout", 0)
+        _check_query_timeout(timeout, self._timeout_source(cursor))
+
         if vals is None:
             vals = ()
             log_params = None
         else:
             log_params = _describe_params(vals)
             query = self.Prepare(cursor, query, vals)
-
-        timeout = getattr(cursor, "query_timeout", None)
-        if timeout is None:
-            timeout = getattr(self, "query_timeout", 0)
         lock = getattr(self, "_cancel_lock", None)
         if timeout and lock is not None:
             # s.9.6.1: never leave a timeout unenforced in silence.
@@ -4011,9 +4210,7 @@ class Connection():
             raise QueryTimeoutError(
                 "query timeout expired: the statement ran longer than %s s "
                 "and was cancelled (query_timeout from %s); server: %s"
-                % (timeout, self._query_timeout_source
-                   if getattr(cursor, "query_timeout", None) is None
-                   else "cursor.query_timeout",
+                % (timeout, self._timeout_source(cursor),
                    _server_text(server_error)))
         if load_guard_fired:
             # #292: the server did not end the failed load after two
@@ -4168,7 +4365,13 @@ class Connection():
                 data = self._read(length)
                 self._pos_known = True
                 self.error = str(data, self._client_encoding)
-                self.log.debug("Response received from backend:%s", self.error)
+                # #495: error text can carry row and bound values (RAISE
+                # EXCEPTION, conversion errors), as #343 and #392. The log
+                # gets the length and the SQLSTATE; the exception the text.
+                self.log.debug("Response received from backend: an error "
+                               "(%d characters, sqlstate %s)",
+                               len(self.error),
+                               _server_error(self.error).sqlstate)
                 continue
             if response == ROW_DESCRIPTION:
                 length = i_unpack(self._read(4))[0]
@@ -4289,14 +4492,18 @@ class Connection():
                 notice = str(data, self._client_encoding)
                 if notice.startswith('NOTICE:'):
                     notice = notice[len('NOTICE:'):]
-                notice = notice.strip().rstrip('\x00')
+                # #495: the NUL first, then the white space; in the other
+                # order the trailing newline stayed in cursor.notices.
+                notice = notice.rstrip('\x00').strip()
                 _add_notice(cursor, notice)
                 if "commit ignored" in notice.lower():
                     # #282: NPS answers the COMMIT of a transaction that it
                     # aborted with this notice and the tag COMMIT, and rolls
                     # back. _record_tag binds it to the next tag only.
                     self._commit_ignored_pending = notice
-                self.log.debug("Response received from backend:%s", notice)
+                # #495: the notice text can carry values (RAISE NOTICE).
+                self.log.debug("Response received from backend: a notice "
+                               "(%d characters)", len(notice))
 
             if response == b"I":
                 # EmptyQueryResponse: I ffffffff 00000001 00 (measured).
@@ -5955,6 +6162,27 @@ def _unit(value, name, plural, before):
     # one ("-1 mon +1 day"), as in the PostgreSQL "postgres" interval style.
     text = "%s%d %s" % ("+" if before and value > 0 else "", value, name)
     return text if value in (1, -1) else text + plural
+
+
+def _interval_literal(months, days, microseconds):
+    """#492: an INTERVAL literal for a bound timedelta or Interval.
+
+    The time part goes into days first: live on NPS 7.2 and 11.2 the
+    server refuses a large hour field ('2562047788:00:54'). Each part
+    keeps its sign, with a division that truncates toward zero, so the
+    server adds the parts back to the same total.
+    """
+    extra, rest = _trunc_divmod(microseconds, 86400000000)
+    days += extra
+    secs, frac = divmod(abs(rest), 1000000)
+    text = "%s%02d:%02d:%02d" % ("-" if rest < 0 else "", secs // 3600,
+                                 secs // 60 % 60, secs % 60)
+    if frac:
+        text += ".%06d" % frac
+    head = "%d days " % days
+    if months is not None:
+        head = "%d mons " % months + head
+    return "interval '" + head + text + "'"
 
 
 def IntervalToText(interval_time, interval_month):
