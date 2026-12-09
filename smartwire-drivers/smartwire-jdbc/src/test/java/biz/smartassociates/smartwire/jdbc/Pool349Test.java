@@ -90,8 +90,9 @@ public class Pool349Test {
         catch (SQLException e) { expect("setReadOnly in a transaction throws 25001", "25001".equals(e.getSQLState())); }
 
         // 9: setClientInfo
-        try { cv.setClientInfo("ApplicationName", "SW349"); fail("setClientInfo dropped the value in silence"); }
-        catch (SQLClientInfoException e) { expect("setClientInfo throws SQLClientInfoException", e.getFailedProperties().containsKey("ApplicationName")); }
+        // #691: ApplicationName is supported now; an unknown name still throws.
+        try { cv.setClientInfo("NoSuchName", "SW349"); fail("setClientInfo dropped the value in silence"); }
+        catch (SQLClientInfoException e) { expect("setClientInfo throws SQLClientInfoException", e.getFailedProperties().containsKey("NoSuchName")); }
 
         // 10: closeOnCompletion
         FakeWire c = new FakeWire();
@@ -114,8 +115,9 @@ public class Pool349Test {
 
         // 12: holdability in the metadata
         DatabaseMetaData md = cv.getMetaData();
-        expect("getResultSetHoldability is CLOSE_CURSORS_AT_COMMIT", md.getResultSetHoldability() == ResultSet.CLOSE_CURSORS_AT_COMMIT);
-        expect("supportsResultSetHoldability(CLOSE_CURSORS_AT_COMMIT)", md.supportsResultSetHoldability(ResultSet.CLOSE_CURSORS_AT_COMMIT));
+        // #691: the driver holds cursors over commit.
+        expect("getResultSetHoldability is HOLD_CURSORS_OVER_COMMIT", md.getResultSetHoldability() == ResultSet.HOLD_CURSORS_OVER_COMMIT);
+        expect("supportsResultSetHoldability(HOLD_CURSORS_OVER_COMMIT)", md.supportsResultSetHoldability(ResultSet.HOLD_CURSORS_OVER_COMMIT));
 
         System.out.println("PASS Pool349Test: " + checks + " checks");
     }
