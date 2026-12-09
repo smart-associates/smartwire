@@ -96,6 +96,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.LargeCount598Test
   biz.smartassociates.smartwire.jdbc.LocaleRoot633Test
   biz.smartassociates.smartwire.jdbc.proto.Unload466Test
+  biz.smartassociates.smartwire.jdbc.proto.Unload656Test
   biz.smartassociates.smartwire.jdbc.NoFrom674Test
   biz.smartassociates.smartwire.jdbc.TimeBind685Test
   biz.smartassociates.smartwire.jdbc.proto.ConnectErrors686Test
@@ -119,6 +120,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Stream816E2E:SMARTWIRE_TEST_HOSTS"
   "PrepE2E:SMARTWIRE_TEST_HOSTS"
   "ExtTabE2E:SMARTWIRE_TEST_HOSTS"
+  # #656: an unload refuses an existing file unless unloadOverwrite=true.
+  "biz.smartassociates.smartwire.jdbc.Unload656E2E:SMARTWIRE_TEST_HOSTS"
   "LiveConnectTest:SMARTWIRE_TEST_HOSTS"
   "TlsTest:SMARTWIRE_TEST_HOSTS"
   # Proves sslVerify actually verifies, which TlsTest does not: it only shows

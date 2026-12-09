@@ -211,6 +211,7 @@ final class SmartWireConnection implements Connection {
         this.wire.sslVerify = p.sslVerify;
         this.wire.sslRootCert = p.sslRootCert;
         this.wire.localDataDir = p.localDataDir;
+        this.wire.unloadOverwrite = p.unloadOverwrite;
         // #381: the URL key loginTimeout. #464: without it, the JDBC limit of
         // DriverManager.setLoginTimeout applies. Before, the driver ignored
         // that limit, and a connect to a dead host or a silent port hung.

@@ -42,6 +42,7 @@ public class ExtFiles351Test {
             FakeWire g = new FakeWire();
             g.raw(unload("/dev/full", new int[]{1, 1, 3})).C("CREATE EXTERNAL TABLE").Z().select("A", "7").Z();
             WireConnection w = g.wire();
+            w.unloadOverwrite = true;   // #656: /dev/full exists; this check is about the write error
             try { w.query("CREATE EXTERNAL TABLE '/dev/full' USING (REMOTESOURCE 'jdbc') AS SELECT 1"); }
             catch (IOException e) { err = e.getMessage(); }
             expect("a local write error fails the unload", err != null && err.contains("No space left"), err);

@@ -72,6 +72,7 @@ public class SmartWireDriver implements Driver {
         public String sslRootCert;
         /** GH #5: confine external-table local file I/O to this directory. */
         public String localDataDir;
+        public boolean unloadOverwrite;   // #656
         public String krb5Principal;
         /** #42: kerberos=true requires Kerberos. The driver then refuses a
          *  bare AUTH_OK that has no completed mutual-auth exchange. */
@@ -256,6 +257,7 @@ public class SmartWireDriver implements Driver {
         new Prop("krb5Keytab", null, null, "Keytab file for an unattended Kerberos login."),
         new Prop("krb5Principal", null, null, "Kerberos principal to use with the keytab or the ticket cache."),
         new Prop("localDataDir", null, null, "Confine external-table local file access to this directory."),
+        new Prop("unloadOverwrite", "false", BOOL, "true lets an external-table unload replace an existing local file."),
         new Prop("requireForwardSecrecy", "false", BOOL, "true refuses cleartext and TLS sessions without forward secrecy."),
         new Prop("remoteSourceRewrite", "true", BOOL, "true rewrites REMOTESOURCE 'jdbc' or 'dotnet' to 'odbc'."),
         new Prop("batchExternalTable", "false", BOOL, "true sends an INSERT ... VALUES batch as one external-table load."),
@@ -407,6 +409,12 @@ public class SmartWireDriver implements Driver {
             // CN=dashDB with no subjectAltName, so silently choosing "full"
             // here would make every pinned connection fail on the name check.
             case "localDataDir": p.localDataDir = v; break;
+            // #656: default false; an unload refuses an existing file.
+            case "unloadOverwrite":
+                if ("true".equalsIgnoreCase(v)) p.unloadOverwrite = true;
+                else if ("false".equalsIgnoreCase(v)) p.unloadOverwrite = false;
+                else throw new IllegalArgumentException("unloadOverwrite must be true or false");
+                break;
             case "sslRootCert":
                 // #463: an empty value (a tool template) is "not set".
                 if (v == null || v.isEmpty()) { p.sslRootCert = null; break; }

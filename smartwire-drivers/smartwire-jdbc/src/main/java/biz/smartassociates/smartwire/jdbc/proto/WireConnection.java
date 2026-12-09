@@ -2072,7 +2072,14 @@ public final class WireConnection {
             java.io.File checked=checkedExtTabFile(new java.io.File(fname));
             // #466: an unload REPLACES the file, as the Python driver does. Append
             // made a repeated export double the rows of the file.
-            f=openExtOut(checked, true);
+            // #656: the server names this file, so a replace by default let a
+            // server destroy any client file. Now the unload creates a NEW file
+            // and refuses an existing one, unless the caller sets
+            // unloadOverwrite=true. The refused file is never opened for write.
+            f=openExtOut(checked, unloadOverwrite?OUT_TRUNCATE:OUT_CREATE_NEW);
+        } catch (java.nio.file.FileAlreadyExistsException exists) {
+            if(extRefused==null) extRefused="external table unload refused: the file '"+fname
+                +"' exists; set the connection property unloadOverwrite=true to replace it (GH #656)";
         } catch (IOException refuse) {
             if(extRefused==null) extRefused=refuse.getMessage();
         }
@@ -2139,6 +2146,10 @@ public final class WireConnection {
      *  paths. Unset, behaviour is unchanged; set, the driver reads and writes
      *  only inside this directory. */
     public String localDataDir = null;
+    /** #656: true lets an unload replace an existing local file. Default
+     *  false: the unload refuses an existing file and leaves it unchanged. */
+    public boolean unloadOverwrite = false;
+    static final int OUT_APPEND=0, OUT_TRUNCATE=1, OUT_CREATE_NEW=2;
     /** #381: milliseconds for the TCP connect and each login read (0 = no limit). */
     public int loginTimeoutMs = 0;
 
@@ -2283,8 +2294,14 @@ public final class WireConnection {
     /** (#51) Open for append/create; unset localDataDir keeps the old open.
      *  #466: with truncate, the file is emptied, but only AFTER the checks of
      *  the opened file pass, so a refused file is never changed. */
-    private java.io.OutputStream openExtOut(java.io.File f, boolean truncate) throws IOException {
-        if(localDataDir==null) return new FileOutputStream(f,!truncate);
+    private java.io.OutputStream openExtOut(java.io.File f, int mode) throws IOException {
+        boolean truncate=mode==OUT_TRUNCATE;
+        // #656: CREATE_NEW is atomic: it fails on an existing file or link,
+        // with no window between a check and the open.
+        if(localDataDir==null) return mode==OUT_CREATE_NEW
+            ? java.nio.file.Files.newOutputStream(f.toPath(),java.nio.file.StandardOpenOption.CREATE_NEW,
+                java.nio.file.StandardOpenOption.WRITE)
+            : new FileOutputStream(f,!truncate);
         java.nio.file.Path p=f.toPath();
         java.nio.file.LinkOption nf=java.nio.file.LinkOption.NOFOLLOW_LINKS;
         if(java.nio.file.Files.isSymbolicLink(p))
@@ -2294,10 +2311,9 @@ public final class WireConnection {
         try {
             java.nio.file.Path root=new java.io.File(localDataDir).getCanonicalFile().toPath();
             java.nio.file.Path dir=p.toAbsolutePath().getParent();
-            if(dir!=null && !dir.equals(root)) o=openExtOutBeneath(root,p);
-            else o=java.nio.file.Files.newByteChannel(p,java.nio.file.StandardOpenOption.CREATE,
-                java.nio.file.StandardOpenOption.WRITE,java.nio.file.StandardOpenOption.APPEND,nf);
-        } catch(ExtRefusedException e){
+            if(dir!=null && !dir.equals(root)) o=openExtOutBeneath(root,p,mode);
+            else o=java.nio.file.Files.newByteChannel(p,extOpenOptions(mode));
+        } catch(ExtRefusedException|java.nio.file.FileAlreadyExistsException e){
             throw e;
         } catch(IOException e){
             if(java.nio.file.Files.isSymbolicLink(p))
@@ -2334,7 +2350,17 @@ public final class WireConnection {
      * Windows) the write is refused: a name-based open would follow the
      * swapped directory.
      */
-    private java.nio.channels.SeekableByteChannel openExtOutBeneath(java.nio.file.Path root, java.nio.file.Path p) throws IOException {
+    /** #656: the open options for each output mode. */
+    private static java.util.Set<java.nio.file.OpenOption> extOpenOptions(int mode) {
+        java.util.Set<java.nio.file.OpenOption> o=new java.util.HashSet<>();
+        o.add(java.nio.file.StandardOpenOption.WRITE);
+        o.add(java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        if(mode==OUT_CREATE_NEW) o.add(java.nio.file.StandardOpenOption.CREATE_NEW);
+        else { o.add(java.nio.file.StandardOpenOption.CREATE); o.add(java.nio.file.StandardOpenOption.APPEND); }
+        return o;
+    }
+
+    private java.nio.channels.SeekableByteChannel openExtOutBeneath(java.nio.file.Path root, java.nio.file.Path p, int mode) throws IOException {
         java.nio.file.LinkOption nf=java.nio.file.LinkOption.NOFOLLOW_LINKS;
         java.nio.file.Path rel;
         try { rel=root.relativize(p.toAbsolutePath()); }
@@ -2362,10 +2388,7 @@ public final class WireConnection {
                 }
                 open.add(d);
             }
-            java.util.Set<java.nio.file.OpenOption> o=new java.util.HashSet<>(java.util.Arrays.asList(
-                java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.WRITE,
-                java.nio.file.StandardOpenOption.APPEND,nf));
-            return d.newByteChannel(rel.getFileName(),o);
+            return d.newByteChannel(rel.getFileName(),extOpenOptions(mode));
         } finally {
             for(java.io.Closeable c:open) try{ c.close(); }catch(IOException ignore){}
         }
@@ -2632,7 +2655,7 @@ public final class WireConnection {
         java.io.OutputStream sink=null;
         try {
             java.io.File f=checkedExtTabFile(new java.io.File(logDir, fn.toString()+suffix));
-            sink=openExtOut(f, false);           // GH #51; the load log appends
+            sink=openExtOut(f, OUT_APPEND);           // GH #51; the load log appends
         } catch (IOException refuse) {
             // #350: the server sends the log AFTER the load, so the rows are
             // already in (and, with autocommit, committed). A failure here
