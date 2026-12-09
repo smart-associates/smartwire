@@ -77,10 +77,17 @@ func (cn *conn) extTabRoot() string {
 func (cn *conn) openExtTab(path string, forWrite bool) (*os.File, error) {
 	flag := os.O_RDONLY
 	if forWrite {
-		flag = os.O_WRONLY | os.O_CREATE | os.O_APPEND
+		// #466 (owner decision): an unload replaces the file. Append made a
+		// repeated export duplicate the rows. The truncate comes after the
+		// checks, so a refused file (a hard link) keeps its content.
+		flag = os.O_WRONLY | os.O_CREATE
 	}
 	if cn.opts["localdatadir"] == "" || path == os.DevNull {
-		return os.OpenFile(path, flag, 0644)
+		f, err := os.OpenFile(path, flag, 0644)
+		if err == nil && forWrite {
+			err = truncateRegular(f)
+		}
+		return f, err
 	}
 	refuse := func(why string) error {
 		return fmt.Errorf("%w: the server asked for %q, %s (local_data_dir, #51)", errExtTabRefused, path, why)
@@ -147,7 +154,26 @@ func (cn *conn) openExtTab(path string, forWrite bool) (*os.File, error) {
 			return nil, refuse("which changed during the open")
 		}
 	}
+	if forWrite {
+		if err := truncateRegular(f); err != nil {
+			return nil, err
+		}
+	}
 	return f, nil
+}
+
+// truncateRegular empties an opened regular file (#466). A FIFO or the null
+// device is left as it is. On an error the file is closed.
+func truncateRegular(f *os.File) error {
+	info, err := f.Stat()
+	if err == nil && info.Mode().IsRegular() {
+		err = f.Truncate(0)
+	}
+	if err != nil {
+		f.Close()
+		return fmt.Errorf("cannot empty the unload file %q: %w", f.Name(), err)
+	}
+	return nil
 }
 
 // openExtTabSink opens an unload or log target. A #51 refusal is recorded with

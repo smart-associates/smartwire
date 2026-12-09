@@ -154,8 +154,11 @@ internal sealed class DbosDesc
     {
         int n = LeU16(rec, pos) - 2;
         var s = Encoding.UTF8.GetString(rec, pos + 2, n);
-        if (type == NZ_NCHAR)         // NCHAR pads to width in CHARS (size is bytes, 4/char)
-            s = s.PadRight(flen / 4);
+        // #528: the size of NCHAR is its width in characters (NCHAR(4) has
+        // size 4, measured on NPS 7.2 and 11.2). Dividing it by 4 padded
+        // 'ab' to 1 character, so the blanks of NCHAR(4) were lost.
+        if (type == NZ_NCHAR)
+            s = s.PadRight(flen);
         return s;
     }
     private static string DecodeBinary(byte[] rec, int pos)
@@ -211,15 +214,21 @@ internal sealed class DbosDesc
     private static string FormatDate(int daysSince2000)
     {
         var (y, m, d) = J2Date(daysSince2000 + Date2J(2000, 1, 1));
-        return string.Create(Inv, $"{y:0000}-{m:00}-{d:00}");
+        return Ymd(y, m, d) + (y <= 0 ? " BC" : "");
     }
+
+    /// <summary>#528: J2Date gives the astronomical year (0 is 1 BC, -43 is
+    /// 44 BC). The text was "-0043-03-15"; the server writes "0044-03-15 BC",
+    /// and the caller adds the " BC" after the whole value.</summary>
+    private static string Ymd(long y, long m, long d)
+        => string.Create(Inv, $"{(y <= 0 ? 1 - y : y):0000}-{m:00}-{d:00}");
 
     private static string FormatTimestamp(long us)
     {
         long days = us / 86_400_000_000, rem = us % 86_400_000_000;
         if (rem < 0) { rem += 86_400_000_000; days--; }
         var (y, m, d) = J2Date(days + Date2J(2000, 1, 1));
-        return string.Create(Inv, $"{y:0000}-{m:00}-{d:00} {FmtTime(rem)}");
+        return Ymd(y, m, d) + " " + FmtTime(rem) + (y <= 0 ? " BC" : "");
     }
 
     private static string FormatInterval(long us, int months)
@@ -228,7 +237,8 @@ internal sealed class DbosDesc
         if (months != 0) sb.Append(string.Create(Inv, $"{months / 12} years {months % 12} mons "));
         long days = us / 86_400_000_000, rem = us % 86_400_000_000;
         if (days != 0) sb.Append(string.Create(Inv, $"{days} days "));
-        sb.Append(FmtTime(Math.Abs(rem)));
+        // #528: Math.Abs dropped the sign: -22 hours read as 22:00:00.
+        sb.Append(rem < 0 ? "-" : "").Append(FmtTime(Math.Abs(rem)));
         return sb.ToString();
     }
 

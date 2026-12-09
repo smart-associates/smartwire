@@ -457,6 +457,20 @@ public sealed class WireProtocol : IDisposable
 
     /// <summary>#134 amendment: the error when RequireForwardSecrecy meets a
     /// cleartext session (the same text in every SmartWire driver).</summary>
+    /// <summary>#528: in a 'D' row the server writes a binary value as
+    /// X'hex' (measured on NPS 7.2 and 11.2); a dbos tuple has the raw bytes.
+    /// Both paths give one char per byte (U+0000..U+00FF), so the reader
+    /// returns the same byte[]. A text in another form is refused.</summary>
+    internal static string BinaryText(string t)
+    {
+        if (t.Length < 3 || t[0] is not ('X' or 'x') || t[1] != '\'' || t[^1] != '\'' || (t.Length - 3) % 2 != 0)
+            throw new SmartWireException($"binary value in an unknown text form: '{(t.Length > 40 ? t[..40] + "..." : t)}'");
+        var b = Convert.FromHexString(t.AsSpan(2, t.Length - 3));
+        var sb = new StringBuilder(b.Length);
+        foreach (var x in b) sb.Append((char)x);
+        return sb.ToString();
+    }
+
     internal const string NoTlsForForwardSecrecy =
         "require_forward_secrecy needs a TLS session, but the server declined TLS (or the security level allows cleartext); "
       + "the connection was closed before authentication.";
@@ -1599,6 +1613,7 @@ public sealed class WireProtocol : IDisposable
                                 int inclLen = p.I32(); // includes its own 4 bytes
                                 // on our UTF-8 session every 'D'-format value is UTF-8
                                 row[i] = Encoding.UTF8.GetString(p.Take(inclLen - 4));
+                                if (res.Columns[i].Oid is 2568 or 2552) row[i] = BinaryText(row[i]!);
                             }
                             return row;
                         }));
