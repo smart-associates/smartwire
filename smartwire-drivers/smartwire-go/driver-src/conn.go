@@ -1573,7 +1573,7 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 		prevRefused := cn.extRefused
 		logTarget := cn.checkedExtTabPath(fullpath)
 		if logTarget != "" {
-			fh, err = cn.openExtTabSink(logTarget) // #51: no-follow, link count 1
+			fh, err = cn.openExtTabSink(logTarget, false) // #51: no-follow, link count 1
 		}
 		// openExtTabSink records a refusal and hands back /dev/null with no
 		// error, so a changed extRefused is the refusal signal.
@@ -2254,7 +2254,7 @@ func isDriverSetting(key string) bool {
 		return true
 	case "password":
 		return true
-	case "sslmode", "sslcert", "sslkey", "sslrootcert", "localdatadir":
+	case "sslmode", "sslcert", "sslkey", "sslrootcert", "localdatadir", "unloadoverwrite":
 		return true
 	case "fallback_application_name":
 		return true

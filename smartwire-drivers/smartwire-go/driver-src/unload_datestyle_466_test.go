@@ -24,7 +24,7 @@ func TestUnloadReplacesFile466(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i := 0; i < 2; i++ {
-			opts := values{}
+			opts := values{"unloadoverwrite": "true"} // #656: replace only on request
 			if withRoot {
 				opts["localdatadir"] = root
 			}

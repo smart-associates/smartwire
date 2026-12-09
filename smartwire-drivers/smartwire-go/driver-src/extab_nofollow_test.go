@@ -42,7 +42,9 @@ func unloadScript(name string, payload []byte) []byte {
 
 func runUnload(t *testing.T, root, target string) error {
 	t.Helper()
-	cn := &conn{c: newFeedConn(unloadScript(target, []byte("SECRET-ROW\n"))), opts: values{"localdatadir": root}}
+	// unloadoverwrite=true: these #51 tests reach the link checks, not the
+	// #656 exclusive create, which refuses any existing name first.
+	cn := &conn{c: newFeedConn(unloadScript(target, []byte("SECRET-ROW\n"))), opts: values{"localdatadir": root, "unloadoverwrite": "true"}}
 	_, _, err := cn.simpleExec("select 1")
 	return err
 }

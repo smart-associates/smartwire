@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -75,13 +76,43 @@ func (cn *conn) extTabRoot() string {
 // the resolved path stays inside the root. A refusal returns an error that
 // wraps errExtTabRefused; other open errors are returned as they are.
 func (cn *conn) openExtTab(path string, forWrite bool) (*os.File, error) {
+	return cn.openExtTabMode(path, forWrite, false)
+}
+
+// unloadOverwrite reports the unloadoverwrite connection option (#656).
+func (cn *conn) unloadOverwrite() bool {
+	v, err := strconv.ParseBool(cn.opts["unloadoverwrite"])
+	return err == nil && v
+}
+
+// openExtTabMode is openExtTab. With exclusive set, a write creates the file
+// with O_EXCL (#656): the server names the unload file, so without this rule
+// a server could replace any client file the user can write. An existing FIFO
+// is still opened, because a reader process waits on it and it holds no data.
+// Any other existing path is refused with errExtTabRefused, and the file
+// keeps its content.
+func (cn *conn) openExtTabMode(path string, forWrite, exclusive bool) (*os.File, error) {
 	flag := os.O_RDONLY
 	if forWrite {
 		// #466 (owner decision): an unload replaces the file. Append made a
 		// repeated export duplicate the rows. The truncate comes after the
 		// checks, so a refused file (a hard link) keeps its content.
 		flag = os.O_WRONLY | os.O_CREATE
+		if exclusive && path != os.DevNull {
+			flag |= os.O_EXCL
+		}
 	}
+	f, err := cn.openExtTabFlag(path, forWrite, flag)
+	if err != nil && flag&os.O_EXCL != 0 && errors.Is(err, os.ErrExist) {
+		if li, lerr := os.Lstat(path); lerr == nil && li.Mode()&os.ModeNamedPipe != 0 {
+			return cn.openExtTabFlag(path, forWrite, os.O_WRONLY)
+		}
+		return nil, fmt.Errorf("%w: the unload file %q exists already; the driver does not overwrite an existing file. Remove the file, choose a new name, or set the connection option unloadoverwrite=true (#656)", errExtTabRefused, path)
+	}
+	return f, err
+}
+
+func (cn *conn) openExtTabFlag(path string, forWrite bool, flag int) (*os.File, error) {
 	if cn.opts["localdatadir"] == "" || path == os.DevNull {
 		f, err := os.OpenFile(path, flag, 0644)
 		if err == nil && forWrite {
@@ -179,8 +210,8 @@ func truncateRegular(f *os.File) error {
 // openExtTabSink opens an unload or log target. A #51 refusal is recorded with
 // extRefuse and the null device is opened instead, so the protocol continues
 // and the statement fails at ReadyForQuery, as the containment refusal does.
-func (cn *conn) openExtTabSink(path string) (*os.File, error) {
-	f, err := cn.openExtTab(path, true)
+func (cn *conn) openExtTabSink(path string, exclusive bool) (*os.File, error) {
+	f, err := cn.openExtTabMode(path, true, exclusive)
 	if errors.Is(err, errExtTabRefused) {
 		cn.extRefuse(err.Error())
 		return os.OpenFile(os.DevNull, os.O_WRONLY|os.O_APPEND, 0644)
