@@ -486,7 +486,7 @@ final class SmartWireResultSet extends UnsupportedResultSet {
         return !result.rows.isEmpty() && rowIndex == result.rows.size() - 1;
     }
     @Override public int getRow() { return rowIndex < 0 || rowIndex >= result.rows.size() ? 0 : rowIndex + 1; }
-    @Override public int getHoldability() { return CLOSE_CURSORS_AT_COMMIT; }
+    @Override public int getHoldability() { return HOLD_CURSORS_OVER_COMMIT; }   // #691
 
     @Override public <T> T unwrap(Class<T> iface) throws SQLException {
         if (iface.isInstance(this)) return iface.cast(this);

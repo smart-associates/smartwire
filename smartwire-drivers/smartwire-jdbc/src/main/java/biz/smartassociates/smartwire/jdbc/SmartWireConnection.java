@@ -286,6 +286,11 @@ final class SmartWireConnection implements Connection {
     /** #102 section 6: run the active set rows in rule_order, one statement
      *  each. A failure closes the connection; a statement is never skipped.
      *  No setting given: no round trip. */
+    /** #691: the session row of the client info property ApplicationName. */
+    static final String APP_ROW = "client_application_name", APP_INFO = "ApplicationName";
+    /** #691: the CLIENT_APPLICATION_NAME that this driver set; null when it set none. */
+    private volatile String applicationName;
+
     private void applySettings(SessionSettings.Resolved settings) throws SQLException {
         if (settings.queryTimeoutSource != null && LOG.isLoggable(java.util.logging.Level.FINE))
             LOG.fine("session setting query_timeout = " + settings.queryTimeoutSeconds + " s (from "
@@ -302,6 +307,7 @@ final class SmartWireConnection implements Connection {
                 throw new SQLException("session setting '" + a.row.name + "' (from " + a.source
                     + ") failed, the connection is closed: " + e.getMessage(), e);
             }
+            if (APP_ROW.equals(a.row.name)) applicationName = a.value;   // #691
             if (LOG.isLoggable(java.util.logging.Level.FINE))
                 LOG.fine("applied session setting " + a.row.name + " = " + a.value + " (from " + a.source + "): " + sql);
         }
@@ -617,7 +623,7 @@ final class SmartWireConnection implements Connection {
 
     @Override public Statement createStatement(int rsType, int rsConcurrency) throws SQLException {
         Statement st = createStatement();
-        downgraded(rsType, rsConcurrency, ResultSet.CLOSE_CURSORS_AT_COMMIT);
+        downgraded(rsType, rsConcurrency, ResultSet.HOLD_CURSORS_OVER_COMMIT);
         return st;
     }
     @Override public Statement createStatement(int rsType, int rsConcurrency, int rsHoldability) throws SQLException {
@@ -636,7 +642,7 @@ final class SmartWireConnection implements Connection {
         java.util.List<String> what = new java.util.ArrayList<>();
         if (rsType != ResultSet.TYPE_FORWARD_ONLY) what.add("TYPE_FORWARD_ONLY (asked: " + rsType + ")");
         if (rsConcurrency != ResultSet.CONCUR_READ_ONLY) what.add("CONCUR_READ_ONLY (asked: " + rsConcurrency + ")");
-        if (rsHoldability != ResultSet.CLOSE_CURSORS_AT_COMMIT) what.add("CLOSE_CURSORS_AT_COMMIT (asked: " + rsHoldability + ")");
+        if (rsHoldability != ResultSet.HOLD_CURSORS_OVER_COMMIT) what.add("HOLD_CURSORS_OVER_COMMIT (asked: " + rsHoldability + ")");   // #691
         if (!what.isEmpty()) addConnectionNotice("the driver changed the result set attributes to " + String.join(", ", what));
     }
 
@@ -1208,11 +1214,17 @@ final class SmartWireConnection implements Connection {
     }
     @Override public SQLWarning getWarnings() throws SQLException { checkOpen(); return warnings(connectionNotices); }
     @Override public void clearWarnings() throws SQLException { checkOpen(); connectionNotices.clear(); connectionNoticeChars = 0; }
-    @Override public int getHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
     /**
-     * #598: the driver has only CLOSE_CURSORS_AT_COMMIT. A request for
-     * HOLD_CURSORS_OVER_COMMIT leaves an SQLWarning, as a createStatement
-     * downgrade does (#349); it was ignored with no word.
+     * #691: the driver reads a result set to its end from memory and keeps it
+     * after commit() and rollback() (live, NPS 7.2 and 11.2: 131072 rows read
+     * to the end after a commit in the middle). So it holds cursors over
+     * commit, and says so. Before, it reported CLOSE_CURSORS_AT_COMMIT.
+     */
+    @Override public int getHoldability() { return ResultSet.HOLD_CURSORS_OVER_COMMIT; }
+    /**
+     * #598, #691: the driver has only HOLD_CURSORS_OVER_COMMIT. A request for
+     * CLOSE_CURSORS_AT_COMMIT leaves an SQLWarning, as a createStatement
+     * downgrade does (#349).
      */
     @Override public void setHoldability(int h) throws SQLException {
         checkOpen();
@@ -1225,11 +1237,13 @@ final class SmartWireConnection implements Connection {
     /** #400: the text that the driver sends for a SQL text with JDBC escapes. */
     @Override public String nativeSQL(String sql) throws SQLException { checkOpen(); return Escapes.translate(sql); }
     /**
-     * #349: the driver supports no client info property (NPS has no place
-     * for one). JDBC requires SQLClientInfoException for an unknown name;
-     * before, the value was dropped in silence.
+     * #349: an unknown client info name throws SQLClientInfoException; the
+     * value was dropped in silence before. #691: ApplicationName is the
+     * session's CLIENT_APPLICATION_NAME, the same row as the URL property
+     * ApplicationName (#381), with the same value check. Pools set it here.
      */
     @Override public void setClientInfo(String name, String value) throws SQLClientInfoException {
+        if (APP_INFO.equalsIgnoreCase(name)) { setApplicationName(value); return; }
         java.util.Map<String, ClientInfoStatus> failed = new java.util.HashMap<>();
         failed.put(String.valueOf(name), ClientInfoStatus.REASON_UNKNOWN_PROPERTY);
         throw new SQLClientInfoException("setClientInfo: the driver supports no client info property ('" + name + "')",
@@ -1238,12 +1252,41 @@ final class SmartWireConnection implements Connection {
     @Override public void setClientInfo(Properties properties) throws SQLClientInfoException {
         if (properties == null || properties.isEmpty()) return;
         java.util.Map<String, ClientInfoStatus> failed = new java.util.HashMap<>();
-        for (String n : properties.stringPropertyNames()) failed.put(n, ClientInfoStatus.REASON_UNKNOWN_PROPERTY);
+        for (String n : properties.stringPropertyNames()) if (!APP_INFO.equalsIgnoreCase(n)) failed.put(n, ClientInfoStatus.REASON_UNKNOWN_PROPERTY);
+        if (failed.isEmpty()) {   // #691: JDBC: set all or none
+            for (String n : properties.stringPropertyNames()) setApplicationName(properties.getProperty(n));
+            return;
+        }
         throw new SQLClientInfoException("setClientInfo: the driver supports no client info property " + failed.keySet(),
             "HY024", failed);
     }
-    @Override public String getClientInfo(String name) { return null; }
-    @Override public Properties getClientInfo() { return new Properties(); }
+    @Override public String getClientInfo(String name) throws SQLException {
+        checkOpen();
+        return APP_INFO.equalsIgnoreCase(name) ? applicationName : null;   // #691
+    }
+    @Override public Properties getClientInfo() throws SQLException {
+        checkOpen();
+        Properties p = new Properties();
+        String a = applicationName;
+        if (a != null) p.setProperty(APP_INFO, a);   // #691
+        return p;
+    }
+
+    /** #691: SET CLIENT_APPLICATION_NAME through the session-settings row. A null value clears it. */
+    private void setApplicationName(String value) throws SQLClientInfoException {
+        java.util.Map<String, ClientInfoStatus> failed = java.util.Collections.singletonMap(APP_INFO, ClientInfoStatus.REASON_VALUE_INVALID);
+        try {
+            checkOpen();
+            SessionSettings.Row r = SessionSettings.shippedCatalog().lookup(APP_ROW);
+            if (r == null) throw new SQLException("the session-settings catalog has no row " + APP_ROW);
+            String checked = SessionSettings.checkValue(r, value == null ? "" : value, "setClientInfo");
+            metaQuery(SessionSettings.buildSql(r, checked));
+            applicationName = value == null ? null : checked;
+        } catch (SQLException | IOException e) {
+            throw new SQLClientInfoException("setClientInfo(ApplicationName) failed: " + e.getMessage(),
+                e instanceof SQLException && ((SQLException) e).getSQLState() != null ? ((SQLException) e).getSQLState() : "HY000", failed, e);
+        }
+    }
     @Override public int getNetworkTimeout() throws SQLException { checkOpen(); return 0; }
     /**
      * #349: a network timeout is a socket read timeout, and a read timeout
@@ -1290,7 +1333,7 @@ final class SmartWireConnection implements Connection {
     // Result-set type/concurrency/holdability and generated-key hints are
     // accepted and ignored (result sets are forward-only and read-only).
     @Override public PreparedStatement prepareStatement(String sql, int a, int b) throws SQLException {
-        PreparedStatement p = prepareStatement(sql); downgraded(a, b, ResultSet.CLOSE_CURSORS_AT_COMMIT); return p;
+        PreparedStatement p = prepareStatement(sql); downgraded(a, b, ResultSet.HOLD_CURSORS_OVER_COMMIT); return p;
     }
     @Override public PreparedStatement prepareStatement(String sql, int a, int b, int c) throws SQLException {
         PreparedStatement p = prepareStatement(sql); downgraded(a, b, c); return p;
@@ -1311,7 +1354,7 @@ final class SmartWireConnection implements Connection {
         return new SmartWireCallableStatement(this, wire, sql);
     }
     @Override public CallableStatement prepareCall(String sql, int a, int b) throws SQLException {
-        CallableStatement c = prepareCall(sql); downgraded(a, b, ResultSet.CLOSE_CURSORS_AT_COMMIT); return c;
+        CallableStatement c = prepareCall(sql); downgraded(a, b, ResultSet.HOLD_CURSORS_OVER_COMMIT); return c;
     }
     @Override public CallableStatement prepareCall(String sql, int a, int b, int c) throws SQLException {
         CallableStatement cs = prepareCall(sql); downgraded(a, b, c); return cs;
