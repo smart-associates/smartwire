@@ -2189,6 +2189,11 @@ CONN_CANCELLED = 4
 EXTAB_SOCK_DATA = 1  # block of records
 EXTAB_SOCK_ERROR = 2  # error message
 _MAX_EXT_BLOCK = 16 << 20  # #83: load block size 1..16 MiB, as async #71
+# #739: the message types that the answer reader knows. Any other type
+# has a body of unknown length.
+_ANSWER_CODES = frozenset((b"C", b"Z", b"L", b"0", b"A", b"P", b"E", b"T",
+                           b"D", b"X", b"Y", b"u", b"U", b"l", b"x", b"e",
+                           b"N", b"I"))
 _MAX_EXT_NAME = 65536      # #123: external-table file name and log dir cap, as #95/#115
 EXTAB_SOCK_DONE = 3  # normal wrap-up
 EXTAB_SOCK_FLUSH = 4  # Flush the current buffer/data
@@ -2272,6 +2277,8 @@ class Connection():
     # built without __init__ (offline tests) has the unrestricted behaviour.
     _local_data_dir = None
     _extab_refused = None
+    # #739: the server sent an external-table parser abort ('x').
+    _extab_parser_abort = False
     # #342: the typed table results; connect(text_values=True) sets it.
     _text_values = False
     # #292: the local reason of a failed load and the guard of its answer.
@@ -4262,6 +4269,7 @@ class Connection():
 
         self.error = None
         self._extab_refused = None
+        self._extab_parser_abort = False
         # #292: the connection stays open after a failed load, so a reason
         # of an earlier call must never fail this statement.
         self._extab_load_error = None
@@ -4312,6 +4320,7 @@ class Connection():
 
         if self.status == CONN_EXECUTING:
             self._read(4)
+            self._check_idle_stream()
 
         buf = bytearray(b'P\xFF\xFF\xFF\xFF')
 
@@ -4472,6 +4481,16 @@ class Connection():
             # #337: the class and SQLSTATE come from error-rules.json.
             raise _server_error(self.error)
 
+        if self._extab_parser_abort:
+            # #739: the server aborted the external-table load ('x') and
+            # sent no error. Before, execute() returned as a success. JDBC
+            # raises for the same frames. The stream is at 'Z', so the
+            # connection stays usable.
+            self._extab_parser_abort = False
+            self._extab_refused = None
+            raise OperationalError("external table: the server aborted the "
+                                   "load (parser abort)")
+
         if self._extab_refused is not None:
             refused, self._extab_refused = self._extab_refused, None
             # The server statement succeeded; only the client refused the
@@ -4557,6 +4576,11 @@ class Connection():
             response = self._read(1)
             self._pos_known = False
             self.log.debug("Backend response: %s", response)
+            if response not in _ANSWER_CODES:
+                # #739: an unknown type has a body of unknown length. Before,
+                # the reader skipped 4 bytes and read the body as message
+                # types: rows were lost and the call read as a success.
+                self._malformed_frame("unknown message type %r" % response)
             self._read(4)
 
             if response == COMMAND_COMPLETE:
@@ -4690,7 +4714,12 @@ class Connection():
 
             if response == b"x":  # handle Ext Tbl parser abort
                 self._read(4)
-                self.log.warning("Error operation cancel")
+                self._pos_known = True
+                # #739: before, only a warning; execute() returned as a
+                # success. execute raises after 'Z'.
+                self.log.warning("external table: the server aborted the "
+                                 "load (parser abort)")
+                self._extab_parser_abort = True
 
             if response == b"e":
 
@@ -4796,6 +4825,39 @@ class Connection():
                 self._malformed_dbos("external table file name of %d bytes "
                                      "or more" % _MAX_EXT_NAME)
             name += b
+
+    def _malformed_frame(self, msg):
+        """#739: a frame that breaks the protocol leaves the read position
+        unknown. Close the connection and raise ConnectionClosedError, so
+        that no later call reads another query's answer."""
+        self._close_quietly()
+        raise ConnectionClosedError("malformed server message: " + msg)
+
+    def _check_idle_stream(self):
+        """#739: after 'Z' the server sends nothing until the next query.
+        Bytes that wait here (for example a second 'Z') would be read as
+        the start of the next answer, and every later call would get the
+        answer of the call before it. Look without a wait; data closes the
+        connection."""
+        import ssl
+        f, sock = self._sock, self._usock
+        if not isinstance(f, _ExactFile) or not isinstance(sock, socket.socket):
+            return  # a test double with no socket
+        old = sock.gettimeout()
+        try:
+            sock.settimeout(0)
+            try:
+                waiting = f.peek(1)
+            except (BlockingIOError, ssl.SSLWantReadError):
+                waiting = b""
+        finally:
+            try:
+                sock.settimeout(old)
+            except OSError:
+                pass
+        if waiting:
+            self._malformed_frame("%r after ReadyForQuery, before the next "
+                                  "query" % bytes(waiting[:1]))
 
     def _malformed_dbos(self, msg):
         """#72: a malformed DBOS descriptor or row leaves the stream in an
@@ -5946,16 +6008,36 @@ class Connection():
         bitmap = decimalToBinary(dec, bitmaplen * 8)
         bitmap.reverse()
 
+        # #739: every length comes from the server. A value length below 4
+        # or past the body, a body too short for its values, or bytes after
+        # the last value is a malformed row. Before, the reader returned
+        # cut, shifted or missing values as a success, or a raw
+        # struct.error. The connection closes: the server and the client
+        # no longer agree on the row layout.
+        end = len(data)
+        if end < bitmaplen:
+            self._malformed_frame("data row of %d bytes is shorter than its "
+                                  "null bitmap (%d)" % (end, bitmaplen))
         data_idx = bitmaplen
         row = []
         for i, func in enumerate(cursor.ps['input_funcs']):
             if bitmap[i] == 0:
                 row.append(None)
             else:
+                if data_idx + 4 > end:
+                    self._malformed_frame("data row ends before column %d"
+                                          % (i + 1))
                 vlen = i_unpack(data, data_idx)[0]
+                if vlen < 4 or data_idx + vlen > end:
+                    self._malformed_frame("column %d value length %d does "
+                                          "not fit the row (%d bytes left)"
+                                          % (i + 1, vlen, end - data_idx))
                 data_idx += 4
                 row.append(func(data, data_idx, vlen - 4))
                 data_idx += vlen - 4
+        if data_idx != end:
+            self._malformed_frame("data row has %d bytes after its last "
+                                  "column" % (end - data_idx))
 
         cursor._cached_rows.append(row)
 
