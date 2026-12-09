@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import sys
+import types
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNNER = os.path.join(HERE, "runners", "run_python.py")
@@ -34,7 +35,12 @@ class _Conn:
         pass
 
 
-def _load():
+def _load(monkeypatch):
+    # The runner does "import smartwire". The real driver needs third-party
+    # packages (looseversion) that the CI gates job does not install. This
+    # test only checks the connect arguments, so a stub module is enough and
+    # keeps the test free of driver dependencies.
+    monkeypatch.setitem(sys.modules, "smartwire", types.ModuleType("smartwire"))
     spec = importlib.util.spec_from_file_location("run_python", RUNNER)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -42,14 +48,14 @@ def _load():
 
 
 def test_connect_uses_text_values(tmp_path, monkeypatch, capsys):
-    mod = _load()
+    mod = _load(monkeypatch)
     seen = {}
 
     def fake_connect(**kwargs):
         seen.update(kwargs)
         return _Conn()
 
-    monkeypatch.setattr(mod.smartwire, "connect", fake_connect)
+    monkeypatch.setattr(mod.smartwire, "connect", fake_connect, raising=False)
     tgt = tmp_path / "t.json"
     tgt.write_text(json.dumps({"user": "u", "password": "p", "host": "h",
                                "port": 5480, "database": "d"}))
