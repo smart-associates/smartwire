@@ -1159,10 +1159,10 @@ public final class WireConnection {
         /** The rows, or null for a statement with no row set. */
         public final Result rows;
         /** -1 for a row set; else the row count of the tag (0 when it has none). */
-        public final int updateCount;
+        public final long updateCount;   // #598: a count above Integer.MAX_VALUE is real
         /** The command tag, for example "INSERT 0 1" or "SELECT". */
         public final String tag;
-        public Step(Result rows, int updateCount, String tag){ this.rows=rows; this.updateCount=updateCount; this.tag=tag; }
+        public Step(Result rows, long updateCount, String tag){ this.rows=rows; this.updateCount=updateCount; this.tag=tag; }
     }
 
     /** #150: the results of the last query() call, one per completed statement.
@@ -1181,7 +1181,7 @@ public final class WireConnection {
 
     /** Affected-row count parsed from the last command tag ('C' message),
      *  e.g. "INSERT 0 5" or "UPDATE 3"; -1 when the tag carried no count. */
-    public int lastUpdateCount = -1;
+    public long lastUpdateCount = -1;
     /** The last command tags of the last query, for diagnostics (at most MAX_NOTICES). */
     public final java.util.List<String> lastCommandTags = new java.util.ArrayList<>();
     /** #140: the last transaction tag of the last query (BEGIN, COMMIT or ROLLBACK), or null.
@@ -1645,7 +1645,7 @@ public final class WireConnection {
             case 'C': {                // CommandComplete: tag like "INSERT 0 5" / "UPDATE 3" / "SELECT"
                 rbuf=readN(readI32());
                 String tag=new String(rbuf,StandardCharsets.UTF_8).trim();
-                int count=parseCommandTag(tag);
+                long count=parseCommandTag(tag);
                 // #150: the tag ends one statement. Keep its result in order;
                 // the next 'T' starts the row set of the next statement.
                 if(lastSteps.size()<MAX_STEPS)
@@ -1819,18 +1819,20 @@ public final class WireConnection {
     /** Extract the affected-row count from a command tag. Tags look like
      *  "INSERT <oid> <rows>", "UPDATE <rows>", "DELETE <rows>", "SELECT".
      *  Returns the count of this tag, or -1 when it has none. */
-    private int parseCommandTag(String tag){
+    private long parseCommandTag(String tag){
         lastCommandTags.add(tag);
         if(lastCommandTags.size()>MAX_NOTICES) lastCommandTags.remove(0);
         String head=tag.split("\\s+",2)[0].toUpperCase(java.util.Locale.ROOT);
         if(head.equals("BEGIN")||head.equals("COMMIT")||head.equals("ROLLBACK")){ lastTxTag=head; tagsAfterTxTag=0; }
         else { tagsAfterTxTag++; if(tag.equals("*ABORT STATE*")) sawAbortState=true; }
         String[] parts=tag.split("\\s+");
-        int count=-1;
+        // #598: a long. Integer.parseInt failed above 2147483647 rows, and the
+        // ignored exception made the statement report 0 rows.
+        long count=-1;
         try {
-            if(parts.length>=3 && parts[0].equals("INSERT")) count=Integer.parseInt(parts[2]);
+            if(parts.length>=3 && parts[0].equals("INSERT")) count=Long.parseLong(parts[2]);
             else if(parts.length>=2 && (parts[0].equals("UPDATE")||parts[0].equals("DELETE")))
-                count=Integer.parseInt(parts[1]);
+                count=Long.parseLong(parts[1]);
         } catch(NumberFormatException ignore){ /* tag without a count — leave -1 */ }
         if(count>=0) lastUpdateCount=count;
         return count;

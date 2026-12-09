@@ -526,7 +526,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     private static SQLException stringForm(String name) {
         return new SQLException(name + "(String) is not allowed on a PreparedStatement; use " + name + "()", "55000");
     }
-    @Override public long executeLargeUpdate() throws SQLException { return executeUpdate(); }   // #401
+    @Override public long executeLargeUpdate() throws SQLException { return executeLargeUpdateText(rendered()); }   // #401, #598
     @Override public boolean execute() throws SQLException { return executeText(rendered()); }
 
     /** #138: add the current parameter set; it is rendered now, so a missing parameter fails here. */
