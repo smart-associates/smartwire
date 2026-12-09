@@ -1634,6 +1634,13 @@ public final class WireConnection {
             switch(r){
             case 'Z': {               // ReadyForQuery: len (always 0) + empty body
                 readN(readI32());
+                // #740: the server sends nothing after its 'Z' until the next
+                // query. Bytes that wait here (for example a duplicate 'Z')
+                // mean the read position is unknown. Without this check each
+                // later query read the answer of the query before it, as a
+                // success. A comment-only query gets a lone 'Z' (#149), so the
+                // next answer cannot show a stray 'Z'; only this check can.
+                if(in.available()>0) throw malformed(in.available()+" unread bytes after the 'Z' (for example a duplicate 'Z'); the protocol position is unknown");
                 setReading(false);    // #188: in step; the drain deadline no longer applies
                 synced=true;
                 // #320 (choice): a load that the driver refused locally and that
@@ -1657,6 +1664,10 @@ public final class WireConnection {
             }
             case 'T': {                // row descriptor: col count, then per-col name/oid/len/mod/fmt
                 rbuf=readN(readI32()); rpos=0;
+                // #740: a statement ends with its 'C'. A second descriptor
+                // before that 'C' replaced the first row set, and its rows
+                // were lost with no error.
+                if(cur!=null) throw malformed("second 'T' row descriptor before the 'C' of the first result");
                 int n=gI16(); String[] nm=new String[n]; int[] oids=new int[n]; int[] mods=new int[n];
                 // #281: keep the type modifier: it holds the length of
                 // CHAR/VARCHAR and the precision and scale of NUMERIC.
@@ -1686,6 +1697,9 @@ public final class WireConnection {
                     byte[] v=new byte[vlen]; System.arraycopy(rbuf,rpos,v,0,vlen); rpos+=vlen;
                     row[i]= decodeText(cur.oids[i], v);
                 }
+                // #740: bytes after the last value are values the descriptor
+                // does not have. A silent drop gives a wrong row as a success.
+                if(rpos!=rbuf.length) throw malformed("'D' row has "+(rbuf.length-rpos)+" bytes after its "+n+" values");
                 cur.rows.add(row); stored++;
                 break;
             }
