@@ -55,7 +55,9 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     }
 
     @Override public void close() {
+        boolean was = closed;
         closed = true;
+        if (!was && statement != null) statement.resultSetClosed(this);   // #349: closeOnCompletion
         // Review M4: drop the rows; the column names and types stay for the metadata.
         if (!result.rows.isEmpty()) result = result.shape();
     }
