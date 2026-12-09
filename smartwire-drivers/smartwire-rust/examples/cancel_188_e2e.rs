@@ -30,7 +30,7 @@ fn main() {
     for host in hosts.split(',') {
         let mut ck = Checks { host: host.to_string(), pass: 0, fail: 0 };
         let opts = ConnectOpts::new(host, &db, &user, &pwd);
-        if let Err(e) = run(&opts, &mut ck) { ck.bad("run", &e.0); }
+        if let Err(e) = run(&opts, &mut ck) { ck.bad("run", &e.message()); }
         if let Ok(mut c) = Connection::connect(&opts) {
             let _ = c.execute("DROP PROCEDURE SWR_188_SPIN(INTEGER)");
             match c.query("SELECT objname FROM _v_object_data WHERE objname LIKE 'SWR_%'") {
@@ -57,7 +57,7 @@ fn select42(c: &mut Connection) -> bool {
     matches!(c.query("SELECT 42"), Ok(Some(r)) if r.rows[0][0].as_deref() == Some("42"))
 }
 fn cancelled(e: &Error) -> bool {
-    e.0.contains("Query was cancelled") || e.0.contains("Current transaction block is aborted")
+    e.message().contains("Query was cancelled") || e.message().contains("Current transaction block is aborted")
 }
 
 fn run(opts: &ConnectOpts, ck: &mut Checks) -> Result<()> {
@@ -88,7 +88,7 @@ fn run(opts: &ConnectOpts, ck: &mut Checks) -> Result<()> {
         // 2. BEGIN in the same call: the open transaction is rolled back
         let r = c.query(&format!("BEGIN; CALL SWR_188_SPIN({n})"));
         ck.check(&format!("{label}: cancel after BEGIN rolls back"),
-                 matches!(&r, Err(e) if e.0.contains("rolled back")) && !c.in_transaction(), || format!("{r:?}"));
+                 matches!(&r, Err(e) if e.message().contains("rolled back")) && !c.in_transaction(), || format!("{r:?}"));
         ck.check(&format!("{label}: then SELECT 42 returns 42"), select42(&mut c), || "no".into());
 
         // 3. a call that ends in time is not touched
@@ -98,7 +98,7 @@ fn run(opts: &ConnectOpts, ck: &mut Checks) -> Result<()> {
         c.set_query_timeout(None);
 
         // 4. CancelHandle from another thread after 1 s
-        let h = c.cancel_handle().ok_or_else(|| Error("no cancel handle".into()))?;
+        let h = c.cancel_handle().ok_or_else(|| Error::new("no cancel handle"))?;
         let th = std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(1)); h.cancel() });
         let r = c.query(&format!("CALL SWR_188_SPIN({n})"));
         let hr = th.join().unwrap();
