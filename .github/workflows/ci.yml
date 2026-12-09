@@ -671,6 +671,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/values_455_test.R
         working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/float_bind_677_test.R
+        working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/local_data_dir_51_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/ext_url_scheme_62_test.R

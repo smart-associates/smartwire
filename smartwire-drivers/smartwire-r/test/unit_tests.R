@@ -60,7 +60,7 @@ local({
 # sw_query to capture the rendered SQL, so no connection is needed.
 local({
   stopifnot(.sw_literal(-1) == " -1", .sw_literal(5L) == " 5",
-            .sw_literal(1.5) == " 1.5", .sw_literal(1e10) == " 10000000000")
+            .sw_literal(1.5) == " CAST('1.5' AS DOUBLE PRECISION)", .sw_literal(1e10) == " 10000000000")
   stopifnot(.sw_literal(NA) == "NULL", .sw_literal(TRUE) == "true",
             .sw_literal("o'brien") == "'o''brien'")
   rendered <- NULL
@@ -147,7 +147,7 @@ local({
     e <- tryCatch(.sw_literal(v), error = function(e) e)
     stopifnot(inherits(e, "error"), grepl("NaN and infinity", conditionMessage(e), fixed = TRUE))
   }
-  stopifnot(.sw_literal(NA_real_) == "NULL", .sw_literal(NA) == "NULL", .sw_literal(12.5) == " 12.5")
+  stopifnot(.sw_literal(NA_real_) == "NULL", .sw_literal(NA) == "NULL", .sw_literal(12.5) == " CAST('12.5' AS DOUBLE PRECISION)")
   cat("ok non-finite literals refused #93\n")
 })
 # Regression test (#95): the NUL-terminated load and log names and the log

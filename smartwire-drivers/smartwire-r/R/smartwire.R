@@ -1214,7 +1214,19 @@ sw_query_params <- function(con, sql, params) {
   # the caller's template and form a '--' comment ("100-?" with -1).
   # (#455) format() keeps 7 digits only: 0.123456789012345 became 0.1234568.
   # A double goes as the shortest text that reads back as the same double.
-  if (is.numeric(v)) return(paste0(" ", if (is.integer(v)) format(v) else .trim_float(v)))
+  if (is.integer(v)) return(paste0(" ", format(v)))
+  if (is.numeric(v)) {
+    # #677: NPS reads a bare number as NUMERIC first. A double with 17 digits
+    # and a large or small exponent (1.2345678901234567e+38, the largest and
+    # smallest double) then fails with "make_const: numeric value out of
+    # range". The cast sends the shortest round-trip text to the float8
+    # input, which reads it back bit for bit. JDBC does the same
+    # (#268/#358). R writes 5 as a double, not an integer, and a template
+    # such as LIMIT ? or WHERE id = ? needs a plain number there. So a whole
+    # number below 1e15 stays bare: it is exact as NUMERIC and as a double.
+    if (v == round(v) && abs(v) < 1e15) return(paste0(" ", .trim_float(v)))
+    return(paste0(" CAST('", .trim_float(v), "' AS DOUBLE PRECISION)"))
+  }
   paste0("'", gsub("'", "''", as.character(v)), "'")
 }
 
