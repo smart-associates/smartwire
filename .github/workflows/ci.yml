@@ -629,6 +629,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/numeric_literal_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/float_bind_677_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/local_data_dir_51_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/exttab_parent_swap_122_test.exs
