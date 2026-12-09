@@ -134,6 +134,15 @@ pub struct Rows {
 }
 
 impl Rows {
+    /// (#482) The bytes of a BINARY or VARBINARY value. The text of such a
+    /// column is `X'C3A9FF00'` on the table path and on the expression path.
+    /// `Ok(None)` is SQL NULL. A value that is not in that form is an error.
+    pub fn get_bytes(&self, row: usize, col: usize) -> Result<Option<Vec<u8>>> {
+        let cell = self.rows.get(row).and_then(|r| r.get(col))
+            .ok_or_else(|| Error(format!("no value at row {row}, column {col}")))?;
+        match cell { None => Ok(None), Some(t) => parse_binary(t).map(Some) }
+    }
+
     /// Column index by case-insensitive name (unquoted identifiers fold to
     /// upper case on NPS, so case-insensitive lookup is what users expect).
     pub fn column_index(&self, name: &str) -> Option<usize> {
@@ -564,6 +573,80 @@ fn is_single_commit(sql: &str) -> bool {
              ["COMMIT"] | ["COMMIT", "WORK"] | ["COMMIT", "TRANSACTION"])
 }
 
+/// (#488) The driver sets DateStyle ISO at connect and parses ISO date text
+/// only. After a SQL SET DATESTYLE the server sends dates in another text
+/// form, and the reads would fail or give wrong values. Refuse the statement
+/// before anything is sent.
+fn refuse_set_datestyle(sql: &str) -> Result<()> {
+    if sets_datestyle(sql) {
+        return Err(Error("[0A000] SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP \
+                          text in the ISO style only, and another DateStyle makes it decode \
+                          dates wrongly (#488); format a date in SQL with TO_CHAR; nothing was sent".into()));
+    }
+    Ok(())
+}
+
+/// (#488) True when a statement of `sql` is SET [SESSION | LOCAL] DATESTYLE.
+/// Statements split at a ';' outside literals, quoted identifiers and
+/// comments.
+fn sets_datestyle(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let skip = |mut i: usize| -> usize {
+        while i < b.len() {
+            if b[i].is_ascii_whitespace() || b[i] == b';' { i += 1; }
+            else if b[i..].starts_with(b"--") {
+                i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+            } else if b[i..].starts_with(b"/*") {
+                i = sql[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+            } else { break; }
+        }
+        i
+    };
+    let word = |i: usize| -> (String, usize) {
+        let i = skip(i);
+        let mut j = i;
+        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
+        (sql[i..j].to_ascii_uppercase(), j)
+    };
+    let mut i = 0;
+    let mut start = true;
+    while i < b.len() {
+        if start {
+            i = skip(i);
+            if i >= b.len() { return false; }
+            start = false;
+            let (w, j) = word(i);
+            if w == "SET" {
+                let (mut w, j) = word(j);
+                if w == "SESSION" || w == "LOCAL" { w = word(j).0; }
+                if w == "DATESTYLE" { return true; }
+            }
+        }
+        let c = b[i];
+        if c == b'\'' || c == b'"' {
+            let mut j = i + 1;
+            while j < b.len() {
+                if b[j] == c {
+                    if j + 1 < b.len() && b[j + 1] == c { j += 2; continue; }
+                    break;
+                }
+                j += 1;
+            }
+            i = j + 1;
+        } else if c == b';' {
+            start = true;
+            i += 1;
+        } else if b[i..].starts_with(b"--") {
+            i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+        } else if b[i..].starts_with(b"/*") {
+            i = sql[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// (#158) True when the first keyword of `sql`, after blanks and comments,
 /// is `kw` (ASCII, any case).
 fn first_keyword_is(sql: &str, kw: &str) -> bool {
@@ -624,7 +707,10 @@ impl Connection {
                 return None;
             }
         };
-        let p = std::path::Path::new(candidate);
+        // (#466) A relative name resolves against local_data_dir, not the
+        // process working directory. All drivers use the same rule.
+        let joined = root.join(candidate);   // join keeps an absolute candidate as it is
+        let p = joined.as_path();
         let base = match p.file_name() {
             Some(b) => b.to_string_lossy().into_owned(),
             None => {
@@ -674,7 +760,10 @@ impl Connection {
                 let r = if load {
                     std::fs::File::open(path)
                 } else {
-                    std::fs::OpenOptions::new().create(true).append(true).open(path)
+                    // (#466) An unload replaces the file: append made a
+                    // repeated export duplicate the rows.
+                    std::fs::OpenOptions::new().create(true).write(true).open(path)
+                        .and_then(|f| { extopen::truncate_regular(&f)?; Ok(f) })
                 };
                 r.map_err(OpenFail::Io)
             }
@@ -1193,7 +1282,7 @@ impl Connection {
         // 6. session bootstrap: UTF-8 for all frontend-computed text (dbos
         // tuples keep the stored encoding — see decode paths) + ISO dates.
         c.query("set nz_encoding to 'utf8'")?;
-        c.query("set DateStyle to 'ISO'")?;
+        c.run("set DateStyle to 'ISO'")?;   // (#488) the only DateStyle the guard lets pass
         // (#188) From now on every read goes through the deadline stream.
         c.hs_ctl = None;
         c.install_timer(Some(Box::new(ctl)));
@@ -1244,6 +1333,7 @@ impl Connection {
     /// connection stays usable: use [`Connection::query_all`] for such SQL.
     /// Statements without rows may come with it (`INSERT ...; SELECT ...`).
     pub fn query(&mut self, sql: &str) -> Result<Option<Rows>> {
+        refuse_set_datestyle(sql)?;
         let results = self.run(sql)?;
         let sets = results.iter().filter(|r| r.rows.is_some()).count();
         if sets > 1 {
@@ -1276,6 +1366,7 @@ impl Connection {
     /// transaction (see [`Connection::transaction_failed`]), the failure
     /// aborts it, and their changes are lost at the rollback.
     pub fn query_all(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
+        refuse_set_datestyle(sql)?;
         self.run(sql)
     }
 
@@ -2103,20 +2194,43 @@ impl Connection {
         let name = self.read_ext_name("log file")?;
         let log_type = self.read_i32()?;
         let suffix = match log_type { 1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats", _ => ".log" };
-        let path = format!("{}/{}{}", dir, String::from_utf8_lossy(&name), suffix);
-        // A refusal must NOT return early: the log stream is already in flight and
-        // abandoning it mid-message desyncs the connection. Drain to the
-        // terminator either way and write nothing.
-        let mut f = match self.checked_ext_path(&path) {
+        let mut path = format!("{}/{}{}", dir, String::from_utf8_lossy(&name), suffix);
+        // (#514) With local_data_dir set, the server's log directory (/tmp by
+        // default) lies outside it. Containment refused that path after the
+        // load had committed, so a good load raised an error and a retry
+        // loaded the rows twice. Write the same base name inside local_data_dir.
+        if let Some(root) = &self.local_data_dir {
+            if let Some(base) = std::path::Path::new(&path).file_name() {
+                path = std::path::Path::new(root).join(base).to_string_lossy().into_owned();
+            }
+        }
+        // A log file is a courtesy. If it cannot be written, skip it with a
+        // WARNING and a notice. It must never fail a load that is committed.
+        // The log stream is already in flight, so drain it to the terminator
+        // either way (an early return would desync the connection).
+        let prev_refused = self.ext_refused.clone();
+        let mut skipped: Option<String> = None;
+        let opened = match self.checked_ext_path(&path) {
             Some(log_to) => match self.open_ext_file(&log_to, false) {
-                Ok(f) => f,
-                Err(OpenFail::Violation(why)) => {       // GH #51: drain, write nothing
-                    self.ext_refuse(why);
-                    Self::open_null_device("log file")?
-                }
-                Err(OpenFail::Io(e)) => return Err(Error(format!("log file {log_to}: {e}"))),
+                Ok(f) => Some(f),
+                Err(OpenFail::Violation(why)) => { skipped = Some(why); None }
+                Err(OpenFail::Io(e)) => { skipped = Some(format!("{log_to}: {e}")); None }
             },
-            None => Self::open_null_device("log file")?,
+            None => None,
+        };
+        if opened.is_none() && skipped.is_none() {
+            skipped = self.ext_refused.clone();
+        }
+        let mut f = match opened {
+            Some(f) => f,
+            None => {
+                self.ext_refused = prev_refused; // a log problem must not fail the load
+                let msg = format!("the server's log file {path:?} was not written: {}",
+                                  skipped.unwrap_or_else(|| "unknown reason".into()));
+                eprintln!("WARNING: smartwire: {msg}");
+                self.push_notice(format!("WARNING: {msg}"));
+                Self::open_null_device("log file")?
+            }
         };
         loop {
             let n = self.read_i32()?;
@@ -2252,8 +2366,8 @@ impl DbosDesc {
                 NZ_INT2 => (le_u16(rec, pos)? as i16).to_string(),
                 NZ_INT => le_i32(rec, pos)?.to_string(),
                 NZ_INT8 => le_i64(rec, pos)?.to_string(),
-                NZ_DOUBLE => trim_float(&f64::from_bits(le_i64(rec, pos)? as u64).to_string()),
-                NZ_FLOAT => trim_float(&f32::from_bits(le_i32(rec, pos)? as u32).to_string()),
+                NZ_DOUBLE => fmt_float(f64::from_bits(le_i64(rec, pos)? as u64), f64_digits),
+                NZ_FLOAT => fmt_float(f32::from_bits(le_i32(rec, pos)? as u32) as f64, f32_digits),
                 NZ_BOOL => (if sl(rec, pos, 1)?[0] != 0 { "true" } else { "false" }).to_string(),
                 NZ_CHAR => latin9::decode(sl(rec, pos, flen)?), // fixed-width, LATIN9
                 NZ_VARCHAR | NZ_VARFIXEDCHAR => {
@@ -2268,12 +2382,21 @@ impl DbosDesc {
                     let n = vlen(le_u16(rec, pos)?)?;
                     let mut s = latin9::utf8(sl(rec, pos + 2, n)?);
                     if self.ftype[i] == NZ_NCHAR {
-                        // NCHAR pads to declared width in CHARS (size is bytes, 4/char max)
-                        let c = s.chars().count(); if c < flen / 4 { s.push_str(&" ".repeat(flen / 4 - c)); }
+                        // (#482) The dbos size of an NCHAR is the declared CHARACTER
+                        // count (nchar(20) has size 20), not bytes. Dividing by 4 padded
+                        // nchar(5) 'ab' to 'ab' and nchar(20) to 5 characters.
+                        let c = s.chars().count(); if c < flen { s.push_str(&" ".repeat(flen - c)); }
                     }
                     s
                 }
-                NZ_BINARY | NZ_VARBINARY | NZ_GEOMETRY => {
+                NZ_BINARY | NZ_VARBINARY => {
+                    // (#482) The same text as the server sends for an expression:
+                    // X'C3A9FF00'. The Latin-1 identity mapping gave a different
+                    // string for the same value. Rows::get_bytes reads it back.
+                    let n = vlen(le_u16(rec, pos)?)?;
+                    fmt_binary(sl(rec, pos + 2, n)?)
+                }
+                NZ_GEOMETRY => {
                     // raw bytes, preserved 1:1 via the LATIN1 identity mapping
                     let n = vlen(le_u16(rec, pos)?)?;
                     sl(rec, pos + 2, n)?.iter().map(|&b| b as char).collect()
@@ -2281,7 +2404,8 @@ impl DbosDesc {
                 NZ_DATE => { // int32 days since 2000-01-01 → civil date
                     let jd = le_i32(rec, pos)? as i64 + date2j(2000, 1, 1);
                     let (y, m, d) = j2date(jd);
-                    format!("{y:04}-{m:02}-{d:02}")
+                    let (ys, bc) = year_bc(y);
+                    format!("{ys:04}-{m:02}-{d:02}{bc}")
                 }
                 NZ_TIME => fmt_time(le_i64(rec, pos)?), // µs since midnight
                 NZ_TIMESTAMP => { // int64 µs since 2000-01-01 00:00
@@ -2289,7 +2413,8 @@ impl DbosDesc {
                     let (mut days, mut rem) = (us.div_euclid(86_400_000_000), us.rem_euclid(86_400_000_000));
                     if rem < 0 { rem += 86_400_000_000; days -= 1; }
                     let (y, m, d) = j2date(days + date2j(2000, 1, 1));
-                    format!("{y:04}-{m:02}-{d:02} {}", fmt_time(rem))
+                    let (ys, bc) = year_bc(y);
+                    format!("{ys:04}-{m:02}-{d:02} {}{bc}", fmt_time(rem))
                 }
                 NZ_INTERVAL => { // int64 µs + int32 months
                     let us = le_i64(rec, pos)?;
@@ -2301,6 +2426,9 @@ impl DbosDesc {
                     let days = us / 86_400_000_000;
                     let rem = us % 86_400_000_000;
                     if days != 0 { s.push_str(&format!("{days} days ")); }
+                    // (#482) The time part carries its own sign ("-01:00:00"). Only
+                    // the absolute value was printed, so -1 hour read as 01:00:00.
+                    if rem < 0 { s.push('-'); }
                     s.push_str(&fmt_time(rem.abs()));
                     s
                 }
@@ -2350,9 +2478,59 @@ fn vlen(len: u16) -> Result<usize> {
     (len as usize).checked_sub(2).ok_or_else(|| malformed(format!("dbos varying length {len} below 2")))
 }
 
-/// Drop a trailing ".0" so whole floats render like the PG text format.
-fn trim_float(s: &str) -> String {
-    s.strip_suffix(".0").unwrap_or(s).to_string()
+/// (#482) The year and the " BC" suffix of a proleptic year. Year 0 is 1 BC,
+/// so -43 is 0044 BC, as the server prints it.
+fn year_bc(y: i64) -> (i64, &'static str) {
+    if y <= 0 { (1 - y, " BC") } else { (y, "") }
+}
+
+/// (#482) Parse `X'C3A9FF00'` back into bytes.
+fn parse_binary(t: &str) -> Result<Vec<u8>> {
+    let h = t.strip_prefix("X'").and_then(|r| r.strip_suffix('\''))
+        .filter(|h| h.len() % 2 == 0 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| Error(format!("not a binary value: {t:?}")))?;
+    Ok((0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect())
+}
+
+/// (#482) Binary as the server prints it: X'C3A9FF00'.
+fn fmt_binary(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2 + 3);
+    s.push_str("X'");
+    for x in b { s.push_str(&format!("{x:02X}")); }
+    s.push('\'');
+    s
+}
+
+/// (#482) Shortest decimal digits that read back to the same double.
+fn f64_digits(v: f64) -> String { format!("{v:e}") }
+/// The same for a REAL: digits that read back to the same f32.
+fn f32_digits(v: f64) -> String { format!("{:e}", v as f32) }
+
+/// (#482) A float as text, in the style of the server: plain decimal for
+/// exponents -4 to 14, else "1e+20" or "1.5e-07" (sign and two digits at
+/// least). Rust `to_string` has no exponent form, so -1e-300 printed 300
+/// digits. Digits are the shortest that round-trip. Infinity and NaN use the
+/// server words.
+fn fmt_float(v: f64, digits: fn(f64) -> String) -> String {
+    if v.is_nan() { return "NaN".into(); }
+    if v.is_infinite() { return if v < 0.0 { "-Infinity" } else { "Infinity" }.into(); }
+    let e = digits(v); // "-1.2345e-7"
+    let (mant, exp) = e.split_once('e').unwrap_or((&e, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let (neg, mant) = match mant.strip_prefix('-') { Some(m) => (true, m), None => (false, mant) };
+    let sign = if neg { "-" } else { "" };
+    if !(-4..15).contains(&exp) {
+        return format!("{sign}{mant}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
+    }
+    let ds: String = mant.chars().filter(|c| *c != '.').collect();
+    let n = ds.len() as i32;
+    if exp < 0 {
+        format!("{sign}0.{}{ds}", "0".repeat((-exp - 1) as usize))
+    } else if n <= exp + 1 {
+        format!("{sign}{ds}{}", "0".repeat((exp + 1 - n) as usize))
+    } else {
+        format!("{sign}{}.{}", &ds[..(exp + 1) as usize], &ds[(exp + 1) as usize..])
+    }
 }
 
 /// Render an integer scaled by 10^-scale as a plain decimal string.
@@ -2473,6 +2651,161 @@ fn render_params(sql: &str, params: &[Value]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (#482) Offline: one dbos record, decoded for each type of the issue.
+    #[test]
+    fn dbos_types_issue_482() {
+        // Fixed part (16 bytes): an interval at 0..12 (us, months). Varying
+        // part after it: an NCHAR, then a VARBINARY, each with a u16 length.
+        fn desc(ftype: Vec<i32>, size: Vec<i32>, offset: Vec<usize>, fixed: Vec<bool>, fixed_size: usize) -> DbosDesc {
+            let n = ftype.len();
+            DbosDesc { nulls_allowed: 0, fixed_fields_size: fixed_size, num_fields: n, ftype, size, offset,
+                       phys: (0..n).collect(), fixed }
+        }
+        fn one(d: &DbosDesc, rec: Vec<u8>) -> Vec<Option<String>> {
+            let mut body = (rec.len() as i32).to_be_bytes().to_vec();
+            body.extend(rec);
+            d.decode_tuple(&body, d.num_fields).unwrap()
+        }
+        let iv = |us: i64, months: i32| {
+            let d = desc(vec![NZ_INTERVAL], vec![12], vec![0], vec![true], 12);
+            let mut r = us.to_le_bytes().to_vec();
+            r.extend(months.to_le_bytes());
+            one(&d, r)[0].clone().unwrap()
+        };
+        let h = 3_600_000_000i64;
+        assert_eq!(iv(-h, 0), "-01:00:00");
+        assert_eq!(iv(h, 0), "01:00:00");
+        assert_eq!(iv(-500_000, 0), "-00:00:00.5");
+        assert_eq!(iv(-2 * 24 * h - 3 * h, 0), "-2 days -03:00:00");
+        assert_eq!(iv(2 * 24 * h + 3 * h, 0), "2 days 03:00:00");
+        assert_eq!(iv(0, 0), "00:00:00");
+
+        // NCHAR(5) 'ab' pads to 5 characters. NCHAR(20) 'é' pads to 20.
+        let nch = |size: i32, text: &str| {
+            let d = desc(vec![NZ_NCHAR], vec![size], vec![0], vec![false], 0);
+            let mut r = ((text.len() + 2) as u16).to_le_bytes().to_vec();
+            r.extend(text.as_bytes());
+            if r.len() % 2 == 1 { r.push(0); }
+            one(&d, r)[0].clone().unwrap()
+        };
+        assert_eq!(nch(5, "ab"), "ab   ");
+        assert_eq!(nch(20, "\u{e9}"), format!("\u{e9}{}", " ".repeat(19)));
+        assert_eq!(nch(5, "abcde"), "abcde");
+
+        // VARBINARY: the same text as an expression gives, and bytes back.
+        let d = desc(vec![NZ_VARBINARY], vec![10], vec![0], vec![false], 0);
+        let mut r = 6u16.to_le_bytes().to_vec();
+        r.extend([0xc3, 0xa9, 0xff, 0x00]);
+        let row = one(&d, r);
+        assert_eq!(row[0].as_deref(), Some("X'C3A9FF00'"));
+        let rs = Rows { columns: vec![Column { name: "B".into(), oid: 2568 }], rows: vec![row, vec![None]] };
+        assert_eq!(rs.get_bytes(0, 0).unwrap(), Some(vec![0xc3, 0xa9, 0xff, 0x00]));
+        assert_eq!(rs.get_bytes(1, 0).unwrap(), None);
+        let expr = Rows { columns: vec![], rows: vec![vec![Some("X''".into())], vec![Some("junk".into())]] };
+        assert_eq!(expr.get_bytes(0, 0).unwrap(), Some(vec![]));
+        assert!(expr.get_bytes(1, 0).is_err());
+
+        // DATE and TIMESTAMP before 1 AD: '0044-03-15 BC'. 0044 BC is year -43.
+        let days_bc = date2j(-43, 3, 15) - date2j(2000, 1, 1);
+        let dd = desc(vec![NZ_DATE], vec![4], vec![0], vec![true], 4);
+        assert_eq!(one(&dd, (days_bc as i32).to_le_bytes().to_vec())[0].as_deref(), Some("0044-03-15 BC"));
+        let dt = desc(vec![NZ_TIMESTAMP], vec![8], vec![0], vec![true], 8);
+        let us = days_bc * 86_400_000_000 + 10 * h;
+        assert_eq!(one(&dt, us.to_le_bytes().to_vec())[0].as_deref(), Some("0044-03-15 10:00:00 BC"));
+        let today = date2j(2020, 1, 2) - date2j(2000, 1, 1);
+        assert_eq!(one(&dd, (today as i32).to_le_bytes().to_vec())[0].as_deref(), Some("2020-01-02"));
+
+        // DOUBLE
+        let df = desc(vec![NZ_DOUBLE], vec![8], vec![0], vec![true], 8);
+        let f = |v: f64| one(&df, v.to_bits().to_le_bytes().to_vec())[0].clone().unwrap();
+        assert_eq!(f(-1e-300), "-1e-300");
+        assert_eq!(f(f64::INFINITY), "Infinity");
+        assert_eq!(f(f64::NEG_INFINITY), "-Infinity");
+        assert_eq!(f(f64::NAN), "NaN");
+    }
+
+    /// (#482) Float text: round-trip digits, server-style exponent.
+    #[test]
+    fn fmt_float_issue_482() {
+        let d = |v: f64| fmt_float(v, f64_digits);
+        for (v, t) in [(1.5, "1.5"), (100.0, "100"), (0.0, "0"), (-2.0, "-2"), (0.1, "0.1"),
+                       (0.30000000000000004, "0.30000000000000004"), (1e-5, "1e-05"), (0.0001, "0.0001"),
+                       (0.000123, "0.000123"), (1e20, "1e+20"), (1e15, "1e+15"), (123456789012345.0, "123456789012345"),
+                       (1.2345678901234568e17, "1.2345678901234568e+17"), (-1.5e-7, "-1.5e-07"),
+                       (12345678.9, "12345678.9"), (5e-324, "5e-324")] {
+            assert_eq!(d(v), t);
+            assert_eq!(t.parse::<f64>().unwrap(), v, "round trip of {t}");
+        }
+        // A REAL keeps its own shortest digits: 0.1f32 is "0.1", not 0.10000000149.
+        assert_eq!(fmt_float(0.1f32 as f64, f32_digits), "0.1");
+        assert_eq!(fmt_float(1e20f32 as f64, f32_digits), "1e+20");
+    }
+
+    /// (#482) Live, on each appliance in SMARTWIRE_TEST_HOSTS (user, password
+    /// and database as in live_292). Creates SW482_RS_T and drops it at the end.
+    /// Run: `cargo test live_482 -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "live: needs SMARTWIRE_TEST_HOSTS and an NPS appliance"]
+    fn live_482_types_match_the_server() {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let hosts = env("SMARTWIRE_TEST_HOSTS");
+        assert!(!hosts.is_empty(), "set SMARTWIRE_TEST_HOSTS");
+        let db = Some(env("SMARTWIRE_TEST_DB")).filter(|d| !d.is_empty()).unwrap_or_else(|| "SWTEST".into());
+        for host in hosts.split(',') {
+            let opts = ConnectOpts::new(host, &db, &env("SMARTWIRE_TEST_USER"), &env("SMARTWIRE_TEST_PASSWORD"));
+            let mut c = Connection::connect(&opts).unwrap();
+            c.execute("DROP TABLE SW482_RS_T IF EXISTS").unwrap();
+            c.execute("CREATE TABLE SW482_RS_T (k int, iv interval, n nchar(5), n20 nchar(20), vb varbinary(10), \
+                       d date, ts timestamp, f double precision, r real)").unwrap();
+            c.execute("INSERT INTO SW482_RS_T VALUES (0,'-1 hour','ab','ab',hex_to_binary('c3a9ff00'),'0044-03-15 BC',\
+                       '0044-03-15 10:00:00 BC',-1e-300,0.1)").unwrap();
+            c.execute("INSERT INTO SW482_RS_T VALUES (1,'-2 days -3 hours','xyz','xyz',hex_to_binary('00'),'2020-01-02',\
+                       '2020-01-02 03:04:05.5',1.5,1e20)").unwrap();
+            c.execute("INSERT INTO SW482_RS_T VALUES (2,'-00:00:00.5','','',hex_to_binary(''),NULL,NULL,0.1,NULL)").unwrap();
+            let t = c.query("SELECT iv, n, n20, vb, d, ts, f, r FROM SW482_RS_T ORDER BY k").unwrap().unwrap();
+            // The server's own text of the same values.
+            let s = c.query("SELECT iv::varchar(40), n::varchar(10), n20::varchar(30), d::varchar(30), f::varchar(40), r::varchar(40) \
+                             FROM SW482_RS_T ORDER BY k").unwrap().unwrap();
+            for k in 0..3 {
+                let (tr, sr) = (&t.rows[k], &s.rows[k]);
+                println!("[{host}] k={k} table {tr:?}");
+                assert_eq!(tr[0], sr[0], "{host} interval k={k}");
+                assert_eq!(tr[1], sr[1], "{host} nchar(5) k={k}");
+                assert_eq!(tr[2], sr[2], "{host} nchar(20) k={k}");
+                assert_eq!(tr[4], sr[3], "{host} date k={k}");
+                assert_eq!(tr[7], sr[5], "{host} real k={k}");
+            }
+            assert_eq!(t.rows[0][0].as_deref(), Some("-01:00:00"));
+            assert_eq!(t.rows[1][0].as_deref(), Some("-2 days -03:00:00"));
+            assert_eq!(t.rows[2][0].as_deref(), Some("-00:00:00.5"));
+            assert_eq!(t.rows[0][1].as_deref(), Some("ab   "));
+            assert_eq!(t.rows[0][2].as_deref(), Some(format!("ab{}", " ".repeat(18)).as_str()));
+            assert_eq!(t.rows[0][4].as_deref(), Some("0044-03-15 BC"));
+            assert_eq!(t.rows[0][5].as_deref(), Some("0044-03-15 10:00:00 BC"));
+            assert_eq!(t.rows[0][6].as_deref(), Some("-1e-300"));
+            assert_eq!(t.get_bytes(0, 3).unwrap(), Some(vec![0xc3, 0xa9, 0xff, 0x00]));
+            assert_eq!(t.get_bytes(1, 3).unwrap(), Some(vec![0]));
+            assert_eq!(t.get_bytes(2, 3).unwrap(), Some(vec![]));
+            // Table path and expression path give the same text and bytes.
+            let e = c.query("SELECT hex_to_binary('c3a9ff00')").unwrap().unwrap();
+            assert_eq!(e.rows[0][0], t.rows[0][3], "{host}: one text form for one value");
+            assert_eq!(e.get_bytes(0, 0).unwrap(), t.get_bytes(0, 3).unwrap());
+            // Doubles: a value read back equals the value stored; Infinity as the server writes it.
+            let x = c.query("SELECT f FROM SW482_RS_T WHERE k = 0").unwrap().unwrap();
+            assert_eq!(x.rows[0][0].as_deref().unwrap().parse::<f64>().unwrap(), -1e-300);
+            let inf = c.query("SELECT 'Infinity'::float8, '-Infinity'::float8 FROM SW482_RS_T WHERE k = 0").unwrap().unwrap();
+            let i2 = c.query("SELECT f FROM (SELECT 'Infinity'::float8 AS f) q").unwrap().unwrap();
+            println!("[{host}] expression infinity: {:?} {:?}", inf.rows[0], i2.rows[0]);
+            c.execute("INSERT INTO SW482_RS_T (k, f) VALUES (3, 'Infinity')").unwrap();
+            c.execute("INSERT INTO SW482_RS_T (k, f) VALUES (4, '-Infinity')").unwrap();
+            let y = c.query("SELECT f FROM SW482_RS_T WHERE k >= 3 ORDER BY k").unwrap().unwrap();
+            assert_eq!(y.rows[0][0].as_deref(), Some("Infinity"));
+            assert_eq!(y.rows[1][0].as_deref(), Some("-Infinity"));
+            c.execute("DROP TABLE SW482_RS_T").unwrap();
+            println!("[{host}] PASS");
+        }
+    }
 
     /// GH #80 regression: comment apostrophes, quoted identifiers and
     /// '?' inside literals or comments must not shift placeholder state.
@@ -2729,6 +3062,58 @@ mod tests {
         (r, got, c)
     }
 
+    /// (#514) Feed one log-file frame ('e' body) to a connection under
+    /// local_data_dir. Returns the connection and the rest of the stream, so a
+    /// test can see that the stream was drained to the terminator.
+    fn log_frame(t: &Tree, server_dir: &str, name: &str, body: &[u8]) -> (Result<()>, Connection, usize) {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = t.conn(client);
+        let mut d = server_dir.as_bytes().to_vec();
+        d.push(0);
+        server.write_all(&(d.len() as i32).to_be_bytes()).unwrap();
+        server.write_all(&d).unwrap();
+        server.write_all(name.as_bytes()).unwrap();
+        server.write_all(&[0u8]).unwrap();
+        server.write_all(&1i32.to_be_bytes()).unwrap();             // .nzlog
+        server.write_all(&(body.len() as i32).to_be_bytes()).unwrap();
+        server.write_all(body).unwrap();
+        server.write_all(&0i32.to_be_bytes()).unwrap();             // terminator
+        server.write_all(b"NEXT").unwrap();                         // the next message
+        let r = c.ext_receive_log_file();
+        let mut rest = [0u8; 4];
+        let left = if r.is_ok() { c.s.read_exact(&mut rest).map(|_| rest.len()).unwrap_or(0) } else { 0 };
+        (r, c, left)
+    }
+
+    /// (#514) The server names /tmp for its log. The log lands inside
+    /// local_data_dir and the load is not failed.
+    #[test]
+    fn log_file_goes_inside_local_data_dir_514() {
+        let t = Tree::new("log514");
+        let (r, c, left) = log_frame(&t, "/tmp/sw514_server_dir", "job", b"LOG!");
+        r.expect("a good load must not fail");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        assert_eq!(left, 4, "the stream is drained to the terminator");
+        assert_eq!(std::fs::read(t.root.join("job.nzlog")).unwrap(), b"LOG!");
+        assert!(!std::path::Path::new("/tmp/sw514_server_dir/job.nzlog").exists());
+    }
+
+    /// (#514) A log path that cannot be written (a final symlink to a file
+    /// outside) is skipped with a WARNING notice. It is never a load failure,
+    /// and the outside file stays unchanged.
+    #[test]
+    fn refused_log_file_is_a_warning_not_a_failure_514() {
+        let t = Tree::new("logref514");
+        std::os::unix::fs::symlink(&t.outside, t.root.join("job.nzlog")).unwrap();
+        let (r, c, left) = log_frame(&t, "/tmp", "job", b"INJECTED");
+        r.expect("a log problem must not fail the load");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        assert_eq!(left, 4, "the stream is drained to the terminator");
+        assert!(c.notices.iter().any(|n| n.starts_with("WARNING:") && n.contains("was not written")),
+                "{:?}", c.notices);
+        assert_eq!(t.outside_text(), "secret", "the outside file must not be written");
+    }
+
     fn first_frame(got: &[u8]) -> i32 {   // after the 4-byte client version
         i32::from_be_bytes(got[4..8].try_into().unwrap())
     }
@@ -2845,6 +3230,68 @@ mod tests {
         let mut f = c.ext_unload_init().unwrap();
         f.write_all(b"X").unwrap();
         assert!(c.ext_refused.is_none());
+    }
+
+    // ---- (#466) an unload replaces the file; a relative name lands in the root
+    fn unload_once(c: &mut Connection, server: &mut std::os::unix::net::UnixStream, name: &str, data: &[u8]) {
+        unload_input(server, name);
+        let mut f = c.ext_unload_init().unwrap();
+        f.write_all(data).unwrap();
+    }
+
+    #[test]
+    fn unload_replaces_file_466() {
+        let t = Tree::new("466");
+        let target = t.root.join("out.txt");
+        for with_root in [true, false] {
+            std::fs::write(&target, b"OLD-ROW\nOLD-ROW\n").unwrap();
+            for _ in 0..2 {
+                let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+                let mut c = if with_root { t.conn(client) } else { fake_conn(client) };
+                unload_once(&mut c, &mut server, &target.to_string_lossy(), b"ROW\n");
+                assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+            }
+            assert_eq!(std::fs::read(&target).unwrap(), b"ROW\n", "root={with_root}");
+        }
+    }
+
+    #[test]
+    fn relative_unload_name_under_root_466() {
+        let t = Tree::new("466r");
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = t.conn(client);
+        unload_once(&mut c, &mut server, "rel466.txt", b"ROW\n");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        assert_eq!(std::fs::read(t.root.join("rel466.txt")).unwrap(), b"ROW\n");
+        assert!(!std::path::Path::new("rel466.txt").exists(), "written in the working directory");
+    }
+
+    // ---- (#488) SET DATESTYLE is refused before the send
+    #[test]
+    fn set_datestyle_refused_488() {
+        for q in ["SET DATESTYLE TO 'GERMAN'", "set datestyle='SQL, DMY'",
+                  "  /* c */ Set  DateStyle = ISO", "select 1; SET DATESTYLE TO SQL",
+                  "SET SESSION DATESTYLE TO 'SQL'", "-- x\nset datestyle to german",
+                  "select 1 /* a */; set datestyle to sql"] {
+            assert!(sets_datestyle(q), "not detected: {q}");
+        }
+        for q in ["select 'SET DATESTYLE TO SQL'", "-- SET DATESTYLE TO SQL\nselect 1",
+                  "SET TIME ZONE 'UTC'", "select datestyle from t",
+                  "select 1 as \"x;set datestyle\"", "SHOW DATESTYLE",
+                  "select ';'; select 'set datestyle'"] {
+            assert!(!sets_datestyle(q), "false refusal: {q}");
+        }
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        for e in [c.query("SET DATESTYLE TO 'GERMAN'").err(), c.query_all("set datestyle to sql").err(),
+                  c.execute("set datestyle to sql").err()] {
+            let e = e.expect("SET DATESTYLE must be refused");
+            assert!(e.0.contains("DATESTYLE") && e.0.contains("#488"), "{}", e.0);
+        }
+        drop(c);
+        let mut sent = Vec::new();
+        server.read_to_end(&mut sent).unwrap();
+        assert!(sent.is_empty(), "bytes sent: {sent:?}");
     }
 
     fn write_error_body(sock: &mut std::os::unix::net::UnixStream, msg: &str) {
@@ -3447,6 +3894,43 @@ mod tests {
             assert_eq!(c.execute(&load(&good)).unwrap(), 3, "{host}");
             c.execute("DROP TABLE SW292_RS_T").unwrap();
             println!("[{host}] PASS: 12-byte frame, session kept, SW292_RS_T dropped");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (#514) Live: with local_data_dir set, a good load (autocommit) returns
+    /// no error, commits its rows, and the log file lands inside the folder.
+    /// It creates SW514_RS_T and drops it at the end.
+    /// Run: `cargo test live_514 -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "live: needs SMARTWIRE_TEST_HOSTS and an NPS appliance"]
+    fn live_514_good_load_with_local_data_dir() {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let hosts = env("SMARTWIRE_TEST_HOSTS");
+        assert!(!hosts.is_empty(), "set SMARTWIRE_TEST_HOSTS");
+        let db = Some(env("SMARTWIRE_TEST_DB")).filter(|d| !d.is_empty()).unwrap_or_else(|| "SWTEST".into());
+        let dir = std::env::temp_dir().join(format!("rs514_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("u1.csv");
+        std::fs::write(&good, "1|a|2024-01-01\n2|b|2024-01-02\n3|c|2024-01-03\n").unwrap();
+        for host in hosts.split(',') {
+            let mut o = ConnectOpts::new(host, &db, &env("SMARTWIRE_TEST_USER"), &env("SMARTWIRE_TEST_PASSWORD"));
+            o.local_data_dir = Some(dir.to_string_lossy().into_owned());
+            let mut c = Connection::connect(&o).unwrap();
+            c.execute("DROP TABLE SW514_RS_T IF EXISTS").unwrap();
+            c.execute("CREATE TABLE SW514_RS_T (id INT, s VARCHAR(40), d DATE)").unwrap();
+            let n = c.execute(&format!(
+                "INSERT INTO SW514_RS_T SELECT * FROM EXTERNAL '{}' (id int, s varchar(40), d date) \
+                 USING (REMOTESOURCE 'odbc' DELIMITER '|')", good.display())).expect("a good load must not fail");
+            assert_eq!(n, 3, "{host}");
+            assert_eq!(first_value(c.query("SELECT COUNT(*) FROM SW514_RS_T")), "3", "{host}");
+            println!("[{host}] load OK, notices {:?}, files {:?}", c.notices,
+                     std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>());
+            c.execute("DROP TABLE SW514_RS_T").unwrap();
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if p != good { let _ = std::fs::remove_file(p); }
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
