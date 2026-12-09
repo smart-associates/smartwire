@@ -311,9 +311,17 @@ sub execute_for_fetch {
     my (@counts, $failed_at, @err);
     my $sets = 0;
     my $total = 0;
+    my $client0 = $dbh->{sw_client};
+    # "Committed" needs a session in autocommit BEFORE the batch (an AutoCommit
+    # off session opens a transaction at the first set).
+    my $ac_before = !$dbh->{sw_autocommit_off}
+        && $client0 && $client0->transaction_status eq 'idle';
     while (my $tuple = $fetch->()) {
         $sets++;
         # Raise the error once, below, with the full text, not inside execute.
+        # Clear the flag, so that a stale "server error" of an earlier
+        # statement cannot make a driver guard look like a server error.
+        $client0->{server_error} = 0 if $client0;
         my $rv = do {
             local $sth->{RaiseError} = 0;
             local $sth->{PrintError} = 0;
@@ -340,12 +348,25 @@ sub execute_for_fetch {
         my $ran = $failed_at - 1;
         my $before = !$ran ? 'no earlier set ran'
             : sprintf('%s ran (%d row%s)', $ran == 1 ? 'set 1' : "sets 1-$ran", $total, $total == 1 ? '' : 's');
-        my $tx = $dbh->{sw_autocommit_off}
-              || ($client && $client->transaction_status ne 'idle');
-        my $fate = !$ran ? ''
-            : !$tx ? ' and are committed'
-            : ' and are NOT committed: the transaction is '
-              . (($client && $client->transaction_status eq 'failed') ? 'aborted, roll back' : 'still open');
+        # Say "committed" only when the session was in autocommit before the
+        # batch, no transaction is open now, the connection is still open and
+        # the server answered the failed set with a normal statement error.
+        # A rolled-back or ignored COMMIT (40000), a lost link, a driver guard
+        # or an unknown state must never read as committed: say it is unknown.
+        my $status = $client ? $client->transaction_status : 'idle';
+        my $normal = $client && $client->{s} && $client->{server_error}
+            && $err[1] !~ /SQLSTATE (?:40000|08007)|rolled back|commit outcome unknown/i;
+        my $fate;
+        if (!$ran) { $fate = '' }
+        elsif (!$normal) {
+            $fate = ' and their commit state is unknown';
+        }
+        elsif ($ac_before && $status eq 'idle') { $fate = ' and are committed' }
+        elsif (!$ac_before) {
+            $fate = ' and are NOT committed: the transaction is '
+                  . ($status eq 'failed' ? 'aborted, roll back' : 'still open');
+        }
+        else { $fate = ' and their commit state is unknown' }
         # Clear the error of the failed set, or DBI joins it to the new text.
         $sth->set_err(undef, undef);
         DBD::SmartWire::db::_set_err($sth,
