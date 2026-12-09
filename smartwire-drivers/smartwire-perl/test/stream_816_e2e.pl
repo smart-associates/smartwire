@@ -88,6 +88,31 @@ for my $i (0 .. $#hosts) {
         check(!$ok && $dbh->state eq '42P01' && $dbh->errstr =~ /relation does not exist/,
               'SQLSTATE of a missing table is 42P01 (got ' . $dbh->state . '), text unchanged');
     }
+    {   # review of PR #827: a second statement on an open stream fails with
+        # "busy" and sends nothing; the stream goes on; rows counts so far.
+        local $dbh->{RaiseError} = 0;
+        local $dbh->{PrintError} = 0;
+        my $sth = $dbh->prepare($SQL1K);
+        $sth->execute;
+        $sth->fetchrow_arrayref for 1 .. 10;
+        my $rows = $sth->rows;
+        my $v = $dbh->selectrow_array('SELECT 1');
+        check(!defined $v && ($dbh->errstr // '') =~ /^busy: a streamed result is open/,
+              'busy: a second statement on an open stream fails');
+        check($dbh->ping, 'busy: ping is true while the stream is open');
+        my $n = 10;
+        $n++ while $sth->fetchrow_arrayref;
+        check($rows == 10 && $n == 1000 && !$sth->err, "busy: the stream goes on to its end (rows $rows, total $n)");
+        my ($c) = $dbh->selectrow_array('SELECT COUNT(*) FROM T816P_D');
+        check($c == 10, 'busy: the next statement after the end works');
+    }
+    {   # review of PR #827: the native API gives the SQLSTATE as an object
+        my $c = $dbh->{sw_client};
+        eval { $c->query('SELECT * FROM NO_SUCH_TAB_XYZ') };
+        my $e = $@;
+        check(ref $e && ($e->sqlstate // '') eq '42P01' && "$e" =~ /relation does not exist/,
+              'native: error object, sqlstate 42P01, text unchanged');
+    }
     if ($big{$h}) {
         my $before = hwm_kb();
         my $sth = $dbh->prepare('SELECT A.X * 1000 + B.X FROM T816P_N A CROSS JOIN T816P_N B');
