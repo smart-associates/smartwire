@@ -397,9 +397,11 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         return a < 0 ? fmt : fmt.substring(0, a).trim();
     }
 
+    // #633: every case conversion here uses Locale.ROOT. Under a Turkish default
+    // locale "i" becomes a dotted capital I, and type names and key rules no longer match.
     /** Map a catalog FORMAT_TYPE string to a {@link Types} constant. */
     private static int jdbcTypeOf(String fmt) {
-        String f = fmt.toUpperCase();
+        String f = fmt.toUpperCase(java.util.Locale.ROOT);
         if (f.startsWith("CHARACTER VARYING")) return Types.VARCHAR;
         if (f.startsWith("NATIONAL CHARACTER VARYING")) return Types.NVARCHAR;
         if (f.startsWith("NATIONAL CHARACTER")) return Types.NCHAR;
@@ -433,7 +435,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
      * hh:mm:ss.ffffff (15), with +hh:mm (21), and a date before it (26).
      */
     static String fixedSize(String fmt) {
-        String f = fmt.toUpperCase();
+        String f = fmt.toUpperCase(java.util.Locale.ROOT);
         if (f.startsWith("TIMESTAMP")) return "26";
         if (f.startsWith("TIME WITH")) return "21";
         switch (f) {
@@ -453,7 +455,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
 
     /** #228: DECIMAL_DIGITS of a type with no "(p,s)": 0 for an integer, 6 (microseconds) for a time. */
     static String fixedDigits(String fmt) {
-        String f = fmt.toUpperCase();
+        String f = fmt.toUpperCase(java.util.Locale.ROOT);
         if (f.startsWith("TIME")) return "6";
         switch (f) {
             case "BYTEINT": case "SMALLINT": case "INTEGER": case "BIGINT": case "OID": return "0";
@@ -525,7 +527,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
 
     /** #228: the UPDT_TYPE / DEL_TYPE text of the catalog as a JDBC rule. */
     static int keyRule(String t) {
-        String s = t == null ? "" : t.trim().toUpperCase();
+        String s = t == null ? "" : t.trim().toUpperCase(java.util.Locale.ROOT);
         switch (s) {
             case "CASCADE": return importedKeyCascade;
             case "SET NULL": return importedKeySetNull;
@@ -538,7 +540,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     /** #228: the DEFERRABLE / DEFERRED texts of the catalog as JDBC DEFERRABILITY. */
     static int deferrability(String deferrable, String deferred) {
         if (deferrable == null || !deferrable.trim().equalsIgnoreCase("DEFERRABLE")) return importedKeyNotDeferrable;
-        return deferred != null && deferred.toUpperCase().contains("DEFERRED")
+        return deferred != null && deferred.toUpperCase(java.util.Locale.ROOT).contains("DEFERRED")
             ? importedKeyInitiallyDeferred : importedKeyInitiallyImmediate;
     }
 
@@ -736,7 +738,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
                 String fmt = types.get(i) == null ? "" : types.get(i);
                 String size = sizeOf(fmt), digits = digitsOf(fmt);
                 // RETURNS REFTABLE(...) returns a table: a result column, not a scalar return.
-                boolean table = i == 0 && fmt.toUpperCase().startsWith("REFTABLE");
+                boolean table = i == 0 && fmt.toUpperCase(java.util.Locale.ROOT).startsWith("REFTABLE");
                 rows.add(new String[]{ r[0], r[1], r[2], name,
                     String.valueOf(i == 0 ? (table ? procedureColumnResult : procedureColumnReturn) : procedureColumnIn),
                     String.valueOf(jdbcTypeOf(fmt)), fmt, size, size, digits, "10",
