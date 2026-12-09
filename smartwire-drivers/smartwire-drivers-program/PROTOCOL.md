@@ -520,9 +520,9 @@ nchar=2522  nvarchar=2530  abstime=702  bool=16  bytea=17
 - Python: `../smartwire-python/` (nzpy fork, 1.17.6+smart.22)
 - Go: `../smartwire-go/driver-src/` (nzgo 12.0.12+smart.5)
 - SQLAlchemy dialect: `../smartwire-sqlalchemy/`
-Lab appliances: devnz <appliance-ip> (NPS 7.2.1.11), devcp4d <appliance-ip>
-(NPS 11.2.1.10), Striper <appliance-ip> (NPS 7.2.1.11-P4); DB creds
-admin/password.
+Lab appliances: the NPS 7.2 lab appliance (NPS 7.2.1.11), the NPS 11.2 lab appliance
+(NPS 11.2.1.10), a second NPS 7.2 appliance (NPS 7.2.1.11-P4); DB creds
+the lab admin login (local config only).
 
 ---
 

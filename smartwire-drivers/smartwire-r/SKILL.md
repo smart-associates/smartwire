@@ -39,8 +39,7 @@ vectors. `source()` one file and query.
   driver).
 
 ## Status — COMPLETE & live-tested (2026-07-22)
-All verified on BOTH devnz <appliance-ip> (NPS 7.2, MD5) and devcp4d
-<appliance-ip> (NPS 11.2, SHA-256): both result formats (PG 'D' + dbos full
+All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 lab appliance (NPS 11.2, SHA-256): both result formats (PG 'D' + dbos full
 type matrix incl exact numeric ≤38 + exact BIGINT), error-drain on 'E',
 injection-safe params (hostile input inert), real update counts, external
 tables both directions + log files.
@@ -53,8 +52,7 @@ Rscript test/live_e2e.R     # full live matrix, both gens
 
 ## Acceptance bar (met, except TLS which base R cannot do)
 Connect + query + params on NPS 7.2 AND 11.2; multilingual round-trip incl.
-LATIN9; external tables both gens; injection-safe params. Lab: devnz
-<appliance-ip> / devcp4d <appliance-ip>, DEVELOPMENT, admin/password; clean up
+LATIN9; external tables both gens; injection-safe params. Lab: the NPS 7.2 lab appliance / the NPS 11.2 lab appliance, DEVELOPMENT, the lab admin login (local config only); clean up
 r_* test tables after E2E.
 
 ---

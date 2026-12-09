@@ -38,7 +38,7 @@ because today they force a manual `nzjdbc.jar` download from IBM.
 - **Increment 1a — DONE & tested live:** `proto/NpsConnection` — socket +
   version negotiation + secure-session + HSV2 handshake (announce JDBC
   type 3) + auth (MD5 on NPS 7.2 / SHA256 on NPS 11.2) → ReadyForQuery.
-  Verified live on devnz (CP_VERSION 3, MD5) AND devcp4d (CP_VERSION 5,
+  Verified live on the NPS 7.2 lab appliance (CP_VERSION 3, MD5) AND the NPS 11.2 lab appliance (CP_VERSION 5,
   SHA256) via `src/test/java/LiveConnectTest.java`. Exact bytes in
   `HANDSHAKE.md`.
 - **Increment 1b — DONE & tested live:** query channel. Row-channel messages
@@ -115,8 +115,8 @@ suffices for now — zero runtime deps.)
 ## Acceptance bar (from the program)
 Connect + query + params on NPS 7.2 AND NPS 11; multilingual round-trip
 (incl. LATIN9 CHAR/VARCHAR); external tables both gens; injection-safe
-params; container-safe connect. Lab: devnz <appliance-1>, devcp4d
-nzhost2.smart.lab; admin/password.
+params; container-safe connect. Lab: the NPS 7.2 lab appliance <appliance-1>, the NPS 11.2 lab appliance
+nzhost2.smart.lab; the lab admin login (local config only).
 
 ---
 
