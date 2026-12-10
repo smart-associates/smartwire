@@ -1950,8 +1950,12 @@ module SmartWire
         # password when the server demanded a ticket — and never
         # silently attempt GSSAPI when the caller didn't ask for it.
         unless kerberos
-          raise Error, "server requires Kerberos authentication for user '#{user}' " \
-                       "(auth code #{code}) — pass kerberos: true to SmartWire::Client.connect instead of a password"
+          # #786: NPS sends this code also when the user name does not exist,
+          # so the text must not send a mistyped name to Kerberos only.
+          raise Error, "the server asks for Kerberos login for user '#{user}' " \
+                       "(authentication code #{code}). NPS sends this code also when the user name " \
+                       'does not exist: check the user name, or connect with Kerberos ' \
+                       '(pass kerberos: true to SmartWire::Client.connect)'
         end
         code == AUTH_REQ_KRB5 ? kerberos_sendauth : kerberos_gss
         # Both exchanges consume their own 'R'+AUTH_OK on success; the
