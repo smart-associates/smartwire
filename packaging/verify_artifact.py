@@ -987,7 +987,7 @@ def _deb_expected_meta(driver, fmt):
     modes = {p.dest: int(p.mode, 8) for p in driver.payloads[fmt]}
     for dest, _src, mode in build.deb_extra_files(package_name(driver)):
         modes[dest] = mode
-    scripts = {"/" + n: build.DEB_SCRIPT_MODE
+    scripts = {"/" + n: build.deb_control_mode(n)
                for n in build.deb_control_scripts(package_name(driver), driver.payloads[fmt])}
     return {"modes": modes, "control_modes": scripts}
 

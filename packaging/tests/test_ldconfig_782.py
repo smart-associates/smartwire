@@ -2,7 +2,6 @@
 also put /usr/local/lib on the loader path and rebuild the cache."""
 import os
 import re
-import subprocess
 import sys
 
 import pytest
@@ -83,36 +82,29 @@ def test_deb_postinst_guards_and_runs_ldconfig(drivers, key):
     assert lines.index("exit 0") > i + 2
 
 
-def _run_postrm(script, tmp_path, arg):
-    # A fake ldconfig on PATH records each call, so the test sees what the
-    # script does for each dpkg action.
-    bindir = tmp_path / "bin"
-    bindir.mkdir(exist_ok=True)
-    log = tmp_path / "calls"
-    fake = bindir / "ldconfig"
-    fake.write_text("#!/bin/sh\necho called >> '%s'\n" % log)
-    fake.chmod(0o755)
-    path = tmp_path / "postrm"
-    path.write_text(script)
-    env = dict(os.environ, PATH="%s:/usr/bin:/bin" % bindir)
-    rc = subprocess.call(["sh", str(path), arg], env=env)
-    calls = log.read_text().count("called") if log.exists() else 0
-    if log.exists():
-        log.unlink()
-    return rc, calls
+@pytest.mark.parametrize("key", sorted(CONF))
+def test_deb_has_no_postrm_908(drivers, key):
+    # Issue #908: dpkg keeps a removed package with a postrm in state 'rc'.
+    assert "postrm" not in _deb_scripts(drivers, key)
 
 
 @pytest.mark.parametrize("key", sorted(CONF))
-def test_deb_postrm_runs_ldconfig_on_remove_and_purge(drivers, key, tmp_path):
-    script = _deb_scripts(drivers, key)["postrm"]
-    for arg, want in [("remove", 1), ("purge", 1), ("upgrade", 0),
-                      ("failed-upgrade", 0), ("abort-install", 0)]:
-        assert _run_postrm(script, tmp_path, arg) == (0, want), arg
+def test_deb_activates_the_ldconfig_trigger_908(drivers, key):
+    # libc-bin runs ldconfig for this trigger after install, remove and purge.
+    scripts = _deb_scripts(drivers, key)
+    assert scripts["triggers"].splitlines() == ["activate-noawait ldconfig"]
 
 
-def test_deb_without_a_library_has_no_postrm(drivers):
+def test_deb_triggers_file_is_not_executable_908():
+    from build import deb_control_mode
+    assert deb_control_mode("triggers") == 0o644
+    assert deb_control_mode("postinst") == 0o755
+
+
+def test_deb_without_a_library_has_no_postrm_or_trigger(drivers):
     assert not ships_ld_conf(drivers["jdbc"].payloads["deb"])
-    assert "postrm" not in deb_control_scripts("smartwire-jdbc", drivers["jdbc"].payloads["deb"])
+    scripts = deb_control_scripts("smartwire-jdbc", drivers["jdbc"].payloads["deb"])
+    assert "postrm" not in scripts and "triggers" not in scripts
 
 
 def test_rust_packages_are_dropped_784(drivers):

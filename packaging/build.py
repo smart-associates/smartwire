@@ -201,6 +201,13 @@ def deb_extra_files(name):
 
 # Mode of every DEBIAN/ maintainer script; verify_artifact.py checks it (#69).
 DEB_SCRIPT_MODE = 0o755
+# DEBIAN/triggers is data, not a script: Debian policy wants 0644.
+DEB_DATA_MODE = 0o644
+
+
+def deb_control_mode(member):
+    """Mode of one DEBIAN/ member that deb_control_scripts returns."""
+    return DEB_DATA_MODE if member == "triggers" else DEB_SCRIPT_MODE
 
 
 LD_CONF_DIR = "/etc/ld.so.conf.d/"
@@ -212,33 +219,22 @@ def ships_ld_conf(payloads):
 
 
 def deb_control_scripts(name, payloads=()):
-    """Maintainer scripts every .deb carries in DEBIAN/, besides control (#69).
+    """Members every .deb carries in DEBIAN/, besides control (#69).
 
-    A package that ships an ld.so.conf.d entry also gets a postrm. The postrm
-    rebuilds the loader cache after remove and purge, so the cache does not
-    keep the removed library (Issue #782).
+    A package that ships an ld.so.conf.d entry also gets a triggers file that
+    activates the libc-bin "ldconfig" trigger. libc-bin then rebuilds the
+    loader cache after install, remove and purge (Issue #782).
+
+    Issue #908: the package must NOT carry a postrm. dpkg keeps a removed
+    package that has a postrm in state 'rc' (config-files), because it must
+    keep the postrm for a later purge. With no postrm and no conffiles,
+    `dpkg -r` removes the package completely. The trigger is the standard
+    Debian way (dh_makeshlibs) to run ldconfig on remove without a postrm.
     """
     scripts = {"postinst": _deb_postinst_script(name == "smartwire-jdbc", deb_setup_dir(name), name)}
     if ships_ld_conf(payloads):
-        scripts["postrm"] = _deb_postrm_script()
+        scripts["triggers"] = "activate-noawait ldconfig\n"
     return scripts
-
-
-def _deb_postrm_script():
-    """dpkg postrm: rebuild the loader cache after remove or purge (#782)."""
-    return "\n".join([
-        "#!/bin/sh",
-        "set -e",
-        "",
-        'case "$1" in',
-        "  remove|purge)",
-        "    ldconfig || true",
-        "    ;;",
-        "esac",
-        "",
-        "exit 0",
-        "",
-    ])
 
 
 def _build_deb(driver, fmt, control, out_dir):
@@ -282,7 +278,7 @@ def _build_deb(driver, fmt, control, out_dir):
         script_path = os.path.join(stage, "DEBIAN", script)
         with open(script_path, "w", encoding="utf-8") as fh:
             fh.write(text)
-        os.chmod(script_path, DEB_SCRIPT_MODE)
+        os.chmod(script_path, deb_control_mode(script))
 
     final = os.path.join(out_dir, "%s-%s.deb" % (name, driver.version))
     # --root-owner-group avoids dpkg-deb defaulting ownership to the invoking
