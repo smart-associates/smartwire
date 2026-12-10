@@ -327,12 +327,16 @@ mutable struct Connection
     # the caller sets this. The file name comes from the server, so a silent
     # replace let a spoofed or wrong statement destroy any client file.
     unload_overwrite::Bool
+    # #656 (owner decision): when an unload name is taken, write to
+    # NAME.YYYYMMDD-HHMMSS (local time) instead of a refusal. Off by default;
+    # unload_overwrite wins when both are set.
+    unload_timestamp::Bool
 
     Connection(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed) =
         new(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed,
             nothing, false, Int32(0), Int32(0), ReentrantLock(), 0, 0, 0, nothing,
             false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1, false, false,
-            nothing, nothing, 0, Inf, false, nothing, nothing, 0, 60.0, 0.0, false)
+            nothing, nothing, 0, Inf, false, nothing, nothing, 0, 60.0, 0.0, false, false)
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -814,6 +818,7 @@ function connect(; host::String, database::String, user::String,
                  ssl_verify::String="none", ssl_root_cert::Union{String,Nothing}=nothing,
                  local_data_dir::Union{String,Nothing}=nothing,
                  require_forward_secrecy::Bool=false, unload_overwrite::Bool=false,
+                 unload_timestamp::Bool=false,
                  tcp_keepalive::Union{Bool,AbstractString}=true, tcp_keepalive_idle::Integer=60,
                  tcp_keepalive_interval::Integer=15, tcp_keepalive_count::Integer=4,
                  drain_timeout=60)
@@ -869,6 +874,7 @@ function connect(; host::String, database::String, user::String,
     end
     c = Connection(sock, C_NULL, C_NULL, host, database, user, local_data_dir, nothing, false)
     c.unload_overwrite = unload_overwrite  # #656: replace an existing unload file only on request
+    c.unload_timestamp = unload_timestamp  # #656: a taken unload name gets a time stamp
     c.drain_timeout = Float64(drain_timeout)
     c.peer = Sockets.getpeername(sock)   # #188: the CancelRequest dials this address
     try
@@ -2997,11 +3003,15 @@ end
 # opens exclusive (no symlink follow); when the name exists, it takes the
 # first free name of NAME.2, NAME.3, ... Returns (io, name_used).
 const EXT_LOG_MAX_TRIES = 1000
-function open_ext_log(c::Connection, target)
+# With `stamp` (the #656 unload time-stamp option) the names are NAME, then
+# NAME.YYYYMMDD-HHMMSS (local time), then NAME.YYYYMMDD-HHMMSS.2, .3, ...
+function open_ext_log(c::Connection, target; stamp::Bool=false)
     nul = Sys.iswindows() ? "NUL" : "/dev/null"
     target === nothing && return (open(nul, "a"), nothing)
+    ts = stamp ? Libc.strftime("%Y%m%d-%H%M%S", time()) : ""
     for k in 1:EXT_LOG_MAX_TRIES
-        cand = k == 1 ? target : "$target.$k"
+        cand = k == 1 ? target : !stamp ? "$target.$k" :
+               k == 2 ? "$target.$ts" : "$target.$ts.$(k - 1)"
         try
             return (open_ext_file(c, cand, true, false; excl=true), cand)
         catch e
@@ -3026,7 +3036,16 @@ function ext_unload_init(c::Connection)
     # #656: an unload refuses an existing file unless unload_overwrite is set.
     # A refusal sends the data to the null device, so no partial file appears,
     # and the statement fails at 'Z' with the reason.
-    io = open_ext_write(c, target; excl=!c.unload_overwrite)
+    io = if !c.unload_overwrite && c.unload_timestamp
+        # #656 (owner decision): a taken name moves to NAME.YYYYMMDD-HHMMSS,
+        # opened exclusive with no symlink follow, and a warning names it.
+        (uio, used) = open_ext_log(c, target; stamp=true)
+        used !== nothing && used != target &&
+            @warn "smartwire: the unload file \"$target\" exists; the data was written to \"$used\""
+        uio
+    else
+        open_ext_write(c, target; excl=!c.unload_overwrite)
+    end
     raw_write(c, UInt8[0, 0, 0, 0])   # ack: file open, start sending
     io
 end

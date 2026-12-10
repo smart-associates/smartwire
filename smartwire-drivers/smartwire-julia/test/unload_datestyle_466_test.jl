@@ -43,7 +43,7 @@ function session(dir, script, body)
     (err, got, c)
 end
 
-function unload(dir, path; overwrite=false)
+function unload(dir, path; overwrite=false, stamp=false)
     pl = Vector{UInt8}(path)
     (err, _, c) = session(dir, conn -> begin
             write(conn, zeros(UInt8, 26), pk(length(pl) + 1), pl, 0x00)
@@ -51,6 +51,7 @@ function unload(dir, path; overwrite=false)
             write(conn, zeros(UInt8, 4), pk(1), pk(7), Vector{UInt8}("PAYLOAD"), pk(3))
         end, c -> begin
             overwrite && (c.unload_overwrite = true)
+            stamp && (c.unload_timestamp = true)
             io = SmartWire.ext_unload_init(c)
             SmartWire.ext_unload_data(c, io)
         end)
@@ -79,6 +80,29 @@ if !Sys.iswindows()
     check(c.ext_refused !== nothing && occursin("symbolic link", c.ext_refused),
           "#656 overwrite through a symlink must be refused: $err $(c.ext_refused)")
     check(read(victim, String) == "VICTIM", "#656 the link target changed: $(repr(read(victim, String)))")
+end
+# #656 (owner decision): with unload_timestamp, a taken name goes to
+# NAME.YYYYMMDD-HHMMSS, then NAME.YYYYMMDD-HHMMSS.2; the old file stays. With
+# unload_overwrite too, overwrite wins.
+using Logging, Test
+for with_root in (true, false)
+    r = realpath(mktempdir())
+    t = joinpath(r, "ts656.txt"); write(t, "OLD")
+    for k in 1:2
+        lg = Test.TestLogger()
+        (err, c) = Logging.with_logger(lg) do
+            unload(with_root ? r : nothing, t; stamp=true)
+        end
+        check(err === nothing && c.ext_refused === nothing, "#656 stamp (root=$with_root): $err $(c.ext_refused)")
+        names = filter(x -> startswith(x, "ts656.txt."), readdir(r))
+        check(length(names) == k && all(x -> occursin(r"^ts656\.txt\.\d{8}-\d{6}(\.2)?$", x), names),
+              "#656 stamp names (root=$with_root): $names")
+        check(any(l -> any(x -> occursin(x, string(l.message)), names), lg.logs), "#656 stamp warning names the file")
+        k == 2 && check(any(endswith(".2"), names) || length(unique(first.(names, 25))) == 2, "#656 second stamp: $names")
+    end
+    check(read(t, String) == "OLD", "#656 stamp keeps the old file")
+    (err, c) = unload(with_root ? r : nothing, t; stamp=true, overwrite=true)
+    check(read(t, String) == "PAYLOAD", "#656 overwrite wins over the stamp: $(read(t, String))")
 end
 # #656: by default an unload never replaces an existing file. The statement
 # fails with an error that names the path and the option; the old content
