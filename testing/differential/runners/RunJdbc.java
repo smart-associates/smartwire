@@ -50,27 +50,30 @@ public class RunJdbc {
         StringBuilder b = new StringBuilder("\"");
         for (char c : s.toCharArray()) {
             if (c == '"' || c == '\\') b.append('\\').append(c);
-            else if (c < 0x20) b.append(String.format("\\u%04x", (int) c));
+            else if (c < 0x20) b.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
             else b.append(c);
         }
         return b.append('"').toString();
     }
 
-    static String pad2(int n) { return String.format("%02d", n); }
+    static String pad2(int n) { return String.format(Locale.ROOT, "%02d", n); }
     static String date(LocalDate d) {
         int y = d.getYear();
-        return y <= 0 ? String.format("%04d-%02d-%02d BC", 1 - y, d.getMonthValue(), d.getDayOfMonth())
-                      : String.format("%04d-%02d-%02d", y, d.getMonthValue(), d.getDayOfMonth());
+        return y <= 0 ? String.format(Locale.ROOT, "%04d-%02d-%02d BC", 1 - y, d.getMonthValue(), d.getDayOfMonth())
+                      : String.format(Locale.ROOT, "%04d-%02d-%02d", y, d.getMonthValue(), d.getDayOfMonth());
     }
     static String time(LocalTime t) {
         String s = pad2(t.getHour()) + ":" + pad2(t.getMinute()) + ":" + pad2(t.getSecond());
-        return t.getNano() == 0 ? s : s + String.format(".%09d", t.getNano());
+        return t.getNano() == 0 ? s : s + String.format(Locale.ROOT, ".%09d", t.getNano());
     }
     static String off(ZoneOffset z) {
         int sec = z.getTotalSeconds(); String sign = sec < 0 ? "-" : "+"; sec = Math.abs(sec);
         return sign + pad2(sec / 3600) + ":" + pad2(sec % 3600 / 60);
     }
 
+    // String.format must use Locale.ROOT. The default locale can change the
+    // digits (ar-SA, fa-IR give Arabic-Indic digits) and the output then
+    // differs from the canonical text. Issue #693.
     static final Set<String> notes = new TreeSet<>();
     static <T> Object typed(ResultSet rs, int i, Class<T> cls) throws SQLException {
         try { return rs.getObject(i, cls); }
@@ -104,7 +107,7 @@ public class RunJdbc {
         if (v instanceof OffsetTime) { OffsetTime t = (OffsetTime) v;
             return time(t.toLocalTime()) + off(t.getOffset()); }
         if (v instanceof byte[]) { StringBuilder b = new StringBuilder();
-            for (byte x : (byte[]) v) b.append(String.format("%02x", x & 0xff)); return b.toString(); }
+            for (byte x : (byte[]) v) b.append(String.format(Locale.ROOT, "%02x", x & 0xff)); return b.toString(); }
         if (v instanceof String) return (String) v;
         if (v instanceof java.sql.Date) return date(((java.sql.Date) v).toLocalDate());
         if (v instanceof Timestamp) return canonTs(((Timestamp) v).toLocalDateTime());

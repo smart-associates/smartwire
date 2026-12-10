@@ -131,6 +131,19 @@ build/nchar_pad_376_test: test/nchar_pad_376_test.c src/smartwire.c include/smar
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/nchar_pad_376_test.c $(LDLIBS)
 
+# (#816) Unity build, socketpair fake server plus a loopback cancel listener:
+# streams hand out rows one at a time and an early close drains (or cancels,
+# then drains) instead of closing the socket mid-answer.
+# (#817) Unity build, socketpair fake server: smartwire_sqlstate() maps the
+# server text with the rules of error-rules.json; driver codes still work.
+build/sqlstate_817_test: test/sqlstate_817_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/sqlstate_817_test.c -ldl -lpthread
+
+build/stream_816_test: test/stream_816_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/stream_816_test.c -ldl -lpthread
+
 build/sigpipe_746_test: test/sigpipe_746_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/sigpipe_746_test.c $(LDLIBS)
@@ -258,6 +271,10 @@ build/tls_policy_e2e: test/tls_policy_e2e.c build/libsmartwire.a
 build/cancel_e2e: test/cancel_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/cancel_e2e.c build/libsmartwire.a $(LDLIBS) -lpthread
 
+# (#816, #817) Live proof: streams, early close and SQLSTATE. Opt-in.
+build/live_816_e2e: test/live_816_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/live_816_e2e.c build/libsmartwire.a $(LDLIBS)
+
 build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/verify_e2e.c build/libsmartwire.a $(LDLIBS)
 
@@ -290,7 +307,8 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
        build/read_until_tls_307_test build/poll_error_307_test build/float_roundtrip_308_test \
        build/extab_error_292_test build/keepalive_257_test build/nchar_pad_376_test \
        build/datetime_493_test build/unload_datestyle_466_test build/security_level_494_test build/tls_cert_level_752_test \
-       build/load_log_516_test build/value_len_532_test build/text_row_types_663_test build/sigpipe_746_test
+       build/load_log_516_test build/value_len_532_test build/text_row_types_663_test build/sigpipe_746_test build/stream_816_test \
+       build/sqlstate_817_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
@@ -305,7 +323,9 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
 	./build/nchar_pad_376_test && ./build/datetime_493_test && \
 	./build/unload_datestyle_466_test && ./build/security_level_494_test && ./build/tls_cert_level_752_test && \
 	./build/load_log_516_test && ./build/value_len_532_test && \
-	./build/text_row_types_663_test && ./build/sigpipe_746_test
+	./build/text_row_types_663_test && ./build/sigpipe_746_test && \
+	./build/stream_816_test && ./build/sqlstate_817_test && \
+	python3 tools/gen_sqlstate_rules.py --check
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.
