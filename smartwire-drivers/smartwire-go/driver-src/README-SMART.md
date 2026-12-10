@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.14`)
+# smartwire-go — Smart Associates build of IBM/nzgo (`12.0.12+smart.15`)
 
 Fork of [IBM/nzgo](https://github.com/IBM/nzgo), based on master commit 8c25d58 (= tag v12.0.12, 15 Apr 2026)
 (the Netezza driver for Go's `database/sql`) with the fixes IBM never
@@ -298,6 +298,15 @@ Verified live on NPS 7.2 and 11.2, both client types: the error in about
 - **BC dates (#428).** A BC DATE or TIMESTAMP is a `time.Time` with the astronomical year: 1 BC is year 0 and 44 BC is year -43, so `t.Year()` is `1 - year` for a BC year. This keeps the exact day, and Go arithmetic on it is correct. #374 gave the text `0044-03-15 BC` for a table column; that text is gone. To show a BC date as NPS does, write `1 - t.Year()` and " BC" when `t.Year() <= 0`, or cast the column to VARCHAR in the SQL. DATE, TIMESTAMP and TIME are in a fixed UTC zone; TIMETZ is in a fixed zone with the stored offset, on 0000-01-01.
 - **BC TIMESTAMP text (#428).** NPS drops ":00" seconds in the text of a BC TIMESTAMP (`0044-03-15 12:30 BC`). The text row parser required the seconds and failed; it now accepts the value.
 - **Nullable (#428).** `ColumnType.Nullable()` still returns `ok=false`. The server sends no per-column nullability: the row description has none, and the DBOS descriptor has one flag for the whole table.
+
+## smart.15 (December 2026, release 0.2.9) — unload files, SQLSTATE and connection fixes
+
+- **Unload to an existing file (#656).** **Behaviour change:** an unload refuses to replace an existing client file, and the statement fails with an error that names the file. Set `unloadoverwrite=true` to replace the file, or `unloadtimestamp=true` to write to a free name `NAME.YYYYMMDD-HHMMSS`. An unload never follows a final symlink, and a FIFO with no reader is refused at once. A load log, bad or stats file goes to a fresh name and a notice names it.
+- **A failed unload removes its file (#862).** The driver removes the file that the failed statement created, so a retry is not refused by the #656 rule. A file that an earlier statement of the same SQL text unloaded well stays.
+- **SQLSTATE of a server error with no code (#817).** The driver maps the error text through `error-rules.json`, so `Code` gives a real SQLSTATE.
+- **Close after a reset (#741).** A read error that shows a dead socket makes `Close` skip the cancel and the drain, so `Close` returns at once.
+- **Logger settings (#742).** A mutex guards the process-wide logger. A DSN with no `logLevel` leaves the logger unchanged, and a later DSN with a different `logLevel` gets an error.
+- **DSN fixes (#750).** The default port is 5480. An empty `sslrootcert` no longer turns certificate verification off. The error for a URL with an unknown scheme no longer shows the password.
 
 ## smart.14 (December 2026, release 0.2.8) — transactions, result sets and notices (#152)
 

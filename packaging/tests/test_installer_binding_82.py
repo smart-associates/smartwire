@@ -139,8 +139,7 @@ def _edit_cpio(members, what, fn):
 # ---- .pkg ---------------------------------------------------------------
 
 PKG_DRIVERS = {"macos-smartwire-0": "libnz", "macos-smartwire-dotnet": "dotnet",
-               "macos-smartwire-jdbc": "jdbc", "macos-smartwire-php": "php",
-               "macos-smartwire-rust": "rust"}
+               "macos-smartwire-jdbc": "jdbc", "macos-smartwire-php": "php"}
 
 
 def test_every_committed_pkg_passes_without_pkgutil():

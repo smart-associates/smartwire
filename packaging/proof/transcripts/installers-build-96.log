@@ -1,0 +1,68 @@
+Installers, build 96 (SMARTWIRE_BUILD_NUMBER=96), 2026-12-10, version 0.2.8,
+on branch fix/782-784-packaging (PR #832) at 26213e1d, after a merge of origin/main.
+Hosts are not named here (see test_no_internal_identifiers_in_repo.py).
+
+Why: this is not a release. PR #832 adds an ld.so.conf.d entry and an
+ldconfig call to the rpm and deb (#782), so every deb postinst changed, and
+the committed debs failed test_installer_binding_69.py and the #58 gate.
+PR #832 also drops the Rust packages (#784): the 4 Rust installers and their
+SHA256SUMS lines are removed. All 14 remaining installers were rebuilt to keep
+one build number. Build 96 was never used before. No version was changed.
+
+Driver outputs: the three wheels rebuilt from driver-src match the shipped
+wheels (the CI step "shipped wheels must match the driver-src rebuild":
+5 copies). JDBC: the committed jar matches a clean rebuild (check_jdbc_jar.py,
+84 entries); it was not changed.
+
+Linux (rpm, deb): python3 build.py --driver <d> --format <rpm|deb>, d in
+libnz php jdbc dotnet, and --format msi for jdbc dotnet (the .wxs).
+All 10 exit 0 (about 7 minutes). rpm Release: 96.
+  verify_artifact.py: 8 of 8 OK.
+
+Windows (msi): the 2 .wxs and the 7 referenced files (including
+packaging/templates/license.rtf) went to the Windows host as one zip over
+WinRM stdin. Zip SHA-256 and all 9 file SHA-256 matched on arrival.
+WiX ran from an uploaded build.ps1 with powershell -NoProfile
+-ExecutionPolicy Bypass -File. No Defender exclusion was added.
+wix build -arch x64 -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext
+(WiX 5.0.2): both exit 0. Downloaded .msi SHA-256 equal the Windows ones.
+  verify_artifact.py: jdbc OK (2 files), dotnet OK (1).
+
+macOS (pkg): from a tar of the tracked files of the working tree (with the
+Linux pins in place) plus the Linux-built .NET assembly; tar SHA-256 checked
+on arrival; a git index built from the Linux file list (1590 files). Run
+under caffeinate:
+  libnz, php:   python3 build.py --driver <d> --format pkg
+  jdbc, dotnet: python3 build.py --driver <d> --format pkg --skip-build
+  All 4 exit 0. verify_artifact.py on the Mac: 4 of 4 OK.
+  Downloaded .pkg SHA-256 equal the Mac ones.
+
+packaging/native-outputs.json: linux and portable on the Linux host, darwin
+on the Mac host with the Linux result in place (update_native_pins.py). The
+linux, portable and _note sections of the Mac result equal the Linux ones.
+update_native_pins.py --check: no change.
+
+publish.py --prune: 14 published, 0 missing. sha256sum -c SHA256SUMS: 14 OK.
+verify_installers.py --strict: 14 checked, 0 failures, 0 unverified.
+verify_installers.py (the CI mode): 14 checked, 0 failures, 0 unverified.
+
+Artifacts (bytes):
+  macos-smartwire-0.2.8.pkg                        188252
+  macos-smartwire-dotnet-0.2.8.pkg                 128087
+  macos-smartwire-jdbc-0.2.8.pkg                   344659
+  macos-smartwire-php-0.2.8.pkg                     58052
+  redhat_fedora-smartwire-0.2.8.rpm                100559
+  redhat_fedora-smartwire-dotnet-0.2.8.rpm         109934
+  redhat_fedora-smartwire-jdbc-0.2.8.rpm           331817
+  redhat_fedora-smartwire-php-0.2.8.rpm             45586
+  ubuntu_debian-smartwire-0.2.8.deb                 86972
+  ubuntu_debian-smartwire-dotnet-0.2.8.deb          96768
+  ubuntu_debian-smartwire-jdbc-0.2.8.deb           326316
+  ubuntu_debian-smartwire-php-0.2.8.deb             38112
+  windows-smartwire-dotnet-0.2.8.msi               839680
+  windows-smartwire-jdbc-0.2.8.msi                1097728
+
+No build process was left on the Windows or the Mac host.
+
+Not done: an install and uninstall test of every package on each platform;
+live appliance and Kerberos checks of the installed packages.

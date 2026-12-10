@@ -35,7 +35,7 @@ use Smart::Wire::Client ();
 use Smart::Wire::ErrorRules ();
 use Scalar::Util ();
 
-our $VERSION = '0.2.8';
+our $VERSION = '0.2.9';
 our $drh;    # singleton driver handle
 
 sub driver {
