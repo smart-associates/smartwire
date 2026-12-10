@@ -2300,7 +2300,7 @@ public final class WireConnection {
         // with no window between a check and the open.
         if(localDataDir==null) return mode==OUT_CREATE_NEW
             ? java.nio.file.Files.newOutputStream(f.toPath(),java.nio.file.StandardOpenOption.CREATE_NEW,
-                java.nio.file.StandardOpenOption.WRITE)
+                java.nio.file.StandardOpenOption.WRITE,java.nio.file.LinkOption.NOFOLLOW_LINKS)
             : new FileOutputStream(f,!truncate);
         java.nio.file.Path p=f.toPath();
         java.nio.file.LinkOption nf=java.nio.file.LinkOption.NOFOLLOW_LINKS;
@@ -2655,7 +2655,15 @@ public final class WireConnection {
         java.io.OutputStream sink=null;
         try {
             java.io.File f=checkedExtTabFile(new java.io.File(logDir, fn.toString()+suffix));
-            sink=openExtOut(f, OUT_APPEND);           // GH #51; the load log appends
+            // #656: the server names the log and bad file. An append opened an
+            // existing file or followed a link to any client file. The open is
+            // now exclusive (CREATE_NEW, no link follow); an existing name
+            // discards the log with the warning below and never fails the load.
+            sink=openExtOut(f, OUT_CREATE_NEW);
+        } catch (java.nio.file.FileAlreadyExistsException exists) {
+            addNotice("WARNING: external table: the driver discarded the server log file '"
+                +fn+suffix+"': the file '"+exists.getFile()+"' exists, and the driver does not"
+                +" replace or follow it (GH #656). Remove the file or set another LOGDIR.");
         } catch (IOException refuse) {
             // #350: the server sends the log AFTER the load, so the rows are
             // already in (and, with autocommit, committed). A failure here

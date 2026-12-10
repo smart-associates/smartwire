@@ -34,6 +34,7 @@ public class Unload656E2E {
                 try (Connection c = DriverManager.getConnection("jdbc:smartwire://" + h + ":5480/SWTEST?user=" + user, p);
                      Statement s = c.createStatement()) {
                     try { s.execute("DROP TABLE T656J_SRC"); } catch (SQLException ignore) { }
+                    try { s.execute("DROP TABLE T656J_DST"); } catch (SQLException ignore) { }
                     s.execute("CREATE TABLE T656J_SRC (ID INT)");
                     s.execute("INSERT INTO T656J_SRC VALUES (42)");
                     String sql = "CREATE EXTERNAL TABLE '" + f + "' USING (REMOTESOURCE 'jdbc' DELIMITER '|') AS SELECT * FROM T656J_SRC";
@@ -50,6 +51,31 @@ public class Unload656E2E {
                         try { s.execute(sql); } catch (SQLException e) { err = e.getMessage(); }
                         body = new String(Files.readAllBytes(f), StandardCharsets.UTF_8);
                         check(l + ": new file written", err == null && body.trim().equals("42"), err + " / " + body);
+                        // Load log: the first load creates it; a second load must not touch it.
+                        Path logDir = Files.createDirectory(dir.resolve("logs"));
+                        s.execute("CREATE TABLE T656J_DST (ID INT)");
+                        String load = "INSERT INTO T656J_DST SELECT * FROM EXTERNAL '" + f + "' (ID INT) USING (REMOTESOURCE 'jdbc' DELIMITER '|' LOGDIR '" + logDir + "')";
+                        s.execute(load);
+                        Path log = null;
+                        try (var ls = Files.list(logDir)) { log = ls.filter(x -> x.toString().endsWith(".nzlog")).findFirst().orElse(null); }
+                        check(l + ": first load writes a new log", log != null, String.valueOf(log));
+                        if (log != null) {
+                            Files.write(log, "OLD LOG\n".getBytes(StandardCharsets.UTF_8));
+                            s.clearWarnings();
+                            err = null;
+                            try { s.execute(load); } catch (SQLException e) { err = e.getMessage(); }
+                            check(l + ": second load succeeds", err == null, err);
+                            String lb = new String(Files.readAllBytes(log), StandardCharsets.UTF_8);
+                            check(l + ": existing log unchanged", lb.equals("OLD LOG\n"), lb);
+                            java.sql.SQLWarning wn = s.getWarnings();
+                            String all = "";
+                            for (; wn != null; wn = wn.getNextWarning()) all += wn.getMessage() + " | ";
+                            check(l + ": warning names #656", all.contains("GH #656"), all);
+                            try (ResultSet r = s.executeQuery("SELECT COUNT(*) FROM T656J_DST")) { r.next(); check(l + ": two loads, two rows", r.getInt(1) == 2, "" + r.getInt(1)); }
+                        }
+                        s.execute("DROP TABLE T656J_DST");
+                        try (var ls = Files.list(logDir)) { ls.forEach(x -> x.toFile().delete()); }
+                        Files.delete(logDir);
                     } else {
                         check(l + ": unloadOverwrite=true replaces", err == null && body.trim().equals("42"), err + " / " + body);
                     }
