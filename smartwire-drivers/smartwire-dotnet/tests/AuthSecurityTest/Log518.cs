@@ -87,7 +87,10 @@ internal static class Log518
             (r, wp) = Load(root, "/tmp", "SW518_L.SWTEST");
             T.Check(r == "OK", "#518 B: a refused log does not fail the load: " + r);
             T.Check(File.ReadAllText(target) == "keep", "#518 B: the file outside LocalDataDir is not written");
-            T.Check(wp.LastNotices.Any(n => n.Contains("WARNING") && n.Contains("skipped the server load log")), "#518 B: a notice says the log was skipped: " + string.Join("|", wp.LastNotices));
+            // #656: the link is not followed; the log goes to a fresh name.
+            T.Check(wp.LastNotices.Any(n => n.Contains("WARNING") && n.Contains("SW518_L.SWTEST.nzlog.2"))
+                && File.ReadAllText(Path.Combine(root, "SW518_L.SWTEST.nzlog.2")) == "log text\n",
+                "#518 B / #656: a notice names the fresh log file: " + string.Join("|", wp.LastNotices));
             string next;
             try { wp.Dispose(); next = "OK"; } catch (Exception e) { next = e.Message; }
             T.Check(next == "OK", "#518 B: the stream stays in step");
@@ -97,6 +100,36 @@ internal static class Log518
             T.Check(r == "OK" && File.Exists(Path.Combine(root, "dn518_esc.nzlog")) && !File.Exists(Path.Combine(Path.GetTempPath(), "dn518_esc.nzlog")),
                 "#518 C: '../name' is written as name inside LocalDataDir: " + r);
             wp.Dispose();
+
+            // E. (#656 review) An existing FIFO at a log name counts as taken:
+            // the log goes to name.2 and nothing is written into the FIFO.
+            if (OperatingSystem.IsLinux())
+            {
+                string fifo = Path.Combine(root, "SW656_F.SWTEST.nzlog");
+                System.Diagnostics.Process.Start("mkfifo", fifo)!.WaitForExit();
+                (r, wp) = Load(null, root, "SW656_F.SWTEST");
+                T.Check(r == "OK" && File.Exists(fifo + ".2") && File.ReadAllText(fifo + ".2") == "log text\n",
+                    $"#656 E: a FIFO log name is taken, the log goes to .2: {r} | {string.Join("|", wp.LastNotices)}");
+                wp.Dispose();
+            }
+
+            // D. (#656) An existing log file is kept, with and without
+            // LocalDataDir; the new log goes to name.2, then name.3.
+            foreach (var ldd in new[] { root, null })
+            {
+                string keep = Path.Combine(root, $"SW656_{(ldd is null ? "N" : "R")}.SWTEST.nzlog");
+                File.WriteAllText(keep, "KEEP-ME\n");
+                for (int k = 2; k <= 3; k++)
+                {
+                    (r, wp) = Load(ldd, root, Path.GetFileNameWithoutExtension(keep));
+                    string fresh = $"{keep}.{k}";
+                    T.Check(r == "OK" && File.ReadAllText(keep) == "KEEP-ME\n"
+                        && File.Exists(fresh) && File.ReadAllText(fresh) == "log text\n"
+                        && wp.LastNotices.Any(n => n.Contains(fresh)),
+                        $"#656 D root={ldd ?? "null"}: the new log goes to .{k}: {r} | {string.Join("|", wp.LastNotices)}");
+                    wp.Dispose();
+                }
+            }
         }
         finally
         {

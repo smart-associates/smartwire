@@ -74,6 +74,55 @@ mod flags {
                   target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly",
                   target_os = "linux")))]
     pub const O_NOFOLLOW: i32 = 0;
+
+    // (#656 review) O_NONBLOCK: an open of a FIFO with no reader then fails
+    // with ENXIO instead of a wait without end. Source: each fcntl.h.
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd",
+              target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+    pub const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    pub const O_NONBLOCK: i32 = 0o200;
+    #[cfg(all(target_os = "linux", any(target_arch = "sparc", target_arch = "sparc64")))]
+    pub const O_NONBLOCK: i32 = 0x4000;
+    #[cfg(all(target_os = "linux", not(any(target_arch = "mips", target_arch = "mips64",
+                                           target_arch = "sparc", target_arch = "sparc64"))))]
+    pub const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd",
+                  target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly",
+                  target_os = "linux")))]
+    pub const O_NONBLOCK: i32 = 0;
+    pub const ENXIO: i32 = 6;   // the same on Linux, macOS and the BSDs
+    pub const F_GETFL: i32 = 3;
+    pub const F_SETFL: i32 = 4;
+}
+
+/// (#656 review) After a non-blocking open, put the descriptor back in
+/// blocking mode, so the writes to a FIFO wait for the reader as before.
+#[cfg(unix)]
+fn clear_nonblock(f: &File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" { fn fcntl(fd: i32, cmd: i32, ...) -> i32; }
+    // SAFETY: f is a live descriptor; F_GETFL takes no argument, F_SETFL an int.
+    let fl = unsafe { fcntl(f.as_raw_fd(), flags::F_GETFL) };
+    if fl < 0 { return Err(io::Error::last_os_error()); }
+    if unsafe { fcntl(f.as_raw_fd(), flags::F_SETFL, fl & !flags::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+#[cfg(not(unix))]
+fn clear_nonblock(_: &File) -> io::Result<()> { Ok(()) }
+
+/// (#656 review) The refusal for a FIFO that has no reader (ENXIO).
+fn no_reader(path: &str, e: &io::Error) -> Option<OpenFail> {
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(flags::ENXIO) {
+        return Some(violation(format!(
+            "external-table path refused: the unload file {path:?} is a FIFO with no reader; \
+             start the reader first (GH #656)")));
+    }
+    let _ = (path, e);
+    None
 }
 
 fn violation(msg: String) -> OpenFail { OpenFail::Violation(msg) }
@@ -81,12 +130,164 @@ fn violation(msg: String) -> OpenFail { OpenFail::Violation(msg) }
 /// Open `path` for a load (`load` true, read) or an unload/log (append,
 /// create) under the allowed directory `root`. Call only when `local_data_dir`
 /// is set.
+#[cfg(test)]
 pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail> {
+    open_checked_full(path, load, root, false, true, false)
+}
+
+/// (#656) The refusal for an unload whose file exists already.
+pub fn exists_refusal(path: &str) -> OpenFail {
+    violation(format!(
+        "external-table path refused: the unload file {path:?} exists already; the driver does \
+         not overwrite an existing file. Remove the file, choose a new name, or set the \
+         connection option unload_overwrite = true or unload_timestamp = true (GH #656)"))
+}
+
+/// (#656, coordinator decision) Open `path` for a write that replaces the
+/// file, with `local_data_dir` unset, without following a final symlink. The
+/// overwrite option replaces the file itself, never the target of a link.
+pub fn open_write_nofollow(path: &str) -> Result<File, OpenFail> {
+    let link = || violation(format!(
+        "external-table path refused: the unload file {path:?} is a symbolic link; the driver \
+         does not follow a link for a write, also with unload_overwrite (GH #656)"));
+    if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+        return Err(link());
+    }
+    let mut oo = OpenOptions::new();
+    oo.create(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        oo.custom_flags(flags::O_NOFOLLOW | flags::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        oo.custom_flags(0x0020_0000);   // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    match oo.open(path) {
+        Ok(f) => {
+            clear_nonblock(&f).map_err(OpenFail::Io)?;
+            // (#656 review) The OPENED handle must be a regular file or a
+            // FIFO before any truncate or write (never a device).
+            if !regular_or_fifo(&f) {
+                return Err(violation(format!(
+                    "external-table path refused: the unload file {path:?} is not a regular file or a FIFO (GH #656)")));
+            }
+            truncate_regular(&f).map_err(OpenFail::Io)?;
+            Ok(f)
+        }
+        Err(_) if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false) => Err(link()),
+        Err(e) => Err(no_reader(path, &e).unwrap_or(OpenFail::Io(e))),
+    }
+}
+
+fn regular_or_fifo(f: &File) -> bool {
+    match f.metadata() {
+        Ok(m) => {
+            #[cfg(unix)]
+            { use std::os::unix::fs::FileTypeExt; m.is_file() || m.file_type().is_fifo() }
+            #[cfg(not(unix))]
+            { m.is_file() }
+        }
+        Err(_) => false,
+    }
+}
+
+/// (#656 review) Reopen an existing FIFO for an unload: no create, no
+/// truncate, no symlink follow, and the OPENED handle must be a FIFO.
+pub fn open_fifo_nofollow(path: &str) -> Result<File, OpenFail> {
+    let mut oo = OpenOptions::new();
+    oo.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        oo.custom_flags(flags::O_NOFOLLOW | flags::O_NONBLOCK);
+    }
+    let f = oo.open(path).map_err(|e| no_reader(path, &e).unwrap_or_else(|| exists_refusal(path)))?;
+    clear_nonblock(&f).map_err(OpenFail::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if f.metadata().map(|m| m.file_type().is_fifo()).unwrap_or(false) { return Ok(f); }
+    }
+    Err(exists_refusal(path))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: a fixed stamp instead of the clock.
+    pub static STAMP: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+}
+
+/// (#656) The local time as YYYYMMDD-HHMMSS (no crate: localtime_r from
+/// libc on Unix; UTC elsewhere).
+pub fn local_stamp() -> String {
+    #[cfg(test)]
+    if let Some(s) = STAMP.with(|s| s.borrow().clone()) { return s; }
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64).unwrap_or(0);
+    #[cfg(unix)]
+    {
+        // struct tm starts with nine ints (sec, min, hour, mday, mon, year, ...);
+        // the padding covers tm_gmtoff and tm_zone on every libc.
+        #[repr(C)]
+        struct Tm { f: [i32; 9], _pad: [u64; 8] }
+        extern "C" { fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm; }
+        let mut tm = Tm { f: [0; 9], _pad: [0; 8] };
+        // SAFETY: both pointers are valid for the call; tm is large enough.
+        if !unsafe { localtime_r(&secs, &mut tm) }.is_null() {
+            let f = tm.f;
+            return format!("{:04}{:02}{:02}-{:02}{:02}{:02}", f[5] + 1900, f[4] + 1, f[3], f[2], f[1], f[0]);
+        }
+    }
+    // UTC: days since the epoch to a civil date (Howard Hinnant's algorithm).
+    let (d, r) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let z = d + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}{month:02}{day:02}-{:02}{:02}{:02}", r / 3600, r % 3600 / 60, r % 60)
+}
+
+/// (#656) True when `f` is the refusal from `exists_refusal`.
+pub fn is_exists_refusal(f: &OpenFail) -> bool {
+    matches!(f, OpenFail::Violation(m) if m.contains(EXISTS_MARK))
+}
+const EXISTS_MARK: &str = "exists already; the driver does";
+
+/// (#656) True when `path` names a FIFO (not followed through a link).
+pub fn is_fifo(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::symlink_metadata(path).map(|m| m.file_type().is_fifo()).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    { let _ = path; false }
+}
+
+/// `open_checked`. With `exclusive` set, a write creates the file with
+/// O_EXCL (#656): the server names the unload file, so it must never replace
+/// a client file that exists. An existing FIFO still opens, because a reader
+/// waits on it and it holds no data. `allow_fifo` false (a log file) counts
+/// an existing FIFO as a taken name. `fifo_only` is the #656 FIFO reopen: no create, and
+/// the OPENED handle must be a FIFO before any write or truncate.
+pub fn open_checked_full(path: &str, load: bool, root: &str, exclusive: bool,
+                         allow_fifo: bool, fifo_only: bool) -> Result<File, OpenFail> {
     let p = Path::new(path);
 
     // 1. a link at the final component
     if let Ok(m) = std::fs::symlink_metadata(p) {
         if m.file_type().is_symlink() {
+            // (#656) For an exclusive open a link is a name that exists: the
+            // log path then moves on to a fresh name.
+            if exclusive && !load { return Err(exists_refusal(path)); }
             return Err(violation(format!(
                 "external-table path refused: {path:?} is a symbolic link (GH #51); \
                  local_data_dir does not allow links to be followed")));
@@ -97,11 +298,14 @@ pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail
     let mut oo = OpenOptions::new();
     // (#466) A write opens without append; step 7 truncates after the checks,
     // so a refused file (a hard link) keeps its content.
-    if load { oo.read(true); } else { oo.create(true).write(true); }
+    if load { oo.read(true); }
+    else if fifo_only { oo.write(true); }
+    else if exclusive { oo.create_new(true).write(true); }
+    else { oo.create(true).write(true); }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        oo.custom_flags(flags::O_NOFOLLOW);
+        oo.custom_flags(flags::O_NOFOLLOW | if load { 0 } else { flags::O_NONBLOCK });
     }
     #[cfg(windows)]
     {
@@ -134,7 +338,7 @@ pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail
              write the file directly in local_data_dir")));
     }
     #[cfg(target_os = "macos")]
-    let opened = darwin::open_beneath(path, root, load)?;
+    let opened = darwin::open_beneath(path, root, load, exclusive)?;
     #[cfg(not(target_os = "macos"))]
     let opened = oo.open(open_at);
     #[cfg(target_os = "macos")]
@@ -148,10 +352,16 @@ pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail
                     "external-table path refused: {path:?} is a symbolic link (GH #51); \
                      local_data_dir does not allow links to be followed")));
             }
+            if !load { if let Some(r) = no_reader(path, &e) { return Err(r); } }
+            if exclusive && e.kind() == io::ErrorKind::AlreadyExists {
+                if allow_fifo && is_fifo(path) { return open_checked_full(path, load, root, false, false, true); }
+                return Err(exists_refusal(path));
+            }
             return Err(OpenFail::Io(e));
         }
     };
 
+    if !load { clear_nonblock(&file).map_err(OpenFail::Io)?; }
     // 3. validate the OPENED handle
     let meta = file.metadata().map_err(OpenFail::Io)?;
     #[cfg(unix)]
@@ -220,7 +430,16 @@ pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail
         }
     }
     // 7. (#466) An unload replaces the file. Only after every check above.
-    if !load { truncate_regular(&file).map_err(OpenFail::Io)?; }
+    if fifo_only {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if !file.metadata().map_err(OpenFail::Io)?.file_type().is_fifo() { return Err(exists_refusal(path)); }
+        }
+        #[cfg(not(unix))]
+        return Err(exists_refusal(path));
+    }
+    if !load && !fifo_only { truncate_regular(&file).map_err(OpenFail::Io)?; }
     Ok(file)
 }
 
@@ -348,6 +567,7 @@ mod darwin {
     const O_APPEND: i32 = 0x0008;
     const O_NOFOLLOW: i32 = 0x0100;
     const O_CREAT: i32 = 0x0200;
+    const O_EXCL: i32 = 0x0800;
     const O_DIRECTORY: i32 = 0x0010_0000;
     const O_CLOEXEC: i32 = 0x0100_0000;
 
@@ -365,7 +585,7 @@ mod darwin {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    pub fn open_beneath(path: &str, root: &str, load: bool) -> Result<std::io::Result<File>, OpenFail> {
+    pub fn open_beneath(path: &str, root: &str, load: bool, exclusive: bool) -> Result<std::io::Result<File>, OpenFail> {
         let p = Path::new(path);
         let base = match p.file_name() { Some(b) => b, None => return Ok(File::open(p)) };
         let parent = match p.parent() {
@@ -386,7 +606,8 @@ mod darwin {
                 .map_err(|_| swapped())?;
         }
         let leaf = if load { O_RDONLY | O_NOFOLLOW | O_CLOEXEC }
-                   else { O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC };
+                   else { O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | super::flags::O_NONBLOCK
+                          | if exclusive { O_EXCL } else { 0 } };   // #656
         Ok(at(&dir, base, leaf))
     }
 }

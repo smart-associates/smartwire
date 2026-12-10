@@ -316,6 +316,26 @@ microseconds, half to even, the same rule as the server's own cast (measured on
 NPS 7.2 and 11.2): `.123456789` is stored as `.123457`, and `.1234565` as
 `.123456`. A fraction such as `.9999995` carries into the next second.
 
+## External-table files: no overwrite (#656)
+
+The server sends the names of the local files that the driver writes. The
+driver never replaces or follows an existing file:
+
+- An unload to an existing file fails with an error that names the file. The
+  file stays unchanged. Set the connection property `unloadOverwrite=true` to
+  replace the file. Or set `unloadTimestamp=true`: the driver then writes the
+  rows to a new file `NAME.YYYYMMDD-HHMMSS` (local time), or `.2`, `.3` when
+  that name is taken too, and a `SQLWarning` names the new file. When both
+  options are `true`, `unloadOverwrite` wins.
+- The driver never follows a symbolic link, also with `unloadOverwrite=true`.
+  An unload to an existing FIFO is accepted: the driver writes to the FIFO and
+  does not create or truncate a file.
+  The reader must be attached: after 5 seconds with no reader, the unload
+  fails with an error that names the FIFO, and the session stays usable.
+- When a `.nzlog`, `.nzbad` or `.nzstats` name exists (a FIFO too), the driver writes the
+  log to the first free name `NAME.2`, `NAME.3`, up to `NAME.1000`. A
+  `SQLWarning` names the new file. The load does not fail.
+
 ## Batch fast path (opt-in, `batchExternalTable=true`)
 
 By default a `PreparedStatement` batch runs one INSERT per row (#138). With
