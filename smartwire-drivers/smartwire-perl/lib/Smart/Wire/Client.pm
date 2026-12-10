@@ -582,10 +582,18 @@ sub _fill {
         }
         my $want = $n - (length($self->{rbuf}) - $self->{rpos});
         my $fd = fileno $self->{s};
+        # #857: sysread asks for at least 64 KB. sysread returns what has
+        # arrived, so a small message does not wait for more. The old request
+        # of only the missing bytes made three reads (and, in a drain, three
+        # select calls) for each row: a drain of 100,000 rows took 17 s on an
+        # idle host. Bytes past the message stay in the buffer for the next
+        # read, as in _fill_until. Only for sysread: the buffered read() of
+        # the other path waits until it has ALL the bytes it asks for.
+        my $ask = defined $fd && $fd >= 0 && $want < 65536 ? 65536 : $want;
         $self->_load_guard_wait if $self->{load_guard} && defined $fd && $fd >= 0;
         $self->_deadline_wait if $self->{wait_idle} && defined $fd && $fd >= 0;
         my $got = defined $fd && $fd >= 0
-            ? $self->{s}->sysread($self->{rbuf}, $want, length $self->{rbuf})
+            ? $self->{s}->sysread($self->{rbuf}, $ask, length $self->{rbuf})
             : read($self->{s}, $self->{rbuf}, $want, length $self->{rbuf});    # in-memory handle (tests)
         next if !defined $got && $!{EINTR};    # a signal handler returned (cancel)
         unless ($got) {
