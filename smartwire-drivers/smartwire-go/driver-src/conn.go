@@ -596,6 +596,9 @@ type conn struct {
 	noticeHandler func(string)
 	// unloadFile is the client-side file of a running unload ('u' to 'U').
 	unloadFile *os.File
+	// unloadCreated lists the unload files that the open statement created
+	// by an exclusive create (#862); a failed statement removes them.
+	unloadCreated []unloadCreated
 }
 
 // Handle driver-side settings in parsed connection string.
