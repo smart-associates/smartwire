@@ -418,7 +418,8 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 400; kill 'KILL', getppid();
     my ($port, $pid, $r) = fake();
     my $dbh = dbh($port, sw_drain_timeout => 1);
     $dbh->{PrintError} = 0;
-    my $sth = $dbh->prepare('JUNK 20 60000');
+    # #857: 600,000 rows; the faster drain read 60,000 in less than 1 s.
+    my $sth = $dbh->prepare('JUNK 20 600000');
     $sth->execute;
     $sth->fetchrow_arrayref for 1 .. 5;
     my $t0 = time;
