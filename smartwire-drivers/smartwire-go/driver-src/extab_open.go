@@ -128,8 +128,11 @@ func (cn *conn) openExtTabMode(path string, forWrite, exclusive, allowFifo bool)
 		if exclusive && path != os.DevNull {
 			flag |= os.O_EXCL
 		}
+		if path != os.DevNull {
+			flag |= oNonblock // #656 review: a FIFO with no reader never hangs
+		}
 	}
-	f, err := cn.openExtTabFlag(path, forWrite, flag)
+	f, err := cn.openExtTabMode2(path, forWrite, flag)
 	if err != nil && flag&os.O_EXCL != 0 && errors.Is(err, os.ErrExist) {
 		exists := fmt.Errorf("%w: %w: the unload file %q exists already; the driver does not overwrite an existing file. Remove the file, choose a new name, or set the connection option unloadoverwrite=true (#656)", errExtTabRefused, errExtTabExists, path)
 		if !allowFifo {
@@ -142,7 +145,7 @@ func (cn *conn) openExtTabMode(path string, forWrite, exclusive, allowFifo bool)
 		if li, lerr := os.Lstat(path); lerr != nil || li.Mode()&os.ModeNamedPipe == 0 {
 			return nil, exists
 		}
-		ff, ferr := cn.openExtTabFlag(path, forWrite, os.O_WRONLY)
+		ff, ferr := cn.openExtTabMode2(path, forWrite, os.O_WRONLY|oNonblock)
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -151,6 +154,20 @@ func (cn *conn) openExtTabMode(path string, forWrite, exclusive, allowFifo bool)
 			return nil, exists
 		}
 		return ff, nil
+	}
+	return f, err
+}
+
+// openExtTabMode2 is openExtTabFlag plus the #656 FIFO rule: the open uses
+// O_NONBLOCK, so a FIFO with no reader gives ENXIO and a clear refusal. After
+// the open, Fd() puts the file back in blocking mode for the writes.
+func (cn *conn) openExtTabMode2(path string, forWrite bool, flag int) (*os.File, error) {
+	f, err := cn.openExtTabFlag(path, forWrite, flag)
+	if err != nil && forWrite && isNoReaderError(err) {
+		return nil, fmt.Errorf("%w: the unload file %q is a FIFO with no reader; start the reader first (#656)", errExtTabRefused, path)
+	}
+	if err == nil && flag&oNonblock != 0 {
+		f.Fd() // clears O_NONBLOCK: Fd sets the descriptor to blocking mode
 	}
 	return f, err
 }

@@ -15,7 +15,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 )
 
 func be32(v int) []byte { b := make([]byte, 4); binary.BigEndian.PutUint32(b, uint32(v)); return b }
@@ -145,28 +144,20 @@ func TestUnloadPlainFileAndFifoStillWork(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0600); err != nil {
 		t.Skipf("mkfifo: %v", err)
 	}
-	got := make(chan []byte, 1)
-	go func() {
-		f, err := os.Open(fifo)
-		if err != nil {
-			got <- nil
-			return
-		}
-		defer f.Close()
-		var b bytes.Buffer
-		b.ReadFrom(f)
-		got <- b.Bytes()
-	}()
+	// #656: the reader must be open before the unload (an open with no
+	// reader is refused). The data stays in the pipe until it is read.
+	r, err := os.OpenFile(fifo, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
 	if err := runUnload(t, root, fifo); err != nil {
 		t.Fatalf("fifo unload: %v", err)
 	}
-	select {
-	case b := <-got:
-		if string(b) != "SECRET-ROW\n" {
-			t.Fatalf("fifo reader got %q", b)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("fifo reader did not finish")
+	b := make([]byte, 64)
+	n, _ := r.Read(b)
+	if string(b[:n]) != "SECRET-ROW\n" {
+		t.Fatalf("fifo reader got %q", b[:n])
 	}
 }
 

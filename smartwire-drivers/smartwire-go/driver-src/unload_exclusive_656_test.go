@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestUnloadRefusesExistingFile656(t *testing.T) {
@@ -86,14 +87,18 @@ func TestUnloadExistingFifoStillWorks656(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0600); err != nil {
 		t.Skipf("mkfifo: %v", err)
 	}
-	got := make(chan string, 1)
-	go func() { b, _ := os.ReadFile(fifo); got <- string(b) }()
+	r, err := os.OpenFile(fifo, os.O_RDONLY|syscall.O_NONBLOCK, 0) // the reader first
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
 	cn := &conn{c: newFeedConn(unloadScript(fifo, []byte("ROW\n"))), opts: values{}}
 	if _, _, err := cn.simpleExec("select 1"); err != nil {
 		t.Fatalf("fifo: %v", err)
 	}
-	if b := <-got; b != "ROW\n" {
-		t.Fatalf("fifo reader got %q", b)
+	b := make([]byte, 64)
+	if n, _ := r.Read(b); string(b[:n]) != "ROW\n" {
+		t.Fatalf("fifo reader got %q", b[:n])
 	}
 }
 
@@ -192,5 +197,35 @@ func TestLogFileFifoIsTaken656(t *testing.T) {
 func TestUnloadOverwriteYesRefused656(t *testing.T) {
 	if err := checkConnKeys(values{"unloadoverwrite": "yes"}); err == nil {
 		t.Fatal("unloadoverwrite=yes was accepted and would read as false")
+	}
+}
+
+// A FIFO with no reader is refused at once, never a wait without end, and
+// the session stays usable (#656 review).
+func TestUnloadFifoNoReader656(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	for _, overwrite := range []string{"false", "true"} {
+		root := t.TempDir()
+		fifo := filepath.Join(root, "pipe")
+		if err := syscall.Mkfifo(fifo, 0600); err != nil {
+			t.Skipf("mkfifo: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			cn := &conn{c: newFeedConn(unloadScript(fifo, []byte("ROW\n"))), opts: values{"unloadoverwrite": overwrite}}
+			_, _, err := cn.simpleExec("select 1")
+			if err == nil && cn.bad {
+				err = fmt.Errorf("session bad")
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "no reader") {
+				t.Fatalf("overwrite=%s: FIFO with no reader not refused: %v", overwrite, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("overwrite=%s: the open hung on a FIFO with no reader", overwrite)
+		}
 	}
 }
