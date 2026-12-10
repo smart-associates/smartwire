@@ -2066,16 +2066,95 @@ public sealed class WireProtocol : IDisposable
             throw new IOException($"cannot clear O_NONBLOCK: errno {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()}");
     }
 
-    /// <summary>#656 review: off Linux, .NET has no non-blocking open. A write
-    /// open of a FIFO with no reader would wait without end, so the open runs
-    /// with a deadline. On a timeout the open is refused; the waiting thread
-    /// ends when a reader comes, and the late handle is closed.</summary>
-    private static FileStream? OpenWithDeadline(string path, FileMode mode)
+    /// <summary>#859: true runs the Linux descriptor path. A Linux test sets
+    /// ForcePortableOpen to run the off-Linux path on a Linux host.</summary>
+    internal static bool ForcePortableOpen;
+    private static bool UseLinuxOpen => OperatingSystem.IsLinux() && !ForcePortableOpen;
+
+    /// <summary>#859 tests: runs just before the off-Linux write open, so a
+    /// test can put a link at the name in the race window.</summary>
+    internal static Action<string>? ExtTestBeforeOpen;
+
+    [System.Runtime.InteropServices.DllImport("libSystem.dylib", EntryPoint = "fstat", SetLastError = true)]
+    private static extern int MacFstat(int fd, byte[] buf);
+    [System.Runtime.InteropServices.DllImport("libSystem.dylib", EntryPoint = "fstat$INODE64", SetLastError = true)]
+    private static extern int MacFstat64(int fd, byte[] buf);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint GetFileType(Microsoft.Win32.SafeHandles.SafeFileHandle h);
+
+    /// <summary>
+    /// #859: the write open off Linux. It replaces a FileStream open by name
+    /// on a pool thread with a 10 s deadline. That open followed a link that
+    /// appeared after the IsLink check, accepted a device, and left one pool
+    /// thread blocked for each FIFO with no reader.
+    /// macOS (and Linux under the test flag): open(2) with O_NOFOLLOW and
+    /// O_NONBLOCK, so a link is refused in the kernel and a FIFO with no
+    /// reader fails at once with ENXIO. No thread waits. Then fstat on the
+    /// OPENED descriptor must give a regular file or a FIFO.
+    /// Windows: no FIFO at a file path, so the open does not block; the
+    /// opened handle must be a disk file (GetFileType), not a device.
+    /// Other platforms: refused, because the driver cannot check them.
+    /// The caller truncates only after this check.
+    /// </summary>
+    private static FileStream? PortableOpenWrite(string path, bool exclusive, out string? refused)
     {
-        var t = Task.Run(() => new FileStream(path, mode, FileAccess.Write));
-        if (t.Wait(TimeSpan.FromSeconds(10))) return t.Result;
-        t.ContinueWith(x => { if (x.Status == TaskStatus.RanToCompletion) x.Result.Dispose(); });
-        return null;
+        refused = null;
+        ExtTestBeforeOpen?.Invoke(path);
+        if (OperatingSystem.IsWindows())
+        {
+            var w = new FileStream(path, exclusive ? FileMode.CreateNew : FileMode.OpenOrCreate, FileAccess.Write);
+            if (GetFileType(w.SafeFileHandle) != 1 /* FILE_TYPE_DISK */)
+            {
+                w.Dispose();
+                refused = $"\"{path}\" is not a regular file or a FIFO (GH #859)";
+                return null;
+            }
+            return w;
+        }
+        bool mac = OperatingSystem.IsMacOS(), linux = OperatingSystem.IsLinux();
+        if (!mac && !linux)
+            throw new SmartWireException(
+                $"LocalDataDir: no safe external-table write open is known for {System.Runtime.InteropServices.RuntimeInformation.OSDescription} (GH #859)");
+        // macOS: O_WRONLY 0x1, O_NONBLOCK 0x4, O_NOFOLLOW 0x100, O_CREAT 0x200,
+        // O_EXCL 0x800, O_CLOEXEC 0x1000000; ELOOP is 62. ENXIO, EEXIST and
+        // F_GETFL/F_SETFL have the same values as on Linux.
+        int flags = mac ? 0x1 | 0x4 | 0x100 | 0x200 | 0x1000000 | (exclusive ? 0x800 : 0)
+                        : LinuxFlags(true, exclusive);
+        int eloop = mac ? 62 : ELOOP;
+        int fd = SysOpen(path, flags, Convert.ToInt32("666", 8));
+        if (fd < 0)
+        {
+            int errno = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+            if (errno == eloop) { refused = $"\"{path}\" is a symbolic link; the driver does not follow a link for a write (GH #859)"; return null; }
+            if (errno == ENXIO) { refused = NoReaderRefusal(path); return null; }
+            if (errno == EEXIST && exclusive) { refused = ExistsRefusal(path); return null; }
+            if (errno == 2) throw new FileNotFoundException($"Could not find file '{path}'.", path);
+            if (errno == 13) throw new UnauthorizedAccessException($"Access to the path '{path}' is denied.");
+            throw new IOException($"cannot open '{path}': errno {errno}");
+        }
+        int type;
+        try
+        {
+            ClearNonBlock(fd);
+            if (mac)
+            {
+                var st = new byte[256];
+                int rc = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
+                         == System.Runtime.InteropServices.Architecture.Arm64 ? MacFstat(fd, st) : MacFstat64(fd, st);
+                // macOS struct stat (64-bit inodes): st_mode u16 at offset 4.
+                type = rc == 0 ? BitConverter.ToUInt16(st, 4) & S_IFMT : 0;
+            }
+            else type = FdType(fd);
+        }
+        catch { SysClose(fd); throw; }
+        if (type != S_IFREG && type != S_IFIFO)
+        {
+            // Never truncate or write a device; fail closed when fstat fails.
+            SysClose(fd);
+            refused = $"\"{path}\" is not a regular file or a FIFO (GH #859)";
+            return null;
+        }
+        return new FileStream(new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)fd, true), FileAccess.Write);
     }
 
     private static string NoReaderRefusal(string path) =>
@@ -2146,7 +2225,7 @@ public sealed class WireProtocol : IDisposable
                                       bool allowFifo = true, bool fifoOnly = false)
     {
         refused = null;
-        if (!OperatingSystem.IsLinux())
+        if (!UseLinuxOpen)
         {
             // (#122) No descriptor walk here: a write below a subdirectory of
             // the root would open by name and follow a directory swapped for a
@@ -2165,10 +2244,8 @@ public sealed class WireProtocol : IDisposable
                 if (!allowFifo || !IsFifo(path)) { refused = ExistsRefusal(path); return null; }
                 exclusive = false;
             }
-            FileStream? fs = write
-                ? OpenWithDeadline(path, exclusive ? FileMode.CreateNew : FileMode.OpenOrCreate)
-                : File.OpenRead(path);
-            if (fs is null) { refused = NoReaderRefusal(path); return null; }
+            FileStream? fs = write ? PortableOpenWrite(path, exclusive, out refused) : File.OpenRead(path);
+            if (fs is null) return null;
             if (IsLink(path)) { fs.Dispose(); refused = "the final component became a symbolic link"; return null; }
             // #466: an unload replaces the file, truncated after the checks.
             if (write && fs.CanSeek) fs.SetLength(0);
@@ -2400,7 +2477,7 @@ public sealed class WireProtocol : IDisposable
                 return Stream.Null;
             }
             FileStream plain;
-            if (OperatingSystem.IsLinux())
+            if (UseLinuxOpen)
             {
                 int fd = SysOpen(target, LinuxFlags(true), Convert.ToInt32("666", 8));   // O_NOFOLLOW closes the race
                 if (fd < 0)
@@ -2432,10 +2509,10 @@ public sealed class WireProtocol : IDisposable
             }
             else
             {
-                var opened = OpenWithDeadline(target, FileMode.OpenOrCreate);
+                var opened = PortableOpenWrite(target, exclusive: false, out string? why0);
                 if (opened is null)
                 {
-                    ExtRefuse($"external-table path refused: {NoReaderRefusal(target)}");
+                    ExtRefuse($"external-table path refused: {why0}");
                     return Stream.Null;
                 }
                 plain = opened;

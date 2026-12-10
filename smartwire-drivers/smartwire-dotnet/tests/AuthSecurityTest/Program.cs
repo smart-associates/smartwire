@@ -39,6 +39,7 @@ Load355.Run();
 Split290.Run();
 Fix466.Run();
 Fix656.Run();
+Fix859.Run();
 Decimal675.Run();
 Float677.Run();
 SqlState817.Run();
