@@ -2712,12 +2712,18 @@ module SmartWire
                          'so the unload cannot start. Start the reader first (#656)')
     end
 
+    # (#656) NONBLOCK where the platform has it (not on Windows).
+    EXT_NONBLOCK = File.const_defined?(:NONBLOCK) ? File::NONBLOCK : 0
+
     def ext_clear_nonblock(f)
-      f.fcntl(Fcntl::F_SETFL, f.fcntl(Fcntl::F_GETFL) & ~File::NONBLOCK)
+      # Windows has no fcntl and no FIFO: nothing to clear there.
+      return f if EXT_NONBLOCK.zero?
+
+      f.fcntl(Fcntl::F_SETFL, f.fcntl(Fcntl::F_GETFL) & ~EXT_NONBLOCK)
       f
     end
 
-    def ext_open_new(path, replace, _extra)
+    def ext_open_new(path, replace, log)
       # (#656, coordinator decision) Never follow a symlink, also with
       # unload_overwrite on: a replace may only hit a regular file. The file
       # is emptied after the stat, not by File::TRUNC in the open.
@@ -2727,7 +2733,7 @@ module SmartWire
                               'the driver never writes through a link, also with unload_overwrite (#656)'
       end
       f = begin
-        ext_clear_nonblock(File.open(path, File::WRONLY | File::CREAT | File::NONBLOCK | nofollow |
+        ext_clear_nonblock(File.open(path, File::WRONLY | File::CREAT | EXT_NONBLOCK | nofollow |
                                          (replace ? 0 : File::EXCL), 0o666))
       rescue Errno::ENXIO
         raise ext_no_reader(path)
@@ -2740,11 +2746,12 @@ module SmartWire
         rescue SystemCallError
           nil
         end
-        raise ext_exists_refusal(path) unless st&.pipe?
+        # (#656) A log never goes into an existing FIFO: the name counts as taken.
+        raise ext_exists_refusal(path) unless st&.pipe? && !log
 
         # The name can change after the lstat: the OPENED file must be a FIFO.
         fifo = begin
-          ext_clear_nonblock(File.open(path, File::WRONLY | File::NONBLOCK | nofollow))
+          ext_clear_nonblock(File.open(path, File::WRONLY | EXT_NONBLOCK | nofollow))
         rescue Errno::ENXIO
           raise ext_no_reader(path)
         end
@@ -2773,7 +2780,7 @@ module SmartWire
           return f
         end
         # (#656) A log file never follows a symlink: the server names it too.
-        f = ext_open_new(path, replace, log ? ext_nofollow_flag : 0)
+        f = ext_open_new(path, replace, log)
         f.binmode
         return f
       end
@@ -2796,7 +2803,7 @@ module SmartWire
       end
       # (#656) O_EXCL unless the caller allows a replace; O_EXCL also refuses
       # a symlink in the final component.
-      flags = write ? (File::WRONLY | File::CREAT | File::NONBLOCK | (replace ? 0 : File::EXCL)) : File::RDONLY
+      flags = write ? (File::WRONLY | File::CREAT | EXT_NONBLOCK | (replace ? 0 : File::EXCL)) : File::RDONLY
       f = begin
         walked = begin
           ext_walk_open(path, flags | nofollow)
@@ -2806,9 +2813,9 @@ module SmartWire
           rescue SystemCallError
             nil
           end
-          raise ext_exists_refusal(path) unless st&.pipe?
+          raise ext_exists_refusal(path) unless st&.pipe? && !log # #656: a FIFO is taken for a log
 
-          flags = File::WRONLY | File::NONBLOCK # a FIFO that exists: open it, the checks below still run
+          flags = File::WRONLY | EXT_NONBLOCK # a FIFO that exists: open it, the checks below still run
           w = ext_walk_open(path, flags | nofollow)
           # The name can change after the lstat: the OPENED file must be a FIFO.
           if w && !w.stat.pipe?
@@ -2834,9 +2841,9 @@ module SmartWire
           rescue SystemCallError
             nil
           end
-          raise ext_exists_refusal(path) unless st&.pipe?
+          raise ext_exists_refusal(path) unless st&.pipe? && !log # #656: a FIFO is taken for a log
 
-          fifo = File.open(path, File::WRONLY | File::NONBLOCK | nofollow, 0o666)
+          fifo = File.open(path, File::WRONLY | EXT_NONBLOCK | nofollow, 0o666)
           unless fifo.stat.pipe?
             fifo.close
             raise ext_exists_refusal(path)

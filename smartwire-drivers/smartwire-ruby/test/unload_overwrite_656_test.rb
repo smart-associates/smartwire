@@ -135,6 +135,26 @@ Dir.mktmpdir('sw656ts_') do |dir|
   end
 end
 
+# A FIFO at a log name counts as taken: the log goes to NAME.2, with a
+# reader and without one; the FIFO gets no byte.
+Dir.mktmpdir('sw656fl_') do |dir|
+  [dir, nil].each do |root|
+    [false, true].each do |reader|
+      fifo = File.join(dir, 'FL.nzlog')
+      File.mkfifo(fifo)
+      rd = reader ? File.open(fifo, File::RDONLY | File::NONBLOCK) : nil
+      refused, = receive_log(root, log_stream(dir, 'FL', 'LOGTXT'))
+      two = File.join(dir, 'FL.nzlog.2')
+      in_pipe = rd ? (rd.read_nonblock(16, exception: false)) : nil
+      check(refused.nil? && File.exist?(two) && File.binread(two) == 'LOGTXT' && !in_pipe.is_a?(String),
+            "FIFO at the log name (root=#{!root.nil?}, reader=#{reader}): the log went to .2")
+      rd&.close
+      File.delete(fifo)
+      File.delete(two) if File.exist?(two)
+    end
+  end
+end
+
 # A FIFO with no reader: refused at once, never a hang.
 Dir.mktmpdir('sw656f_') do |dir|
   [dir, nil].each do |root|
