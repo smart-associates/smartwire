@@ -94,12 +94,18 @@ Dir.mktmpdir('sw656_') do |dir|
     File.binwrite(victim, 'KEEP')
     File.binwrite(File.join(dir, 'LE.nzlog'), 'OLDLOG')
     File.symlink(victim, File.join(dir, 'LS.nzlog'))
+    # The log goes to a fresh name (.2), and a WARNING names it.
     refused, err = receive_log(root, log_stream(dir, 'LE', 'EVIL'))
-    check(refused.nil? && err.include?('WARNING') && File.binread(File.join(dir, 'LE.nzlog')) == 'OLDLOG',
-          "#{tag}: an existing log file is not replaced, a warning names it")
-    refused, = receive_log(root, log_stream(dir, 'LS', 'EVIL'))
-    check(refused.nil? && File.binread(victim) == 'KEEP', "#{tag}: a log symlink is not followed")
-    %w[LE.nzlog LS.nzlog victim.txt].each { |f| File.delete(File.join(dir, f)) }
+    fresh_le = File.join(dir, 'LE.nzlog.2')
+    check(refused.nil? && err.include?(fresh_le) && File.binread(File.join(dir, 'LE.nzlog')) == 'OLDLOG' &&
+          File.exist?(fresh_le) && File.binread(fresh_le) == 'EVIL',
+          "#{tag}: an existing log file is kept, the log goes to LE.nzlog.2")
+    refused, err = receive_log(root, log_stream(dir, 'LS', 'EVIL'))
+    fresh_ls = File.join(dir, 'LS.nzlog.2')
+    check(refused.nil? && File.binread(victim) == 'KEEP' && err.include?(fresh_ls) &&
+          File.exist?(fresh_ls) && File.binread(fresh_ls) == 'EVIL',
+          "#{tag}: a log symlink is not followed, the log goes to LS.nzlog.2")
+    %w[LE.nzlog LE.nzlog.2 LS.nzlog LS.nzlog.2 victim.txt].each { |f| File.delete(File.join(dir, f)) }
   end
 end
 

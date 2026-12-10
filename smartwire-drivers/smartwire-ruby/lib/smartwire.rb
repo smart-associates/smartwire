@@ -2218,6 +2218,9 @@ module SmartWire
     # local_data_dir rules. Internal: callers turn it into the refusal path.
     class ExtPathRefused < StandardError; end
 
+    # (#656) The name exists already: an unload is refused, a log takes a fresh name.
+    class ExtExists < ExtPathRefused; end
+
     # Open a path that checked_ext_path already approved. With local_data_dir
     # unset this is the plain open the driver always did. With it set:
     #   1. open the final component with O_NOFOLLOW, so a symlink there fails
@@ -2297,7 +2300,7 @@ module SmartWire
     # file that exists already: a silent replace could destroy any client file.
     # The message names the path and the option that allows the replace.
     def ext_exists_refusal(path)
-      ExtPathRefused.new("external-table write refused: the file #{path.inspect} exists already. " \
+      ExtExists.new("external-table write refused: the file #{path.inspect} exists already. " \
                          'The driver does not replace a file unless you set the unload_overwrite ' \
                          'option (connect(unload_overwrite: true) or client.unload_overwrite = true) (#656)')
     end
@@ -2614,6 +2617,30 @@ module SmartWire
       end
     end
 
+    # (#656, owner decision) A server-named log file opens exclusively and
+    # never follows a symlink. When the name exists, the log goes to the
+    # first free name (T.nzlog.2, T.nzlog.3, ...) and a WARNING names it:
+    # never append, never replace, never discard.
+    def open_log_fresh(target)
+      return open_ext_write(target, log: true) if target.nil?
+
+      (1..1000).each do |n|
+        cand = n == 1 ? target : "#{target}.#{n}"
+        begin
+          f = open_ext_file(cand, true, false, replace: false, log: true)
+          warn "WARNING: smartwire: the log file #{target.inspect} exists already; the log went to #{cand.inspect} (#656)" if n > 1
+          return f
+        rescue ExtExists
+          next
+        rescue ExtPathRefused => e
+          ext_refuse(e.message)
+          return File.open(File::NULL, 'ab')
+        end
+      end
+      ext_refuse("external-table write refused: no free log file name after #{target.inspect}.1000 (#656)")
+      File.open(File::NULL, 'ab')
+    end
+
     def ext_receive_log_file
       dir = read_n(read_i32).split("\0").first.to_s.strip # NUL counted in len
       name = read_ext_cname
@@ -2634,7 +2661,7 @@ module SmartWire
       prev = @ext_refused
       begin
         log_to = checked_ext_path(log_path)
-        f = open_ext_write(log_to, log: true)
+        f = open_log_fresh(log_to)
       rescue SystemCallError => e
         @ext_refused ||= e.message
         f = File.open(File::NULL, 'ab')
