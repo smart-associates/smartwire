@@ -20,11 +20,13 @@ use Fcntl qw(O_RDONLY O_WRONLY O_CREAT O_APPEND);
 use IO::Socket::INET;
 use IO::Select;
 use Time::HiRes  ();
+use Smart::Wire::ErrorRules ();    # #817: SQLSTATE of a server error text
 use Digest::MD5  ();
 use Digest::SHA  ();
 use MIME::Base64 ();
 use Math::BigInt ();
 use Carp         ();
+use Scalar::Util ();
 
 our $VERSION = '0.2.8';
 
@@ -266,7 +268,17 @@ sub connect {
             $lvl = 2 if $lvl == 0;
         }
     }
+    # #816 (owner decision 2026-12-09): the no-data limit of the drain after
+    # an early end of a stream. Default 60 s; it restarts at each message.
+    my $drain_timeout = 60;
+    if (defined $o{drain_timeout}) {
+        Carp::croak("drain_timeout must be a number of seconds above 0 (got '$o{drain_timeout}'); "
+            . 'nothing was sent')
+            unless $o{drain_timeout} =~ /\A\s*([0-9]+(?:\.[0-9]+)?)\s*\z/ && $1 > 0;
+        $drain_timeout = $1 + 0;
+    }
     my $self = bless {
+        drain_timeout => $drain_timeout,
         host     => $o{host},
         database => $o{database},
         user     => $o{user},
@@ -516,6 +528,13 @@ sub connect {
 # ended.
 sub disconnect {
     my $self = shift;
+    # #816: a streamed result is open and no read runs now: end it with the
+    # cancel and drain rules first, never close mid-answer (#188).
+    if ((my $st = $self->{stream}) && !$self->{reading} && $self->{s}) {
+        eval { $st->finish; 1 }
+            or warn "smartwire: WARNING - early end of a streamed result failed: $@";
+        $st->{closed_early} = 1;    # the next fetch fails, never a normal end
+    }
     if ($self->{running} && $self->{s}) {
         $self->{close_pending} = 1;
         $self->_send_cancel if defined $self->{backend_pid};
@@ -563,6 +582,7 @@ sub _fill {
         my $want = $n - (length($self->{rbuf}) - $self->{rpos});
         my $fd = fileno $self->{s};
         $self->_load_guard_wait if $self->{load_guard} && defined $fd && $fd >= 0;
+        $self->_deadline_wait if $self->{wait_idle} && defined $fd && $fd >= 0;
         my $got = defined $fd && $fd >= 0
             ? $self->{s}->sysread($self->{rbuf}, $want, length $self->{rbuf})
             : read($self->{s}, $self->{rbuf}, $want, length $self->{rbuf});    # in-memory handle (tests)
@@ -604,6 +624,26 @@ sub _load_guard_wait {
         Carp::croak(($lf ? "external table load failed: $lf->{msg} (file '$lf->{name}'); " : '')
             . "the server did not end the failed load within $DRAIN_SECONDS s after two "
             . 'cancels, so the connection is closed');
+    }
+}
+# #816: the grace time of an early stream finish. The wait for socket data
+# itself wakes at the deadline, so a silent server cannot hold finish for
+# longer than $DRAIN_SECONDS. Only silence counts: while rows flow, the
+# drain goes on (wait_idle: seconds with no data).
+sub _deadline_wait {
+    my $self = shift;
+    my $s = $self->{s};
+    my $sel = IO::Select->new($s);
+    my $limit = Time::HiRes::time() + $self->{wait_idle};
+    while (1) {
+        return if ($s->can('pending') ? $s->pending : 0);
+        my $left = $limit - Time::HiRes::time();
+        if ($left > 0) {
+            return if $sel->can_read($left);
+            next;    # a signal: check the clock again
+        }
+        $self->{deadline_hit} = 1;
+        Carp::croak("the server sent nothing for $self->{wait_idle} s");
     }
 }
 sub _take {
@@ -892,14 +932,68 @@ sub query_multi {
     Carp::croak("statement $k of the text failed: $err");
 }
 
-sub _query {
+# #816: run ONE statement and read its rows from the socket as the caller
+# asks for them, so memory stays flat for any row count. query() reads the
+# whole answer first and keeps it in memory.
+#   my $st = $c->query_stream('select id, name from big_table');
+#   my $cols = $st->columns;           # undef: the statement gives no rows
+#   while (my $row = $st->next_row) { ... }
+#   $st->finish;                       # optional: an early end
+# Only one statement: a text of more than one statement croaks (use query
+# or query_multi). One connection carries one answer at a time. Another
+# statement on the connection while a stream is open croaks with BUSY_MSG
+# and sends nothing; the stream stays open and usable.
+# An early finish (finish, the stream going out of scope, a die in the loop
+# of the caller) never closes the socket mid-answer (NPS 7.2 restarts,
+# #188) and never cancels: it reads and discards the rest of the rows. A
+# server that sends nothing for drain_timeout seconds (a connect option,
+# default 60; the wait restarts at each message) gets a close, with no
+# cancel, and finish raises an error.
+sub query_stream {
     my ($self, $sql) = @_;
-    # Review of PR #295: a write to a socket that the server has closed
-    # raises SIGPIPE, and its default action kills the whole process. Ignore
-    # it here, so the write fails with EPIPE and the caller gets an error.
-    # The scope covers the query write, the #237 and #188 ROLLBACK writes and
-    # the external-table upload writes.
+    my $heads = defined $sql ? _statement_heads($sql) : undef;
+    Carp::croak('query_stream takes exactly one statement; use query or query_multi')
+        unless $heads && @$heads == 1;
     local $SIG{PIPE} = 'IGNORE';
+    $sql = $self->_query_start($sql);
+    my $st = bless { c => $self, sql => $sql }, 'Smart::Wire::Client::Stream';
+    my $ok = eval {
+        my $s = $self->{s};
+        $self->{busy} = 1;
+        $self->{tx_tag} = undef;
+        $self->{resync} = undef;
+        my $q = $self->{q};
+        $q->{sent} = 1;
+        unless ((print {$s} 'P' . "\xff\xff\xff\xff" . $sql . "\0") && $s->flush) {
+            $self->{link_lost} = 1;
+            Carp::croak("write: $!");
+        }
+        $self->{rq} = { results => [], res => undef, unload_fh => undef };
+        $q->{results} = $self->{rq}{results};
+        $self->{last_update_count} = -1;
+        $self->{dbos} = undef;
+        1;
+    };
+    if (!$ok) { $self->_query_end($sql, $@) }    # raises
+    $self->{stream} = $st;
+    Scalar::Util::weaken($self->{stream});
+    # Read up to the row descriptor (or to the end for a statement with no rows).
+    $st->_pull(1);
+    return $st;
+}
+
+use constant BUSY_MSG => "busy: a streamed result is open on this connection; "
+    . "fetch it to the end or finish it first, or use a second connection\n";
+
+# The checks and the state reset before a SQL text goes to the server.
+sub _query_start {
+    my ($self, $sql) = @_;
+    # #816: one connection carries one answer at a time. Refuse a second
+    # statement while a stream is open, and send nothing. Review of PR #827:
+    # the old way read the rest of the stream into memory first, so the
+    # common loop "while (fetch) { do(INSERT) }" held every row. Memory must
+    # stay flat; the caller finishes the stream or uses a second connection.
+    Carp::croak(BUSY_MSG) if $self->{stream};
     $self->{failed_statement} = undef;
     Carp::croak('connection is closed') unless $self->{s};
     utf8::encode($sql) if utf8::is_utf8($sql);
@@ -932,8 +1026,27 @@ sub _query {
     # guard from an earlier statement must never reach this one.
     delete @$self{qw(load_fail load_guard)};
     $self->{q} = { heads => _statement_heads($sql), aligned => 1, ntags => 0 };
+    return $sql;    # the encoded text: the caller sends this one
+}
+
+sub _query {
+    my ($self, $sql) = @_;
+    # Review of PR #295: a write to a socket that the server has closed
+    # raises SIGPIPE, and its default action kills the whole process. Ignore
+    # it here, so the write fails with EPIPE and the caller gets an error.
+    # The scope covers the query write, the #237 and #188 ROLLBACK writes and
+    # the external-table upload writes.
+    local $SIG{PIPE} = 'IGNORE';
+    $sql = $self->_query_start($sql);
     my @res = eval { $self->_run_query($sql) };
-    my $err = $@;
+    return $self->_query_end($sql, $@, @res);
+}
+
+# #816: the end of a statement, after 'Z' or after a die: recover, settle
+# the transaction and COMMIT outcome, and raise or return the results. A
+# stream calls it when its statement ends.
+sub _query_end {
+    my ($self, $sql, $err, @res) = @_;
     delete @$self{qw(load_fail load_guard)};    # #292: they end with the statement
     my $q = $self->{q};
     # Review of PR #295: read these now. The #237 ROLLBACK below runs a
@@ -947,7 +1060,7 @@ sub _query {
     # after a TLS error or a reset from a middlebox the server can still run
     # the statement.
     if ($err && $lost) {
-        $self->_send_cancel if $self->{busy} && defined $self->{backend_pid};
+        $self->_send_cancel if $self->{busy} && defined $self->{backend_pid} && !$self->{early_end};
         $self->_close_quietly;
     }
     if ($err && $self->{busy} && $self->{s}) {
@@ -1022,6 +1135,10 @@ sub _query {
         alarm($left >= 1 ? int($left + 0.5) : 1);
     }
     kill $_, $$ for @noted;
+    # #817 (review of PR #827): a server error gives an error object with
+    # ->sqlstate; as a string it is the same text as before. Only server
+    # text is mapped: a driver-made text stays a plain string.
+    $err = Smart::Wire::Client::Error->new($err) if $err && $srv_err && !ref $err;
     die $err if $err;
     return $res[0] // [];
 }
@@ -1064,200 +1181,215 @@ sub _run_query {
         Carp::croak("write: $!");
     }
 
-    my ($res, @results);    # #237: one result per statement, in order
-    $q->{results} = \@results;
+    # #237: one result per statement, in order
+    $self->{rq} = { results => [], res => undef, unload_fh => undef };
+    $q->{results} = $self->{rq}{results};
     $self->{last_update_count} = -1;
     $self->{dbos} = undef;    # descriptor is per-statement
-    my $unload_fh;
-
     while (1) {
-        my $r = $self->_next_type;
-        $self->_read(4);      # 4-byte marker follows every control byte
-        # #282: a message other than a notice, a log or a tag belongs to a
-        # later statement: a notice from here on is not the COMMIT's.
-        $q->{after_commit} = 0 if $r !~ /[NLC]/;
-        if ($r eq 'Z') {      # ReadyForQuery: length (always 0) + empty body
-            $self->{busy} = 0;
-            delete $self->{load_guard};    # #292: the answer to the failed load ended
-            # #282: a "COMMIT ignored" notice after the last tag of the text
-            # can only belong to that COMMIT.
-            $q->{ignored} //= delete $q->{after_notice} if defined $q->{after_notice};
-            # GH #5: the server is ready again, so the connection is back in sync
-            # and a recorded containment refusal can now be surfaced.
-            if (defined $self->{ext_refused}) {
-                my $why = $self->{ext_refused};
-                $self->{ext_refused} = undef;
-                $self->_body;          # consume the (empty) ReadyForQuery body
-                Carp::croak($why);
-            }
-            $self->_body;
-            if (my $lf = delete $self->{load_fail}) {
-                # #292: the server ended the failed load with no 'E' of its
-                # own. The load failed: report the local reason, and keep the
-                # connection. The server rolled back an open transaction.
-                $self->{tx_failed} = 1 if $self->{in_tx};
-                # #329: set the same flags as the 'E' path, or query_multi names
-                # the wrong statement (it reads failed_statement).
-                $self->{server_error} = 1;
-                $self->{failed_statement} = @results + 1;
-                Carp::croak(_load_fail_text($lf, undef));
-            }
-            push @results, $res if $res;    # rows but no tag (not seen live)
-            Carp::croak('the server ignored the statement: ' . ABORTED_MSG) if $q->{abort_state};
-            return \@results;
+        my $r = $self->_step;
+        return $r if ref $r;
+    }
+}
+
+# #816: read and handle ONE message of the answer. Returns the array of
+# results at 'Z', 'T' after a row descriptor, 'row' after a row (the row is
+# the last element of $self->{rq}{res}{rows}), and '' after any other
+# message. A stream calls it once per row, so rows never pile up in memory.
+sub _step {
+    my $self = shift;
+    my $rq = $self->{rq};
+    my $q  = $self->{q};
+    my $r = $self->_next_type;
+    $self->_read(4);      # 4-byte marker follows every control byte
+    # #282: a message other than a notice, a log or a tag belongs to a
+    # later statement: a notice from here on is not the COMMIT's.
+    $q->{after_commit} = 0 if $r !~ /[NLC]/;
+    if ($r eq 'Z') {      # ReadyForQuery: length (always 0) + empty body
+        $self->{busy} = 0;
+        delete $self->{load_guard};    # #292: the answer to the failed load ended
+        # #282: a "COMMIT ignored" notice after the last tag of the text
+        # can only belong to that COMMIT.
+        $q->{ignored} //= delete $q->{after_notice} if defined $q->{after_notice};
+        # GH #5: the server is ready again, so the connection is back in sync
+        # and a recorded containment refusal can now be surfaced.
+        if (defined $self->{ext_refused}) {
+            my $why = $self->{ext_refused};
+            $self->{ext_refused} = undef;
+            $self->_body;          # consume the (empty) ReadyForQuery body
+            Carp::croak($why);
         }
-        elsif ($r eq 'I') {
-            # #237: EmptyQueryResponse (a comment-only text). Live NPS 7.2
-            # and 11.2 frame it like every other message: marker, int32
-            # length 1, one NUL, and then 'Z' follows. The old code returned
-            # here and left the body and the 'Z' in the stream, so the next
-            # call failed ("unexpected message type 0x00"). It gives no result.
-            $self->_body;
-        }
-        elsif ($r eq 'T') {                  # row descriptor
-            my $body = $self->_body;
-            my $pos  = 0;
-            my $n    = unpack('n', substr($body, $pos, 2)); $pos += 2;
-            my @cols;
-            for (1 .. $n) {
-                my $z = index($body, "\0", $pos);
-                my $name = substr($body, $pos, $z - $pos); $pos = $z + 1;
-                my $oid = unpack('l>', substr($body, $pos, 4)); $pos += 4;
-                $pos += 2 + 4 + 1;           # typlen, atttypmod, format
-                push @cols, { name => $name, oid => $oid };
-            }
-            $res = { columns => \@cols, rows => [] };
-        }
-        elsif ($r eq 'D') {   # PG-style row: null bitmap (MSB first) + len-prefixed values
-            my $body = $self->_body;
-            Carp::croak("'D' before 'T'") unless $res;
-            my $n  = @{ $res->{columns} };
-            my $bm = substr($body, 0, int(($n + 7) / 8));
-            my $pos = length $bm;
-            my @row;
-            for my $i (0 .. $n - 1) {
-                my $present = (ord(substr($bm, int($i / 8), 1)) >> (7 - $i % 8)) & 1;
-                if (!$present) { push @row, undef; next }
-                my $incl = unpack('l>', substr($body, $pos, 4)); $pos += 4;
-                my $v = substr($body, $pos, $incl - 4); $pos += $incl - 4;
-                my $oid = $res->{columns}[$i]{oid};
-                if ($oid == 16) {
-                    # (#666) The text row path (a query with no FROM) must give
-                    # the value the table path gives for the same type. NPS
-                    # sends BOOLEAN as t/f; the table path gives true/false.
-                    $v = 'true'  if $v eq 't';
-                    $v = 'false' if $v eq 'f';
-                }
-                elsif ($oid == 2568 || $oid == 2569) {
-                    # (#666) VARBINARY (2569: a hex literal) comes as the text
-                    # X'00FF'. The table path gives the raw bytes. A text in
-                    # another form dies: wrong bytes must never look like data.
-                    Carp::croak("VARBINARY text is not X'..': $v")
-                        unless $v =~ /\A[Xx]'((?:[0-9A-Fa-f]{2})*)'\z/;
-                    push @row, pack('H*', $1);
-                    next;
-                }
-                utf8::decode($v);    # UTF-8 session: every 'D' value is UTF-8
-                push @row, $v;
-            }
-            push @{ $res->{rows} }, \@row;
-        }
-        elsif ($r eq 'X') {   # dbos tuple descriptor (real-table scans)
-            $self->{dbos} = _dbos_parse($self->_body);
-        }
-        elsif ($r eq 'Y') {   # dbos data tuple
-            my $body = $self->_body;
-            Carp::croak("'Y' before 'T'") unless $res;
-            Carp::croak("'Y' before 'X'") unless $self->{dbos};
-            push @{ $res->{rows} },
-                _dbos_decode($self->{dbos}, $body, scalar @{ $res->{columns} });
-        }
-        elsif ($r eq 'C') {   # CommandComplete: tag like "INSERT 0 5"
-            my $tag = $self->_body;
-            $tag =~ s/\0.*$//s;
-            $self->_note_tx_tag($tag);
-            my ($th) = split ' ', uc $tag;
-            $self->_commit_notice($q, $th // '');
-            $self->_check_commit_tag($q, $tag);
-            $q->{after_commit} = ($th // '') eq 'COMMIT' ? 1 : 0;
-            if ($tag eq '*ABORT STATE*') {
-                # #237: the server ignored this statement in a failed
-                # transaction. It must never read as success. Normally the
-                # driver refuses the statement before the send; this catches
-                # a failed transaction that the driver did not see (for
-                # example an NZPLSQL procedure that caught its own error).
-                # #282: read on to 'Z' (the raise comes there): a later
-                # COMMIT of the text ends the transaction on the server, with
-                # a "COMMIT ignored" notice, and its tag must reach the state.
-                $q->{abort_state} = 1;
-            }
-            my $count = -1;
-            if    ($tag =~ /^INSERT \d+ (\d+)/)      { $count = $1 }
-            elsif ($tag =~ /^(?:UPDATE|DELETE) (\d+)/) { $count = $1 }
-            # #635: one call gives ONE count, the TOTAL of its INSERT, UPDATE
-            # and DELETE statements (owner rule, as the Go driver). Only
-            # those statements have a count. Before, it was the count of the
-            # last of them, so "insert 3; update 2; select 1" gave 2.
-            $self->{last_update_count} = ($self->{last_update_count} < 0 ? 0 : $self->{last_update_count}) + $count
-                if $count >= 0;
-            # #237: each CommandComplete ends one statement (live NPS 7.2 and
-            # 11.2: "SELECT 1; SELECT 2" gives T D C T D C Z). The old code
-            # kept only the last row descriptor, so earlier results were lost.
-            $res //= {};
-            @$res{qw(tag update_count)} = ($tag, $count);
-            push @results, $res;
-            $res = undef;
-        }
-        elsif ($r eq 'E') {
-            # Server error. Drain to ReadyForQuery BEFORE croaking, or the
-            # connection desyncs one message per statement (found live).
-            my $emsg = $self->_body;
-            $emsg =~ s/\0.*$//s;
-            $emsg =~ s/^\s+|\s+$//g;
-            $self->_commit_notice($q, '');    # #282: the notice ends with its statement
-            # #237: an error inside a transaction aborts it on the server.
+        $self->_body;
+        if (my $lf = delete $self->{load_fail}) {
+            # #292: the server ended the failed load with no 'E' of its
+            # own. The load failed: report the local reason, and keep the
+            # connection. The server rolled back an open transaction.
             $self->{tx_failed} = 1 if $self->{in_tx};
+            # #329: set the same flags as the 'E' path, or query_multi names
+            # the wrong statement (it reads failed_statement).
             $self->{server_error} = 1;
-            $self->{failed_statement} = @results + 1;    # for query_multi
-            $self->_drain_to_ready;
-            # #292: after a failed local-file load, give the local reason
-            # with the server text (the connection stays open).
-            Carp::croak(_load_fail_text(delete $self->{load_fail}, $emsg))
-                if $self->{load_fail};
-            Carp::croak($emsg);
+            $self->{failed_statement} = @{ $rq->{results} } + 1;
+            Carp::croak(_load_fail_text($lf, undef));
         }
-        elsif ($r eq 'N') {
-            # #282: NPS answers the COMMIT of a transaction that the server
-            # aborted with this notice and the tag COMMIT, and rolls back.
-            (my $n = $self->_body) =~ s/\0.*$//s;
-            if ($n =~ /COMMIT ignored/i) {
-                $n =~ s/^\s*NOTICE:\s*//;
-                $n =~ s/^\s+|\s+$//g;
-                $q->{notice} = $n;
-                $q->{after_notice} = $n if $q->{after_commit};
+        push @{ $rq->{results} }, $rq->{res} if $rq->{res};    # rows but no tag (not seen live)
+        Carp::croak('the server ignored the statement: ' . ABORTED_MSG) if $q->{abort_state};
+        return $rq->{results};
+    }
+    elsif ($r eq 'I') {
+        # #237: EmptyQueryResponse (a comment-only text). Live NPS 7.2
+        # and 11.2 frame it like every other message: marker, int32
+        # length 1, one NUL, and then 'Z' follows. The old code returned
+        # here and left the body and the 'Z' in the stream, so the next
+        # call failed ("unexpected message type 0x00"). It gives no result.
+        $self->_body;
+    }
+    elsif ($r eq 'T') {                  # row descriptor
+        my $body = $self->_body;
+        my $pos  = 0;
+        my $n    = unpack('n', substr($body, $pos, 2)); $pos += 2;
+        my @cols;
+        for (1 .. $n) {
+            my $z = index($body, "\0", $pos);
+            my $name = substr($body, $pos, $z - $pos); $pos = $z + 1;
+            my $oid = unpack('l>', substr($body, $pos, 4)); $pos += 4;
+            $pos += 2 + 4 + 1;           # typlen, atttypmod, format
+            push @cols, { name => $name, oid => $oid };
+        }
+        $rq->{res} = { columns => \@cols, rows => [] };
+        return 'T';
+    }
+    elsif ($r eq 'D') {   # PG-style row: null bitmap (MSB first) + len-prefixed values
+        my $body = $self->_body;
+        Carp::croak("'D' before 'T'") unless $rq->{res};
+        my $n  = @{ $rq->{res}{columns} };
+        my $bm = substr($body, 0, int(($n + 7) / 8));
+        my $pos = length $bm;
+        my @row;
+        for my $i (0 .. $n - 1) {
+            my $present = (ord(substr($bm, int($i / 8), 1)) >> (7 - $i % 8)) & 1;
+            if (!$present) { push @row, undef; next }
+            my $incl = unpack('l>', substr($body, $pos, 4)); $pos += 4;
+            my $v = substr($body, $pos, $incl - 4); $pos += $incl - 4;
+            my $oid = $rq->{res}{columns}[$i]{oid};
+            if ($oid == 16) {
+                # (#666) The text row path (a query with no FROM) must give
+                # the value the table path gives for the same type. NPS
+                # sends BOOLEAN as t/f; the table path gives true/false.
+                $v = 'true'  if $v eq 't';
+                $v = 'false' if $v eq 'f';
             }
+            elsif ($oid == 2568 || $oid == 2569) {
+                # (#666) VARBINARY (2569: a hex literal) comes as the text
+                # X'00FF'. The table path gives the raw bytes. A text in
+                # another form dies: wrong bytes must never look like data.
+                Carp::croak("VARBINARY text is not X'..': $v")
+                    unless $v =~ /\A[Xx]'((?:[0-9A-Fa-f]{2})*)'\z/;
+                push @row, pack('H*', $1);
+                next;
+            }
+            utf8::decode($v);    # UTF-8 session: every 'D' value is UTF-8
+            push @row, $v;
         }
-        elsif ($r =~ /[PL]/) { $self->_body }    # portal / log
-        # ---- external-table data channel (REMOTESOURCE 'odbc') -------------
-        elsif ($r eq 'u') { $unload_fh = $self->_ext_unload_init }
-        elsif ($r eq 'U') {
-            Carp::croak("'U' before 'u'") unless $unload_fh;
-            $self->_ext_unload_data($unload_fh);
-            $unload_fh = undef;
+        push @{ $rq->{res}{rows} }, \@row;
+        return 'row';
+    }
+    elsif ($r eq 'X') {   # dbos tuple descriptor (real-table scans)
+        $self->{dbos} = _dbos_parse($self->_body);
+    }
+    elsif ($r eq 'Y') {   # dbos data tuple
+        my $body = $self->_body;
+        Carp::croak("'Y' before 'T'") unless $rq->{res};
+        Carp::croak("'Y' before 'X'") unless $self->{dbos};
+        push @{ $rq->{res}{rows} },
+            _dbos_decode($self->{dbos}, $body, scalar @{ $rq->{res}{columns} });
+        return 'row';
+    }
+    elsif ($r eq 'C') {   # CommandComplete: tag like "INSERT 0 5"
+        my $tag = $self->_body;
+        $tag =~ s/\0.*$//s;
+        $self->_note_tx_tag($tag);
+        my ($th) = split ' ', uc $tag;
+        $self->_commit_notice($q, $th // '');
+        $self->_check_commit_tag($q, $tag);
+        $q->{after_commit} = ($th // '') eq 'COMMIT' ? 1 : 0;
+        if ($tag eq '*ABORT STATE*') {
+            # #237: the server ignored this statement in a failed
+            # transaction. It must never read as success. Normally the
+            # driver refuses the statement before the send; this catches
+            # a failed transaction that the driver did not see (for
+            # example an NZPLSQL procedure that caught its own error).
+            # #282: read on to 'Z' (the raise comes there): a later
+            # COMMIT of the text ends the transaction on the server, with
+            # a "COMMIT ignored" notice, and its tag must reach the state.
+            $q->{abort_state} = 1;
         }
-        elsif ($r eq 'l') { $self->_ext_load_file }
-        elsif ($r eq 'x') {
-            $self->_read(4);
-            # #292: after the client's own ERROR frame the server answers 'x'
-            # (abort), then 'e', 'E' and 'Z': read on to 'Z'.
-            Carp::croak('external table: cancelled by server (parser abort)')
-                unless $self->{load_fail};
-        }
-        elsif ($r eq 'e') { $self->_ext_receive_log_file }
-        else {
-            Carp::croak('unexpected message type ' . sprintf('0x%02x', ord $r));
+        my $count = -1;
+        if    ($tag =~ /^INSERT \d+ (\d+)/)      { $count = $1 }
+        elsif ($tag =~ /^(?:UPDATE|DELETE) (\d+)/) { $count = $1 }
+        # #635: one call gives ONE count, the TOTAL of its INSERT, UPDATE
+        # and DELETE statements (owner rule, as the Go driver). Only
+        # those statements have a count. Before, it was the count of the
+        # last of them, so "insert 3; update 2; select 1" gave 2.
+        $self->{last_update_count} = ($self->{last_update_count} < 0 ? 0 : $self->{last_update_count}) + $count
+            if $count >= 0;
+        # #237: each CommandComplete ends one statement (live NPS 7.2 and
+        # 11.2: "SELECT 1; SELECT 2" gives T D C T D C Z). The old code
+        # kept only the last row descriptor, so earlier results were lost.
+        $rq->{res} //= {};
+        @{ $rq->{res} }{qw(tag update_count)} = ($tag, $count);
+        push @{ $rq->{results} }, $rq->{res};
+        $rq->{res} = undef;
+    }
+    elsif ($r eq 'E') {
+        # Server error. Drain to ReadyForQuery BEFORE croaking, or the
+        # connection desyncs one message per statement (found live).
+        my $emsg = $self->_body;
+        $emsg =~ s/\0.*$//s;
+        $emsg =~ s/^\s+|\s+$//g;
+        $self->_commit_notice($q, '');    # #282: the notice ends with its statement
+        # #237: an error inside a transaction aborts it on the server.
+        $self->{tx_failed} = 1 if $self->{in_tx};
+        $self->{server_error} = 1;
+        $self->{failed_statement} = @{ $rq->{results} } + 1;    # for query_multi
+        $self->_drain_to_ready;
+        # #292: after a failed local-file load, give the local reason
+        # with the server text (the connection stays open).
+        Carp::croak(_load_fail_text(delete $self->{load_fail}, $emsg))
+            if $self->{load_fail};
+        Carp::croak($emsg);
+    }
+    elsif ($r eq 'N') {
+        # #282: NPS answers the COMMIT of a transaction that the server
+        # aborted with this notice and the tag COMMIT, and rolls back.
+        (my $n = $self->_body) =~ s/\0.*$//s;
+        if ($n =~ /COMMIT ignored/i) {
+            $n =~ s/^\s*NOTICE:\s*//;
+            $n =~ s/^\s+|\s+$//g;
+            $q->{notice} = $n;
+            $q->{after_notice} = $n if $q->{after_commit};
         }
     }
+    elsif ($r =~ /[PL]/) { $self->_body }    # portal / log
+    # ---- external-table data channel (REMOTESOURCE 'odbc') -------------
+    elsif ($r eq 'u') { $rq->{unload_fh} = $self->_ext_unload_init }
+    elsif ($r eq 'U') {
+        Carp::croak("'U' before 'u'") unless $rq->{unload_fh};
+        $self->_ext_unload_data($rq->{unload_fh});
+        $rq->{unload_fh} = undef;
+    }
+    elsif ($r eq 'l') { $self->_ext_load_file }
+    elsif ($r eq 'x') {
+        $self->_read(4);
+        # #292: after the client's own ERROR frame the server answers 'x'
+        # (abort), then 'e', 'E' and 'Z': read on to 'Z'.
+        Carp::croak('external table: cancelled by server (parser abort)')
+            unless $self->{load_fail};
+    }
+    elsif ($r eq 'e') { $self->_ext_receive_log_file }
+    else {
+        Carp::croak('unexpected message type ' . sprintf('0x%02x', ord $r));
+    }
+    return '';
 }
 
 # After a server error: consume the stream up to ReadyForQuery so the
@@ -1341,11 +1473,15 @@ sub _recover_drain {
         return;
     }
     $self->{rpos} = $self->{resync};      # skip the rest of a framed message
-    $self->_send_cancel if defined $self->{backend_pid};
+    # Owner rule (#816, review of PR #827): an early end of a stream never
+    # sends a cancel, also after an error that is not a timeout (a decode
+    # error). It only drains to 'Z', and closes after the deadline.
+    my $cancel = defined $self->{backend_pid} && !$self->{early_end};
+    $self->_send_cancel if $cancel;
     # At half the deadline, send the cancel once more: a first cancel can be
     # lost (sent before the query started, or ignored). Close only at the end.
     my $start = Time::HiRes::time();
-    local $self->{resend_at} = defined $self->{backend_pid} ? $start + $DRAIN_SECONDS / 2 : undef;
+    local $self->{resend_at} = $cancel ? $start + $DRAIN_SECONDS / 2 : undef;
     my $ok = eval { $self->_drain_until($start + $DRAIN_SECONDS) };
     $self->{resend_at} = undef;
     if ($ok && $self->_rollback_needed($sql)) {
@@ -1441,6 +1577,18 @@ sub _fill_until {
     my $s = $self->{s};
     my $sel = IO::Select->new($s);
     while (length($self->{rbuf}) - $self->{rpos} < $n) {
+        # #816 (review of PR #827): in an early end of a stream only silence
+        # counts. Each read moves the deadline, so a long rest of rows is read
+        # to its end and the socket never closes mid-answer (#188).
+        if ($self->{early_end} && defined $self->{last_data}) {
+            my $d = $self->{last_data} + $self->{drain_timeout};
+            $deadline = $d if $d > $deadline;
+        }
+        if ($self->{rpos} > 65536) {    # compact: a long drain must not grow the buffer
+            ($self->{rbuf}, $self->{rpos}, $self->{resync}) = (
+                substr($self->{rbuf}, $self->{rpos}), 0,
+                defined $self->{resync} ? $self->{resync} - $self->{rpos} : undef);
+        }
         if (defined $self->{resend_at} && Time::HiRes::time() >= $self->{resend_at}) {
             $self->{resend_at} = undef;
             $self->_send_cancel;
@@ -1460,6 +1608,7 @@ sub _fill_until {
             return 0;
         }
         return 0 unless $got;
+        $self->{last_data} = Time::HiRes::time();
     }
     return 1;
 }
@@ -2441,6 +2590,135 @@ sub _j2date {
     my $year  = 100 * ($n - 49) + $i + $l;
     return ($year, $month, $day);
 }
+
+
+# ---- streamed result (#816) ---------------------------------------------------
+
+package Smart::Wire::Client::Stream;
+
+# The column list ({ name, oid } each), or undef when the statement gives no rows.
+sub columns { $_[0]{cols} }
+
+# The next row (an array reference; undef value = SQL NULL), or undef at the
+# end. A server error or a lost link raises; a lost link closes the connection.
+use constant CLOSED_MSG => "the connection was closed before the end of the stream\n";
+
+sub next_row {
+    my $st = shift;
+    # A disconnect ended the stream before its last row: that is never a
+    # normal end of the rows.
+    die CLOSED_MSG if $st->{closed_early};
+    if (!$st->{done} && !$st->{c}{s}) {
+        $st->{done} = 1;
+        $st->{c}{stream} = undef;
+        die CLOSED_MSG;
+    }
+    return $st->_pull(0);
+}
+
+# Read messages up to the next row (or, with $header, the row descriptor).
+# At 'Z' or at a die, end the statement through _query_end, which recovers
+# (#188 cancel and drain) and raises the error.
+sub _pull {
+    my ($st, $header) = @_;
+    return undef if $st->{done};
+    my $c = $st->{c};
+    local $SIG{PIPE} = 'IGNORE';
+    my ($row, $end);
+    my $ok = eval {
+        local $c->{reading} = 1;
+        while (1) {
+            my $r = $c->_step;
+            if (ref $r) { $end = $r; last }
+            if ($r eq 'T') { $st->{cols} //= $c->{rq}{res}{columns}; last if $header; next }
+            # Take the row out at once: no row stays in the driver's memory.
+            if ($r eq 'row') { $row = pop @{ $c->{rq}{res}{rows} }; last }
+        }
+        1;
+    };
+    return $row if $ok && !$end;
+    $st->_end($ok ? '' : $@, $end);
+    return undef;
+}
+
+sub _end {
+    my ($st, $err, $results) = @_;
+    my $c = $st->{c};
+    $st->{done} = 1;
+    $c->{stream} = undef;
+    $c->_query_end($st->{sql}, $err, $err ? () : ($results // []));
+}
+
+# End the stream before its last row. See query_stream for the rules.
+sub finish {
+    my $st = shift;
+    return 1 if $st->{done};
+    my $c = $st->{c};
+    if (!$c->{s}) { $st->{done} = 1; $c->{stream} = undef; return 1 }
+    local $SIG{PIPE} = 'IGNORE';
+    # No cancel while the server sends rows: read and discard the rest. In a
+    # live test (2026-12-09) the NPS 7.2 lab appliance restarted at an early
+    # finish that sent a cancel to a backend blocked on a full socket (the
+    # caller had stopped reading). The cancel is the likely cause. Inside a
+    # transaction a cancel would also abort it.
+    # _deadline_wait ends the wait after drain_timeout seconds with no data
+    # (the connection option, default 60 s; owner decision on #816).
+    local $c->{wait_idle}    = $c->{drain_timeout};
+    local $c->{deadline_hit} = 0;
+    local $c->{early_end}    = 1;    # _recover_drain: no cancel (owner rule)
+    local $c->{last_data}    = Time::HiRes::time();    # _fill_until: idle deadline
+    my $end;
+    my $ok = eval {
+        local $c->{reading} = 1;
+        while (1) {
+            my $r = $c->_step;
+            if (ref $r) { $end = $r; last }
+            @{ $c->{rq}{res}{rows} } = () if $r eq 'row';
+        }
+        1;
+    };
+    my $err = $ok ? '' : $@;
+    if (!$ok && $c->{deadline_hit}) {
+        # The server sent nothing for the whole grace time. Owner rule
+        # (#816): an early end never sends a cancel, also here. A cancel
+        # goes only with an explicit cancel call or the query timeout. Close:
+        # the connection position is not known any more, and the caller gets
+        # an error, never a normal end.
+        warn "smartwire: WARNING - the server sent nothing for $c->{drain_timeout} s during the "
+           . "drain after an early end of a streamed result; closing the connection\n";
+        $c->_close_quietly;
+        $err = "early end of a streamed result: the server sent nothing for $c->{drain_timeout} s "
+             . "(drain_timeout), so the connection is closed. The server may still run the "
+             . "statement, and it rolls back an open transaction.\n";
+    }
+    $st->_end($err, $end);
+    return 1;
+}
+
+sub DESTROY {
+    my $st = shift;
+    return if $st->{done};
+    local ($@, $!, $?);
+    # The stream went out of scope before its end: drain, never just close.
+    eval { $st->finish; 1 } or warn "smartwire: WARNING - early end of a streamed result failed: $@";
+}
+
+# #817: the error of a server answer. NPS sends only text, so the SQLSTATE
+# comes from a "(SQLSTATE xxxxx)" that the driver wrote, else from the rules
+# of Smart::Wire::ErrorRules, else it is undef. As a string the object is
+# the unchanged text, so "eval { ... }; warn $@" and regex checks still work.
+package Smart::Wire::Client::Error;
+use overload '""' => sub { $_[0]{message} }, 'bool' => sub { 1 }, fallback => 1;
+sub new {
+    my ($class, $text) = @_;
+    my ($state) = $text =~ /\(SQLSTATE ([0-9A-Z]{5})\)/;
+    $state //= Smart::Wire::ErrorRules::sqlstate_for($text);
+    return bless { message => $text, sqlstate => $state }, $class;
+}
+sub sqlstate { $_[0]{sqlstate} }
+sub message  { $_[0]{message} }
+
+package Smart::Wire::Client;
 
 1;
 

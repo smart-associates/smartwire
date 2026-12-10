@@ -528,6 +528,19 @@ long long smartwire_update_count(const smartwire_conn *c);
  * (#275) For a NULL handle: a static text that says the handle is NULL. */
 const char *smartwire_error(const smartwire_conn *c);
 
+/* (0.2.9, #817) The SQLSTATE of the last error on this connection, as a
+ * 5-character string, or "" when it has none. Never NULL; "" for a NULL
+ * handle. smartwire_error() keeps the text unchanged.
+ *   - A server error: NPS sends no SQLSTATE, so the library maps the server
+ *     text with the rows of the sync Python driver's error-rules.json, for
+ *     example "relation does not exist" gives "42P01". A text that matches
+ *     no row gives "": the library never guesses.
+ *   - A code the library makes itself, written in its error text as
+ *     "(SQLSTATE 25P02)", "(SQLSTATE 40000)" or "(SQLSTATE 08007)".
+ *   - A client error (I/O, protocol, refusal) gives "".
+ * The pointer is valid until the next call on the connection. */
+const char *smartwire_sqlstate(const smartwire_conn *c);
+
 /* ---- result accessors ---- */
 
 int smartwire_ncols(const smartwire_result *r);
@@ -551,6 +564,85 @@ const char *smartwire_value(const smartwire_result *r, int row, int col);
 long long smartwire_value_len(const smartwire_result *r, int row, int col);
 
 void smartwire_result_free(smartwire_result *r);
+
+/* ---- streams (0.2.9, #816) -------------------------------------------------
+ *
+ * smartwire_query() reads the WHOLE answer into memory before it returns, so
+ * its memory grows with the row count. A stream reads the rows from the
+ * socket one at a time, as the caller asks for them, so the memory stays
+ * flat for any row count:
+ *
+ *   smartwire_stream *s = smartwire_stream_open(c, "SELECT id, name FROM t");
+ *   if (!s) { fprintf(stderr, "%s\n", smartwire_error(c)); return 1; }
+ *   const smartwire_result *row = smartwire_stream_result(s);
+ *   int rc;
+ *   while ((rc = smartwire_stream_next(s)) == 1)
+ *       printf("%s\n", smartwire_value(row, 0, 0));
+ *   if (rc < 0) fprintf(stderr, "%s\n", smartwire_error(c));
+ *   smartwire_stream_close(s);
+ *
+ * Rules:
+ *   - smartwire_stream_open() sends the SQL text and reads up to the row
+ *     descriptor. It returns NULL on an error (read smartwire_error()), with
+ *     the same rules as smartwire_query(). A statement with no rows (DDL,
+ *     INSERT) gives a stream whose first smartwire_stream_next() returns 0;
+ *     smartwire_update_count() then gives its count.
+ *   - smartwire_stream_next() returns 1 when a row is ready, 0 at the end and
+ *     -1 on an error (read smartwire_error()). After 0 or -1 the server is
+ *     ready again, or the connection is closed (as for smartwire_query()).
+ *   - smartwire_stream_result() gives a result that holds the columns and
+ *     the CURRENT row as row 0: use smartwire_ncols(), smartwire_col_name(),
+ *     smartwire_col_oid(), smartwire_value(r, 0, col) and
+ *     smartwire_value_len(r, 0, col). The stream owns it: never free it. A
+ *     value is valid until the next smartwire_stream_next() or
+ *     smartwire_stream_close(). It has columns also before the first row.
+ *   - A stream gives the rows of ONE statement. When the SQL text has a
+ *     second statement that returns rows, smartwire_stream_next() returns -1
+ *     there, and the library reads and drops the rest of the answer.
+ *   - While a stream is open, every other query call on the connection
+ *     returns NULL with the error "a stream is open on this connection".
+ *     smartwire_cancel() is allowed, from any thread.
+ *   - smartwire_stream_close() before the end does NOT close the socket
+ *     mid-answer (NPS 7.2 restarts when a client does, #188), and it sends
+ *     NO cancel, in or out of a transaction. It reads the rest of the
+ *     answer and drops it, so the time of the close grows with the rows
+ *     that are left. To stop a long statement, call smartwire_cancel()
+ *     (from another thread) or set a query timeout. When the server sends
+ *     no data for the drain timeout (smartwire_set_drain_timeout(), default
+ *     60 s, counted again from each read), the library closes the
+ *     connection, with no cancel, and the close returns -1. The error says
+ *     that the server may still run the statement and rolls back an open
+ *     transaction.
+ *     It returns 0 when the connection is ready again, 1 when the server
+ *     reported an error in the rest of the answer (read smartwire_error()),
+ *     and -1 when the read failed and the connection is closed.
+ *   - The query timeout (smartwire_set_query_timeout()) counts only the time
+ *     that the library waits for the server, from smartwire_stream_open() to
+ *     the end of the stream. The time of the caller between two
+ *     smartwire_stream_next() calls does not count, so a slow consumer does
+ *     not lose rows to the timeout.
+ *   - smartwire_close() with an open stream reads the rest of the stream as
+ *     smartwire_stream_close() does. The rows that were not read are lost,
+ *     so the stream FAILS: smartwire_stream_next() returns -1 and
+ *     smartwire_stream_error() gives "the connection was closed before the
+ *     end of the stream". The caller must still call
+ *     smartwire_stream_close() to free the stream.
+ *   - smartwire_stream_error() gives the error of the stream: the text of
+ *     smartwire_error() while the connection exists, or the reason above
+ *     after smartwire_close(). Never NULL.
+ */
+typedef struct smartwire_stream smartwire_stream;
+
+/* (#816) The drain timeout of an early stream end: the longest wait for the
+ * next data while smartwire_stream_close() (or smartwire_close()) reads the
+ * rest of an answer. Default 60000 ms; 0 or less = no limit. */
+void smartwire_set_drain_timeout(smartwire_conn *c, int timeout_ms);
+
+smartwire_stream *smartwire_stream_open(smartwire_conn *c, const char *sql);
+int smartwire_stream_next(smartwire_stream *s);
+const smartwire_result *smartwire_stream_result(const smartwire_stream *s);
+int smartwire_stream_close(smartwire_stream *s);
+const char *smartwire_stream_error(const smartwire_stream *s);
 
 #ifdef __cplusplus
 }
