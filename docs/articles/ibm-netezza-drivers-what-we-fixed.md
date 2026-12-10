@@ -1121,6 +1121,12 @@ of the NPS wire protocol, verified against IBM's published nzgo and nzpy
 drivers. It contains no code from another driver, and no IBM binary was
 decompiled to write it.
 
+IBM's JDBC driver is closed source, so we make no claim about defects in it.
+What we know are its limitations in use, mainly Kerberos: on Windows with
+Credential Guard a Java Kerberos login cannot work (see below), and the jar
+must be installed and registered by hand. The rest of this section lists our
+own fixes and features.
+
 ### Security
 
 **Windows single sign-on, including under Credential Guard.** On a
