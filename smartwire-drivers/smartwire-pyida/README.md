@@ -184,22 +184,48 @@ call server functions in a database named `nzpyida`: `py_udtf_any`,
 `py_udtf_host` and `py_udtf_install`. Check that they exist before you use
 this part of the package. The INZA model wrappers do not need them.
 
-> **Warning: read this before you install those server functions.** Whether
-> this fork offers Analytic Executables at all is an open decision (#13).
-> Until it is made, `ae/` is unchanged from upstream and not supported.
+> **Warning: Analytic Executables are not included in this release.** The
+> server launcher (`py_udtf_any.py`) and the server functions are NOT part of
+> `smartwire-pyida`. The `ae` classes only call functions that already exist.
+> You must install your own launcher and functions on the appliance. Without
+> them, `NZFunApply`, `NZFunTApply`, `NZFunGroupedApply` and `NZInstall`
+> fail. The launcher is tracked in #13.
 >
 > - **They cannot exist on NPS 7.2.** NPS 7.2.1.11 rejects a table function
 >   with a variable output shape, and all three functions have one. A
 >   variable input works. NPS 11.2 is not yet tested.
-> - **They give code execution as root.** An Analytic Executable runs as
->   `nz` on the host and as `root` on each SPU. The Python source is an SQL
->   argument (`CODE_TO_EXECUTE`, the last input column), so each user with
->   EXECUTE on these functions can run any code as root on the SPUs. Grant
->   EXECUTE as you would grant root.
+> - **A member of `PYIDA_AE_USERS` can run any Python code as `nz` on the
+>   host and as `root` on every SPU.** The Python source is an SQL argument
+>   (`CODE_TO_EXECUTE`, the last input column). Grant EXECUTE as you would
+>   grant root.
 >
 > Source: the Analytic Executable test of 2026-10-08 on NPS 7.2.1.11
 > (FeatureFactory runbook `docs/runbooks/analytic-executables-python-setup.md`,
 > section 8.3).
+
+### Who may run the server functions
+
+The client code of this package runs no `GRANT` statement. It never grants
+EXECUTE on `py_udtf_any`, `py_udtf_host` or `py_udtf_install`. The DBA who
+installs the functions must follow this rule:
+
+- Grant EXECUTE on the three functions only to the role `PYIDA_AE_USERS`.
+- Never grant EXECUTE to `PUBLIC`.
+- Never grant EXECUTE to a user directly.
+
+A DBA creates the role and adds a user on purpose. Run this as an admin in the
+`nzpyida` database. Use the exact signature of each function in the `GRANT`.
+
+```sql
+CREATE GROUP PYIDA_AE_USERS;
+GRANT EXECUTE ON py_udtf_any(<signature>) TO PYIDA_AE_USERS;
+GRANT EXECUTE ON py_udtf_host(<signature>) TO PYIDA_AE_USERS;
+GRANT EXECUTE ON py_udtf_install(<signature>) TO PYIDA_AE_USERS;
+-- add one named user (root-level access: do this on purpose)
+ALTER GROUP PYIDA_AE_USERS ADD USER some_user;
+-- remove a user
+ALTER GROUP PYIDA_AE_USERS DROP USER some_user;
+```
 
 ## API reference
 
@@ -811,7 +837,7 @@ km.fit(idadf, id_column="ID", k=3)
 
 ### Analytic Executables (`smartwire_pyida.ae`)
 
-Read "Server requirements for Analytic Executables" first: this part is unchanged from upstream and not supported.
+Read "Server requirements for Analytic Executables" first. The server launcher is not included in this release, so you must install your own launcher. This part is unchanged from upstream and not supported. Only members of the role `PYIDA_AE_USERS` may run the server functions.
 
 | Signature | Purpose |
 |---|---|
