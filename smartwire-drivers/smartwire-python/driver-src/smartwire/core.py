@@ -3036,6 +3036,33 @@ class Connection():
         # "prefer secured" (2) does; a server without TLS is still refused.
         if self._require_forward_secrecy and securityLevel == 0:
             securityLevel = 2
+        # #868 (the sync twin of #752): a TLS request (ssl=True, an ssl
+        # dict, or a certificate check by ssl_verify or ca_certs) needs a
+        # TLS session. Before, level 0 told the server to prefer cleartext:
+        # with a certificate check the server answered 'N' and the error
+        # blamed an on-path attacker, and ssl=True gave cleartext in
+        # silence. Level 1 contradicts the request: refuse it before any
+        # network I/O. Level 0 asks for TLS, as level 2 does (the rule of
+        # #134 above and of python-async #772). The 'N' guard of the
+        # handshake still refuses cleartext for a certificate check.
+        if ssl is not None and ssl is not False:
+            params = ssl if isinstance(ssl, dict) else {}
+            verify = str(params.get('ssl_verify') or 'none').strip().lower()
+            if verify == 'none' and params.get('ca_certs'):
+                verify = 'ca'
+            if securityLevel == 1:
+                what = ("ssl_verify=%s%s" % (
+                    verify, " with ca_certs" if params.get('ca_certs')
+                    else "") if verify != 'none' else "ssl=%r" % (ssl,))
+                raise InterfaceError(
+                    "%s needs TLS, but securityLevel=1 allows only "
+                    "cleartext; use securityLevel 2 or 3, or remove the "
+                    "TLS options. No connection was opened." % what)
+            if securityLevel == 0:
+                logging.getLogger("smartwire").info(
+                    "ssl is set: securityLevel 0 is raised to 2 "
+                    "(prefer TLS) (#868)")
+                securityLevel = 2
         # Session settings (#102, docs/session-settings.md). Resolved and
         # checked before any network I/O: a bad name, value or file fails
         # here, and no socket is opened.

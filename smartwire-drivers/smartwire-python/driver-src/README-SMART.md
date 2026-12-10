@@ -62,9 +62,10 @@ against:
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
 
-## smart.67 (December 2026) — a failed unload removes the file that it created (#862)
+## smart.67 (December 2026) — a failed unload removes the file that it created (#862); TLS options at securityLevel 0 and 1 (#868)
 
 - #862: a failed unload (a server error, a client write error, a cancel or a timeout) left a 0-byte or partial file, and the #656 no-overwrite rule then refused every retry. Now the driver removes the file when this statement created it by an exclusive create and the name still points at that file (same device and inode, no link follow). The original error stays the error; a failed removal is logged at WARNING and added to the error text. `unload_overwrite=True`, a FIFO, and the log, bad and stats files keep their behaviour. A successful unload keeps the file.
+- #868: `ssl` (True or a dict) or a certificate check (`ssl_verify`, `ca_certs`) at the default `securityLevel=0` now asks for TLS, as level 2 does. Before, a certificate check never connected (the server answered 'N' and the error blamed an on-path attacker), and `ssl=True` gave cleartext in silence. At `securityLevel=1` these options now fail before any network I/O: "... needs TLS, but securityLevel=1 allows only cleartext".
 
 ## smart.65 (December 2026) — executemany of a large INSERT batch is a bulk load (#842)
 

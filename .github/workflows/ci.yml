@@ -203,6 +203,7 @@ jobs:
           python test/unload_no_overwrite_656_test.py
           python test/executemany_bulk_842_test.py
           python test/unload_failed_cleanup_862_test.py
+          python test/tls_level_868_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
