@@ -1573,7 +1573,7 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 		prevRefused := cn.extRefused
 		logTarget := cn.checkedExtTabPath(fullpath)
 		if logTarget != "" {
-			fh, err = cn.openExtTabSink(logTarget, false) // #51: no-follow, link count 1
+			fh, err = cn.openExtTabSink(logTarget, !cn.unloadOverwrite()) // #51: no-follow, link count 1
 		}
 		// openExtTabSink records a refusal and hands back /dev/null with no
 		// error, so a changed extRefused is the refusal signal.

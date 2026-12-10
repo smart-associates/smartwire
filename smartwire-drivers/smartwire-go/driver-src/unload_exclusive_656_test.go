@@ -95,3 +95,40 @@ func TestUnloadExistingFifoStillWorks656(t *testing.T) {
 		t.Fatalf("fifo reader got %q", b)
 	}
 }
+
+// The server names the log file too: an existing log file is kept (the log
+// is skipped with a notice, the load does not fail), without a root as well.
+func TestLogFileRefusesExistingFile656(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	for _, withRoot := range []bool{true, false} {
+		root := t.TempDir()
+		log := filepath.Join(root, "job.nzlog")
+		os.WriteFile(log, []byte("KEEP-ME\n"), 0644)
+		opts := values{}
+		if withRoot {
+			opts["localdatadir"] = root
+		}
+		feed := append(append(be32(4), []byte("LOG!")...), be32(0)...)
+		cn := &conn{c: newFeedConn(feed), opts: opts}
+		cn.getFileFromBE(root, "job", 1)
+		if cn.extRefused != "" {
+			t.Fatalf("root=%v: log refusal failed the load: %q", withRoot, cn.extRefused)
+		}
+		if n := strings.Join(cn.Notices(), "|"); !strings.Contains(n, "unloadoverwrite") {
+			t.Fatalf("root=%v: no notice: %q", withRoot, n)
+		}
+		if b, _ := os.ReadFile(log); string(b) != "KEEP-ME\n" {
+			t.Fatalf("root=%v: log file replaced: %q", withRoot, b)
+		}
+	}
+}
+
+// The DSN check accepts the key and refuses a bad value (found in the live run).
+func TestUnloadOverwriteKeyAccepted656(t *testing.T) {
+	if err := checkConnKeys(values{"unloadoverwrite": "true"}); err != nil {
+		t.Fatalf("key refused: %v", err)
+	}
+	if err := checkConnKeys(values{"unloadoverwrite": "maybe"}); err == nil {
+		t.Fatal("a bad value was accepted")
+	}
+}
