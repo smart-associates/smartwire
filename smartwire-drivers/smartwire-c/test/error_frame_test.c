@@ -92,7 +92,11 @@ static void test_load_missing_file_sends_error_frame(void)
     memset(&c, 0, sizeof c);
     c.fd = sv[0];
 
-    const char *fname = "/tmp/sw29_no_such_dir/missing.dat";
+    /* #889: a path inside a fresh temporary directory cannot pre-exist. */
+    char tdir[] = "/tmp/sw29_XXXXXX", fnamebuf[64];
+    assert(mkdtemp(tdir) != NULL);
+    snprintf(fnamebuf, sizeof fnamebuf, "%s/missing.dat", tdir);
+    const char *fname = fnamebuf;
     unsigned char in[256]; size_t n = 0;
     memset(in, 0, 4); n = 4;                                  /* pad */
     memcpy(in + n, fname, strlen(fname) + 1); n += strlen(fname) + 1;
@@ -108,6 +112,7 @@ static void test_load_missing_file_sends_error_frame(void)
     assert(!c.closed && c.fd == sv[0]);
     assert(c.ext_load_failed == 1);
     assert(strstr(c.err, "No such file") != NULL);
+    rmdir(tdir);
 
     unsigned char ver[4], out[64];                            /* client version first */
     assert(read(sv[1], ver, 4) == 4 && memcmp(ver, "\0\0\0\1", 4) == 0);

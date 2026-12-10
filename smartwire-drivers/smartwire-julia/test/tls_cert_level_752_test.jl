@@ -8,6 +8,10 @@ include("../src/SmartWire.jl")
 using .SmartWire
 using Sockets
 
+# #889: the missing path is inside a fresh temporary directory, so no other
+# process on a shared host can have created it.
+const MISSING_PEM = joinpath(mktempdir(), "pin752.pem")
+
 failures = 0
 function check(ok::Bool, msg::String)
     global failures
@@ -53,7 +57,7 @@ function session(; kw...)
     return err, a
 end
 
-for kw in ((ssl_verify="ca",), (ssl_verify=" FULL ",), (ssl_root_cert="/nonexistent/pin752.pem",))
+for kw in ((ssl_verify="ca",), (ssl_verify=" FULL ",), (ssl_root_cert=MISSING_PEM,))
     err, a = session(; security_level=1, kw...)
     msg = err === nothing ? "" : sprint(showerror, err)
     check(occursin("needs TLS, but security_level=1 allows only cleartext", msg) &&

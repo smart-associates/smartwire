@@ -55,7 +55,7 @@ def _file_error(exc, state):
 
 
 def test_load_missing_file_is_client_file_error():
-    missing = "/nonexistent-py676/x.dat"
+    missing = load292.MISSING
     srv, conn = load292._setup(missing)
     exc = load292._load(conn, missing)
     _file_error(exc, "58P01")

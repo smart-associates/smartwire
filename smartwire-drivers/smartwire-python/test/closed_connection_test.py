@@ -15,6 +15,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
 os.environ.pop("NZPY_CLIENT_TYPE", None)
 from smartwire import core, handshake  # noqa: E402
 
+# #889: the missing path is inside a fresh temporary directory, so no other
+# process on a shared host can have created it.
+import atexit as _atexit, tempfile as _tempfile  # noqa: E402
+MISSING_DIR = _tempfile.mkdtemp(prefix="sw29_")
+_atexit.register(os.rmdir, MISSING_DIR)
+MISSING = os.path.join(MISSING_DIR, "x.dat")
+
 READ_LIMIT = 200
 
 
@@ -268,7 +275,7 @@ def test_failed_load_sends_the_error_frame():
     reads the server's answer. ERROR alone made the server wait for ever
     (#29). A longer frame (message + object) made NPS read byte 13 as a new
     command and end the session (#292). The local reason stays local."""
-    missing = "/nonexistent-sw29/x.dat"
+    missing = MISSING
     stream = bytearray(b"\0\0\0\0" + missing.encode() + b"\0" +
                        core.i_pack(1) + core.i_pack(1) + core.i_pack(65536))
 

@@ -7,6 +7,20 @@ import java.sql.*;
  * section fails when its fix is removed.
  */
 public class Review178Test {
+
+    // #889: the missing path is inside a fresh temporary directory, so no other
+    // process on a shared host can have created it.
+    private static final String MISSING = missingPath("sw178", "sw-l5.keytab");
+
+    private static String missingPath(String tag, String name) {
+        try {
+            java.io.File d = java.nio.file.Files.createTempDirectory(tag).toFile();
+            d.deleteOnExit();
+            return new java.io.File(d, name).getPath();
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
     static int checks;
 
     public static void main(String[] args) throws Exception {
@@ -102,14 +116,14 @@ public class Review178Test {
         try {
             // A keytab that does not exist: the Java login fails, as on a Credential Guard machine.
             SmartWireDriver.Params p = SmartWireDriver.parse(
-                "jdbc:smartwire://h:5480/DB?winSsoHelper=true&krb5Keytab=/nonexistent/sw-l5.keytab", null);
+                "jdbc:smartwire://h:5480/DB?winSsoHelper=true&krb5Keytab=" + MISSING, null);
             expect("L5 winSsoHelper=true, no Java ticket: the user is user.name", "winuser".equals(SmartWireConnection.resolveUser(p)), "");
-            p = SmartWireDriver.parse("jdbc:smartwire://h:5480/DB?kerberos=true&winSsoHelperPath=C:/x/helper.exe&krb5Keytab=/nonexistent/sw-l5.keytab", null);
+            p = SmartWireDriver.parse("jdbc:smartwire://h:5480/DB?kerberos=true&winSsoHelperPath=C:/x/helper.exe&krb5Keytab=" + MISSING, null);
             expect("L5 winSsoHelperPath set: the user is user.name", "winuser".equals(SmartWireConnection.resolveUser(p)), "");
-            p = SmartWireDriver.parse("jdbc:smartwire://h:5480/DB?kerberos=true&krb5Keytab=/nonexistent/sw-l5.keytab", null);
+            p = SmartWireDriver.parse("jdbc:smartwire://h:5480/DB?kerberos=true&krb5Keytab=" + MISSING, null);
             try { SmartWireConnection.resolveUser(p); fail("L5 no helper: no exception"); }
             catch (SQLException e) { expect("L5 no helper and no ticket: still 28000", "28000".equals(e.getSQLState()), e.getSQLState()); }
-            p = SmartWireDriver.parse("jdbc:smartwire://h:5480/DB?kerberos=true&winSsoHelper=false&krb5Keytab=/nonexistent/sw-l5.keytab", null);
+            p = SmartWireDriver.parse("jdbc:smartwire://h:5480/DB?kerberos=true&winSsoHelper=false&krb5Keytab=" + MISSING, null);
             try { SmartWireConnection.resolveUser(p); fail("L5 helper off: no exception"); }
             catch (SQLException e) { expect("L5 winSsoHelper=false: 28000", "28000".equals(e.getSQLState()), e.getSQLState()); }
         } finally {

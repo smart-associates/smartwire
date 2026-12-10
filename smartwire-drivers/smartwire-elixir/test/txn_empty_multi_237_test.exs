@@ -13,6 +13,10 @@ Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
 
 defmodule FakeNps237 do
+  # #889: a path inside a fresh temporary directory that is never created, so
+  # no other process on a shared host can have a file there.
+  @missing Path.join([System.tmp_dir!(), "sw237-" <> Base.encode16(:crypto.strong_rand_bytes(8)), "x.dat"])
+  def missing, do: @missing
   def msg(t, body \\ ""), do: t <> <<0xFF, 0xFF, 0xFF, 0xFF, byte_size(body)::32>> <> body
   def ctag(t), do: msg("C", t <> <<0>>)
 
@@ -148,7 +152,7 @@ defmodule FakeNps237 do
            <<3::16>> <> "obj" <> err("unload failed"), false}
       # (F1) an unload to a file that cannot be opened: the data still streams
       sql == "unloadbad" ->
-        {unload_start("/nonexistent_sw237/x.dat") <> "U" <> <<0xFF, 0xFF, 0xFF, 0xFF, 0::32, 1::signed-32, 3::signed-32>> <>
+        {unload_start(@missing) <> "U" <> <<0xFF, 0xFF, 0xFF, 0xFF, 0::32, 1::signed-32, 3::signed-32>> <>
            "abc" <> <<3::signed-32>> <> ctag("SELECT"), true}
       # a whole frame of an unknown type, then the normal end
       sql == "unknownq" -> {msg("q", "zz") <> ctag("SELECT"), true}
@@ -345,7 +349,8 @@ end
 {:ok, c} = SmartWire.connect(host: "127.0.0.1", port: port, database: "D", user: "u", password: "p")
 FakeNps237.clear(st)
 r = SmartWire.query(c, "unloadbad")
-check.(match?({:error, "cannot open /nonexistent_sw237/x.dat: " <> _}, r) and not String.ends_with?(elem(r, 1), "closed"),
+check.(match?({:error, "cannot open " <> _}, r) and String.contains?(elem(r, 1), FakeNps237.missing()) and
+         String.starts_with?(elem(r, 1), "cannot open " <> FakeNps237.missing() <> ": ") and not String.ends_with?(elem(r, 1), "closed"),
        "unload open error: the error at 'Z' with an open connection expected, got #{inspect(r)}")
 check.(FakeNps237.seen(st) == ["unloadbad"], "unload open error: no cancel expected: #{inspect(FakeNps237.seen(st))}")
 check.(match?({:ok, %{rows: [["1"]]}}, SmartWire.query(c, "select 1 as a")), "unload open error: the next query must return 1")

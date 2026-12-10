@@ -20,12 +20,19 @@ os.environ.pop("NZPY_CLIENT_TYPE", None)
 import smartwire  # noqa: E402
 from smartwire import handshake  # noqa: E402
 
+# #889: the missing path is inside a fresh temporary directory, so no other
+# process on a shared host can have created it.
+import atexit as _atexit, tempfile as _tempfile  # noqa: E402
+MISSING_DIR = _tempfile.mkdtemp(prefix="sw868_")
+_atexit.register(os.rmdir, MISSING_DIR)
+MISSING = os.path.join(MISSING_DIR, "ca.pem")
+
 TLS_REQUESTS = (
     True,
     {},
-    {"ssl_verify": "ca", "ca_certs": "/nonexistent/ca.pem"},
-    {"ssl_verify": "full", "ca_certs": "/nonexistent/ca.pem"},
-    {"ca_certs": "/nonexistent/ca.pem"},
+    {"ssl_verify": "ca", "ca_certs": MISSING},
+    {"ssl_verify": "full", "ca_certs": MISSING},
+    {"ca_certs": MISSING},
 )
 
 

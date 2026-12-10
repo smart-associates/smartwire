@@ -30,6 +30,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import smartwire_async  # noqa: E402
 from smartwire_async import Connection, SmartWireError  # noqa: E402
 
+# #889: the missing path is inside a fresh temporary directory, so no other
+# process on a shared host can have created it.
+import atexit as _atexit, tempfile as _tempfile  # noqa: E402
+MISSING_DIR = _tempfile.mkdtemp(prefix="sw29_")
+_atexit.register(os.rmdir, MISSING_DIR)
+MISSING = os.path.join(MISSING_DIR, "missing.dat")
+
 
 async def _write_error_body(writer: asyncio.StreamWriter, msg: str) -> None:
     body = msg.encode("utf-8")
@@ -98,7 +105,7 @@ async def test_load_missing_file_sends_error_frame() -> None:
     """(#29, #292) A load from a missing client file must answer the server
     with the fixed 12-byte ERROR frame (no path, no errno), raise the file
     error with the server text, and keep the connection."""
-    fname = "/tmp/sw29_no_such_dir/missing.dat"
+    fname = MISSING
     seen = {}
     marker = b"\0\0\0\0"
 

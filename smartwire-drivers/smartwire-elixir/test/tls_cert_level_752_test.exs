@@ -11,6 +11,10 @@ Code.require_file("../lib/smart_wire.ex", __DIR__)
 fail = fn m -> IO.puts("FAILED: #{m}"); System.halt(1) end
 check = fn cond, m -> if not cond, do: fail.(m) end
 
+# #889: a path inside a fresh temporary directory that is never created, so
+# no other process on a shared host can have a file there.
+missing = Path.join([System.tmp_dir!(), "sw752-" <> Base.encode16(:crypto.strong_rand_bytes(8)), "pin752.pem"])
+
 # Returns {connect_result, level asked or nil when the client never connected}.
 session = fn opts ->
   {:ok, lsock} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
@@ -39,7 +43,7 @@ session = fn opts ->
   {res, level}
 end
 
-for cert <- [[ssl_verify: "ca"], [ssl_verify: " FULL "], [ssl_root_cert: "/nonexistent/pin752.pem"]] do
+for cert <- [[ssl_verify: "ca"], [ssl_verify: " FULL "], [ssl_root_cert: missing]] do
   {res, level} = session.([security_level: 1] ++ cert)
   check.(match?({:error, m} when is_binary(m), res) and
            String.contains?(elem(res, 1), "needs TLS, but security_level=1 allows only cleartext") and

@@ -48,6 +48,21 @@ static void frame(int fd, char type, const void *body, size_t n)
     if (n) wr(fd, body, n);
 }
 
+/* #889: the "missing" path lives in a fresh temporary directory, so no other
+ * process on a shared host can have created it. */
+static char g_tmpdir[64], g_missing[128], g_other[64];
+static void rm_tmpdir(void) { rmdir(g_tmpdir); rmdir(g_other); }
+static void make_missing(void)
+{
+    snprintf(g_tmpdir, sizeof g_tmpdir, "/tmp/sw%s_XXXXXX", "292");
+    if (!mkdtemp(g_tmpdir)) { perror("mkdtemp"); exit(2); }
+    snprintf(g_missing, sizeof g_missing, "%s/missing.dat", g_tmpdir);
+    /* a second directory: the allowed local_data_dir, which does not hold g_missing */
+    snprintf(g_other, sizeof g_other, "/tmp/sw292o_XXXXXX");
+    if (!mkdtemp(g_other)) { perror("mkdtemp"); exit(2); }
+    atexit(rm_tmpdir);
+}
+
 static void *server(void *arg)
 {
     srv_t *s = arg;
@@ -58,7 +73,7 @@ static void *server(void *arg)
     unsigned char l[5] = { 'l', 0xFF, 0xFF, 0xFF, 0xFF };
     wr(s->fd, l, 5);
     unsigned char z4[4] = {0}, blk[4] = { 0, 0, 0x10, 0 };
-    const char *name = "/nonexistent-292/missing.dat";
+    const char *name = g_missing;
     wr(s->fd, z4, 4);
     wr(s->fd, name, strlen(name) + 1);
     wr(s->fd, z4, 4); wr(s->fd, z4, 4); wr(s->fd, blk, 4);
@@ -118,7 +133,7 @@ static void run(const char *name, int answer, const char *dir, int in_tx)
               "%s: the error holds the server text: [%s]", name, C.err);
         CHECK(strstr(C.err, dir ? "refused" : "No such file") != NULL,
               "%s: the error holds the local reason", name);
-        CHECK(strstr(C.err, "/nonexistent-292") != NULL || dir,
+        CHECK(strstr(C.err, g_missing) != NULL || dir,
               "%s: the local error names the file", name);
         if (in_tx) CHECK(C.tx_failed == 1, "%s: the open transaction is failed", name);
         /* in a failed transaction the library refuses the next statement
@@ -143,13 +158,14 @@ static void run(const char *name, int answer, const char *dir, int in_tx)
 
 int main(void)
 {
+    make_missing();
     signal(SIGPIPE, SIG_IGN);
     alarm(30);
     setvbuf(stdout, NULL, _IONBF, 0);
     sw_drain_ms = 800;                   /* the library default is 10000 */
     run("missing file", 1, NULL, 0);
     run("missing file in a transaction", 1, NULL, 1);
-    run("path refused by local_data_dir", 1, "/tmp", 0);
+    run("path refused by local_data_dir", 1, g_other, 0);
     run("silent server", 0, NULL, 0);
     printf(failures ? "FAILED\n" : "all ok\n");
     return failures != 0;
