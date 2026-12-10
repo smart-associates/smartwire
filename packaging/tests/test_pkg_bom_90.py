@@ -210,14 +210,98 @@ def test_writer_control():
     assert va._read_bom(bom, "t") == {".": (2, 0o40755, 0, 0, 0, 0), "usr": (2, 0o40755, 0, 0, 0, 0)}
 
 
-def test_deep_chain_is_linear():
+def _leaf_groups(total):
+    """Leaf sizes of at most 2500 entries that add up to total."""
+    groups = []
+    while total:
+        g = min(2500, total)
+        groups.append(g)
+        total -= g
+    return groups
+
+
+def _deep_chain(depth, last_name=None, reverse=False):
+    """The root, then depth entries named a, each inside the one before.
+    An optional last entry named last_name sits inside the deepest one.
+    depth 0 with last_name puts that entry directly under the root.
+    reverse lists the entries deepest first, so each path is resolved
+    before its parent."""
+    ents = [(i, i - 1, b"a", 2, 0o40755, 0, 0) for i in range(2, depth + 2)]
+    if last_name is not None:
+        ents.append((depth + 2, depth + 1, last_name, 2, 0o40755, 0, 0))
+    if reverse:
+        ents.reverse()
+    ents = [_ROOT] + ents
+    return _bom_build(ents, leaves=_leaf_groups(len(ents)))
+
+
+def _best_pair(small, n_small, big, n_big, repeats=5):
+    """Fastest time and key characters for two chains, read in turns.
+    Load on the host adds time, never removes it, so the minimum is the
+    cost of the reader itself. The two sizes alternate, so a change in host
+    load during the test shifts both sizes alike."""
+    import gc
     import time
-    n = 20000
-    ents = [_ROOT] + [(i, i - 1, b"a", 2, 0o40755, 0, 0) for i in range(2, n + 2)]
-    bom = _bom_build(ents, leaves=[5000, 5000, 5000, 5001])
-    t = time.time()
-    assert len(va._read_bom(bom, "t")) == n + 1
-    assert time.time() - t < 5
+    best = {"s": None, "b": None}
+    chars = {"s": 0, "b": 0}
+    # A garbage collection pass in the middle of a timed read adds time at
+    # random. Pause the collector while timing, then restore its state.
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        for _ in range(repeats):
+            for key, bom, entries in (("s", small, n_small), ("b", big, n_big)):
+                t = time.perf_counter()
+                out = va._read_bom(bom, "t")
+                dt = time.perf_counter() - t
+                assert len(out) == entries
+                chars[key] = sum(len(k) for k in out)
+                best[key] = dt if best[key] is None else min(best[key], dt)
+                # Free the result now. Holding it while the next read runs
+                # doubles the memory in use, and that adds timing noise.
+                del out
+    finally:
+        if was_enabled:
+            gc.enable()
+    return best["s"], chars["s"], best["b"], chars["b"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_deep_chain_time_grows_no_faster_than_cubic(reverse):
+    # The reader keeps one full path key per entry, so a chain of depth N
+    # returns about N squared characters. Its time must follow that output.
+    # Doubling N gives a time ratio of about 4 for work that grows with the
+    # output (N squared). A cubic reader gives about 8. The limit of 6 sits
+    # between them. Both sizes run in one process, so host load shifts both.
+    n = 1500
+    t_small, _c, t_big, _cb = _best_pair(_deep_chain(n, reverse=reverse), n + 1,
+                                         _deep_chain(2 * n, reverse=reverse), 2 * n + 1)
+    assert t_big < 6 * t_small, (t_small, t_big)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_deep_chain_time_per_output_character_is_flat(reverse):
+    # Time divided by the characters returned must stay flat as N doubles.
+    # Quadratic work per output character would show a per-character ratio
+    # near 2. The flat limit of 1.5 catches that growth.
+    n = 1500
+    t_small, c_small, t_big, c_big = _best_pair(_deep_chain(n, reverse=reverse), n + 1,
+                                                _deep_chain(2 * n, reverse=reverse), 2 * n + 1)
+    assert (t_big / c_big) < 1.5 * (t_small / c_small), (t_small, c_small, t_big, c_big)
+
+
+@pytest.mark.parametrize("name, refusal", [
+    (b"..", "bad path name"),
+    (b"a/..", "bad path name"),
+    (b"..\\x", "path leaves the install root"),
+    (b"x\\..\\y", "path leaves the install root"),
+    (b"\\..", "path leaves the install root"),
+])
+@pytest.mark.parametrize("depth", [0, 3000])
+def test_unsafe_names_refused_at_any_depth(name, refusal, depth):
+    with pytest.raises(ManifestError, match=refusal):
+        va._read_bom(_deep_chain(depth, name), "t")
 
 
 def test_two_paths_vars_are_refused():
