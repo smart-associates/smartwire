@@ -12,18 +12,20 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-12-10): all 14 installers are current, build 100, version 0.2.10.**
-> Build 100 builds the 0.2.10 installers. It is not yet published as a release.
+> **Rebuild status (2026-12-10): all 14 installers are current, build 101, version 0.2.11.**
+> Build 101 builds the 0.2.11 installers. It is not yet published as a release.
 > Each package has its own setup directory, `/usr/local/share/<package>/setup/`,
 > on rpm, deb and pkg (#903). The deb and rpm add an ld.so.conf.d entry and run
-> ldconfig after install and removal (#782). The Rust packages are gone (#784);
-> Rust users use the crate with Cargo.
-> `smartwire-php` 0.2.10 needs `smartwire` (libsmartwire) 0.2.10 or later.
+> ldconfig after install and removal (#782). The deb runs ldconfig through a
+> dpkg trigger, and the rpm owns its directories, so a removal leaves no
+> package state and no empty directories (#908). The Rust packages are gone
+> (#784); Rust users use the crate with Cargo.
+> `smartwire-php` 0.2.11 needs `smartwire` (libsmartwire) 0.2.11 or later.
 > Built on Linux (`.rpm`/`.deb`), the Windows host (`.msi`, WiX 5.0.2) and the
 > Mac (`.pkg`). The whole-package gate passed (`verify_installers.py --strict`:
 > 14 checked, 0 failures, 0 unverified), and every pkg passed
 > `verify_artifact.py` on the Mac
-> (`packaging/proof/transcripts/installers-build-100.log`).
+> (`packaging/proof/transcripts/installers-build-101.log`).
 > Not done: an install and uninstall test of every package on each platform.
 
 ## Which package do I want?
@@ -48,7 +50,7 @@ explanation instead.
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
-On Windows: `Get-FileHash .\windows-smartwire-jdbc-0.2.10.msi -Algorithm SHA256`
+On Windows: `Get-FileHash .\windows-smartwire-jdbc-0.2.11.msi -Algorithm SHA256`
 
 ## These packages are NOT code-signed
 
