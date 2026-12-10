@@ -20,7 +20,7 @@ A result set reads rows from the socket in batches of the fetch size, 1000 rows 
 
 ## Fast batch inserts, on request
 
-Set `batchExternalTable=true` and a batch of `INSERT ... VALUES (?, ...)` loads through one external table. For 10,000 rows in one transaction, it took 0.22 s on NPS 11.2 where the plain loop took 83.5 s, and 0.24 s on NPS 7.2 where the loop took 274.9 s. One bad row loads nothing and throws `BatchUpdateException` with the server's reason. The property is off by default in this release.
+Set `batchExternalTable=true` and a batch of `INSERT ... VALUES (?, ...)` loads through one external table. For 10,000 rows in one transaction, it took 0.22 s on NPS 11.2 where the plain loop took 83.5 s, and 0.24 s on NPS 7.2 where the loop took 274.9 s. One bad row loads nothing and throws `BatchUpdateException` with the server's reason. The property is off by default.
 
 ## Cancel and timeouts that keep NPS 7.2 up
 
