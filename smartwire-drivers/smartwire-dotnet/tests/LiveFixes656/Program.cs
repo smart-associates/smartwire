@@ -1,14 +1,15 @@
 // Live proof of #656: an unload refuses to replace an existing client file,
 // the session survives, and UnloadOverwrite=true replaces the file. Uses
 // SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD and
-// SMARTWIRE_TEST_DB (default SWTEST). Makes only T656G_DN and drops it.
+// SMARTWIRE_TEST_DB (required). Makes only T656G_DN and drops it.
 using SmartAssociates.SmartWire;
 
 string? hosts = Environment.GetEnvironmentVariable("SMARTWIRE_TEST_HOSTS");
 if (string.IsNullOrEmpty(hosts)) { Console.WriteLine("set SMARTWIRE_TEST_HOSTS"); return 2; }
 string user = Environment.GetEnvironmentVariable("SMARTWIRE_TEST_USER") ?? "";
 string pass = Environment.GetEnvironmentVariable("SMARTWIRE_TEST_PASSWORD") ?? "";
-string db = Environment.GetEnvironmentVariable("SMARTWIRE_TEST_DB") ?? "SWTEST";
+string db = Environment.GetEnvironmentVariable("SMARTWIRE_TEST_DB") ?? "";
+if (db.Length == 0) { Console.WriteLine("set SMARTWIRE_TEST_DB"); return 2; }
 int fails = 0, hostNo = 0;
 foreach (var host in hosts.Split(','))
 {
