@@ -2492,6 +2492,9 @@ class Connection():
     # #656: False (the default) refuses an unload to a file that exists;
     # connect(unload_overwrite=True) replaces the file.
     _unload_overwrite = False
+    # #656: True writes an unload whose file exists to a new name with a
+    # time stamp; unload_overwrite=True wins over it.
+    _unload_timestamp = False
     # #292: the local reason of a failed load and the guard of its answer.
     _extab_load_error = None
     _extab_load_path = None
@@ -2571,12 +2574,14 @@ class Connection():
             session=None, require_forward_secrecy=False,
             tcp_keepalive_idle=60, tcp_keepalive_interval=15,
             tcp_keepalive_count=4, text_values=False,
-            unload_overwrite=False):
+            unload_overwrite=False, unload_timestamp=False):
         # #656: the server names the unload file. Without local_data_dir it
         # can name any client file, so the driver must not replace an
         # existing file unless the caller asks for it.
         self._unload_overwrite = handshake.parse_bool_option(
             "unload_overwrite", unload_overwrite)
+        self._unload_timestamp = handshake.parse_bool_option(
+            "unload_timestamp", unload_timestamp)
         # #342: text_values=True gives table results as str (DATE, TIME,
         # TIMESTAMP, NUMERIC), the form before smart.29.
         self._text_values = handshake.parse_bool_option("text_values",
@@ -4919,10 +4924,30 @@ class Connection():
                         # existing file (or a link put in place after the
                         # check) is never truncated, unless the caller set
                         # unload_overwrite=True.
-                        fh = self._open_ext_write(
-                            fname, "wb+",
-                            exclusive=(fname != os.devnull
-                                       and not self._unload_overwrite))
+                        excl = (fname != os.devnull
+                                and not self._unload_overwrite)
+                        try:
+                            fh = self._open_ext_write(fname, "wb+",
+                                                      exclusive=excl)
+                        except FileExistsError:
+                            # #656 (owner decision): unload_timestamp=True
+                            # writes to NAME.YYYYMMDD-HHMMSS (local time),
+                            # then .2, .3, ... when that is taken too; each
+                            # open is exclusive with no link follow.
+                            if not (excl and self._unload_timestamp):
+                                raise
+                            asked = fname
+                            fh, fname = _open_unique(
+                                "%s.%s" % (asked, Datetime.now().strftime(
+                                    "%Y%m%d-%H%M%S")),
+                                lambda n: self._open_ext_write(
+                                    n, "wb+", exclusive=True))
+                            note = ("unload: the file %r exists; the driver "
+                                    "wrote the data to %r (unload_timestamp, "
+                                    "#656)" % (asked, fname))
+                            self.log.warning("%s", note)
+                            if cursor is not None:
+                                _add_notice(cursor, note)
                     self.log.debug("Successfully opened file: %s", fname)
                     # file open successfully, send status back to datawriter
                     buf = bytearray(i_pack(0))

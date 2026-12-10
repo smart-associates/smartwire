@@ -227,6 +227,26 @@ def test_fifo_swap_and_link_to_fifo_refused():
     print("ok   FIFO swapped for a file: kept; link to a FIFO: refused")
 
 
+def _fifo_reader(path, got):
+    """Attach the reader BEFORE the unload (#656: no reader is refused):
+    a non-blocking open for read returns at once; the thread then reads to
+    EOF in blocking mode."""
+    import threading
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    os.set_blocking(fd, True)
+    # A FIFO read returns EOF while no writer is open: hold one until the
+    # caller calls t.done() after the unload.
+    hold = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+
+    def read():
+        with os.fdopen(fd, "rb") as f:
+            got.append(f.read())
+    t = threading.Thread(target=read)
+    t.done = lambda: os.close(hold)
+    t.start()
+    return t
+
+
 def test_fifo_without_reader_refused_and_with_reader_written():
     # #656 review: a FIFO with no reader must not hang the unload
     # (O_NONBLOCK gives ENXIO): a clear error, the session stays usable.
@@ -246,18 +266,60 @@ def test_fifo_without_reader_refused_and_with_reader_written():
             raise AssertionError("an unload to a FIFO with no reader passed")
         assert _select(c, 42) == [[42]], "the connection is out of step"
         got = []
-        t = threading.Thread(target=lambda: got.append(open(fifo, "rb").read()))
-        t.start()
-        import time
-        time.sleep(0.2)  # the reader opens the FIFO first
+        t = _fifo_reader(fifo, got)
         c = _connection(FakeNps(fifo))
         c._local_data_dir = ldd and base
         c.cursor().execute(UNLOAD_SQL)
+        t.done()
         t.join(5)
         assert got == [b"1|a\n2|b\n"], got
         os.remove(fifo)
         os.rmdir(base)
     print("ok   FIFO: no reader refused at once, in step; reader gets data")
+
+
+def test_timestamp_option_writes_a_new_name():
+    # #656 (owner decision): unload_timestamp=True writes to
+    # NAME.YYYYMMDD-HHMMSS, then .2; the old file stays; overwrite wins.
+    import re
+    from unittest import mock
+
+    class Fixed(core.Datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 10, 9, 8, 7)
+    fixed = mock.patch.object(core, "Datetime", Fixed)
+    fixed.start()
+    for ldd in (False, True):
+        base = os.path.realpath(tempfile.mkdtemp())
+        target = _existing(base)
+        for k in range(2):
+            c = _connection(FakeNps(target))
+            c._local_data_dir = ldd and base
+            c._unload_timestamp = True
+            cur = c.cursor()
+            cur.execute(UNLOAD_SQL)
+            assert any("unload_timestamp" in n for n in cur.notices), cur.notices
+        with open(target, "rb") as f:
+            assert f.read() == OLD, "the existing file was changed"
+        new = sorted(n for n in os.listdir(base) if n != "unload.dat")
+        assert new[0] == "unload.dat.20261210-090807", new
+        assert new[1] == new[0] + ".2", new
+        for n in new:
+            with open(os.path.join(base, n), "rb") as f:
+                assert f.read() == b"1|a\n2|b\n"
+            os.remove(os.path.join(base, n))
+        c = _connection(FakeNps(target))
+        c._local_data_dir = ldd and base
+        c._unload_timestamp = c._unload_overwrite = True
+        c.cursor().execute(UNLOAD_SQL)
+        with open(target, "rb") as f:
+            assert f.read() == b"1|a\n2|b\n", "overwrite did not win"
+        assert os.listdir(base) == ["unload.dat"], os.listdir(base)
+        os.remove(target)
+        os.rmdir(base)
+    fixed.stop()
+    print("ok   unload_timestamp: NAME.YYYYMMDD-HHMMSS, then .2; overwrite wins")
 
 
 if __name__ == "__main__":

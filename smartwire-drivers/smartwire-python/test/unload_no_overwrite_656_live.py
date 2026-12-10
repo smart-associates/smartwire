@@ -61,6 +61,15 @@ def run(label, host, tmp):
         cur.execute("SELECT 42")
         check(label, "connection in step", cur.fetchone()[0] == 42)
         conn.close()
+        conn = _conn(host, unload_timestamp=True)
+        cur = conn.cursor()
+        cur.execute(unload)
+        new = [n for n in os.listdir(tmp) if n.startswith("out.txt.")]
+        check(label, "unload_timestamp: new stamped file, old kept",
+              len(new) == 1 and open(path).read() == OLD
+              and open(os.path.join(tmp, new[0])).read().strip() == "1", new)
+        os.remove(os.path.join(tmp, new[0]))
+        conn.close()
         conn = _conn(host, unload_overwrite=True)
         cur = conn.cursor()
         cur.execute(unload)

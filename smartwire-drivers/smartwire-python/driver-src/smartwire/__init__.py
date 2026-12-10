@@ -70,7 +70,8 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
             pgOptions=None, kerberos=False, local_data_dir=None, session=None,
             require_forward_secrecy=False, tcp_keepalive_idle=60,
             tcp_keepalive_interval=15, tcp_keepalive_count=4,
-            text_values=False, unload_overwrite=False):
+            text_values=False, unload_overwrite=False,
+            unload_timestamp=False):
     # logLevel (#567): -1 (the default) or None sets no level: the driver
     # logger follows the application's logging configuration (WARNING when
     # the application configures nothing). The default is an int, so that
@@ -106,6 +107,10 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
     # link). A FIFO is always written. A log, bad-row or statistics file
     # never replaces a file that exists: it gets a fresh name (T.nzlog.2).
     # Strings 'true'/'false' are accepted.
+    # unload_timestamp (#656): False (the default) keeps the refusal above.
+    # True writes an unload whose file exists to NAME.YYYYMMDD-HHMMSS (local
+    # time), then .2, .3, ..., with a WARNING and a cursor notice that name
+    # the new file. unload_overwrite=True wins over it.
     # local_data_dir (#37): confine the client files that the server names in
     # external-table frames ('l' load, 'u' unload, 'e' log) to this
     # directory, by canonical path. None (the default) keeps the old
@@ -138,7 +143,8 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
                       tcp_keepalive_interval=tcp_keepalive_interval,
                       tcp_keepalive_count=tcp_keepalive_count,
                       text_values=text_values,
-                      unload_overwrite=unload_overwrite)
+                      unload_overwrite=unload_overwrite,
+                      unload_timestamp=unload_timestamp)
 
 
 # #258: the result of session_state().

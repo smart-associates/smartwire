@@ -225,16 +225,36 @@ def test_final_symlink_unload_refused(tmp):
           "followed")
 
 
+def _fifo_reader(path, got):
+    """Attach the reader BEFORE the unload (#656: no reader is refused):
+    a non-blocking open for read returns at once; the thread then reads to
+    EOF in blocking mode."""
+    import threading
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    os.set_blocking(fd, True)
+    # A FIFO read returns EOF while no writer is open: hold one until the
+    # caller calls t.done() after the unload.
+    hold = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+
+    def read():
+        with os.fdopen(fd, "rb") as f:
+            got.append(f.read())
+    t = threading.Thread(target=read)
+    t.done = lambda: os.close(hold)
+    t.start()
+    return t
+
+
 def test_fifo_unload_inside_root(tmp):
     import threading
     root = os.path.join(tmp, "root")
     fifo = os.path.join(root, "pipe")
     os.mkfifo(fifo)
     got = []
-    t = threading.Thread(target=lambda: got.append(open(fifo, "rb").read()))
-    t.start()
+    t = _fifo_reader(fifo, got)   # #656: the reader must be attached first
     conn, _, _ = _conn(_u_frame(fifo, b"PAYLOAD") + READY, root)
     assert _run(conn) is None
+    t.done()
     t.join(10)
     assert got == [b"PAYLOAD"], got
     print("ok   'u' to a FIFO inside root: still works")

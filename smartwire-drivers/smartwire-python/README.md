@@ -233,7 +233,12 @@ client file, so without `local_data_dir` it can name any file of your user.
 The driver creates the file with `O_CREAT|O_EXCL`. When the file or a link
 of that name exists, the file stays as it was and `execute()` raises
 `ClientFileError` with the path. Remove the file first, or connect with
-`unload_overwrite=True` to replace it. A FIFO is always written.
+`unload_overwrite=True` to replace it. Or connect with
+`unload_timestamp=True`: the driver then writes the data to
+`NAME.YYYYMMDD-HHMMSS` (local time), or `NAME.YYYYMMDD-HHMMSS.2` and so on
+when that name is taken too, and the WARNING and the cursor notice name the
+new file. `unload_overwrite=True` wins over `unload_timestamp=True`. A FIFO
+is always written.
 
 A load log, bad-row or statistics file (`.nzlog`, `.nzbad`, `.nzstats`)
 never replaces or extends a file that exists. The driver writes the new
