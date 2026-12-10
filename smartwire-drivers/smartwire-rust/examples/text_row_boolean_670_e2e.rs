@@ -2,7 +2,7 @@
 //! table path does. Creates SW670_RS and drops it.
 //!
 //!   SMARTWIRE_TEST_HOSTS="a,b" SMARTWIRE_TEST_USER=.. SMARTWIRE_TEST_PASSWORD=.. \
-//!   SMARTWIRE_TEST_DB=SWTEST cargo run --example text_row_boolean_670_e2e
+//!   SMARTWIRE_TEST_DB=<test-db> cargo run --example text_row_boolean_670_e2e
 use smartwire_rs::{ConnectOpts, Connection};
 
 fn main() {
