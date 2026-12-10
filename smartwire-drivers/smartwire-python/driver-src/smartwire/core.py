@@ -2180,6 +2180,38 @@ def _add_notice(cursor, notice):
 _LOG_NAME_TRIES = 1000
 
 
+def _open_overwrite_fd(target):
+    """#656 review: the open of unload_overwrite=True without
+    local_data_dir. O_WRONLY|O_CREAT|O_NONBLOCK|O_NOFOLLOW, no O_TRUNC; the
+    decision is on the fstat of the handle: a regular file is truncated, a
+    FIFO is written, any other type (a device) is refused. O_NONBLOCK makes
+    a FIFO with no reader fail at once (ENXIO); it is cleared after."""
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_CLOEXEC", 0)
+                     | getattr(os, "O_BINARY", 0), 0o666)
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            raise OSError(errno.ENXIO, "the FIFO has no reader; start the "
+                          "reader before the unload", target)
+        raise
+    try:
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISREG(mode):
+            os.ftruncate(fd, 0)
+        elif not stat.S_ISFIFO(mode):
+            raise OSError(errno.EINVAL, "it is neither a regular file nor "
+                          "a FIFO; the driver does not write to it", target)
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _open_fifo_fd(target):
     """#656 review: open an existing FIFO for write with no create, no
     truncate, no link follow and O_NONBLOCK. A FIFO with no reader raises
@@ -5846,16 +5878,10 @@ class Connection():
                              getattr(os, "O_BINARY", 0), 0o666)
                 return os.fdopen(fd, mode)
             if target != os.devnull and "+" in mode:
-                # #656: unload_overwrite=True replaces a regular file, but
-                # never follows a link at the final component.
-                fd = os.open(target, os.O_CREAT | os.O_RDWR |
-                             getattr(os, "O_NOFOLLOW", 0) |
-                             getattr(os, "O_CLOEXEC", 0) |
-                             getattr(os, "O_BINARY", 0), 0o666)
-                fh = os.fdopen(fd, mode)
-                if stat.S_ISREG(os.fstat(fd).st_mode):
-                    fh.truncate(0)
-                return fh
+                # #656: unload_overwrite=True replaces a regular file or
+                # writes a FIFO, nothing else (review: a device such as a
+                # disk or a tty must never get the rows).
+                return os.fdopen(_open_overwrite_fd(target), "wb")
             return open(target, mode)
         try:
             fh = self._open_contained(target, True, mode,

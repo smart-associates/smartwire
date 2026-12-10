@@ -322,6 +322,49 @@ def test_timestamp_option_writes_a_new_name():
     print("ok   unload_timestamp: NAME.YYYYMMDD-HHMMSS, then .2; overwrite wins")
 
 
+def test_overwrite_refuses_a_device_and_a_late_fifo():
+    # #656 review: unload_overwrite=True must not write the rows to a
+    # device (here /dev/null, a character device), and a FIFO with no
+    # reader that the stat probe did not see must not hang.
+    import stat as st
+    from unittest import mock
+    # os.devnull is the discard target of the driver itself; use another
+    # name of the same device.
+    dev = "/dev/./null"
+    c = _connection(FakeNps(dev))
+    c._unload_overwrite = True
+    try:
+        c.cursor().execute(UNLOAD_SQL)
+    except core.Error as exc:
+        assert "neither a regular file nor a FIFO" in str(exc), exc
+    else:
+        raise AssertionError("unload_overwrite wrote to a device")
+    assert _select(c, 42) == [[42]], "the connection is out of step"
+    base = os.path.realpath(tempfile.mkdtemp())
+    fifo = os.path.join(base, "p")
+    os.mkfifo(fifo)
+    real_stat = os.stat
+
+    def fake(path, *a, **k):
+        r = real_stat(path, *a, **k)
+        if path == fifo:   # the probe sees a regular file (a race)
+            return os.stat_result((st.S_IFREG | 0o600,) + tuple(r)[1:])
+        return r
+    c = _connection(FakeNps(fifo))
+    c._unload_overwrite = True
+    with mock.patch.object(core.os, "stat", fake):
+        try:
+            c.cursor().execute(UNLOAD_SQL)
+        except core.Error as exc:
+            assert "no reader" in str(exc), exc
+        else:
+            raise AssertionError("a FIFO with no reader passed")
+    assert _select(c, 43) == [[43]], "the connection is out of step"
+    os.remove(fifo)
+    os.rmdir(base)
+    print("ok   unload_overwrite: device refused; late FIFO with no reader refused")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]
