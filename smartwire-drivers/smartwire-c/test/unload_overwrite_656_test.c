@@ -84,8 +84,8 @@ int main(void)
         expect_file(fresh, "NEW\n", what);
         unlink(fresh);
     }
-    /* Log files: server-named too. Exclusive create, never follow a link,
-     * skip with a notice, the load stays a success. Both modes. */
+    /* Log files: server-named too. Exclusive create, never follow a link; an
+     * existing name gives a fresh name (.2) and a notice. Both modes. */
     for (int with_root = 1; with_root >= 0; with_root--) {
         char log[PATH_MAX + 64], out[PATH_MAX + 64], got[64] = "";
         snprintf(out, sizeof out, "%s/victim%d.txt", ROOT, with_root);
@@ -109,14 +109,20 @@ int main(void)
             o = fopen(link ? out : log, "rb");
             size_t n = fread(got, 1, sizeof got - 1, o); got[n] = 0; fclose(o);
             const char *want = link ? "KEEP" : "OLDLOG";
-            if (r != 0 || C.ext_refused || strcmp(got, want) || C.nnotices != 1) {
-                fprintf(stderr, "FAIL #656 log root=%d link=%d: [%s] r=%d\n", with_root, link, got, r);
+            char fresh2[PATH_MAX + 80], got2[64] = "";
+            snprintf(fresh2, sizeof fresh2, "%s.2", log);
+            o = fopen(fresh2, "rb");
+            if (o) { n = fread(got2, 1, sizeof got2 - 1, o); got2[n] = 0; fclose(o); }
+            if (r != 0 || C.ext_refused || strcmp(got, want) || strcmp(got2, "EVIL")
+                || C.nnotices != 1 || !strstr(C.notices[C.notice_start], fresh2)) {
+                fprintf(stderr, "FAIL #656 log root=%d link=%d: [%s] [%s] r=%d\n",
+                        with_root, link, got, got2, r);
                 return 1;
             }
-            printf("ok #656 log root=%d %s: not written, skipped with a notice\n",
-                   with_root, link ? "symlink" : "existing file");
+            printf("ok #656 log root=%d %s: kept; the log went to %s.2, a notice names it\n",
+                   with_root, link ? "symlink" : "existing file", strrchr(log, '/') + 1);
             close(g_fd); close(C.fd);
-            unlink(log);
+            unlink(log); unlink(fresh2);
         }
         unlink(out);
     }

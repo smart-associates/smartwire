@@ -133,6 +133,7 @@ struct smartwire_conn {
     /* (#656) 0 = an unload refuses a file that exists already (the default);
      * 1 = an unload replaces it. Set by smartwire_set_unload_overwrite(). */
     int unload_overwrite;
+    int ext_exists;    /* (#656) set when the last write open met an existing name */
     /* A containment refusal cannot abandon the statement where it happens: the
      * external-table data channel is mid-conversation, and returning early
      * leaves the connection one message out of phase for every later statement
@@ -1658,6 +1659,7 @@ static int ext_open_beneath(const char *root, const char *path, int flags, int *
 static void ext_refuse_existing(smartwire_conn *c, const char *path, int *violation)
 {
     *violation = 1;
+    c->ext_exists = 1;
     nz_set_err(c, "external-table write refused: the file \"%s\" exists already. The driver "
                "does not replace a file unless you set the unload_overwrite option "
                "(smartwire_set_unload_overwrite(conn, 1)) (#656).", path);
@@ -2035,6 +2037,46 @@ static int ext_load_file(smartwire_conn *c)
     return raw_write(c, done, 4);
 }
 
+/* (#656, owner decision) Open a server-named log file (.nzlog, .nzbad,
+ * .nzstats). The open is exclusive and never follows a symlink. When the name
+ * exists, the log goes to the first free name path.2, path.3, ...: never
+ * append, never replace, never discard. used gets the name written. Returns
+ * NULL when no name could be opened (*violation / errno as usual). */
+static FILE *ext_open_log(smartwire_conn *c, const char *path, int *violation,
+                          char *used, size_t usedlen)
+{
+    char cand[1100];
+    for (int n = 1; n <= 1000; n++) {
+        if (n == 1) snprintf(cand, sizeof cand, "%s", path);
+        else if (snprintf(cand, sizeof cand, "%s.%d", path, n) >= (int)sizeof cand) {
+            errno = ENAMETOOLONG; return NULL;
+        }
+        c->ext_exists = 0;
+        *violation = 0;
+        FILE *f = NULL;
+        if (c->local_data_dir) {
+            f = ext_open_checked2(c, cand, 0, 0, violation);
+        } else {
+            int fd = ext_open_unload_target(c, AT_FDCWD, cand, cand, 0, 1, violation);
+            if (fd >= 0 && !(f = fdopen(fd, "wb"))) { int e = errno; close(fd); errno = e; }
+        }
+        if (f) { snprintf(used, usedlen, "%s", cand); return f; }
+        if (!c->ext_exists) return NULL;            /* another failure: stop */
+    }
+    return NULL;
+}
+
+/* (#656) Tell the user that the log went to a new name. */
+static void ext_log_renamed(smartwire_conn *c, const char *asked, const char *used)
+{
+    if (strcmp(asked, used) == 0) return;
+    char msg[2400];
+    snprintf(msg, sizeof msg, "load log file \"%s\" exists already; the driver wrote "
+             "the log to \"%s\" (#656)", asked, used);
+    notice_add(c, msg);
+    fprintf(stderr, "smartwire: WARNING - %s\n", msg);
+}
+
 static int ext_receive_log(smartwire_conn *c)
 {
     int32_t dl;
@@ -2075,9 +2117,11 @@ static int ext_receive_log(smartwire_conn *c)
             snprintf(why, sizeof why, "the log file path is too long");
         else {
             int violation = 0;
-            /* #656: a log file is server-named too: create it exclusively. With
-             * local_data_dir set the open never follows a link. */
-            f = ext_open_checked2(c, path, 0, 0, &violation);
+            /* #656: a log file is server-named too: exclusive, no link,
+             * a fresh name when it exists. */
+            char used[1100];
+            f = ext_open_log(c, path, &violation, used, sizeof used);
+            if (f) ext_log_renamed(c, path, used);
             if (!f) snprintf(why, sizeof why, "%s",
                              violation ? c->err : strerror(errno));
         }
@@ -2094,13 +2138,14 @@ static int ext_receive_log(smartwire_conn *c)
         free(dir); free(name.p);
         /* #656: the server names this path. Create the log file exclusively
          * and never follow a symlink, so a log cannot replace or redirect into
-         * a client file. When it exists, skip it with a warning: a log is not
-         * data, and the load result stays a success (the #516 rule). */
+         * a client file. When the name exists, write to a fresh name. A log
+         * that still cannot be written is skipped with a warning: the load
+         * result stays a success (the #516 rule). */
         int violation = 0;
-        char keep[sizeof c->err];
+        char keep[sizeof c->err], used[1100];
         memcpy(keep, c->err, sizeof keep);
-        int fd = ext_open_unload_target(c, AT_FDCWD, path, path, 0, 1, &violation);
-        if (fd >= 0 && !(f = fdopen(fd, "wb"))) close(fd);
+        f = ext_open_log(c, path, &violation, used, sizeof used);
+        if (f) ext_log_renamed(c, path, used);
         if (!f) {
             char msg[768];
             snprintf(msg, sizeof msg, "load log file skipped: %s",
