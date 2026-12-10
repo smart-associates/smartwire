@@ -522,6 +522,8 @@ jobs:
       - run: ruby smartwire-ruby/test/commit_ignored_282_test.rb
       - run: ruby smartwire-ruby/test/handshake_exttab_271_test.rb
       - run: ruby smartwire-ruby/test/connect_238_test.rb
+      # (#786) auth code 2 or 7 without Kerberos: the text names the user name too
+      - run: ruby smartwire-ruby/test/auth_code2_786_test.rb
       - run: ruby smartwire-ruby/test/exttab_name_cap_115_test.rb
       - run: ruby smartwire-ruby/test/placeholder_scan_80_test.rb
       - run: ruby smartwire-ruby/test/gssapi_candidates_114_test.rb
