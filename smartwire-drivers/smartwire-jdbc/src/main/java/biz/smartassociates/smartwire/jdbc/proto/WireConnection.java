@@ -2443,6 +2443,11 @@ public final class WireConnection {
             extCheckOpened(p,key,false);
             // #656 review: OUT_FIFO writes only to a FIFO; every other mode
             // only to a regular file (a FIFO must never be truncated).
+            // #859: this check is by PATH, because Java has no fstat on a channel.
+            // The path can change between the open and this call. extCheckOpened
+            // above narrows the window: it compares the file key of the name
+            // with the key that was read before the open (no link followed).
+            // A swap in the remaining window is a limit of this driver.
             boolean regular=java.nio.file.Files.isRegularFile(p,java.nio.file.LinkOption.NOFOLLOW_LINKS);
             if(mode==OUT_FIFO ? regular : !regular)
                 throw new ExtRefusedException("external-table path refused: the opened file '"+p+"' is "

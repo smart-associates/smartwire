@@ -332,6 +332,10 @@ driver never replaces or follows an existing file:
   does not create or truncate a file.
   The reader must be attached: after 5 seconds with no reader, the unload
   fails with an error that names the FIFO, and the session stays usable.
+  Java has no non-blocking open for a FIFO. After a refusal at the time limit,
+  the driver opens and closes the FIFO once to release its helper thread. A
+  reader that attaches at that moment can see an empty stream (no data, then
+  the end of the file). Start the reader before the unload.
 - When an unload fails and the driver created the file in that statement
   (the default and the `unloadTimestamp` names), the driver removes the partial
   file, so the same unload can run again. It removes a file only when the name
