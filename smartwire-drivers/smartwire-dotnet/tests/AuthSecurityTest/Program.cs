@@ -40,6 +40,7 @@ Split290.Run();
 Fix466.Run();
 Fix656.Run();
 Fix859.Run();
+Fix859Block.Run();
 User786.Run();
 Decimal675.Run();
 Float677.Run();

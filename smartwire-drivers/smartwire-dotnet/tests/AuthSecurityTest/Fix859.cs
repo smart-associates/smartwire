@@ -59,3 +59,65 @@ internal static class Fix859
         }
     }
 }
+
+// #859 review B1/S1: after the portable open the descriptor must be in
+// blocking mode, so a FIFO write larger than the pipe buffer waits for a
+// slow reader and does not fail with EAGAIN.
+internal static class Fix859Block
+{
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
+    private static extern int Fcntl(int fd, int cmd, int arg);   // F_GETFL only: no variadic argument
+    // fcntl(F_SETFL) is variadic; on Apple arm64 a P/Invoke passes garbage.
+    [System.Runtime.InteropServices.DllImport("libSystem.Native", EntryPoint = "SystemNative_FcntlSetIsNonBlocking")]
+    private static extern int SetNonBlocking(IntPtr fd, int isNonBlocking);
+
+    public static void Run()
+    {
+        if (OperatingSystem.IsWindows()) { Console.WriteLine("Fix859Block: skipped on Windows"); return; }
+        bool mac = OperatingSystem.IsMacOS();
+        int nb = mac ? 0x4 : 0x800;
+        T.Check(WireProtocol.PlatformNonBlock == nb, $"#859 B1: O_NONBLOCK value for this platform is 0x{WireProtocol.PlatformNonBlock:x}, want 0x{nb:x}");
+        string dir = Path.Combine(Path.GetTempPath(), $"sw859b_{Environment.ProcessId}");
+        Directory.CreateDirectory(dir);
+        WireProtocol.ForcePortableOpen = !mac;
+        try
+        {
+            // S1: a regular file through the portable open: blocking, S_IFREG.
+            string f = Path.Combine(dir, "reg.dat");
+            using (var fs = WireProtocol.PortableOpenWrite(f, true, out string? why))
+            {
+                T.Check(fs is not null, $"#859 B1: portable open of a new file: {why}");
+                if (fs is not null)
+                {
+                    int fl = Fcntl((int)fs.SafeFileHandle.DangerousGetHandle(), 3, 0);
+                    T.Check(fl >= 0 && (fl & nb) == 0, $"#859 B1: F_GETFL after the open has no O_NONBLOCK: 0x{fl:x}");
+                }
+            }
+            T.Check(File.Exists(f) && new FileInfo(f).LinkTarget is null, "#859 S1: the opened file is a regular file");
+            // The create mode is 0666 less the umask: never an execute bit, and
+            // the owner can read and write (a garbage mode argument fails this).
+            var um = File.GetUnixFileMode(f);
+            T.Check((um & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) == 0
+                    && (um & (UnixFileMode.UserRead | UnixFileMode.UserWrite)) == (UnixFileMode.UserRead | UnixFileMode.UserWrite)
+                    && (um & (UnixFileMode.SetUser | UnixFileMode.SetGroup | UnixFileMode.StickyBit)) == 0,
+                $"#859 S1: the created file has mode 0666 less the umask: {um}");
+            // B1: a FIFO unload of 256 KiB with a reader that starts 1 s late.
+            string fifo = Path.Combine(dir, "big");
+            Process.Start("mkfifo", fifo)!.WaitForExit();
+            string data = new string('x', 256 * 1024 - 1) + "\n";
+            using var reader = Fix656.OpenFifoReader(fifo);
+            int rfd = (int)reader.SafeFileHandle.DangerousGetHandle();
+            SetNonBlocking((IntPtr)rfd, 0);   // the reader blocks
+            var got = Task.Run(() => { Thread.Sleep(1000); using var ms = new MemoryStream(); reader.CopyTo(ms); return ms.Length; });
+            var (m, _) = Contain51.QMode(Contain51.Unload(fifo, data), null, true);
+            bool done = got.Wait(20000);
+            T.Check(m == "OK" && done && got.Result == data.Length,
+                $"#859 B1: 256 KiB FIFO unload with a slow reader is complete: {m}, read {(done ? got.Result : -1)} of {data.Length}");
+        }
+        finally
+        {
+            WireProtocol.ForcePortableOpen = false;
+            Directory.Delete(dir, true);
+        }
+    }
+}

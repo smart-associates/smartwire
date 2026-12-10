@@ -362,6 +362,16 @@ CLR type that `GetFieldType` gives:
   `NAME.YYYYMMDD-HHMMSS` (local time, then `.2`, `.3`) with a WARNING;
   `UnloadOverwrite` wins when both are set.
 
+### Release notes: behaviour changes in #859
+
+- macOS and Windows: an unload file opens with no link follow
+  (O_NOFOLLOW on macOS; FILE_FLAG_OPEN_REPARSE_POINT on Windows). A link
+  or junction at the name is refused, also with `UnloadOverwrite=true`.
+  A device is refused. A FIFO with no reader is refused at once.
+- macOS: an existing FIFO is refused as an existing file under the
+  default unload. Set `UnloadOverwrite=true` to write to a FIFO on macOS.
+  Linux keeps the #656 rule: an existing FIFO receives the rows.
+
 ### Release notes: behaviour changes in #518
 
 - With `LocalDataDir` set, the server's load log (`.nzlog`, `.nzbad`)

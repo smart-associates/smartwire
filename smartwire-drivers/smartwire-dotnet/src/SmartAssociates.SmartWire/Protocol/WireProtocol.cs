@@ -2068,12 +2068,36 @@ public sealed class WireProtocol : IDisposable
     /// instead of a wait without end.</summary>
     private const int O_NONBLOCK = 0x800, ENXIO = 6;
 
+    /// <summary>#859 review: open(2) is variadic. On Apple arm64 the mode
+    /// argument goes on the stack, not in a register. Six dummy register
+    /// arguments fill x2-x7, so the mode lands in the first stack slot.</summary>
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int MacArm64Open(string path, int flags, long r2, long r3, long r4, long r5, long r6, long r7, long mode);
+
+    [System.Runtime.InteropServices.DllImport("libSystem.Native", EntryPoint = "SystemNative_FcntlSetIsNonBlocking", SetLastError = true)]
+    private static extern int SysNativeSetNonBlocking(IntPtr fd, int isNonBlocking);
+
+    /// <summary>#859 review: O_NONBLOCK of the platform. macOS uses 0x4, not
+    /// the Linux 0x800. A wrong value leaves the descriptor non-blocking, and a
+    /// FIFO write larger than the pipe buffer then fails with EAGAIN.</summary>
+    internal static int PlatformNonBlock => OperatingSystem.IsMacOS() ? 0x4 : O_NONBLOCK;
+
     /// <summary>#656 review: put a descriptor back in blocking mode after the
     /// non-blocking open, so the writes to a FIFO wait for the reader.</summary>
     private static void ClearNonBlock(int fd)
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            // #859 review: fcntl is variadic. On Apple arm64 a variadic
+            // argument goes on the stack, so a P/Invoke fcntl(int, int, int)
+            // passes garbage as the F_SETFL flags. The .NET runtime's own
+            // native shim sets the flag with a fixed signature.
+            if (SysNativeSetNonBlocking((IntPtr)fd, 0) != 0)
+                throw new IOException($"cannot clear O_NONBLOCK: errno {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()}");
+            return;
+        }
         int fl = SysFcntl(fd, 3 /* F_GETFL */, 0);
-        if (fl < 0 || SysFcntl(fd, 4 /* F_SETFL */, fl & ~O_NONBLOCK) < 0)
+        if (fl < 0 || SysFcntl(fd, 4 /* F_SETFL */, fl & ~PlatformNonBlock) < 0)
             throw new IOException($"cannot clear O_NONBLOCK: errno {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()}");
     }
 
@@ -2092,6 +2116,45 @@ public sealed class WireProtocol : IDisposable
     private static extern int MacFstat64(int fd, byte[] buf);
     [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint GetFileType(Microsoft.Win32.SafeHandles.SafeFileHandle h);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle WinCreateFile(string name, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle h, int cls,
+        byte[] info, uint size);
+
+    /// <summary>#859 review (Windows): open with FILE_FLAG_OPEN_REPARSE_POINT,
+    /// so a symlink or junction made after the IsLink check is opened itself,
+    /// not followed. A handle with the reparse attribute is then refused.</summary>
+    private static FileStream? WindowsOpenWrite(string path, bool exclusive, out string? refused)
+    {
+        refused = null;
+        const uint GENERIC_WRITE = 0x40000000, FILE_SHARE_READ = 0x1, CREATE_NEW = 1, OPEN_ALWAYS = 4;
+        const uint FILE_ATTRIBUTE_NORMAL = 0x80, FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        var h = WinCreateFile(path, GENERIC_WRITE, FILE_SHARE_READ, IntPtr.Zero,
+            exclusive ? CREATE_NEW : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        if (h.IsInvalid)
+        {
+            int err = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+            h.Dispose();
+            if (err is 80 or 183 && exclusive) { refused = ExistsRefusal(path); return null; }  // FILE_EXISTS, ALREADY_EXISTS
+            if (err == 5) throw new UnauthorizedAccessException($"Access to the path '{path}' is denied.");
+            throw new IOException($"cannot open '{path}': Windows error {err}");
+        }
+        // FILE_ATTRIBUTE_TAG_INFO: FileAttributes u32, ReparseTag u32 (class 9).
+        var info = new byte[8];
+        bool ok = GetFileInformationByHandleEx(h, 9, info, 8);
+        uint attrs = BitConverter.ToUInt32(info, 0);
+        if (!ok || (attrs & 0x400 /* REPARSE_POINT */) != 0 || GetFileType(h) != 1 /* FILE_TYPE_DISK */)
+        {
+            h.Dispose();
+            refused = !ok ? $"cannot check the opened file \"{path}\" (GH #859)"
+                    : (attrs & 0x400) != 0 ? $"\"{path}\" is a symbolic link or junction; the driver does not follow a link for a write (GH #859)"
+                    : $"\"{path}\" is not a regular file or a FIFO (GH #859)";
+            return null;
+        }
+        return new FileStream(h, FileAccess.Write);
+    }
 
     /// <summary>
     /// #859: the write open off Linux. It replaces a FileStream open by name
@@ -2102,26 +2165,20 @@ public sealed class WireProtocol : IDisposable
     /// O_NONBLOCK, so a link is refused in the kernel and a FIFO with no
     /// reader fails at once with ENXIO. No thread waits. Then fstat on the
     /// OPENED descriptor must give a regular file or a FIFO.
-    /// Windows: no FIFO at a file path, so the open does not block; the
-    /// opened handle must be a disk file (GetFileType), not a device.
+    /// Windows: no FIFO at a file path, so the open does not block. CreateFileW
+    /// with FILE_FLAG_OPEN_REPARSE_POINT does not follow a link; the opened
+    /// handle must have no reparse attribute and be a disk file.
+    /// macOS has no Linux-style FIFO check by name (IsFifo), so an existing
+    /// FIFO under the default (exclusive) unload is refused as an existing
+    /// file; with UnloadOverwrite=true a FIFO with a reader still works.
     /// Other platforms: refused, because the driver cannot check them.
     /// The caller truncates only after this check.
     /// </summary>
-    private static FileStream? PortableOpenWrite(string path, bool exclusive, out string? refused)
+    internal static FileStream? PortableOpenWrite(string path, bool exclusive, out string? refused)
     {
         refused = null;
         ExtTestBeforeOpen?.Invoke(path);
-        if (OperatingSystem.IsWindows())
-        {
-            var w = new FileStream(path, exclusive ? FileMode.CreateNew : FileMode.OpenOrCreate, FileAccess.Write);
-            if (GetFileType(w.SafeFileHandle) != 1 /* FILE_TYPE_DISK */)
-            {
-                w.Dispose();
-                refused = $"\"{path}\" is not a regular file or a FIFO (GH #859)";
-                return null;
-            }
-            return w;
-        }
+        if (OperatingSystem.IsWindows()) return WindowsOpenWrite(path, exclusive, out refused);
         bool mac = OperatingSystem.IsMacOS(), linux = OperatingSystem.IsLinux();
         if (!mac && !linux)
             throw new SmartWireException(
@@ -2132,7 +2189,10 @@ public sealed class WireProtocol : IDisposable
         int flags = mac ? 0x1 | 0x4 | 0x100 | 0x200 | 0x1000000 | (exclusive ? 0x800 : 0)
                         : LinuxFlags(true, exclusive);
         int eloop = mac ? 62 : ELOOP;
-        int fd = SysOpen(path, flags, Convert.ToInt32("666", 8));
+        int fd = mac && System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
+                        == System.Runtime.InteropServices.Architecture.Arm64
+            ? MacArm64Open(path, flags, 0, 0, 0, 0, 0, 0, Convert.ToInt64("666", 8))
+            : SysOpen(path, flags, Convert.ToInt32("666", 8));
         if (fd < 0)
         {
             int errno = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
