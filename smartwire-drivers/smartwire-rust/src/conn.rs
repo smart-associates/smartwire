@@ -3790,14 +3790,46 @@ mod tests {
         let cpath = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
         extern "C" { fn mkfifo(p: *const std::os::raw::c_char, m: u32) -> i32; }
         if unsafe { mkfifo(cpath.as_ptr(), 0o600) } != 0 { return; }
-        let f2 = fifo.clone();
-        let reader = std::thread::spawn(move || std::fs::read(&f2).unwrap());
+        // The reader opens first: an open with no reader is refused (#656).
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut reader = std::fs::OpenOptions::new().read(true)
+            .custom_flags(0o4000 /* O_NONBLOCK, Linux */).open(&fifo).unwrap();
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut c = fake_conn(client);
         unload_once(&mut c, &mut server, &fifo.to_string_lossy(), b"ROW\n");
         assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
-        drop(c);
-        assert_eq!(reader.join().unwrap(), b"ROW\n");
+        let mut buf = [0u8; 4];
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ROW\n");
+    }
+
+    /// (#656 review) A FIFO with no reader is refused at once, never a wait
+    /// without end, for each mode: no root, root, and the overwrite option.
+    #[test]
+    fn unload_fifo_no_reader_656() {
+        let t = Tree::new("656nr");
+        let fifo = t.root.join("pipe");
+        let cpath = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        extern "C" { fn mkfifo(p: *const std::os::raw::c_char, m: u32) -> i32; }
+        if unsafe { mkfifo(cpath.as_ptr(), 0o600) } != 0 { return; }
+        for (root, overwrite) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let fifo2 = fifo.clone();
+            let root_dir = t.root.to_string_lossy().into_owned();
+            std::thread::spawn(move || {
+                let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+                let mut c = fake_conn(client);
+                if root { c.local_data_dir = Some(root_dir); }
+                c.unload_overwrite = overwrite;
+                unload_input(&mut server, &fifo2.to_string_lossy());
+                let _ = c.ext_unload_init();
+                let _ = tx.send(c.ext_refused.clone());
+            });
+            let why = rx.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("root={root} overwrite={overwrite}: the open hung"));
+            assert!(why.as_deref().unwrap_or("").contains("no reader"),
+                    "root={root} overwrite={overwrite}: {why:?}");
+        }
     }
 
     #[test]
