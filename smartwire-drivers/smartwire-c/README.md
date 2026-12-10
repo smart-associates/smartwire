@@ -44,6 +44,173 @@ smartwire_result_free(r);
 smartwire_close(c);
 ```
 
+## API reference
+
+All declarations are in `include/smartwire.h`. Every call blocks. One thread uses one handle at a time, with two exceptions: `smartwire_cancel()` may run from another thread. The sections below link to the topic sections of this README instead of repeating them.
+
+Result values are UTF-8 C strings. A `NULL` pointer is SQL NULL.
+
+### Types and constants
+
+| Name | Kind | Meaning |
+|---|---|---|
+| `SMARTWIRE_VERSION` | macro | Version the caller compiled against, for example `"0.2.9"`. |
+| `smartwire_conn` | opaque struct | An open connection. One statement in flight at a time. |
+| `smartwire_result` | opaque struct | A fully fetched result set. Free it with `smartwire_result_free()`. |
+| `smartwire_stream` | opaque struct | A row-by-row reader. See [Large results: streams](#large-results-streams-816). |
+| `smartwire_notice_fn` | typedef | `void (*)(void *arg, const char *message)`. |
+| `SMARTWIRE_REQUIRE_FORWARD_SECRECY` | flag `0x1u` | Connect flag. Refuse a TLS session without forward secrecy. |
+| `SMARTWIRE_TX_IDLE` / `SMARTWIRE_TX_ACTIVE` / `SMARTWIRE_TX_FAILED` | `0` / `1` / `2` | Values of `smartwire_transaction_status()`. |
+
+### Connect and close
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `smartwire_conn *smartwire_connect(const char *host, int port, const char *database, const char *user, const char *password, int security_level, char *errbuf, size_t errlen)` | handle, or `NULL` | Open a connection with a password. On failure the reason is in `errbuf`. |
+| `smartwire_conn *smartwire_connect_kerberos(const char *host, int port, const char *database, const char *user, int security_level, char *errbuf, size_t errlen)` | handle, or `NULL` | Open a connection with the Kerberos ticket cache (`KRB5CCNAME`). `host` must be the fully qualified name in the appliance keytab. The GSSAPI library loads at run time on the first call. |
+| `smartwire_conn *smartwire_connect_opts(const smartwire_opts *opts, char *errbuf, size_t errlen)` | handle, or `NULL` | Open a connection from an options struct. Reads the 0.2.8 fields only. Keepalive uses the defaults. |
+| `smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *opts, unsigned int flags, char *errbuf, size_t errlen)` | handle, or `NULL` | As `smartwire_connect_opts()`, plus connect flags. An unknown flag bit fails the connect. |
+| `smartwire_conn *smartwire_connect_opts2(const smartwire_opts *opts, size_t opts_size, unsigned int flags, char *errbuf, size_t errlen)` | handle, or `NULL` | As above, and reads the keepalive fields when `opts_size` covers them. Pass `sizeof(smartwire_opts)`. |
+| `void smartwire_close(smartwire_conn *c)` | none | Close and free the handle. Safe on `NULL`. A second call on the same handle is undefined. |
+| `const char *smartwire_libversion(void)` | static string | Version compiled into the library file, not the header. |
+
+`security_level` values: `0` prefer unsecured (default), `1` only unsecured, `2` prefer TLS, `3` only TLS.
+
+`errbuf` receives a human-readable reason on failure. The caller owns `errbuf`.
+
+### smartwire_opts fields
+
+Zero the struct with `memset(&o, 0, sizeof o)` and set only what you need. Every `0` or `NULL` is the default.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `host` | `const char *` | none, required | Appliance host. A fully qualified name when `kerberos` is 1. |
+| `port` | `int` | none, required | 1 to 65535. `0` or a value above 65535 is refused. |
+| `database` | `const char *` | none | Database name. |
+| `user` | `const char *` | none | User name. |
+| `password` | `const char *` | none | Password. Ignored when `kerberos` is 1. |
+| `security_level` | `int` | `0` | 0 to 3, see above. |
+| `kerberos` | `int` | `0` | `1` uses Kerberos instead of a password. |
+| `ssl_verify` | `const char *` | `NULL` (same as `"none"`) | `"none"` encrypts and does not verify. `"ca"` validates the chain against `ssl_root_cert`, or the system store when it is unset. `"full"` adds a host name check. `"ca"` and `"full"` require TLS at every `security_level`. |
+| `ssl_root_cert` | `const char *` | `NULL` | PEM file with the appliance certificate or its CA. Setting it implies `ssl_verify = "ca"`. |
+| `local_data_dir` | `const char *` | `NULL` (no limit) | The driver refuses an external-table path outside this directory. |
+| `tcp_keepalive` | `int` | `0` (on) | `0` or `1` is on, `-1` is off. Read only by `smartwire_connect_opts2()`. |
+| `tcp_keepalive_idle` | `int` | `0` (60 s) | Idle seconds before the first probe. Allowed 1 to 32767. |
+| `tcp_keepalive_interval` | `int` | `0` (15 s) | Seconds between probes. Allowed 1 to 32767. |
+| `tcp_keepalive_count` | `int` | `0` (4) | Unanswered probes before the OS drops the link. Allowed 1 to 127. |
+
+A value out of range fails the connect. See [TCP keepalive](#tcp-keepalive-257), [TLS floor](#tls-floor-179) and [TLS forward secrecy](#tls-forward-secrecy-134).
+
+```c
+smartwire_opts o;
+memset(&o, 0, sizeof o);
+o.host = "nps.example.com"; o.port = 5480; o.database = "DEVELOPMENT";
+o.user = "admin"; o.password = "secret"; o.security_level = 3;
+o.ssl_verify = "ca"; o.ssl_root_cert = "/etc/smartwire/appliance.pem";
+char err[512];
+smartwire_conn *c = smartwire_connect_opts2(&o, sizeof o,
+        SMARTWIRE_REQUIRE_FORWARD_SECRECY, err, sizeof err);
+```
+
+### Connection settings
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms)` | none | Statement timeout in ms. `0` (default) is none. On timeout the library cancels and the connection stays usable. See [Timeout and cancel](#timeout-and-cancel-188). |
+| `void smartwire_set_drain_timeout(smartwire_conn *c, int timeout_ms)` | none | Longest wait for data while a stream closes early. Default 60000 ms. `0` or less is no limit. |
+| `int smartwire_set_unload_overwrite(smartwire_conn *c, int on)` | `0`, or `-1` for a `NULL` handle | `on = 1` lets an unload replace an existing client file. Default off: an unload fails when the file exists. |
+| `int smartwire_set_unload_timestamp(smartwire_conn *c, int on)` | `0`, or `-1` for a `NULL` handle | `on = 1` writes `NAME.YYYYMMDD-HHMMSS` when the name is taken. Default off. Overwrite wins when both are on. |
+| `void smartwire_set_notice_callback(smartwire_conn *c, smartwire_notice_fn fn, void *arg)` | none | Call `fn(arg, text)` once for each kept notice at the end of each query call. `fn = NULL` removes it. `fn` must not call back into the library with this connection. |
+
+### TLS information
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `char *smartwire_tls_peer_cert_pem(smartwire_conn *c)` | PEM text, or `NULL` without TLS | The certificate the appliance presented. The caller frees it with `smartwire_free_string()`. |
+| `void smartwire_free_string(char *s)` | none | Free a string the library returned. |
+| `const char *smartwire_tls_protocol(const smartwire_conn *c)` | `"TLSv1.2"`, `"TLSv1.3"`, or `NULL` | Static string. Do not free it. |
+| `const char *smartwire_tls_cipher(const smartwire_conn *c)` | OpenSSL cipher name, or `NULL` | Static string. Do not free it. |
+| `int smartwire_tls_forward_secret(const smartwire_conn *c)` | `1`, `0` or `-1` | `1` forward secret, `0` not, `-1` no TLS (or `c` is `NULL`). |
+
+### Run SQL
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `smartwire_result *smartwire_query(smartwire_conn *c, const char *sql)` | result, or `NULL` on error | Run SQL. DDL and DML give an empty result with 0 columns. A multi-statement text gives the result of the last statement that returns rows. The caller frees the result. |
+| `smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql, int nparams, const char *const *params)` | result, or `NULL` | Run SQL with `?` placeholders. The library quotes each value on the client. A `NULL` entry is SQL NULL. |
+| `smartwire_result *smartwire_query_multi(smartwire_conn *c, const char *sql)` | first result, or `NULL` | Run SQL and read one result per statement. |
+| `smartwire_result *smartwire_next_result(smartwire_conn *c)` | next result, or `NULL` | The next result of the last `smartwire_query_multi()`. Read to `NULL`, then check `smartwire_error()`. |
+| `long long smartwire_update_count(const smartwire_conn *c)` | row count, `-1` if none | Affected rows of the last statement. For a multi-statement text it is the total of the INSERT, UPDATE and DELETE counts. `-1` for a `NULL` handle. |
+| `int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen)` | `0`, `1` or `-1` | Cancel the running statement. Thread-safe. `0` request sent, `1` no statement runs, `-1` error (`errbuf` may be `NULL`). Do not call `smartwire_close()` while another thread is in a call on `c`. |
+
+`smartwire_query()`, `smartwire_query_params()` and `smartwire_query_multi()` return `NULL` for an empty SQL text, a `NULL` `sql`, a statement in a failed transaction (SQLSTATE `25P02`) and a statement error. Read the reason with `smartwire_error()`. After a server error the connection stays usable. After an I/O error the connection closes and the error ends with `; connection closed`. The rules for COMMIT and multi-statement text are in [Multi-statement SQL, transactions and notices](#multi-statement-sql-transactions-and-notices-153).
+
+```c
+smartwire_result *r = smartwire_query_multi(c, "SELECT 1; SELECT 2");
+for (; r; r = smartwire_next_result(c)) {
+    printf("%d rows, tag %s\n", smartwire_nrows(r), smartwire_result_tag(r));
+    smartwire_result_free(r);
+}
+if (*smartwire_error(c)) fprintf(stderr, "%s\n", smartwire_error(c));
+```
+
+### Errors
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `const char *smartwire_error(const smartwire_conn *c)` | text, never `NULL` | Last error on the connection. Empty when there is none. For a `NULL` handle: a fixed text that names the `NULL` handle. |
+| `const char *smartwire_sqlstate(const smartwire_conn *c)` | 5 characters, or `""` | SQLSTATE of the last error. NPS sends none, so the library maps the server text. `""` when no row matches. The pointer is valid until the next call on the connection. See [SQLSTATE of an error](#sqlstate-of-an-error-817). |
+
+### Transactions and notices
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `int smartwire_transaction_status(const smartwire_conn *c)` | `SMARTWIRE_TX_IDLE`, `_ACTIVE` or `_FAILED` | Transaction state, kept from command tags and errors. |
+| `int smartwire_notice_count(const smartwire_conn *c)` | count | Number of kept notices of the last query call. The library keeps the newest 100, at most 1 MiB of text. |
+| `int smartwire_notices_dropped(const smartwire_conn *c)` | count | Notices not in the list. `0` means the list is complete. |
+| `const char *smartwire_notice(const smartwire_conn *c, int i)` | text, or `NULL` | Notice `i` (0 is the oldest kept). Owned by the connection. Valid until the next query call or `smartwire_close()`. |
+
+### Result accessors
+
+The result owns every pointer it returns. The pointers stay valid until `smartwire_result_free()`. A `NULL` result or an index out of range gives `NULL` or `-1`.
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `int smartwire_ncols(const smartwire_result *r)` | count | Number of columns. |
+| `int smartwire_nrows(const smartwire_result *r)` | count | Number of rows. |
+| `const char *smartwire_col_name(const smartwire_result *r, int col)` | name, or `NULL` | Column name. |
+| `int smartwire_col_oid(const smartwire_result *r, int col)` | type OID, or `-1` | PG-style type OID (INT4 23, VARCHAR 1043, NUMERIC 1700, DATE 1082, TIMESTAMP 1114, BOOL 16). |
+| `const char *smartwire_value(const smartwire_result *r, int row, int col)` | UTF-8 text, or `NULL` | Cell value. `NULL` is SQL NULL, and also a bad index. |
+| `long long smartwire_value_len(const smartwire_result *r, int row, int col)` | byte length, or `-1` | Byte length. Use it for BINARY and VARBINARY values that hold a NUL byte. `-1` is SQL NULL or a bad index. |
+| `const char *smartwire_result_tag(const smartwire_result *r)` | tag, or `NULL` | Command tag of the statement, for example `"INSERT 0 5"`. `NULL` for comment-only SQL. |
+| `long long smartwire_result_update_count(const smartwire_result *r)` | count, or `-1` | Affected rows of the statement that gave this result. |
+| `void smartwire_result_free(smartwire_result *r)` | none | Free the result. |
+
+### Streams
+
+A stream reads rows from the socket one at a time, so memory stays flat. Details and limits are in [Large results: streams](#large-results-streams-816).
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `smartwire_stream *smartwire_stream_open(smartwire_conn *c, const char *sql)` | stream, or `NULL` | Send the SQL and read up to the row descriptor. |
+| `int smartwire_stream_next(smartwire_stream *s)` | `1`, `0` or `-1` | `1` a row is ready, `0` end, `-1` error. |
+| `const smartwire_result *smartwire_stream_result(const smartwire_stream *s)` | result | Holds the columns and the current row as row 0. The stream owns it: never free it. |
+| `int smartwire_stream_close(smartwire_stream *s)` | `0`, `1` or `-1` | Read the rest of the answer and free the stream. `0` ready again, `1` the server reported an error in the rest, `-1` the connection closed. |
+| `const char *smartwire_stream_error(const smartwire_stream *s)` | text, never `NULL` | Error of the stream. |
+
+While a stream is open, every other query call on the connection returns `NULL` with "a stream is open on this connection".
+
+```c
+smartwire_stream *s = smartwire_stream_open(c, "SELECT id, name FROM t");
+if (!s) { fprintf(stderr, "%s\n", smartwire_error(c)); return 1; }
+const smartwire_result *row = smartwire_stream_result(s);
+int rc;
+while ((rc = smartwire_stream_next(s)) == 1)
+    printf("%s\n", smartwire_value(row, 0, 0));
+if (rc < 0) fprintf(stderr, "%s\n", smartwire_stream_error(s));
+smartwire_stream_close(s);
+```
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
