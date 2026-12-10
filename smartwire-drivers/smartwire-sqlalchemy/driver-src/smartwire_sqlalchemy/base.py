@@ -546,6 +546,28 @@ class NetezzaCompiler(compiler.SQLCompiler):
             return "SUBSTRING(%s FROM %s)" % (s, start)
 
 class NetezzaDDLCompiler(compiler.DDLCompiler):
+    def _skip_index(self, action, index):
+        # NPS has no indexes (it uses zone maps), and it refuses CREATE INDEX.
+        # create_all, Column(index=True), Index() and pandas to_sql (default
+        # index=True) all emit one, so the whole table failed (#850). Compile
+        # to an empty statement. The dialect does not send it (do_execute).
+        # UNIQUE constraints are not affected: they stay in CREATE TABLE.
+        if getattr(index, "unique", False):
+            log.warning(
+                "NPS has no indexes: skipping %s of UNIQUE index %s on table %s. "
+                "Uniqueness is NOT kept by this index.",
+                action, index.name, getattr(index.table, "name", None))
+        else:
+            log.warning("NPS has no indexes: skipping %s of index %s on table %s",
+                        action, index.name, getattr(index.table, "name", None))
+        return ""
+
+    def visit_create_index(self, create, **kw):
+        return self._skip_index("CREATE INDEX", create.element)
+
+    def visit_drop_index(self, drop, **kw):
+        return self._skip_index("DROP INDEX", drop.element)
+
     def _key_columns(self, cols):
         # A list of column names, or one string "a, b". Quote each name with
         # the dialect, so a mixed-case name stays exact (#500).

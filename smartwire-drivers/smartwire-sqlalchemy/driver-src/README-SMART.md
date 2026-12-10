@@ -167,6 +167,18 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
 
+## Unreleased (December 2026) - indexes are skipped (#850)
+
+- NPS has no indexes and refuses `CREATE INDEX`. The dialect now compiles
+  `CreateIndex` and `DropIndex` to nothing, sends nothing, and logs a
+  WARNING on the `smartwire_sqlalchemy` logger. This covers `create_all`,
+  `Column(index=True)`, `Index(...)` and the pandas `to_sql` default
+  `index=True`. The table is created without the index.
+- `UNIQUE` constraints (`Column(unique=True)`, `UniqueConstraint`) are not
+  indexes. They stay in `CREATE TABLE`. A `UNIQUE` `Index(...)` is skipped
+  with a louder WARNING, because it no longer keeps uniqueness. NPS does not
+  enforce `UNIQUE` in any case.
+
 ## smart.22 (December 2026) - commit error keeps the server reason, more quoted keywords (#806, #807)
 
 - `DataFrame.to_sql` swallowed the server error of a failed statement and then
