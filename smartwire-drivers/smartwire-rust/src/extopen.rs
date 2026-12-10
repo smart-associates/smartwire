@@ -81,6 +81,7 @@ fn violation(msg: String) -> OpenFail { OpenFail::Violation(msg) }
 /// Open `path` for a load (`load` true, read) or an unload/log (append,
 /// create) under the allowed directory `root`. Call only when `local_data_dir`
 /// is set.
+#[cfg(test)]
 pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail> {
     open_checked_mode(path, load, root, false)
 }

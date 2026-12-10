@@ -2569,7 +2569,7 @@ impl Connection {
         let prev_refused = self.ext_refused.clone();
         let mut skipped: Option<String> = None;
         let opened = match self.checked_ext_path(&path) {
-            Some(log_to) => match self.open_ext_file(&log_to, false, false) {
+            Some(log_to) => match self.open_ext_file(&log_to, false, !self.unload_overwrite) {
                 Ok(f) => Some(f),
                 Err(OpenFail::Violation(why)) => { skipped = Some(why); None }
                 Err(OpenFail::Io(e)) => { skipped = Some(format!("{log_to}: {e}")); None }
@@ -3663,6 +3663,30 @@ mod tests {
         assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
         assert_eq!(std::fs::read(&target).unwrap(), b"ROW2\n");
         assert!(!ConnectOpts::default().unload_overwrite, "the default must refuse");
+    }
+
+    /// The server names the log file too: an existing log file is kept; the
+    /// log is skipped with a WARNING, and the load does not fail.
+    #[test]
+    fn log_file_refuses_existing_file_656() {
+        let t = Tree::new("656l");
+        let log = t.root.join("job.nzlog");
+        std::fs::write(&log, b"KEEP-ME\n").unwrap();
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = t.conn(client);
+        c.unload_overwrite = false;
+        let mut d = b"/tmp".to_vec(); d.push(0);
+        server.write_all(&(d.len() as i32).to_be_bytes()).unwrap();
+        server.write_all(&d).unwrap();
+        server.write_all(b"job\0").unwrap();
+        server.write_all(&1i32.to_be_bytes()).unwrap();
+        server.write_all(&4i32.to_be_bytes()).unwrap();
+        server.write_all(b"LOG!").unwrap();
+        server.write_all(&0i32.to_be_bytes()).unwrap();
+        c.ext_receive_log_file().expect("a log problem must not fail the load");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        assert!(c.notices.iter().any(|n| n.contains("unload_overwrite")), "{:?}", c.notices);
+        assert_eq!(std::fs::read(&log).unwrap(), b"KEEP-ME\n");
     }
 
     #[test]
