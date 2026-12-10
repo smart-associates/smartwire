@@ -54,6 +54,17 @@ for (d in list(root, NULL)) {
 }
 cat("ok #466 an unload with unload_overwrite replaces the file\n")
 
+# #656 review: even with unload_overwrite and no local_data_dir, a symlink is
+# refused and its target keeps its content.
+if (.Platform$OS.type == "unix") {
+  victim <- file.path(root, "ovictim656.txt"); writeLines("VICTIM", victim)
+  link <- file.path(root, "olink656.txt"); unlink(link); file.symlink(victim, link)
+  r <- unload(NULL, link, overwrite = TRUE)
+  check(!is.null(r$con$ext_refused) && grepl("symbolic link", r$con$ext_refused),
+        paste("#656 overwrite through a symlink not refused:", r$con$ext_refused))
+  check(identical(readLines(victim), "VICTIM"), "#656 overwrite changed the link target")
+}
+
 # #656: by default an existing file or a symlink is refused, and the file
 # keeps its content. A new file is created. An existing FIFO is accepted.
 for (d in list(root, NULL)) {

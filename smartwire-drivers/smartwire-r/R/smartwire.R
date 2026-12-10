@@ -1590,7 +1590,7 @@ sw_query_params <- function(con, sql, params) {
 .open_ext_write <- function(con, target, excl = FALSE) {
   if (is.null(target)) return(file(nullfile(), "ab"))
   tryCatch(if (excl) .ext_open_new(con, target)
-           else .ext_truncate(.open_ext_file(con, target, "ab"), target), error = function(e) {
+           else .ext_open_replace(con, target), error = function(e) {
     if (!grepl("^external-table path refused", conditionMessage(e))) stop(e)
     .ext_refuse(con, conditionMessage(e))
     file(nullfile(), "ab")
@@ -1637,6 +1637,37 @@ sw_query_params <- function(con, sql, params) {
   }
   stop("external-table path refused: no free name for '", target, "' after ",
        .ext_log_max_tries, " tries", call. = FALSE)
+}
+
+# (#656, coordinator rule) unload_overwrite replaces only a regular file and
+# never follows a symlink. Base R has no O_NOFOLLOW, so Sys.readlink() before
+# the open refuses a link, and after the open the name must still be no link
+# and show the same size, mtime and mode. Only then is a regular file
+# truncated; a FIFO is written as is. A link that appears between the checks
+# is refused before any byte is written.
+.ext_open_replace <- function(con, path) {
+  refuse <- function(why) stop("external-table path refused: '", path, "' ", why, call. = FALSE)
+  is_link <- function() { l <- suppressWarnings(Sys.readlink(path)); !is.na(l) && nzchar(l) }
+  if (is_link()) refuse("is a symbolic link, and the driver never follows a link for a write")
+  pre <- .ext_info(path)
+  fifo <- !is.null(pre) && .ext_is_fifo(path)
+  if (!is.null(pre) && !fifo && !.ext_is_regular(path))
+    refuse("is not a regular file or a FIFO; the driver replaces only a regular file")
+  fh <- .open_ext_file(con, path, "ab")
+  ok <- FALSE
+  on.exit(if (!ok) try(close(fh), silent = TRUE), add = TRUE)
+  post <- .ext_info(path)
+  if (is_link() || is.null(post) ||
+      (!is.null(pre) && !isTRUE(all.equal(pre, post, check.attributes = FALSE))))
+    refuse("changed between the check and the open (symbolic link or swapped file)")
+  if (!fifo) fh <- .ext_truncate(fh, path)
+  ok <- TRUE
+  fh
+}
+
+.ext_is_regular <- function(path) {
+  if (.Platform$OS.type != "unix") return(isFALSE(file.info(path)$isdir))
+  identical(suppressWarnings(system2("test", c("-f", shQuote(path)))), 0L)
 }
 
 # Base R file.info() shows no file type, so ask test(1). Windows has no FIFO
