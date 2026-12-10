@@ -379,6 +379,9 @@ class NetezzaDialect_smartwire(NetezzaDialect):
                 raise closed("connection lost: %r" % (e,)) from e
 
     def do_execute(self, cursor, statement, parameters, context=None):
+        if not statement or not str(statement).strip():
+            # Index DDL compiles to nothing (#850). Do not send it.
+            return
         try:
             cursor.execute(statement, parameters)
         except OSError as e:
@@ -391,6 +394,9 @@ class NetezzaDialect_smartwire(NetezzaDialect):
             self._forget_error(cursor)
 
     def do_execute_no_params(self, cursor, statement, context=None):
+        if not statement or not str(statement).strip():
+            # Index DDL compiles to nothing (#850). Do not send it.
+            return
         try:
             cursor.execute(statement)
         except OSError as e:
