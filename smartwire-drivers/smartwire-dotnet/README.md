@@ -31,9 +31,9 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
 Other keys: `User` (an alias of `Username`), `SslVerify` (none, ca or
 full), `SslRootCert`, `RequireForwardSecrecy`, `Kerberos`,
 `KerberosUsername`, `KerberosPassword`, `KerberosDomain`,
-`RemoteSourceRewrite`, `LocalDataDir`, `TcpKeepalive`, `TcpKeepaliveIdle`,
-`TcpKeepaliveInterval`, `TcpKeepaliveCount`, `DrainTimeout` and
-`Session.<name>`. Keys are not
+`RemoteSourceRewrite`, `LocalDataDir`, `UnloadOverwrite`, `UnloadTimestamp`, `TcpKeepalive`,
+`TcpKeepaliveIdle`, `TcpKeepaliveInterval`, `TcpKeepaliveCount`, `DrainTimeout`
+and `Session.<name>`. Keys are not
 case-sensitive. `Open()` refuses an unknown key and a bad value of
 `Port`, `SecurityLevel`, `SslVerify` or `RequireForwardSecrecy` before it
 connects (#227). The error names the key and the allowed values, so a
@@ -350,6 +350,17 @@ CLR type that `GetFieldType` gives:
 - VARBINARY and ST_GEOMETRY are `byte[]` in `GetValue`, and `GetBytes`
   works. `GetString` gives one character per byte. Before, a computed
   value gave the text `X'FF01'`, and a table value gave the raw text.
+
+### Release notes: behaviour changes in #656
+
+- An unload refuses to replace a local file that exists. The statement
+  fails with an error that names the file, and the file keeps its content.
+  A load log, bad or stats file never replaces an existing file: the
+  driver writes it to a fresh name (job.nzlog.2) and a notice names it. Set `UnloadOverwrite=true` in the connection
+  string to replace the files. An existing FIFO still receives the rows.
+  Set `UnloadTimestamp=true` to write a taken unload name to
+  `NAME.YYYYMMDD-HHMMSS` (local time, then `.2`, `.3`) with a WARNING;
+  `UnloadOverwrite` wins when both are set.
 
 ### Release notes: behaviour changes in #518
 

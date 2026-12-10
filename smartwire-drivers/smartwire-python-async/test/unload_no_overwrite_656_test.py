@@ -214,6 +214,43 @@ async def test_timestamp_option():
     print("ok   unload_timestamp: NAME.YYYYMMDD-HHMMSS, then .2; overwrite wins")
 
 
+async def test_overwrite_refuses_a_device_and_a_late_fifo():
+    # #656 review: unload_overwrite=True must not write to a device, and a
+    # FIFO with no reader that the stat probe did not see must not hang.
+    import stat as st
+    from unittest import mock
+    err, _ = await asyncio.wait_for(
+        _query(_u_frame("/dev/./null", b"ROW\n") + READY, None, True), 10)
+    assert err is not None and "neither a regular file nor a FIFO" in err, err
+    with tempfile.TemporaryDirectory() as tmp:
+        fifo = os.path.join(os.path.realpath(tmp), "p")
+        os.mkfifo(fifo)
+        real_stat = os.stat
+
+        def fake(path, *a, **k):
+            r = real_stat(path, *a, **k)
+            if path == fifo:
+                return os.stat_result((st.S_IFREG | 0o600,) + tuple(r)[1:])
+            return r
+        with mock.patch.object(smartwire_async._os, "stat", fake):
+            err, _ = await asyncio.wait_for(
+                _query(_u_frame(fifo, b"ROW\n") + READY, None, True), 10)
+        assert err is not None and "no reader" in err, err
+    print("ok   unload_overwrite: device refused; late FIFO with no reader refused")
+
+
+def test_bool_option_strict():
+    for bad in ("ture", 2, "x"):
+        try:
+            smartwire_async._bool_option("unload_overwrite", bad)
+        except smartwire_async.SmartWireError:
+            pass
+        else:
+            raise AssertionError("%r accepted" % (bad,))
+    assert smartwire_async._bool_option("x", "Yes") is True
+    print("ok   unload_overwrite / unload_timestamp: strict bool parse")
+
+
 def test_connect_option():
     p = inspect.signature(smartwire_async.connect).parameters["unload_overwrite"]
     assert p.default is False
@@ -226,13 +263,15 @@ async def main():
               test_log_existing_kept_and_link_not_followed,
               test_fifo_swap_and_link_to_fifo_refused,
               test_fifo_without_reader,
-              test_timestamp_option):
+              test_timestamp_option,
+              test_overwrite_refuses_a_device_and_a_late_fifo):
         try:
             await t()
         except AssertionError as exc:
             failed += 1
             print("FAIL %s: %s" % (t.__name__, exc))
     test_connect_option()
+    test_bool_option_strict()
     if failed:
         raise SystemExit("%d #656 tests FAILED" % failed)
     print("all #656 tests passed")
