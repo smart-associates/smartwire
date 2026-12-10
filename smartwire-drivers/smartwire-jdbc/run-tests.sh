@@ -106,6 +106,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.State861Test
   biz.smartassociates.smartwire.jdbc.proto.KerberosCause867Test
   biz.smartassociates.smartwire.jdbc.Ext871Test
+  biz.smartassociates.smartwire.jdbc.Batch872Test
   biz.smartassociates.smartwire.jdbc.NChar688Test
   biz.smartassociates.smartwire.jdbc.Escape689Test
   biz.smartassociates.smartwire.jdbc.ClientInfo691Test

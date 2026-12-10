@@ -639,8 +639,14 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
                 : "the batch load of " + n + " rows failed, none of the " + n + " rows was loaded (MAXERRORS 1)"
                   + (conn.inTransaction() ? "; the transaction is aborted, call rollback()" : "");
             String bad = ExtBatch.rejected(load.log());
+            // #872: the server text of a failed load names no value; the reject log
+            // does ("text field too long for column"). The loop path gives 22001 for
+            // the same data, so a caller that branches on 22001 must see it here too.
+            String state = e.getSQLState();
+            if ((state == null || "HY000".equals(state)) && bad.contains("text field too long for column"))
+                state = "22001";
             throw new BatchUpdateException(why + ": " + e.getMessage() + (bad.isEmpty() ? "" : "; rejected: " + bad),
-                e.getSQLState(), e.getErrorCode(), new int[0], e);
+                state, e.getErrorCode(), new int[0], e);
         }
         if (count != n || !load.served()) {
             // Never read as success. In a transaction, commit() must not keep it.
