@@ -116,7 +116,7 @@ final class KerberosAuth {
         }
         ApReqResult viaSspi = tryBuildApReqViaSspi(host, opts);
         if (viaSspi != null) return viaSspi;
-        throw noTicketError(loginFailure);
+        throw noTicketError(loginFailure, opts);
     }
 
     /**
@@ -266,7 +266,7 @@ final class KerberosAuth {
                 return kp.getName();
             throw new java.io.IOException("the Kerberos login gave no principal");
         } catch (javax.security.auth.login.LoginException e) {
-            throw noTicketError(e);
+            throw noTicketError(e, opts);
         }
     }
 
@@ -298,7 +298,7 @@ final class KerberosAuth {
         }
         GssApiResult viaSspi = tryBuildGssApiTokenViaSspi(host, opts);
         if (viaSspi != null) return viaSspi;
-        throw noTicketError(loginFailure);
+        throw noTicketError(loginFailure, opts);
     }
 
     /**
@@ -456,8 +456,18 @@ final class KerberosAuth {
 
     // ---- Actionable error translation --------------------------------------
 
-    private static java.io.IOException noTicketError(javax.security.auth.login.LoginException e) {
+    /** #867: name the real cause. A keytab that cannot be read, or a principal that is
+     *  not in the ticket cache, must not read as "run kinit": the user has a ticket.
+     *  The login exception stays as the cause, and the login is still refused. */
+    static java.io.IOException noTicketError(javax.security.auth.login.LoginException e, Options opts) {
         String m = String.valueOf(e.getMessage());
+        if (opts != null && opts.useKeytab())
+            return new java.io.IOException("Kerberos login with the keytab '" + opts.keytabPath
+                + "' failed: " + m + ". Check that the file exists, can be read, and holds a key"
+                + (opts.principal != null ? " for '" + opts.principal + "'" : "") + ".", e);
+        if (opts != null && opts.principal != null && !opts.principal.isEmpty())
+            return new java.io.IOException("Kerberos login failed: the ticket cache has no usable ticket for the"
+                + " principal '" + opts.principal + "' (" + m + "). Check krb5Principal, or run kinit for that principal.", e);
         if (m.contains("Ticket expired") || m.contains("expired"))
             return new java.io.IOException("Kerberos ticket expired — run kinit and retry.", e);
         return new java.io.IOException(
