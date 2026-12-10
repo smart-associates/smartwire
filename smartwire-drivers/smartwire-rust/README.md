@@ -123,6 +123,12 @@ rows.finish()?;                   // or drop(rows)
   drops it. The driver never closes the socket in the middle of an answer:
   on NPS 7.2 that restarts the system (#188). To stop a long answer fast,
   call `rows.cancel_handle()` and `cancel()` before the drop.
+- An early end never sends a cancel. The driver only reads the rest.
+- `ConnectOpts::drain_timeout` (default 60 s; `Connection::set_drain_timeout`
+  changes it) limits that read. The limit starts again at each message from
+  the server, so a slow but live answer does not fail. When the server sends
+  nothing for this time, the driver closes the connection with an error. The
+  server may still run the statement, and it rolls back an open transaction.
 - `finish()` gives the outcome of the rest of the answer. A drop cannot.
 - The iterator streams ONE result set. SQL with two or more gives an error
   item after the rows of the first. All statements ran. Use `query_all()`.
@@ -175,6 +181,15 @@ conn.execute("CREATE EXTERNAL TABLE '/data/out.dat' \
 conn.execute("INSERT INTO big_table SELECT * FROM EXTERNAL '/data/in.dat' \
     (id int, name varchar(100)) USING (REMOTESOURCE 'odbc' DELIMITER '|')")?;
 ```
+
+An unload refuses to replace a local file that exists (#656). The statement
+fails with an error that names the file, and the file keeps its content. Set
+`ConnectOpts::unload_overwrite = true` to replace the file. An existing FIFO
+still receives the rows. Set `ConnectOpts::unload_timestamp = true` to write a
+taken name to `NAME.YYYYMMDD-HHMMSS` (local time, then `.2`, `.3`) with a
+WARNING; `unload_overwrite` wins when both are set. The same rule applies to the server's load log
+files: an existing name is kept, and the new log goes to a fresh name
+(job.nzlog.2). A WARNING names the new file.
 
 ## TLS
 

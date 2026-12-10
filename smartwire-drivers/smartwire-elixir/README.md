@@ -114,6 +114,21 @@ Transactions, empty SQL and several statements (#237):
 - An unload or log file that the driver cannot open fails the statement
   when the server is ready again ("cannot open ..."). The driver reads the
   data to the end and writes it nowhere, and the connection stays open.
+- An unload creates a new file (#656). When the file exists, the statement
+  fails with the path and the option name, and the file keeps its content.
+  Connect with `unload_overwrite: true` to replace an existing file. An
+  existing FIFO is always accepted.
+  With `unload_timestamp: true`, an unload to a taken name writes to `NAME.YYYYMMDD-HHMMSS`
+  (local time), then `.2`, `.3`, ..., and a warning names that file.
+  `unload_overwrite: true` wins when both options are set.
+  Known limits: Erlang has no O_NOFOLLOW open. The driver checks the name
+  before the open, and the opened handle (fstat) after it. A symbolic link
+  swapped in during the open is refused before any byte is written, but the
+  open can create an empty file at the target of a dangling link. A FIFO with
+  no reader fails after 5 s, not at once. A log or bad file that the server names
+  is never replaced, never appended to and never follows a symbolic link.
+  When the name exists, the driver writes the log to the first free name of
+  `NAME.2`, `NAME.3`, ..., and a warning names that file. The load succeeds.
 - `SmartWire.query_multi(conn, "SELECT 1 AS a; SELECT 2 AS b")` returns
   `{:ok, [result_a, result_b]}`, one result per statement in order. An error
   in any statement returns `{:error, message}`; the statements before it ran.
@@ -158,6 +173,75 @@ driver closes the socket before any authentication byte and returns
 `{:error, message}` with the protocol and cipher. The option also needs a TLS session. With it, `security_level:` 0 asks
 for TLS as level 2 does, level 1 is refused before any network I/O, and a
 server that declines TLS is refused before any authentication byte.
+
+## Streamed rows (#816)
+
+`query/2` keeps the whole result in memory. `SmartWire.stream/3` gives the
+rows as a lazy `Stream`. The driver reads rows from the socket only when the
+stream asks for them, `batch_size` rows (default 1000) at a time, so the
+memory stays flat for any row count. Live on NPS 11.2, 1,048,576 rows: the
+stream added no measurable peak memory, `query/2` added about 138 MB.
+
+```elixir
+SmartWire.stream(conn, "SELECT id, name FROM customers", batch_size: 1000)
+|> Stream.each(&IO.inspect/1)
+|> Stream.run()
+
+# with_columns: true gives {:columns, [{name, oid}]} before the rows
+```
+
+Rules:
+
+- `timeout:` (default: the connection timeout) is one budget for all the
+  waits for the server of the statement, not a new limit per read: a server
+  that sends one row every 29 s with a timeout of 30 s times out at the
+  second row. The time that your code spends between rows never counts.
+  When the budget is used up, the driver sends a cancel request and drains
+  the answer.
+- When your own code raises during the stream, you get your exception. A
+  failed drain after it is only logged.
+- An early end (`Enum.take/2`, a halt, an exception in your code, an exit of
+  your process, or `close/1` of the connection) sends NO cancel request. The
+  driver reads the rest of the answer and drops it. `drain_timeout:` (ms,
+  default 60000; a `connect/1` option and a `stream/3` option) is the limit
+  for a wait with no data. It restarts at each message, so a slow answer
+  that still comes is read to its end. When the limit passes, the driver
+  closes the connection and the early end raises `SmartWire.Error`: the
+  server may still run the statement, and it rolls back an open
+  transaction. An exit of your process has no caller for the error: the
+  driver logs it. It never closes the socket in the middle of an answer
+  while data still comes: a close there restarts NPS 7.2 (#188).
+- While a stream is open, every other statement on the connection returns
+  `{:error, "busy: ..."}` and the driver sends nothing.
+- A failure raises `SmartWire.Error` with `sqlstate`. A connection that is
+  closed or lost before the end of the answer raises; it never reads as the
+  end of the rows.
+- A reader process reads the socket for the stream. When your process owns
+  the socket (it called `connect/1`), the reader owns it while the stream is
+  open, so the exit of your process cannot close the socket in the middle of
+  an answer. `close/1` from another process makes the reader drain under
+  the same `drain_timeout` rule, waits for it, and raises the same drain
+  error only when the limit passes; it never cancels the stream.
+
+## SQLSTATE of a server error (#817)
+
+NPS sends no SQLSTATE. The driver maps the server text with the rows of
+`lib/smart_wire/error-rules.json`, a byte-equal copy of the Python driver's
+table. The first active row in `rule_order` whose `match` is in the text
+(case ignored) gives the code. With no match the code is `nil`. The text
+stays unchanged.
+
+`query/2`, `query_multi/2` and `execute/2` keep `{:error, message}`. Use
+`query!/2`, `query_multi!/2` or `execute!/2` to get the code: they raise
+`%SmartWire.Error{message, sqlstate, rule}`.
+
+```elixir
+try do
+  SmartWire.query!(conn, "SELECT 1/0")
+rescue
+  e in SmartWire.Error -> {e.sqlstate, e.message}   # {"22012", "ERROR:  Divide by 0"}
+end
+```
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 

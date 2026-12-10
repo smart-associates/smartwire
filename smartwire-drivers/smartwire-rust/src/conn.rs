@@ -94,6 +94,19 @@ const EXTAB_SOCK_DONE: i32 = 3;
 /// no error text (#51); the local reason stays in the local error.
 const EXTAB_ERROR_FRAME: [u8; 12] = [0, 0, 0, 2, 0, 2, b'E', b'R', 0, 2, b'O', b'R'];
 
+/// (#862) A file that an unload created: the directory that holds it (opened
+/// from the kernel path of the opened file, so a path swapped later cannot
+/// redirect the removal), its name there, and device and inode of the file.
+struct UnlCreated {
+    /// The directory handle; None where the platform gives none (not Linux).
+    dir: Option<std::fs::File>,
+    /// The directory as a path, used where there is no /proc to look up through the handle.
+    dirpath: String,
+    name: String,
+    dev: u64,
+    ino: u64,
+}
+
 /// Driver error: the message and, when known, the SQLSTATE.
 ///
 /// (#817) The message is the text as before: the server text unchanged, or
@@ -288,6 +301,11 @@ impl QueryIter<'_> {
         loop {
             let st = self.st.as_mut()?;
             st.discard |= discard;
+            // (#816) In the drain after an early end, the no-data limit
+            // (drain_timeout) starts again at each message.
+            if st.discard {
+                if let Some(t) = &self.conn.timer { t.borrow_mut().idle_restart(); }
+            }
             match self.conn.read_step(st) {
                 Ok(Step::Row(row)) => {
                     // (#822) The caller holds control until the next call:
@@ -476,6 +494,14 @@ pub struct ConnectOpts {
     /// appliance — a real scenario precisely because certificate verification is
     /// off by default, which lets a man-in-the-middle choose these paths.
     pub local_data_dir: Option<String>,
+    /// (#656) Allow an unload to replace a client file that exists. The
+    /// default (false) refuses the unload and keeps the file unchanged. An
+    /// existing FIFO always receives the rows.
+    pub unload_overwrite: bool,
+    /// (#656) When the unload name is taken, write NAME.YYYYMMDD-HHMMSS
+    /// (local time; UTC on Windows), then .2, .3. Off by default.
+    /// `unload_overwrite` wins when both are set.
+    pub unload_timestamp: bool,
     /// Authenticate with the ambient Kerberos ticket cache (`KRB5CCNAME`)
     /// instead of `password`. Refusing to silently fall back to a password
     /// path matters here: a caller who asked for Kerberos and typo'd their
@@ -513,6 +539,14 @@ pub struct ConnectOpts {
     /// unknown". Windows before 10 1709 and some Unix systems cannot set the
     /// three timers: the driver then prints a warning.
     pub tcp_keepalive_count: u32,
+    /// (#816) The no-data limit of the drain after an early end of a
+    /// [`Connection::query_iter`] stream (a drop or `finish()` before the
+    /// last row). Default 60 s. The limit starts again at each message from
+    /// the server, so a slow but live answer never fails. When the server
+    /// sends nothing for this time, the driver closes the connection with
+    /// an error: the server may still run the statement, and it rolls back
+    /// an open transaction. An early end never sends a cancel. Must be > 0.
+    pub drain_timeout: std::time::Duration,
 }
 
 /// (#134 review) The same defaults as [`ConnectOpts::new`] with empty host,
@@ -535,12 +569,15 @@ impl ConnectOpts {
             ssl_verify: "none".into(),
             ssl_root_cert: None,
             local_data_dir: None,
+            unload_overwrite: false,
+            unload_timestamp: false,
             kerberos: false,
             require_forward_secrecy: false,
             tcp_keepalive: true,
             tcp_keepalive_idle: 60,
             tcp_keepalive_interval: 15,
             tcp_keepalive_count: 4,
+            drain_timeout: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
         }
     }
 
@@ -560,12 +597,15 @@ impl ConnectOpts {
             ssl_verify: "none".into(),
             ssl_root_cert: None,
             local_data_dir: None,
+            unload_overwrite: false,
+            unload_timestamp: false,
             kerberos: true,
             require_forward_secrecy: false,
             tcp_keepalive: true,
             tcp_keepalive_idle: 60,
             tcp_keepalive_interval: 15,
             tcp_keepalive_count: 4,
+            drain_timeout: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
         }
     }
 }
@@ -593,6 +633,15 @@ pub struct Connection {
     dbos: Option<DbosDesc>,
     /// GH #5: external-table path allowlist. `None` = unrestricted.
     local_data_dir: Option<String>,
+    /// (#656) ConnectOpts::unload_overwrite.
+    unload_overwrite: bool,
+    /// (#656) ConnectOpts::unload_timestamp.
+    unload_timestamp: bool,
+    /// (#862) The unload file that the statement being read created by an
+    /// exclusive create. It belongs to ONE statement: the CommandComplete tag
+    /// of that statement clears it, so an error of a later statement of the
+    /// same SQL text never removes it. Removed when that statement fails.
+    unl_created: Option<UnlCreated>,
     /// A containment refusal recorded mid-statement, surfaced at 'Z'.
     ///
     /// It cannot be returned where it happens: the external-table channel is
@@ -915,24 +964,177 @@ impl Connection {
         Some(resolved.to_string_lossy().into_owned())
     }
 
+    /// (#656, owner decision) Open a load log, bad or stats file: exclusive,
+    /// no symlink follow. When the name exists, try name.2, name.3 and so on,
+    /// so an old log is never appended to, replaced or lost. Returns the file
+    /// and the name used.
+    /// (#656) Open the unload file. Without unload_overwrite the open is
+    /// exclusive. With unload_timestamp set (owner decision), a taken name
+    /// gives NAME.YYYYMMDD-HHMMSS in local time, then .2, .3, each opened
+    /// exclusively with no symlink follow, and a WARNING names the file.
+    /// unload_overwrite wins when both are set.
+    fn open_unload_target(&mut self, target: &str) -> std::result::Result<std::fs::File, OpenFail> {
+        let exclusive = !self.unload_overwrite;
+        self.unl_created = None;
+        let opened = self.open_unload_target_inner(target, exclusive);
+        if let (Ok((f, used)), true) = (&opened, exclusive) {
+            self.record_created(f, used);
+        }
+        opened.map(|(f, _)| f)
+    }
+
+    fn open_unload_target_inner(&mut self, target: &str, exclusive: bool)
+        -> std::result::Result<(std::fs::File, String), OpenFail> {
+        match self.open_ext_file(target, false, exclusive) {
+            Err(e) if exclusive && self.unload_timestamp && extopen::is_exists_refusal(&e) => {
+                let stamped = format!("{target}.{}", extopen::local_stamp());
+                let (f, used) = self.open_log_unique(&stamped)?;
+                let msg = format!("the unload file {target:?} exists already; the driver wrote the \
+                                   rows to {used:?} (unload_timestamp, #656)");
+                eprintln!("WARNING: smartwire: {msg}");
+                self.push_notice(format!("WARNING: {msg}"));
+                Ok((f, used))
+            }
+            r => r.map(|f| (f, target.to_string())),
+        }
+    }
+
+    /// (#862) Remember a file that this statement created by an exclusive
+    /// create (a regular file, not a FIFO, not the null device).
+    #[cfg(unix)]
+    fn record_created(&mut self, f: &std::fs::File, path: &str) {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+        let Ok(m) = f.metadata() else { return; };
+        if !m.file_type().is_file() { return; }
+        // The kernel path of the OPENED file (Linux), else the name as given.
+        let real = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd()))
+            .unwrap_or_else(|_| std::path::PathBuf::from(path));
+        let (Some(parent), Some(name)) = (real.parent(), real.file_name()) else { return; };
+        let dir = std::fs::File::open(parent).ok();
+        self.unl_created = Some(UnlCreated {
+            dir, dirpath: parent.to_string_lossy().into_owned(),
+            name: name.to_string_lossy().into_owned(), dev: m.dev(), ino: m.ino() });
+    }
+    /// Not Unix (Windows): no device and inode, no directory handle. Record the
+    /// name only, so that the cleanup can say that it cannot remove the file.
+    #[cfg(not(unix))]
+    fn record_created(&mut self, f: &std::fs::File, path: &str) {
+        if !f.metadata().map(|m| m.file_type().is_file()).unwrap_or(false) { return; }
+        self.unl_created = Some(UnlCreated { dir: None, dirpath: String::new(), name: path.to_string(), dev: 0, ino: 0 });
+    }
+
+    /// (#862) The statement ended. When it failed, remove the file that it
+    /// created, so that the caller can run the same unload again: a partial
+    /// file must not stay behind as if it were a good result. The name is
+    /// removed only when it still points at the created file (device and
+    /// inode, no link followed). The original error stays the error; a
+    /// failed removal is a WARNING and a note at the end of the text.
+    fn unload_cleanup(&mut self, result: Result<()>) -> Result<()> {
+        let Some(created) = self.unl_created.take() else { return result; };
+        let Err(e) = result else { return Ok(()); };
+        let note = Self::remove_if_same(&created);
+        match note {
+            None => Err(e),
+            Some(n) => {
+                eprintln!("WARNING: smartwire: {n}");
+                Err(Error { message: format!("{} ({n})", e.message), sqlstate: e.sqlstate })
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn remove_if_same(c: &UnlCreated) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+        // The name is looked up IN the directory that was opened with the
+        // file (through its descriptor), never through a path that a swap of
+        // a parent directory could redirect. /proc/self/fd/N is the kernel
+        // link to that very directory. Where there is no /proc (macOS), the
+        // lookup goes by the recorded directory path: a swap of a parent
+        // directory is then a limit. Residual limit for both: between the
+        // check and the unlink another process with write access to that
+        // directory can swap the name; POSIX has no unlink by inode.
+        let (dev, ino) = (c.dev, c.ino);
+        let via_proc = c.dir.as_ref()
+            .map(|d| format!("/proc/self/fd/{}", d.as_raw_fd()))
+            .filter(|p| std::path::Path::new(p).is_dir());
+        let path = match via_proc {
+            Some(p) => format!("{p}/{}", c.name),
+            None => format!("{}/{}", c.dirpath, c.name),
+        };
+        let path = path.as_str();
+        match std::fs::symlink_metadata(path) {
+            // The directory is known and the lookup worked, so NotFound means that the file is gone.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(format!("the driver could not check the partial unload file {path:?}: {e}")),
+            Ok(m) if m.file_type().is_file() && m.dev() == dev && m.ino() == ino => {
+                match std::fs::remove_file(path) {
+                    Ok(()) => None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => Some(format!("the driver could not remove the partial unload file {path:?}: {e}")),
+                }
+            }
+            Ok(_) => None, // the name points at another file now: keep it
+        }
+    }
+    /// Windows: the driver has no safe identity of the created file here (no device and
+    /// inode, no handle-based delete), so it removes nothing and says so.
+    #[cfg(not(unix))]
+    fn remove_if_same(c: &UnlCreated) -> Option<String> {
+        Some(format!("the driver cannot remove the partial unload file {:?} on this platform; remove it before you run the unload again", c.name))
+    }
+
+    fn open_log_unique(&self, path: &str) -> std::result::Result<(std::fs::File, String), OpenFail> {
+        const MAX_SUFFIX: u32 = 1000;
+        for n in 1..=MAX_SUFFIX {
+            let name = if n == 1 { path.to_string() } else { format!("{path}.{n}") };
+            match self.open_ext_file_fifo(&name, false, true, false) {
+                Err(e) if extopen::is_exists_refusal(&e) => continue,
+                r => return r.map(|f| (f, name)),
+            }
+        }
+        Err(OpenFail::Violation(format!(
+            "{path:?} and the names {path:?}.2 to .{MAX_SUFFIX} exist already (#656)")))
+    }
+
     /// (#51) Open a path that `checked_ext_path` allowed. With
     /// `local_data_dir` unset this is the plain open, unchanged. With it set,
     /// the final component is opened without following a link and the opened
     /// file is validated (see `extopen`).
-    fn open_ext_file(&self, path: &str, load: bool) -> std::result::Result<std::fs::File, OpenFail> {
+    ///
+    /// (#656) With `exclusive` set, an unload never replaces a file that
+    /// exists: the server names the file, so a plain create could overwrite
+    /// any client file the user can write. An existing FIFO still opens.
+    fn open_ext_file(&self, path: &str, load: bool, exclusive: bool) -> std::result::Result<std::fs::File, OpenFail> {
+        self.open_ext_file_fifo(path, load, exclusive, true)
+    }
+
+    /// `open_ext_file`. `allow_fifo` false (a log file) counts an existing
+    /// FIFO as a taken name (#656).
+    fn open_ext_file_fifo(&self, path: &str, load: bool, exclusive: bool, allow_fifo: bool)
+        -> std::result::Result<std::fs::File, OpenFail> {
         match &self.local_data_dir {
             None => {
                 let r = if load {
                     std::fs::File::open(path)
+                } else if exclusive {
+                    match std::fs::OpenOptions::new().create_new(true).write(true).open(path) {
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            if !allow_fifo || !extopen::is_fifo(path) { return Err(extopen::exists_refusal(path)); }
+                            return extopen::open_fifo_nofollow(path);
+                        }
+                        r => r,
+                    }
                 } else {
                     // (#466) An unload replaces the file: append made a
-                    // repeated export duplicate the rows.
-                    std::fs::OpenOptions::new().create(true).write(true).open(path)
-                        .and_then(|f| { extopen::truncate_regular(&f)?; Ok(f) })
+                    // repeated export duplicate the rows. (#656) Never
+                    // through a final symlink.
+                    return extopen::open_write_nofollow(path);
                 };
                 r.map_err(OpenFail::Io)
             }
-            Some(root) => extopen::open_checked(path, load, root),
+            Some(root) => extopen::open_checked_full(path, load, root, exclusive, allow_fifo, false),
         }
     }
 
@@ -1218,6 +1420,11 @@ impl Connection {
                 "security_level {} is not valid: use 0 to 3 (0 prefer unsecured, 1 only unsecured, \
                  2 prefer secured, 3 only secured); no connection was opened", opts.security_level)));
         }
+        // (#816) A zero drain_timeout would fail every early end at once.
+        if opts.drain_timeout.is_zero() {
+            return Err(Error::new(
+                "drain_timeout must be greater than 0 (default 60 s); no connection was opened"));
+        }
         // (#134) security_level 1 never attempts TLS: refuse at once.
         if opts.require_forward_secrecy && opts.security_level == 1 {
             return Err(Error::new(format!("{FS_NEEDS_TLS} (security_level 1 never attempts TLS; no connection was opened)")));
@@ -1284,7 +1491,7 @@ impl Connection {
                                        opts.host, opts.port)))?));
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
-            local_data_dir: opts.local_data_dir.clone(), ext_refused: None,
+            local_data_dir: opts.local_data_dir.clone(), unload_overwrite: opts.unload_overwrite, unload_timestamp: opts.unload_timestamp, unl_created: None, ext_refused: None,
             ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
@@ -1389,9 +1596,12 @@ impl Connection {
         // a password would hide the fact that the password was never used.
         if code == AUTH_REQ_KRB5 || code == AUTH_REQ_GSS {
             if !opts.kerberos {
+                // #786: NPS sends this code also when the user name does not
+                // exist, so the text must not send a mistyped name to Kerberos only.
                 return Err(Error::new(format!(
-                    "server requires Kerberos authentication for user '{}' (auth code {code}) \
-                     — set ConnectOpts::new_kerberos() instead of a password", opts.user)));
+                    "the server asks for Kerberos login for user '{}' (authentication code {code}). \
+                     NPS sends this code also when the user name does not exist: check the \
+                     user name, or connect with Kerberos (ConnectOpts::new_kerberos())", opts.user)));
             }
             if code == AUTH_REQ_KRB5 {
                 c.krb_auth_sendauth(&opts.host)?;
@@ -1463,6 +1673,7 @@ impl Connection {
         // (#188) From now on every read goes through the deadline stream.
         c.hs_ctl = None;
         c.install_timer(Some(Box::new(ctl)));
+        c.set_drain_timeout(opts.drain_timeout)?;
         guard.0 = None;   // connected: the connection owns the socket now
         Ok(c)
     }
@@ -1942,6 +2153,7 @@ impl Connection {
     /// After the answer was read (or failed): take the results, and close
     /// the connection when the stream position is unknown.
     fn finish_answer(&mut self, result: Result<()>) -> Result<Vec<StatementResult>> {
+        let result = self.unload_cleanup(result);   // #862
         let result = result.map(|()| std::mem::take(&mut self.results));
         // (#29, #292) The load could not read its client file. The cause is
         // the local reason. The server answered the 12-byte ERROR frame with
@@ -2020,6 +2232,21 @@ impl Connection {
         self.query_timeout = timeout.filter(|t| !t.is_zero());
     }
 
+    /// (#816) Set the no-data limit of the drain after an early end of a
+    /// stream; see [`ConnectOpts::drain_timeout`]. Zero is refused.
+    pub fn set_drain_timeout(&mut self, d: std::time::Duration) -> Result<()> {
+        if d.is_zero() {
+            return Err(Error::new("drain_timeout must be greater than 0 (default 60 s)"));
+        }
+        if let Some(t) = &self.timer { t.borrow_mut().drain_idle = d; }
+        Ok(())
+    }
+
+    /// (#816) The no-data limit of the drain after an early end of a stream.
+    pub fn drain_timeout(&self) -> std::time::Duration {
+        self.timer.as_ref().map_or(crate::cancel::DEFAULT_DRAIN_TIMEOUT, |t| t.borrow().drain_idle)
+    }
+
     /// (#188) The query timeout; see [`Connection::set_query_timeout`].
     pub fn query_timeout(&self) -> Option<std::time::Duration> { self.query_timeout }
 
@@ -2061,6 +2288,7 @@ impl Connection {
 
     /// Send the simple-query message and set up the state of its answer.
     fn send_query(&mut self, sql: &str, stream: bool) -> Result<ReadState> {
+        self.unl_created = None;   // (#862) a new call: no file of an older call
         // ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message.
         let mut msg = Vec::with_capacity(sql.len() + 6);
         msg.push(b'P');
@@ -2215,6 +2443,10 @@ impl Connection {
                     let body = self.read_body()?;
                     let tag = String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string();
                     self.parse_command_tag(&tag);
+                    // (#862) This statement is complete: a file that it
+                    // created is a result, not a partial file. An error of a
+                    // LATER statement of the same text must not remove it.
+                    self.unl_created = None;
                     // The head of THIS tag. last_tx_tag keeps the last
                     // BEGIN/COMMIT/ROLLBACK of the call, so an INSERT after
                     // a COMMIT still shows "COMMIT" there (review of #289).
@@ -2381,7 +2613,7 @@ impl Connection {
         // the bytes to the null device so nothing lands outside the allowlist and
         // no temp litter is left. The statement fails at 'Z'.
         let f = match self.checked_ext_path(path) {
-            Some(target) => match self.open_ext_file(&target, false) {
+            Some(target) => match self.open_unload_target(&target) {
                 Ok(f) => f,
                 Err(OpenFail::Violation(why)) => {       // GH #51: same path as a containment refusal
                     self.ext_refuse(why);
@@ -2477,7 +2709,7 @@ impl Connection {
                 return self.ext_load_failed(why);
             }
         };
-        let mut file = match self.open_ext_file(&load_from, true) {
+        let mut file = match self.open_ext_file(&load_from, true, false) {
             Ok(f) => f,
             // GH #51: a policy refusal answers with the EXTAB error frame, never DONE.
             Err(OpenFail::Violation(why)) => return self.ext_load_failed(why),
@@ -2549,8 +2781,16 @@ impl Connection {
         let prev_refused = self.ext_refused.clone();
         let mut skipped: Option<String> = None;
         let opened = match self.checked_ext_path(&path) {
-            Some(log_to) => match self.open_ext_file(&log_to, false) {
-                Ok(f) => Some(f),
+            Some(log_to) => match self.open_log_unique(&log_to) {
+                Ok((f, used)) => {
+                    if used != log_to {
+                        let msg = format!("the server's log file {log_to:?} exists already; the driver \
+                                           wrote the new log to {used:?} (#656)");
+                        eprintln!("WARNING: smartwire: {msg}");
+                        self.push_notice(format!("WARNING: {msg}"));
+                    }
+                    Some(f)
+                }
                 Err(OpenFail::Violation(why)) => { skipped = Some(why); None }
                 Err(OpenFail::Io(e)) => { skipped = Some(format!("{log_to}: {e}")); None }
             },
@@ -3335,7 +3575,7 @@ mod tests {
     fn fake_conn(sock: std::os::unix::net::UnixStream) -> Connection {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
-            local_data_dir: None, ext_refused: None,
+            local_data_dir: None, unload_overwrite: false, unload_timestamp: false, unl_created: None, ext_refused: None,
             ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
@@ -3359,6 +3599,9 @@ mod tests {
         fn conn(&self, sock: std::os::unix::net::UnixStream) -> Connection {
             let mut c = fake_conn(sock);
             c.local_data_dir = Some(self.root.to_string_lossy().into_owned());
+            // The #51 tests reach the link checks, not the #656 exclusive
+            // create, which refuses any existing name first.
+            c.unload_overwrite = true;
             c
         }
         fn outside_text(&self) -> String { std::fs::read_to_string(&self.outside).unwrap() }
@@ -3447,8 +3690,10 @@ mod tests {
         r.expect("a log problem must not fail the load");
         assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
         assert_eq!(left, 4, "the stream is drained to the terminator");
-        assert!(c.notices.iter().any(|n| n.starts_with("WARNING:") && n.contains("was not written")),
+        // #656: the link is not followed; the log goes to a fresh name.
+        assert!(c.notices.iter().any(|n| n.starts_with("WARNING:") && n.contains("job.nzlog.2")),
                 "{:?}", c.notices);
+        assert_eq!(std::fs::read(t.root.join("job.nzlog.2")).unwrap(), b"INJECTED");
         assert_eq!(t.outside_text(), "secret", "the outside file must not be written");
     }
 
@@ -3558,16 +3803,21 @@ mod tests {
     }
 
     #[test]
-    fn unset_local_data_dir_keeps_old_behaviour() {
+    fn overwrite_without_root_refuses_symlink_656() {
         let t = Tree::new("un");
         let link = t.root.join("link");
         std::os::unix::fs::symlink(&t.outside, &link).unwrap();
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut c = fake_conn(client);              // local_data_dir None
+        // #656 (coordinator decision): with unload_overwrite set and no
+        // local_data_dir, a final symlink is refused, and its target keeps
+        // its content.
+        c.unload_overwrite = true;
         unload_input(&mut server, &link.to_string_lossy());
         let mut f = c.ext_unload_init().unwrap();
         f.write_all(b"X").unwrap();
-        assert!(c.ext_refused.is_none());
+        assert!(c.ext_refused.as_deref().unwrap_or("").contains("symbolic link"), "{:?}", c.ext_refused);
+        assert_eq!(t.outside_text(), "secret");
     }
 
     // ---- (#466) an unload replaces the file; a relative name lands in the root
@@ -3586,10 +3836,347 @@ mod tests {
             for _ in 0..2 {
                 let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
                 let mut c = if with_root { t.conn(client) } else { fake_conn(client) };
+                c.unload_overwrite = true;   // #656: replace only on request
                 unload_once(&mut c, &mut server, &target.to_string_lossy(), b"ROW\n");
                 assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
             }
             assert_eq!(std::fs::read(&target).unwrap(), b"ROW\n", "root={with_root}");
+        }
+    }
+
+    // ---- (#862) a failed unload removes the file that it created
+
+    /// Frames of one unload statement: 'u' + path, 'U' + one data block and DONE,
+    /// then an optional server error 'E', then 'Z'.
+    fn unload_statement(server: &mut std::os::unix::net::UnixStream, path: &str, fail: bool) {
+        let m = [0u8; 4];
+        server.write_all(b"u").unwrap(); server.write_all(&m).unwrap();
+        unload_input(server, path);
+        server.write_all(b"U").unwrap(); server.write_all(&m).unwrap();
+        server.write_all(&[0u8; 4]).unwrap();
+        server.write_all(&EXTAB_SOCK_DATA.to_be_bytes()).unwrap();
+        server.write_all(&4i32.to_be_bytes()).unwrap(); server.write_all(b"a,b\n").unwrap();
+        server.write_all(&EXTAB_SOCK_DONE.to_be_bytes()).unwrap();
+        if fail {
+            let t = b"ERROR: a value holds the delimiter\0";
+            server.write_all(b"E").unwrap(); server.write_all(&m).unwrap();
+            server.write_all(&(t.len() as i32).to_be_bytes()).unwrap(); server.write_all(t).unwrap();
+        }
+        server.write_all(b"Z").unwrap(); server.write_all(&m).unwrap();
+        server.write_all(&0i32.to_be_bytes()).unwrap();
+    }
+
+    #[test]
+    fn failed_unload_removes_its_file_862() {
+        let t = Tree::new("862a");
+        let target = t.root.join("out.csv");
+        for with_root in [true, false] {
+            let _ = std::fs::remove_file(&target);
+            let name = target.to_string_lossy().into_owned();
+            let make = |client| if with_root { let mut c = t.conn(client); c.unload_overwrite = false; c } else { fake_conn(client) };
+            // the failed statement
+            let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut c = make(client);
+            unload_statement(&mut server, &name, true);
+            let e = c.query_all("insert into x select * from ext").err().expect("the statement fails");
+            assert!(e.message().contains("delimiter") && !e.message().contains("could not"), "root={with_root}: {}", e.message());
+            assert!(!target.exists(), "root={with_root}: the partial file must be removed");
+            // the same unload again succeeds, and a success keeps the file
+            let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut c = make(client);
+            unload_statement(&mut server, &name, false);
+            c.query_all("insert into x select * from ext").expect("the retry works");
+            assert_eq!(std::fs::read(&target).unwrap(), b"a,b\n", "root={with_root}");
+        }
+    }
+
+    /// (#862) Two statements in one text: the first unloads fine (its tag
+    /// arrives), the second fails. The file of the first must stay.
+    #[test]
+    fn failed_later_statement_keeps_the_earlier_unload_862() {
+        let t = Tree::new("862d");
+        let target = t.root.join("first.csv");
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        let m = [0u8; 4];
+        server.write_all(b"u").unwrap(); server.write_all(&m).unwrap();
+        unload_input(&mut server, &target.to_string_lossy());
+        server.write_all(b"U").unwrap(); server.write_all(&m).unwrap();
+        server.write_all(&[0u8; 4]).unwrap();
+        server.write_all(&EXTAB_SOCK_DATA.to_be_bytes()).unwrap();
+        server.write_all(&4i32.to_be_bytes()).unwrap(); server.write_all(b"a,b\n").unwrap();
+        server.write_all(&EXTAB_SOCK_DONE.to_be_bytes()).unwrap();
+        let tag = b"INSERT 0 1\0";
+        server.write_all(b"C").unwrap(); server.write_all(&m).unwrap();
+        server.write_all(&(tag.len() as i32).to_be_bytes()).unwrap(); server.write_all(tag).unwrap();
+        let text = b"ERROR: the second statement failed\0";
+        server.write_all(b"E").unwrap(); server.write_all(&m).unwrap();
+        server.write_all(&(text.len() as i32).to_be_bytes()).unwrap(); server.write_all(text).unwrap();
+        server.write_all(b"Z").unwrap(); server.write_all(&m).unwrap();
+        server.write_all(&0i32.to_be_bytes()).unwrap();
+        let e = c.query_all("insert into a select * from e1; select 1/0").err().expect("fails");
+        assert!(e.message().contains("second statement"), "{}", e.message());
+        assert_eq!(std::fs::read(&target).unwrap(), b"a,b\n", "the first statement's file stays");
+    }
+
+    /// (#862) The parent directory is swapped for another one after the open:
+    /// the removal goes to the directory that held the file, never to the
+    /// file of the same name in the new directory.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn cleanup_ignores_a_swapped_parent_directory_862() {
+        let t = Tree::new("862e");
+        let sub = t.root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let target = sub.join("out.csv");
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        unload_input(&mut server, &target.to_string_lossy());
+        let mut f = c.ext_unload_init().unwrap();
+        f.write_all(b"partial").unwrap();
+        drop(f);
+        let moved = t.root.join("sub_moved");
+        std::fs::rename(&sub, &moved).unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(&target, b"someone else").unwrap();
+        let r = c.unload_cleanup(Err(Error::new("unload failed")));
+        assert_eq!(r.err().unwrap().message(), "unload failed");
+        assert_eq!(std::fs::read(&target).unwrap(), b"someone else", "the file in the new directory stays");
+        assert!(!moved.join("out.csv").exists(), "the partial file in the old directory is removed");
+    }
+
+    /// (#862) Where there is no /proc (macOS) the lookup goes by the recorded
+    /// directory path. The file is still removed, and a wrong identity keeps it.
+    #[test]
+    #[cfg(unix)]
+    fn cleanup_without_proc_uses_the_recorded_path_862() {
+        use std::os::unix::fs::MetadataExt;
+        let t = Tree::new("862f");
+        let target = t.root.join("out.csv");
+        std::fs::write(&target, b"partial").unwrap();
+        let m = std::fs::metadata(&target).unwrap();
+        let mk = |ino| UnlCreated { dir: None, dirpath: t.root.to_string_lossy().into_owned(),
+            name: "out.csv".into(), dev: m.dev(), ino };
+        assert!(Connection::remove_if_same(&mk(m.ino() + 1)).is_none());
+        assert!(target.exists(), "another identity keeps the file");
+        assert!(Connection::remove_if_same(&mk(m.ino())).is_none());
+        assert!(!target.exists(), "the recorded path removes the file");
+    }
+
+    #[test]
+    fn failed_unload_keeps_a_swapped_name_862() {
+        let t = Tree::new("862b");
+        let target = t.root.join("out.csv");
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        unload_input(&mut server, &target.to_string_lossy());
+        let mut f = c.ext_unload_init().unwrap();
+        f.write_all(b"partial").unwrap();
+        drop(f);
+        // Move the created file away (do not delete it): a deleted inode can be
+        // reused for the new file, and the identity check could not tell them apart.
+        std::fs::rename(&target, t.root.join("created.orig")).unwrap();
+        std::fs::write(&target, b"someone else").unwrap();
+        let r = c.unload_cleanup(Err(Error::new("unload failed")));
+        assert_eq!(r.err().unwrap().message(), "unload failed");
+        assert_eq!(std::fs::read(&target).unwrap(), b"someone else", "a swapped name stays");
+    }
+
+    #[test]
+    fn failed_unload_with_overwrite_keeps_the_file_862() {
+        let t = Tree::new("862c");
+        let target = t.root.join("out.csv");
+        std::fs::write(&target, b"old").unwrap();
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        c.unload_overwrite = true;
+        unload_statement(&mut server, &target.to_string_lossy(), true);
+        assert!(c.query_all("insert into x select * from ext").is_err());
+        assert!(target.exists(), "overwrite mode never removes");
+    }
+
+    // ---- (#656) an unload never replaces an existing file unless asked
+    #[test]
+    fn unload_refuses_existing_file_656() {
+        let t = Tree::new("656");
+        let target = t.root.join("t656.dat");
+        for with_root in [true, false] {
+            std::fs::write(&target, b"KEEP-ME\n").unwrap();
+            let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut c = if with_root { t.conn(client) } else { fake_conn(client) };
+            c.unload_overwrite = false;
+            unload_once(&mut c, &mut server, &target.to_string_lossy(), b"NEW-ROW\n");
+            let why = c.ext_refused.clone().unwrap_or_default();
+            assert!(why.contains(&*target.to_string_lossy()) && why.contains("unload_overwrite"),
+                    "root={with_root}: refusal not clear: {why:?}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"KEEP-ME\n", "root={with_root}");
+        }
+    }
+
+    #[test]
+    fn unload_refuses_existing_symlink_656() {
+        let t = Tree::new("656s");
+        let link = t.root.join("link.dat");
+        std::os::unix::fs::symlink(&t.outside, &link).unwrap();
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        unload_once(&mut c, &mut server, &link.to_string_lossy(), b"INJECTED");
+        assert!(c.ext_refused.is_some(), "unload through a symlink not refused");
+        assert_eq!(t.outside_text(), "secret");
+    }
+
+    #[test]
+    fn unload_new_file_and_overwrite_option_656() {
+        let t = Tree::new("656n");
+        let target = t.root.join("new.dat");
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        unload_once(&mut c, &mut server, &target.to_string_lossy(), b"ROW\n");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        c.unload_overwrite = true;
+        unload_once(&mut c, &mut server, &target.to_string_lossy(), b"ROW2\n");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        assert_eq!(std::fs::read(&target).unwrap(), b"ROW2\n");
+        assert!(!ConnectOpts::default().unload_overwrite, "the default must refuse");
+    }
+
+    /// (#656, owner decision) An existing log file is kept; the new log goes
+    /// to job.nzlog.2, then job.nzlog.3, and the notice names it. Even with
+    /// unload_overwrite set.
+    #[test]
+    fn log_file_unique_name_656() {
+        let t = Tree::new("656l");
+        let log = t.root.join("job.nzlog");
+        std::fs::write(&log, b"KEEP-ME\n").unwrap();
+        for (k, body) in [b"LOG2", b"LOG3"].iter().enumerate() {
+            let (r, c, left) = log_frame(&t, "/tmp", "job", *body);
+            r.expect("a log must not fail the load");
+            assert_eq!(left, 4, "the stream is drained to the terminator");
+            let want = format!("{}.{}", log.to_string_lossy(), k + 2);
+            assert!(c.notices.iter().any(|n| n.contains(&want)), "{:?}", c.notices);
+            assert_eq!(std::fs::read(&want).unwrap(), body.to_vec());
+        }
+        assert_eq!(std::fs::read(&log).unwrap(), b"KEEP-ME\n");
+    }
+
+    /// (#656 review) With unload_overwrite set, a device is refused: the
+    /// opened handle must be a regular file or a FIFO.
+    #[test]
+    fn unload_overwrite_refuses_device_656() {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        c.unload_overwrite = true;
+        unload_once(&mut c, &mut server, "/dev/zero", b"ROW\n");
+        assert!(c.ext_refused.as_deref().unwrap_or("").contains("not a regular file"), "{:?}", c.ext_refused);
+    }
+
+    /// (#656 review) An existing FIFO at a log name counts as taken: the log
+    /// goes to name.2 and nothing is written into the FIFO.
+    #[test]
+    fn log_file_fifo_is_taken_656() {
+        let t = Tree::new("656lf");
+        let log = t.root.join("job.nzlog");
+        let cpath = std::ffi::CString::new(log.to_string_lossy().as_bytes()).unwrap();
+        extern "C" { fn mkfifo(p: *const std::os::raw::c_char, m: u32) -> i32; }
+        if unsafe { mkfifo(cpath.as_ptr(), 0o600) } != 0 { return; }
+        let (r, c, _) = log_frame(&t, "/tmp", "job", b"LOG2");
+        r.unwrap();
+        assert_eq!(std::fs::read(t.root.join("job.nzlog.2")).unwrap(), b"LOG2", "{:?}", c.notices);
+    }
+
+    /// (#656, owner decision) unload_timestamp: a taken name gives
+    /// NAME.YYYYMMDD-HHMMSS, then .2; old files keep their content; the
+    /// notice names the new file; a link at the stamped name is not
+    /// followed; unload_overwrite wins when both are set.
+    #[test]
+    fn unload_timestamp_656() {
+        crate::extopen::STAMP.with(|s| *s.borrow_mut() = Some("20261210-090807".into()));
+        for root in [false, true] {
+            let t = Tree::new(if root { "656tr" } else { "656t" });
+            let target = t.root.join("t656.dat");
+            std::fs::write(&target, b"KEEP-ME\n").unwrap();
+            let stamped = format!("{}.20261210-090807", target.to_string_lossy());
+            let mk = |client| {
+                let mut c = if root { t.conn(client) } else { fake_conn(client) };
+                c.unload_overwrite = false;
+                c.unload_timestamp = true;
+                c
+            };
+            for want in [stamped.clone(), format!("{stamped}.2")] {
+                let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+                let mut c = mk(client);
+                unload_once(&mut c, &mut server, &target.to_string_lossy(), b"ROW\n");
+                assert!(c.ext_refused.is_none(), "root={root}: {:?}", c.ext_refused);
+                drop(c);
+                assert_eq!(std::fs::read(&want).unwrap(), b"ROW\n", "root={root} {want}");
+            }
+            assert_eq!(std::fs::read(&target).unwrap(), b"KEEP-ME\n");
+            std::fs::remove_file(format!("{stamped}.2")).unwrap();
+            std::os::unix::fs::symlink(&t.outside, format!("{stamped}.2")).unwrap();
+            let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut c = mk(client);
+            unload_once(&mut c, &mut server, &target.to_string_lossy(), b"ROW\n");
+            assert!(c.notices.iter().any(|n| n.contains(&format!("{stamped}.3"))), "{:?}", c.notices);
+            assert_eq!(t.outside_text(), "secret", "the link was followed");
+            let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut c = mk(client);
+            c.unload_overwrite = true;
+            unload_once(&mut c, &mut server, &target.to_string_lossy(), b"NEW\n");
+            drop(c);
+            assert_eq!(std::fs::read(&target).unwrap(), b"NEW\n", "overwrite must win");
+        }
+        crate::extopen::STAMP.with(|s| *s.borrow_mut() = None);
+        assert_eq!(crate::extopen::local_stamp().len(), 15);
+    }
+
+    #[test]
+    fn unload_existing_fifo_still_works_656() {
+        let t = Tree::new("656f");
+        let fifo = t.root.join("pipe");
+        let cpath = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        extern "C" { fn mkfifo(p: *const std::os::raw::c_char, m: u32) -> i32; }
+        if unsafe { mkfifo(cpath.as_ptr(), 0o600) } != 0 { return; }
+        // The reader opens first: an open with no reader is refused (#656).
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut reader = std::fs::OpenOptions::new().read(true)
+            .custom_flags(0o4000 /* O_NONBLOCK, Linux */).open(&fifo).unwrap();
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        unload_once(&mut c, &mut server, &fifo.to_string_lossy(), b"ROW\n");
+        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
+        let mut buf = [0u8; 4];
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ROW\n");
+    }
+
+    /// (#656 review) A FIFO with no reader is refused at once, never a wait
+    /// without end, for each mode: no root, root, and the overwrite option.
+    #[test]
+    fn unload_fifo_no_reader_656() {
+        let t = Tree::new("656nr");
+        let fifo = t.root.join("pipe");
+        let cpath = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        extern "C" { fn mkfifo(p: *const std::os::raw::c_char, m: u32) -> i32; }
+        if unsafe { mkfifo(cpath.as_ptr(), 0o600) } != 0 { return; }
+        for (root, overwrite) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let fifo2 = fifo.clone();
+            let root_dir = t.root.to_string_lossy().into_owned();
+            std::thread::spawn(move || {
+                let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+                let mut c = fake_conn(client);
+                if root { c.local_data_dir = Some(root_dir); }
+                c.unload_overwrite = overwrite;
+                unload_input(&mut server, &fifo2.to_string_lossy());
+                let _ = c.ext_unload_init();
+                let _ = tx.send(c.ext_refused.clone());
+            });
+            let why = rx.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("root={root} overwrite={overwrite}: the open hung"));
+            assert!(why.as_deref().unwrap_or("").contains("no reader"),
+                    "root={root} overwrite={overwrite}: {why:?}");
         }
     }
 
@@ -3887,6 +4474,21 @@ mod tests {
             tail.extend(shape);
             let e = Connection::connect(&opts_for(serve_auth(tail))).err().expect("refused");
             assert!(e.message().contains("the server gave no reason") && e.message().contains("database name"), "{what}: {}", e.message());
+        }
+    }
+
+    /// (#786) NPS sends auth code 2 (or 7) for a Kerberos user and for a user
+    /// name that does not exist. The text must name both causes, and it must
+    /// not hold the password.
+    #[test]
+    fn auth_code_2_text_names_the_user_name_786() {
+        for code in [2u8, 7] {
+            let tail = vec![b'R', 0, 0, 0, code];
+            let e = Connection::connect(&opts_for(serve_auth(tail))).err().expect("refused");
+            let m = e.message();
+            assert!(m.contains("check the user name, or connect with Kerberos"), "code {code}: {m}");
+            assert!(m.contains("'u'") && m.contains(&format!("code {code}")), "code {code}: {m}");
+            assert!(!m.contains("S3cretDummy"), "code {code}: password in the text: {m}");
         }
     }
 
@@ -4806,6 +5408,84 @@ mod tests {
         }
         assert!(!c.closed, "the drop must not close the connection");
         assert_eq!(first_value(c.query("SELECT 42")), "42");
+    }
+
+    /// (#816) A slow server after an early end: each gap is below the
+    /// drain_timeout, the whole rest takes longer. The limit starts again
+    /// at each message, so the drain ends normally and the connection stays.
+    #[test]
+    fn query_iter_drain_slow_server_no_error_816() {
+        use std::io::Write;
+        let (server, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        c.set_drain_timeout(std::time::Duration::from_millis(400)).unwrap();
+        let mut w = server.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut first = one_int_column();
+            first.extend(int_rows(1, 1));
+            w.write_all(&first).unwrap();
+            for i in 2..=6 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                w.write_all(&int_rows(i, i)).unwrap();
+            }
+            let mut end = tag("SELECT");
+            end.extend(ready());
+            end.extend(select_answer("42"));
+            w.write_all(&end).unwrap();
+        });
+        let mut it = c.query_iter("SELECT a FROM t").unwrap();
+        assert!(it.next().unwrap().is_ok());
+        let t0 = std::time::Instant::now();
+        it.finish().expect("a slow but live drain must not fail");
+        assert!(t0.elapsed() > std::time::Duration::from_millis(800), "the rest took longer than the limit");
+        assert!(!c.closed);
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        drop(server);
+    }
+
+    /// (#816) A silent server after an early end: the drain fails after the
+    /// drain_timeout, the connection closes, the error says what the server
+    /// may still do, and NO cancel request goes out.
+    #[test]
+    fn query_iter_drain_silent_server_closes_no_cancel_816() {
+        use std::io::Write;
+        let (mut server, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        // A guard against a hang when the limit is missing: the socket read
+        // fails after 5 s, without the text that the test asserts.
+        cli.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        c.set_drain_timeout(std::time::Duration::from_millis(300)).unwrap();
+        let mut first = one_int_column();
+        first.extend(int_rows(1, 2));
+        server.write_all(&first).unwrap();
+        let mut it = c.query_iter("SELECT a FROM t").unwrap();
+        assert!(it.next().unwrap().is_ok());
+        let e = it.finish().expect_err("a silent server must fail the drain");
+        let m = e.message();
+        assert!(m.contains("drain_timeout") && m.contains("may still run the statement")
+                && m.contains("rolls back an open transaction"), "{m}");
+        assert!(c.closed, "the driver must close the connection");
+        assert!(l.accept().is_err(), "an early end must never send a cancel");
+        drop(server);
+    }
+
+    /// (#816) The option: default 60 s, a set value, and zero refused.
+    #[test]
+    fn drain_timeout_option_816() {
+        assert_eq!(ConnectOpts::default().drain_timeout, std::time::Duration::from_secs(60));
+        assert_eq!(ConnectOpts::new_kerberos("h", "d", "u").drain_timeout, std::time::Duration::from_secs(60));
+        let o = ConnectOpts { drain_timeout: std::time::Duration::ZERO, ..ConnectOpts::new("127.0.0.1", "d", "u", "p") };
+        let e = Connection::connect(&o).err().expect("zero must be refused");
+        assert!(e.message().contains("drain_timeout"), "{}", e.message());
+        let (_s, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_timed(cli, "127.0.0.1:9".parse().unwrap());
+        assert_eq!(c.drain_timeout(), std::time::Duration::from_secs(60));
+        c.set_drain_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(c.drain_timeout(), std::time::Duration::from_secs(5));
+        assert!(c.set_drain_timeout(std::time::Duration::ZERO).is_err());
     }
 
     /// A server error in the middle of the rows ends the iterator with the

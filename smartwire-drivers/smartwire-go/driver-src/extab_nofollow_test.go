@@ -9,55 +9,12 @@ package smartwire
 
 import (
 	"bytes"
-	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 )
-
-func be32(v int) []byte { b := make([]byte, 4); binary.BigEndian.PutUint32(b, uint32(v)); return b }
-
-// unloadScript is the server side of one unload of payload into name, then 'Z'.
-func unloadScript(name string, payload []byte) []byte {
-	var s bytes.Buffer
-	s.WriteByte('u')
-	s.Write(make([]byte, 4+10+16))
-	s.Write(be32(len(name)))
-	s.WriteString(name)
-	s.WriteByte('U')
-	s.Write(make([]byte, 4)) // message header
-	s.Write(make([]byte, 4)) // receiveAndWriteDatatoExternal pad
-	s.Write(be32(EXTAB_SOCK_DATA))
-	s.Write(be32(len(payload)))
-	s.Write(payload)
-	s.Write(be32(EXTAB_SOCK_DONE))
-	s.WriteByte('Z')
-	s.Write(make([]byte, 4)) // marker
-	s.Write(make([]byte, 4)) // length 0 (#152: NPS sends it; the reader reads it)
-	return s.Bytes()
-}
-
-func runUnload(t *testing.T, root, target string) error {
-	t.Helper()
-	cn := &conn{c: newFeedConn(unloadScript(target, []byte("SECRET-ROW\n"))), opts: values{"localdatadir": root}}
-	_, _, err := cn.simpleExec("select 1")
-	return err
-}
-
-// loadScript is the server side of a load request for name.
-func loadScript(name string) *bytes.Buffer {
-	var in bytes.Buffer
-	in.Write([]byte{0, 0, 0, 0})
-	in.WriteString(name)
-	in.WriteByte(0)
-	for _, v := range []uint32{1, 1, 65536} {
-		binary.Write(&in, binary.BigEndian, v)
-	}
-	return &in
-}
 
 func runLoad(t *testing.T, root, name string) (*conn, []byte, error) {
 	t.Helper()
@@ -143,28 +100,20 @@ func TestUnloadPlainFileAndFifoStillWork(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0600); err != nil {
 		t.Skipf("mkfifo: %v", err)
 	}
-	got := make(chan []byte, 1)
-	go func() {
-		f, err := os.Open(fifo)
-		if err != nil {
-			got <- nil
-			return
-		}
-		defer f.Close()
-		var b bytes.Buffer
-		b.ReadFrom(f)
-		got <- b.Bytes()
-	}()
+	// #656: the reader must be open before the unload (an open with no
+	// reader is refused). The data stays in the pipe until it is read.
+	r, err := os.OpenFile(fifo, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
 	if err := runUnload(t, root, fifo); err != nil {
 		t.Fatalf("fifo unload: %v", err)
 	}
-	select {
-	case b := <-got:
-		if string(b) != "SECRET-ROW\n" {
-			t.Fatalf("fifo reader got %q", b)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("fifo reader did not finish")
+	b := make([]byte, 64)
+	n, _ := r.Read(b)
+	if string(b[:n]) != "SECRET-ROW\n" {
+		t.Fatalf("fifo reader got %q", b[:n])
 	}
 }
 
@@ -229,8 +178,9 @@ func TestLogFileRefusesFinalSymlink(t *testing.T) {
 	if cn.extRefused != "" {
 		t.Fatalf("log refusal must not fail the load: %q", cn.extRefused)
 	}
-	if n := strings.Join(cn.Notices(), "|"); !strings.Contains(n, "was not written") {
-		t.Fatalf("no notice for the skipped log file: %q", n)
+	// #656: the link is not followed; the log goes to a fresh name.
+	if n := strings.Join(cn.Notices(), "|"); !strings.Contains(n, "job.nzlog.2") {
+		t.Fatalf("no notice that names the new log file: %q", n)
 	}
 	if b, _ := os.ReadFile(outside); string(b) != "OUTSIDE-SECRET\n" {
 		t.Fatalf("outside file changed: %q", b)

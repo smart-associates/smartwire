@@ -41,7 +41,8 @@ sub session {
         exit 0;
     }
     close $srv;
-    my $self = bless { s => $cli, local_data_dir => $dir }, 'Smart::Wire::Client';
+    # #656: overwrite on, so the #51 guards fire, not the exists check
+    my $self = bless { s => $cli, local_data_dir => $dir, unload_overwrite => 1 }, 'Smart::Wire::Client';
     my $err;
     local $SIG{ALRM} = sub { die "TIMEOUT\n" };
     alarm 10;
@@ -112,8 +113,32 @@ spew($secret, 'SECRET');
 }
 {
     mkfifo("$root/out.fifo", 0600) or die "mkfifo: $!";
+    # #877: the reader must hold the FIFO open BEFORE the unload starts. The
+    # driver opens a FIFO non-blocking (#656) and refuses it when no reader
+    # is attached; the old reader could come too late, then block in open
+    # with no writer, and waitpid below waited with no end. Now the reader
+    # opens non-blocking, tells the parent through a pipe, and gives up
+    # after a deadline, so a refused unload cannot hang the test.
+    pipe(my $ready_r, my $ready_w) or die "pipe: $!";
     my $rp = fork() // die;
-    if (!$rp) { open my $r, '<', "$root/out.fifo" or exit 2; binmode $r; local $/; my $d = <$r>; spew("$base/fifo.got", $d); exit 0 }
+    if (!$rp) {
+        close $ready_r;
+        require Fcntl;
+        sysopen(my $r, "$root/out.fifo", Fcntl::O_RDONLY() | Fcntl::O_NONBLOCK()) or exit 2;
+        syswrite($ready_w, 'R'); close $ready_w;
+        my ($d, $end) = ('', time + 15);
+        while (time < $end) {
+            my $g = sysread($r, my $b, 4096);
+            if ($g) { $d .= $b; next }
+            last if defined $g && length $d;    # EOF after the data: the writer closed
+            select(undef, undef, undef, 0.01);  # no writer yet, or no data yet
+        }
+        spew("$base/fifo.got", $d);
+        exit 0;
+    }
+    close $ready_w;
+    sysread($ready_r, my $sig, 1) or die "the FIFO reader did not start\n";
+    close $ready_r;
     my ($err, $self) = unload($root, "$root/out.fifo");
     waitpid $rp, 0;
     check(!defined $err && !$self->{ext_refused} && slurp("$base/fifo.got") eq 'PAYLOAD',

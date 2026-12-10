@@ -82,6 +82,63 @@ driver has no other thread. `disconnect` from an alarm handler while a
 statement runs sends the cancel request, and the connection closes when the
 statement has ended.
 
+Streamed results (#816): DBI `fetchrow_*` reads each row from the socket
+when you ask for it, so memory stays flat for any row count (measured live:
+1,000,000 one-column rows on NPS 11.2). This applies to a SQL text of ONE statement. A
+text of more statements reads its whole answer first, as before.
+`fetchall_*` and `selectall_*` still work and keep all rows in memory, as
+they must. For a streamed SELECT, `execute` returns -1 (the row count is not
+known yet). `$sth->rows` gives the rows fetched so far, and the full
+count only after the last row. The native API has the
+same form: `my $st = $client->query_stream($sql); while (my $row =
+$st->next_row) { ... }`. `$client->query` still reads the whole answer.
+
+- An early end (`$sth->finish`, the handle going out of scope, a `die` in
+  the fetch loop) never closes the socket mid-answer, because NPS 7.2
+  restarts when a client does that (#188). It also sends no cancel: it
+  reads and discards the rest of the rows. In a live test, NPS 7.2
+  restarted at an early end that sent a cancel to a backend that waited to
+  send rows. So an
+  early end of a big result takes the time to read its rest. Put a
+  `LIMIT` in the SQL when you need only the first rows.
+- If the server sends nothing for `drain_timeout` seconds during an early
+  end, the driver closes the connection and `finish` fails. The error says
+  that the server may still run the statement and rolls back an open
+  transaction. It sends no cancel, also in this case. `drain_timeout` is a
+  connection option: a DSN key (`drain_timeout=120`), a connect attribute
+  (`sw_drain_timeout`) or a `Smart::Wire::Client->connect` option. The
+  default is 60 s. The limit restarts at each message, so a slow server
+  that sends rows with short gaps drains to the end, however long it takes. Only
+  `$sth->cancel` (or `$client->cancel`) and the query timeout send a cancel.
+- One connection carries one answer at a time. A second statement on the
+  connection while a stream is open (also `commit`, `rollback` and `ping`)
+  fails with "busy: a streamed result is open on this connection" and
+  sends nothing. The stream stays open and usable. Fetch it to the end or
+  call `$sth->finish` first, or run the second statement on a second
+  connection. For `while (fetch) { $dbh->do(...) }` use a second `$dbh`.
+  The driver never buffers the rest of a stream, so memory stays flat.
+- A lost link during a fetch fails the fetch with the driver error, and
+  the connection is closed. A `disconnect` while a stream is open ends the
+  stream by the rules above, and the next fetch fails with "the connection
+  was closed before the end of the stream".
+- An alarm timeout around a fetch counts only that fetch: the time between
+  your fetches is your own.
+
+SQLSTATE (#817): NPS sends a server error as text only. The driver maps the
+text to a SQLSTATE in `$h->state` and `$DBI::state` (for example 42P01 for
+"relation does not exist"). The error text stays unchanged. The map is the
+rows of the sync Python driver's `error-rules.json` (a byte copy is in
+`Smart::Wire::ErrorRules`; a test checks it): the first active row in
+`rule_order` whose text is in the error wins. With no match, DBI gives its
+default S1000. This is a DBI limit: DBI reports S1000 for every error with
+no state, so the driver cannot give undef there. The driver
+maps only server error text, never its own error text.
+
+The native API gives the same code. A server error from
+`Smart::Wire::Client` is an object: `$@->sqlstate` is the code, or undef
+when no rule matches. As a string, `$@` is the same text as before, so
+`warn $@` and `$@ =~ /.../` still work.
+
 Transactions (#237): the channel is auto-commit. Open a transaction with
 `$dbh->do('BEGIN')`; `$dbh->commit` and `$dbh->rollback` then end it (with no
 open transaction they warn "commit ineffective with AutoCommit enabled", as
@@ -136,6 +193,26 @@ statements before it ran, and outside a transaction they are committed.
 A query with no FROM clause gives the same value as the table path: BOOLEAN
 is `true` or `false`, VARBINARY is a byte string of the raw bytes. A
 VARBINARY text that is not `X'<hex>'` dies.
+
+## A failed unload (#862)
+
+When an unload fails, the driver removes the file that it created in that
+statement by an exclusive create. A retry with the same name then works.
+The driver keeps the file in these cases:
+
+- `unload_overwrite` is 1: the driver replaced the file; it did not create it.
+- The target is a FIFO, or a log, bad or stats file.
+- An earlier statement of the same SQL text wrote the file and ended
+  without an error. Only the failed statement loses its file.
+- The name no longer points at the file that the driver created. The driver
+  gives a WARNING, and the error text says that the file was not removed.
+
+Remaining race: core Perl has no `unlinkat`, so the driver cannot remove
+the file relative to a directory handle. It compares the device and inode
+of the name by `lstat` immediately before `unlink`. A process that swaps
+the name between that `lstat` and the `unlink` can make the driver remove
+the new file. Only a process with write access to the directory can do
+this. Use a `local_data_dir` that only the driver user can write.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 

@@ -24,6 +24,7 @@ require 'digest'
 require 'base64'
 require 'openssl'
 require 'fiber' # (#816) Fiber.current on Ruby before 3.1
+require 'fcntl' # (#656) clear O_NONBLOCK after a FIFO open
 require_relative 'smartwire/kerberos'
 
 module SmartWire
@@ -483,6 +484,14 @@ module SmartWire
     attr_reader :last_commit_outcome
     attr_reader :host, :database, :user
 
+    # (#656) false (default): an unload refuses a file that exists already.
+    # true: an unload replaces it. A log file is never replaced.
+    attr_accessor :unload_overwrite
+
+    # (#656) false (default). true: an unload to a taken name writes
+    # NAME.YYYYMMDD-HHMMSS (then .2, .3). unload_overwrite wins when both are on.
+    attr_accessor :unload_timestamp
+
     # security_level: 0 prefer unsecured (default), 1 only unsecured,
     # 2 prefer TLS, 3 only TLS.
     #
@@ -545,7 +554,7 @@ module SmartWire
     # statements later follow the timeout and cancel rules of #query.
     def self.connect(host:, database:, user:, password: nil, port: 5480, security_level: 0,
                      kerberos: false, ssl_verify: 'none', ssl_root_cert: nil,
-                     local_data_dir: nil, require_forward_secrecy: false,
+                     local_data_dir: nil, require_forward_secrecy: false, unload_overwrite: false, unload_timestamp: false,
                      connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
                      tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
                      drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS)
@@ -581,6 +590,8 @@ module SmartWire
       end
 
       client = new
+      client.unload_overwrite = unload_overwrite == true
+      client.unload_timestamp = unload_timestamp == true
       client.instance_variable_set(:@stream_drain_seconds, drain_seconds)
       client.instance_variable_set(:@keepalive,
                                    tcp_keepalive ? [tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count] : nil)
@@ -879,6 +890,102 @@ module SmartWire
     # CommandComplete 'C' closes one statement (live NPS 7.2 and 11.2:
     # "SELECT 1; SELECT 2" gives P T D C P T D C Z).
     def run_query(sql, sink = nil)
+      ext_unl_drop
+      begin
+        results = run_query_body(sql, sink)
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        # (#862) The statement failed: remove the file that it created.
+        note = ext_unl_cleanup
+        add_note_to(e, note) if note
+        raise
+      end
+      ext_unl_drop # a success keeps the file
+      results
+    end
+
+    # (#862) Remember a file that this statement created by an exclusive
+    # create (a regular file, not a FIFO, not the null device).
+    def ext_unl_record(f, path)
+      st = f.stat
+      return unless st.file?
+
+      # The kernel path of the OPENED file (Linux): its parent is the real
+      # directory, so a swap of a path component later cannot redirect the
+      # removal. The directory is held open and the name is looked up in it
+      # through /proc/self/fd/N. Without /proc, the name as given is used.
+      real = begin
+        File.readlink("/proc/self/fd/#{f.fileno}")
+      rescue SystemCallError
+        File.expand_path(path)
+      end
+      dir = File.open(File.dirname(real), File::RDONLY)
+      ext_unl_drop
+      @unl_created = { dir: dir, dirpath: File.dirname(real), name: File.basename(real), dev: st.dev, ino: st.ino,
+                       proc: File.directory?("/proc/self/fd/#{dir.fileno}") }
+    rescue SystemCallError
+      nil
+    end
+
+    def ext_unl_drop
+      @unl_created&.fetch(:dir)&.close
+      @unl_created = nil
+    rescue IOError
+      @unl_created = nil
+    end
+
+    # (#862) The statement failed. Remove the file that it created, so that
+    # the caller can run the same unload again: a partial file must not stay
+    # behind as if it were a good result. The name is removed only when it
+    # still points at the created file (device and inode of lstat, no link
+    # followed). Returns a note when the removal failed (also a WARNING).
+    def ext_unl_cleanup
+      c = @unl_created
+      return nil unless c
+
+      if Gem.win_platform?
+        # Windows: File::Stat gives no usable inode, so the driver cannot prove
+        # that the name still holds the file that it created. It removes nothing.
+        ext_unl_drop
+        note = "the driver cannot remove the partial unload file #{c[:name].inspect} on Windows; " \
+               'remove it before you run the unload again'
+        warn "smartwire: WARNING - #{note}"
+        return note
+      end
+
+      begin
+        ext_unl_remove(c)
+      ensure
+        ext_unl_drop
+      end
+    end
+
+    def ext_unl_remove(c)
+      # Check and delete in the directory that holds the file, not through a
+      # path that a swapped parent could redirect. Residual limit: between the
+      # check and the unlink another process with write access to that
+      # directory can swap the name; there is no unlink by inode.
+      path = c[:proc] ? "/proc/self/fd/#{c[:dir].fileno}/#{c[:name]}" : File.join(c[:dirpath], c[:name])
+      begin
+        st = File.lstat(path)
+        File.unlink(path) if st.file? && !st.symlink? && st.dev == c[:dev] && st.ino == c[:ino]
+        nil
+      rescue Errno::ENOENT
+        nil
+      rescue SystemCallError => e
+        note = "the driver could not remove the partial unload file #{path.inspect}: #{e.message}"
+        warn "smartwire: WARNING - #{note}"
+        note
+      end
+    end
+
+    # The original error stays the error: the note goes at the end of its text.
+    def add_note_to(err, note)
+      text = "#{err.message} (#{note})"
+      err.define_singleton_method(:to_s) { text }
+      err.define_singleton_method(:message) { text }
+    end
+
+    def run_query_body(sql, sink = nil)
       driver_error = false
       @stream_stopped = false # (#816) the stream ended early and was drained
       streamed = false        # (#816) a row set of this call went to the sink
@@ -1023,6 +1130,7 @@ module SmartWire
           row = @dbos.decode_tuple(body, res.columns.size)
           sink ? deliver(sink, row, sql) : res.rows << row
         when 'C' # CommandComplete: tag like "INSERT 0 5"
+          ext_unl_drop # (#862) this statement is complete: its file is a result, not a partial file
           tag = read_body
           note_tx_tag(tag)
           parse_command_tag(tag)
@@ -1939,8 +2047,12 @@ module SmartWire
         # password when the server demanded a ticket — and never
         # silently attempt GSSAPI when the caller didn't ask for it.
         unless kerberos
-          raise Error, "server requires Kerberos authentication for user '#{user}' " \
-                       "(auth code #{code}) — pass kerberos: true to SmartWire::Client.connect instead of a password"
+          # #786: NPS sends this code also when the user name does not exist,
+          # so the text must not send a mistyped name to Kerberos only.
+          raise Error, "the server asks for Kerberos login for user '#{user}' " \
+                       "(authentication code #{code}). NPS sends this code also when the user name " \
+                       'does not exist: check the user name, or connect with Kerberos ' \
+                       '(pass kerberos: true to SmartWire::Client.connect)'
         end
         code == AUTH_REQ_KRB5 ? kerberos_sendauth : kerberos_gss
         # Both exchanges consume their own 'R'+AUTH_OK on success; the
@@ -2601,6 +2713,9 @@ module SmartWire
     # local_data_dir rules. Internal: callers turn it into the refusal path.
     class ExtPathRefused < StandardError; end
 
+    # (#656) The name exists already: an unload is refused, a log takes a fresh name.
+    class ExtExists < ExtPathRefused; end
+
     # Open a path that checked_ext_path already approved. With local_data_dir
     # unset this is the plain open the driver always did. With it set:
     #   1. open the final component with O_NOFOLLOW, so a symlink there fails
@@ -2676,12 +2791,97 @@ module SmartWire
       true
     end
 
-    def open_ext_file(path, write, inside_root_check)
+    # (#656, owner decision) The server names an unload or log path. Refuse a
+    # file that exists already: a silent replace could destroy any client file.
+    # The message names the path and the option that allows the replace.
+    def ext_exists_refusal(path)
+      ExtExists.new("external-table write refused: the file #{path.inspect} exists already. " \
+                         'The driver does not replace a file unless you set the unload_overwrite ' \
+                         'option (connect(unload_overwrite: true) or client.unload_overwrite = true) (#656)')
+    end
+
+    # (#656) Create a write target with no local_data_dir. O_EXCL makes the
+    # existence check and the create one atomic step, so no partial file
+    # appears and an existing file keeps its data. A FIFO holds no data to
+    # lose and stays allowed. replace = true restores the #466 truncate.
+    # (#656) A FIFO with no reader would block the open for ever. Every write
+    # open carries NONBLOCK: ENXIO then means "no reader", and the unload is
+    # refused (the statement drains to 'Z'). NONBLOCK is cleared after the
+    # open, so the writes block as normal.
+    def ext_no_reader(path)
+      ExtPathRefused.new("external-table write refused: the FIFO #{path.inspect} has no reader, " \
+                         'so the unload cannot start. Start the reader first (#656)')
+    end
+
+    # (#656) NONBLOCK where the platform has it (not on Windows).
+    EXT_NONBLOCK = File.const_defined?(:NONBLOCK) ? File::NONBLOCK : 0
+
+    def ext_clear_nonblock(f)
+      # Windows has no fcntl and no FIFO: nothing to clear there.
+      return f if EXT_NONBLOCK.zero?
+
+      f.fcntl(Fcntl::F_SETFL, f.fcntl(Fcntl::F_GETFL) & ~EXT_NONBLOCK)
+      f
+    end
+
+    def ext_open_new(path, replace, log)
+      # (#656, coordinator decision) Never follow a symlink, also with
+      # unload_overwrite on: a replace may only hit a regular file. The file
+      # is emptied after the stat, not by File::TRUNC in the open.
+      nofollow = ext_nofollow_flag
+      if nofollow.zero? && File.symlink?(path)
+        raise ExtPathRefused, "external-table write refused: #{path.inspect} is a symbolic link; " \
+                              'the driver never writes through a link, also with unload_overwrite (#656)'
+      end
+      f = begin
+        ext_clear_nonblock(File.open(path, File::WRONLY | File::CREAT | EXT_NONBLOCK | nofollow |
+                                         (replace ? 0 : File::EXCL), 0o666))
+      rescue Errno::ENXIO
+        raise ext_no_reader(path)
+      rescue Errno::ELOOP
+        raise ExtPathRefused, "external-table write refused: #{path.inspect} is a symbolic link; " \
+                              'the driver never writes through a link, also with unload_overwrite (#656)'
+      rescue Errno::EEXIST
+        st = begin
+          File.lstat(path)
+        rescue SystemCallError
+          nil
+        end
+        # (#656) A log never goes into an existing FIFO: the name counts as taken.
+        raise ext_exists_refusal(path) unless st&.pipe? && !log
+
+        # The name can change after the lstat: the OPENED file must be a FIFO.
+        fifo = begin
+          ext_clear_nonblock(File.open(path, File::WRONLY | EXT_NONBLOCK | nofollow))
+        rescue Errno::ENXIO
+          raise ext_no_reader(path)
+        end
+        unless fifo.stat.pipe?
+          fifo.close
+          raise ext_exists_refusal(path)
+        end
+        return fifo
+      end
+      st = f.stat
+      return f if st.pipe?
+
+      unless st.file?
+        f.close
+        raise ExtPathRefused, "external-table write refused: #{path.inspect} is not a regular file or a FIFO (#656)"
+      end
+      f.truncate(0) if replace
+      f
+    end
+
+    def open_ext_file(path, write, inside_root_check, replace: false, log: false)
       if @local_data_dir.nil? || @local_data_dir.empty?
-        # (#466, owner decision) An unload replaces the file: append made a
-        # repeated export duplicate the rows. A FIFO cannot be truncated.
-        f = File.open(path, write ? (File::WRONLY | File::CREAT) : File::RDONLY, 0o666)
-        f.truncate(0) if write && f.stat.file?
+        unless write
+          f = File.open(path, File::RDONLY)
+          f.binmode
+          return f
+        end
+        # (#656) A log file never follows a symlink: the server names it too.
+        f = ext_open_new(path, replace, log)
         f.binmode
         return f
       end
@@ -2702,9 +2902,29 @@ module SmartWire
                                 'and local_data_dir forbids following links'
         end
       end
-      flags = write ? (File::WRONLY | File::CREAT) : File::RDONLY
+      # (#656) O_EXCL unless the caller allows a replace; O_EXCL also refuses
+      # a symlink in the final component.
+      flags = write ? (File::WRONLY | File::CREAT | EXT_NONBLOCK | (replace ? 0 : File::EXCL)) : File::RDONLY
       f = begin
-        walked = ext_walk_open(path, flags | nofollow)
+        walked = begin
+          ext_walk_open(path, flags | nofollow)
+        rescue Errno::EEXIST
+          st = begin
+            File.lstat(path)
+          rescue SystemCallError
+            nil
+          end
+          raise ext_exists_refusal(path) unless st&.pipe? && !log # #656: a FIFO is taken for a log
+
+          flags = File::WRONLY | EXT_NONBLOCK # a FIFO that exists: open it, the checks below still run
+          w = ext_walk_open(path, flags | nofollow)
+          # The name can change after the lstat: the OPENED file must be a FIFO.
+          if w && !w.stat.pipe?
+            w.close
+            raise ext_exists_refusal(path)
+          end
+          w
+        end
         # (#122) No walk (no /proc/self/fd, as on macOS): a write below a
         # subdirectory would be a name-based O_CREAT that follows a swapped
         # directory and creates the file outside the root. Refuse it; a file
@@ -2714,11 +2934,30 @@ module SmartWire
                                 'of local_data_dir, and this platform has no safe descriptor walk for a ' \
                                 'write there; write the file directly in local_data_dir'
         end
-        walked || File.open(path, flags | nofollow, 0o666)
+        walked || begin
+          File.open(path, flags | nofollow, 0o666)
+        rescue Errno::EEXIST
+          st = begin
+            File.lstat(path)
+          rescue SystemCallError
+            nil
+          end
+          raise ext_exists_refusal(path) unless st&.pipe? && !log # #656: a FIFO is taken for a log
+
+          fifo = File.open(path, File::WRONLY | EXT_NONBLOCK | nofollow, 0o666)
+          unless fifo.stat.pipe?
+            fifo.close
+            raise ext_exists_refusal(path)
+          end
+          fifo
+        end
+      rescue Errno::ENXIO
+        raise ext_no_reader(path)
       rescue Errno::ELOOP, Errno::ENOTDIR
         raise ExtPathRefused, "external-table path refused: #{path.inspect} is a symbolic link " \
                               'and local_data_dir forbids following links'
       end
+      ext_clear_nonblock(f) if write
       begin
         st = f.stat
         if nofollow.zero?
@@ -2760,13 +2999,45 @@ module SmartWire
 
     # Unload/log open: a violation goes to the null device, as a containment
     # refusal does; the statement fails at ReadyForQuery.
-    def open_ext_write(target)
+    def open_ext_write(target, log: false)
       return File.open(File::NULL, 'ab') if target.nil?
 
-      open_ext_file(target, true, false)
+      # (#656) Only an unload may replace a file, and only with unload_overwrite.
+      begin
+        replace = !log && @unload_overwrite == true
+        f = open_ext_file(target, true, false, replace: replace, log: log)
+        ext_unl_record(f, target) if !log && !replace
+        f
+      rescue ExtExists
+        raise unless !log && @unload_timestamp == true && @unload_overwrite != true
+
+        open_unload_timestamped(target)
+      end
     rescue ExtPathRefused => e
       ext_refuse(e.message)
       File.open(File::NULL, 'ab')
+    end
+
+    # (#656, owner decision) The unload name is taken and unload_timestamp is
+    # on: write NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, ... Each try is
+    # exclusive with no symlink follow (the same open as the first try). A
+    # WARNING names the new file.
+    def open_unload_timestamped(target)
+      stamp = Time.now.strftime('%Y%m%d-%H%M%S')
+      (1..1000).each do |n|
+        cand = n == 1 ? "#{target}.#{stamp}" : "#{target}.#{stamp}.#{n}"
+        begin
+          # target passed checked_ext_path; a suffix keeps the same directory.
+          f = open_ext_file(cand, true, false, replace: false)
+          ext_unl_record(f, cand)
+          warn "WARNING: smartwire: the unload file #{target.inspect} exists already; " \
+               "the unload went to #{cand.inspect} (unload_timestamp, #656)"
+          return f
+        rescue ExtExists
+          next
+        end
+      end
+      raise ExtPathRefused, "external-table write refused: no free timestamped name after #{target.inspect} (#656)"
     end
 
     def ext_unload_init
@@ -2942,6 +3213,30 @@ module SmartWire
       end
     end
 
+    # (#656, owner decision) A server-named log file opens exclusively and
+    # never follows a symlink. When the name exists, the log goes to the
+    # first free name (T.nzlog.2, T.nzlog.3, ...) and a WARNING names it:
+    # never append, never replace, never discard.
+    def open_log_fresh(target)
+      return open_ext_write(target, log: true) if target.nil?
+
+      (1..1000).each do |n|
+        cand = n == 1 ? target : "#{target}.#{n}"
+        begin
+          f = open_ext_file(cand, true, false, replace: false, log: true)
+          warn "WARNING: smartwire: the log file #{target.inspect} exists already; the log went to #{cand.inspect} (#656)" if n > 1
+          return f
+        rescue ExtExists
+          next
+        rescue ExtPathRefused => e
+          ext_refuse(e.message)
+          return File.open(File::NULL, 'ab')
+        end
+      end
+      ext_refuse("external-table write refused: no free log file name after #{target.inspect}.1000 (#656)")
+      File.open(File::NULL, 'ab')
+    end
+
     def ext_receive_log_file
       dir = read_n(read_i32).split("\0").first.to_s.strip # NUL counted in len
       name = read_ext_cname
@@ -2962,7 +3257,7 @@ module SmartWire
       prev = @ext_refused
       begin
         log_to = checked_ext_path(log_path)
-        f = open_ext_write(log_to)
+        f = open_log_fresh(log_to)
       rescue SystemCallError => e
         @ext_refused ||= e.message
         f = File.open(File::NULL, 'ab')

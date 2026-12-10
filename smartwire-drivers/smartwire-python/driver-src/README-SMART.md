@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.62`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.67`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.62-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.67-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,24 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.67 (December 2026) — a failed unload removes the file that it created (#862); TLS options at securityLevel 0 and 1 (#868)
+
+- #862: a failed unload (a server error, a client write error, a cancel or a timeout) left a 0-byte or partial file, and the #656 no-overwrite rule then refused every retry. Now the driver removes the file when this statement created it by an exclusive create and the name still points at that file (same device and inode, no link follow). The original error stays the error; a failed removal is logged at WARNING and added to the error text. `unload_overwrite=True`, a FIFO, and the log, bad and stats files keep their behaviour. A successful unload keeps the file.
+- #868: `ssl` (True or a dict) or a certificate check (`ssl_verify`, `ca_certs`) at the default `securityLevel=0` now asks for TLS, as level 2 does. Before, a certificate check never connected (the server answered 'N' and the error blamed an on-path attacker), and `ssl=True` gave cleartext in silence. At `securityLevel=1` these options now fail before any network I/O: "... needs TLS, but securityLevel=1 allows only cleartext".
+- #868 review: **Behaviour change.** When `ssl` is set (True or a dict, also `{}`), a server answer 'N' (no TLS) is now refused at every level, because it can come from an on-path attacker. Before, the session continued in cleartext with no log. Remove the `ssl` option to allow a cleartext session.
+
+## smart.66 (December 2026) — a clear text for an unknown user name (#786)
+
+- #786: NPS answers a user name that does not exist with authentication code 2, the same code as a Kerberos user. The driver said only "server requires Kerberos ... pass kerberos=True". Now the `InterfaceError` says that NPS sends this code also for an unknown user name, and tells the caller to check the user name or connect with `kerberos=True`. A wrong password of an existing user is unchanged ("Password authentication failed for user ...").
+
+## smart.65 (December 2026) — executemany of a large INSERT batch is a bulk load (#842)
+
+- #842: executemany() sent one statement per set and waited for each answer: 1000 rows took 12 s on NPS 11.2. Now, under autocommit, a plain `INSERT INTO t VALUES (?, ...)` batch of at least `executemany_bulk_rows` sets (default 20) loads through an external table from a temporary client file, in the #835 batch transaction: 1000 rows in 0.7 s, 10000 rows in 0.6 s (NPS 11.2); 100 rows in 0.6 s instead of 4.8 s (NPS 7.2). A bad row rolls back all sets, and the `DataError` names each failed set from the load log. A value the text form cannot carry exactly keeps the per-set path. `connect(executemany_bulk_rows=0)` turns the bulk path off.
+
+## smart.63 (December 2026) — an unload does not replace a file that exists (#656)
+
+- #656: **Behaviour change.** An unload truncated the client file that the server named, also a file that existed. Without `local_data_dir` the server can name any file of the client user. Now the driver creates the file with `O_CREAT|O_EXCL`: a file or a link that exists stays as it was, and `execute()` raises `ClientFileError` after the server answer. The error names the path and the option. `connect(unload_overwrite=True)` replaces the file, but never follows a link. `connect(unload_timestamp=True)` writes to `NAME.YYYYMMDD-HHMMSS` (local time), then `.2`, `.3`, ..., with a WARNING and a cursor notice; overwrite wins. A FIFO is always written. A load log, bad-row or statistics file opens exclusively and never follows a link. When the name exists, the driver writes the new file to a fresh name (`T.nzlog.2`, `T.nzlog.3`, ...), and the WARNING and the cursor notice name it. The old file is never appended to or replaced.
 
 ## smart.62 (December 2026) — the default port is 5480 (#750)
 

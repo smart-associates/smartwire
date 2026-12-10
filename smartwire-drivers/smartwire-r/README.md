@@ -50,6 +50,38 @@ sw_close(con)
 | TLS | ❌ honestly refused - base R sockets cannot do TLS; front with stunnel/ssh if you need an encrypted hop |
 | Kerberos authentication | ❌ honestly refused - see "Kerberos" below |
 
+## Unload to an existing file (#656)
+
+An unload (an external table or `REMOTESOURCE` write to a client file)
+creates a new file. When the file exists, the statement fails with the path
+and the option name, and the file keeps its content. Call
+`sw_connect(..., unload_overwrite = TRUE)` to replace an existing file. An
+existing FIFO is always accepted.
+With `unload_timestamp = TRUE`, an unload to a taken name writes to `NAME.YYYYMMDD-HHMMSS`
+(local time), then `.2`, `.3`, ..., and a warning names that file.
+`unload_overwrite = TRUE` wins when both options are set.
+When an unload fails, the driver removes the file that the statement
+created (the default name or the timestamp name), so a retry works and no
+partial file stays (#862). It removes the file only when the name still
+points at that file: no symbolic link, the same mode, and exactly the bytes
+that the driver wrote. Base R has no fstat() and shows no inode, so a file
+swapped in with the same size and mode cannot be detected. The original
+error stays the error; when the driver does not remove the file, a warning
+joins the error text. Overwrite mode, a FIFO and the log, bad and stats
+files are never removed.
+
+Known limits: base R has no O_NOFOLLOW open and cannot fstat an open
+connection. The driver checks the name (link, size, mtime, mode) before and
+after the open. A symbolic link swapped in for the open and swapped back
+before the second check is NOT detected: then the data goes to the link
+target. Use a driver with O_NOFOLLOW (Julia, C, Python, Go) or
+`local_data_dir` in a directory that other users cannot write when that
+matters. A FIFO opens only when a reader is attached; when the reader leaves
+during the open, the first write fails with an error. A log or bad file that the server names is
+never replaced, never appended to and never follows a symbolic link. When
+the name exists, the driver writes the log to the first free name of
+`NAME.2`, `NAME.3`, ..., and a warning names that file. The load succeeds.
+
 ## Transactions, empty SQL and multi-statement text
 
 NPS sends no transaction status, so the driver keeps it from the command
@@ -87,8 +119,54 @@ tags. `sw_transaction_status(con)` gives `"idle"`, `"active"`, `"failed"` or
   last statement that had one.
 - Every error of `sw_query()`, `sw_query_multi()`, `sw_execute()` and
   `sw_query_params()` has class `smartwire_error`. `e$sqlstate` is `"25P02"`,
-  `"40000"`, `"08007"`, `"08006"` or `"57014"` for the errors in this file,
-  and `NULL` otherwise.
+  `"40000"`, `"08007"`, `"08006"` or `"57014"` for the errors in this file.
+- (#817) A server error also has a SQLSTATE. NPS sends only the text, so the
+  driver maps the text with the rows of `error-rules.json`, the same table as
+  the sync Python driver: "relation does not exist" gives `"42P01"`, "Divide
+  by 0" gives `"22012"`. `e$rule` is the `rule_order` of the row that matched.
+  The message stays the server text. A text that no row matches gives
+  `e$sqlstate` `NULL`.
+
+## Streamed results (#816)
+
+`sw_query()` reads the whole answer into memory: 1,000,000 narrow rows need
+hundreds of MB. For a large result, read it in batches:
+
+```r
+res <- sw_send_query(con, "SELECT id, name FROM big_table")   # timeout = query_timeout
+while (!sw_has_completed(res)) {
+  df <- sw_fetch(res, 5000)        # at most 5000 rows, as sw_query() gives them
+}
+sw_clear_result(res)
+```
+
+- The driver reads rows from the socket only when `sw_fetch()` asks for them.
+  It holds at most the rows of one fetch. `sw_fetch(res, -1)` reads all the
+  rest, and memory grows again.
+- `sw_column_info(res)` gives the column names and type OIDs.
+- The `timeout` of `sw_send_query()` counts only the time that the driver
+  waits for the server. The time of your code between two fetches does not
+  count. At the timeout, the driver sends the cancel request, reads the rest,
+  and fails with SQLSTATE 57014.
+- `sw_clear_result()` before the end sends NO cancel. The driver reads the
+  rest of the answer and drops it. A server error in the stream and
+  `sw_close()` with an open result do the same. Only `sw_cancel(res)` and
+  the timeout send a cancel.
+- The drain has a no-data limit that restarts at each message:
+  `sw_connect(..., drain_seconds = 120)`, else
+  `getOption("smartwire.drain_seconds")`, else 60 s. A slow server that
+  sends a message within each limit is no error. When the limit passes, the
+  driver closes the connection and raises an error (SQLSTATE 08006) from
+  `sw_clear_result()`, `sw_fetch()` or `sw_close()`. The server may still
+  run the statement then, and it rolls back an open transaction. Garbage
+  collection gives the same text as a warning.
+- While a result is open, every other statement on the connection fails with
+  a "busy" error and sends nothing. Fetch to the end, or clear the result.
+- A Ctrl-C during `sw_fetch()` is an early end too: the driver reads the rest
+  with no cancel, then signals the interrupt again.
+- When the connection breaks in the middle, `sw_fetch()` fails with SQLSTATE
+  08006. A broken stream never reads as a normal end.
+- `sw_send_query()` takes one statement. Use `sw_query_multi()` for more.
 
 ## Long statements, timeouts, interrupts and close
 

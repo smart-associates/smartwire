@@ -280,11 +280,30 @@ public sealed class SmartWireDataReader : DbDataReader
         base.Dispose(disposing);
     }
 
+    /// <summary>#880: the connection to close after the reader closes
+    /// (CommandBehavior.CloseConnection), else null.</summary>
+    internal SmartWireConnection? CloseConnectionOnClose;
+
     private void CloseCore(bool throwError)
     {
         if (_closed) return;
+        try { DrainAndRelease(throwError); }
+        finally
+        {
+            // #880: after the reader's own drain (#816/#828: no cancel), so
+            // the connection closes in step, also when the rest had an error.
+            var conn = CloseConnectionOnClose;
+            CloseConnectionOnClose = null;
+            conn?.Close();
+        }
+    }
+
+    private void DrainAndRelease(bool throwError)
+    {
         _closed = true;
         _s.Discard = true;
+        // #816: arm the no-data limit of the drain (no cancel is sent).
+        _s.Wire?.StartIdleDrain();
         _peek = null;
         _cur = null;
         // Take the rest of the buffer, so a blocked producer sees the discard.
@@ -402,6 +421,16 @@ public sealed class SmartWireDataReader : DbDataReader
         Cell(ordinal) ?? throw new SmartWireException($"column {ordinal} is NULL — check IsDBNull first");
 
     public override bool IsDBNull(int ordinal) => Cell(ordinal) is null;
+
+    /// <summary>#880: a Nullable&lt;T&gt; gets null for a SQL NULL, as in the
+    /// other ADO.NET providers. The base cast of DBNull to int? threw
+    /// InvalidCastException. A non-nullable T keeps that error.</summary>
+    public override T GetFieldValue<T>(int ordinal)
+    {
+        if (default(T) is null && Nullable.GetUnderlyingType(typeof(T)) is not null && IsDBNull(ordinal))
+            return default!;
+        return base.GetFieldValue<T>(ordinal);
+    }
     // #438: GetValue returned the text of every column, while GetFieldType
     // said Int32 or DateTime, so GetFieldValue<int> threw InvalidCastException.
     // The value now has the CLR type that GetFieldType gives.

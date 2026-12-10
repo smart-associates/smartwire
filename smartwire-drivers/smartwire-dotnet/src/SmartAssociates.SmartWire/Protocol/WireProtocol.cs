@@ -861,12 +861,23 @@ public sealed class WireProtocol : IDisposable
                 break;
             }
             case AUTH_REQ_KRB5:
-                LastKerberosAuthCode = AUTH_REQ_KRB5;
-                DoKrb5Auth();
-                break;
             case AUTH_REQ_GSS:
-                LastKerberosAuthCode = AUTH_REQ_GSS;
-                DoGssApiAuth();
+                LastKerberosAuthCode = code;
+                try
+                {
+                    if (code == AUTH_REQ_KRB5) DoKrb5Auth(); else DoGssApiAuth();
+                }
+                catch (Exception e) when (password is not null && !RequireKerberos && !_krb5Opts.HasExplicitCredential)
+                {
+                    // #786: NPS sends this code also for a user name that does
+                    // not exist. The caller gave a password and did not ask for
+                    // Kerberos, so a Kerberos error alone points the wrong way
+                    // after a mistyped name. Name both causes; keep the detail.
+                    throw new SmartWireException(
+                        $"the server asks for Kerberos login for user '{user}' (authentication code {code}). "
+                      + "NPS sends this code also when the user name does not exist: check the user name, "
+                      + $"or connect with Kerberos (Kerberos=true). Kerberos detail: {e.Message}", e);
+                }
                 break;
             default: throw new SmartWireException($"unsupported auth code {code}");
         }
@@ -1107,7 +1118,7 @@ public sealed class WireProtocol : IDisposable
             LastRefusedInStep = false;
             // (#29) a load error ends the session and closes the connection
             if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
-            lock (_runLock) { WaitForCancels(); _runId++; _running = true; _drainTimedOut = false; _loadGuardFired = false; _cancelSent = false; }
+            lock (_runLock) { WaitForCancels(); _runId++; _running = true; _drainTimedOut = false; _idleTimedOut = false; _loadGuardFired = false; _cancelSent = false; }
             _inStep = false;
             NpsResult? result;
             bool late;
@@ -1124,9 +1135,10 @@ public sealed class WireProtocol : IDisposable
             {
                 // #155 rule F: the reply was not read to its 'Z', so the next
                 // statement would read the rest of this one. Close.
-                bool drainTimedOut;
-                lock (_runLock) drainTimedOut = _drainTimedOut;
+                bool drainTimedOut, idleTimedOut;
+                lock (_runLock) { drainTimedOut = _drainTimedOut; idleTimedOut = _idleTimedOut; }
                 Dispose();
+                if (idleTimedOut) throw new SmartWireException(IdleDrainError(DrainTimeout), e);
                 if (drainTimedOut && _loadGuardFired)
                     throw new SmartWireException(
                         $"the server did not answer the failed external-table load within {CancelDrainBound.TotalSeconds:0} s; "
@@ -1151,6 +1163,8 @@ public sealed class WireProtocol : IDisposable
                     _running = false;
                     _drainTimer?.Dispose();
                     _drainTimer = null;
+                    _idleTimer?.Dispose();
+                    _idleTimer = null;
                     _resendTimer?.Dispose();
                     _resendTimer = null;
                     // F2 addendum 2: return only after any cancel of this
@@ -1323,6 +1337,36 @@ public sealed class WireProtocol : IDisposable
         ClosePending = true;
         long runId = 0;
         lock (_runLock) if (_running) runId = _runId;
+        // #816 (owner decision 2026-12-09): the running statement streams to
+        // an open data reader. Close ends that stream early, so it drains
+        // only and sends NO cancel. The DrainTimeout watchdog bounds a
+        // silent server; a live server sends on until 'Z'.
+        if (runId != 0 && OpenReader is { } reader && reader.ProducerThreadId != Environment.CurrentManagedThreadId)
+        {
+            reader.Discard = true;
+            StartIdleDrain();
+            // PR #839 review: a bounded wait. The watchdog closes the socket
+            // after DrainTimeout with no data; the margin covers the end of
+            // the producer. A server that still trickles past it is closed
+            // under (with a warning), as in the cancel path below.
+            bool held = Monitor.TryEnter(_ioLock, DrainTimeout + TimeSpan.FromSeconds(5));
+            if (!held)
+            {
+                string w = $"smartwire: WARNING - close: the drain of the open data reader did not end within {DrainTimeout.TotalSeconds:0.###} s + 5 s; closing under it";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }
+            try
+            {
+                Dispose();
+                // PR #839 review: the DrainTimeout expiry must reach the
+                // caller of Close, not only the reader's end error.
+                lock (_runLock)
+                    if (_idleTimedOut) CloseDrainError = new SmartWireException(IdleDrainError(DrainTimeout));
+            }
+            finally { if (held) Monitor.Exit(_ioLock); }
+            return;
+        }
         if (runId != 0)
         {
             try { CancelRunning(runId); }
@@ -1349,6 +1393,10 @@ public sealed class WireProtocol : IDisposable
     /// <summary>PR #194 review: Close() runs. The server rolls back an open
     /// transaction when the session ends, so no ROLLBACK is sent then.</summary>
     internal volatile bool ClosePending;
+
+    /// <summary>#816, PR #839 review: Close drained an open data reader and
+    /// the DrainTimeout passed. Connection.Close throws it after the close.</summary>
+    internal SmartWireException? CloseDrainError;
 
     /// <summary>Cancel requests sent or in progress (guarded by _runLock).</summary>
     private int _cancelsInFlight;
@@ -1404,6 +1452,63 @@ public sealed class WireProtocol : IDisposable
     private Timer? _drainTimer;
     private Timer? _resendTimer;
     private bool _drainTimedOut;
+
+    /// <summary>#816 (owner decision 2026-12-09): the no-data limit of the
+    /// drain after an early end of a streamed result (connection-string key
+    /// DrainTimeout, seconds, default 60). The limit starts again at each
+    /// message from the server, so a slow but live answer never fails.</summary>
+    internal TimeSpan DrainTimeout = TimeSpan.FromSeconds(60);
+    private Timer? _idleTimer;
+    private volatile bool _idleArmed;
+    private bool _idleTimedOut;
+
+    internal static string IdleDrainError(TimeSpan t) =>
+        $"the server sent no data for {t.TotalSeconds:0.###} s (DrainTimeout) while the driver read the rest of the "
+      + "answer after an early end of the data reader, so the driver closed the connection; the server may still "
+      + "run the statement, and it rolls back an open transaction";
+
+    /// <summary>
+    /// #816: the caller ended a streamed result early (reader Close or
+    /// Dispose, or Connection.Close). The producer reads the rest and drops
+    /// it. This sends NO cancel: an early end only drains (owner decision
+    /// 2026-12-09; a cancel is only for an explicit cancel and the query
+    /// timeout). When the server sends nothing for DrainTimeout, the
+    /// watchdog closes the socket, and the blocked read fails.
+    /// </summary>
+    internal void StartIdleDrain()
+    {
+        lock (_runLock)
+        {
+            if (!_running || _inStep || _idleTimer is not null) return;
+            long runId = _runId;
+            _idleArmed = true;
+            _idleTimer = new Timer(_ =>
+            {
+                lock (_runLock)
+                {
+                    if (!_running || runId != _runId || _inStep) return;
+                    _idleTimedOut = true;
+                    try { _s.Dispose(); } catch (Exception) { /* closing */ }
+                    try { _tcp?.Dispose(); } catch (Exception) { /* closing */ }
+                }
+                string w = "smartwire: WARNING - " + IdleDrainError(DrainTimeout);
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }, null, DrainTimeout, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    /// <summary>#816: a message came from the server: the no-data limit of
+    /// an early-end drain starts again.</summary>
+    private void IdleRestart()
+    {
+        if (!_idleArmed) return;
+        lock (_runLock)
+        {
+            if (_idleTimer is null) { _idleArmed = false; return; }
+            _idleTimer.Change(DrainTimeout, Timeout.InfiniteTimeSpan);
+        }
+    }
 
     /// <summary>
     /// #188: after the CancelRequest the running Query() reads on to 'Z'
@@ -1600,12 +1705,14 @@ public sealed class WireProtocol : IDisposable
         _extRefused = null; // a refusal belongs to one statement only
         _extLoadFailed = false;
         _dbos = null; // descriptor is per-statement
+        _createdUnload = null;   // #862: one statement only
         Stream? unloadFile = null;
         try
         {
             while (true)
             {
                 byte r = ReadByte();
+                IdleRestart();
                 ReadN(4); // 4-byte marker follows every control byte
                 switch ((char)r)
                 {
@@ -1706,6 +1813,10 @@ public sealed class WireProtocol : IDisposable
                     {
                         // #155: 'C' ends one statement of the query text.
                         string tag = Encoding.UTF8.GetString(ReadN(ReadI32())).TrimEnd('\0').Trim();
+                        // #862: this statement completed; its unload file is a
+                        // good result. An error of a later statement must not
+                        // remove it.
+                        _createdUnload = null;
                         ParseCommandTag(tag);
                         LastTags.Add(tag);
                         // #282: a "COMMIT ignored" notice of this statement
@@ -1780,9 +1891,159 @@ public sealed class WireProtocol : IDisposable
                 }
             }
         }
+        catch (Exception e) when (_createdUnload is not null)
+        {
+            // #862: the statement failed after the driver created the unload
+            // file. Remove it, so a partial file never stays behind as a good
+            // result and the retry is not refused by the #656 rule. The
+            // original error stays the error; a failed removal is a warning.
+            unloadFile?.Dispose();
+            unloadFile = null;
+            string? warn = RemoveCreatedUnload();
+            if (warn is null) throw;
+            Console.Error.WriteLine("smartwire: " + warn);
+            SessionSettings.Debug?.Invoke("smartwire: " + warn);
+            if (e is SmartWireException swe)
+                throw new SmartWireException($"{swe.Message}; {warn}", swe.SqlState, swe);
+            throw;
+        }
         finally
         {
             unloadFile?.Dispose(); // never leak the handle on an error path
+            _createdUnload = null;
+        }
+    }
+
+    // ---- #862: remove the unload file of a failed statement ----------------
+
+    /// <summary>The unload file that this statement created by an exclusive
+    /// create: its name and its identity (device and inode, or the Windows
+    /// volume serial and file index). Null for overwrite mode, a FIFO, a
+    /// log/bad/stats file and a refused open.</summary>
+    private (string Path, ulong Dev, ulong Ino)? _createdUnload;
+
+    /// <summary>#862 tests: runs before the removal, so a test can swap the name.</summary>
+    internal static Action<string>? ExtTestBeforeCleanup;
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] info);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle h, int cls,
+        ref byte info, uint size);
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "unlinkat", SetLastError = true)]
+    private static extern int SysUnlinkAt(int dirfd, string path, int flags);
+    [System.Runtime.InteropServices.DllImport("libSystem.dylib", EntryPoint = "fstatat", SetLastError = true)]
+    private static extern int MacFstatAt(int dirfd, string path, byte[] buf, int flags);
+    [System.Runtime.InteropServices.DllImport("libSystem.dylib", EntryPoint = "fstatat$INODE64", SetLastError = true)]
+    private static extern int MacFstatAt64(int dirfd, string path, byte[] buf, int flags);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle WinOpenId(string name, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    /// <summary>The identity of an open regular file, or null for any other type.</summary>
+    private static (ulong Dev, ulong Ino)? HandleId(FileStream fs)
+    {
+        if (OperatingSystem.IsWindows()) return WinId(fs.SafeFileHandle);
+        var st = SessionSettings.HandleStat(fs);
+        return (st.Mode & S_IFMT) == S_IFREG ? (st.Dev, st.Ino) : null;
+    }
+
+    // BY_HANDLE_FILE_INFORMATION: attributes @0, volume serial @28,
+    // file index high @44, low @48. A reparse point is never our file.
+    private static (ulong Dev, ulong Ino)? WinId(Microsoft.Win32.SafeHandles.SafeFileHandle h)
+    {
+        var b = new byte[52];
+        if (!GetFileInformationByHandle(h, b)) return null;
+        if ((BitConverter.ToUInt32(b, 0) & (0x400 | 0x10)) != 0) return null;   // reparse point or directory
+        return (BitConverter.ToUInt32(b, 28), ((ulong)BitConverter.ToUInt32(b, 44) << 32) | BitConverter.ToUInt32(b, 48));
+    }
+
+    /// <summary>#862: record the file that an exclusive unload open created.</summary>
+    private void RecordCreatedUnload(string path, Stream f)
+    {
+        if (f is not FileStream fs) return;
+        try
+        {
+            if (HandleId(fs) is { } id) _createdUnload = (path, id.Dev, id.Ino);
+        }
+        catch (Exception e)
+        {
+            // No identity: the driver cannot prove later that the name is its
+            // own file, so it never removes it. Say so; do not fail the unload.
+            Console.Error.WriteLine($"smartwire: WARNING: cannot read the identity of \"{path}\"; a failed unload will not remove it (GH #862): {e.Message}");
+        }
+    }
+
+    /// <summary>#862: remove the created unload file when the name still
+    /// points at it. Returns null on success, else the warning text.
+    /// POSIX: the parent directory is opened once; the check (fstatat or
+    /// statx with no link follow) and unlinkat both run relative to that
+    /// descriptor, so a swap of a parent directory cannot redirect them.
+    /// Windows: the name is opened with no reparse follow, the file id is
+    /// checked on that handle, and the delete goes by the same handle.
+    /// Limit: on POSIX a rename onto the same name in the same directory
+    /// between fstatat and unlinkat is not detected; on Windows the delete
+    /// happens when the last handle closes.</summary>
+    private string? RemoveCreatedUnload()
+    {
+        var (path, dev, ino) = _createdUnload!.Value;
+        _createdUnload = null;
+        string mismatch = $"WARNING: the unload file \"{path}\" was not removed: the name no longer points at the file that the driver created (GH #862)";
+        try
+        {
+            ExtTestBeforeCleanup?.Invoke(path);
+            if (OperatingSystem.IsWindows())
+            {
+                // DELETE access, share all, OPEN_EXISTING,
+                // FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS.
+                using var h = WinOpenId(path, 0x10000, 0x7, IntPtr.Zero, 3, 0x00200000 | 0x02000000, IntPtr.Zero);
+                if (h.IsInvalid) return mismatch;
+                var id = WinId(h);
+                if (id is null || id.Value.Dev != dev || id.Value.Ino != ino) return mismatch;
+                byte del = 1;   // FILE_DISPOSITION_INFO { BOOLEAN DeleteFile }
+                if (!SetFileInformationByHandle(h, 4 /* FileDispositionInfo */, ref del, 1))
+                    return $"WARNING: the unload file \"{path}\" was not removed: Windows error {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()} (GH #862)";
+                return null;
+            }
+            bool mac = OperatingSystem.IsMacOS();
+            string full = Path.GetFullPath(path);
+            string parent = Path.GetDirectoryName(full) ?? "/", name = Path.GetFileName(full);
+            int cloexec = mac ? 0x1000000 : 0x80000;
+            int dfd = SysOpen(parent, cloexec, 0);   // O_RDONLY
+            if (dfd < 0)
+                return $"WARNING: the unload file \"{path}\" was not removed: cannot open its directory, errno {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()} (GH #862)";
+            try
+            {
+                var st = new byte[256];
+                ulong d, i; int mode;
+                if (mac)
+                {
+                    const int AT_SYMLINK_NOFOLLOW_MAC = 0x20;
+                    int rc = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
+                             == System.Runtime.InteropServices.Architecture.Arm64
+                        ? MacFstatAt(dfd, name, st, AT_SYMLINK_NOFOLLOW_MAC) : MacFstatAt64(dfd, name, st, AT_SYMLINK_NOFOLLOW_MAC);
+                    if (rc != 0) return mismatch;
+                    // macOS struct stat (64-bit inodes): st_dev i32 @0, st_mode u16 @4, st_ino u64 @8.
+                    d = BitConverter.ToUInt32(st, 0); i = BitConverter.ToUInt64(st, 8); mode = BitConverter.ToUInt16(st, 4);
+                }
+                else
+                {
+                    const int AT_SYMLINK_NOFOLLOW = 0x100;
+                    if (SysStatx(dfd, name, AT_SYMLINK_NOFOLLOW, 0x7FF, st) != 0) return mismatch;
+                    // The same encoding as SessionSettings.LinuxStat (HandleStat).
+                    d = ((ulong)BitConverter.ToUInt32(st, 136) << 32) | BitConverter.ToUInt32(st, 140);
+                    i = BitConverter.ToUInt64(st, 32); mode = BitConverter.ToUInt16(st, 28);
+                }
+                if ((mode & S_IFMT) != S_IFREG || d != dev || i != ino) return mismatch;
+                if (SysUnlinkAt(dfd, name, 0) != 0)
+                    return $"WARNING: the unload file \"{path}\" was not removed: errno {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()} (GH #862)";
+                return null;
+            }
+            finally { SysClose(dfd); }
+        }
+        catch (Exception x)
+        {
+            return $"WARNING: the unload file \"{path}\" was not removed: {x.Message} (GH #862)";
         }
     }
 
@@ -1806,6 +2067,7 @@ public sealed class WireProtocol : IDisposable
         while (true)
         {
             byte r = ReadByte();
+            IdleRestart();
             ReadN(4);
             // Every message here has a length, 'I' too (#155, measured).
             var body = ReadN(ReadI32());
@@ -1953,6 +2215,182 @@ public sealed class WireProtocol : IDisposable
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "close", SetLastError = true)]
     private static extern int SysClose(int fd);
 
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
+    private static extern int SysFcntl(int fd, int cmd, int arg);
+
+    /// <summary>#656 review: O_NONBLOCK on the Linux architectures that .NET
+    /// supports. A write open of a FIFO with no reader then fails with ENXIO
+    /// instead of a wait without end.</summary>
+    private const int O_NONBLOCK = 0x800, ENXIO = 6;
+
+    /// <summary>#859 review: open(2) is variadic. On Apple arm64 the mode
+    /// argument goes on the stack, not in a register. Six dummy register
+    /// arguments fill x2-x7, so the mode lands in the first stack slot.</summary>
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int MacArm64Open(string path, int flags, long r2, long r3, long r4, long r5, long r6, long r7, long mode);
+
+    // Runtime dependency: SystemNative_FcntlSetIsNonBlocking is an export of
+    // libSystem.Native, the native shim that ships with every .NET runtime
+    // (System.Net.Sockets and System.IO.Pipes use it). It is not a public
+    // API. If a future runtime drops it, the call throws EntryPointNotFound,
+    // the unload open fails with that error, and nothing is written.
+    [System.Runtime.InteropServices.DllImport("libSystem.Native", EntryPoint = "SystemNative_FcntlSetIsNonBlocking", SetLastError = true)]
+    private static extern int SysNativeSetNonBlocking(IntPtr fd, int isNonBlocking);
+
+    /// <summary>#859 review: O_NONBLOCK of the platform. macOS uses 0x4, not
+    /// the Linux 0x800. A wrong value leaves the descriptor non-blocking, and a
+    /// FIFO write larger than the pipe buffer then fails with EAGAIN.</summary>
+    internal static int PlatformNonBlock => OperatingSystem.IsMacOS() ? 0x4 : O_NONBLOCK;
+
+    /// <summary>#656 review: put a descriptor back in blocking mode after the
+    /// non-blocking open, so the writes to a FIFO wait for the reader.</summary>
+    private static void ClearNonBlock(int fd)
+    {
+        if (OperatingSystem.IsMacOS())
+        {
+            // #859 review: fcntl is variadic. On Apple arm64 a variadic
+            // argument goes on the stack, so a P/Invoke fcntl(int, int, int)
+            // passes garbage as the F_SETFL flags. The .NET runtime's own
+            // native shim sets the flag with a fixed signature.
+            if (SysNativeSetNonBlocking((IntPtr)fd, 0) != 0)
+                throw new IOException($"cannot clear O_NONBLOCK: errno {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()}");
+            return;
+        }
+        int fl = SysFcntl(fd, 3 /* F_GETFL */, 0);
+        if (fl < 0 || SysFcntl(fd, 4 /* F_SETFL */, fl & ~PlatformNonBlock) < 0)
+            throw new IOException($"cannot clear O_NONBLOCK: errno {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()}");
+    }
+
+    /// <summary>#859: true runs the Linux descriptor path. A Linux test sets
+    /// ForcePortableOpen to run the off-Linux path on a Linux host.</summary>
+    internal static bool ForcePortableOpen;
+    private static bool UseLinuxOpen => OperatingSystem.IsLinux() && !ForcePortableOpen;
+
+    /// <summary>#859 tests: runs just before the off-Linux write open, so a
+    /// test can put a link at the name in the race window.</summary>
+    internal static Action<string>? ExtTestBeforeOpen;
+
+    [System.Runtime.InteropServices.DllImport("libSystem.dylib", EntryPoint = "fstat", SetLastError = true)]
+    private static extern int MacFstat(int fd, byte[] buf);
+    [System.Runtime.InteropServices.DllImport("libSystem.dylib", EntryPoint = "fstat$INODE64", SetLastError = true)]
+    private static extern int MacFstat64(int fd, byte[] buf);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint GetFileType(Microsoft.Win32.SafeHandles.SafeFileHandle h);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle WinCreateFile(string name, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle h, int cls,
+        byte[] info, uint size);
+
+    /// <summary>#859 review (Windows): open with FILE_FLAG_OPEN_REPARSE_POINT,
+    /// so a symlink or junction made after the IsLink check is opened itself,
+    /// not followed. A handle with the reparse attribute is then refused.</summary>
+    private static FileStream? WindowsOpenWrite(string path, bool exclusive, out string? refused)
+    {
+        refused = null;
+        const uint GENERIC_WRITE = 0x40000000, FILE_SHARE_READ = 0x1, CREATE_NEW = 1, OPEN_ALWAYS = 4;
+        const uint FILE_ATTRIBUTE_NORMAL = 0x80, FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        var h = WinCreateFile(path, GENERIC_WRITE, FILE_SHARE_READ, IntPtr.Zero,
+            exclusive ? CREATE_NEW : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        if (h.IsInvalid)
+        {
+            int err = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+            h.Dispose();
+            if (err is 80 or 183 && exclusive) { refused = ExistsRefusal(path); return null; }  // FILE_EXISTS, ALREADY_EXISTS
+            if (err == 5) throw new UnauthorizedAccessException($"Access to the path '{path}' is denied.");
+            throw new IOException($"cannot open '{path}': Windows error {err}");
+        }
+        // FILE_ATTRIBUTE_TAG_INFO: FileAttributes u32, ReparseTag u32 (class 9).
+        var info = new byte[8];
+        bool ok = GetFileInformationByHandleEx(h, 9, info, 8);
+        uint attrs = BitConverter.ToUInt32(info, 0);
+        if (!ok || (attrs & 0x400 /* REPARSE_POINT */) != 0 || GetFileType(h) != 1 /* FILE_TYPE_DISK */)
+        {
+            h.Dispose();
+            refused = !ok ? $"cannot check the opened file \"{path}\" (GH #859)"
+                    : (attrs & 0x400) != 0 ? $"\"{path}\" is a symbolic link or junction; the driver does not follow a link for a write (GH #859)"
+                    : $"\"{path}\" is not a regular file or a FIFO (GH #859)";
+            return null;
+        }
+        return new FileStream(h, FileAccess.Write);
+    }
+
+    /// <summary>
+    /// #859: the write open off Linux. It replaces a FileStream open by name
+    /// on a pool thread with a 10 s deadline. That open followed a link that
+    /// appeared after the IsLink check, accepted a device, and left one pool
+    /// thread blocked for each FIFO with no reader.
+    /// macOS (and Linux under the test flag): open(2) with O_NOFOLLOW and
+    /// O_NONBLOCK, so a link is refused in the kernel and a FIFO with no
+    /// reader fails at once with ENXIO. No thread waits. Then fstat on the
+    /// OPENED descriptor must give a regular file or a FIFO.
+    /// Windows: no FIFO at a file path, so the open does not block. CreateFileW
+    /// with FILE_FLAG_OPEN_REPARSE_POINT does not follow a link; the opened
+    /// handle must have no reparse attribute and be a disk file.
+    /// macOS has no Linux-style FIFO check by name (IsFifo), so an existing
+    /// FIFO under the default (exclusive) unload is refused as an existing
+    /// file; with UnloadOverwrite=true a FIFO with a reader still works.
+    /// Other platforms: refused, because the driver cannot check them.
+    /// The caller truncates only after this check.
+    /// </summary>
+    internal static FileStream? PortableOpenWrite(string path, bool exclusive, out string? refused)
+    {
+        refused = null;
+        ExtTestBeforeOpen?.Invoke(path);
+        if (OperatingSystem.IsWindows()) return WindowsOpenWrite(path, exclusive, out refused);
+        bool mac = OperatingSystem.IsMacOS(), linux = OperatingSystem.IsLinux();
+        if (!mac && !linux)
+            throw new SmartWireException(
+                $"LocalDataDir: no safe external-table write open is known for {System.Runtime.InteropServices.RuntimeInformation.OSDescription} (GH #859)");
+        // macOS: O_WRONLY 0x1, O_NONBLOCK 0x4, O_NOFOLLOW 0x100, O_CREAT 0x200,
+        // O_EXCL 0x800, O_CLOEXEC 0x1000000; ELOOP is 62. ENXIO, EEXIST and
+        // F_GETFL/F_SETFL have the same values as on Linux.
+        int flags = mac ? 0x1 | 0x4 | 0x100 | 0x200 | 0x1000000 | (exclusive ? 0x800 : 0)
+                        : LinuxFlags(true, exclusive);
+        int eloop = mac ? 62 : ELOOP;
+        int fd = mac && System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
+                        == System.Runtime.InteropServices.Architecture.Arm64
+            ? MacArm64Open(path, flags, 0, 0, 0, 0, 0, 0, Convert.ToInt64("666", 8))
+            : SysOpen(path, flags, Convert.ToInt32("666", 8));
+        if (fd < 0)
+        {
+            int errno = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+            if (errno == eloop) { refused = $"\"{path}\" is a symbolic link; the driver does not follow a link for a write (GH #859)"; return null; }
+            if (errno == ENXIO) { refused = NoReaderRefusal(path); return null; }
+            if (errno == EEXIST && exclusive) { refused = ExistsRefusal(path); return null; }
+            if (errno == 2) throw new FileNotFoundException($"Could not find file '{path}'.", path);
+            if (errno == 13) throw new UnauthorizedAccessException($"Access to the path '{path}' is denied.");
+            throw new IOException($"cannot open '{path}': errno {errno}");
+        }
+        int type;
+        try
+        {
+            ClearNonBlock(fd);
+            if (mac)
+            {
+                var st = new byte[256];
+                int rc = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
+                         == System.Runtime.InteropServices.Architecture.Arm64 ? MacFstat(fd, st) : MacFstat64(fd, st);
+                // macOS struct stat (64-bit inodes): st_mode u16 at offset 4.
+                type = rc == 0 ? BitConverter.ToUInt16(st, 4) & S_IFMT : 0;
+            }
+            else type = FdType(fd);
+        }
+        catch { SysClose(fd); throw; }
+        if (type != S_IFREG && type != S_IFIFO)
+        {
+            // Never truncate or write a device; fail closed when fstat fails.
+            SysClose(fd);
+            refused = $"\"{path}\" is not a regular file or a FIFO (GH #859)";
+            return null;
+        }
+        return new FileStream(new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)fd, true), FileAccess.Write);
+    }
+
+    private static string NoReaderRefusal(string path) =>
+        $"the unload file \"{path}\" is a FIFO with no reader; start the reader first (GH #656)";
+
     /// <summary>Tests: runs after the #122 walk opened the root, so a test can
     /// swap a directory in the race window.</summary>
     internal static Action? ExtTestAfterRoot;
@@ -1960,12 +2398,23 @@ public sealed class WireProtocol : IDisposable
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "statx", SetLastError = true)]
     private static extern int SysStatx(int dirfd, string path, int flags, uint mask, byte[] buf);
 
-    private const int ELOOP = 40;
+    private const int ELOOP = 40, EEXIST = 17;
     private const ushort S_IFMT = 0xF000, S_IFREG = 0x8000, S_IFIFO = 0x1000;
 
     /// <summary>Linux open(2) flags. O_NOFOLLOW is 0x20000 on x86/x64 and
     /// 0x8000 on the asm-generic ABI (arm64); the other flags are shared.</summary>
-    private static int LinuxFlags(bool write)
+    /// <summary>#656: the write flags with no O_CREAT, for the FIFO reopen.</summary>
+    private static int LinuxReopenFlags() => LinuxFlags(true) & ~0x40;
+
+    /// <summary>#656: the S_IFMT type of an open descriptor, or 0.</summary>
+    private static int FdType(int fd)
+    {
+        var st = new byte[256];
+        return SysStatx(fd, "", 0x1000 /* AT_EMPTY_PATH */, 0x1 /* STATX_TYPE */, st) == 0
+            ? BitConverter.ToUInt16(st, 28) & S_IFMT : 0;
+    }
+
+    private static int LinuxFlags(bool write, bool exclusive = false)
     {
         // O_NOFOLLOW differs per Linux architecture. Map the known ones and
         // fail closed on any other: a wrong value would silently follow links.
@@ -1983,7 +2432,9 @@ public sealed class WireProtocol : IDisposable
                 $"LocalDataDir: O_NOFOLLOW is not known for architecture {arch}; refusing the external-table file"),
         };
         const int O_WRONLY = 0x1, O_CREAT = 0x40, O_CLOEXEC = 0x80000;
-        return (write ? O_WRONLY | O_CREAT : 0) | O_CLOEXEC | noFollow; // #466: no append
+        const int O_EXCL = 0x80;   // #656: create only, never open an existing file
+        return (write ? O_WRONLY | O_CREAT | O_NONBLOCK : 0) | (write && exclusive ? O_EXCL : 0)
+             | O_CLOEXEC | noFollow; // #466: no append; #656 review: no hang on a FIFO
     }
 
     /// <summary>
@@ -2001,10 +2452,11 @@ public sealed class WireProtocol : IDisposable
     /// checked for a link (ReparsePoint/LinkTarget) before and after the open.
     /// That leaves a short race window and no hard-link check there.
     /// </remarks>
-    private FileStream? OpenContained(string path, bool write, out string? refused)
+    private FileStream? OpenContained(string path, bool write, out string? refused, bool exclusive = false,
+                                      bool allowFifo = true, bool fifoOnly = false)
     {
         refused = null;
-        if (!OperatingSystem.IsLinux())
+        if (!UseLinuxOpen)
         {
             // (#122) No descriptor walk here: a write below a subdirectory of
             // the root would open by name and follow a directory swapped for a
@@ -2016,8 +2468,15 @@ public sealed class WireProtocol : IDisposable
                         + "safe descriptor walk for a write there; write the file directly in LocalDataDir (GH #122)";
                 return null;
             }
-            if (IsLink(path)) { refused = "the final component is a symbolic link"; return null; }
-            var fs = write ? new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write) : File.OpenRead(path);
+            // #656: for an exclusive write a link is a name that exists.
+            if (IsLink(path)) { refused = write && exclusive ? ExistsRefusal(path) : "the final component is a symbolic link"; return null; }
+            if (write && exclusive && File.Exists(path))
+            {
+                if (!allowFifo || !IsFifo(path)) { refused = ExistsRefusal(path); return null; }
+                exclusive = false;
+            }
+            FileStream? fs = write ? PortableOpenWrite(path, exclusive, out refused) : File.OpenRead(path);
+            if (fs is null) return null;
             if (IsLink(path)) { fs.Dispose(); refused = "the final component became a symbolic link"; return null; }
             // #466: an unload replaces the file, truncated after the checks.
             if (write && fs.CanSeek) fs.SetLength(0);
@@ -2025,16 +2484,26 @@ public sealed class WireProtocol : IDisposable
         }
 
         string real = "";
-        int fd = OpenBeneath(path, write, out refused, out int openErrno);
+        int fd = OpenBeneath(path, write, out refused, out int openErrno, exclusive, fifoOnly);
         if (refused is not null) return null;
         if (fd < 0)
         {
             int errno = openErrno;
             if (errno == ELOOP) { refused = "the final component is a symbolic link"; return null; }
+            if (errno == ENXIO && write) { refused = NoReaderRefusal(path); return null; }
+            if (errno == EEXIST && exclusive)
+            {
+                // #656: O_EXCL found a name. A FIFO still opens (a reader
+                // waits on it); any other entry, a link included, is refused.
+                if (allowFifo && IsFifo(path)) return OpenContained(path, write, out refused, exclusive: false, fifoOnly: true);
+                refused = ExistsRefusal(path);
+                return null;
+            }
             if (errno == 2) throw new FileNotFoundException($"Could not find file '{path}'.", path);
             if (errno == 13) throw new UnauthorizedAccessException($"Access to the path '{path}' is denied.");
             throw new IOException($"cannot open '{path}': errno {errno}");
         }
+        if (write) { try { ClearNonBlock(fd); } catch { SysClose(fd); throw; } }
         var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)fd, ownsHandle: true);
         try
         {
@@ -2046,7 +2515,9 @@ public sealed class WireProtocol : IDisposable
             uint nlink = BitConverter.ToUInt32(st, 16);
             ushort mode = BitConverter.ToUInt16(st, 28);
             bool fifo = (mode & S_IFMT) == S_IFIFO, regular = (mode & S_IFMT) == S_IFREG;
-            if (!fifo && !regular)
+            if (fifoOnly && !fifo)
+                refused = ExistsRefusal(path);   // #656: the reopen must find the FIFO
+            else if (!fifo && !regular)
                 refused = "the opened file is neither a regular file nor a FIFO";
             else if (regular && nlink != 1)
                 refused = $"the opened file has {nlink} hard links (a hard link may point outside LocalDataDir)";
@@ -2097,7 +2568,7 @@ public sealed class WireProtocol : IDisposable
     /// before anything is created outside the root. Returns the descriptor,
     /// or -1 with err set to the errno, or -1 with refused set.
     /// </summary>
-    private int OpenBeneath(string path, bool write, out string? refused, out int err)
+    private int OpenBeneath(string path, bool write, out string? refused, out int err, bool exclusive = false, bool fifoOnly = false)
     {
         refused = null;
         err = 0;
@@ -2140,7 +2611,7 @@ public sealed class WireProtocol : IDisposable
                     }
                 }
             }
-            int leaf = SysOpenAt(dfd, Path.GetFileName(full), LinuxFlags(write), Convert.ToInt32("666", 8));
+            int leaf = SysOpenAt(dfd, Path.GetFileName(full), fifoOnly ? LinuxReopenFlags() : LinuxFlags(write, exclusive), Convert.ToInt32("666", 8));
             if (leaf < 0) err = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
             return leaf;
         }
@@ -2157,21 +2628,138 @@ public sealed class WireProtocol : IDisposable
         return fi.Exists && (fi.Attributes & FileAttributes.ReparsePoint) != 0;
     }
 
+    /// <summary>#656: allow an unload to replace a client file that exists.
+    /// The default (false) refuses the unload and keeps the file unchanged.</summary>
+    public bool UnloadOverwrite { get; set; }
+
+    /// <summary>#656: when the unload name is taken, write
+    /// NAME.YYYYMMDD-HHMMSS (local time), then .2, .3. Off by default.
+    /// UnloadOverwrite wins when both are set.</summary>
+    public bool UnloadTimestamp { get; set; }
+
+    /// <summary>The clock for UnloadTimestamp; a test can fix it.</summary>
+    internal static Func<DateTime> ClockNow = () => DateTime.Now;
+
+    /// <summary>#656: the refusal text for an unload file that exists.</summary>
+    private const string ExistsMark = "exists already; the driver does not overwrite";
+
+    private static string ExistsRefusal(string path) =>
+        $"the unload file \"{path}\" exists already; the driver does not overwrite an existing file. "
+        + "Remove the file, choose a new name, or set UnloadOverwrite=true or UnloadTimestamp=true in the connection string (GH #656)";
+
+    /// <summary>#656: true when path names a FIFO (a link is not followed).
+    /// Only Linux can tell; elsewhere an existing name is never a FIFO.</summary>
+    private static bool IsFifo(string path)
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        var st = new byte[256];
+        const int AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100;
+        const uint STATX_TYPE = 0x1;
+        return SysStatx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, STATX_TYPE, st) == 0
+            && (BitConverter.ToUInt16(st, 28) & S_IFMT) == S_IFIFO;
+    }
+
     /// <summary>Open an unload/log target. Unset LocalDataDir: unchanged. A
     /// #51 refusal records the reason and returns Stream.Null, so the bytes go
-    /// nowhere and the statement fails at ReadyForQuery.</summary>
-    private Stream OpenExtWrite(string target)
+    /// nowhere and the statement fails at ReadyForQuery.
+    /// #656: with exclusive set (an unload, UnloadOverwrite false), the file is
+    /// created with CreateNew / O_EXCL. The server names the file, so a plain
+    /// create could replace any client file the user can write.</summary>
+    private Stream OpenExtWrite(string target, bool exclusive = false, bool allowFifo = true)
     {
         if (LocalDataDir is null)
         {
+            if (exclusive)
+            {
+                try { return new FileStream(target, FileMode.CreateNew, FileAccess.Write); }
+                catch (IOException) when (File.Exists(target) || IsLink(target))
+                {
+                    if (!allowFifo || !IsFifo(target))
+                    {
+                        ExtRefuse($"external-table path refused: {ExistsRefusal(target)}");
+                        return Stream.Null;
+                    }
+                    // #656 review: reopen with no create, no truncate and no
+                    // link follow; the OPENED handle must be the FIFO.
+                    int ffd = SysOpen(target, LinuxReopenFlags(), 0);
+                    if (ffd < 0 && System.Runtime.InteropServices.Marshal.GetLastPInvokeError() == ENXIO)
+                    {
+                        ExtRefuse($"external-table path refused: {NoReaderRefusal(target)}");
+                        return Stream.Null;
+                    }
+                    if (ffd < 0 || FdType(ffd) != S_IFIFO)
+                    {
+                        if (ffd >= 0) SysClose(ffd);
+                        ExtRefuse($"external-table path refused: {ExistsRefusal(target)}");
+                        return Stream.Null;
+                    }
+                    ClearNonBlock(ffd);
+                    return new FileStream(new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)ffd, true), FileAccess.Write);
+                }
+            }
             // #466: an unload replaces the file (a FIFO is not truncated).
-            var plain = new FileStream(target, FileMode.OpenOrCreate, FileAccess.Write);
+            // #656 (coordinator decision): never through a final symlink,
+            // also with UnloadOverwrite=true. The option replaces the file
+            // itself, never the target of a link.
+            const string linkRefusal = "is a symbolic link; the driver does not follow a link for a write, also with UnloadOverwrite=true (GH #656)";
+            if (IsLink(target))
+            {
+                ExtRefuse($"external-table path refused: \"{target}\" {linkRefusal}");
+                return Stream.Null;
+            }
+            FileStream plain;
+            if (UseLinuxOpen)
+            {
+                int fd = SysOpen(target, LinuxFlags(true), Convert.ToInt32("666", 8));   // O_NOFOLLOW closes the race
+                if (fd < 0)
+                {
+                    int errno = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+                    if (errno == ELOOP)
+                    {
+                        ExtRefuse($"external-table path refused: \"{target}\" {linkRefusal}");
+                        return Stream.Null;
+                    }
+                    if (errno == ENXIO)
+                    {
+                        ExtRefuse($"external-table path refused: {NoReaderRefusal(target)}");
+                        return Stream.Null;
+                    }
+                    if (errno == 13) throw new UnauthorizedAccessException($"Access to the path '{target}' is denied.");
+                    throw new IOException($"cannot open '{target}': errno {errno}");
+                }
+                ClearNonBlock(fd);
+                int type = FdType(fd);
+                if (type != S_IFREG && type != S_IFIFO)
+                {
+                    // #656 review: never truncate or write a device.
+                    SysClose(fd);
+                    ExtRefuse($"external-table path refused: \"{target}\" is not a regular file or a FIFO (GH #656)");
+                    return Stream.Null;
+                }
+                plain = new FileStream(new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)fd, true), FileAccess.Write);
+            }
+            else
+            {
+                var opened = PortableOpenWrite(target, exclusive: false, out string? why0);
+                if (opened is null)
+                {
+                    ExtRefuse($"external-table path refused: {why0}");
+                    return Stream.Null;
+                }
+                plain = opened;
+                if (IsLink(target))
+                {
+                    plain.Dispose();
+                    ExtRefuse($"external-table path refused: \"{target}\" {linkRefusal}");
+                    return Stream.Null;
+                }
+            }
             if (plain.CanSeek) plain.SetLength(0);
             return plain;
         }
         FileStream? fs;
         string? why;
-        try { fs = OpenContained(target, write: true, out why); }
+        try { fs = OpenContained(target, write: true, out why, exclusive, allowFifo); }
         catch (Exception e) when (e is not IOException and not UnauthorizedAccessException)
         {
             why = $"the LocalDataDir check could not run: {e.GetType().Name}: {e.Message}";
@@ -2197,9 +2785,46 @@ public sealed class WireProtocol : IDisposable
         // fails at 'Z'.
         // Stream.Null, not a temp file: a refusal must not leave litter on disk.
         string? target = CheckedExtTabPath(path);
+        string? before = _extRefused;
         Stream f = target is null
             ? Stream.Null
-            : OpenExtWrite(target);
+            : OpenExtWrite(target, exclusive: !UnloadOverwrite);
+        string? opened = target;
+        if (target is not null && !UnloadOverwrite && UnloadTimestamp && before is null
+            && _extRefused is not null && _extRefused.Contains(ExistsMark, StringComparison.Ordinal))
+        {
+            // #656 (owner decision): with UnloadTimestamp=true a taken name
+            // gives NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, each opened
+            // exclusively with no link follow (a FIFO name is taken).
+            // UnloadOverwrite wins: this code runs only for an exclusive open.
+            _extRefused = null;
+            string stamped = $"{target}.{ClockNow().ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture)}";
+            const int MaxSuffix = 1000;
+            for (int n = 1; n <= MaxSuffix; n++)
+            {
+                string candidate = n == 1 ? stamped : $"{stamped}.{n}";
+                f = OpenExtWrite(candidate, exclusive: true, allowFifo: false);
+                if (_extRefused is not null && _extRefused.Contains(ExistsMark, StringComparison.Ordinal))
+                {
+                    _extRefused = null;
+                    if (n == MaxSuffix) ExtRefuse($"\"{stamped}\" and the names .2 to .{MaxSuffix} exist already (GH #656)");
+                    continue;
+                }
+                if (_extRefused is null)
+                {
+                    opened = candidate;
+                    string w = $"WARNING: the unload file \"{target}\" exists already; the driver wrote the rows to \"{candidate}\" (UnloadTimestamp, GH #656)";
+                    Console.Error.WriteLine("smartwire: " + w);
+                    SessionSettings.Debug?.Invoke("smartwire: " + w);
+                    AddNotice(Encoding.UTF8.GetBytes(w));
+                }
+                break;
+            }
+        }
+        // #862: only an exclusive create of a regular file is recorded (a
+        // FIFO has no regular identity; overwrite mode did not create it).
+        if (opened is not null && !UnloadOverwrite && _extRefused is null && before is null)
+            RecordCreatedUnload(opened, f);
         _s.Write(new byte[] { 0, 0, 0, 0 });
         _s.Flush();
         return f;
@@ -2483,7 +3108,33 @@ public sealed class WireProtocol : IDisposable
                     ExtRefuse($"the server log file name \"{file}\" has no file name part");
             }
             string? logTo = _extRefused is null ? CheckedExtTabPath(path) : null;
-            if (logTo is not null) f = OpenExtWrite(logTo);
+            // #656 (owner decision): a log, bad or stats file opens
+            // exclusively and never follows a link. When the name exists, the
+            // new log goes to name.2, name.3 and so on: no log is appended
+            // to, replaced or lost, and a WARNING names the new file.
+            if (logTo is not null)
+            {
+                const int MaxSuffix = 1000;
+                for (int n = 1; n <= MaxSuffix; n++)
+                {
+                    string candidate = n == 1 ? logTo : $"{logTo}.{n}";
+                    f = OpenExtWrite(candidate, exclusive: true, allowFifo: false);   // a FIFO name is taken
+                    if (_extRefused is not null && _extRefused.Contains(ExistsMark, StringComparison.Ordinal))
+                    {
+                        _extRefused = null;
+                        if (n == MaxSuffix) ExtRefuse($"\"{logTo}\" and the names .2 to .{MaxSuffix} exist already (GH #656)");
+                        continue;
+                    }
+                    if (_extRefused is null && n > 1)
+                    {
+                        string w = $"WARNING: the server log file \"{logTo}\" exists already; the driver wrote the new log to \"{candidate}\" (GH #656)";
+                        Console.Error.WriteLine("smartwire: " + w);
+                        SessionSettings.Debug?.Invoke("smartwire: " + w);
+                        AddNotice(Encoding.UTF8.GetBytes(w));
+                    }
+                    break;
+                }
+            }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
         {

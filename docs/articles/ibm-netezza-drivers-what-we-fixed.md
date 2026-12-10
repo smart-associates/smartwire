@@ -827,13 +827,21 @@ NPS 11.2 with our build, which sent the same text. The driver now sends every
 float as `CAST('<repr>' AS DOUBLE PRECISION)`. The stored value reads back bit
 for bit. This fix is in 0.2.9.
 
-**A failed `executemany` hides the sets that ran (nzpy).** `executemany` calls
-`execute` once for each parameter set, and it sets `rowcount` only after the
-loop (`nzpy/core.py` lines 818-836). When set 3 fails, the exception leaves
-`rowcount` at -1. Under autocommit, sets 1 and 2 are already committed, and the
-caller cannot learn how many rows landed. A retry of the whole batch then
-inserts duplicates. The driver now reports the sets that ran before the failure
-and sets `rowcount` to their rows. This fix is in 0.2.9.
+**A failed `executemany` hides the sets that ran, and it is slow (nzpy).**
+`executemany` calls `execute` once for each parameter set, and it sets
+`rowcount` only after the loop (`nzpy/core.py` lines 818-836). Under
+autocommit, `execute` sends no BEGIN (line 805), so the server commits each
+set on its own: one statement and one commit for each row. When set 3 fails,
+the exception leaves `rowcount` at -1, sets 1 and 2 are already committed, and
+the caller cannot learn how many rows landed. A retry of the whole batch then
+inserts duplicates. The same loop is slow. We measured an INSERT batch before
+the fix: 1000 rows took 52.7 s on NPS 11.2, and 100 rows took 9.2 s on
+NPS 7.2. Under autocommit, a batch of two or more INSERT, UPDATE or DELETE sets
+now runs in one transaction: BEGIN, the sets, and one COMMIT. The same
+1000 rows took 13.1 s on NPS 11.2, and 100 rows took 4.7 s on NPS 7.2. This is
+a change of behaviour. A failure at set k rolls back all the sets, so none is
+committed. The error text names the sets that ran, and `rowcount` is 0. This
+fix is in 0.2.9. One round trip for each set remains.
 
 **Malformed server frames read as good data (nzpy).** `handle_DATA_ROW` reads
 each value length from the row and uses it with no check against the row body
@@ -909,6 +917,42 @@ but the read returned a string such as `'3 days 04:00:00'`. The dialect now
 returns a `timedelta`, including negative parts and fractions. An interval with
 a year or a month has no fixed length, so that read raises `ValueError` and does
 not guess. This fix is in 0.2.9.
+
+**Go: a server error has no SQLSTATE (nzgo).** The `E` frame of a server error
+becomes `errors.New(errorString)` (`conn.go` lines 931 and 1270, and four more
+places). The library defines `Error` with a `Code` field (`error.go` lines
+25-27), but no read of a server frame fills it. So `errors.As(err, &pe)` never
+matches a server error, and a caller must parse the English message to tell a
+missing table from a unique violation. NPS sends no SQLSTATE. The driver now
+returns `*Error`, and it maps the server text to a SQLSTATE with the same
+table of rules as the Python driver. A text that matches no rule gives an empty
+code. The message text is unchanged. We read `42P01` and `22012` on NPS 7.2
+and NPS 11.2. This fix is in 0.2.9.
+
+**SQLAlchemy: CREATE INDEX fails on NPS (nzalchemy).** NPS has no index. The
+dialect knows it: `get_indexes` returns an empty list with the comment "Netezza
+doesn't have indexes" (`nzalchemy/base.py` lines 1196-1198). But
+`NetezzaDDLCompiler` (line 509) defines only `post_create_table`, so
+SQLAlchemy sends its default `CREATE INDEX`. NPS answers "CREATE INDEX not
+supported in this release". Pandas `to_sql` with its default `index=True`, and
+every model with `Column(index=True)` or `Index(...)`, failed on both
+appliances, and the table was not created. The dialect now skips `CREATE INDEX`
+and `DROP INDEX`, sends no statement and logs a warning. A UNIQUE index logs a
+louder warning, because it is not enforced. UNIQUE constraints in
+`CREATE TABLE` stay. This fix is in 0.2.9. The check of the pandas path from an
+installed build is still owed.
+
+**SQLAlchemy: String and Unicode without a length (nzalchemy).** NPS refuses
+`VARCHAR` with no size ("A size must be specified for a varying character
+attribute"). The dialect has no rule for `String`, so `Column(String)` and
+`cast(col, String)` rendered `VARCHAR` with no length, and NPS refused them.
+`cast(col, String)` is the usual way to turn a number into text in
+SQLAlchemy. `visit_unicode` is `"NVARCHAR(%d)" % type_.length`
+(`nzalchemy/base.py` line 642), so `Unicode` with no length raised
+`TypeError: %d format: a number is required, not NoneType` before any SQL went
+out. String, Unicode, VARCHAR and NVARCHAR with no length now render with the
+length of `Text`, 4000. We ran both cases on NPS 7.2 and NPS 11.2. This fix is
+in 0.2.9.
 
 ## 4. Performance
 
@@ -1290,7 +1334,11 @@ and the javadoc jar and signs them with GPG.
   result set now reads its rows from the socket in batches of the fetch size,
   1000 rows by default. An error after some rows comes from `next()` after those
   rows, with its SQLSTATE. A close before the end reads the rest of the answer
-  and drops it, and the socket never closes in the middle of an answer.
+  and drops it, and the socket never closes in the middle of an answer. This
+  holds for `ResultSet.close`, `Statement.close` and `Connection.close`, with or
+  without a transaction. Each drain has a limit for silence, the connection
+  property `drainTimeout` (60 seconds by default). After it, the driver closes
+  the socket, and `Connection.close` throws SQLSTATE 08006.
   `Statement.cancel()` and the query timeout still send a cancel. A second
   statement on the connection reads the open result into memory first.
 

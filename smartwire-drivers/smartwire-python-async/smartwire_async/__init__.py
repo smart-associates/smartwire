@@ -1058,6 +1058,45 @@ class RowStream:
         await self._core.aclose()
 
 
+
+def _unload_unlink(path, **kw):
+    """#862: a test replaces this to make the removal fail."""
+    _os.unlink(path, **kw)
+
+
+def _created_unload(name, f, st):
+    """#862: (name, file, fstat, parent directory fd or None) of an unload
+    file that this statement created. The parent fd is opened now and checked
+    to hold the same file, so a later removal cannot be redirected by a
+    swapped directory component. Without dir_fd (Windows), or when the check
+    fails, the fd is None and the removal uses the name."""
+    import stat as _stat
+    dfd = None
+    if _os.stat in _os.supports_dir_fd and _os.unlink in _os.supports_dir_fd:
+        try:
+            dfd = _os.open(_os.path.dirname(name) or ".", _os.O_RDONLY
+                           | getattr(_os, "O_DIRECTORY", 0) | getattr(_os, "O_CLOEXEC", 0))
+            now = _os.stat(_os.path.basename(name), dir_fd=dfd, follow_symlinks=False)
+            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                _os.close(dfd)
+                dfd = None
+        except OSError:
+            if dfd is not None:
+                _os.close(dfd)
+            dfd = None
+    return (name, f, st, dfd)
+
+
+def _forget_unloads(created):
+    """#862: drop the records and close their directory fds."""
+    for rec in created:
+        if rec[3] is not None:
+            try:
+                _os.close(rec[3])
+            except OSError:
+                pass
+    del created[:]
+
 class Connection:
     """One NPS connection. One in-flight statement at a time — hold it in a
     pool or open one per task for concurrency."""
@@ -1072,6 +1111,11 @@ class Connection:
         self._dbos: Optional[_Dbos] = None
         # #453: True gives every value as str (the form of 0.3.8 and older).
         self._text_values = False
+        # #656: False refuses an unload to a file that exists and keeps an
+        # existing log file; connect(unload_overwrite=True) replaces them.
+        self._unload_overwrite = False
+        self._unload_timestamp = False   # #656: NAME.YYYYMMDD-HHMMSS
+        self._unload_created: list = []   # #862: (name, file, stat) of this statement
         # #577: the session uses 64-bit varlena (set by the handshake).
         self._varlena64 = False
         # (#29) A load whose client file cannot be read: the ERROR frame is
@@ -1699,6 +1743,63 @@ class Connection:
                 self._abandon()
 
     async def _run(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
+        """#862: run the SQL text; when it fails, remove each unload file
+        that this statement created by an exclusive create. Before, a failed
+        unload left a 0-byte or partial file, and the #656 no-overwrite rule
+        then refused every retry. The caller holds _busy."""
+        self._unload_created = []
+        try:
+            return await self._run_once(sql, stream)
+        except BaseException as exc:
+            self._remove_failed_unloads(exc)
+            raise
+        finally:
+            _forget_unloads(self._unload_created)
+
+    def _remove_failed_unloads(self, exc: BaseException) -> None:
+        """#862: remove a created file only when the name still points at
+        it (same st_dev and st_ino, lstat: no link follow); a swapped name
+        stays. The original error stays the error; a failed removal is
+        logged at WARNING and added to the error text, never hidden."""
+        import stat as _stat
+        problems = []
+        for name, f, st, dfd in getattr(self, "_unload_created", ()):
+            try:
+                f.close()   # Windows cannot remove an open file
+            except Exception:
+                pass        # the statement error already reports the file
+            # #862 review: compare and remove relative to the parent directory
+            # fd opened at the create, so a swapped directory component cannot
+            # redirect the removal. Without dir_fd (Windows) the name is used.
+            base = _os.path.basename(name) if dfd is not None else name
+            kw = {"dir_fd": dfd} if dfd is not None else {}
+            try:
+                now = _os.stat(base, follow_symlinks=False, **kw)
+                if not _stat.S_ISREG(now.st_mode) or \
+                        (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                    _log.warning("smartwire_async: unload failed: the name %r now"
+                                 " points at another file; the driver does not"
+                                 " remove it (#862)", name)
+                    continue
+                _unload_unlink(base, **kw)
+                _log.warning("smartwire_async: unload failed: the driver removed"
+                             " the incomplete file %r (#862)", name)
+            except FileNotFoundError:
+                continue
+            except OSError as rm_exc:
+                note = (f"the driver could not remove the incomplete unload file"
+                        f" {name!r}: {rm_exc} (#862)")
+                _log.warning("smartwire_async: %s", note)
+                problems.append(note)
+        _forget_unloads(self._unload_created)
+        if not problems:
+            return
+        if len(exc.args) == 1 and isinstance(exc.args[0], str):
+            exc.args = (f"{exc.args[0]}; {'; '.join(problems)}",)
+        elif hasattr(exc, "add_note"):
+            exc.add_note("; ".join(problems))
+
+    async def _run_once(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
         """Send one simple query and read its answer. The caller holds _busy."""
         try:
             return await self._query_inner(sql, stream)
@@ -1888,6 +1989,12 @@ class Connection:
                     type_error = type_error or self._dbos.type_error
                     await self._take_row(res, row, results, stream, type_error)
                 elif ch == "C":        # CommandComplete: tag like "INSERT 0 5"
+                    if getattr(self, "_ext_refused", None) is None:
+                        # #862 review: this statement of the SQL text ended
+                        # well, so its unload file is a good result; an error
+                        # of a LATER statement must not remove it. A local
+                        # file error (raised at 'Z') keeps the file listed.
+                        _forget_unloads(self._unload_created)
                     res.command_tag = (await self._read_body()).split(b"\0")[0].decode("utf-8", "replace").strip()
                     tag = res.command_tag.split()
                     if len(tag) >= 3 and tag[0] == "INSERT":
@@ -2355,7 +2462,7 @@ class Connection:
         finally:
             _os.close(cur)
 
-    def _open_contained(self, target, write):
+    def _open_contained(self, target, write, exclusive=False, fifo=False):
         """Open an external-table file with local_data_dir set (#37, #51, #98).
 
         Where os.open takes dir_fd, every component below the canonical root
@@ -2369,6 +2476,12 @@ class Connection:
         import stat as _stat
         nofollow = getattr(_os, "O_NOFOLLOW", 0)
         flags = (_os.O_WRONLY | _os.O_CREAT | _os.O_APPEND) if write else _os.O_RDONLY
+        if write and exclusive:
+            flags |= _os.O_EXCL   # #656: FileExistsError for a file that exists
+        if write and fifo:
+            # #656 review: open a FIFO, never create it; O_NONBLOCK: no
+            # reader gives ENXIO at once, not a hang.
+            flags = _os.O_WRONLY | getattr(_os, "O_NONBLOCK", 0)
         flags |= nofollow | getattr(_os, "O_CLOEXEC", 0)
         root = _os.path.realpath(self._local_data_dir)
         before = None
@@ -2389,7 +2502,9 @@ class Connection:
                     if before is not None and _stat.S_ISLNK(before.st_mode):
                         raise IsADirectoryError("link")
                 fd = _os.open(target, flags, 0o666)
-            except OSError:
+            except OSError as exc:
+                if isinstance(exc, FileExistsError):
+                    raise
                 if _os.path.islink(target):
                     self._ext_refuse(f"external-table path refused: the server asked for "
                                      f"{target!r}, which is a symlink; local_data_dir "
@@ -2407,6 +2522,8 @@ class Connection:
             why = "the file changed between the check and the open"
         elif _stat.S_ISFIFO(st.st_mode):
             pass
+        elif fifo:
+            why = "it is no longer a FIFO (#656)"
         elif not _stat.S_ISREG(st.st_mode):
             why = "it is neither a regular file nor a FIFO"
         elif st.st_nlink != 1:
@@ -2417,6 +2534,8 @@ class Connection:
             self._ext_refuse(f"external-table path refused: the server asked for "
                              f"{target!r}: {why} (#51/#98)")
             return None
+        if fifo:
+            _os.set_blocking(fd, True)    # the writes block as before
         return _os.fdopen(fd, "ab" if write else "rb")
 
     def _open_log_file(self, asked: str, res: Optional["Result"]):
@@ -2429,8 +2548,26 @@ class Connection:
         file refused there too goes to os.devnull. Both log a WARNING and add
         a notice. A refusal recorded before this frame still raises (as sync
         #230, Go #333, JDBC #350)."""
+        def _notify(note):
+            _log.warning("smartwire_async: %s", note)
+            if res is not None:
+                _add_notices(res.notices, [note])
+            _add_notices(self.notices, [note])
+
         if not getattr(self, "_local_data_dir", None):
-            return open(asked, "ab")
+            # #656 (owner decision): the server names this file. Open it
+            # exclusively and never follow a link. When the name exists,
+            # write to a fresh name (T.nzlog.2, ...): never append, replace
+            # or discard. The WARNING and the notice name the file.
+            flags = (_os.O_WRONLY | _os.O_CREAT | _os.O_EXCL
+                     | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_CLOEXEC", 0)
+                     | getattr(_os, "O_BINARY", 0))
+            f, name = _open_unique(
+                asked, lambda n: _os.fdopen(_os.open(n, flags, 0o666), "ab"))
+            if name != asked:
+                _notify(f"the external-table log file {asked!r} exists; the driver"
+                        f" wrote the new log to {name!r} (#656)")
+            return f
         before = getattr(self, "_ext_refused", None)
         note = f = None
         why = None
@@ -2445,7 +2582,13 @@ class Connection:
                             f" outside local_data_dir; the driver wrote it to {target!r}")
             if target is not None:
                 try:
-                    f = self._open_contained(target, True)
+                    first = target
+                    f, target = _open_unique(            # #656: a fresh name
+                        target, lambda n: self._open_contained(n, True, exclusive=True))
+                    if f is not None and target != first:
+                        note = ((note + "; ") if note else "") + (
+                            f"the external-table log file {first!r} exists; the"
+                            f" driver wrote the new log to {target!r} (#656)")
                 except OSError as exc:          # a read-only directory, for example
                     why = f"{target}: {exc}"
             if why is None and before is None:
@@ -2457,20 +2600,88 @@ class Connection:
                     f" {why or 'local_data_dir refuses it'}")
             f = open(_os.devnull, "ab")
         if note is not None:
-            _log.warning("smartwire_async: %s", note)
-            if res is not None:
-                _add_notices(res.notices, [note])
-            _add_notices(self.notices, [note])
+            _notify(note)
         return f
+
+    def _open_ext_new(self, target):
+        """#656: create a new unload file exclusively, with no link follow."""
+        if getattr(self, "_local_data_dir", None):
+            f = self._open_contained(target, True, exclusive=True)
+            return f if f is not None else open(_os.devnull, "ab")
+        return _os.fdopen(_os.open(
+            target, _os.O_WRONLY | _os.O_CREAT | _os.O_EXCL | _os.O_APPEND
+            | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_CLOEXEC", 0)
+            | getattr(_os, "O_BINARY", 0), 0o666), "ab")
 
     def _open_ext_append(self, target):
         """Open an unload or log target for append. A refused target sends the
         data to os.devnull and the statement fails at 'Z'."""
         if target is None:
             return open(_os.devnull, "ab")
+        import stat as _stat
+        try:
+            fifo = _stat.S_ISFIFO(_os.stat(target).st_mode)
+        except OSError:
+            fifo = False
+        # #656: create the file with O_EXCL, so that a file or a link that
+        # exists is never truncated, unless the caller set unload_overwrite.
+        exclusive = not fifo and not getattr(self, "_unload_overwrite", False)
+        if fifo:
+            # #656 review: the stat above follows links and can race. Open
+            # with no create, no truncate and no link follow, and require a
+            # FIFO on the handle: a FIFO swapped for a file is not emptied.
+            try:
+                if getattr(self, "_local_data_dir", None):
+                    f = self._open_contained(target, True, fifo=True)
+                    return f if f is not None else open(_os.devnull, "ab")
+                fd = _os.open(target, _os.O_WRONLY | getattr(_os, "O_NONBLOCK", 0)
+                              | getattr(_os, "O_NOFOLLOW", 0)
+                              | getattr(_os, "O_CLOEXEC", 0) | getattr(_os, "O_BINARY", 0))
+            except OSError as exc:
+                if exc.errno == 6:  # ENXIO: no reader; O_NONBLOCK avoids the hang
+                    raise OSError(6, "the FIFO has no reader; start the reader"
+                                     " before the unload", target)
+                raise
+            if not _stat.S_ISFIFO(_os.fstat(fd).st_mode):
+                _os.close(fd)
+                raise FileExistsError(17, "not a FIFO", target)  # EEXIST
+            _os.set_blocking(fd, True)
+            return _os.fdopen(fd, "ab")
         if not getattr(self, "_local_data_dir", None):
-            return _truncate_regular(open(target, "ab"))
-        f = self._open_contained(target, True)
+            if exclusive:
+                return _os.fdopen(_os.open(
+                    target, _os.O_WRONLY | _os.O_CREAT | _os.O_EXCL | _os.O_APPEND
+                    | getattr(_os, "O_CLOEXEC", 0) | getattr(_os, "O_BINARY", 0),
+                    0o666), "ab")
+            # #656: unload_overwrite=True replaces a regular file or writes a
+            # FIFO, never through a link. Review: the decision is on the fstat
+            # of the handle; a device (a disk, a tty) is refused. O_NONBLOCK:
+            # a FIFO with no reader fails at once (ENXIO); cleared after.
+            try:
+                fd = _os.open(target, _os.O_WRONLY | _os.O_CREAT | _os.O_APPEND
+                              | getattr(_os, "O_NONBLOCK", 0)
+                              | getattr(_os, "O_NOFOLLOW", 0)
+                              | getattr(_os, "O_CLOEXEC", 0)
+                              | getattr(_os, "O_BINARY", 0), 0o666)
+            except OSError as exc:
+                if exc.errno == 6:  # ENXIO
+                    raise OSError(6, "the FIFO has no reader; start the reader"
+                                     " before the unload", target)
+                raise
+            try:
+                mode = _os.fstat(fd).st_mode
+                if _stat.S_ISREG(mode):
+                    _os.ftruncate(fd, 0)
+                elif not _stat.S_ISFIFO(mode):
+                    raise OSError(22, "it is neither a regular file nor a FIFO;"
+                                      " the driver does not write to it", target)
+                if hasattr(_os, "set_blocking"):
+                    _os.set_blocking(fd, True)
+            except BaseException:
+                _os.close(fd)
+                raise
+            return _os.fdopen(fd, "ab")
+        f = self._open_contained(target, True, exclusive=exclusive)
         # #466 (owner decision): an unload replaces the file; append made a
         # repeated export duplicate the rows. The truncate comes after the
         # #51 checks, so a refused file keeps its content.
@@ -2485,7 +2696,46 @@ class Connection:
         # send the bytes to os.devnull so nothing lands outside the allowlist and
         # no temp litter is left. The statement fails at 'Z'.
         target = self._checked_ext_path(path)
-        f = self._open_ext_append(target)
+        name_used = target
+        try:
+            try:
+                f = self._open_ext_append(target)
+            except FileExistsError:
+                # #656 (owner decision): unload_timestamp=True writes to
+                # NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, ...; each
+                # open is exclusive with no link follow. Overwrite wins.
+                if not getattr(self, "_unload_timestamp", False) or \
+                        getattr(self, "_unload_overwrite", False):
+                    raise
+                stamped = f"{target}.{_dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+                f, name = _open_unique(stamped, self._open_ext_new)
+                name_used = name
+                note = (f"unload: the file {target!r} exists; the driver wrote the"
+                        f" data to {name!r} (unload_timestamp, #656)")
+                _log.warning("smartwire_async: %s", note)
+                _add_notices(self.notices, [note])
+        except FileExistsError:
+            # #656: ack and discard as for a refused path; fail at 'Z'.
+            self._ext_refuse(f"unload: the file {target!r} exists; the driver does not"
+                             f" overwrite it. Remove the file, or connect with"
+                             f" unload_overwrite=True to replace it (#656)")
+            f = open(_os.devnull, "ab")
+        except OSError as exc:
+            # #656: for example a link with unload_overwrite=True (O_NOFOLLOW).
+            # Ack and discard; the query fails at 'Z' with the OS error.
+            self._ext_refuse(f"unload: cannot open the file {target!r}: {exc}")
+            f = open(_os.devnull, "ab")
+        if not getattr(self, "_unload_overwrite", False):
+            # #862: without overwrite, a regular file here is one that this
+            # statement created exclusively; remember its identity, so that
+            # a failure removes it. A FIFO and os.devnull are not regular.
+            import stat as _stat
+            try:
+                st = _os.fstat(f.fileno())
+                if _stat.S_ISREG(st.st_mode):
+                    self._unload_created.append(_created_unload(name_used, f, st))
+            except (OSError, AttributeError, ValueError):
+                pass
         self._w.write(b"\0\0\0\0")                # ack: file open, start sending
         await self._drain()
         return f
@@ -2840,6 +3090,24 @@ def _tx_end_statements(sql: str) -> Tuple[int, int]:
     return (commits, rollbacks)
 
 
+_LOG_NAME_TRIES = 1000
+
+
+def _open_unique(path, opener):
+    """#656 (owner decision): open a server-named log, bad-row or statistics
+    file exclusively. When the name exists (a file, a link or a directory),
+    try path.2, path.3 and so on: the old file is never appended to,
+    replaced or followed, and no log is lost. Returns (file or None, name)."""
+    last = None
+    for n in range(1, _LOG_NAME_TRIES + 1):
+        name = path if n == 1 else f"{path}.{n}"
+        try:
+            return opener(name), name
+        except FileExistsError as exc:
+            last = exc
+    raise last
+
+
 def _truncate_regular(f):
     """#466: empty an opened regular file (not a FIFO) before the unload."""
     import stat as _stat
@@ -3088,6 +3356,26 @@ def _keepalive_flag(value) -> bool:
                          "no connection was opened")
 
 
+def _bool_option(name: str, value) -> bool:
+    """#656: a boolean connect option: a bool, 0/1, or the strings
+    true/false, 1/0, yes/no, on/off; None is False. Anything else raises
+    before I/O (as smartwire-python parse_bool_option)."""
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "1", "yes", "on"):
+            return True
+        if v in ("false", "0", "no", "off", ""):
+            return False
+    raise SmartWireError(f"{name} must be true or false (got {value!r}); "
+                         "no connection was opened")
+
+
 def _check_keepalive_options(values) -> List[int]:
     """#257: each option is an integer 1..max (bool and str refused), checked
     before any network I/O."""
@@ -3150,7 +3438,9 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                   tcp_keepalive_interval: int = 15,
                   tcp_keepalive_count: int = 4,
                   text_values: bool = False,
-                  drain_timeout: float = 60.0) -> Connection:
+                  drain_timeout: float = 60.0,
+                  unload_overwrite: bool = False,
+                  unload_timestamp: bool = False) -> Connection:
     """Open a connection. security_level: 0 prefer unsecured (default),
     1 only unsecured, 2 prefer TLS, 3 only TLS. Any other value raises
     SmartWireError before any network I/O (#233). A failed or cancelled
@@ -3177,6 +3467,14 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
       SmartWireError before any network I/O. An empty or non-text value of
       either option raises SmartWireError (#751); None means "not set".
 
+    unload_overwrite (#656): False (the default) refuses an unload to a client
+    file that exists (the file stays as it was; the query raises after the
+    server answer). True replaces the file, never through a link.
+    unload_timestamp (#656): True writes an unload whose file exists to
+    NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, ..., with a WARNING and
+    a notice; unload_overwrite wins. A FIFO is always written. A log, bad-row or statistics file never replaces or
+    extends a file that exists: it gets a fresh name (T.nzlog.2), and the
+    WARNING and the notice name it.
     local_data_dir (GH #5): confine external-table local file I/O to this
       directory. None (the default) leaves behaviour unchanged. Honest threat
       model: the path arrives in the appliance's external-table handshake, echoed
@@ -3262,6 +3560,10 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     # #450: a truth test made any non-empty string ("no", "off") turn
     # keepalive ON. Accept a bool or true/false/1/0/yes/no/on/off only.
     tcp_keepalive = _keepalive_flag(tcp_keepalive)
+    # #656 review: the same rule as smartwire-python parse_bool_option; a
+    # typo ("ture") raises before any network I/O, never reads as False.
+    unload_overwrite = _bool_option("unload_overwrite", unload_overwrite)
+    unload_timestamp = _bool_option("unload_timestamp", unload_timestamp)
     # #751: an empty or a non-text TLS option must fail here, never turn
     # the certificate check off.
     ssl_verify, ssl_root_cert = _check_tls_options(ssl_verify, ssl_root_cert)
@@ -3308,6 +3610,8 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         c.port = port
         c._text_values = text_values         # #453
         c._drain_timeout = float(drain_timeout)   # #816
+        c._unload_overwrite = unload_overwrite   # #656, checked above
+        c._unload_timestamp = unload_timestamp   # #656, checked above
         c._local_data_dir = local_data_dir   # GH #5; None = unrestricted
         c._ext_refused = None
         await _login(c, reader, writer, host=host, database=database, user=user,
@@ -3510,10 +3814,13 @@ async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.St
     # didn't ask for Kerberos) would silently discard that password.
     if code in (_AUTH_KRB5, _AUTH_GSS):
         if not kerberos:
+            # #786: NPS sends the same code for a user name that does not
+            # exist; a mistyped name must not read as "use Kerberos" only.
             raise SmartWireError(
-                f"server requires Kerberos authentication for user "
-                f"'{user}' (auth code {code}) — pass kerberos=True to "
-                "smartwire_async.connect() instead of a password")
+                f"the server asks for Kerberos login for user '{user}'"
+                f" (authentication code {code}). NPS sends this code also"
+                " when the user name does not exist: check the user name,"
+                " or connect with kerberos=True to use Kerberos")
         await _run_kerberos(c, code)
         # Both exchanges consume their own 'R'+AUTH_OK on success; the
         # post-auth drain loop below resumes exactly as it does for

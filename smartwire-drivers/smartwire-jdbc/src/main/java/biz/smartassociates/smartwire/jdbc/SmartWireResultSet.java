@@ -114,9 +114,9 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     private String cell(int columnIndex) throws SQLException {
         checkOpen();
         if (rowIndex < 0 || rowIndex >= result.rows.size())
-            throw new SQLException("No current row (call next() first)");
+            throw new SQLException("No current row (call next() first)", "24000");   // #861
         if (columnIndex < 1 || columnIndex > result.colNames.length)
-            throw new SQLException("Column index out of range: " + columnIndex);
+            throw new SQLException("Column index out of range: " + columnIndex, "07009");
         String v = result.rows.get(rowIndex)[columnIndex - 1];
         lastWasNull = (v == null);
         return v;
@@ -127,7 +127,7 @@ final class SmartWireResultSet extends UnsupportedResultSet {
         for (int i = 0; i < result.colNames.length; i++) {
             if (result.colNames[i].equalsIgnoreCase(columnLabel)) return i + 1;
         }
-        throw new SQLException("No such column: " + columnLabel);
+        throw new SQLException("No such column: " + columnLabel, "42703");   // as the server answers an undefined column
     }
 
     // ---- typed getters by index -------------------------------------------
@@ -545,7 +545,7 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     @Override public boolean isWrapperFor(Class<?> iface) { return iface.isInstance(this); }
 
     private void checkOpen() throws SQLException {
-        if (closed) throw new SQLException("ResultSet is closed");
+        if (closed) throw new SQLException("ResultSet is closed", "24000");
     }
 
     // ===== Unsupported ResultSet surface ====================================

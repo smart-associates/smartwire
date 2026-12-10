@@ -35,8 +35,12 @@ namespace SmartAssociates\SmartWire;
  * library turned into a ROLLBACK. (#286) '40000' also for a COMMIT that the
  * server answered with ROLLBACK or ignored, and '08007' when the answer to
  * COMMIT broke off: the COMMIT may or may not have taken effect, so check
- * the data before a retry. It is null for other errors: NPS sends no
- * SQLSTATE in its error messages. getResults() gives the results of the
+ * the data before a retry. (#817) For a server error it is the SQLSTATE
+ * that libsmartwire maps from the server text with the rows of
+ * error-rules.json ('42P01' for a missing table, '22012' for divide by 0).
+ * NPS sends no SQLSTATE itself, so a text that matches no row gives null:
+ * the driver never guesses. The message keeps the server text unchanged.
+ * getResults() gives the results of the
  * statements before the failed one of a queryMulti() call.
  */
 class SmartWireException extends \RuntimeException
@@ -210,6 +214,16 @@ final class SmartWire
         const char *smartwire_tls_cipher(const smartwire_conn *c);
         int smartwire_tls_forward_secret(const smartwire_conn *c);
         void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
+        int smartwire_set_unload_overwrite(smartwire_conn *c, int on);
+        int smartwire_set_unload_timestamp(smartwire_conn *c, int on);
+        void smartwire_set_drain_timeout(smartwire_conn *c, int timeout_ms);
+        typedef struct smartwire_stream smartwire_stream;
+        smartwire_stream *smartwire_stream_open(smartwire_conn *c, const char *sql);
+        int smartwire_stream_next(smartwire_stream *s);
+        const smartwire_result *smartwire_stream_result(const smartwire_stream *s);
+        int smartwire_stream_close(smartwire_stream *s);
+        const char *smartwire_stream_error(const smartwire_stream *s);
+        const char *smartwire_sqlstate(const smartwire_conn *c);
         C;
 
     /** (#134) SMARTWIRE_REQUIRE_FORWARD_SECRECY in smartwire.h */
@@ -257,7 +271,8 @@ final class SmartWire
                                    ?string $localDataDir = null,
                                    ?string $sslVerify = null,
                                    ?string $sslRootCert = null,
-                                   bool $requireForwardSecrecy = false): self
+                                   bool $requireForwardSecrecy = false,
+                                   int $drainTimeoutMs = 60000): self
     {
         return self::connectOpts([
             'host' => $host, 'port' => $port, 'database' => $database,
@@ -266,6 +281,7 @@ final class SmartWire
             'local_data_dir' => $localDataDir,
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
             'require_forward_secrecy' => $requireForwardSecrecy,
+            'drain_timeout_ms' => $drainTimeoutMs,
         ], $libPath, 'connect failed');
     }
 
@@ -284,6 +300,10 @@ final class SmartWire
             throw new SmartWireException(
                 'port must be an integer from 1 to 65535 (got ' . var_export($o['port'], true)
                 . '); nothing was sent');
+        }
+        $dt = $o['drain_timeout_ms'] ?? 60000;
+        if ($dt < 0 || $dt > 2147483647) {
+            throw new SmartWireException('the drain timeout must be 0 (none) to 2147483647 milliseconds; nothing was sent');
         }
         if (self::$ffi === null) {
             self::$ffi = self::load($libPath ?? self::libraryPath());
@@ -328,7 +348,9 @@ final class SmartWire
                 // exactly what an operator needs to act on.
                 throw new SmartWireException(\FFI::string($errbuf) ?: $fallback);
             }
-            return new self($conn);
+            $nz = new self($conn);
+            $nz->setDrainTimeout($o['drain_timeout_ms'] ?? 60000);
+            return $nz;
         } finally {
             foreach ($owned as $buf) \FFI::free($buf);
         }
@@ -374,7 +396,8 @@ final class SmartWire
                                    ?string $localDataDir = null,
                                    ?string $sslVerify = null,
                                    ?string $sslRootCert = null,
-                                   bool $requireForwardSecrecy = false): self
+                                   bool $requireForwardSecrecy = false,
+                                   int $drainTimeoutMs = 60000): self
     {
         // kerberos = 1: smartwire ignores password by contract, so none is set.
         // errbuf (in connectOpts) includes the explicit "run kinit" text when
@@ -386,6 +409,7 @@ final class SmartWire
             'local_data_dir' => $localDataDir,
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
             'require_forward_secrecy' => $requireForwardSecrecy,
+            'drain_timeout_ms' => $drainTimeoutMs,
         ], $libPath, 'kerberos connect failed');
     }
 
@@ -472,6 +496,127 @@ final class SmartWire
     }
 
     /**
+     * (#816) Run a SQL statement and give its rows one at a time, keyed by
+     * column name as query() gives them. query() holds the WHOLE result in
+     * PHP memory (1M one-column rows: about 800 MB, which fails at the
+     * default memory_limit of 128M). stream() reads one row from the socket
+     * for each row the foreach takes, so the memory stays flat:
+     *
+     *   foreach ($nz->stream('SELECT id, name FROM big_table') as $row) { ... }
+     *
+     * - It is a generator: the SQL is sent when the foreach starts.
+     * - A break out of the foreach (or unset() of the generator) reads the
+     *   rest of the answer and drops it. It sends no cancel (owner
+     *   decision): the time of the break grows with the rows that are left.
+     *   libsmartwire never closes the socket mid-answer (NPS 7.2 restarts
+     *   when a client does, #188).
+     * - While the stream is open, every other query call on this connection
+     *   throws "a stream is open on this connection".
+     * - It gives the rows of ONE statement. It takes no parameters: put
+     *   literal values in the SQL text with care, or use queryParams().
+     * - The query timeout counts only the time the driver waits for the
+     *   server, not the time the caller holds a row.
+     * @return \Generator<int, array<string,?string>>
+     * @throws SmartWireException as query() does, also in the middle of the
+     *         rows: the rows before the error were already given.
+     */
+    public function stream(string $sql): \Generator
+    {
+        $this->notices = [];
+        $this->requireOpen();
+        self::refuseNulInSql($sql);
+        $ffi = self::$ffi;
+        $s = $ffi->smartwire_stream_open($this->conn, $sql);
+        if (self::isNullPtr($s)) {
+            try {
+                throw self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, [],
+                                    $this->libSqlState());
+            } finally {
+                $this->takeNotices();
+            }
+        }
+        $conn = $this->conn;
+        $key = self::registerStream($s);
+        try {
+            $res = $ffi->smartwire_stream_result($s);
+            $ncols = $ffi->smartwire_ncols($res);
+            $names = [];
+            for ($c = 0; $c < $ncols; $c++) {
+                $names[$c] = self::cstr($ffi->smartwire_col_name($res, $c));
+            }
+            // (#235) Rows keyed by name: two columns with the same name throw,
+            // as getRows() does. The finally block drains the answer.
+            (new SmartWireResult([], $names, null, -1))->getRows();
+            while (($rc = $ffi->smartwire_stream_next($s)) === 1) {
+                yield array_combine($names, self::rowValues($res, 0, $ncols));
+            }
+            if ($rc < 0) {
+                // After close() of the connection the stream fails too: the
+                // rows that libsmartwire drained are lost, and that must never
+                // read as the end of the result.
+                throw self::failure((string) self::cstr($ffi->smartwire_stream_error($s)), $sql, [],
+                                    $this->libSqlState());
+            }
+        } finally {
+            // Before the end this reads the rest of the answer (or cancels,
+            // then reads it). After close() libsmartwire already did that,
+            // and this only frees the stream.
+            // The shutdown function may have closed it already (a fatal
+            // error skips this block until the engine frees the generator).
+            if (!isset(self::$openStreams[$key])) {
+                return;
+            }
+            unset(self::$openStreams[$key]);
+            $crc = $ffi->smartwire_stream_close($s);
+            if ($crc !== 0 && $this->conn === $conn && $conn !== null) {
+                error_log('SmartWire WARNING: the close of a stream ' . ($crc < 0
+                    ? 'failed, and the connection is closed: ' : 'read an error in the rest of the answer: ')
+                    . self::cstr($ffi->smartwire_error($conn)));
+            }
+            if ($this->conn !== null) {
+                $this->takeNotices();
+            }
+        }
+    }
+
+    /** @var array<int, \FFI\CData> (#816) the streams that are still open */
+    private static array $openStreams = [];
+    private static int $streamSeq = 0;
+    private static bool $shutdownSet = false;
+    private static ?string $shutdownReserve = null;
+
+    /**
+     * (#816) Keep the stream in a list that a shutdown function drains. A
+     * fatal error (memory_limit, max_execution_time) inside the foreach does
+     * not run the generator's finally block, so without this the process
+     * would end with the socket in the middle of an answer. NPS 7.2 restarts
+     * when a client closes its socket under a running statement (#188).
+     */
+    private static function registerStream($s): int
+    {
+        if (!self::$shutdownSet) {
+            self::$shutdownSet = true;
+            register_shutdown_function([self::class, 'drainOpenStreams']);
+            self::$shutdownReserve = str_repeat("\0", 256 * 1024);
+        }
+        $key = ++self::$streamSeq;
+        self::$openStreams[$key] = $s;
+        return $key;
+    }
+
+    /** @internal (#816) The shutdown function: read the rest of every open stream. */
+    public static function drainOpenStreams(): void
+    {
+        // A memory_limit fatal error leaves no free memory: give back the
+        // reserve first, so this function can run at all.
+        self::$shutdownReserve = null;
+        foreach (self::$openStreams as $key => $s) {
+            unset(self::$openStreams[$key]);
+            self::$ffi->smartwire_stream_close($s);
+        }
+    }
+
+    /**
      * (#175) Run a SQL text that may hold several statements and return one
      * SmartWireResult per statement, in order ("SELECT 1; SELECT 2" gives
      * two). query() of the same text gives only one result.
@@ -497,7 +642,7 @@ final class SmartWire
             }
             $err = self::cstr($ffi->smartwire_error($this->conn));
             if ($err !== null && $err !== '') {
-                throw self::failure($err, $sql, $results);
+                throw self::failure($err, $sql, $results, $this->libSqlState());
             }
             if ($results === []) {
                 // smartwire always gives at least one result on success.
@@ -556,6 +701,25 @@ final class SmartWire
      * code can run while a query call waits. The timeout is the way to stop
      * a statement from PHP.
      */
+    /**
+     * (#816) The drain timeout of an early stream end: the longest wait for
+     * the next data while a break out of stream() reads the rest of the
+     * answer. Default 60000 ms (also the connect() parameter
+     * $drainTimeoutMs); 0 = no limit. It counts again from each read, so a
+     * slow server that keeps sending is read to the end. When it passes,
+     * libsmartwire closes the connection with no cancel; the error says that
+     * the server may still run the statement and rolls back an open
+     * transaction.
+     */
+    public function setDrainTimeout(int $milliseconds): void
+    {
+        $this->requireOpen();
+        if ($milliseconds < 0 || $milliseconds > 2147483647) {
+            throw new SmartWireException('the drain timeout must be 0 (none) to 2147483647 milliseconds');
+        }
+        self::$ffi->smartwire_set_drain_timeout($this->conn, $milliseconds);
+    }
+
     public function setQueryTimeout(int $milliseconds): void
     {
         $this->requireOpen();
@@ -565,6 +729,33 @@ final class SmartWire
             throw new SmartWireException('the query timeout must be 0 (none) to 2147483647 milliseconds');
         }
         self::$ffi->smartwire_set_query_timeout($this->conn, $milliseconds);
+    }
+
+    /**
+     * (#656) Unload overwrite policy. By default an unload (an external
+     * table that writes a client file) creates a NEW file and fails when
+     * the file exists already: the existing file keeps its content. The
+     * server names that path, so a silent replace could destroy any client
+     * file. Call setUnloadOverwrite(true) to let an unload replace an
+     * existing file. libsmartwire applies the rule; this sets its option.
+     */
+    public function setUnloadOverwrite(bool $on): void
+    {
+        $this->requireOpen();
+        self::$ffi->smartwire_set_unload_overwrite($this->conn, $on ? 1 : 0);
+    }
+
+    /**
+     * (#656) Unload timestamp option, off by default. With true, an unload
+     * to a name that is taken writes NAME.YYYYMMDD-HHMMSS (local time), then
+     * .2, .3 and so on, and a WARNING names the new file. Each name is
+     * created exclusively, and no symlink is followed. setUnloadOverwrite(true)
+     * wins when both are on.
+     */
+    public function setUnloadTimestamp(bool $on): void
+    {
+        $this->requireOpen();
+        self::$ffi->smartwire_set_unload_timestamp($this->conn, $on ? 1 : 0);
     }
 
     public function transactionStatus(): int
@@ -756,9 +947,34 @@ final class SmartWire
         // surface as either PHP null or a CData NULL pointer — treat both as
         // the error signal and read smartwire's message.
         if (self::isNullPtr($res)) {
-            throw self::failure((string) self::cstr(self::$ffi->smartwire_error($this->conn)), $sql, []);
+            throw self::failure((string) self::cstr(self::$ffi->smartwire_error($this->conn)), $sql, [],
+                                $this->libSqlState());
         }
         return $this->toResult($res);
+    }
+
+    /** (#817) The SQLSTATE that libsmartwire gives for the last error ("" = none). */
+    private function libSqlState(): ?string
+    {
+        return $this->conn === null ? null : self::cstr(self::$ffi->smartwire_sqlstate($this->conn));
+    }
+
+    /** (#816) The values of row $r of a smartwire_result*, by column position. */
+    private static function rowValues($res, int $r, int $ncols): array
+    {
+        $ffi = self::$ffi;
+        $row = [];
+        for ($c = 0; $c < $ncols; $c++) {
+            // (#532) smartwire_value is declared as void*, so PHP never
+            // converts it to a string at the first NUL byte. The byte
+            // length comes from smartwire_value_len(): a VARBINARY
+            // x'00ff00' must not become "". NULL (SQL NULL) is null.
+            $v = $ffi->smartwire_value($res, $r, $c);
+            $len = $ffi->smartwire_value_len($res, $r, $c);
+            $row[] = ($v === null || \FFI::isNull($v) || $len < 0)
+                ? null : ($len === 0 ? '' : \FFI::string($v, (int) $len));
+        }
+        return $row;
     }
 
     /** (#175) Copy one smartwire_result* into a SmartWireResult and free it. */
@@ -776,18 +992,7 @@ final class SmartWire
             // only the last of two columns with the same name, in silence.
             $rows = [];
             for ($r = 0; $r < $nrows; $r++) {
-                $row = [];
-                for ($c = 0; $c < $ncols; $c++) {
-                    // (#532) smartwire_value is declared as void*, so PHP never
-                    // converts it to a string at the first NUL byte. The byte
-                    // length comes from smartwire_value_len(): a VARBINARY
-                    // x'00ff00' must not become "". NULL (SQL NULL) is null.
-                    $v = $ffi->smartwire_value($res, $r, $c);
-                    $len = $ffi->smartwire_value_len($res, $r, $c);
-                    $row[] = ($v === null || \FFI::isNull($v) || $len < 0)
-                        ? null : ($len === 0 ? '' : \FFI::string($v, (int) $len));
-                }
-                $rows[] = $row;
+                $rows[] = self::rowValues($res, $r, $ncols);
             }
             return new SmartWireResult($rows, $names, self::cstr($ffi->smartwire_result_tag($res)),
                                        (int) $ffi->smartwire_result_update_count($res));
@@ -877,8 +1082,12 @@ final class SmartWire
     ];
 
     /** (#175) A SmartWireException with the SQLSTATE of a libsmartwire transaction error. */
-    private static function failure(string $err, string $sql, array $results): SmartWireException
+    private static function failure(string $err, string $sql, array $results,
+                                    ?string $libState = null): SmartWireException
     {
+        // (#656) libsmartwire names its C function; a PHP user sets the
+        // option with setUnloadOverwrite(), so the message names that.
+        $err = str_replace('smartwire_set_unload_overwrite(conn, 1)', 'setUnloadOverwrite(true)', $err);
         $state = self::DRIVER_SQLSTATES[$err] ?? null;
         if ($state === null) {
             foreach (self::DRIVER_SQLSTATE_PREFIXES as $prefix => $s) {
@@ -887,6 +1096,11 @@ final class SmartWire
                     break;
                 }
             }
+        }
+        // (#817) A server error: the SQLSTATE that libsmartwire mapped from
+        // the server text (smartwire_sqlstate(); "" = no rule matched).
+        if ($state === null && $libState !== null && $libState !== '') {
+            $state = $libState;
         }
         return new SmartWireException("$err (sql: $sql)", $state, $results);
     }

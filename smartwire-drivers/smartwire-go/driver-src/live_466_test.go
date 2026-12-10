@@ -22,7 +22,7 @@ func TestLive466UnloadDatestyleKeepalive(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer os.RemoveAll(dir)
-			db := live152OpenDSN(t, live152DSN(host)+" localdatadir="+dir+" tcp_keepalive=no")
+			db := live152OpenDSN(t, live152DSN(host)+" localdatadir="+dir+" tcp_keepalive=no unloadoverwrite=true")
 			defer db.Close()
 			ctx := context.Background()
 			conn, err := db.Conn(ctx)

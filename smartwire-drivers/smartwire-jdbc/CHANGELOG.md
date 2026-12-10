@@ -5,6 +5,17 @@
 These changes came after the 0.2.8 release (PR #236). The driver version
 string still says 0.2.8 until the 0.2.9 release changes it.
 
+- **Changed: an unload no longer replaces an existing local file (#656).**
+  The server names the unload file, so a replace let a server destroy a
+  client file. An unload to an existing file now fails with an error that
+  names the file and the property, and the file stays unchanged. Set the
+  connection property `unloadOverwrite=true` to replace the file.
+  Or set `unloadTimestamp=true` to write the rows to a new file
+  `NAME.YYYYMMDD-HHMMSS`. `unloadOverwrite` wins when both are set.
+  The server-named load log and bad files (.nzlog, .nzbad) now open
+  exclusively and never follow a link. An existing file stays unchanged: the
+  driver writes the log to the first free name (`NAME.2`, `NAME.3`, up to
+  `NAME.1000`), a warning names that file, and the load does not fail.
 - **Fixed: a large result no longer needs memory for all its rows (#816).**
   A result set reads its rows in batches of the fetch size (default 1000)
   as `next()` advances. 1,000,000 rows run in `-Xmx64m`. An early close reads

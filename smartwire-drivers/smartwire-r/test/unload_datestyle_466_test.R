@@ -1,4 +1,5 @@
-# Offline tests for #466 (an unload replaces the file; a relative name
+# Offline tests for #656 (an unload never replaces an existing file unless
+# unload_overwrite is set), #466 (with the option an unload replaces the file; a relative name
 # resolves against local_data_dir) and #488 (SET DATESTYLE is refused before
 # the send). R has no tcp_keepalive option, so #450 does not apply.
 # A loopback socket plays the appliance. Run: Rscript test/unload_datestyle_466_test.R
@@ -26,29 +27,122 @@ session <- function(dir, server, body) {
   list(caught = caught, got = got, con = con)
 }
 
-unload <- function(dir, path) {
+unload <- function(dir, path, overwrite = FALSE, stamp = FALSE) {
   pl <- charToRaw(path)
   session(dir, function(ss) {
     writeBin(c(raw(26), .pack_i32(length(pl) + 1L), pl, as.raw(0),
                raw(4), .pack_i32(1L), .pack_i32(4L), charToRaw("ROW\n"), .pack_i32(3L)), ss)
     flush(ss)
-  }, function(con) { fh <- .ext_unload_init(con); .ext_unload_data(con, fh) })
+  }, function(con) {
+    con$unload_overwrite <- overwrite
+    con$unload_timestamp <- stamp
+    fh <- .ext_unload_init(con); .ext_unload_data(con, fh)
+  })
 }
 
 root <- normalizePath(tempfile("sw466_"), mustWork = FALSE)
 dir.create(root)
 
-# #466: two unloads over a file with old content leave one copy.
+# #466 + #656: with unload_overwrite, two unloads leave one copy.
 for (d in list(root, NULL)) {
   target <- file.path(root, "out.txt")
   writeLines(rep("OLD-ROW", 5), target)
   for (i in 1:2) {
-    r <- unload(d, target)
+    r <- unload(d, target, overwrite = TRUE)
     check(is.null(r$caught) && is.null(r$con$ext_refused), paste("unload failed:", if (is.null(r$caught)) "" else conditionMessage(r$caught), r$con$ext_refused))
   }
   check(identical(readLines(target), "ROW"), paste("#466 unload kept old rows:", paste(readLines(target), collapse = "|")))
 }
-cat("ok #466 an unload replaces the file\n")
+cat("ok #466 an unload with unload_overwrite replaces the file\n")
+
+# #656 review: even with unload_overwrite and no local_data_dir, a symlink is
+# refused and its target keeps its content.
+if (.Platform$OS.type == "unix") {
+  victim <- file.path(root, "ovictim656.txt"); writeLines("VICTIM", victim)
+  link <- file.path(root, "olink656.txt"); unlink(link); file.symlink(victim, link)
+  r <- unload(NULL, link, overwrite = TRUE)
+  check(!is.null(r$con$ext_refused) && grepl("symbolic link", r$con$ext_refused),
+        paste("#656 overwrite through a symlink not refused:", r$con$ext_refused))
+  check(identical(readLines(victim), "VICTIM"), "#656 overwrite changed the link target")
+}
+
+# #656 (owner decision): unload_timestamp writes a taken name to
+# NAME.YYYYMMDD-HHMMSS, then .2; a warning names it; overwrite wins.
+for (d in list(root, NULL)) {
+  t <- file.path(root, "ts656.txt")
+  unlink(Sys.glob(paste0(t, "*"))); writeLines("OLD", t)
+  for (k in 1:2) {
+    w <- NULL
+    r <- withCallingHandlers(unload(d, t, stamp = TRUE),
+      warning = function(x) { w <<- c(w, conditionMessage(x)); invokeRestart("muffleWarning") })
+    names <- basename(Sys.glob(paste0(t, ".*")))
+    check(is.null(r$caught) && is.null(r$con$ext_refused), paste("#656 stamp:", r$con$ext_refused))
+    check(length(names) == k && all(grepl("^ts656\\.txt\\.[0-9]{8}-[0-9]{6}(\\.2)?$", names)),
+          paste("#656 stamp names:", paste(names, collapse = ",")))
+    check(any(vapply(names, function(n) any(grepl(n, w, fixed = TRUE)), TRUE)), "#656 the warning names the file")
+  }
+  check(identical(readLines(t), "OLD"), "#656 stamp changed the old file")
+  r <- unload(d, t, overwrite = TRUE, stamp = TRUE)
+  check(identical(readLines(t), "ROW"), "#656 overwrite must win over the stamp")
+}
+cat("ok #656 unload_timestamp writes a taken name to NAME.YYYYMMDD-HHMMSS\n")
+
+# #656 re-review: the reader leaves between the probe and the open. The
+# write open must not block for ever. A test hook closes the reader end that
+# the probe saw, right after the probe.
+if (.Platform$OS.type == "unix") {
+  ff <- file.path(root, "race656.fifo"); unlink(ff); system2("mkfifo", ff)
+  rd <- NULL
+  .sw_test_hook <<- function(stage, path) {
+    if (stage == "after_probe" && !is.null(rd)) { close(rd); rd <<- NULL }
+  }
+  rd <- fifo(ff, "rb", blocking = FALSE)
+  t0 <- Sys.time()
+  r <- unload(NULL, ff)
+  dt <- as.numeric(Sys.time() - t0, units = "secs")
+  .sw_test_hook <<- NULL
+  check(dt < 10, paste("#656 the FIFO open blocked after the reader left:", dt, "s"))
+}
+
+# #656: by default an existing file or a symlink is refused, and the file
+# keeps its content. A new file is created. An existing FIFO is accepted.
+for (d in list(root, NULL)) {
+  keep <- file.path(root, "keep656.txt")
+  writeLines("OLD-ROW", keep)
+  r <- unload(d, keep)
+  why <- if (is.null(r$con$ext_refused)) "" else r$con$ext_refused
+  check(grepl(keep, why, fixed = TRUE) && grepl("unload_overwrite", why, fixed = TRUE),
+        paste("#656 existing file not refused:", why))
+  check(identical(readLines(keep), "OLD-ROW"), "#656 old content lost")
+  victim <- file.path(root, "victim656.txt"); writeLines("VICTIM", victim)
+  link <- file.path(root, "link656.txt"); unlink(link); file.symlink(victim, link)
+  r <- unload(d, link)
+  check(!is.null(r$con$ext_refused) && identical(readLines(victim), "VICTIM"), "#656 symlink followed")
+  new <- file.path(root, "new656.txt"); unlink(new)
+  r <- unload(d, new)
+  check(is.null(r$caught) && is.null(r$con$ext_refused) && identical(readLines(new), "ROW"),
+        paste("#656 new file not created:", r$con$ext_refused))
+  if (.Platform$OS.type == "unix") {
+    fifo <- file.path(root, "fifo656"); unlink(fifo)
+    system2("mkfifo", fifo)
+    # #656 review: a FIFO with no reader fails at once; the session drains.
+    for (ow in c(FALSE, TRUE)) {
+      t0 <- Sys.time()
+      r <- unload(d, fifo, overwrite = ow)
+      check(as.numeric(Sys.time() - t0, units = "secs") < 5 && is.null(r$caught) &&
+              !is.null(r$con$ext_refused) && grepl("no reader", r$con$ext_refused),
+            paste("#656 FIFO with no reader:", ow, r$con$ext_refused))
+    }
+    out <- tempfile()
+    system2("sh", c("-c", shQuote(sprintf("timeout 20 cat %s > %s", fifo, out))), wait = FALSE)
+    Sys.sleep(1)   # the open no longer waits for a reader: let cat open first
+    r <- unload(d, fifo)
+    for (i in 1:50) if (file.exists(out) && length(readLines(out)) > 0) break else Sys.sleep(0.1)
+    check(is.null(r$con$ext_refused) && identical(readLines(out), "ROW"),
+          paste("#656 FIFO refused:", r$con$ext_refused))
+  }
+}
+cat("ok #656 an unload never replaces an existing file by default\n")
 
 # #466: a relative name lands in local_data_dir.
 unlink("rel466.txt")

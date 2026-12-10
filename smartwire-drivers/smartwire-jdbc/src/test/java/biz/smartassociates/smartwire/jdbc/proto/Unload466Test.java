@@ -53,6 +53,7 @@ public class Unload466Test {
         wire.write(p);
         WireConnection wc = new WireConnection();
         wc.localDataDir = dir;
+        wc.unloadOverwrite = true;   // #656: this test covers the overwrite mode
         wc.in = new ByteArrayInputStream(wire.toByteArray());
         wc.out = new ByteArrayOutputStream();
         Method m = WireConnection.class.getDeclaredMethod("extUnloadInit");

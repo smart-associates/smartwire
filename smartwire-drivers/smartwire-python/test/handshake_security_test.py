@@ -56,10 +56,26 @@ def test_n_with_ca_certs_is_fatal():
 
 
 def test_n_without_verification_still_allowed():
-    for ssl in (None, {}, {"ca_certs": None}):
-        hs, _ = _hs(b"N", ssl=ssl)
-        assert hs.conn_secure_session(2) is True
-    print("ok   'N' with no verification requested: allowed (unchanged)")
+    hs, _ = _hs(b"N", ssl=None)
+    assert hs.conn_secure_session(2) is True
+    hs, _ = _hs(b"N", ssl=False)
+    assert hs.conn_secure_session(2) is True
+    print("ok   'N' with no ssl option: allowed (unchanged)")
+
+
+def test_n_with_ssl_set_is_fatal_868():
+    # #868 review: ssl=True or an ssl dict asks for TLS; 'N' must never
+    # give a cleartext session in silence.
+    for ssl in (True, {}, {"ca_certs": None}, {"ciphers": "HIGH"}):
+        for level in (0, 2):
+            hs, _ = _hs(b"N", ssl=ssl)
+            try:
+                hs.conn_secure_session(level)
+            except core.InterfaceError as exc:
+                assert "requests a TLS session" in str(exc), exc
+                continue
+            raise AssertionError("ssl=%r level %d: 'N' accepted" % (ssl, level))
+    print("ok   'N' with ssl set: refused (#868)")
 
 
 def test_no_password_after_stripped_tls():
@@ -172,6 +188,7 @@ def test_gss_auth_ok_needs_mutual():
 if __name__ == "__main__":
     test_n_with_ca_certs_is_fatal()
     test_n_without_verification_still_allowed()
+    test_n_with_ssl_set_is_fatal_868()
     test_no_password_after_stripped_tls()
     test_bare_auth_ok_with_kerberos_is_fatal()
     test_sendauth_bad_ap_rep_is_fatal()

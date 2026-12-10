@@ -31,8 +31,9 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
 Other keys: `User` (an alias of `Username`), `SslVerify` (none, ca or
 full), `SslRootCert`, `RequireForwardSecrecy`, `Kerberos`,
 `KerberosUsername`, `KerberosPassword`, `KerberosDomain`,
-`RemoteSourceRewrite`, `LocalDataDir`, `TcpKeepalive`, `TcpKeepaliveIdle`,
-`TcpKeepaliveInterval`, `TcpKeepaliveCount` and `Session.<name>`. Keys are not
+`RemoteSourceRewrite`, `LocalDataDir`, `UnloadOverwrite`, `UnloadTimestamp`, `TcpKeepalive`,
+`TcpKeepaliveIdle`, `TcpKeepaliveInterval`, `TcpKeepaliveCount`, `DrainTimeout`
+and `Session.<name>`. Keys are not
 case-sensitive. `Open()` refuses an unknown key and a bad value of
 `Port`, `SecurityLevel`, `SslVerify` or `RequireForwardSecrecy` before it
 connects (#227). The error names the key and the allowed values, so a
@@ -130,6 +131,7 @@ the other quote character, or double the quote: `Password='"abc"'`.
 - The cancel request dials the connected address of the session socket,
   not a new DNS lookup of the host name.
 - `Close()` or `Dispose()` while a statement runs on another thread
+  (not a statement that streams to an open data reader, see #816)
   cancels the statement, waits for the drain, and closes only then. It
   sends no ROLLBACK after that cancel: the server rolls back an open
   transaction when the session ends.
@@ -219,6 +221,13 @@ at most 1024 rows. Memory stays flat: 1M rows need no more memory than 10.
   #188). `Close` throws a server error in the rest; `Dispose` writes it to
   stderr as a WARNING. The transaction state has it in both cases. To stop
   a long result early, call `cmd.Cancel()` first.
+- `DrainTimeout` (connection-string key, seconds, default 60) limits that
+  drain. The limit starts again at each message from the server, so a slow
+  but live answer does not fail. The limit counts whole messages: one very
+  wide row on a slow link must arrive within the limit. When the server
+  sends nothing for this time, the driver closes the connection. The reader's `Close`, and
+  `Connection.Close` with an open reader, then throw an error. The
+  server may still run the statement, and it rolls back an open transaction.
 - The `CancellationToken` of `ReadAsync` covers the wait for a row. It sends
   the server cancel for this statement only. The driver then reads the
   answer to its end, and the connection stays usable.
@@ -231,8 +240,8 @@ at most 1024 rows. Memory stays flat: 1M rows need no more memory than 10.
   token cancel, the next `Read` throws "statement cancelled" with 57014.
   After any cancel, the reader never ends as a success.
 - A reader that is never disposed keeps its producer thread (it wakes every
-  100 ms) and keeps the connection busy. `Connection.Close` cancels the
-  statement, drains it, ends the thread and frees the connection. After
+  100 ms) and keeps the connection busy. `Connection.Close` sends no cancel
+  (an early end only drains): it drains the statement (with `DrainTimeout`), ends the thread and frees the connection. After
   `Connection.Close`, the reader throws on `Read`, also when the rest of the
   answer was already in its buffer.
 - `RecordsAffected` and the reader's `Notices` are complete after the last
@@ -341,6 +350,37 @@ CLR type that `GetFieldType` gives:
 - VARBINARY and ST_GEOMETRY are `byte[]` in `GetValue`, and `GetBytes`
   works. `GetString` gives one character per byte. Before, a computed
   value gave the text `X'FF01'`, and a table value gave the raw text.
+
+### Release notes: behaviour changes in #656
+
+- An unload refuses to replace a local file that exists. The statement
+  fails with an error that names the file, and the file keeps its content.
+  A load log, bad or stats file never replaces an existing file: the
+  driver writes it to a fresh name (job.nzlog.2) and a notice names it. Set `UnloadOverwrite=true` in the connection
+  string to replace the files. An existing FIFO still receives the rows.
+  Set `UnloadTimestamp=true` to write a taken unload name to
+  `NAME.YYYYMMDD-HHMMSS` (local time, then `.2`, `.3`) with a WARNING;
+  `UnloadOverwrite` wins when both are set.
+
+### Release notes: behaviour changes in #862
+
+- When an unload fails, the driver removes the file that it created in
+  that statement (the default exclusive create or an `UnloadTimestamp`
+  name). It removes the file only while the name still points at that
+  file. The server error stays the error; a failed removal adds a WARNING.
+  `UnloadOverwrite=true`, a FIFO, and log, bad and stats files are never
+  removed. An error in a later statement of the same SQL text keeps the
+  file of an earlier statement that completed.
+
+### Release notes: behaviour changes in #859
+
+- macOS and Windows: an unload file opens with no link follow
+  (O_NOFOLLOW on macOS; FILE_FLAG_OPEN_REPARSE_POINT on Windows). A link
+  or junction at the name is refused, also with `UnloadOverwrite=true`.
+  A device is refused. A FIFO with no reader is refused at once.
+- macOS: an existing FIFO is refused as an existing file under the
+  default unload. Set `UnloadOverwrite=true` to write to a FIFO on macOS.
+  Linux keeps the #656 rule: an existing FIFO receives the rows.
 
 ### Release notes: behaviour changes in #518
 

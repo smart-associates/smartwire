@@ -3,7 +3,7 @@
 //! Creates SW466_RS and drops it.
 //!
 //!   SMARTWIRE_TEST_HOSTS="a,b" SMARTWIRE_TEST_USER=.. SMARTWIRE_TEST_PASSWORD=.. \
-//!   SMARTWIRE_TEST_DB=SWTEST cargo run --example unload_datestyle_466_e2e
+//!   SMARTWIRE_TEST_DB=<test-db> cargo run --example unload_datestyle_466_e2e
 use smartwire_rs::{ConnectOpts, Connection};
 
 fn main() {
@@ -22,6 +22,7 @@ fn main() {
         let mut o = ConnectOpts::new(host, &env("SMARTWIRE_TEST_DB"), &env("SMARTWIRE_TEST_USER"),
                                      &env("SMARTWIRE_TEST_PASSWORD"));
         o.local_data_dir = Some(dir.clone());
+        o.unload_overwrite = true; // #656: this e2e unloads the same name twice
         let mut c = match Connection::connect(&o) {
             Ok(c) => c,
             Err(e) => { check(false, &label, &format!("connect: {e}")); continue; }

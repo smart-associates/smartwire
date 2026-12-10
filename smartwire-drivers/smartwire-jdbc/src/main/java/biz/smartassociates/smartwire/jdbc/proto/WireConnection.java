@@ -257,6 +257,17 @@ public final class WireConnection {
     }
 
     /**
+     * #871: a local-file refusal or error of an external-table load or unload.
+     * stepsBefore is the count of statements of the SQL text that were
+     * complete when the refused frame came: the tag of the refused statement
+     * itself arrives later and must not count as a statement that ran before.
+     */
+    public static final class ExtLocalFailure extends IOException {
+        public final int stepsBefore;
+        public ExtLocalFailure(String text, int stepsBefore){ super(text); this.stepsBefore=stepsBefore; }
+    }
+
+    /**
      * #686: the text of a handshake ERROR frame. NPS sends a rejected login as
      * a bare NUL-terminated string after the 'E' (NPS 7.2 and 11.2); other
      * versions send a 4-byte pad and a length. Decide on ONE byte, then read
@@ -938,8 +949,20 @@ public final class WireConnection {
                 "server sent AUTH_OK without a Kerberos exchange although Kerberos was "
                 +"requested; the server is not authenticated, refusing to continue");
         }
-        else if(code==AUTH_REQ_KRB5){ doKrb5Auth(); }
-        else if(code==AUTH_REQ_GSS){ doGssApiAuth(); }
+        else if(code==AUTH_REQ_KRB5 || code==AUTH_REQ_GSS){
+            // #786: NPS sends this code also when the user name does not
+            // exist. A caller who did not ask for Kerberos must not read a
+            // bare "no ticket" error for a mistyped name.
+            try { if(code==AUTH_REQ_KRB5) doKrb5Auth(); else doGssApiAuth(); }
+            catch(LoginRejectedException e){ throw e; }
+            catch(IOException e){
+                if(kerberosRequested()) throw e;
+                throw new IOException("the server asks for Kerberos login for user '"+user+"'"
+                    +" (authentication code "+code+"). NPS sends this code also when the user name"
+                    +" does not exist: check the user name, or connect with kerberos=true to use"
+                    +" Kerberos. The Kerberos step failed: "+e.getMessage(), e);
+            }
+        }
         else if((code==AUTH_REQ_PASSWORD || code==AUTH_REQ_MD5 || code==AUTH_REQ_SHA256) && pw==null)
             // #119: the server asked for a password and the connection has none.
             throw new IOException("the server requires a password for user "+user
@@ -1011,6 +1034,24 @@ public final class WireConnection {
         if(typmodHeader<0) LOG.warning("the typmod probe gave no header; ResultSetMetaData reports precision 0 (not known) for this session");
     }
     public boolean isOpen(){ return sock!=null && !sock.isClosed(); }
+
+    /**
+     * #828: the read timeout of the socket, in ms (0 = none). Returns the old
+     * value, or -1 when the socket is not open. The timeout of a socket read
+     * restarts at each read, so it is a no-data deadline: a server that keeps
+     * sending never hits it, and a dead peer ends the read with a timeout.
+     */
+    public int setIdleReadTimeout(int ms){
+        try {
+            if(sock==null || sock.isClosed()) return -1;
+            int old=sock.getSoTimeout();
+            sock.setSoTimeout(ms);
+            return old;
+        } catch(IOException e){
+            LOG.warning("the driver cannot set the socket read timeout: "+e.getMessage());
+            return -1;
+        }
+    }
 
     /** #281: the typmod header of this session, or -1 when not measured. */
     int typmodHeader = -1;
@@ -1192,10 +1233,8 @@ public final class WireConnection {
         public java.util.List<Step> tail;
         /** #816: the error that ended the answer of a streamed set after it left the caller's hands, or null. */
         public IOException failure;
-        /** #816: the driver sent a cancel request for this set (Statement.cancel, an early close, Connection.close). */
+        /** #816: the driver sent a cancel request for this set (Statement.cancel or the query timeout; #828: never a close). */
         public volatile boolean cancelSent;
-        /** #816: the cancel came from Connection.close(); its "cancelled" error is expected. #828: a ResultSet or Statement close never cancels. */
-        public volatile boolean closeCancel;
     }
 
     /**
@@ -1703,7 +1742,8 @@ public final class WireConnection {
         // #292: a failed load records its reason for the call that had it.
         // The connection now stays open after a failed load, so a reason
         // that an earlier call left must never fail this healthy call.
-        extRefused=null;
+        extRefused=null; extStepMark=-1;
+        unlCreated=null;           // #862: no file of an older call
         loadWatchdog=null;
         lastNotices.clear();
         dbos=null;                 // descriptor is per-statement
@@ -1752,7 +1792,7 @@ public final class WireConnection {
                 // #249/#282 (serverAnswered) must read this as outcome unknown.
                 // Do not add the prefix here. LoadOutcome320Test guards this.
                 if(extRefused!=null){ String m=extRefused; extRefused=null;
-                    throw new IOException(m); }
+                    throw new ExtLocalFailure(m, extStepMark>=0 ? extStepMark : p.steps.size()); }
                 // #184: an abort with no ERROR after it must not read as success.
                 if(extAborted) throw new IOException("external table: the server aborted the load (parser abort) and sent no error text");
                 if(p.streamed!=null) p.streamed.more=false;   // #816
@@ -1813,6 +1853,7 @@ public final class WireConnection {
                 rbuf=readN(readI32());
                 String tag=new String(rbuf,StandardCharsets.UTF_8).trim();
                 long count=parseCommandTag(tag);
+                unlCreated=null;   // #862: this statement is complete; its file is a result, not a partial file
                 // #150: the tag ends one statement. Keep its result in order;
                 // the next 'T' starts the row set of the next statement.
                 if(cur!=null && cur==p.streamed){
@@ -1845,7 +1886,7 @@ public final class WireConnection {
                 // prefix stays "query error:": the server answered, and
                 // committed nothing of this statement (#249 rules).
                 if(extRefused!=null){ String why=extRefused; extRefused=null;
-                    throw new IOException("query error: "+why+"; the server answered: "+emsg); }
+                    throw new ExtLocalFailure("query error: "+why+"; the server answered: "+emsg, extStepMark>=0 ? extStepMark : p.steps.size()); }
                 throw new IOException("query error: "+emsg);
             }
             case 'N': {                // notice: keep the text (#102: SHOW answers with a NOTICE)
@@ -1880,6 +1921,7 @@ public final class WireConnection {
             }
             // ---- external-table data channel (REMOTESOURCE 'jdbc') --------
             case 'u': {                // unload init: server names the client-side file to create
+                if(extRefused==null) extStepMark=p.steps.size();   // #871
                 unloadFile=extUnloadInit();
                 break;
             }
@@ -1889,6 +1931,7 @@ public final class WireConnection {
                 break;
             }
             case 'l': {                // load: server asks us to stream a client-side file up
+                if(extRefused==null) extStepMark=p.steps.size();   // #871
                 extLoadFile();
                 break;
             }
@@ -1911,6 +1954,7 @@ public final class WireConnection {
             }
         }
         } catch (IOException e) {
+            e=unlCleanup(e);   // #862: the statement failed; remove the unload file that it created
             if(!synced) closeQuietly();
             if(p.streamed!=null) p.streamed.more=false;   // #816: no more rows come
             // #292: the link broke after a failed load (or the load watchdog
@@ -2072,7 +2116,26 @@ public final class WireConnection {
             java.io.File checked=checkedExtTabFile(new java.io.File(fname));
             // #466: an unload REPLACES the file, as the Python driver does. Append
             // made a repeated export double the rows of the file.
-            f=openExtOut(checked, true);
+            // #656: the server names this file, so a replace by default let a
+            // server destroy any client file. Now the unload creates a NEW file
+            // and refuses an existing one, unless the caller sets
+            // unloadOverwrite=true. The refused file is never opened for write.
+            // #656 review (same rule as the other drivers): an existing FIFO
+            // is accepted. It is opened without create or truncate.
+            int outMode=isFifo(checked.toPath()) ? OUT_FIFO : unloadOverwrite ? OUT_TRUNCATE : OUT_CREATE_NEW;
+            f=openExtOut(checked, outMode);
+            if(outMode==OUT_CREATE_NEW) unlRecord(checked.toPath());   // #862
+            if(extTestUnloadOut!=null) f=extTestUnloadOut.apply(f);
+        } catch (java.nio.file.FileAlreadyExistsException exists) {
+            // #656 owner decision: with unloadTimestamp=true, a taken name sends
+            // the rows to NAME.YYYYMMDD-HHMMSS (local time), then .2, .3. Each
+            // open is exclusive with no link follow, so no file is changed.
+            if(unloadTimestamp){
+                try { f=openTimestampedUnload(fname); }
+                catch(IOException e){ if(extRefused==null) extRefused=e.getMessage(); }
+            } else if(extRefused==null) extRefused="external table unload refused: the file '"+fname
+                +"' exists; set the connection property unloadOverwrite=true to replace it,"
+                +" or unloadTimestamp=true to write a new file with a time stamp (GH #656)";
         } catch (IOException refuse) {
             if(extRefused==null) extRefused=refuse.getMessage();
         }
@@ -2125,6 +2188,91 @@ public final class WireConnection {
         }
     }
 
+    /** #656: open NAME.YYYYMMDD-HHMMSS, or .2, .3 ... when that is taken too. */
+    private java.io.OutputStream openTimestampedUnload(String fname) throws IOException {
+        java.time.Clock c=unloadClock!=null?unloadClock:java.time.Clock.systemDefaultZone();
+        String base=fname+"."+java.time.LocalDateTime.now(c).format(
+            java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss",java.util.Locale.ROOT));
+        for(int i=1;i<=MAX_LOG_SUFFIX;i++){
+            java.io.File f=checkedExtTabFile(new java.io.File(i==1?base:base+"."+i));
+            // A taken name (a link or a FIFO too) is skipped; CREATE_NEW refuses
+            // a name that appears after this check.
+            if(java.nio.file.Files.exists(f.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue;
+            try {
+                java.io.OutputStream o=openExtOut(f, OUT_CREATE_NEW);
+                unlRecord(f.toPath());   // #862
+                addNotice("WARNING: external table: the unload file '"+fname+"' exists; the driver"
+                    +" wrote the rows to '"+f.getPath()+"' and did not change the existing file (GH #656).");
+                return o;
+            } catch(java.nio.file.FileAlreadyExistsException race){ /* next name */ }
+        }
+        throw new IOException("external table unload refused: the file '"+fname+"' exists, and the names '"
+            +base+"' to '"+base+"."+MAX_LOG_SUFFIX+"' are all taken (GH #656)");
+    }
+
+    // ---- #862: remove the file that a failed unload created ------------------
+    /** The unload file that the statement being read created by an exclusive
+     *  create: its real path and its identity (the file key; where a file
+     *  system has none, as on Windows, nothing is removed and a WARNING says so). It belongs to ONE
+     *  statement: the CommandComplete tag clears it, so an error of a LATER
+     *  statement of the same SQL text never removes it. */
+    private java.nio.file.Path unlPath;
+    private Object unlKey;
+    private Object unlCreated;
+
+    private void unlRecord(java.nio.file.Path p){
+        try {
+            java.nio.file.attribute.BasicFileAttributes a=java.nio.file.Files.readAttributes(
+                p,java.nio.file.attribute.BasicFileAttributes.class,java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            if(!a.isRegularFile()) return;
+            unlPath=p.toRealPath(java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            unlKey=a.fileKey();
+            unlCreated=Boolean.TRUE;
+        } catch(IOException|RuntimeException e){ unlCreated=null; }
+    }
+
+    /**
+     * The statement failed. Remove the file that it created, so that the
+     * caller can run the same unload again: a partial file must not stay
+     * behind as if it were a good result. The name is removed only when it
+     * still points at the created file (the file key, no link followed). The
+     * original error stays the error; a failed removal is a WARNING and a
+     * note at the end of the text. Java has no directory handle for a delete,
+     * so a swap of a parent directory between the check and the delete is a
+     * limit of this driver: the check and the delete both name the real path
+     * that the open gave, and the file key must match first.
+     */
+    private IOException unlCleanup(IOException e){
+        if(unlCreated==null) return e;
+        unlCreated=null;
+        java.nio.file.Path p=unlPath;
+        String note=null;
+        if(unlKey==null){
+            // No file key (Windows): the creation time is not an identity (NTFS keeps it for
+            // a re-created file of the same name), so the driver cannot prove that the name
+            // still holds the file that it created. It removes nothing and says so.
+            note="the driver cannot remove the partial unload file '"+p+"' on this platform; remove it before you run the unload again";
+            LOG.warning("smartwire: "+note);
+            if(e.getClass()==IOException.class) return new IOException(e.getMessage()+" ("+note+")", e);
+            return e;
+        }
+        try {
+            java.nio.file.attribute.BasicFileAttributes a=java.nio.file.Files.readAttributes(
+                p,java.nio.file.attribute.BasicFileAttributes.class,java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            boolean same=a.isRegularFile() && !a.isSymbolicLink()
+                && unlKey.equals(a.fileKey());
+            if(same) java.nio.file.Files.deleteIfExists(p);
+        } catch(java.nio.file.NoSuchFileException gone){
+            /* already gone */
+        } catch(IOException|RuntimeException x){
+            note="the driver could not remove the partial unload file '"+p+"': "+x;
+            LOG.warning("smartwire: "+note);
+        }
+        if(note==null) return e;
+        if(e.getClass()==IOException.class) return new IOException(e.getMessage()+" ("+note+")", e);
+        return e;   // a subclass keeps its type; the WARNING above carries the note
+    }
+
     /** int16 read straight from the stream (not from rbuf). */
     private int readI16s() throws IOException { byte[] b=readN(2); return ((b[0]&0xFF)<<8)|(b[1]&0xFF); }
 
@@ -2139,6 +2287,18 @@ public final class WireConnection {
      *  paths. Unset, behaviour is unchanged; set, the driver reads and writes
      *  only inside this directory. */
     public String localDataDir = null;
+    /** #656: true lets an unload replace an existing local file. Default
+     *  false: the unload refuses an existing file and leaves it unchanged. */
+    public boolean unloadOverwrite = false;
+    /** #656 owner decision: true writes an unload with a taken name to
+     *  NAME.YYYYMMDD-HHMMSS (then .2, .3). Default false. unloadOverwrite wins. */
+    public boolean unloadTimestamp = false;
+    /** Tests: the clock for the unloadTimestamp name; null is the system clock. */
+    public static volatile java.time.Clock unloadClock;
+    /** Output modes. OUT_FIFO (#656 review): open an existing FIFO, no create, no truncate. */
+    static final int OUT_APPEND=0, OUT_TRUNCATE=1, OUT_CREATE_NEW=2, OUT_FIFO=3;
+    /** #656: the highest NAME.n the driver tries for a server log file. */
+    static final int MAX_LOG_SUFFIX=1000;
     /** #381: milliseconds for the TCP connect and each login read (0 = no limit). */
     public int loginTimeoutMs = 0;
 
@@ -2151,6 +2311,8 @@ public final class WireConnection {
      *  and desync every later statement — same discipline as the other
      *  ports' ext_refuse). */
     private String extRefused;
+    /** #871: steps complete when the first external-table frame of the call came; -1 = none. */
+    private int extStepMark=-1;
     /** #184: the server sent the 'x' parser abort in the current query. */
     private boolean extAborted;
 
@@ -2264,7 +2426,7 @@ public final class WireConnection {
         }
         // (#122) Also for a write: a directory swapped for a symlink after
         // checkedExtTabFile shows here as a real path outside the root.
-        {
+        if(localDataDir!=null){   // #656: the open without localDataDir checks the file too
             java.nio.file.Path root=new java.io.File(localDataDir).toPath().toRealPath();
             java.nio.file.Path real=p.toRealPath();
             if(!real.startsWith(root))
@@ -2283,21 +2445,29 @@ public final class WireConnection {
     /** (#51) Open for append/create; unset localDataDir keeps the old open.
      *  #466: with truncate, the file is emptied, but only AFTER the checks of
      *  the opened file pass, so a refused file is never changed. */
-    private java.io.OutputStream openExtOut(java.io.File f, boolean truncate) throws IOException {
-        if(localDataDir==null) return new FileOutputStream(f,!truncate);
+    private java.io.OutputStream openExtOut(java.io.File f, int mode) throws IOException {
+        boolean truncate=mode==OUT_TRUNCATE;
         java.nio.file.Path p=f.toPath();
-        java.nio.file.LinkOption nf=java.nio.file.LinkOption.NOFOLLOW_LINKS;
-        if(java.nio.file.Files.isSymbolicLink(p))
+        // #656 review: every write open, also without localDataDir and also
+        // with unloadOverwrite=true, uses NOFOLLOW_LINKS and checks the opened
+        // file before a truncate. FileOutputStream followed a link and emptied
+        // its target. CREATE_NEW skips the early link check: it fails on any
+        // existing name (a link too) with FileAlreadyExistsException, so a
+        // caller can take the next name.
+        if(mode!=OUT_CREATE_NEW && java.nio.file.Files.isSymbolicLink(p))
             throw new ExtRefusedException("external-table path refused: '"+p+"' is a symbolic link (GH #51)");
         Object key=extFileKey(p);
         java.nio.channels.SeekableByteChannel o;
         try {
-            java.nio.file.Path root=new java.io.File(localDataDir).getCanonicalFile().toPath();
-            java.nio.file.Path dir=p.toAbsolutePath().getParent();
-            if(dir!=null && !dir.equals(root)) o=openExtOutBeneath(root,p);
-            else o=java.nio.file.Files.newByteChannel(p,java.nio.file.StandardOpenOption.CREATE,
-                java.nio.file.StandardOpenOption.WRITE,java.nio.file.StandardOpenOption.APPEND,nf);
-        } catch(ExtRefusedException e){
+            ExtOpen opener=()->{
+                if(localDataDir==null) return java.nio.file.Files.newByteChannel(p,extOpenOptions(mode));
+                java.nio.file.Path root=new java.io.File(localDataDir).getCanonicalFile().toPath();
+                java.nio.file.Path dir=p.toAbsolutePath().getParent();
+                if(dir!=null && !dir.equals(root)) return openExtOutBeneath(root,p,mode);
+                return java.nio.file.Files.newByteChannel(p,extOpenOptions(mode));
+            };
+            o = mode==OUT_FIFO ? openFifoWithDeadline(p,opener) : opener.open();
+        } catch(ExtRefusedException|java.nio.file.FileAlreadyExistsException e){
             throw e;
         } catch(IOException e){
             if(java.nio.file.Files.isSymbolicLink(p))
@@ -2306,6 +2476,17 @@ public final class WireConnection {
         }
         try {
             extCheckOpened(p,key,false);
+            // #656 review: OUT_FIFO writes only to a FIFO; every other mode
+            // only to a regular file (a FIFO must never be truncated).
+            // #859: this check is by PATH, because Java has no fstat on a channel.
+            // The path can change between the open and this call. extCheckOpened
+            // above narrows the window: it compares the file key of the name
+            // with the key that was read before the open (no link followed).
+            // A swap in the remaining window is a limit of this driver.
+            boolean regular=java.nio.file.Files.isRegularFile(p,java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            if(mode==OUT_FIFO ? regular : !regular)
+                throw new ExtRefusedException("external-table path refused: the opened file '"+p+"' is "
+                    +(mode==OUT_FIFO?"no longer a FIFO":"not a regular file")+" (GH #656)");
             if(truncate) o.truncate(0);
         }
         catch(IOException e){ try{ o.close(); }catch(IOException ignore){} throw e; }
@@ -2315,8 +2496,69 @@ public final class WireConnection {
     /** Tests: runs after the walk opened the root, so a test can swap a
      *  directory in the race window (#122). */
     static Runnable extTestAfterRoot;
+    /** Tests (#656 review): runs before each log open, so a test can put a link in the window. */
+    public static java.util.function.Consumer<java.io.File> extTestBeforeLogOpen;
+
+    private interface ExtOpen { java.nio.channels.SeekableByteChannel open() throws IOException; }
+
+    /** #656 review: the longest time an unload waits for a reader on a FIFO. Tests shorten it. */
+    public static volatile long fifoOpenTimeoutMs = 5_000;
+
+    /**
+     * #656 review: a write open of a FIFO blocks until a reader opens it, and
+     * Java has no O_NONBLOCK. A FIFO with no reader hung the connection. The
+     * open runs on a helper thread with a deadline. At the deadline the driver
+     * refuses the unload (the caller drains to 'Z', so the session stays
+     * usable), and it opens and closes the FIFO for reading once: that
+     * releases the blocked helper, which then closes its channel.
+     */
+    private static java.nio.channels.SeekableByteChannel openFifoWithDeadline(java.nio.file.Path p, ExtOpen opener) throws IOException {
+        java.util.concurrent.CompletableFuture<java.nio.channels.SeekableByteChannel> fut=new java.util.concurrent.CompletableFuture<>();
+        Thread t=new Thread(()->{
+            try { fut.complete(opener.open()); } catch(Throwable e){ fut.completeExceptionally(e); }
+        },"smartwire-fifo-open");
+        t.setDaemon(true);
+        t.start();
+        try {
+            return fut.get(fifoOpenTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch(java.util.concurrent.ExecutionException e){
+            if(e.getCause() instanceof IOException) throw (IOException)e.getCause();
+            throw new IOException(e.getCause());
+        } catch(InterruptedException e){
+            Thread.currentThread().interrupt();
+            releaseFifo(p,fut);
+            throw new IOException("external table unload: interrupted while the FIFO '"+p+"' was opened");
+        } catch(java.util.concurrent.TimeoutException e){
+            releaseFifo(p,fut);
+            throw new ExtRefusedException("external table unload refused: the FIFO '"+p+"' has no reader after "
+                +fifoOpenTimeoutMs+" ms; start the reader before the unload (GH #656)");
+        }
+    }
+
+    /** Release a helper blocked in the FIFO open, and close what it opened. */
+    private static void releaseFifo(java.nio.file.Path p, java.util.concurrent.CompletableFuture<java.nio.channels.SeekableByteChannel> fut) {
+        fut.whenComplete((ch,err)->{ if(ch!=null) try{ ch.close(); }catch(IOException ignore){} });
+        Thread r=new Thread(()->{
+            // The helper is a waiting writer, so this read open returns at once.
+            try(java.io.InputStream in=java.nio.file.Files.newInputStream(p,java.nio.file.LinkOption.NOFOLLOW_LINKS)){ }
+            catch(IOException ignore){ /* the FIFO is gone: the helper failed too */ }
+        },"smartwire-fifo-release");
+        r.setDaemon(true);
+        r.start();
+    }
+
+    /** #656 review: true when p itself (no link follow) is a FIFO. */
+    private static boolean isFifo(java.nio.file.Path p) {
+        try {
+            Object m=java.nio.file.Files.getAttribute(p,"unix:mode",java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            return m instanceof Integer && (((Integer)m).intValue() & 0170000)==0010000;
+        } catch(IOException|UnsupportedOperationException|IllegalArgumentException e){ return false; }
+    }
     /** Tests (#292): wraps the opened load file, so a test can make a read fail after one block. */
     static java.util.function.UnaryOperator<java.io.InputStream> extTestLoadIn;
+    /** Tests (#351, #656 review): wraps the opened unload file, so a test can make a write fail.
+     *  /dev/full served before, but #656 now refuses a device file. */
+    public static java.util.function.UnaryOperator<java.io.OutputStream> extTestUnloadOut;
 
     /** #292: after the EXTAB_SOCK_ERROR frame, the server must end the load
      *  within this time. At half of it the driver sends a cancel, at the full
@@ -2334,7 +2576,18 @@ public final class WireConnection {
      * Windows) the write is refused: a name-based open would follow the
      * swapped directory.
      */
-    private java.nio.channels.SeekableByteChannel openExtOutBeneath(java.nio.file.Path root, java.nio.file.Path p) throws IOException {
+    /** #656: the open options for each output mode. */
+    private static java.util.Set<java.nio.file.OpenOption> extOpenOptions(int mode) {
+        java.util.Set<java.nio.file.OpenOption> o=new java.util.HashSet<>();
+        o.add(java.nio.file.StandardOpenOption.WRITE);
+        o.add(java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        if(mode==OUT_CREATE_NEW) o.add(java.nio.file.StandardOpenOption.CREATE_NEW);
+        else if(mode==OUT_FIFO) { /* WRITE only: the FIFO must exist */ }
+        else { o.add(java.nio.file.StandardOpenOption.CREATE); o.add(java.nio.file.StandardOpenOption.APPEND); }
+        return o;
+    }
+
+    private java.nio.channels.SeekableByteChannel openExtOutBeneath(java.nio.file.Path root, java.nio.file.Path p, int mode) throws IOException {
         java.nio.file.LinkOption nf=java.nio.file.LinkOption.NOFOLLOW_LINKS;
         java.nio.file.Path rel;
         try { rel=root.relativize(p.toAbsolutePath()); }
@@ -2362,10 +2615,7 @@ public final class WireConnection {
                 }
                 open.add(d);
             }
-            java.util.Set<java.nio.file.OpenOption> o=new java.util.HashSet<>(java.util.Arrays.asList(
-                java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.WRITE,
-                java.nio.file.StandardOpenOption.APPEND,nf));
-            return d.newByteChannel(rel.getFileName(),o);
+            return d.newByteChannel(rel.getFileName(),extOpenOptions(mode));
         } finally {
             for(java.io.Closeable c:open) try{ c.close(); }catch(IOException ignore){}
         }
@@ -2631,8 +2881,31 @@ public final class WireConnection {
         }
         java.io.OutputStream sink=null;
         try {
-            java.io.File f=checkedExtTabFile(new java.io.File(logDir, fn.toString()+suffix));
-            sink=openExtOut(f, false);           // GH #51; the load log appends
+            // #656 (owner decision): the server names the log and bad file. An
+            // append wrote into an existing file or followed a link to any
+            // client file. Now each open is exclusive (CREATE_NEW, no link
+            // follow). When the name exists, the log goes to the first free
+            // name NAME.2, NAME.3, ... so no log is lost and no file is changed.
+            String base=fn.toString()+suffix;
+            java.io.File used=null;
+            for(int i=1;i<=MAX_LOG_SUFFIX && sink==null;i++){
+                java.io.File f=checkedExtTabFile(new java.io.File(logDir, i==1?base:base+"."+i));
+                // Skip a taken name (a link too) without an open. CREATE_NEW below
+                // still refuses a name that appears after this check.
+                // A FIFO counts as taken too.
+                if(java.nio.file.Files.exists(f.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue;
+                if(extTestBeforeLogOpen!=null) extTestBeforeLogOpen.accept(f);
+                // A file or link that appears after the check makes CREATE_NEW
+                // fail with FileAlreadyExistsException: take the next name.
+                try { sink=openExtOut(f, OUT_CREATE_NEW); used=f; }
+                catch(java.nio.file.FileAlreadyExistsException race){ /* taken meanwhile: next name */ }
+            }
+            if(sink==null)
+                throw new IOException("the names '"+base+"' to '"+base+"."+MAX_LOG_SUFFIX
+                    +"' all exist (GH #656). Remove old log files or set another LOGDIR.");
+            if(!used.getName().equals(base))
+                addNotice("WARNING: external table: the server log file '"+base+"' exists; the driver"
+                    +" wrote the log to '"+used.getPath()+"' and did not change the existing file (GH #656).");
         } catch (IOException refuse) {
             // #350: the server sends the log AFTER the load, so the rows are
             // already in (and, with autocommit, committed). A failure here

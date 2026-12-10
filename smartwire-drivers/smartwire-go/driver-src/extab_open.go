@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // errDirSwapped marks an open that found a symbolic link, or a path outside
@@ -51,6 +53,47 @@ func pathInside(root, real string) bool {
 // path, not the open-error path.
 var errExtTabRefused = errors.New("external-table path refused")
 
+// errExtTabExists marks an exclusive open that found the name taken (#656).
+var errExtTabExists = errors.New("the file exists already")
+
+// maxLogSuffix bounds the search for a free log file name (#656).
+const maxLogSuffix = 1000
+
+// openLogUnique opens a load log, bad or stats file (#656, owner decision):
+// exclusive, no symlink follow. When the name exists, it tries name.2,
+// name.3 and so on, so an old log is never appended to, replaced or lost.
+// It returns the file and the name it used.
+func (cn *conn) openLogUnique(path string) (*os.File, string, error) {
+	return cn.openUniqueName(path)
+}
+
+// timeNow is time.Now; a test can fix the clock.
+var timeNow = time.Now
+
+// unloadTimestamp reports the unloadtimestamp connection option (#656).
+func (cn *conn) unloadTimestamp() bool {
+	v, err := strconv.ParseBool(cn.opts["unloadtimestamp"])
+	return err == nil && v
+}
+
+// openUniqueName opens path, then path.2, path.3 and so on, exclusively and
+// with no symlink follow, and returns the file and the name used (#656).
+// An existing FIFO counts as a taken name.
+func (cn *conn) openUniqueName(path string) (*os.File, string, error) {
+	for n := 1; n <= maxLogSuffix; n++ {
+		name := path
+		if n > 1 {
+			name = fmt.Sprintf("%s.%d", path, n)
+		}
+		f, err := cn.openExtTabMode(name, true, true, false) // a FIFO name is taken
+		if errors.Is(err, errExtTabExists) {
+			continue
+		}
+		return f, name, err
+	}
+	return nil, "", fmt.Errorf("%w: %q and the names %q.2 to .%d exist already (#656)", errExtTabRefused, path, path, maxLogSuffix)
+}
+
 // extTabRoot returns the canonical localdatadir, or "" when it is unset or
 // cannot be resolved.
 func (cn *conn) extTabRoot() string {
@@ -75,16 +118,99 @@ func (cn *conn) extTabRoot() string {
 // the resolved path stays inside the root. A refusal returns an error that
 // wraps errExtTabRefused; other open errors are returned as they are.
 func (cn *conn) openExtTab(path string, forWrite bool) (*os.File, error) {
+	return cn.openExtTabMode(path, forWrite, false, true)
+}
+
+// unloadOverwrite reports the unloadoverwrite connection option (#656).
+func (cn *conn) unloadOverwrite() bool {
+	v, err := strconv.ParseBool(cn.opts["unloadoverwrite"])
+	return err == nil && v
+}
+
+// openExtTabMode is openExtTab. With exclusive set, a write creates the file
+// with O_EXCL (#656): the server names the unload file, so without this rule
+// a server could replace any client file the user can write. An existing FIFO
+// is still opened, because a reader process waits on it and it holds no data.
+// Any other existing path is refused with errExtTabRefused, and the file
+// keeps its content.
+//
+// allowFifo false (a log file) counts an existing FIFO as a taken name.
+func (cn *conn) openExtTabMode(path string, forWrite, exclusive, allowFifo bool) (*os.File, error) {
 	flag := os.O_RDONLY
 	if forWrite {
 		// #466 (owner decision): an unload replaces the file. Append made a
 		// repeated export duplicate the rows. The truncate comes after the
 		// checks, so a refused file (a hard link) keeps its content.
 		flag = os.O_WRONLY | os.O_CREATE
+		if exclusive && path != os.DevNull {
+			flag |= os.O_EXCL
+		}
+		if path != os.DevNull {
+			flag |= oNonblock // #656 review: a FIFO with no reader never hangs
+		}
 	}
+	f, err := cn.openExtTabMode2(path, forWrite, flag)
+	if err != nil && flag&os.O_EXCL != 0 && errors.Is(err, os.ErrExist) {
+		exists := fmt.Errorf("%w: %w: the unload file %q exists already; the driver does not overwrite an existing file. Remove the file, choose a new name, or set the connection option unloadoverwrite=true or unloadtimestamp=true (#656)", errExtTabRefused, errExtTabExists, path)
+		if !allowFifo {
+			return nil, exists
+		}
+		// The name check is only a hint. Reopen with no create, no
+		// truncate and no symlink follow, then require that the OPENED
+		// handle is a FIFO before any write: a regular file swapped in
+		// between is never written.
+		if li, lerr := os.Lstat(path); lerr != nil || li.Mode()&os.ModeNamedPipe == 0 {
+			return nil, exists
+		}
+		ff, ferr := cn.openExtTabMode2(path, forWrite, os.O_WRONLY|oNonblock)
+		if ferr != nil {
+			return nil, ferr
+		}
+		if fi, serr := ff.Stat(); serr != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+			ff.Close()
+			return nil, exists
+		}
+		return ff, nil
+	}
+	return f, err
+}
+
+// openExtTabMode2 is openExtTabFlag plus the #656 FIFO rule: the open uses
+// O_NONBLOCK, so a FIFO with no reader gives ENXIO and a clear refusal. After
+// the open, Fd() puts the file back in blocking mode for the writes.
+func (cn *conn) openExtTabMode2(path string, forWrite bool, flag int) (*os.File, error) {
+	f, err := cn.openExtTabFlag(path, forWrite, flag)
+	if err != nil && forWrite && isNoReaderError(err) {
+		return nil, fmt.Errorf("%w: the unload file %q is a FIFO with no reader; start the reader first (#656)", errExtTabRefused, path)
+	}
+	if err == nil && flag&oNonblock != 0 {
+		f.Fd() // clears O_NONBLOCK: Fd sets the descriptor to blocking mode
+	}
+	return f, err
+}
+
+func (cn *conn) openExtTabFlag(path string, forWrite bool, flag int) (*os.File, error) {
 	if cn.opts["localdatadir"] == "" || path == os.DevNull {
-		f, err := os.OpenFile(path, flag, 0644)
-		if err == nil && forWrite {
+		open := os.OpenFile
+		if forWrite && path != os.DevNull {
+			// #656 (coordinator decision): a write never follows a final
+			// symlink, also with unloadoverwrite=true. The option replaces
+			// the file itself, never the target of a link.
+			open = openNoFollow
+		}
+		f, err := open(path, flag, 0644)
+		if err != nil && forWrite && isSymlinkOpenError(err) {
+			return nil, fmt.Errorf("%w: the unload file %q is a symbolic link; the driver does not follow a link for a write, also with unloadoverwrite=true (#656)", errExtTabRefused, path)
+		}
+		if err == nil && forWrite && path != os.DevNull {
+			// #656: the opened handle must be a regular file or a FIFO
+			// before any truncate or write (never a device).
+			if fi, serr := f.Stat(); serr != nil || !(fi.Mode().IsRegular() || fi.Mode()&os.ModeNamedPipe != 0) {
+				f.Close()
+				return nil, fmt.Errorf("%w: the unload file %q is not a regular file or a FIFO (#656)", errExtTabRefused, path)
+			}
+		}
+		if err == nil && forWrite && flag&os.O_CREATE != 0 { // not on the FIFO reopen
 			err = truncateRegular(f)
 		}
 		return f, err
@@ -154,7 +280,7 @@ func (cn *conn) openExtTab(path string, forWrite bool) (*os.File, error) {
 			return nil, refuse("which changed during the open")
 		}
 	}
-	if forWrite {
+	if forWrite && flag&os.O_CREATE != 0 { // #656: the FIFO reopen (no O_CREATE) never truncates
 		if err := truncateRegular(f); err != nil {
 			return nil, err
 		}
@@ -179,11 +305,115 @@ func truncateRegular(f *os.File) error {
 // openExtTabSink opens an unload or log target. A #51 refusal is recorded with
 // extRefuse and the null device is opened instead, so the protocol continues
 // and the statement fails at ReadyForQuery, as the containment refusal does.
-func (cn *conn) openExtTabSink(path string) (*os.File, error) {
-	f, err := cn.openExtTab(path, true)
+//
+// It also returns the name it opened: the timestamp name can differ from
+// path (#862 removes that file when the statement fails).
+func (cn *conn) openExtTabSink(path string, exclusive bool) (*os.File, string, error) {
+	used := path
+	f, err := cn.openExtTabMode(path, true, exclusive, true)
+	if exclusive && errors.Is(err, errExtTabExists) && cn.unloadTimestamp() {
+		// #656 (owner decision): with unloadtimestamp=true a taken name gives
+		// NAME.YYYYMMDD-HHMMSS (local time), then .2, .3; each open is
+		// exclusive and never follows a symlink. unloadoverwrite wins: this
+		// code runs only when the open is exclusive.
+		f, used, err = cn.openUniqueName(path + "." + timeNow().Format("20060102-150405"))
+		if err == nil {
+			msg := fmt.Sprintf("the unload file %q exists already; the driver wrote the rows to %q (unloadtimestamp, #656)", path, used)
+			elog.Infof(chopPath(funName()), "WARNING: %s", msg)
+			cn.addNotice("WARNING: " + msg)
+		}
+	}
 	if errors.Is(err, errExtTabRefused) {
 		cn.extRefuse(err.Error())
-		return os.OpenFile(os.DevNull, os.O_WRONLY|os.O_APPEND, 0644)
+		nf, nerr := os.OpenFile(os.DevNull, os.O_WRONLY|os.O_APPEND, 0644)
+		return nf, os.DevNull, nerr
 	}
-	return f, err
+	return f, used, err
+}
+
+// unloadCreated is a file that this statement created by an exclusive
+// create (#862): the name used and the identity of the opened file.
+type unloadCreated struct {
+	name string
+	file *os.File
+	info os.FileInfo
+	dfd  int // the parent directory fd (Linux), or -1
+}
+
+// newUnloadCreated records a created unload file and, where the platform
+// allows, its parent directory fd (#862 review).
+func newUnloadCreated(name string, f *os.File, fi os.FileInfo) unloadCreated {
+	return unloadCreated{name, f, fi, unloadParentFd(name, fi)}
+}
+
+// forgetUnloads drops the records and closes their directory fds (#862).
+func (cn *conn) forgetUnloads() {
+	for _, c := range cn.unloadCreated {
+		if c.dfd >= 0 {
+			unloadCloseFd(c.dfd)
+		}
+	}
+	cn.unloadCreated = nil
+}
+
+// unloadRemove and unloadBeforeCleanup let a test make the removal fail or
+// swap the name (#862).
+var (
+	unloadRemove        = os.Remove
+	unloadRemoveAt      = unloadUnlinkAt
+	unloadBeforeCleanup func()
+)
+
+// removeFailedUnloads runs when a statement fails (#862). Before, a failed
+// unload left a 0-byte or partial file, and the #656 no-overwrite rule then
+// refused every retry. It removes each file that this statement created by
+// an exclusive create, but only when the name still points at that file
+// (os.SameFile on Lstat: device and inode, no symlink follow); a swapped
+// name stays. The original error stays the error. A failed removal is
+// logged as a WARNING and added to the error text, never hidden.
+func (cn *conn) removeFailedUnloads(err error) error {
+	created := cn.unloadCreated
+	defer cn.forgetUnloads()
+	if len(created) > 0 && unloadBeforeCleanup != nil {
+		unloadBeforeCleanup()
+	}
+	var problems []string
+	for _, c := range created {
+		c.file.Close() // Windows cannot remove an open file; a second Close is harmless
+		var same bool
+		var rm func() error
+		if c.dfd >= 0 {
+			// Linux: relative to the parent fd of the create (#862 review).
+			base := filepath.Base(c.name)
+			s, exists, serr := unloadSameAt(c.dfd, base, c.info)
+			if !exists && serr == nil {
+				continue // already gone
+			}
+			same = s
+			rm = func() error { return unloadRemoveAt(c.dfd, base) }
+		} else {
+			now, lerr := os.Lstat(c.name)
+			if lerr != nil {
+				continue // already gone
+			}
+			same = now.Mode().IsRegular() && os.SameFile(now, c.info)
+			name := c.name
+			rm = func() error { return unloadRemove(name) }
+		}
+		if !same {
+			elog.Infof(chopPath(funName()), "WARNING: unload failed: the name %q now points at another file; the driver does not remove it (#862)", c.name)
+			continue
+		}
+		if rerr := rm(); rerr != nil && !os.IsNotExist(rerr) {
+			note := fmt.Sprintf("the driver could not remove the incomplete unload file %q: %v (#862)", c.name, rerr)
+			elog.Infof(chopPath(funName()), "WARNING: %s", note)
+			problems = append(problems, note)
+			continue
+		}
+		elog.Infof(chopPath(funName()), "WARNING: unload failed: the driver removed the incomplete file %q (#862)", c.name)
+	}
+	if len(problems) == 0 || err == nil {
+		return err
+	}
+	return fmt.Errorf("%w; %s", err, strings.Join(problems, "; "))
 }

@@ -682,6 +682,19 @@ class Handshake():
                             "('N') but ca_certs/ssl_verify requests a "
                             "verified TLS session; refusing to continue in "
                             "cleartext")
+                    # #868 review: ssl=True or an ssl dict is a request
+                    # for TLS. Before, at level 2 (also level 0, which #868
+                    # raises to 2) an 'N' from the server or an on-path
+                    # attacker gave a cleartext session with no log.
+                    if self.ssl_params is not None \
+                            and self.ssl_params is not False and not secured:
+                        self.close_hard()
+                        raise core.InterfaceError(
+                            "server (or an on-path attacker) refused TLS "
+                            "('N') but ssl=%r requests a TLS session; "
+                            "refusing to continue in cleartext. Remove the "
+                            "ssl option to allow a cleartext session"
+                            % (self.ssl_params,))
                     # #134 amendment: the option demands TLS. Cleartext is
                     # worse than a TLS session without forward secrecy.
                     if self._require_forward_secrecy and not secured:
@@ -915,10 +928,15 @@ class Handshake():
         # password would hide the fact that the password was never used.
         if areq in (AUTH_REQ_KRB5, AUTH_REQ_GSS):
             if not self._krb_requested:
+                # #786: NPS sends the same code for a user name that does
+                # not exist, so the text must not send a caller with a
+                # mistyped name to Kerberos only.
                 raise core.InterfaceError(
-                    "server requires Kerberos authentication for this user "
-                    "(auth code %d) -- pass kerberos=True to smartwire.connect() "
-                    "instead of a password" % areq)
+                    "the server asks for Kerberos login for this user "
+                    "(authentication code %d). NPS sends this code also "
+                    "when the user name does not exist: check the user "
+                    "name, or connect with kerberos=True to use Kerberos"
+                    % areq)
             if areq == AUTH_REQ_KRB5:
                 self.log.info("performing legacy krb5_sendauth exchange")
                 _kerberos.sendauth_exchange(_write, _read, _flush, self._krb_host)

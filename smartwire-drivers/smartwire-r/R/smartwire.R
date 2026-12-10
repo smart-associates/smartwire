@@ -77,7 +77,14 @@
 # its end, and raises an error with sqlstate 57014. The connection stays usable.
 sw_connect <- function(host, database, user, password,
                        port = 5480L, security_level = 0L,
-                       local_data_dir = NULL, query_timeout = NULL) {
+                       local_data_dir = NULL, query_timeout = NULL,
+                       unload_overwrite = FALSE, unload_timestamp = FALSE,
+                       drain_seconds = NULL) {
+  if (!is.null(drain_seconds) &&
+      (!is.numeric(drain_seconds) || length(drain_seconds) != 1L ||
+       is.na(drain_seconds) || drain_seconds <= 0))
+    stop("smartwire: drain_seconds must be NULL or one positive number of seconds",
+         call. = FALSE)
   if (!is.null(query_timeout) &&
       (!is.numeric(query_timeout) || length(query_timeout) != 1L ||
        is.na(query_timeout) || query_timeout <= 0))
@@ -103,6 +110,12 @@ sw_connect <- function(host, database, user, password,
   con$s <- s; con$host <- host; con$addr <- addr; con$database <- database; con$user <- user
   con$update_count <- -1L
   con$local_data_dir <- local_data_dir     # GH #5; NULL = unrestricted
+  # (#656, owner decision) An unload never replaces an existing file unless the
+  # caller sets this: the server names the file. Only an explicit TRUE counts.
+  con$unload_overwrite <- isTRUE(unload_overwrite)
+  # (#656, owner decision) A taken unload name goes to NAME.YYYYMMDD-HHMMSS
+  # instead of a refusal. Off by default; unload_overwrite wins.
+  con$unload_timestamp <- isTRUE(unload_timestamp)
   con$ext_refused <- NULL
   con$closed <- FALSE                      # (#29) set when the server ends the session
   # (#237) Transaction state, kept from the command tags: NPS sends no
@@ -113,6 +126,7 @@ sw_connect <- function(host, database, user, password,
   # (#263) The session handshake and the two bootstrap statements get the
   # old fixed limit of 60 s; query_timeout applies after them.
   con$query_timeout <- 60
+  con$drain_seconds <- drain_seconds       # (#816) see .sw_early_drain_seconds()
 
   ok <- FALSE
   on.exit(if (!ok) try(close(s), silent = TRUE), add = TRUE)
@@ -231,6 +245,11 @@ sw_connect <- function(host, database, user, password,
 # Only then does it close. A Ctrl-C does not cut this (PR #297 review).
 sw_close <- function(con) {
   .sw_shutdown(con)
+  # (#816) The drain of an open streamed result reached its no-data limit.
+  if (!is.null(con$close_err)) {
+    e <- con$close_err; con$close_err <- NULL
+    stop(.sw_error(e, sqlstate = "08006"))
+  }
   invisible(TRUE)
 }
 
@@ -240,6 +259,13 @@ sw_close <- function(con) {
 .SW_EXT_GUARD <- "the server did not end the failed load"
 .sw_cancel_seconds <- function() getOption("smartwire.cancel_seconds", 5)
 .sw_drain_seconds  <- function() getOption("smartwire.drain_seconds", 10)
+# (#816, owner decision 2026-12-09) The no-data limit of the drain after an
+# early end of a streamed result (no cancel was sent, so the statement may
+# run a long time between two messages): the drain_seconds argument of
+# sw_connect(), else the option smartwire.drain_seconds, else 60 s. It
+# restarts at each message.
+.sw_early_drain_seconds <- function(con)
+  if (!is.null(con$drain_seconds)) con$drain_seconds else getOption("smartwire.drain_seconds", 60)
 
 # (#263, PR #297 review) A warning of the cancel and close path. With
 # options(warn = 2) a warning() is an error, and an error here would leave a
@@ -262,7 +288,11 @@ sw_close <- function(con) {
 .sw_cancel_target <- function(con) if (is.null(con$addr)) con$host else con$addr
 
 .sw_finalize <- function(con)
-  tryCatch(.sw_shutdown(con), error = function(e)
+  tryCatch({
+    .sw_shutdown(con)
+    # (#816) Garbage collection cannot raise to a caller: warn.
+    if (!is.null(con$close_err)) .sw_warn(con$close_err)
+  }, error = function(e)
     .sw_warn("the close of an unused connection failed: ", conditionMessage(e)))
 
 # (PR #297 review) A Ctrl-C must not cut the drain of a busy connection and
@@ -272,6 +302,19 @@ sw_close <- function(con) {
 # not be cut runs in a loop that catches the interrupt and goes on, with the
 # same deadline. An interrupt pressed meanwhile can arrive after the close.
 .sw_shutdown <- function(con) suspendInterrupts({
+  # (#816) An open streamed result: read the rest of its answer with NO
+  # cancel (owner rule), then close. A later sw_fetch() of it fails with
+  # "the connection was closed before the end of the stream".
+  res <- con$stream
+  if (!is.null(res) && identical(res$state, "open") && !isTRUE(con$sock_closed) &&
+      !isTRUE(con$closed)) {
+    .sw_stream_drain(res, cancel = FALSE)
+    con$close_err <- res$drain_err       # sw_close() raises it after the close
+    res$state <- "lost"; res$why_sqlstate <- "08006"
+    res$why <- "the connection was closed before the end of the stream"
+    res$st$rows <- list()
+    con$stream <- NULL
+  }
   if (!is.null(con$s) && !isTRUE(con$sock_closed)) {
     if (isTRUE(con$busy)) {
       .sw_start_drain(con)
@@ -589,6 +632,359 @@ sw_query_multi <- function(con, sql) {
   .sw_run(con, sql)
 }
 
+# ---- (#816) streamed results --------------------------------------------------
+#
+# sw_query() reads the WHOLE answer into memory before it returns: 1,000,000
+# narrow rows took 565 MB. A streamed result reads rows from the socket only
+# when the caller asks for them, so memory stays flat:
+#
+#   res <- sw_send_query(con, "SELECT id, name FROM big_table")
+#   while (!sw_has_completed(res)) {
+#     df <- sw_fetch(res, 5000)          # at most 5000 rows, as a data.frame
+#     ...
+#   }
+#   sw_clear_result(res)
+#
+# The rules (owner decisions of #816):
+# - The driver holds at most the rows of one sw_fetch() call plus one message.
+# - timeout (default: the query_timeout of the connection) counts only the
+#   time that the driver waits for the server, never the time of the caller
+#   between two sw_fetch() calls. The deadline wakes the socket wait itself.
+#   At the deadline the driver sends the NPS cancel request, reads the answer
+#   to its end, and fails with SQLSTATE 57014.
+# - An early end (sw_clear_result() before the end, an error, sw_close() with
+#   an open result) NEVER sends a cancel. The driver reads the rest of the
+#   answer and drops it. Each message restarts a no-data deadline of
+#   the drain_seconds of sw_connect() (else the option smartwire.drain_seconds,
+#   else 60 s). When the server sends nothing
+#   for that time, the driver closes the connection and reports an error.
+#   Only sw_cancel() and the timeout send a cancel.
+# - The driver never closes the socket in the middle of an answer: NPS 7.2
+#   restarts then (#188).
+# - While a streamed result is open, every other statement on the connection
+#   fails with a "busy" error and sends nothing.
+# - A connection that closes in the middle of the stream is an error (SQLSTATE
+#   08006), never a normal end.
+# - One statement only: a text of more than one statement is refused (use
+#   sw_query_multi()).
+
+sw_send_query <- function(con, sql, timeout = con$query_timeout) {
+  .sw_refuse_datestyle(sql)
+  if (isTRUE(con$closed))
+    stop(.sw_error(paste0("connection is closed",
+                          if (!is.null(con$broken)) paste0(": ", con$broken))))
+  .sw_refuse_busy(con)
+  if (!is.character(sql) || length(sql) != 1L || is.na(sql))
+    stop(.sw_error("sql must be one character string (not NA)"))
+  if (.sw_blank(sql))
+    stop(.sw_error("empty SQL statement: nothing was sent to the server"))
+  if (!is.null(timeout) &&
+      (!is.numeric(timeout) || length(timeout) != 1L || is.na(timeout) || timeout <= 0))
+    stop(.sw_error("timeout must be NULL or one positive number of seconds"))
+  kws <- .sw_statement_keywords(sql)
+  if (length(kws) > 1L)
+    stop(.sw_error(paste0("sw_send_query() takes one statement; the text has ",
+                          length(kws), " (use sw_query_multi()). Nothing was sent.")))
+  if (isTRUE(con$tx_failed) && !.sw_first_keyword_is(sql, "ROLLBACK"))
+    stop(.sw_error(.SW_ABORTED_MSG, sqlstate = "25P02"))
+  st <- new.env(parent = emptyenv())
+  st$sql <- sql; st$cols <- NULL; st$oids <- NULL; st$rows <- list(); st$dbos <- NULL
+  st$results <- list(); st$err <- NULL; st$err_sqlstate <- NULL; st$err_rule <- NULL
+  st$kws <- kws; st$n_done <- 0L; st$commit_ignored <- NULL
+  res <- structure(new.env(parent = emptyenv()), class = "smartwire_result")
+  res$con <- con; res$st <- st; res$budget <- timeout; res$timeout <- timeout
+  res$eof <- FALSE                       # TRUE when 'Z' was read
+  res$first_done <- FALSE                # TRUE after the tag of the row set
+  res$state <- "open"
+  res$cols <- NULL; res$oids <- NULL
+  con$update_count <- -1L
+  con$ext_load_err <- NULL; con$ext_refused <- NULL
+  con$busy <- TRUE; con$framing_ok <- FALSE
+  con$stream <- res
+  tryCatch({
+    writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
+               .sw_utf8_bytes(sql), as.raw(0)), con$s)
+    flush(con$s)
+  }, error = function(e) .sw_stream_fail(res, paste0("the send failed: ", conditionMessage(e))))
+  con$framing_ok <- TRUE
+  # Read to the row descriptor (or to the end of a statement with no rows),
+  # so that sw_column_info() knows the columns before the first fetch.
+  .sw_stream_fill(res, 1L, until_cols = TRUE)
+  res
+}
+
+# (#816) The column names and type OIDs of a streamed result.
+sw_column_info <- function(res)
+  data.frame(name = if (is.null(res$cols)) character(0) else res$cols,
+             oid = if (is.null(res$oids)) integer(0) else res$oids,
+             stringsAsFactors = FALSE)
+
+# (#816) TRUE when the answer has ended and every row was fetched.
+sw_has_completed <- function(res)
+  !identical(res$state, "open") || (isTRUE(res$eof) && length(res$st$rows) == 0L)
+
+# (#816) The next rows of a streamed result: a data.frame of at most n rows,
+# as sw_query() gives it. n = -1 (or Inf) reads all the rest: then memory
+# grows with the rows again. After the end, a data.frame with 0 rows.
+sw_fetch <- function(res, n = 1000L) {
+  if (!inherits(res, "smartwire_result")) stop(.sw_error("res must be a result of sw_send_query()"))
+  if (!is.numeric(n) || length(n) != 1L || is.na(n) || (n < 1 && n != -1))
+    stop(.sw_error("n must be a positive number of rows, or -1 for all"))
+  want <- if (n == -1 || is.infinite(n)) .Machine$integer.max else as.integer(n)
+  if (identical(res$state, "lost") || identical(res$state, "failed"))
+    stop(.sw_error(paste0("the stream ended with an error: ", res$why), sqlstate = res$why_sqlstate))
+  if (identical(res$state, "cleared"))
+    stop(.sw_error("the result is cleared (sw_clear_result()); it has no more rows"))
+  if (identical(res$state, "cancelled"))
+    stop(.sw_error("the result was cancelled (sw_cancel()); it has no more rows", sqlstate = "57014"))
+  .sw_stream_fill(res, want)
+  st <- res$st
+  k <- min(want, length(st$rows))
+  rows <- st$rows
+  st$rows <- NULL
+  take <- rows[seq_len(k)]
+  st$rows <- if (k < length(rows)) rows[(k + 1L):length(rows)] else list()
+  rm(rows)
+  if (is.null(res$cols)) return(NULL)    # a statement that returns no rows
+  .sw_frame(res$cols, res$oids, take)
+}
+
+# (#816) End a streamed result. Before the end of the answer the driver reads
+# the rest and drops it; it sends NO cancel (owner decision). TRUE when the
+# connection is usable again.
+sw_clear_result <- function(res) {
+  if (!identical(res$state, "open")) {
+    if (identical(res$state, "done")) res$state <- "cleared"
+    return(invisible(!isTRUE(res$con$closed)))
+  }
+  had_err <- !is.null(res$st$err)
+  ok <- .sw_stream_drain(res, cancel = FALSE)
+  # A server error in the dropped rest is no error of the clear, but it must
+  # not vanish in silence (it can mean a failed transaction).
+  if (!had_err && !is.null(res$st$err))
+    .sw_warn("the rest of the cleared result ended with a server error: ", res$st$err)
+  res$state <- "cleared"
+  res$st$rows <- list()
+  if (!is.null(res$drain_err)) stop(.sw_error(res$drain_err, sqlstate = "08006"))
+  invisible(ok)
+}
+
+# (#816) Stop a streamed result on the server: the NPS cancel request, then the
+# rest of the answer is read and dropped. TRUE when the connection is usable.
+sw_cancel <- function(res) {
+  if (!identical(res$state, "open") || isTRUE(res$eof)) {
+    if (identical(res$state, "open")) { res$state <- "cleared"; res$st$rows <- list() }
+    return(invisible(!isTRUE(res$con$closed)))
+  }
+  ok <- .sw_stream_drain(res, cancel = TRUE)
+  res$state <- "cancelled"
+  res$st$rows <- list()
+  invisible(ok)
+}
+
+print.smartwire_result <- function(x, ...) {
+  cat("<smartwire_result ", x$state, if (isTRUE(x$eof)) ", answer read" else "",
+      ", ", length(x$st$rows), " row(s) buffered>\n", sep = "")
+  invisible(x)
+}
+
+# (#816) A second statement while a streamed result is open would read the
+# rows of that result as its own answer. Refuse it and send nothing.
+.sw_refuse_busy <- function(con)
+  if (!is.null(con$stream) && identical(con$stream$state, "open"))
+    stop(.sw_error(paste("connection busy: a streamed result (sw_send_query()) is open;",
+                         "fetch it to the end, or call sw_clear_result() first. Nothing was sent.")))
+
+# (#816) The stream broke (end of file, a send or protocol error). The
+# connection is unusable; it is never a normal end.
+.sw_stream_fail <- function(res, why, sqlstate = "08006") {
+  con <- res$con
+  con$closed <- TRUE
+  if (is.null(con$broken)) con$broken <- why
+  res$state <- "lost"; res$why <- why; res$why_sqlstate <- sqlstate
+  res$st$rows <- list()
+  if (identical(con$stream, res)) con$stream <- NULL
+  stop(.sw_error(paste0("the connection failed in the middle of the stream: ", why), sqlstate = sqlstate))
+}
+
+# (#816) Wait for the server with the timeout budget. Only the time spent in
+# this wait counts.
+.sw_stream_wait <- function(res) {
+  con <- res$con
+  con$resend_at <- NULL
+  if (is.null(res$budget)) { con$deadline <- NULL; return(.sw_wait(con)) }
+  t0 <- Sys.time()
+  con$deadline <- t0 + res$budget
+  on.exit({
+    res$budget <- max(0, res$budget - as.numeric(Sys.time() - t0, units = "secs"))
+    con$deadline <- NULL
+  })
+  .sw_wait(con)
+}
+
+# (#816) Read messages until `want` rows are buffered, or the answer ends.
+.sw_stream_fill <- function(res, want, until_cols = FALSE) {
+  con <- res$con; st <- res$st
+  while (!isTRUE(res$eof) && length(st$rows) < want && is.null(st$err) &&
+         !(until_cols && !is.null(res$cols))) {
+    if (isTRUE(con$closed) || !identical(con$stream, res))
+      .sw_stream_fail(res, "the connection was closed before the end of the stream")
+    why <- tryCatch({
+      .sw_stream_wait(res)
+      suspendInterrupts({
+        m <- .sw_msg(con)
+        if (is.null(m$body))
+          stop(sprintf("unexpected message '%s' in a streamed result", m$type), call. = FALSE)
+        .sw_stream_handle(res, m$type, m$body)
+      })
+      NULL
+    }, interrupt = function(i) "interrupted",
+       smartwire_timeout = function(e) sprintf("the timeout of %s s passed", format(res$timeout)),
+       error = function(e) e)
+    if (is.null(why)) next
+    if (inherits(why, "error")) {
+      if (!isTRUE(con$sock_closed) && !isTRUE(con$framing_ok)) con$busy <- TRUE
+      .sw_stream_fail(res, conditionMessage(why))
+    }
+    if (identical(why, "interrupted")) {
+      # (PR #836 review, as Julia) A Ctrl-C is an early end: read the rest
+      # with NO cancel, under the drain limit, then signal the interrupt again.
+      .sw_stream_drain(res, cancel = FALSE)
+      res$state <- "failed"; res$st$rows <- list()
+      res$why <- if (is.null(res$drain_err)) "the fetch was interrupted" else res$drain_err
+      res$why_sqlstate <- if (is.null(res$drain_err)) NULL else "08006"
+      if (!is.null(res$drain_err)) stop(.sw_error(res$drain_err, sqlstate = "08006"))
+      signalCondition(structure(class = c("interrupt", "condition"),
+                                list(message = "interrupted", call = NULL)))
+      invokeRestart("abort")
+    }
+    # The timeout: cancel, drain, 57014.
+    ok <- .sw_stream_drain(res, cancel = TRUE)
+    res$state <- "failed"
+    srv <- res$st$err
+    res$why <- paste0("the statement was cancelled (", why, ")",
+                      if (!is.null(srv)) paste0(": ", srv),
+                      if (!ok) "; the answer did not end in step, the connection is closed")
+    res$why_sqlstate <- "57014"
+    stop(.sw_error(res$why, sqlstate = "57014"))
+  }
+  if (!is.null(st$err)) {
+    # A server error (or a decode error) ends the stream. Read the rest
+    # without a cancel (owner rule), then raise the FIRST error.
+    if (!isTRUE(res$eof)) .sw_stream_drain(res, cancel = FALSE)
+    res$state <- "failed"; res$why <- st$err; res$why_sqlstate <- st$err_sqlstate
+    st$rows <- list()
+    if (!is.null(res$drain_err))
+      stop(.sw_error(paste0(st$err, " (then: ", res$drain_err, ")"), sqlstate = "08006"))
+    stop(.sw_error(st$err, sqlstate = st$err_sqlstate, rule = st$err_rule))
+  }
+  invisible()
+}
+
+# (#816) One message of a streamed answer. Rows stay in st$rows until a
+# fetch takes them. Rows of a second row set are a broken promise (the text
+# could not be counted): they are dropped and the call fails.
+.sw_stream_handle <- function(res, ch, body) {
+  con <- res$con; st <- res$st
+  if (ch %in% c("D", "Y") && res$first_done) {
+    .sw_set_err(st, "the text returned more than one row set; use sw_query_multi()")
+    return(invisible())
+  }
+  if (ch == "C") {
+    keep <- st$rows
+    st$rows <- list()
+    .sw_handle(con, st, ch, body)
+    st$rows <- keep
+    res$first_done <- TRUE
+    return(invisible())
+  }
+  if (ch == "Z") {
+    keep <- st$rows
+    st$rows <- list(); st$cols <- NULL     # no frame of the buffered rows
+    .sw_handle(con, st, ch, body)
+    st$rows <- keep
+    res$eof <- TRUE
+    if (identical(con$stream, res)) con$stream <- NULL
+    return(invisible())
+  }
+  .sw_handle(con, st, ch, body)
+  if (ch == "T") { res$cols <- st$cols; res$oids <- st$oids }
+  invisible()
+}
+
+# (#816) Read the rest of the answer and drop it.
+#   cancel = FALSE: the early end. No cancel request. Each message restarts
+#     the no-data deadline (smartwire.drain_seconds). Silence for that time:
+#     the driver closes the connection (the last resort) and warns.
+#   cancel = TRUE: sw_cancel() or the timeout. The cancel request goes first,
+#     then the drain runs as for sw_query() (#263): one deadline, a second
+#     cancel request at half of it.
+# A Ctrl-C does not cut the drain. TRUE when 'Z' was read.
+.sw_stream_drain <- function(res, cancel) suspendInterrupts({
+  con <- res$con; st <- res$st
+  if (isTRUE(res$eof)) return(TRUE)
+  if (isTRUE(con$closed) || isTRUE(con$sock_closed)) return(FALSE)
+  if (cancel) {
+    if (isTRUE(con$in_tx))
+      .sw_warn("the cancel request inside a transaction makes the server roll it back")
+    .sw_start_drain(con)
+    .sw_cancel_hold(con)
+    con$draining <- FALSE                # read whole messages; .sw_wait has the deadline
+  } else {
+    con$resend_at <- NULL; con$draining <- FALSE
+  }
+  st$rows <- list()
+  res$draining <- TRUE
+  on.exit({ con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE
+            res$draining <- FALSE }, add = TRUE)
+  repeat {
+    if (!cancel) con$deadline <- Sys.time() + .sw_early_drain_seconds(con)
+    r <- tryCatch({
+      .sw_wait(con)
+      m <- .sw_msg(con)
+      if (is.null(m$body)) stop(sprintf("unexpected message '%s' in a streamed result", m$type))
+      if (!(m$type %in% c("D", "Y"))) .sw_stream_handle(res, m$type, m$body)
+      if (isTRUE(res$eof)) TRUE else NA
+    }, interrupt = function(i) NA,
+       smartwire_timeout = function(e) "timeout",
+       error = function(e) e)
+    if (isTRUE(r)) { st$rows <- list(); return(TRUE) }
+    if (identical(r, "timeout")) {
+      # The last resort: the server sent nothing for the whole deadline.
+      # (#816, owner decision) This is an ERROR for the caller, not only a
+      # warning: the statement may still run, and an open transaction is lost.
+      msg <- paste0(if (cancel) "the server did not end the cancelled statement within "
+                    else "the server sent nothing for ",
+                    if (cancel) .sw_drain_seconds() else .sw_early_drain_seconds(con),
+                    " s while the driver read the rest of a streamed result; the driver ",
+                    "closed the connection. The server may still run the statement, and ",
+                    "it rolls back an open transaction")
+      .sw_sock_close(con)
+      con$closed <- TRUE; con$busy <- FALSE
+      con$broken <- msg
+      res$drain_err <- msg
+      con$in_tx <- FALSE; con$tx_failed <- FALSE
+      if (identical(con$stream, res)) con$stream <- NULL
+      return(FALSE)
+    }
+    if (inherits(r, "error")) {
+      # (PR #836 review) A reset or a broken message in the drain is an
+      # error for the caller, never a clean clear. The stream position is
+      # lost, so the socket closes here (it cannot leak).
+      msg <- paste0("the connection failed while the driver read the rest of a streamed ",
+                    "result (", conditionMessage(r), "); the driver closed the connection. ",
+                    "The server may still run the statement, and it rolls back an open transaction")
+      .sw_sock_close(con)
+      con$closed <- TRUE; con$busy <- FALSE
+      con$broken <- msg
+      res$drain_err <- msg
+      con$in_tx <- FALSE; con$tx_failed <- FALSE
+      if (identical(con$stream, res)) con$stream <- NULL
+      return(FALSE)
+    }
+  }
+})
+
 # (#488) The driver sets DateStyle ISO at connect and parses ISO date text
 # only. After a SQL SET DATESTYLE the server sends dates in another form, and
 # the reads go wrong. So the user entry points refuse the statement before
@@ -612,10 +1008,135 @@ sw_query_multi <- function(con, sql) {
 # Every error of sw_query()/sw_query_multi() has this class. results = the
 # results of the statements before the failure; sqlstate = the SQLSTATE where
 # the driver knows one (25P02, 40000), else NULL.
-.sw_error <- function(message, results = list(), sqlstate = NULL)
+# (#817) rule = the rule_order of the error-rules.json row that gave the
+# SQLSTATE of a server error, else NULL.
+.sw_error <- function(message, results = list(), sqlstate = NULL, rule = NULL)
   structure(class = c("smartwire_error", "error", "condition"),
             list(message = message, call = NULL, results = results,
-                 sqlstate = sqlstate))
+                 sqlstate = sqlstate, rule = rule))
+
+# (#817) The SQLSTATE of a server error. NPS sends no SQLSTATE: its error
+# frame is only the text "ERROR:  ...". The rows below map the text to a code.
+# The text is a byte copy of the sync Python driver's error-rules.json (#337),
+# so both drivers give the same code; test/sqlstate_817_test.R fails when the
+# two copies differ. It lives in this file because the driver ships as this
+# one file. The first active row in rule_order whose "match" is a
+# case-insensitive substring of the text wins. No match gives no code: the
+# driver never guesses one. A caller can add a row at run time to
+# .SW$error_rules (the parsed table).
+.SW_ERROR_RULES_JSON <- r"---[{
+  "about": "Issue #337. NPS sends no SQLSTATE in its error frame (live, NPS 7.2 and 11.2, 2026-12-09): the frame is only the text 'ERROR:  ...'. These rows map the server text to a SQLSTATE and a PEP 249 class. First active match in rule_order wins; the exception records the rule. 'match' is a case-insensitive substring of the server text. A text that matches no row raises ProgrammingError with sqlstate None.",
+  "rules": [
+    {"rule_order": 10, "is_active": true, "match": "field cannot contain null values", "sqlstate": "23502", "class": "IntegrityError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 20, "is_active": true, "match": "cannot insert a duplicate key", "sqlstate": "23505", "class": "IntegrityError", "source": "PostgreSQL text; not live-proven on NPS (NPS does not enforce unique keys)"},
+    {"rule_order": 30, "is_active": true, "match": "divide by 0", "sqlstate": "22012", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 40, "is_active": true, "match": "too large for column", "sqlstate": "22001", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 50, "is_active": true, "match": "out of range", "sqlstate": "22003", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 60, "is_active": true, "match": "pg_atoi: error in", "sqlstate": "22P02", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 70, "is_active": true, "match": "external representation", "sqlstate": "22007", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 55, "is_active": true, "match": "numeric overflow", "sqlstate": "22003", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, #409"},
+    {"rule_order": 65, "is_active": true, "match": "input format", "sqlstate": "22P02", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, #409"},
+    {"rule_order": 75, "is_active": true, "match": "invalid date.", "sqlstate": "22007", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, #409"},
+    {"rule_order": 76, "is_active": true, "match": "can't take sqrt of a negative number", "sqlstate": "2201F", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, #409"},
+    {"rule_order": 77, "is_active": true, "match": "can't take log of zero", "sqlstate": "2201E", "class": "DataError", "source": "live probe NPS 7.2 and 11.2, #409"},
+    {"rule_order": 56, "is_active": true, "match": "bit arithmetic", "sqlstate": "22003", "class": "DataError", "note": "'overflow in 8/16/32/64 bit arithmetic' of BYTEINT, SMALLINT, INTEGER and BIGINT", "source": "live probe NPS 7.2 and 11.2, #491"},
+    {"rule_order": 57, "is_active": true, "match": "precision range error", "sqlstate": "22003", "class": "DataError", "note": "'40: Precision range error' of a NUMERIC cast", "source": "live probe NPS 7.2 and 11.2, #491"},
+    {"rule_order": 78, "is_active": true, "match": "can't take log of a negative number", "sqlstate": "2201E", "class": "DataError", "note": "ln() and log() of a negative number", "source": "live probe NPS 7.2 and 11.2, #491"},
+    {"rule_order": 79, "is_active": true, "match": "result is a nan", "sqlstate": "22000", "class": "DataError", "note": "'0 : Float8 result is a NaN', INSERT of 'nan' into FLOAT8; no closer SQLSTATE exists", "source": "live probe NPS 7.2 and 11.2, #491"},
+    {"rule_order": 80, "is_active": true, "match": "password authentication failed", "sqlstate": "28P01", "class": "OperationalError", "source": "live run of issue #337 on NPS 7.2 and 11.2"},
+    {"rule_order": 90, "is_active": true, "match": "relation does not exist", "sqlstate": "42P01", "class": "ProgrammingError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 100, "is_active": true, "match": "already exists", "sqlstate": "42P07", "class": "ProgrammingError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 110, "is_active": true, "match": "expecting a keyword", "sqlstate": "42601", "class": "ProgrammingError", "source": "live probe NPS 7.2 and 11.2, 2026-12-09"},
+    {"rule_order": 120, "is_active": true, "match": "query was cancelled", "sqlstate": "57014", "class": "OperationalError", "source": "issue #448, live cancel on NPS 11.2, 2026-12-08; 57014 is query_canceled, as in the Rust and Go drivers"}
+  ]
+}
+]---"
+
+# A minimal JSON reader: the driver uses base R only (no jsonlite). It reads
+# objects, arrays, strings (with the standard escapes), numbers, true, false
+# and null. A broken table stops the driver: an empty table would silently
+# give every error no code.
+.sw_json <- function(txt) {
+  ch <- strsplit(txt, "")[[1]]; n <- length(ch); i <- 1L
+  ws <- function() while (i <= n && ch[i] %in% c(" ", "\t", "\n", "\r")) i <<- i + 1L
+  bad <- function(what) stop("error-rules.json: ", what, " at character ", i, call. = FALSE)
+  # The character at i; the end of the text is a parse error, never NA.
+  cur <- function() { if (i > n) bad("unexpected end"); ch[i] }
+  val <- function() {
+    ws(); if (i > n) bad("unexpected end")
+    c1 <- ch[i]
+    if (c1 == "{") {
+      i <<- i + 1L; out <- list(); ws()
+      if (cur() == "}") { i <<- i + 1L; return(out) }
+      repeat {
+        ws(); k <- val(); ws(); if (cur() != ":") bad("':' expected"); i <<- i + 1L
+        out[[k]] <- val(); ws()
+        if (cur() == ",") { i <<- i + 1L; next }
+        if (cur() == "}") { i <<- i + 1L; return(out) }
+        bad("',' or '}' expected")
+      }
+    } else if (c1 == "[") {
+      i <<- i + 1L; out <- list(); ws()
+      if (cur() == "]") { i <<- i + 1L; return(out) }
+      repeat {
+        out[[length(out) + 1L]] <- val(); ws()
+        if (cur() == ",") { i <<- i + 1L; next }
+        if (cur() == "]") { i <<- i + 1L; return(out) }
+        bad("',' or ']' expected")
+      }
+    } else if (c1 == "\"") {
+      i <<- i + 1L; buf <- character(0)
+      repeat {
+        if (i > n) bad("open string")
+        c2 <- ch[i]; i <<- i + 1L
+        if (c2 == "\"") break
+        if (c2 == "\\") {
+          e <- cur(); i <<- i + 1L
+          c2 <- switch(e, n = "\n", t = "\t", r = "\r", b = "\b", f = "\f",
+                       u = { h <- paste(ch[i:(i + 3L)], collapse = ""); i <<- i + 4L
+                             intToUtf8(strtoi(h, 16L)) }, e)
+        }
+        buf[length(buf) + 1L] <- c2
+      }
+      paste(buf, collapse = "")
+    } else if (startsWith(paste(ch[i:min(n, i + 3L)], collapse = ""), "true")) { i <<- i + 4L; TRUE }
+    else if (startsWith(paste(ch[i:min(n, i + 4L)], collapse = ""), "false")) { i <<- i + 5L; FALSE }
+    else if (startsWith(paste(ch[i:min(n, i + 3L)], collapse = ""), "null")) { i <<- i + 4L; NULL }
+    else {
+      j <- i
+      while (i <= n && ch[i] %in% c(0:9, "-", "+", ".", "e", "E")) i <<- i + 1L
+      if (i == j) bad("value expected")
+      as.numeric(paste(ch[j:(i - 1L)], collapse = ""))
+    }
+  }
+  v <- val(); ws(); if (i <= n) bad("text after the end")
+  v
+}
+
+# The active rules in rule_order (parsed once, kept in .SW$error_rules).
+.sw_error_rules <- function() {
+  if (is.null(.SW$error_rules)) {
+    rows <- .sw_json(.SW_ERROR_RULES_JSON)$rules
+    if (!length(rows)) stop("error-rules.json: no rules", call. = FALSE)
+    for (r in rows)
+      if (!is.character(r$match) || !nzchar(r$match) || !is.character(r$sqlstate) ||
+          !grepl("^[0-9A-Z]{5}$", r$sqlstate) || !is.logical(r$is_active) ||
+          !is.numeric(r$rule_order))
+        stop("error-rules.json: a broken rule row", call. = FALSE)
+    rows <- Filter(function(r) isTRUE(r$is_active), rows)
+    .SW$error_rules <- rows[order(vapply(rows, function(r) r$rule_order, 0))]
+  }
+  .SW$error_rules
+}
+
+# list(sqlstate, rule) of the first rule that matches a server text, or NULL.
+.sw_sqlstate_for <- function(text) {
+  low <- tolower(text)
+  for (r in .sw_error_rules())
+    if (grepl(tolower(r$match), low, fixed = TRUE))
+      return(list(sqlstate = r$sqlstate, rule = r$rule_order))
+  NULL
+}
 
 # One statement's rows as the data.frame that sw_query() returns.
 .sw_frame <- function(cols, oids, rows) {
@@ -630,17 +1151,59 @@ sw_query_multi <- function(con, sql) {
 # "smartwire_error", also an I/O or protocol error from a helper, so one
 # handler catches them all. Such an error carries no results: after it, no
 # result of the call is trustworthy.
-.sw_run <- function(con, sql)
-  tryCatch(.sw_run_core(con, sql), error = function(e) {
-    if (inherits(e, "smartwire_error")) stop(e)
-    stop(.sw_error(conditionMessage(e)))
+# (#862) A failed unload removes the file that it created (see
+# .ext_remove_failed_unload()); the original error stays the error.
+.sw_run <- function(con, sql) {
+  # A nested call (the ROLLBACK that a failed COMMIT sends) keeps the record
+  # of the outer call.
+  outer <- con$unload_created
+  con$unload_created <- NULL
+  r <- tryCatch(.sw_run_core(con, sql), error = function(e) {
+    note <- .ext_remove_failed_unload(con)
+    if (!inherits(e, "smartwire_error")) e <- .sw_error(conditionMessage(e))
+    if (!is.null(note)) e$message <- paste0(e$message, " (warning: ", note, ")")
+    stop(e)
   })
+  con$unload_created <- outer
+  r
+}
+
+# (#862) After a failed unload, remove the file that the statement created by
+# an exclusive open, so that a retry is not refused by the #656 rule and no
+# partial file looks like a good result. The driver removes it only when the
+# name still points at that file: no symbolic link, a regular file, the same
+# mode, an mtime not before the create, and exactly the bytes the driver
+# wrote. LIMIT: base R has no fstat() and file.info() shows no inode, so a
+# file swapped in under the name with the same size, mode and a later mtime
+# cannot be told apart. NULL when all is done; else a note for the error text.
+# Log, bad and stats files are never recorded here, so never removed.
+.ext_remove_failed_unload <- function(con) {
+  rec <- con$unload_created
+  con$unload_created <- NULL
+  if (is.null(rec)) return(NULL)
+  p <- rec$path
+  lnk <- suppressWarnings(Sys.readlink(p))
+  now <- .ext_info(p)
+  same <- !is.null(now) && !is.null(rec$info0) && !(!is.na(lnk) && nzchar(lnk)) &&
+    .ext_is_regular(p) && (isTRUE(now$size == rec$bytes) || (isTRUE(rec$partial) && isTRUE(now$size <= rec$bytes))) &&
+    isTRUE(now$mode == rec$info0$mode) && isTRUE(now$mtime >= rec$info0$mtime)
+  if (!same) {
+    if (is.null(now) && !(!is.na(lnk) && nzchar(lnk))) return(NULL)   # already gone
+    return(paste0("the driver did not remove the partial unload file '", p,
+                  "': the name no longer points at the file that it created"))
+  }
+  ok <- tryCatch(file.remove(p), warning = function(w) FALSE, error = function(e) FALSE)
+  if (!isTRUE(ok))
+    return(paste0("the driver could not remove the partial unload file '", p, "'"))
+  NULL
+}
 
 .sw_run_core <- function(con, sql) {
   # (#29) (#263) A closed connection says why it broke, when it broke.
   if (isTRUE(con$closed))
     stop(.sw_error(paste0("connection is closed",
                           if (!is.null(con$broken)) paste0(": ", con$broken))))
+  .sw_refuse_busy(con)                   # (#816) an open streamed result
   # (#237) NPS answers an empty or blank text with EmptyQueryResponse. That is
   # never what the caller meant (an empty variable, a bad split), so refuse it
   # here and send nothing.
@@ -822,7 +1385,7 @@ sw_query_multi <- function(con, sql) {
             ") took effect; its result stands", call. = FALSE)
   }
   if (!is.null(err)) stop(.sw_error(.sw_batch_note(err, con, st$results),
-                                    st$results, st$err_sqlstate))
+                                    st$results, st$err_sqlstate, st$err_rule))
   st$results
 }
 
@@ -1082,6 +1645,8 @@ sw_query_multi <- function(con, sql) {
       .sw_set_err(st, .sw_commit_ignored_msg(st$commit_ignored), "40000")
     if (identical(toupper(sub(" .*", "", tag)), "COMMIT") && is.null(st$err))
       st$committed <- TRUE
+    # (#862) The statement of an unload ended well: its file is a result.
+    if (is.null(st$err)) con$unload_created <- NULL
     st$commit_ignored <- NULL
     st$n_done <- st$n_done + 1L
     # (#237) The transaction state follows the tags in stream order, so
@@ -1127,7 +1692,12 @@ sw_query_multi <- function(con, sql) {
     if (length(z)) body <- body[seq_len(z[1] - 1L)]
     # (#237) Keep reading to 'Z' in this loop, so the tags and the
     # transaction state stay right; the first error is raised at 'Z'.
-    if (is.null(st$err)) st$err <- trimws(.r_utf8(body))
+    # (#817) The SQLSTATE comes from the rules; the text stays unchanged.
+    if (is.null(st$err)) {
+      st$err <- trimws(.r_utf8(body))
+      m <- .sw_sqlstate_for(st$err)
+      st$err_sqlstate <- m$sqlstate; st$err_rule <- m$rule
+    }
     st$commit_ignored <- NULL
     if (isTRUE(con$in_tx)) con$tx_failed <- TRUE
     st$cols <- NULL; st$oids <- NULL; st$rows <- list()   # partial rows are no result
@@ -1583,13 +2153,152 @@ sw_query_params <- function(con, sql, params) {
 
 # Unload and log open: a refusal goes to the null device, as a containment
 # refusal does; the statement fails at ReadyForQuery.
-.open_ext_write <- function(con, target) {
+.open_ext_write <- function(con, target, excl = FALSE) {
   if (is.null(target)) return(file(nullfile(), "ab"))
-  tryCatch(.ext_truncate(.open_ext_file(con, target, "ab"), target), error = function(e) {
+  tryCatch(if (excl) .ext_open_new(con, target)
+           else .ext_open_replace(con, target), error = function(e) {
     if (!grepl("^external-table path refused", conditionMessage(e))) stop(e)
     .ext_refuse(con, conditionMessage(e))
     file(nullfile(), "ab")
   })
+}
+
+# (#656) Open a NEW file. Mode "wxb" gives fopen "x", which is O_CREAT|O_EXCL
+# (R sees a binary connection only when "b" is the last letter), so the open
+# itself fails when the name exists (a file or a symlink, which it never
+# follows), and no check-then-open race can replace a file. An existing FIFO
+# stays allowed: a write to a FIFO destroys no stored data. It opens in append
+# mode, so nothing is ever truncated.
+.ext_open_new <- function(con, path) {
+  fh <- tryCatch(suppressWarnings(.open_ext_file(con, path, "wxb")), error = function(e) e)
+  if (!inherits(fh, "error")) {
+    con$ext_new_created <- path          # (#862) this call created the file
+    return(fh)
+  }
+  if (grepl("^external-table path refused", conditionMessage(fh))) stop(fh)
+  lnk <- suppressWarnings(Sys.readlink(path))
+  is_link <- !is.na(lnk) && nzchar(lnk)
+  if (!is_link && !file.exists(path)) stop(fh)       # not EEXIST: report the real error
+  if (!is_link && .ext_is_fifo(path)) return(.ext_open_fifo(con, path))
+  # A classed condition: the log writer (#656) tries the next free name on it.
+  stop(structure(class = c("smartwire_ext_exists", "error", "condition"), list(
+    message = paste0("external-table path refused: the file '", path, "' exists, and the ",
+      "driver does not replace an existing file. Remove the file, or, for an unload, ",
+      "connect with unload_overwrite = TRUE to replace it"), call = NULL)))
+}
+
+# (#656, owner decision) A log, bad or stats file never replaces a file, never
+# appends to one and is never discarded because the name exists. It opens
+# exclusive (no symlink follow); when the name exists, it takes the first free
+# name of NAME.2, NAME.3, ... Returns list(fh, used); used is NULL on a refusal.
+.ext_log_max_tries <- 1000L
+.open_ext_log <- function(con, target) {
+  if (is.null(target)) return(list(fh = file(nullfile(), "ab"), used = NULL))
+  for (k in seq_len(.ext_log_max_tries)) {
+    cand <- if (k == 1L) target else paste0(target, ".", k)
+    # A name that exists (a symlink too) moves on before the open, so the
+    # local_data_dir symlink refusal never drops the log. The exclusive open
+    # still guards a name that appears after this check.
+    lnk <- suppressWarnings(Sys.readlink(cand))
+    if (file.exists(cand) || (!is.na(lnk) && nzchar(lnk))) next
+    fh <- tryCatch(.ext_open_new(con, cand), smartwire_ext_exists = function(e) NULL)
+    if (!is.null(fh)) return(list(fh = fh, used = cand))
+  }
+  stop("external-table path refused: no free name for '", target, "' after ",
+       .ext_log_max_tries, " tries", call. = FALSE)
+}
+
+# (#656, coordinator rule) unload_overwrite replaces only a regular file and
+# never follows a symlink. Base R has no O_NOFOLLOW, so Sys.readlink() before
+# the open refuses a link, and after the open the name must still be no link
+# and show the same size, mtime and mode. Only then is a regular file
+# truncated; a FIFO is written as is. A link that appears between the checks
+# is refused before any byte is written.
+.ext_open_replace <- function(con, path) {
+  refuse <- function(why) stop("external-table path refused: '", path, "' ", why, call. = FALSE)
+  is_link <- function() { l <- suppressWarnings(Sys.readlink(path)); !is.na(l) && nzchar(l) }
+  if (is_link()) refuse("is a symbolic link, and the driver never follows a link for a write")
+  pre <- .ext_info(path)
+  fifo <- !is.null(pre) && .ext_is_fifo(path)
+  if (!is.null(pre) && !fifo && !.ext_is_regular(path))
+    refuse("is not a regular file or a FIFO; the driver replaces only a regular file")
+  fh <- if (fifo) .ext_open_fifo(con, path) else .open_ext_file(con, path, "ab")
+  ok <- FALSE
+  on.exit(if (!ok) try(close(fh), silent = TRUE), add = TRUE)
+  post <- .ext_info(path)
+  if (is_link() || is.null(post) ||
+      (!is.null(pre) && !isTRUE(all.equal(pre, post, check.attributes = FALSE))))
+    refuse("changed between the check and the open (symbolic link or swapped file)")
+  if (!fifo) fh <- .ext_truncate(fh, path)
+  ok <- TRUE
+  fh
+}
+
+# (#656 review) A write open of a FIFO blocks until a reader opens the other
+# end. A non-blocking fifo() probe opens first: with no reader it fails at
+# once, and the driver refuses the FIFO with a clear reason (the statement
+# fails at 'Z', the session stays usable). With a reader, the probe holds a
+# write end open while the normal open runs, so that open cannot block and
+# the reader sees no early end of file. The probe closes after the open.
+# A test sets .sw_test_hook to act between two steps of an open. NULL in
+# normal use.
+.sw_test_hook <- NULL
+.ext_open_fifo <- function(con, path) {
+  # fifo() creates a FIFO when the name is missing: check again just before.
+  if (!.ext_is_fifo(path))
+    stop("external-table path refused: '", path, "' is no longer a FIFO", call. = FALSE)
+  probe <- tryCatch(fifo(path, "wb", blocking = FALSE),
+                    warning = function(w) NULL, error = function(e) NULL)
+  if (is.null(probe))
+    stop("external-table path refused: '", path, "' is a FIFO with no reader; ",
+         "start the reader before the statement", call. = FALSE)
+  on.exit(try(close(probe), silent = TRUE), add = TRUE)
+  if (is.function(.sw_test_hook)) .sw_test_hook("after_probe", path)
+  # (#656 re-review) The reader can leave between the probe and the open, and
+  # then the blocking "ab" open would wait for ever. A read end of our own,
+  # opened non-blocking (that never waits), keeps the open from blocking. It
+  # closes before any byte is written, so it reads none of the data. With no
+  # reader left, the first write fails with an error, never a hang.
+  own <- tryCatch(fifo(path, "rb", blocking = FALSE), warning = function(w) NULL,
+                  error = function(e) NULL)
+  if (is.null(own))
+    stop("external-table path refused: '", path, "' could not be opened as a FIFO",
+         call. = FALSE)
+  on.exit(try(close(own), silent = TRUE), add = TRUE)
+  suppressWarnings(.open_ext_file(con, path, "ab"))
+}
+
+# (#656, owner decision) unload_timestamp: when the unload name is taken,
+# write to NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, ... Each name opens
+# exclusive with no symlink follow, and a warning names the file. An existing
+# FIFO at NAME is still written as is. A refusal goes to the null device.
+.ext_open_stamped <- function(con, target) {
+  if (is.null(target)) return(file(nullfile(), "ab"))
+  tryCatch({
+    fh <- tryCatch(.ext_open_new(con, target), smartwire_ext_exists = function(e) NULL)
+    if (is.null(fh)) {
+      lo <- .open_ext_log(con, paste0(target, ".", format(Sys.time(), "%Y%m%d-%H%M%S")))
+      .sw_warn("the unload file '", target, "' exists; the data was written to '", lo$used, "'")
+      fh <- lo$fh
+    }
+    fh
+  }, error = function(e) {
+    if (!grepl("^external-table path refused", conditionMessage(e))) stop(e)
+    .ext_refuse(con, conditionMessage(e))
+    file(nullfile(), "ab")
+  })
+}
+
+.ext_is_regular <- function(path) {
+  if (.Platform$OS.type != "unix") return(isFALSE(file.info(path)$isdir))
+  identical(suppressWarnings(system2("test", c("-f", shQuote(path)))), 0L)
+}
+
+# Base R file.info() shows no file type, so ask test(1). Windows has no FIFO
+# that file() can name, so the answer there is FALSE.
+.ext_is_fifo <- function(path) {
+  .Platform$OS.type == "unix" &&
+    identical(suppressWarnings(system2("test", c("-p", shQuote(path)))), 0L)
 }
 
 # (#466, owner decision) An unload replaces the file: append made a repeated
@@ -1615,17 +2324,45 @@ sw_query_params <- function(con, sql, params) {
   # bytes to the null device so nothing lands outside the allowlist and no temp
   # litter is left. The statement fails at 'Z'.
   target <- .checked_ext_path(con, path)
-  fh <- .open_ext_write(con, target)
-  writeBin(as.raw(c(0, 0, 0, 0)), con$s); flush(con$s)
+  # (#656) Exclusive unless unload_overwrite: an existing file is refused, the
+  # data goes to the null device (no partial file) and the statement fails at 'Z'.
+  con$ext_new_created <- NULL
+  fh <- if (!isTRUE(con$unload_overwrite) && isTRUE(con$unload_timestamp))
+    .ext_open_stamped(con, target)
+  else .open_ext_write(con, target, excl = !isTRUE(con$unload_overwrite))
+  # (#862) Remember a file that this statement created by an exclusive open
+  # (the default or the timestamp name; not overwrite, not a FIFO), with its
+  # state at the create and the count of bytes the driver writes to it.
+  if (!is.null(con$ext_new_created)) {
+    p <- con$ext_new_created
+    con$unload_created <- list(path = p, info0 = .ext_info(p), bytes = 0)
+  }
+  con$ext_new_created <- NULL
+  # (#862 review) A failed acknowledgement must not leave the file open.
+  tryCatch({ writeBin(as.raw(c(0, 0, 0, 0)), con$s); flush(con$s) },
+           error = function(e) { try(close(fh), silent = TRUE); stop(e) })
   fh
 }
 
 .ext_unload_data <- function(con, fh) {
+  # (#862 review) Close the file on every exit: a socket error, a timeout or
+  # a write error (disk full) left it open, so the size on disk did not match
+  # and the failed-unload removal kept a partial file (and on Windows an open
+  # handle blocks the removal). A second close of a closed handle is caught.
+  on.exit(try(close(fh), silent = TRUE), add = TRUE)
   .sw_read(con, 4)                         # leading pad, per reference impl
   repeat {
     status <- .unpack_i32(.sw_read(con, 4))
     if (status == .SW$EXTAB_DATA) {
-      writeBin(.sw_read(con, .unpack_i32(.sw_read(con, 4))), fh)
+      chunk <- .sw_read(con, .unpack_i32(.sw_read(con, 4)))
+      # A failed write can leave part of the chunk on disk: the removal then
+      # accepts any size up to the bytes that the driver tried to write.
+      if (!is.null(con$unload_created))
+        con$unload_created$bytes <- con$unload_created$bytes + length(chunk)
+      tryCatch(writeBin(chunk, fh), error = function(e) {
+        if (!is.null(con$unload_created)) con$unload_created$partial <- TRUE
+        stop(e)
+      })
     } else if (status == .SW$EXTAB_DONE) { close(fh); return(invisible()) }
     else if (status == .SW$EXTAB_ERROR) {
       emsg <- rawToChar(.sw_read(con, .unpack_i16(.sw_read(con, 2))))
@@ -1735,7 +2472,20 @@ sw_query_params <- function(con, sql, params) {
   if (!is.null(con$local_data_dir)) log_path <- file.path(con$local_data_dir, basename(log_path))
   prev_refused <- con$ext_refused
   log_to <- .checked_ext_path(con, log_path)
-  fh <- tryCatch(.open_ext_write(con, log_to), error = function(e) {
+  # (#656, owner decision) The server names the log file too: it opens
+  # exclusive, so it never replaces a file, never appends and never follows a
+  # symlink. When the name exists, the log goes to a fresh name, and the
+  # warning names it. The load still succeeds.
+  fh <- tryCatch({
+    lo <- tryCatch(.open_ext_log(con, log_to), error = function(e) {
+      if (!grepl("^external-table path refused", conditionMessage(e))) stop(e)
+      .ext_refuse(con, conditionMessage(e))
+      list(fh = file(nullfile(), "ab"), used = NULL)
+    })
+    if (!is.null(lo$used) && !identical(lo$used, log_to))
+      .sw_warn("the server's log file '", log_to, "' exists; the log was written to '", lo$used, "'")
+    lo$fh
+  }, error = function(e) {
     # An open that fails (a directory with that name, no rights): the log
     # stream is in flight, so drain it into the null device below.
     con$ext_refused <- prev_refused

@@ -38,10 +38,17 @@ KeepAlive257.Run();
 Load355.Run();
 Split290.Run();
 Fix466.Run();
+Fix656.Run();
+Fix862.Run();
+Fix859.Run();
+Fix859Block.Run();
+Win859.Run();
+User786.Run();
 Decimal675.Run();
 Float677.Run();
 SqlState817.Run();
 Stream816.Run();
+Reader880.Run();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;

@@ -56,20 +56,22 @@ def run(host):
         check(host, "client refusal: text and rowcount",
               isinstance(exc, smartwire.core.InterfaceError)
               and "nothing was sent" not in t
-              and "parameter set 3 failed" in t and "committed" in t
-              and cur.rowcount == 2 and exc.executemany_failed_set == 3,
+              and "parameter set 3 failed" in t and "rolled back" in t
+              and cur.rowcount == 0 and exc.executemany_failed_set == 3,
               (t, cur.rowcount))
         exc = batch(cur, [(11, "ok"), (12, "ok"), (13, "toolong"), (14, "ok")])
         t = str(exc)
         check(host, "server error: text and rowcount",
               exc is not None and "parameter set 3 failed" in t
-              and "sets 1 to 2 ran (2 rows)" in t and cur.rowcount == 2,
+              and "sets 1 to 2 ran (2 rows)" in t
+              and "none is committed" in t and cur.rowcount == 0,
               (t, cur.rowcount))
         oc = obs.cursor()
         oc.execute("SELECT id FROM %s ORDER BY id" % T)
         ids = [r[0] for r in oc.fetchall()]
-        check(host, "second session reads 1, 2, 11, 12",
-              ids == [1, 2, 11, 12], ids)
+        # #835: under autocommit the batch is one transaction: a failure
+        # rolls back all sets.
+        check(host, "second session reads no row", ids == [], ids)
 
         conn.autocommit = False
         exc = batch(cur, [(21, "ok"), (22, "toolong")])
