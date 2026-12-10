@@ -1482,9 +1482,12 @@ impl Connection {
         // a password would hide the fact that the password was never used.
         if code == AUTH_REQ_KRB5 || code == AUTH_REQ_GSS {
             if !opts.kerberos {
+                // #786: NPS sends this code also when the user name does not
+                // exist, so the text must not send a mistyped name to Kerberos only.
                 return Err(Error::new(format!(
-                    "server requires Kerberos authentication for user '{}' (auth code {code}) \
-                     — set ConnectOpts::new_kerberos() instead of a password", opts.user)));
+                    "the server asks for Kerberos login for user '{}' (authentication code {code}). \
+                     NPS sends this code also when the user name does not exist: check the \
+                     user name, or connect with Kerberos (ConnectOpts::new_kerberos())", opts.user)));
             }
             if code == AUTH_REQ_KRB5 {
                 c.krb_auth_sendauth(&opts.host)?;
@@ -4200,6 +4203,21 @@ mod tests {
             tail.extend(shape);
             let e = Connection::connect(&opts_for(serve_auth(tail))).err().expect("refused");
             assert!(e.message().contains("the server gave no reason") && e.message().contains("database name"), "{what}: {}", e.message());
+        }
+    }
+
+    /// (#786) NPS sends auth code 2 (or 7) for a Kerberos user and for a user
+    /// name that does not exist. The text must name both causes, and it must
+    /// not hold the password.
+    #[test]
+    fn auth_code_2_text_names_the_user_name_786() {
+        for code in [2u8, 7] {
+            let tail = vec![b'R', 0, 0, 0, code];
+            let e = Connection::connect(&opts_for(serve_auth(tail))).err().expect("refused");
+            let m = e.message();
+            assert!(m.contains("check the user name, or connect with Kerberos"), "code {code}: {m}");
+            assert!(m.contains("'u'") && m.contains(&format!("code {code}")), "code {code}: {m}");
+            assert!(!m.contains("S3cretDummy"), "code {code}: password in the text: {m}");
         }
     }
 
