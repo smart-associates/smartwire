@@ -163,7 +163,8 @@ These changes alter what your code receives. Read them before you upgrade.
   REMOTESOURCE`) refuses to replace an existing client file, and the
   statement fails with an error that names the file. Set the connection option
   `unloadoverwrite=true` to replace the file. An existing FIFO still receives
-  the rows.
+  the rows. The same rule applies to the server's load log files; a refused
+  log is skipped with a notice.
 
 ## Licence and attribution
 
