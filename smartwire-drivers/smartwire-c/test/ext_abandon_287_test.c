@@ -109,6 +109,18 @@ static int rd_all(int fd, void *b, size_t n)
     while (n) { ssize_t r = read(fd, b, n); if (r <= 0) return -1; b = (char *)b + r; n -= (size_t)r; }
     return 0;
 }
+/* #889: the "missing" path lives in a fresh temporary directory, so no other
+ * process on a shared host can have created it. */
+static char g_tmpdir[64], g_missing[128];
+static void rm_tmpdir(void) { rmdir(g_tmpdir); }
+static void make_missing(void)
+{
+    snprintf(g_tmpdir, sizeof g_tmpdir, "/tmp/sw%s_XXXXXX", "287");
+    if (!mkdtemp(g_tmpdir)) { perror("mkdtemp"); exit(2); }
+    snprintf(g_missing, sizeof g_missing, "%s/missing.dat", g_tmpdir);
+    atexit(rm_tmpdir);
+}
+
 static void *server(void *arg)
 {
     (void)arg;
@@ -116,7 +128,7 @@ static void *server(void *arg)
     if (rd_all(g_fd, h, 5)) return NULL;
     do { if (rd_all(g_fd, &ch, 1)) return NULL; } while (ch);
     unsigned char l[5] = { 'l', 0xFF, 0xFF, 0xFF, 0xFF }, z4[4] = {0}, blk[4] = { 0, 0, 0x10, 0 };
-    const char *name = "/nonexistent-287/missing.dat";
+    const char *name = g_missing;
     srv_write(l, 5); srv_write(z4, 4); srv_write(name, strlen(name) + 1);
     srv_write(z4, 4); srv_write(z4, 4); srv_write(blk, 4);
     unsigned char rest[16];
@@ -206,6 +218,7 @@ static void on_alarm(int sig)
 
 int main(void)
 {
+    make_missing();
     signal(SIGPIPE, SIG_IGN);
     signal(SIGALRM, on_alarm);
     alarm(20);
