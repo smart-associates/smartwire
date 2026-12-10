@@ -196,6 +196,7 @@ jobs:
           python test/float_bind_662_test.py
           python test/hostile_frames_739_test.py
           python test/executemany_671_test.py
+          python test/executemany_835_test.py
           python test/bc_midnight_file_errors_676_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
@@ -575,6 +576,10 @@ jobs:
       - run: perl smartwire-perl/test/tls_cert_level_752_test.pl
       # (#753) a Kerberos-mapped user gets a text that names Kerberos
       - run: perl smartwire-perl/test/kerberos_text_753_test.pl
+      # (#817) DBI state carries the SQLSTATE of a server error
+      - run: perl smartwire-perl/test/sqlstate_817_test.pl
+      # (#816) DBI fetch reads rows from the socket as the caller asks
+      - run: perl smartwire-perl/test/stream_816_test.pl
       - run: make -C smartwire-c all
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#664) no-FROM BOOLEAN and VARBINARY match the table path
@@ -739,6 +744,10 @@ jobs:
       - run: elixir test/auth_error_273_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/nonfinite_793_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/sqlstate_817_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/stream_816_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
