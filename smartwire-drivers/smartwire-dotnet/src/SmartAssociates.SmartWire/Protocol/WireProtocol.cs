@@ -2317,7 +2317,42 @@ public sealed class WireProtocol : IDisposable
                 }
             }
             // #466: an unload replaces the file (a FIFO is not truncated).
-            var plain = new FileStream(target, FileMode.OpenOrCreate, FileAccess.Write);
+            // #656 (coordinator decision): never through a final symlink,
+            // also with UnloadOverwrite=true. The option replaces the file
+            // itself, never the target of a link.
+            const string linkRefusal = "is a symbolic link; the driver does not follow a link for a write, also with UnloadOverwrite=true (GH #656)";
+            if (IsLink(target))
+            {
+                ExtRefuse($"external-table path refused: \"{target}\" {linkRefusal}");
+                return Stream.Null;
+            }
+            FileStream plain;
+            if (OperatingSystem.IsLinux())
+            {
+                int fd = SysOpen(target, LinuxFlags(true), Convert.ToInt32("666", 8));   // O_NOFOLLOW closes the race
+                if (fd < 0)
+                {
+                    int errno = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+                    if (errno == ELOOP)
+                    {
+                        ExtRefuse($"external-table path refused: \"{target}\" {linkRefusal}");
+                        return Stream.Null;
+                    }
+                    if (errno == 13) throw new UnauthorizedAccessException($"Access to the path '{target}' is denied.");
+                    throw new IOException($"cannot open '{target}': errno {errno}");
+                }
+                plain = new FileStream(new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)fd, true), FileAccess.Write);
+            }
+            else
+            {
+                plain = new FileStream(target, FileMode.OpenOrCreate, FileAccess.Write);
+                if (IsLink(target))
+                {
+                    plain.Dispose();
+                    ExtRefuse($"external-table path refused: \"{target}\" {linkRefusal}");
+                    return Stream.Null;
+                }
+            }
             if (plain.CanSeek) plain.SetLength(0);
             return plain;
         }

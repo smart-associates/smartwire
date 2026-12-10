@@ -129,12 +129,15 @@ internal static class Contain51
             bool got = reader.Wait(10000);
             T.Check(m == "OK" && got && reader.Result == "piped", $"#51 unload into FIFO inside root works, got: {m}");
 
-            // 5. control: LocalDataDir unset -> behaviour unchanged (link followed)
+            // 5. control: LocalDataDir unset, overwrite set -> link refused (#656)
             string sym2 = Path.Combine(dir, "sym2.dat");
             string target2 = Path.Combine(outDir, "t2.dat");
             File.CreateSymbolicLink(sym2, target2);
             (m, _) = Q(Unload(sym2, "free"), null);
-            T.Check(m == "OK" && File.Exists(target2), $"#51 control: LocalDataDir unset follows the link as before, got: {m}");
+            // #656 (coordinator decision): even with UnloadOverwrite=true and
+            // no LocalDataDir, a final symlink is refused; nothing is created.
+            T.Check(m.Contains("#656") && m.Contains("symbolic link") && !File.Exists(target2),
+                $"#656 control: LocalDataDir unset, overwrite set: the link is refused, got: {m}");
         }
         finally { Directory.Delete(baseDir, true); }
     }
