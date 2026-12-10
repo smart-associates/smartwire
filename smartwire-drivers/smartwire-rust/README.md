@@ -158,6 +158,168 @@ A query with no FROM clause gives BOOLEAN as `"true"` or `"false"`, as the
 table path does. VARBINARY is the text `X'00FF'` on both paths (#482); read
 the bytes with `Rows::get_bytes`.
 
+## API reference
+
+The package is `smartwire`. The library you import is `smartwire_rs`. Everything below is exported from the crate root: `Connection`, `ConnectOpts`, `Value`, `Rows`, `Column`, `StatementResult`, `QueryIter`, `Transaction`, `TlsInfo`, `CancelHandle`, `Error`, `Result`, `MAX_NOTICES`, `MAX_NOTICE_BYTES` and `DEFAULT_DRAIN_TIMEOUT`. The source is `src/conn.rs` and `src/cancel.rs`. For the behaviour of each area, see the linked sections of this README.
+
+The crate has one cargo feature, `tls`. It is off by default and links the system OpenSSL. Without it, `security_level` 2 or 3 fails with an error and does not downgrade.
+
+### ConnectOpts
+
+`ConnectOpts` has public fields. Build it with a constructor, then change fields, or use struct update syntax with `..Default::default()`.
+
+| Constructor | Purpose |
+|---|---|
+| `ConnectOpts::new(host: &str, database: &str, user: &str, password: &str) -> ConnectOpts` | Password login with every default in the table below. |
+| `ConnectOpts::new_kerberos(host: &str, database: &str, user: &str) -> ConnectOpts` | Same defaults, with `kerberos = true` and an empty password. `host` must be the fully qualified name in the appliance keytab. |
+| `ConnectOpts::default()` | Same as `new("", "", "", "")`. |
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `host` | `String` | from constructor | Appliance host name. |
+| `port` | `u16` | `5480` | TCP port. |
+| `database` | `String` | from constructor | Database name. |
+| `user` | `String` | from constructor | User name. |
+| `password` | `String` | from constructor | Password. Empty for Kerberos. |
+| `security_level` | `i32` | `0` | `0` prefer unsecured, `1` only unsecured, `2` prefer TLS, `3` only TLS. Any other value is refused before any network I/O. |
+| `ssl_verify` | `String` | `"none"` | `"none"` encrypts and does not verify. `"ca"` validates the chain against `ssl_root_cert` or the system store. `"full"` adds a host name check. Any other value is an error. |
+| `ssl_root_cert` | `Option<String>` | `None` | PEM file with the appliance certificate or its CA. Setting it implies `"ca"`. |
+| `local_data_dir` | `Option<String>` | `None` (no limit) | The driver refuses an external-table path outside this directory. |
+| `unload_overwrite` | `bool` | `false` | `true` lets an unload replace an existing client file. |
+| `unload_timestamp` | `bool` | `false` | `true` writes `NAME.YYYYMMDD-HHMMSS` when the name is taken. `unload_overwrite` wins when both are set. |
+| `kerberos` | `bool` | `false` (`true` from `new_kerberos`) | Authenticate with the ticket cache (`KRB5CCNAME`) and not a password. |
+| `require_forward_secrecy` | `bool` | `false` | Refuse a TLS session without forward secrecy, before any login message. Needs the `tls` feature. |
+| `tcp_keepalive` | `bool` | `true` | TCP keepalive on the query socket. |
+| `tcp_keepalive_idle` | `u32` | `60` | Idle seconds before the first probe. Valid 1 to 32767. |
+| `tcp_keepalive_interval` | `u32` | `15` | Seconds between probes. Valid 1 to 32767. |
+| `tcp_keepalive_count` | `u32` | `4` | Unanswered probes before the OS drops the link. Valid 1 to 127. |
+| `drain_timeout` | `std::time::Duration` | `DEFAULT_DRAIN_TIMEOUT` (60 s) | No-data limit while a `query_iter()` stream ends early. Must be greater than 0. |
+
+See [TLS](#tls), [TLS 1.2 floor](#tls-12-floor-179) and [TCP keepalive](#tcp-keepalive-257).
+
+```rust
+let mut opts = ConnectOpts::new("nps-host", "DEVELOPMENT", "admin", "password");
+opts.security_level = 3;
+opts.ssl_verify = "ca".into();
+opts.ssl_root_cert = Some("/etc/smartwire/appliance.pem".into());
+opts.require_forward_secrecy = true;
+let mut conn = Connection::connect(&opts)?;
+```
+
+### Connection
+
+`Connection::connect(opts: &ConnectOpts) -> Result<Connection>` opens the connection. There is no `close()` method: drop the `Connection` to end the session. The fields and methods below are public.
+
+| Item | Returns | Purpose |
+|---|---|---|
+| `last_update_count` (public field) | `i64` | Affected rows of the last call. For a multi-statement text, the total of the INSERT, UPDATE and DELETE counts. |
+| `query(&mut self, sql: &str)` | `Result<Option<Rows>>` | Run SQL. `Some(Rows)` for a statement that returns rows, `None` for DDL and DML. An error when the text gives two or more result sets: use `query_all()`. |
+| `query_params(&mut self, sql: &str, params: &[Value])` | `Result<Option<Rows>>` | Run SQL with `?` placeholders. The driver quotes each value on the client. Placeholders in string literals, double-quoted identifiers and comments are not changed. |
+| `execute(&mut self, sql: &str)` | `Result<i64>` | Run DDL or DML. Returns the affected rows, `0` when the tag has none. |
+| `query_all(&mut self, sql: &str)` | `Result<Vec<StatementResult>>` | One result per statement, in order. When a statement fails, the earlier results are in `take_partial_results()`. |
+| `take_partial_results(&mut self)` | `Vec<StatementResult>` | Results of the statements before a failure. Each call takes them out. |
+| `query_iter(&mut self, sql: &str)` | `Result<QueryIter<'_>>` | Stream the rows of one statement with flat memory. See [Streaming rows](#streaming-rows-816). |
+| `begin(&mut self)` | `Result<()>` | Send `BEGIN`. SQLSTATE `25001` when a transaction is open, `25P02` when it failed. |
+| `commit(&mut self)` | `Result<()>` | Commit. SQLSTATE `25000` without a transaction, `40000` when the transaction was rolled back, `08007` when the outcome is unknown. |
+| `rollback(&mut self)` | `Result<()>` | Roll back. Does nothing when no transaction is open. |
+| `transaction(&mut self)` | `Result<Transaction<'_>>` | Begin and return a guard. |
+| `in_transaction(&self)` | `bool` | A transaction is open. |
+| `transaction_failed(&self)` | `bool` | A statement failed in the open transaction. Every statement but `ROLLBACK` then fails with `25P02`. |
+| `notices(&self)` | `&[String]` | Notices of the last call, oldest first. At most `MAX_NOTICES` (100) notices and `MAX_NOTICE_BYTES` (1 MiB). |
+| `tls_info(&self)` | `Option<&TlsInfo>` | The TLS session, or `None` without TLS. |
+| `set_query_timeout(&mut self, timeout: Option<Duration>)` | none | Statement timeout. `None` or zero removes it. On timeout the call fails with SQLSTATE `57014` and the connection stays usable. |
+| `query_timeout(&self)` | `Option<Duration>` | The current query timeout. |
+| `set_drain_timeout(&mut self, d: Duration)` | `Result<()>` | Set the drain timeout. Zero is an error. |
+| `drain_timeout(&self)` | `Duration` | The current drain timeout. |
+| `cancel_handle(&self)` | `Option<CancelHandle>` | A handle that cancels the running query from another thread. `None` when the server sent no cancel key. |
+
+`query()` and `execute()` refuse `SET DATESTYLE` before anything is sent, because the driver reads ISO dates only.
+
+See [Transactions, notices and multi-statement SQL](#transactions-notices-and-multi-statement-sql-158) and [Query timeout and cancel](#query-timeout-and-cancel-188).
+
+```rust
+let rows = conn.query("SELECT id, name FROM customers")?.unwrap();
+for row in &rows.rows { println!("{:?} {:?}", row[0], row[1]); }
+
+let n = conn.execute("DELETE FROM t WHERE id < 10")?;
+
+let mut tx = conn.transaction()?;
+tx.execute("INSERT INTO t VALUES (1)")?;
+tx.commit()?;                      // a drop without commit rolls back
+
+let all = conn.query_all("SELECT 1; SELECT 2")?;
+```
+
+### Value
+
+`Value` is the parameter type of `query_params()`.
+
+| Variant | Rendered as |
+|---|---|
+| `Value::Null` | `NULL` |
+| `Value::Bool(bool)` | `true` or `false` |
+| `Value::Int(i64)` | the number |
+| `Value::Float(f64)` | a `DOUBLE PRECISION` cast of the shortest text that reads back equal. NaN and infinity are an error. |
+| `Value::Text(String)` | a single-quoted string with each quote doubled. A NUL byte is an error. |
+
+### Result types
+
+| Type | Member | Meaning |
+|---|---|---|
+| `Rows` | `columns: Vec<Column>`, `rows: Vec<Vec<Option<String>>>` | A fully fetched result. `None` is SQL NULL. |
+| `Rows` | `column_index(&self, name: &str) -> Option<usize>` | Index of a column, case-insensitive. |
+| `Rows` | `get_bytes(&self, row: usize, col: usize) -> Result<Option<Vec<u8>>>` | Bytes of a BINARY or VARBINARY value. `Ok(None)` is SQL NULL. An error for a bad index or a value that is not in the `X'...'` form. |
+| `Column` | `name: String`, `oid: i32` | Column name and PG-style type OID. |
+| `StatementResult` | `rows: Option<Rows>` | The result set, for a statement that returns rows. |
+| `StatementResult` | `tag: String` | Command tag, for example `"INSERT 0 5"`. Empty when the server sent none. |
+| `StatementResult` | `update_count: i64` | Affected rows from the tag, `-1` when it has none. |
+| `TlsInfo` | `protocol: String`, `cipher: String`, `forward_secret: bool` | The TLS session. |
+
+### QueryIter
+
+`QueryIter` implements `Iterator` with `Item = Result<Vec<Option<String>>>`, one row per item. While it lives, the connection is borrowed, so a second statement does not compile.
+
+| Method | Returns | Purpose |
+|---|---|---|
+| `columns(&self)` | `&[Column]` | Columns of the result set. Empty for a statement with no rows. |
+| `cancel_handle(&self)` | `Option<CancelHandle>` | Handle that cancels this query. |
+| `finish(self)` | `Result<()>` | Read the rest of the answer, drop its rows, and report the error of the rest, if any. A plain drop does the same and cannot report. |
+
+```rust
+let mut rows = conn.query_iter("SELECT id FROM big_table")?;
+for row in rows.by_ref().take(10) { println!("{:?}", row?[0]); }
+rows.finish()?;
+```
+
+### Transaction
+
+`Transaction` comes from `Connection::transaction()`. It dereferences to `Connection`, so run statements through it.
+
+| Method | Returns | Purpose |
+|---|---|---|
+| `commit(self)` | `Result<()>` | Commit. See `Connection::commit()`. |
+| `rollback(self)` | `Result<()>` | Roll back. |
+
+A drop without either call rolls back. When that rollback fails, the connection closes.
+
+### CancelHandle
+
+`CancelHandle` is `Clone` and may move to another thread.
+
+| Method | Returns | Purpose |
+|---|---|---|
+| `cancel(&self)` | `Result<bool>` | Send the cancel request and wait at most 5 s for the server to confirm. `Ok(true)` request sent, `Ok(false)` no statement runs and nothing was sent. The blocked call then fails and the connection stays usable. |
+
+### Error
+
+| Member | Returns | Purpose |
+|---|---|---|
+| `Error::new(message: impl Into<String>)` | `Error` | A message that starts with `[CODE] ` gets that code as its SQLSTATE. |
+| `message(&self)` | `&str` | The error text. `Display` prints the same. |
+| `sqlstate(&self)` | `Option<&str>` | SQLSTATE, for example `25P02`, `40000` or `42P01`. NPS sends none, so the driver maps the server text. `None` when no rule matches. See [SQLSTATE of an error](#sqlstate-of-an-error-817). |
+
+`Error` implements `std::error::Error` and `Clone`. `Result<T>` is `std::result::Result<T, Error>`.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
