@@ -74,6 +74,95 @@ TIMESTAMP columns map to `timestamp[us]`, whether the server reports type OID
 is exact in `date32` and `timestamp[us]`. Before, a TIMESTAMP with OID 1184 was
 not mapped and a BC date was wrong.
 
+## API reference
+
+`smartwire_arrow.__all__` lists `to_arrow`, `to_polars`, `register_duckdb`,
+`query_duckdb`, `connect` and `fetch_arrow`. The module also has
+`fetch_arrow_async`, which this README documents because it is the async entry
+point. Every function takes keyword arguments only, except `to_polars` and
+`register_duckdb`. For the type rules, see [What it maps](#what-it-maps).
+
+### Connection options
+
+`to_arrow`, `fetch_arrow`, `fetch_arrow_async` and `query_duckdb` take these
+connection options.
+
+| Name | Type | Default | Purpose |
+|---|---|---|---|
+| `host` | `str` | required | Netezza host name. |
+| `database` | `str` | required | Database to connect to. |
+| `user` | `str` | required | User name. |
+| `password` | `str` | required | Password. |
+| `port` | `int` | `5480` | Appliance port. |
+| `security_level` | `int` | `0` | `0` prefer unsecured, `1` only unsecured, `2` prefer TLS, `3` only TLS. Other values raise `SmartWireError`. |
+| `**connect_opts` | keywords | none | Passed unchanged to `smartwire_async.connect`. |
+
+`**connect_opts` accepts the other options of `smartwire_async.connect`. The
+main ones, with their defaults in `smartwire_async`:
+
+| Name | Type | Default | Purpose |
+|---|---|---|---|
+| `kerberos` | `bool` | `False` | Log in with Kerberos. |
+| `ssl_verify` | `str` | `"none"` | `"none"`, `"ca"` or `"full"`. |
+| `ssl_root_cert` | `str` | `None` | PEM file with the appliance certificate or its CA. |
+| `local_data_dir` | `str` | `None` | Local directory for external-table data. |
+| `require_forward_secrecy` | `bool` | `False` | Accept only forward-secret TLS suites. |
+| `tcp_keepalive` | `bool` | `True` | Turn TCP keepalive on. |
+| `tcp_keepalive_idle` | `int` | `60` | Seconds of idle time before the first probe. |
+| `tcp_keepalive_interval` | `int` | `15` | Seconds between probes. |
+| `tcp_keepalive_count` | `int` | `4` | Failed probes before the connection drops. |
+| `drain_timeout` | `float` | `60.0` | Seconds to wait when the driver drains a result. |
+
+`text_values` is always set to `True` by this package, because the type
+mapping reads the text form of each value. A value that you pass for it is
+replaced. For the full option list, see the `smartwire_async.connect`
+docstring.
+
+### Fetch functions
+
+| Signature | Returns | Purpose |
+|---|---|---|
+| `fetch_arrow(*, host, database, user, password, sql, params=None, port=5480, security_level=0, **connect_opts)` | `pyarrow.Table` | Open a connection, run `sql`, close the connection, return the typed table. Uses `asyncio.run`. |
+| `to_arrow(...)` | `pyarrow.Table` | Same object as `fetch_arrow`. |
+| `async fetch_arrow_async(*, host, database, user, password, sql, params=None, port=5480, security_level=0, **connect_opts)` | `pyarrow.Table` | Same as `fetch_arrow`, for use inside a running event loop. |
+
+`sql` is the query text. `params` is a sequence of bound values. When
+`params` is `None` or empty, the driver runs `sql` without binding.
+
+Errors:
+
+- `fetch_arrow` raises `RuntimeError` when you call it inside a running event
+  loop (`asyncio.run` refuses). Use `fetch_arrow_async` there.
+- A value that cannot be parsed raises `ValueError` with the column name and
+  type OID. The call never returns a partial table.
+- A `NUMERIC(p,s)` column maps to `decimal128(p,s)`. A failure to fit raises
+  `ValueError`. Without a declared size, the default is `decimal128(38,10)`,
+  and a value that does not fit gives a string column.
+
+```python
+tbl = na.to_arrow(host="nps", database="DEV", user="admin", password="secret",
+                  sql="SELECT id, amt FROM sales WHERE region = ?",
+                  params=["EMEA"])
+```
+
+### Converters
+
+| Signature | Returns | Purpose |
+|---|---|---|
+| `to_polars(table)` | `polars.DataFrame` | Calls `polars.from_arrow`. Needs the `polars` package, else `ImportError`. |
+| `register_duckdb(con, name, table)` | `None` | Register `table` in the DuckDB connection `con` under `name`. |
+| `query_duckdb(duck_sql, *, host, database, user, password, source, name="nz", params=None, port=5480, security_level=0, **connect_opts)` | DuckDB relation | Fetch `source` from Netezza, register it as `name` in a new in-memory DuckDB connection, run `duck_sql`, return the result. Needs the `duckdb` package, else `ImportError`. |
+| `async connect(**kwargs)` | `smartwire_async.Connection` | Pass-through to `smartwire_async.connect`, for the raw async driver. |
+
+```python
+import duckdb
+con = duckdb.connect()
+na.register_duckdb(con, "sales", tbl)
+con.execute("SELECT region, sum(amt) FROM sales GROUP BY 1").fetchall()
+```
+
+`__version__` is `"0.1.3"`.
+
 ## Scope
 
 `query_duckdb` gives you DuckDB SQL over Netezza data today by registering
