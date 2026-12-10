@@ -123,9 +123,9 @@ run sends such a row, because it has no bookmark. A `FULL_TABLE` sync sends it
 too. No later incremental run sends it. Use a NOT NULL replication key column,
 or `FULL_TABLE` replication, for a table where the key can be NULL.
 
-If the last row in key order has a NULL replication key, the tap does not
-update the bookmark in that run. The next run reads the rows again from the
-older bookmark.
+NPS sorts NULL keys first in ascending order, so the bookmark moves on every
+run that sends a non-NULL key. Only when every row sent has a NULL key does the
+tap keep the older bookmark; the next run then reads those rows again.
 
 In a catalog, the stream metadata `replication-key` sets the key, and
 `replication-method` of `FULL_TABLE` clears it. A `replication_key` that is not
@@ -220,8 +220,9 @@ Tap:
   bookmark, and by a `FULL_TABLE` sync. Later incremental runs do not read it,
   because NULL matches no comparison. Use a NOT NULL replication key column,
   or `FULL_TABLE` replication, when the key can be NULL.
-- If the last row in key order has a NULL replication key, the bookmark does
-  not move in that run, so the next run reads those rows again.
+- NPS sorts NULL keys first, so the bookmark moves whenever a run sends a
+  non-NULL key. Only a run whose rows all have a NULL key keeps the older
+  bookmark, and the next run reads those rows again.
 - BYTEINT is a JSON integer. VARBINARY and BINARY are base64 text with the
   schema `{"type": ["string","null"], "contentEncoding": "base64"}`.
 
