@@ -111,6 +111,8 @@ public class SmartWireDriver implements Driver {
         final java.util.Set<String> aliasedRows = new java.util.HashSet<>();
         /** #381: loginTimeout / connectTimeout in seconds (0 = no limit). */
         public int loginTimeoutSeconds;
+        /** #828: drainTimeout in seconds, the no-data limit of a close drain. */
+        public int drainTimeoutSeconds = 60;
     }
 
     /** Parse {@code jdbc:smartwire://host:port/db?k=v&...} merged with props. */
@@ -273,6 +275,10 @@ public class SmartWireDriver implements Driver {
             "connectTimeout"),
         new Prop("socketTimeout", "0", null,
             "Alias of session.query_timeout: seconds before the driver cancels a statement (cancel and drain, the socket stays open)."),
+        // #828 (owner decision 2026-12-09): the no-data limit of a drain.
+        new Prop("drainTimeout", "60", null,
+            "Seconds with no data from the server while a close reads the rest of an open result set (1..2147483)."
+            + " The limit restarts at each read. After it the driver closes the socket and the close throws 08006."),
         new Prop("ApplicationName", null, null, "Alias of session.client_application_name."));
 
     /** Lower-case name or alias to the canonical name. */
@@ -454,6 +460,7 @@ public class SmartWireDriver implements Driver {
             case "winSsoHelper": p.winSsoHelper = v; break;
             case "winSsoHelperPath": p.winSsoHelperPath = v; break;
             case "loginTimeout": p.loginTimeoutSeconds = intIn(k, v, 0, 2147483); break;
+            case "drainTimeout": p.drainTimeoutSeconds = intIn(k, v, 1, 2147483); break;
             // #381: socketTimeout maps to query_timeout, NOT to a socket read
             // timeout. A read timeout closes the socket mid-query, and that can
             // restart NPS 7.2 (#188). query_timeout cancels and drains instead.
