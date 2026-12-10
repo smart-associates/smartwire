@@ -139,6 +139,28 @@ async def test_fifo_swap_and_link_to_fifo_refused():
     print("ok   FIFO swapped for a file: kept; link to a FIFO: refused")
 
 
+async def test_fifo_without_reader():
+    # #656 review: no reader -> a clear error at once, no hang, in step;
+    # with a reader the data arrives.
+    import threading
+    with tempfile.TemporaryDirectory() as tmp:
+        root = os.path.realpath(tmp)
+        fifo = os.path.join(root, "p")
+        os.mkfifo(fifo)
+        for use_root in (None, root):
+            err, _ = await asyncio.wait_for(
+                _query(_u_frame(fifo, b"ROW\n") + READY, use_root), 10)
+            assert err is not None and "no reader" in err, err
+            got = []
+            t = threading.Thread(target=lambda: got.append(open(fifo, "rb").read()))
+            t.start()
+            await asyncio.sleep(0.2)
+            err, _ = await _query(_u_frame(fifo, b"ROW\n") + READY, use_root)
+            t.join(5)
+            assert err is None and got == [b"ROW\n"], (err, got)
+    print("ok   FIFO: no reader refused at once; reader gets data")
+
+
 def test_connect_option():
     p = inspect.signature(smartwire_async.connect).parameters["unload_overwrite"]
     assert p.default is False
@@ -149,7 +171,8 @@ async def main():
     failed = 0
     for t in (test_unload_existing_refused,
               test_log_existing_kept_and_link_not_followed,
-              test_fifo_swap_and_link_to_fifo_refused):
+              test_fifo_swap_and_link_to_fifo_refused,
+              test_fifo_without_reader):
         try:
             await t()
         except AssertionError as exc:

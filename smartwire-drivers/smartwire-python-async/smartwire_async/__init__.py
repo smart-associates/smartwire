@@ -2375,7 +2375,9 @@ class Connection:
         if write and exclusive:
             flags |= _os.O_EXCL   # #656: FileExistsError for a file that exists
         if write and fifo:
-            flags = _os.O_WRONLY  # #656 review: open a FIFO, never create it
+            # #656 review: open a FIFO, never create it; O_NONBLOCK: no
+            # reader gives ENXIO at once, not a hang.
+            flags = _os.O_WRONLY | getattr(_os, "O_NONBLOCK", 0)
         flags |= nofollow | getattr(_os, "O_CLOEXEC", 0)
         root = _os.path.realpath(self._local_data_dir)
         before = None
@@ -2428,6 +2430,8 @@ class Connection:
             self._ext_refuse(f"external-table path refused: the server asked for "
                              f"{target!r}: {why} (#51/#98)")
             return None
+        if fifo:
+            _os.set_blocking(fd, True)    # the writes block as before
         return _os.fdopen(fd, "ab" if write else "rb")
 
     def _open_log_file(self, asked: str, res: Optional["Result"]):
@@ -2512,14 +2516,22 @@ class Connection:
             # #656 review: the stat above follows links and can race. Open
             # with no create, no truncate and no link follow, and require a
             # FIFO on the handle: a FIFO swapped for a file is not emptied.
-            if getattr(self, "_local_data_dir", None):
-                f = self._open_contained(target, True, fifo=True)
-                return f if f is not None else open(_os.devnull, "ab")
-            fd = _os.open(target, _os.O_WRONLY | getattr(_os, "O_NOFOLLOW", 0)
-                          | getattr(_os, "O_CLOEXEC", 0) | getattr(_os, "O_BINARY", 0))
+            try:
+                if getattr(self, "_local_data_dir", None):
+                    f = self._open_contained(target, True, fifo=True)
+                    return f if f is not None else open(_os.devnull, "ab")
+                fd = _os.open(target, _os.O_WRONLY | getattr(_os, "O_NONBLOCK", 0)
+                              | getattr(_os, "O_NOFOLLOW", 0)
+                              | getattr(_os, "O_CLOEXEC", 0) | getattr(_os, "O_BINARY", 0))
+            except OSError as exc:
+                if exc.errno == 6:  # ENXIO: no reader; O_NONBLOCK avoids the hang
+                    raise OSError(6, "the FIFO has no reader; start the reader"
+                                     " before the unload", target)
+                raise
             if not _stat.S_ISFIFO(_os.fstat(fd).st_mode):
                 _os.close(fd)
                 raise FileExistsError(17, "not a FIFO", target)  # EEXIST
+            _os.set_blocking(fd, True)
             return _os.fdopen(fd, "ab")
         if not getattr(self, "_local_data_dir", None):
             if exclusive:
