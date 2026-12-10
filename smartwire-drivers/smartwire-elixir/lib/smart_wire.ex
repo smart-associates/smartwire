@@ -859,7 +859,8 @@ defmodule SmartWire do
   defp drain_ms, do: Application.get_env(:smart_wire, :cancel_drain_ms, 10_000)
 
   defp begin_statement(%{state: st}) do
-    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err], do: Process.delete({__MODULE__, k})
+    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err, :unload_created],
+        do: Process.delete({__MODULE__, k})
     Process.put({__MODULE__, :in_query}, true)
     if st, do: :atomics.put(st, 1, :atomics.add_get(st, 3, 1))
   end
@@ -2447,6 +2448,8 @@ defmodule SmartWire do
     co_put(sent: true, sql: sql, kws: :lazy, first_commit: first_keyword_is?(sql, "COMMIT"))
     Process.put({__MODULE__, :busy}, true)
     Process.delete({__MODULE__, :ext_refused})
+    # (#862) the unload files that this statement creates
+    Process.delete({__MODULE__, :unload_created})
     # (#237) the finished statements of this text, newest first, and the
     # first statement error, raised at 'Z'
     Process.put({__MODULE__, :results}, [])
@@ -2454,6 +2457,9 @@ defmodule SmartWire do
     recv_loop(conn, nil, nil, -1, nil)
   rescue
     e0 in Error ->
+      # (#862) Remove the unload files of this failed statement first: the
+      # ROLLBACK below starts a new statement.
+      e0 = %{e0 | message: remove_failed_unloads(e0.message)}
       # (#254) Add the COMMIT outcome first: the ROLLBACK below starts a new
       # record.
       e = %{e0 | message: commit_outcome(e0.message)}
@@ -2962,14 +2968,91 @@ defmodule SmartWire do
     # unload_overwrite. A refusal writes nothing and fails the statement at 'Z'.
     target = checked_ext_path(conn, path)
 
+    Process.delete({__MODULE__, :unload_used})
+
     f =
       if conn.unload_overwrite != true and conn.unload_timestamp == true,
         do: open_unload_stamped(conn, target),
         else: open_ext_write(conn, target, conn.unload_overwrite != true)
 
+    used = Process.delete({__MODULE__, :unload_used}) || target
+
+    # (#862) Without unload_overwrite, a regular file here is one that this
+    # statement created by an exclusive create (a FIFO and the null device
+    # are not regular). Remember its identity, so that a failure removes it.
+    if conn.unload_overwrite != true and used != nil do
+      case handle_info(f) do
+        {:ok, %{type: :regular} = st} ->
+          list = Process.get({__MODULE__, :unload_created}, [])
+          Process.put({__MODULE__, :unload_created}, [{used, f, st} | list])
+
+        _ ->
+          :ok
+      end
+    end
+
     transport_send(conn, <<0, 0, 0, 0>>)
     f
   end
+
+  # (#862) A failed statement removes each unload file that it created.
+  # Before, a failed unload left a 0-byte or partial file, and the #656
+  # no-overwrite rule then refused every retry. The driver removes a file
+  # only when the name still points at that file (lstat: same type, inode and
+  # device, no symlink follow); a swapped name stays. The original error
+  # stays the error; a failed removal is logged as a warning and added to the
+  # error text, never hidden. Returns the error text.
+  defp remove_failed_unloads(message) do
+    created = Process.delete({__MODULE__, :unload_created}) || []
+
+    problems =
+      for {name, f, st} <- Enum.reverse(created), reduce: [] do
+        acc ->
+          File.close(f) # Windows cannot remove an open file; a second close is harmless
+          ext_test_hook(:before_cleanup, name)
+
+          case File.lstat(name) do
+            {:ok, %{type: :regular} = now} ->
+              if same_file?(st, now) do
+                rm = Process.get({__MODULE__, :ext_test_rm}, &File.rm/1)
+
+                case rm.(name) do
+                  :ok ->
+                    Logger.warning("smartwire: unload failed: the driver removed the incomplete file #{inspect(name)} (#862)")
+                    acc
+
+                  {:error, :enoent} ->
+                    acc
+
+                  {:error, why} ->
+                    note = "the driver could not remove the incomplete unload file #{inspect(name)}: " <>
+                             "#{:file.format_error(why)} (#862)"
+                    Logger.warning("smartwire: " <> note)
+                    [note | acc]
+                end
+              else
+                swapped_warning(name)
+                acc
+              end
+
+            {:ok, _} ->
+              swapped_warning(name)
+              acc
+
+            _ ->
+              acc
+          end
+      end
+
+    case problems do
+      [] -> message
+      _ -> message <> "; " <> Enum.join(Enum.reverse(problems), "; ")
+    end
+  end
+
+  defp swapped_warning(name),
+    do: Logger.warning("smartwire: unload failed: the name #{inspect(name)} now points at another file; " <>
+                         "the driver does not remove it (#862)")
 
   defp ext_unload_data(conn, f) do
     read_n(conn, 4) # leading pad, per reference implementation
@@ -3183,6 +3266,8 @@ defmodule SmartWire do
         ts = :io_lib.format("~4..0B~2..0B~2..0B-~2..0B~2..0B~2..0B", [y, mo, d, h, mi, sec])
         stamped = "#{target}.#{ts}"
         {f, used} = open_ext_log(conn, stamped, 1)
+        # (#862) the name that this statement created
+        if used != nil, do: Process.put({__MODULE__, :unload_used}, used)
 
         if used != nil,
           do: Logger.warning("smartwire: the unload file #{inspect(target)} exists; " <>
