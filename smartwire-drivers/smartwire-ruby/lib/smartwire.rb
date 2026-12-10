@@ -24,6 +24,7 @@ require 'digest'
 require 'base64'
 require 'openssl'
 require 'fiber' # (#816) Fiber.current on Ruby before 3.1
+require 'fcntl' # (#656) clear O_NONBLOCK after a FIFO open
 require_relative 'smartwire/kerberos'
 
 module SmartWire
@@ -2697,6 +2698,20 @@ module SmartWire
     # existence check and the create one atomic step, so no partial file
     # appears and an existing file keeps its data. A FIFO holds no data to
     # lose and stays allowed. replace = true restores the #466 truncate.
+    # (#656) A FIFO with no reader would block the open for ever. Every write
+    # open carries NONBLOCK: ENXIO then means "no reader", and the unload is
+    # refused (the statement drains to 'Z'). NONBLOCK is cleared after the
+    # open, so the writes block as normal.
+    def ext_no_reader(path)
+      ExtPathRefused.new("external-table write refused: the FIFO #{path.inspect} has no reader, " \
+                         'so the unload cannot start. Start the reader first (#656)')
+    end
+
+    def ext_clear_nonblock(f)
+      f.fcntl(Fcntl::F_SETFL, f.fcntl(Fcntl::F_GETFL) & ~File::NONBLOCK)
+      f
+    end
+
     def ext_open_new(path, replace, _extra)
       # (#656, coordinator decision) Never follow a symlink, also with
       # unload_overwrite on: a replace may only hit a regular file. The file
@@ -2707,7 +2722,10 @@ module SmartWire
                               'the driver never writes through a link, also with unload_overwrite (#656)'
       end
       f = begin
-        File.open(path, File::WRONLY | File::CREAT | nofollow | (replace ? 0 : File::EXCL), 0o666)
+        ext_clear_nonblock(File.open(path, File::WRONLY | File::CREAT | File::NONBLOCK | nofollow |
+                                         (replace ? 0 : File::EXCL), 0o666))
+      rescue Errno::ENXIO
+        raise ext_no_reader(path)
       rescue Errno::ELOOP
         raise ExtPathRefused, "external-table write refused: #{path.inspect} is a symbolic link; " \
                               'the driver never writes through a link, also with unload_overwrite (#656)'
@@ -2720,7 +2738,11 @@ module SmartWire
         raise ext_exists_refusal(path) unless st&.pipe?
 
         # The name can change after the lstat: the OPENED file must be a FIFO.
-        fifo = File.open(path, File::WRONLY | nofollow)
+        fifo = begin
+          ext_clear_nonblock(File.open(path, File::WRONLY | File::NONBLOCK | nofollow))
+        rescue Errno::ENXIO
+          raise ext_no_reader(path)
+        end
         unless fifo.stat.pipe?
           fifo.close
           raise ext_exists_refusal(path)
@@ -2769,7 +2791,7 @@ module SmartWire
       end
       # (#656) O_EXCL unless the caller allows a replace; O_EXCL also refuses
       # a symlink in the final component.
-      flags = write ? (File::WRONLY | File::CREAT | (replace ? 0 : File::EXCL)) : File::RDONLY
+      flags = write ? (File::WRONLY | File::CREAT | File::NONBLOCK | (replace ? 0 : File::EXCL)) : File::RDONLY
       f = begin
         walked = begin
           ext_walk_open(path, flags | nofollow)
@@ -2781,7 +2803,7 @@ module SmartWire
           end
           raise ext_exists_refusal(path) unless st&.pipe?
 
-          flags = File::WRONLY # a FIFO that exists: open it, the checks below still run
+          flags = File::WRONLY | File::NONBLOCK # a FIFO that exists: open it, the checks below still run
           w = ext_walk_open(path, flags | nofollow)
           # The name can change after the lstat: the OPENED file must be a FIFO.
           if w && !w.stat.pipe?
@@ -2809,17 +2831,20 @@ module SmartWire
           end
           raise ext_exists_refusal(path) unless st&.pipe?
 
-          fifo = File.open(path, File::WRONLY | nofollow, 0o666)
+          fifo = File.open(path, File::WRONLY | File::NONBLOCK | nofollow, 0o666)
           unless fifo.stat.pipe?
             fifo.close
             raise ext_exists_refusal(path)
           end
           fifo
         end
+      rescue Errno::ENXIO
+        raise ext_no_reader(path)
       rescue Errno::ELOOP, Errno::ENOTDIR
         raise ExtPathRefused, "external-table path refused: #{path.inspect} is a symbolic link " \
                               'and local_data_dir forbids following links'
       end
+      ext_clear_nonblock(f) if write
       begin
         st = f.stat
         if nofollow.zero?

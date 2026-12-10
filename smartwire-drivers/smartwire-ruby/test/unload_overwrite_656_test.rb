@@ -116,5 +116,19 @@ Dir.mktmpdir('sw656_') do |dir|
   end
 end
 
+# A FIFO with no reader: refused at once, never a hang.
+Dir.mktmpdir('sw656f_') do |dir|
+  [dir, nil].each do |root|
+    [false, true].each do |ow|
+      fifo = File.join(dir, "noreader#{root ? 1 : 0}#{ow ? 1 : 0}")
+      File.mkfifo(fifo)
+      e = Timeout.timeout(8) { unload(root, fifo, "ROW\n", ow) }
+      check(e && e.message.include?('no reader'),
+            "FIFO with no reader refused (root=#{!root.nil?}, overwrite=#{ow}) (#{e&.message})")
+      File.delete(fifo)
+    end
+  end
+end
+
 exit 1 if $failures.positive?
 puts 'unload_overwrite_656_test: all passed'
