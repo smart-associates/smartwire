@@ -938,8 +938,20 @@ public final class WireConnection {
                 "server sent AUTH_OK without a Kerberos exchange although Kerberos was "
                 +"requested; the server is not authenticated, refusing to continue");
         }
-        else if(code==AUTH_REQ_KRB5){ doKrb5Auth(); }
-        else if(code==AUTH_REQ_GSS){ doGssApiAuth(); }
+        else if(code==AUTH_REQ_KRB5 || code==AUTH_REQ_GSS){
+            // #786: NPS sends this code also when the user name does not
+            // exist. A caller who did not ask for Kerberos must not read a
+            // bare "no ticket" error for a mistyped name.
+            try { if(code==AUTH_REQ_KRB5) doKrb5Auth(); else doGssApiAuth(); }
+            catch(LoginRejectedException e){ throw e; }
+            catch(IOException e){
+                if(kerberosRequested()) throw e;
+                throw new IOException("the server asks for Kerberos login for user '"+user+"'"
+                    +" (authentication code "+code+"). NPS sends this code also when the user name"
+                    +" does not exist: check the user name, or connect with kerberos=true to use"
+                    +" Kerberos. The Kerberos step failed: "+e.getMessage(), e);
+            }
+        }
         else if((code==AUTH_REQ_PASSWORD || code==AUTH_REQ_MD5 || code==AUTH_REQ_SHA256) && pw==null)
             // #119: the server asked for a password and the connection has none.
             throw new IOException("the server requires a password for user "+user
