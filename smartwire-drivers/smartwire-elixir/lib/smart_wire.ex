@@ -91,7 +91,7 @@ defmodule SmartWire do
   end
 
   defstruct [:transport, :sock, :host, :database, :user, :local_data_dir,
-             :unload_overwrite, :port, :peer, :backend, :state, timeout: 30_000,
+             :unload_overwrite, :unload_timestamp, :port, :peer, :backend, :state, timeout: 30_000,
              drain_timeout: 60_000]
 
   # ---- HSV2 handshake opcodes / auth codes / the master key ----------------
@@ -144,7 +144,7 @@ defmodule SmartWire do
   # an option of another driver: it was ignored, so `ssl_verfy: "full"` or
   # `securitylevl: 3` connected with no certificate check and no error.
   @connect_keys [:host, :port, :database, :user, :password, :security_level,
-                 :require_forward_secrecy, :local_data_dir, :unload_overwrite, :timeout,
+                 :require_forward_secrecy, :local_data_dir, :unload_overwrite, :unload_timestamp, :timeout,
                  :drain_timeout, :tcp_keepalive, :tcp_keepalive_idle, :tcp_keepalive_interval,
                  :tcp_keepalive_count,
                  :ssl_verify, :ssl_root_cert]
@@ -176,7 +176,8 @@ defmodule SmartWire do
   `:security_level` (0 prefer unsecured [default], 1 only unsecured,
   2 prefer TLS, 3 only TLS; any other value returns `{:error, message}` before
   any network I/O, #238), `:local_data_dir` (default none),
-  `:unload_overwrite` (default false: an unload refuses an existing file, #656), `:timeout`
+  `:unload_overwrite` (default false: an unload refuses an existing file, #656),
+  `:unload_timestamp` (default false: a taken unload name goes to NAME.YYYYMMDD-HHMMSS), `:timeout`
   (milliseconds a read may wait, default 30_000),
   `:require_forward_secrecy` (default false), `:ssl_verify` and
   `:ssl_root_cert`. An unknown key returns `{:error, message}` before any network
@@ -233,10 +234,12 @@ defmodule SmartWire do
   # (#656) Only a boolean is accepted. A string such as "true" read as false
   # in silence, so the caller believed the replace was on.
   defp unload_overwrite_error(opts) do
-    case Keyword.get(opts, :unload_overwrite, false) do
-      v when is_boolean(v) -> :ok
-      v -> {:error, "unload_overwrite must be true or false, got #{inspect(v)}; nothing was sent"}
-    end
+    Enum.find_value([:unload_overwrite, :unload_timestamp], :ok, fn k ->
+      case Keyword.get(opts, k, false) do
+        v when is_boolean(v) -> nil
+        v -> {:error, "#{k} must be true or false, got #{inspect(v)}; nothing was sent"}
+      end
+    end)
   end
 
   defp connect_checked(opts) do
@@ -308,6 +311,8 @@ defmodule SmartWire do
                          local_data_dir: Keyword.get(opts, :local_data_dir),
                          # (#656) only an explicit true replaces an existing unload file
                          unload_overwrite: Keyword.get(opts, :unload_overwrite) == true,
+                         # (#656) a taken unload name gets a time stamp; off by default
+                         unload_timestamp: Keyword.get(opts, :unload_timestamp) == true,
                          port: port, timeout: Keyword.get(opts, :timeout, 30_000),
                          # (#816, owner 2026-12-09) the no-data limit of the drain
                          # after an early end of a stream, in ms
@@ -2955,7 +2960,13 @@ defmodule SmartWire do
     # (#656, owner decision) The server names the file, so an unload creates a
     # NEW file and refuses an existing one, unless the caller set
     # unload_overwrite. A refusal writes nothing and fails the statement at 'Z'.
-    f = open_ext_write(conn, checked_ext_path(conn, path), conn.unload_overwrite != true)
+    target = checked_ext_path(conn, path)
+
+    f =
+      if conn.unload_overwrite != true and conn.unload_timestamp == true,
+        do: open_unload_stamped(conn, target),
+        else: open_ext_write(conn, target, conn.unload_overwrite != true)
+
     transport_send(conn, <<0, 0, 0, 0>>)
     f
   end
@@ -3149,6 +3160,44 @@ defmodule SmartWire do
 
     receive_log_blocks(conn, f)
     File.close(f)
+  end
+
+  # (#656, owner decision) unload_timestamp: when the unload name is taken,
+  # write to NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, ... Each name
+  # opens exclusive with no symlink follow, and a warning names the file. An
+  # existing FIFO at NAME is still written as is.
+  defp open_unload_stamped(conn, nil), do: open_ext_write(conn, nil, true)
+
+  defp open_unload_stamped(conn, target) do
+    first =
+      if below_subdir?(conn, target),
+        do: {:refused, "external-table path refused: #{inspect(target)} is below a subdirectory of local_data_dir (#122)"},
+        else: open_ext_new(conn, target)
+
+    case first do
+      {:ok, f} ->
+        f
+
+      {:exists, _} ->
+        {{y, mo, d}, {h, mi, sec}} = :calendar.local_time()
+        ts = :io_lib.format("~4..0B~2..0B~2..0B-~2..0B~2..0B~2..0B", [y, mo, d, h, mi, sec])
+        stamped = "#{target}.#{ts}"
+        {f, used} = open_ext_log(conn, stamped, 1)
+
+        if used != nil,
+          do: Logger.warning("smartwire: the unload file #{inspect(target)} exists; " <>
+                               "the data was written to #{inspect(used)}")
+
+        f
+
+      {:refused, reason} ->
+        ext_refuse(reason)
+        elem(File.open(null_device(), [:append, :binary]), 1)
+
+      {:error, reason} ->
+        ext_refuse("cannot open #{target}: #{:file.format_error(reason)}")
+        elem(File.open(null_device(), [:append, :binary]), 1)
+    end
   end
 
   # (#656) The first free name of NAME, NAME.2, NAME.3, ... Returns {io, name}.

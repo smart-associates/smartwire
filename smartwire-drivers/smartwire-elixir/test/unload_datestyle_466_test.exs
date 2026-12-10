@@ -111,6 +111,27 @@ for opts <- [[local_data_dir: root], []], ow <- [false, true] do
 end
 IO.puts("ok #656 a FIFO with no reader fails within 5 s; with a reader it works")
 
+# ---- #656 (owner decision): unload_timestamp writes a taken name to a stamp
+for opts <- [[local_data_dir: root], []] do
+  t = root <> "/ts656.txt"
+  for x <- Path.wildcard(t <> "*"), do: File.rm!(x)
+  File.write!(t, "OLD")
+  for k <- 1..2 do
+    log = ExUnit.CaptureLog.capture_log(fn ->
+      {res, _} = run.([unload_timestamp: true] ++ opts, "SELECT 1", unload_script.(t))
+      check.(match?({:ok, _}, res), "#656 stamp (#{inspect(opts)}): #{inspect(res)}")
+    end)
+    names = Path.wildcard(t <> ".*") |> Enum.map(&Path.basename/1)
+    check.(length(names) == k and Enum.all?(names, &Regex.match?(~r/^ts656\.txt\.\d{8}-\d{6}(\.2)?$/, &1)),
+           "#656 stamp names: #{inspect(names)}")
+    check.(Enum.any?(names, &String.contains?(log, &1)), "#656 the warning names the file: #{inspect(log)}")
+  end
+  check.(File.read!(t) == "OLD", "#656 stamp changed the old file")
+  {res, _} = run.([unload_timestamp: true, unload_overwrite: true] ++ opts, "SELECT 1", unload_script.(t))
+  check.(match?({:ok, _}, res) and File.read!(t) == "ROW\n", "#656 overwrite must win: #{inspect(res)}")
+end
+IO.puts("ok #656 unload_timestamp writes a taken name to NAME.YYYYMMDD-HHMMSS")
+
 # ---- #656: by default an existing file is refused and keeps its content ----
 for opts <- [[local_data_dir: root], []] do
   keep = root <> "/keep656.txt"
