@@ -15,7 +15,7 @@ from typing import Dict, List, Optional
 import yaml
 
 FORMATS = ("rpm", "deb", "pkg", "msi")
-DRIVERS = ("libnz", "php", "jdbc", "dotnet", "rust")
+DRIVERS = ("libnz", "php", "jdbc", "dotnet")
 
 _REQUIRED_DRIVER_KEYS = ("version", "summary", "package")
 _ALLOWED_DRIVER_KEYS = (

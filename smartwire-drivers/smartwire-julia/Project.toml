@@ -1,7 +1,7 @@
 name = "SmartWire"
 uuid = "b1f9a1e0-6c2a-4e6e-9b3a-8f2f6f0e7a01"
 authors = ["Smart Associates Limited <info@smart-associates.biz>"]
-version = "0.2.8"
+version = "0.2.9"
 
 [deps]
 Base64 = "2a0f44e3-6c83-55bd-87e4-b1978d98bd5f"

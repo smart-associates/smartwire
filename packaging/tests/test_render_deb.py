@@ -24,7 +24,7 @@ def test_deb_postinst_ships_kerberos_for_every_driver():
     from build import _deb_postinst_script, deb_setup_dir
 
     for ship_dbeaver in (True, False):
-        d = deb_setup_dir("smartwire-jdbc" if ship_dbeaver else "smartwire-rust")
+        d = deb_setup_dir("smartwire-jdbc" if ship_dbeaver else "smartwire-dotnet")
         script = _deb_postinst_script(ship_dbeaver, d)
         assert script.startswith("#!/bin/sh")
         assert d + "/setup-kerberos.sh" in script and "--configure" in script
@@ -47,10 +47,6 @@ def test_tls_on_declares_libssl_dependency(drivers):
     # Debian's OpenSSL runtime package is libssl3, not openssl-libs.
     control = render(drivers["libnz"], "deb")
     assert "libssl3" in control
-
-
-def test_tls_off_does_not_declare_libssl(drivers):
-    assert "libssl3" not in render(drivers["rust"], "deb")
 
 
 def test_php_depends_on_libnz_with_debian_syntax(drivers):

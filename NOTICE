@@ -79,7 +79,7 @@ their upstream terms.
 - Distributed here as smartwire-drivers/smartwire-go/driver-src/ — that
   directory IS the distributed source (modified, per the change log in
   README-SMART.md), and it carries upstream's LICENSE.md verbatim alongside
-  it. Version 12.0.12+smart.14.
+  it. Version 12.0.12+smart.15.
 - Distributed as: Go module `biz.smartassociates/smartwire-go/v12`, registering
   the database/sql driver name `smartwire`. Upstream's module path
   (`github.com/IBM/nzgo/v12`) and driver name (`nzgo`) are NOT used (see
@@ -139,7 +139,7 @@ enforces the distinction.
 
 Dynamically-linked system libraries (not bundled/redistributed)
 ------------------------------------------------------------------
-- OpenSSL (libssl / libcrypto): smartwire-c and smartwire-rust link
+- OpenSSL (libssl / libcrypto): smartwire-c links
   dynamically against the SYSTEM OpenSSL when built with TLS enabled
   (Linux rpm/deb only). No OpenSSL binary, header, or source is vendored
   or shipped in any package payload — packages declare/require it as a

@@ -3,7 +3,7 @@
 ## 0.2.9 (December 2026)
 
 These changes came after the 0.2.8 release (PR #236). The driver version
-string still says 0.2.8 until the 0.2.9 release changes it.
+string is 0.2.9.
 
 - **Changed: an unload no longer replaces an existing local file (#656).**
   The server names the unload file, so a replace let a server destroy a

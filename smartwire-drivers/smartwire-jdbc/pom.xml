@@ -11,7 +11,7 @@
        Maven Central under the biz.smart-associates group. -->
   <groupId>biz.smart-associates</groupId>
   <artifactId>smartwire-jdbc</artifactId>
-  <version>0.2.8</version>
+  <version>0.2.9</version>
   <packaging>jar</packaging>
 
   <name>SmartWire JDBC Driver (Smart Associates)</name>

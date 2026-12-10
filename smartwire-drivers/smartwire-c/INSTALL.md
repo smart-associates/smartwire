@@ -72,9 +72,11 @@ ldconfig -p | grep smartwire   # Linux only — confirms the dynamic linker sees
 ```
 
 Expected: all three files present with today's (or the release's) date, and
-on Linux, `libsmartwire.so` listed by `ldconfig -p`. If `ldconfig -p` shows
-nothing, run `sudo ldconfig` once (the rpm/deb post-install script normally
-does this for you).
+on Linux, `libsmartwire.so` listed by `ldconfig -p`. The rpm and deb install
+`/etc/ld.so.conf.d/smartwire.conf` (one line, `/usr/local/lib`) and run
+`ldconfig` after install, because RHEL does not search `/usr/local/lib` by
+default. If `ldconfig -p` shows nothing, check that this file exists, then run
+`sudo ldconfig` once.
 
 ## 5. First query
 
@@ -112,7 +114,8 @@ with no `connect failed` or `query failed` line.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `cc: cannot find -lsmartwire` | linker doesn't see `/usr/local/lib` | Add `-L/usr/local/lib` to the compile line, or run `sudo ldconfig` once after install. |
+| `cc: cannot find -lsmartwire` | linker doesn't see `/usr/local/lib` | Add `-L/usr/local/lib` to the compile line. |
+| `error while loading shared libraries: libsmartwire.so` when you run the program | the loader does not search `/usr/local/lib` | Check that `/etc/ld.so.conf.d/smartwire.conf` lists `/usr/local/lib`, then run `sudo ldconfig`. A package older than 0.2.9 does not install this file: create it with that one line. |
 | `connect failed: ...timed out...` | firewall or wrong host/port | `python3 packaging/smartwire-diagnose.py --probe your-appliance-host:5480` confirms basic TCP reachability before debugging further. |
 | `connect failed: ...TLS...` on macOS | TLS is compiled OFF on this platform (no OpenSSL headers at build time) | Tunnel the connection (SSH/stunnel) instead of requesting TLS from the driver, or use `smartwire_connect` with the TLS flag off. |
 | Header not found at compile time | `smartwire.h` not on the include path | Add `-I/usr/local/include`, or confirm step 4's file listing actually found it. |

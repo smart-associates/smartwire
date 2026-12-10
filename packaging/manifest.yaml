@@ -9,7 +9,7 @@
 drivers:
 
   libnz:
-    version: "0.2.8"
+    version: "0.2.9"
     package: "smartwire"
     display_name: "SmartWire C Library"
     summary: "Smart Associates C client library for IBM® Netezza® (NPS)"
@@ -40,10 +40,12 @@ drivers:
         - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.so", dest: "/usr/local/lib/libsmartwire.so", mode: "0755"}
         - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.a", dest: "/usr/local/lib/libsmartwire.a", mode: "0644"}
         - {src: "smartwire-drivers/smartwire-c/include/smartwire.h", dest: "/usr/local/include/smartwire.h", mode: "0644"}
+        - {src: "packaging/templates/ld.so.conf", dest: "/etc/ld.so.conf.d/smartwire.conf", mode: "0644"}
       deb:
         - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.so", dest: "/usr/local/lib/libsmartwire.so", mode: "0755"}
         - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.a", dest: "/usr/local/lib/libsmartwire.a", mode: "0644"}
         - {src: "smartwire-drivers/smartwire-c/include/smartwire.h", dest: "/usr/local/include/smartwire.h", mode: "0644"}
+        - {src: "packaging/templates/ld.so.conf", dest: "/etc/ld.so.conf.d/smartwire.conf", mode: "0644"}
       pkg:
         - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.dylib", dest: "/usr/local/lib/libsmartwire.dylib", mode: "0755"}
         - {src: "smartwire-drivers/smartwire-c/build/libsmartwire.a", dest: "/usr/local/lib/libsmartwire.a", mode: "0644"}
@@ -52,7 +54,7 @@ drivers:
       # produce .dylib), not on this Linux build host — not a defect.
 
   php:
-    version: "0.2.8"
+    version: "0.2.9"
     package: "smartwire-php"
     display_name: "SmartWire for PHP"
     summary: "Smart Associates PHP FFI driver for IBM® Netezza® (requires libnz)"
@@ -84,7 +86,7 @@ drivers:
         - {src: "smartwire-drivers/smartwire-php/src/SmartWire.php", dest: "/usr/local/lib/smartwire/SmartWire.php", mode: "0644"}
 
   jdbc:
-    version: "0.2.8"
+    version: "0.2.9"
     package: "smartwire-jdbc"
     display_name: "SmartWire JDBC Driver"
     summary: "Smart Associates pure-Java Type-4 JDBC driver for IBM® Netezza®"
@@ -124,7 +126,7 @@ drivers:
       - {name: "CLASSPATH", value: "$INSTALLDIR\\java\\smartwirejdbc.jar", action: "set", part: "last"}
       - {name: "SMARTWIRE_HOME", value: "$INSTALLDIR", action: "set", part: "all"}
   dotnet:
-    version: "0.2.8"
+    version: "0.2.9"
     package: "smartwire-dotnet"
     display_name: "SmartWire for .NET"
     summary: "Smart Associates ADO.NET provider for IBM® Netezza®"
@@ -146,40 +148,4 @@ drivers:
         - {src: "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll", dest: "C:/Program Files/Smart Associates/SmartWire/lib/SmartAssociates.SmartWire.dll", mode: "0644"}
 
     windows_env:
-      - {name: "SMARTWIRE_HOME", value: "$INSTALLDIR", action: "set", part: "all"}
-  rust:
-    version: "0.2.8"
-    package: "smartwire-rust"
-    display_name: "SmartWire Rust Library"
-    summary: "Smart Associates Rust driver for IBM® Netezza® (FFI shared library)"
-    license: MIT
-    tls: {rpm: false, deb: false, pkg: false, msi: false}
-    build:
-      rpm: "cargo build --release --manifest-path smartwire-drivers/smartwire-rust/Cargo.toml"
-      deb: "cargo build --release --manifest-path smartwire-drivers/smartwire-rust/Cargo.toml"
-      pkg: "cargo build --release --manifest-path smartwire-drivers/smartwire-rust/Cargo.toml"
-      # Correction (2026-07-28): the msi payload (smartwire_rs.dll) only
-      # exists under the Windows-GNU cross target's own target/ subdir, not
-      # target/release/ (that's the host build). Requires
-      # `rustup target add x86_64-pc-windows-gnu` on the build host.
-      msi: "cargo build --release --target x86_64-pc-windows-gnu --manifest-path smartwire-drivers/smartwire-rust/Cargo.toml"
-    payloads:
-      # Artifact name is libsmartwire_rs.* (Cargo.toml [lib] name), NOT
-      # libsmartwire.* — that filename is already claimed by the C driver in
-      # /usr/local/lib, and cargo would otherwise emit an identical name for
-      # a crate literally named "smartwire".
-      rpm:
-        - {src: "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.so", dest: "/usr/local/lib/libsmartwire_rs.so", mode: "0755"}
-      deb:
-        - {src: "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.so", dest: "/usr/local/lib/libsmartwire_rs.so", mode: "0755"}
-      # pkg builds on the macOS CI leg (needs the Apple toolchain/SDK to
-      # produce .dylib), not on this Linux build host — not a defect.
-      pkg:
-        - {src: "smartwire-drivers/smartwire-rust/target/release/libsmartwire_rs.dylib", dest: "/usr/local/lib/libsmartwire_rs.dylib", mode: "0755"}
-      msi:
-        # Corrected src: the windows-gnu cross-target's own output dir, not
-        # target/release/smartwire_rs.dll (which does not exist on a Linux host).
-        - {src: "smartwire-drivers/smartwire-rust/target/x86_64-pc-windows-gnu/release/smartwire_rs.dll", dest: "C:/Program Files/Smart Associates/SmartWire/bin/smartwire_rs.dll", mode: "0755"}
-    windows_env:
-      - {name: "PATH", value: "$INSTALLDIR\\bin", action: "set", part: "last"}
       - {name: "SMARTWIRE_HOME", value: "$INSTALLDIR", action: "set", part: "all"}
