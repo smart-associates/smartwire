@@ -2188,12 +2188,11 @@ public final class WireConnection {
     // ---- #862: remove the file that a failed unload created ------------------
     /** The unload file that the statement being read created by an exclusive
      *  create: its real path and its identity (the file key; where a file
-     *  system has none, as on Windows, the creation time). It belongs to ONE
+     *  system has none, as on Windows, nothing is removed and a WARNING says so). It belongs to ONE
      *  statement: the CommandComplete tag clears it, so an error of a LATER
      *  statement of the same SQL text never removes it. */
     private java.nio.file.Path unlPath;
     private Object unlKey;
-    private java.nio.file.attribute.FileTime unlCtime;
     private Object unlCreated;
 
     private void unlRecord(java.nio.file.Path p){
@@ -2202,7 +2201,7 @@ public final class WireConnection {
                 p,java.nio.file.attribute.BasicFileAttributes.class,java.nio.file.LinkOption.NOFOLLOW_LINKS);
             if(!a.isRegularFile()) return;
             unlPath=p.toRealPath(java.nio.file.LinkOption.NOFOLLOW_LINKS);
-            unlKey=a.fileKey(); unlCtime=a.creationTime();
+            unlKey=a.fileKey();
             unlCreated=Boolean.TRUE;
         } catch(IOException|RuntimeException e){ unlCreated=null; }
     }
@@ -2223,11 +2222,20 @@ public final class WireConnection {
         unlCreated=null;
         java.nio.file.Path p=unlPath;
         String note=null;
+        if(unlKey==null){
+            // No file key (Windows): the creation time is not an identity (NTFS keeps it for
+            // a re-created file of the same name), so the driver cannot prove that the name
+            // still holds the file that it created. It removes nothing and says so.
+            note="the driver cannot remove the partial unload file '"+p+"' on this platform; remove it before you run the unload again";
+            LOG.warning("smartwire: "+note);
+            if(e.getClass()==IOException.class) return new IOException(e.getMessage()+" ("+note+")", e);
+            return e;
+        }
         try {
             java.nio.file.attribute.BasicFileAttributes a=java.nio.file.Files.readAttributes(
                 p,java.nio.file.attribute.BasicFileAttributes.class,java.nio.file.LinkOption.NOFOLLOW_LINKS);
             boolean same=a.isRegularFile() && !a.isSymbolicLink()
-                && (unlKey!=null ? unlKey.equals(a.fileKey()) : unlCtime!=null && unlCtime.equals(a.creationTime()));
+                && unlKey.equals(a.fileKey());
             if(same) java.nio.file.Files.deleteIfExists(p);
         } catch(java.nio.file.NoSuchFileException gone){
             /* already gone */

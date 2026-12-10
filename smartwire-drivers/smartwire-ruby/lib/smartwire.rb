@@ -942,6 +942,16 @@ module SmartWire
       c = @unl_created
       return nil unless c
 
+      if Gem.win_platform?
+        # Windows: File::Stat gives no usable inode, so the driver cannot prove
+        # that the name still holds the file that it created. It removes nothing.
+        ext_unl_drop
+        note = "the driver cannot remove the partial unload file #{c[:name].inspect} on Windows; " \
+               'remove it before you run the unload again'
+        warn "smartwire: WARNING - #{note}"
+        return note
+      end
+
       begin
         ext_unl_remove(c)
       ensure

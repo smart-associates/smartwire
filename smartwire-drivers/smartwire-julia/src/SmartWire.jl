@@ -3080,7 +3080,13 @@ end
 # is opened from the kernel path of the OPENED file, so a swap of a path
 # component later cannot redirect the removal.
 function unl_record!(c::Connection, io)
-    Sys.iswindows() && return
+    if Sys.iswindows()
+        # Windows: no inode identity and no directory handle, so the driver cannot prove
+        # that the name still holds the file that it created. It removes nothing and
+        # unl_cleanup! says so.
+        isfile(stat(io)) && (c.unl_created = (Cint(-1), basename(string(io.name)), 0, 0, ""))
+        return
+    end
     try
         st = stat(io)
         isfile(st) || return
@@ -3119,6 +3125,12 @@ function unl_cleanup!(c::Connection)
     u = c.unl_created
     u === nothing && return nothing
     dfd, name, dev, ino, dirp = u
+    if Sys.iswindows()
+        unl_drop!(c)
+        note = "the driver cannot remove the partial unload file \"$name\" on Windows; remove it before you run the unload again"
+        @warn "smartwire: $note"
+        return note
+    end
     note = nothing
     path = Sys.islinux() ? "/proc/self/fd/$dfd/$name" : joinpath(dirp, name)   # no /proc: by name
     try
