@@ -94,6 +94,16 @@ const EXTAB_SOCK_DONE: i32 = 3;
 /// no error text (#51); the local reason stays in the local error.
 const EXTAB_ERROR_FRAME: [u8; 12] = [0, 0, 0, 2, 0, 2, b'E', b'R', 0, 2, b'O', b'R'];
 
+/// (#862) A file that an unload created: the directory that holds it (opened
+/// from the kernel path of the opened file, so a path swapped later cannot
+/// redirect the removal), its name there, and device and inode of the file.
+struct UnlCreated {
+    dir: std::fs::File,
+    name: String,
+    dev: u64,
+    ino: u64,
+}
+
 /// Driver error: the message and, when known, the SQLSTATE.
 ///
 /// (#817) The message is the text as before: the server text unchanged, or
@@ -624,9 +634,11 @@ pub struct Connection {
     unload_overwrite: bool,
     /// (#656) ConnectOpts::unload_timestamp.
     unload_timestamp: bool,
-    /// (#862) The unload file that this statement created by an exclusive
-    /// create: path, device and inode. Removed when the statement fails.
-    unl_created: Option<(String, u64, u64)>,
+    /// (#862) The unload file that the statement being read created by an
+    /// exclusive create. It belongs to ONE statement: the CommandComplete tag
+    /// of that statement clears it, so an error of a later statement of the
+    /// same SQL text never removes it. Removed when that statement fails.
+    unl_created: Option<UnlCreated>,
     /// A containment refusal recorded mid-statement, surfaced at 'Z'.
     ///
     /// It cannot be returned where it happens: the external-table channel is
@@ -989,11 +1001,16 @@ impl Connection {
     #[cfg(unix)]
     fn record_created(&mut self, f: &std::fs::File, path: &str) {
         use std::os::unix::fs::MetadataExt;
-        if let Ok(m) = f.metadata() {
-            if m.file_type().is_file() {
-                self.unl_created = Some((path.to_string(), m.dev(), m.ino()));
-            }
-        }
+        use std::os::unix::io::AsRawFd;
+        let Ok(m) = f.metadata() else { return; };
+        if !m.file_type().is_file() { return; }
+        // The kernel path of the OPENED file (Linux), else the name as given.
+        let real = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd()))
+            .unwrap_or_else(|_| std::path::PathBuf::from(path));
+        let (Some(parent), Some(name)) = (real.parent(), real.file_name()) else { return; };
+        let Ok(dir) = std::fs::File::open(parent) else { return; };
+        self.unl_created = Some(UnlCreated {
+            dir, name: name.to_string_lossy().into_owned(), dev: m.dev(), ino: m.ino() });
     }
     #[cfg(not(unix))]
     fn record_created(&mut self, _f: &std::fs::File, _path: &str) {}
@@ -1005,9 +1022,9 @@ impl Connection {
     /// inode, no link followed). The original error stays the error; a
     /// failed removal is a WARNING and a note at the end of the text.
     fn unload_cleanup(&mut self, result: Result<()>) -> Result<()> {
-        let Some((path, dev, ino)) = self.unl_created.take() else { return result; };
+        let Some(created) = self.unl_created.take() else { return result; };
         let Err(e) = result else { return Ok(()); };
-        let note = Self::remove_if_same(&path, dev, ino);
+        let note = Self::remove_if_same(&created);
         match note {
             None => Err(e),
             Some(n) => {
@@ -1018,8 +1035,18 @@ impl Connection {
     }
 
     #[cfg(unix)]
-    fn remove_if_same(path: &str, dev: u64, ino: u64) -> Option<String> {
+    fn remove_if_same(c: &UnlCreated) -> Option<String> {
         use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+        // The name is looked up IN the directory that was opened with the
+        // file (through its descriptor), never through a path that a swap of
+        // a parent directory could redirect. /proc/self/fd/N is the kernel
+        // link to that very directory. Residual limit: between the check and
+        // the unlink another process with write access to that directory can
+        // still swap the name; POSIX has no unlink by inode.
+        let (dev, ino) = (c.dev, c.ino);
+        let path = format!("/proc/self/fd/{}/{}", c.dir.as_raw_fd(), c.name);
+        let path = path.as_str();
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => Some(format!("the driver could not check the partial unload file {path:?}: {e}")),
@@ -1034,7 +1061,7 @@ impl Connection {
         }
     }
     #[cfg(not(unix))]
-    fn remove_if_same(_path: &str, _dev: u64, _ino: u64) -> Option<String> { None }
+    fn remove_if_same(_c: &UnlCreated) -> Option<String> { None }
 
     fn open_log_unique(&self, path: &str) -> std::result::Result<(std::fs::File, String), OpenFail> {
         const MAX_SUFFIX: u32 = 1000;
@@ -2236,6 +2263,7 @@ impl Connection {
 
     /// Send the simple-query message and set up the state of its answer.
     fn send_query(&mut self, sql: &str, stream: bool) -> Result<ReadState> {
+        self.unl_created = None;   // (#862) a new call: no file of an older call
         // ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message.
         let mut msg = Vec::with_capacity(sql.len() + 6);
         msg.push(b'P');
@@ -2390,6 +2418,10 @@ impl Connection {
                     let body = self.read_body()?;
                     let tag = String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string();
                     self.parse_command_tag(&tag);
+                    // (#862) This statement is complete: a file that it
+                    // created is a result, not a partial file. An error of a
+                    // LATER statement of the same text must not remove it.
+                    self.unl_created = None;
                     // The head of THIS tag. last_tx_tag keeps the last
                     // BEGIN/COMMIT/ROLLBACK of the call, so an INSERT after
                     // a COMMIT still shows "COMMIT" there (review of #289).
@@ -3831,6 +3863,61 @@ mod tests {
             c.query_all("insert into x select * from ext").expect("the retry works");
             assert_eq!(std::fs::read(&target).unwrap(), b"a,b\n", "root={with_root}");
         }
+    }
+
+    /// (#862) Two statements in one text: the first unloads fine (its tag
+    /// arrives), the second fails. The file of the first must stay.
+    #[test]
+    fn failed_later_statement_keeps_the_earlier_unload_862() {
+        let t = Tree::new("862d");
+        let target = t.root.join("first.csv");
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        let m = [0u8; 4];
+        server.write_all(b"u").unwrap(); server.write_all(&m).unwrap();
+        unload_input(&mut server, &target.to_string_lossy());
+        server.write_all(b"U").unwrap(); server.write_all(&m).unwrap();
+        server.write_all(&[0u8; 4]).unwrap();
+        server.write_all(&EXTAB_SOCK_DATA.to_be_bytes()).unwrap();
+        server.write_all(&4i32.to_be_bytes()).unwrap(); server.write_all(b"a,b\n").unwrap();
+        server.write_all(&EXTAB_SOCK_DONE.to_be_bytes()).unwrap();
+        let tag = b"INSERT 0 1\0";
+        server.write_all(b"C").unwrap(); server.write_all(&m).unwrap();
+        server.write_all(&(tag.len() as i32).to_be_bytes()).unwrap(); server.write_all(tag).unwrap();
+        let text = b"ERROR: the second statement failed\0";
+        server.write_all(b"E").unwrap(); server.write_all(&m).unwrap();
+        server.write_all(&(text.len() as i32).to_be_bytes()).unwrap(); server.write_all(text).unwrap();
+        server.write_all(b"Z").unwrap(); server.write_all(&m).unwrap();
+        server.write_all(&0i32.to_be_bytes()).unwrap();
+        let e = c.query_all("insert into a select * from e1; select 1/0").err().expect("fails");
+        assert!(e.message().contains("second statement"), "{}", e.message());
+        assert_eq!(std::fs::read(&target).unwrap(), b"a,b\n", "the first statement's file stays");
+    }
+
+    /// (#862) The parent directory is swapped for another one after the open:
+    /// the removal goes to the directory that held the file, never to the
+    /// file of the same name in the new directory.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn cleanup_ignores_a_swapped_parent_directory_862() {
+        let t = Tree::new("862e");
+        let sub = t.root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let target = sub.join("out.csv");
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        unload_input(&mut server, &target.to_string_lossy());
+        let mut f = c.ext_unload_init().unwrap();
+        f.write_all(b"partial").unwrap();
+        drop(f);
+        let moved = t.root.join("sub_moved");
+        std::fs::rename(&sub, &moved).unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(&target, b"someone else").unwrap();
+        let r = c.unload_cleanup(Err(Error::new("unload failed")));
+        assert_eq!(r.err().unwrap().message(), "unload failed");
+        assert_eq!(std::fs::read(&target).unwrap(), b"someone else", "the file in the new directory stays");
+        assert!(!moved.join("out.csv").exists(), "the partial file in the old directory is removed");
     }
 
     #[test]
