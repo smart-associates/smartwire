@@ -1651,7 +1651,10 @@ class Cursor():
             c._autocommit = False
             self._batch_tx = True
         try:
-            self._executemany_sets(operation, sets, rowcounts)
+            if batch_tx:
+                self._executemany_pipelined(operation, sets, rowcounts)
+            else:
+                self._executemany_sets(operation, sets, rowcounts)
             if batch_tx:
                 try:
                     c.commit()
@@ -1687,6 +1690,72 @@ class Cursor():
             c.log.warning("executemany: ROLLBACK of the batch transaction "
                           "failed: %s", rb_exc)
         c._tx_failed = False
+
+    def _executemany_pipelined(self, operation, sets, rowcounts):
+        """#842: run the sets of an autocommit DML batch with a pipeline.
+        Before, the driver waited one round trip per set (1000 rows: 13 s
+        on NPS 11.2). Now it sends up to EXECUTEMANY_WINDOW sets ahead and
+        reads their answers in order through the normal execute path, so
+        each set keeps its own rowcount, error and set number.
+
+        Why a window and not "send all, then read": the server answers
+        while the driver still sends. With no bound, both sides can block
+        on a full socket buffer (a deadlock), and memory grows with the
+        batch. The window bounds the unread answers to a few tens of KB,
+        far below the socket buffers, and the sets in memory to the window.
+
+        Safety: the batch runs in one transaction (#835). After a failure
+        at set k the server ignores the sets sent after it (aborted
+        transaction), the driver drains their answers, and executemany
+        rolls back all sets."""
+        c = self._c
+        src = iter(sets)
+        queue = deque()      # sets sent ahead, not yet read
+        refused = []         # a set that the driver did not send
+        done = False
+        low = max(1, EXECUTEMANY_WINDOW // 2)
+
+        def refill():
+            nonlocal done
+            if done or refused or len(queue) > low:
+                return
+            if not queue and (not c.in_transaction or c._tx_failed):
+                # The first set opens the transaction (BEGIN) in the
+                # normal path. Send ahead only inside the open batch
+                # transaction. A queue that is not empty holds only sets
+                # that were sent ahead, so the answers stay in order.
+                items = list(islice(src, 1))
+                if not items:
+                    done = True
+                queue.extend(items)   # not sent: the normal path runs it
+                return
+            want = EXECUTEMANY_WINDOW - len(queue)
+            items = list(islice(src, want))
+            if len(items) < want:
+                done = True
+            sent = c._send_ahead(self, operation, items)
+            for vals in items[:sent]:
+                queue.append(vals)
+            if sent < len(items):
+                # Set number len(rowcounts)+len(queue)+1 is refused on the
+                # client. The normal path raises the refusal for it.
+                refused.append(items[sent])
+                done = True
+
+        try:
+            while True:
+                refill()
+                if queue:
+                    vals = queue.popleft()
+                elif refused:
+                    vals = refused.pop()
+                else:
+                    break
+                self._executemany_sets(operation, (vals,), rowcounts)
+        finally:
+            if c._ahead:
+                c._drain_ahead()
+            c._ahead = None
 
     def _executemany_sets(self, operation, sets, rowcounts):
         for parameters in sets:
@@ -1990,6 +2059,12 @@ _ABORTED_TEXT = ("the transaction is aborted because a statement in it "
 # #835: the statements that executemany() batches in one transaction under
 # autocommit. Other statements (DDL, GROOM, ...) keep one commit each.
 _BATCH_TX_KEYWORDS = frozenset(("INSERT", "UPDATE", "DELETE"))
+
+# #842: the most executemany sets in flight (sent, answer not read). One
+# answer of a DML set is about 30 bytes, an error answer a few hundred, so
+# 128 sets keep the unread answers far below any socket buffer (the same
+# idea as the 64 KB receive bound of the PostgreSQL JDBC driver).
+EXECUTEMANY_WINDOW = 128
 
 
 def _first_keyword(sql):
@@ -3905,6 +3980,84 @@ class Connection():
 
         return query
 
+    # #842: statements that executemany sent ahead, in send order, as
+    # (query, vals, frame). None when no pipeline runs.
+    _ahead = None
+
+    def _query_frame(self, query):
+        """The 'P' frame of one encoded SQL text, with the next command
+        number."""
+        buf = bytearray(b'P\xFF\xFF\xFF\xFF')
+        if self.commandNumber != -1:
+            self.commandNumber += 1
+            buf = bytearray(b'P' + i_pack(self.commandNumber))
+        if self.commandNumber > 100000:
+            self.commandNumber = 1
+        buf.extend(query + NULL_BYTE)
+        return buf
+
+    def _send_ahead(self, cursor, query, items):
+        """#842: render, frame and send the parameter sets in items
+        ahead of their answers, in one write. Returns the number of sets
+        sent. A set that the driver refuses (a client error) stops the
+        send: it and the sets after it are not sent, and the normal path
+        raises the refusal when the loop reaches that set."""
+        out = bytearray()
+        frames = []
+        for vals in items:
+            try:
+                sql = _encode_sql(self.Prepare(cursor, query, vals))
+            except Exception:
+                break
+            frame = self._query_frame(sql)
+            frames.append((query, vals, frame))
+            out += frame
+        if not frames:
+            return 0
+        self._pos_known = False
+        try:
+            self._write(out)
+            self._flush()
+        except BaseException:
+            # A partial write: the stream position is unknown. Close.
+            self.log.warning("executemany: the pipelined send failed; the "
+                             "connection is closed")
+            self._close_quietly()
+            raise
+        self._pos_known = True
+        if self._ahead is None:
+            self._ahead = deque()
+        self._ahead.extend(frames)
+        self.log.debug("executemany: %d statements sent ahead "
+                       "(bound values not logged)", len(frames))
+        return len(frames)
+
+    def _drain_ahead(self):
+        """#842: read and discard the answers of the statements that were
+        sent ahead and not read. The batch transaction rolls them back.
+        A drain that cannot reach 'Z' closes the connection (rule F)."""
+        ahead, self._ahead = self._ahead, None
+        if not ahead:
+            return
+        for _ in range(len(ahead)):
+            if self._sock is None:
+                return
+            try:
+                if self.status == CONN_EXECUTING:
+                    self._read(4)
+                ok = self._drain_to_z()
+            except BaseException as exc:
+                self.log.warning("executemany: drain of a pipelined answer "
+                                 "failed (%r); the connection is closed",
+                                 exc)
+                self._close_quietly()
+                raise
+            if not ok:
+                self.log.warning("executemany: a pipelined answer did not "
+                                 "end; the connection is closed")
+                self._close_quietly()
+                return
+
     def execute(self, cursor, query, vals, stream_rows=0):
         """Run one SQL text on the wire. Every statement of the connection
         goes through here, so the transaction state always follows the
@@ -4429,12 +4582,24 @@ class Connection():
             timeout = getattr(self, "query_timeout", 0)
         _check_query_timeout(timeout, self._timeout_source(cursor))
 
+        # #842: executemany sent this statement ahead (pipelined). Its
+        # frame is on the wire already, so only its answer is read here.
+        present = None
+        ahead = self._ahead
+        if ahead:
+            if ahead[0][0] is query and ahead[0][1] is vals:
+                present = ahead.popleft()
+            else:
+                # A different statement would read the answer of a
+                # statement sent ahead. Never let that happen.
+                self._drain_ahead()
         if vals is None:
             vals = ()
             log_params = None
         else:
             log_params = _describe_params(vals)
-            query = self.Prepare(cursor, query, vals)
+            if present is None:
+                query = self.Prepare(cursor, query, vals)
         lock = getattr(self, "_cancel_lock", None)
         if timeout and lock is not None:
             # s.9.6.1: never leave a timeout unenforced in silence.
@@ -4445,23 +4610,19 @@ class Connection():
         # such as '\udcff' from os.fsdecode) left the stream 4 bytes out of
         # step, and the next execute() waited for ever. Nothing is sent or
         # read when the text cannot be encoded.
-        if isinstance(query, str):
+        if present is None and isinstance(query, str):
             query = _encode_sql(query)
 
         if self.status == CONN_EXECUTING:
             self._read(4)
-            self._check_idle_stream()
+            # #842: with statements sent ahead, the next answer waits on
+            # the socket by design; the #739 check applies only when no
+            # answer of a pipelined statement is due.
+            if present is None:
+                self._check_idle_stream()
 
-        buf = bytearray(b'P\xFF\xFF\xFF\xFF')
-
-        if self.commandNumber != -1:
-            self.commandNumber += 1
-            buf = bytearray(b'P' + i_pack(self.commandNumber))
-
-        if self.commandNumber > 100000:
-            self.commandNumber = 1
-
-        buf.extend(query + NULL_BYTE)
+        if present is None:
+            buf = self._query_frame(query)
         # The command tags of this SQL text (#146, #154).
         self._last_tx_tag = None
         self._tags_after_tx = 0
@@ -4471,11 +4632,15 @@ class Connection():
         self._commit_ignored_pending = None
         self._sent = True
         self._at_z = False
-        # A partial write leaves the server waiting for the rest: unknown.
-        self._pos_known = False
-        self._write(buf)
-        self._flush()
-        self._pos_known = True
+        if present is not None:
+            buf = present[2]
+        else:
+            # A partial write leaves the server waiting for the rest:
+            # unknown.
+            self._pos_known = False
+            self._write(buf)
+            self._flush()
+            self._pos_known = True
 
         if log_params is None:
             self.log.debug("Buffer sent to nps:%s", buf)

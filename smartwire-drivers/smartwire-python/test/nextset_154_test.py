@@ -56,6 +56,14 @@ class FakeNps:
         buf = bytes(buf)
         if buf == core.TERMINATE_MSG:
             return
+        # #842: a pipelined executemany writes many 'P' frames at once
+        # (P, 4 bytes, SQL, NUL). A server reads them one by one.
+        while buf:
+            end = buf.index(b"\x00", 5) + 1
+            self._write_one(buf[:end])
+            buf = buf[end:]
+
+    def _write_one(self, buf):
         assert buf[:1] == b"P", buf
         sql = buf[5:].rstrip(b"\x00").decode()
         self.sent.append(sql)
