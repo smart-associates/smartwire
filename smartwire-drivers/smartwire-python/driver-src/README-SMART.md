@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.62`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.63`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.62-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.63-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.63 (December 2026) — an unload does not replace a file that exists (#656)
+
+- #656: **Behaviour change.** An unload truncated the client file that the server named, also a file that existed. Without `local_data_dir` the server can name any file of the client user. Now the driver creates the file with `O_CREAT|O_EXCL`: a file or a link that exists stays as it was, and `execute()` raises `ClientFileError` after the server answer. The error names the path and the option. `connect(unload_overwrite=True)` replaces the file, but never follows a link. `connect(unload_timestamp=True)` writes to `NAME.YYYYMMDD-HHMMSS` (local time), then `.2`, `.3`, ..., with a WARNING and a cursor notice; overwrite wins. A FIFO is always written. A load log, bad-row or statistics file opens exclusively and never follows a link. When the name exists, the driver writes the new file to a fresh name (`T.nzlog.2`, `T.nzlog.3`, ...), and the WARNING and the cursor notice name it. The old file is never appended to or replaced.
 
 ## smart.62 (December 2026) — the default port is 5480 (#750)
 

@@ -2177,6 +2177,80 @@ def _add_notice(cursor, notice):
         total -= len(notices.pop(0))
 
 
+_LOG_NAME_TRIES = 1000
+
+
+def _open_overwrite_fd(target):
+    """#656 review: the open of unload_overwrite=True without
+    local_data_dir. O_WRONLY|O_CREAT|O_NONBLOCK|O_NOFOLLOW, no O_TRUNC; the
+    decision is on the fstat of the handle: a regular file is truncated, a
+    FIFO is written, any other type (a device) is refused. O_NONBLOCK makes
+    a FIFO with no reader fail at once (ENXIO); it is cleared after."""
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_CLOEXEC", 0)
+                     | getattr(os, "O_BINARY", 0), 0o666)
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            raise OSError(errno.ENXIO, "the FIFO has no reader; start the "
+                          "reader before the unload", target)
+        raise
+    try:
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISREG(mode):
+            os.ftruncate(fd, 0)
+        elif not stat.S_ISFIFO(mode):
+            raise OSError(errno.EINVAL, "it is neither a regular file nor "
+                          "a FIFO; the driver does not write to it", target)
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_fifo_fd(target):
+    """#656 review: open an existing FIFO for write with no create, no
+    truncate, no link follow and O_NONBLOCK. A FIFO with no reader raises
+    an OSError (ENXIO) with a clear text instead of a hang."""
+    try:
+        return os.open(target, os.O_WRONLY | getattr(os, "O_NONBLOCK", 0)
+                       | getattr(os, "O_NOFOLLOW", 0)
+                       | getattr(os, "O_CLOEXEC", 0)
+                       | getattr(os, "O_BINARY", 0))
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            raise OSError(errno.ENXIO, "the FIFO has no reader; start the "
+                          "reader before the unload", target)
+        raise
+
+
+def _open_unique(path, opener):
+    """#656 (owner decision): open a server-named log, bad-row or
+    statistics file exclusively. When the name exists (a file, a link or a
+    directory), try path.2, path.3 and so on. The old file is never
+    appended to, replaced or followed, and no log is lost. Returns
+    (file object or None, name used). Raises the last FileExistsError when
+    every name is taken."""
+    last = None
+    for n in range(1, _LOG_NAME_TRIES + 1):
+        name = path if n == 1 else "%s.%d" % (path, n)
+        try:
+            return opener(name), name
+        except FileExistsError as exc:
+            last = exc
+    raise last
+
+
+def _log_open_flags():
+    # #656: exclusive create, never follow a link at the final component.
+    return (os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0))
+
+
 class _DiscardFile(object):
     """#195: the sink of an unload whose file could not be opened. It reads
     nothing back and keeps no byte; the statement fails after 'Z'."""
@@ -2447,6 +2521,12 @@ class Connection():
     _extab_file_error = None
     # #342: the typed table results; connect(text_values=True) sets it.
     _text_values = False
+    # #656: False (the default) refuses an unload to a file that exists;
+    # connect(unload_overwrite=True) replaces the file.
+    _unload_overwrite = False
+    # #656: True writes an unload whose file exists to a new name with a
+    # time stamp; unload_overwrite=True wins over it.
+    _unload_timestamp = False
     # #292: the local reason of a failed load and the guard of its answer.
     _extab_load_error = None
     _extab_load_path = None
@@ -2525,7 +2605,15 @@ class Connection():
             pgOptions=None, kerberos=False, local_data_dir=None,
             session=None, require_forward_secrecy=False,
             tcp_keepalive_idle=60, tcp_keepalive_interval=15,
-            tcp_keepalive_count=4, text_values=False):
+            tcp_keepalive_count=4, text_values=False,
+            unload_overwrite=False, unload_timestamp=False):
+        # #656: the server names the unload file. Without local_data_dir it
+        # can name any client file, so the driver must not replace an
+        # existing file unless the caller asks for it.
+        self._unload_overwrite = handshake.parse_bool_option(
+            "unload_overwrite", unload_overwrite)
+        self._unload_timestamp = handshake.parse_bool_option(
+            "unload_timestamp", unload_timestamp)
         # #342: text_values=True gives table results as str (DATE, TIME,
         # TIMESTAMP, NUMERIC), the form before smart.29.
         self._text_values = handshake.parse_bool_option("text_values",
@@ -4858,13 +4946,55 @@ class Connection():
                 try:
                     is_fifo = stat.S_ISFIFO(os.stat(fname).st_mode) if os.path.exists(fname) else False
                     if is_fifo:
-                        fh = self._open_ext_write(fname, "wb")
+                        # #656 review: the stat above follows links and
+                        # can race; _open_ext_write opens without create,
+                        # truncate or link follow, and refuses a handle
+                        # that is not a FIFO.
+                        fh = self._open_ext_write(fname, "wb", fifo=True)
                     else:
-                        fh = self._open_ext_write(fname, "wb+")
+                        # #656: create the file with O_EXCL, so that an
+                        # existing file (or a link put in place after the
+                        # check) is never truncated, unless the caller set
+                        # unload_overwrite=True.
+                        excl = (fname != os.devnull
+                                and not self._unload_overwrite)
+                        try:
+                            fh = self._open_ext_write(fname, "wb+",
+                                                      exclusive=excl)
+                        except FileExistsError:
+                            # #656 (owner decision): unload_timestamp=True
+                            # writes to NAME.YYYYMMDD-HHMMSS (local time),
+                            # then .2, .3, ... when that is taken too; each
+                            # open is exclusive with no link follow.
+                            if not (excl and self._unload_timestamp):
+                                raise
+                            asked = fname
+                            fh, fname = _open_unique(
+                                "%s.%s" % (asked, Datetime.now().strftime(
+                                    "%Y%m%d-%H%M%S")),
+                                lambda n: self._open_ext_write(
+                                    n, "wb+", exclusive=True))
+                            note = ("unload: the file %r exists; the driver "
+                                    "wrote the data to %r (unload_timestamp, "
+                                    "#656)" % (asked, fname))
+                            self.log.warning("%s", note)
+                            if cursor is not None:
+                                _add_notice(cursor, note)
                     self.log.debug("Successfully opened file: %s", fname)
                     # file open successfully, send status back to datawriter
                     buf = bytearray(i_pack(0))
                     self._write(buf)
+                    self._flush()
+                except FileExistsError as exc:
+                    # #656: the same path as #195 below: ack 0, discard the
+                    # data, raise after 'Z'. The file stays as it was.
+                    self._ext_refuse(
+                        "unload: the file %r exists; the driver does not "
+                        "overwrite it. Remove the file, or connect with "
+                        "unload_overwrite=True to replace it (#656)"
+                        % (fname,), exc)
+                    fh = _DiscardFile()
+                    self._write(bytearray(i_pack(0)))
                     self._flush()
                 except Exception as exc:
                     # #195: the server waits for this status before it
@@ -5579,7 +5709,8 @@ class Connection():
         finally:
             os.close(cur)
 
-    def _open_contained(self, target, write, mode):
+    def _open_contained(self, target, write, mode, exclusive=False,
+                        fifo=False):
         # Open an external-table file with local_data_dir set (#37, #51, #98).
         # Where os.open takes dir_fd, every component below the canonical
         # root is opened relative to its parent descriptor without following
@@ -5594,6 +5725,12 @@ class Connection():
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         if write:
             flags = os.O_CREAT | (os.O_RDWR if "+" in mode else os.O_WRONLY)
+            if exclusive:
+                flags |= os.O_EXCL  # #656: FileExistsError for a file that exists
+            if fifo:
+                # #656 review: a FIFO is opened, never created or emptied.
+                # O_NONBLOCK: no reader gives ENXIO at once, not a hang.
+                flags = os.O_WRONLY | getattr(os, "O_NONBLOCK", 0)
         else:
             flags = os.O_RDONLY
         flags |= nofollow | getattr(os, "O_CLOEXEC", 0)
@@ -5616,7 +5753,9 @@ class Connection():
                 if before is not None and stat.S_ISLNK(before.st_mode):
                     raise IsADirectoryError("link")  # handled below as a refusal
                 fd = os.open(target, flags, 0o666)
-            except OSError:
+            except OSError as exc:
+                if isinstance(exc, FileExistsError):
+                    raise
                 if os.path.islink(target):
                     self._ext_refuse(
                         "external-table path refused: the server asked for %r, "
@@ -5635,6 +5774,8 @@ class Connection():
             why = "the file changed between the check and the open"
         elif stat.S_ISFIFO(st.st_mode):
             pass
+        elif fifo:
+            why = "it is no longer a FIFO (#656)"
         elif not stat.S_ISREG(st.st_mode):
             why = "it is neither a regular file nor a FIFO"
         elif st.st_nlink != 1:
@@ -5648,6 +5789,8 @@ class Connection():
             return None
         if write and stat.S_ISREG(st.st_mode) and "a" not in mode:
             os.ftruncate(fd, 0)
+        if fifo:
+            os.set_blocking(fd, True)  # the writes block as before
         return os.fdopen(fd, mode)
 
     def _log_file(self, asked, cursor):
@@ -5682,7 +5825,15 @@ class Connection():
             if target is not None:
                 # The containment checks of the open itself (#51, #98).
                 try:
-                    fh = self._open_contained(target, True, "wb+")
+                    first = target
+                    fh, target = _open_unique(
+                        target, lambda n: self._open_contained(
+                            n, True, "wb+", exclusive=True))
+                    if fh is not None and target != first:
+                        note = ((note + "; ") if note else "") + (
+                            "the external-table log file %r exists; the "
+                            "driver wrote the new log to %r (#656)"
+                            % (first, target))
                 except OSError as exc:
                     # For example a read-only directory. The stream must
                     # still be read to its end.
@@ -5702,13 +5853,44 @@ class Connection():
                 _add_notice(cursor, note)
         return fh, target
 
-    def _open_ext_write(self, target, mode):
+    def _open_ext_write(self, target, mode, exclusive=False, fifo=False):
         # Open an unload or log file (#37, #51). With local_data_dir set, a
         # refused target (link, hard link, other file type) sends the data
         # to os.devnull, and execute raises the refusal after 'Z'.
+        # exclusive (#656): create the file atomically (O_CREAT|O_EXCL); a
+        # file or link that exists raises FileExistsError and stays as it is.
+        if fifo and not self._local_data_dir:
+            # #656 review: open the FIFO with no create, no truncate and no
+            # link follow, then require a FIFO on the handle. A FIFO that
+            # was swapped for a file in the gap is not emptied.
+            # O_NONBLOCK: a FIFO with no reader gives ENXIO at once
+            # instead of a hang; the writes then block as before.
+            fd = _open_fifo_fd(target)
+            if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise FileExistsError(errno.EEXIST, "not a FIFO", target)
+            os.set_blocking(fd, True)
+            return os.fdopen(fd, mode)
         if not self._local_data_dir or target == os.devnull:
+            if exclusive and target != os.devnull:
+                fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR |
+                             getattr(os, "O_CLOEXEC", 0) |
+                             getattr(os, "O_BINARY", 0), 0o666)
+                return os.fdopen(fd, mode)
+            if target != os.devnull and "+" in mode:
+                # #656: unload_overwrite=True replaces a regular file or
+                # writes a FIFO, nothing else (review: a device such as a
+                # disk or a tty must never get the rows).
+                return os.fdopen(_open_overwrite_fd(target), "wb")
             return open(target, mode)
-        fh = self._open_contained(target, True, mode)
+        try:
+            fh = self._open_contained(target, True, mode,
+                                      exclusive=exclusive, fifo=fifo)
+        except OSError as exc:
+            if fifo and exc.errno == errno.ENXIO:
+                raise OSError(errno.ENXIO, "the FIFO has no reader; start "
+                              "the reader before the unload", target)
+            raise
         return fh if fh is not None else open(os.devnull, mode)
 
     def _checked_ext_path(self, candidate):
@@ -6072,7 +6254,21 @@ class Connection():
             fh, fullpath = self._log_file(fullpath, cursor)
         else:
             try:
-                fh = open(fullpath, "wb+")
+                # #656 (owner decision): the server names this file. Open
+                # it exclusively and never follow a link. When the name
+                # exists, write to a fresh name (T.nzlog.2, ...): never
+                # append, replace or discard. The WARNING names the file.
+                first = fullpath
+                fh, fullpath = _open_unique(
+                    first, lambda n: os.fdopen(
+                        os.open(n, _log_open_flags(), 0o666), "wb+"))
+                if fullpath != first:
+                    note = ("the external-table log file %r exists; the "
+                            "driver wrote the new log to %r (#656)"
+                            % (first, fullpath))
+                    self.log.warning("%s", note)
+                    if cursor is not None:
+                        _add_notice(cursor, note)
             except OSError as exc:
                 _failed("open", exc)
                 fh = _DiscardFile()

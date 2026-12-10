@@ -21,7 +21,7 @@ READY = b"Z" + MARK + i32(0)
 SECRET = b"DUMMY-SECRET-123\n"
 
 
-async def _query(server_bytes, root):
+async def _query(server_bytes, root, overwrite=False):
     seen = bytearray()
     done = asyncio.Event()
 
@@ -45,6 +45,7 @@ async def _query(server_bytes, root):
     conn = Connection(reader, writer, "test-host", "SYSTEM", "u")
     conn._local_data_dir = root
     conn._ext_refused = None
+    conn._unload_overwrite = overwrite   # #656
     err = None
     try:
         await conn.query("select 1")
@@ -90,6 +91,9 @@ async def main() -> None:
         print("ok   'l' final-component symlink out of root: refused with the fixed ERROR frame")
 
         err, _ = await _query(_u_frame(link, b"PAYLOAD") + READY, root)
+        assert err is not None and "exists" in err, err   # #656 default
+        # unload_overwrite=True reaches the #51/#98 symlink check.
+        err, _ = await _query(_u_frame(link, b"PAYLOAD") + READY, root, True)
         assert err is not None and "symlink" in err, err
         with open(outside, "rb") as f:
             assert f.read() == SECRET
@@ -102,7 +106,7 @@ async def main() -> None:
         err, seen = await _query(_l_frame(hard) + READY, root)
         assert err is not None and "hard links" in err, err
         assert SECRET not in seen, seen
-        err, _ = await _query(_u_frame(hard, b"EVIL") + READY, root)
+        err, _ = await _query(_u_frame(hard, b"EVIL") + READY, root, True)
         assert err is not None and "hard links" in err, err
         with open(outside, "rb") as f:
             assert f.read() == SECRET
