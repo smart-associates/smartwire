@@ -82,6 +82,12 @@ defmodule S816 do
       put(s, ctag("SELECT 28") <> z())
       ev(:answer_complete)
     end}
+  # One row every 400 ms, 5 rows: each wait is short, the sum is long.
+  def script("DRIP"),
+    do: {:exchange, head() <> row(1), fn s ->
+      for i <- 2..5, do: (Process.sleep(400); put(s, row(i)))
+      put(s, ctag("SELECT 5") <> z())
+    end}
   def script("DROP"), do: {:exchange, head() <> rows(1, 3), fn s -> :gen_tcp.close(s) end}
   def script("ERRMID"),
     do: {:send, head() <> rows(1, 2) <> msg("E", "ERROR:  Divide by 0\n" <> <<0>>)}
@@ -209,7 +215,12 @@ end)
 receive do :streaming -> :ok after 5_000 -> fail.("exit2: the stream did not start") end
 Process.exit(p, :kill)
 check.(wait_ev.(:answer_complete), "exit (not owner): the whole answer must be read")
-Process.sleep(200)
+# The server has sent all; the reader may still drain buffered rows. Wait
+# (bounded) until the connection is no longer busy.
+free = Enum.find_value(1..200, false, fn _ ->
+  if :atomics.get(c.state, 6) == 0, do: true, else: (Process.sleep(50); nil)
+end)
+check.(free, "exit (not owner): the drain must end within 10 s")
 check.(cancels.() == 0, "exit (not owner): no cancel")
 check.(q9.(c), "exit (not owner): the connection stays usable")
 IO.puts("ok #816 exit of a non-owner process mid-stream: drained without cancel, connection usable")
@@ -281,6 +292,26 @@ check.(match?(%{__struct__: SmartWire.Error}, r) and String.contains?(r.message,
 check.(cancels.() == 0, "close-other hang: no cancel")
 Process.exit(p, :kill)
 IO.puts("ok #816 close/1 from another process, silent server: drain error, no cancel")
+
+# 17. The timeout is one budget for the server waits of the statement:
+# each gap (400 ms) is below the timeout (1 s), the sum (1.6 s) is above it.
+reset.()
+{:ok, c8} = ScriptedNps.connect(port, timeout: 1_000)
+r = raised.(fn -> SmartWire.stream(c8, "DRIP", batch_size: 1) |> Enum.to_list() end)
+check.(match?(%{__struct__: SmartWire.Error}, r) and String.starts_with?(r.message, "timeout"),
+  "budget: a timeout error expected, got #{inspect(r)}")
+check.(cancels.() == 1, "budget: one cancel request at the timeout")
+SmartWire.close(c8)
+IO.puts("ok #816 timeout budget: 400 ms gaps, sum over 1 s: timeout and one cancel")
+
+# 18. The caller raises and the drain then fails: the caller's own exception
+# stays, the drain error is only logged.
+reset.()
+{:ok, c9} = ScriptedNps.connect(port, drain_timeout: 600)
+r = raised.(fn -> SmartWire.stream(c9, "HANG", batch_size: 1) |> Enum.each(fn _ -> raise "mine" end) end)
+check.(match?(%RuntimeError{message: "mine"}, r), "caller error: the caller's exception must stay, got #{inspect(r)}")
+check.(cancels.() == 0, "caller error: no cancel")
+IO.puts("ok #816 caller exception kept when the drain fails after it")
 
 SmartWire.close(c)
 IO.puts("ALL #816 STREAM TESTS PASSED")

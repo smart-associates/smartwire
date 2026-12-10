@@ -177,9 +177,14 @@ SmartWire.stream(conn, "SELECT id, name FROM customers", batch_size: 1000)
 
 Rules:
 
-- `timeout:` (default: the connection timeout) counts only the time that
-  the driver waits for the server, never the time between rows. When it
-  expires, the driver sends a cancel request and drains the answer.
+- `timeout:` (default: the connection timeout) is one budget for all the
+  waits for the server of the statement, not a new limit per read: a server
+  that sends one row every 29 s with a timeout of 30 s times out at the
+  second row. The time that your code spends between rows never counts.
+  When the budget is used up, the driver sends a cancel request and drains
+  the answer.
+- When your own code raises during the stream, you get your exception. A
+  failed drain after it is only logged.
 - An early end (`Enum.take/2`, a halt, an exception in your code, an exit of
   your process, or `close/1` of the connection) sends NO cancel request. The
   driver reads the rest of the answer and drops it. `drain_timeout:` (ms,
