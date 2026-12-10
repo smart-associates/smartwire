@@ -682,6 +682,19 @@ class Handshake():
                             "('N') but ca_certs/ssl_verify requests a "
                             "verified TLS session; refusing to continue in "
                             "cleartext")
+                    # #868 review: ssl=True or an ssl dict is a request
+                    # for TLS. Before, at level 2 (also level 0, which #868
+                    # raises to 2) an 'N' from the server or an on-path
+                    # attacker gave a cleartext session with no log.
+                    if self.ssl_params is not None \
+                            and self.ssl_params is not False and not secured:
+                        self.close_hard()
+                        raise core.InterfaceError(
+                            "server (or an on-path attacker) refused TLS "
+                            "('N') but ssl=%r requests a TLS session; "
+                            "refusing to continue in cleartext. Remove the "
+                            "ssl option to allow a cleartext session"
+                            % (self.ssl_params,))
                     # #134 amendment: the option demands TLS. Cleartext is
                     # worse than a TLS session without forward secrecy.
                     if self._require_forward_secrecy and not secured:

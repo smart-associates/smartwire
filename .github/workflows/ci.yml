@@ -93,6 +93,7 @@ jobs:
           python test/exttab_symlink_test.py
           python test/auth_code2_786_test.py
           python test/unload_no_overwrite_656_test.py
+          python test/unload_failed_cleanup_862_test.py
           python test/ssl_strip_verify_test.py
           python test/security_71_72_test.py
           python test/kerberos_load_99_test.py
@@ -203,6 +204,8 @@ jobs:
           python test/auth_code2_786_test.py
           python test/unload_no_overwrite_656_test.py
           python test/executemany_bulk_842_test.py
+          python test/unload_failed_cleanup_862_test.py
+          python test/tls_level_868_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -770,6 +773,9 @@ jobs:
       - run: elixir test/sqlstate_817_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/stream_816_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#862) a failed unload removes the file that it created
+      - run: elixir test/unload_cleanup_862_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
