@@ -91,6 +91,7 @@ jobs:
           python test/literal_nul_test.py
           python test/kerberos_mutual_test.py
           python test/exttab_symlink_test.py
+          python test/auth_code2_786_test.py
           python test/ssl_strip_verify_test.py
           python test/security_71_72_test.py
           python test/kerberos_load_99_test.py
@@ -198,6 +199,7 @@ jobs:
           python test/executemany_671_test.py
           python test/executemany_835_test.py
           python test/bc_midnight_file_errors_676_test.py
+          python test/auth_code2_786_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
