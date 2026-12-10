@@ -41,7 +41,7 @@ for code in (2, 7)
         s === nothing || serve(code, s)
     end
     msg = try
-        SmartWire.connect(host="127.0.0.1", port=port, database="SWTEST", user="NOUSER786",
+        SmartWire.connect(host="127.0.0.1", port=port, database="DB786", user="NOUSER786",
                           password="secretpw786")
         "no error"
     catch e

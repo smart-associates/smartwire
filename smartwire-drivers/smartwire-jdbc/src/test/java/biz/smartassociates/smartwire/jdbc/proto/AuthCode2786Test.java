@@ -18,7 +18,7 @@ public class AuthCode2786Test {
                 p.setProperty("password", "secretpw786");
                 DriverManager.setLoginTimeout(5);
                 try {
-                    DriverManager.getConnection("jdbc:smartwire://127.0.0.1:" + f.port() + "/SWTEST?user=NOUSER786", p);
+                    DriverManager.getConnection("jdbc:smartwire://127.0.0.1:" + f.port() + "/DB786?user=NOUSER786", p);
                     throw new AssertionError("code " + code + " must fail");
                 } catch (SQLException e) {
                     String t = String.valueOf(e.getMessage());

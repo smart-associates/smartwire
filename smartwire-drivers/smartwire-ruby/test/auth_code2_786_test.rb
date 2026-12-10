@@ -42,7 +42,7 @@ end
   server = fake_server(code)
   text = begin
     Timeout.timeout(10) do
-      SmartWire::Client.connect(host: '127.0.0.1', port: server.addr[1], database: 'SWTEST',
+      SmartWire::Client.connect(host: '127.0.0.1', port: server.addr[1], database: 'DB786',
                                 user: 'NOUSER786', password: 'secretpw786')
     end
     'no error'

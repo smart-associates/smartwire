@@ -80,7 +80,7 @@ function connect_error(string $lib, int $code): string
     fclose($srv);
     $got = 'no error';
     try {
-        SmartWire::connect('127.0.0.1', 'SWTEST', 'NOUSER786', 'secretpw786', $port, 0, $lib)->close();
+        SmartWire::connect('127.0.0.1', 'DB786', 'NOUSER786', 'secretpw786', $port, 0, $lib)->close();
     } catch (SmartWireException $e) {
         $got = $e->getMessage();
     }

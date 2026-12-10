@@ -66,7 +66,7 @@ static void one(int code)
     }
     close(lfd);
     char err[1024] = "";
-    smartwire_conn *c = smartwire_connect("127.0.0.1", ntohs(a.sin_port), "SWTEST", "NOUSER786",
+    smartwire_conn *c = smartwire_connect("127.0.0.1", ntohs(a.sin_port), "DB786", "NOUSER786",
                                           "secretpw786", 0, err, sizeof err);
     CHECK(c == NULL, "code %d: the connect fails", code);
     if (c) smartwire_close(c);
