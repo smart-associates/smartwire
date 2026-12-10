@@ -946,7 +946,7 @@ impl Connection {
         const MAX_SUFFIX: u32 = 1000;
         for n in 1..=MAX_SUFFIX {
             let name = if n == 1 { path.to_string() } else { format!("{path}.{n}") };
-            match self.open_ext_file(&name, false, true) {
+            match self.open_ext_file_fifo(&name, false, true, false) {
                 Err(e) if extopen::is_exists_refusal(&e) => continue,
                 r => return r.map(|f| (f, name)),
             }
@@ -964,6 +964,13 @@ impl Connection {
     /// exists: the server names the file, so a plain create could overwrite
     /// any client file the user can write. An existing FIFO still opens.
     fn open_ext_file(&self, path: &str, load: bool, exclusive: bool) -> std::result::Result<std::fs::File, OpenFail> {
+        self.open_ext_file_fifo(path, load, exclusive, true)
+    }
+
+    /// `open_ext_file`. `allow_fifo` false (a log file) counts an existing
+    /// FIFO as a taken name (#656).
+    fn open_ext_file_fifo(&self, path: &str, load: bool, exclusive: bool, allow_fifo: bool)
+        -> std::result::Result<std::fs::File, OpenFail> {
         match &self.local_data_dir {
             None => {
                 let r = if load {
@@ -971,8 +978,8 @@ impl Connection {
                 } else if exclusive {
                     match std::fs::OpenOptions::new().create_new(true).write(true).open(path) {
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                            if !extopen::is_fifo(path) { return Err(extopen::exists_refusal(path)); }
-                            std::fs::OpenOptions::new().write(true).open(path)
+                            if !allow_fifo || !extopen::is_fifo(path) { return Err(extopen::exists_refusal(path)); }
+                            return extopen::open_fifo_nofollow(path);
                         }
                         r => r,
                     }
@@ -984,7 +991,7 @@ impl Connection {
                 };
                 r.map_err(OpenFail::Io)
             }
-            Some(root) => extopen::open_checked_mode(path, load, root, exclusive),
+            Some(root) => extopen::open_checked_full(path, load, root, exclusive, allow_fifo, false),
         }
     }
 
@@ -3749,6 +3756,31 @@ mod tests {
             assert_eq!(std::fs::read(&want).unwrap(), body.to_vec());
         }
         assert_eq!(std::fs::read(&log).unwrap(), b"KEEP-ME\n");
+    }
+
+    /// (#656 review) With unload_overwrite set, a device is refused: the
+    /// opened handle must be a regular file or a FIFO.
+    #[test]
+    fn unload_overwrite_refuses_device_656() {
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        c.unload_overwrite = true;
+        unload_once(&mut c, &mut server, "/dev/zero", b"ROW\n");
+        assert!(c.ext_refused.as_deref().unwrap_or("").contains("not a regular file"), "{:?}", c.ext_refused);
+    }
+
+    /// (#656 review) An existing FIFO at a log name counts as taken: the log
+    /// goes to name.2 and nothing is written into the FIFO.
+    #[test]
+    fn log_file_fifo_is_taken_656() {
+        let t = Tree::new("656lf");
+        let log = t.root.join("job.nzlog");
+        let cpath = std::ffi::CString::new(log.to_string_lossy().as_bytes()).unwrap();
+        extern "C" { fn mkfifo(p: *const std::os::raw::c_char, m: u32) -> i32; }
+        if unsafe { mkfifo(cpath.as_ptr(), 0o600) } != 0 { return; }
+        let (r, c, _) = log_frame(&t, "/tmp", "job", b"LOG2");
+        r.unwrap();
+        assert_eq!(std::fs::read(t.root.join("job.nzlog.2")).unwrap(), b"LOG2", "{:?}", c.notices);
     }
 
     #[test]

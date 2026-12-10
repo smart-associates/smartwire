@@ -83,7 +83,7 @@ fn violation(msg: String) -> OpenFail { OpenFail::Violation(msg) }
 /// is set.
 #[cfg(test)]
 pub fn open_checked(path: &str, load: bool, root: &str) -> Result<File, OpenFail> {
-    open_checked_mode(path, load, root, false)
+    open_checked_full(path, load, root, false, true, false)
 }
 
 /// (#656) The refusal for an unload whose file exists already.
@@ -117,10 +117,50 @@ pub fn open_write_nofollow(path: &str) -> Result<File, OpenFail> {
         oo.custom_flags(0x0020_0000);   // FILE_FLAG_OPEN_REPARSE_POINT
     }
     match oo.open(path) {
-        Ok(f) => { truncate_regular(&f).map_err(OpenFail::Io)?; Ok(f) }
+        Ok(f) => {
+            // (#656 review) The OPENED handle must be a regular file or a
+            // FIFO before any truncate or write (never a device).
+            if !regular_or_fifo(&f) {
+                return Err(violation(format!(
+                    "external-table path refused: the unload file {path:?} is not a regular file or a FIFO (GH #656)")));
+            }
+            truncate_regular(&f).map_err(OpenFail::Io)?;
+            Ok(f)
+        }
         Err(_) if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false) => Err(link()),
         Err(e) => Err(OpenFail::Io(e)),
     }
+}
+
+fn regular_or_fifo(f: &File) -> bool {
+    match f.metadata() {
+        Ok(m) => {
+            #[cfg(unix)]
+            { use std::os::unix::fs::FileTypeExt; m.is_file() || m.file_type().is_fifo() }
+            #[cfg(not(unix))]
+            { m.is_file() }
+        }
+        Err(_) => false,
+    }
+}
+
+/// (#656 review) Reopen an existing FIFO for an unload: no create, no
+/// truncate, no symlink follow, and the OPENED handle must be a FIFO.
+pub fn open_fifo_nofollow(path: &str) -> Result<File, OpenFail> {
+    let mut oo = OpenOptions::new();
+    oo.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        oo.custom_flags(flags::O_NOFOLLOW);
+    }
+    let f = oo.open(path).map_err(|_| exists_refusal(path))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if f.metadata().map(|m| m.file_type().is_fifo()).unwrap_or(false) { return Ok(f); }
+    }
+    Err(exists_refusal(path))
 }
 
 /// (#656) True when `f` is the refusal from `exists_refusal`.
@@ -143,8 +183,11 @@ pub fn is_fifo(path: &str) -> bool {
 /// `open_checked`. With `exclusive` set, a write creates the file with
 /// O_EXCL (#656): the server names the unload file, so it must never replace
 /// a client file that exists. An existing FIFO still opens, because a reader
-/// waits on it and it holds no data.
-pub fn open_checked_mode(path: &str, load: bool, root: &str, exclusive: bool) -> Result<File, OpenFail> {
+/// waits on it and it holds no data. `allow_fifo` false (a log file) counts
+/// an existing FIFO as a taken name. `fifo_only` is the #656 FIFO reopen: no create, and
+/// the OPENED handle must be a FIFO before any write or truncate.
+pub fn open_checked_full(path: &str, load: bool, root: &str, exclusive: bool,
+                         allow_fifo: bool, fifo_only: bool) -> Result<File, OpenFail> {
     let p = Path::new(path);
 
     // 1. a link at the final component
@@ -164,6 +207,7 @@ pub fn open_checked_mode(path: &str, load: bool, root: &str, exclusive: bool) ->
     // (#466) A write opens without append; step 7 truncates after the checks,
     // so a refused file (a hard link) keeps its content.
     if load { oo.read(true); }
+    else if fifo_only { oo.write(true); }
     else if exclusive { oo.create_new(true).write(true); }
     else { oo.create(true).write(true); }
     #[cfg(unix)]
@@ -217,7 +261,7 @@ pub fn open_checked_mode(path: &str, load: bool, root: &str, exclusive: bool) ->
                      local_data_dir does not allow links to be followed")));
             }
             if exclusive && e.kind() == io::ErrorKind::AlreadyExists {
-                if is_fifo(path) { return open_checked_mode(path, load, root, false); }
+                if allow_fifo && is_fifo(path) { return open_checked_full(path, load, root, false, false, true); }
                 return Err(exists_refusal(path));
             }
             return Err(OpenFail::Io(e));
@@ -292,7 +336,16 @@ pub fn open_checked_mode(path: &str, load: bool, root: &str, exclusive: bool) ->
         }
     }
     // 7. (#466) An unload replaces the file. Only after every check above.
-    if !load { truncate_regular(&file).map_err(OpenFail::Io)?; }
+    if fifo_only {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if !file.metadata().map_err(OpenFail::Io)?.file_type().is_fifo() { return Err(exists_refusal(path)); }
+        }
+        #[cfg(not(unix))]
+        return Err(exists_refusal(path));
+    }
+    if !load && !fifo_only { truncate_regular(&file).map_err(OpenFail::Io)?; }
     Ok(file)
 }
 
