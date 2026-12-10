@@ -62,12 +62,12 @@ our $imp_data_size = 0;
 our %DSN_KEYS = map { $_ => 1 } qw(host port database db dbname
     security_level ssl_verify ssl_root_cert local_data_dir
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
-    tcp_keepalive_interval tcp_keepalive_count);
+    tcp_keepalive_interval tcp_keepalive_count drain_timeout);
 # Security options that the connect attribute hash can also give, with the
 # driver prefix: { sw_ssl_verify => 'full', ... }. A DSN value wins.
 our @ATTR_KEYS = qw(security_level ssl_verify ssl_root_cert local_data_dir
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
-    tcp_keepalive_interval tcp_keepalive_count);
+    tcp_keepalive_interval tcp_keepalive_count drain_timeout);
 
 sub connect {
     my ($drh, $dsn, $user, $auth, $attr) = @_;
@@ -104,6 +104,7 @@ sub connect {
             tcp_keepalive_idle     => $p{tcp_keepalive_idle},
             tcp_keepalive_interval => $p{tcp_keepalive_interval},
             tcp_keepalive_count    => $p{tcp_keepalive_count},
+            drain_timeout          => $p{drain_timeout},
         );
     };
     if (!$client) {
@@ -530,6 +531,13 @@ closes such a session before authentication and the connect fails. The key
 also needs a TLS session. With it, security_level 0 asks for TLS as level 2
 does, level 1 is refused before any network I/O, and a server that declines
 TLS is refused before any authentication byte.
+
+=item drain_timeout
+
+Seconds with no data from the server after an early end of a streamed result
+(#816). Default 60. The limit restarts at each message. When it passes, the
+driver closes the connection, sends no cancel, and C<finish> fails: the server
+may still run the statement, and it rolls back an open transaction.
 
 =item tcp_keepalive, tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count
 

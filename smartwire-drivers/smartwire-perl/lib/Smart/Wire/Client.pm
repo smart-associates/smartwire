@@ -268,7 +268,17 @@ sub connect {
             $lvl = 2 if $lvl == 0;
         }
     }
+    # #816 (owner decision 2026-12-09): the no-data limit of the drain after
+    # an early end of a stream. Default 60 s; it restarts at each message.
+    my $drain_timeout = 60;
+    if (defined $o{drain_timeout}) {
+        Carp::croak("drain_timeout must be a number of seconds above 0 (got '$o{drain_timeout}'); "
+            . 'nothing was sent')
+            unless $o{drain_timeout} =~ /\A\s*([0-9]+(?:\.[0-9]+)?)\s*\z/ && $1 > 0;
+        $drain_timeout = $1 + 0;
+    }
     my $self = bless {
+        drain_timeout => $drain_timeout,
         host     => $o{host},
         database => $o{database},
         user     => $o{user},
@@ -935,8 +945,9 @@ sub query_multi {
 # An early finish (finish, the stream going out of scope, a die in the loop
 # of the caller) never closes the socket mid-answer (NPS 7.2 restarts,
 # #188) and never cancels: it reads and discards the rest of the rows. A
-# server that sends nothing for $DRAIN_SECONDS (the wait restarts at each
-# message) gets a close, with no cancel, and finish raises an error.
+# server that sends nothing for drain_timeout seconds (a connect option,
+# default 60; the wait restarts at each message) gets a close, with no
+# cancel, and finish raises an error.
 sub query_stream {
     my ($self, $sql) = @_;
     my $heads = defined $sql ? _statement_heads($sql) : undef;
@@ -1569,7 +1580,7 @@ sub _fill_until {
         # counts. Each read moves the deadline, so a long rest of rows is read
         # to its end and the socket never closes mid-answer (#188).
         if ($self->{early_end} && defined $self->{last_data}) {
-            my $d = $self->{last_data} + $DRAIN_SECONDS;
+            my $d = $self->{last_data} + $self->{drain_timeout};
             $deadline = $d if $d > $deadline;
         }
         if ($self->{rpos} > 65536) {    # compact: a long drain must not grow the buffer
@@ -2562,8 +2573,9 @@ sub finish {
     # finish that sent a cancel to a backend blocked on a full socket (the
     # caller had stopped reading). The cancel is the likely cause. Inside a
     # transaction a cancel would also abort it.
-    # _deadline_wait ends the wait after $DRAIN_SECONDS with no data.
-    local $c->{wait_idle}    = $DRAIN_SECONDS;
+    # _deadline_wait ends the wait after drain_timeout seconds with no data
+    # (the connection option, default 60 s; owner decision on #816).
+    local $c->{wait_idle}    = $c->{drain_timeout};
     local $c->{deadline_hit} = 0;
     local $c->{early_end}    = 1;    # _recover_drain: no cancel (owner rule)
     local $c->{last_data}    = Time::HiRes::time();    # _fill_until: idle deadline
@@ -2584,11 +2596,12 @@ sub finish {
         # goes only with an explicit cancel call or the query timeout. Close:
         # the connection position is not known any more, and the caller gets
         # an error, never a normal end.
-        warn "smartwire: WARNING - the server did not end the statement within $DRAIN_SECONDS s "
-           . "after an early finish of a streamed result; closing the connection\n";
+        warn "smartwire: WARNING - the server sent nothing for $c->{drain_timeout} s during the "
+           . "drain after an early end of a streamed result; closing the connection\n";
         $c->_close_quietly;
-        $err = "early finish of a streamed result: the server did not end the statement "
-             . "within $DRAIN_SECONDS s, so the connection is closed\n";
+        $err = "early end of a streamed result: the server sent nothing for $c->{drain_timeout} s "
+             . "(drain_timeout), so the connection is closed. The server may still run the "
+             . "statement, and it rolls back an open transaction.\n";
     }
     $st->_end($err, $end);
     return 1;

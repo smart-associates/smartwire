@@ -36,6 +36,7 @@ sub ok_tag { msg('C', "$_[0]\0") . msg('Z') }
 #   STALL k        k rows, then silence; the cancel is obeyed
 #   DEAF k         k rows, then silence; every cancel is ignored
 #   DROP k         k rows, then the server closes the socket
+#   DRIP n g       n rows, one every g seconds (a slow, live server)
 #   JUNK k n       k rows, a bad 'Y' frame (a decode error), the rest of n rows
 #   BAD / ODD      a server error that a rule maps (42P01) / that no rule maps
 sub fake {
@@ -66,6 +67,7 @@ sub fake {
                 }
                 push @out, row($gen->{sent}++);
                 push @out, msg('Y', 'x') if defined $gen->{junk_at} && $gen->{sent} == $gen->{junk_at};
+                if ($gen->{drip}) { $gen->{resume} = time + $gen->{drip}; last }
                 if (defined $gen->{stop_at} && $gen->{sent} == $gen->{stop_at}) {
                     $gen->{silent} = 1 if $gen->{stall};
                     $gen->{resume} = time + $gen->{pause} if $gen->{pause};
@@ -124,6 +126,7 @@ sub fake {
                     push @out, $T1; $gen = { n => $3, sent => 0, stop_at => $1, pause => $2 } }
                 elsif ($sql =~ /^(STALL|DEAF) (\d+)$/) {
                     push @out, $T1; $gen = { n => 1e9, sent => 0, stop_at => $2, stall => 1, deaf => $1 eq 'DEAF' } }
+                elsif ($sql =~ /^DRIP (\d+) ([\d.]+)$/) { push @out, $T1; $gen = { n => $1, sent => 0, drip => $2 } }
                 elsif ($sql =~ /^JUNK (\d+) (\d+)$/) { push @out, $T1; $gen = { n => $2, sent => 0, junk_at => $1 } }
                 elsif ($sql =~ /^DROP (\d+)$/) { push @out, $T1; $gen = { n => $1, sent => 0, drop => 1 } }
                 elsif ($sql eq 'BAD') { push @out, msg('E', "ERROR:  relation does not exist D.ADMIN.NO_SUCH_TAB_XYZ\n\0") . msg('Z') }
@@ -194,7 +197,7 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 170; kill 'KILL', getppid();
     $sth->fetchrow_arrayref for 1 .. 10;
     my $t0 = time;
     check($sth->finish, 'finish: true');
-    check(time - $t0 < 6, 'finish: the drain ends soon');
+    check(time - $t0 < 6, sprintf('finish: the drain ends soon (%.1f s)', time - $t0));
     my $v = $dbh->selectrow_array('SELECT 42');
     check(defined $v && $v == 42, 'finish: the next query on the connection works');
     my $rep = report($pid, $r);
@@ -348,9 +351,8 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 170; kill 'KILL', getppid();
 
 {   # 12. Coordinator rule 2: finish on a silent server ends near the grace
     # time: the deadline wakes the socket wait itself.
-    local $Smart::Wire::Client::DRAIN_SECONDS = 2;
     my ($port, $pid, $r) = fake();
-    my $dbh = dbh($port);
+    my $dbh = dbh($port, sw_drain_timeout => 2);
     my $sth = $dbh->prepare('DEAF 5');
     $sth->execute;
     $sth->fetchrow_arrayref for 1 .. 5;
@@ -359,7 +361,9 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 170; kill 'KILL', getppid();
     my $t0 = time;
     my $ok = $sth->finish;
     my $dt = time - $t0;
-    check(!$ok && ($sth->errstr // '') =~ /did not end the statement within 2 s/, 'silent: finish fails with the reason');
+    check(!$ok && ($sth->errstr // '') =~ /sent nothing for 2 s/, 'silent: finish fails with the reason (got ' . ($sth->errstr // 'none') . ')');
+    check(($sth->errstr // '') =~ /may still run the statement/ && ($sth->errstr // '') =~ /rolls back an open transaction/,
+          'silent: the error says the server may still run it and rolls back an open transaction');
     check($dt >= 1.5 && $dt < 3.5, sprintf('silent: finish ends near the 2 s grace time (%.2f s)', $dt));
     check(!$dbh->{sw_client}{s}, 'silent: the connection is closed after the grace time');
     my $rep = report($pid, $r);
@@ -390,9 +394,8 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 170; kill 'KILL', getppid();
 {   # 14. Review of PR #827: the drain after an error in an early finish
     # counts only silence. A long rest of rows that flows without a pause
     # longer than the grace time is read to its end; no close mid-answer.
-    local $Smart::Wire::Client::DRAIN_SECONDS = 1;
     my ($port, $pid, $r) = fake();
-    my $dbh = dbh($port);
+    my $dbh = dbh($port, sw_drain_timeout => 1);
     $dbh->{PrintError} = 0;
     my $sth = $dbh->prepare('JUNK 20 60000');
     $sth->execute;
@@ -406,6 +409,31 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 170; kill 'KILL', getppid();
     $dbh->disconnect;
     my $rep = report($pid, $r);
     check(!grep({ /^cancel/ } @$rep), 'long drain after an error: no cancel request');
+}
+
+{   # 15. Owner decision (#816): the drain limit is the connection option
+    # drain_timeout, default 60 s, and counts only silence. A slow server
+    # (each gap below the limit, the total above it) drains with no error.
+    my ($port, $pid, $r) = fake();
+    my $d = dbh($port);
+    check($d->{sw_client}{drain_timeout} == 60, 'drain_timeout: the default is 60 s');
+    $d->disconnect;
+    my $bad = DBI->connect("dbi:SmartWire:host=127.0.0.1;port=$port;database=D;drain_timeout=0", 'u', 'p', { PrintError => 0 });
+    check(!$bad && ($DBI::errstr // '') =~ /drain_timeout/, 'drain_timeout: 0 is refused');
+    my $dbh = dbh($port, sw_drain_timeout => 1);
+    my $sth = $dbh->prepare('DRIP 8 0.4');
+    $sth->execute;
+    $sth->fetchrow_arrayref;
+    my $t0 = time;
+    my $ok = $sth->finish;
+    my $dt = time - $t0;
+    check($ok && !$sth->err, sprintf('slow server: finish ends with no error (%.1f s, limit 1 s)', $dt));
+    check($dt > 1.5, sprintf('slow server: the total drain time is above the limit (%.1f s)', $dt));
+    my $v = $dbh->selectrow_array('SELECT 42');
+    check(defined $v && $v == 42, 'slow server: the connection is usable');
+    $dbh->disconnect;
+    my $rep = report($pid, $r);
+    check(!grep({ /^cancel/ } @$rep), 'slow server: no cancel request');
 }
 
 kill 'KILL', $watchdog; waitpid($watchdog, 0);

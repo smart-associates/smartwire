@@ -101,9 +101,14 @@ $st->next_row) { ... }`. `$client->query` still reads the whole answer.
   send rows. So an
   early end of a big result takes the time to read its rest. Put a
   `LIMIT` in the SQL when you need only the first rows.
-- If the server sends nothing for 10 s during an early end (the 10 s
-  restart at each message), the driver closes the connection and `finish`
-  fails with the reason. It sends no cancel, also in this case. Only
+- If the server sends nothing for `drain_timeout` seconds during an early
+  end, the driver closes the connection and `finish` fails. The error says
+  that the server may still run the statement and rolls back an open
+  transaction. It sends no cancel, also in this case. `drain_timeout` is a
+  connection option: a DSN key (`drain_timeout=120`), a connect attribute
+  (`sw_drain_timeout`) or a `Smart::Wire::Client->connect` option. The
+  default is 60 s. The limit restarts at each message, so a slow server
+  that sends rows with short gaps drains to the end, however long it takes. Only
   `$sth->cancel` (or `$client->cancel`) and the query timeout send a cancel.
 - One connection carries one answer at a time. A second statement on the
   connection while a stream is open (also `commit`, `rollback` and `ping`)
@@ -125,7 +130,8 @@ text to a SQLSTATE in `$h->state` and `$DBI::state` (for example 42P01 for
 rows of the sync Python driver's `error-rules.json` (a byte copy is in
 `Smart::Wire::ErrorRules`; a test checks it): the first active row in
 `rule_order` whose text is in the error wins. With no match, DBI gives its
-default S1000 (DBI reports S1000 for every error with no state). The driver
+default S1000. This is a DBI limit: DBI reports S1000 for every error with
+no state, so the driver cannot give undef there. The driver
 maps only server error text, never its own error text.
 
 The native API gives the same code. A server error from
