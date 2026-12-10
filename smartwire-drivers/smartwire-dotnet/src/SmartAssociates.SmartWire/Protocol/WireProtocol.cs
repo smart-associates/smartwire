@@ -1705,6 +1705,7 @@ public sealed class WireProtocol : IDisposable
         _extRefused = null; // a refusal belongs to one statement only
         _extLoadFailed = false;
         _dbos = null; // descriptor is per-statement
+        _createdUnload = null;   // #862: one statement only
         Stream? unloadFile = null;
         try
         {
@@ -1812,6 +1813,10 @@ public sealed class WireProtocol : IDisposable
                     {
                         // #155: 'C' ends one statement of the query text.
                         string tag = Encoding.UTF8.GetString(ReadN(ReadI32())).TrimEnd('\0').Trim();
+                        // #862: this statement completed; its unload file is a
+                        // good result. An error of a later statement must not
+                        // remove it.
+                        _createdUnload = null;
                         ParseCommandTag(tag);
                         LastTags.Add(tag);
                         // #282: a "COMMIT ignored" notice of this statement
@@ -1886,9 +1891,159 @@ public sealed class WireProtocol : IDisposable
                 }
             }
         }
+        catch (Exception e) when (_createdUnload is not null)
+        {
+            // #862: the statement failed after the driver created the unload
+            // file. Remove it, so a partial file never stays behind as a good
+            // result and the retry is not refused by the #656 rule. The
+            // original error stays the error; a failed removal is a warning.
+            unloadFile?.Dispose();
+            unloadFile = null;
+            string? warn = RemoveCreatedUnload();
+            if (warn is null) throw;
+            Console.Error.WriteLine("smartwire: " + warn);
+            SessionSettings.Debug?.Invoke("smartwire: " + warn);
+            if (e is SmartWireException swe)
+                throw new SmartWireException($"{swe.Message}; {warn}", swe.SqlState, swe);
+            throw;
+        }
         finally
         {
             unloadFile?.Dispose(); // never leak the handle on an error path
+            _createdUnload = null;
+        }
+    }
+
+    // ---- #862: remove the unload file of a failed statement ----------------
+
+    /// <summary>The unload file that this statement created by an exclusive
+    /// create: its name and its identity (device and inode, or the Windows
+    /// volume serial and file index). Null for overwrite mode, a FIFO, a
+    /// log/bad/stats file and a refused open.</summary>
+    private (string Path, ulong Dev, ulong Ino)? _createdUnload;
+
+    /// <summary>#862 tests: runs before the removal, so a test can swap the name.</summary>
+    internal static Action<string>? ExtTestBeforeCleanup;
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle h, byte[] info);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle h, int cls,
+        ref byte info, uint size);
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "unlinkat", SetLastError = true)]
+    private static extern int SysUnlinkAt(int dirfd, string path, int flags);
+    [System.Runtime.InteropServices.DllImport("libSystem.dylib", EntryPoint = "fstatat", SetLastError = true)]
+    private static extern int MacFstatAt(int dirfd, string path, byte[] buf, int flags);
+    [System.Runtime.InteropServices.DllImport("libSystem.dylib", EntryPoint = "fstatat$INODE64", SetLastError = true)]
+    private static extern int MacFstatAt64(int dirfd, string path, byte[] buf, int flags);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle WinOpenId(string name, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    /// <summary>The identity of an open regular file, or null for any other type.</summary>
+    private static (ulong Dev, ulong Ino)? HandleId(FileStream fs)
+    {
+        if (OperatingSystem.IsWindows()) return WinId(fs.SafeFileHandle);
+        var st = SessionSettings.HandleStat(fs);
+        return (st.Mode & S_IFMT) == S_IFREG ? (st.Dev, st.Ino) : null;
+    }
+
+    // BY_HANDLE_FILE_INFORMATION: attributes @0, volume serial @28,
+    // file index high @44, low @48. A reparse point is never our file.
+    private static (ulong Dev, ulong Ino)? WinId(Microsoft.Win32.SafeHandles.SafeFileHandle h)
+    {
+        var b = new byte[52];
+        if (!GetFileInformationByHandle(h, b)) return null;
+        if ((BitConverter.ToUInt32(b, 0) & (0x400 | 0x10)) != 0) return null;   // reparse point or directory
+        return (BitConverter.ToUInt32(b, 28), ((ulong)BitConverter.ToUInt32(b, 44) << 32) | BitConverter.ToUInt32(b, 48));
+    }
+
+    /// <summary>#862: record the file that an exclusive unload open created.</summary>
+    private void RecordCreatedUnload(string path, Stream f)
+    {
+        if (f is not FileStream fs) return;
+        try
+        {
+            if (HandleId(fs) is { } id) _createdUnload = (path, id.Dev, id.Ino);
+        }
+        catch (Exception e)
+        {
+            // No identity: the driver cannot prove later that the name is its
+            // own file, so it never removes it. Say so; do not fail the unload.
+            Console.Error.WriteLine($"smartwire: WARNING: cannot read the identity of \"{path}\"; a failed unload will not remove it (GH #862): {e.Message}");
+        }
+    }
+
+    /// <summary>#862: remove the created unload file when the name still
+    /// points at it. Returns null on success, else the warning text.
+    /// POSIX: the parent directory is opened once; the check (fstatat or
+    /// statx with no link follow) and unlinkat both run relative to that
+    /// descriptor, so a swap of a parent directory cannot redirect them.
+    /// Windows: the name is opened with no reparse follow, the file id is
+    /// checked on that handle, and the delete goes by the same handle.
+    /// Limit: on POSIX a rename onto the same name in the same directory
+    /// between fstatat and unlinkat is not detected; on Windows the delete
+    /// happens when the last handle closes.</summary>
+    private string? RemoveCreatedUnload()
+    {
+        var (path, dev, ino) = _createdUnload!.Value;
+        _createdUnload = null;
+        string mismatch = $"WARNING: the unload file \"{path}\" was not removed: the name no longer points at the file that the driver created (GH #862)";
+        try
+        {
+            ExtTestBeforeCleanup?.Invoke(path);
+            if (OperatingSystem.IsWindows())
+            {
+                // DELETE access, share all, OPEN_EXISTING,
+                // FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS.
+                using var h = WinOpenId(path, 0x10000, 0x7, IntPtr.Zero, 3, 0x00200000 | 0x02000000, IntPtr.Zero);
+                if (h.IsInvalid) return mismatch;
+                var id = WinId(h);
+                if (id is null || id.Value.Dev != dev || id.Value.Ino != ino) return mismatch;
+                byte del = 1;   // FILE_DISPOSITION_INFO { BOOLEAN DeleteFile }
+                if (!SetFileInformationByHandle(h, 4 /* FileDispositionInfo */, ref del, 1))
+                    return $"WARNING: the unload file \"{path}\" was not removed: Windows error {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()} (GH #862)";
+                return null;
+            }
+            bool mac = OperatingSystem.IsMacOS();
+            string full = Path.GetFullPath(path);
+            string parent = Path.GetDirectoryName(full) ?? "/", name = Path.GetFileName(full);
+            int cloexec = mac ? 0x1000000 : 0x80000;
+            int dfd = SysOpen(parent, cloexec, 0);   // O_RDONLY
+            if (dfd < 0)
+                return $"WARNING: the unload file \"{path}\" was not removed: cannot open its directory, errno {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()} (GH #862)";
+            try
+            {
+                var st = new byte[256];
+                ulong d, i; int mode;
+                if (mac)
+                {
+                    const int AT_SYMLINK_NOFOLLOW_MAC = 0x20;
+                    int rc = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
+                             == System.Runtime.InteropServices.Architecture.Arm64
+                        ? MacFstatAt(dfd, name, st, AT_SYMLINK_NOFOLLOW_MAC) : MacFstatAt64(dfd, name, st, AT_SYMLINK_NOFOLLOW_MAC);
+                    if (rc != 0) return mismatch;
+                    // macOS struct stat (64-bit inodes): st_dev i32 @0, st_mode u16 @4, st_ino u64 @8.
+                    d = BitConverter.ToUInt32(st, 0); i = BitConverter.ToUInt64(st, 8); mode = BitConverter.ToUInt16(st, 4);
+                }
+                else
+                {
+                    const int AT_SYMLINK_NOFOLLOW = 0x100;
+                    if (SysStatx(dfd, name, AT_SYMLINK_NOFOLLOW, 0x7FF, st) != 0) return mismatch;
+                    // The same encoding as SessionSettings.LinuxStat (HandleStat).
+                    d = ((ulong)BitConverter.ToUInt32(st, 136) << 32) | BitConverter.ToUInt32(st, 140);
+                    i = BitConverter.ToUInt64(st, 32); mode = BitConverter.ToUInt16(st, 28);
+                }
+                if ((mode & S_IFMT) != S_IFREG || d != dev || i != ino) return mismatch;
+                if (SysUnlinkAt(dfd, name, 0) != 0)
+                    return $"WARNING: the unload file \"{path}\" was not removed: errno {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()} (GH #862)";
+                return null;
+            }
+            finally { SysClose(dfd); }
+        }
+        catch (Exception x)
+        {
+            return $"WARNING: the unload file \"{path}\" was not removed: {x.Message} (GH #862)";
         }
     }
 
@@ -2634,6 +2789,7 @@ public sealed class WireProtocol : IDisposable
         Stream f = target is null
             ? Stream.Null
             : OpenExtWrite(target, exclusive: !UnloadOverwrite);
+        string? opened = target;
         if (target is not null && !UnloadOverwrite && UnloadTimestamp && before is null
             && _extRefused is not null && _extRefused.Contains(ExistsMark, StringComparison.Ordinal))
         {
@@ -2656,6 +2812,7 @@ public sealed class WireProtocol : IDisposable
                 }
                 if (_extRefused is null)
                 {
+                    opened = candidate;
                     string w = $"WARNING: the unload file \"{target}\" exists already; the driver wrote the rows to \"{candidate}\" (UnloadTimestamp, GH #656)";
                     Console.Error.WriteLine("smartwire: " + w);
                     SessionSettings.Debug?.Invoke("smartwire: " + w);
@@ -2664,6 +2821,10 @@ public sealed class WireProtocol : IDisposable
                 break;
             }
         }
+        // #862: only an exclusive create of a regular file is recorded (a
+        // FIFO has no regular identity; overwrite mode did not create it).
+        if (opened is not null && !UnloadOverwrite && _extRefused is null && before is null)
+            RecordCreatedUnload(opened, f);
         _s.Write(new byte[] { 0, 0, 0, 0 });
         _s.Flush();
         return f;
