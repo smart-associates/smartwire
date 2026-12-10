@@ -17,7 +17,7 @@ project name is used as the identity of anything shipped.
 |---|---|---|---|---|
 | **Python** — `smartwire-python`, `import smartwire` (1.17.6+smart.22) | `smartwire-python` | Fork of IBM/nzpy (Apache-2.0) | Python DB-API driver — exttab on NPS7, charset, params, injection fix | ✅ both gens |
 | **SQLAlchemy** — `smartwire-sqlalchemy`, `smartwire://` (11.1.1+smart.5) | `smartwire-sqlalchemy` | Fork of IBM/nzalchemy (Apache-2.0) | SQLAlchemy 2.0 dialect | ✅ both gens |
-| **Go** — `biz.smartassociates/smartwire-go/v12`, `sql.Open("smartwire", …)` (12.0.12+smart.14) | `smartwire-go` | Fork of IBM/nzgo (MIT/BSD) | Go database/sql driver | ✅ both gens |
+| **Go** — `biz.smartassociates/smartwire-go/v12`, `sql.Open("smartwire", …)` (12.0.12+smart.15) | `smartwire-go` | Fork of IBM/nzgo (MIT/BSD) | Go database/sql driver | ✅ both gens |
 | **In-database analytics** — `smartwire-pyida`, `import smartwire_pyida` (1.2+smart.19) | `smartwire-pyida` | Fork of IBM/nzpyida (BSD-3-Clause) | pandas-like data frames run as SQL in the appliance, INZA wrappers; on smartwire-python | ✅ both gens (INZA analytics on 7.2 only: the 11.2 lab has no INZA; Analytic Executables not supported, see its README) |
 | **JDBC** (`smartwirejdbc.jar`) | `smartwire-jdbc` | Clean-room | Pure-Java Type-4 driver; DBeaver auto-discovery, DatabaseMetaData, PreparedStatement, exttab, TLS | ✅ both gens |
 | **Rust** (crate `smartwire`, lib `smartwire_rs`) | crate only, no installer package | Clean-room | Zero-dep crate; in-crate MD5/SHA256; TLS via OpenSSL FFI feature | ✅ both gens |
@@ -131,7 +131,7 @@ airbyte** integrations do not yet plumb it through
 ([#13](https://github.com/smart-associates/smartwire/issues/13)). Where it is
 missing, treat the transport as at best encrypted but unauthenticated.
 
-**Other known limits (release 0.2.8):**
+**Other known limits (release 0.2.9):**
 
 - **Elixir has no guard process for cancel.** The socket belongs to the process
   that called `connect/1`. If that process, or a process that runs a statement,

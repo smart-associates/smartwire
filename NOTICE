@@ -79,7 +79,7 @@ their upstream terms.
 - Distributed here as smartwire-drivers/smartwire-go/driver-src/ — that
   directory IS the distributed source (modified, per the change log in
   README-SMART.md), and it carries upstream's LICENSE.md verbatim alongside
-  it. Version 12.0.12+smart.14.
+  it. Version 12.0.12+smart.15.
 - Distributed as: Go module `biz.smartassociates/smartwire-go/v12`, registering
   the database/sql driver name `smartwire`. Upstream's module path
   (`github.com/IBM/nzgo/v12`) and driver name (`nzgo`) are NOT used (see

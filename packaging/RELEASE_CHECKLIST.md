@@ -44,7 +44,7 @@ ownership boundary as `build.py`/`publish.py`.
       1. On the Linux build host, after build.py, run
          `python3 packaging/update_native_pins.py`. It writes the `linux`
          section (rpm, deb and the Linux-built msi payloads, which include
-         `smartwire_rs.dll` and `smartwire-sso-helper.exe`) and the
+         `smartwire-sso-helper.exe`) and the
          `portable` section (the .NET assembly).
       2. On the Mac build host, after build.py, run
          `python3 packaging/update_native_pins.py` with the Linux result
