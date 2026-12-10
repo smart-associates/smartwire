@@ -23,10 +23,10 @@ where an entry says that a proof is still owed.
 
 | Our fork | IBM upstream | Fork point |
 |---|---|---|
-| `smartwire-python` 1.17.6+smart.23 | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
-| `smartwire-go` 12.0.12+smart.14 | [IBM/nzgo](https://github.com/IBM/nzgo) | master `8c25d58` (v12.0.12) |
-| `smartwire-sqlalchemy` 11.1.1+smart.6 | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
-| `smartwire-pyida` 1.2+smart.14 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
+| `smartwire-python` 1.17.6+smart.68 | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
+| `smartwire-go` 12.0.12+smart.15 | [IBM/nzgo](https://github.com/IBM/nzgo) | master `8c25d58` (v12.0.12) |
+| `smartwire-sqlalchemy` 11.1.1+smart.23 | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
+| `smartwire-pyida` 1.2+smart.20 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
 
 We checked the nzgo defects against every IBM release tag from v11.0.0 to
 v12.0.12. Each one is present in all of them, except where an entry says
@@ -231,6 +231,22 @@ answers `S` or `N`. An on-path attacker can change `S` to `N`.
   option and the valid values.
 - **nzpy** retried in cleartext after a TLS setup error, for example an
   unreadable CA file, even when verification was configured. It now raises.
+- **nzpy** gave `ssl=True` no effect at the default `securityLevel=0`. The
+  option `ssl` goes to the handshake (`core.py` line 1519, `handshake.py`
+  line 72), but `connect()` still sends the level 0, "prefer unsecured"
+  (`__init__.py` line 50). The client reads `ssl_params` only after the server
+  has answered `S` (`handshake.py` lines 288-293). The appliance answers `N`
+  to a level 0 request, and the code then continues in cleartext
+  (`handshake.py` lines 321-325), with no error and no log line. A caller who
+  passed `ssl=True`, or a CA file with no `securityLevel`, believed that the
+  session was encrypted. On our build, which has the same code path, we
+  measured on both appliances that `ssl=True` at level 0 gives a plain
+  socket, and that a CA file at level 0 fails with a text that blames an
+  attacker. Now a TLS option at level 0 asks for TLS as level 2 does. At
+  level 1, which allows only cleartext, the driver refuses before any
+  network I/O, and the error says that the two options conflict. A live
+  run on both appliances gave TLS at levels 0, 2 and 3, and the clear error
+  at level 1. `ssl_verify=full` is covered by an offline test only.
 - **nzpy** never checked the server's host name: `check_hostname` was off on
   every path. With a CA bundle as the trust anchor, a certificate that the
   same CA issued for any other name was accepted. In a loopback test the stock
@@ -305,6 +321,21 @@ or write any file the client process can reach. Both drivers now take a
 refused, a symbolic link at the final component is refused, and a file with a
 second hard link is refused. The refusal sends the server a fixed message, so
 the error cannot be used to probe which files exist.
+
+The stock drivers also replace or extend a file that exists. For an unload,
+nzpy opens the named file with `open(fname, "wb+")`, which truncates it
+(`nzpy/core.py` lines 1916-1918). nzgo opens it with `O_APPEND`
+(`conn.go` line 989), so it adds the new rows to the old content. For a load
+log, bad-row or statistics file, nzpy truncates in the same way
+(`core.py` lines 2459-2467) and nzgo appends (`conn.go` lines 1156-1162).
+A repeated unload therefore destroyed the earlier export or duplicated its
+rows without a sign, and a server could name any file that the process may
+write. Now an unload to a client file that exists fails, and the driver does
+not touch the file. The error names the file and the option. The new option
+`unload_overwrite=True` (nzpy) replaces the file, and still never through a
+symbolic link. A log, bad-row or statistics file goes to the first free
+name, such as `T.nzlog.2`, so no log is lost and no old log is appended to.
+This is a change of behaviour that ships in 0.2.9.
 
 ### A malicious or broken server
 
@@ -843,6 +874,17 @@ a change of behaviour. A failure at set k rolls back all the sets, so none is
 committed. The error text names the sets that ran, and `rowcount` is 0. This
 fix is in 0.2.9. One round trip for each set remains.
 
+For a plain `INSERT INTO t VALUES (?, ...)` of 20 sets or more, the driver
+now goes further, under autocommit. It writes the sets to a private temporary
+file and loads them with one `INSERT ... SELECT` from an external table, in
+the same batch transaction. The batch is still all or nothing, and the
+error names each bad set with its column. A batch that does not pair with the
+column types, for example bytes or non-ASCII text, keeps the per-set path. We
+measured 1000 rows on NPS 11.2: 0.09 to 0.73 s, against 12.0 s for the
+per-set path. For 10,000 rows it was 0.36 to 0.61 s, against 112 to 146 s.
+On NPS 7.2, 100 rows took 0.09 to 0.64 s, against 4.8 to 10.7 s. The option
+`executemany_bulk_rows` sets the threshold, and 0 turns the path off.
+
 **Malformed server frames read as good data (nzpy).** `handle_DATA_ROW` reads
 each value length from the row and uses it with no check against the row body
 (`nzpy/core.py` lines 2538-2563). A length word of 0 moves the read position
@@ -953,6 +995,49 @@ SQLAlchemy. `visit_unicode` is `"NVARCHAR(%d)" % type_.length`
 out. String, Unicode, VARCHAR and NVARCHAR with no length now render with the
 length of `Text`, 4000. We ran both cases on NPS 7.2 and NPS 11.2. This fix is
 in 0.2.9.
+
+**`from nzalchemy import *` fails on a missing comma (nzalchemy).** In
+`sqlalchemy-netezza/nzalchemy/__init__.py`, `__all__` (line 93) has
+`"UNICODE"` and `"ARRAY"` with no comma between them (lines 138 and 140), so
+Python joins them into the one name `"UNICODEARRAY"`. The list also names
+`ARRAY`, `dialect`, `HSTORE`, `hstore`, `JSON`, `JSONB`, `Any`, `All`,
+`aggregate_order_by`, `insert` and `Insert`. The module never defines these:
+the imports for most of them (lines 75-81) sit inside a string literal, so
+they never run. A star import raises `AttributeError` for the first name that
+is missing. We found it with the same code in our build, where a run
+confirmed the error. We did not run the stock package, because its
+installation needs a pinned SQLAlchemy, so the upstream part rests on the
+source. `__all__` now lists only names that the module defines, and a test
+does the star import. This fix is in 0.2.9.
+
+**`with IdaDataBase(...)` raises `TypeError` (nzpyida).** `__exit__` is
+defined as `def __exit__(self):` (`nzpyida/base.py` line 1779). Python calls
+`__exit__` with the exception type, value and traceback, so every `with`
+block failed on exit with `TypeError`. The connection was not closed, and
+when the block had raised its own error, the `TypeError` hid that error. The
+method now takes the three arguments, closes the connection, and returns
+`False` so that the error of the block propagates. If the close also fails, the
+driver logs it at WARNING and keeps the error of the block. A test covers a
+clean block and a block that raises. The live check of a `with` block on both
+appliances is still owed. This fix is in 0.2.9.
+
+**A failed unload leaves a file behind (nzpy and nzgo).** In an
+external-table unload, the server names the client file in the `u` message,
+before any data. nzpy opens it at once with `open(fname, "wb+")`
+(`nzpy/core.py` lines 1916-1918), and nzgo with `os.OpenFile(...,
+O_WRONLY|O_CREATE|O_APPEND, 0644)` (`conn.go` line 989). Neither driver
+removes the file when the statement then fails: nzgo has no `os.Remove` call
+anywhere in the package, and nzpy has none on this path. A row that the
+server refuses, for example a text value that contains the delimiter ("found
+delim '|' in a data field"), therefore leaves a file with 0 bytes, or a
+partial file, that looks like a result. Now each driver removes the file that
+the failed statement created. It removes the file only when the name still
+points at the file that it opened (device and inode), and only for an
+exclusive create. A file that existed before, a FIFO and an overwrite mode
+keep their behaviour. An error of a later statement never removes the file of
+an earlier good unload. We ran it on NPS 7.2 and NPS 11.2: the failed unload
+leaves no file, and the same unload with good data then writes the file. This
+fix is in 0.2.9.
 
 ## 4. Performance
 
@@ -1302,9 +1387,15 @@ and the javadoc jar and signs them with GPG.
   cause, and `getParentLogger` returns the driver logger.
 - *Large update counts.* A count above 2,147,483,647 rows is read as a long.
   Before, it was 0. The int forms give `Integer.MAX_VALUE`.
-- *Unload.* A remote unload replaces the file. It appended, so a repeated
-  export duplicated the rows. A relative file name resolves against
-  `localDataDir`.
+- *Unload.* A relative file name resolves against `localDataDir`. An unload
+  never appends to an old file, because a repeated export would duplicate the
+  rows. It also does not replace a file in silence: it refuses an existing
+  file, or a link, with a clear error and keeps the file, and the session
+  stays usable. The property `unloadOverwrite=true` replaces the file, and
+  `unloadTimestamp=true` writes to a new name with a time stamp. The load
+  log, bad-row and statistics files go to the first free name, such as
+  `NAME.2`. When an unload fails, the driver removes the file that this
+  statement created, so a retry is not blocked by an empty file.
 - *Multi-statement update count.* `executeUpdate` of a text with several
   statements returns the total of its INSERT, UPDATE and DELETE statements.
 
@@ -1341,6 +1432,38 @@ and the javadoc jar and signs them with GPG.
   the socket, and `Connection.close` throws SQLSTATE 08006.
   `Statement.cancel()` and the query timeout still send a cancel. A second
   statement on the connection reads the open result into memory first.
+
+**Four more fixes in 0.2.9.** These are defects of our own driver.
+- *Usage errors had no SQLSTATE.* A call on a closed connection gave
+  SQLSTATE null, and so did a call on a closed statement or result set, an
+  invalid column or an unknown label, and a read with no current row. A
+  connection pool reads the state to decide whether to evict a connection, so
+  after a lost connection only the first call was classified. The states are
+  now 08003 for a closed connection, 24000 for no current row or a closed
+  result set, 07009 for a column or parameter index out of range, 42703 for
+  an unknown column label, HY010 for a closed statement, 07001 for too few
+  parameters and 22021 for a NUL byte in a parameter. The texts did not
+  change. We checked the states live on both appliances.
+- *A bad Kerberos keytab said "run kinit".* With a `krb5Keytab` that was
+  unreadable, or a `krb5Principal` that was not in the ticket cache, the error
+  said "No Kerberos ticket found - run kinit" although a valid ticket
+  existed. The user ran `kinit` and followed the advice in vain. The text now
+  names the keytab or the principal, and the JGSS error stays as the cause.
+  The login is still refused, with no fallback to a password. We ran a junk
+  keytab and a wrong principal on both appliances, and the control login
+  connected.
+- *A local-file error of an external table had no SQLSTATE, and a false
+  suffix.* An unload to a directory that did not exist, a refused existing
+  file or a path outside `localDataDir` gave SQLSTATE null. The text also
+  ended with "statement 2 of the SQL text failed; the 1 statement(s) before
+  it ran and are committed", for a text of one statement. Nothing had run, and
+  nothing was committed. The error now has SQLSTATE HY000, and the suffix
+  counts only statements that really ran.
+- *`batchExternalTable` changed the SQLSTATE of a long value.* With the
+  property on, a value that was too long for a CHAR or VARCHAR column gave
+  SQLSTATE HY000. The default loop gives 22001. Code that branched on 22001
+  broke when the property was turned on. The batch load now gives 22001 too.
+  Numeric overflow stays HY000 on both paths.
 
 **What it does not do yet.** Scrollable cursors and updatable result sets.
 Each missing method throws an exception that names it, so you never get a
