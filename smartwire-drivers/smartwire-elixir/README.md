@@ -251,7 +251,7 @@ nothing. A call on a closed connection returns `{:error, "connection is closed"}
 | `:batch_size` | integer | `1000` | Rows to read from the socket in one batch. |
 | `:with_columns` | boolean | `false` | Emit `{:columns, [{name, oid}]}` before the rows of each result set. |
 | `:timeout` | integer, ms | `conn.timeout` | One budget for all waits for the server. |
-| `:drain_timeout` | integer, ms | `60_000` | Longest wait with no data when the driver drains after an early end. |
+| `:drain_timeout` | integer, ms | `conn.drain_timeout` | Longest wait with no data when the driver drains after an early end. |
 
 A `stream/3` failure raises `SmartWire.Error`.
 
