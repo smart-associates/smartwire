@@ -74,11 +74,15 @@ for my $with_root (1, 0) {
     spew("$root/victim.txt", 'KEEP');
     spew("$root/LE.nzlog", 'OLDLOG');
     symlink("$root/victim.txt", "$root/LS.nzlog") or die "symlink: $!";
+    # The log goes to a fresh name (.2), and a WARNING names it.
     my ($ok, $ref, $w) = recv_log($ldd, $root, 'LE');
-    check($ok && !defined $ref && $w =~ /WARNING/ && slurp("$root/LE.nzlog") eq 'OLDLOG',
-          "$tag: an existing log file is not replaced, a warning names it");
+    check($ok && !defined $ref && index($w, "$root/LE.nzlog.2") >= 0 && slurp("$root/LE.nzlog") eq 'OLDLOG'
+          && (slurp("$root/LE.nzlog.2") // '') eq 'EVIL',
+          "$tag: an existing log file is kept, the log goes to LE.nzlog.2");
     ($ok, $ref, $w) = recv_log($ldd, $root, 'LS');
-    check($ok && !defined $ref && slurp("$root/victim.txt") eq 'KEEP', "$tag: a log symlink is not followed");
+    check($ok && !defined $ref && slurp("$root/victim.txt") eq 'KEEP' && index($w, "$root/LS.nzlog.2") >= 0
+          && (slurp("$root/LS.nzlog.2") // '') eq 'EVIL',
+          "$tag: a log symlink is not followed, the log goes to LS.nzlog.2");
 }
 exit 1 if $failures;
 print "unload_overwrite_656_test: all passed\n";

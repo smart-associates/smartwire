@@ -2074,19 +2074,48 @@ sub _load_fail_text {
 # local_data_dir, with a warning. If that place is refused too (for example
 # a symlink), the driver skips the log with a warning. A log file never
 # fails the statement, and no byte goes outside local_data_dir.
+# (#656, owner decision) A server-named log file opens exclusively and never
+# follows a symlink. When the name exists, the log goes to the first free name
+# (T.nzlog.2, T.nzlog.3, ...) and a WARNING names it: never append, never
+# replace, never discard. Returns ($fh, $why).
+sub _open_log_fresh {
+    my ($self, $path) = @_;
+    my ($fh, $why);
+    for my $n (1 .. 1000) {
+        my $cand = $n == 1 ? $path : "$path.$n";
+        ($fh, $why) = $self->_open_ext_file($cand, 1, 0, log => 1);
+        if ($fh) {
+            warn "smartwire: WARNING - the log file '$path' exists already; "
+               . "the log went to '$cand' (#656)\n" if $n > 1;
+            return ($fh, undef);
+        }
+        last unless $why =~ /exists already/;
+    }
+    return (undef, $why);
+}
+
 sub _open_log_write {
     my ($self, $dir, $name, $suffix) = @_;
     my $cfg = $self->{local_data_dir};
-    return $self->_open_ext_write($self->_checked_ext_path("$dir/$name$suffix"), 'log file')
-        unless defined $cfg && length $cfg;
+    unless (defined $cfg && length $cfg) {
+        my $target = $self->_checked_ext_path("$dir/$name$suffix");
+        return $self->_open_ext_write(undef, 'log file') unless defined $target;
+        my ($fh, $why) = $self->_open_log_fresh($target);
+        return $fh if $fh;
+        warn "smartwire: WARNING - log file '$target' skipped: $why. "
+           . "The statement result is not affected.\n";
+        open my $nfh, '>>', File::Spec->devnull
+            or Carp::croak("log file: cannot open null device: $!");
+        binmode $nfh;
+        return $nfh;
+    }
     my $keep = $self->{ext_refused};
     my $try = sub {    # a path, or undef with the reason; records nothing
         my $p = shift;
         local $self->{ext_refused};
         my $ok = $self->_checked_ext_path($p);
         return (undef, $self->{ext_refused}) unless defined $ok;
-        my ($fh, $why) = $self->_open_ext_file($ok, 1, 0, log => 1);   # #656: never replace a log
-        return ($fh, $why);
+        return $self->_open_log_fresh($ok);   # #656: never replace a log
     };
     my ($fh, $why) = $try->("$dir/$name$suffix");
     return $fh if $fh;
