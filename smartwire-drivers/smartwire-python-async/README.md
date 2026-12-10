@@ -300,3 +300,118 @@ as `str`, the form of 0.3.8 and older. This is a breaking change.
 `type_oid`, `precision` and `scale` (NUMERIC), and `length` (CHAR, VARCHAR,
 NCHAR, NVARCHAR, VARBINARY). A size the server did not send is `None`.
 `Result.columns` keeps its `(name, type_oid)` pairs.
+
+## API reference
+
+The package exports `connect`, `Connection`, `Result`, `Column` and `SmartWireError` (`__all__`). `RowStream`, `CommitOutcomeUnknownError` and `ERROR_RULES` are public names of the module too. For the rules of each topic, follow the links to the sections above.
+
+### connect()
+
+```python
+conn = await smartwire_async.connect(host="nps-host", database="DEVELOPMENT",
+                                     user="admin", password="secret")
+```
+
+All arguments are keyword-only. `connect()` returns a `Connection`. It raises `SmartWireError` for a bad option value before any network I/O. A failed or cancelled `connect()` closes its socket first.
+
+| Argument | Type | Default | Purpose |
+|---|---|---|---|
+| `host` | `str` | required | Host name or address of the appliance. |
+| `database` | `str` | required | Database to open. |
+| `user` | `str` | required | User name. |
+| `password` | `str` | `None` | Password. The driver ignores it when `kerberos=True`. |
+| `port` | `int` | `5480` | Port, 1 to 65535. A `bool`, `str` or `float` raises `SmartWireError`. |
+| `security_level` | `int` | `0` | `0` prefer unsecured, `1` only unsecured, `2` prefer TLS, `3` only TLS. Other values raise `SmartWireError`. |
+| `kerberos` | `bool` | `False` | Log in with the Kerberos ticket cache. See [Kerberos authentication](#kerberos-authentication). |
+| `ssl_verify` | `str` | `"none"` | `"none"` encrypts without a check, `"ca"` checks the chain, `"full"` adds a host name check. A check needs TLS: with level `0` the driver asks for TLS, with level `1` it raises. |
+| `ssl_root_cert` | `str` | `None` | PEM file with the appliance certificate or its CA. Setting it implies `ssl_verify="ca"`. |
+| `local_data_dir` | `str` | `None` | Confines the local file I/O of external tables to this directory. `None` keeps the behaviour unchanged. |
+| `require_forward_secrecy` | `bool` | `False` | `True` refuses a TLS session without forward secrecy before the login. See [TLS forward secrecy](#tls-forward-secrecy). |
+| `tcp_keepalive` | `bool` | `True` | Turns TCP keepalive on. `False` keeps the OS socket defaults. |
+| `tcp_keepalive_idle` | `int` | `60` | Seconds of idle time before the first probe. |
+| `tcp_keepalive_interval` | `int` | `15` | Seconds between probes. |
+| `tcp_keepalive_count` | `int` | `4` | Number of lost probes before the connection counts as dead. |
+| `text_values` | `bool` | `False` | `True` returns every value as `str` in the text format of the appliance (the form of 0.3.8 and older). See [Typed values](#typed-values-039-453). A non-`bool` raises. |
+| `drain_timeout` | `float` | `60.0` | Seconds without a server message before an early stream end closes the connection. See [Large results](#large-results-stream-0324-816). |
+| `unload_overwrite` | `bool` | `False` | `True` replaces an existing client file of an unload. See [Client files](#client-files-of-an-unload-or-a-load-log-656). |
+| `unload_timestamp` | `bool` | `False` | `True` writes an unload whose file exists to `NAME.YYYYMMDD-HHMMSS`. `unload_overwrite` wins. |
+
+### Connection
+
+A `Connection` runs one statement at a time. A second call from another task raises `SmartWireError` ("connection busy").
+
+| Member | Type or signature | Purpose |
+|---|---|---|
+| `host`, `database`, `user` | `str` | The values of `connect()`. |
+| `port` | `int` | The port of the connection. |
+| `notices` | `List[str]` | Notices of the last `query()` or `query_all()` call, at most 100. |
+| `cancels_sent` | `int` | Number of cancel requests the driver sent. |
+| `in_transaction` | property, `bool` | `True` while a transaction is open. |
+| `transaction_failed` | property, `bool` | `True` when a statement of the open transaction failed. Only `ROLLBACK` can run then. |
+| `await query(sql)` | `-> Result` | Runs ONE statement. More than one statement raises `SmartWireError`. |
+| `await query_all(sql)` | `-> List[Result]` | Runs one or more statements, one `Result` each. Comment-only SQL gives `[]`. |
+| `await query_params(sql, params)` | `-> Result` | Binds `?` placeholders by client-side quoting. Placeholders in literals, quoted identifiers and comments stay unchanged. |
+| `await execute(sql)` | `-> int` | Affected-row count. For several statements: total of INSERT, UPDATE and DELETE. |
+| `stream(sql, *, fetch_size=1000, timeout=None)` | `-> RowStream` | Runs ONE SELECT and gives rows as you read them. Not a coroutine: use `async for` or `async with`. |
+| `await begin()` | `-> None` | Opens a transaction. Raises with sqlstate `25001` when one is open. |
+| `await commit()` | `-> None` | Commits. Raises with sqlstate `40000` when the server rolled back, and `CommitOutcomeUnknownError` (`08007`) when the link broke during COMMIT. No open transaction: no-op. |
+| `await rollback()` | `-> None` | Rolls back. No open transaction: no-op. |
+| `transaction()` | `async with` | Commits at the end of the block, rolls back when the block raises. |
+| `await close()` | `-> None` | Cancels and drains a running statement, then closes the socket. |
+
+```python
+async with conn.transaction():
+    await conn.execute("DELETE FROM customers WHERE active = false")
+res = await conn.query_params("SELECT * FROM customers WHERE name = ?", ["O'Brien"])
+```
+
+See [Statements, notices and transactions](#statements-notices-and-transactions) and [Cancel and timeout](#cancel-and-timeout).
+
+### Result and Column
+
+`Result` is a dataclass.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `columns` | `List[Tuple[str, int]]` | `(name, type_oid)` for each column. |
+| `rows` | `List[List[Any]]` | Typed values. `None` is SQL NULL. |
+| `update_count` | `int` | Affected rows for DML. `-1` when the command tag has none. |
+| `command_tag` | `str` | The server tag, for example `INSERT 0 5`. |
+| `notices` | `List[str]` | Server notices of the statement, at most 100. |
+| `column_info` | `List[Column]` | Columns with size information, in column order. |
+
+`Column` is a dataclass with `name: str`, `type_oid: int`, `precision: Optional[int] = None`, `scale: Optional[int] = None` and `length: Optional[int] = None`. `precision` and `scale` are set for NUMERIC. `length` is set for CHAR, VARCHAR, NCHAR, NVARCHAR and VARBINARY. `None` means the server sent no size.
+
+### RowStream
+
+`conn.stream(sql)` returns a `RowStream`. See [Large results](#large-results-stream-0324-816) for the memory, cancel and close rules.
+
+| Member | Purpose |
+|---|---|
+| `async for row in stream` | Yields each row as a list of typed values. |
+| `async with stream` | Starts the statement. The end of the block drains an unfinished stream. |
+| `columns` | Property, `List[Tuple[str, int]]`. Set when the first row or the end arrives. |
+| `column_info` | Property, `List[Column]`. Set at the same time as `columns`. |
+| `result` | Property, `Optional[Result]`. The `Result` (tag and notices, no rows) when the stream ends. |
+| `await aclose()` | Ends the stream and reads the rest of the answer with no cancel. Safe to call twice. Raises `SmartWireError` (`08006`) when the drain fails. |
+
+The `timeout` argument limits the time the caller waits for the server. When it ends, the driver cancels the statement and raises `SmartWireError` with sqlstate `57014`.
+
+```python
+async with conn.stream("SELECT * FROM big_table", fetch_size=5000, timeout=300) as rows:
+    async for row in rows:
+        handle(row)
+```
+
+### Errors
+
+`SmartWireError(Exception)` carries the server text, or a clear client message.
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `results` | `List[Result]` | Results of the statements that completed before the error. |
+| `sqlstate` | `Optional[str]` | Set for driver transaction errors (`25P02`, `40000`, `25001`) and for server errors that a row of `error-rules.json` matches. `None` when no rule matches, because NPS sends no SQLSTATE. |
+| `sqlstate_source` | `Optional[str]` | `"rule"` when a rule gave `sqlstate`. |
+| `rule` | `Optional[int]` | The `rule_order` of that rule. |
+
+`CommitOutcomeUnknownError` is a subclass with sqlstate `08007`. Read the data again before you run the transaction again. `ERROR_RULES` is the list of rules the driver reads. See [Server errors and SQLSTATE](#server-errors-and-sqlstate-0324-817).

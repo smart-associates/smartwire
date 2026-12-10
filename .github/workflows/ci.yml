@@ -206,6 +206,7 @@ jobs:
           python test/executemany_bulk_842_test.py
           python test/unload_failed_cleanup_862_test.py
           python test/tls_level_868_test.py
+          python test/lone_surrogate_882_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -230,7 +231,7 @@ jobs:
           python test/odbc_probe_437_test.py
           python test/series_iloc_681_test.py
           pip install pytest
-          python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/empty_sql_159_test.py test/nextset_173_test.py test/autocommit_per_connection_232_test.py test/odbc_autocommit_259_test.py test/manual_commit_helpers_303_test.py
+          python -m pytest -q -p no:cacheprovider test/jdbc_139_test.py test/nzpy_dict_89_test.py test/with_block_892_test.py test/empty_sql_159_test.py test/nextset_173_test.py test/autocommit_per_connection_232_test.py test/odbc_autocommit_259_test.py test/manual_commit_helpers_303_test.py
           pip install "pandas<3"
           python test/upload_test.py
           python test/series_iloc_681_test.py  # #681: on pandas 2 too
@@ -366,6 +367,7 @@ jobs:
           python smartwire-drivers/smartwire-sqlalchemy/test/reserved_words_807_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/index_skip_850_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/string_length_851_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/star_import_891_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
@@ -376,6 +378,17 @@ jobs:
           assert importlib.util.find_spec("nzpyida") is None, "an nzpyida module is installed"
           print("smartwire_pyida", smartwire_pyida.__version__, "from", smartwire_pyida.__file__)
           EOF
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.14"}
+      - name: shipped wheels import under Python 3.14
+        # #882: Python 3.14 refuses a module whose string constant holds a lone
+        # surrogate. 3.9 and 3.11 accept it, so import the wheels on 3.14 too.
+        run: |
+          pip install sqlalchemy scramp looseversion alembic numpy pandas six lazy
+          pip install --no-deps smartwire-drivers/smartwire-python/wheels/*.whl \
+                                smartwire-drivers/smartwire-sqlalchemy/wheels/smartwire_sqlalchemy-*.whl \
+                                smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
+          python -c "import smartwire, smartwire_sqlalchemy, smartwire_pyida; print(smartwire.__version__)"
 
   go:
     needs: changes

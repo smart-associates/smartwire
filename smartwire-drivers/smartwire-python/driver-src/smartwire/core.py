@@ -7418,7 +7418,7 @@ def _unit(value, name, plural, before):
 def _encode_sql(query):
     """#612: the UTF-8 bytes of a SQL text, or InterfaceError before any I/O.
 
-    A lone surrogate ('\udcff', from os.fsdecode or surrogateescape) has no
+    A lone surrogate ('\\udcff', from os.fsdecode or surrogateescape) has no
     UTF-8 form. The caller must call this before it reads or sends.
     #671: the text says "this statement", not "nothing": in executemany()
     the sets before this one were sent."""

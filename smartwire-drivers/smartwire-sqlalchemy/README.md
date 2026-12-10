@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`11.1.1+smart.22`)
+# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`11.1.1+smart.23`)
 
 A maintained build of **[IBM/nzalchemy](https://github.com/IBM/nzalchemy)**,
 the open-source SQLAlchemy dialect for IBM Netezza, brought up to
@@ -28,7 +28,7 @@ SQLAlchemy 2.0 and 1.4, including a multilingual round-trip through the ORM.
 
 ```bash
 pip install wheels/smartwire_python-*.whl
-pip install wheels/smartwire_sqlalchemy-11.1.1+smart.22-py3-none-any.whl
+pip install wheels/smartwire_sqlalchemy-11.1.1+smart.23-py3-none-any.whl
 ```
 
 The `wheels/` folder holds one smartwire-python wheel. The `*` in its name stands
@@ -108,6 +108,134 @@ code must stay portable across databases, or for schema reflection.
 Reach for **smartwire-python** directly for bulk data movement through external tables,
 for appliance-specific work such as catalogue queries and maintenance
 operations, and for minimal-footprint deployments. Most estates use both.
+
+## API reference
+
+Everything below is read from `driver-src/smartwire_sqlalchemy` on `main`. The package is `smartwire_sqlalchemy`. It needs SQLAlchemy 1.4 or 2.0 and `smartwire-python`.
+
+### URL schemes
+
+| URL | Dialect class | Driver |
+|---|---|---|
+| `smartwire://` | `NetezzaDialect_smartwire` | `smartwire` (smartwire-python) |
+| `smartwire+python://` | `NetezzaDialect_smartwire` | `smartwire` |
+| `smartwire+pyodbc://` | `NetezzaDialect_pyodbc` | `pyodbc`, needs the Netezza ODBC driver |
+
+`create_engine("smartwire://user:pass@host:5480/DB")` makes the engine. The dialect name is `nzdbapi`. This name is the prefix of the table options below.
+
+### Connection options
+
+`create_connect_args` maps the URL to `smartwire.connect()`: host, port, database and password go as given, and the URL user goes as `user`. Every URL query key and every `connect_args` key goes to `smartwire.connect()`. The full list of options is in the "API reference" of [`smartwire-python`](../smartwire-python/README.md#api-reference). See "Typed options in the URL query (#277)" for the conversion of query strings.
+
+| Query key type | Accepted text | Error |
+|---|---|---|
+| bool option (default is a bool in `connect()`) | `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off` | `sqlalchemy.exc.ArgumentError` |
+| int option (default is an int in `connect()`) | a decimal integer | `ArgumentError` |
+| `timeout` | a number | `ArgumentError` |
+| any other key | passed as a string | the driver decides |
+
+A key that you give twice raises `ArgumentError` for a typed option. The pyodbc dialect also accepts the DSN form `smartwire+pyodbc://mydsn`.
+
+```python
+from sqlalchemy import create_engine
+engine = create_engine(
+    "smartwire://alice:pw@nps-host:5480/SALES?securityLevel=2&tcp_keepalive_idle=30",
+    isolation_level="AUTOCOMMIT")
+```
+
+### Engine and dialect settings
+
+| Name | Where | Default | What it does |
+|---|---|---|---|
+| `isolation_level` | `create_engine()` or `execution_options()` | `None` | `AUTOCOMMIT`, `READ COMMITTED`, `READ UNCOMMITTED`, `REPEATABLE READ` or `SERIALIZABLE` (the spelling with `_` also works). `AUTOCOMMIT` sets `autocommit=True` on the driver connection. Every other level sets `autocommit=False`. NPS runs every transaction as SERIALIZABLE. An unknown value raises `sqlalchemy.exc.ArgumentError`. |
+| `engine.dialect.text_length` | attribute | `4000` | Length of `Text`, `UnicodeText` and `String()` with no length. |
+| `engine.dialect.binary_length` | attribute | `32000` | Length of `LargeBinary` with no length (rendered as `VARBINARY(n)`). |
+| `engine.dialect.supports_native_decimal` | attribute | `True` | A `Numeric` bind value stays a `Decimal` (no float conversion). |
+| `engine.dialect.supports_multivalues_insert` | attribute | `False` | `insert().values([...])` with many rows is not rendered as one multi-row statement. |
+
+The dialect reports `get_isolation_level()` as `AUTOCOMMIT` or `SERIALIZABLE`. It treats a closed socket, `ConnectionClosedError` and a driver `InterfaceError` with a disconnect text as a lost connection, so the pool drops it. A `TransactionRolledBackError` at `commit()` is re-raised with the first statement error in the text.
+
+### Table options
+
+Set them on `Table(..., nzdbapi_distribute_on=..., nzdbapi_organize_on=...)`.
+
+| Option | Type | Default | Result |
+|---|---|---|---|
+| `nzdbapi_distribute_on` | list of column names, a string `"a, b"`, or `"random"` | `None` (NPS default) | `DISTRIBUTE ON (a, b)` or `DISTRIBUTE ON RANDOM` |
+| `nzdbapi_organize_on` | list of column names or a string `"a, b"` | `None` | `ORGANIZE ON (a, b)` |
+
+Names are quoted by the dialect, so a mixed-case name stays exact. `inspector.get_table_options()` returns the keys that it finds in `_v_table_dist_map` and the organize catalog.
+
+```python
+from sqlalchemy import Table, Column, Integer, MetaData
+t = Table("orders", MetaData(), Column("id", Integer),
+          nzdbapi_distribute_on=["id"], nzdbapi_organize_on=["id"])
+```
+
+### `CreateTableAs`
+
+`CreateTableAs(new_table_name, select_query, temporary=False, distribute_on='random', organize_on='')` is an executable clause. It builds `CREATE [TEMP] TABLE name AS (select) DISTRIBUTE ON ...`. `new_table_name` is a string. A name in double quotes stays as written. `select_query` is a SQLAlchemy `Select`: its bound values go to the driver as parameters. `distribute_on` and `organize_on` are strings of column names. `distribute_clause(preparer=None)` and `organize_clause(preparer=None)` return the clause text.
+
+```python
+from smartwire_sqlalchemy import CreateTableAs
+conn.execute(CreateTableAs("sales_copy", select(sales), distribute_on="id"))
+```
+
+### Types
+
+`from smartwire_sqlalchemy import ...` gives these types for use in `Column(...)`:
+
+| Group | Names |
+|---|---|
+| Integer | `BOOLEAN`, `BOOL`, `BYTEINT`, `SMALLINT`, `INTEGER`, `INT`, `BIGINT`, `INT1`, `INT2`, `INT4`, `INT8` |
+| Character | `CHAR`, `VARCHAR`, `BPCHAR`, `NCHAR`, `NVARCHAR`, `NAME`, `TEXT`, `UNICODE` |
+| Number | `FLOAT`, `FLOAT4`, `FLOAT8`, `REAL`, `DOUBLE`, `DOUBLE_PRECISION`, `NUMERIC`, `DECIMAL` |
+| Date and time | `DATE`, `TIME`, `TIMETZ(timezone=True, precision=None)`, `TIMESTAMP`, `DATETIME`, `ABSTIME`, `INTERVAL` |
+| Other | `VARBINARY`, `BYTEA`, `ST_GEOMETRY(length=None, varying=False)`, `OID` |
+
+The constructor arguments of the other types are those of the SQLAlchemy type of the same family. NPS refuses a `VARCHAR` with no length, so `String()` and `cast(x, String)` render `VARCHAR(text_length)`.
+
+### Alembic
+
+When Alembic is installed, the package registers `NetezzaImpl` for the dialect name `nzdbapi`. It sets `transactional_ddl = False`, renders `DROP COLUMN ... RESTRICT` and `MODIFY COLUMN (name type)`, and raises `NotImplementedError` for `op.create_index()` and `op.drop_index()` (NPS has no indexes). Run migrations on a connection with `isolation_level="AUTOCOMMIT"`, because NPS refuses `ADD COLUMN` inside a transaction block.
+
+## Changes from IBM nzalchemy
+
+Compared with IBM nzalchemy at fork point `a844fbe`. The upstream files are `nzalchemy/__init__.py`, `base.py`, `nzpy.py` and `pyodbc.py`. Rows are verified against `git show a844fbe:sqlalchemy-netezza/nzalchemy/<file>`.
+
+| Kind | Item | IBM nzalchemy | This build |
+|---|---|---|---|
+| CHANGED | Package and import | `nzalchemy` | `smartwire_sqlalchemy` |
+| CHANGED | URL scheme | `netezza://`, `netezza+nzpy://`, `netezza+pyodbc://` | `smartwire://`, `smartwire+python://`, `smartwire+pyodbc://` |
+| CHANGED | DBAPI module | `nzpy` | `smartwire` (smartwire-python) |
+| CHANGED | Dialect classes | `NetezzaDialect_nzpy`, `NetezzaExecutionContext_nzpy` (module `nzalchemy.nzpy`) | `NetezzaDialect_smartwire`, `NetezzaExecutionContext_smartwire` (module `smartwire_sqlalchemy.smartwire`) |
+| CHANGED | `Dialect.driver` | `'netezza'` | `'smartwire'` |
+| CHANGED | URL query values | Passed to `nzpy.connect()` as strings | Converted to bool, int or float by the type of the `connect()` default; a bad value raises `ArgumentError` |
+| CHANGED | `has_table()`, `has_sequence()` | `(connection, name, schema=None)`; raised on SQLAlchemy 1.4 and 2.0 | Also accept `**kw` |
+| CHANGED | `set_isolation_level()` | `AUTOCOMMIT` set `autocommit=True`; any other level sent `BEGIN` | Any other level sets `autocommit=False`; five levels accepted; an unknown level raises `ArgumentError` |
+| CHANGED | `Dialect.supports_multivalues_insert` | `True` | `False` |
+| CHANGED | NUMERIC NULL | `decimal.Decimal(None)` raised `TypeError` | Returns `None` |
+| CHANGED | NUMERIC bind value | A `Decimal` became a float (digits lost) | Stays a `Decimal` |
+| CHANGED | DATE, TIME, TIMESTAMP result | `str_to_*` processors on strings only; a `date` object raised `TypeError` | Converts text, passes `date`, `time`, `datetime` objects through |
+| CHANGED | `INTERVAL` result | `str` | `datetime.timedelta`; a year or month interval raises `ValueError` |
+| CHANGED | Integer, Float and Numeric binds | Sent untyped (`sum(case(...))` failed on VARCHAR) | Rendered as `CAST(? AS type)` on SQLAlchemy 2.0 |
+| CHANGED | `TIMETZ` | Subclass of `TypeEngine` | Subclass of `TIME` with `timezone=True`; constructor `(timezone=True, precision=None)` |
+| CHANGED | `Text`, `UnicodeText`, `String()`, `VARCHAR`, `NVARCHAR` with no length | Rendered as `TEXT`, or `VARCHAR` with no length (NPS refuses both) | `VARCHAR(n)` or `NVARCHAR(n)` with `n = dialect.text_length` |
+| CHANGED | `LargeBinary` | `BYTEA` (NPS refuses it) | `VARBINARY(binary_length)` |
+| CHANGED | `CreateTableAs` | `DDLElement`; the `Select` was put in as text, so bound values failed | `Executable` clause; bound values reach the driver; names are quoted; `distribute_clause()` and `organize_clause()` take an optional `preparer` |
+| CHANGED | `Index`, `Column(index=True)`, `to_sql` index | `CREATE INDEX` sent; NPS refused it and the table failed | Compiled to an empty statement and skipped with a warning |
+| CHANGED | Disconnect handling | No `is_disconnect()` override | `is_disconnect()` and a socket error become `ConnectionClosedError`; the pool drops the connection |
+| CHANGED | Import-time log file | `getFileName()` opened a log file at import | Removed (see REMOVED) |
+| NEW | Table options `nzdbapi_distribute_on`, `nzdbapi_organize_on` | Only the undocumented `table.distribute_on` attribute | Documented options; `table.distribute_on` still works |
+| NEW | `Dialect.get_table_options()` | None | Returns the distribution and organize keys |
+| NEW | `Dialect.text_length`, `Dialect.binary_length` | None | `4000` and `32000` |
+| NEW | `NetezzaDialect_smartwire.__init__(isolation_level=None, **kwargs)`, `get_isolation_level_values()`, `get_isolation_level()` | None | Isolation level support |
+| NEW | `smartwire.python` and bare `smartwire` registry names | None | Registered in code, so `create_engine` works on a source install |
+| NEW | `nzdbapi` registry name | None | Lets SQLAlchemy check `nzdbapi_*` table options |
+| NEW | `NetezzaImpl` for Alembic (`smartwire_sqlalchemy.alembic_impl`) | `KeyError: 'nzdbapi'` | Registered when Alembic is installed |
+| NEW | `__version__` | `"11.1.1"` | `"11.1.1+smart.22"` |
+| REMOVED | `nzalchemy.base.getFileName()` and the import-time log file | A log file lock per process | None; the package opens no file at import |
+| REMOVED | URL schemes `netezza`, `netezza+nzpy`, `netezza+pyodbc` | Registered | Not registered (change the scheme) |
 
 ## Licence and attribution
 

@@ -95,6 +95,140 @@ A query with no FROM clause gives the same value as the table path: BOOLEAN
 is `"true"` or `"false"`, VARBINARY is a binary String of the raw bytes. A
 VARBINARY text that is not `X'<hex>'` raises `SmartWire::Error`.
 
+## API reference
+
+The source is `lib/smartwire.rb`. Everything is in the module `SmartWire`. Result values are Strings. A Ruby `nil` is SQL NULL. The behaviour of each area is in the linked sections of this README.
+
+### Connect
+
+`SmartWire::Client` has a private constructor. Use `SmartWire::Client.connect`. It raises `SmartWire::Error` when the connect fails or an option is invalid.
+
+```ruby
+SmartWire::Client.connect(host:, database:, user:, password: nil, port: 5480,
+  security_level: 0, kerberos: false, ssl_verify: 'none', ssl_root_cert: nil,
+  local_data_dir: nil, require_forward_secrecy: false, unload_overwrite: false,
+  unload_timestamp: false, connect_timeout: 30, tcp_keepalive: true,
+  tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
+  drain_seconds: 60) # => SmartWire::Client
+```
+
+| Keyword | Type | Default | Meaning |
+|---|---|---|---|
+| `host:` | String | required | Appliance host name. With `kerberos: true`, the fully qualified name in the appliance keytab. |
+| `database:` | String | required | Database name. |
+| `user:` | String | required | User name. |
+| `password:` | String or nil | `nil` | Password. Ignored when `kerberos: true`. |
+| `port:` | Integer | `5480` | TCP port, 1 to 65535. Anything else (also a String) raises `Error` before any network I/O. |
+| `security_level:` | Integer | `0` | `0` prefer unsecured, `1` only unsecured, `2` prefer TLS, `3` only TLS. |
+| `kerberos:` | true or false | `false` | Authenticate with the ticket cache (`kinit`) and not a password. The GSSAPI library loads at run time. |
+| `ssl_verify:` | String | `'none'` | `'none'` encrypts and does not verify. `'ca'` validates the chain against `ssl_root_cert` or the system store. `'full'` adds a host name check. |
+| `ssl_root_cert:` | String or nil | `nil` | PEM file with the appliance certificate or its CA. Setting it implies `'ca'`. |
+| `local_data_dir:` | String or nil | `nil` (no limit) | The driver refuses an external-table path outside this directory. |
+| `require_forward_secrecy:` | true or false | `false` | `true` refuses a TLS session without forward secrecy, before any authentication byte. Level 0 then asks for TLS. Level 1 is refused. |
+| `unload_overwrite:` | true or false | `false` | `true` lets an unload replace an existing client file. Only `true` counts. |
+| `unload_timestamp:` | true or false | `false` | `true` writes `NAME.YYYYMMDD-HHMMSS` when the name is taken. Overwrite wins. Only `true` counts. |
+| `connect_timeout:` | positive Numeric, or nil | `30` | Seconds for the whole handshake. `nil` is no deadline. |
+| `tcp_keepalive:` | true, false, or a String (`'true'`, `'1'`, `'yes'`, `'on'`, `'false'`, `'0'`, `'no'`, `'off'`) | `true` | TCP keepalive. Any other value raises `Error`. |
+| `tcp_keepalive_idle:` | Integer | `60` | Idle seconds before the first probe. 1 to 32767. |
+| `tcp_keepalive_interval:` | Integer | `15` | Seconds between probes. 1 to 32767. |
+| `tcp_keepalive_count:` | Integer | `4` | Unanswered probes before the OS drops the link. 1 to 127. |
+| `drain_seconds:` | positive Numeric | `60` | No-data limit while a stream ends early. |
+
+See [Large results: stream the rows](#large-results-stream-the-rows-816).
+
+```ruby
+c = SmartWire::Client.connect(host: 'nps-host', database: 'DEVELOPMENT',
+      user: 'admin', password: 'secret', security_level: 3,
+      ssl_verify: 'ca', ssl_root_cert: '/etc/smartwire/appliance.pem',
+      require_forward_secrecy: true)
+```
+
+### SmartWire::Client
+
+| Member | Returns | Purpose and errors |
+|---|---|---|
+| `query(sql)` | `SmartWire::Result`, or `nil` | Run SQL. `nil` for DDL and DML: read `last_update_count`. Raises `Error` for empty SQL, for a SQL text with two or more row sets (`Error#results` holds every result), for a failed transaction (`TransactionAbortedError`) and for a server error. |
+| `query_params(sql, params)` | as `query` | Run SQL with `?` placeholders. `params` is an Array. `nil` is SQL NULL. A Time or DateTime binds with microseconds. A Float binds as the shortest text that reads back equal. NaN, infinity, Rational and Complex raise `Error`. |
+| `query_multi(sql)` | Array of `Result`, one per statement | Every result, in order. When a statement fails, the error holds the earlier results in `Error#results`. |
+| `do(sql)` | Integer | Run DDL or DML. Returns the affected rows, `0` when the tag has none. |
+| `each_row(sql, timeout: nil) { \|row\| ... }` | Integer (rows), or a `RowStream` without a block | Stream the rows with flat memory. `timeout:` is positive seconds that the driver waits for the server, or `nil`. Raises `QueryTimeoutError` when it passes. |
+| `stream_columns` | Array of `SmartWire::Column`, or `nil` | Columns of the open or last stream. |
+| `cancel` | `true` or `false` | Ask the server to stop the running statement. Safe from another thread. `false` when no statement runs. The statement raises `Query was cancelled.`. |
+| `close` | `nil` | Close the connection. Drains an open `RowStream` first. Raises `Error` inside an `each_row` block. |
+| `render_params(sql, params)` | String | The SQL text with the parameters bound. It sends nothing. Raises `Error` when the counts differ. |
+| `last_update_count` | Integer | Affected rows of the last call. For a multi-statement text, the total of the INSERT, UPDATE and DELETE counts. `-1` when none. |
+| `last_commit_outcome` | `:rolled_back`, `:unknown`, `:committed`, or `nil` | What an interrupt (Timeout, Interrupt) during a COMMIT left behind. |
+| `host`, `database`, `user` | String | The connection values. |
+| `unload_overwrite`, `unload_timestamp` | true or false | Read and write. Same meaning as the connect keywords. |
+| `drain_seconds` | Numeric | The drain timeout of this connection. |
+| `SmartWire::Client.drain_seconds` (class setting) | Numeric, default `10` | Seconds that the driver reads the answer of a cancelled statement before it closes the connection. A different limit from `drain_seconds:`. |
+
+A transaction has no method: send `BEGIN`, `COMMIT` and `ROLLBACK` as SQL. After a statement fails in a transaction, the driver refuses every statement but `ROLLBACK` with `TransactionAbortedError`. A Timeout from `Timeout.timeout` during a statement cancels it, and the connection stays usable. `query()` and `query_multi()` refuse `SET DATESTYLE`.
+
+```ruby
+res = c.query('SELECT id, name FROM customers')
+res.columns.map(&:name)            # ["ID", "NAME"]
+res.rows.each { |id, name| puts "#{id} #{name.inspect}" }
+
+c.query_params('SELECT * FROM customers WHERE name = ?', ["O'Brien"])
+n = c.do('DELETE FROM t WHERE id < 10')
+
+c.query_multi('SELECT 1 AS a; SELECT 2 AS b').map { |r| r.rows }   # [[["1"]], [["2"]]]
+c.cancel   # from a watchdog thread
+c.close
+```
+
+### SmartWire::Result and SmartWire::Column
+
+| Member | Returns | Purpose |
+|---|---|---|
+| `Result#columns` | Array of `Column` | The columns. Empty for DDL and DML. |
+| `Result#rows` | Array of Arrays of String or nil | The rows in column order. |
+| `Result#tag` | String or nil | Command tag, for example `"INSERT 0 5"`. `nil` when the server sent none. |
+| `Result#update_count` | Integer | Affected rows from the tag, `-1` when it has none. |
+| `Result#row_set?` | true or false | `true` for a statement that returned a row description (a SELECT, also with 0 rows). |
+| `Result#column_index(name)` | Integer or nil | Index of a column, case-insensitive. |
+| `Column#name`, `Column#oid` | String, Integer | Column name and PG-style type OID. |
+
+### SmartWire::RowStream
+
+Returned by `each_row` without a block. It includes `Enumerable`.
+
+| Method | Returns | Purpose |
+|---|---|---|
+| `next` | row (Array) | The next row. Raises `StopIteration` at the end. Raises `ConnectionLostError` after the connection closed, and `Error` after another statement ended the stream. |
+| `each { \|row\| }` | self | Read every row. A `break` ends the stream early. |
+| `columns` | Array of `Column`, or `nil` | Columns. `nil` before the first row arrives. |
+| `close` | `nil` | End the stream. The driver reads the rest and drops it, and sends no cancel. Any thread may call it. Raises `ConnectionLostError` when the rest does not arrive within `drain_seconds`. |
+| `closed?` | true or false | `true` when the stream is no longer open. |
+| `reading?` | true or false | `true` while a thread reads a row through `next`. |
+
+### Errors
+
+All driver errors are `SmartWire::Error` (a `StandardError`) or a subclass.
+
+| Class | SQLSTATE | When |
+|---|---|---|
+| `SmartWire::Error` | from the server text, or `nil` | The base class. `sqlstate` is the code. `sqlstate_rule` is the `rule_order` of the `error-rules.json` row that gave it. `results` holds the earlier results of a failed `query_multi`. The message is the server text, unchanged. |
+| `SmartWire::TransactionAbortedError` | `25P02` | A statement was refused in a failed transaction. Send `ROLLBACK`. |
+| `SmartWire::TransactionRolledBackError` | `40000` | A `COMMIT` did not commit. |
+| `SmartWire::CommitOutcomeUnknownError` | `08007` | The connection was lost after a `COMMIT` went out. The server may or may not have committed. |
+| `SmartWire::ConnectionLostError` | none | The server closed the connection, or a stream lost it. |
+| `SmartWire::ConnectTimeoutError` | none | The `connect_timeout:` deadline ended the handshake. |
+| `SmartWire::QueryTimeoutError` | `57014` | The `timeout:` of `each_row` ended the statement. |
+| `SmartWire::Kerberos::Unavailable` | none | No usable GSSAPI library is installed. Inherits `StandardError`. |
+| `SmartWire::Kerberos::Error` | none | A GSSAPI call or the Kerberos exchange failed. Inherits `StandardError`. |
+
+`SmartWire.error_rule(text)` gives the first active `error-rules.json` row whose `match` is in the text, or `nil`. See [SQLSTATE of a server error](#sqlstate-of-a-server-error-817).
+
+```ruby
+begin
+  c.query('SELECT * FROM no_such_table')
+rescue SmartWire::Error => e
+  puts "#{e.sqlstate} #{e.message}"   # 42P01 ...
+end
+```
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |

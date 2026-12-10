@@ -168,6 +168,187 @@ These changes alter what your code receives. Read them before you upgrade.
   notice; `unloadoverwrite` wins when both are set. A load log, bad or stats file never replaces an existing file:
   the driver writes it to a fresh name (job.nzlog.2) and a notice names it.
 
+## API reference
+
+Everything below is read from `driver-src` on `main` (`go doc -all`). The package is `smartwire`, in the module `biz.smartassociates/smartwire-go/v12`. Most programs use only `database/sql`: import the package for its side effect and call `sql.Open("smartwire", dsn)`. See "Use" above. The sub-packages are `smartwire/hstore` (type `Hstore`, a `sql.Scanner` and `driver.Valuer` for `hstore`) and `smartwire/oid` (type `Oid` and the `T_*` constants of the type OIDs, and `TypeName`).
+
+### Connection string
+
+A connection string is `key=value` pairs separated by spaces. A value with a space is in single quotes (`password='a b'`). A backslash escapes the next character. A URL with the scheme `postgres://` or `postgresql://` also works (`ParseURL` converts it). An unknown key, or a value outside the range below, returns an error before the driver opens a socket. Key names are case sensitive.
+
+```go
+db, err := sql.Open("smartwire",
+    "host=nps-host port=5480 dbname=SALES user=alice password=secret sslmode=verify-full sslrootcert=/etc/pki/ca.pem")
+```
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `host` | string | `localhost` | Server host. A value that starts with `/` is a Unix socket directory. |
+| `port` | int, 1 to 65535 | `5480` | Server port. |
+| `dbname` | string | none | Database name. |
+| `user` | string | the operating system user | User name. |
+| `password` | string | none | Password. |
+| `sslmode` | `disable`, `require`, `verify-ca`, `verify-full` | none | `require`, `verify-ca` and `verify-full` demand TLS (`securityLevel` 0 then acts as 2). `verify-ca` checks the chain. `verify-full` also checks the host name. See "TLS 1.2 floor". |
+| `sslcert`, `sslkey` | path | none | Client certificate and key (PEM). |
+| `sslrootcert` | path | none | Root certificate file (PEM). A file that does not exist is an error. |
+| `securityLevel` | 0, 1, 2 or 3 | `0` | 0 prefer cleartext, 1 cleartext only, 2 prefer TLS, 3 TLS only. |
+| `require_forward_secrecy` | bool | `false` | Refuse a TLS session without forward secrecy before any login data. Also demands TLS. See "TLS forward secrecy". |
+| `connect_timeout` | int seconds, 0 or more | none | Timeout of the whole connection set-up. 0 means none. |
+| `tcp_keepalive` | bool (`true`, `false`, `on`, `off`, `yes`, `no`, `1`, `0`) | `true` | TCP keepalive. |
+| `tcp_keepalive_idle` | int seconds, 1 to 32767 | `60` | Idle time before the first probe. |
+| `tcp_keepalive_interval` | int seconds, 1 to 32767 | `15` | Time between probes. |
+| `tcp_keepalive_count` | int, 1 to 127 | `4` | Number of lost probes before the connection is dropped. |
+| `localdatadir` | path | none | Confine the client files that the server names in external-table frames to this directory. |
+| `unloadoverwrite` | bool | `false` | `true` lets an unload replace an existing client file. See "Behaviour changes in 0.2.9". |
+| `unloadtimestamp` | bool | `false` | `true` writes a taken unload name to `NAME.YYYYMMDD-HHMMSS`. `unloadoverwrite` wins. |
+| `logLevel` | `OFF`, `DEBUG`, `INFO`, `FATAL` | none (the driver logs at `INFO` to the current directory) | Process-wide log level. A later connection with a different `logLevel`, `logPath` or `additionalLogFile` returns an error. |
+| `logPath` | path | current directory | Directory of the log file. |
+| `additionalLogFile` | path or `stdout` | none | A second log destination. `additionalLogPath` is an alias. |
+| `application_name`, `fallback_application_name` | string | none | Application name that the server shows. `fallback_application_name` is used when `application_name` is absent. |
+| `client_encoding` | `UTF8` | `UTF8` | Any other value is an error. |
+| `datestyle` | `ISO, MDY` | `ISO, MDY` | Any other value is an error. |
+| `extra_float_digits` | int, -15 to 3 | `2` | Sent to the server. |
+| `binary_parameters` | `yes` or `no` | `no` | Send parameters in binary mode (kept from lib/pq). |
+| `disable_prepared_binary_result` | `yes` or `no` | `no` | Do not ask for binary results of a prepared statement (kept from lib/pq). |
+| `options`, `timezone`, `geqo` | string | none | Passed to the server in the startup message. |
+
+The driver also reads the environment variable `PGSSLMODE` (`require` or `disable`) and `NZGO_CLIENT_TYPE` (see `AnnouncedClientType`). A `sslmode` in the connection string wins over `PGSSLMODE`.
+
+### Opening a connection
+
+| Function | Purpose |
+|---|---|
+| `Open(dsn string) (driver.Conn, error)` | Opens one connection. Most programs use `sql.Open` instead. |
+| `DialOpen(d Dialer, dsn string) (driver.Conn, error)` | As `Open`, with your own `Dialer`. |
+| `NewConnector(dsn string) (*Connector, error)` | Checks the connection string once and returns a `Connector` for `sql.OpenDB`. Returns an error for a bad key or value. |
+| `(*Connector).Connect(ctx context.Context) (driver.Conn, error)` | Opens a connection with the fixed configuration. |
+| `(*Connector).Driver() driver.Driver` | The underlying driver. |
+| `(*Connector).SetNoticeHandler(h func(notice string))` | Sets a function that the driver calls for each server notice of the connections that this connector opens later (at most 100 for each statement). The function must not block or use the connection. |
+| `(*Driver).Open(name string) (driver.Conn, error)` | The `driver.Driver` method. |
+| `ParseURL(url string) (string, error)` | Converts a `postgres://` URL to a connection string. |
+
+```go
+c, err := smartwire.NewConnector("host=nps-host dbname=SALES user=alice password=secret")
+c.SetNoticeHandler(func(n string) { log.Println(n) })
+db := sql.OpenDB(c)
+```
+
+The `Dialer` and `DialerContext` interfaces let you control how the driver creates the network connection.
+
+### Connection behaviour (`database/sql`)
+
+The connection implements `driver.Conn`, `driver.ConnBeginTx`, `driver.ExecerContext`, `driver.QueryerContext`, `driver.Pinger`, `driver.Validator` (`IsValid`), `driver.SessionResetter` (`ResetSession`) and `NoticeReader`.
+
+| Item | Purpose |
+|---|---|
+| `NoticeReader` (interface, `Notices() []string`) | The server notices of the last statement (at most 100). Use it through `sql.Conn.Raw`. |
+| `BeginTx` with `ReadOnly: true` | Sends `SET TRANSACTION READ ONLY` after `BEGIN`. If the server refuses, the driver rolls back and returns the error. The four ANSI isolation levels and the default are accepted, and NPS runs each as SERIALIZABLE. Any other level returns an error. |
+| `?` markers | The driver replaces each `?` with the quoted argument. `nil`, `bool` and `time.Time` arguments are accepted. |
+| `Exec` of several statements | A failure after one or more statements ran returns a `*BatchError`. |
+| Context cancel or timeout | Sends the NPS cancel request. See "Cancel". |
+
+### Errors
+
+| Item | Purpose |
+|---|---|
+| `Error` (struct) | A server error. Fields: `Severity`, `Code` (`ErrorCode`), `Message`, `Detail`, `Hint`, `Position`, `InternalPosition`, `InternalQuery`, `Where`, `Schema`, `Table`, `Column`, `DataTypeName`, `Constraint`, `File`, `Line`, `Routine`. |
+| `(Error).Error() string` | The error text. |
+| `(*Error).Fatal() bool` | `true` when the severity is fatal. |
+| `(*Error).Get(k byte) string` | A field by its protocol letter (legacy `PGError`). |
+| `(*Error).SQLState() string` | The five-character SQLSTATE, or `""` when there is none. It comes from `error-rules.json`. |
+| `(*Error).Is(target error) bool` | `errors.Is(err, ErrInFailedTransaction)` is `true` for SQLSTATE 25P02 and 40000. |
+| `ErrorCode` (string) | A five-character code. `Class() ErrorClass` and `Name() string` give the class and the condition name. |
+| `ErrorClass` (string) | The class part. `Name() string` gives the condition name. |
+| `PGError` (interface) | Legacy interface: `Error()`, `Fatal()`, `Get(k byte)`. |
+| `BatchError` (struct) | Fields `Err error`, `SetsRun int`, `RowsRun int64`, `Note string`. `Error() string` and `Unwrap() error`: `errors.Is` and `errors.As` see the server error. |
+| `ErrNotSupported`, `ErrInFailedTransaction`, `ErrSSLNotSupported`, `ErrSSLKeyHasWorldPermissions`, `ErrCouldNotDetectUsername`, `ErrChannelAlreadyOpen`, `ErrChannelNotOpen` | Sentinel errors for `errors.Is`. |
+
+```go
+var nzErr *smartwire.Error
+if errors.As(err, &nzErr) {
+    log.Println(nzErr.SQLState(), nzErr.Message)
+}
+```
+
+### Package variables and constants
+
+| Name | Type | Default | Purpose |
+|---|---|---|---|
+| `SecurityWarnings` | `*log.Logger` | writes to stderr | Receives the security warnings (for example a TLS session without forward secrecy). `SetOutput(io.Discard)` silences it. |
+| `AnnouncedClientType` | int | `NPSCLIENT_TYPE_ODBC` (2) | The client type that a new connection announces. The environment variable `NZGO_CLIENT_TYPE=golang` (or `12`) selects `NPSCLIENT_TYPE_GOLANG`. The driver reads it once, at package load. |
+| `NPSCLIENT_TYPE_ODBC`, `NPSCLIENT_TYPE_GOLANG` | const | 2, 12 | The client types. |
+| `SmartVersion` | const string | `"12.0.12+smart.15"` | The build version. |
+| `Debug`, `Info`, `Fatal` | `*log.Logger` | | Loggers of the driver. |
+
+### Types for query values
+
+| Name | Purpose |
+|---|---|
+| `Array(a interface{})` | Returns a `driver.Valuer` and `sql.Scanner` for a slice of any dimension. |
+| `BoolArray`, `ByteaArray`, `Float64Array`, `Int64Array`, `StringArray`, `GenericArray` | Array types (`Scan` and `Value`). `ArrayDelimiter` is an optional interface for the delimiter. |
+| `NullTime` | `time.Time` that can be NULL (`Scan` and `Value`). |
+| `QuoteIdentifier(name string) string` | Quotes an identifier. Double quotes in `name` are doubled. |
+| `FormatTimestamp(t time.Time) []byte`, `ParseTimestamp(loc *time.Location, str string) (time.Time, error)` | Convert a time to and from the text form. |
+| `EnableInfinityTs(negative, positive time.Time)` | Maps `-infinity` and `infinity` to the two times. Call it once, before you connect. |
+| `CopyIn(table string, columns ...string) string`, `CopyInSchema(schema, table string, columns ...string) string` | Build a `COPY FROM` statement for `Tx.Prepare`. |
+
+Values that a table column returns: byteint, smallint, integer and bigint as `int64`; real and double precision as `float64`; char, varchar, nchar, nvarchar, numeric and geometry as `string`; date, time, timetz and timestamp as `time.Time`; varbinary as `[]byte`; boolean as `bool`; interval as `string`. See "Behaviour changes in 0.2.9".
+
+### LISTEN and NOTIFY
+
+| Name | Purpose |
+|---|---|
+| `NewListener(name string, minReconnectInterval, maxReconnectInterval time.Duration, eventCallback EventCallbackType) *Listener` | A connection dedicated to LISTEN and NOTIFY. `name` is a connection string. |
+| `NewDialListener(d Dialer, name string, minReconnectInterval, maxReconnectInterval time.Duration, eventCallback EventCallbackType) *Listener` | As `NewListener`, with a `Dialer`. |
+| `(*Listener).Listen(channel string) error`, `Unlisten(channel string) error`, `UnlistenAll() error` | Subscribe and unsubscribe. `Listen` returns `ErrChannelAlreadyOpen` for an open channel. |
+| `(*Listener).NotificationChannel() <-chan *Notification` | The channel of notifications. |
+| `(*Listener).Ping() error`, `Close() error` | Check and close the listener. |
+| `Notification` | Fields `BePid int`, `Channel string`, `Extra string`. |
+| `ListenerEventType`, `EventCallbackType` | Event enumeration (`ListenerEventConnected`, `ListenerEventDisconnected`, `ListenerEventReconnected`, `ListenerEventConnectionAttemptFailed`) and the callback `func(event ListenerEventType, err error)`. |
+| `NewListenerConn(name string, c chan<- *Notification) (*ListenerConn, error)` | The low-level connection (`Listen`, `Unlisten`, `UnlistenAll`, `Ping`, `ExecSimpleQuery`, `Err`, `Close`). |
+
+### Logger
+
+`NZLogger` has the methods `Debugf`, `Debugln`, `Infof`, `Infoln`, `Fatalf`, `Fatalln` and `Initialize(logLevel, logPath, additionalLogFile string) error`. `Init()` creates the default handlers. `Initialize` sets the logger of the whole process. Connections do not call it: they read `logLevel`, `logPath` and `additionalLogFile` from the connection string.
+
+### Low-level protocol items
+
+The package also exports the helpers of the wire protocol that upstream exported: `CTable_FieldAt`, `CTable_i_fixedFieldPtr`, `CTable_i_varFieldPtr`, `CTable_i_fieldType`, `CTable_i_fieldSize`, `CTable_i_fieldPrecision`, `CTable_i_fieldScale`, `CTable_i_fieldNumericDigit32Count`, `GOLANG_numeric_load_var`, `EncodeTimeOnly`, `EncodeTimeSpan`, `IntervalToText`, the types `DbosTupleDesc`, `NumericVar`, `TNumericData`, `TNumericDigit`, `TimeTzADT`, `Interval`, `DATE_STRUCT`, `TIME_STRUCT`, `TIMESTAMP_STRUCT`, `HsVersion`, `HSV2Msg`, and the constants `EXTAB_SOCK_*`, `PGRES_*`, `NzType*`, `CONN_*` and `NUMERIC_*`. Application code does not need them.
+
+## Changes from IBM nzgo
+
+Compared with IBM nzgo at fork point `8c25d58` (tag v12.0.12). Rows are verified against `git show 8c25d58:<file>` and `go doc -all` of both trees.
+
+| Kind | Item | IBM nzgo | This build |
+|---|---|---|---|
+| CHANGED | Module path and package name | `github.com/IBM/nzgo/v12`, package `nzgo` | `biz.smartassociates/smartwire-go/v12`, package `smartwire` |
+| CHANGED | `database/sql` driver name | `sql.Register("nzgo", ...)` | `sql.Register("smartwire", ...)` |
+| CHANGED | Go version in `go.mod` | `go 1.15` | `go 1.21` |
+| CHANGED | Default `port` | `5432` | `5480` |
+| CHANGED | Unknown connection key | Sent to the server in the startup message | Error before any network I/O (`NewConnector` and `Connect`) |
+| CHANGED | `securityLevel`, `port`, `connect_timeout`, `extra_float_digits` values | Not checked | Checked before any network I/O; `securityLevel` must be 0 to 3 |
+| CHANGED | `sslmode` `require`, `verify-ca`, `verify-full` with `securityLevel` 0 | `sslmode` set only how a negotiated TLS session was verified; it did not demand TLS, so the session could stay cleartext | Demands TLS (`securityLevel` then acts as 2); `securityLevel=1` is an error |
+| CHANGED | Client type that a connection announces | `NPSCLIENT_TYPE_GOLANG` (12) | `NPSCLIENT_TYPE_ODBC` (2); `NZGO_CLIENT_TYPE=golang` restores 12 |
+| CHANGED | `logLevel`, `logPath`, `additionalLogFile` | Each connection called `Initialize` and reset the process-wide logger | The first connection that sets `logLevel` wins; a different later setting is an error; `additionalLogPath` is read as an alias |
+| CHANGED | `NZLogger` methods (`Debugf`, `Debugln`, `Infof`, `Infoln`, `Fatalf`, `Fatalln`) | Value receiver | Pointer receiver |
+| CHANGED | `BeginTx` with `ReadOnly: true` | Ignored (`BEGIN` only) | `SET TRANSACTION READ ONLY` after `BEGIN`; error and rollback if refused |
+| CHANGED | `?` parameters | `fmt.Sprintf("'%s'", arg)`: no quote escaping; `nil`, `bool`, `time.Time` failed | Single quotes doubled; `nil`, `bool`, `time.Time` accepted |
+| CHANGED | Table column `DATE`, `TIME`, `TIMESTAMP` | `string` | `time.Time` |
+| CHANGED | Table column `TIMETZ` | `string` | `time.Time` |
+| CHANGED | Table column `DOUBLE PRECISION` | `string` (`%.15g`) | `float64` |
+| CHANGED | Table column `FLOAT4` | `float32` | `float64` |
+| CHANGED | Table column `INTEGER`, `SMALLINT`, `BYTEINT` | `int32`, `int16`, `int8` | `int64` |
+| CHANGED | Table column `BOOLEAN` | `byte` | `bool` |
+| CHANGED | Table column `CHAR`, `VARCHAR` text | Invalid UTF-8 for LATIN9 characters | Decoded as LATIN9 |
+| NEW | Connection keys | None | `localdatadir`, `unloadoverwrite`, `unloadtimestamp`, `tcp_keepalive`, `tcp_keepalive_idle`, `tcp_keepalive_interval`, `tcp_keepalive_count`, `require_forward_secrecy` |
+| NEW | `Connector.SetNoticeHandler()`, `NoticeReader` | None | Server notices |
+| NEW | `Error.SQLState()`, `Error.Is()` | None | SQLSTATE from `error-rules.json`; `errors.Is(err, ErrInFailedTransaction)` |
+| NEW | `BatchError` | None | Error of a multi-statement `Exec` that failed part way |
+| NEW | `SecurityWarnings` | None | Logger of security warnings |
+| NEW | `AnnouncedClientType`, `NPSCLIENT_TYPE_ODBC`, `SmartVersion` | None | See above |
+| NEW | Connection methods `IsValid()`, `ResetSession()` | None | `driver.Validator` and `driver.SessionResetter` |
+| REMOVED | `Sock_clear_socket()` method of the connection type (reachable only through an interface assertion) | Present | Gone. No exported package-level name of upstream is removed |
+
 ## Licence and attribution
 
 This is a derivative work of IBM/nzgo, used and redistributed under the

@@ -1998,12 +1998,26 @@ class IdaDataBase(object):
         """
         return self
 
-    def __exit__(self):
+    def __exit__(self, exc_type, exc, tb):
         """
         Allow the object to be used with a "with" statement. Make sure the
         connection is closed when the object get out of scope
         """
-        self.close()
+        # Smart Associates (#892): Python calls __exit__(exc_type, exc, tb).
+        # Upstream nzpyida 3d889d0 has __exit__(self), so every with-block
+        # raised TypeError on exit, hid the real error and skipped close().
+        # Return False so an exception from the block propagates unchanged.
+        if exc_type is None:
+            self.close()
+            return False
+        try:
+            self.close()
+        except Exception as e:
+            # Do not let a failed close replace the error of the block.
+            _log.warning("smartwire_pyida: close() on leaving a with-block "
+                         "that raised %s failed: %s: %s",
+                         exc_type.__name__, type(e).__name__, e)
+        return False
 
     def _exists(self, objectname, typelist):
         """
