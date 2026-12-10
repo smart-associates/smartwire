@@ -55,6 +55,83 @@ builds it each week, scans it with Grype and runs a smoke test.
   INSERTs (portable to NPS 7). Numeric lands at the destination's default
   scale (Airbyte's `number` is scale-less) - value preserved.
 
+## API reference
+
+The connector is one executable, `python -m smartwire_airbyte <command>`. The Docker image has this command as its `ENTRYPOINT`. A source and a destination share it. Each command writes one AirbyteMessage as a JSON line to stdout.
+
+### Commands
+
+| Command | Role | Arguments | Output | Exit code |
+|---|---|---|---|---|
+| `spec` | both | none | One `SPEC` message with the config form. | `0` |
+| `check` | source | `--config` | One `CONNECTION_STATUS` message: `SUCCEEDED`, or `FAILED` with a `message`. It runs `SELECT 1`, then every configured stream query wrapped as `SELECT * FROM (<sql>) _sw_probe LIMIT 1`. | `0` (also for `FAILED`) |
+| `discover` | source | `--config` | One `CATALOG` message. | `0`, or `1` with a `TRACE` error |
+| `read` | source | `--config`, `--catalog` | `RECORD` messages and one `STATE` message for each selected stream. | `0`, or `1` with a `TRACE` error |
+| `write` | destination | `--config`, `--catalog`, `RECORD` and `STATE` lines on stdin | The `STATE` messages, after the `COMMIT`. | `0`, or `1` with a `TRACE` error |
+
+The parser also accepts `--state`. The connector does not use it. With no command, or an unknown command, the connector writes a `LOG` message of level `FATAL` and exits with `2`.
+
+```bash
+python -m smartwire_airbyte discover --config config.json > catalog-raw.json
+python -m smartwire_airbyte read --config config.json --catalog catalog.json
+```
+
+### Config spec fields
+
+The `spec` command returns this JSON Schema (draft-07). `host`, `database` and `user` are required. `password` is required unless `kerberos` is `true`.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `host` | string | required | Host name or address of the appliance. |
+| `port` | integer | `5480` | Port. |
+| `database` | string | required | Database to open. |
+| `user` | string | required | User name. |
+| `password` | string, Airbyte secret | none | Password. Not used with `kerberos`. |
+| `kerberos` | boolean | `false` | `true` authenticates from the Kerberos ticket cache. |
+| `security_level` | integer | `0` | `0` prefer unsecured, `1` only unsecured, `2` prefer TLS, `3` only TLS. |
+| `streams` | array of objects | none | Source only. The streams to extract, see below. |
+| `ssl_verify` | string: `none`, `ca`, `full` | `none` | TLS certificate verification. |
+| `ssl_root_cert` | string | none | PEM file path with the appliance certificate or its CA. |
+| `local_data_dir` | string | none | Confines the files of external tables to this directory. |
+
+The connector opens the session with `smartwire_async.connect(...)` and passes these fields to it. See the [smartwire_async README](../smartwire-python-async/README.md) for the exact rules of each option.
+
+### Streams
+
+Each entry of `streams` is an object with a name and a query:
+
+| Key | Meaning |
+|---|---|
+| `name` | The stream name. The connector also reads `stream` or `table` when `name` is missing. |
+| `sql` | The query of the stream. |
+| `table` | When `sql` is missing, the stream runs `SELECT * FROM <table>`. |
+
+`discover` runs the stream query and gives one stream with a JSON Schema for each column. The type mapping is in [Behaviour](#behaviour) and [Source value rules](#source-value-rules). A NUMERIC column carries `x-precision` and `x-scale`. A character column carries `maxLength`.
+
+```json
+{ "streams": [ { "name": "SALES", "sql": "SELECT * FROM sales" },
+               { "name": "CUSTOMERS", "table": "customers" } ] }
+```
+
+### Sync modes
+
+| Side | Value | Where |
+|---|---|---|
+| Source stream | `supported_sync_modes`: `["full_refresh"]` | Each stream of `discover`. The spec has `supportsIncremental: false`, so there is no incremental sync. |
+| Destination | `supported_destination_sync_modes`: `["overwrite", "append"]` | The spec. `destination_sync_mode` of a catalog stream defaults to `append`. Any other mode fails the run before any change. |
+
+For the load rules of both modes, see [Destination rules](#destination-rules).
+
+### Messages
+
+| Message | Written by | Content |
+|---|---|---|
+| `RECORD` | `read` | `{"stream", "data", "emitted_at"}`. `emitted_at` is the time of the run in milliseconds. |
+| `STATE` | `read` | `{"data": {<stream>: {"rows": <count>}}}`, after the records of each stream. |
+| `STATE` | `write` | The `STATE` messages of the input, echoed after the `COMMIT`. |
+| `TRACE` | `discover`, `read`, `write` | An `ERROR` trace with the message and `failure_type` `config_error`, before exit code `1`. |
+| `LOG` | all | A log line with a level and a message. Used for a usage error, an unknown command and a failed rollback. |
+
 ---
 Built by [Smart Associates](https://smart-associates.biz) - two decades of
 IBM Netezza engineering. Part of our native-drivers programme.
