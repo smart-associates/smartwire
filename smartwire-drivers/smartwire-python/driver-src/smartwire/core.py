@@ -4893,7 +4893,11 @@ class Connection():
                 try:
                     is_fifo = stat.S_ISFIFO(os.stat(fname).st_mode) if os.path.exists(fname) else False
                     if is_fifo:
-                        fh = self._open_ext_write(fname, "wb")
+                        # #656 review: the stat above follows links and
+                        # can race; _open_ext_write opens without create,
+                        # truncate or link follow, and refuses a handle
+                        # that is not a FIFO.
+                        fh = self._open_ext_write(fname, "wb", fifo=True)
                     else:
                         # #656: create the file with O_EXCL, so that an
                         # existing file (or a link put in place after the
@@ -5632,7 +5636,8 @@ class Connection():
         finally:
             os.close(cur)
 
-    def _open_contained(self, target, write, mode, exclusive=False):
+    def _open_contained(self, target, write, mode, exclusive=False,
+                        fifo=False):
         # Open an external-table file with local_data_dir set (#37, #51, #98).
         # Where os.open takes dir_fd, every component below the canonical
         # root is opened relative to its parent descriptor without following
@@ -5649,6 +5654,9 @@ class Connection():
             flags = os.O_CREAT | (os.O_RDWR if "+" in mode else os.O_WRONLY)
             if exclusive:
                 flags |= os.O_EXCL  # #656: FileExistsError for a file that exists
+            if fifo:
+                # #656 review: a FIFO is opened, never created or emptied.
+                flags = os.O_WRONLY
         else:
             flags = os.O_RDONLY
         flags |= nofollow | getattr(os, "O_CLOEXEC", 0)
@@ -5692,6 +5700,8 @@ class Connection():
             why = "the file changed between the check and the open"
         elif stat.S_ISFIFO(st.st_mode):
             pass
+        elif fifo:
+            why = "it is no longer a FIFO (#656)"
         elif not stat.S_ISREG(st.st_mode):
             why = "it is neither a regular file nor a FIFO"
         elif st.st_nlink != 1:
@@ -5767,12 +5777,23 @@ class Connection():
                 _add_notice(cursor, note)
         return fh, target
 
-    def _open_ext_write(self, target, mode, exclusive=False):
+    def _open_ext_write(self, target, mode, exclusive=False, fifo=False):
         # Open an unload or log file (#37, #51). With local_data_dir set, a
         # refused target (link, hard link, other file type) sends the data
         # to os.devnull, and execute raises the refusal after 'Z'.
         # exclusive (#656): create the file atomically (O_CREAT|O_EXCL); a
         # file or link that exists raises FileExistsError and stays as it is.
+        if fifo and not self._local_data_dir:
+            # #656 review: open the FIFO with no create, no truncate and no
+            # link follow, then require a FIFO on the handle. A FIFO that
+            # was swapped for a file in the gap is not emptied.
+            fd = os.open(target, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_CLOEXEC", 0)
+                         | getattr(os, "O_BINARY", 0))
+            if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise FileExistsError(errno.EEXIST, "not a FIFO", target)
+            return os.fdopen(fd, mode)
         if not self._local_data_dir or target == os.devnull:
             if exclusive and target != os.devnull:
                 fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR |
@@ -5791,7 +5812,8 @@ class Connection():
                     fh.truncate(0)
                 return fh
             return open(target, mode)
-        fh = self._open_contained(target, True, mode, exclusive=exclusive)
+        fh = self._open_contained(target, True, mode, exclusive=exclusive,
+                                  fifo=fifo)
         return fh if fh is not None else open(os.devnull, mode)
 
     def _checked_ext_path(self, candidate):

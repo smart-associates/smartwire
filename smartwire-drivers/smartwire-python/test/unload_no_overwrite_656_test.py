@@ -178,6 +178,55 @@ def test_log_symlink_not_followed():
         os.rmdir(base)
     print("ok   log file symlink: never followed; new log in T.nzbad.2")
 
+def test_fifo_swap_and_link_to_fifo_refused():
+    # #656 review: the FIFO check (os.stat) follows links and can race.
+    # (a) The stat says FIFO, but the name is a regular file by the open:
+    # the file must not be emptied. (b) A link to a real FIFO: refused,
+    # the link is not followed.
+    import stat as st
+    from unittest import mock
+    real_stat = os.stat
+    for ldd in (False, True):
+        for overwrite in (False, True):
+            base = os.path.realpath(tempfile.mkdtemp())
+            target = _existing(base)
+
+            def fake(path, *a, **k):
+                r = real_stat(path, *a, **k)
+                if path == target:
+                    return os.stat_result((st.S_IFIFO | 0o600,) + tuple(r)[1:])
+                return r
+            c = _connection(FakeNps(target))
+            c._local_data_dir = ldd and base
+            c._unload_overwrite = overwrite
+            with mock.patch.object(core.os, "stat", fake):
+                try:
+                    c.cursor().execute(UNLOAD_SQL)
+                except core.Error:
+                    pass
+                else:
+                    raise AssertionError("a swapped FIFO was written")
+            with open(target, "rb") as f:
+                assert f.read() == OLD, "the swapped file was changed"
+            fifo = os.path.join(base, "p")
+            os.mkfifo(fifo)
+            link = os.path.join(base, "l")
+            os.symlink(fifo, link)
+            c = _connection(FakeNps(link))
+            c._local_data_dir = ldd and base
+            c._unload_overwrite = overwrite
+            try:
+                c.cursor().execute(UNLOAD_SQL)
+            except core.Error:
+                pass
+            else:
+                raise AssertionError("a link to a FIFO was followed")
+            for name in os.listdir(base):
+                os.remove(os.path.join(base, name))
+            os.rmdir(base)
+    print("ok   FIFO swapped for a file: kept; link to a FIFO: refused")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

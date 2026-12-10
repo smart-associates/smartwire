@@ -240,6 +240,13 @@ never replaces or extends a file that exists. The driver writes the new
 file to a fresh name (`T.nzlog.2`, `T.nzlog.3`, ...), and the WARNING and
 the cursor notice name it.
 
+The driver opens these files without following a symbolic link at the
+final name (`O_NOFOLLOW`). A FIFO is opened without create or truncate,
+and the driver writes only when the opened handle is a FIFO. On Windows,
+`O_NOFOLLOW` does not exist: the link check of the open does not apply
+there. Set `local_data_dir` on Windows to keep the server-named files in
+one directory.
+
 Write it once, in one dialect. The driver rewrites the `REMOTESOURCE` value
 to `odbc`, which every appliance generation accepts from this driver.
 
