@@ -48,6 +48,7 @@ Decimal675.Run();
 Float677.Run();
 SqlState817.Run();
 Stream816.Run();
+Reader880.Run();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;
