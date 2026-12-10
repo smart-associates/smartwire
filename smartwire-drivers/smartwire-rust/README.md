@@ -185,7 +185,9 @@ conn.execute("INSERT INTO big_table SELECT * FROM EXTERNAL '/data/in.dat' \
 An unload refuses to replace a local file that exists (#656). The statement
 fails with an error that names the file, and the file keeps its content. Set
 `ConnectOpts::unload_overwrite = true` to replace the file. An existing FIFO
-still receives the rows. The same rule applies to the server's load log
+still receives the rows. Set `ConnectOpts::unload_timestamp = true` to write a
+taken name to `NAME.YYYYMMDD-HHMMSS` (local time, then `.2`, `.3`) with a
+WARNING; `unload_overwrite` wins when both are set. The same rule applies to the server's load log
 files: an existing name is kept, and the new log goes to a fresh name
 (job.nzlog.2). A WARNING names the new file.
 

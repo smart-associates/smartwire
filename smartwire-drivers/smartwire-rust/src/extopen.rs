@@ -140,7 +140,7 @@ pub fn exists_refusal(path: &str) -> OpenFail {
     violation(format!(
         "external-table path refused: the unload file {path:?} exists already; the driver does \
          not overwrite an existing file. Remove the file, choose a new name, or set the \
-         connection option unload_overwrite = true (GH #656)"))
+         connection option unload_overwrite = true or unload_timestamp = true (GH #656)"))
 }
 
 /// (#656, coordinator decision) Open `path` for a write that replaces the
@@ -212,6 +212,47 @@ pub fn open_fifo_nofollow(path: &str) -> Result<File, OpenFail> {
         if f.metadata().map(|m| m.file_type().is_fifo()).unwrap_or(false) { return Ok(f); }
     }
     Err(exists_refusal(path))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: a fixed stamp instead of the clock.
+    pub static STAMP: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+}
+
+/// (#656) The local time as YYYYMMDD-HHMMSS (no crate: localtime_r from
+/// libc on Unix; UTC elsewhere).
+pub fn local_stamp() -> String {
+    #[cfg(test)]
+    if let Some(s) = STAMP.with(|s| s.borrow().clone()) { return s; }
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64).unwrap_or(0);
+    #[cfg(unix)]
+    {
+        // struct tm starts with nine ints (sec, min, hour, mday, mon, year, ...);
+        // the padding covers tm_gmtoff and tm_zone on every libc.
+        #[repr(C)]
+        struct Tm { f: [i32; 9], _pad: [u64; 8] }
+        extern "C" { fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm; }
+        let mut tm = Tm { f: [0; 9], _pad: [0; 8] };
+        // SAFETY: both pointers are valid for the call; tm is large enough.
+        if !unsafe { localtime_r(&secs, &mut tm) }.is_null() {
+            let f = tm.f;
+            return format!("{:04}{:02}{:02}-{:02}{:02}{:02}", f[5] + 1900, f[4] + 1, f[3], f[2], f[1], f[0]);
+        }
+    }
+    // UTC: days since the epoch to a civil date (Howard Hinnant's algorithm).
+    let (d, r) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let z = d + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}{month:02}{day:02}-{:02}{:02}{:02}", r / 3600, r % 3600 / 60, r % 60)
 }
 
 /// (#656) True when `f` is the refusal from `exists_refusal`.
