@@ -2746,7 +2746,9 @@ ext_exists_refusal(path) = ExtExists("external-table write refused: the file " *
 # #656: open a new file for an unload with O_CREAT|O_EXCL, so the open itself
 # fails when the file exists and no check-then-open race can replace one. An
 # existing FIFO is accepted: a write to a FIFO destroys no stored data.
-function ext_open_new(path::AbstractString)
+# `fifo_taken` (#656 review): for a log, bad or stats name an existing FIFO
+# counts as taken, so the caller moves on to the next name.
+function ext_open_new(path::AbstractString; fifo_taken::Bool=false)
     if !Sys.iswindows()
         flags = Base.Filesystem.JL_O_WRONLY | Base.Filesystem.JL_O_CREAT | Base.Filesystem.JL_O_EXCL
         fd = ccall(:open, Cint, (Cstring, Cint, Cint), path, Cint(flags), Cint(0o666))
@@ -2764,6 +2766,7 @@ function ext_open_new(path::AbstractString)
             throw(ext_exists_refusal(path))
         end
     end
+    fifo_taken && throw(ext_exists_refusal(path))
     ext_open_fifo(path)
 end
 
@@ -2859,12 +2862,12 @@ function ext_open_replace(path::AbstractString)
 end
 
 function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_root::Bool;
-                       excl::Bool=false)
+                       excl::Bool=false, fifo_taken::Bool=false)
     if c.local_data_dir === nothing
         # #656: an unload creates a new file and refuses an existing one,
         # unless the caller set unload_overwrite. #466: then it replaces the
         # file, because append made a repeated export duplicate the rows.
-        write && excl && return ext_open_new(path)
+        write && excl && return ext_open_new(path; fifo_taken=fifo_taken)
         write && return ext_open_replace(path)
         return open(path, "r")
     end
@@ -2879,7 +2882,7 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
         # #656: no O_EXCL here, so refuse an existing name before the open.
         # Append mode below and no truncate in excl mode keep a race harmless.
         if excl && pre !== nothing
-            ispath_fifo(pre) || throw(ext_exists_refusal(path))
+            (ispath_fifo(pre) && !fifo_taken) || throw(ext_exists_refusal(path))
             must_fifo = true
         end
     end
@@ -2903,7 +2906,7 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
             # the open cannot create a file); the descriptor check below
             # requires a FIFO.
             s = try lstat(path) catch; nothing end
-            (s !== nothing && ispath_fifo(s)) || throw(ext_exists_refusal(path))
+            (s !== nothing && ispath_fifo(s) && !fifo_taken) || throw(ext_exists_refusal(path))
             must_fifo = true
             fd, errno = open_with(flags & ~Base.Filesystem.JL_O_CREAT)
         end
@@ -3013,7 +3016,10 @@ function open_ext_log(c::Connection, target; stamp::Bool=false)
         cand = k == 1 ? target : !stamp ? "$target.$k" :
                k == 2 ? "$target.$ts" : "$target.$ts.$(k - 1)"
         try
-            return (open_ext_file(c, cand, true, false; excl=true), cand)
+            # A log name: a FIFO is taken. A stamped unload: only the
+            # original name may be a FIFO (named-pipe unloads stay a feature).
+            return (open_ext_file(c, cand, true, false; excl=true,
+                                  fifo_taken=!(stamp && k == 1)), cand)
         catch e
             e isa ExtExists && continue
             e isa ExtPathRefused || rethrow()

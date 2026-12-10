@@ -107,6 +107,18 @@ if !Sys.iswindows()
     check(read(victim, String) == "VICTIM", "#656 a log symlink is not followed: $(repr(read(victim, String)))")
     check(read(joinpath(plain, "LNK.SWTEST.nzlog.2"), String) == "evil", "#656 the log beside a symlink goes to .2")
 end
+# #656 review: a FIFO with the log's name counts as taken: the log goes to
+# NAME.2 and is kept, with and without local_data_dir.
+if !Sys.iswindows()
+    for ldd in (true, false)
+        d = realpath(mktempdir())
+        run(`mkfifo $(joinpath(d, "FF.LOGDB.nzlog"))`)
+        (err, c, logger) = receive(ldd ? d : nothing, logbody(d, "FF.LOGDB", "kept"))
+        two = joinpath(d, "FF.LOGDB.nzlog.2")
+        check(err === nothing && c.ext_refused === nothing && isfile(two) && read(two, String) == "kept",
+              "#656 a FIFO log name is taken (root=$ldd): $err $(c.ext_refused) $(readdir(d))")
+    end
+end
 println("ok existing_log_not_replaced_656")
 
 failures == 0 || (println(stderr, "$failures FAILED"); exit(1))
