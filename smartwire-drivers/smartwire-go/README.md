@@ -1,4 +1,4 @@
-# smartwire-go — Smart Associates build of IBM/nzgo for IBM® Netezza® (`12.0.12+smart.14`)
+# smartwire-go — Smart Associates build of IBM/nzgo for IBM® Netezza® (`12.0.12+smart.15`)
 
 A maintained build of **[IBM/nzgo](https://github.com/IBM/nzgo)**, the
 open-source Go driver for IBM Netezza, carrying fixes for six defects.
@@ -277,7 +277,7 @@ if errors.As(err, &nzErr) {
 | `SecurityWarnings` | `*log.Logger` | writes to stderr | Receives the security warnings (for example a TLS session without forward secrecy). `SetOutput(io.Discard)` silences it. |
 | `AnnouncedClientType` | int | `NPSCLIENT_TYPE_ODBC` (2) | The client type that a new connection announces. The environment variable `NZGO_CLIENT_TYPE=golang` (or `12`) selects `NPSCLIENT_TYPE_GOLANG`. The driver reads it once, at package load. |
 | `NPSCLIENT_TYPE_ODBC`, `NPSCLIENT_TYPE_GOLANG` | const | 2, 12 | The client types. |
-| `SmartVersion` | const string | `"12.0.12+smart.14"` | The build version. |
+| `SmartVersion` | const string | `"12.0.12+smart.15"` | The build version. |
 | `Debug`, `Info`, `Fatal` | `*log.Logger` | | Loggers of the driver. |
 
 ### Types for query values

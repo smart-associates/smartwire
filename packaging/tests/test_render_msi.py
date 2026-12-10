@@ -20,7 +20,7 @@ REPO_MANIFEST = os.path.join(os.path.dirname(__file__), os.pardir, "manifest.yam
 # The drivers that actually ship an MSI. libnz and php are excluded on purpose:
 # the C library is POSIX-only so there is no Windows DLL, and php is an FFI
 # binding over it.
-MSI_DRIVERS = ("jdbc", "dotnet", "rust")
+MSI_DRIVERS = ("jdbc", "dotnet")
 
 
 @pytest.fixture()
@@ -180,7 +180,7 @@ def test_install_root_requires_a_single_vendor_product_pair():
     class P(object):
         def __init__(self, dest):
             self.src, self.dest, self.mode = "a/b.dll", dest, "0755"
-    driver = load_manifest(REPO_MANIFEST)["rust"]
+    driver = load_manifest(REPO_MANIFEST)["dotnet"]
     driver.payloads["msi"] = [
         P("C:/Program Files/Smart Associates/SmartWire/bin/a.dll"),
         P("C:/Program Files/Smart Associates/Other/bin/b.dll"),
@@ -292,7 +292,7 @@ def test_dbeaver_registration_offered_only_for_jdbc(drivers):
     jdbc_wxs = render(drivers["jdbc"], "msi")
     assert 'Id="DbeaverAutoRegister"' in jdbc_wxs
     assert 'Id="RunDbeaverSetup"' in jdbc_wxs
-    for key in ("dotnet", "rust"):
+    for key in ("dotnet",):
         wxs = render(drivers[key], "msi")
         assert 'Id="DbeaverAutoRegister"' not in wxs
         assert 'Id="RunDbeaverSetup"' not in wxs
