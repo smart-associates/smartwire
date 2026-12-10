@@ -2697,17 +2697,39 @@ module SmartWire
     # existence check and the create one atomic step, so no partial file
     # appears and an existing file keeps its data. A FIFO holds no data to
     # lose and stays allowed. replace = true restores the #466 truncate.
-    def ext_open_new(path, replace, extra)
-      File.open(path, File::WRONLY | File::CREAT | extra | (replace ? File::TRUNC : File::EXCL), 0o666)
-    rescue Errno::EEXIST
-      st = begin
-        File.lstat(path)
-      rescue SystemCallError
-        nil
+    def ext_open_new(path, replace, _extra)
+      # (#656, coordinator decision) Never follow a symlink, also with
+      # unload_overwrite on: a replace may only hit a regular file. The file
+      # is emptied after the stat, not by File::TRUNC in the open.
+      nofollow = ext_nofollow_flag
+      if nofollow.zero? && File.symlink?(path)
+        raise ExtPathRefused, "external-table write refused: #{path.inspect} is a symbolic link; " \
+                              'the driver never writes through a link, also with unload_overwrite (#656)'
       end
-      return File.open(path, File::WRONLY | extra) if st&.pipe?
+      f = begin
+        File.open(path, File::WRONLY | File::CREAT | nofollow | (replace ? 0 : File::EXCL), 0o666)
+      rescue Errno::ELOOP
+        raise ExtPathRefused, "external-table write refused: #{path.inspect} is a symbolic link; " \
+                              'the driver never writes through a link, also with unload_overwrite (#656)'
+      rescue Errno::EEXIST
+        st = begin
+          File.lstat(path)
+        rescue SystemCallError
+          nil
+        end
+        raise ext_exists_refusal(path) unless st&.pipe?
 
-      raise ext_exists_refusal(path)
+        return File.open(path, File::WRONLY | nofollow)
+      end
+      st = f.stat
+      return f if st.pipe?
+
+      unless st.file?
+        f.close
+        raise ExtPathRefused, "external-table write refused: #{path.inspect} is not a regular file or a FIFO (#656)"
+      end
+      f.truncate(0) if replace
+      f
     end
 
     def open_ext_file(path, write, inside_root_check, replace: false, log: false)

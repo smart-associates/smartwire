@@ -84,6 +84,13 @@ Dir.mktmpdir('sw656_') do |dir|
     check(File.binread(target) == "PRECIOUS\n", "#{tag}: the existing file keeps its content")
     e = unload(root, target, "ROW\n", true)
     check(e.nil? && File.binread(target) == "ROW\n", "#{tag}: unload_overwrite = true replaces (#{e&.message})")
+    # With unload_overwrite on, a symlink is still refused.
+    File.binwrite(target, "BEHIND\n")
+    lnk = File.join(dir, 'lnk')
+    File.symlink(target, lnk)
+    e = unload(root, lnk, "EVIL\n", true)
+    check(e && File.binread(target) == "BEHIND\n", "#{tag}: unload_overwrite = true refuses a symlink (#{e&.message})")
+    File.delete(lnk)
     fresh = File.join(dir, "new#{root ? 1 : 0}.txt")
     e = unload(root, fresh, "NEW\n", false)
     check(e.nil? && File.binread(fresh) == "NEW\n", "#{tag}: a new file is created (#{e&.message})")
