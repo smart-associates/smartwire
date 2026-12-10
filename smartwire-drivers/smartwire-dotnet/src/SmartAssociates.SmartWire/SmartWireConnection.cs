@@ -165,6 +165,9 @@ public sealed class SmartWireConnection : DbConnection
                 _ when tka.Trim().ToLowerInvariant() is "false" or "0" or "no" or "off" => false,
                 _ => throw new SmartWireException("connection string: TcpKeepalive must be true or false (true/false/1/0/yes/no/on/off)"),
             };
+            // #656: an unload refuses to replace an existing file unless set.
+            Wire.UnloadOverwrite = ParseUnloadOverwrite(p.GetValueOrDefault("unloadoverwrite"));
+            Wire.UnloadTimestamp = ParseUnloadOverwrite(p.GetValueOrDefault("unloadtimestamp"), "UnloadTimestamp");
             Wire.TcpKeepAliveIdle = ParseIntKey(p, "tcpkeepaliveidle", "TcpKeepaliveIdle", 60, 1, 32767,
                 "TcpKeepaliveIdle must be a whole number of seconds from 1 to 32767");
             Wire.TcpKeepAliveInterval = ParseIntKey(p, "tcpkeepaliveinterval", "TcpKeepaliveInterval", 15, 1, 32767,
@@ -309,6 +312,16 @@ public sealed class SmartWireConnection : DbConnection
     /// <see cref="SmartWireCommand.Notices"/> is in reach (#155).</summary>
     public new SmartWireCommand CreateCommand() => new SmartWireCommand(this);
 
+    /// <summary>#656: UnloadOverwrite. Unset is false: an unload never
+    /// replaces a client file that exists.</summary>
+    internal static bool ParseUnloadOverwrite(string? v, string key = "UnloadOverwrite") => v?.Trim().ToLowerInvariant() switch
+    {
+        null or "" => false,
+        "true" or "1" or "yes" or "on" => true,
+        "false" or "0" or "no" or "off" => false,
+        _ => throw new SmartWireException($"connection string: {key} must be true or false (true/false/1/0/yes/no/on/off)"),
+    };
+
     /// <summary>#227: every connection string key that the driver reads, in
     /// the spelling of the documentation. Keys that start with "Session."
     /// are session settings; SessionSettings checks their names.</summary>
@@ -317,7 +330,7 @@ public sealed class SmartWireConnection : DbConnection
         "Host", "Port", "Database", "Username", "User", "Password",
         "SecurityLevel", "SslVerify", "SslRootCert", "RequireForwardSecrecy",
         "Kerberos", "KerberosUsername", "KerberosPassword", "KerberosDomain",
-        "RemoteSourceRewrite", "LocalDataDir",
+        "RemoteSourceRewrite", "LocalDataDir", "UnloadOverwrite", "UnloadTimestamp",
         "TcpKeepalive", "TcpKeepaliveIdle", "TcpKeepaliveInterval", "TcpKeepaliveCount", "DrainTimeout",
     };
 

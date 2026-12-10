@@ -22,6 +22,7 @@ fn main() {
         let mut o = ConnectOpts::new(host, &env("SMARTWIRE_TEST_DB"), &env("SMARTWIRE_TEST_USER"),
                                      &env("SMARTWIRE_TEST_PASSWORD"));
         o.local_data_dir = Some(dir.clone());
+        o.unload_overwrite = true; // #656: this e2e unloads the same name twice
         let mut c = match Connection::connect(&o) {
             Ok(c) => c,
             Err(e) => { check(false, &label, &format!("connect: {e}")); continue; }

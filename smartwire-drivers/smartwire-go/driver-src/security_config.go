@@ -34,6 +34,10 @@ var connKeys = map[string]bool{
 	"client_encoding": true, "datestyle": true, "extra_float_digits": true,
 	"binary_parameters": true, "disable_prepared_binary_result": true,
 	"options": true, "timezone": true, "geqo": true,
+	// #656: allow an unload to replace an existing client file.
+	"unloadoverwrite": true,
+	// #656: write a taken unload name to NAME.YYYYMMDD-HHMMSS instead.
+	"unloadtimestamp": true,
 }
 
 // sslModes are the valid sslmode values. disable is not in IBM nzgo since
@@ -44,6 +48,14 @@ var sslModes = []string{"disable", "require", "verify-ca", "verify-full"}
 // checkConnKeys refuses a key that the driver does not know. The error names
 // the key, the nearest known key, and the allowed keys.
 func checkConnKeys(o values) error {
+	// #656: a typing error must not read as "false" without a word.
+	for _, k := range []string{"unloadoverwrite", "unloadtimestamp"} {
+		if v, ok := o[k]; ok {
+			if _, err := strconv.ParseBool(v); err != nil {
+				return fmterrorf("%s must be true or false, got %q", k, v)
+			}
+		}
+	}
 	var unknown []string
 	for k := range o {
 		if !connKeys[k] {

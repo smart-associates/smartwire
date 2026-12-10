@@ -11,7 +11,7 @@ internal static class Contain51
 {
     private static readonly byte[] Z = Frame('Z', Array.Empty<byte>());
 
-    private static byte[] Unload(string path, string data) => Cat(
+    internal static byte[] Unload(string path, string data) => Cat(
         new[] { (byte)'u', (byte)0, (byte)0, (byte)0, (byte)0 }, new byte[26],
         BE(Encoding.UTF8.GetByteCount(path)), Encoding.UTF8.GetBytes(path),
         new[] { (byte)'U', (byte)0, (byte)0, (byte)0, (byte)0 }, new byte[4],
@@ -21,9 +21,21 @@ internal static class Contain51
         new[] { (byte)'l', (byte)0, (byte)0, (byte)0, (byte)0 }, new byte[4],
         Encoding.UTF8.GetBytes(path), new byte[] { 0 }, new byte[4], new byte[4], BE(4096), Z);
 
-    private static (string msg, byte[] written) Q(byte[] server, string? dir)
+    // The #51 and #466 tests reach the link checks and the replace, so they
+    // set UnloadOverwrite; the #656 tests call QMode with false.
+    private static (string msg, byte[] written) Q(byte[] server, string? dir) => QMode(server, dir, true);
+
+    internal static (string msg, byte[] written) QMode(byte[] server, string? dir, bool overwrite)
+        => QModeWp(server, dir, overwrite, false).r;
+
+    internal static ((string msg, byte[] written) r, WireProtocol wp) QModeWp(byte[] server, string? dir, bool overwrite, bool timestamp)
     {
-        var wp = new WireProtocol { LocalDataDir = dir };
+        var wp = new WireProtocol { LocalDataDir = dir, UnloadOverwrite = overwrite, UnloadTimestamp = timestamp };
+        return (QRun(wp, server), wp);
+    }
+
+    private static (string msg, byte[] written) QRun(WireProtocol wp, byte[] server)
+    {
         var ss = new ScriptStream(server);
         wp.UseStream(ss);
         var t = Task.Run(() =>
@@ -120,17 +132,24 @@ internal static class Contain51
             // 4. FIFO inside root still works for unload
             string fifo = Path.Combine(dir, "pipe");
             Sh("mkfifo", fifo);
-            var reader = Task.Run(() => File.ReadAllText(fifo));
-            (m, _) = Q(Unload(fifo, "piped"), dir);
-            bool got = reader.Wait(10000);
-            T.Check(m == "OK" && got && reader.Result == "piped", $"#51 unload into FIFO inside root works, got: {m}");
+            // #656: the reader opens first; an open with no reader is refused.
+            string piped;
+            using (var reader = Fix656.OpenFifoReader(fifo))
+            {
+                (m, _) = Q(Unload(fifo, "piped"), dir);
+                piped = Fix656.ReadNow(reader);
+            }
+            T.Check(m == "OK" && piped == "piped", $"#51 unload into FIFO inside root works, got: {m}");
 
-            // 5. control: LocalDataDir unset -> behaviour unchanged (link followed)
+            // 5. control: LocalDataDir unset, overwrite set -> link refused (#656)
             string sym2 = Path.Combine(dir, "sym2.dat");
             string target2 = Path.Combine(outDir, "t2.dat");
             File.CreateSymbolicLink(sym2, target2);
             (m, _) = Q(Unload(sym2, "free"), null);
-            T.Check(m == "OK" && File.Exists(target2), $"#51 control: LocalDataDir unset follows the link as before, got: {m}");
+            // #656 (coordinator decision): even with UnloadOverwrite=true and
+            // no LocalDataDir, a final symlink is refused; nothing is created.
+            T.Check(m.Contains("#656") && m.Contains("symbolic link") && !File.Exists(target2),
+                $"#656 control: LocalDataDir unset, overwrite set: the link is refused, got: {m}");
         }
         finally { Directory.Delete(baseDir, true); }
     }
