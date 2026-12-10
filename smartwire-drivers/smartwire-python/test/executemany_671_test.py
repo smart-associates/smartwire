@@ -51,12 +51,14 @@ def test_client_refusal_after_two_sets():
     text = str(exc)
     assert "nothing was sent" not in text, text
     assert "parameter set 3 failed" in text, text
-    assert "sets 1 to 2 ran" in text and "committed" in text, text
+    # #835: under autocommit the batch runs in one transaction, so the
+    # failure rolls back sets 1 and 2 and nothing is committed.
+    assert "sets 1 to 2 ran" in text and "rolled back" in text, text
     assert exc.executemany_failed_set == 3, exc.executemany_failed_set
-    assert exc.executemany_rowcount == 2
-    assert cur.rowcount == 2, cur.rowcount
-    assert srv.committed == [1, 2], srv.committed
-    print("ok   client refusal at set 3: rowcount 2, the text says so")
+    assert exc.executemany_rowcount == 0
+    assert cur.rowcount == 0, cur.rowcount
+    assert srv.committed == [], srv.committed
+    print("ok   client refusal at set 3: rolled back, the text says so")
 
 
 def test_server_error_after_two_sets():
@@ -67,9 +69,10 @@ def test_server_error_after_two_sets():
     text = str(exc)
     assert "too large" in text, text
     assert "parameter set 3 failed" in text and "sets 1 to 2 ran" in text
-    assert cur.rowcount == 2 and exc.executemany_rowcount == 2
-    assert srv.committed == [11, 12], srv.committed
-    print("ok   server error at set 3: rowcount 2, the text says so")
+    assert "none is committed" in text, text  # #835: one transaction
+    assert cur.rowcount == 0 and exc.executemany_rowcount == 0
+    assert srv.committed == [], srv.committed
+    print("ok   server error at set 3: rolled back, the text says so")
 
 
 def test_first_set_fails():
