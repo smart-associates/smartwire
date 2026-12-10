@@ -86,12 +86,17 @@ check(isfile(joinpath(root, "evil.nzlog")) && !isfile(joinpath(base, "evil.nzlog
 println("ok log_name_cannot_escape")
 
 # 4. #656: an existing log file is never replaced, and a symlink with the
-# log's name is never followed. Each is a warning; the load does not fail.
+# log's name is never followed. The log goes to NAME.2 (then NAME.3), and a
+# warning names the new file. The load does not fail.
 write(joinpath(root, "OLD.SWTEST.nzlog"), "old log\n")
-(err, c, logger) = receive(root, logbody("/tmp", "OLD.SWTEST", "new"))
-check(err === nothing && c.ext_refused === nothing, "#656 existing log: no error, got $err $(c.ext_refused)")
-check(read(joinpath(root, "OLD.SWTEST.nzlog"), String) == "old log\n", "#656 existing log keeps its content")
-check(any(r -> occursin("log file", string(r.message)), logger.logs), "#656 existing log: a warning")
+for (k, txt) in ((2, "new"), (3, "newer"))
+    (err, c, logger) = receive(root, logbody("/tmp", "OLD.SWTEST", txt))
+    used = joinpath(root, "OLD.SWTEST.nzlog.$k")
+    check(err === nothing && c.ext_refused === nothing, "#656 existing log: no error, got $err $(c.ext_refused)")
+    check(read(joinpath(root, "OLD.SWTEST.nzlog"), String) == "old log\n", "#656 existing log keeps its content")
+    check(isfile(used) && read(used, String) == txt, "#656 the log goes to $used")
+    check(any(r -> occursin(used, string(r.message)), logger.logs), "#656 the warning names $used")
+end
 if !Sys.iswindows()
     plain = realpath(mktempdir())
     victim = joinpath(base, "victim656.txt")
@@ -100,6 +105,7 @@ if !Sys.iswindows()
     (err, c, logger) = receive(nothing, logbody(plain, "LNK.SWTEST", "evil"))
     check(err === nothing, "#656 symlink log: no error, got $err")
     check(read(victim, String) == "VICTIM", "#656 a log symlink is not followed: $(repr(read(victim, String)))")
+    check(read(joinpath(plain, "LNK.SWTEST.nzlog.2"), String) == "evil", "#656 the log beside a symlink goes to .2")
 end
 println("ok existing_log_not_replaced_656")
 

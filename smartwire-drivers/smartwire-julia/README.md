@@ -88,8 +88,9 @@ Unload to an existing file (#656): an unload (an external table or
 exists, the statement throws with the path and the option name, and the file
 keeps its content. Connect with `unload_overwrite=true` to replace an existing
 file. An existing FIFO is always accepted. A log or bad file that the server
-names (`.nzlog`, `.nzbad`) is never replaced and never follows a symbolic
-link: when it exists, the driver skips it with a warning, and the load succeeds.
+names (`.nzlog`, `.nzbad`) is never replaced, never appended to and never follows a symbolic link.
+When the name exists, the driver writes the log to the first free name of
+`NAME.2`, `NAME.3`, ..., and a warning names that file. The load succeeds.
 
 Empty SQL and multi-statement strings (#237): an empty or blank SQL text
 throws and sends nothing. `query` with several statements returns ONE result:

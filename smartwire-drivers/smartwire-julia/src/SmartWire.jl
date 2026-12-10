@@ -2729,7 +2729,11 @@ end
 
 # #656: the refusal for an unload into a file that exists. It names the path
 # and the option, so the user knows what to change.
-ext_exists_refusal(path) = ExtPathRefused("external-table write refused: the file " *
+# Its own type: the log writer (#656) tries the next free name on it.
+struct ExtExists <: Exception
+    msg::String
+end
+ext_exists_refusal(path) = ExtExists("external-table write refused: the file " *
     "\"$path\" exists, and the driver does not replace an existing file. Remove the " *
     "file, or, for an unload, connect with unload_overwrite=true to replace it")
 
@@ -2900,10 +2904,33 @@ function open_ext_write(c::Connection, target; excl::Bool=false)
     try
         return open_ext_file(c, target, true, false; excl=excl)
     catch e
-        e isa ExtPathRefused || rethrow()
+        (e isa ExtPathRefused || e isa ExtExists) || rethrow()
         ext_refuse!(c, e.msg)
         return open(nul, "a")
     end
+end
+
+# #656 (owner decision): a log, bad or stats file never replaces a file,
+# never appends to one and is never discarded because the name exists. It
+# opens exclusive (no symlink follow); when the name exists, it takes the
+# first free name of NAME.2, NAME.3, ... Returns (io, name_used).
+const EXT_LOG_MAX_TRIES = 1000
+function open_ext_log(c::Connection, target)
+    nul = Sys.iswindows() ? "NUL" : "/dev/null"
+    target === nothing && return (open(nul, "a"), nothing)
+    for k in 1:EXT_LOG_MAX_TRIES
+        cand = k == 1 ? target : "$target.$k"
+        try
+            return (open_ext_file(c, cand, true, false; excl=true), cand)
+        catch e
+            e isa ExtExists && continue
+            e isa ExtPathRefused || rethrow()
+            ext_refuse!(c, e.msg)
+            return (open(nul, "a"), nothing)
+        end
+    end
+    ext_refuse!(c, "no free name for \"$target\" after $EXT_LOG_MAX_TRIES tries")
+    (open(nul, "a"), nothing)
 end
 
 function ext_unload_init(c::Connection)
@@ -3102,10 +3129,13 @@ function ext_receive_log(c::Connection)
     prev_refused = c.ext_refused
     log_to = checked_ext_path(c, log_path)
     io = try
-        # #656: the server names the log file, so it opens like an unload:
-        # O_EXCL never replaces a file and never follows a final symlink. An
-        # existing log file is skipped with a warning; the load still succeeds.
-        open_ext_write(c, log_to; excl=true)
+        # #656: the server names the log file, so it opens exclusive: it never
+        # replaces a file and never follows a final symlink. When the name
+        # exists, the log goes to a fresh name, and the warning names it.
+        (lio, used) = open_ext_log(c, log_to)
+        used !== nothing && used != log_to &&
+            @warn "smartwire: the server's log file \"$log_to\" exists; the log was written to \"$used\""
+        lio
     catch e
         # An open that fails (a directory with that name, no rights): the log
         # stream is in flight, so drain it into the null device below.
