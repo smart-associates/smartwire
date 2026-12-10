@@ -26,8 +26,16 @@ internal static class Contain51
     private static (string msg, byte[] written) Q(byte[] server, string? dir) => QMode(server, dir, true);
 
     internal static (string msg, byte[] written) QMode(byte[] server, string? dir, bool overwrite)
+        => QModeWp(server, dir, overwrite, false).r;
+
+    internal static ((string msg, byte[] written) r, WireProtocol wp) QModeWp(byte[] server, string? dir, bool overwrite, bool timestamp)
     {
-        var wp = new WireProtocol { LocalDataDir = dir, UnloadOverwrite = overwrite };
+        var wp = new WireProtocol { LocalDataDir = dir, UnloadOverwrite = overwrite, UnloadTimestamp = timestamp };
+        return (QRun(wp, server), wp);
+    }
+
+    private static (string msg, byte[] written) QRun(WireProtocol wp, byte[] server)
+    {
         var ss = new ScriptStream(server);
         wp.UseStream(ss);
         var t = Task.Run(() =>

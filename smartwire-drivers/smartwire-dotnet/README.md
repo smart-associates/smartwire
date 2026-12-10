@@ -31,7 +31,7 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
 Other keys: `User` (an alias of `Username`), `SslVerify` (none, ca or
 full), `SslRootCert`, `RequireForwardSecrecy`, `Kerberos`,
 `KerberosUsername`, `KerberosPassword`, `KerberosDomain`,
-`RemoteSourceRewrite`, `LocalDataDir`, `UnloadOverwrite`, `TcpKeepalive`,
+`RemoteSourceRewrite`, `LocalDataDir`, `UnloadOverwrite`, `UnloadTimestamp`, `TcpKeepalive`,
 `TcpKeepaliveIdle`, `TcpKeepaliveInterval`, `TcpKeepaliveCount`, `DrainTimeout`
 and `Session.<name>`. Keys are not
 case-sensitive. `Open()` refuses an unknown key and a bad value of
@@ -358,6 +358,9 @@ CLR type that `GetFieldType` gives:
   A load log, bad or stats file never replaces an existing file: the
   driver writes it to a fresh name (job.nzlog.2) and a notice names it. Set `UnloadOverwrite=true` in the connection
   string to replace the files. An existing FIFO still receives the rows.
+  Set `UnloadTimestamp=true` to write a taken unload name to
+  `NAME.YYYYMMDD-HHMMSS` (local time, then `.2`, `.3`) with a WARNING;
+  `UnloadOverwrite` wins when both are set.
 
 ### Release notes: behaviour changes in #518
 

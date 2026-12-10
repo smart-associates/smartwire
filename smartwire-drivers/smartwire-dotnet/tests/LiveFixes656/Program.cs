@@ -41,6 +41,24 @@ foreach (var host in hosts.Split(','))
             Console.WriteLine($"{(ok && alive ? "ok  " : "FAIL")} host{hostNo} root={root} overwrite={overwrite} alive={alive}{(ok ? "" : "  [" + r + "]")}");
             Exec("DROP TABLE T656G_DN");
         }
+        // UnloadTimestamp: a taken name gives NAME.YYYYMMDD-HHMMSS (local time).
+        {
+            using var c = new SmartWireConnection($"Host={host};Database={db};Username={user};Password={pass};UnloadTimestamp=true");
+            c.Open();
+            void Exec(string sql) { using var cmd = c.CreateCommand(); cmd.CommandText = sql; cmd.ExecuteNonQuery(); }
+            try { Exec("DROP TABLE T656G_DNT"); } catch (SmartWireException) { }
+            Exec("CREATE TABLE T656G_DNT (i INT)");
+            Exec("INSERT INTO T656G_DNT VALUES (5)");
+            string t = Path.Combine(dir, "t656t.txt");
+            File.WriteAllText(t, "KEEP-ME\n");
+            Exec($"CREATE EXTERNAL TABLE '{t}' USING (REMOTESOURCE 'dotnet' DELIMITER '|') AS SELECT * FROM T656G_DNT");
+            var made = Directory.GetFiles(dir, "t656t.txt.*").Where(f => Path.GetFileName(f).Length == "t656t.txt.".Length + 15).ToList();
+            bool ok = made.Count == 1 && File.ReadAllText(made[0]) == "5\n" && File.ReadAllText(t) == "KEEP-ME\n"
+                && c.Notices.Any(n => n.Contains(made[0]));
+            if (!ok) fails++;
+            Console.WriteLine($"{(ok ? "ok  " : "FAIL")} host{hostNo} timestamp: rows in {string.Join(",", made.Select(Path.GetFileName))}");
+            Exec("DROP TABLE T656G_DNT");
+        }
         // Log rule: two loads with the same log name; the second log goes to
         // name.2 and a WARNING notice names it.
         {

@@ -79,9 +79,54 @@ internal static class Fix656
         }
         finally { Directory.Delete(dir, true); }
 
+        Timestamp();
         T.Check(!SmartWireConnection.ParseUnloadOverwrite(null) && SmartWireConnection.ParseUnloadOverwrite(" Yes")
             && !SmartWireConnection.ParseUnloadOverwrite("off"), "#656 UnloadOverwrite parses true/false words, default false");
         try { SmartWireConnection.ParseUnloadOverwrite("maybe"); T.Check(false, "#656 a bad UnloadOverwrite value is refused"); }
         catch (SmartWireException e) { T.Check(e.Message.Contains("UnloadOverwrite"), $"#656 bad value: {e.Message}"); }
+    }
+
+    /// <summary>#656 (owner decision): UnloadTimestamp. A taken name gives
+    /// NAME.YYYYMMDD-HHMMSS, then .2; the old files keep their content; the
+    /// notice names the new file; a link at the stamped name is not
+    /// followed; UnloadOverwrite wins when both are set.</summary>
+    private static void Timestamp()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var clock = SmartAssociates.SmartWire.Protocol.WireProtocol.ClockNow;
+        SmartAssociates.SmartWire.Protocol.WireProtocol.ClockNow = () => new DateTime(2026, 12, 10, 9, 8, 7);
+        try
+        {
+            foreach (var withRoot in new[] { false, true })
+            {
+                string dir = Directory.CreateTempSubdirectory("sw656t_").FullName;
+                try
+                {
+                    string? root = withRoot ? dir : null;
+                    string target = Path.Combine(dir, "t656.dat"), stamped = target + ".20261210-090807";
+                    File.WriteAllText(target, "KEEP-ME\n");
+                    foreach (var want in new[] { stamped, stamped + ".2" })
+                    {
+                        var ((m, _), wp) = Contain51.QModeWp(Contain51.Unload(target, "ROW\n"), root, false, true);
+                        T.Check(m == "OK" && File.Exists(want) && File.ReadAllText(want) == "ROW\n"
+                            && wp.LastNotices.Any(n => n.Contains(want)),
+                            $"#656 timestamp root={withRoot}: rows in {Path.GetFileName(want)}: {m}");
+                    }
+                    T.Check(File.ReadAllText(target) == "KEEP-ME\n", $"#656 timestamp root={withRoot}: old file kept");
+                    File.Delete(stamped + ".2");
+                    string victim = Path.Combine(dir, "victim");
+                    File.WriteAllText(victim, "V\n");
+                    File.CreateSymbolicLink(stamped + ".2", victim);
+                    var ((ml, _), wpl) = Contain51.QModeWp(Contain51.Unload(target, "ROW\n"), root, false, true);
+                    T.Check(ml == "OK" && File.ReadAllText(victim) == "V\n" && wpl.LastNotices.Any(n => n.Contains(stamped + ".3")),
+                        $"#656 timestamp root={withRoot}: a link at the stamped name is skipped, not followed: {ml}");
+                    var ((mo, _), _) = Contain51.QModeWp(Contain51.Unload(target, "NEW\n"), root, true, true);
+                    T.Check(mo == "OK" && File.ReadAllText(target) == "NEW\n", $"#656 timestamp root={withRoot}: overwrite wins: {mo}");
+                }
+                finally { Directory.Delete(dir, true); }
+            }
+        }
+        finally { SmartAssociates.SmartWire.Protocol.WireProtocol.ClockNow = clock; }
+        T.Check(SmartWireConnection.ParseUnloadOverwrite("on", "UnloadTimestamp"), "#656 UnloadTimestamp parses");
     }
 }

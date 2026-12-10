@@ -2324,12 +2324,20 @@ public sealed class WireProtocol : IDisposable
     /// The default (false) refuses the unload and keeps the file unchanged.</summary>
     public bool UnloadOverwrite { get; set; }
 
+    /// <summary>#656: when the unload name is taken, write
+    /// NAME.YYYYMMDD-HHMMSS (local time), then .2, .3. Off by default.
+    /// UnloadOverwrite wins when both are set.</summary>
+    public bool UnloadTimestamp { get; set; }
+
+    /// <summary>The clock for UnloadTimestamp; a test can fix it.</summary>
+    internal static Func<DateTime> ClockNow = () => DateTime.Now;
+
     /// <summary>#656: the refusal text for an unload file that exists.</summary>
     private const string ExistsMark = "exists already; the driver does not overwrite";
 
     private static string ExistsRefusal(string path) =>
         $"the unload file \"{path}\" exists already; the driver does not overwrite an existing file. "
-        + "Remove the file, choose a new name, or set UnloadOverwrite=true in the connection string (GH #656)";
+        + "Remove the file, choose a new name, or set UnloadOverwrite=true or UnloadTimestamp=true in the connection string (GH #656)";
 
     /// <summary>#656: true when path names a FIFO (a link is not followed).
     /// Only Linux can tell; elsewhere an existing name is never a FIFO.</summary>
@@ -2469,9 +2477,40 @@ public sealed class WireProtocol : IDisposable
         // fails at 'Z'.
         // Stream.Null, not a temp file: a refusal must not leave litter on disk.
         string? target = CheckedExtTabPath(path);
+        string? before = _extRefused;
         Stream f = target is null
             ? Stream.Null
             : OpenExtWrite(target, exclusive: !UnloadOverwrite);
+        if (target is not null && !UnloadOverwrite && UnloadTimestamp && before is null
+            && _extRefused is not null && _extRefused.Contains(ExistsMark, StringComparison.Ordinal))
+        {
+            // #656 (owner decision): with UnloadTimestamp=true a taken name
+            // gives NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, each opened
+            // exclusively with no link follow (a FIFO name is taken).
+            // UnloadOverwrite wins: this code runs only for an exclusive open.
+            _extRefused = null;
+            string stamped = $"{target}.{ClockNow().ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture)}";
+            const int MaxSuffix = 1000;
+            for (int n = 1; n <= MaxSuffix; n++)
+            {
+                string candidate = n == 1 ? stamped : $"{stamped}.{n}";
+                f = OpenExtWrite(candidate, exclusive: true, allowFifo: false);
+                if (_extRefused is not null && _extRefused.Contains(ExistsMark, StringComparison.Ordinal))
+                {
+                    _extRefused = null;
+                    if (n == MaxSuffix) ExtRefuse($"\"{stamped}\" and the names .2 to .{MaxSuffix} exist already (GH #656)");
+                    continue;
+                }
+                if (_extRefused is null)
+                {
+                    string w = $"WARNING: the unload file \"{target}\" exists already; the driver wrote the rows to \"{candidate}\" (UnloadTimestamp, GH #656)";
+                    Console.Error.WriteLine("smartwire: " + w);
+                    SessionSettings.Debug?.Invoke("smartwire: " + w);
+                    AddNotice(Encoding.UTF8.GetBytes(w));
+                }
+                break;
+            }
+        }
         _s.Write(new byte[] { 0, 0, 0, 0 });
         _s.Flush();
         return f;
