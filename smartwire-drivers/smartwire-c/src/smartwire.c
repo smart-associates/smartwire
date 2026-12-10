@@ -150,6 +150,12 @@ struct smartwire_conn {
     int unload_timestamp;
     int ext_exists;    /* (#656) set when the last write open met an existing name */
     int ext_log_open;  /* (#656) a log open: an existing FIFO counts as a taken name */
+    /* (#862) The unload file that this statement created by an exclusive
+     * create: the path to remove, and the device and inode of the opened
+     * file. NULL when the statement made no file (overwrite, a FIFO). */
+    char *unl_path;
+    dev_t unl_dev;
+    ino_t unl_ino;
     /* A containment refusal cannot abandon the statement where it happens: the
      * external-table data channel is mid-conversation, and returning early
      * leaves the connection one message out of phase for every later statement
@@ -1862,8 +1868,76 @@ static FILE *ext_open_checked(smartwire_conn *c, const char *path, int load, int
 }
 
 /* (#656) replace = 1 lets a write replace an existing file (unload_overwrite). */
+static FILE *ext_open_checked2_raw(smartwire_conn *c, const char *path, int load, int replace,
+                                   int *violation);
+
+/* (#862) Remember a file that an unload created by an exclusive create. */
+static void ext_unl_forget(smartwire_conn *c)
+{
+    free(c->unl_path);
+    c->unl_path = NULL;
+}
+
 static FILE *ext_open_checked2(smartwire_conn *c, const char *path, int load, int replace,
                                int *violation)
+{
+    FILE *f = ext_open_checked2_raw(c, path, load, replace, violation);
+    if (f && !load && !replace && !c->ext_log_open) {
+        struct stat st;
+        if (fstat(fileno(f), &st) == 0 && S_ISREG(st.st_mode)) {
+            char full[PATH_MAX * 2 + 2];
+            if (c->local_data_dir && path[0] != '/') {
+                char root[PATH_MAX];
+                if (realpath(c->local_data_dir, root))
+                    snprintf(full, sizeof full, "%s/%s", root, path);
+                else full[0] = 0;
+            } else {
+                snprintf(full, sizeof full, "%s", path);
+            }
+            if (full[0]) {
+                ext_unl_forget(c);
+                c->unl_path = strdup(full);
+                c->unl_dev = st.st_dev;
+                c->unl_ino = st.st_ino;
+            }
+        }
+    }
+    return f;
+}
+
+/* (#862) The statement ended. When it failed, remove the file that it
+ * created, so that the caller can run the same unload again: a partial file
+ * must not stay behind as if it were a good result. The name is removed only
+ * when it still points at the file that was created (device and inode by
+ * lstat, no link followed): a file that someone put there since stays. The
+ * original error stays the error; a failed removal is a WARNING and a note
+ * at the end of the error text. */
+static void ext_unl_finish(smartwire_conn *c, int failed)
+{
+    if (!c->unl_path) return;
+    if (failed) {
+        struct stat ls;
+        char note[PATH_MAX + 160] = "";
+        if (lstat(c->unl_path, &ls) != 0) {
+            if (errno != ENOENT)
+                snprintf(note, sizeof note, "the driver could not check the partial unload file \"%s\": %s",
+                         c->unl_path, strerror(errno));
+        } else if (ls.st_dev == c->unl_dev && ls.st_ino == c->unl_ino && S_ISREG(ls.st_mode)) {
+            if (unlink(c->unl_path) != 0 && errno != ENOENT)
+                snprintf(note, sizeof note, "the driver could not remove the partial unload file \"%s\": %s",
+                         c->unl_path, strerror(errno));
+        }   /* else: the name points at another file now; keep it */
+        if (note[0]) {
+            fprintf(stderr, "smartwire: WARNING - %s\n", note);
+            size_t n = strlen(c->err);
+            snprintf(c->err + n, sizeof c->err - n, " (%s)", note);
+        }
+    }
+    ext_unl_forget(c);
+}
+
+static FILE *ext_open_checked2_raw(smartwire_conn *c, const char *path, int load, int replace,
+                                   int *violation)
 {
     *violation = 0;
     /* (#656, owner decision) An unload creates a NEW file. Without
@@ -2880,6 +2954,7 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
             if (!body) goto fail;
             free(body);
             if (rd->unload) { fclose(rd->unload); rd->unload = NULL; }
+            ext_unl_finish(c, rd->have_err || c->ext_refused);   /* (#862) */
             /* (#292) The load failed on the client and the server has now
              * answered to its end: the error is the local reason plus the
              * server text, and the session stays open. An open transaction
@@ -3354,6 +3429,7 @@ fail:
      * so no result of this call is trustworthy, and the next call would read
      * the rest of this answer as its own. Close the connection (#153). */
     if (rd->unload) fclose(rd->unload);
+    ext_unl_finish(c, 1);   /* (#862) */
     sw_rd_free_res(rd);
     results_clear(c);
     /* (#292) The answer to the failed load did not end well: keep the local
@@ -5252,6 +5328,7 @@ void smartwire_close(smartwire_conn *c)
     dbos_free(&c->dbos);
     results_clear(c);                                   /* (#153) */
     notices_clear(c);
+    ext_unl_forget(c);
     free(c->local_data_dir);
     free(c->srv_err);                                   /* (#817) */
     pthread_cond_destroy(&c->cancel_cv);
