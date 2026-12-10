@@ -41,7 +41,7 @@ def _capture(ctx, level=3):
     cli = socket.create_connection(srv.getsockname(), timeout=10)
     cli.sendall(_frame(struct.pack(">hh", fake.CLIENT_BEGIN, 6)))
     assert cli.recv(1) == b"N"
-    cli.sendall(_frame(struct.pack(">h", fake.DB) + b"SWTEST\0"))
+    cli.sendall(_frame(struct.pack(">h", fake.DB) + b"TESTDB\0"))
     assert cli.recv(1) == b"N"
     cli.sendall(_frame(struct.pack(">hi", fake.SSL_NEGOTIATE, level)))
     assert cli.recv(1) == b"S"

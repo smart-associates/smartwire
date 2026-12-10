@@ -3,7 +3,7 @@
 //! connection stays usable. Never a cross join: NPS 7.2 restarts when a
 //! socket closes under a running query. Run:
 //!   SMARTWIRE_TEST_HOSTS="hostA,hostB" SMARTWIRE_TEST_USER=u SMARTWIRE_TEST_PASSWORD=p \
-//!   SMARTWIRE_TEST_DB=SWTEST cargo run --features tls --example cancel_188_e2e
+//!   SMARTWIRE_TEST_DB=<test-db> cargo run --features tls --example cancel_188_e2e
 //! It creates the procedure SWR_188_SPIN(INTEGER) and drops it at the end.
 use std::time::{Duration, Instant};
 
@@ -21,8 +21,8 @@ END_PROC;";
 fn main() {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let (hosts, user, pwd) = (env("SMARTWIRE_TEST_HOSTS"), env("SMARTWIRE_TEST_USER"), env("SMARTWIRE_TEST_PASSWORD"));
-    let db = Some(env("SMARTWIRE_TEST_DB")).filter(|d| !d.is_empty()).unwrap_or_else(|| "SWTEST".into());
-    if hosts.is_empty() || user.is_empty() {
+    let db = Some(env("SMARTWIRE_TEST_DB")).filter(|d| !d.is_empty()).unwrap_or_default();
+    if hosts.is_empty() || user.is_empty() || db.is_empty() {
         println!("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD (and SMARTWIRE_TEST_DB)");
         std::process::exit(2);
     }
