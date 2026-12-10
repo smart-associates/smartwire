@@ -285,6 +285,8 @@ public sealed class SmartWireDataReader : DbDataReader
         if (_closed) return;
         _closed = true;
         _s.Discard = true;
+        // #816: arm the no-data limit of the drain (no cancel is sent).
+        _s.Wire?.StartIdleDrain();
         _peek = null;
         _cur = null;
         // Take the rest of the buffer, so a blocked producer sees the discard.

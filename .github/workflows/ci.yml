@@ -597,6 +597,12 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/port_range_747_test.php
       # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
       - run: php -d ffi.enable=1 smartwire-php/test/tls_cert_level_752_test.php
+      # (#816) stream(): rows one at a time, flat memory, break drains, busy refusal
+      - run: php -d ffi.enable=1 smartwire-php/test/stream_816_test.php
+      # (#816) a fatal error inside foreach: the shutdown function drains the stream
+      - run: php -d ffi.enable=1 smartwire-php/test/stream_fatal_816_test.php
+      # (#817) getSqlState() of a server error from error-rules.json; no match gives null
+      - run: php -d ffi.enable=1 smartwire-php/test/sqlstate_817_test.php
 
   other-runtimes:
     needs: changes

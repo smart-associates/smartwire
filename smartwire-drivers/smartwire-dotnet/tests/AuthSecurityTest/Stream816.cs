@@ -32,6 +32,31 @@ internal static class Stream816
             ns.Flush();
             return true;
         }
+        if (sql.StartsWith("TRICKLE "))
+        {
+            // #816 drain option: one row, then n rows with a gap of g ms each.
+            var a = sql.Split(' ');
+            int tn = int.Parse(a[1]), g = int.Parse(a[2]);
+            f.SetBusy(true);
+            ns.Write(Cat(RowDesc("T", 23), Row("1")));
+            ns.Flush();
+            for (int i = 2; i <= tn + 1; i++) { Thread.Sleep(g); ns.Write(Row(i.ToString())); ns.Flush(); }
+            f.SetBusy(false);
+            ns.Write(Cat(Tag("SELECT"), Z));
+            ns.Flush();
+            return true;
+        }
+        if (sql == "SILENT")
+        {
+            // #816 drain option: two rows, then nothing for 8 s.
+            f.SetBusy(true);
+            ns.Write(Cat(RowDesc("S", 23), Row("1"), Row("2")));
+            ns.Flush();
+            Thread.Sleep(8000);
+            f.SetBusy(false);
+            try { ns.Write(Cat(Tag("SELECT"), Z)); ns.Flush(); } catch (IOException) { /* the client closed */ }
+            return true;
+        }
         if (sql == "GATED")
         {
             ns.Write(Cat(RowDesc("G", 23), Row("1")));
@@ -266,12 +291,13 @@ internal static class Stream816
             T.Check(!f.EventList().Contains("eof"), "#816 the timeout did not close the socket");
             T.Check(Scalar(c, "SELECT 42") == "42", "#816 the connection stays usable after the timeout");
         }
-        // 9. Connection.Close with an open reader cancels, drains, then closes.
+        // 9. Connection.Close with an open reader is an early end: it drains
+        //    and sends NO cancel (owner decision 2026-12-09), then closes.
         {
             using var f = new Nps { LateCancelMs = 0 };
             var c = Open(f);
             var cmd = c.CreateCommand();
-            cmd.CommandText = "MANY 3000000";
+            cmd.CommandText = "MANY 200000";
             var r = cmd.ExecuteReader();
             r.Read();
             var sw = Stopwatch.StartNew();
@@ -279,11 +305,74 @@ internal static class Stream816
             Thread.Sleep(300);
             var ev = f.EventList();
             T.Check(sw.ElapsedMilliseconds < 15000, $"#816 Close with an open reader ends ({sw.ElapsedMilliseconds} ms)");
-            int ci = ev.IndexOf("cancel"), ei = ev.IndexOf("eof");
-            T.Check(ci >= 0 && ei > ci, $"#816 Close cancels and drains before it closes the socket ({string.Join(",", ev)})");
+            T.Check(!ev.Contains("cancel") && ev.Contains("eof"), $"#816 Close with an open reader drains with no cancel, then closes ({string.Join(",", ev)})");
+            T.Check(f.RowsWritten == 200000, $"#816 Close read the whole answer before the socket close ({f.RowsWritten})");
             T.Check(Err(() => { while (r.Read()) { } }) != "no error", "#816 the reader of a closed connection does not end as a success");
             T.Check(((SmartWireDataReader)r).ProducerDone, "#816 Connection.Close frees the producer thread of a never-disposed reader");
             r.Dispose();
+        }
+        // 11. DrainTimeout: a slow server (gaps 400 ms < 1 s limit, total
+        //     2.4 s > limit) ends normally after an early dispose.
+        {
+            using var f = new Nps { LateCancelMs = 0 };
+            using var c = Open(f, ";DrainTimeout=1");
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "TRICKLE 6 400";
+            var sw = Stopwatch.StartNew();
+            string e = Err(() => { using var r = cmd.ExecuteReader(); r.Read(); r.Close(); });
+            T.Check(e == "no error" && sw.ElapsedMilliseconds > 2000, $"#816 a slow but live drain does not fail ({sw.ElapsedMilliseconds} ms): {e}");
+            T.Check(!f.EventList().Contains("cancel"), "#816 the slow drain sent no cancel");
+            T.Check(Scalar(c, "SELECT 42") == "42", "#816 the connection stays usable after a slow drain");
+        }
+        // 12. DrainTimeout: a silent server after an early Close: the driver
+        //     closes the connection with a clear error and sends NO cancel.
+        {
+            using var f = new Nps { LateCancelMs = 0 };
+            using var c = Open(f, ";DrainTimeout=1");
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "SILENT";
+            var sw = Stopwatch.StartNew();
+            string e = Err(() => { using var r = cmd.ExecuteReader(); r.Read(); r.Close(); });
+            T.Check(sw.ElapsedMilliseconds < 6000, $"#816 the DrainTimeout ends the drain of a silent server ({sw.ElapsedMilliseconds} ms)");
+            T.Check(e.Contains("DrainTimeout") && e.Contains("may still run the statement") && e.Contains("rolls back an open transaction"),
+                $"#816 the drain error says what the server may still do: {e}");
+            T.Check(!f.EventList().Contains("cancel"), $"#816 an early end never sends a cancel ({string.Join(",", f.EventList())})");
+            T.Check(Scalar(c, "SELECT 1").StartsWith("ERR"), "#816 the connection is closed after the drain limit");
+        }
+        // 12b. PR #839 review: Connection.Close with an open reader on a
+        //      silent server throws the DrainTimeout error after the close,
+        //      and sends NO cancel.
+        {
+            using var f = new Nps { LateCancelMs = 0 };
+            var c = Open(f, ";DrainTimeout=1");
+            var cmd = c.CreateCommand();
+            cmd.CommandText = "SILENT";
+            var r = cmd.ExecuteReader();
+            r.Read();
+            var sw = Stopwatch.StartNew();
+            string e = Err(() => c.Close());
+            T.Check(sw.ElapsedMilliseconds < 6000, $"#816 Connection.Close ends by the DrainTimeout ({sw.ElapsedMilliseconds} ms)");
+            T.Check(e.Contains("DrainTimeout") && e.Contains("may still run the statement") && e.Contains("rolls back an open transaction"),
+                $"#816 Connection.Close throws the drain error: {e}");
+            T.Check(c.State == System.Data.ConnectionState.Closed, "#816 the connection is closed after the throw");
+            T.Check(!f.EventList().Contains("cancel"), $"#816 Connection.Close of a silent stream sends no cancel ({string.Join(",", f.EventList())})");
+            T.Check(Err(() => c.Close()) == "no error", "#816 a second Close does not throw again");
+            r.Dispose();
+        }
+        // 13. The DrainTimeout key: default 60 s, a set value, bad values refused.
+        {
+            using var f = new Nps();
+            using var c = Open(f);
+            T.Check(c.DrainTimeoutSeconds == 60, $"#816 DrainTimeout defaults to 60 s ({c.DrainTimeoutSeconds})");
+            using var f2 = new Nps();
+            using var c2 = Open(f2, ";DrainTimeout=5");
+            T.Check(c2.DrainTimeoutSeconds == 5, "#816 DrainTimeout=5 is read");
+            foreach (var bad in new[] { "0", "-1", "abc", "1.5" })
+            {
+                using var f3 = new Nps();
+                string e = Err(() => Open(f3, ";DrainTimeout=" + bad).Dispose());
+                T.Check(e.Contains("DrainTimeout must be a whole number"), $"#816 DrainTimeout={bad} is refused: {e}");
+            }
         }
         // 10. PR #821 review: a reader whose whole answer is in its buffer
         //     refuses use after Connection.Close; it never ends as a success.
