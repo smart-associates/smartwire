@@ -15,6 +15,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
 os.environ.pop("NZPY_CLIENT_TYPE", None)
 from smartwire import core, handshake, kerberos  # noqa: E402
 
+# #889: the missing path is inside a fresh temporary directory, so no other
+# process on a shared host can have created it.
+import atexit as _atexit, tempfile as _tempfile  # noqa: E402
+MISSING_DIR = _tempfile.mkdtemp(prefix="swhs_")
+_atexit.register(os.rmdir, MISSING_DIR)
+MISSING = os.path.join(MISSING_DIR, "pin.pem")
+
 i32 = core.i_pack
 LOG = logging.getLogger("handshake-security-test")
 
@@ -45,7 +52,7 @@ def _hs(server_bytes, ssl=None, kerberos_on=False):
 
 def test_n_with_ca_certs_is_fatal():
     for level in (0, 1, 2):
-        hs, _ = _hs(b"N", ssl={"ca_certs": "/nonexistent/pin.pem"})
+        hs, _ = _hs(b"N", ssl={"ca_certs": MISSING})
         try:
             hs.conn_secure_session(level)
         except core.InterfaceError as exc:

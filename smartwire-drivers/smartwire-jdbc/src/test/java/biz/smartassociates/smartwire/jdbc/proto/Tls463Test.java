@@ -9,6 +9,20 @@ import biz.smartassociates.smartwire.jdbc.proto.ForwardSecrecy134Test.Fake;
  * the dial; an empty sslRootCert is "not set". Live proof: Tls463E2E.
  */
 public class Tls463Test {
+
+    // #889: the missing path is inside a fresh temporary directory, so no other
+    // process on a shared host can have created it.
+    private static final String MISSING = missingPath("sw463", "sw463.pem");
+
+    private static String missingPath(String tag, String name) {
+        try {
+            java.io.File d = java.nio.file.Files.createTempDirectory(tag).toFile();
+            d.deleteOnExit();
+            return new java.io.File(d, name).getPath();
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
     static int checks;
 
     public static void main(String[] args) throws Exception {
@@ -25,7 +39,7 @@ public class Tls463Test {
                 expect("level 1 with sslVerify=ca: no connection was opened", !f.accepted);
             }
             try (Fake f = new Fake('N', null, (String) null)) {
-                String m = connect(f, "ca", "/no/such/sw463.pem", 3);
+                String m = connect(f, "ca", MISSING, 3);
                 expect("a missing PEM is named (" + m + ")", m.contains("does not exist or is not readable"));
                 expect("a missing PEM: no connection was opened", !f.accepted);
             }

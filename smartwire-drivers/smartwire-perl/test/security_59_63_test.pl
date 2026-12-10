@@ -9,6 +9,11 @@ use FindBin;
 use lib "$FindBin::Bin/../lib";
 use Smart::Wire::Client;
 use IO::Socket::INET;
+use File::Temp qw(tempdir);
+
+# #889: the missing path is inside a fresh temporary directory, so no other
+# process on a shared host can have created it.
+my $missing_pem = tempdir(CLEANUP => 1) . '/ca.pem';
 
 my $fail = 0;
 sub check($$) { my ($ok, $msg) = @_; return if $ok; $fail++; warn "FAILED: $msg\n" }
@@ -45,7 +50,7 @@ sub strip_session {
 
 for my $o ({ security_level => 2, ssl_verify => 'ca' },
            { security_level => 2, ssl_verify => ' FULL ' },
-           { security_level => 0, ssl_root_cert => '/nonexistent/ca.pem' }) {
+           { security_level => 0, ssl_root_cert => $missing_pem }) {
     my ($err, $after) = strip_session(%$o);
     my $d = join(',', map { "$_=$o->{$_}" } sort keys %$o);
     check($err =~ /certificate verification was requested/, "$d: must refuse 'N', got: $err");

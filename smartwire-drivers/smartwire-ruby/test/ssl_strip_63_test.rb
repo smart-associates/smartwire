@@ -7,6 +7,13 @@ $LOAD_PATH.unshift File.expand_path('../lib', __dir__)
 require 'smartwire'
 require 'socket'
 require 'timeout'
+require 'tmpdir'
+require 'fileutils'
+# #889: the missing path is inside a fresh temporary directory, so no other
+# process on a shared host can have created it.
+MISSING_DIR = Dir.mktmpdir('sw63')
+at_exit { FileUtils.rm_rf(MISSING_DIR) }
+MISSING_PEM = File.join(MISSING_DIR, 'ca.pem')
 
 $failures = 0
 def check(cond, msg)
@@ -45,8 +52,8 @@ end
 
 [{ security_level: 2, ssl_verify: 'ca' },
  { security_level: 2, ssl_verify: ' FULL ' },
- { security_level: 0, ssl_root_cert: '/nonexistent/ca.pem' },
- { security_level: 2, ssl_verify: 'none', ssl_root_cert: '/nonexistent/ca.pem' }].each do |o|
+ { security_level: 0, ssl_root_cert: MISSING_PEM },
+ { security_level: 2, ssl_verify: 'none', ssl_root_cert: MISSING_PEM }].each do |o|
   err, after = strip_session(**o)
   check(err.is_a?(SmartWire::Error) && err.message.include?('certificate verification was requested'),
         "#{o}: must refuse 'N', got #{err.inspect}")

@@ -33,6 +33,13 @@ from transactions_146_test import FakeNps, _connection  # noqa: E402
 from cancel_188_test import CancelListener, PID, KEY  # noqa: E402
 from smartwire import core  # noqa: E402
 
+# #889: the missing path is inside a fresh temporary directory, so no other
+# process on a shared host can have created it.
+import atexit as _atexit, tempfile as _tempfile  # noqa: E402
+MISSING_DIR = _tempfile.mkdtemp(prefix="sw292_")
+_atexit.register(os.rmdir, MISSING_DIR)
+MISSING = os.path.join(MISSING_DIR, "x.dat")
+
 i32 = core.i_pack
 MARK = b"\x00\x00\x00\x00"
 FRAME_12 = bytes.fromhex("000000020002455200024f52")
@@ -175,7 +182,7 @@ def _load(conn, path):
 
 
 def test_missing_file_sends_the_12_byte_frame():
-    missing = "/nonexistent-py292/x.dat"
+    missing = MISSING
     srv, conn = _setup(missing)
     exc = _load(conn, missing)
     assert srv.frames == [(core.EXTAB_SOCK_ERROR, FRAME_12[4:])], srv.frames
@@ -189,7 +196,7 @@ def test_missing_file_sends_the_12_byte_frame():
 
 
 def test_connection_stays_open_after_a_failed_load():
-    missing = "/nonexistent-py292/x.dat"
+    missing = MISSING
     srv, conn = _setup(missing)
     _load(conn, missing)
     assert conn._sock is not None, "the driver closed the connection"
@@ -206,7 +213,7 @@ def test_connection_stays_open_after_a_failed_load():
 def test_old_load_reason_is_not_reported_later():
     # A load reason that an earlier call left behind (for example an
     # exception before 'Z') must not fail a healthy statement.
-    srv, conn = _setup("/nonexistent-py292/x.dat")
+    srv, conn = _setup(MISSING)
     conn._extab_load_error = FileNotFoundError("stale reason")
     conn._extab_load_path = "/stale"
     cur = core.Cursor(conn)
@@ -265,7 +272,7 @@ def test_read_error_after_one_block():
 
 
 def test_transaction_is_failed_after_a_failed_load():
-    missing = "/nonexistent-py292/x.dat"
+    missing = MISSING
     srv, conn = _setup(missing, autocommit=False)
     _load(conn, missing)
     assert conn._sock is not None
@@ -279,7 +286,7 @@ def test_watchdog_cancels_twice_then_closes():
     """The server may wait for frame bytes, and a cancel alone does not
     end that wait (issue #292, probe I). The driver sends a cancel at half
     the drain deadline and at the full deadline, then closes."""
-    missing = "/nonexistent-py292/x.dat"
+    missing = MISSING
     srv, conn = _setup(missing, answer=False)
     listener = CancelListener()
     a, b = socket.socketpair()
@@ -320,7 +327,7 @@ def test_watchdog_cancels_twice_then_closes():
 def _waiting_run(key=True, send_fails=False):
     """A load whose answer never comes; returns (error text, cancels,
     connection, log records)."""
-    missing = "/nonexistent-py292/x.dat"
+    missing = MISSING
     srv, conn = _setup(missing, answer=False)
     listener = CancelListener()
     a, b = socket.socketpair()

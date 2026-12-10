@@ -9,6 +9,10 @@ Code.require_file("../lib/smart_wire.ex", __DIR__)
 fail = fn m -> IO.puts("FAILED: #{m}"); System.halt(1) end
 check = fn cond, m -> if not cond, do: fail.(m) end
 
+# #889: a path inside a fresh temporary directory that is never created, so
+# no other process on a shared host can have a file there.
+missing = Path.join([System.tmp_dir!(), "sw63-" <> Base.encode16(:crypto.strong_rand_bytes(8)), "ca.pem"])
+
 # Returns {connect_result, frame_after_ssl_negotiate | nil}.
 strip = fn opts ->
   {:ok, lsock} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
@@ -43,7 +47,7 @@ end
 
 for opts <- [[security_level: 2, ssl_verify: "ca"],
              [security_level: 2, ssl_verify: " FULL "],
-             [security_level: 0, ssl_root_cert: "/nonexistent/ca.pem"]] do
+             [security_level: 0, ssl_root_cert: missing]] do
   {res, a} = strip.(opts)
   check.(match?({:error, m} when is_binary(m), res) and
            String.contains?(elem(res, 1), "certificate verification was requested"),

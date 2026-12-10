@@ -67,6 +67,8 @@ func TestInvalidSecuritySettingsFailBeforeDial226(t *testing.T) {
 // Every documented key and every key that the driver reads stays valid.
 func TestDocumentedKeysStayValid226(t *testing.T) {
 	elog.Initialize("OFF", "", "")
+	// #889: the log path is inside a fresh temporary directory, never a fixed path.
+	logDir := t.TempDir()
 	for _, dsn := range []string{
 		"sslmode=disable",
 		"sslmode=require securityLevel=3",
@@ -75,7 +77,7 @@ func TestDocumentedKeysStayValid226(t *testing.T) {
 		"sslmode='' securityLevel=0",
 		"securityLevel=1",
 		"sslcert=/x/c.pem sslkey=/x/k.pem sslrootcert=/x/ca.pem",
-		"logPath=/nonexistent additionalLogFile=stdout additionalLogPath=stdout",
+		"logPath=" + logDir + " additionalLogFile=stdout additionalLogPath=stdout",
 		"require_forward_secrecy=false localdatadir=/tmp connect_timeout=5",
 		"application_name=a fallback_application_name=b client_encoding=UTF8 datestyle='ISO, MDY'",
 		"extra_float_digits=2 binary_parameters=no disable_prepared_binary_result=no",

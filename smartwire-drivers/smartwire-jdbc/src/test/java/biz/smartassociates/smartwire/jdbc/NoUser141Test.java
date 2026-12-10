@@ -13,6 +13,20 @@ import java.util.Properties;
  * StatementE2E with SMARTWIRE_TEST_KRB_HOST.
  */
 public class NoUser141Test {
+
+    // #889: the missing path is inside a fresh temporary directory, so no other
+    // process on a shared host can have created it.
+    private static final String MISSING = missingPath("sw141", "smartwire-141.keytab");
+
+    private static String missingPath(String tag, String name) {
+        try {
+            java.io.File d = java.nio.file.Files.createTempDirectory(tag).toFile();
+            d.deleteOnExit();
+            return new java.io.File(d, name).getPath();
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
     static int checks;
 
     public static void main(String[] args) throws Exception {
@@ -35,7 +49,7 @@ public class NoUser141Test {
             Properties blank = new Properties(); blank.setProperty("user", "   ");
             refused(d, srv, "blank user", base, blank, "user is required");
             // Kerberos with no usable credential (a keytab that does not exist): a clear 28000, no NPE text.
-            refused(d, srv, "Kerberos with no credential", base + "?kerberos=true&krb5Keytab=/nonexistent/smartwire-141.keytab",
+            refused(d, srv, "Kerberos with no credential", base + "?kerberos=true&krb5Keytab=" + MISSING,
                 new Properties(), "no Kerberos principal");
         }
 

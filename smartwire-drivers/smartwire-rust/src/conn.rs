@@ -4322,7 +4322,21 @@ mod tests {
     /// and the client must send nothing after it (no password frame).
     #[test]
     fn n_reply_is_fatal_when_verification_requested() {
-        for (verify, root) in [("ca", None), ("full", None), ("none", Some("/nonexistent.pem"))] {
+        // #889: the missing path is inside a fresh temporary directory that is
+        // never created, so no other process on a shared host can have it.
+        let missing_pem = std::env::temp_dir()
+            .join(format!(
+                "sw39-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ))
+            .join("ca.pem")
+            .to_string_lossy()
+            .into_owned();
+        for (verify, root) in [("ca", None), ("full", None), ("none", Some(missing_pem.as_str()))] {
             let (port, h) = serve_ssl_answer();
             let mut o = opts_for(port);
             o.ssl_verify = verify.into();
