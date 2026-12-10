@@ -147,6 +147,33 @@ if (c) printf("%s %s forward_secret=%d\n", smartwire_tls_protocol(c),
   allocates that struct, so a new field would break programs that were built
   against an older header. An unknown flag bit fails the connect.
 
+## Large results: streams (#816)
+
+`smartwire_query()` reads the WHOLE result into memory before it returns. Its memory grows with the row count: 1,000,000 one-column rows need about 343 MB. For a large result, use a stream. A stream reads one row from the socket for each `smartwire_stream_next()` call, so the memory stays flat.
+
+```c
+smartwire_stream *s = smartwire_stream_open(c, "SELECT id FROM big_table");
+if (!s) { fprintf(stderr, "%s\n", smartwire_error(c)); return 1; }
+const smartwire_result *row = smartwire_stream_result(s);   /* owned by the stream */
+int rc;
+while ((rc = smartwire_stream_next(s)) == 1)
+    printf("%s\n", smartwire_value(row, 0, 0));
+if (rc < 0) fprintf(stderr, "%s\n", smartwire_error(c));
+smartwire_stream_close(s);
+```
+
+- A stream gives the rows of one statement.
+- While a stream is open, every other query call on the connection fails with "a stream is open on this connection". Nothing is sent.
+- `smartwire_stream_close()` before the end never closes the socket mid-answer (NPS 7.2 restarts when a client does that, #188). It reads the rest of the answer and drops it, and it sends no cancel, in or out of a transaction. To stop a long statement, use `smartwire_cancel()` or a query timeout. When the server sends no data for the drain timeout (`smartwire_set_drain_timeout()`, default 60 s, counted again from each read), the library closes the connection, with no cancel. The error says that the server may still run the statement and rolls back an open transaction. A server that keeps sending rows is read to the end, however long that takes.
+- `smartwire_close()` with an open stream reads the rest and drops it. The stream then fails: `smartwire_stream_next()` returns -1, and `smartwire_stream_error()` says that the connection was closed before the end of the stream.
+- The query timeout counts only the time that the library waits for the server. The time of the caller between two `smartwire_stream_next()` calls does not count.
+
+The full rules are in `include/smartwire.h`.
+
+## SQLSTATE of an error (#817)
+
+`smartwire_sqlstate(c)` gives the SQLSTATE of the last error, or `""` when it has none. NPS sends no SQLSTATE, so the library maps the server text with the rows of the sync Python driver's `error-rules.json` (for example, "relation does not exist" gives `42P01`). A text that matches no row gives `""`. The codes that the library makes itself (`25P02`, `40000`, `08007`) also come from this call. `smartwire_error()` keeps the text unchanged. After a change of `error-rules.json`, run `python3 tools/gen_sqlstate_rules.py`; `make check` fails while the copy is stale.
+
 ## Timeout and cancel (#188)
 
 ```c

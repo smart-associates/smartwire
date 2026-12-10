@@ -50,6 +50,9 @@ use crate::conn::{Error, Result};
 pub(crate) const CANCEL_DEADLINE: Duration = Duration::from_secs(5);
 /// One absolute deadline for the whole drain to 'Z' after a cancel.
 pub(crate) const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
+/// (#816) The default no-data limit of the drain after an early end of a
+/// stream (owner decision 2026-12-09: a connection option, default 60 s).
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest single blocking read while a deadline runs.
 const SLICE: Duration = Duration::from_millis(250);
 /// The PostgreSQL CancelRequest code, which NPS uses too.
@@ -244,6 +247,11 @@ pub(crate) struct TimerState {
     /// (#292) The drain is the answer to a failed local load, not to a
     /// cancel. At the full deadline the guard cancels once more, then fails.
     load_guard: bool,
+    /// (#816) The no-data limit of the drain after an early end of a stream.
+    pub(crate) drain_idle: Duration,
+    /// (#816) While such a drain runs: the read fails at this instant. The
+    /// driver moves it forward at each message from the server.
+    idle_end: Option<Instant>,
     /// (#822) The caller holds control (a row iterator gave it a row): the
     /// deadlines stand still from this instant until `resume`.
     paused_at: Option<Instant>,
@@ -253,7 +261,8 @@ impl TimerState {
     pub(crate) fn new(target: Option<CancelTarget>, ctl: Option<Box<dyn SockCtl>>) -> TimerState {
         TimerState { phase: Phase::Off, target, ctl, cur: None, drain: DRAIN_DEADLINE,
                      timed_out: false, cancel_error: None, cancel_sent: false, resend_at: None,
-                     drain_end: None, next_cap: None, cap: None, load_guard: false, paused_at: None }
+                     drain_end: None, next_cap: None, cap: None, load_guard: false,
+                     drain_idle: DEFAULT_DRAIN_TIMEOUT, idle_end: None, paused_at: None }
     }
 
     fn set_timeout(&mut self, d: Option<Duration>) {
@@ -292,6 +301,7 @@ impl TimerState {
     pub(crate) fn finish(&mut self) -> (bool, bool, Option<String>) {
         self.paused_at = None;
         self.phase = Phase::Off;
+        self.idle_end = None;
         self.load_guard = false;
         self.resend_at = None;
         self.set_timeout(None);
@@ -314,12 +324,35 @@ impl TimerState {
         self.load_guard = true;
     }
 
+    /// (#816) The caller ended the stream early, and the driver reads the
+    /// next message of the rest. The no-data limit starts again here, so a
+    /// slow server that still sends does not fail. This sends NO cancel:
+    /// a cancel is only for an explicit cancel and for the query timeout.
+    pub(crate) fn idle_restart(&mut self) {
+        self.idle_end = Some(Instant::now() + self.drain_idle);
+    }
+
     /// Before each read: fire the cancel when the query deadline passed,
     /// fail when the drain deadline passed, and set the read slice.
     fn before_read(&mut self) -> std::io::Result<()> {
         let now = Instant::now();
+        // (#816) The drain after an early end got no data within the limit.
+        // The read fails, and the call closes the connection (the stream is
+        // not at 'Z'). No cancel goes out here.
+        if let Some(idle) = self.idle_end {
+            if now >= idle {
+                return Err(std::io::Error::new(ErrorKind::TimedOut, format!(
+                    "the server sent no data for {:?} (drain_timeout) while the driver read the rest \
+                     of the answer after an early end of the stream, so the driver closed the \
+                     connection; the server may still run the statement, and it rolls back an open \
+                     transaction", self.drain_idle)));
+            }
+        }
         let end = match self.phase {
-            Phase::Off => { self.set_timeout(None); return Ok(()); }
+            Phase::Off => match self.idle_end {
+                None => { self.set_timeout(None); return Ok(()); }
+                Some(idle) => idle,
+            },
             Phase::Query(end) if now >= end => {
                 let budget = match self.cap {
                     Some(cap) => CANCEL_DEADLINE.min(left(cap)),
@@ -354,6 +387,7 @@ impl TimerState {
             }
             Phase::Query(end) | Phase::Drain(end) => end,
         };
+        let end = match self.idle_end { Some(i) => end.min(i), None => end };
         let slice = end.saturating_duration_since(Instant::now()).min(SLICE).max(Duration::from_millis(1));
         self.set_timeout(Some(slice));
         Ok(())
@@ -373,7 +407,7 @@ impl TimerState {
         }
     }
 
-    fn deadline_runs(&self) -> bool { self.phase != Phase::Off }
+    fn deadline_runs(&self) -> bool { self.phase != Phase::Off || self.idle_end.is_some() }
 
     /// (#822) The caller now holds control. The timeout counts only the time
     /// that the driver waits for the server, so the clock stops here. No
