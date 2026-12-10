@@ -839,7 +839,19 @@ print.smartwire_result <- function(x, ...) {
       if (!isTRUE(con$sock_closed) && !isTRUE(con$framing_ok)) con$busy <- TRUE
       .sw_stream_fail(res, conditionMessage(why))
     }
-    # The timeout, or an interrupt (Ctrl-C): cancel, drain, 57014.
+    if (identical(why, "interrupted")) {
+      # (PR #836 review, as Julia) A Ctrl-C is an early end: read the rest
+      # with NO cancel, under the drain limit, then signal the interrupt again.
+      .sw_stream_drain(res, cancel = FALSE)
+      res$state <- "failed"; res$st$rows <- list()
+      res$why <- if (is.null(res$drain_err)) "the fetch was interrupted" else res$drain_err
+      res$why_sqlstate <- if (is.null(res$drain_err)) NULL else "08006"
+      if (!is.null(res$drain_err)) stop(.sw_error(res$drain_err, sqlstate = "08006"))
+      signalCondition(structure(class = c("interrupt", "condition"),
+                                list(message = "interrupted", call = NULL)))
+      invokeRestart("abort")
+    }
+    # The timeout: cancel, drain, 57014.
     ok <- .sw_stream_drain(res, cancel = TRUE)
     res$state <- "failed"
     srv <- res$st$err
@@ -949,8 +961,17 @@ print.smartwire_result <- function(x, ...) {
       return(FALSE)
     }
     if (inherits(r, "error")) {
-      con$closed <- TRUE
-      if (is.null(con$broken)) con$broken <- conditionMessage(r)
+      # (PR #836 review) A reset or a broken message in the drain is an
+      # error for the caller, never a clean clear. The stream position is
+      # lost, so the socket closes here (it cannot leak).
+      msg <- paste0("the connection failed while the driver read the rest of a streamed ",
+                    "result (", conditionMessage(r), "); the driver closed the connection. ",
+                    "The server may still run the statement, and it rolls back an open transaction")
+      .sw_sock_close(con)
+      con$closed <- TRUE; con$busy <- FALSE
+      con$broken <- msg
+      res$drain_err <- msg
+      con$in_tx <- FALSE; con$tx_failed <- FALSE
       if (identical(con$stream, res)) con$stream <- NULL
       return(FALSE)
     }
@@ -1032,26 +1053,28 @@ print.smartwire_result <- function(x, ...) {
   ch <- strsplit(txt, "")[[1]]; n <- length(ch); i <- 1L
   ws <- function() while (i <= n && ch[i] %in% c(" ", "\t", "\n", "\r")) i <<- i + 1L
   bad <- function(what) stop("error-rules.json: ", what, " at character ", i, call. = FALSE)
+  # The character at i; the end of the text is a parse error, never NA.
+  cur <- function() { if (i > n) bad("unexpected end"); ch[i] }
   val <- function() {
     ws(); if (i > n) bad("unexpected end")
     c1 <- ch[i]
     if (c1 == "{") {
       i <<- i + 1L; out <- list(); ws()
-      if (ch[i] == "}") { i <<- i + 1L; return(out) }
+      if (cur() == "}") { i <<- i + 1L; return(out) }
       repeat {
-        ws(); k <- val(); ws(); if (ch[i] != ":") bad("':' expected"); i <<- i + 1L
+        ws(); k <- val(); ws(); if (cur() != ":") bad("':' expected"); i <<- i + 1L
         out[[k]] <- val(); ws()
-        if (ch[i] == ",") { i <<- i + 1L; next }
-        if (ch[i] == "}") { i <<- i + 1L; return(out) }
+        if (cur() == ",") { i <<- i + 1L; next }
+        if (cur() == "}") { i <<- i + 1L; return(out) }
         bad("',' or '}' expected")
       }
     } else if (c1 == "[") {
       i <<- i + 1L; out <- list(); ws()
-      if (ch[i] == "]") { i <<- i + 1L; return(out) }
+      if (cur() == "]") { i <<- i + 1L; return(out) }
       repeat {
         out[[length(out) + 1L]] <- val(); ws()
-        if (ch[i] == ",") { i <<- i + 1L; next }
-        if (ch[i] == "]") { i <<- i + 1L; return(out) }
+        if (cur() == ",") { i <<- i + 1L; next }
+        if (cur() == "]") { i <<- i + 1L; return(out) }
         bad("',' or ']' expected")
       }
     } else if (c1 == "\"") {
@@ -1061,7 +1084,7 @@ print.smartwire_result <- function(x, ...) {
         c2 <- ch[i]; i <<- i + 1L
         if (c2 == "\"") break
         if (c2 == "\\") {
-          e <- ch[i]; i <<- i + 1L
+          e <- cur(); i <<- i + 1L
           c2 <- switch(e, n = "\n", t = "\t", r = "\r", b = "\b", f = "\f",
                        u = { h <- paste(ch[i:(i + 3L)], collapse = ""); i <<- i + 4L
                              intToUtf8(strtoi(h, 16L)) }, e)

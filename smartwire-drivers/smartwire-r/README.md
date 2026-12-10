@@ -130,6 +130,8 @@ sw_clear_result(res)
   collection gives the same text as a warning.
 - While a result is open, every other statement on the connection fails with
   a "busy" error and sends nothing. Fetch to the end, or clear the result.
+- A Ctrl-C during `sw_fetch()` is an early end too: the driver reads the rest
+  with no cancel, then signals the interrupt again.
 - When the connection breaks in the middle, `sw_fetch()` fails with SQLSTATE
   08006. A broken stream never reads as a normal end.
 - `sw_send_query()` takes one statement. Use `sw_query_multi()` for more.

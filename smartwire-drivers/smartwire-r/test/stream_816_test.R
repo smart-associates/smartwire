@@ -298,3 +298,50 @@ local({
   stopifnot(is.null(sw_fetch(res)), sw_has_completed(res))
   cat("ok busy_and_one_statement\n")
 })
+
+# 12. (PR #836 review) The connection breaks during the drain of an early
+#     clear: a reset, or a message that cannot be framed. The clear raises
+#     (never a clean clear), the socket is closed, and no cancel goes.
+for (how in c("reset", "garbage")) local({
+  f <- fake_proc_start(sprintf('
+    q <- read_query()
+    send(fT("A"), rows_of(1, 2))
+    Sys.sleep(0.5)
+    if ("%s" == "reset") close(main) else { send(as.raw(1)); watch(10) }', how))
+  res <- sw_send_query(f$con, "select a from t")
+  invisible(sw_fetch(res, 1))
+  e <- fake_err(sw_clear_result(res))
+  stopifnot(inherits(e, "smartwire_error"), identical(e$sqlstate, "08006"),
+            grepl("may still run the statement", conditionMessage(e)),
+            grepl("rolls back an open transaction", conditionMessage(e)),
+            isTRUE(f$con$closed), isTRUE(f$con$sock_closed))
+  ev <- fake_proc_log(f)
+  stopifnot(no_cancel(ev))
+  cat("ok drain_break_raises_and_closes", how, "\n")
+})
+
+# 13. (PR #836 review) Ctrl-C during sw_fetch() is an early end: the driver
+#     drains with NO cancel, then signals the interrupt again. The
+#     connection stays usable.
+local({
+  f <- fake_proc_start('
+    q <- read_query()
+    send(fT("A"), rows_of(1, 2))
+    Sys.sleep(2.5)
+    send(rows_of(3, 50), fC("SELECT 50"), fZ())
+    q <- read_query(); log_event(paste("query", q))
+    send(fT("A"), fD("4"), fC("SELECT 1"), fZ())
+    watch(10)')
+  options(smartwire.drain_seconds = 5)
+  res <- sw_send_query(f$con, "select a from t")
+  invisible(sw_fetch(res, 2))
+  system(sprintf("(sleep 1; kill -INT %d) >/dev/null 2>&1 &", Sys.getpid()))
+  got <- tryCatch({ sw_fetch(res, 100); "no interrupt" }, interrupt = function(i) "interrupt")
+  options(smartwire.drain_seconds = 2)
+  stopifnot(identical(got, "interrupt"), !isTRUE(f$con$closed), is.null(f$con$stream))
+  stopifnot(identical(sw_query(f$con, "select 4")$A, "4"))
+  sw_close(f$con)
+  ev <- fake_proc_log(f)
+  stopifnot(no_cancel(ev), identical(ev, c("query select 4", "eof", "done")))
+  cat("ok interrupt_drains_without_cancel\n")
+})
