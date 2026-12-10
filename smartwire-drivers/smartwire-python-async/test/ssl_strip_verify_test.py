@@ -13,6 +13,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import smartwire_async  # noqa: E402
 from smartwire_async import SmartWireError  # noqa: E402
 
+# #889: the missing path is inside a fresh temporary directory, so no other
+# process on a shared host can have created it.
+import atexit as _atexit, tempfile as _tempfile  # noqa: E402
+MISSING_DIR = _tempfile.mkdtemp(prefix="swstrip_")
+_atexit.register(os.rmdir, MISSING_DIR)
+MISSING = os.path.join(MISSING_DIR, "pin.pem")
+
 
 async def _run(level, **kw):
     seen = []
@@ -51,7 +58,7 @@ async def _run(level, **kw):
 async def main():
     for level in (0, 1, 2):
         for kw in ({"ssl_verify": "ca"}, {"ssl_verify": " FULL "},
-                   {"ssl_root_cert": "/nonexistent/pin.pem"}):
+                   {"ssl_root_cert": MISSING}):
             err, sent_user = await _run(level, **kw)
             assert isinstance(err, SmartWireError) and "ssl_verify" in str(err), (level, kw, err)
             assert not sent_user, (level, kw, "USER sent in cleartext")

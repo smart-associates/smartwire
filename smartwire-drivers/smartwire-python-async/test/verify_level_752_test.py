@@ -22,6 +22,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import smartwire_async as sa  # noqa: E402
 from smartwire_async import SmartWireError  # noqa: E402
 
+# #889: the missing path is inside a fresh temporary directory, so no other
+# process on a shared host can have created it.
+import atexit as _atexit, tempfile as _tempfile  # noqa: E402
+MISSING_DIR = _tempfile.mkdtemp(prefix="sw752_")
+_atexit.register(os.rmdir, MISSING_DIR)
+MISSING = os.path.join(MISSING_DIR, "pin.pem")
+
 checks = 0
 
 
@@ -61,7 +68,7 @@ async def main():
     try:
         # 1. Level 1: refused before any network I/O, no attacker text.
         for opts in (dict(ssl_verify="ca"), dict(ssl_verify="full"),
-                     dict(ssl_root_cert="/nonexistent.pem")):
+                     dict(ssl_root_cert=MISSING)):
             err = None
             try:
                 await asyncio.wait_for(sa.connect(**kw, security_level=1, **opts), 5)
@@ -74,7 +81,7 @@ async def main():
             check(not accepted, f"level 1 + {opts}: no network I/O ({len(accepted)} accepted)")
 
         # 2. Level 0: the client asks for TLS (level 2), and still refuses 'N'.
-        for opts in (dict(ssl_verify="ca"), dict(ssl_root_cert="/nonexistent.pem")):
+        for opts in (dict(ssl_verify="ca"), dict(ssl_root_cert=MISSING)):
             levels.clear()
             err = None
             try:

@@ -34,6 +34,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import smartwire_async as sw  # noqa: E402
 from smartwire_async import Connection, SmartWireError  # noqa: E402
 
+# #889: the missing path is inside a fresh temporary directory, so no other
+# process on a shared host can have created it.
+import atexit as _atexit  # noqa: E402
+MISSING_DIR = tempfile.mkdtemp(prefix="sw292_")
+_atexit.register(os.rmdir, MISSING_DIR)
+MISSING = os.path.join(MISSING_DIR, "missing.dat")
+
 i32 = lambda n: struct.pack(">i", n)  # noqa: E731
 MARK = b"\0\0\0\0"
 FRAME_12 = bytes.fromhex("000000020002455200024f52")
@@ -70,7 +77,7 @@ class FakeNps:
     answered until `release` is set. A connection that sends a cancel
     request (16 bytes, code 80877102) is counted."""
 
-    def __init__(self, path="/sw292_none/missing.dat", mode="answer", block=65536,
+    def __init__(self, path=MISSING, mode="answer", block=65536,
                  log_dir="/tmp"):
         self.path, self.mode, self.block, self.log_dir = path, mode, block, log_dir
         self.frames = []
@@ -165,11 +172,11 @@ async def t_missing_file():
     nps = FakeNps()
     async with Session(nps) as conn:
         msg = await failure(conn)
-        check("cannot read /sw292_none/missing.dat" in msg and "No such file" in msg,
+        check(f"cannot read {MISSING}" in msg and "No such file" in msg,
               f"the local reason is in the error: {msg}")
         check(ROLLED_BACK in msg, f"the server text is in the error: {msg}")
         check(nps.frames == [FRAME_12], f"the frame is the 12 bytes: {nps.frames}")
-        check(b"sw292_none" not in nps.frames[0] and b"No such" not in nps.frames[0],
+        check(os.path.basename(MISSING_DIR).encode() not in nps.frames[0] and b"No such" not in nps.frames[0],
               "no path and no errno in the frame")
         check(not conn._closed, "the connection stays open")
         # The next statement runs on the same session. A longer frame would
@@ -221,7 +228,7 @@ class _Eio:
 
 
 async def t_read_error_mid_file():
-    nps = FakeNps(path="/sw292_none/mid.dat", block=4096)
+    nps = FakeNps(path=os.path.join(MISSING_DIR, "mid.dat"), block=4096)
     real_open = open
 
     def fake_open(name, mode="r", *a, **k):
