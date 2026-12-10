@@ -2,17 +2,13 @@
 20a912e368e12b8941019cfa74f86166776b8482ce7877bbe72ed337abf8d211  macos-smartwire-dotnet-0.2.8.pkg
 422eceeb49a382cededa14e2fb3baef453152084469805e6026613916fb5d246  macos-smartwire-jdbc-0.2.8.pkg
 f193cedfba1da295f86783ac871f2773e701748fcb7764c38222e05d9958634c  macos-smartwire-php-0.2.8.pkg
-7dffa6cf7547308b1f0fdbdd147d04d0c13a5bb4991ee074c0ba662d34e017a5  macos-smartwire-rust-0.2.8.pkg
 c1396de8c2b1903ab6ae98dec1d7f2552eb30901497249013045d5852abc7346  redhat_fedora-smartwire-0.2.8.rpm
 a3fbc1a5d87e3c7b70afa8cdf48cb9587cfcab882f0d07f615666810af8ced2c  redhat_fedora-smartwire-dotnet-0.2.8.rpm
 5a5f3bfedc1bc5d7c694c99ba3ca0b041ad5fb82996d0540c38a763bb1e39c19  redhat_fedora-smartwire-jdbc-0.2.8.rpm
 078355edb3ce166c75e6e5ee5f565ed77121be9757718ae103bceb277f1ca092  redhat_fedora-smartwire-php-0.2.8.rpm
-6f275f9ce7bbafe9834ec38777163bdcd21797b25466c2a07202a0fec8357f5e  redhat_fedora-smartwire-rust-0.2.8.rpm
 4c71ecdc0d5ce49896825c3b7168f8bbd7bff476ca7f535f6c9e00772f4c09ec  ubuntu_debian-smartwire-0.2.8.deb
 aaf0994fb5b651682e5966ed795ff513cba1d02a6225b702b1dfa3f754f59f77  ubuntu_debian-smartwire-dotnet-0.2.8.deb
 59a91e240319c07b3a441490d830a6197a4eaea33518dee94fc5f1a4f612110f  ubuntu_debian-smartwire-jdbc-0.2.8.deb
 1ae273d4d19995320c5af5a153a0b74979fb71914b7651145206208d26d03c9f  ubuntu_debian-smartwire-php-0.2.8.deb
-eef59699d2dc4a53c31c4ea2247552c2f8e4ca8cd9205c15277df9e58e3aaac4  ubuntu_debian-smartwire-rust-0.2.8.deb
 964c2860a1589823953a363c2c8ed969552b16504f98def4cca8b04a4bcb32b2  windows-smartwire-dotnet-0.2.8.msi
 b6b70922a8db1370fb7d07e5e02945c0a46907b4171bdd090a256f685622c1b6  windows-smartwire-jdbc-0.2.8.msi
-5735b9922582fb30507f999ed4e0e1e4bd4d8e99d8a66d3f505b3f0c170b6006  windows-smartwire-rust-0.2.8.msi

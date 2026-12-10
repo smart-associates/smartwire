@@ -147,10 +147,6 @@ def test_every_committed_pkg_passes_without_pkgutil():
     if not pkgs:
         pytest.skip("no committed .pkg")
     for pkg in pkgs:
-        if os.path.basename(pkg).startswith("macos-smartwire-rust"):
-            # Dropped in Issue #784. The coordinator deletes this file in the
-            # 0.2.9 installer rebuild; it has no manifest driver any more.
-            continue
         drv = [d for k, d in PKG_DRIVERS.items() if os.path.basename(pkg).startswith(k)][0]
         problems, shipped = va.inspect(DRIVERS[drv], "pkg", pkg)
         assert problems == [], (pkg, problems)
