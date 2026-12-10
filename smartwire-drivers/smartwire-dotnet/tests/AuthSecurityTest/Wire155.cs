@@ -18,6 +18,11 @@ using SmartAssociates.SmartWire;
 //   D. "SELECT 1; SELECT 2" gives T D C T D C Z.
 internal static class Wire155
 {
+    // #889: a path inside a fresh temporary directory that is never created, so
+    // no other process on a shared host can have a file there.
+    internal static readonly string MissingLoadPath =
+        Path.Combine(Path.GetTempPath(), "sw355-" + Guid.NewGuid().ToString("N"), "missing.dat");
+
     /// <summary>A small NPS emulator: handshake, then one reply per simple
     /// query, with transaction state like the appliance.</summary>
     internal sealed class Nps : IDisposable
@@ -195,7 +200,7 @@ internal static class Wire155
                     // not exist. The client answers EXTAB_SOCK_ERROR (12 bytes).
                     if (sql == "LOADFAIL")
                     {
-                        ns.Write(LoadRequest("/nonexistent/sw355/missing.dat"));
+                        ns.Write(LoadRequest(MissingLoadPath));
                         ns.Flush();
                         // #292: the client answers with the 4-byte version and the
                         // 12-byte EXTAB_ERROR frame. NPS then rolls the transaction

@@ -16,7 +16,7 @@ internal static class Load355
         var tx = c.BeginTransaction();
         T.Check(NonQuery(c, "INSERT INTO T VALUES (31)") == "1", "#355 1: insert in the transaction");
         string load = NonQuery(c, "LOADFAIL");
-        T.Check(load.Contains("No such file") || load.Contains("sw355"), $"#355 1: the failed load is an error: {load}");
+        T.Check(load.Contains("No such file") || load.Contains(Wire155.MissingLoadPath), $"#355 1: the failed load is an error: {load}");
         string commit = Err(tx.Commit);
         T.Check(commit.StartsWith("[40000]") && (commit.Contains("nothing was committed") || commit.Contains("not committed")), $"#355 1: Commit after a failed load fails and commits nothing: {commit}");
         T.Check(!f.Sql.Any(s => Nps.IsCommitText(s)), "#355 1: no COMMIT was sent after a failed load");
