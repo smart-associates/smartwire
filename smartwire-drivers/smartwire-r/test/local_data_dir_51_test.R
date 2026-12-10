@@ -84,6 +84,7 @@ fifo <- file.path(root, "out.fifo")
 if (.Platform$OS.type == "unix" && system2("mkfifo", fifo) == 0L) {
   out <- file.path(base, "fifo.got")
   system2("cat", fifo, stdout = out, wait = FALSE)
+  Sys.sleep(1)   # (#656) the open fails at once without a reader: let cat open first
   r <- unload(root, fifo)
   Sys.sleep(0.5)
   check(is.null(r$caught) && is.null(r$con$ext_refused) && slurp(out) == "PAYLOAD",

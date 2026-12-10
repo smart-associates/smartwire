@@ -92,6 +92,7 @@ jobs:
           python test/kerberos_mutual_test.py
           python test/exttab_symlink_test.py
           python test/auth_code2_786_test.py
+          python test/unload_no_overwrite_656_test.py
           python test/ssl_strip_verify_test.py
           python test/security_71_72_test.py
           python test/kerberos_load_99_test.py
@@ -200,6 +201,8 @@ jobs:
           python test/executemany_835_test.py
           python test/bc_midnight_file_errors_676_test.py
           python test/auth_code2_786_test.py
+          python test/unload_no_overwrite_656_test.py
+          python test/executemany_bulk_842_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -358,6 +361,8 @@ jobs:
           python smartwire-drivers/smartwire-sqlalchemy/test/interval_read_679_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/commit_error_806_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/reserved_words_807_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/index_skip_850_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/string_length_851_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
@@ -494,6 +499,8 @@ jobs:
       - run: ruby smartwire-ruby/test/numeric_literal_test.rb
       - run: ruby smartwire-ruby/test/local_data_dir_51_test.rb
       - run: ruby smartwire-ruby/test/unload_datestyle_keepalive_466_test.rb
+      # (#656) an unload never replaces a file without unload_overwrite; logs take a fresh name
+      - run: ruby smartwire-ruby/test/unload_overwrite_656_test.rb
       - run: ruby smartwire-ruby/test/ssl_strip_63_test.rb
       - run: ruby smartwire-ruby/test/nonfinite_93_test.rb
       - run: ruby smartwire-ruby/test/exttab_parent_swap_98_test.rb
@@ -568,6 +575,8 @@ jobs:
       - run: perl smartwire-perl/test/float_bind_677_test.pl
       # (#466, #488, #450) unload replaces the file, SET DATESTYLE refused, tcp_keepalive values
       - run: perl smartwire-perl/test/unload_datestyle_466_test.pl
+      # (#656) an unload never replaces a file without unload_overwrite; logs take a fresh name
+      - run: perl smartwire-perl/test/unload_overwrite_656_test.pl
       # (#520) a load log outside local_data_dir never fails the load
       - run: perl smartwire-perl/test/load_log_520_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
@@ -584,6 +593,8 @@ jobs:
       - run: perl smartwire-perl/test/stream_816_test.pl
       - run: make -C smartwire-c all
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
+      # (#656) an unload never replaces a file without setUnloadOverwrite(true)
+      - run: php -d ffi.enable=1 smartwire-php/test/unload_overwrite_656_test.php
       # (#664) no-FROM BOOLEAN and VARBINARY match the table path
       - run: php -d ffi.enable=1 smartwire-php/test/text_row_types_664_test.php
       # (#175) multi-statement results, notices, transaction status, SQLSTATE

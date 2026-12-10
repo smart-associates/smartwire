@@ -43,29 +43,104 @@ function session(dir, script, body)
     (err, got, c)
 end
 
-function unload(dir, path)
+function unload(dir, path; overwrite=false, stamp=false)
     pl = Vector{UInt8}(path)
     (err, _, c) = session(dir, conn -> begin
             write(conn, zeros(UInt8, 26), pk(length(pl) + 1), pl, 0x00)
             read(conn, 4)
             write(conn, zeros(UInt8, 4), pk(1), pk(7), Vector{UInt8}("PAYLOAD"), pk(3))
         end, c -> begin
+            overwrite && (c.unload_overwrite = true)
+            stamp && (c.unload_timestamp = true)
             io = SmartWire.ext_unload_init(c)
             SmartWire.ext_unload_data(c, io)
         end)
     (err, c)
 end
 
-# #466: two unloads into a file with old content leave one copy of the data.
+# #466 + #656: with unload_overwrite=true, two unloads into a file with old
+# content leave one copy of the data.
 for with_root in (true, false)
     r = realpath(mktempdir())
     t = joinpath(r, "out.txt")
     write(t, repeat("OLD-ROW\n", 5))
     for _ in 1:2
-        (err, c) = unload(with_root ? r : nothing, t)
+        (err, c) = unload(with_root ? r : nothing, t; overwrite=true)
         check(err === nothing && c.ext_refused === nothing, "#466 unload ($with_root): $err $(c.ext_refused)")
     end
     check(read(t, String) == "PAYLOAD", "#466 unload replaces the file (root=$with_root): $(repr(read(t, String)))")
+end
+# #656 (coordinator rule): even with unload_overwrite and no local_data_dir,
+# a symlink is refused and its target keeps its content.
+if !Sys.iswindows()
+    r = realpath(mktempdir())
+    victim = joinpath(r, "victim656.txt"); write(victim, "VICTIM")
+    link = joinpath(r, "link656.txt"); symlink(victim, link)
+    (err, c) = unload(nothing, link; overwrite=true)
+    check(c.ext_refused !== nothing && occursin("symbolic link", c.ext_refused),
+          "#656 overwrite through a symlink must be refused: $err $(c.ext_refused)")
+    check(read(victim, String) == "VICTIM", "#656 the link target changed: $(repr(read(victim, String)))")
+end
+# #656 (owner decision): with unload_timestamp, a taken name goes to
+# NAME.YYYYMMDD-HHMMSS, then NAME.YYYYMMDD-HHMMSS.2; the old file stays. With
+# unload_overwrite too, overwrite wins.
+using Logging, Test
+for with_root in (true, false)
+    r = realpath(mktempdir())
+    t = joinpath(r, "ts656.txt"); write(t, "OLD")
+    for k in 1:2
+        lg = Test.TestLogger()
+        (err, c) = Logging.with_logger(lg) do
+            unload(with_root ? r : nothing, t; stamp=true)
+        end
+        check(err === nothing && c.ext_refused === nothing, "#656 stamp (root=$with_root): $err $(c.ext_refused)")
+        names = filter(x -> startswith(x, "ts656.txt."), readdir(r))
+        check(length(names) == k && all(x -> occursin(r"^ts656\.txt\.\d{8}-\d{6}(\.2)?$", x), names),
+              "#656 stamp names (root=$with_root): $names")
+        check(any(l -> any(x -> occursin(x, string(l.message)), names), lg.logs), "#656 stamp warning names the file")
+        k == 2 && check(any(endswith(".2"), names) || length(unique(first.(names, 25))) == 2, "#656 second stamp: $names")
+    end
+    check(read(t, String) == "OLD", "#656 stamp keeps the old file")
+    (err, c) = unload(with_root ? r : nothing, t; stamp=true, overwrite=true)
+    check(read(t, String) == "PAYLOAD", "#656 overwrite wins over the stamp: $(read(t, String))")
+end
+# #656: by default an unload never replaces an existing file. The statement
+# fails with an error that names the path and the option; the old content
+# stays. A new file is still created.
+for with_root in (true, false)
+    r = realpath(mktempdir())
+    t = joinpath(r, "keep656.txt")
+    write(t, "OLD-ROW\n")
+    (err, c) = unload(with_root ? r : nothing, t)
+    why = something(c.ext_refused, "")
+    check(occursin(t, why) && occursin("unload_overwrite", why),
+          "#656 existing file refused (root=$with_root): $err $(repr(c.ext_refused))")
+    check(read(t, String) == "OLD-ROW\n", "#656 old content kept (root=$with_root): $(repr(read(t, String)))")
+    n = joinpath(r, "new656.txt")
+    (err, c) = unload(with_root ? r : nothing, n)
+    check(err === nothing && c.ext_refused === nothing && read(n, String) == "PAYLOAD",
+          "#656 a new file is created (root=$with_root): $err $(c.ext_refused)")
+    # A FIFO is not overwritten by a write, so an existing FIFO stays allowed.
+    if !Sys.iswindows()
+        f = joinpath(r, "fifo656")
+        run(`mkfifo $f`)
+        # #656 review: a FIFO with no reader must not hang. The statement fails
+        # with a clear reason, and the session stays usable (the drain ran).
+        for ow in (false, true)
+            t0 = time()
+            (err, c) = unload(with_root ? r : nothing, f; overwrite=ow)
+            check(time() - t0 < 5 && c.ext_refused !== nothing && occursin("no reader", c.ext_refused),
+                  "#656 FIFO with no reader (root=$with_root, overwrite=$ow): $err $(c.ext_refused)")
+            check(err === nothing, "#656 FIFO with no reader: the stream must drain: $err")
+        end
+        # The reader is a separate process: a FIFO open blocks until both ends exist.
+        rd = open(`timeout 20 cat $f`)
+        sleep(1)   # the open no longer waits for a reader (#656 review): let cat open first
+        (err, c) = unload(with_root ? r : nothing, f)
+        got = read(rd, String)
+        check(err === nothing && c.ext_refused === nothing && got == "PAYLOAD",
+              "#656 an existing FIFO is accepted (root=$with_root): $err $(c.ext_refused) $(repr(got))")
+    end
 end
 let r = realpath(mktempdir())
     (err, c) = unload(r, "rel466.txt")
