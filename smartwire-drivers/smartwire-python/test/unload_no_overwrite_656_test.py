@@ -227,6 +227,39 @@ def test_fifo_swap_and_link_to_fifo_refused():
     print("ok   FIFO swapped for a file: kept; link to a FIFO: refused")
 
 
+def test_fifo_without_reader_refused_and_with_reader_written():
+    # #656 review: a FIFO with no reader must not hang the unload
+    # (O_NONBLOCK gives ENXIO): a clear error, the session stays usable.
+    # A FIFO with a reader still gets the data.
+    import threading
+    for ldd in (False, True):
+        base = os.path.realpath(tempfile.mkdtemp())
+        fifo = os.path.join(base, "p")
+        os.mkfifo(fifo)
+        c = _connection(FakeNps(fifo))
+        c._local_data_dir = ldd and base
+        try:
+            c.cursor().execute(UNLOAD_SQL)
+        except core.Error as exc:
+            assert "no reader" in str(exc), exc
+        else:
+            raise AssertionError("an unload to a FIFO with no reader passed")
+        assert _select(c, 42) == [[42]], "the connection is out of step"
+        got = []
+        t = threading.Thread(target=lambda: got.append(open(fifo, "rb").read()))
+        t.start()
+        import time
+        time.sleep(0.2)  # the reader opens the FIFO first
+        c = _connection(FakeNps(fifo))
+        c._local_data_dir = ldd and base
+        c.cursor().execute(UNLOAD_SQL)
+        t.join(5)
+        assert got == [b"1|a\n2|b\n"], got
+        os.remove(fifo)
+        os.rmdir(base)
+    print("ok   FIFO: no reader refused at once, in step; reader gets data")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

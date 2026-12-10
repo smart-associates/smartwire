@@ -2180,6 +2180,22 @@ def _add_notice(cursor, notice):
 _LOG_NAME_TRIES = 1000
 
 
+def _open_fifo_fd(target):
+    """#656 review: open an existing FIFO for write with no create, no
+    truncate, no link follow and O_NONBLOCK. A FIFO with no reader raises
+    an OSError (ENXIO) with a clear text instead of a hang."""
+    try:
+        return os.open(target, os.O_WRONLY | getattr(os, "O_NONBLOCK", 0)
+                       | getattr(os, "O_NOFOLLOW", 0)
+                       | getattr(os, "O_CLOEXEC", 0)
+                       | getattr(os, "O_BINARY", 0))
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            raise OSError(errno.ENXIO, "the FIFO has no reader; start the "
+                          "reader before the unload", target)
+        raise
+
+
 def _open_unique(path, opener):
     """#656 (owner decision): open a server-named log, bad-row or
     statistics file exclusively. When the name exists (a file, a link or a
@@ -5656,7 +5672,8 @@ class Connection():
                 flags |= os.O_EXCL  # #656: FileExistsError for a file that exists
             if fifo:
                 # #656 review: a FIFO is opened, never created or emptied.
-                flags = os.O_WRONLY
+                # O_NONBLOCK: no reader gives ENXIO at once, not a hang.
+                flags = os.O_WRONLY | getattr(os, "O_NONBLOCK", 0)
         else:
             flags = os.O_RDONLY
         flags |= nofollow | getattr(os, "O_CLOEXEC", 0)
@@ -5715,6 +5732,8 @@ class Connection():
             return None
         if write and stat.S_ISREG(st.st_mode) and "a" not in mode:
             os.ftruncate(fd, 0)
+        if fifo:
+            os.set_blocking(fd, True)  # the writes block as before
         return os.fdopen(fd, mode)
 
     def _log_file(self, asked, cursor):
@@ -5787,12 +5806,13 @@ class Connection():
             # #656 review: open the FIFO with no create, no truncate and no
             # link follow, then require a FIFO on the handle. A FIFO that
             # was swapped for a file in the gap is not emptied.
-            fd = os.open(target, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-                         | getattr(os, "O_CLOEXEC", 0)
-                         | getattr(os, "O_BINARY", 0))
+            # O_NONBLOCK: a FIFO with no reader gives ENXIO at once
+            # instead of a hang; the writes then block as before.
+            fd = _open_fifo_fd(target)
             if not stat.S_ISFIFO(os.fstat(fd).st_mode):
                 os.close(fd)
                 raise FileExistsError(errno.EEXIST, "not a FIFO", target)
+            os.set_blocking(fd, True)
             return os.fdopen(fd, mode)
         if not self._local_data_dir or target == os.devnull:
             if exclusive and target != os.devnull:
@@ -5812,8 +5832,14 @@ class Connection():
                     fh.truncate(0)
                 return fh
             return open(target, mode)
-        fh = self._open_contained(target, True, mode, exclusive=exclusive,
-                                  fifo=fifo)
+        try:
+            fh = self._open_contained(target, True, mode,
+                                      exclusive=exclusive, fifo=fifo)
+        except OSError as exc:
+            if fifo and exc.errno == errno.ENXIO:
+                raise OSError(errno.ENXIO, "the FIFO has no reader; start "
+                              "the reader before the unload", target)
+            raise
         return fh if fh is not None else open(os.devnull, mode)
 
     def _checked_ext_path(self, candidate):
