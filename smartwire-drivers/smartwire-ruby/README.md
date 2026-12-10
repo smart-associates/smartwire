@@ -35,6 +35,60 @@ c.query_params('SELECT * FROM customers WHERE name = ?', ["O'Brien"])
 n = c.do('UPDATE customers SET active = false WHERE id = 42')  # row count
 ```
 
+## Large results: stream the rows (#816)
+
+`c.query(sql)` reads the WHOLE result into memory before it returns. For a
+large result, use `c.each_row(sql)`. It reads each row from the socket when
+your block asks for it, so memory stays flat (1,000,000 rows: see the PR).
+
+```ruby
+n = c.each_row('SELECT id, name FROM big', timeout: 60) { |row| out << row }
+c.stream_columns                  # the columns of the row set
+s = c.each_row('SELECT ...')      # no block: a SmartWire::RowStream (Enumerable)
+s.next; s.first(10); s.close
+```
+
+- `timeout:` counts only the time that the driver waits for the server. The
+  time that your block uses does not count. When the time is used, the
+  driver cancels the statement, reads the answer to the end and raises
+  `SmartWire::QueryTimeoutError` (`sqlstate` 57014).
+- Early end (`break`, an exception in the block, `RowStream#close`): the
+  driver never sends a cancel, in or out of a transaction. It reads the rest
+  of the rows and drops them, and never closes the socket in the middle of
+  an answer (NPS 7.2 restarts). The connection stays usable. When the server
+  sends nothing for `drain_seconds` (a `connect` option, default 60 s; the
+  limit restarts at each message), the driver closes the
+  connection. To stop a long statement, use `c.cancel` or `timeout:`.
+- Inside the `each_row` block, every other statement on the connection
+  raises `SmartWire::Error` ("busy") and sends nothing.
+- A `RowStream` that you stop reading (or drop) stays open until the next
+  statement on the connection. That statement first reads the rest of the
+  stream and drops it (no cancel). A later `next` on the stream raises
+  `SmartWire::Error` ("a later statement ... ended this row stream").
+  Call `RowStream#close` when you stop early. Any thread may call it.
+- `c.close` drains an open `RowStream` first, from any thread. A later
+  `next` on it raises `SmartWire::ConnectionLostError` ("the connection was
+  closed before the end of the stream"), never `StopIteration`.
+- When the rest of a stream does not arrive (no data for `drain_seconds`),
+  the early end (`break`, `RowStream#close`) raises
+  `SmartWire::ConnectionLostError`. The driver closed the connection. The
+  server may still run the statement, and it rolls back an open transaction.
+  `SmartWire::Client.drain_seconds` (class setting, default 10) is a
+  different limit: the drain after a cancel.
+- A network fault in the stream raises `SmartWire::ConnectionLostError` and
+  marks the connection closed.
+- A SQL text that gives two row sets raises `SmartWire::Error` at the second
+  one. Use `query_multi`.
+
+## SQLSTATE of a server error (#817)
+
+NPS sends no SQLSTATE. `SmartWire::Error#sqlstate` comes from the first
+active row, in `rule_order`, of `lib/smartwire/error-rules.json` (a copy of
+the table of the sync Python driver) whose `match` text is in the server
+message (any case). No match gives `nil`. `Error#sqlstate_rule` names the
+row. The message stays the server text. Example: "relation does not exist"
+gives `42P01`, "Query was cancelled" gives `57014`.
+
 ## BOOLEAN and VARBINARY with no FROM (#665)
 
 A query with no FROM clause gives the same value as the table path: BOOLEAN

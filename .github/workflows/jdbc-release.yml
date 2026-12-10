@@ -1,0 +1,52 @@
+# Release of the JDBC driver to Maven Central (Issue #222).
+# A tag "jdbc-vX.Y.Z" starts it. The tag version must equal the pom version.
+# The deployment waits in the Central Portal: autoPublish is false in the pom,
+# so the owner checks it and presses Publish. See docs/jdbc-maven-central.md.
+#
+# Repository secrets (the owner creates them; this file does not):
+#   CENTRAL_USERNAME  Central Portal user token, name part
+#   CENTRAL_TOKEN     Central Portal user token, password part
+#   GPG_PRIVATE_KEY   ASCII-armoured private signing key
+#   GPG_PASSPHRASE    passphrase of that key
+name: jdbc-release
+on:
+  push:
+    tags: ["jdbc-v*"]
+permissions:
+  contents: read
+jobs:
+  deploy:
+    name: Deploy smartwire-jdbc to the Central Portal
+    runs-on: ubuntu-latest
+    # An admin sets required reviewers on this environment (see the runbook).
+    environment: maven-central
+    defaults: {run: {working-directory: smartwire-drivers/smartwire-jdbc}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+          # Writes ~/.m2/settings.xml with server id "central" from the env
+          # variables named below. The pom plugin reads that server id.
+          server-id: central
+          server-username: CENTRAL_USERNAME
+          server-password: CENTRAL_TOKEN
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: GPG_PASSPHRASE
+      - name: The tag version must equal the pom version
+        run: |
+          pom=$(mvn -B -q -DforceStdout help:evaluate -Dexpression=project.version)
+          tag="${GITHUB_REF_NAME#jdbc-v}"
+          if [ "$pom" != "$tag" ]; then
+            echo "Tag version $tag differs from pom version $pom" >&2
+            exit 1
+          fi
+      - name: Deploy (sign, then upload; the owner publishes in the Portal)
+        run: mvn -B -Prelease deploy
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_TOKEN: ${{ secrets.CENTRAL_TOKEN }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}

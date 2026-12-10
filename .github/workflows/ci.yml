@@ -125,6 +125,8 @@ jobs:
           python test/reset_mid_query_744_test.py
           python test/tls_option_values_751_test.py
           python test/verify_level_752_test.py
+          python test/sqlstate_817_test.py
+          python test/stream_816_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -518,8 +520,13 @@ jobs:
       - run: ruby smartwire-ruby/test/gssapi_candidates_114_test.rb
       - run: ruby smartwire-ruby/test/extab_error_292_test.rb
       - run: ruby smartwire-ruby/test/keepalive_257_test.rb
+      - run: ruby smartwire-ruby/test/port_range_748_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_298_test.rb
       - run: ruby smartwire-ruby/test/connect_298_test.rb
+      # (#817) a server error carries its SQLSTATE from error-rules.json; drift check
+      - run: ruby smartwire-ruby/test/sqlstate_817_test.rb
+      # (#816) each_row streams; early end drains, never closes mid-answer; timeout counts only the server wait
+      - run: ruby smartwire-ruby/test/stream_816_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
@@ -546,6 +553,7 @@ jobs:
       - run: perl smartwire-perl/test/test_gaps_329_test.pl
       # (#257) TCP keepalive on by default: options read back from the socket
       - run: perl smartwire-perl/test/tcp_keepalive_257_test.pl
+      - run: perl smartwire-perl/test/port_range_749_test.pl
       # (#481) DBI AutoCommit=0 and begin_work open real transactions
       - run: perl smartwire-perl/test/tx_autocommit_481_test.pl
       # (#484) a string parameter goes quoted; bind_param types
@@ -586,6 +594,7 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/commit_sqlstate_286_test.php
       # (#273) a refused connect shows the server reason (framed and bare 'E')
       - run: php -d ffi.enable=1 smartwire-php/test/connect_error_273_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/port_range_747_test.php
       # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
       - run: php -d ffi.enable=1 smartwire-php/test/tls_cert_level_752_test.php
 

@@ -99,8 +99,13 @@ def main():
         corpus = json.load(f)
     out = {"driver": "python", "version": getattr(smartwire, "__version__", None), "cases": {}}
     try:
+        # text_values=True: a BC DATE or TIMESTAMP raises DataError in typed
+        # mode, because Python cannot hold a BC date. In text mode the server
+        # text "0044-03-15 BC" comes back as is, and the corpus expects it.
+        # Typed date conversion is therefore not covered by this runner (#693).
         conn = smartwire.connect(user=tgt["user"], password=tgt["password"], host=tgt["host"],
-                                 port=int(tgt["port"]), database=tgt["database"], timeout=60)
+                                 port=int(tgt["port"]), database=tgt["database"], timeout=60,
+                                 text_values=True)
         conn.autocommit = True
     except Exception as e:
         out["connect_error"] = err(e)["error"]

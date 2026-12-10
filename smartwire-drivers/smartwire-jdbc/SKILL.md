@@ -2,7 +2,7 @@
 name: smartwire-jdbc
 description: Smart Associates open-source pure-Java JDBC driver for IBM® Netezza® (NPS) — no ODBC, no manual nzjdbc.jar. Use when building/continuing the JDBC driver or connecting a JVM tool (DBeaver, Trino, Spark, Spring Boot) to Netezza. Driver #1 of the native-drivers program; implements the wire protocol in ../smartwire-drivers-program/PROTOCOL.md, announcing as ODBC (the universal client type).
 ---
-# SmartWire JDBC Driver (Smart Associates) — `biz.smartassociates:smartwire-jdbc`
+# SmartWire JDBC Driver (Smart Associates) — `biz.smart-associates:smartwire-jdbc`
 
 Driver #1 of the native-drivers program. Pure-Java Type 4 JDBC driver, no
 JNI, no OS-level ODBC: drop the jar on the classpath and
@@ -23,7 +23,7 @@ because today they force a manual `nzjdbc.jar` download from IBM.
   copied from either. ("Ported
   byte-for-byte" previously appeared here and was misread as code reuse.)
 - **URL:** `jdbc:smartwire://host[:port]/database[?user=&password=&securityLevel=0]`.
-- **Group/artifact:** `biz.smartassociates:smartwire-jdbc` (Maven Central target).
+- **Group/artifact:** `biz.smart-associates:smartwire-jdbc` (Maven Central target).
 
 ## Build increments (honest status)
 - **Increment 0 — DONE & tested (this commit):**
