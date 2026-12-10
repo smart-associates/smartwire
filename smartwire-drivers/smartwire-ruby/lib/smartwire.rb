@@ -2719,7 +2719,13 @@ module SmartWire
         end
         raise ext_exists_refusal(path) unless st&.pipe?
 
-        return File.open(path, File::WRONLY | nofollow)
+        # The name can change after the lstat: the OPENED file must be a FIFO.
+        fifo = File.open(path, File::WRONLY | nofollow)
+        unless fifo.stat.pipe?
+          fifo.close
+          raise ext_exists_refusal(path)
+        end
+        return fifo
       end
       st = f.stat
       return f if st.pipe?
@@ -2776,7 +2782,13 @@ module SmartWire
           raise ext_exists_refusal(path) unless st&.pipe?
 
           flags = File::WRONLY # a FIFO that exists: open it, the checks below still run
-          ext_walk_open(path, flags | nofollow)
+          w = ext_walk_open(path, flags | nofollow)
+          # The name can change after the lstat: the OPENED file must be a FIFO.
+          if w && !w.stat.pipe?
+            w.close
+            raise ext_exists_refusal(path)
+          end
+          w
         end
         # (#122) No walk (no /proc/self/fd, as on macOS): a write below a
         # subdirectory would be a name-based O_CREAT that follows a swapped
@@ -2797,7 +2809,12 @@ module SmartWire
           end
           raise ext_exists_refusal(path) unless st&.pipe?
 
-          File.open(path, File::WRONLY | nofollow, 0o666)
+          fifo = File.open(path, File::WRONLY | nofollow, 0o666)
+          unless fifo.stat.pipe?
+            fifo.close
+            raise ext_exists_refusal(path)
+          end
+          fifo
         end
       rescue Errno::ELOOP, Errno::ENOTDIR
         raise ExtPathRefused, "external-table path refused: #{path.inspect} is a symbolic link " \
