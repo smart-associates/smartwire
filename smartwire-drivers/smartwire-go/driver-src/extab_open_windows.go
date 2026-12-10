@@ -81,3 +81,8 @@ func fdRealPath(f *os.File) (string, bool) {
 	}
 	return p, true
 }
+
+// oNonblock: Windows has no FIFO files, so there is nothing to do (#656).
+const oNonblock = 0
+
+func isNoReaderError(error) bool { return false }

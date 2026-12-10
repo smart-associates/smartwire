@@ -512,8 +512,9 @@ func (cn *conn) unloadInit() error {
 	if unloadTarget == "" {
 		unloadTarget = os.DevNull
 	}
-	// #51: no-follow, link count 1.
-	fh, err := cn.openExtTabSink(unloadTarget)
+	// #51: no-follow, link count 1. #656: never replace an existing file
+	// unless the user set unloadoverwrite=true.
+	fh, err := cn.openExtTabSink(unloadTarget, !cn.unloadOverwrite())
 	if err != nil {
 		elog.Fatalf(chopPath(funName()), err.Error())
 		return err

@@ -78,10 +78,13 @@ async def main():
         os.symlink(os.path.join(outside, "x"), os.path.join(root, "SW513.nzlog"))
         res, _ = await run(answer(outside), root)
         assert res.update_count == 3 and not os.path.exists(os.path.join(outside, "x"))
-        assert any("not written" in n for n in res.notices), res.notices
-        print("ok   log refused inside too: discarded, notice, no error")
+        # #656: the link is never followed; the log gets a fresh name
+        # (two runs: .2 and .3).
+        assert any("SW513.nzlog.3" in n for n in res.notices), res.notices
+        print("ok   log symlink inside root: not followed, fresh name, notice, no error")
         # 3. Log dir inside the root: written there, no notice.
-        os.unlink(os.path.join(root, "SW513.nzlog"))
+        for name in ("SW513.nzlog", "SW513.nzlog.2", "SW513.nzlog.3"):
+            os.unlink(os.path.join(root, name))
         sub = os.path.join(root, "logs")
         os.mkdir(sub)
         res, _ = await run(answer(sub), root)
@@ -90,4 +93,5 @@ async def main():
     print("all ok")
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -50,6 +50,29 @@ sw_close(con)
 | TLS | ❌ honestly refused - base R sockets cannot do TLS; front with stunnel/ssh if you need an encrypted hop |
 | Kerberos authentication | ❌ honestly refused - see "Kerberos" below |
 
+## Unload to an existing file (#656)
+
+An unload (an external table or `REMOTESOURCE` write to a client file)
+creates a new file. When the file exists, the statement fails with the path
+and the option name, and the file keeps its content. Call
+`sw_connect(..., unload_overwrite = TRUE)` to replace an existing file. An
+existing FIFO is always accepted.
+With `unload_timestamp = TRUE`, an unload to a taken name writes to `NAME.YYYYMMDD-HHMMSS`
+(local time), then `.2`, `.3`, ..., and a warning names that file.
+`unload_overwrite = TRUE` wins when both options are set.
+
+Known limits: base R has no O_NOFOLLOW open and cannot fstat an open
+connection. The driver checks the name (link, size, mtime, mode) before and
+after the open. A symbolic link swapped in for the open and swapped back
+before the second check is NOT detected: then the data goes to the link
+target. Use a driver with O_NOFOLLOW (Julia, C, Python, Go) or
+`local_data_dir` in a directory that other users cannot write when that
+matters. A FIFO opens only when a reader is attached; when the reader leaves
+during the open, the first write fails with an error. A log or bad file that the server names is
+never replaced, never appended to and never follows a symbolic link. When
+the name exists, the driver writes the log to the first free name of
+`NAME.2`, `NAME.3`, ..., and a warning names that file. The load succeeds.
+
 ## Transactions, empty SQL and multi-statement text
 
 NPS sends no transaction status, so the driver keeps it from the command

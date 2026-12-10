@@ -96,6 +96,9 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.LargeCount598Test
   biz.smartassociates.smartwire.jdbc.LocaleRoot633Test
   biz.smartassociates.smartwire.jdbc.proto.Unload466Test
+  biz.smartassociates.smartwire.jdbc.proto.Unload656Test
+  biz.smartassociates.smartwire.jdbc.proto.UnloadTimestamp656Test
+  biz.smartassociates.smartwire.jdbc.LogExclusive656Test
   biz.smartassociates.smartwire.jdbc.NoFrom674Test
   biz.smartassociates.smartwire.jdbc.TimeBind685Test
   biz.smartassociates.smartwire.jdbc.proto.ConnectErrors686Test
@@ -117,8 +120,11 @@ LIVE_TESTS=(
   # #816: streamed result sets, early close, a second statement while a set is open.
   # The 1,000,000-row check is by hand on NPS 11.2 only: java -Xmx64m ... Stream816E2E big
   "biz.smartassociates.smartwire.jdbc.Stream816E2E:SMARTWIRE_TEST_HOSTS"
+  "biz.smartassociates.smartwire.jdbc.Conn828E2E:SMARTWIRE_TEST_HOSTS"
   "PrepE2E:SMARTWIRE_TEST_HOSTS"
   "ExtTabE2E:SMARTWIRE_TEST_HOSTS"
+  # #656: an unload refuses an existing file unless unloadOverwrite=true. Also needs SMARTWIRE_TEST_DB (a scratch database).
+  "biz.smartassociates.smartwire.jdbc.Unload656E2E:SMARTWIRE_TEST_HOSTS"
   "LiveConnectTest:SMARTWIRE_TEST_HOSTS"
   "TlsTest:SMARTWIRE_TEST_HOSTS"
   # Proves sslVerify actually verifies, which TlsTest does not: it only shows
@@ -130,7 +136,7 @@ LIVE_TESTS=(
   # #102: session settings applied, SHOWn back, the timeout default (the cancel itself: CancelDrainE2E).
   # #765: it logs in with the Kerberos ticket, not SMARTWIRE_TEST_USER/_PASSWORD. Set all of
   # SMARTWIRE_LIVE_HOSTS (host names that match the appliance keytabs), SMARTWIRE_LIVE_USER
-  # (the Kerberos user), SMARTWIRE_LIVE_DATABASE=SWTEST and SMARTWIRE_LIVE_EXTRA=kerberos=true,
+  # (the Kerberos user), SMARTWIRE_LIVE_DATABASE=<database> and SMARTWIRE_LIVE_EXTRA=kerberos=true,
   # with KRB5CCNAME on a valid ticket. With the hosts set and no user it FAILS on purpose.
   "biz.smartassociates.smartwire.jdbc.SessionSettingsE2E:SMARTWIRE_LIVE_HOSTS"
   # #149 #150 #151 #141 #138: empty SQL, multiple results, warnings, no user, batches.

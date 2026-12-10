@@ -1,4 +1,4 @@
-# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.62`)
+# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.66`)
 
 A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
 open-source Python DB-API driver for IBM Netezza (NPS), carrying many fixes
@@ -196,7 +196,7 @@ wire-level design (ported from, and verified consistent with, the
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.62-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.66-py3-none-any.whl
 ```
 
 The `port` argument of `connect()` defaults to 5480, the NPS port. A SQLAlchemy
@@ -226,8 +226,31 @@ cur.execute("""CREATE EXTERNAL TABLE '/data/out.dat'
 
 A relative file name resolves against `local_data_dir` when you set that
 option, not against the working directory. `local_data_dir=<dir>` confines
-every client file of a load or unload to that directory. An unload to an
-existing file replaces the file.
+every client file of a load or unload to that directory.
+
+An unload never replaces a file that exists (#656). The server names the
+client file, so without `local_data_dir` it can name any file of your user.
+The driver creates the file with `O_CREAT|O_EXCL`. When the file or a link
+of that name exists, the file stays as it was and `execute()` raises
+`ClientFileError` with the path. Remove the file first, or connect with
+`unload_overwrite=True` to replace it. Or connect with
+`unload_timestamp=True`: the driver then writes the data to
+`NAME.YYYYMMDD-HHMMSS` (local time), or `NAME.YYYYMMDD-HHMMSS.2` and so on
+when that name is taken too, and the WARNING and the cursor notice name the
+new file. `unload_overwrite=True` wins over `unload_timestamp=True`. A FIFO
+is always written.
+
+A load log, bad-row or statistics file (`.nzlog`, `.nzbad`, `.nzstats`)
+never replaces or extends a file that exists. The driver writes the new
+file to a fresh name (`T.nzlog.2`, `T.nzlog.3`, ...), and the WARNING and
+the cursor notice name it.
+
+The driver opens these files without following a symbolic link at the
+final name (`O_NOFOLLOW`). A FIFO is opened without create or truncate,
+and the driver writes only when the opened handle is a FIFO. On Windows,
+`O_NOFOLLOW` does not exist: the link check of the open does not apply
+there. Set `local_data_dir` on Windows to keep the server-named files in
+one directory.
 
 Write it once, in one dialect. The driver rewrites the `REMOTESOURCE` value
 to `odbc`, which every appliance generation accepts from this driver.
@@ -312,13 +335,36 @@ These changes alter what your code receives. Read them before you upgrade.
   value, only types and lengths.
 - **Streaming (#408).** `execute()` returns after the first batch of rows. See
   "Large results stream".
+- **executemany() is one transaction under autocommit (#835).** A batch of
+  two or more INSERT, UPDATE or DELETE sets runs in one transaction with one
+  COMMIT. 1000 rows on NPS 11.2 take 13 s, not 53 s. A failure at set k rolls
+  back ALL sets: none is committed, `rowcount` is 0, and the error text says
+  so. Before, sets 1 to k-1 stayed committed. A batch in an open transaction
+  (`autocommit=False`) is not changed. SQL text with its own COMMIT or
+  ROLLBACK, DDL and `WITH ... INSERT` also keep one commit for each set. When
+  the ROLLBACK after a failure is not confirmed, the driver closes the
+  connection, and the server rolls back the transaction.
+- **executemany() of a large INSERT batch is a bulk load (#842).** Under
+  autocommit, a plain `INSERT INTO t VALUES (?, ...)` (or with a column
+  list that names every column of the table in order) with 20 or more
+  positional sets loads through an external table: the driver writes the
+  sets to a temporary file (a private directory, inside `local_data_dir`
+  when it is set) and sends one statement. NPS 11.2: 1000 rows in 0.7 s
+  instead of 12 s, 10000 rows in 0.6 s instead of 146 s. NPS 7.2: 100 rows
+  in 0.6 s instead of 4.8 s. All sets are one transaction. A bad row rolls
+  back every set; the `DataError` names each failed set with its column
+  and the server reason (`executemany_failed_sets`). A set with bytes,
+  non-ASCII text, a NUL, NaN or infinity, or an aware datetime or time,
+  keeps the per-set path, as do a dict set and a statement of other shapes.
+  `connect(executemany_bulk_rows=N)` sets the threshold; 0 turns the bulk
+  path off. The driver deletes the temporary file after the load.
 
 ## Licence and attribution
 
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire_python-1.17.6+smart.62.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire_python-1.17.6+smart.66.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
 `setup.py`). Four files are new: `kerberos.py`, `session.py`,

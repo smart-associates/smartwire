@@ -31,7 +31,7 @@ URL form: `jdbc:smartwire://host[:port]/database[?user=&password=&securityLevel=
 
 URL rules (#597):
 
-- Write an IPv6 address in brackets: `jdbc:smartwire://[::1]:5480/SWTEST`.
+- Write an IPv6 address in brackets: `jdbc:smartwire://[::1]:5480/<database>`.
 - The driver decodes `%xx` escapes (UTF-8) in the database and in the query keys and values. Write `%26` for `&`, `%3D` for `=`, `%23` for `#` and `%25` for `%`. A `+` stays a `+`.
 - The URL must name the database, or the `database` property must give it. One host only: the driver refuses a multi-host URL.
 
@@ -281,7 +281,16 @@ fake server: 1,000,000 one-column rows read in a 64 MB heap (`-Xmx64m`).
 - Only one row set of an SQL text streams. In a text with several
   statements, the driver reads each result after the streamed set whole.
 - `Connection.close()` reads the rest of an open set before it closes the
-  socket.
+  socket. It sends no cancel.
+- Each close drain (`ResultSet.close`, `Statement.close`,
+  `Connection.close`) has a no-data limit: the connection property
+  `drainTimeout`, in seconds, default 60. You can also set it in the URL
+  (`?drainTimeout=120`). The limit restarts at each read, so a slow answer
+  that keeps coming is read to its end. When the server sends no data for
+  the full limit, the driver closes the socket. `Connection.close()` then
+  throws SQLSTATE 08006. `ResultSet.close` and `Statement.close` log a
+  warning, and the connection is closed. The server can still run the
+  statement, and it rolls back an open transaction.
 - The return row of a `CallableStatement` does not stream.
 - `Statement.setQueryTimeout` applies to the execute and to EACH later
   batch read on its own. One read can wait up to the timeout. The total
@@ -306,6 +315,26 @@ NPS TIMESTAMP keeps microseconds. `setTimestamp` rounds a longer fraction to
 microseconds, half to even, the same rule as the server's own cast (measured on
 NPS 7.2 and 11.2): `.123456789` is stored as `.123457`, and `.1234565` as
 `.123456`. A fraction such as `.9999995` carries into the next second.
+
+## External-table files: no overwrite (#656)
+
+The server sends the names of the local files that the driver writes. The
+driver never replaces or follows an existing file:
+
+- An unload to an existing file fails with an error that names the file. The
+  file stays unchanged. Set the connection property `unloadOverwrite=true` to
+  replace the file. Or set `unloadTimestamp=true`: the driver then writes the
+  rows to a new file `NAME.YYYYMMDD-HHMMSS` (local time), or `.2`, `.3` when
+  that name is taken too, and a `SQLWarning` names the new file. When both
+  options are `true`, `unloadOverwrite` wins.
+- The driver never follows a symbolic link, also with `unloadOverwrite=true`.
+  An unload to an existing FIFO is accepted: the driver writes to the FIFO and
+  does not create or truncate a file.
+  The reader must be attached: after 5 seconds with no reader, the unload
+  fails with an error that names the FIFO, and the session stays usable.
+- When a `.nzlog`, `.nzbad` or `.nzstats` name exists (a FIFO too), the driver writes the
+  log to the first free name `NAME.2`, `NAME.3`, up to `NAME.1000`. A
+  `SQLWarning` names the new file. The load does not fail.
 
 ## Batch fast path (opt-in, `batchExternalTable=true`)
 
@@ -393,6 +422,7 @@ A bad value fails the connect with SQLSTATE HY024 before any socket opens.
 | Property | Meaning |
 |---|---|
 | `loginTimeout` (alias `connectTimeout`) | seconds for the TCP connect and each read of the login; `0` (default) is no limit; it never applies to a query |
+| `drainTimeout` | seconds with no data from the server while a close reads the rest of an open result set; default `60`; the limit restarts at each read; after it the driver closes the socket (08006) (#828) |
 | `socketTimeout` | alias of `session.query_timeout`: the driver cancels the statement and drains the answer; the socket stays open. It is never a socket read timeout, because a socket close mid-query restarts NPS 7.2 (#188) |
 | `ApplicationName` | alias of `session.client_application_name` |
 

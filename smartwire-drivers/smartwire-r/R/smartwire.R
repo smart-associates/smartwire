@@ -78,6 +78,7 @@
 sw_connect <- function(host, database, user, password,
                        port = 5480L, security_level = 0L,
                        local_data_dir = NULL, query_timeout = NULL,
+                       unload_overwrite = FALSE, unload_timestamp = FALSE,
                        drain_seconds = NULL) {
   if (!is.null(drain_seconds) &&
       (!is.numeric(drain_seconds) || length(drain_seconds) != 1L ||
@@ -109,6 +110,12 @@ sw_connect <- function(host, database, user, password,
   con$s <- s; con$host <- host; con$addr <- addr; con$database <- database; con$user <- user
   con$update_count <- -1L
   con$local_data_dir <- local_data_dir     # GH #5; NULL = unrestricted
+  # (#656, owner decision) An unload never replaces an existing file unless the
+  # caller sets this: the server names the file. Only an explicit TRUE counts.
+  con$unload_overwrite <- isTRUE(unload_overwrite)
+  # (#656, owner decision) A taken unload name goes to NAME.YYYYMMDD-HHMMSS
+  # instead of a refusal. Off by default; unload_overwrite wins.
+  con$unload_timestamp <- isTRUE(unload_timestamp)
   con$ext_refused <- NULL
   con$closed <- FALSE                      # (#29) set when the server ends the session
   # (#237) Transaction state, kept from the command tags: NPS sends no
@@ -2103,13 +2110,149 @@ sw_query_params <- function(con, sql, params) {
 
 # Unload and log open: a refusal goes to the null device, as a containment
 # refusal does; the statement fails at ReadyForQuery.
-.open_ext_write <- function(con, target) {
+.open_ext_write <- function(con, target, excl = FALSE) {
   if (is.null(target)) return(file(nullfile(), "ab"))
-  tryCatch(.ext_truncate(.open_ext_file(con, target, "ab"), target), error = function(e) {
+  tryCatch(if (excl) .ext_open_new(con, target)
+           else .ext_open_replace(con, target), error = function(e) {
     if (!grepl("^external-table path refused", conditionMessage(e))) stop(e)
     .ext_refuse(con, conditionMessage(e))
     file(nullfile(), "ab")
   })
+}
+
+# (#656) Open a NEW file. Mode "wxb" gives fopen "x", which is O_CREAT|O_EXCL
+# (R sees a binary connection only when "b" is the last letter), so the open
+# itself fails when the name exists (a file or a symlink, which it never
+# follows), and no check-then-open race can replace a file. An existing FIFO
+# stays allowed: a write to a FIFO destroys no stored data. It opens in append
+# mode, so nothing is ever truncated.
+.ext_open_new <- function(con, path) {
+  fh <- tryCatch(suppressWarnings(.open_ext_file(con, path, "wxb")), error = function(e) e)
+  if (!inherits(fh, "error")) return(fh)
+  if (grepl("^external-table path refused", conditionMessage(fh))) stop(fh)
+  lnk <- suppressWarnings(Sys.readlink(path))
+  is_link <- !is.na(lnk) && nzchar(lnk)
+  if (!is_link && !file.exists(path)) stop(fh)       # not EEXIST: report the real error
+  if (!is_link && .ext_is_fifo(path)) return(.ext_open_fifo(con, path))
+  # A classed condition: the log writer (#656) tries the next free name on it.
+  stop(structure(class = c("smartwire_ext_exists", "error", "condition"), list(
+    message = paste0("external-table path refused: the file '", path, "' exists, and the ",
+      "driver does not replace an existing file. Remove the file, or, for an unload, ",
+      "connect with unload_overwrite = TRUE to replace it"), call = NULL)))
+}
+
+# (#656, owner decision) A log, bad or stats file never replaces a file, never
+# appends to one and is never discarded because the name exists. It opens
+# exclusive (no symlink follow); when the name exists, it takes the first free
+# name of NAME.2, NAME.3, ... Returns list(fh, used); used is NULL on a refusal.
+.ext_log_max_tries <- 1000L
+.open_ext_log <- function(con, target) {
+  if (is.null(target)) return(list(fh = file(nullfile(), "ab"), used = NULL))
+  for (k in seq_len(.ext_log_max_tries)) {
+    cand <- if (k == 1L) target else paste0(target, ".", k)
+    # A name that exists (a symlink too) moves on before the open, so the
+    # local_data_dir symlink refusal never drops the log. The exclusive open
+    # still guards a name that appears after this check.
+    lnk <- suppressWarnings(Sys.readlink(cand))
+    if (file.exists(cand) || (!is.na(lnk) && nzchar(lnk))) next
+    fh <- tryCatch(.ext_open_new(con, cand), smartwire_ext_exists = function(e) NULL)
+    if (!is.null(fh)) return(list(fh = fh, used = cand))
+  }
+  stop("external-table path refused: no free name for '", target, "' after ",
+       .ext_log_max_tries, " tries", call. = FALSE)
+}
+
+# (#656, coordinator rule) unload_overwrite replaces only a regular file and
+# never follows a symlink. Base R has no O_NOFOLLOW, so Sys.readlink() before
+# the open refuses a link, and after the open the name must still be no link
+# and show the same size, mtime and mode. Only then is a regular file
+# truncated; a FIFO is written as is. A link that appears between the checks
+# is refused before any byte is written.
+.ext_open_replace <- function(con, path) {
+  refuse <- function(why) stop("external-table path refused: '", path, "' ", why, call. = FALSE)
+  is_link <- function() { l <- suppressWarnings(Sys.readlink(path)); !is.na(l) && nzchar(l) }
+  if (is_link()) refuse("is a symbolic link, and the driver never follows a link for a write")
+  pre <- .ext_info(path)
+  fifo <- !is.null(pre) && .ext_is_fifo(path)
+  if (!is.null(pre) && !fifo && !.ext_is_regular(path))
+    refuse("is not a regular file or a FIFO; the driver replaces only a regular file")
+  fh <- if (fifo) .ext_open_fifo(con, path) else .open_ext_file(con, path, "ab")
+  ok <- FALSE
+  on.exit(if (!ok) try(close(fh), silent = TRUE), add = TRUE)
+  post <- .ext_info(path)
+  if (is_link() || is.null(post) ||
+      (!is.null(pre) && !isTRUE(all.equal(pre, post, check.attributes = FALSE))))
+    refuse("changed between the check and the open (symbolic link or swapped file)")
+  if (!fifo) fh <- .ext_truncate(fh, path)
+  ok <- TRUE
+  fh
+}
+
+# (#656 review) A write open of a FIFO blocks until a reader opens the other
+# end. A non-blocking fifo() probe opens first: with no reader it fails at
+# once, and the driver refuses the FIFO with a clear reason (the statement
+# fails at 'Z', the session stays usable). With a reader, the probe holds a
+# write end open while the normal open runs, so that open cannot block and
+# the reader sees no early end of file. The probe closes after the open.
+# A test sets .sw_test_hook to act between two steps of an open. NULL in
+# normal use.
+.sw_test_hook <- NULL
+.ext_open_fifo <- function(con, path) {
+  # fifo() creates a FIFO when the name is missing: check again just before.
+  if (!.ext_is_fifo(path))
+    stop("external-table path refused: '", path, "' is no longer a FIFO", call. = FALSE)
+  probe <- tryCatch(fifo(path, "wb", blocking = FALSE),
+                    warning = function(w) NULL, error = function(e) NULL)
+  if (is.null(probe))
+    stop("external-table path refused: '", path, "' is a FIFO with no reader; ",
+         "start the reader before the statement", call. = FALSE)
+  on.exit(try(close(probe), silent = TRUE), add = TRUE)
+  if (is.function(.sw_test_hook)) .sw_test_hook("after_probe", path)
+  # (#656 re-review) The reader can leave between the probe and the open, and
+  # then the blocking "ab" open would wait for ever. A read end of our own,
+  # opened non-blocking (that never waits), keeps the open from blocking. It
+  # closes before any byte is written, so it reads none of the data. With no
+  # reader left, the first write fails with an error, never a hang.
+  own <- tryCatch(fifo(path, "rb", blocking = FALSE), warning = function(w) NULL,
+                  error = function(e) NULL)
+  if (is.null(own))
+    stop("external-table path refused: '", path, "' could not be opened as a FIFO",
+         call. = FALSE)
+  on.exit(try(close(own), silent = TRUE), add = TRUE)
+  suppressWarnings(.open_ext_file(con, path, "ab"))
+}
+
+# (#656, owner decision) unload_timestamp: when the unload name is taken,
+# write to NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, ... Each name opens
+# exclusive with no symlink follow, and a warning names the file. An existing
+# FIFO at NAME is still written as is. A refusal goes to the null device.
+.ext_open_stamped <- function(con, target) {
+  if (is.null(target)) return(file(nullfile(), "ab"))
+  tryCatch({
+    fh <- tryCatch(.ext_open_new(con, target), smartwire_ext_exists = function(e) NULL)
+    if (is.null(fh)) {
+      lo <- .open_ext_log(con, paste0(target, ".", format(Sys.time(), "%Y%m%d-%H%M%S")))
+      .sw_warn("the unload file '", target, "' exists; the data was written to '", lo$used, "'")
+      fh <- lo$fh
+    }
+    fh
+  }, error = function(e) {
+    if (!grepl("^external-table path refused", conditionMessage(e))) stop(e)
+    .ext_refuse(con, conditionMessage(e))
+    file(nullfile(), "ab")
+  })
+}
+
+.ext_is_regular <- function(path) {
+  if (.Platform$OS.type != "unix") return(isFALSE(file.info(path)$isdir))
+  identical(suppressWarnings(system2("test", c("-f", shQuote(path)))), 0L)
+}
+
+# Base R file.info() shows no file type, so ask test(1). Windows has no FIFO
+# that file() can name, so the answer there is FALSE.
+.ext_is_fifo <- function(path) {
+  .Platform$OS.type == "unix" &&
+    identical(suppressWarnings(system2("test", c("-p", shQuote(path)))), 0L)
 }
 
 # (#466, owner decision) An unload replaces the file: append made a repeated
@@ -2135,7 +2278,11 @@ sw_query_params <- function(con, sql, params) {
   # bytes to the null device so nothing lands outside the allowlist and no temp
   # litter is left. The statement fails at 'Z'.
   target <- .checked_ext_path(con, path)
-  fh <- .open_ext_write(con, target)
+  # (#656) Exclusive unless unload_overwrite: an existing file is refused, the
+  # data goes to the null device (no partial file) and the statement fails at 'Z'.
+  fh <- if (!isTRUE(con$unload_overwrite) && isTRUE(con$unload_timestamp))
+    .ext_open_stamped(con, target)
+  else .open_ext_write(con, target, excl = !isTRUE(con$unload_overwrite))
   writeBin(as.raw(c(0, 0, 0, 0)), con$s); flush(con$s)
   fh
 }
@@ -2255,7 +2402,20 @@ sw_query_params <- function(con, sql, params) {
   if (!is.null(con$local_data_dir)) log_path <- file.path(con$local_data_dir, basename(log_path))
   prev_refused <- con$ext_refused
   log_to <- .checked_ext_path(con, log_path)
-  fh <- tryCatch(.open_ext_write(con, log_to), error = function(e) {
+  # (#656, owner decision) The server names the log file too: it opens
+  # exclusive, so it never replaces a file, never appends and never follows a
+  # symlink. When the name exists, the log goes to a fresh name, and the
+  # warning names it. The load still succeeds.
+  fh <- tryCatch({
+    lo <- tryCatch(.open_ext_log(con, log_to), error = function(e) {
+      if (!grepl("^external-table path refused", conditionMessage(e))) stop(e)
+      .ext_refuse(con, conditionMessage(e))
+      list(fh = file(nullfile(), "ab"), used = NULL)
+    })
+    if (!is.null(lo$used) && !identical(lo$used, log_to))
+      .sw_warn("the server's log file '", log_to, "' exists; the log was written to '", lo$used, "'")
+    lo$fh
+  }, error = function(e) {
     # An open that fails (a directory with that name, no rights): the log
     # stream is in flight, so drain it into the null device below.
     con$ext_refused <- prev_refused

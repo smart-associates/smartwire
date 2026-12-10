@@ -78,14 +78,23 @@ def test_unload_open_error_is_client_file_error():
 
 
 def test_unload_write_error_is_client_file_error():
-    c = unload195._connection(unload195.FakeNps("/dev/full"))
+    from unittest import mock
+    base = tempfile.mkdtemp(prefix="py676_")
+    target = os.path.join(base, "full.dat")
+    c = unload195._connection(unload195.FakeNps(target))
+    c._unload_overwrite = True
+    # #656: the driver refuses a device such as /dev/full, so the full
+    # disk is simulated: the opened handle is /dev/full.
+    full = lambda path: os.open("/dev/full", os.O_WRONLY)  # noqa: E731
     try:
-        c.cursor().execute(unload195.UNLOAD_SQL)
+        with mock.patch.object(core, "_open_overwrite_fd", full):
+            c.cursor().execute(unload195.UNLOAD_SQL)
     except core.Error as exc:
         _file_error(exc, "58030")
         assert "No space" in str(exc), exc
     else:
         raise AssertionError("no error")
+    os.rmdir(base)
     print("ok   an unload to a full disk: ClientFileError 58030")
 
 

@@ -41,7 +41,10 @@ Dir.mktmpdir('sw519_') do |dir|
     $stderr = old
   end
   check.(refused.nil? && eof, "unwritable log is skipped, not a load failure (#{refused.inspect})")
-  check.(err.include?('WARNING') && err.include?('not written'), "a warning names the skipped log (#{err.inspect})")
+  # #656: the symlink name exists, so the log goes to a fresh name, never through the link.
+  check.(err.include?('WARNING') && err.include?('SW519_S.SWTEST.nzbad.2') &&
+         File.read(File.join(dir, 'SW519_S.SWTEST.nzbad.2')) == "bad\n",
+         "a warning names the fresh log name (#{err.inspect})")
 end
 
 # 3. A refusal recorded before the log (a refused data file) stays.

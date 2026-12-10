@@ -31,6 +31,7 @@ def test_relative_unload_inside_root_and_overwrite():
             f.write(b"old rows that must go\n" * 5)
         for _ in range(2):
             conn, _, _ = _conn(_u_frame("rel.txt", b"1|a\n") + READY, root)
+            conn._unload_overwrite = True  # #656: replace only on request
             exc = _run(conn)
             assert exc is None, exc
         with open(target, "rb") as f:

@@ -43,13 +43,17 @@ function session(dir, script, body)
     (err, got, c)
 end
 
-function unload(dir, path)
+# #656: these cases set unload_overwrite, so the link and containment guards
+# still fire on an existing name. Without it, the #656 refusal of an existing
+# file comes first (unload_datestyle_466_test covers that refusal).
+function unload(dir, path; overwrite=true)
     pl = Vector{UInt8}(path)
     (err, _, c) = session(dir, conn -> begin
             write(conn, zeros(UInt8, 26), pk(length(pl) + 1), pl, 0x00)
             read(conn, 4)
             write(conn, zeros(UInt8, 4), pk(1), pk(7), Vector{UInt8}("PAYLOAD"), pk(3))
         end, c -> begin
+            c.unload_overwrite = overwrite
             io = SmartWire.ext_unload_init(c)
             SmartWire.ext_unload_data(c, io)
         end)
@@ -97,6 +101,7 @@ if !Sys.iswindows()
     # the reader is a separate process: opening a FIFO for write blocks until it exists
     out = joinpath(base, "fifo.got")
     p = run(pipeline(`cat $fifo`, stdout=out), wait=false)
+    sleep(1)   # #656: the open fails at once without a reader, so let cat open first
     (err, c) = unload(root, fifo)
     wait(p)
     check(err === nothing && c.ext_refused === nothing && slurp(out) == "PAYLOAD",

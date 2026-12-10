@@ -81,13 +81,18 @@ def test_write_error_cancels_and_drains():
 
 def test_log_file_open_error_says_committed():
     d = tempfile.mkdtemp(prefix="sw345_")
-    os.mkdir(os.path.join(d, "T.nzlog"))      # a directory: open fails
+    # #656: an existing name gets a fresh name, so the open error comes
+    # from a log directory that is a regular file (ENOTDIR).
+    os.mkdir(os.path.join(d, "T.nzlog"))
+    notdir = os.path.join(d, "T.nzlog", "f")
+    open(notdir, "w").close()
     body = i32(5) + b"hello" + i32(0)
     conn, stream = conn_for(body + b"TAIL")
-    ok = core.Connection.getFileFromBE(conn, d, "T", 1)
+    ok = core.Connection.getFileFromBE(conn, notdir, "T", 1)
     assert ok is False
     assert "committed" in (conn._extab_refused or ""), conn._extab_refused
     assert stream.read() == b"TAIL", "stream not read to the end"
+    os.remove(notdir)
     os.rmdir(os.path.join(d, "T.nzlog"))
     os.rmdir(d)
     print("ok   log file open error: no raw raise, text says committed")
