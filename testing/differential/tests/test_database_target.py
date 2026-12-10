@@ -59,17 +59,17 @@ def test_fallback_is_named_in_the_note(monkeypatch):
             pass
 
     monkeypatch.setattr(C, "connect", lambda system, database: Conn())
-    system = {"name": "s", "database": "SWTEST", "test_database": "SMARTWIRE_DEV"}
+    system = {"name": "s", "database": "LABDB", "test_database": "SMARTWIRE_DEV"}
     db, note = C.resolve_database(system, {})
-    assert db == "SWTEST"
-    assert "SMARTWIRE_DEV missing" in note and "using SWTEST" in note
+    assert db == "LABDB"
+    assert "SMARTWIRE_DEV missing" in note and "using LABDB" in note
 
 
 def test_report_names_the_database_it_used():
     corpus = {"cases": []}
-    rep = compare.compare(corpus, [{"driver": "d", "system": "s", "database": "SWTEST", "cases": {}}])
-    assert rep[0]["database"] == "SWTEST"
-    assert "SWTEST" in compare.render(rep, 0)
+    rep = compare.compare(corpus, [{"driver": "d", "system": "s", "database": "LABDB", "cases": {}}])
+    assert rep[0]["database"] == "LABDB"
+    assert "LABDB" in compare.render(rep, 0)
 
 
 def test_existing_database_without_tables_is_used(monkeypatch):
@@ -87,7 +87,7 @@ def test_existing_database_without_tables_is_used(monkeypatch):
             pass
 
     monkeypatch.setattr(C, "connect", lambda system, database: Conn())
-    system = {"name": "s", "database": "SWTEST", "test_database": "SMARTWIRE_DEV"}
+    system = {"name": "s", "database": "LABDB", "test_database": "SMARTWIRE_DEV"}
     db, note = C.resolve_database(system, {})
     assert db == "SMARTWIRE_DEV"
     assert note is None
@@ -113,10 +113,10 @@ def test_existing_database_the_login_cannot_open_falls_back_and_says_why(monkeyp
         return Conn()
 
     monkeypatch.setattr(C, "connect", fake_connect)
-    system = {"name": "s", "database": "SWTEST", "test_database": "SMARTWIRE_DEV"}
+    system = {"name": "s", "database": "LABDB", "test_database": "SMARTWIRE_DEV"}
     db, note = C.resolve_database(system, {})
-    assert db == "SWTEST"
-    assert "SMARTWIRE_DEV" in note and "permission denied" in note and "using SWTEST" in note
+    assert db == "LABDB"
+    assert "SMARTWIRE_DEV" in note and "permission denied" in note and "using LABDB" in note
 
 
 def test_load_creates_the_prefixed_tables_in_the_chosen_database():

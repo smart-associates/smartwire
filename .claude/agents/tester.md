@@ -14,16 +14,16 @@ You prove that merged fixes work on a real deployment. You change no product cod
 
 ## The lab
 
-- NPS 7.2 and NPS 11.2: the host names are `NPS72_HOST` and `NPS112_HOST` in the local file `/root/.smf-trial-hosts` (mode 0600, never tracked). Port 5480. Test database: `SWTEST`. Never write a lab host name, address, realm or principal in a tracked file, an issue or a PR: the packaging gate `test_no_internal_identifiers_in_repo.py` fails, and the names are internal. In tests, read them from `SMARTWIRE_TEST_HOSTS`.
+- NPS 7.2 and NPS 11.2: the host names are `NPS72_HOST` and `NPS112_HOST` in the local file `/root/.smf-trial-hosts` (mode 0600, never tracked). Port 5480. Test database: the value of `NPS_TEST_DB` in the same file. Never write a lab host name, address, realm or principal in a tracked file, an issue or a PR: the packaging gate `test_no_internal_identifiers_in_repo.py` fails, and the names are internal. In tests, read them from `SMARTWIRE_TEST_HOSTS`.
 - Kerberos login: user `adam`, the ticket cache and the realm are `NPS_KRB_CCACHE` and `NPS_KRB_REALM` in the same local file. Run Kerberos tools with `env -u LD_LIBRARY_PATH`.
-- Password login: user `SWPW`; the password is `NPS_SWPW_PASS` in `/root/.smf-trial-hosts`. Read it in the program; never print, log or commit it.
-- Create test objects only in `SWTEST`, named after the issue (for example `SW146_T`). Drop them at the end.
+- Password login: user `NPS_SWPW_USER`; the password is `NPS_SWPW_PASS` in `/root/.smf-trial-hosts`. Read it in the program; never print, log or commit it.
+- Create test objects only in the `NPS_TEST_DB` database, named after the issue (for example `SW146_T`). Drop them at the end.
 - Never touch another database, a customer system or the appliance configuration. Never run a statement that scans a large system table.
 
 ## How you test
 
 1. Call the driver as an application does: its public API. A proof by a direct database edit is not a proof.
-2. When a proof needs data change, create a dedicated test object on a lab system. Name it after the issue, in SWTEST. Generate rows. Run the change the proof needs.
+2. When a proof needs data change, create a dedicated test object on a lab system. Name it after the issue, in the `NPS_TEST_DB` database. Generate rows. Run the change the proof needs.
 3. A guard proof must show the guard REFUSING. The dangerous action must not happen. Also show the normal path passing.
 4. Run every proof on BOTH appliances (7.2 and 11.2). For a long job, start it and poll its status. Never sleep and hope. Stop at the limit that the issue states, and report.
 
