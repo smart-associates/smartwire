@@ -2,7 +2,7 @@
 # Live check for #862: an unload that the server refuses (a text value holds
 # the delimiter) leaves no file, and the retry with ESCAPECHAR and the same
 # name writes the rows. Creates only T862_PL and drops it.
-#   SMARTWIRE_TEST_HOSTS=a,b SMARTWIRE_TEST_USER=.. SMARTWIRE_TEST_PASSWORD=.. perl test/unload_cleanup_862_live.pl
+#   SMARTWIRE_TEST_HOSTS=a,b SMARTWIRE_TEST_DB=.. SMARTWIRE_TEST_USER=.. SMARTWIRE_TEST_PASSWORD=.. perl test/unload_cleanup_862_live.pl
 use strict; use warnings;
 use FindBin;
 use lib "$FindBin::Bin/../lib";
@@ -10,7 +10,7 @@ use File::Temp qw(tempdir);
 use Smart::Wire::Client;
 
 my @hosts = split /,/, ($ENV{SMARTWIRE_TEST_HOSTS} // '');
-unless (@hosts) { print "SKIP: set SMARTWIRE_TEST_HOSTS\n"; exit 2 }
+unless (@hosts && $ENV{SMARTWIRE_TEST_DB}) { print "SKIP: set SMARTWIRE_TEST_HOSTS and SMARTWIRE_TEST_DB\n"; exit 2 }
 my $fail = 0;
 my $i = 0;
 for my $host (@hosts) {
@@ -22,7 +22,7 @@ exit $fail;
 sub run {
     my $host = shift;
     my $dir = tempdir(CLEANUP => 1);
-    my $c = Smart::Wire::Client->connect(host => $host, database => $ENV{SMARTWIRE_TEST_DB} // 'SWTEST',
+    my $c = Smart::Wire::Client->connect(host => $host, database => $ENV{SMARTWIRE_TEST_DB},
         user => $ENV{SMARTWIRE_TEST_USER}, password => $ENV{SMARTWIRE_TEST_PASSWORD},
         local_data_dir => $dir);
     eval { $c->do('DROP TABLE T862_PL') };
