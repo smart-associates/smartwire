@@ -75,6 +75,23 @@ for opts <- [[local_data_dir: root], []] do
 end
 IO.puts("ok #466 an unload with unload_overwrite replaces the file")
 
+# ---- #656 review: unload_overwrite never follows a symlink ----------------
+for opts <- [[local_data_dir: root], []] do
+  victim = root <> "/ovictim656.txt"
+  File.write!(victim, "VICTIM")
+  link = root <> "/olink656.txt"
+  File.rm(link)
+  File.ln_s!(victim, link)
+  {res, _} = run.([unload_overwrite: true] ++ opts, "SELECT 1", unload_script.(link))
+  check.(match?({:error, m} when is_binary(m), res) and String.contains?(elem(res, 1), "symbolic link"),
+         "#656 overwrite through a symlink not refused (#{inspect(opts)}): #{inspect(res)}")
+  check.(File.read!(victim) == "VICTIM", "#656 overwrite changed the link target: #{inspect(File.read!(victim))}")
+end
+check.(match?({:error, "unload_overwrite must be" <> _},
+              SmartWire.connect(host: "127.0.0.1", database: "d", user: "u", unload_overwrite: "true")),
+       "#656 a string unload_overwrite was accepted")
+IO.puts("ok #656 unload_overwrite never follows a symlink; a non-boolean is refused")
+
 # ---- #656: by default an existing file is refused and keeps its content ----
 for opts <- [[local_data_dir: root], []] do
   keep = root <> "/keep656.txt"

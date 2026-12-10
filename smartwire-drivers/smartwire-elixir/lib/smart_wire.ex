@@ -225,7 +225,18 @@ defmodule SmartWire do
                   "(or the security level allows cleartext); the connection was closed before authentication."
 
   def connect(opts) do
-    with :ok <- unknown_option_error(opts), do: connect_checked(opts)
+    with :ok <- unknown_option_error(opts),
+         :ok <- unload_overwrite_error(opts),
+         do: connect_checked(opts)
+  end
+
+  # (#656) Only a boolean is accepted. A string such as "true" read as false
+  # in silence, so the caller believed the replace was on.
+  defp unload_overwrite_error(opts) do
+    case Keyword.get(opts, :unload_overwrite, false) do
+      v when is_boolean(v) -> :ok
+      v -> {:error, "unload_overwrite must be true or false, got #{inspect(v)}; nothing was sent"}
+    end
   end
 
   defp connect_checked(opts) do
@@ -3154,7 +3165,8 @@ defmodule SmartWire do
     # A name that exists (a symlink too) moves on to the next name before the
     # open, so the local_data_dir symlink refusal never drops the log. The
     # exclusive open below still guards a name that appears after this check.
-    taken = match?({:ok, %{type: t}} when t != :other, File.lstat(cand))
+    # A FIFO with the log's name counts as taken too.
+    taken = match?({:ok, _}, File.lstat(cand))
 
     case if(taken, do: {:exists, nil}, else: open_ext_new(conn, cand)) do
       {:ok, f} ->
@@ -3289,7 +3301,7 @@ defmodule SmartWire do
         # (#122) The containment check of the opened file also runs for a write.
         if excl,
           do: open_ext_new(conn, target),
-          else: open_ext_file(conn, target, [:append, :binary], true)
+          else: open_ext_replace(conn, target)
       end
 
     case result do
@@ -3298,7 +3310,9 @@ defmodule SmartWire do
         # repeated export duplicate the rows. The truncate comes after the
         # checks, so a refused file keeps its content. A FIFO is left as is.
         # (#656) In exclusive mode the file is new or a FIFO: never truncate.
-        if not excl and match?({:ok, %{type: :regular}}, File.stat(target)) do
+        # (#656 review) lstat, never stat: open_ext_replace verified that the
+        # name is no link; truncate only a regular file.
+        if not excl and match?({:ok, %{type: :regular}}, File.lstat(target)) do
           {:ok, 0} = :file.position(f, 0)
           :ok = :file.truncate(f)
         end
@@ -3330,12 +3344,68 @@ defmodule SmartWire do
     case open_ext_file(conn, target, [:write, :exclusive, :binary], true) do
       {:error, :eexist} ->
         case File.lstat(target) do
-          {:ok, %{type: :other}} -> open_ext_file(conn, target, [:append, :binary], true)
+          {:ok, %{type: :other}} ->
+            if real_fifo?(target),
+              do: open_ext_file(conn, target, [:append, :binary], true),
+              else: {:exists, exists_refusal(target)}
           _ -> {:exists, exists_refusal(target)}
         end
 
       other ->
         other
+    end
+  end
+
+  # (#656 review) lstat type :other is a FIFO, a socket or a device. Accept
+  # only a real FIFO: test(1) -p does not follow a link once lstat showed none.
+  defp real_fifo?(path) do
+    match?({:unix, _}, :os.type()) and
+      match?({_, 0}, System.cmd("test", ["-p", path], stderr_to_stdout: true))
+  end
+
+  # (#656, coordinator rule) unload_overwrite replaces only a regular file and
+  # never follows a symlink. Erlang has no O_NOFOLLOW, so lstat before the
+  # open refuses a link, and lstat after the open must show the same file and
+  # no link. The truncate in open_ext_write runs only after these checks. A
+  # link that appears between the two lstat calls is refused before any byte
+  # is written; at most O_CREAT made an empty file at a dangling link target.
+  defp open_ext_replace(conn, target) do
+    refuse = fn why -> {:refused, "external-table path refused: #{inspect(target)} #{why}"} end
+    pre = File.lstat(target)
+
+    cond do
+      match?({:ok, %{type: :symlink}}, pre) ->
+        refuse.("is a symbolic link, and the driver never follows a link for a write")
+
+      match?({:ok, %{type: :other}}, pre) and not real_fifo?(target) ->
+        refuse.("is not a regular file or a FIFO; the driver replaces only a regular file")
+
+      match?({:ok, %{type: t}} when t not in [:regular, :other], pre) ->
+        refuse.("is not a regular file or a FIFO; the driver replaces only a regular file")
+
+      true ->
+        case open_ext_file(conn, target, [:append, :binary], true) do
+          {:ok, f} ->
+            post = File.lstat(target)
+
+            same =
+              case {pre, post} do
+                {_, {:ok, %{type: :symlink}}} -> false
+                {{:ok, a}, {:ok, b}} -> same_file?(a, b)
+                {{:error, _}, {:ok, %{type: :regular}}} -> true
+                _ -> false
+              end
+
+            if same do
+              {:ok, f}
+            else
+              File.close(f)
+              refuse.("changed between the check and the open (symbolic link or swapped file)")
+            end
+
+          other ->
+            other
+        end
     end
   end
 
