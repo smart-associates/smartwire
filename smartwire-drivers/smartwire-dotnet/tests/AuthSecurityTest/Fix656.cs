@@ -13,7 +13,7 @@ internal static class Fix656
     /// The rows stay in the pipe until the test reads them.</summary>
     internal static FileStream OpenFifoReader(string fifo)
     {
-        int fd = COpen(fifo, 0x800 /* O_NONBLOCK */, 0);
+        int fd = COpen(fifo, OperatingSystem.IsMacOS() ? 0x4 : 0x800, 0);   // O_RDONLY | O_NONBLOCK of the platform
         if (fd < 0) throw new IOException("cannot open the FIFO reader");
         return new FileStream(new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)fd, true), FileAccess.Read, 1);
     }
