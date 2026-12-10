@@ -2074,6 +2074,11 @@ public sealed class WireProtocol : IDisposable
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open", SetLastError = true)]
     private static extern int MacArm64Open(string path, int flags, long r2, long r3, long r4, long r5, long r6, long r7, long mode);
 
+    // Runtime dependency: SystemNative_FcntlSetIsNonBlocking is an export of
+    // libSystem.Native, the native shim that ships with every .NET runtime
+    // (System.Net.Sockets and System.IO.Pipes use it). It is not a public
+    // API. If a future runtime drops it, the call throws EntryPointNotFound,
+    // the unload open fails with that error, and nothing is written.
     [System.Runtime.InteropServices.DllImport("libSystem.Native", EntryPoint = "SystemNative_FcntlSetIsNonBlocking", SetLastError = true)]
     private static extern int SysNativeSetNonBlocking(IntPtr fd, int isNonBlocking);
 
