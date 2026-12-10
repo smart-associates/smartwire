@@ -201,6 +201,13 @@ def deb_extra_files(name):
 
 # Mode of every DEBIAN/ maintainer script; verify_artifact.py checks it (#69).
 DEB_SCRIPT_MODE = 0o755
+# DEBIAN/triggers is data, not a script: Debian policy wants 0644.
+DEB_DATA_MODE = 0o644
+
+
+def deb_control_mode(member):
+    """Mode of one DEBIAN/ member that deb_control_scripts returns."""
+    return DEB_DATA_MODE if member == "triggers" else DEB_SCRIPT_MODE
 
 
 LD_CONF_DIR = "/etc/ld.so.conf.d/"
@@ -212,33 +219,22 @@ def ships_ld_conf(payloads):
 
 
 def deb_control_scripts(name, payloads=()):
-    """Maintainer scripts every .deb carries in DEBIAN/, besides control (#69).
+    """Members every .deb carries in DEBIAN/, besides control (#69).
 
-    A package that ships an ld.so.conf.d entry also gets a postrm. The postrm
-    rebuilds the loader cache after remove and purge, so the cache does not
-    keep the removed library (Issue #782).
+    A package that ships an ld.so.conf.d entry also gets a triggers file that
+    activates the libc-bin "ldconfig" trigger. libc-bin then rebuilds the
+    loader cache after install, remove and purge (Issue #782).
+
+    Issue #908: the package must NOT carry a postrm. dpkg keeps a removed
+    package that has a postrm in state 'rc' (config-files), because it must
+    keep the postrm for a later purge. With no postrm and no conffiles,
+    `dpkg -r` removes the package completely. The trigger is the standard
+    Debian way (dh_makeshlibs) to run ldconfig on remove without a postrm.
     """
     scripts = {"postinst": _deb_postinst_script(name == "smartwire-jdbc", deb_setup_dir(name), name)}
     if ships_ld_conf(payloads):
-        scripts["postrm"] = _deb_postrm_script()
+        scripts["triggers"] = "activate-noawait ldconfig\n"
     return scripts
-
-
-def _deb_postrm_script():
-    """dpkg postrm: rebuild the loader cache after remove or purge (#782)."""
-    return "\n".join([
-        "#!/bin/sh",
-        "set -e",
-        "",
-        'case "$1" in',
-        "  remove|purge)",
-        "    ldconfig || true",
-        "    ;;",
-        "esac",
-        "",
-        "exit 0",
-        "",
-    ])
 
 
 def _build_deb(driver, fmt, control, out_dir):
@@ -282,7 +278,7 @@ def _build_deb(driver, fmt, control, out_dir):
         script_path = os.path.join(stage, "DEBIAN", script)
         with open(script_path, "w", encoding="utf-8") as fh:
             fh.write(text)
-        os.chmod(script_path, DEB_SCRIPT_MODE)
+        os.chmod(script_path, deb_control_mode(script))
 
     final = os.path.join(out_dir, "%s-%s.deb" % (name, driver.version))
     # --root-owner-group avoids dpkg-deb defaulting ownership to the invoking
@@ -560,31 +556,43 @@ def _deb_postinst_script(ship_dbeaver_registration, setup_dir, package="smartwir
 # (#903) Before 0.2.10 the php, dotnet and jdbc pkgs put their setup
 # scripts in the setup directory of the C package. These are the old paths.
 _C_PACKAGE = "smartwire"
-_C_PKG_ID = "biz.smartassociates.smartwire"
+# (#908) The receipts of the packages that own the old shared setup
+# directory. Before #784 dropped it, the Rust pkg also shipped its setup
+# scripts there. A Mac that still has that receipt still uses the files.
+_OWNER_PKG_IDS = ("biz.smartassociates.smartwire", "biz.smartassociates.smartwire.rust")
 _OLD_SHARED_SETUP_DIR = "/usr/local/share/smartwire/setup"
 _OLD_SHARED_SETUP_FILES = ("setup-kerberos.sh", "merge-krb5.py", "setup-dbeaver.sh")
 _PKGUTIL = "/usr/sbin/pkgutil"
 
 
-def _old_setup_cleanup(old_dir, pkgutil, c_pkg_id):
+def _old_setup_cleanup(old_dir, pkgutil, owner_ids):
     """Shell text that removes the old shared copies of the setup scripts
-    (Issue #903), but only when the C package receipt is absent.
+    (Issue #903), but only when no owner receipt is registered.
 
-    The C package owns these files. pkgutil --pkg-info exits 0 when the
-    receipt exists and 1 when it does not; any other result (pkgutil missing
-    or failed) keeps the files, so a failed check never deletes them.
+    The C package owns these files, and so did the old Rust package (#908).
+    pkgutil --pkg-info exits 0 when a receipt exists and 1 when it does not.
+    The files go only when EVERY check exits 1. Any other result (a receipt,
+    or pkgutil missing or failed) keeps the files, so a failed check never
+    deletes them.
     """
     files = " ".join('"%s/%s"' % (old_dir, f) for f in _OLD_SHARED_SETUP_FILES)
-    return "\n".join([
-        "# (#903) Remove the old copies of the setup scripts from the directory",
-        "# of the C package, only when the C package is not installed.",
-        '"%s" --pkg-info %s >/dev/null 2>&1' % (pkgutil, c_pkg_id),
-        "C_RECEIPT=$?",
-        'if [ "$C_RECEIPT" -eq 1 ]; then',
+    lines = [
+        "# (#903, #908) Remove the old copies of the setup scripts from the",
+        "# shared directory, only when no package that owns it is installed.",
+        "NO_OWNER=1",
+    ]
+    for pkg_id in owner_ids:
+        lines += [
+            '"%s" --pkg-info %s >/dev/null 2>&1' % (pkgutil, pkg_id),
+            'if [ "$?" -ne 1 ]; then NO_OWNER=0; fi',
+        ]
+    lines += [
+        'if [ "$NO_OWNER" -eq 1 ]; then',
         "  rm -f %s" % files,
         '  rmdir "%s" "%s" 2>/dev/null || true' % (old_dir, os.path.dirname(old_dir)),
         "fi",
-    ])
+    ]
+    return "\n".join(lines)
 
 
 def _postinstall_script(driver, ship_dbeaver_registration):
@@ -606,7 +614,7 @@ def _postinstall_script(driver, ship_dbeaver_registration):
     """
     lines = ["#!/bin/sh", "set -u", ""]
     if package_name(driver) != _C_PACKAGE:
-        lines.append(_old_setup_cleanup(_OLD_SHARED_SETUP_DIR, _PKGUTIL, _C_PKG_ID))
+        lines.append(_old_setup_cleanup(_OLD_SHARED_SETUP_DIR, _PKGUTIL, _OWNER_PKG_IDS))
         lines.append("")
     # (#112) The copy beside this postinstall, in installer(8)'s private
     # Scripts directory. setup-kerberos.sh finds merge-krb5.py beside itself.

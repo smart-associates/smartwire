@@ -1,0 +1,83 @@
+Installers, build 101 (SMARTWIRE_BUILD_NUMBER=101), 2026-12-10, version 0.2.11,
+on branch fix/908-908-packaging-batch (PR #910) at 352038b1 plus the 0.2.11
+version change in the same commit.
+Hosts are not named here (see test_no_internal_identifiers_in_repo.py).
+
+Why:
+- #908: the deb runs ldconfig through a dpkg trigger (activate-noawait
+  ldconfig) in place of a postrm, so dpkg -r leaves no 'rc' state. The rpm
+  owns its directories with %dir, including /usr/share/licenses/<name>, so
+  rpm -e leaves no empty directories. The macOS setup cleanup also checks
+  the receipt of the old Rust package.
+- The release version is 0.2.11 (manifest and the driver version strings,
+  the same files as the 0.2.10 change f2e0edab). The C library did not
+  change after 0.2.10, so SMARTWIRE_VERSION stays 0.2.10, as in the 0.2.9
+  change 09383db7. All 14 installers were rebuilt with build 101, and
+  publish.py --prune removed the 0.2.10 installers. Build 101 was never used
+  before. This build does not tag or publish a release.
+
+Driver outputs: the JDBC dist jar was rebuilt from a clean target/ for the
+new pom version (pom.properties version=0.2.11). check_jdbc_jar.py: the jar
+matches a rebuild of src/ (84 entries). The Python wheels did not change.
+libsmartwire.so, libsmartwire.a (linux) and libsmartwire.dylib did not change.
+
+Linux (rpm, deb): python3 build.py --driver <d> --format <rpm|deb>, d in
+libnz php jdbc dotnet, and --format msi for jdbc dotnet (the .wxs).
+All 10 exit 0. rpm Release: 101. The build did not change the committed jar.
+  verify_artifact.py: 8 of 8 OK.
+  dpkg-deb -I ubuntu_debian-smartwire-0.2.11.deb: a triggers file
+  (activate-noawait ldconfig), no postrm.
+  rpm -qlvp smartwire-php-0.2.11.rpm: the directories /usr/local/lib/smartwire,
+  /usr/local/share/smartwire-php, its setup directory and
+  /usr/share/licenses/smartwire-php are in the package.
+  rpm -qRp smartwire-php-0.2.11.rpm: smartwire >= 0.2.11.
+
+Windows (msi): the 2 .wxs and the 7 referenced files (including
+packaging/templates/license.rtf) went to the Windows host as one zip over
+WinRM stdin. Zip SHA-256 and all 9 file SHA-256 matched on arrival.
+WiX ran from an uploaded build.ps1 with powershell -NoProfile
+-ExecutionPolicy Bypass -File. No Defender exclusion was added.
+wix build -arch x64 -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext
+(WiX 5.0.2): both exit 0. Downloaded .msi SHA-256 equal the Windows ones.
+  verify_artifact.py: jdbc OK (2 files), dotnet OK (1).
+
+macOS (pkg): from a tar of the tracked files of the working tree (with the
+Linux pins in place) plus the Linux-built .NET assembly; tar SHA-256 checked
+on arrival; a git index built from the Linux file list (1604 files). Run
+under caffeinate:
+  libnz, php:   python3 build.py --driver <d> --format pkg
+  jdbc, dotnet: python3 build.py --driver <d> --format pkg --skip-build
+  All 4 exit 0. verify_artifact.py on the Mac: 4 of 4 OK.
+  Downloaded .pkg SHA-256 equal the Mac ones.
+
+packaging/native-outputs.json: linux and portable on the Linux host, darwin
+on the Mac host with the Linux result in place (update_native_pins.py). The
+linux, portable and _note sections of the Mac result equal the Linux ones.
+update_native_pins.py --check: no change.
+
+publish.py --prune: 14 published, 0 missing. sha256sum -c SHA256SUMS: 14 OK.
+verify_installers.py --strict: 14 checked, 0 failures, 0 unverified.
+test_native_pins_92.py: 6 passed. Packaging suite: 272 passed.
+
+Artifacts (bytes):
+  macos-smartwire-0.2.11.pkg                       188249
+  macos-smartwire-dotnet-0.2.11.pkg                128318
+  macos-smartwire-jdbc-0.2.11.pkg                  344830
+  macos-smartwire-php-0.2.11.pkg                    58267
+  redhat_fedora-smartwire-0.2.11.rpm               102148
+  redhat_fedora-smartwire-dotnet-0.2.11.rpm        110548
+  redhat_fedora-smartwire-jdbc-0.2.11.rpm          332178
+  redhat_fedora-smartwire-php-0.2.11.rpm            46055
+  ubuntu_debian-smartwire-0.2.11.deb                87940
+  ubuntu_debian-smartwire-dotnet-0.2.11.deb         96760
+  ubuntu_debian-smartwire-jdbc-0.2.11.deb          326284
+  ubuntu_debian-smartwire-php-0.2.11.deb            38104
+  windows-smartwire-dotnet-0.2.11.msi              839680
+  windows-smartwire-jdbc-0.2.11.msi               1097728
+
+No build process was left on the Windows or the Mac host.
+
+Not done: an install and uninstall test of every package on each platform,
+including a live dpkg -r / rpm -e check of #908 and a live run of the macOS
+cleanup with the old Rust receipt; pkgutil --expand-full of the pkgs; live
+appliance and Kerberos checks of the installed packages.

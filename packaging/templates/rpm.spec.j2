@@ -79,11 +79,18 @@ install -D -m 0755 %{_sourcedir}/smartwire-drivers/smartwire-jdbc/setup/setup-db
 {% endif %}
 
 %files
+{# Issue #908: own the directories that only this package creates, so an
+    erase removes them too. renderers.owned_dirs never lists a shared system
+    directory. -#}
+{% for d in owned_dirs %}
+%dir {{ d }}
+{% endfor %}
 {% for p in payloads %}
 {{ p.dest }}
 {% endfor %}
 {{ setup_dir }}/setup-kerberos.sh
 {{ setup_dir }}/merge-krb5.py
+%dir /usr/share/licenses/{{ name }}
 %license /usr/share/licenses/%{name}/LICENSE
 %license /usr/share/licenses/%{name}/NOTICE
 {% if name == "smartwire-jdbc" %}

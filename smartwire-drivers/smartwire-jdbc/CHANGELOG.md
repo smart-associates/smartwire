@@ -1,5 +1,10 @@
 # smartwire-jdbc changelog
 
+## 0.2.11 (December 2026)
+
+No change in the JDBC driver. The version string follows the release. The
+rpm owns its directories, and the deb runs ldconfig through a trigger (#908).
+
 ## 0.2.10 (December 2026)
 
 No change in the JDBC driver. The version string follows the release. The

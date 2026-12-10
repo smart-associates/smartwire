@@ -127,7 +127,7 @@ def _run_cleanup(tmp_path, pkgutil_exit):
     if pkgutil_exit is not None:
         pkgutil.write_text("#!/bin/sh\nexit %d\n" % pkgutil_exit)
         pkgutil.chmod(0o755)
-    text = build._old_setup_cleanup(str(old), str(pkgutil), build._C_PKG_ID)
+    text = build._old_setup_cleanup(str(old), str(pkgutil), build._OWNER_PKG_IDS)
     script = tmp_path / "postinstall"
     script.write_text("#!/bin/sh\nset -u\n" + text + "\nexit 0\n")
     rc = subprocess.call(["sh", str(script)])
@@ -161,14 +161,14 @@ def test_cleanup_keeps_other_files_in_the_old_directory(tmp_path):
     pkgutil = tmp_path / "pkgutil"
     pkgutil.write_text("#!/bin/sh\nexit 1\n")
     pkgutil.chmod(0o755)
-    text = build._old_setup_cleanup(str(share / "setup"), str(pkgutil), build._C_PKG_ID)
+    text = build._old_setup_cleanup(str(share / "setup"), str(pkgutil), build._OWNER_PKG_IDS)
     assert subprocess.call(["sh", "-c", text]) == 0
     assert (share / "setup" / "local-note.txt").read_text() == "kept\n"
 
 
 def test_shipped_postinstall_carries_the_cleanup_only_outside_the_c_package(drivers):
-    real = build._old_setup_cleanup(build._OLD_SHARED_SETUP_DIR, build._PKGUTIL, build._C_PKG_ID)
-    assert build._C_PKG_ID == "biz.smartassociates.%s" % build._C_PACKAGE
+    real = build._old_setup_cleanup(build._OLD_SHARED_SETUP_DIR, build._PKGUTIL, build._OWNER_PKG_IDS)
+    assert build._OWNER_PKG_IDS[0] == "biz.smartassociates.%s" % build._C_PACKAGE
     for key, drv in drivers.items():
         if not drv.payloads.get("pkg"):
             continue
@@ -179,3 +179,38 @@ def test_shipped_postinstall_carries_the_cleanup_only_outside_the_c_package(driv
             # The cleanup runs before the Kerberos setup.
             assert real in script
             assert script.index(real) < script.index("--configure")
+
+
+# ---- #908: the old Rust package also owns the old setup directory ----------
+
+def _pkgutil_with_receipts(tmp_path, receipts):
+    """A fake pkgutil: --pkg-info exits 0 for each id in receipts, else 1."""
+    pkgutil = tmp_path / "pkgutil"
+    cases = "".join('  "%s") exit 0 ;;\n' % r for r in receipts)
+    pkgutil.write_text('#!/bin/sh\ncase "$2" in\n%s  *) exit 1 ;;\nesac\n' % cases)
+    pkgutil.chmod(0o755)
+    return pkgutil
+
+
+@pytest.mark.parametrize("receipts, kept", [
+    ((), False),
+    (("biz.smartassociates.smartwire",), True),
+    (("biz.smartassociates.smartwire.rust",), True),
+    (("biz.smartassociates.smartwire", "biz.smartassociates.smartwire.rust"), True),
+])
+def test_cleanup_respects_the_old_rust_receipt_908(tmp_path, receipts, kept):
+    old = tmp_path / "share" / "smartwire" / "setup"
+    old.mkdir(parents=True)
+    for f in OLD_FILES:
+        (old / f).write_text("old\n")
+    pkgutil = _pkgutil_with_receipts(tmp_path, receipts)
+    text = build._old_setup_cleanup(str(old), str(pkgutil), build._OWNER_PKG_IDS)
+    assert subprocess.call(["sh", "-c", "set -u\n" + text]) == 0
+    if kept:
+        assert sorted(p.name for p in old.iterdir()) == sorted(OLD_FILES)
+    else:
+        assert not old.exists()
+
+
+def test_owner_ids_name_the_old_rust_receipt_908():
+    assert "biz.smartassociates.smartwire.rust" in build._OWNER_PKG_IDS
