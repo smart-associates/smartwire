@@ -537,7 +537,7 @@ internal static class SessionSettings
 
     internal readonly record struct PosixStat(ulong Dev, ulong Ino, uint Uid, uint Mode);
 
-    private static PosixStat LinkStat(string path)
+    internal static PosixStat LinkStat(string path)
     {
         var buf = new byte[256];
         if (OperatingSystem.IsLinux())
@@ -552,7 +552,7 @@ internal static class SessionSettings
         return MacStatBuf(buf);
     }
 
-    private static PosixStat HandleStat(FileStream fs)
+    internal static PosixStat HandleStat(FileStream fs)
     {
         var buf = new byte[256];
         int fd = (int)fs.SafeFileHandle.DangerousGetHandle();
