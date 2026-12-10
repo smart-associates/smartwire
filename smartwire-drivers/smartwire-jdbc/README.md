@@ -324,7 +324,10 @@ driver never replaces or follows an existing file:
 - An unload to an existing file fails with an error that names the file. The
   file stays unchanged. Set the connection property `unloadOverwrite=true` to
   replace the file.
-- When a `.nzlog`, `.nzbad` or `.nzstats` name exists, the driver writes the
+- The driver never follows a symbolic link, also with `unloadOverwrite=true`.
+  An unload to an existing FIFO is accepted: the driver writes to the FIFO and
+  does not create or truncate a file.
+- When a `.nzlog`, `.nzbad` or `.nzstats` name exists (a FIFO too), the driver writes the
   log to the first free name `NAME.2`, `NAME.3`, up to `NAME.1000`. A
   `SQLWarning` names the new file. The load does not fail.
 

@@ -2092,7 +2092,11 @@ public final class WireConnection {
             // server destroy any client file. Now the unload creates a NEW file
             // and refuses an existing one, unless the caller sets
             // unloadOverwrite=true. The refused file is never opened for write.
-            f=openExtOut(checked, unloadOverwrite?OUT_TRUNCATE:OUT_CREATE_NEW);
+            // #656 review (same rule as the other drivers): an existing FIFO
+            // is accepted. It is opened without create or truncate.
+            f=openExtOut(checked, isFifo(checked.toPath()) ? OUT_FIFO
+                : unloadOverwrite ? OUT_TRUNCATE : OUT_CREATE_NEW);
+            if(extTestUnloadOut!=null) f=extTestUnloadOut.apply(f);
         } catch (java.nio.file.FileAlreadyExistsException exists) {
             if(extRefused==null) extRefused="external table unload refused: the file '"+fname
                 +"' exists; set the connection property unloadOverwrite=true to replace it (GH #656)";
@@ -2165,7 +2169,8 @@ public final class WireConnection {
     /** #656: true lets an unload replace an existing local file. Default
      *  false: the unload refuses an existing file and leaves it unchanged. */
     public boolean unloadOverwrite = false;
-    static final int OUT_APPEND=0, OUT_TRUNCATE=1, OUT_CREATE_NEW=2;
+    /** Output modes. OUT_FIFO (#656 review): open an existing FIFO, no create, no truncate. */
+    static final int OUT_APPEND=0, OUT_TRUNCATE=1, OUT_CREATE_NEW=2, OUT_FIFO=3;
     /** #656: the highest NAME.n the driver tries for a server log file. */
     static final int MAX_LOG_SUFFIX=1000;
     /** #381: milliseconds for the TCP connect and each login read (0 = no limit). */
@@ -2293,7 +2298,7 @@ public final class WireConnection {
         }
         // (#122) Also for a write: a directory swapped for a symlink after
         // checkedExtTabFile shows here as a real path outside the root.
-        {
+        if(localDataDir!=null){   // #656: the open without localDataDir checks the file too
             java.nio.file.Path root=new java.io.File(localDataDir).toPath().toRealPath();
             java.nio.file.Path real=p.toRealPath();
             if(!real.startsWith(root))
@@ -2314,23 +2319,25 @@ public final class WireConnection {
      *  the opened file pass, so a refused file is never changed. */
     private java.io.OutputStream openExtOut(java.io.File f, int mode) throws IOException {
         boolean truncate=mode==OUT_TRUNCATE;
-        // #656: CREATE_NEW is atomic: it fails on an existing file or link,
-        // with no window between a check and the open.
-        if(localDataDir==null) return mode==OUT_CREATE_NEW
-            ? java.nio.file.Files.newOutputStream(f.toPath(),java.nio.file.StandardOpenOption.CREATE_NEW,
-                java.nio.file.StandardOpenOption.WRITE,java.nio.file.LinkOption.NOFOLLOW_LINKS)
-            : new FileOutputStream(f,!truncate);
         java.nio.file.Path p=f.toPath();
-        java.nio.file.LinkOption nf=java.nio.file.LinkOption.NOFOLLOW_LINKS;
-        if(java.nio.file.Files.isSymbolicLink(p))
+        // #656 review: every write open, also without localDataDir and also
+        // with unloadOverwrite=true, uses NOFOLLOW_LINKS and checks the opened
+        // file before a truncate. FileOutputStream followed a link and emptied
+        // its target. CREATE_NEW skips the early link check: it fails on any
+        // existing name (a link too) with FileAlreadyExistsException, so a
+        // caller can take the next name.
+        if(mode!=OUT_CREATE_NEW && java.nio.file.Files.isSymbolicLink(p))
             throw new ExtRefusedException("external-table path refused: '"+p+"' is a symbolic link (GH #51)");
         Object key=extFileKey(p);
         java.nio.channels.SeekableByteChannel o;
         try {
-            java.nio.file.Path root=new java.io.File(localDataDir).getCanonicalFile().toPath();
-            java.nio.file.Path dir=p.toAbsolutePath().getParent();
-            if(dir!=null && !dir.equals(root)) o=openExtOutBeneath(root,p,mode);
-            else o=java.nio.file.Files.newByteChannel(p,extOpenOptions(mode));
+            if(localDataDir==null) o=java.nio.file.Files.newByteChannel(p,extOpenOptions(mode));
+            else {
+                java.nio.file.Path root=new java.io.File(localDataDir).getCanonicalFile().toPath();
+                java.nio.file.Path dir=p.toAbsolutePath().getParent();
+                if(dir!=null && !dir.equals(root)) o=openExtOutBeneath(root,p,mode);
+                else o=java.nio.file.Files.newByteChannel(p,extOpenOptions(mode));
+            }
         } catch(ExtRefusedException|java.nio.file.FileAlreadyExistsException e){
             throw e;
         } catch(IOException e){
@@ -2340,6 +2347,12 @@ public final class WireConnection {
         }
         try {
             extCheckOpened(p,key,false);
+            // #656 review: OUT_FIFO writes only to a FIFO; every other mode
+            // only to a regular file (a FIFO must never be truncated).
+            boolean regular=java.nio.file.Files.isRegularFile(p,java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            if(mode==OUT_FIFO ? regular : !regular)
+                throw new ExtRefusedException("external-table path refused: the opened file '"+p+"' is "
+                    +(mode==OUT_FIFO?"no longer a FIFO":"not a regular file")+" (GH #656)");
             if(truncate) o.truncate(0);
         }
         catch(IOException e){ try{ o.close(); }catch(IOException ignore){} throw e; }
@@ -2349,8 +2362,21 @@ public final class WireConnection {
     /** Tests: runs after the walk opened the root, so a test can swap a
      *  directory in the race window (#122). */
     static Runnable extTestAfterRoot;
+    /** Tests (#656 review): runs before each log open, so a test can put a link in the window. */
+    public static java.util.function.Consumer<java.io.File> extTestBeforeLogOpen;
+
+    /** #656 review: true when p itself (no link follow) is a FIFO. */
+    private static boolean isFifo(java.nio.file.Path p) {
+        try {
+            Object m=java.nio.file.Files.getAttribute(p,"unix:mode",java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            return m instanceof Integer && (((Integer)m).intValue() & 0170000)==0010000;
+        } catch(IOException|UnsupportedOperationException|IllegalArgumentException e){ return false; }
+    }
     /** Tests (#292): wraps the opened load file, so a test can make a read fail after one block. */
     static java.util.function.UnaryOperator<java.io.InputStream> extTestLoadIn;
+    /** Tests (#351, #656 review): wraps the opened unload file, so a test can make a write fail.
+     *  /dev/full served before, but #656 now refuses a device file. */
+    public static java.util.function.UnaryOperator<java.io.OutputStream> extTestUnloadOut;
 
     /** #292: after the EXTAB_SOCK_ERROR frame, the server must end the load
      *  within this time. At half of it the driver sends a cancel, at the full
@@ -2374,6 +2400,7 @@ public final class WireConnection {
         o.add(java.nio.file.StandardOpenOption.WRITE);
         o.add(java.nio.file.LinkOption.NOFOLLOW_LINKS);
         if(mode==OUT_CREATE_NEW) o.add(java.nio.file.StandardOpenOption.CREATE_NEW);
+        else if(mode==OUT_FIFO) { /* WRITE only: the FIFO must exist */ }
         else { o.add(java.nio.file.StandardOpenOption.CREATE); o.add(java.nio.file.StandardOpenOption.APPEND); }
         return o;
     }
@@ -2683,7 +2710,11 @@ public final class WireConnection {
                 java.io.File f=checkedExtTabFile(new java.io.File(logDir, i==1?base:base+"."+i));
                 // Skip a taken name (a link too) without an open. CREATE_NEW below
                 // still refuses a name that appears after this check.
+                // A FIFO counts as taken too.
                 if(java.nio.file.Files.exists(f.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue;
+                if(extTestBeforeLogOpen!=null) extTestBeforeLogOpen.accept(f);
+                // A file or link that appears after the check makes CREATE_NEW
+                // fail with FileAlreadyExistsException: take the next name.
                 try { sink=openExtOut(f, OUT_CREATE_NEW); used=f; }
                 catch(java.nio.file.FileAlreadyExistsException race){ /* taken meanwhile: next name */ }
             }

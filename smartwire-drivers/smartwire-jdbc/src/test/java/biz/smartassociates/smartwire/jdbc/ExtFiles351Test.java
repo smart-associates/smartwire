@@ -38,13 +38,19 @@ public class ExtFiles351Test {
             }
             String err = null;
 
-            // /dev/full: every write fails with "No space left on device".
+            // Every write fails with "No space left on device". #656 refuses
+            // /dev/full (a device file), so a test hook makes the writes fail.
+            Path full = dir.resolve("full.csv");
             FakeWire g = new FakeWire();
-            g.raw(unload("/dev/full", new int[]{1, 1, 3})).C("CREATE EXTERNAL TABLE").Z().select("A", "7").Z();
+            g.raw(unload(full.toString(), new int[]{1, 1, 3})).C("CREATE EXTERNAL TABLE").Z().select("A", "7").Z();
             WireConnection w = g.wire();
-            w.unloadOverwrite = true;   // #656: /dev/full exists; this check is about the write error
-            try { w.query("CREATE EXTERNAL TABLE '/dev/full' USING (REMOTESOURCE 'jdbc') AS SELECT 1"); }
+            WireConnection.extTestUnloadOut = o -> new java.io.FilterOutputStream(o) {
+                @Override public void write(byte[] b, int off, int len) throws IOException { throw new IOException("No space left on device"); }
+                @Override public void write(byte[] b) throws IOException { throw new IOException("No space left on device"); }
+            };
+            try { w.query("CREATE EXTERNAL TABLE 'full' USING (REMOTESOURCE 'jdbc') AS SELECT 1"); }
             catch (IOException e) { err = e.getMessage(); }
+            finally { WireConnection.extTestUnloadOut = null; Files.deleteIfExists(full); }
             expect("a local write error fails the unload", err != null && err.contains("No space left"), err);
             expect("a local write error keeps the session open", w.isOpen(), "closed");
             expect("the next query reads its own answer", "7".equals(w.query("SELECT 7").rows.get(0)[0]), "");

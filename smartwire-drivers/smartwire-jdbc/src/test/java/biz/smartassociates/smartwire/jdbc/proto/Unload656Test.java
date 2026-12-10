@@ -37,6 +37,34 @@ public class Unload656Test {
                 expect(l + ": overwrite=true replaces", unload(dir, f.getPath(), true) == null
                     && read(f).equals("1|a\n"), read(f));
                 Files.delete(f.toPath());
+
+                // Review of PR #841: even with unloadOverwrite=true, a link is
+                // never followed. The link target stays unchanged.
+                File victim = File.createTempFile("sw656victim", ".txt");
+                Files.write(victim.toPath(), "PRECIOUS\n".getBytes(StandardCharsets.UTF_8));
+                Files.createSymbolicLink(f.toPath(), victim.toPath());
+                err = unload(dir, f.getPath(), true);
+                expect(l + ": overwrite=true refuses a link", err != null && err.contains("symbolic link"), err);
+                expect(l + ": the link target is unchanged", read(victim).equals("PRECIOUS\n"), read(victim));
+                Files.delete(f.toPath()); victim.delete();
+
+                // An existing FIFO is accepted (same rule as the other drivers):
+                // no create, no truncate, data reaches the reader.
+                for (boolean ow : new boolean[]{false, true}) {
+                    new ProcessBuilder("mkfifo", f.getPath()).inheritIO().start().waitFor();
+                    final byte[][] got = new byte[1][];
+                    Thread rd = new Thread(() -> {
+                        try { got[0] = Files.readAllBytes(f.toPath()); } catch (Exception e) { got[0] = new byte[0]; }
+                    });
+                    rd.start();
+                    err = unload(dir, f.getPath(), ow);
+                    rd.join(10000);
+                    expect(l + ": a FIFO is accepted (overwrite=" + ow + ")", err == null, err);
+                    expect(l + ": the FIFO reader gets the rows (overwrite=" + ow + ")",
+                        got[0] != null && new String(got[0], StandardCharsets.UTF_8).equals("1|a\n"),
+                        got[0] == null ? "null" : new String(got[0], StandardCharsets.UTF_8));
+                    Files.delete(f.toPath());
+                }
             }
         }
         System.out.println("[OK] Unload656Test: " + checks + " checks");

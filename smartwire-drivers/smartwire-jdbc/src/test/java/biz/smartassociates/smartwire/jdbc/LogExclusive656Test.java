@@ -61,6 +61,36 @@ public class LogExclusive656Test {
                     new String(Files.readAllBytes(dir.resolve("T.SWTEST.nzlog.3")), StandardCharsets.UTF_8).equals("third\n"), "missing");
                 expect(l + "the session stays in step", "7".equals(w.query("SELECT 7").rows.get(0)[0]), "");
 
+                // Review of PR #841: an existing FIFO counts as taken (next name),
+                // and a link that appears between the check and the open also
+                // moves the log to the next name; it is never dropped.
+                Path nzstats = dir.resolve("T.SWTEST.nzstats");
+                new ProcessBuilder("mkfifo", nzstats.toString()).inheritIO().start().waitFor();
+                Path raceName = dir.resolve("T.SWTEST.nzlog.4");
+                java.util.concurrent.atomic.AtomicBoolean raced = new java.util.concurrent.atomic.AtomicBoolean();
+                WireConnection.extTestBeforeLogOpen = file -> {
+                    if (file.toPath().equals(raceName) && raced.compareAndSet(false, true)) {
+                        try { Files.createSymbolicLink(raceName, victim); } catch (Exception e) { throw new RuntimeException(e); }
+                    }
+                };
+                try {
+                    FakeWire k = new FakeWire();
+                    k.e(dir.toString(), "T.SWTEST", 3, "stats\n").e(dir.toString(), "T.SWTEST", 1, "fourth\n")
+                     .C("INSERT 0 1").Z();
+                    WireConnection wk = k.wire();
+                    if (confined) wk.localDataDir = dir.toString();
+                    wk.query("INSERT INTO t SELECT * FROM EXTERNAL 'x'");
+                    expect(l + "a FIFO log name counts as taken",
+                        new String(Files.readAllBytes(dir.resolve("T.SWTEST.nzstats.2")), StandardCharsets.UTF_8).equals("stats\n"), "missing");
+                    expect(l + "the race hook fired", raced.get(), "no");
+                    expect(l + "a link that appears in the window moves the log to the next name",
+                        Files.isRegularFile(dir.resolve("T.SWTEST.nzlog.5"), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                        && new String(Files.readAllBytes(dir.resolve("T.SWTEST.nzlog.5")), StandardCharsets.UTF_8).equals("fourth\n"),
+                        String.valueOf(wk.lastNotices));
+                    expect(l + "the race link target is unchanged",
+                        new String(Files.readAllBytes(victim), StandardCharsets.UTF_8).equals("PRECIOUS\n"), "changed");
+                } finally { WireConnection.extTestBeforeLogOpen = null; }
+
                 // A new log name is still written.
                 Files.delete(existing);
                 FakeWire g = new FakeWire();
