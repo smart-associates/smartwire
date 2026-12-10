@@ -528,7 +528,11 @@ appliance can name any client file.
 
 0 (default) or 1 (#656). With 0, an unload refuses a client file that
 exists already, and the existing file keeps its content. With 1, an unload
-replaces it.
+replaces it. With 0, a failed unload removes the file that it created, so a
+retry with the same name works (#862). The driver removes the file only
+when the name still points at that file; else it gives a warning, and the
+error text says that the file was not removed. A replaced file (with 1),
+a FIFO and the log files are never removed.
 
 =item unload_timestamp
 

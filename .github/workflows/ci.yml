@@ -582,6 +582,8 @@ jobs:
       - run: perl smartwire-perl/test/unload_datestyle_466_test.pl
       # (#656) an unload never replaces a file without unload_overwrite; logs take a fresh name
       - run: perl smartwire-perl/test/unload_overwrite_656_test.pl
+      # (#862) a failed unload removes the file that the driver created; a swapped name stays
+      - run: perl smartwire-perl/test/unload_cleanup_862_test.pl
       # (#520) a load log outside local_data_dir never fails the load
       - run: perl smartwire-perl/test/load_log_520_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
