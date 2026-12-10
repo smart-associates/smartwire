@@ -258,6 +258,27 @@ and `serialize_precision` ini settings do not change it. A whole float such as
 throw before anything is sent: NPS has no literal for them, and NPS stores
 the text `'-Infinity'` as `Infinity`.
 
+## Large results: stream() (#816)
+
+`query()` holds the WHOLE result in PHP memory. 1,000,000 one-column rows fail at the default `memory_limit` of 128M. For a large result, use `stream()`. It reads one row from the socket for each row that the `foreach` takes, so the memory stays flat:
+
+```php
+foreach ($nz->stream('SELECT id, name FROM big_table') as $row) {
+    echo $row['ID'], "\n";
+}
+```
+
+- `stream()` is a generator. The SQL is sent when the `foreach` starts.
+- A `break` out of the `foreach` reads the rest of the answer and drops it. The driver never closes the socket mid-answer (NPS 7.2 restarts when a client does that). It sends no cancel, so a `break` out of a large result takes the time to read the rest. To stop a long statement, use `setQueryTimeout()`. A server that sends no data for the drain timeout during that read (connect parameter `$drainTimeoutMs` or `setDrainTimeout()`, default 60 s, counted again from each read) ends it: the driver closes the connection, with no cancel, and the next call throws. The error says that the server may still run the statement and rolls back an open transaction.
+- While a stream is open, every other query call on the connection throws "a stream is open on this connection".
+- `stream()` gives the rows of one statement and takes no parameters.
+- When the connection is closed with `close()` before the end of a stream, the next step of the `foreach` throws "the connection was closed before the end of the stream". The dropped rows never read as a complete result.
+- A fatal error inside the `foreach` (for example `max_execution_time`) skips the generator's `finally` block. A shutdown function of the driver then reads the rest of each open stream. **Limit:** after a `memory_limit` fatal error, PHP 8.0 runs no shutdown function and no `atexit()` handler (measured), so no code can read the rest. Size `memory_limit` so that the loop body cannot exhaust it.
+
+## SQLSTATE of a server error (#817)
+
+`SmartWireException::getSqlState()` gives the SQLSTATE of a server error, for example `42P01` for a missing table. NPS sends no SQLSTATE, so libsmartwire maps the server text with the rows of `error-rules.json`. A text that matches no row gives `null`. The message keeps the server text unchanged. The driver codes `25P02`, `40000` and `08007` work as before.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2, via smartwire)
 
 | Capability | Status |

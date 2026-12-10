@@ -253,7 +253,8 @@ try {
     $nz->query('BEGIN');
     check($nz->transactionStatus() === SmartWire::TX_ACTIVE, 'status is TX_ACTIVE after BEGIN');
     $e = raises(fn() => $nz->query('SELECT 1/0'));
-    check($e !== null && $e->getSqlState() === null, 'a plain server error has no SQLSTATE');
+    // (#817) A server error gets the SQLSTATE that libsmartwire maps from its text.
+    check($e !== null && $e->getSqlState() === '22012', 'a divide-by-0 server error gives SQLSTATE 22012');
     check($nz->transactionStatus() === SmartWire::TX_FAILED, 'status is TX_FAILED after an error in the transaction');
 
     $m = mark($log);

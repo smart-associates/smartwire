@@ -123,11 +123,18 @@ rows.finish()?;                   // or drop(rows)
   drops it. The driver never closes the socket in the middle of an answer:
   on NPS 7.2 that restarts the system (#188). To stop a long answer fast,
   call `rows.cancel_handle()` and `cancel()` before the drop.
+- An early end never sends a cancel. The driver only reads the rest.
+- `ConnectOpts::drain_timeout` (default 60 s; `Connection::set_drain_timeout`
+  changes it) limits that read. The limit starts again at each message from
+  the server, so a slow but live answer does not fail. When the server sends
+  nothing for this time, the driver closes the connection with an error. The
+  server may still run the statement, and it rolls back an open transaction.
 - `finish()` gives the outcome of the rest of the answer. A drop cannot.
 - The iterator streams ONE result set. SQL with two or more gives an error
   item after the rows of the first. All statements ran. Use `query_all()`.
-- The query timeout covers the whole iteration, from `query_iter()` to the
-  last row.
+- The query timeout counts only the time that the driver waits for the
+  server (#822). The clock stops while your code holds a row, so a slow
+  consumer gets every row. A server that stalls still times out.
 
 ## SQLSTATE of an error (#817)
 
