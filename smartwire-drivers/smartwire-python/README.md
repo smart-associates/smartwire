@@ -1,4 +1,4 @@
-# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.63`)
+# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.66`)
 
 A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
 open-source Python DB-API driver for IBM Netezza (NPS), carrying many fixes
@@ -196,7 +196,7 @@ wire-level design (ported from, and verified consistent with, the
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.63-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.66-py3-none-any.whl
 ```
 
 The `port` argument of `connect()` defaults to 5480, the NPS port. A SQLAlchemy
@@ -344,13 +344,27 @@ These changes alter what your code receives. Read them before you upgrade.
   ROLLBACK, DDL and `WITH ... INSERT` also keep one commit for each set. When
   the ROLLBACK after a failure is not confirmed, the driver closes the
   connection, and the server rolls back the transaction.
+- **executemany() of a large INSERT batch is a bulk load (#842).** Under
+  autocommit, a plain `INSERT INTO t VALUES (?, ...)` (or with a column
+  list that names every column of the table in order) with 20 or more
+  positional sets loads through an external table: the driver writes the
+  sets to a temporary file (a private directory, inside `local_data_dir`
+  when it is set) and sends one statement. NPS 11.2: 1000 rows in 0.7 s
+  instead of 12 s, 10000 rows in 0.6 s instead of 146 s. NPS 7.2: 100 rows
+  in 0.6 s instead of 4.8 s. All sets are one transaction. A bad row rolls
+  back every set; the `DataError` names each failed set with its column
+  and the server reason (`executemany_failed_sets`). A set with bytes,
+  non-ASCII text, a NUL, NaN or infinity, or an aware datetime or time,
+  keeps the per-set path, as do a dict set and a statement of other shapes.
+  `connect(executemany_bulk_rows=N)` sets the threshold; 0 turns the bulk
+  path off. The driver deletes the temporary file after the load.
 
 ## Licence and attribution
 
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire_python-1.17.6+smart.63.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire_python-1.17.6+smart.66.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
 `setup.py`). Four files are new: `kerberos.py`, `session.py`,
