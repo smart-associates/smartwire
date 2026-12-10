@@ -41,7 +41,8 @@ sub session {
         exit 0;
     }
     close $srv;
-    my $self = bless { s => $cli, local_data_dir => $dir }, 'Smart::Wire::Client';
+    # #656: overwrite on, so the #51 guards fire, not the exists check
+    my $self = bless { s => $cli, local_data_dir => $dir, unload_overwrite => 1 }, 'Smart::Wire::Client';
     my $err;
     local $SIG{ALRM} = sub { die "TIMEOUT\n" };
     alarm 10;

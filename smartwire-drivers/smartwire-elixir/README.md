@@ -114,6 +114,21 @@ Transactions, empty SQL and several statements (#237):
 - An unload or log file that the driver cannot open fails the statement
   when the server is ready again ("cannot open ..."). The driver reads the
   data to the end and writes it nowhere, and the connection stays open.
+- An unload creates a new file (#656). When the file exists, the statement
+  fails with the path and the option name, and the file keeps its content.
+  Connect with `unload_overwrite: true` to replace an existing file. An
+  existing FIFO is always accepted.
+  With `unload_timestamp: true`, an unload to a taken name writes to `NAME.YYYYMMDD-HHMMSS`
+  (local time), then `.2`, `.3`, ..., and a warning names that file.
+  `unload_overwrite: true` wins when both options are set.
+  Known limits: Erlang has no O_NOFOLLOW open. The driver checks the name
+  before the open, and the opened handle (fstat) after it. A symbolic link
+  swapped in during the open is refused before any byte is written, but the
+  open can create an empty file at the target of a dangling link. A FIFO with
+  no reader fails after 5 s, not at once. A log or bad file that the server names
+  is never replaced, never appended to and never follows a symbolic link.
+  When the name exists, the driver writes the log to the first free name of
+  `NAME.2`, `NAME.3`, ..., and a warning names that file. The load succeeds.
 - `SmartWire.query_multi(conn, "SELECT 1 AS a; SELECT 2 AS b")` returns
   `{:ok, [result_a, result_b]}`, one result per statement in order. An error
   in any statement returns `{:error, message}`; the statements before it ran.

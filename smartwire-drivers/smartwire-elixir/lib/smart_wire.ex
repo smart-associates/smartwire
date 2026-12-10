@@ -91,7 +91,8 @@ defmodule SmartWire do
   end
 
   defstruct [:transport, :sock, :host, :database, :user, :local_data_dir,
-             :port, :peer, :backend, :state, timeout: 30_000, drain_timeout: 60_000]
+             :unload_overwrite, :unload_timestamp, :port, :peer, :backend, :state, timeout: 30_000,
+             drain_timeout: 60_000]
 
   # ---- HSV2 handshake opcodes / auth codes / the master key ----------------
 
@@ -143,8 +144,9 @@ defmodule SmartWire do
   # an option of another driver: it was ignored, so `ssl_verfy: "full"` or
   # `securitylevl: 3` connected with no certificate check and no error.
   @connect_keys [:host, :port, :database, :user, :password, :security_level,
-                 :require_forward_secrecy, :local_data_dir, :timeout, :drain_timeout, :tcp_keepalive,
-                 :tcp_keepalive_idle, :tcp_keepalive_interval, :tcp_keepalive_count,
+                 :require_forward_secrecy, :local_data_dir, :unload_overwrite, :unload_timestamp, :timeout,
+                 :drain_timeout, :tcp_keepalive, :tcp_keepalive_idle, :tcp_keepalive_interval,
+                 :tcp_keepalive_count,
                  :ssl_verify, :ssl_root_cert]
 
   @doc false
@@ -173,7 +175,9 @@ defmodule SmartWire do
   `:user` (required), `:password` (required), `:port` (default 5480),
   `:security_level` (0 prefer unsecured [default], 1 only unsecured,
   2 prefer TLS, 3 only TLS; any other value returns `{:error, message}` before
-  any network I/O, #238), `:local_data_dir` (default none), `:timeout`
+  any network I/O, #238), `:local_data_dir` (default none),
+  `:unload_overwrite` (default false: an unload refuses an existing file, #656),
+  `:unload_timestamp` (default false: a taken unload name goes to NAME.YYYYMMDD-HHMMSS), `:timeout`
   (milliseconds a read may wait, default 30_000),
   `:require_forward_secrecy` (default false), `:ssl_verify` and
   `:ssl_root_cert`. An unknown key returns `{:error, message}` before any network
@@ -222,7 +226,20 @@ defmodule SmartWire do
                   "(or the security level allows cleartext); the connection was closed before authentication."
 
   def connect(opts) do
-    with :ok <- unknown_option_error(opts), do: connect_checked(opts)
+    with :ok <- unknown_option_error(opts),
+         :ok <- unload_overwrite_error(opts),
+         do: connect_checked(opts)
+  end
+
+  # (#656) Only a boolean is accepted. A string such as "true" read as false
+  # in silence, so the caller believed the replace was on.
+  defp unload_overwrite_error(opts) do
+    Enum.find_value([:unload_overwrite, :unload_timestamp], :ok, fn k ->
+      case Keyword.get(opts, k, false) do
+        v when is_boolean(v) -> nil
+        v -> {:error, "#{k} must be true or false, got #{inspect(v)}; nothing was sent"}
+      end
+    end)
   end
 
   defp connect_checked(opts) do
@@ -292,6 +309,10 @@ defmodule SmartWire do
       conn = %__MODULE__{transport: :gen_tcp, sock: sock, host: host, peer: peer,
                          database: database, user: user,
                          local_data_dir: Keyword.get(opts, :local_data_dir),
+                         # (#656) only an explicit true replaces an existing unload file
+                         unload_overwrite: Keyword.get(opts, :unload_overwrite) == true,
+                         # (#656) a taken unload name gets a time stamp; off by default
+                         unload_timestamp: Keyword.get(opts, :unload_timestamp) == true,
                          port: port, timeout: Keyword.get(opts, :timeout, 30_000),
                          # (#816, owner 2026-12-09) the no-data limit of the drain
                          # after an early end of a stream, in ms
@@ -2936,7 +2957,16 @@ defmodule SmartWire do
     # Refused: keep speaking the protocol (ack and stream as usual) but send the
     # bytes to the null device, so nothing lands outside local_data_dir. The
     # statement fails at 'Z'.
-    f = open_ext_write(conn, checked_ext_path(conn, path))
+    # (#656, owner decision) The server names the file, so an unload creates a
+    # NEW file and refuses an existing one, unless the caller set
+    # unload_overwrite. A refusal writes nothing and fails the statement at 'Z'.
+    target = checked_ext_path(conn, path)
+
+    f =
+      if conn.unload_overwrite != true and conn.unload_timestamp == true,
+        do: open_unload_stamped(conn, target),
+        else: open_ext_write(conn, target, conn.unload_overwrite != true)
+
     transport_send(conn, <<0, 0, 0, 0>>)
     f
   end
@@ -3111,7 +3141,16 @@ defmodule SmartWire do
 
     key = {__MODULE__, :ext_refused}
     prev = Process.get(key)
-    f = open_ext_write(conn, checked_ext_path(conn, log_path))
+    # (#656, owner decision) The server names the log file too: it opens
+    # exclusive, so it never replaces a file, never appends and never follows
+    # a symlink. When the name exists, the log goes to a fresh name, and the
+    # warning names it. The load still succeeds.
+    target = checked_ext_path(conn, log_path)
+    {f, used} = open_ext_log(conn, target, 1)
+
+    if used != nil and used != target,
+      do: Logger.warning("smartwire: the server's log file #{inspect(target)} exists; " <>
+                           "the log was written to #{inspect(used)}")
 
     if Process.get(key) != prev do
       why = Process.get(key)
@@ -3121,6 +3160,78 @@ defmodule SmartWire do
 
     receive_log_blocks(conn, f)
     File.close(f)
+  end
+
+  # (#656, owner decision) unload_timestamp: when the unload name is taken,
+  # write to NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, ... Each name
+  # opens exclusive with no symlink follow, and a warning names the file. An
+  # existing FIFO at NAME is still written as is.
+  defp open_unload_stamped(conn, nil), do: open_ext_write(conn, nil, true)
+
+  defp open_unload_stamped(conn, target) do
+    first =
+      if below_subdir?(conn, target),
+        do: {:refused, "external-table path refused: #{inspect(target)} is below a subdirectory of local_data_dir (#122)"},
+        else: open_ext_new(conn, target)
+
+    case first do
+      {:ok, f} ->
+        f
+
+      {:exists, _} ->
+        {{y, mo, d}, {h, mi, sec}} = :calendar.local_time()
+        ts = :io_lib.format("~4..0B~2..0B~2..0B-~2..0B~2..0B~2..0B", [y, mo, d, h, mi, sec])
+        stamped = "#{target}.#{ts}"
+        {f, used} = open_ext_log(conn, stamped, 1)
+
+        if used != nil,
+          do: Logger.warning("smartwire: the unload file #{inspect(target)} exists; " <>
+                               "the data was written to #{inspect(used)}")
+
+        f
+
+      {:refused, reason} ->
+        ext_refuse(reason)
+        elem(File.open(null_device(), [:append, :binary]), 1)
+
+      {:error, reason} ->
+        ext_refuse("cannot open #{target}: #{:file.format_error(reason)}")
+        elem(File.open(null_device(), [:append, :binary]), 1)
+    end
+  end
+
+  # (#656) The first free name of NAME, NAME.2, NAME.3, ... Returns {io, name}.
+  @ext_log_max_tries 1000
+  defp open_ext_log(_conn, nil, _k), do: {elem(File.open(null_device(), [:append, :binary]), 1), nil}
+
+  defp open_ext_log(_conn, target, k) when k > @ext_log_max_tries do
+    ext_refuse("no free name for #{inspect(target)} after #{@ext_log_max_tries} tries")
+    {elem(File.open(null_device(), [:append, :binary]), 1), nil}
+  end
+
+  defp open_ext_log(conn, target, k) do
+    cand = if k == 1, do: target, else: "#{target}.#{k}"
+    # A name that exists (a symlink too) moves on to the next name before the
+    # open, so the local_data_dir symlink refusal never drops the log. The
+    # exclusive open below still guards a name that appears after this check.
+    # A FIFO with the log's name counts as taken too.
+    taken = match?({:ok, _}, File.lstat(cand))
+
+    case if(taken, do: {:exists, nil}, else: open_ext_new(conn, cand)) do
+      {:ok, f} ->
+        {f, cand}
+
+      {:exists, _} ->
+        open_ext_log(conn, target, k + 1)
+
+      {:refused, reason} ->
+        ext_refuse(reason)
+        {elem(File.open(null_device(), [:append, :binary]), 1), nil}
+
+      {:error, reason} ->
+        ext_refuse("cannot open #{cand}: #{:file.format_error(reason)}")
+        {elem(File.open(null_device(), [:append, :binary]), 1), nil}
+    end
   end
 
   defp receive_log_blocks(conn, f) do
@@ -3222,9 +3333,9 @@ defmodule SmartWire do
 
   # Unload and log open: a refusal goes to the null device, as a containment
   # refusal does; the statement fails at ReadyForQuery.
-  defp open_ext_write(_conn, nil), do: elem(File.open(null_device(), [:append, :binary]), 1)
+  defp open_ext_write(_conn, nil, _excl), do: elem(File.open(null_device(), [:append, :binary]), 1)
 
-  defp open_ext_write(conn, target) do
+  defp open_ext_write(conn, target, excl) do
     result =
       if below_subdir?(conn, target) do
         # (#122) Erlang has no openat or O_NOFOLLOW, so there is no safe
@@ -3237,7 +3348,9 @@ defmodule SmartWire do
            "write the file directly in local_data_dir (#122)"}
       else
         # (#122) The containment check of the opened file also runs for a write.
-        open_ext_file(conn, target, [:append, :binary], true)
+        if excl,
+          do: open_ext_new(conn, target),
+          else: open_ext_replace(conn, target)
       end
 
     case result do
@@ -3245,14 +3358,18 @@ defmodule SmartWire do
         # (#466, owner decision) An unload replaces the file: append made a
         # repeated export duplicate the rows. The truncate comes after the
         # checks, so a refused file keeps its content. A FIFO is left as is.
-        if match?({:ok, %{type: :regular}}, File.stat(target)) do
+        # (#656) In exclusive mode the file is new or a FIFO: never truncate.
+        # (#656 review) lstat, never stat: open_ext_replace verified that the
+        # name is no link; truncate only a regular file.
+        # (#656 re-review) the type of the OPENED handle decides, not the name.
+        if not excl and match?({:ok, %{type: :regular}}, handle_info(f)) do
           {:ok, 0} = :file.position(f, 0)
           :ok = :file.truncate(f)
         end
 
         f
 
-      {:refused, reason} ->
+      {tag, reason} when tag in [:refused, :exists] ->
         ext_refuse(reason)
         {:ok, f} = File.open(null_device(), [:append, :binary])
         f
@@ -3267,6 +3384,182 @@ defmodule SmartWire do
         f
     end
   end
+
+  # (#656) Open a NEW file: :exclusive is O_CREAT|O_EXCL, so the open itself
+  # fails when the name exists (a file or a symlink, which it never follows),
+  # and no check-then-open race can replace a file. An existing FIFO stays
+  # allowed: a write to a FIFO destroys no stored data. Its open uses append
+  # mode, so a FIFO swapped for a file after the lstat is never emptied.
+  defp open_ext_new(conn, target) do
+    case open_ext_file(conn, target, [:write, :exclusive, :binary], true) do
+      {:error, :eexist} ->
+        case File.lstat(target) do
+          {:ok, %{type: :other}} ->
+            if real_fifo?(target),
+              do: open_fifo_bounded(conn, target),
+              else: {:exists, exists_refusal(target)}
+          _ -> {:exists, exists_refusal(target)}
+        end
+
+      other ->
+        other
+    end
+  end
+
+  # (#656 review) lstat type :other is a FIFO, a socket or a device. Accept
+  # only a real FIFO: test(1) -p does not follow a link once lstat showed none.
+  # (#656 re-review) The handle's fstat and the name's lstat show the same
+  # inode, device and type, and the name is no link.
+  # A test sets {SmartWire, :ext_test_hook} in the process dictionary to swap
+  # a file around the open (#656 re-review: swap-and-restore race). Unset in
+  # normal use, so this is a no-op.
+  defp ext_test_hook(stage, path) do
+    case Process.get({__MODULE__, :ext_test_hook}) do
+      nil -> :ok
+      f -> f.(stage, path)
+    end
+  end
+
+  # fstat of an open handle, as a File.Stat (Erlang returns a record).
+  defp handle_info(f) do
+    case :file.read_file_info(f) do
+      {:ok, r} -> {:ok, File.Stat.from_record(r)}
+      other -> other
+    end
+  end
+
+  defp handle_matches?({:ok, h}, {:ok, n}),
+    do: n.type != :symlink and same_file?(h, n)
+
+  defp handle_matches?(_, _), do: false
+
+  defp real_fifo?(path) do
+    match?({:unix, _}, :os.type()) and
+      match?({_, 0}, System.cmd("test", ["-p", path], stderr_to_stdout: true))
+  end
+
+  # (#656, coordinator rule) unload_overwrite replaces only a regular file and
+  # never follows a symlink. Erlang has no O_NOFOLLOW, so lstat before the
+  # open refuses a link, and lstat after the open must show the same file and
+  # no link. The truncate in open_ext_write runs only after these checks. A
+  # link that appears between the two lstat calls is refused before any byte
+  # is written; at most O_CREAT made an empty file at a dangling link target.
+  defp open_ext_replace(conn, target) do
+    refuse = fn why -> {:refused, "external-table path refused: #{inspect(target)} #{why}"} end
+    pre = File.lstat(target)
+
+    cond do
+      match?({:ok, %{type: :symlink}}, pre) ->
+        refuse.("is a symbolic link, and the driver never follows a link for a write")
+
+      match?({:ok, %{type: :other}}, pre) and not real_fifo?(target) ->
+        refuse.("is not a regular file or a FIFO; the driver replaces only a regular file")
+
+      match?({:ok, %{type: t}} when t not in [:regular, :other], pre) ->
+        refuse.("is not a regular file or a FIFO; the driver replaces only a regular file")
+
+      true ->
+        ext_test_hook(:before_open, target)
+
+        opened =
+          if match?({:ok, %{type: :other}}, pre),
+            do: open_fifo_bounded(conn, target),
+            else: open_ext_file(conn, target, [:append, :binary], true)
+
+        ext_test_hook(:after_open, target)
+
+        case opened do
+          {:ok, f} ->
+            post = File.lstat(target)
+            # (#656 re-review) Check the OPENED handle, not only the name: a
+            # link swapped in and out around the open would make the open
+            # follow it. The handle must be the file that lstat showed.
+            handle = handle_info(f)
+
+            same =
+              handle_matches?(handle, post) and
+              case {pre, post} do
+                {_, {:ok, %{type: :symlink}}} -> false
+                {{:ok, a}, {:ok, b}} -> same_file?(a, b)
+                {{:error, _}, {:ok, %{type: :regular}}} -> true
+                _ -> false
+              end
+
+            if same do
+              {:ok, f}
+            else
+              File.close(f)
+              refuse.("changed between the check and the open (symbolic link or swapped file)")
+            end
+
+          other ->
+            other
+        end
+    end
+  end
+
+  # (#656 review) A write open of a FIFO blocks until a reader opens the other
+  # end. Erlang has no O_NONBLOCK open, so a watchdog bounds the wait: after
+  # @fifo_open_ms it opens the read end itself (raw), which releases the
+  # blocked open, and the driver then refuses the FIFO with a clear reason.
+  # The statement fails at 'Z' and the session stays usable. After the open,
+  # lstat must still show a FIFO: no symlink is followed.
+  @fifo_open_ms 5_000
+  defp open_fifo_bounded(conn, target) do
+    me = self()
+    ref = make_ref()
+
+    wd =
+      spawn(fn ->
+        receive do
+          {^ref, :done} -> :ok
+        after
+          @fifo_open_ms ->
+            case :file.open(target, [:read, :binary, :raw]) do
+              {:ok, r} -> :file.close(r)
+              _ -> :ok
+            end
+
+            send(me, {ref, :fired})
+        end
+      end)
+
+    mon = Process.monitor(wd)
+    result = open_ext_file(conn, target, [:append, :binary], true)
+    send(wd, {ref, :done})
+    receive do: ({:DOWN, ^mon, _, _, _} -> :ok)
+    fired = receive do: ({^ref, :fired} -> true), after: (0 -> false)
+    # (#656 re-review) the OPENED handle must be the FIFO that lstat shows.
+    still_fifo =
+      case result do
+        {:ok, f} ->
+          post = File.lstat(target)
+          match?({:ok, %{type: :other}}, post) and real_fifo?(target) and
+            handle_matches?(handle_info(f), post)
+
+        _ ->
+          true
+      end
+
+    case result do
+      {:ok, f} when fired or not still_fifo ->
+        File.close(f)
+
+        if fired,
+          do: {:refused, "external-table path refused: #{inspect(target)} is a FIFO with no " <>
+                "reader within #{div(@fifo_open_ms, 1000)} s; start the reader before the statement"},
+          else: {:refused, "external-table path refused: #{inspect(target)} changed during the open"}
+
+      other ->
+        other
+    end
+  end
+
+  defp exists_refusal(target),
+    do:
+      "external-table write refused: the file #{inspect(target)} exists, and the driver " <>
+        "does not replace an existing file. Remove the file, or, for an unload, connect with " <>
+        "unload_overwrite: true to replace it"
 
   # (#122) True when the real directory of target is not the real root. An
   # unresolvable directory counts as below, so the caller refuses.

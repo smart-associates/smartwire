@@ -83,6 +83,20 @@ Failed local-file load (#266): when the driver cannot read the file of a
 throws with the local reason and the server text ("Transaction rolled back by
 client"). The connection stays open.
 
+Unload to an existing file (#656): an unload (an external table or
+`REMOTESOURCE` write to a client file) creates a new file. When the file
+exists, the statement throws with the path and the option name, and the file
+keeps its content. Connect with `unload_overwrite=true` to replace an existing
+file. An existing FIFO is always accepted.
+With `unload_timestamp=true`, an unload to a taken name writes to `NAME.YYYYMMDD-HHMMSS`
+(local time), then `.2`, `.3`, ..., and a warning names that file.
+`unload_overwrite=true` wins when both options are set. Known limit: Windows has no O_NOFOLLOW;
+there the replace checks the name (lstat) before and after the open, so a
+link swapped in and back around the open is not detected. A log or bad file that the server
+names (`.nzlog`, `.nzbad`) is never replaced, never appended to and never follows a symbolic link.
+When the name exists, the driver writes the log to the first free name of
+`NAME.2`, `NAME.3`, ..., and a warning names that file. The load succeeds.
+
 Empty SQL and multi-statement strings (#237): an empty or blank SQL text
 throws and sends nothing. `query` with several statements returns ONE result:
 the last statement that returns rows, or else the last statement.

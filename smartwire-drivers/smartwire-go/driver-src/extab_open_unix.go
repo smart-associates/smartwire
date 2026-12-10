@@ -29,3 +29,10 @@ func linkCount(_ *os.File, info os.FileInfo) (uint64, bool) {
 	}
 	return uint64(st.Nlink), true
 }
+
+// oNonblock makes an open of a FIFO with no reader fail with ENXIO instead of
+// a wait without end (#656 review).
+const oNonblock = syscall.O_NONBLOCK
+
+// isNoReaderError reports ENXIO: a FIFO opened for a write has no reader.
+func isNoReaderError(err error) bool { return errors.Is(err, syscall.ENXIO) }

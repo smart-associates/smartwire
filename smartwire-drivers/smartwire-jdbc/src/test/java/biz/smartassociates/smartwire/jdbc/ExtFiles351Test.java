@@ -38,15 +38,42 @@ public class ExtFiles351Test {
             }
             String err = null;
 
-            // /dev/full: every write fails with "No space left on device".
+            // Every write fails with "No space left on device". #656 refuses
+            // /dev/full (a device file), so a test hook makes the writes fail.
+            Path full = dir.resolve("full.csv");
             FakeWire g = new FakeWire();
-            g.raw(unload("/dev/full", new int[]{1, 1, 3})).C("CREATE EXTERNAL TABLE").Z().select("A", "7").Z();
+            g.raw(unload(full.toString(), new int[]{1, 1, 3})).C("CREATE EXTERNAL TABLE").Z().select("A", "7").Z();
             WireConnection w = g.wire();
-            try { w.query("CREATE EXTERNAL TABLE '/dev/full' USING (REMOTESOURCE 'jdbc') AS SELECT 1"); }
+            WireConnection.extTestUnloadOut = o -> new java.io.FilterOutputStream(o) {
+                @Override public void write(byte[] b, int off, int len) throws IOException { throw new IOException("No space left on device"); }
+                @Override public void write(byte[] b) throws IOException { throw new IOException("No space left on device"); }
+            };
+            try { w.query("CREATE EXTERNAL TABLE 'full' USING (REMOTESOURCE 'jdbc') AS SELECT 1"); }
             catch (IOException e) { err = e.getMessage(); }
+            finally { WireConnection.extTestUnloadOut = null; Files.deleteIfExists(full); }
             expect("a local write error fails the unload", err != null && err.contains("No space left"), err);
             expect("a local write error keeps the session open", w.isOpen(), "closed");
             expect("the next query reads its own answer", "7".equals(w.query("SELECT 7").rows.get(0)[0]), "");
+
+            // #656 review: a FIFO with no reader must not hang the connection.
+            Path fifo = dir.resolve("noreader.fifo");
+            new ProcessBuilder("mkfifo", fifo.toString()).inheritIO().start().waitFor();
+            long saved = WireConnection.fifoOpenTimeoutMs;
+            WireConnection.fifoOpenTimeoutMs = 500;
+            try {
+                FakeWire q = new FakeWire();
+                q.raw(unload(fifo.toString(), new int[]{1, 1, 3})).C("CREATE EXTERNAL TABLE").Z().select("A", "9").Z();
+                WireConnection wq = q.wire();
+                err = null;
+                long t0 = System.nanoTime();
+                try { wq.query("CREATE EXTERNAL TABLE 'f' USING (REMOTESOURCE 'jdbc') AS SELECT 1"); }
+                catch (IOException e) { err = e.getMessage(); }
+                long ms = (System.nanoTime() - t0) / 1_000_000;
+                expect("a FIFO with no reader fails the unload with a clear error",
+                    err != null && err.contains("has no reader") && err.contains(fifo.toString()), err);
+                expect("a FIFO with no reader does not hang (" + ms + " ms)", ms < 5000, "" + ms);
+                expect("a FIFO with no reader keeps the session", wq.isOpen() && "9".equals(wq.query("SELECT 9").rows.get(0)[0]), "");
+            } finally { WireConnection.fifoOpenTimeoutMs = saved; Files.deleteIfExists(fifo); }
 
             // EXTAB_SOCK_ERROR from the server: fail at 'Z', keep the session.
             FakeWire h = new FakeWire();

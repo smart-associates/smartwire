@@ -23,6 +23,7 @@ def client_for(server, dir)
   c.instance_variable_set(:@s, TCPSocket.new('127.0.0.1', server.addr[1]))
   c.instance_variable_set(:@host, 'rogue.example')
   c.instance_variable_set(:@local_data_dir, dir)
+  c.unload_overwrite = true # #656: so the #51 guards fire, not the exists check
   c
 end
 

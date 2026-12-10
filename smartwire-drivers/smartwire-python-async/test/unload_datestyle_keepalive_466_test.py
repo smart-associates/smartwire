@@ -23,7 +23,8 @@ async def test_unload():
             with open(target, "wb") as f:
                 f.write(b"OLD-ROW\n" * 5)
             for _ in range(2):
-                err, _ = await _query(_u_frame(target, b"ROW\n") + READY, use_root)
+                # #656: the replace needs unload_overwrite=True.
+                err, _ = await _query(_u_frame(target, b"ROW\n") + READY, use_root, True)
                 assert err is None, err
             with open(target, "rb") as f:
                 got = f.read()
