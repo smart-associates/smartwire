@@ -76,7 +76,7 @@ Dir.mktmpdir('sw862_') do |dir|
     c = SmartWire::Client.allocate
     File.binwrite(target, 'partial')
     File.open(target) { |h| c.send(:ext_unl_record, h, target) }
-    File.delete(target)
+    File.rename(target, "#{target}.orig") # not a delete: a freed inode can be reused for the new file
     File.binwrite(target, 'someone else')
     note = c.send(:ext_unl_cleanup)
     check(note.nil? && File.binread(target) == 'someone else', "#{tag}: a swapped name is not removed")

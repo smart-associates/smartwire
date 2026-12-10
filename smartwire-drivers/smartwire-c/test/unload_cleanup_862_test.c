@@ -107,7 +107,11 @@ static void scenario(int with_root)
     FILE *f = ext_unload_init(&C);
     assert(f);
     fputs("partial", f); fclose(f);
-    if (unlink(target) != 0) { perror("unlink"); fprintf(stderr, "err=%s target=%s\n", C.err, target); exit(1); }
+    /* Move the created file away, do not delete it: a freed inode can be reused for
+     * the new file, and the identity check could not tell the two apart. */
+    char orig[PATH_MAX + 16];
+    snprintf(orig, sizeof orig, "%s.orig", target);
+    assert(rename(target, orig) == 0);
     FILE *o = fopen(target, "wb"); assert(o); fputs("someone else", o); fclose(o);
     snprintf(C.err, sizeof C.err, "unload failed");
     ext_unl_finish(&C, 1);

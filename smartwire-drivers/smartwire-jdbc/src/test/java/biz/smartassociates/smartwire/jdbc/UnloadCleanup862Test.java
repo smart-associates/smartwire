@@ -69,7 +69,7 @@ public class UnloadCleanup862Test {
 
                 // a swapped name: another file is put under the name after the open
                 WireConnection.extTestUnloadOut = out -> {
-                    try { Files.delete(t); Files.writeString(t, "someone else"); } catch (IOException x) { throw new RuntimeException(x); }
+                    try { Files.move(t, t.resolveSibling(t.getFileName() + ".orig")); Files.writeString(t, "someone else"); } catch (IOException x) { throw new RuntimeException(x); }
                     return out;
                 };
                 try { e = run(dir, t, false, true, false, withRoot); } finally { WireConnection.extTestUnloadOut = null; }

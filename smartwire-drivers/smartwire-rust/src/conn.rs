@@ -3930,7 +3930,9 @@ mod tests {
         let mut f = c.ext_unload_init().unwrap();
         f.write_all(b"partial").unwrap();
         drop(f);
-        std::fs::remove_file(&target).unwrap();
+        // Move the created file away (do not delete it): a deleted inode can be
+        // reused for the new file, and the identity check could not tell them apart.
+        std::fs::rename(&target, t.root.join("created.orig")).unwrap();
         std::fs::write(&target, b"someone else").unwrap();
         let r = c.unload_cleanup(Err(Error::new("unload failed")));
         assert_eq!(r.err().unwrap().message(), "unload failed");

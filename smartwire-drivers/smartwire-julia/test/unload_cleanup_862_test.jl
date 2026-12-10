@@ -86,7 +86,7 @@ mktempdir() do d0
         open(target) do io
             SmartWire.unl_record!(c, io)
         end
-        rm(target)
+        mv(target, target * ".orig")      # not a delete: a freed inode can be reused for the new file
         write(target, "someone else")
         note = SmartWire.unl_cleanup!(c)
         check(note === nothing && read(target, String) == "someone else", "$tag: a swapped name is not removed")
