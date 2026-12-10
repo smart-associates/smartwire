@@ -87,7 +87,10 @@ internal static class Log518
             (r, wp) = Load(root, "/tmp", "SW518_L.SWTEST");
             T.Check(r == "OK", "#518 B: a refused log does not fail the load: " + r);
             T.Check(File.ReadAllText(target) == "keep", "#518 B: the file outside LocalDataDir is not written");
-            T.Check(wp.LastNotices.Any(n => n.Contains("WARNING") && n.Contains("skipped the server load log")), "#518 B: a notice says the log was skipped: " + string.Join("|", wp.LastNotices));
+            // #656: the link is not followed; the log goes to a fresh name.
+            T.Check(wp.LastNotices.Any(n => n.Contains("WARNING") && n.Contains("SW518_L.SWTEST.nzlog.2"))
+                && File.ReadAllText(Path.Combine(root, "SW518_L.SWTEST.nzlog.2")) == "log text\n",
+                "#518 B / #656: a notice names the fresh log file: " + string.Join("|", wp.LastNotices));
             string next;
             try { wp.Dispose(); next = "OK"; } catch (Exception e) { next = e.Message; }
             T.Check(next == "OK", "#518 B: the stream stays in step");
@@ -98,17 +101,22 @@ internal static class Log518
                 "#518 C: '../name' is written as name inside LocalDataDir: " + r);
             wp.Dispose();
 
-            // D. (#656) The server names the log file too: an existing log
-            // file is kept, with and without LocalDataDir; the load succeeds.
+            // D. (#656) An existing log file is kept, with and without
+            // LocalDataDir; the new log goes to name.2, then name.3.
             foreach (var ldd in new[] { root, null })
             {
-                string keep = Path.Combine(root, "SW656_K.SWTEST.nzlog");
+                string keep = Path.Combine(root, $"SW656_{(ldd is null ? "N" : "R")}.SWTEST.nzlog");
                 File.WriteAllText(keep, "KEEP-ME\n");
-                (r, wp) = Load(ldd, root, "SW656_K.SWTEST");
-                T.Check(r == "OK" && File.ReadAllText(keep) == "KEEP-ME\n"
-                    && wp.LastNotices.Any(n => n.Contains("UnloadOverwrite")),
-                    $"#656 D root={ldd ?? "null"}: an existing log file is kept, load OK: {r} | {string.Join("|", wp.LastNotices)}");
-                wp.Dispose();
+                for (int k = 2; k <= 3; k++)
+                {
+                    (r, wp) = Load(ldd, root, Path.GetFileNameWithoutExtension(keep));
+                    string fresh = $"{keep}.{k}";
+                    T.Check(r == "OK" && File.ReadAllText(keep) == "KEEP-ME\n"
+                        && File.Exists(fresh) && File.ReadAllText(fresh) == "log text\n"
+                        && wp.LastNotices.Any(n => n.Contains(fresh)),
+                        $"#656 D root={ldd ?? "null"}: the new log goes to .{k}: {r} | {string.Join("|", wp.LastNotices)}");
+                    wp.Dispose();
+                }
             }
         }
         finally

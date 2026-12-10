@@ -355,8 +355,8 @@ CLR type that `GetFieldType` gives:
 
 - An unload refuses to replace a local file that exists. The statement
   fails with an error that names the file, and the file keeps its content.
-  The same rule applies to the server's load log files; a refused log is
-  skipped with a notice. Set `UnloadOverwrite=true` in the connection
+  A load log, bad or stats file never replaces an existing file: the
+  driver writes it to a fresh name (job.nzlog.2) and a notice names it. Set `UnloadOverwrite=true` in the connection
   string to replace the files. An existing FIFO still receives the rows.
 
 ### Release notes: behaviour changes in #518

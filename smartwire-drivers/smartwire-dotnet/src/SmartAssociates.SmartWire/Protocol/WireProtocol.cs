@@ -2114,7 +2114,8 @@ public sealed class WireProtocol : IDisposable
                         + "safe descriptor walk for a write there; write the file directly in LocalDataDir (GH #122)";
                 return null;
             }
-            if (IsLink(path)) { refused = "the final component is a symbolic link"; return null; }
+            // #656: for an exclusive write a link is a name that exists.
+            if (IsLink(path)) { refused = write && exclusive ? ExistsRefusal(path) : "the final component is a symbolic link"; return null; }
             if (write && exclusive && File.Exists(path))
             {
                 if (!IsFifo(path)) { refused = ExistsRefusal(path); return null; }
@@ -2275,6 +2276,8 @@ public sealed class WireProtocol : IDisposable
     public bool UnloadOverwrite { get; set; }
 
     /// <summary>#656: the refusal text for an unload file that exists.</summary>
+    private const string ExistsMark = "exists already; the driver does not overwrite";
+
     private static string ExistsRefusal(string path) =>
         $"the unload file \"{path}\" exists already; the driver does not overwrite an existing file. "
         + "Remove the file, choose a new name, or set UnloadOverwrite=true in the connection string (GH #656)";
@@ -2632,7 +2635,33 @@ public sealed class WireProtocol : IDisposable
                     ExtRefuse($"the server log file name \"{file}\" has no file name part");
             }
             string? logTo = _extRefused is null ? CheckedExtTabPath(path) : null;
-            if (logTo is not null) f = OpenExtWrite(logTo, exclusive: !UnloadOverwrite);
+            // #656 (owner decision): a log, bad or stats file opens
+            // exclusively and never follows a link. When the name exists, the
+            // new log goes to name.2, name.3 and so on: no log is appended
+            // to, replaced or lost, and a WARNING names the new file.
+            if (logTo is not null)
+            {
+                const int MaxSuffix = 1000;
+                for (int n = 1; n <= MaxSuffix; n++)
+                {
+                    string candidate = n == 1 ? logTo : $"{logTo}.{n}";
+                    f = OpenExtWrite(candidate, exclusive: true);
+                    if (_extRefused is not null && _extRefused.Contains(ExistsMark, StringComparison.Ordinal))
+                    {
+                        _extRefused = null;
+                        if (n == MaxSuffix) ExtRefuse($"\"{logTo}\" and the names .2 to .{MaxSuffix} exist already (GH #656)");
+                        continue;
+                    }
+                    if (_extRefused is null && n > 1)
+                    {
+                        string w = $"WARNING: the server log file \"{logTo}\" exists already; the driver wrote the new log to \"{candidate}\" (GH #656)";
+                        Console.Error.WriteLine("smartwire: " + w);
+                        SessionSettings.Debug?.Invoke("smartwire: " + w);
+                        AddNotice(Encoding.UTF8.GetBytes(w));
+                    }
+                    break;
+                }
+            }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
         {
