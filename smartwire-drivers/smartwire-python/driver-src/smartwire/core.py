@@ -1646,7 +1646,11 @@ class Cursor():
         batch_tx = (len(first) > 1 and c is not None
                     and getattr(c, "autocommit", False)
                     and not getattr(c, "in_transaction", False)
-                    and _first_keyword(operation) in _BATCH_TX_KEYWORDS)
+                    and _first_keyword(operation) in _BATCH_TX_KEYWORDS
+                    # SQL text with its own COMMIT or ROLLBACK would end
+                    # the batch transaction in the middle: old path.
+                    and _tx_end_statements(operation) == (0, 0))
+        self._batch_fail = None
         if batch_tx:
             c._autocommit = False
             self._batch_tx = True
@@ -1662,11 +1666,17 @@ class Cursor():
                         exc, CommitOutcomeUnknownError) else 0
                     exc.executemany_rowcount = self._row_count
                     raise
-        except BaseException:
+        except BaseException as exc:
             if batch_tx:
-                self._batch_rollback(c)
-                if self._row_count != -1:
-                    self._row_count = 0  # rolled back: no row is done
+                self._batch_rb_ok = self._batch_rollback(c)
+                # No row is done; only an unknown COMMIT outcome (08007)
+                # leaves the row count unknown.
+                self._row_count = (-1 if isinstance(
+                    exc, CommitOutcomeUnknownError) else 0)
+                if self._batch_fail is not None:
+                    # The set error text is written only now, after the
+                    # ROLLBACK, so that it states the observed outcome.
+                    self._executemany_error(*self._batch_fail)
             raise
         finally:
             if batch_tx:
@@ -1677,16 +1687,32 @@ class Cursor():
         return self
 
     def _batch_rollback(self, c):
-        """#835: end the batch transaction after a failure, so that the
-        connection is back in plain autocommit with no open transaction."""
-        if getattr(c, "_sock", None) is None or not c.in_transaction:
-            return
+        """#835: end the batch transaction after a failure. Returns True
+        when no transaction is open afterwards (the ROLLBACK is confirmed,
+        or none was needed). When the ROLLBACK is not confirmed on a live
+        socket, the connection is closed: otherwise later autocommit
+        statements would run inside the old transaction and never commit.
+        The server rolls back the transaction of a closed session."""
+        if getattr(c, "_sock", None) is None:
+            return False
+        if not c.in_transaction:
+            return True
         try:
             c._send_rollback()
         except Exception as rb_exc:
-            c.log.warning("executemany: ROLLBACK of the batch transaction "
-                          "failed: %s", rb_exc)
+            c.log.error("executemany: ROLLBACK of the batch transaction "
+                        "failed, the driver closes the connection: %s",
+                        rb_exc)
+            try:
+                c.close()
+            except Exception as close_exc:
+                c.log.warning("executemany: close after the failed "
+                              "ROLLBACK failed: %s", close_exc)
+                c._sock = None
+            return False
+        # Only a confirmed ROLLBACK ends the failed state.
         c._tx_failed = False
+        return True
 
     def _executemany_sets(self, operation, sets, rowcounts):
         for parameters in sets:
@@ -1702,7 +1728,11 @@ class Cursor():
                 done = -1 if -1 in rowcounts else sum(rowcounts)
                 self._row_count = done
                 if isinstance(exc, Error):
-                    self._executemany_error(exc, len(rowcounts), done)
+                    if getattr(self, "_batch_tx", False):
+                        # #835: the text waits for the ROLLBACK outcome.
+                        self._batch_fail = (exc, len(rowcounts), done)
+                    else:
+                        self._executemany_error(exc, len(rowcounts), done)
                 raise
             rowcounts.append(self._row_count)
 
@@ -1722,8 +1752,15 @@ class Cursor():
                 # rolls it back before the error reaches the caller.
                 exc.executemany_rowcount = 0
                 self._row_count = 0
-                state = ("they are rolled back: executemany ran all sets "
-                         "in one transaction, none is committed")
+                if getattr(self, "_batch_rb_ok", False):
+                    state = ("they are rolled back: executemany ran all "
+                             "sets in one transaction, none is committed")
+                else:
+                    state = ("the ROLLBACK of the batch transaction was not "
+                             "confirmed, so the driver closed the "
+                             "connection; executemany ran all sets in one "
+                             "transaction, and the server rolls back the "
+                             "transaction of a closed session")
             elif c is None or getattr(c, "_sock", None) is None:
                 state = ("the connection is closed; under autocommit they "
                          "are committed, in a transaction they are rolled "

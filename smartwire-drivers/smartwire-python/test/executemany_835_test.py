@@ -65,6 +65,146 @@ def test_single_set_unchanged():
     print("ok   one set: no extra BEGIN/COMMIT")
 
 
+class BadCommitNps(BadValueNps):
+    """COMMIT answers a server error: the server did not commit."""
+
+    def _run(self, s):
+        if s.strip().lower() == "commit":
+            self._frame(b"E", b"ERROR:  commit refused\n\x00")
+            self.pending = []
+            self.in_tx = False
+            return False
+        return super()._run(s)
+
+
+def test_commit_failure_rowcount_zero():
+    srv = BadCommitNps()
+    c = base._connection(srv)
+    cur = c.cursor()
+    try:
+        cur.executemany(SQL, [(1,), (2,)])
+    except core.Error as exc:
+        assert exc.executemany_rowcount == 0, exc.executemany_rowcount
+    else:
+        raise AssertionError("no error")
+    assert cur.rowcount == 0, cur.rowcount
+    assert srv.committed == [] and c.autocommit and not c.in_transaction
+    print("ok   failed COMMIT: rowcount 0")
+
+
+def test_commit_outcome_unknown_rowcount_minus_one():
+    srv = BadValueNps()
+    c = base._connection(srv)
+    cur = c.cursor()
+
+    def unknown():
+        raise core.CommitOutcomeUnknownError("link lost in COMMIT")
+    c.commit = unknown
+    try:
+        cur.executemany(SQL, [(1,), (2,)])
+    except core.CommitOutcomeUnknownError as exc:
+        assert exc.executemany_rowcount == -1
+    else:
+        raise AssertionError("no error")
+    assert cur.rowcount == -1, cur.rowcount
+    print("ok   COMMIT outcome unknown (08007): rowcount -1")
+
+
+def test_rollback_not_confirmed_closes_connection():
+    srv = BadValueNps()
+    c = base._connection(srv)
+    cur = c.cursor()
+
+    def broken():
+        raise core.OperationalError("ROLLBACK was not confirmed")
+    c._send_rollback = broken
+    exc = _fail(cur, [(1,), (13,)])
+    text = str(exc)
+    assert "they are rolled back" not in text, text
+    assert "not confirmed" in text and "closed the connection" in text, text
+    assert cur.rowcount == 0
+    assert c._sock is None, "the connection must be closed"
+    sent = len(srv.sent)
+    try:
+        cur.execute(SQL, (7,))
+    except core.Error:
+        pass
+    else:
+        raise AssertionError("execute after the failed ROLLBACK ran")
+    assert len(srv.sent) == sent, srv.sent[sent:]
+    assert srv.committed == [], srv.committed
+    print("ok   unconfirmed ROLLBACK: connection closed, nothing runs")
+
+
+def test_generator_raises_mid_batch():
+    srv = BadValueNps()
+    c = base._connection(srv)
+    cur = c.cursor()
+
+    def gen():
+        yield (1,)
+        yield (2,)
+        raise ValueError("source broke")
+    try:
+        cur.executemany(SQL, gen())
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("no error")
+    assert srv.committed == [], srv.committed
+    assert _tx_words(srv)[-1] == "rollback", _tx_words(srv)
+    assert cur.rowcount == 0, cur.rowcount
+    assert c.autocommit and not c.in_transaction
+    print("ok   generator error mid-batch: rolled back, rowcount 0")
+
+
+def test_open_transaction_keeps_old_path():
+    srv = BadValueNps()
+    c = base._connection(srv)
+    cur = c.cursor()
+    cur.execute("begin")
+    assert c.in_transaction
+    cur.executemany(SQL, [(1,), (2,)])
+    assert _tx_words(srv) == ["begin"], _tx_words(srv)
+    assert srv.committed == [] and c.in_transaction
+    print("ok   SQL-text transaction open: no batch BEGIN/COMMIT")
+
+
+def test_autocommit_off_keeps_old_path():
+    srv = BadValueNps()
+    c = base._connection(srv, autocommit=False)
+    cur = c.cursor()
+    cur.executemany(SQL, [(1,), (2,)])
+    assert _tx_words(srv) == ["begin"], _tx_words(srv)
+    assert srv.committed == [] and c.in_transaction
+    c.commit()
+    assert srv.committed == [1, 2]
+    print("ok   autocommit off: the caller commits")
+
+
+def _no_batch_begin(sql):
+    srv = BadValueNps()
+    c = base._connection(srv)
+    cur = c.cursor()
+    try:
+        cur.executemany(sql, [(1,), (2,)])
+    except Exception:
+        pass  # the fake server does not run this SQL; only BEGIN counts
+    assert srv.sent, "nothing was sent"
+    assert srv.sent[0].strip().lower() != "begin", srv.sent[0]
+
+
+def test_ddl_and_with_keep_old_path():
+    _no_batch_begin("CREATE TABLE t2 AS SELECT ? AS a")
+    _no_batch_begin("WITH x AS (SELECT ? AS a) INSERT INTO t SELECT a FROM x")
+    print("ok   DDL and WITH ... INSERT: no batch transaction")
+
+
+def test_sql_with_own_commit_keeps_old_path():
+    _no_batch_begin("INSERT INTO t VALUES (?); COMMIT")
+    print("ok   SQL text with its own COMMIT: no batch transaction")
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in sorted(globals().items()):
