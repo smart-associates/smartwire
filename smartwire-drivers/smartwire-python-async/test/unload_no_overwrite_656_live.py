@@ -60,6 +60,23 @@ async def run(label, host, tmp):
         await conn.query(unload)
         check(label, "unload_overwrite=True replaces the file",
               open(path).read().strip() == "1", repr(open(path).read()))
+        src = os.path.join(tmp, "in.txt")
+        with open(src, "w") as f:
+            f.write("2\n")
+        logdir = os.path.join(tmp, "logs")
+        os.mkdir(logdir)
+        load = ("INSERT INTO %s SELECT * FROM EXTERNAL '%s' (i int) USING "
+                "(REMOTESOURCE 'odbc' DELIMITER '|' LOGDIR '%s')" % (t, src, logdir))
+        await conn.query(load)
+        first = sorted(os.listdir(logdir))
+        snap = {n: open(os.path.join(logdir, n), "rb").read() for n in first}
+        res = await conn.query(load)
+        new = [n for n in sorted(os.listdir(logdir)) if n not in first]
+        check(label, "second load: old logs unchanged", all(
+            open(os.path.join(logdir, n), "rb").read() == snap[n] for n in first))
+        check(label, "second load: new logs under .2 names, notice",
+              bool(new) and all(n.endswith(".2") for n in new)
+              and any(".2" in n for n in res.notices), "%s -> %s" % (first, new))
     finally:
         await conn.query("DROP TABLE " + t)
         await conn.close()

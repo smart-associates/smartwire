@@ -2436,28 +2436,26 @@ class Connection:
         file refused there too goes to os.devnull. Both log a WARNING and add
         a notice. A refusal recorded before this frame still raises (as sync
         #230, Go #333, JDBC #350)."""
-        overwrite = getattr(self, "_unload_overwrite", False)
+        def _notify(note):
+            _log.warning("smartwire_async: %s", note)
+            if res is not None:
+                _add_notices(res.notices, [note])
+            _add_notices(self.notices, [note])
+
         if not getattr(self, "_local_data_dir", None):
-            # #656: the server names this file. Never follow a link, and
-            # never replace a file that exists unless unload_overwrite=True.
-            # The rows are loaded, so an existing file is a notice, not an
-            # error (#513).
-            flags = (_os.O_WRONLY | _os.O_CREAT | getattr(_os, "O_NOFOLLOW", 0)
-                     | getattr(_os, "O_CLOEXEC", 0) | getattr(_os, "O_BINARY", 0)
-                     | (_os.O_TRUNC if overwrite else _os.O_EXCL))
-            try:
-                return _os.fdopen(_os.open(asked, flags, 0o666), "ab")
-            except FileExistsError:
-                if _os.path.isdir(asked) and not _os.path.islink(asked):
-                    raise
-                note = (f"the external-table log file {asked!r} exists; the driver did not"
-                        f" overwrite it and did not write the new log. Connect with"
-                        f" unload_overwrite=True to replace it (#656)")
-                _log.warning("smartwire_async: %s", note)
-                if res is not None:
-                    _add_notices(res.notices, [note])
-                _add_notices(self.notices, [note])
-                return open(_os.devnull, "ab")
+            # #656 (owner decision): the server names this file. Open it
+            # exclusively and never follow a link. When the name exists,
+            # write to a fresh name (T.nzlog.2, ...): never append, replace
+            # or discard. The WARNING and the notice name the file.
+            flags = (_os.O_WRONLY | _os.O_CREAT | _os.O_EXCL
+                     | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_CLOEXEC", 0)
+                     | getattr(_os, "O_BINARY", 0))
+            f, name = _open_unique(
+                asked, lambda n: _os.fdopen(_os.open(n, flags, 0o666), "ab"))
+            if name != asked:
+                _notify(f"the external-table log file {asked!r} exists; the driver"
+                        f" wrote the new log to {name!r} (#656)")
+            return f
         before = getattr(self, "_ext_refused", None)
         note = f = None
         why = None
@@ -2472,17 +2470,13 @@ class Connection:
                             f" outside local_data_dir; the driver wrote it to {target!r}")
             if target is not None:
                 try:
-                    f = self._open_contained(target, True, exclusive=not overwrite)
-                    if f is not None and overwrite:
-                        _truncate_regular(f)
-                except FileExistsError as exc:  # #656: keep the existing file
-                    if _os.path.islink(target):
-                        why = f"{target} is a symlink; local_data_dir refuses a symlink"
-                    elif _os.path.isdir(target):
-                        why = f"{target}: {exc}"
-                    else:
-                        why = (f"{target} exists; the driver does not overwrite it (connect"
-                               f" with unload_overwrite=True to replace it)")
+                    first = target
+                    f, target = _open_unique(            # #656: a fresh name
+                        target, lambda n: self._open_contained(n, True, exclusive=True))
+                    if f is not None and target != first:
+                        note = ((note + "; ") if note else "") + (
+                            f"the external-table log file {first!r} exists; the"
+                            f" driver wrote the new log to {target!r} (#656)")
                 except OSError as exc:          # a read-only directory, for example
                     why = f"{target}: {exc}"
             if why is None and before is None:
@@ -2494,10 +2488,7 @@ class Connection:
                     f" {why or 'local_data_dir refuses it'}")
             f = open(_os.devnull, "ab")
         if note is not None:
-            _log.warning("smartwire_async: %s", note)
-            if res is not None:
-                _add_notices(res.notices, [note])
-            _add_notices(self.notices, [note])
+            _notify(note)
         return f
 
     def _open_ext_append(self, target):
@@ -2519,7 +2510,11 @@ class Connection:
                     target, _os.O_WRONLY | _os.O_CREAT | _os.O_EXCL | _os.O_APPEND
                     | getattr(_os, "O_CLOEXEC", 0) | getattr(_os, "O_BINARY", 0),
                     0o666), "ab")
-            return _truncate_regular(open(target, "ab"))
+            # #656: unload_overwrite=True replaces a file, never through a link.
+            return _truncate_regular(_os.fdopen(_os.open(
+                target, _os.O_WRONLY | _os.O_CREAT | _os.O_APPEND
+                | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_CLOEXEC", 0)
+                | getattr(_os, "O_BINARY", 0), 0o666), "ab"))
         f = self._open_contained(target, True, exclusive=exclusive)
         # #466 (owner decision): an unload replaces the file; append made a
         # repeated export duplicate the rows. The truncate comes after the
@@ -2542,6 +2537,11 @@ class Connection:
             self._ext_refuse(f"unload: the file {target!r} exists; the driver does not"
                              f" overwrite it. Remove the file, or connect with"
                              f" unload_overwrite=True to replace it (#656)")
+            f = open(_os.devnull, "ab")
+        except OSError as exc:
+            # #656: for example a link with unload_overwrite=True (O_NOFOLLOW).
+            # Ack and discard; the query fails at 'Z' with the OS error.
+            self._ext_refuse(f"unload: cannot open the file {target!r}: {exc}")
             f = open(_os.devnull, "ab")
         self._w.write(b"\0\0\0\0")                # ack: file open, start sending
         await self._drain()
@@ -2897,6 +2897,24 @@ def _tx_end_statements(sql: str) -> Tuple[int, int]:
     return (commits, rollbacks)
 
 
+_LOG_NAME_TRIES = 1000
+
+
+def _open_unique(path, opener):
+    """#656 (owner decision): open a server-named log, bad-row or statistics
+    file exclusively. When the name exists (a file, a link or a directory),
+    try path.2, path.3 and so on: the old file is never appended to,
+    replaced or followed, and no log is lost. Returns (file or None, name)."""
+    last = None
+    for n in range(1, _LOG_NAME_TRIES + 1):
+        name = path if n == 1 else f"{path}.{n}"
+        try:
+            return opener(name), name
+        except FileExistsError as exc:
+            last = exc
+    raise last
+
+
 def _truncate_regular(f):
     """#466: empty an opened regular file (not a FIFO) before the unload."""
     import stat as _stat
@@ -3237,8 +3255,10 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
 
     unload_overwrite (#656): False (the default) refuses an unload to a client
     file that exists (the file stays as it was; the query raises after the
-    server answer) and keeps an existing log file (a notice). True replaces
-    the file. A FIFO is always written.
+    server answer). True replaces the file, never through a link. A FIFO is
+    always written. A log, bad-row or statistics file never replaces or
+    extends a file that exists: it gets a fresh name (T.nzlog.2), and the
+    WARNING and the notice name it.
     local_data_dir (GH #5): confine external-table local file I/O to this
       directory. None (the default) leaves behaviour unchanged. Honest threat
       model: the path arrives in the appliance's external-table handshake, echoed

@@ -53,51 +53,58 @@ async def test_unload_existing_refused():
         for use_root in (None, root):
             _existing(target)
             OVERWRITE[0] = False
-            err, _ = await _query(_u_frame(target, b"ROW\n") + READY, use_root)
+            err, _ = await _query(_u_frame(target, b"ROW\n") + READY, use_root, OVERWRITE[0])
             assert err and target in err and "unload_overwrite=True" in err, err
             assert _read(target) == OLD, "the existing file was changed"
             assert os.listdir(root) == ["out.txt"], os.listdir(root)
             OVERWRITE[0] = True
-            err, _ = await _query(_u_frame(target, b"ROW\n") + READY, use_root)
+            err, _ = await _query(_u_frame(target, b"ROW\n") + READY, use_root, OVERWRITE[0])
             assert err is None, err
             assert _read(target) == b"ROW\n", "unload_overwrite did not replace"
         OVERWRITE[0] = False
         link = os.path.join(root, "link.txt")
         os.symlink(os.path.join(root, "elsewhere"), link)
-        err, _ = await _query(_u_frame(link, b"ROW\n") + READY, None)
+        err, _ = await _query(_u_frame(link, b"ROW\n") + READY, None, OVERWRITE[0])
         assert err and "exists" in err, err
         assert not os.path.exists(os.path.join(root, "elsewhere"))
         new = os.path.join(root, "new.txt")
-        err, _ = await _query(_u_frame(new, b"ROW\n") + READY, None)
+        err, _ = await _query(_u_frame(new, b"ROW\n") + READY, None, OVERWRITE[0])
         assert err is None and _read(new) == b"ROW\n", err
     print("ok   unload: existing file and link refused and kept; option replaces")
 
 
 async def test_log_existing_kept_and_link_not_followed():
+    # #656 (owner decision): an existing log name gets a fresh name; the
+    # old file is never appended to or replaced; a link is never followed.
     with tempfile.TemporaryDirectory() as tmp:
         root = os.path.realpath(tmp)
         log = os.path.join(root, "SW513.nzlog")
         for use_root in (None, root):
-            _existing(log)
-            OVERWRITE[0] = False
-            res, again = await l513.run(l513.answer(root), use_root)
-            assert _read(log) == OLD, "the existing log file was changed"
-            assert any("exists" in n for n in res.notices), res.notices
-            OVERWRITE[0] = True
-            await l513.run(l513.answer(root), use_root)
-            assert _read(log) == b"load log\n", _read(log)
-            os.remove(log)
+            for ow in (False, True):
+                OVERWRITE[0] = ow
+                _existing(log)
+                res, again = await l513.run(l513.answer(root), use_root)
+                assert _read(log) == OLD, "the existing log file was changed"
+                assert _read(log + ".2") == b"load log\n", "the new log is missing"
+                assert _read(log + ".3") == b"load log\n", "the second new log is missing"
+                assert any(log + ".2" in n for n in res.notices), res.notices
+                for name in os.listdir(root):
+                    os.remove(os.path.join(root, name))
         victim = os.path.join(root, "victim")
         os.symlink(victim, log)
-        for ow in (False, True):
-            OVERWRITE[0] = ow
-            try:
-                await l513.run(l513.answer(root), None)
-            except Exception:
-                pass  # a link is an open error; it must not be followed
+        for use_root in (None, root):
+            OVERWRITE[0] = False
+            await l513.run(l513.answer(root), use_root)
             assert not os.path.exists(victim), "the log open followed a link"
+            assert _read(log + ".2") == b"load log\n"
+            os.remove(log + ".2")
+            os.remove(log + ".3")
+        OVERWRITE[0] = True
+        err, _ = await _query(_u_frame(log, b"ROW\n") + READY, None, OVERWRITE[0])
+        assert err is not None and not os.path.exists(victim), \
+            "unload_overwrite=True followed a link"
     OVERWRITE[0] = False
-    print("ok   log: existing file kept (notice), option replaces, link never followed")
+    print("ok   log: existing file kept, new log in .2/.3, link never followed")
 
 
 def test_connect_option():
