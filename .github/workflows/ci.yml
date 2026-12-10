@@ -670,6 +670,9 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/connect_errors_238_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      # (#786) auth code 2 or 7 without Kerberos: the text names the user name too
+      - run: julia --project=. test/auth_code2_786_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/exttab_name_cap_115_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/extab_load_fail_266_test.jl
