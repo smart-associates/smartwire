@@ -1572,11 +1572,17 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 		}
 		prevRefused := cn.extRefused
 		logTarget := cn.checkedExtTabPath(fullpath)
+		used := ""
 		if logTarget != "" {
-			fh, err = cn.openExtTabSink(logTarget, !cn.unloadOverwrite()) // #51: no-follow, link count 1
+			// #51: no-follow, link count 1. #656: exclusive; an existing
+			// name gives a fresh name (job.nzlog.2), never a replace.
+			fh, used, err = cn.openLogUnique(logTarget)
+			if err == nil && used != logTarget {
+				msg := fmt.Sprintf("the server's log file %q exists already; the driver wrote the new log to %q (#656)", logTarget, used)
+				elog.Infof(chopPath(funName()), "WARNING: %s", msg)
+				cn.addNotice("WARNING: " + msg)
+			}
 		}
-		// openExtTabSink records a refusal and hands back /dev/null with no
-		// error, so a changed extRefused is the refusal signal.
 		if logTarget == "" || err != nil || cn.extRefused != prevRefused {
 			why := cn.extRefused
 			if err != nil {

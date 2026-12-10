@@ -7,6 +7,7 @@ package smartwire
 // unless unloadoverwrite=true. No appliance, no network.
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,29 +97,36 @@ func TestUnloadExistingFifoStillWorks656(t *testing.T) {
 	}
 }
 
-// The server names the log file too: an existing log file is kept (the log
-// is skipped with a notice, the load does not fail), without a root as well.
-func TestLogFileRefusesExistingFile656(t *testing.T) {
+// The server names the log file too (owner decision on #656): an existing
+// log file is kept, the new log goes to job.nzlog.2, then job.nzlog.3, and
+// the notice names the new file. Even with unloadoverwrite=true.
+func TestLogFileUniqueName656(t *testing.T) {
 	elog.Initialize("OFF", "", "")
 	for _, withRoot := range []bool{true, false} {
 		root := t.TempDir()
 		log := filepath.Join(root, "job.nzlog")
 		os.WriteFile(log, []byte("KEEP-ME\n"), 0644)
-		opts := values{}
+		opts := values{"unloadoverwrite": "true"}
 		if withRoot {
 			opts["localdatadir"] = root
 		}
-		feed := append(append(be32(4), []byte("LOG!")...), be32(0)...)
-		cn := &conn{c: newFeedConn(feed), opts: opts}
-		cn.getFileFromBE(root, "job", 1)
-		if cn.extRefused != "" {
-			t.Fatalf("root=%v: log refusal failed the load: %q", withRoot, cn.extRefused)
-		}
-		if n := strings.Join(cn.Notices(), "|"); !strings.Contains(n, "unloadoverwrite") {
-			t.Fatalf("root=%v: no notice: %q", withRoot, n)
+		for n, body := range []string{"LOG2", "LOG3"} {
+			feed := append(append(be32(4), []byte(body)...), be32(0)...)
+			cn := &conn{c: newFeedConn(feed), opts: opts}
+			cn.getFileFromBE(root, "job", 1)
+			want := fmt.Sprintf("%s.%d", log, n+2)
+			if cn.extRefused != "" {
+				t.Fatalf("root=%v: log failed the load: %q", withRoot, cn.extRefused)
+			}
+			if notes := strings.Join(cn.Notices(), "|"); !strings.Contains(notes, want) {
+				t.Fatalf("root=%v: notice does not name %s: %q", withRoot, want, notes)
+			}
+			if b, _ := os.ReadFile(want); string(b) != body {
+				t.Fatalf("root=%v: %s holds %q", withRoot, want, b)
+			}
 		}
 		if b, _ := os.ReadFile(log); string(b) != "KEEP-ME\n" {
-			t.Fatalf("root=%v: log file replaced: %q", withRoot, b)
+			t.Fatalf("root=%v: old log changed: %q", withRoot, b)
 		}
 	}
 }

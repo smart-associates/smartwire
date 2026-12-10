@@ -231,8 +231,9 @@ func TestLogFileRefusesFinalSymlink(t *testing.T) {
 	if cn.extRefused != "" {
 		t.Fatalf("log refusal must not fail the load: %q", cn.extRefused)
 	}
-	if n := strings.Join(cn.Notices(), "|"); !strings.Contains(n, "was not written") {
-		t.Fatalf("no notice for the skipped log file: %q", n)
+	// #656: the link is not followed; the log goes to a fresh name.
+	if n := strings.Join(cn.Notices(), "|"); !strings.Contains(n, "job.nzlog.2") {
+		t.Fatalf("no notice that names the new log file: %q", n)
 	}
 	if b, _ := os.ReadFile(outside); string(b) != "OUTSIDE-SECRET\n" {
 		t.Fatalf("outside file changed: %q", b)

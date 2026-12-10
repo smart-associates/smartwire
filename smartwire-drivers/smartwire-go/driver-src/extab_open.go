@@ -52,6 +52,31 @@ func pathInside(root, real string) bool {
 // path, not the open-error path.
 var errExtTabRefused = errors.New("external-table path refused")
 
+// errExtTabExists marks an exclusive open that found the name taken (#656).
+var errExtTabExists = errors.New("the file exists already")
+
+// maxLogSuffix bounds the search for a free log file name (#656).
+const maxLogSuffix = 1000
+
+// openLogUnique opens a load log, bad or stats file (#656, owner decision):
+// exclusive, no symlink follow. When the name exists, it tries name.2,
+// name.3 and so on, so an old log is never appended to, replaced or lost.
+// It returns the file and the name it used.
+func (cn *conn) openLogUnique(path string) (*os.File, string, error) {
+	for n := 1; n <= maxLogSuffix; n++ {
+		name := path
+		if n > 1 {
+			name = fmt.Sprintf("%s.%d", path, n)
+		}
+		f, err := cn.openExtTabMode(name, true, true)
+		if errors.Is(err, errExtTabExists) {
+			continue
+		}
+		return f, name, err
+	}
+	return nil, "", fmt.Errorf("%w: %q and the names %q.2 to .%d exist already (#656)", errExtTabRefused, path, path, maxLogSuffix)
+}
+
 // extTabRoot returns the canonical localdatadir, or "" when it is unset or
 // cannot be resolved.
 func (cn *conn) extTabRoot() string {
@@ -107,7 +132,7 @@ func (cn *conn) openExtTabMode(path string, forWrite, exclusive bool) (*os.File,
 		if li, lerr := os.Lstat(path); lerr == nil && li.Mode()&os.ModeNamedPipe != 0 {
 			return cn.openExtTabFlag(path, forWrite, os.O_WRONLY)
 		}
-		return nil, fmt.Errorf("%w: the unload file %q exists already; the driver does not overwrite an existing file. Remove the file, choose a new name, or set the connection option unloadoverwrite=true (#656)", errExtTabRefused, path)
+		return nil, fmt.Errorf("%w: %w: the unload file %q exists already; the driver does not overwrite an existing file. Remove the file, choose a new name, or set the connection option unloadoverwrite=true (#656)", errExtTabRefused, errExtTabExists, path)
 	}
 	return f, err
 }
