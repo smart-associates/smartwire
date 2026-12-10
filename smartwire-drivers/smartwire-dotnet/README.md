@@ -411,6 +411,172 @@ to send the SQL unchanged. The appliance shows the session as ODBC.
 NuGet publication coming soon. Until then: project-reference
 `src/SmartAssociates.SmartWire` or `dotnet pack` it yourself.
 
+## API reference
+
+All public types are in the namespace `SmartAssociates.SmartWire` and derive from the ADO.NET base classes in `System.Data.Common`. Members that this table does not list behave as the base class defines.
+
+| Class | Base class |
+|---|---|
+| `SmartWireConnection` | `DbConnection` |
+| `SmartWireCommand` | `DbCommand` |
+| `SmartWireDataReader` | `DbDataReader` |
+| `SmartWireParameter` | `DbParameter` |
+| `SmartWireParameterCollection` | `DbParameterCollection` |
+| `SmartWireTransaction` | `DbTransaction` |
+| `SmartWireException` | `DbException` |
+| `SmartWireNoticeEventArgs` | `EventArgs` |
+
+### Connection string keys
+
+The format is `Key=Value;Key=Value`. Keys are not case-sensitive. `Open()` refuses an unknown key, a repeated key and a bad value before it connects. For quoting and the other rules, see [Quick start](#quick-start).
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `Host` | string | required | Host name or address of the appliance. |
+| `Port` | integer, 1..65535 | `5480` | Port. |
+| `Database` | string | required | Database to open. |
+| `Username` (alias `User`) | string | required | User name. Both spellings count as one key. |
+| `Password` | string | none | Password. `null` when absent; the driver refuses it if the server asks for one. |
+| `SecurityLevel` | integer, 0..3 | `0` | `0` prefer unsecured, `1` only unsecured, `2` prefer TLS, `3` require TLS. |
+| `SslVerify` | `none`, `ca`, `full` | none | TLS server check. See [TLS, forward secrecy and cancel](#tls-forward-secrecy-and-cancel-180-134-188). |
+| `SslRootCert` | file path | none | PEM file with the appliance certificate or its CA. |
+| `RequireForwardSecrecy` | boolean | `false` | `true` refuses a session without forward secrecy, also a cleartext session. |
+| `Kerberos` | boolean | `false` | `true` requires a completed Kerberos mutual authentication. |
+| `KerberosUsername` | string | none | Explicit Kerberos principal for unattended use. |
+| `KerberosPassword` | string | none | Password of that principal. |
+| `KerberosDomain` | string | none | Realm, when the user name does not imply it. |
+| `RemoteSourceRewrite` | boolean | `true` | `true` rewrites `REMOTESOURCE 'jdbc'` or `'dotnet'` to `'odbc'`. See [Client type and REMOTESOURCE](#client-type-and-remotesource-107). |
+| `LocalDataDir` | directory | none | Confines the local file I/O of external tables to this directory. |
+| `UnloadOverwrite` | boolean | `false` | `true` lets an unload replace an existing client file. |
+| `UnloadTimestamp` | boolean | `false` | `true` writes an unload whose file exists to `NAME.YYYYMMDD-HHMMSS`. |
+| `TcpKeepalive` | boolean | `true` | TCP keepalive on the session socket. |
+| `TcpKeepaliveIdle` | integer, 1..32767 | `60` | Seconds of silence before the first probe. |
+| `TcpKeepaliveInterval` | integer, 1..32767 | `15` | Seconds between probes. |
+| `TcpKeepaliveCount` | integer, 1..127 | `4` | Probes with no answer before the OS drops the connection. |
+| `DrainTimeout` | integer seconds, 1..2000000 | `60` | Time without a server message before an early reader end closes the connection. See [Streaming results](#streaming-results-816). |
+| `Session.<name>` | per setting | per setting | A session setting of the catalog `session-settings.json`, for example `Session.time_zone=Europe/Warsaw`. |
+
+Boolean keys accept `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off` for `UnloadOverwrite`, `UnloadTimestamp` and `TcpKeepalive`. `Kerberos`, `RemoteSourceRewrite` and `RequireForwardSecrecy` accept `true` and `false` only. The active `Session.<name>` settings are `time_zone`, `client_application_name`, `client_workstation_name`, `client_user_id`, `client_accounting_string`, `priority`, `query_timeout`, `inlist_threshold`, `show_deleted_records`, `serializable`, `max_query_restarts`, `enable_hashjoin`, `enable_mergejoin`, `enable_nestloop`, `enable_seqscan`, `enable_jit_stats`, `enable_jit_join`, `enable_factrel_planner` and `factrel_size_threshold`. The contract is in `docs/session-settings.md`. A value cannot contain `;`.
+
+```csharp
+var cs = "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret;"
+       + "SecurityLevel=3;SslVerify=full;SslRootCert=/etc/ssl/nps-ca.pem;Session.query_timeout=300";
+using var conn = new SmartWireConnection(cs);
+conn.Open();
+```
+
+### SmartWireConnection
+
+| Member | Type or signature | Purpose |
+|---|---|---|
+| `SmartWireConnection()`, `SmartWireConnection(string connectionString)` | constructors | Make a closed connection. |
+| `ConnectionString` | `string` | The connection string. `null` reads as `""`. |
+| `Database`, `DataSource` | `string` | The database and the host of the session. |
+| `ServerVersion` | `string` | The `version()` text of the server, read at `Open()`. |
+| `State` | `ConnectionState` | `Closed` or `Open`. It reads `Closed` when the server ended the session. |
+| `Open()` | `void` | Connects. Throws `SmartWireException` for a bad key or value or a failed login. |
+| `Close()` | `void` | Closes the connection. It drains a running statement first. It throws when a `DrainTimeout` ended an open reader. `Dispose` writes that error to stderr and never throws. |
+| `CreateCommand()` | `SmartWireCommand` | A typed command on this connection. |
+| `BeginTransaction()`, `BeginTransaction(IsolationLevel)` | `SmartWireTransaction` via `DbTransaction` | Sends `BEGIN`. Every level but `Chaos` is accepted, and the transaction reports `Serializable`. A second transaction on the connection throws `InvalidOperationException`. |
+| `ChangeDatabase(string)` | `void` | Throws `NotSupportedException`. Open a new connection. |
+| `InTransaction` | `bool` | `true` while a transaction is open. |
+| `Notices` | `IReadOnlyList<string>` | Notices of the last statement, at most 100. |
+| `InfoMessage` | `event EventHandler<SmartWireNoticeEventArgs>` | Raised after each statement that has notices. |
+| `LastKerberosAuthCode` | `int?` | The Kerberos auth code (`2` or `7`) of the connection, or `null` for a password login. |
+| `DrainTimeoutSeconds` | `int` | The `DrainTimeout` of the connection. |
+| `SessionQueryTimeout` | `int` | The `query_timeout` of the session in seconds. `0` is no limit. |
+| `DebugLog` | `static Action<string>?` | Optional sink. The driver writes one line for each applied session setting. |
+
+`OpenAsync` and `CloseAsync` are the `DbConnection` base methods, which call `Open()` and `Close()`.
+
+### SmartWireCommand
+
+| Member | Type or signature | Purpose |
+|---|---|---|
+| `SmartWireCommand()`, `SmartWireCommand(SmartWireConnection)`, `SmartWireCommand(string, SmartWireConnection)` | constructors | Make a command. |
+| `CommandText` | `string` | The SQL text. It can hold several statements. |
+| `CommandTimeout` | `int` | Seconds before the driver cancels the statement. The default is the `Session.query_timeout` of the connection (`0`, no limit), not 30 s. A value below `0` or above `int.MaxValue / 1000` throws `ArgumentOutOfRangeException`. |
+| `CommandType` | `CommandType` | Default `Text`. |
+| `Connection`, `Transaction`, `Parameters` | base properties | The connection, the transaction and the `SmartWireParameterCollection` of the command. |
+| `Notices` | `IReadOnlyList<string>` | Notices of the last execution, at most 100. |
+| `ExecuteNonQuery()` | `int` | The total of the INSERT, UPDATE and DELETE counts of all statements. `0` when none has a count. |
+| `ExecuteScalar()` | `object?` | The first column of the first row. `DBNull.Value` for SQL NULL, `null` when no row. |
+| `ExecuteReader()`, `ExecuteReader(CommandBehavior)` | `SmartWireDataReader` via `DbDataReader` | Returns at the first result set and streams the rest. `CommandBehavior.CloseConnection` closes the connection when the reader closes. |
+| `ExecuteNonQueryAsync(CancellationToken)`, `ExecuteScalarAsync(CancellationToken)`, `ExecuteReaderAsync(...)` | `Task` | Each runs the sync path on its own dedicated thread, so the call returns at once. A cancelled token cancels the statement on the server. |
+| `Cancel()` | `void` | Sends the server cancel for the running statement. The next read throws with SQLSTATE `57014`. |
+| `Prepare()` | `void` | Does nothing. The driver binds values on the client. |
+
+```csharp
+using var cmd = conn.CreateCommand();
+cmd.CommandText = "UPDATE customers SET active = @a WHERE id = @id";
+cmd.Parameters.Add(new SmartWireParameter("@a", false));
+cmd.Parameters.Add(new SmartWireParameter("@id", 42));
+int rows = await cmd.ExecuteNonQueryAsync();
+```
+
+### SmartWireParameter and SmartWireParameterCollection
+
+The driver replaces each `@name` in the SQL text with a literal. It skips string literals, quoted identifiers and comments. The type table is in [Parameter values](#parameter-values-439).
+
+| Member | Purpose |
+|---|---|
+| `new SmartWireParameter()`, `new SmartWireParameter(string name, object? value)` | Make a parameter. |
+| `ParameterName` (default `""`), `Value`, `DbType`, `Direction` (default `Input`), `IsNullable` (default `true`), `Size`, `SourceColumn`, `SourceColumnNullMapping` | The `DbParameter` properties. |
+| `Parameters.Add(SmartWireParameter)` | Adds the parameter and returns it. |
+| `Parameters.AddWithValue(string name, object? value)` | Adds a new parameter and returns it. |
+| `Parameters.Count`, `Clear()`, `Contains`, `IndexOf`, `Remove`, `RemoveAt` | The collection methods. Name lookup ignores case, and the leading `@` is optional. |
+
+### SmartWireDataReader
+
+The reader streams. See [Streaming results](#streaming-results-816) for the buffer, close and cancel rules, and [Reader value types](#reader-value-types-438) for the types.
+
+| Member | Purpose |
+|---|---|
+| `Read()`, `ReadAsync(CancellationToken)` | Move to the next row. `ReadAsync` waits for the row without a thread. |
+| `NextResult()` | Move to the next result set of a multi-statement text. It drops the rest of the current set. |
+| `FieldCount`, `HasRows`, `IsClosed`, `Depth`, `RecordsAffected` | State. `RecordsAffected` is complete after the last row or `Close()`. |
+| `Notices` | Notices of the statement. Complete after the last row or `Close()`. |
+| `GetName(int)`, `GetOrdinal(string)`, `GetDataTypeName(int)`, `GetFieldType(int)`, `GetSchemaTable()` | Column metadata. |
+| `IsDBNull(int)` | `true` for SQL NULL. |
+| `GetValue(int)`, `GetValues(object[])`, `GetFieldValue<T>(int)`, `this[int]`, `this[string]` | Typed values. `GetFieldValue<T>` with a `Nullable<T>` gives `null` for SQL NULL. |
+| `GetString`, `GetBoolean`, `GetByte`, `GetInt16`, `GetInt32`, `GetInt64`, `GetFloat`, `GetDouble`, `GetDecimal`, `GetDateTime`, `GetGuid`, `GetChar`, `GetTimeSpan` (all take `int ordinal`) | Typed getters. A getter of a NULL column throws `SmartWireException`: test `IsDBNull` first. `GetTimeSpan` is specific to this driver. |
+| `GetBytes(int, long, byte[]?, int, int)` | Reads a VARBINARY or ST_GEOMETRY column. Another type throws `InvalidCastException`. |
+| `GetChars(...)` | Throws `NotSupportedException`. Use `GetString`. |
+| `GetEnumerator()` | A `DbEnumerator` over the rows. |
+| `Close()` | Ends the reader. An early close reads the rest of the answer and drops it, with no cancel. |
+
+```csharp
+using var rdr = cmd.ExecuteReader();
+do {
+    while (await rdr.ReadAsync())
+        Console.WriteLine(rdr.IsDBNull(1) ? "(null)" : rdr.GetString(1));
+} while (rdr.NextResult());
+```
+
+### SmartWireTransaction
+
+| Member | Purpose |
+|---|---|
+| `Commit()` | Commits. After a failed statement it sends `ROLLBACK` and throws `SmartWireException` with SQLSTATE `40000`. When the link broke during COMMIT it throws with `08007` (outcome unknown). A second call throws `InvalidOperationException`. |
+| `Rollback()` | Rolls back. |
+| `IsolationLevel` | Always `Serializable`. |
+| `Dispose()` | Rolls back when the transaction has no `Commit()`. |
+
+See [Transactions, notices and multi-statement text](#transactions-notices-and-multi-statement-text-155).
+
+```csharp
+using var tx = conn.BeginTransaction();
+cmd.Transaction = tx;
+cmd.ExecuteNonQuery();
+tx.Commit();
+```
+
+### SmartWireException and SmartWireNoticeEventArgs
+
+`SmartWireException(string message)`, `(string message, Exception inner)`, `(string message, string? sqlState)` and `(string message, string? sqlState, Exception inner)` make the exception. `SqlState` (`string?`, the `DbException.SqlState` override) is the code of a matching row of `error-rules.json`, or one of the driver codes: `25P02` (transaction aborted), `40000` (rolled back, not committed), `08007` (commit outcome unknown), `57014` (cancelled or timed out), and `null` when no rule matches. See [SQLSTATE of a server error](#sqlstate-of-a-server-error-817).
+
+`SmartWireNoticeEventArgs` has `Notices` (`IReadOnlyList<string>`) and `Message` (`string`, the notices joined by newline).
+
 ---
 Built by [Smart Associates](https://smart-associates.biz) - two decades of
 IBM Netezza engineering. Part of our native-drivers programme (Python, Go,
