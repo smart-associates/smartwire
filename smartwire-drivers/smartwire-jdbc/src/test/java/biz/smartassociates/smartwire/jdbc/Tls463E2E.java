@@ -13,6 +13,20 @@ import java.util.Properties;
  * sslRootCert connects as "not set". Exit 0 passed, 1 failed, 2 env missing.
  */
 public class Tls463E2E {
+
+    // #889: the missing path is inside a fresh temporary directory, so no other
+    // process on a shared host can have created it.
+    private static final String MISSING = missingPath("sw463", "sw463.pem");
+
+    private static String missingPath(String tag, String name) {
+        try {
+            java.io.File d = java.nio.file.Files.createTempDirectory(tag).toFile();
+            d.deleteOnExit();
+            return new java.io.File(d, name).getPath();
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
     static int failed, passed;
 
     public static void main(String[] a) throws Exception {
@@ -36,7 +50,7 @@ public class Tls463E2E {
                     check(label + ": a wrong certificate is refused", false);
                 } catch (SQLException e) { check(label + ": a wrong certificate is refused by the check", e.getMessage().contains("verification failed")); }
             }
-            try (Connection c = DriverManager.getConnection(base + "&sslRootCert=/no/such/sw463.pem", p)) {
+            try (Connection c = DriverManager.getConnection(base + "&sslRootCert=" + MISSING, p)) {
                 check(label + ": a missing file is refused", false);
             } catch (SQLException e) { check(label + ": a missing file is named", e.getMessage().contains("does not exist or is not readable")); }
             try (Connection c = DriverManager.getConnection(base + "&sslRootCert=", p);
