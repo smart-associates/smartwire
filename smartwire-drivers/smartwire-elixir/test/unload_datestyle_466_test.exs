@@ -92,6 +92,25 @@ check.(match?({:error, "unload_overwrite must be" <> _},
        "#656 a string unload_overwrite was accepted")
 IO.puts("ok #656 unload_overwrite never follows a symlink; a non-boolean is refused")
 
+# ---- #656 review: a FIFO with no reader never hangs; one with a reader works
+fifo = root <> "/fifo656"
+File.rm(fifo)
+{_, 0} = System.cmd("mkfifo", [fifo])
+for opts <- [[local_data_dir: root], []], ow <- [false, true] do
+  t0 = System.monotonic_time(:millisecond)
+  {res, _} = run.([unload_overwrite: ow] ++ opts, "SELECT 1", unload_script.(fifo))
+  dt = System.monotonic_time(:millisecond) - t0
+  check.(dt < 12_000 and match?({:error, m} when is_binary(m), res) and String.contains?(elem(res, 1), "no reader"),
+         "#656 FIFO with no reader (#{inspect(opts)}, #{ow}): #{inspect(res)} after #{dt} ms")
+  out = root <> "/fifo656.got"
+  rd = Task.async(fn -> System.cmd("sh", ["-c", "timeout 20 cat #{fifo} > #{out}"]) end)
+  Process.sleep(500)
+  {res, _} = run.([unload_overwrite: ow] ++ opts, "SELECT 1", unload_script.(fifo))
+  Task.await(rd, 25_000)
+  check.(match?({:ok, _}, res) and File.read!(out) == "ROW\n", "#656 FIFO with a reader (#{ow}): #{inspect(res)}")
+end
+IO.puts("ok #656 a FIFO with no reader fails within 5 s; with a reader it works")
+
 # ---- #656: by default an existing file is refused and keeps its content ----
 for opts <- [[local_data_dir: root], []] do
   keep = root <> "/keep656.txt"

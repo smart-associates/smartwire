@@ -3346,7 +3346,7 @@ defmodule SmartWire do
         case File.lstat(target) do
           {:ok, %{type: :other}} ->
             if real_fifo?(target),
-              do: open_ext_file(conn, target, [:append, :binary], true),
+              do: open_fifo_bounded(conn, target),
               else: {:exists, exists_refusal(target)}
           _ -> {:exists, exists_refusal(target)}
         end
@@ -3384,7 +3384,12 @@ defmodule SmartWire do
         refuse.("is not a regular file or a FIFO; the driver replaces only a regular file")
 
       true ->
-        case open_ext_file(conn, target, [:append, :binary], true) do
+        opened =
+          if match?({:ok, %{type: :other}}, pre),
+            do: open_fifo_bounded(conn, target),
+            else: open_ext_file(conn, target, [:append, :binary], true)
+
+        case opened do
           {:ok, f} ->
             post = File.lstat(target)
 
@@ -3406,6 +3411,53 @@ defmodule SmartWire do
           other ->
             other
         end
+    end
+  end
+
+  # (#656 review) A write open of a FIFO blocks until a reader opens the other
+  # end. Erlang has no O_NONBLOCK open, so a watchdog bounds the wait: after
+  # @fifo_open_ms it opens the read end itself (raw), which releases the
+  # blocked open, and the driver then refuses the FIFO with a clear reason.
+  # The statement fails at 'Z' and the session stays usable. After the open,
+  # lstat must still show a FIFO: no symlink is followed.
+  @fifo_open_ms 5_000
+  defp open_fifo_bounded(conn, target) do
+    me = self()
+    ref = make_ref()
+
+    wd =
+      spawn(fn ->
+        receive do
+          {^ref, :done} -> :ok
+        after
+          @fifo_open_ms ->
+            case :file.open(target, [:read, :binary, :raw]) do
+              {:ok, r} -> :file.close(r)
+              _ -> :ok
+            end
+
+            send(me, {ref, :fired})
+        end
+      end)
+
+    mon = Process.monitor(wd)
+    result = open_ext_file(conn, target, [:append, :binary], true)
+    send(wd, {ref, :done})
+    receive do: ({:DOWN, ^mon, _, _, _} -> :ok)
+    fired = receive do: ({^ref, :fired} -> true), after: (0 -> false)
+    still_fifo = match?({:ok, %{type: :other}}, File.lstat(target)) and real_fifo?(target)
+
+    case result do
+      {:ok, f} when fired or not still_fifo ->
+        File.close(f)
+
+        if fired,
+          do: {:refused, "external-table path refused: #{inspect(target)} is a FIFO with no " <>
+                "reader within #{div(@fifo_open_ms, 1000)} s; start the reader before the statement"},
+          else: {:refused, "external-table path refused: #{inspect(target)} changed during the open"}
+
+      other ->
+        other
     end
   end
 
