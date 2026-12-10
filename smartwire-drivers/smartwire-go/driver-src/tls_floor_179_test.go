@@ -6,6 +6,7 @@ package smartwire
 
 import (
 	"crypto/tls"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -14,8 +15,11 @@ import (
 // show that the driver sets the floor. This test fails when the explicit
 // MinVersion is deleted from the driver's tls.Config.
 func TestTLSConfigHasTheTLS12Floor179(t *testing.T) {
+	// A path inside a fresh temp dir is sure not to exist; a fixed path such
+	// as /nonexistent can exist on a shared host and then the test fails.
+	missing := filepath.Join(t.TempDir(), "missing")
 	for _, mode := range []string{"", "require", "verify-ca", "verify-full"} {
-		cfg, _, err := sslConfig(values{"sslmode": mode, "host": "h", "sslcert": "/nonexistent", "sslkey": "/nonexistent"})
+		cfg, _, err := sslConfig(values{"sslmode": mode, "host": "h", "sslcert": missing, "sslkey": missing})
 		if err != nil {
 			t.Fatalf("sslmode %q: %v", mode, err)
 		}
