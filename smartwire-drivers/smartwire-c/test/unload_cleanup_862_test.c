@@ -125,6 +125,51 @@ static void scenario(int with_root)
     (void)other;
 }
 
+
+/* 'C' tag frame */
+static void send_tag(const char *tag)
+{
+    srv("C", 1); srv_i32(0); srv_i32((uint32_t)strlen(tag) + 1); srv(tag, strlen(tag) + 1);
+}
+
+/* two statements: the first unloads fine and its tag arrives, the second fails */
+static void later_statement(int with_root)
+{
+    char target[PATH_MAX + 16];
+    snprintf(target, sizeof target, "%s/first%d.csv", ROOT, with_root);
+    begin(with_root, 0);
+    send_u(with_root ? target + strlen(ROOT) + 1 : target); send_data("a,b\n"); send_tag("INSERT 0 1"); send_end(1);
+    run();
+    CHECK(exists(target), "with_root=%d: an error of a later statement keeps the earlier unload", with_root);
+    unlink(target);
+}
+
+/* the parent directory is swapped after the open: the removal goes to the directory
+ * that held the file, never to the same name in the new directory */
+static void swapped_parent(void)
+{
+    char sub[PATH_MAX + 8], moved[PATH_MAX + 16], tgt[PATH_MAX + 32], other[PATH_MAX + 32];
+    snprintf(sub, sizeof sub, "%s/sub", ROOT);
+    snprintf(moved, sizeof moved, "%s/sub_moved", ROOT);
+    assert(mkdir(sub, 0777) == 0);
+    snprintf(tgt, sizeof tgt, "%s/out.csv", sub);
+    begin(0, 0);
+    send_u(tgt);
+    { char skip5[5]; assert(read(C.fd, skip5, 5) == 5); }
+    FILE *f = ext_unload_init(&C);
+    assert(f);
+    fputs("partial", f); fclose(f);
+    assert(rename(sub, moved) == 0);
+    assert(mkdir(sub, 0777) == 0);
+    FILE *o = fopen(tgt, "wb"); assert(o); fputs("someone else", o); fclose(o);
+    snprintf(C.err, sizeof C.err, "unload failed");
+    ext_unl_finish(&C, 1);
+    CHECK(exists(tgt), "a file of the same name in a swapped parent directory stays");
+    snprintf(other, sizeof other, "%s/out.csv", moved);
+    CHECK(!exists(other), "the partial file in the old directory is removed");
+    close(g_fd); close(C.fd);
+}
+
 int main(void)
 {
     char tmpl[] = "/tmp/sw862_XXXXXX";
@@ -134,6 +179,9 @@ int main(void)
     alarm(30);
     scenario(1);
     scenario(0);
+    later_statement(1);
+    later_statement(0);
+    swapped_parent();
     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     printf("unload_cleanup_862_test: all passed\n");
     return 0;

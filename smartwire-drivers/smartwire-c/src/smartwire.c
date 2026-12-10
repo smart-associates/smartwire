@@ -152,8 +152,11 @@ struct smartwire_conn {
     int ext_log_open;  /* (#656) a log open: an existing FIFO counts as a taken name */
     /* (#862) The unload file that this statement created by an exclusive
      * create: the path to remove, and the device and inode of the opened
-     * file. NULL when the statement made no file (overwrite, a FIFO). */
-    char *unl_path;
+     * file. none when the statement made no file (overwrite, a FIFO). It
+     * belongs to ONE statement: the CommandComplete tag clears it, so an error
+     * of a later statement of the same SQL text never removes it. */
+    int unl_dirfd;       /* the directory that holds it, opened from the kernel path of the opened file; -1 = none */
+    char *unl_name;      /* its name in that directory */
     dev_t unl_dev;
     ino_t unl_ino;
     /* A containment refusal cannot abandon the statement where it happens: the
@@ -1874,8 +1877,10 @@ static FILE *ext_open_checked2_raw(smartwire_conn *c, const char *path, int load
 /* (#862) Remember a file that an unload created by an exclusive create. */
 static void ext_unl_forget(smartwire_conn *c)
 {
-    free(c->unl_path);
-    c->unl_path = NULL;
+    if (c->unl_name && c->unl_dirfd >= 0) close(c->unl_dirfd);
+    free(c->unl_name);
+    c->unl_name = NULL;
+    c->unl_dirfd = -1;
 }
 
 static FILE *ext_open_checked2(smartwire_conn *c, const char *path, int load, int replace,
@@ -1884,21 +1889,31 @@ static FILE *ext_open_checked2(smartwire_conn *c, const char *path, int load, in
     FILE *f = ext_open_checked2_raw(c, path, load, replace, violation);
     if (f && !load && !replace && !c->ext_log_open) {
         struct stat st;
+        char real[PATH_MAX * 2];
         if (fstat(fileno(f), &st) == 0 && S_ISREG(st.st_mode)) {
-            char full[PATH_MAX * 2 + 2];
-            if (c->local_data_dir && path[0] != '/') {
-                char root[PATH_MAX];
-                if (realpath(c->local_data_dir, root))
-                    snprintf(full, sizeof full, "%s/%s", root, path);
-                else full[0] = 0;
-            } else {
-                snprintf(full, sizeof full, "%s", path);
+            /* The kernel path of the OPENED file: its parent directory is the
+             * real one, so a swap of a path component later cannot redirect the
+             * removal. Where the platform gives no such path, use the name. */
+            if (ext_fd_path(fileno(f), real, sizeof real) != 0) {
+                if (c->local_data_dir && path[0] != '/') {
+                    char root[PATH_MAX];
+                    if (!realpath(c->local_data_dir, root)) return f;
+                    snprintf(real, sizeof real, "%s/%s", root, path);
+                } else {
+                    snprintf(real, sizeof real, "%s", path);
+                }
             }
-            if (full[0]) {
-                ext_unl_forget(c);
-                c->unl_path = strdup(full);
-                c->unl_dev = st.st_dev;
-                c->unl_ino = st.st_ino;
+            char *slash = strrchr(real, '/');
+            if (slash && slash[1]) {
+                *slash = 0;
+                int dfd = open(slash == real ? "/" : real, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (dfd >= 0) {
+                    ext_unl_forget(c);
+                    c->unl_dirfd = dfd;
+                    c->unl_name = strdup(slash + 1);
+                    c->unl_dev = st.st_dev;
+                    c->unl_ino = st.st_ino;
+                }
             }
         }
     }
@@ -1914,18 +1929,22 @@ static FILE *ext_open_checked2(smartwire_conn *c, const char *path, int load, in
  * at the end of the error text. */
 static void ext_unl_finish(smartwire_conn *c, int failed)
 {
-    if (!c->unl_path) return;
+    if (!c->unl_name || c->unl_dirfd < 0) return;
     if (failed) {
+        /* Check and delete in the directory that holds the file (by its
+         * descriptor, no link followed). Residual limit: between the check
+         * and the unlink another process with write access to that directory
+         * can swap the name; POSIX has no unlink by inode. */
         struct stat ls;
         char note[PATH_MAX + 160] = "";
-        if (lstat(c->unl_path, &ls) != 0) {
+        if (fstatat(c->unl_dirfd, c->unl_name, &ls, AT_SYMLINK_NOFOLLOW) != 0) {
             if (errno != ENOENT)
                 snprintf(note, sizeof note, "the driver could not check the partial unload file \"%s\": %s",
-                         c->unl_path, strerror(errno));
+                         c->unl_name, strerror(errno));
         } else if (ls.st_dev == c->unl_dev && ls.st_ino == c->unl_ino && S_ISREG(ls.st_mode)) {
-            if (unlink(c->unl_path) != 0 && errno != ENOENT)
+            if (unlinkat(c->unl_dirfd, c->unl_name, 0) != 0 && errno != ENOENT)
                 snprintf(note, sizeof note, "the driver could not remove the partial unload file \"%s\": %s",
-                         c->unl_path, strerror(errno));
+                         c->unl_name, strerror(errno));
         }   /* else: the name points at another file now; keep it */
         if (note[0]) {
             fprintf(stderr, "smartwire: WARNING - %s\n", note);
@@ -2857,6 +2876,7 @@ static int sw_send_query(smartwire_conn *c, const char *sql, int internal)
      * Since #264 a connection can outlive a statement that never reached
      * its own 'Z' check, so never let a refusal carry over to this one. */
     c->ext_load_failed = 0;               /* (#292) likewise */
+    ext_unl_forget(c);                    /* (#862) a new call: no file of an older call */
     c->ext_refused = 0;
     c->ext_refused_err[0] = 0;
     c->update_count = -1;
@@ -3283,6 +3303,7 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
             const char *tag = (const char *)body;
+            ext_unl_forget(c);   /* (#862) this statement is complete: its file is a result */
             /* (#153) Transaction state follows the tags, in stream order, so
              * "BEGIN; SELECT 1/0" ends with an open, failed transaction.
              * BEGIN WORK, COMMIT WORK and ROLLBACK WORK give the bare tags. */
