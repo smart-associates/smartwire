@@ -131,7 +131,7 @@ LIVE_TESTS=(
   # #102: session settings applied, SHOWn back, the timeout default (the cancel itself: CancelDrainE2E).
   # #765: it logs in with the Kerberos ticket, not SMARTWIRE_TEST_USER/_PASSWORD. Set all of
   # SMARTWIRE_LIVE_HOSTS (host names that match the appliance keytabs), SMARTWIRE_LIVE_USER
-  # (the Kerberos user), SMARTWIRE_LIVE_DATABASE=SWTEST and SMARTWIRE_LIVE_EXTRA=kerberos=true,
+  # (the Kerberos user), SMARTWIRE_LIVE_DATABASE=<database> and SMARTWIRE_LIVE_EXTRA=kerberos=true,
   # with KRB5CCNAME on a valid ticket. With the hosts set and no user it FAILS on purpose.
   "biz.smartassociates.smartwire.jdbc.SessionSettingsE2E:SMARTWIRE_LIVE_HOSTS"
   # #149 #150 #151 #141 #138: empty SQL, multiple results, warnings, no user, batches.
