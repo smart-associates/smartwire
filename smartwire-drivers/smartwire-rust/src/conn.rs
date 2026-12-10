@@ -98,7 +98,10 @@ const EXTAB_ERROR_FRAME: [u8; 12] = [0, 0, 0, 2, 0, 2, b'E', b'R', 0, 2, b'O', b
 /// from the kernel path of the opened file, so a path swapped later cannot
 /// redirect the removal), its name there, and device and inode of the file.
 struct UnlCreated {
-    dir: std::fs::File,
+    /// The directory handle; None where the platform gives none (not Linux).
+    dir: Option<std::fs::File>,
+    /// The directory as a path, used where there is no /proc to look up through the handle.
+    dirpath: String,
     name: String,
     dev: u64,
     ino: u64,
@@ -1008,12 +1011,18 @@ impl Connection {
         let real = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd()))
             .unwrap_or_else(|_| std::path::PathBuf::from(path));
         let (Some(parent), Some(name)) = (real.parent(), real.file_name()) else { return; };
-        let Ok(dir) = std::fs::File::open(parent) else { return; };
+        let dir = std::fs::File::open(parent).ok();
         self.unl_created = Some(UnlCreated {
-            dir, name: name.to_string_lossy().into_owned(), dev: m.dev(), ino: m.ino() });
+            dir, dirpath: parent.to_string_lossy().into_owned(),
+            name: name.to_string_lossy().into_owned(), dev: m.dev(), ino: m.ino() });
     }
+    /// Not Unix (Windows): no device and inode, no directory handle. Record the
+    /// name only, so that the cleanup can say that it cannot remove the file.
     #[cfg(not(unix))]
-    fn record_created(&mut self, _f: &std::fs::File, _path: &str) {}
+    fn record_created(&mut self, f: &std::fs::File, path: &str) {
+        if !f.metadata().map(|m| m.file_type().is_file()).unwrap_or(false) { return; }
+        self.unl_created = Some(UnlCreated { dir: None, dirpath: String::new(), name: path.to_string(), dev: 0, ino: 0 });
+    }
 
     /// (#862) The statement ended. When it failed, remove the file that it
     /// created, so that the caller can run the same unload again: a partial
@@ -1041,13 +1050,22 @@ impl Connection {
         // The name is looked up IN the directory that was opened with the
         // file (through its descriptor), never through a path that a swap of
         // a parent directory could redirect. /proc/self/fd/N is the kernel
-        // link to that very directory. Residual limit: between the check and
-        // the unlink another process with write access to that directory can
-        // still swap the name; POSIX has no unlink by inode.
+        // link to that very directory. Where there is no /proc (macOS), the
+        // lookup goes by the recorded directory path: a swap of a parent
+        // directory is then a limit. Residual limit for both: between the
+        // check and the unlink another process with write access to that
+        // directory can swap the name; POSIX has no unlink by inode.
         let (dev, ino) = (c.dev, c.ino);
-        let path = format!("/proc/self/fd/{}/{}", c.dir.as_raw_fd(), c.name);
+        let via_proc = c.dir.as_ref()
+            .map(|d| format!("/proc/self/fd/{}", d.as_raw_fd()))
+            .filter(|p| std::path::Path::new(p).is_dir());
+        let path = match via_proc {
+            Some(p) => format!("{p}/{}", c.name),
+            None => format!("{}/{}", c.dirpath, c.name),
+        };
         let path = path.as_str();
         match std::fs::symlink_metadata(path) {
+            // The directory is known and the lookup worked, so NotFound means that the file is gone.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => Some(format!("the driver could not check the partial unload file {path:?}: {e}")),
             Ok(m) if m.file_type().is_file() && m.dev() == dev && m.ino() == ino => {
@@ -1060,8 +1078,12 @@ impl Connection {
             Ok(_) => None, // the name points at another file now: keep it
         }
     }
+    /// Windows: the driver has no safe identity of the created file here (no device and
+    /// inode, no handle-based delete), so it removes nothing and says so.
     #[cfg(not(unix))]
-    fn remove_if_same(_c: &UnlCreated) -> Option<String> { None }
+    fn remove_if_same(c: &UnlCreated) -> Option<String> {
+        Some(format!("the driver cannot remove the partial unload file {:?} on this platform; remove it before you run the unload again", c.name))
+    }
 
     fn open_log_unique(&self, path: &str) -> std::result::Result<(std::fs::File, String), OpenFail> {
         const MAX_SUFFIX: u32 = 1000;
@@ -3918,6 +3940,24 @@ mod tests {
         assert_eq!(r.err().unwrap().message(), "unload failed");
         assert_eq!(std::fs::read(&target).unwrap(), b"someone else", "the file in the new directory stays");
         assert!(!moved.join("out.csv").exists(), "the partial file in the old directory is removed");
+    }
+
+    /// (#862) Where there is no /proc (macOS) the lookup goes by the recorded
+    /// directory path. The file is still removed, and a wrong identity keeps it.
+    #[test]
+    #[cfg(unix)]
+    fn cleanup_without_proc_uses_the_recorded_path_862() {
+        use std::os::unix::fs::MetadataExt;
+        let t = Tree::new("862f");
+        let target = t.root.join("out.csv");
+        std::fs::write(&target, b"partial").unwrap();
+        let m = std::fs::metadata(&target).unwrap();
+        let mk = |ino| UnlCreated { dir: None, dirpath: t.root.to_string_lossy().into_owned(),
+            name: "out.csv".into(), dev: m.dev(), ino };
+        assert!(Connection::remove_if_same(&mk(m.ino() + 1)).is_none());
+        assert!(target.exists(), "another identity keeps the file");
+        assert!(Connection::remove_if_same(&mk(m.ino())).is_none());
+        assert!(!target.exists(), "the recorded path removes the file");
     }
 
     #[test]
