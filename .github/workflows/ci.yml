@@ -595,6 +595,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#656) an unload never replaces a file without setUnloadOverwrite(true)
       - run: php -d ffi.enable=1 smartwire-php/test/unload_overwrite_656_test.php
+      # (#862) a failed unload removes the file that it created
+      - run: php -d ffi.enable=1 smartwire-php/test/unload_cleanup_862_test.php
       # (#664) no-FROM BOOLEAN and VARBINARY match the table path
       - run: php -d ffi.enable=1 smartwire-php/test/text_row_types_664_test.php
       # (#175) multi-statement results, notices, transaction status, SQLSTATE
