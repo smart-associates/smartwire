@@ -1923,8 +1923,17 @@ sub _ext_no_reader {
          . "cannot start. Start the reader first (#656)";
 }
 
+# (#656) O_NONBLOCK where the platform has it. Windows has no fcntl and no
+# FIFO, so the flag is 0 there and nothing is cleared.
+sub _ext_nonblock {
+    return 0 if $^O eq 'MSWin32';
+    require POSIX;
+    return POSIX::O_NONBLOCK();
+}
+
 sub _ext_clear_nonblock {
     my ($fh) = @_;
+    return 1 unless _ext_nonblock();
     require POSIX;
     my $fl = fcntl($fh, POSIX::F_GETFL(), 0);
     return defined $fl && fcntl($fh, POSIX::F_SETFL(), $fl & ~POSIX::O_NONBLOCK());
@@ -1977,11 +1986,12 @@ sub _open_ext_file {
                      . "never writes through a link, also with unload_overwrite (#656)";
         return (undef, $link_msg) if !$extra && -l $path;
         require POSIX;
-        my $nb = POSIX::O_NONBLOCK();
+        my $nb = _ext_nonblock();
         my $ok = sysopen($fh, $path, O_WRONLY | O_CREAT | $extra | $nb
                          | ($replace ? 0 : POSIX::O_EXCL()), 0666);
         if (!$ok && $!{EEXIST}) {
-            return (undef, _ext_exists_refusal($path)) unless -p $path && !-l $path;
+            # (#656) A log never goes into an existing FIFO: the name is taken.
+            return (undef, _ext_exists_refusal($path)) unless -p $path && !-l $path && !$opt{log};
             $ok = sysopen($fh, $path, O_WRONLY | $extra | $nb);
             # The name can change after the check: the OPENED file must be a FIFO.
             if ($ok && !-p $fh) { close $fh; return (undef, _ext_exists_refusal($path)) }
@@ -2019,7 +2029,7 @@ sub _open_ext_file {
     # (#656) O_EXCL unless the caller allows a replace; it also refuses a
     # symlink in the final component.
     require POSIX;
-    my $flags = ($write ? (O_WRONLY | O_CREAT | POSIX::O_NONBLOCK() | ($replace ? 0 : POSIX::O_EXCL()))
+    my $flags = ($write ? (O_WRONLY | O_CREAT | _ext_nonblock() | ($replace ? 0 : POSIX::O_EXCL()))
                         : O_RDONLY)
               | $nofollow;
     # (#109) Walk from a root descriptor where the platform allows it, so a
@@ -2039,8 +2049,9 @@ sub _open_ext_file {
     my $opened = $walked ? defined $fh : sysopen($fh, $path, $flags, 0666);
     if (!$opened && $write && $!{EEXIST}) {
         # (#656) A FIFO that exists is allowed; the checks below still run.
-        return (undef, _ext_exists_refusal($path)) unless -p $path && !-l $path;
-        $flags = O_WRONLY | POSIX::O_NONBLOCK() | $nofollow;
+        # (#656) A log never goes into an existing FIFO: the name is taken.
+        return (undef, _ext_exists_refusal($path)) unless -p $path && !-l $path && !$opt{log};
+        $flags = O_WRONLY | _ext_nonblock() | $nofollow;
         ($walked, $wfh) = $nofollow ? $self->_ext_walk_open($path, $flags) : (0);
         $fh = $wfh if $walked;
         $opened = $walked ? defined $fh : sysopen($fh, $path, $flags, 0666);

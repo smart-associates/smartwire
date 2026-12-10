@@ -106,6 +106,24 @@ for my $with_root (1, 0) {
     check(!defined $e && slurp($t) eq "OW\n", "timestamp (root=$with_root): overwrite wins");
 }
 
+# A FIFO at a log name counts as taken: the log goes to NAME.2, with a
+# reader and without one; the FIFO gets no byte.
+for my $with_root (1, 0) {
+    for my $reader (0, 1) {
+        my $root = Cwd::realpath(tempdir(CLEANUP => 1));
+        require POSIX;
+        POSIX::mkfifo("$root/FL.nzlog", 0600) or die "mkfifo: $!";
+        my $rd;
+        sysopen($rd, "$root/FL.nzlog", Fcntl::O_RDONLY() | POSIX::O_NONBLOCK()) or die if $reader;
+        my ($ok, $ref, $w) = recv_log($with_root ? $root : undef, $root, 'FL');
+        my $got = '';
+        sysread($rd, $got, 16) if $reader;
+        check($ok && !defined $ref && (slurp("$root/FL.nzlog.2") // '') eq 'EVIL' && !length($got // ''),
+              "FIFO at the log name (root=$with_root, reader=$reader): the log went to .2 ($w)");
+        close $rd if $rd;
+    }
+}
+
 # A FIFO with no reader: refused at once, never a hang.
 for my $with_root (1, 0) {
     for my $ow (0, 1) {
