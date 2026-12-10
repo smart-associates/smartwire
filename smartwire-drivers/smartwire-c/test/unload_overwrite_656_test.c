@@ -140,6 +140,26 @@ int main(void)
         }
         unlink(out);
     }
+    /* A FIFO with no reader: refused at once, never a hang. Both modes and
+     * both overwrite settings. alarm() turns a hang into a failure. */
+    for (int with_root = 1; with_root >= 0; with_root--) {
+        for (int ow = 0; ow <= 1; ow++) {
+            char fifo[PATH_MAX + 32];
+            snprintf(fifo, sizeof fifo, "%s/noreader%d%d", ROOT, with_root, ow);
+            assert(mkfifo(fifo, 0600) == 0);
+            begin(with_root, ow);
+            alarm(5);
+            int refused = unload(fifo, "ROW\n");
+            alarm(0);
+            if (!refused || !strstr(C.ext_refused_err, "no reader")) {
+                fprintf(stderr, "FAIL #656 FIFO no reader root=%d ow=%d: [%s]\n",
+                        with_root, ow, C.ext_refused_err);
+                return 1;
+            }
+            printf("ok #656 FIFO with no reader refused (root=%d, overwrite=%d)\n", with_root, ow);
+            unlink(fifo);
+        }
+    }
     assert(smartwire_set_unload_overwrite(NULL, 1) == -1);
     unlink(target); rmdir(ROOT);
     return 0;

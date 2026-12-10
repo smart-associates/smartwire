@@ -1725,6 +1725,28 @@ static int ext_open_beneath(const char *root, const char *path, int flags, int *
     return fd;
 }
 
+/* (#656) A FIFO with no reader would block the open for ever. Every write
+ * open carries O_NONBLOCK: ENXIO then means "no reader", and the driver
+ * refuses with a clear error (the statement drains to 'Z'). After the open,
+ * O_NONBLOCK is cleared, so the writes block as normal. */
+static int ext_no_reader(smartwire_conn *c, const char *path, int *violation)
+{
+    *violation = 1;
+    nz_set_err(c, "external-table write refused: the FIFO \"%s\" has no reader, so the "
+               "unload cannot start. Start the reader first (#656).", path);
+    errno = ENXIO;
+    return -1;
+}
+
+static int ext_clear_nonblock(int fd)
+{
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) < 0) {
+        int e = errno; close(fd); errno = e; return -1;
+    }
+    return fd;
+}
+
 /* (#656) Refuse an unload to a file that exists already. The message names
  * the path and the option that allows the replace. */
 static void ext_refuse_existing(smartwire_conn *c, const char *path, int *violation)
@@ -1749,8 +1771,10 @@ static int ext_open_unload_target(smartwire_conn *c, int dirfd, const char *name
     /* (#656, coordinator decision) Never follow a symlink, also with
      * unload_overwrite on: a replace may only hit a regular file. O_TRUNC is
      * not in the open: the file is emptied after fstat() shows a regular file. */
-    int fd = openat(dirfd, name, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW
+    int fd = openat(dirfd, name, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
                     | (replace ? 0 : O_EXCL), 0666);
+    if (fd < 0 && errno == ENXIO) return ext_no_reader(c, shown, violation);
+    if (fd >= 0 && ext_clear_nonblock(fd) < 0) return -1;
     if (fd < 0 && (errno == ELOOP || errno == EMLINK)) {
         *violation = 1;
         nz_set_err(c, "external-table write refused: \"%s\" is a symbolic link; the "
@@ -1779,7 +1803,9 @@ static int ext_open_unload_target(smartwire_conn *c, int dirfd, const char *name
     if (fstatat(dirfd, name, &ls, AT_SYMLINK_NOFOLLOW) == 0 && S_ISFIFO(ls.st_mode)) {
         /* The name can change after the check: open with no create and no
          * link, then require that the OPENED file is a FIFO. */
-        int ff = openat(dirfd, name, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+        int ff = openat(dirfd, name, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (ff < 0 && errno == ENXIO) return ext_no_reader(c, shown, violation);
+        if (ff >= 0 && ext_clear_nonblock(ff) < 0) return -1;
         struct stat fs;
         if (ff >= 0 && fstat(ff, &fs) == 0 && S_ISFIFO(fs.st_mode)) return ff;
         if (ff >= 0) close(ff);
@@ -1853,7 +1879,7 @@ static FILE *ext_open_checked2(smartwire_conn *c, const char *path, int load, in
     }
     int escape = 0;
     /* (#656) O_EXCL also refuses a symlink in the final component (EEXIST). */
-    int wflags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (replace ? 0 : O_EXCL);
+    int wflags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (replace ? 0 : O_EXCL);
     int fd = ext_open_beneath(root, path,
                               load ? (O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : wflags,
                               &escape);
@@ -1863,7 +1889,7 @@ static FILE *ext_open_checked2(smartwire_conn *c, const char *path, int load, in
          * the fstat() checks below run on the opened descriptor. */
         struct stat ls;
         if (lstat(path, &ls) == 0 && S_ISFIFO(ls.st_mode)) {
-            fd = ext_open_beneath(root, path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC, &escape);
+            fd = ext_open_beneath(root, path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, &escape);
             /* Check-then-open: the OPENED file must still be a FIFO, or an
              * existing regular file swapped in would take the rows. */
             struct stat fs;
@@ -1877,6 +1903,11 @@ static FILE *ext_open_checked2(smartwire_conn *c, const char *path, int load, in
             return NULL;
         }
     }
+    if (fd < 0 && !load && !escape && errno == ENXIO) {   /* #656: FIFO, no reader */
+        ext_no_reader(c, path, violation);
+        return NULL;
+    }
+    if (fd >= 0 && !load && ext_clear_nonblock(fd) < 0) return NULL;
     if (fd < 0) {
         if (escape) {
             *violation = 1;
