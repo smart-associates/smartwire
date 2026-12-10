@@ -5123,8 +5123,12 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
      * that the password was never used. */
     if (code == AUTH_KRB5 || code == AUTH_GSS) {
         if (!use_krb5)
-            FAIL("server requires Kerberos authentication for user '%s' (auth code "
-                 "%d) — use smartwire_connect_kerberos() instead of a password", user, code);
+            /* #786: NPS sends this code also when the user name does not
+             * exist, so the text must not send a mistyped name to Kerberos only. */
+            FAIL("the server asks for Kerberos login for user '%s' (authentication code "
+                 "%d). NPS sends this code also when the user name does not exist: check "
+                 "the user name, or connect with Kerberos (smartwire_connect_kerberos())",
+                 user, code);
         int kerr = code == AUTH_KRB5 ? krb_auth_sendauth(c, host)
                                      : krb_auth_gss(c, host);
         if (kerr) FAIL("%s", c->err);

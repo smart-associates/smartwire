@@ -257,6 +257,17 @@ public final class WireConnection {
     }
 
     /**
+     * #871: a local-file refusal or error of an external-table load or unload.
+     * stepsBefore is the count of statements of the SQL text that were
+     * complete when the refused frame came: the tag of the refused statement
+     * itself arrives later and must not count as a statement that ran before.
+     */
+    public static final class ExtLocalFailure extends IOException {
+        public final int stepsBefore;
+        public ExtLocalFailure(String text, int stepsBefore){ super(text); this.stepsBefore=stepsBefore; }
+    }
+
+    /**
      * #686: the text of a handshake ERROR frame. NPS sends a rejected login as
      * a bare NUL-terminated string after the 'E' (NPS 7.2 and 11.2); other
      * versions send a 4-byte pad and a length. Decide on ONE byte, then read
@@ -938,8 +949,20 @@ public final class WireConnection {
                 "server sent AUTH_OK without a Kerberos exchange although Kerberos was "
                 +"requested; the server is not authenticated, refusing to continue");
         }
-        else if(code==AUTH_REQ_KRB5){ doKrb5Auth(); }
-        else if(code==AUTH_REQ_GSS){ doGssApiAuth(); }
+        else if(code==AUTH_REQ_KRB5 || code==AUTH_REQ_GSS){
+            // #786: NPS sends this code also when the user name does not
+            // exist. A caller who did not ask for Kerberos must not read a
+            // bare "no ticket" error for a mistyped name.
+            try { if(code==AUTH_REQ_KRB5) doKrb5Auth(); else doGssApiAuth(); }
+            catch(LoginRejectedException e){ throw e; }
+            catch(IOException e){
+                if(kerberosRequested()) throw e;
+                throw new IOException("the server asks for Kerberos login for user '"+user+"'"
+                    +" (authentication code "+code+"). NPS sends this code also when the user name"
+                    +" does not exist: check the user name, or connect with kerberos=true to use"
+                    +" Kerberos. The Kerberos step failed: "+e.getMessage(), e);
+            }
+        }
         else if((code==AUTH_REQ_PASSWORD || code==AUTH_REQ_MD5 || code==AUTH_REQ_SHA256) && pw==null)
             // #119: the server asked for a password and the connection has none.
             throw new IOException("the server requires a password for user "+user
@@ -1719,7 +1742,7 @@ public final class WireConnection {
         // #292: a failed load records its reason for the call that had it.
         // The connection now stays open after a failed load, so a reason
         // that an earlier call left must never fail this healthy call.
-        extRefused=null;
+        extRefused=null; extStepMark=-1;
         unlCreated=null;           // #862: no file of an older call
         loadWatchdog=null;
         lastNotices.clear();
@@ -1769,7 +1792,7 @@ public final class WireConnection {
                 // #249/#282 (serverAnswered) must read this as outcome unknown.
                 // Do not add the prefix here. LoadOutcome320Test guards this.
                 if(extRefused!=null){ String m=extRefused; extRefused=null;
-                    throw new IOException(m); }
+                    throw new ExtLocalFailure(m, extStepMark>=0 ? extStepMark : p.steps.size()); }
                 // #184: an abort with no ERROR after it must not read as success.
                 if(extAborted) throw new IOException("external table: the server aborted the load (parser abort) and sent no error text");
                 if(p.streamed!=null) p.streamed.more=false;   // #816
@@ -1863,7 +1886,7 @@ public final class WireConnection {
                 // prefix stays "query error:": the server answered, and
                 // committed nothing of this statement (#249 rules).
                 if(extRefused!=null){ String why=extRefused; extRefused=null;
-                    throw new IOException("query error: "+why+"; the server answered: "+emsg); }
+                    throw new ExtLocalFailure("query error: "+why+"; the server answered: "+emsg, extStepMark>=0 ? extStepMark : p.steps.size()); }
                 throw new IOException("query error: "+emsg);
             }
             case 'N': {                // notice: keep the text (#102: SHOW answers with a NOTICE)
@@ -1898,6 +1921,7 @@ public final class WireConnection {
             }
             // ---- external-table data channel (REMOTESOURCE 'jdbc') --------
             case 'u': {                // unload init: server names the client-side file to create
+                if(extRefused==null) extStepMark=p.steps.size();   // #871
                 unloadFile=extUnloadInit();
                 break;
             }
@@ -1907,6 +1931,7 @@ public final class WireConnection {
                 break;
             }
             case 'l': {                // load: server asks us to stream a client-side file up
+                if(extRefused==null) extStepMark=p.steps.size();   // #871
                 extLoadFile();
                 break;
             }
@@ -2286,6 +2311,8 @@ public final class WireConnection {
      *  and desync every later statement — same discipline as the other
      *  ports' ext_refuse). */
     private String extRefused;
+    /** #871: steps complete when the first external-table frame of the call came; -1 = none. */
+    private int extStepMark=-1;
     /** #184: the server sent the 'x' parser abort in the current query. */
     private boolean extAborted;
 

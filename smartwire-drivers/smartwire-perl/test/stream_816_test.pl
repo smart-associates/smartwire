@@ -49,7 +49,9 @@ sub fake {
     close $r;
     my (@report, $main, $mbuf, @out, $off, $gen);
     my $sel = IO::Select->new($ls);
-    my $end = time + 60;
+    # #857: a long life; under host load the 1,000,000-row drain of case 6
+    # must never reach the end of the fake. The watchdog still ends a hang.
+    my $end = time + 150;
     $SIG{TERM} = sub { $end = 0 };    # the parent asks for the report
     my $rd = sub { my ($c, $n) = @_; my $b = '';
         while (length $b < $n) { my $g = sysread($c, $b, $n - length $b, length $b); last unless $g } $b };
@@ -58,15 +60,18 @@ sub fake {
     while (time < $end) {
         # produce rows lazily: at most 64 KB waits in the queue
         if ($gen && !$gen->{silent} && time >= ($gen->{resume} // 0) && $qlen->() < 65536) {
+            # #857: the rows of one batch go out as ONE string; a list item
+            # per row made the fake slower than the driver.
+            my $batch = '';
             for (1 .. 200) {
                 if ($gen->{sent} >= $gen->{n}) {
-                    push @out, ($gen->{drop} ? () : ok_tag("SELECT $gen->{n}"));
+                    $batch .= ok_tag("SELECT $gen->{n}") unless $gen->{drop};
                     push @report, 'drop' if $gen->{drop};
                     $gen->{drop} ? ($gen->{close} = 1) : ($gen = undef);
                     last;
                 }
-                push @out, row($gen->{sent}++);
-                push @out, msg('Y', 'x') if defined $gen->{junk_at} && $gen->{sent} == $gen->{junk_at};
+                $batch .= row($gen->{sent}++);
+                $batch .= msg('Y', 'x') if defined $gen->{junk_at} && $gen->{sent} == $gen->{junk_at};
                 if ($gen->{drip}) { $gen->{resume} = time + $gen->{drip}; last }
                 if (defined $gen->{stop_at} && $gen->{sent} == $gen->{stop_at}) {
                     $gen->{silent} = 1 if $gen->{stall};
@@ -75,6 +80,7 @@ sub fake {
                     last;
                 }
             }
+            push @out, $batch if length $batch;
         }
         if ($main && @out) {
             my $sw = IO::Select->new($main);
@@ -86,7 +92,16 @@ sub fake {
             }
         }
         if ($gen && $gen->{close} && !@out) { close $main; $sel->remove($main); $main = undef; $gen = undef }
-        for my $c ($sel->can_read(0.01)) {
+        # #857: wait for a read OR for room to write, and do not wait at all
+        # while the generator can make rows. The old loop slept up to 10 ms
+        # per 200 rows (about 20,000 rows/s), so the 1,000,000-row drain of
+        # case 6 took more than 50 s, and under host load the fake reached
+        # its 60 s life end mid-drain. The driver was correct; the fake was slow.
+        my $can_make = $gen && !$gen->{silent} && !$gen->{close}
+            && time >= ($gen->{resume} // 0) && $qlen->() < 65536;
+        my $wsel = ($main && @out) ? IO::Select->new($main) : undef;
+        my ($rr) = IO::Select->select($sel, $wsel, undef, $can_make ? 0 : 0.01);
+        for my $c (@{ $rr || [] }) {
             if ($c == $ls) {
                 my $n = $ls->accept;
                 my $head = $rd->($n, 8);
@@ -108,9 +123,13 @@ sub fake {
                     $buf .= $rd->($n, 4 - length $buf) if length $buf < 4;
                     my $l = unpack('N', $buf);
                     my $p = substr($buf, 4) . $rd->($n, $l - length $buf); $buf = '';
+                    # #857: a client that closes during the handshake must
+                    # not spin this loop for ever.
+                    if (length($p) < 2) { close $n; $n = undef; last }
                     last if unpack('n', $p) == 1000;
                     syswrite($n, 'N');
                 }
+                next unless $n;
                 syswrite($n, 'R' . pack('N', 0) . msg('K', pack('l> l>', PID, KEY)) . msg('Z'));
                 $main = $n; $mbuf = ''; $sel->add($n);
                 next;
@@ -146,7 +165,7 @@ sub dbh {
                          { RaiseError => 0, PrintError => 0, %a }) or die $DBI::errstr;
     return $h;
 }
-my $watchdog = fork // die; if (!$watchdog) { sleep 170; kill 'KILL', getppid(); exit 0 }
+my $watchdog = fork // die; if (!$watchdog) { sleep 400; kill 'KILL', getppid(); exit 0 }
 {   # 1. #816: the first row arrives before the server has sent the last one.
     my ($port, $pid, $r) = fake();
     my $dbh = dbh($port);
@@ -197,7 +216,9 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 170; kill 'KILL', getppid();
     $sth->fetchrow_arrayref for 1 .. 10;
     my $t0 = time;
     check($sth->finish, 'finish: true');
-    check(time - $t0 < 6, sprintf('finish: the drain ends soon (%.1f s)', time - $t0));
+    # #857: case 16 proves the drain cost by a count of socket reads. This
+    # wall-clock bound only catches a hang, so it allows a loaded host.
+    check(time - $t0 < 30, sprintf('finish: the drain ends soon (%.1f s)', time - $t0));
     my $v = $dbh->selectrow_array('SELECT 42');
     check(defined $v && $v == 42, 'finish: the next query on the connection works');
     my $rep = report($pid, $r);
@@ -397,7 +418,8 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 170; kill 'KILL', getppid();
     my ($port, $pid, $r) = fake();
     my $dbh = dbh($port, sw_drain_timeout => 1);
     $dbh->{PrintError} = 0;
-    my $sth = $dbh->prepare('JUNK 20 60000');
+    # #857: 600,000 rows; the faster drain read 60,000 in less than 1 s.
+    my $sth = $dbh->prepare('JUNK 20 600000');
     $sth->execute;
     $sth->fetchrow_arrayref for 1 .. 5;
     my $t0 = time;
@@ -434,6 +456,30 @@ my $watchdog = fork // die; if (!$watchdog) { sleep 170; kill 'KILL', getppid();
     $dbh->disconnect;
     my $rep = report($pid, $r);
     check(!grep({ /^cancel/ } @$rep), 'slow server: no cancel request');
+}
+
+{   # 16. #857: the drain reads the socket in large chunks. The old _fill
+    # asked sysread for only the missing bytes of each message (three reads
+    # and three select calls for each row), so the early finish of 100,000
+    # rows took 17 s on an idle host and more than 60 s under load. Count
+    # the socket reads: it is a count, so host load cannot change it.
+    my ($port, $pid, $r) = fake();
+    my $dbh = dbh($port);
+    my $sth = $dbh->prepare('ROWS 100000');
+    $sth->execute;
+    $sth->fetchrow_arrayref for 1 .. 10;
+    my $reads = 0;
+    my $orig = \&IO::Handle::sysread;
+    {
+        no warnings 'redefine';
+        local *IO::Handle::sysread = sub { $reads++; goto &$orig };
+        check($sth->finish && !$sth->err, 'chunked drain: finish ends with no error');
+    }
+    check($reads < 5000, "chunked drain: 100000 rows drain in few socket reads (got $reads)");
+    my $v = $dbh->selectrow_array('SELECT 42');
+    check(defined $v && $v == 42, 'chunked drain: the connection is usable');
+    $dbh->disconnect;
+    report($pid, $r);
 }
 
 kill 'KILL', $watchdog; waitpid($watchdog, 0);

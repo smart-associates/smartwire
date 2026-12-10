@@ -257,6 +257,10 @@ build/auth_error_273_test: test/auth_error_273_test.c src/smartwire.c include/sm
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/auth_error_273_test.c -ldl -lpthread
 
+build/auth_code2_786_test: test/auth_code2_786_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/auth_code2_786_test.c -ldl -lpthread
+
 # Links the real library rather than including src/smartwire.c, because the
 # whole point is to prove the SHARED/STATIC artifact carries its version as an
 # exported symbol -- a unity build would only re-prove the header macro.
@@ -317,7 +321,7 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
        build/datetime_493_test build/unload_datestyle_466_test build/security_level_494_test build/tls_cert_level_752_test \
        build/load_log_516_test build/value_len_532_test build/text_row_types_663_test build/sigpipe_746_test build/stream_816_test \
        build/sqlstate_817_test \
-       build/unload_overwrite_656_test build/unload_cleanup_862_test
+       build/unload_overwrite_656_test build/unload_cleanup_862_test build/auth_code2_786_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
@@ -333,7 +337,7 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
 	./build/unload_datestyle_466_test && ./build/security_level_494_test && ./build/tls_cert_level_752_test && \
 	./build/load_log_516_test && ./build/value_len_532_test && \
 	./build/text_row_types_663_test && ./build/sigpipe_746_test && \
-	./build/stream_816_test && ./build/sqlstate_817_test && ./build/unload_overwrite_656_test && ./build/unload_cleanup_862_test && \
+	./build/stream_816_test && ./build/sqlstate_817_test && ./build/unload_overwrite_656_test && ./build/unload_cleanup_862_test && ./build/auth_code2_786_test && \
 	python3 tools/gen_sqlstate_rules.py --check
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is

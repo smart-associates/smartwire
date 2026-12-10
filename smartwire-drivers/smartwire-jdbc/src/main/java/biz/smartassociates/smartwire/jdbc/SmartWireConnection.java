@@ -1481,7 +1481,7 @@ final class SmartWireConnection implements Connection {
     @Override public boolean isWrapperFor(Class<?> iface) { return iface.isInstance(this); }
 
     private void checkOpen() throws SQLException {
-        if (isClosed()) throw new SQLException("Connection is closed");
+        if (isClosed()) throw new SQLException("Connection is closed", "08003");   // #861: a pool reads class 08 as "evict"
     }
     private static SQLFeatureNotSupportedException unsupported(String what) {
         return new SQLFeatureNotSupportedException("netezza-jdbc: " + what + " not supported yet", "0A000");   // #688

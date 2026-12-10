@@ -120,7 +120,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     /** Bind one value. {@link SmartWireCallableStatement} overrides it to shift past the return value (#137). */
     void set(int idx, Object v) throws SQLException {
         if (idx < 1 || idx > params.length)
-            throw new SQLException("Parameter index out of range: " + idx + " (have " + params.length + ")");
+            throw new SQLException("Parameter index out of range: " + idx + " (have " + params.length + ")", "07009");
         params[idx - 1] = v;
         bound[idx - 1] = true;
     }
@@ -524,7 +524,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
      */
     private static String escape(String s) throws SQLException {
         if (s.indexOf('\0') >= 0) {
-            throw new SQLException("parameter value contains a NUL byte, which would truncate the query on the wire");
+            throw new SQLException("parameter value contains a NUL byte, which would truncate the query on the wire", "22021");
         }
         return s.replace("'", "''");
     }
@@ -538,7 +538,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         StringBuilder out = new StringBuilder(sql.length() + 32);
         final int[] st = {0, 0};   // [0] = next parameter, [1] = start of pending verbatim text
         scanPlaceholders(sql, i -> {
-            if (st[0] >= params.length) throw new SQLException("Too few parameters bound");
+            if (st[0] >= params.length) throw new SQLException("Too few parameters bound", "07001");
             out.append(sql, st[1], i).append(literal(params[st[0]++]));
             st[1] = i + 1;
         });
@@ -639,8 +639,14 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
                 : "the batch load of " + n + " rows failed, none of the " + n + " rows was loaded (MAXERRORS 1)"
                   + (conn.inTransaction() ? "; the transaction is aborted, call rollback()" : "");
             String bad = ExtBatch.rejected(load.log());
+            // #872: the server text of a failed load names no value; the reject log
+            // does ("text field too long for column"). The loop path gives 22001 for
+            // the same data, so a caller that branches on 22001 must see it here too.
+            String state = e.getSQLState();
+            if ((state == null || "HY000".equals(state)) && bad.contains("text field too long for column"))
+                state = "22001";
             throw new BatchUpdateException(why + ": " + e.getMessage() + (bad.isEmpty() ? "" : "; rejected: " + bad),
-                e.getSQLState(), e.getErrorCode(), new int[0], e);
+                state, e.getErrorCode(), new int[0], e);
         }
         if (count != n || !load.served()) {
             // Never read as success. In a transaction, commit() must not keep it.

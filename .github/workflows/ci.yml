@@ -527,6 +527,8 @@ jobs:
       - run: ruby smartwire-ruby/test/commit_ignored_282_test.rb
       - run: ruby smartwire-ruby/test/handshake_exttab_271_test.rb
       - run: ruby smartwire-ruby/test/connect_238_test.rb
+      # (#786) auth code 2 or 7 without Kerberos: the text names the user name too
+      - run: ruby smartwire-ruby/test/auth_code2_786_test.rb
       - run: ruby smartwire-ruby/test/exttab_name_cap_115_test.rb
       - run: ruby smartwire-ruby/test/placeholder_scan_80_test.rb
       - run: ruby smartwire-ruby/test/gssapi_candidates_114_test.rb
@@ -579,6 +581,8 @@ jobs:
       - run: perl smartwire-perl/test/unload_datestyle_466_test.pl
       # (#656) an unload never replaces a file without unload_overwrite; logs take a fresh name
       - run: perl smartwire-perl/test/unload_overwrite_656_test.pl
+      # (#862) a failed unload removes the file that the driver created; a swapped name stays
+      - run: perl smartwire-perl/test/unload_cleanup_862_test.pl
       # (#520) a load log outside local_data_dir never fails the load
       - run: perl smartwire-perl/test/load_log_520_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
@@ -599,6 +603,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/unload_overwrite_656_test.php
       # (#862) a failed unload removes the file that it created
       - run: php -d ffi.enable=1 smartwire-php/test/unload_cleanup_862_test.php
+      # (#786) auth code 2 or 7 without Kerberos: the text names the user name too
+      - run: php -d ffi.enable=1 smartwire-php/test/auth_code2_786_test.php
       # (#664) no-FROM BOOLEAN and VARBINARY match the table path
       - run: php -d ffi.enable=1 smartwire-php/test/text_row_types_664_test.php
       # (#175) multi-statement results, notices, transaction status, SQLSTATE
@@ -675,6 +681,9 @@ jobs:
       - run: julia --project=. test/recover_stream_237_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/connect_errors_238_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#786) auth code 2 or 7 without Kerberos: the text names the user name too
+      - run: julia --project=. test/auth_code2_786_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/exttab_name_cap_115_test.jl
         working-directory: smartwire-drivers/smartwire-julia

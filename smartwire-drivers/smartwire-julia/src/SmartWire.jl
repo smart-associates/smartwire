@@ -981,9 +981,12 @@ function connect_session!(c::Connection, user, password, security_level, kerbero
         # password when the server demanded a ticket — and never silently
         # attempt GSSAPI when the caller didn't ask for it.
         if !kerberos
-            throw(SmartWireError("server requires Kerberos authentication for " *
-                "user '$user' (auth code $code) — pass kerberos=true to " *
-                "SmartWire.connect() instead of a password"))
+            # #786: NPS sends this code also when the user name does not
+            # exist, so the text must not send a mistyped name to Kerberos only.
+            throw(SmartWireError("the server asks for Kerberos login for user " *
+                "'$user' (authentication code $code). NPS sends this code also " *
+                "when the user name does not exist: check the user name, or " *
+                "connect with Kerberos (pass kerberos=true to SmartWire.connect())"))
         end
         if code == AUTH_KRB5
             kerberos_sendauth!(c)
