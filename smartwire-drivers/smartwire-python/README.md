@@ -312,6 +312,12 @@ These changes alter what your code receives. Read them before you upgrade.
   value, only types and lengths.
 - **Streaming (#408).** `execute()` returns after the first batch of rows. See
   "Large results stream".
+- **executemany() is one transaction under autocommit (#835).** A batch of
+  two or more INSERT, UPDATE or DELETE sets runs in one transaction with one
+  COMMIT. 1000 rows on NPS 11.2 take 13 s, not 53 s. A failure at set k rolls
+  back ALL sets: none is committed, `rowcount` is 0, and the error text says
+  so. Before, sets 1 to k-1 stayed committed. A batch in an open transaction
+  (`autocommit=False`) is not changed.
 
 ## Licence and attribution
 
