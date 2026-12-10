@@ -890,7 +890,7 @@ module SmartWire
     # CommandComplete 'C' closes one statement (live NPS 7.2 and 11.2:
     # "SELECT 1; SELECT 2" gives P T D C P T D C Z).
     def run_query(sql, sink = nil)
-      @unl_created = nil
+      ext_unl_drop
       begin
         results = run_query_body(sql, sink)
       rescue Exception => e # rubocop:disable Lint/RescueException
@@ -899,7 +899,7 @@ module SmartWire
         add_note_to(e, note) if note
         raise
       end
-      @unl_created = nil # a success keeps the file
+      ext_unl_drop # a success keeps the file
       results
     end
 
@@ -907,9 +907,30 @@ module SmartWire
     # create (a regular file, not a FIFO, not the null device).
     def ext_unl_record(f, path)
       st = f.stat
-      @unl_created = [path, st.dev, st.ino] if st.file?
+      return unless st.file?
+
+      # The kernel path of the OPENED file (Linux): its parent is the real
+      # directory, so a swap of a path component later cannot redirect the
+      # removal. The directory is held open and the name is looked up in it
+      # through /proc/self/fd/N. Without /proc, the name as given is used.
+      real = begin
+        File.readlink("/proc/self/fd/#{f.fileno}")
+      rescue SystemCallError
+        File.expand_path(path)
+      end
+      dir = File.open(File.dirname(real), File::RDONLY)
+      ext_unl_drop
+      @unl_created = { dir: dir, dirpath: File.dirname(real), name: File.basename(real), dev: st.dev, ino: st.ino,
+                       proc: File.directory?("/proc/self/fd/#{dir.fileno}") }
     rescue SystemCallError
       nil
+    end
+
+    def ext_unl_drop
+      @unl_created&.fetch(:dir)&.close
+      @unl_created = nil
+    rescue IOError
+      @unl_created = nil
     end
 
     # (#862) The statement failed. Remove the file that it created, so that
@@ -918,13 +939,25 @@ module SmartWire
     # still points at the created file (device and inode of lstat, no link
     # followed). Returns a note when the removal failed (also a WARNING).
     def ext_unl_cleanup
-      path, dev, ino = @unl_created
-      @unl_created = nil
-      return nil unless path
+      c = @unl_created
+      return nil unless c
 
       begin
+        ext_unl_remove(c)
+      ensure
+        ext_unl_drop
+      end
+    end
+
+    def ext_unl_remove(c)
+      # Check and delete in the directory that holds the file, not through a
+      # path that a swapped parent could redirect. Residual limit: between the
+      # check and the unlink another process with write access to that
+      # directory can swap the name; there is no unlink by inode.
+      path = c[:proc] ? "/proc/self/fd/#{c[:dir].fileno}/#{c[:name]}" : File.join(c[:dirpath], c[:name])
+      begin
         st = File.lstat(path)
-        File.unlink(path) if st.file? && !st.symlink? && st.dev == dev && st.ino == ino
+        File.unlink(path) if st.file? && !st.symlink? && st.dev == c[:dev] && st.ino == c[:ino]
         nil
       rescue Errno::ENOENT
         nil
@@ -1087,6 +1120,7 @@ module SmartWire
           row = @dbos.decode_tuple(body, res.columns.size)
           sink ? deliver(sink, row, sql) : res.rows << row
         when 'C' # CommandComplete: tag like "INSERT 0 5"
+          ext_unl_drop # (#862) this statement is complete: its file is a result, not a partial file
           tag = read_body
           note_tx_tag(tag)
           parse_command_tag(tag)

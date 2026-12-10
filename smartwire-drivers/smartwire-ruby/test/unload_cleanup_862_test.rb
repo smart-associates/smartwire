@@ -23,7 +23,7 @@ end
 def frame(type, body = ''.b) = type.b + "\xFF\xFF\xFF\xFF".b + body
 
 # One unload statement. fail = the server ends it with an error 'E'.
-def unload(dir, path, payload, overwrite, fail)
+def unload(dir, path, payload, overwrite, fail, tag: nil)
   server = TCPServer.new('127.0.0.1', 0)
   t = Thread.new do
     conn = server.accept
@@ -32,6 +32,7 @@ def unload(dir, path, payload, overwrite, fail)
     conn.write(frame('u', ("\0" * 26) + [path.bytesize + 1].pack('N') + path.b + "\0"))
     conn.read(4)
     conn.write(frame('U', ("\0" * 4) + [1, payload.bytesize].pack('N N') + payload + [3].pack('N')))
+    conn.write(frame('C', [tag.bytesize + 1].pack('N') + tag + "\0")) if tag
     if fail
       text = "ERROR: a value holds the delimiter\0"
       conn.write(frame('E', [text.bytesize].pack('N') + text))
@@ -74,13 +75,30 @@ Dir.mktmpdir('sw862_') do |dir|
     # a swapped name: the cleanup keeps the other file
     c = SmartWire::Client.allocate
     File.binwrite(target, 'partial')
-    st = File.stat(target)
-    c.instance_variable_set(:@unl_created, [target, st.dev, st.ino])
+    File.open(target) { |h| c.send(:ext_unl_record, h, target) }
     File.delete(target)
     File.binwrite(target, 'someone else')
     note = c.send(:ext_unl_cleanup)
     check(note.nil? && File.binread(target) == 'someone else', "#{tag}: a swapped name is not removed")
     File.delete(target)
+
+    # two statements: the first unloads fine and its tag arrives, the second fails
+    err, = unload(root, target, "a,b\n", false, true, tag: 'INSERT 0 1')
+    check(err && File.exist?(target), "#{tag}: an error of a later statement keeps the earlier unload")
+    File.delete(target) if File.exist?(target)
+
+    # the parent directory is swapped after the open: the removal goes to the old directory
+    sub = File.join(dir, "sub#{root ? 1 : 0}")
+    Dir.mkdir(sub)
+    c = SmartWire::Client.allocate
+    File.binwrite(File.join(sub, 'out.csv'), 'partial')
+    File.open(File.join(sub, 'out.csv')) { |h| c.send(:ext_unl_record, h, File.join(sub, 'out.csv')) }
+    File.rename(sub, "#{sub}_moved")
+    Dir.mkdir(sub)
+    File.binwrite(File.join(sub, 'out.csv'), 'someone else')
+    c.send(:ext_unl_cleanup)
+    check(File.binread(File.join(sub, 'out.csv')) == 'someone else' && !File.exist?(File.join("#{sub}_moved", 'out.csv')),
+          "#{tag}: a swapped parent directory: the old file goes, the new file stays")
 
     # overwrite mode: a failed unload keeps the file
     File.binwrite(target, "old\n")
