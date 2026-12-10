@@ -2331,13 +2331,14 @@ public final class WireConnection {
         Object key=extFileKey(p);
         java.nio.channels.SeekableByteChannel o;
         try {
-            if(localDataDir==null) o=java.nio.file.Files.newByteChannel(p,extOpenOptions(mode));
-            else {
+            ExtOpen opener=()->{
+                if(localDataDir==null) return java.nio.file.Files.newByteChannel(p,extOpenOptions(mode));
                 java.nio.file.Path root=new java.io.File(localDataDir).getCanonicalFile().toPath();
                 java.nio.file.Path dir=p.toAbsolutePath().getParent();
-                if(dir!=null && !dir.equals(root)) o=openExtOutBeneath(root,p,mode);
-                else o=java.nio.file.Files.newByteChannel(p,extOpenOptions(mode));
-            }
+                if(dir!=null && !dir.equals(root)) return openExtOutBeneath(root,p,mode);
+                return java.nio.file.Files.newByteChannel(p,extOpenOptions(mode));
+            };
+            o = mode==OUT_FIFO ? openFifoWithDeadline(p,opener) : opener.open();
         } catch(ExtRefusedException|java.nio.file.FileAlreadyExistsException e){
             throw e;
         } catch(IOException e){
@@ -2364,6 +2365,54 @@ public final class WireConnection {
     static Runnable extTestAfterRoot;
     /** Tests (#656 review): runs before each log open, so a test can put a link in the window. */
     public static java.util.function.Consumer<java.io.File> extTestBeforeLogOpen;
+
+    private interface ExtOpen { java.nio.channels.SeekableByteChannel open() throws IOException; }
+
+    /** #656 review: the longest time an unload waits for a reader on a FIFO. Tests shorten it. */
+    public static volatile long fifoOpenTimeoutMs = 5_000;
+
+    /**
+     * #656 review: a write open of a FIFO blocks until a reader opens it, and
+     * Java has no O_NONBLOCK. A FIFO with no reader hung the connection. The
+     * open runs on a helper thread with a deadline. At the deadline the driver
+     * refuses the unload (the caller drains to 'Z', so the session stays
+     * usable), and it opens and closes the FIFO for reading once: that
+     * releases the blocked helper, which then closes its channel.
+     */
+    private static java.nio.channels.SeekableByteChannel openFifoWithDeadline(java.nio.file.Path p, ExtOpen opener) throws IOException {
+        java.util.concurrent.CompletableFuture<java.nio.channels.SeekableByteChannel> fut=new java.util.concurrent.CompletableFuture<>();
+        Thread t=new Thread(()->{
+            try { fut.complete(opener.open()); } catch(Throwable e){ fut.completeExceptionally(e); }
+        },"smartwire-fifo-open");
+        t.setDaemon(true);
+        t.start();
+        try {
+            return fut.get(fifoOpenTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch(java.util.concurrent.ExecutionException e){
+            if(e.getCause() instanceof IOException) throw (IOException)e.getCause();
+            throw new IOException(e.getCause());
+        } catch(InterruptedException e){
+            Thread.currentThread().interrupt();
+            releaseFifo(p,fut);
+            throw new IOException("external table unload: interrupted while the FIFO '"+p+"' was opened");
+        } catch(java.util.concurrent.TimeoutException e){
+            releaseFifo(p,fut);
+            throw new ExtRefusedException("external table unload refused: the FIFO '"+p+"' has no reader after "
+                +fifoOpenTimeoutMs+" ms; start the reader before the unload (GH #656)");
+        }
+    }
+
+    /** Release a helper blocked in the FIFO open, and close what it opened. */
+    private static void releaseFifo(java.nio.file.Path p, java.util.concurrent.CompletableFuture<java.nio.channels.SeekableByteChannel> fut) {
+        fut.whenComplete((ch,err)->{ if(ch!=null) try{ ch.close(); }catch(IOException ignore){} });
+        Thread r=new Thread(()->{
+            // The helper is a waiting writer, so this read open returns at once.
+            try(java.io.InputStream in=java.nio.file.Files.newInputStream(p,java.nio.file.LinkOption.NOFOLLOW_LINKS)){ }
+            catch(IOException ignore){ /* the FIFO is gone: the helper failed too */ }
+        },"smartwire-fifo-release");
+        r.setDaemon(true);
+        r.start();
+    }
 
     /** #656 review: true when p itself (no link follow) is a FIFO. */
     private static boolean isFifo(java.nio.file.Path p) {

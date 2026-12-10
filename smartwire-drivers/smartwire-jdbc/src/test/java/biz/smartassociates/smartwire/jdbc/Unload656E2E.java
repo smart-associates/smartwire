@@ -46,6 +46,17 @@ public class Unload656E2E {
                         check(l + ": existing file refused", err != null && err.contains(f.toString()) && err.contains("unloadOverwrite"), err);
                         check(l + ": existing file unchanged", body.equals("OLD\n"), body);
                         try (ResultSet r = s.executeQuery("SELECT 7")) { r.next(); check(l + ": session usable after refusal", r.getInt(1) == 7, ""); }
+                        // #656 review: a FIFO with no reader fails in about 5 s and keeps the session.
+                        Path fifo = dir.resolve("t656j.fifo");
+                        new ProcessBuilder("mkfifo", fifo.toString()).inheritIO().start().waitFor();
+                        err = null;
+                        long t0 = System.nanoTime();
+                        try { s.execute("CREATE EXTERNAL TABLE '" + fifo + "' USING (REMOTESOURCE 'jdbc' DELIMITER '|') AS SELECT * FROM T656J_SRC"); }
+                        catch (SQLException e) { err = e.getMessage(); }
+                        long ms = (System.nanoTime() - t0) / 1_000_000;
+                        check(l + ": FIFO with no reader refused in " + ms + " ms", err != null && err.contains("has no reader") && ms < 30000, err);
+                        try (ResultSet r = s.executeQuery("SELECT 8")) { r.next(); check(l + ": session usable after the FIFO refusal", r.getInt(1) == 8, ""); }
+                        Files.delete(fifo);
                         Files.delete(f);
                         err = null;
                         try { s.execute(sql); } catch (SQLException e) { err = e.getMessage(); }

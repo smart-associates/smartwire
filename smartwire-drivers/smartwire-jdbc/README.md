@@ -327,6 +327,8 @@ driver never replaces or follows an existing file:
 - The driver never follows a symbolic link, also with `unloadOverwrite=true`.
   An unload to an existing FIFO is accepted: the driver writes to the FIFO and
   does not create or truncate a file.
+  The reader must be attached: after 5 seconds with no reader, the unload
+  fails with an error that names the FIFO, and the session stays usable.
 - When a `.nzlog`, `.nzbad` or `.nzstats` name exists (a FIFO too), the driver writes the
   log to the first free name `NAME.2`, `NAME.3`, up to `NAME.1000`. A
   `SQLWarning` names the new file. The load does not fail.
