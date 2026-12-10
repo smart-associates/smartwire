@@ -216,6 +216,16 @@ typedef struct {
 int smartwire_set_unload_overwrite(smartwire_conn *c, int on);
 
 /*
+ * (#656) Unload timestamp option, off by default. With on = 1, an unload to
+ * a name that is taken writes NAME.YYYYMMDD-HHMMSS (local time) instead,
+ * then NAME.YYYYMMDD-HHMMSS.2, .3 and so on. Each name is created
+ * exclusively and no symlink is followed. A notice and a WARNING on stderr
+ * name the new file. When unload_overwrite is also on, overwrite wins.
+ * Returns 0, or -1 for a NULL connection.
+ */
+int smartwire_set_unload_timestamp(smartwire_conn *c, int on);
+
+/*
  * Open a connection from an options struct. Returns NULL on failure and writes
  * a human-readable reason into errbuf.
  */

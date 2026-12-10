@@ -145,6 +145,9 @@ struct smartwire_conn {
     /* (#656) 0 = an unload refuses a file that exists already (the default);
      * 1 = an unload replaces it. Set by smartwire_set_unload_overwrite(). */
     int unload_overwrite;
+    /* (#656) 1 = when the unload name is taken, write NAME.YYYYMMDD-HHMMSS
+     * (then .2, .3, ...). unload_overwrite wins when both are set. */
+    int unload_timestamp;
     int ext_exists;    /* (#656) set when the last write open met an existing name */
     /* A containment refusal cannot abandon the statement where it happens: the
      * external-table data channel is mid-conversation, and returning early
@@ -1815,6 +1818,13 @@ static int ext_open_unload_target(smartwire_conn *c, int dirfd, const char *name
     return -1;
 }
 
+int smartwire_set_unload_timestamp(smartwire_conn *c, int on)
+{
+    if (!c) return -1;
+    c->unload_timestamp = on ? 1 : 0;
+    return 0;
+}
+
 int smartwire_set_unload_overwrite(smartwire_conn *c, int on)
 {
     if (!c) return -1;
@@ -1957,6 +1967,37 @@ static FILE *ext_open_checked2(smartwire_conn *c, const char *path, int load, in
     return f;
 }
 
+/* (#656, owner decision) The unload name is taken and unload_timestamp is
+ * on: write NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, ... Each try is
+ * exclusive and never follows a symlink (the same open as the first try).
+ * A WARNING names the new file. Returns NULL with *violation set when no
+ * name is free or another refusal happens. */
+static FILE *ext_open_timestamped(smartwire_conn *c, const char *path, int *violation)
+{
+    char stamp[32], cand[PATH_MAX + 64];
+    time_t now = time(NULL);
+    struct tm lt;
+    if (!localtime_r(&now, &lt) || strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &lt) == 0)
+        return NULL;                         /* *violation stays set: refused */
+    for (int n = 1; n <= 1000; n++) {
+        int w = n == 1 ? snprintf(cand, sizeof cand, "%s.%s", path, stamp)
+                       : snprintf(cand, sizeof cand, "%s.%s.%d", path, stamp, n);
+        if (w >= (int)sizeof cand) return NULL;
+        c->ext_exists = 0;
+        FILE *f = ext_open_checked2(c, cand, 0, 0, violation);
+        if (f) {
+            char msg[sizeof cand + 200];
+            snprintf(msg, sizeof msg, "unload file \"%s\" exists already; the driver wrote "
+                     "the unload to \"%s\" (unload_timestamp, #656)", path, cand);
+            notice_add(c, msg);
+            fprintf(stderr, "smartwire: WARNING - %s\n", msg);
+            return f;
+        }
+        if (!c->ext_exists) return NULL;     /* another refusal: keep it */
+    }
+    return NULL;
+}
+
 static FILE *ext_unload_init(smartwire_conn *c)
 {
     unsigned char skip[26];
@@ -1982,7 +2023,10 @@ static FILE *ext_unload_init(smartwire_conn *c)
         if (!f) nz_set_err(c, "unload refused and /dev/null unavailable: %s", strerror(errno));
     } else {
         int violation;
+        c->ext_exists = 0;
         f = ext_open_checked(c, path, 0, &violation);      /* GH #51 */
+        if (!f && violation && c->ext_exists && c->unload_timestamp && !c->unload_overwrite)
+            f = ext_open_timestamped(c, path, &violation);  /* #656 */
         if (violation) {
             ext_refuse(c);                     /* same path as a containment refusal */
             f = fopen("/dev/null", "ab");

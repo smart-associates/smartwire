@@ -160,6 +160,41 @@ int main(void)
             unlink(fifo);
         }
     }
+    /* unload_timestamp: a taken name goes to NAME.YYYYMMDD-HHMMSS, then
+     * .2; the old file keeps its content; overwrite wins over timestamp. */
+    for (int with_root = 1; with_root >= 0; with_root--) {
+        char tsdir[] = "/tmp/sw656ts_XXXXXX", tgt[PATH_MAX + 32];
+        assert(mkdtemp(tsdir));
+        char real[PATH_MAX]; assert(realpath(tsdir, real));
+        snprintf(tgt, sizeof tgt, "%s/t.csv", real);
+        FILE *o = fopen(tgt, "wb"); fputs("OLD\n", o); fclose(o);
+        for (int k = 0; k < 2; k++) {
+            begin(0, 0);
+            if (with_root) { free(C.local_data_dir); C.local_data_dir = strdup(real); }
+            assert(smartwire_set_unload_timestamp(&C, 1) == 0);
+            if (unload(tgt, k ? "B\n" : "A\n")) {
+                fprintf(stderr, "FAIL #656 timestamp refused: %s\n", C.ext_refused_err); return 1;
+            }
+            if (C.nnotices != 1 || !strstr(C.notices[C.notice_start], "unload_timestamp")) {
+                fprintf(stderr, "FAIL #656 timestamp: no notice\n"); return 1;
+            }
+        }
+        expect_file(tgt, "OLD\n", "#656 timestamp: the taken file keeps its content");
+        /* Expect exactly t.csv, t.csv.<stamp>, t.csv.<stamp>.2 (unless the
+         * clock ticked between the two unloads: then two stamps). */
+        char cmd[PATH_MAX + 128], out[256] = "";
+        snprintf(cmd, sizeof cmd, "ls '%s' | grep -c '^t\\.csv\\.[0-9]\\{8\\}-[0-9]\\{6\\}'", real);
+        FILE *pp = popen(cmd, "r"); if (!fgets(out, sizeof out, pp)) out[0] = 0; pclose(pp);
+        if (atoi(out) != 2) { fprintf(stderr, "FAIL #656 timestamp names: %s", out); return 1; }
+        printf("ok #656 timestamp (root=%d): two unloads to a taken name give two stamped files\n", with_root);
+        /* overwrite wins */
+        begin(0, 1);
+        if (with_root) { free(C.local_data_dir); C.local_data_dir = strdup(real); }
+        smartwire_set_unload_timestamp(&C, 1);
+        if (unload(tgt, "OW\n")) { fprintf(stderr, "FAIL #656 overwrite+timestamp refused\n"); return 1; }
+        expect_file(tgt, "OW\n", "#656 overwrite and timestamp together: overwrite wins");
+        snprintf(cmd, sizeof cmd, "rm -rf '%s'", real); assert(system(cmd) == 0);
+    }
     assert(smartwire_set_unload_overwrite(NULL, 1) == -1);
     unlink(target); rmdir(ROOT);
     return 0;
