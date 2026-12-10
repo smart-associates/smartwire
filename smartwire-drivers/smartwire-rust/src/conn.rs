@@ -978,9 +978,9 @@ impl Connection {
                     }
                 } else {
                     // (#466) An unload replaces the file: append made a
-                    // repeated export duplicate the rows.
-                    std::fs::OpenOptions::new().create(true).write(true).open(path)
-                        .and_then(|f| { extopen::truncate_regular(&f)?; Ok(f) })
+                    // repeated export duplicate the rows. (#656) Never
+                    // through a final symlink.
+                    return extopen::open_write_nofollow(path);
                 };
                 r.map_err(OpenFail::Io)
             }
@@ -3644,17 +3644,21 @@ mod tests {
     }
 
     #[test]
-    fn unset_local_data_dir_keeps_old_behaviour() {
+    fn overwrite_without_root_refuses_symlink_656() {
         let t = Tree::new("un");
         let link = t.root.join("link");
         std::os::unix::fs::symlink(&t.outside, &link).unwrap();
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut c = fake_conn(client);              // local_data_dir None
-        c.unload_overwrite = true;   // #656: the default refuses any existing name
+        // #656 (coordinator decision): with unload_overwrite set and no
+        // local_data_dir, a final symlink is refused, and its target keeps
+        // its content.
+        c.unload_overwrite = true;
         unload_input(&mut server, &link.to_string_lossy());
         let mut f = c.ext_unload_init().unwrap();
         f.write_all(b"X").unwrap();
-        assert!(c.ext_refused.is_none());
+        assert!(c.ext_refused.as_deref().unwrap_or("").contains("symbolic link"), "{:?}", c.ext_refused);
+        assert_eq!(t.outside_text(), "secret");
     }
 
     // ---- (#466) an unload replaces the file; a relative name lands in the root

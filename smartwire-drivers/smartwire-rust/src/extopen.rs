@@ -94,6 +94,35 @@ pub fn exists_refusal(path: &str) -> OpenFail {
          connection option unload_overwrite = true (GH #656)"))
 }
 
+/// (#656, coordinator decision) Open `path` for a write that replaces the
+/// file, with `local_data_dir` unset, without following a final symlink. The
+/// overwrite option replaces the file itself, never the target of a link.
+pub fn open_write_nofollow(path: &str) -> Result<File, OpenFail> {
+    let link = || violation(format!(
+        "external-table path refused: the unload file {path:?} is a symbolic link; the driver \
+         does not follow a link for a write, also with unload_overwrite (GH #656)"));
+    if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+        return Err(link());
+    }
+    let mut oo = OpenOptions::new();
+    oo.create(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        oo.custom_flags(flags::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        oo.custom_flags(0x0020_0000);   // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    match oo.open(path) {
+        Ok(f) => { truncate_regular(&f).map_err(OpenFail::Io)?; Ok(f) }
+        Err(_) if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false) => Err(link()),
+        Err(e) => Err(OpenFail::Io(e)),
+    }
+}
+
 /// (#656) True when `f` is the refusal from `exists_refusal`.
 pub fn is_exists_refusal(f: &OpenFail) -> bool {
     matches!(f, OpenFail::Violation(m) if m.contains(EXISTS_MARK))
