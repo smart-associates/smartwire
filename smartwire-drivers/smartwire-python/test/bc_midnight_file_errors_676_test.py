@@ -79,6 +79,7 @@ def test_unload_open_error_is_client_file_error():
 
 def test_unload_write_error_is_client_file_error():
     c = unload195._connection(unload195.FakeNps("/dev/full"))
+    c._unload_overwrite = True  # #656: /dev/full exists
     try:
         c.cursor().execute(unload195.UNLOAD_SQL)
     except core.Error as exc:

@@ -1,0 +1,180 @@
+"""Offline: issue #656. An unload replaced a client file that exists.
+
+The server names the client file of an unload. Without local_data_dir it
+can name any file of the client user. The driver truncated the file. Now
+the driver creates the file with O_CREAT|O_EXCL: a file or a link that
+exists stays as it was, execute raises after 'Z' with the path and the
+option, and the connection stays in step. connect(unload_overwrite=True)
+replaces the file. The test runs the REAL Cursor.execute against the
+scripted server of the #195 test.
+Run: python3 test/unload_no_overwrite_656_test.py
+"""
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from unload_open_195_test import (  # noqa: E402
+    FakeNps, UNLOAD_SQL, _connection, _select, core)
+
+OLD = b"precious data\n"
+
+
+def _existing(base, name="unload.dat"):
+    target = os.path.join(base, name)
+    with open(target, "wb") as f:
+        f.write(OLD)
+    return target
+
+
+def _refused(c, target):
+    try:
+        c.cursor().execute(UNLOAD_SQL)
+    except core.ProgrammingError as exc:
+        text = str(exc)
+        assert target in text, "the error does not name the file: " + text
+        assert "unload_overwrite=True" in text, \
+            "the error does not name the option: " + text
+    else:
+        raise AssertionError("an unload to an existing file did not raise")
+
+
+def _check(local_data_dir):
+    base = os.path.realpath(tempfile.mkdtemp())
+    target = _existing(base)
+    srv = FakeNps(target)
+    c = _connection(srv)
+    c._local_data_dir = local_data_dir and base
+    _refused(c, target)
+    assert srv.acks == [0], srv.acks
+    with open(target, "rb") as f:
+        assert f.read() == OLD, "the existing file was changed"
+    assert sorted(os.listdir(base)) == ["unload.dat"], os.listdir(base)
+    assert _select(c, 42) == [[42]], "the connection is out of step"
+    os.remove(target)
+    os.rmdir(base)
+
+
+def test_existing_file_refused_without_local_data_dir():
+    _check(False)
+    print("ok   existing file, no local_data_dir: refused, file unchanged")
+
+
+def test_existing_file_refused_with_local_data_dir():
+    _check(True)
+    print("ok   existing file, local_data_dir: refused, file unchanged")
+
+
+def test_dangling_symlink_refused():
+    # O_EXCL also refuses a link: the open never follows it.
+    base = os.path.realpath(tempfile.mkdtemp())
+    target = os.path.join(base, "unload.dat")
+    os.symlink(os.path.join(base, "elsewhere"), target)
+    c = _connection(FakeNps(target))
+    _refused(c, target)
+    assert not os.path.exists(os.path.join(base, "elsewhere"))
+    os.remove(target)
+    os.rmdir(base)
+    print("ok   dangling symlink: refused, nothing created")
+
+
+def test_overwrite_option_replaces_file():
+    for ldd in (False, True):
+        base = os.path.realpath(tempfile.mkdtemp())
+        target = _existing(base)
+        srv = FakeNps(target)
+        c = _connection(srv)
+        c._local_data_dir = ldd and base
+        c._unload_overwrite = True
+        c.cursor().execute(UNLOAD_SQL)
+        with open(target, "rb") as f:
+            assert f.read() == b"1|a\n2|b\n", "the file was not replaced"
+        os.remove(target)
+        os.rmdir(base)
+    print("ok   unload_overwrite=True: the existing file is replaced")
+
+
+def test_new_file_still_written():
+    base = os.path.realpath(tempfile.mkdtemp())
+    target = os.path.join(base, "new.dat")
+    c = _connection(FakeNps(target))
+    c.cursor().execute(UNLOAD_SQL)
+    with open(target, "rb") as f:
+        assert f.read() == b"1|a\n2|b\n"
+    os.remove(target)
+    os.rmdir(base)
+    print("ok   new file: written as before")
+
+
+def test_connect_option_parsed():
+    import inspect
+    from smartwire import connect
+    assert inspect.signature(connect).parameters[
+        "unload_overwrite"].default is False
+    assert core.Connection._unload_overwrite is False
+    print("ok   connect(unload_overwrite=False) is the default")
+
+
+def _log_conn(payload, ldd=None, overwrite=False):
+    import io
+    import logging
+    import struct
+    data = io.BytesIO(struct.pack("!i", len(payload)) + payload
+                      + struct.pack("!i", 0))
+    c = object.__new__(core.Connection)
+    c._read = data.read
+    c.log = logging.getLogger("t656")
+    c.log.setLevel(logging.CRITICAL)
+    c._local_data_dir = ldd
+    c._unload_overwrite = overwrite
+    c.autocommit = True
+    return c
+
+
+def test_existing_log_file_kept():
+    # #656: a server-named log file that exists stays as it was. The rows
+    # are loaded, so this is a notice, not an error (#345).
+    for ldd in (False, True):
+        base = os.path.realpath(tempfile.mkdtemp())
+        target = _existing(base, "T.nzlog")
+        c = _log_conn(b"new log", ldd and base)
+        c.getFileFromBE(base, "T", 1)
+        assert c._extab_refused is None, c._extab_refused
+        with open(target, "rb") as f:
+            assert f.read() == OLD, "the existing log file was changed"
+        c = _log_conn(b"new log", ldd and base, overwrite=True)
+        c.getFileFromBE(base, "T", 1)
+        with open(target, "rb") as f:
+            assert f.read() == b"new log", "unload_overwrite did not replace"
+        os.remove(target)
+        os.rmdir(base)
+    print("ok   existing log file: kept; unload_overwrite=True replaces it")
+
+
+def test_log_symlink_not_followed():
+    base = os.path.realpath(tempfile.mkdtemp())
+    victim = os.path.join(base, "victim")
+    os.symlink(victim, os.path.join(base, "T.nzbad"))
+    for ow in (False, True):
+        c = _log_conn(b"evil", None, overwrite=ow)
+        c.getFileFromBE(base, "T", 2)
+        assert not os.path.exists(victim), "the log open followed a link"
+    os.remove(os.path.join(base, "T.nzbad"))
+    os.rmdir(base)
+    print("ok   log file symlink: never followed")
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items())
+             if k.startswith("test_") and callable(v)]
+    failed = 0
+    for t in tests:
+        try:
+            t()
+        except Exception as exc:
+            failed += 1
+            print("FAIL %s: %s: %s" % (t.__name__, type(exc).__name__, exc))
+    if failed:
+        print("%d of %d tests FAILED" % (failed, len(tests)))
+        sys.exit(1)
+    print("all %d tests passed" % len(tests))

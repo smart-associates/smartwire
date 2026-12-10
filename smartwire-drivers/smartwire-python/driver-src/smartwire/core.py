@@ -2345,6 +2345,9 @@ class Connection():
     _extab_file_error = None
     # #342: the typed table results; connect(text_values=True) sets it.
     _text_values = False
+    # #656: False (the default) refuses an unload to a file that exists;
+    # connect(unload_overwrite=True) replaces the file.
+    _unload_overwrite = False
     # #292: the local reason of a failed load and the guard of its answer.
     _extab_load_error = None
     _extab_load_path = None
@@ -2423,7 +2426,13 @@ class Connection():
             pgOptions=None, kerberos=False, local_data_dir=None,
             session=None, require_forward_secrecy=False,
             tcp_keepalive_idle=60, tcp_keepalive_interval=15,
-            tcp_keepalive_count=4, text_values=False):
+            tcp_keepalive_count=4, text_values=False,
+            unload_overwrite=False):
+        # #656: the server names the unload file. Without local_data_dir it
+        # can name any client file, so the driver must not replace an
+        # existing file unless the caller asks for it.
+        self._unload_overwrite = handshake.parse_bool_option(
+            "unload_overwrite", unload_overwrite)
         # #342: text_values=True gives table results as str (DATE, TIME,
         # TIMESTAMP, NUMERIC), the form before smart.29.
         self._text_values = handshake.parse_bool_option("text_values",
@@ -4758,11 +4767,29 @@ class Connection():
                     if is_fifo:
                         fh = self._open_ext_write(fname, "wb")
                     else:
-                        fh = self._open_ext_write(fname, "wb+")
+                        # #656: create the file with O_EXCL, so that an
+                        # existing file (or a link put in place after the
+                        # check) is never truncated, unless the caller set
+                        # unload_overwrite=True.
+                        fh = self._open_ext_write(
+                            fname, "wb+",
+                            exclusive=(fname != os.devnull
+                                       and not self._unload_overwrite))
                     self.log.debug("Successfully opened file: %s", fname)
                     # file open successfully, send status back to datawriter
                     buf = bytearray(i_pack(0))
                     self._write(buf)
+                    self._flush()
+                except FileExistsError as exc:
+                    # #656: the same path as #195 below: ack 0, discard the
+                    # data, raise after 'Z'. The file stays as it was.
+                    self._ext_refuse(
+                        "unload: the file %r exists; the driver does not "
+                        "overwrite it. Remove the file, or connect with "
+                        "unload_overwrite=True to replace it (#656)"
+                        % (fname,), exc)
+                    fh = _DiscardFile()
+                    self._write(bytearray(i_pack(0)))
                     self._flush()
                 except Exception as exc:
                     # #195: the server waits for this status before it
@@ -5477,7 +5504,7 @@ class Connection():
         finally:
             os.close(cur)
 
-    def _open_contained(self, target, write, mode):
+    def _open_contained(self, target, write, mode, exclusive=False):
         # Open an external-table file with local_data_dir set (#37, #51, #98).
         # Where os.open takes dir_fd, every component below the canonical
         # root is opened relative to its parent descriptor without following
@@ -5492,6 +5519,8 @@ class Connection():
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         if write:
             flags = os.O_CREAT | (os.O_RDWR if "+" in mode else os.O_WRONLY)
+            if exclusive:
+                flags |= os.O_EXCL  # #656: FileExistsError for a file that exists
         else:
             flags = os.O_RDONLY
         flags |= nofollow | getattr(os, "O_CLOEXEC", 0)
@@ -5514,7 +5543,9 @@ class Connection():
                 if before is not None and stat.S_ISLNK(before.st_mode):
                     raise IsADirectoryError("link")  # handled below as a refusal
                 fd = os.open(target, flags, 0o666)
-            except OSError:
+            except OSError as exc:
+                if isinstance(exc, FileExistsError):
+                    raise
                 if os.path.islink(target):
                     self._ext_refuse(
                         "external-table path refused: the server asked for %r, "
@@ -5580,7 +5611,21 @@ class Connection():
             if target is not None:
                 # The containment checks of the open itself (#51, #98).
                 try:
-                    fh = self._open_contained(target, True, "wb+")
+                    fh = self._open_contained(
+                        target, True, "wb+",
+                        exclusive=not self._unload_overwrite)
+                except FileExistsError as exc:
+                    # #656: the log file exists; keep it as it is.
+                    if os.path.islink(target):
+                        refused = ("%s is a symlink; local_data_dir refuses "
+                                   "a symlink" % (target,))
+                    elif os.path.isdir(target):
+                        refused = "%s: %s" % (target, exc)
+                    else:
+                        refused = ("%s exists; the driver does not "
+                                   "overwrite it (connect with "
+                                   "unload_overwrite=True to replace it)"
+                                   % (target,))
                 except OSError as exc:
                     # For example a read-only directory. The stream must
                     # still be read to its end.
@@ -5600,13 +5645,20 @@ class Connection():
                 _add_notice(cursor, note)
         return fh, target
 
-    def _open_ext_write(self, target, mode):
+    def _open_ext_write(self, target, mode, exclusive=False):
         # Open an unload or log file (#37, #51). With local_data_dir set, a
         # refused target (link, hard link, other file type) sends the data
         # to os.devnull, and execute raises the refusal after 'Z'.
+        # exclusive (#656): create the file atomically (O_CREAT|O_EXCL); a
+        # file or link that exists raises FileExistsError and stays as it is.
         if not self._local_data_dir or target == os.devnull:
+            if exclusive and target != os.devnull:
+                fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR |
+                             getattr(os, "O_CLOEXEC", 0) |
+                             getattr(os, "O_BINARY", 0), 0o666)
+                return os.fdopen(fd, mode)
             return open(target, mode)
-        fh = self._open_contained(target, True, mode)
+        fh = self._open_contained(target, True, mode, exclusive=exclusive)
         return fh if fh is not None else open(os.devnull, mode)
 
     def _checked_ext_path(self, candidate):
@@ -5970,7 +6022,34 @@ class Connection():
             fh, fullpath = self._log_file(fullpath, cursor)
         else:
             try:
-                fh = open(fullpath, "wb+")
+                # #656: the server names this file. Never follow a link
+                # (O_NOFOLLOW), and never replace a file that exists
+                # (O_EXCL) unless unload_overwrite=True. The rows are
+                # loaded at this point, so an existing file is not an
+                # error (#345): the log goes to nowhere with a WARNING
+                # and a cursor notice, and execute succeeds.
+                flags = (os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_CLOEXEC", 0)
+                         | getattr(os, "O_BINARY", 0))
+                if self._unload_overwrite:
+                    flags |= os.O_TRUNC
+                else:
+                    flags |= os.O_EXCL
+                fh = os.fdopen(os.open(fullpath, flags, 0o666), "wb+")
+            except FileExistsError as exc:
+                if os.path.isdir(fullpath) and not os.path.islink(fullpath):
+                    # A directory of that name: an open error (#345).
+                    _failed("open", exc)
+                else:
+                    note = ("the external-table log file %r exists; the "
+                            "driver did not overwrite it and did not write "
+                            "the new log. Connect with unload_overwrite=True "
+                            "to replace it (#656)" % (fullpath,))
+                    self.log.warning("%s", note)
+                    if cursor is not None:
+                        _add_notice(cursor, note)
+                fh = _DiscardFile()
+                status = False
             except OSError as exc:
                 _failed("open", exc)
                 fh = _DiscardFile()

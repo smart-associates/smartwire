@@ -203,6 +203,11 @@ def test_final_symlink_unload_refused(tmp):
     os.symlink(outside, link)
     conn, _, stream = _conn(_u_frame(link, b"PAYLOAD") + READY, root)
     exc = _run(conn)
+    # #656: by default O_EXCL refuses the existing link.
+    assert exc is not None and "exists" in str(exc), exc
+    conn, _, stream = _conn(_u_frame(link, b"PAYLOAD") + READY, root)
+    conn._unload_overwrite = True  # the #51/#98 symlink check
+    exc = _run(conn)
     assert exc is not None and "symlink" in str(exc), exc
     with open(outside, "rb") as f:
         assert f.read() == b"ORIGINAL"
@@ -256,6 +261,9 @@ def test_hard_link_load_and_unload_refused(tmp):
     assert exc is not None and "hard links" in str(exc), exc
     assert SECRET not in written, written
     conn, written, stream = _conn(_u_frame(hard, b"EVIL") + READY, root)
+    # #656: the default refuses the existing file before this check; the
+    # option reaches the hard-link check.
+    conn._unload_overwrite = True
     exc = _run(conn)
     assert exc is not None and "hard links" in str(exc), exc
     with open(outside, "rb") as f:
