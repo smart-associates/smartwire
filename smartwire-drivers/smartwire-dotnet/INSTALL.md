@@ -28,7 +28,7 @@ sudo rpm -i redhat_fedora-smartwire-dotnet-<version>.rpm
 
 Expected: exit code 0, no error lines. Verify: `rpm -ql smartwire-dotnet`
 should list `/usr/local/lib/smartwire/SmartAssociates.SmartWire.dll`, the two
-setup scripts in `/usr/local/share/smartwire/setup/` and the licence files.
+setup scripts in `/usr/local/share/smartwire-dotnet/setup/` and the licence files.
 
 ### DEB
 

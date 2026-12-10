@@ -40,7 +40,7 @@ rather than installing something unusable. Install `smartwire`'s rpm first
 if you see that.
 
 Verify: `rpm -ql smartwire-php` should list `/usr/local/lib/smartwire/SmartWire.php`,
-the two setup scripts in `/usr/local/share/smartwire/setup/` and the licence files.
+the two setup scripts in `/usr/local/share/smartwire-php/setup/` and the licence files.
 
 ### DEB
 
