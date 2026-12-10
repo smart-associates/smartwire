@@ -32,7 +32,7 @@ First, a fix is done only after it runs live on both appliance generations, NPS 
 
 Second, the differential test. We keep one corpus of tables, rows and expected values, and the expected values come from the SQL literals, never from a driver run. The Python, JDBC and Go drivers read the same corpus on every appliance, and a comparator lines the answers up; for the other drivers we ran the same probe of every data type by hand and compared each answer with the server's own text. If two drivers return different values for the same NUMERIC column on NPS 7.2, one of them is wrong, and the matrix shows which. A defect that hides in one language has a hard time hiding from the others.
 
-The pace this allows is the point. Between 7 and 9 December 2026, the project closed 308 GitHub issues and merged 342 pull requests (counted with `gh` on 9 December). Every one of them is public in the [SmartWire repository](https://github.com/smart-associates/smartwire).
+The pace this allows is the point. Between 7 and 10 December 2026, the project closed 314 GitHub issues and merged 362 pull requests (counted with `gh` on 10 December at about 09:00 UTC: `gh issue list --state closed --search "closed:>=2026-12-07"` and `gh pr list --state merged --search "merged:>=2026-12-07"`). Every one of them is public in the [SmartWire repository](https://github.com/smart-associates/smartwire).
 
 ## What we found in IBM's drivers
 
@@ -51,6 +51,9 @@ We expected rough edges. We did not expect this.
 | nzgo | Wrote the password in cleartext at DEBUG level, and every SQL statement to a file at the default level | Credentials and queries on disk |
 | nzpy, nzgo | Decoded Netezza's LATIN9 text as LATIN1 (nzpy) or not at all (nzgo) | `€`, `Š`, `ž`, `œ` and `Ÿ` came back wrong on every read |
 | nzgo | Timestamp fractions below 0.1 s were printed with the wrong width, so `12:00:00.000123` became `.123000` | Times silently a thousand times too large |
+| nzpy | `executemany` sent one statement and one COMMIT for each row under autocommit, and a failure at row 3 left rows 1 and 2 committed | 1000 rows took 52.7 s on NPS 11.2 before the fix and 13.1 s after, and a failed batch is now all or nothing |
+| nzgo | A server error came back as a plain `errors.New(text)`, so the `Code` field of its own error type was never set | Your code had to parse English text to tell a missing table from a unique violation |
+| nzalchemy | The dialect knew NPS has no index, but sent `CREATE INDEX` anyway; `String` and `Unicode` with no length crashed or went to NPS without a size | Pandas `to_sql` with its default settings, and any model with `index=True`, could not create its table |
 | nzpy, nzgo | No working query cancel. nzgo threw away the cancel key; nzpy never kept it | On NPS 7.2, closing a socket mid-query made the whole appliance restart, about five minutes offline |
 
 Look at the last row again. A Python client that hit its timeout had one way out: close the connection. On NPS 7.2 we saw in the appliance logs that a client which closes its socket during a query makes the backend abort, and the system restarts. A timeout in one application took the warehouse offline for everyone. Both drivers now send a real cancel request, wait for the server to answer, and close only if that fails.
@@ -81,22 +84,24 @@ The worst of that group was in the Singer tap (#811). An incremental run asked f
 
 Eleven of our drivers read a whole `SELECT` result into memory before the application saw the first row. On a small table nobody notices. On a large one the JDBC driver ran out of memory at a 64 MB heap, and PHP failed at its default memory limit, on one million narrow rows (#816).
 
-We decided to stream in all eleven, and to give each one a proper SQLSTATE on its errors while we were in the code (#817). The appliance does not send one, so each driver maps the server's text to a code with a shared rule table. Streaming means the driver reads a row from the socket when the application asks for it. Closing a result early must read and drop the rest, never close the socket in the middle of an answer, because on NPS 7.2 that restarts the appliance.
+We decided to stream in all eleven, and to give each one a proper SQLSTATE on its errors while we were in the code (#817). The appliance does not send one, so each driver maps the server's text to a code with a shared rule table. Streaming means the driver reads a row from the socket when the application asks for it. Closing a result early must read and drop the rest, never close the socket in the middle of an answer, because on NPS 7.2 that restarts the appliance. Every such close now has a limit for silence, the `drainTimeout` property (60 seconds by default), and JDBC `Connection.close` follows the same rule (#828).
 
 Here are the measurements, from the pull requests. Every one is a live run of about one million rows on NPS 11.2. We did not run them on NPS 7.2, so none of these numbers is a two-appliance result.
 
-| Driver | Pull request | Before | After | Status on 9 December |
+| Driver | Pull request | Before | After | Status on 10 December |
 |---|---|---|---|---|
 | Rust | #818 | peak memory +86 MB | +0 KiB | merged |
 | .NET | #821 | heap growth 81,136 KiB | 32 KiB | merged |
 | JDBC | #824 | OutOfMemoryError at -Xmx64m | 24 MB peak heap at -Xmx64m | merged |
-| C | #819 | 347 MB peak | 4 MB | in review |
-| PHP | #820 | fatal error, memory limit 128M | PHP peak 2 MB | in review |
-| Ruby | #825 | 153.6 MB peak | 30.6 MB | in review |
-| Python async | #826 | 136 MB peak | 21 MB | in review |
-| Perl | #827 | 182 MB peak | 17.6 MB | in review |
+| C | #819 | 347 MB peak | 4 MB | merged |
+| PHP | #820 | fatal error, memory limit 128M | PHP peak 2 MB | merged |
+| Ruby | #825 | 153.6 MB peak | 30.6 MB | merged |
+| Python async | #826 | 136 MB peak | 21 MB | merged |
+| Perl | #827 | 182 MB peak | 17.6 MB | merged |
+| Elixir | #834 | `query` +138 MB | `stream` +0 MB | merged |
+| Julia | #838 | `query` +263 MB | `stream` +0 MB | merged |
 
-Three are merged and five are open pull requests. Julia, Elixir and R do not have a pull request yet, and neither does Go for the SQLSTATE half. We are telling you because a streaming claim for a driver that has not shipped it would be exactly the kind of thing this article is about.
+Ten of the eleven pull requests are merged, and the R pull request (#836) is still open. Issue #816 stays open until R merges and the live proofs pass. Go got the SQLSTATE half (#831, merged); a Go streaming change is not part of this list. The Elixir and Julia figures are the growth of the process memory, taken from the pull requests, so they are not comparable with the peak figures above. We are telling you because a streaming claim for a driver that has not shipped it would be exactly the kind of thing this article is about.
 
 The .NET numbers show a second effect. Cancelling after 1,000 rows took 13,485 ms before, because the driver had read every row first. Afterwards it took 85 ms.
 
