@@ -181,7 +181,11 @@ def load_lambda(client_path, answer = :normal)
 end
 
 Z_OK = rows('A', '42') + Z
-missing = '/nonexistent_rb292/data.csv'
+# #889: the missing path is inside a fresh temporary directory, so no other
+# process on a shared host can have created it.
+missing_dir = Dir.mktmpdir('sw292')
+at_exit { FileUtils.rm_rf(missing_dir) }
+missing = File.join(missing_dir, 'data.csv')
 sql_missing = "insert into T select * from external '#{missing}' using (remotesource 'ruby')"
 sql_policy = "insert into T select * from external '/etc/passwd' using (remotesource 'ruby')"
 sql_silent = "insert into T select * from external '#{missing}' using (remotesource 'silent')"
