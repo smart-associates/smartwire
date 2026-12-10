@@ -69,6 +69,17 @@ for with_root in (true, false)
     end
     check(read(t, String) == "PAYLOAD", "#466 unload replaces the file (root=$with_root): $(repr(read(t, String)))")
 end
+# #656 (coordinator rule): even with unload_overwrite and no local_data_dir,
+# a symlink is refused and its target keeps its content.
+if !Sys.iswindows()
+    r = realpath(mktempdir())
+    victim = joinpath(r, "victim656.txt"); write(victim, "VICTIM")
+    link = joinpath(r, "link656.txt"); symlink(victim, link)
+    (err, c) = unload(nothing, link; overwrite=true)
+    check(c.ext_refused !== nothing && occursin("symbolic link", c.ext_refused),
+          "#656 overwrite through a symlink must be refused: $err $(c.ext_refused)")
+    check(read(victim, String) == "VICTIM", "#656 the link target changed: $(repr(read(victim, String)))")
+end
 # #656: by default an unload never replaces an existing file. The statement
 # fails with an error that names the path and the option; the old content
 # stays. A new file is still created.

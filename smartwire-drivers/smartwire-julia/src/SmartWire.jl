@@ -2747,10 +2747,16 @@ function ext_open_new(path::AbstractString)
         fd >= 0 && return Base.fdio(fd, true)
         err = Libc.errno()
         err == Libc.EEXIST || throw(SystemError("opening file \"$path\"", err))
-    elseif !ispath(path)
-        # Windows has no O_EXCL through this path. Append mode never empties
-        # a file that appears between the check and the open.
-        return open(path, "a")
+    else
+        # Windows: libuv open with O_EXCL. It never follows a link and fails
+        # when the name exists; Windows has no FIFO to accept here.
+        flags = Base.Filesystem.JL_O_WRONLY | Base.Filesystem.JL_O_CREAT | Base.Filesystem.JL_O_EXCL
+        try
+            return Base.Filesystem.open(path, flags, 0o666)
+        catch e
+            (e isa Base.IOError && e.code == Base.UV_EEXIST) || rethrow()
+            throw(ext_exists_refusal(path))
+        end
     end
     ext_open_fifo(path)
 end
@@ -2759,7 +2765,8 @@ end
 # empties a file, and the opened handle must be a FIFO, so a swap of the FIFO
 # for a regular file between the check and the open destroys nothing.
 function ext_open_fifo(path::AbstractString)
-    s = try stat(path) catch; nothing end
+    # lstat: a symlink to a FIFO is a link, and the driver never follows one.
+    s = try lstat(path) catch; nothing end
     (s !== nothing && ispath_fifo(s)) || throw(ext_exists_refusal(path))
     # O_WRONLY without O_CREAT or O_TRUNC: Julia's "a" mode seeks, which a FIFO
     # refuses (ESPIPE). Windows has no FIFO here, so it never reaches this line.
@@ -2773,6 +2780,50 @@ function ext_open_fifo(path::AbstractString)
     io
 end
 
+ext_link_refusal(path) = ExtPathRefused("external-table path refused: \"$path\" is a " *
+    "symbolic link, and the driver never follows a link for a write")
+
+# #656 (coordinator rule): unload_overwrite replaces only a regular file. It
+# never follows a symlink, so a server-named link cannot point the write at
+# another file. O_NOFOLLOW makes the open fail on a final link (ELOOP), and
+# the opened descriptor must be a regular file (then truncated) or a FIFO.
+# Without O_NOFOLLOW (Windows), lstat before and after the open must show the
+# same non-link file.
+function ext_open_replace(path::AbstractString)
+    nofollow = Sys.iswindows() ? 0 : ext_nofollow_flag()
+    pre = nothing
+    io = if nofollow != 0
+        flags = Base.Filesystem.JL_O_WRONLY | Base.Filesystem.JL_O_CREAT | nofollow
+        fd = ccall(:open, Cint, (Cstring, Cint, Cint), path, Cint(flags), Cint(0o666))
+        if fd < 0
+            err = Libc.errno()
+            err == Libc.ELOOP && throw(ext_link_refusal(path))
+            throw(SystemError("opening file \"$path\"", err))
+        end
+        Base.fdio(fd, true)
+    else
+        pre = try (x = lstat(path); ispath(x) ? x : nothing) catch; nothing end
+        pre !== nothing && islink(pre) && throw(ext_link_refusal(path))
+        open(path, "a")
+    end
+    try
+        st = stat(io)
+        if pre !== nothing || nofollow == 0
+            post = try lstat(path) catch; nothing end
+            (post === nothing || islink(post) || post.inode != st.inode || post.device != st.device) &&
+                throw(ext_link_refusal(path))
+        end
+        ispath_fifo(st) && return io
+        isfile(st) || throw(ExtPathRefused("external-table path refused: \"$path\" is not " *
+            "a regular file or a FIFO; the driver replaces only a regular file"))
+        truncate(io, 0)
+    catch
+        Base.close(io)
+        rethrow()
+    end
+    io
+end
+
 function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_root::Bool;
                        excl::Bool=false)
     if c.local_data_dir === nothing
@@ -2780,7 +2831,8 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
         # unless the caller set unload_overwrite. #466: then it replaces the
         # file, because append made a repeated export duplicate the rows.
         write && excl && return ext_open_new(path)
-        return open(path, write ? "w" : "r")
+        write && return ext_open_replace(path)
+        return open(path, "r")
     end
     must_fifo = false
     nofollow = Sys.iswindows() ? 0 : ext_nofollow_flag()
