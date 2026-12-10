@@ -32,6 +32,8 @@ use strict;
 use warnings;
 use DBI ();
 use Smart::Wire::Client ();
+use Smart::Wire::ErrorRules ();
+use Scalar::Util ();
 
 our $VERSION = '0.2.8';
 our $drh;    # singleton driver handle
@@ -60,12 +62,12 @@ our $imp_data_size = 0;
 our %DSN_KEYS = map { $_ => 1 } qw(host port database db dbname
     security_level ssl_verify ssl_root_cert local_data_dir
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
-    tcp_keepalive_interval tcp_keepalive_count);
+    tcp_keepalive_interval tcp_keepalive_count drain_timeout);
 # Security options that the connect attribute hash can also give, with the
 # driver prefix: { sw_ssl_verify => 'full', ... }. A DSN value wins.
 our @ATTR_KEYS = qw(security_level ssl_verify ssl_root_cert local_data_dir
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
-    tcp_keepalive_interval tcp_keepalive_count);
+    tcp_keepalive_interval tcp_keepalive_count drain_timeout);
 
 sub connect {
     my ($drh, $dsn, $user, $auth, $attr) = @_;
@@ -102,6 +104,7 @@ sub connect {
             tcp_keepalive_idle     => $p{tcp_keepalive_idle},
             tcp_keepalive_interval => $p{tcp_keepalive_interval},
             tcp_keepalive_count    => $p{tcp_keepalive_count},
+            drain_timeout          => $p{drain_timeout},
         );
     };
     if (!$client) {
@@ -146,9 +149,22 @@ sub prepare {
 # #256: the error carries its SQLSTATE in $dbh->state: 40000 when the server
 # rolled the transaction back, 08007 when the link failed before the answer
 # to COMMIT (the outcome is not known).
+#
+# #817: a server error has no SQLSTATE of its own (NPS sends only text). The
+# rows of Smart::Wire::ErrorRules (a copy of the Python driver's
+# error-rules.json) map the text to one; the text itself stays unchanged.
+# A code that the driver itself wrote in the text, "(SQLSTATE xxxxx)", wins.
+# Review of PR #827: only a server error is mapped. Smart::Wire::Client
+# gives it as an error object with ->sqlstate; pass that object (the raw $@)
+# as $raw; $state is an explicit code. A driver-made text is never mapped: a rule could match it by
+# chance ("out of range"). With no state, DBI itself reports S1000: DBI
+# gives that default for any error with an empty state, so undef is not
+# possible at the DBI level.
 sub _set_err {
-    my ($h, $e) = @_;
-    my ($state) = $e =~ /\(SQLSTATE ([0-9A-Z]{5})\)/;
+    my ($h, $e, $raw, $state) = @_;    # $state: an explicit code, or undef
+    $state = $raw->sqlstate
+        if !defined $state && Scalar::Util::blessed($raw) && $raw->can('sqlstate');
+    ($state) = $e =~ /\(SQLSTATE ([0-9A-Z]{5})\)/ unless defined $state;
     return $h->set_err($DBI::stderr, $e, $state);
 }
 sub _end_tx {
@@ -171,8 +187,9 @@ sub _end_tx {
     }
     my $ok = eval { $client->query($sql); 1 };
     return 1 if $ok;
-    (my $e = $@) =~ s/ at \S+ line \d+.*//s;
-    return _set_err($dbh, $e);
+    my $raw = $@;
+    (my $e = "$raw") =~ s/ at \S+ line \d+.*//s;
+    return _set_err($dbh, $e, $raw);
 }
 sub commit   { _end_tx($_[0], 'COMMIT') }
 sub rollback { _end_tx($_[0], 'ROLLBACK') }
@@ -184,6 +201,10 @@ sub ping {
     # ROLLBACK, so SELECT 1 cannot go. The server answered the last statement,
     # so the session is alive: report that and send nothing.
     return $client->{s} ? 1 : 0 if $client->transaction_status eq 'failed';
+    # #816: an open stream makes every other statement fail with "busy". The
+    # server sends that stream now, so the session is alive: a ping of 0
+    # here would make a pool drop a good connection.
+    return $client->{s} ? 1 : 0 if $client->{stream};
     my $res = eval { $client->query('SELECT 1') };
     return $res ? 1 : 0;
 }
@@ -262,6 +283,9 @@ sub execute {
     my @bind = @params ? @params : @{ $sth->{nz_params} // [] };
     my $dbh    = $sth->{Database};
     my $client = $dbh->{sw_client};
+    # #816: a new execute ends the open stream of this handle first.
+    $sth->finish if $sth->{nz_stream};
+    my $stream;
     my $res    = eval {
         # #481: AutoCommit off and no open transaction: open one first, unless
         # the statement itself starts or ends a transaction.
@@ -270,15 +294,27 @@ sub execute {
                      qw(BEGIN START COMMIT END ROLLBACK ABORT)) {
             $client->query('BEGIN');
         }
-        @bind ? $client->query_params($sth->{Statement}, @bind)
-              : $client->query($sth->{Statement});
+        my $sql = @bind ? Smart::Wire::Client::render_params($sth->{Statement}, @bind)
+                        : $sth->{Statement};
+        # #816: a one-statement text streams: fetch reads each row from the
+        # socket when the caller asks for it. A text of more statements
+        # keeps the old way (the whole answer is read first).
+        my $heads = Smart::Wire::Client::_statement_heads($sth->{Statement});
+        if ($heads && @$heads == 1) {
+            my $st = $client->query_stream($sql);
+            $stream = $st if $st->columns;
+            $st->columns ? { columns => $st->columns, stream => 1 } : undef;
+        }
+        else { $client->query($sql) }
     };
-    if ($@) {
-        (my $e = $@) =~ s/ at \S+ line \d+.*//s;
-        return DBD::SmartWire::db::_set_err($sth, $e);
+    if (my $raw = $@) {
+        (my $e = "$raw") =~ s/ at \S+ line \d+.*//s;
+        return DBD::SmartWire::db::_set_err($sth, $e, $raw);
     }
     $sth->{nz_result} = $res;
     $sth->{nz_pos}    = 0;
+    $sth->{nz_stream} = $stream;
+    $sth->{nz_fetched} = 0;
     # #635: the count of this execute, kept here: the next query of the
     # connection changes last_update_count.
     $sth->{nz_total}  = $client->last_update_count;
@@ -288,6 +324,10 @@ sub execute {
             unless $sth->FETCH('NUM_OF_FIELDS');
         $sth->{NAME} = [ map { $_->{name} } @{ $res->{columns} } ];
         $sth->STORE(Active => 1);
+        # #816: the row count of a streamed result is not known before the
+        # last fetch; DBI defines -1 as "not known". rows() counts the rows
+        # fetched so far.
+        return -1 if $stream;
         # #635: a text with INSERT, UPDATE or DELETE statements gives the
         # TOTAL of their counts (so does do()), as the Go driver. Only a text
         # with none of them gives the number of rows of the result.
@@ -349,7 +389,10 @@ sub execute_for_fetch {
         # Clear the error of the failed set, or DBI joins it to the new text.
         $sth->set_err(undef, undef);
         DBD::SmartWire::db::_set_err($sth,
-            "batch failed at set $failed_at: $err[1]; $before$fate");
+            "batch failed at set $failed_at: $err[1]; $before$fate",
+            undef,
+            # The state of the failed set; S1000 is only DBI's default.
+            (defined $err[2] && $err[2] ne 'S1000' && $err[2] ne '') ? $err[2] : undef);
         return wantarray ? (undef, $total) : undef;
     }
     return wantarray ? ($sets, $total) : $sets;
@@ -357,7 +400,25 @@ sub execute_for_fetch {
 
 sub fetchrow_arrayref {
     my $sth = shift;
+    if (my $st = $sth->{nz_stream}) {
+        my $row = eval { $st->next_row };
+        if (my $raw = $@) {
+            # The driver's error text; a lost link has closed the connection.
+            (my $e = "$raw") =~ s/ at \S+ line \d+.*//s;
+            $sth->{nz_stream} = undef;
+            $sth->STORE(Active => 0);
+            return DBD::SmartWire::db::_set_err($sth, $e, $raw);
+        }
+        unless ($row) {
+            $sth->{nz_stream} = undef;
+            $sth->STORE(Active => 0);
+            return undef;
+        }
+        $sth->{nz_fetched}++;
+        return $sth->_set_fbav($row);
+    }
     my $res = $sth->{nz_result} or return undef;
+    return undef if $res->{stream};    # the stream has ended
     if ($sth->{nz_pos} >= @{ $res->{rows} }) {
         $sth->STORE(Active => 0);
         return undef;
@@ -372,13 +433,27 @@ sub rows {
     # #635: a text with INSERT, UPDATE or DELETE statements gives the total
     # of their counts, also when it ends with a SELECT (DBI do() returns this).
     return $sth->{nz_total} if defined $sth->{nz_total} && $sth->{nz_total} >= 0;
+    return $sth->{nz_fetched} if $res && $res->{stream};    # #816: rows fetched so far
     return $res ? scalar @{ $res->{rows} }
                 : $sth->{Database}{sw_client}->last_update_count;
 }
 
+# #816: an early finish (also from DESTROY, and so after a die in the fetch
+# loop) ends an open stream without a close mid-answer and without a cancel:
+# it reads and discards the rest of the rows (see
+# Smart::Wire::Client::query_stream).
 sub finish {
     my $sth = shift;
+    my $st = delete $sth->{nz_stream};
     $sth->STORE(Active => 0);
+    if ($st) {
+        my $ok = eval { $st->finish; 1 };
+        if (!$ok) {
+            my $raw = $@;
+            (my $e = "$raw") =~ s/ at \S+ line \d+.*//s;
+            return DBD::SmartWire::db::_set_err($sth, $e, $raw);
+        }
+    }
     return 1;
 }
 
@@ -395,11 +470,11 @@ sub STORE {
 }
 
 sub DESTROY {
-    # Results are fully prefetched (no server cursor to release), so an
-    # abandoned handle just needs deactivating — otherwise DBI warns
+    # #816: an abandoned handle with an open stream ends it by the finish
+    # rules (drain, never a close mid-answer). Otherwise DBI warns
     # "handle cleared whilst still active" at destroy time.
     my $sth = shift;
-    $sth->finish if $sth->FETCH('Active');
+    $sth->finish if $sth->FETCH('Active') || $sth->{nz_stream};
 }
 
 1;
@@ -456,6 +531,13 @@ closes such a session before authentication and the connect fails. The key
 also needs a TLS session. With it, security_level 0 asks for TLS as level 2
 does, level 1 is refused before any network I/O, and a server that declines
 TLS is refused before any authentication byte.
+
+=item drain_timeout
+
+Seconds with no data from the server after an early end of a streamed result
+(#816). Default 60. The limit restarts at each message. When it passes, the
+driver closes the connection, sends no cancel, and C<finish> fails: the server
+may still run the statement, and it rolls back an open transaction.
 
 =item tcp_keepalive, tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count
 

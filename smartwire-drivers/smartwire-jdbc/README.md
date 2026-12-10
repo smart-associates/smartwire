@@ -281,7 +281,16 @@ fake server: 1,000,000 one-column rows read in a 64 MB heap (`-Xmx64m`).
 - Only one row set of an SQL text streams. In a text with several
   statements, the driver reads each result after the streamed set whole.
 - `Connection.close()` reads the rest of an open set before it closes the
-  socket.
+  socket. It sends no cancel.
+- Each close drain (`ResultSet.close`, `Statement.close`,
+  `Connection.close`) has a no-data limit: the connection property
+  `drainTimeout`, in seconds, default 60. You can also set it in the URL
+  (`?drainTimeout=120`). The limit restarts at each read, so a slow answer
+  that keeps coming is read to its end. When the server sends no data for
+  the full limit, the driver closes the socket. `Connection.close()` then
+  throws SQLSTATE 08006. `ResultSet.close` and `Statement.close` log a
+  warning, and the connection is closed. The server can still run the
+  statement, and it rolls back an open transaction.
 - The return row of a `CallableStatement` does not stream.
 - `Statement.setQueryTimeout` applies to the execute and to EACH later
   batch read on its own. One read can wait up to the timeout. The total
@@ -393,6 +402,7 @@ A bad value fails the connect with SQLSTATE HY024 before any socket opens.
 | Property | Meaning |
 |---|---|
 | `loginTimeout` (alias `connectTimeout`) | seconds for the TCP connect and each read of the login; `0` (default) is no limit; it never applies to a query |
+| `drainTimeout` | seconds with no data from the server while a close reads the rest of an open result set; default `60`; the limit restarts at each read; after it the driver closes the socket (08006) (#828) |
 | `socketTimeout` | alias of `session.query_timeout`: the driver cancels the statement and drains the answer; the socket stays open. It is never a socket read timeout, because a socket close mid-query restarts NPS 7.2 (#188) |
 | `ApplicationName` | alias of `session.client_application_name` |
 

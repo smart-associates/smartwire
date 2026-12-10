@@ -30,6 +30,9 @@ require DBD::SmartWire;
 my @sent;
 { no warnings 'redefine';
   *Smart::Wire::Client::query = sub { push @sent, $_[1]; return undef };
+  # #816: a one-statement execute streams; capture that text too.
+  *Smart::Wire::Client::query_stream = sub { push @sent, $_[1]; return bless {}, 'StubStream484' };
+  *StubStream484::columns = sub { undef };
   *Smart::Wire::Client::last_update_count = sub { 1 };
   *Smart::Wire::Client::transaction_status = sub { 'idle' }; }
 my $dbh = DBI->connect('dbi:SmartWire:host=x;database=D', 'u', 'p', { PrintError => 0, RaiseError => 0 })

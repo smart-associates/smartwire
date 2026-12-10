@@ -1012,6 +1012,24 @@ public final class WireConnection {
     }
     public boolean isOpen(){ return sock!=null && !sock.isClosed(); }
 
+    /**
+     * #828: the read timeout of the socket, in ms (0 = none). Returns the old
+     * value, or -1 when the socket is not open. The timeout of a socket read
+     * restarts at each read, so it is a no-data deadline: a server that keeps
+     * sending never hits it, and a dead peer ends the read with a timeout.
+     */
+    public int setIdleReadTimeout(int ms){
+        try {
+            if(sock==null || sock.isClosed()) return -1;
+            int old=sock.getSoTimeout();
+            sock.setSoTimeout(ms);
+            return old;
+        } catch(IOException e){
+            LOG.warning("the driver cannot set the socket read timeout: "+e.getMessage());
+            return -1;
+        }
+    }
+
     /** #281: the typmod header of this session, or -1 when not measured. */
     int typmodHeader = -1;
 
@@ -1192,10 +1210,8 @@ public final class WireConnection {
         public java.util.List<Step> tail;
         /** #816: the error that ended the answer of a streamed set after it left the caller's hands, or null. */
         public IOException failure;
-        /** #816: the driver sent a cancel request for this set (Statement.cancel, an early close, Connection.close). */
+        /** #816: the driver sent a cancel request for this set (Statement.cancel or the query timeout; #828: never a close). */
         public volatile boolean cancelSent;
-        /** #816: the cancel came from Connection.close(); its "cancelled" error is expected. #828: a ResultSet or Statement close never cancels. */
-        public volatile boolean closeCancel;
     }
 
     /**

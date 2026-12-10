@@ -52,6 +52,11 @@ public class Stream816Test {
         cancelBetweenBatches();
         earlyCloseAutoCommitCancels();
         earlyCloseInTransactionDoesNotCancel();
+        connectionCloseSendsNoCancel(false);
+        connectionCloseSendsNoCancel(true);
+        connectionCloseDeadServerIsAnError();
+        connectionCloseSlowServerNoError();
+        drainTimeoutProperty();
         System.out.println(fails == 0 ? "Stream816Test: ALL PASS" : "Stream816Test: " + fails + " FAIL");
         if (fails != 0) System.exit(1);
     }
@@ -477,6 +482,161 @@ public class Stream816Test {
             check(cs.seen.get() == 0 && w.isOpen() && !w.hasOpenStream(),
                 "an early close inside a transaction reads the rest and sends no cancel (seen " + cs.seen.get() + ")");
         }
+    }
+
+    /**
+     * #828 (owner rule, 2026-12-09): Connection.close() with an open streamed
+     * set sends no cancel, in and out of a transaction. It reads the rest of
+     * the answer to the 'Z' and closes without an error.
+     */
+    static void connectionCloseSendsNoCancel(boolean inTx) throws Exception {
+        FakeWire f = new FakeWire();
+        if (inTx) f.P().C("BEGIN").Z();
+        f.P().T("N");
+        for (int i = 0; i < 25; i++) f.D(String.valueOf(i));
+        f.C("SELECT").Z();
+        int end = f.size();
+        WireConnection w = f.wire();
+        Counting in = count(w);
+        try (CancelServer cs = new CancelServer()) {
+            cs.attach(w);
+            SmartWireConnection c = conn(w);
+            if (inTx) c.setAutoCommit(false);
+            Statement st = c.createStatement();
+            st.setFetchSize(10);
+            ResultSet rs = st.executeQuery("select n from t828c_a");
+            for (int i = 0; i < 3; i++) rs.next();
+            SQLException err = null;
+            try { c.close(); } catch (SQLException e) { err = e; }
+            Thread.sleep(200);
+            check(cs.seen.get() == 0 && err == null && in.n == end && !w.isOpen(),
+                "#828: Connection.close with an open stream " + (inTx ? "in a transaction" : "in auto-commit mode")
+                + " sends no cancel (seen " + cs.seen.get() + "), reads the rest (" + in.n + " of " + end
+                + ") and gives no error (" + (err == null ? "none" : err.getMessage()) + ")");
+        }
+    }
+
+    /** #828: a WireConnection over a real loopback socket; the test writes the server side. */
+    static final class Loop implements AutoCloseable {
+        final java.net.ServerSocket srv = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress());
+        final Socket client = new Socket(srv.getInetAddress(), srv.getLocalPort());
+        final Socket peer = srv.accept();
+        final WireConnection w = new WireConnection();
+        Loop() throws Exception {
+            set(w, "sock", client);
+            set(w, "in", new java.io.BufferedInputStream(client.getInputStream()));
+            set(w, "out", new ByteArrayOutputStream());
+        }
+        void send(byte[] b) throws IOException { peer.getOutputStream().write(b); peer.getOutputStream().flush(); }
+        @Override public void close() throws IOException { peer.close(); client.close(); srv.close(); }
+    }
+
+    /** Runs a close on a worker thread, so a missing guard fails the check instead of a hang. */
+    static Object closeWithin(long ms, java.util.concurrent.Callable<Void> close) throws Exception {
+        final Object[] out = {"no result: the close did not end within " + ms + " ms (a hang)"};
+        Thread t = new Thread(() -> {
+            try { close.call(); out[0] = null; } catch (Throwable e) { out[0] = e; }
+        }, "t828-close");
+        t.setDaemon(true);
+        t.start();
+        t.join(ms);
+        return out[0];
+    }
+
+    static byte[] rows(int from, int to) throws IOException {
+        FakeWire f = new FakeWire();
+        for (int i = from; i < to; i++) f.D(String.valueOf(i));
+        return f.serverBytes();
+    }
+
+    /**
+     * #828: a close mid-stream when the server sends nothing more (a dead
+     * peer). The drain stops at the no-data limit (drainTimeout), the driver
+     * closes the socket and the close throws 08006. It never hangs: the close
+     * runs on a worker thread with a join timeout. Connection.close and
+     * ResultSet.close (the #829 path) are both checked.
+     */
+    static void connectionCloseDeadServerIsAnError() throws Exception {
+        for (String how : new String[]{"Connection.close", "ResultSet.close"}) {
+            try (Loop lp = new Loop(); CancelServer cs = new CancelServer()) {
+                lp.send(new FakeWire().P().T("N").serverBytes());
+                lp.send(rows(0, 25));   // then silence: no 'C', no 'Z'
+                cs.attach(lp.w);
+                SmartWireConnection c = conn(lp.w);
+                c.drainTimeoutMs = 300;
+                Statement st = c.createStatement();
+                st.setFetchSize(10);
+                ResultSet rs = st.executeQuery("select n from t828c_dead");
+                rs.next();
+                long t0 = System.nanoTime();
+                Object r = closeWithin(5000, () -> { if (how.startsWith("Conn")) c.close(); else rs.close(); return null; });
+                long ms = (System.nanoTime() - t0) / 1_000_000;
+                boolean ok;
+                if (how.startsWith("Conn")) {
+                    SQLException e = r instanceof SQLException ? (SQLException) r : null;
+                    ok = e != null && "08006".equals(e.getSQLState())
+                        && e.getMessage().contains("may still run the statement")
+                        && e.getMessage().contains("rolls back an open transaction");
+                } else {
+                    ok = r == null;   // ResultSet.close logs the error; the session is closed
+                }
+                check(ok && !lp.w.isOpen() && cs.seen.get() == 0,
+                    "#828: " + how + " on a silent server ends after " + ms + " ms, closes the socket and sends no cancel ("
+                    + (r == null ? "no error" : r instanceof SQLException ? ((SQLException) r).getSQLState() + ": "
+                    + ((SQLException) r).getMessage() : String.valueOf(r)) + ", seen " + cs.seen.get() + ")");
+            }
+        }
+    }
+
+    /**
+     * #828: a slow but live server. Each gap is shorter than the no-data
+     * limit, the total is longer than it: the close reads to the 'Z' with no error.
+     */
+    static void connectionCloseSlowServerNoError() throws Exception {
+        for (String how : new String[]{"Connection.close", "ResultSet.close"}) {
+            try (Loop lp = new Loop(); CancelServer cs = new CancelServer()) {
+                lp.send(new FakeWire().P().T("N").serverBytes());
+                lp.send(rows(0, 20));
+                cs.attach(lp.w);
+                SmartWireConnection c = conn(lp.w);
+                c.drainTimeoutMs = 400;
+                Thread feeder = new Thread(() -> {
+                    try {
+                        for (int k = 0; k < 8; k++) { Thread.sleep(150); lp.send(rows(20 + k * 5, 25 + k * 5)); }
+                        Thread.sleep(150);
+                        lp.send(new FakeWire().C("SELECT").Z().serverBytes());
+                    } catch (Exception ignore) { }
+                });
+                feeder.setDaemon(true);
+                Statement st = c.createStatement();
+                st.setFetchSize(10);
+                ResultSet rs = st.executeQuery("select n from t828c_slow");
+                rs.next();
+                feeder.start();
+                long t0 = System.nanoTime();
+                Object r = closeWithin(10000, () -> { if (how.startsWith("Conn")) c.close(); else rs.close(); return null; });
+                long ms = (System.nanoTime() - t0) / 1_000_000;
+                boolean inStep = how.startsWith("Conn") ? !lp.w.isOpen() : lp.w.isOpen() && !lp.w.hasOpenStream();
+                check(r == null && ms > 400 && inStep && cs.seen.get() == 0,
+                    "#828: " + how + " on a slow server (gaps 150 ms, limit 400 ms) reads to the end in " + ms
+                    + " ms with no error (" + (r == null ? "none" : String.valueOf(r)) + ", seen " + cs.seen.get() + ")");
+            }
+        }
+    }
+
+    /** #828: drainTimeout (seconds) from the URL and from Properties; the default is 60. */
+    static void drainTimeoutProperty() throws Exception {
+        java.util.Properties none = new java.util.Properties();
+        int def = SmartWireDriver.parse("jdbc:smartwire://h:5480/D", none).drainTimeoutSeconds;
+        int url = SmartWireDriver.parse("jdbc:smartwire://h:5480/D?drainTimeout=7", none).drainTimeoutSeconds;
+        java.util.Properties p = new java.util.Properties();
+        p.setProperty("drainTimeout", "9");
+        int prop = SmartWireDriver.parse("jdbc:smartwire://h:5480/D", p).drainTimeoutSeconds;
+        boolean refused = false;
+        try { SmartWireDriver.parse("jdbc:smartwire://h:5480/D?drainTimeout=0", none); }
+        catch (SQLException | IllegalArgumentException e) { refused = true; }
+        check(def == 60 && url == 7 && prop == 9 && refused,
+            "#828: drainTimeout default " + def + ", URL " + url + ", Properties " + prop + ", 0 refused " + refused);
     }
 
     static void set(Object o, String f, Object v) throws Exception {

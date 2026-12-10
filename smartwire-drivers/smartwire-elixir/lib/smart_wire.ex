@@ -29,8 +29,55 @@ defmodule SmartWire do
   """
 
   defmodule Error do
-    @moduledoc "The server's error text (or a clear client-side message) verbatim."
-    defexception [:message]
+    @moduledoc """
+    The server's error text (or a clear client-side message) verbatim.
+
+    `sqlstate` (#817): NPS sends no SQLSTATE, so the driver maps the server
+    text with the rows of `error-rules.json` (a copy of the Python driver's
+    file), as the Python driver does: the first active row in `rule_order`
+    whose `match` is in the text, case ignored. `rule` is the `rule_order`
+    of that row. With no match both are nil. The message is never changed.
+    """
+    defexception [:message, :sqlstate, :rule]
+
+    # WHY compile time: OTP 26 has no JSON module and the driver has no
+    # dependencies. The file has one rule per line, so a strict line regex
+    # reads it. A row that the regex cannot read stops the compile: a silent
+    # short table would map fewer errors and nobody would see it.
+    @rules_path Path.join(__DIR__, "smart_wire/error-rules.json")
+    @external_resource @rules_path
+    @rules_text File.read!(@rules_path)
+    @rules (for [_, order, active, match, code] <-
+                  Regex.scan(
+                    ~r/"rule_order":\s*(\d+),\s*"is_active":\s*(true|false),\s*"match":\s*"((?:[^"\\]|\\.)*)",\s*"sqlstate":\s*"([^"]*)"/,
+                    @rules_text
+                  ) do
+              {String.to_integer(order), active == "true",
+               match |> String.replace("\\\"", "\"") |> String.replace("\\\\", "\\") |> String.downcase(),
+               code}
+            end)
+           |> Enum.sort_by(&elem(&1, 0))
+    if length(@rules) != length(Regex.scan(~r/"rule_order"/, @rules_text)),
+      do: raise("error-rules.json: a row does not have the expected form")
+
+    @doc false
+    def rules, do: @rules
+
+    @doc "The `{sqlstate, rule_order}` for a server text, or `{nil, nil}` (#817)."
+    def map_sqlstate(text) when is_binary(text) do
+      low = String.downcase(text)
+
+      case Enum.find(@rules, fn {_, active, m, _} -> active and String.contains?(low, m) end) do
+        {order, _, _, code} -> {code, order}
+        nil -> {nil, nil}
+      end
+    end
+
+    @doc false
+    def server(text) do
+      {code, rule} = map_sqlstate(text)
+      %__MODULE__{message: text, sqlstate: code, rule: rule}
+    end
   end
 
   defmodule Result do
@@ -44,7 +91,7 @@ defmodule SmartWire do
   end
 
   defstruct [:transport, :sock, :host, :database, :user, :local_data_dir,
-             :port, :peer, :backend, :state, timeout: 30_000]
+             :port, :peer, :backend, :state, timeout: 30_000, drain_timeout: 60_000]
 
   # ---- HSV2 handshake opcodes / auth codes / the master key ----------------
 
@@ -96,7 +143,7 @@ defmodule SmartWire do
   # an option of another driver: it was ignored, so `ssl_verfy: "full"` or
   # `securitylevl: 3` connected with no certificate check and no error.
   @connect_keys [:host, :port, :database, :user, :password, :security_level,
-                 :require_forward_secrecy, :local_data_dir, :timeout, :tcp_keepalive,
+                 :require_forward_secrecy, :local_data_dir, :timeout, :drain_timeout, :tcp_keepalive,
                  :tcp_keepalive_idle, :tcp_keepalive_interval, :tcp_keepalive_count,
                  :ssl_verify, :ssl_root_cert]
 
@@ -246,9 +293,14 @@ defmodule SmartWire do
                          database: database, user: user,
                          local_data_dir: Keyword.get(opts, :local_data_dir),
                          port: port, timeout: Keyword.get(opts, :timeout, 30_000),
+                         # (#816, owner 2026-12-09) the no-data limit of the drain
+                         # after an early end of a stream, in ms
+                         drain_timeout: Keyword.get(opts, :drain_timeout, 60_000),
                          # running statement number, cancels in flight, statement counter,
-                         # and (#237) the transaction state: open (1/0), failed (1/0)
-                         state: :atomics.new(5, signed: true)}
+                         # and (#237) the transaction state: open (1/0), failed (1/0);
+                         # (#816) stream open, close asked by another process,
+                         # and that close's drain failed
+                         state: :atomics.new(8, signed: true)}
       try do
         {:ok, do_connect(conn, user, password, level, opts)}
       rescue
@@ -412,6 +464,10 @@ defmodule SmartWire do
   running query restarts an NPS 7.2 system.
   """
   def close(%__MODULE__{state: st} = conn) when st != nil do
+    # (#816) An open stream: no cancel. Its own process drains it first; a
+    # close from another process waits for its end and closes nothing.
+    if :atomics.get(st, 6) == 1, do: close_stream(conn)
+
     if :atomics.get(st, 1) != 0 and !Process.get({__MODULE__, :in_query}) do
       start = System.monotonic_time(:millisecond)
       cancel(conn)
@@ -422,6 +478,44 @@ defmodule SmartWire do
   end
 
   def close(conn), do: close_now(conn)
+
+  defp close_stream(%{state: st} = conn) do
+    case Process.get({__MODULE__, :stream, st}) do
+      {reader, ref, mon} ->
+        # The next read of this stream must be an error, never an end.
+        Process.put({__MODULE__, :stream_closed, ref}, true)
+
+        try do
+          stream_halt(%{reader: reader, ref: ref, mon: mon, st: st})
+        rescue
+          e in Error ->
+            # The drain failed and closed the socket: finish the close, then
+            # report it (#816).
+            close_now(conn)
+            reraise e, __STACKTRACE__
+        end
+
+      nil ->
+        # (#816, coordinator 2026-12-09) The stream belongs to another
+        # process. Ask its reader to drain under the drain_timeout rule (no
+        # fixed limit: the no-data limit restarts at each message), and wait.
+        # The socket is never closed while data still comes.
+        :atomics.put(st, 7, 1)
+        wait_stream_end(st)
+
+        if :atomics.get(st, 8) == 1 do
+          close_now(conn)
+          raise Error, message: drain_fail_text("the server sent no data within drain_timeout")
+        end
+    end
+  end
+
+  # The reader ends in bounded time: each wait for data is limited by
+  # drain_timeout, and a reader that stops for any reason clears slot 6.
+  defp wait_stream_end(st) do
+    if :atomics.get(st, 6) == 1, do: (Process.sleep(20); wait_stream_end(st))
+    :ok
+  end
 
   defp wait_other_statement(%{state: st} = conn, start, resent) do
     el = System.monotonic_time(:millisecond) - start
@@ -489,12 +583,81 @@ defmodule SmartWire do
   transaction, are committed); the server runs none after it. The other
   rules are those of `query/2`.
   """
+  @busy_msg "busy: a stream is open on this connection; read it to the end or halt it " <>
+              "first (nothing was sent)"
   @datestyle_refused "SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text " <>
                        "in the ISO style only, and another DateStyle makes it decode dates " <>
                        "wrongly (#488); format a date in SQL with TO_CHAR. Nothing was sent."
   def query_multi(conn, sql) do
+    case query_multi_struct(conn, sql) do
+      {:error, %Error{message: m}} -> {:error, m}
+      ok -> ok
+    end
+  end
+
+  @doc """
+  As `query/2`, but it raises `SmartWire.Error` on failure (#817). The error
+  has the message that `query/2` returns, plus `sqlstate` and `rule`.
+  """
+  def query!(conn, sql) do
+    case query_multi_struct(conn, sql) do
+      {:ok, results} -> pick_result(results)
+      {:error, e} -> raise e
+    end
+  end
+
+  @doc "As `query_multi/2`, but it raises `SmartWire.Error` on failure (#817)."
+  def query_multi!(conn, sql) do
+    case query_multi_struct(conn, sql) do
+      {:ok, results} -> results
+      {:error, e} -> raise e
+    end
+  end
+
+  @doc "As `execute/2`, but it returns the count and raises `SmartWire.Error` on failure (#817)."
+  def execute!(conn, sql), do: max(query!(conn, sql).update_count, 0)
+
+  defp stream_is_open?(%{state: st}) when st != nil, do: :atomics.get(st, 6) == 1
+  defp stream_is_open?(_conn), do: false
+
+  defp query_multi_struct(conn, sql) do
     # (#488) The user entry only: the connect itself sends DateStyle ISO.
-    if sets_datestyle?(sql), do: {:error, @datestyle_refused}, else: query_multi_sent(conn, sql)
+    cond do
+      sets_datestyle?(sql) ->
+        {:error, error_struct(@datestyle_refused, nil)}
+
+      # (#816) A second statement while a stream is open would read the rest
+      # of that answer as its own. Nothing is sent.
+      stream_is_open?(conn) ->
+        {:error, error_struct(@busy_msg, nil)}
+
+      true ->
+      Process.delete({__MODULE__, :sqlstate})
+
+        case query_multi_sent(conn, sql) do
+          {:error, msg} -> {:error, error_struct(msg, Process.delete({__MODULE__, :sqlstate}))}
+          ok -> (Process.delete({__MODULE__, :sqlstate}); ok)
+        end
+    end
+  end
+
+  # (#817) The code of the first server error of the call, mapped from the
+  # server text. A driver error with no server error keeps the code that the
+  # driver wrote in its own text, such as "(SQLSTATE 25P02)".
+  # (#817 review) The server code goes only on an error whose text holds
+  # that server text: a later driver error must not carry an earlier code.
+  @doc false
+  def error_struct(msg, {code, rule, text}) when code != nil and is_binary(msg) and is_binary(text) do
+    if String.contains?(msg, text),
+      do: %Error{message: msg, sqlstate: code, rule: rule},
+      else: error_struct(msg, nil)
+  end
+
+  def error_struct(msg, _) do
+    case Regex.run(~r/\(SQLSTATE ([0-9A-Z]{5})\)/, msg) do
+      [_, code] -> %Error{message: msg, sqlstate: code}
+      nil -> %Error{message: msg}
+    end
   end
 
   defp query_multi_sent(conn, sql) do
@@ -1156,6 +1319,495 @@ defmodule SmartWire do
         {:error, _} -> false
       end
     end
+  end
+
+  # ---- streamed rows (#816) ------------------------------------------------------
+
+  @doc """
+  Run a query and give its rows as a lazy `Stream` (#816). The driver reads
+  rows from the socket only when the stream asks for them, `batch_size` rows
+  (default 1000) at a time. So the memory holds at most about two batches,
+  for any row count. `query/2` keeps the whole result in memory.
+
+  Each element is a row (a list). With `with_columns: true`, the stream
+  gives `{:columns, [{name, oid}]}` before the rows of each result set.
+
+  Options: `batch_size`, `with_columns`, `drain_timeout` and `timeout` (ms; default
+  `conn.timeout`). The timeout is one budget for all the waits for the
+  server of the statement; the time that the caller spends between rows
+  never counts. When it
+  expires, the driver sends a cancel request and drains the answer, as
+  `query/2` does.
+
+  Rules:
+
+  - An early end (`Enum.take/2`, a halt, an exception in the caller, an exit
+    of the caller process, or `close/1` of the connection) sends NO cancel
+    request. The driver reads the rest of the answer and drops it. When the
+    server sends nothing for `drain_timeout` ms (default 60000, restarted at
+    each message), the driver closes the connection and the early end
+    raises `SmartWire.Error` (an exit of the caller only logs it). It never closes the socket in the middle
+    of an answer while data still comes (#188).
+  - While a stream is open, every other statement on the connection gets
+    `{:error, "busy: ..."}` and the driver sends nothing.
+  - A failure raises `SmartWire.Error` (with `sqlstate`, #817). A connection
+    that is closed or lost before the end of the answer is an error, never a
+    normal end of the stream.
+  - When the caller process owns the socket (it called `connect/1`), a
+    reader process owns it while the stream is open, so that an exit of the
+    caller does not close the socket in the middle of an answer.
+  """
+  def stream(conn, sql, opts \\ []) do
+    # struct/2: SmartWire.RowStream is defined after this module in the file.
+    struct(SmartWire.RowStream,
+      inner: Stream.resource(fn -> stream_open(conn, sql, opts) end, &stream_next/1, &stream_after/1)
+    )
+  end
+
+  defp stream_open(%{state: st} = conn, sql, opts) do
+    batch = Keyword.get(opts, :batch_size, 1000)
+    conn = %{conn | timeout: Keyword.get(opts, :timeout, conn.timeout),
+                    drain_timeout: Keyword.get(opts, :drain_timeout, conn.drain_timeout)}
+
+    refuse =
+      cond do
+        not is_binary(sql) -> raise ArgumentError, "SQL must be a binary"
+        st == nil -> "the connection is closed"
+        :atomics.get(st, 6) == 1 -> @busy_msg
+        sets_datestyle?(sql) -> @datestyle_refused
+        blank_sql?(sql) -> "empty SQL statement: nothing was sent to the server"
+        tx_failed?(conn) and not first_keyword_is?(sql, "ROLLBACK") -> @aborted_msg
+        true -> nil
+      end
+
+    if refuse, do: raise(error_struct(refuse, nil))
+
+    :atomics.put(st, 7, 0)
+    :atomics.put(st, 8, 0)
+    :atomics.put(st, 6, 1)
+    me = self()
+    ref = make_ref()
+    reader = spawn(fn -> stream_reader(conn, sql, batch, me, ref) end)
+    mon = Process.monitor(reader)
+
+    # WHY: the exit of the process that owns a socket closes it. When the
+    # caller owns the socket, the reader takes it, so that an exit of the
+    # caller cannot close it in the middle of an answer. When the caller does
+    # not own it (a pool), its exit does not close the socket anyway.
+    owned = transfer_socket(conn, reader) == :ok
+    send(reader, {ref, :go, owned})
+    Process.put({__MODULE__, :stream, st}, {reader, ref, mon})
+
+    %{conn: conn, reader: reader, ref: ref, mon: mon, st: st, done: false,
+      with_columns: Keyword.get(opts, :with_columns, false)}
+  end
+
+  defp transfer_socket(%{transport: :ssl, sock: s}, pid), do: :ssl.controlling_process(s, pid)
+  defp transfer_socket(%{sock: s}, pid), do: :gen_tcp.controlling_process(s, pid)
+
+  defp stream_next(%{done: true} = s), do: {:halt, s}
+
+  defp stream_next(s) do
+    if Process.get({__MODULE__, :stream_closed, s.ref}) do
+      stream_forget(s)
+      raise Error, message: "the connection was closed before the end of the stream"
+    end
+
+    send(s.reader, {s.ref, :next})
+
+    case stream_wait(s) do
+      {:rows, items} ->
+        {stream_items(s, items), s}
+
+      {:more, items} ->
+        # The last rows come with the end of the answer: give them, then halt.
+        stream_forget(s)
+        {stream_items(s, items), %{s | done: true}}
+
+      :done ->
+        stream_forget(s)
+        {:halt, %{s | done: true}}
+
+      {:closed, _} ->
+        stream_forget(s)
+        raise Error, message: "the connection was closed before the end of the stream"
+
+      {:error, e} ->
+        stream_forget(s)
+        raise e
+    end
+  end
+
+  defp stream_items(%{with_columns: true}, items), do: items
+  defp stream_items(_s, items), do: Enum.reject(items, &match?({:columns, _}, &1))
+
+  # Wait for the reader. The reader keeps the timeouts; a reader that
+  # stops with no answer is an error, never an end of the stream.
+  defp stream_wait(s) do
+    receive do
+      {ref, reply} when ref == s.ref ->
+        reply
+
+      {:DOWN, mon, :process, _, why} when mon == s.mon ->
+        :atomics.put(s.st, 6, 0)
+
+        {:error,
+         %Error{message: "the stream reader stopped before the end of the answer (#{inspect(why)}); " <>
+                           "the connection is closed"}}
+    end
+  end
+
+  defp stream_forget(s) do
+    Process.demonitor(s.mon, [:flush])
+    Process.delete({__MODULE__, :stream, s.st})
+    Process.put({__MODULE__, :stream_done, s.ref}, true)
+  end
+
+  defp stream_after(s) do
+    # (#816 review) When the caller's own code raised, its exception must
+    # reach the caller: a drain error is then only logged.
+    caller_raised = Process.delete({__MODULE__, :caller_raised}) == true
+
+    try do
+      if not s.done and !Process.get({__MODULE__, :stream_done, s.ref}) do
+        if caller_raised do
+          try do
+            stream_halt(s)
+          rescue
+            e in Error -> Logger.error("smartwire: early end of a stream after an error in the caller: #{e.message}")
+          end
+        else
+          stream_halt(s)
+        end
+      end
+    after
+      Process.delete({__MODULE__, :stream_done, s.ref})
+      Process.delete({__MODULE__, :stream_closed, s.ref})
+    end
+
+    :ok
+  end
+
+  # (#816, owner rule) An early end sends NO cancel: the reader drains.
+  defp stream_halt(s) do
+    send(s.reader, {s.ref, :halt})
+
+    reply = stream_wait(s)
+    stream_forget(s)
+
+    # (#816, owner 2026-12-09) A failed drain is an error for the caller,
+    # not only a log line.
+    case reply do
+      {:error, e} -> raise e
+      {:closed, _} -> :ok
+      _ -> :ok
+    end
+  end
+
+  # ---- the stream reader process ----------------------------------------------
+
+  defp stream_reader(conn, sql, batch, caller, ref) do
+    owned =
+      receive do
+        {^ref, :go, owned} -> owned
+      end
+
+    mon = Process.monitor(caller)
+    rd = %{conn: conn, sql: sql, batch: batch, caller: caller, ref: ref, owned: owned, mon: mon,
+           cols: nil, dbos: nil, err: nil, left: conn.timeout || 30_000}
+
+    begin_statement(conn)
+    Process.delete({__MODULE__, :sqlstate})
+
+    first =
+      try do
+        transport_send(conn, <<?P, 0xFF, 0xFF, 0xFF, 0xFF>> <> sql <> <<0>>)
+        co_put(sent: true, sql: sql, kws: :lazy, first_commit: first_keyword_is?(sql, "COMMIT"))
+        Process.put({__MODULE__, :busy}, true)
+        Process.put({__MODULE__, :results}, [])
+        :ok
+      rescue
+        e in Error -> {:error, e}
+      end
+
+    case first do
+      :ok ->
+        try do
+          reader_loop(rd)
+        catch
+          kind, why ->
+            st = __STACKTRACE__
+            reader_crashed(rd, kind, why)
+            :erlang.raise(kind, why, st)
+        end
+
+      {:error, e} -> reader_finish(rd, {:error, error_struct(e.message, nil)}, :reply)
+    end
+  end
+
+  # (#816 review) A reader that stops on a bug: log it, try to drain the
+  # answer before the socket can close (no cancel), and hand the socket back
+  # or close it after the drain. A crash in the middle of a message leaves
+  # the position unknown: the drain then meets an unknown type and closes.
+  # It must not leave the connection "busy" for ever, nor a close/1 waiting.
+  defp reader_crashed(rd, kind, why) do
+    conn = rd.conn
+    Logger.error("smartwire: the stream reader stopped on #{inspect(kind)} #{inspect(why)}; draining the answer")
+
+    try do
+      case reader_drain(rd) do
+        {:error, e} -> Logger.error("smartwire: drain after the reader stop: #{e.message}")
+        _ -> :ok
+      end
+
+      if rd.owned do
+        if Process.alive?(rd.caller), do: transfer_socket(conn, rd.caller), else: close_now(conn)
+      end
+    catch
+      k, w -> Logger.error("smartwire: drain after the reader stop failed: #{inspect(k)} #{inspect(w)}")
+    after
+      :atomics.put(conn.state, 6, 0)
+    end
+  end
+
+  defp reader_loop(rd) do
+    receive do
+      {ref, :next} when ref == rd.ref ->
+        # The budget runs only while the reader reads a batch: the time that
+        # the caller spends between batches never counts.
+        t0 = System.monotonic_time(:millisecond)
+        Process.put({__MODULE__, :budget_until}, t0 + rd.left)
+        out = reader_batch(rd, rd.batch, [])
+        Process.delete({__MODULE__, :budget_until})
+        left = max(rd.left - (System.monotonic_time(:millisecond) - t0), 0)
+        out = put_elem(out, 1, %{elem(out, 1) | left: left})
+
+        case out do
+          {:rows, rd, rows} ->
+            send(rd.caller, {rd.ref, {:rows, rows}})
+            reader_loop(rd)
+
+          {:end, rd, []} ->
+            reader_finish(rd, :done, :reply)
+
+          {:end, rd, rows} ->
+            reader_finish(rd, {:more, rows}, :reply)
+
+          {:error, rd, e} ->
+            reader_finish(rd, {:error, e}, :reply)
+        end
+
+      {ref, :halt} when ref == rd.ref ->
+        reader_finish(rd, reader_drain(rd), :reply)
+
+      {:DOWN, mon, :process, _, _} when mon == rd.mon ->
+        reader_gone(rd)
+    after
+      100 ->
+        # (#816) close/1 from another process asks for the drain here.
+        if :atomics.get(rd.conn.state, 7) == 1 do
+          res = reader_drain(rd)
+          if match?({:error, _}, res), do: :atomics.put(rd.conn.state, 8, 1)
+          reader_finish(rd, {:closed, res}, :reply)
+        else
+          reader_loop(rd)
+        end
+    end
+  end
+
+  defp reader_gone(rd) do
+        # The caller exited during the stream: drain, then close or hand back.
+        case reader_drain(rd) do
+          {:error, e} -> Logger.error("smartwire: stream of an exited process: #{e.message}")
+          _ -> :ok
+        end
+
+        reader_finish(rd, nil, :caller_gone)
+  end
+
+  # Read messages until `n` rows or the end of the answer. Each wait for the
+  # server is one socket read with the timeout of the connection.
+  defp reader_batch(rd, 0, acc), do: {:rows, rd, Enum.reverse(acc)}
+
+  defp reader_batch(rd, n, acc) do
+    conn = rd.conn
+    r = read_byte(conn)
+    read_n(conn, 4)
+    unless r in [?N, ?C, ?Z], do: on_other_message()
+
+    case r do
+      ?T ->
+        # A new result set: its {:columns, _} element comes before its rows.
+        cols = msg_columns(conn)
+        reader_batch(%{rd | cols: cols, dbos: nil}, n, [{:columns, cols} | acc])
+
+      ?D ->
+        row = msg_text_row(conn, rd.cols && %Result{columns: rd.cols})
+        reader_batch(rd, n - 1, [row | acc])
+
+      ?X ->
+        reader_batch(%{rd | dbos: msg_dbos(conn)}, n, acc)
+
+      ?Y ->
+        row = msg_dbos_row(conn, rd.cols && %Result{columns: rd.cols}, rd.dbos)
+        reader_batch(rd, n - 1, [row | acc])
+
+      ?C ->
+        tag = read_body(conn) |> :binary.split(<<0>>) |> hd()
+
+        if on_tag(conn, tag) == "*ABORT STATE*" and !Process.get({__MODULE__, :stmt_err}),
+          do: Process.put({__MODULE__, :stmt_err}, "the server ignored the statement: " <> @aborted_msg)
+
+        reader_batch(rd, n, acc)
+
+      x when x in [?N, ?P, ?L, ?I] ->
+        body = read_body(conn)
+        if x == ?N, do: on_notice(body)
+        if x == ?I and co_kws() != [], do: co_put(count_bad: true)
+        reader_batch(rd, n, acc)
+
+      ?Z ->
+        read_body(conn)
+        at_ready()
+
+        cond do
+          msg = Process.delete({__MODULE__, :stmt_err}) -> raise Error, message: msg
+          msg = co().commit_err -> raise Error, message: msg
+          true -> :ok
+        end
+
+        reader_ok(rd, Enum.reverse(acc))
+
+      other ->
+        # 'E', an external-table exchange or an unknown type: the code of
+        # query/2 reads the rest of the answer. Its result sets come last.
+        res = if rd.cols, do: %Result{columns: rd.cols, rows: []}, else: nil
+        results = dispatch(other, conn, res, rd.dbos, -1, nil)
+        rest = for r <- results, r.columns != [], x <- [{:columns, r.columns} | r.rows], do: x
+        reader_ok(rd, Enum.reverse(acc) ++ rest)
+    end
+  rescue
+    e in Error -> reader_error(rd, e)
+    e -> reader_error(rd, %Error{message: Exception.message(e)})
+  end
+
+  # The answer reached 'Z'. A cancel after a timeout makes it an error.
+  defp reader_ok(rd, rows) do
+    if Process.get({__MODULE__, :cancelled}) do
+      {:error, msg} = after_cancel(rd.conn, rd.sql, nil)
+      {:error, rd, error_struct(msg, Process.get({__MODULE__, :sqlstate}))}
+    else
+      {:end, rd, rows}
+    end
+  end
+
+  defp reader_error(rd, e) do
+    conn = rd.conn
+
+    msg =
+      cond do
+        Process.get({__MODULE__, :cancelled}) && !Process.get({__MODULE__, :busy}) ->
+          {:error, m} = after_cancel(conn, rd.sql, e.message)
+          m
+
+        Process.get({__MODULE__, :busy}) ->
+          # The answer did not reach 'Z' and the position in it is unknown,
+          # or the link is lost. Close, so that no later call reads the rest.
+          close_now(conn)
+          Process.delete({__MODULE__, :busy})
+
+          if String.contains?(e.message, "the connection is closed"),
+            do: commit_outcome(e.message),
+            else: "#{commit_outcome(e.message)}; the connection is closed"
+
+        true ->
+          commit_outcome(e.message)
+      end
+
+    {:error, rd, error_struct(msg, Process.get({__MODULE__, :sqlstate}))}
+  end
+
+  # (#816, owner rule) Read the rest of the answer and drop it. NO cancel
+  # request, in or out of a transaction. The no-data deadline restarts at
+  # each message, so a long answer that still comes is read to its end. When
+  # the server sends nothing for the drain time, the driver closes the
+  # connection (that is the only close before 'Z') and reports an error.
+  defp reader_drain(rd) do
+    if Process.get({__MODULE__, :busy}), do: drain_rest(rd.conn), else: :ok
+  end
+
+  # (#816, owner 2026-12-09) The caller must know what a close mid-answer means.
+  defp drain_fail_text(why),
+    do:
+      "the drain after the early end of a stream failed: #{why}; the connection is closed. " <>
+        "The server may still run the statement, and it rolls back an open transaction"
+
+  defp drain_rest(conn) do
+    Process.delete({__MODULE__, :resend_at})
+    Process.put({__MODULE__, :deadline}, System.monotonic_time(:millisecond) + conn.drain_timeout)
+
+    try do
+      r = read_byte(conn)
+      read_n(conn, 4)
+
+      cond do
+        r in [?D, ?Y, ?T, ?X, ?N, ?P, ?L, ?I] ->
+          read_body(conn)
+          drain_rest(conn)
+
+        r == ?C ->
+          on_tag(conn, read_body(conn) |> :binary.split(<<0>>) |> hd())
+          drain_rest(conn)
+
+        r == ?Z ->
+          read_body(conn)
+          at_ready()
+          :ok
+
+        r == ?E ->
+          # A late server error: the stream is still in step after it.
+          emsg = read_body(conn) |> :binary.split(<<0>>) |> hd() |> String.trim()
+          if tx_open?(conn), do: set_tx(conn, 1, 1)
+          drain_rest(conn)
+          Logger.warning("smartwire: a server error after the early end of a stream: #{emsg}")
+          :ok
+
+        true ->
+          # A message that the drain cannot frame: the position is lost.
+          close_now(conn)
+          {:error, %Error{message: drain_fail_text("it read the unknown message type #{r}")}}
+      end
+    rescue
+      e ->
+        # The deadline branch of on_timeout/2 has closed the socket (with no
+        # cancel: there is no external-table load here). Close in any case.
+        close_now(conn)
+        inner = Exception.message(e)
+        # The deadline text of on_timeout/2 speaks of a cancel; none was sent.
+        why = if String.contains?(inner, "after the cancel"), do: "the server sent no data for #{conn.drain_timeout} ms (drain_timeout)", else: inner
+        {:error, %Error{message: drain_fail_text(why)}}
+    after
+      Process.delete({__MODULE__, :deadline})
+    end
+  end
+
+  # End of the statement in the reader: hand the socket back, free the
+  # connection, then answer the caller.
+  defp reader_finish(rd, reply, mode) do
+    end_statement(rd.conn)
+
+    if rd.owned do
+      if mode == :caller_gone do
+        # The owner exited. The answer is read to its end (or the socket is
+        # closed already), so a close now is safe.
+        close_now(rd.conn)
+      else
+        transfer_socket(rd.conn, rd.caller)
+      end
+    end
+
+    :atomics.put(rd.conn.state, 6, 0)
+    if mode == :reply, do: send(rd.caller, {rd.ref, reply})
   end
 
   @doc """
@@ -1823,7 +2475,13 @@ defmodule SmartWire do
     r = read_byte(conn)
     read_n(conn, 4)
     unless r in [?N, ?C, ?Z], do: on_other_message()
+    dispatch(r, conn, res, dbos, count, unload)
+  end
 
+  # (#816) One message whose type byte and marker are read. The stream
+  # reader calls it too, for a message type that the stream does not read
+  # itself: the rest of that answer is then read here, as before.
+  defp dispatch(r, conn, res, dbos, count, unload) do
     case r do
       ?Z ->
         # ReadyForQuery: length (always 0) + empty body — statement done
@@ -1870,59 +2528,17 @@ defmodule SmartWire do
         recv_loop(conn, res, dbos, count, unload)
 
       ?T ->
-        body = read_body(conn)
-
-        {cols, _} =
-          whole_frame(conn, "T", fn ->
-            <<n::16, rest::binary>> = body
-
-            Enum.reduce(1..n//1, {[], rest}, fn _, {acc, bin} ->
-              [name, bin] = :binary.split(bin, <<0>>)
-              <<oid::signed-32, _typlen::16, _mod::32, _fmt::8, bin::binary>> = bin
-              {[{name, oid} | acc], bin}
-            end)
-          end)
-
-        recv_loop(conn, %Result{columns: Enum.reverse(cols), rows: []}, dbos, count, unload)
+        recv_loop(conn, %Result{columns: msg_columns(conn), rows: []}, dbos, count, unload)
 
       ?D ->
-        # PG-style row: null bitmap (MSB first) + length-prefixed values.
-        # On our UTF-8 session every 'D'-format value is UTF-8.
-        body = read_body(conn)
-        res || recover_at_boundary(conn, "'D' before 'T'")
-        n = length(res.columns)
-
-        {row, _} =
-          whole_frame(conn, "D", fn ->
-            bm_bytes = div(n + 7, 8)
-            <<bm::binary-size(bm_bytes), rest::binary>> = body
-            oids = res.columns |> Enum.map(&elem(&1, 1)) |> List.to_tuple()
-
-            Enum.reduce(0..(n - 1)//1, {[], rest}, fn i, {acc, bin} ->
-              present = Bitwise.band(Bitwise.bsr(:binary.at(bm, div(i, 8)), 7 - rem(i, 8)), 1)
-              if present == 1 do
-                <<incl::signed-32, bin::binary>> = bin
-                vlen = incl - 4
-                <<v::binary-size(vlen), bin::binary>> = bin
-                {[text_row_value(v, elem(oids, i)) | acc], bin}
-              else
-                {[nil | acc], bin}
-              end
-            end)
-          end)
-
-        recv_loop(conn, %{res | rows: [Enum.reverse(row) | res.rows]}, dbos, count, unload)
+        row = msg_text_row(conn, res)
+        recv_loop(conn, %{res | rows: [row | res.rows]}, dbos, count, unload)
 
       ?X ->
-        # dbos tuple descriptor (real-table scans use dbos, not 'D')
-        body = read_body(conn)
-        recv_loop(conn, res, whole_frame(conn, "X", fn -> SmartWire.Dbos.parse(body) end), count, unload)
+        recv_loop(conn, res, msg_dbos(conn), count, unload)
 
       ?Y ->
-        body = read_body(conn)
-        res || recover_at_boundary(conn, "'Y' before 'T'")
-        dbos || recover_at_boundary(conn, "'Y' before 'X'")
-        row = whole_frame(conn, "Y", fn -> SmartWire.Dbos.decode_tuple(dbos, body, length(res.columns)) end)
+        row = msg_dbos_row(conn, res, dbos)
         recv_loop(conn, %{res | rows: [row | res.rows]}, dbos, count, unload)
 
       ?C ->
@@ -1953,9 +2569,14 @@ defmodule SmartWire do
         drain_to_ready(conn)
         Process.put({__MODULE__, :server_err}, true)
 
+        # (#817) Keep the code of the FIRST server error of the call: a later
+        # ROLLBACK that the driver sends must not replace it.
+        e = Error.server(emsg)
+        unless Process.get({__MODULE__, :sqlstate}), do: Process.put({__MODULE__, :sqlstate}, {e.sqlstate, e.rule, emsg})
+
         case Process.get({__MODULE__, :ext_load_err}) do
-          nil -> raise Error, message: emsg
-          local -> raise Error, message: load_failure_message(local, emsg)
+          nil -> raise e
+          local -> raise %{e | message: load_failure_message(local, emsg)}
         end
 
       x when x in [?N, ?P, ?L] ->
@@ -2003,6 +2624,69 @@ defmodule SmartWire do
         read_n(conn, len)
         recover_at_boundary(conn, "unexpected message type #{other}")
     end
+  end
+
+  # ---- row messages, shared by recv_loop/5 and the stream reader (#816) ----------
+
+  # 'T' RowDescription: the list of {name, type_oid}.
+  defp msg_columns(conn) do
+    body = read_body(conn)
+
+    {cols, _} =
+      whole_frame(conn, "T", fn ->
+        <<n::16, rest::binary>> = body
+
+        Enum.reduce(1..n//1, {[], rest}, fn _, {acc, bin} ->
+          [name, bin] = :binary.split(bin, <<0>>)
+          <<oid::signed-32, _typlen::16, _mod::32, _fmt::8, bin::binary>> = bin
+          {[{name, oid} | acc], bin}
+        end)
+      end)
+
+    Enum.reverse(cols)
+  end
+
+  # 'D' PG-style row: null bitmap (MSB first) + length-prefixed values.
+  # On our UTF-8 session every 'D'-format value is UTF-8.
+  defp msg_text_row(conn, res) do
+    body = read_body(conn)
+    res || recover_at_boundary(conn, "'D' before 'T'")
+    n = length(res.columns)
+
+    {row, _} =
+      whole_frame(conn, "D", fn ->
+        bm_bytes = div(n + 7, 8)
+        <<bm::binary-size(bm_bytes), rest::binary>> = body
+        oids = res.columns |> Enum.map(&elem(&1, 1)) |> List.to_tuple()
+
+        Enum.reduce(0..(n - 1)//1, {[], rest}, fn i, {acc, bin} ->
+          present = Bitwise.band(Bitwise.bsr(:binary.at(bm, div(i, 8)), 7 - rem(i, 8)), 1)
+          if present == 1 do
+            <<incl::signed-32, bin::binary>> = bin
+            vlen = incl - 4
+            <<v::binary-size(vlen), bin::binary>> = bin
+            {[text_row_value(v, elem(oids, i)) | acc], bin}
+          else
+            {[nil | acc], bin}
+          end
+        end)
+      end)
+
+    Enum.reverse(row)
+  end
+
+  # 'X' dbos tuple descriptor (real-table scans use dbos, not 'D').
+  defp msg_dbos(conn) do
+    body = read_body(conn)
+    whole_frame(conn, "X", fn -> SmartWire.Dbos.parse(body) end)
+  end
+
+  # 'Y' one dbos row.
+  defp msg_dbos_row(conn, res, dbos) do
+    body = read_body(conn)
+    res || recover_at_boundary(conn, "'Y' before 'T'")
+    dbos || recover_at_boundary(conn, "'Y' before 'X'")
+    whole_frame(conn, "Y", fn -> SmartWire.Dbos.decode_tuple(dbos, body, length(res.columns)) end)
   end
 
   # (#668) The text row path (a query with no FROM) must give the value the
@@ -2738,7 +3422,14 @@ defmodule SmartWire do
   # deadline after a cancel (#188).
   defp recv_timeout(conn) do
     case Process.get({__MODULE__, :deadline}) do
-      nil -> conn.timeout || 30_000
+      nil ->
+        # (#816 review) In a stream the timeout is one budget for all the
+        # waits for the server of the statement, not a new limit per read.
+        case Process.get({__MODULE__, :budget_until}) do
+          nil -> conn.timeout || 30_000
+          u -> max(u - System.monotonic_time(:millisecond), 0)
+        end
+
       d -> max(min(d, Process.get({__MODULE__, :resend_at}) || d) - System.monotonic_time(:millisecond), 0)
     end
   end
@@ -2823,5 +3514,34 @@ defmodule SmartWire do
       ?E -> raise Error, message: "#{step}: refused by the server: #{handshake_error_text(conn)}"
       other -> raise Error, message: "#{step}: expected 'N' got #{other}"
     end
+  end
+end
+
+defmodule SmartWire.RowStream do
+  @moduledoc """
+  The enumerable that `SmartWire.stream/3` returns (#816). It marks an
+  exception that the caller's own code raises, so that the early end of the
+  stream keeps that exception and only logs a drain error.
+  """
+  defstruct [:inner]
+
+  defimpl Enumerable do
+    def reduce(%{inner: inner}, acc, fun) do
+      wrapped = fn x, a ->
+        try do
+          fun.(x, a)
+        catch
+          kind, why ->
+            Process.put({SmartWire, :caller_raised}, true)
+            :erlang.raise(kind, why, __STACKTRACE__)
+        end
+      end
+
+      Enumerable.reduce(inner, acc, wrapped)
+    end
+
+    def count(_), do: {:error, __MODULE__}
+    def member?(_, _), do: {:error, __MODULE__}
+    def slice(_), do: {:error, __MODULE__}
   end
 end
