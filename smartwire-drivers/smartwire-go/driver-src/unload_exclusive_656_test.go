@@ -140,3 +140,24 @@ func TestUnloadOverwriteKeyAccepted656(t *testing.T) {
 		t.Fatal("a bad value was accepted")
 	}
 }
+
+// With unloadoverwrite=true and no localdatadir, a final symlink is still
+// refused and its target keeps its content (coordinator decision, #656).
+func TestUnloadOverwriteRefusesSymlink656(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	os.WriteFile(victim, []byte("KEEP-ME\n"), 0644)
+	link := filepath.Join(dir, "link.dat")
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+	cn := &conn{c: newFeedConn(unloadScript(link, []byte("NEW-ROW\n"))), opts: values{"unloadoverwrite": "true"}}
+	_, _, err := cn.simpleExec("select 1")
+	if err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("overwrite through a symlink not refused: %v", err)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "KEEP-ME\n" {
+		t.Fatalf("symlink target changed: %q", b)
+	}
+}

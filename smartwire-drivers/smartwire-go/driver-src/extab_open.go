@@ -139,7 +139,17 @@ func (cn *conn) openExtTabMode(path string, forWrite, exclusive bool) (*os.File,
 
 func (cn *conn) openExtTabFlag(path string, forWrite bool, flag int) (*os.File, error) {
 	if cn.opts["localdatadir"] == "" || path == os.DevNull {
-		f, err := os.OpenFile(path, flag, 0644)
+		open := os.OpenFile
+		if forWrite && path != os.DevNull {
+			// #656 (coordinator decision): a write never follows a final
+			// symlink, also with unloadoverwrite=true. The option replaces
+			// the file itself, never the target of a link.
+			open = openNoFollow
+		}
+		f, err := open(path, flag, 0644)
+		if err != nil && forWrite && isSymlinkOpenError(err) {
+			return nil, fmt.Errorf("%w: the unload file %q is a symbolic link; the driver does not follow a link for a write, also with unloadoverwrite=true (#656)", errExtTabRefused, path)
+		}
 		if err == nil && forWrite {
 			err = truncateRegular(f)
 		}
