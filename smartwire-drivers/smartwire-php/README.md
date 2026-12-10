@@ -3,7 +3,7 @@
 Connect PHP to IBM Netezza (NPS) without the clunky PDO_ODBC bridge: a thin
 FFI layer over **smartwire**, our open-source C client library. No ODBC driver
 manager, no DSN, no compiled PHP extension - enable `ext-ffi`, install the
-`smartassociates-libnz` package, and query.
+`smartwire` C library package, and query.
 
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth).
@@ -11,18 +11,42 @@ Verified live against classic **NPS 7.2** (MD5 auth) and current
 ## Requirements
 - PHP ≥ 8.0 with `ext-ffi` enabled (`ffi.enable=1` in php.ini, or
   `php -d ffi.enable=1`).
-- The `smartassociates-libnz` package installed for your platform (or pass
-  an explicit path to `connect()`). See below.
+- The `smartwire` C library package installed for your platform (or pass
+  an explicit path to `connect()`). See `../smartwire-c/INSTALL.md`.
 
 This driver is an FFI binding over `smartwire` — install the
-`smartassociates-libnz` package for your platform first. The driver finds the
+`smartwire` C library package for your platform first. The driver finds the
 library automatically at `/usr/local/lib/libsmartwire.{so,dylib}` or
 `C:\Program Files\Smart Associates\Netezza\bin\smartwire.dll`. For a
 non-standard prefix, set `SMARTWIRE_LIB` to the library's full path.
 
+## Install
+
+The package is not on Packagist. Use one of two ways.
+
+1. Install the `smartwire-php` OS package (see `INSTALL.md`). It puts the file
+   at `/usr/local/lib/smartwire/SmartWire.php`. Start your script with
+   `require '/usr/local/lib/smartwire/SmartWire.php';`.
+2. With Composer, add this folder as a path repository in the `composer.json`
+   of your project, then run `composer update`:
+
+```json
+{
+  "repositories": [{"type": "path", "url": "/path/to/smartwire-drivers/smartwire-php"}],
+  "require": {"smart-associates/smartwire": "*@dev"}
+}
+```
+
+The Composer package name is `smart-associates/smartwire`. Composer then loads
+the class through `vendor/autoload.php`, so the example needs no `require` of
+`SmartWire.php`.
+
 ## Quick start
 
 ```php
+<?php
+// Without Composer: require '/usr/local/lib/smartwire/SmartWire.php';
+// With Composer:    require 'vendor/autoload.php';
 use SmartAssociates\SmartWire\SmartWire;
 
 $nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret');
@@ -233,6 +257,27 @@ and `serialize_precision` ini settings do not change it. A whole float such as
 `3.0` binds as `'3'`, so an integer column accepts it. `NAN`, `INF` and `-INF`
 throw before anything is sent: NPS has no literal for them, and NPS stores
 the text `'-Infinity'` as `Infinity`.
+
+## Large results: stream() (#816)
+
+`query()` holds the WHOLE result in PHP memory. 1,000,000 one-column rows fail at the default `memory_limit` of 128M. For a large result, use `stream()`. It reads one row from the socket for each row that the `foreach` takes, so the memory stays flat:
+
+```php
+foreach ($nz->stream('SELECT id, name FROM big_table') as $row) {
+    echo $row['ID'], "\n";
+}
+```
+
+- `stream()` is a generator. The SQL is sent when the `foreach` starts.
+- A `break` out of the `foreach` reads the rest of the answer and drops it. The driver never closes the socket mid-answer (NPS 7.2 restarts when a client does that). It sends no cancel, so a `break` out of a large result takes the time to read the rest. To stop a long statement, use `setQueryTimeout()`. A server that sends no data for the drain timeout during that read (connect parameter `$drainTimeoutMs` or `setDrainTimeout()`, default 60 s, counted again from each read) ends it: the driver closes the connection, with no cancel, and the next call throws. The error says that the server may still run the statement and rolls back an open transaction.
+- While a stream is open, every other query call on the connection throws "a stream is open on this connection".
+- `stream()` gives the rows of one statement and takes no parameters.
+- When the connection is closed with `close()` before the end of a stream, the next step of the `foreach` throws "the connection was closed before the end of the stream". The dropped rows never read as a complete result.
+- A fatal error inside the `foreach` (for example `max_execution_time`) skips the generator's `finally` block. A shutdown function of the driver then reads the rest of each open stream. **Limit:** after a `memory_limit` fatal error, PHP 8.0 runs no shutdown function and no `atexit()` handler (measured), so no code can read the rest. Size `memory_limit` so that the loop body cannot exhaust it.
+
+## SQLSTATE of a server error (#817)
+
+`SmartWireException::getSqlState()` gives the SQLSTATE of a server error, for example `42P01` for a missing table. NPS sends no SQLSTATE, so libsmartwire maps the server text with the rows of `error-rules.json`. A text that matches no row gives `null`. The message keeps the server text unchanged. The driver codes `25P02`, `40000` and `08007` work as before.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2, via smartwire)
 

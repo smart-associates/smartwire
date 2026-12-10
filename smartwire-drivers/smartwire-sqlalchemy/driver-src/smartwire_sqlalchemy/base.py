@@ -216,6 +216,23 @@ RESERVED_WORDS = set(
     ]
 )
 
+# #807: more words that NPS refuses as a bare column name ("expecting an
+# identifier found a keyword"). Measured on NPS 11.2 and NPS 7.2 with
+# CREATE TABLE (<word> INT): each word fails bare and works when quoted. The
+# PostgreSQL list above does not cover them. This is data: to add a word,
+# add it here. The system columns (rowid, createxid, deletexid, datasliceid)
+# are not keywords and quoting does not help them, so they are not listed.
+NPS_EXTRA_RESERVED_WORDS = frozenset(
+    """abort allocate bit character cluster coalesce copy current
+    current_path deallocate dec decode distribute exclude exists explain
+    external extract first following genstats global identifier_case inout
+    last load local lock merge minus move nowait nulls nvl out partition
+    position preceding precision preserve public range reclaim reset
+    restart reuse rows setof show transaction trim unbounded vacuum
+    write""".split()
+)
+RESERVED_WORDS = RESERVED_WORDS | NPS_EXTRA_RESERVED_WORDS
+
 class BOOL(sqltypes.TypeEngine):
     __visit_name__ = "BOOL"
 
@@ -529,6 +546,28 @@ class NetezzaCompiler(compiler.SQLCompiler):
             return "SUBSTRING(%s FROM %s)" % (s, start)
 
 class NetezzaDDLCompiler(compiler.DDLCompiler):
+    def _skip_index(self, action, index):
+        # NPS has no indexes (it uses zone maps), and it refuses CREATE INDEX.
+        # create_all, Column(index=True), Index() and pandas to_sql (default
+        # index=True) all emit one, so the whole table failed (#850). Compile
+        # to an empty statement. The dialect does not send it (do_execute).
+        # UNIQUE constraints are not affected: they stay in CREATE TABLE.
+        if getattr(index, "unique", False):
+            log.warning(
+                "NPS has no indexes: skipping %s of UNIQUE index %s on table %s. "
+                "Uniqueness is NOT kept by this index.",
+                action, index.name, getattr(index.table, "name", None))
+        else:
+            log.warning("NPS has no indexes: skipping %s of index %s on table %s",
+                        action, index.name, getattr(index.table, "name", None))
+        return ""
+
+    def visit_create_index(self, create, **kw):
+        return self._skip_index("CREATE INDEX", create.element)
+
+    def visit_drop_index(self, drop, **kw):
+        return self._skip_index("DROP INDEX", drop.element)
+
     def _key_columns(self, cols):
         # A list of column names, or one string "a, b". Quote each name with
         # the dialect, so a mixed-case name stays exact (#500).
@@ -690,7 +729,21 @@ class NetezzaTypeCompiler(compiler.GenericTypeCompiler):
         return "ABSTIME"
 
     def visit_unicode(self, type_, **kw):
-        return "NVARCHAR(%d)" % type_.length
+        # Unicode() has no length by default, and "%d" % None raised
+        # TypeError (#851). Use dialect.text_length, as visit_text does.
+        return self.visit_NVARCHAR(type_, **kw)
+
+    def visit_VARCHAR(self, type_, **kw):
+        # NPS refuses VARCHAR without a length. String() and cast(x, String)
+        # have none, so use dialect.text_length (#851). A given length wins.
+        return self._render_string_type(
+            "VARCHAR", type_.length or self.dialect.text_length, type_.collation)
+
+    def visit_NVARCHAR(self, type_, **kw):
+        # As visit_VARCHAR, for national characters (#851).
+        return self._render_string_type(
+            "NVARCHAR", type_.length or self.dialect.text_length,
+            getattr(type_, "collation", None))
 
    #Check usage of following types
     def visit_HSTORE(self, type_, **kw):

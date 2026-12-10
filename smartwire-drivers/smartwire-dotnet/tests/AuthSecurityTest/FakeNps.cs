@@ -10,6 +10,8 @@ internal sealed class FakeNps : IDisposable
     private readonly TcpListener _listener;
     private readonly Task _task;
     public readonly List<int> Opcodes = new();
+    // #752: the security level that the client sent in SSL_NEGOTIATE (-1 = none seen)
+    public volatile int NegotiatedLevel = -1;
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
     // capture: after the auth code (plus a 2-byte salt for codes 5/6), read
     // what the client sends for up to 1 s into AfterAuth, then close (#54).
@@ -32,6 +34,8 @@ internal sealed class FakeNps : IDisposable
                     var body = ReadExact(ns, len - 4);
                     int op = (body[0] << 8) | body[1];
                     lock (Opcodes) Opcodes.Add(op);
+                    if (op == 11 && body.Length >= 6)
+                        NegotiatedLevel = (body[2] << 24) | (body[3] << 16) | (body[4] << 8) | body[5];
                     if (op == 1000)
                     {
                         ns.Write(new byte[] { (byte)'R', (byte)(authCode >> 24), (byte)(authCode >> 16),

@@ -23,16 +23,25 @@ require 'date' # (#487) DateTime parameters in literal
 require 'digest'
 require 'base64'
 require 'openssl'
+require 'fiber' # (#816) Fiber.current on Ruby before 3.1
 require_relative 'smartwire/kerberos'
 
 module SmartWire
   # The one error type: the server's message (or a clear client-side one)
   # verbatim — never a generic wrapper hiding the actual problem.
   class Error < StandardError
-    # (#237) The SQLSTATE that the driver gives this error, or nil. NPS sends
-    # no SQLSTATE on the wire; the driver sets one only for its own
-    # transaction errors below.
-    def sqlstate = nil
+    # (#237, #817) The SQLSTATE of this error, or nil. NPS sends no SQLSTATE
+    # on the wire (only the text "ERROR:  ..."). The driver sets one for its
+    # own transaction errors below. For a server error the first active row
+    # of error-rules.json that matches the text gives it (see
+    # SmartWire.error_rule); a text that matches no row gives nil. The
+    # message stays the server text: the code is a separate attribute, so a
+    # caller that matches the text sees no change.
+    def sqlstate = @sqlstate
+    attr_writer :sqlstate
+    # (#817) The rule_order of the error-rules.json row that gave #sqlstate,
+    # or nil.
+    attr_accessor :sqlstate_rule
 
     # (#237) Client#query_multi: the results of the statements before the
     # one that failed (the server ran them). nil for other errors.
@@ -72,6 +81,45 @@ module SmartWire
   # Error, so callers see no change. The driver uses it to let the deadline
   # pass through code that otherwise reads a failed read as "no more text".
   class ConnectTimeoutError < Error
+  end
+
+  # (#816) The timeout: of Client#each_row ended the statement: the driver
+  # waited that long for the server. Only the time that the driver waits for
+  # the server counts, never the time that the caller's block uses. The
+  # driver cancelled the statement and read its answer to the end, so the
+  # connection stays usable.
+  class QueryTimeoutError < Error
+    def sqlstate = '57014'
+  end
+
+  # (#817) The rows of error-rules.json: a copy of the table of the sync
+  # Python driver (a drift test keeps the two files the same). NPS sends no
+  # SQLSTATE, so these rows map the server text to one. Data, not code: a
+  # new row changes the result with no change here. Active rows only, in
+  # rule_order. A caller can add a row at run time (then keep the order).
+  # A missing or broken file fails the require: an empty table
+  # would make every server error read as "no SQLSTATE".
+  ERROR_RULES = begin
+    require 'json'
+    JSON.parse(File.read(File.join(__dir__, 'smartwire', 'error-rules.json')))['rules']
+        .select { |r| r['is_active'] }.sort_by { |r| r['rule_order'] }
+  end
+
+  # (#817) The first active rule whose 'match' is a case-insensitive
+  # substring of the server text, or nil.
+  def self.error_rule(text)
+    t = text.to_s.downcase
+    ERROR_RULES.find { |r| t.include?(r['match'].downcase) }
+  end
+
+  # (#817) Set the SQLSTATE of err from the server text. Returns err.
+  def self.tag_sqlstate(err, server_text)
+    rule = error_rule(server_text)
+    if rule && err.sqlstate.nil?
+      err.sqlstate = rule['sqlstate']
+      err.sqlstate_rule = rule['rule_order']
+    end
+    err
   end
 
   # (#252) Index just after the /* */ comment that starts at byte i of the
@@ -276,6 +324,95 @@ module SmartWire
     pos
   end
 
+  # (#816) The result of Client#each_row without a block: the rows of one
+  # SELECT, read from the socket as the caller asks for them. #next gives
+  # one row and raises StopIteration at the end. #each (and every
+  # Enumerable method, such as first(10)) reads the rows; when it ends
+  # before the last row, the stream is closed. #close ends the stream before
+  # the last row: the driver reads the rest (no cancel), so the
+  # connection stays usable. Call #close when you stop early with #next:
+  # until then the connection is busy. Client#close also closes it.
+  class RowStream
+    include Enumerable
+
+    def initialize(client, sql, timeout)
+      @client = client
+      @state = :new # :new, :open, :done, :closed, :lost, :superseded
+      @reading = false
+      @enum = Enumerator.new do |y|
+        client.send(:stream_rows, sql, timeout, self) { |row| y << row }
+      end
+    end
+
+    # The Columns of the row set (nil before the first row arrives).
+    def columns = @client.stream_columns
+
+    LOST = 'the connection was closed before the end of the stream'
+    SUPERSEDED = 'a later statement on the connection ended this row stream before its end; ' \
+                 'the driver read and dropped the rest of the rows'
+
+    def next
+      # (#816) A stream that something else ended is never a normal end of
+      # rows: the caller did not get every row.
+      raise ConnectionLostError, LOST if @state == :lost
+      raise Error, SUPERSEDED if @state == :superseded
+      raise Error, 'the row stream is closed' if @state == :closed
+
+      @state = :open
+      @reading = true
+      begin
+        @enum.next
+      ensure
+        @reading = false
+      end
+    rescue StopIteration
+      @state = :done
+      raise
+    rescue Exception # rubocop:disable Lint/RescueException
+      # An error ends the stream: the driver drained the answer, or closed
+      # the connection when that failed.
+      @state = :done if %i[new open].include?(@state)
+      raise
+    end
+
+    def each(&blk)
+      return enum_for(:each) unless blk
+
+      done = false
+      loop { blk.call(self.next) } # loop ends at StopIteration
+      done = true
+      self
+    ensure
+      close unless done
+    end
+
+    # End the stream. A no-op when it has not started or has ended. The
+    # driver reads the rest of the answer from the socket and drops it (no
+    # cancel). It does not resume the suspended reader, so any thread may
+    # call close. When the rest does not arrive (drain_seconds without
+    # data), the driver closes the connection and raises
+    # ConnectionLostError: an open transaction is then lost.
+    def close
+      if @state == :open
+        @state = :closed
+        @client.send(:end_open_stream, self)
+      end
+      @state = :closed if %i[new open done].include?(@state)
+      nil
+    end
+
+    def closed? = !%i[new open].include?(@state)
+
+    # True while a thread reads a row through #next.
+    def reading? = @reading
+
+    private
+
+    def mark_ended(state)
+      @state = state if %i[new open].include?(@state)
+    end
+  end
+
   class Client
     # ---- HSV2 handshake opcodes / auth codes / the master key --------------
     HSV2_CLIENT_BEGIN  = 1
@@ -410,7 +547,15 @@ module SmartWire
                      kerberos: false, ssl_verify: 'none', ssl_root_cert: nil,
                      local_data_dir: nil, require_forward_secrecy: false,
                      connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
-                     tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4)
+                     tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
+                     drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS)
+      # (#748) A port outside 1..65535 reaches the OS wrapped (70000 became
+      # 4464) or as a raw SocketError, so the login went to another service.
+      # Refuse it here, before any network I/O. A String is refused too.
+      unless port.is_a?(Integer) && port.between?(1, 65_535)
+        raise Error, "port must be an Integer from 1 to 65535, got #{port.inspect}; nothing was sent"
+      end
+
       # (#257) Refuse a bad value before any network I/O.
       [[:tcp_keepalive_idle, tcp_keepalive_idle, 32_767], [:tcp_keepalive_interval, tcp_keepalive_interval, 32_767],
        [:tcp_keepalive_count, tcp_keepalive_count, 127]].each do |name, v, top|
@@ -429,7 +574,14 @@ module SmartWire
         raise Error, "connect_timeout must be a positive number of seconds or nil, got #{connect_timeout.inspect}"
       end
 
+      # (#816) Owner decision: the no-data limit of the drain after an early
+      # end of a stream is a connection option, default 60 s.
+      unless drain_seconds.is_a?(Numeric) && drain_seconds.positive?
+        raise Error, "drain_seconds must be a positive number of seconds, got #{drain_seconds.inspect}"
+      end
+
       client = new
+      client.instance_variable_set(:@stream_drain_seconds, drain_seconds)
       client.instance_variable_set(:@keepalive,
                                    tcp_keepalive ? [tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count] : nil)
       client.send(:do_connect, host, port, database, user, password, security_level, kerberos,
@@ -437,6 +589,16 @@ module SmartWire
     end
 
     DEFAULT_CONNECT_TIMEOUT = 30
+    DEFAULT_STREAM_DRAIN_SECONDS = 60
+
+    # (#816) drain_seconds (connect option, default 60): after an early end
+    # of a stream (break, an exception in the block, RowStream#close), the
+    # driver reads the rest of the answer and drops it. When the server
+    # sends nothing for this many seconds (the limit restarts at each
+    # message), the driver closes the connection. A slow server that keeps
+    # sending never hits it. Client.drain_seconds (class setting) is a
+    # different limit: the drain after a cancel (#188).
+    def drain_seconds = @stream_drain_seconds || DEFAULT_STREAM_DRAIN_SECONDS
     # Ruby 3.0 raises Errno::ETIMEDOUT for a TCP connect_timeout; Ruby 3.2
     # and later raise IO::TimeoutError.
     TCP_TIMEOUT_ERRORS = [Errno::ETIMEDOUT, (IO::TimeoutError if defined?(IO::TimeoutError))].compact.freeze
@@ -532,17 +694,146 @@ module SmartWire
       execute(sql)
     end
 
+    # (#816) Run a SELECT and give its rows one at a time, as the driver
+    # reads them from the socket. Memory stays flat: the driver keeps no
+    # row after the block returns. #query keeps every row in memory.
+    #
+    #   n = c.each_row('SELECT id, name FROM big') { |row| out << row }
+    #   c.stream_columns            # the Columns of the row set
+    #   s = c.each_row('SELECT ...') # no block: a RowStream (Enumerable)
+    #   s.next; s.first(10); s.close
+    #
+    # With a block it returns the number of rows. Without a block it returns
+    # a RowStream: #next gives one row (StopIteration at the end), #each and
+    # the Enumerable methods read the rows, and #close ends the stream.
+    #
+    # timeout: seconds that the driver may WAIT FOR THE SERVER during the
+    # statement, in total (nil = no limit). The time that the block uses is
+    # not counted, so a slow consumer never times out. When the time is
+    # used, the driver cancels the statement, reads the answer to the end
+    # and raises QueryTimeoutError (SQLSTATE 57014).
+    #
+    # Early end: a break, an exception in the block, or RowStream#close
+    # before the last row. The driver never sends a cancel for an early end,
+    # in or out of a transaction: it reads the rest of the rows and drops
+    # them. It never closes the socket in the middle of an answer (NPS 7.2
+    # restarts, #188). The connection stays usable. When the server sends
+    # nothing for drain_seconds, the driver closes the connection. To stop
+    # a long statement, call Client#cancel or use timeout:.
+    #
+    # Busy: while a stream is open, every other statement on this
+    # connection raises Error ("busy") and sends nothing. End the stream
+    # first (leave the block, read to the end, or RowStream#close).
+    # Client#close closes an open RowStream first. A text that gives two
+    # row sets raises Error at the second one (use query_multi).
+    def each_row(sql, timeout: nil, &blk)
+      return RowStream.new(self, sql, timeout) unless blk
+
+      stream_rows(sql, timeout, nil, &blk)
+    end
+
+    # (#816) The Columns of the row set that the open or last stream read.
+    attr_reader :stream_columns
+
     private
 
-    def execute(sql)
+    BUSY_MSG = 'busy: a row stream (each_row) is open on this connection; end it first ' \
+               '(leave the block, read to the end, or RowStream#close); nothing was sent'
+
+    # (#816) Before a new statement: an open RowStream that no thread reads
+    # (its owner stopped calling #next, or dropped it) is ended here: the
+    # driver reads the rest of its answer from the socket and drops it, and
+    # the stream raises at its next #next. A stream in use (inside the
+    # each_row block, or a #next that runs) gives the busy error, and
+    # nothing is sent.
+    def settle_open_stream
+      return unless @streaming
+      raise Error, BUSY_MSG unless @open_stream && !@open_stream.reading? && !@stream_fiber.equal?(Fiber.current)
+
+      @open_stream.send(:mark_ended, :superseded)
+      end_open_stream(@open_stream)
+    end
+
+    # (#816) Read the rest of the answer of an open RowStream from the socket
+    # and drop it. No cancel (owner decision). The suspended reader is never
+    # resumed (a fiber cannot resume in another thread). The stream sits at
+    # a message boundary: it stopped after a whole row. Then the statement
+    # ends here. When the rest does not arrive, close and raise.
+    def end_open_stream(stream)
+      return unless @streaming && @open_stream.equal?(stream)
+
+      ok = begin
+        !(@busy && @s) || drain_until(nil, idle: drain_seconds)
+      rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
+        warn "smartwire: WARNING - the read of the rest of the stream failed (#{e.message})"
+        false
+      end
+      @streaming = false
+      @stream_fiber = @open_stream = @wait_budget = nil
+      finish_statement
+      return if ok
+
+      stream_lost!
+    end
+
+    # (#816) The rest of a stream did not arrive: close, and say so. A
+    # silent success here would hide a lost transaction.
+    def stream_lost!
+      warn 'smartwire: WARNING - the rest of the stream did not arrive within ' \
+           "#{drain_seconds} s of a message (drain_seconds); closing the connection"
+      close_quietly
+      raise ConnectionLostError, "the rest of the stream did not arrive within drain_seconds (#{drain_seconds} s) " \
+                                 'of a message; the connection is closed. The server may still run the statement, ' \
+                                 'and it rolls back an open transaction'
+    end
+
+    # (#816) The body of each_row. stream is the RowStream that runs it, or nil.
+    def stream_rows(sql, timeout, stream, &blk)
+      settle_open_stream
+      raise Error, DATESTYLE_REFUSED if SmartWire.sets_datestyle?(sql)
+      unless timeout.nil? || (timeout.is_a?(Numeric) && timeout.positive?)
+        raise Error, "timeout must be a positive number of seconds or nil, got #{timeout.inspect}"
+      end
+
+      count = 0
+      begin
+        @streaming = true
+        @stream_fiber = Fiber.current
+        @open_stream = stream
+        @stream_columns = nil
+        @wait_budget = timeout&.to_f
+        execute(sql, lambda { |row|
+          count += 1
+          blk.call(row)
+        })
+      rescue IOError, SystemCallError, OpenSSL::SSL::SSLError, NoMethodError => e
+        # (#816) A transport fault, or a close from another thread, in the
+        # middle of the stream: one driver error type, and the connection
+        # is marked closed. Never a normal end of rows. A NoMethodError
+        # counts only when the socket is gone (a close in another thread).
+        raise if @stream_stopped # the caller's own exception, the answer is drained
+        raise if e.is_a?(NoMethodError) && @s
+        close_quietly
+        raise ConnectionLostError, "#{RowStream::LOST} (#{e.class}: #{e.message})"
+      ensure
+        @streaming = false
+        @stream_fiber = @open_stream = @wait_budget = nil
+      end
+      count
+    end
+
+    def execute(sql, sink = nil)
       raise Error, 'connection is closed' unless @s # (#29) a load error ends the session
+      # (#816) A second statement while a stream is open would interleave two
+      # answers on one socket. Refuse it; send nothing.
+      settle_open_stream if sink.nil?
 
       Thread.handle_interrupt(Object => :on_blocking) do
         @cancel_mutex.synchronize do
           @running = (@stmt_seq += 1)
           @query_thread = Thread.current
         end
-        run_query(sql)
+        run_query(sql, sink)
       ensure
         finish_statement
       end
@@ -587,8 +878,10 @@ module SmartWire
     # Runs one SQL text and returns one Result per statement (#237). Every
     # CommandComplete 'C' closes one statement (live NPS 7.2 and 11.2:
     # "SELECT 1; SELECT 2" gives P T D C P T D C Z).
-    def run_query(sql)
+    def run_query(sql, sink = nil)
       driver_error = false
+      @stream_stopped = false # (#816) the stream ended early and was drained
+      streamed = false        # (#816) a row set of this call went to the sink
       unload_file = nil
       sent = false     # (#252) the whole statement text went out
       e_seen = false   # (#252) the server answered with an error
@@ -640,6 +933,7 @@ module SmartWire
       dml_total = nil
       @dbos = nil # descriptor is per-statement
       @tx_tag = nil
+      was_tx = @in_tx # (#716) the transaction state before this text
 
       loop do
         r = next_message_type(sql)
@@ -684,8 +978,17 @@ module SmartWire
           body = read_body
           pos = 2
           n = body[0, 2].unpack1('s>')
+          if sink && streamed
+            # (#816) each_row gives ONE row set: the caller cannot tell the
+            # rows of two sets apart. Read the rest of the answer, then raise.
+            stop_stream(sql)
+            raise Error, 'each_row reads one row set, and the SQL text gave a second one; ' \
+                         'the rest of the answer was read and dropped (use query_multi)'
+          end
+          streamed = true if sink
           res = Result.new
           res.mark_row_set!
+          @stream_columns = res.columns if sink
           n.times do
             z = body.index("\0", pos)
             name = body[pos...z]
@@ -710,14 +1013,15 @@ module SmartWire
             row[i] = text_row_value(body[pos, incl - 4].force_encoding('UTF-8'), res.columns[i].oid)
             pos += incl - 4
           end
-          res.rows << row
+          sink ? deliver(sink, row, sql) : res.rows << row
         when 'X' # dbos tuple descriptor (real-table scans)
           @dbos = DbosDesc.parse(read_body)
         when 'Y' # dbos data tuple
           body = read_body
           raise Error, "'Y' before 'T'" unless res
           raise Error, "'Y' before 'X'" unless @dbos
-          res.rows << @dbos.decode_tuple(body, res.columns.size)
+          row = @dbos.decode_tuple(body, res.columns.size)
+          sink ? deliver(sink, row, sql) : res.rows << row
         when 'C' # CommandComplete: tag like "INSERT 0 5"
           tag = read_body
           note_tx_tag(tag)
@@ -790,8 +1094,9 @@ module SmartWire
             err = Error.new("#{@ext_refused}; server: #{emsg}")
             @ext_refused = nil
           else
-            err = Error.new(emsg)
+            err = batch_note(emsg, sql, results, was_tx)
           end
+          SmartWire.tag_sqlstate(err, emsg) # (#817) the code beside the unchanged text
           err.results = results
           raise err
         when 'N' # notice
@@ -823,6 +1128,10 @@ module SmartWire
         end
       end
     rescue *DRIVER_ERRORS => e
+      # (#816) The stream ended early and the answer was drained: the
+      # exception is the caller's own (or ours), never a broken link.
+      raise if @stream_stopped
+
       driver_error = true
       raise if e.equal?(verdict)
 
@@ -930,14 +1239,24 @@ module SmartWire
     MAX_MESSAGE = 1 << 30
     def next_message_type(sql)
       done = false
+      @budget_on = true # (#816) only these waits count for the each_row timeout
       fill(1)
       if STANDARD_TYPES.include?(@rbuf.byteslice(@rpos, 1))
         fill(9)
         len = @rbuf.byteslice(@rpos + 5, 4).unpack1('l>')
         fill(9 + len) if len.between?(0, MAX_MESSAGE)
       end
+      @budget_on = false
       done = true
       read_byte # buffered: does not block
+    rescue QueryTimeoutError
+      # (#816) The server did not answer within the timeout of each_row. The
+      # stream is at a message boundary: cancel, read the answer to 'Z', and
+      # raise 57014. The connection stays usable.
+      done = true
+      @wait_budget = nil
+      Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql) }
+      raise
     rescue *DRIVER_ERRORS
       # Only the driver's own errors (and transport errors) skip the drain.
       # Any other exception, also a StandardError such as Timeout::Error or
@@ -945,6 +1264,7 @@ module SmartWire
       done = true
       raise
     ensure
+      @budget_on = false
       # (#298) Tell run_query that this statement ended by an interrupt, so it
       # can name the COMMIT outcome after the drain.
       @interrupted = ($!.is_a?(Exception) ? $! : true) unless done
@@ -965,6 +1285,45 @@ module SmartWire
           @cancel_cv.wait(@cancel_mutex, left)
         end
       end
+    end
+
+    # (#816) Give one row to the caller's block. The block may take any
+    # time: no driver deadline runs meanwhile. An asynchronous exception
+    # (Timeout, Interrupt) may reach the block at once. When the block does
+    # not return (a break, an exception, RowStream#close), stop_stream reads
+    # the rest of the answer before the exception goes on.
+    def deliver(sink, row, sql)
+      ok = false
+      Thread.handle_interrupt(Object => :immediate) { sink.call(row) }
+      ok = true
+    ensure
+      unless ok
+        @stream_stopped = true
+        Thread.handle_interrupt(Object => :never) { stop_stream(sql) }
+      end
+    end
+
+    # (#816) End a stream early and keep the connection in step. Owner
+    # decision: an early end NEVER sends a cancel, in or out of a
+    # transaction (a cancel aborts a transaction, and a cancel that arrives
+    # late can hit the next statement). The driver reads the rest of the
+    # answer and drops it. Never close the socket in the middle of an answer
+    # (NPS 7.2 restarts, #188). The deadline restarts at each message, so a
+    # server that sends goes on, and a server that sends nothing for
+    # drain_seconds ends with a close. The deadline wakes the socket wait.
+    # Only Client#cancel and the each_row timeout send a cancel.
+    def stop_stream(_sql)
+      @stream_stopped = true
+      @wait_budget = nil
+      return unless @busy && @s
+
+      ok = begin
+        drain_until(nil, idle: drain_seconds)
+      rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
+        warn "smartwire: WARNING - the read of the rest of the stream failed (#{e.message})"
+        false
+      end
+      stream_lost! unless ok
     end
 
     # (#252) The COMMIT and ROLLBACK statements of a SQL text:
@@ -1039,6 +1398,36 @@ module SmartWire
       warn "smartwire: WARNING - the connection was lost after the server answered COMMIT (#{e.message}); " \
            'the transaction is committed'
       true
+    end
+
+    # (#716) A plain "value too large" from statement 3 of a text hides that
+    # statements 1-2 ran, and whether they are stored. Name the failed
+    # statement, the rows of the earlier ones and the commit state. Say
+    # "committed" only when it is certain: autocommit before the text and
+    # now, and no transaction word in the text. A COMMIT that the server
+    # rolled back, a guard error, a lost link or a text that cannot be
+    # split never reach here with a claim: the plain error stays.
+    def batch_note(emsg, sql, results, was_tx)
+      plain = Error.new(emsg)
+      n = results.size
+      return plain if n.zero?
+
+      heads = SmartWire.statement_heads(sql)
+      return plain if heads.nil? || heads.size < n + 1
+      return plain if heads.any? { |h| %w[COMMIT ROLLBACK ABORT END].include?(h) }
+
+      has_begin = heads.any? { |h| %w[BEGIN START].include?(h) }
+      state =
+        if @in_tx && (was_tx || has_begin)
+          @tx_failed ? 'not committed, the transaction is aborted: send ROLLBACK' : 'not committed, the transaction is open'
+        elsif !@in_tx && !was_tx && !has_begin
+          'committed'
+        end
+      return plain unless state
+
+      rows = results.sum { |r| r.update_count.to_i.positive? ? r.update_count : 0 }
+      Error.new("#{emsg}; statement #{n + 1} failed; statement#{n > 1 ? "s 1-#{n}" : ' 1'} ran " \
+                "(#{rows} row#{'s' unless rows == 1}) and #{n > 1 ? 'are' : 'is'} #{state}")
     end
 
     def note_tx_tag(tag)
@@ -1191,8 +1580,9 @@ module SmartWire
     # Read standard messages ([type][4-byte marker][int32 length][body]) to
     # ReadyForQuery. True at 'Z'; false at the deadline, at EOF, or at a
     # message whose framing is not standard (external table).
-    def drain_until(deadline)
+    def drain_until(deadline, idle: nil)
       loop do
+        deadline = mono + idle if idle # (#816) a per-message deadline
         r = read_n_until(1, deadline)
         return false if r.nil? || !'ZCTDXYNPLEIK'.include?(r)
 
@@ -1223,6 +1613,7 @@ module SmartWire
         return nil if left <= 0
 
         left = [left, @resend_at - mono].min if @resend_at
+        left = 0 if left.negative?
 
         case (chunk = @s.read_nonblock(n - (@rbuf.bytesize - @rpos), exception: false))
         when :wait_readable then IO.select([@s], nil, nil, left)
@@ -1287,6 +1678,24 @@ module SmartWire
     # drain_seconds and closes under the statement only at the full deadline:
     # a close under a running query restarts an NPS 7.2 system.
     def close
+      if @streaming
+        # (#816) Never close the socket in the middle of a stream (#188).
+        # Inside the each_row block the stream cannot end here: leave the
+        # block. An open RowStream outside its block is closed (drained) first.
+        raise Error, 'close inside the each_row block: leave the block first (break); nothing was closed' if @stream_fiber.equal?(Fiber.current)
+
+        # An open RowStream that no thread reads: drain it on the socket
+        # (from any thread), then close. A failed drain already closed.
+        if @open_stream && !@open_stream.reading?
+          st = @open_stream
+          st.send(:mark_ended, :lost)
+          begin
+            end_open_stream(st)
+          rescue ConnectionLostError
+            nil # the connection is closed, which is what close asked for
+          end
+        end
+      end
       wait_other_statement
       @s&.close
       @s = nil
@@ -1419,6 +1828,20 @@ module SmartWire
 
         security_level = 2 if security_level.zero?
       end
+      # (#752) A certificate check (ssl_verify ca/full or ssl_root_cert) needs
+      # a TLS session. Level 1 never asks for TLS, so the two options
+      # contradict each other: refuse before any network I/O. Before, the
+      # server answered 'N' and the error blamed an on-path attacker. Level 0
+      # asks for TLS like level 2, or the server answers 'N' to level 0 even
+      # when it offers TLS.
+      if tls_verification_requested?
+        if security_level == 1
+          raise Error, 'ssl_verify or ssl_root_cert needs TLS, but security_level=1 allows only ' \
+                       'cleartext; use security_level 2 or 3, or remove the certificate setting. ' \
+                       'No connection was opened.'
+        end
+        security_level = 2 if security_level.zero?
+      end
       begin
         @s = if @io_deadline
                TCPSocket.new(host, port, connect_timeout: [@io_deadline - mono, 0.001].max)
@@ -1442,7 +1865,7 @@ module SmartWire
         when 'M'
           version = read_byte.ord - '0'.ord
           send_msg([HSV2_CLIENT_BEGIN, version].pack('n n'))
-        when 'E' then raise Error, "version negotiation: authentication failed: #{read_error_body} (frame 'E')"
+        when 'E' then raise SmartWire.tag_sqlstate(Error.new("version negotiation: authentication failed: #{read_error_body} (frame 'E')"), @last_error_text)
         else raise Error, format('version negotiation: byte 0x%02x', r.ord)
         end
       end
@@ -1484,7 +1907,7 @@ module SmartWire
         send_msg([HSV2_SSL_CONNECT, 0].pack('n N'))
         upgrade_tls
       when 'E'
-        raise Error, "secure_session: authentication failed: #{read_error_body} (frame 'E', security_level #{security_level})"
+        raise SmartWire.tag_sqlstate(Error.new("secure_session: authentication failed: #{read_error_body} (frame 'E', security_level #{security_level})"), @last_error_text)
       else
         raise Error, format('secure_session: byte 0x%02x (security_level %d)', sec.ord, security_level)
       end
@@ -1508,7 +1931,7 @@ module SmartWire
       # base64 with trailing '=' stripped.
       t = read_byte
       t = read_byte if t == 'N'
-      raise Error, "auth: authentication failed: #{read_error_body} (frame 'E')" if t == 'E'
+      raise SmartWire.tag_sqlstate(Error.new("auth: authentication failed: #{read_error_body} (frame 'E')"), @last_error_text) if t == 'E'
       raise Error, "auth: expected 'R' got #{t.inspect}" unless t == 'R'
       case (code = read_i32)
       when AUTH_REQ_KRB5, AUTH_REQ_GSS
@@ -1558,8 +1981,8 @@ module SmartWire
           # (#238) Read the whole 'E' in its real form. The old code split the
           # framed form at its first NUL (a marker byte) and reported an empty
           # reason, so a wrong database name read as "authentication failed: ".
-          raise Error, "authentication failed for user '#{user}' on database '#{database}': " \
-                       "#{read_error_body}"
+          raise SmartWire.tag_sqlstate(Error.new("authentication failed for user '#{user}' on database '#{database}': " \
+                                                 "#{read_error_body}"), @last_error_text)
         end
       end
 
@@ -1774,6 +2197,22 @@ module SmartWire
             when nil then raise EOFError
             else @rbuf << chunk
             end
+          elsif @wait_budget && @budget_on
+            # (#816) each_row timeout: count only the time spent waiting
+            # for the server. The caller's block runs outside this wait.
+            case (chunk = @s.read_nonblock(want, exception: false))
+            when :wait_readable, :wait_writable
+              t0 = mono
+              ready = @wait_budget.positive? &&
+                      (chunk == :wait_readable ? IO.select([@s], nil, nil, @wait_budget) : IO.select(nil, [@s], nil, @wait_budget))
+              @wait_budget -= mono - t0
+              unless ready
+                raise QueryTimeoutError, 'query timeout: the server did not answer within the each_row ' \
+                                         'timeout; the statement was cancelled (SQLSTATE 57014)'
+              end
+            when nil then raise EOFError
+            else @rbuf << chunk
+            end
           else
             @rbuf << @s.readpartial(want)
           end
@@ -1930,7 +2369,7 @@ module SmartWire
         send_msg(token)
         loop do
           tag = read_byte
-          raise Error, "GSS auth: authentication failed: #{read_error_body} (frame 'E')" if tag == 'E'
+          raise SmartWire.tag_sqlstate(Error.new("GSS auth: authentication failed: #{read_error_body} (frame 'E')"), @last_error_text) if tag == 'E'
           raise Error, format("GSS auth: expected 'R' continuation, got 0x%02x", tag.ord) unless tag == 'R'
 
           code = read_i32
@@ -1976,6 +2415,7 @@ module SmartWire
     def read_error_body
       text = read_handshake_error
       text = text.force_encoding('UTF-8').scrub.split("\0").first.to_s.strip
+      @last_error_text = text # (#817) the server text that error-rules.json reads
       return text unless text.empty?
 
       'the server gave no reason (check the database name, the user name and the password)'
@@ -2020,7 +2460,7 @@ module SmartWire
     def expect_n(step)
       r = read_byte
       return if r == 'N'
-      raise Error, "#{step}: authentication failed: #{read_error_body} (frame 'E')" if r == 'E'
+      raise SmartWire.tag_sqlstate(Error.new("#{step}: authentication failed: #{read_error_body} (frame 'E')"), @last_error_text) if r == 'E'
       raise Error, format('%s: expected N got 0x%02x', step, r.ord)
     end
 

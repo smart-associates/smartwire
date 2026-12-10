@@ -1,8 +1,9 @@
-# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.56`)
+# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.62`)
 
 A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
-open-source Python DB-API driver for IBM Netezza (NPS), carrying fixes for
-six defects we hit using it in production. Verified live against classic
+open-source Python DB-API driver for IBM Netezza (NPS), carrying many fixes
+for defects we hit using it in production. `driver-src/README-SMART.md` lists
+every fix by release. Verified live against classic
 **NPS 7.2** (MD5 auth) and current **NPS 11.2** (SHA-256 auth).
 
 ## What this build fixes
@@ -195,14 +196,18 @@ wire-level design (ported from, and verified consistent with, the
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.56-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.62-py3-none-any.whl
 ```
+
+The `port` argument of `connect()` defaults to 5480, the NPS port. A SQLAlchemy
+URL without a port uses it too.
 
 Add `--no-deps` on air-gapped hosts that already have `scramp` and
 `looseversion`.
 
-**Migrating from `nzpy`:** the API is identical — every method, exception and
-DB-API name behaves exactly as before — but the **import name has changed**,
+**Migrating from `nzpy`:** the method, exception and DB-API names are the
+same, but a few results differ (see "Behaviour changes in 0.2.9"), and the
+**import name has changed**,
 because this build is distributed under a Smart Associates name rather than
 upstream's (see [`../../NOTICE`](../../NOTICE) for why). One line per module:
 
@@ -218,6 +223,11 @@ Nothing else in calling code changes.
 cur.execute("""CREATE EXTERNAL TABLE '/data/out.dat'
     USING (REMOTESOURCE 'python' DELIMITER '|') AS SELECT * FROM big_table""")
 ```
+
+A relative file name resolves against `local_data_dir` when you set that
+option, not against the working directory. `local_data_dir=<dir>` confines
+every client file of a load or unload to that directory. An unload to an
+existing file replaces the file.
 
 Write it once, in one dialect. The driver rewrites the `REMOTESOURCE` value
 to `odbc`, which every appliance generation accepts from this driver.
@@ -252,6 +262,23 @@ interval with `SIO_KEEPALIVE_VALS` and cannot set the count (Windows uses
 the statement raises, and a COMMIT in flight raises
 `CommitOutcomeUnknownError`.
 
+## Dates and `connect()` options
+
+- `SET DATESTYLE` raises `NotSupportedError` before the driver sends it. The
+  driver reads only ISO date text (#488).
+- `datestyle` is a `connect()` key. The default `'ISO'` is the only value the
+  driver reads. `'MDY'` and `'DMY'` make the connect send `set DateStyle` to
+  `US` or `EUROPEAN`, which the driver does not support. Do not use them.
+- The `application_name` and `max_prepared_statements` arguments of
+  `connect()` are accepted for compatibility with upstream nzpy. The driver
+  does not use them. To set the client application name, use
+  `session={"application_name": "..."}`. The driver then sends
+  `SET CLIENT_APPLICATION_NAME`.
+- `pgOptions` is sent to the server in the startup message. `logOptions`
+  (`LogOptions.Inherit` by default, or `LogOptions.Logfile`) chooses where
+  driver log records go.
+- `securityLevel` is an integer, 0 to 3. `security_level` is not a key.
+
 ## Behaviour changes in 0.2.9
 
 These changes alter what your code receives. Read them before you upgrade.
@@ -285,17 +312,27 @@ These changes alter what your code receives. Read them before you upgrade.
   value, only types and lengths.
 - **Streaming (#408).** `execute()` returns after the first batch of rows. See
   "Large results stream".
+- **executemany() is one transaction under autocommit (#835).** A batch of
+  two or more INSERT, UPDATE or DELETE sets runs in one transaction with one
+  COMMIT. 1000 rows on NPS 11.2 take 13 s, not 53 s. A failure at set k rolls
+  back ALL sets: none is committed, `rowcount` is 0, and the error text says
+  so. Before, sets 1 to k-1 stayed committed. A batch in an open transaction
+  (`autocommit=False`) is not changed. SQL text with its own COMMIT or
+  ROLLBACK, DDL and `WITH ... INSERT` also keep one commit for each set. When
+  the ROLLBACK after a failure is not confirmed, the driver closes the
+  connection, and the server rolls back the transaction.
 
 ## Licence and attribution
 
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire_python-1.17.6+smart.56.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire_python-1.17.6+smart.62.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
-`setup.py`); `kerberos.py` is a wholly new file;
-every changed hunk is commented, and `README-SMART.md` documents each
+`setup.py`). Four files are new: `kerberos.py`, `session.py`,
+`error-rules.json` and `session-settings.json`.
+Every changed hunk is commented, and `README-SMART.md` documents each
 change in full.
 
 The `+smart.N` local version segment marks this as a modified build and

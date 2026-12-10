@@ -379,18 +379,34 @@ class NetezzaDialect_smartwire(NetezzaDialect):
                 raise closed("connection lost: %r" % (e,)) from e
 
     def do_execute(self, cursor, statement, parameters, context=None):
+        if not statement or not str(statement).strip():
+            # Index DDL compiles to nothing (#850). Do not send it.
+            return
         try:
             cursor.execute(statement, parameters)
         except OSError as e:
             self._wrap_lost_socket(e, getattr(cursor, "_c", None))
             raise
+        except Exception as e:
+            self._remember_error(cursor, e)
+            raise
+        else:
+            self._forget_error(cursor)
 
     def do_execute_no_params(self, cursor, statement, context=None):
+        if not statement or not str(statement).strip():
+            # Index DDL compiles to nothing (#850). Do not send it.
+            return
         try:
             cursor.execute(statement)
         except OSError as e:
             self._wrap_lost_socket(e, getattr(cursor, "_c", None))
             raise
+        except Exception as e:
+            self._remember_error(cursor, e)
+            raise
+        else:
+            self._forget_error(cursor)
 
     def do_executemany(self, cursor, statement, parameters, context=None):
         try:
@@ -398,8 +414,56 @@ class NetezzaDialect_smartwire(NetezzaDialect):
         except OSError as e:
             self._wrap_lost_socket(e, getattr(cursor, "_c", None))
             raise
+        except Exception as e:
+            self._remember_error(cursor, e)
+            raise
+        else:
+            self._forget_error(cursor)
+
+    # #806: pandas to_sql swallows the server error of a failed statement and
+    # then commits. The driver commit() of a failed transaction raises
+    # TransactionRolledBackError with no reason, and that error replaced the
+    # real one. The dialect keeps the first server error of the transaction on
+    # the DBAPI connection and chains it to the commit error.
+    @staticmethod
+    def _remember_error(cursor, e):
+        raw = getattr(cursor, "_c", None)
+        if raw is not None and getattr(raw, "_sw_first_error", None) is None:
+            try:
+                raw._sw_first_error = e
+            except AttributeError:
+                pass  # a connection class without a __dict__
+
+    @staticmethod
+    def _forget_error(cursor):
+        raw = getattr(cursor, "_c", None)
+        if raw is not None and getattr(raw, "_sw_first_error", None) is not None:
+            raw._sw_first_error = None
+
+    @staticmethod
+    def _unwrap(dbapi_connection):
+        # The pool can pass its proxy; an attribute set on the proxy would
+        # not reach the driver connection.
+        return getattr(dbapi_connection, "dbapi_connection", dbapi_connection)
 
     def do_commit(self, dbapi_connection):
+        dbapi_connection = self._unwrap(dbapi_connection)
+        first = getattr(dbapi_connection, "_sw_first_error", None)
+        try:
+            self._do_commit(dbapi_connection)
+        except Exception as e:
+            rolled = getattr(getattr(self._dbapi_module(), "core", None),
+                             "TransactionRolledBackError", None)
+            if (first is not None and rolled is not None
+                    and type(e) is rolled):
+                dbapi_connection._sw_first_error = None
+                raise rolled("%s [first error: %s]" % (e, first)) from first
+            raise
+        else:
+            if first is not None:
+                dbapi_connection._sw_first_error = None
+
+    def _do_commit(self, dbapi_connection):
         try:
             dbapi_connection.commit()
         except OSError as e:
@@ -420,6 +484,9 @@ class NetezzaDialect_smartwire(NetezzaDialect):
             raise
 
     def do_rollback(self, dbapi_connection):
+        dbapi_connection = self._unwrap(dbapi_connection)
+        if getattr(dbapi_connection, "_sw_first_error", None) is not None:
+            dbapi_connection._sw_first_error = None
         try:
             dbapi_connection.rollback()
         except OSError as e:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smartwire_async"
-version = "0.3.18"
+version = "0.3.24"
 description = "Async-native (asyncio) driver for IBM Netezza — pure stdlib, no ODBC, no threads. What asyncpg is to PostgreSQL."
 readme = "README.md"
 license = {text = "MIT"}
@@ -15,3 +15,7 @@ requires-python = ">=3.9"
 # libgssapi_krb5.so.2 via ctypes at runtime -- never the 'gssapi' PyPI
 # package, which needs krb5-devel and a compiler to install.
 dependencies = []
+
+# #817: the SQLSTATE rules ship with the package.
+[tool.setuptools.package-data]
+smartwire_async = ["error-rules.json"]

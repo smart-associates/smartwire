@@ -102,6 +102,7 @@ jobs:
           python test/forward_secrecy_134_test.py
           python test/tls_floor_179_test.py
           python test/execute_total_635_test.py
+          python test/batch_failure_716_test.py
           python test/varbinary_bytes_449_test.py
           python test/connect_options_447_test.py
           python test/date_bc_452_test.py
@@ -110,6 +111,7 @@ jobs:
           python test/maxerrors_477_test.py
           python test/params_476_test.py
           python test/interval_real_475_test.py
+          python test/real_digits_788_test.py
           python test/logdir_513_test.py
           python test/column_info_577_test.py
           python test/auth_error_273_test.py
@@ -118,6 +120,13 @@ jobs:
           python test/commit_outcome_246_test.py
           python test/connect_cleanup_233_test.py
           python test/unload_datestyle_keepalive_466_test.py
+          python test/nofrom_varbinary_672_test.py
+          python test/hostile_frames_739_test.py
+          python test/reset_mid_query_744_test.py
+          python test/tls_option_values_751_test.py
+          python test/verify_level_752_test.py
+          python test/sqlstate_817_test.py
+          python test/stream_816_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -171,6 +180,7 @@ jobs:
           python test/password_attr_511_test.py
           python test/log_text_495_test.py
           python test/log_default_567_test.py
+          python test/default_port_750_test.py
           python test/log_handler_563_test.py
           python test/tz_nat_406_test.py
           python test/interval_sign_489_test.py
@@ -182,6 +192,12 @@ jobs:
           python test/option_checks_615_test.py
           python test/type_objects_614_test.py
           python test/cancel_text_572_test.py
+          python test/stream_error_661_test.py
+          python test/float_bind_662_test.py
+          python test/hostile_frames_739_test.py
+          python test/executemany_671_test.py
+          python test/executemany_835_test.py
+          python test/bc_midnight_file_errors_676_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -231,8 +247,12 @@ jobs:
           python smartwire-arrow/test/connect_options_55_test.py
           python smartwire-arrow/test/types_443_test.py
           python smartwire-singer/test/numeric_ps_577_test.py
+          python smartwire-singer/test/inclusive_bookmark_811_test.py
+          python smartwire-singer/test/binary_810_test.py
           python smartwire-airbyte/test/numeric_ps_577_test.py
+          python smartwire-airbyte/test/binary_809_test.py
           python smartwire-arrow/test/numeric_ps_577_test.py
+          python smartwire-arrow/test/binary_byteint_808_test.py
       - name: rebuild the three wheels from driver-src
         run: |
           pip install --upgrade setuptools wheel
@@ -334,6 +354,10 @@ jobs:
           python smartwire-drivers/smartwire-sqlalchemy/test/table_options_500_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/decimal_bind_678_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/interval_read_679_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/commit_error_806_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/reserved_words_807_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/index_skip_850_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/string_length_851_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
@@ -476,6 +500,8 @@ jobs:
       - run: ruby smartwire-ruby/test/tls_floor_179_test.rb
       - run: ruby smartwire-ruby/test/cancel_drain_188_test.rb
       - run: ruby smartwire-ruby/test/forward_secrecy_134_test.rb
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: ruby smartwire-ruby/test/tls_cert_level_752_test.rb
       - run: ruby smartwire-ruby/test/float_bind_677_test.rb
       # (#665) no-FROM BOOLEAN and VARBINARY match the table path
       - run: ruby smartwire-ruby/test/text_row_types_665_test.rb
@@ -484,6 +510,7 @@ jobs:
       - run: ruby smartwire-ruby/test/commit_timeout_298_test.rb
       - run: ruby smartwire-ruby/test/tx_state_237_test.rb
       - run: ruby smartwire-ruby/test/bind_time_multi_487_test.rb
+      - run: ruby smartwire-ruby/test/batch_counts_716_test.rb
       - run: ruby smartwire-ruby/test/decode_types_486_test.rb
       - run: ruby smartwire-ruby/test/rowcount_total_635_test.rb
       - run: ruby smartwire-ruby/test/load_log_519_test.rb
@@ -496,8 +523,13 @@ jobs:
       - run: ruby smartwire-ruby/test/gssapi_candidates_114_test.rb
       - run: ruby smartwire-ruby/test/extab_error_292_test.rb
       - run: ruby smartwire-ruby/test/keepalive_257_test.rb
+      - run: ruby smartwire-ruby/test/port_range_748_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_298_test.rb
       - run: ruby smartwire-ruby/test/connect_298_test.rb
+      # (#817) a server error carries its SQLSTATE from error-rules.json; drift check
+      - run: ruby smartwire-ruby/test/sqlstate_817_test.rb
+      # (#816) each_row streams; early end drains, never closes mid-answer; timeout counts only the server wait
+      - run: ruby smartwire-ruby/test/stream_816_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
@@ -511,6 +543,7 @@ jobs:
       - run: sudo apt-get install -y libdbi-perl
       - run: perl smartwire-perl/test/tx_state_237_test.pl
       - run: perl smartwire-perl/test/rowcount_total_635_test.pl
+      - run: perl smartwire-perl/test/batch_failure_716_test.pl
       - run: perl smartwire-perl/test/security_level_238_test.pl
       # (#256) COMMIT answered with ROLLBACK (40000), a lost COMMIT (08007)
       - run: perl smartwire-perl/test/commit_outcome_256_test.pl
@@ -523,6 +556,7 @@ jobs:
       - run: perl smartwire-perl/test/test_gaps_329_test.pl
       # (#257) TCP keepalive on by default: options read back from the socket
       - run: perl smartwire-perl/test/tcp_keepalive_257_test.pl
+      - run: perl smartwire-perl/test/port_range_749_test.pl
       # (#481) DBI AutoCommit=0 and begin_work open real transactions
       - run: perl smartwire-perl/test/tx_autocommit_481_test.pl
       # (#484) a string parameter goes quoted; bind_param types
@@ -540,6 +574,14 @@ jobs:
       # (#48) the PHP FFI binding against a locally built libsmartwire
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev libio-socket-ssl-perl
       - run: perl smartwire-perl/test/forward_secrecy_134_test.pl
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: perl smartwire-perl/test/tls_cert_level_752_test.pl
+      # (#753) a Kerberos-mapped user gets a text that names Kerberos
+      - run: perl smartwire-perl/test/kerberos_text_753_test.pl
+      # (#817) DBI state carries the SQLSTATE of a server error
+      - run: perl smartwire-perl/test/sqlstate_817_test.pl
+      # (#816) DBI fetch reads rows from the socket as the caller asks
+      - run: perl smartwire-perl/test/stream_816_test.pl
       - run: make -C smartwire-c all
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#664) no-FROM BOOLEAN and VARBINARY match the table path
@@ -559,6 +601,15 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/commit_sqlstate_286_test.php
       # (#273) a refused connect shows the server reason (framed and bare 'E')
       - run: php -d ffi.enable=1 smartwire-php/test/connect_error_273_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/port_range_747_test.php
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: php -d ffi.enable=1 smartwire-php/test/tls_cert_level_752_test.php
+      # (#816) stream(): rows one at a time, flat memory, break drains, busy refusal
+      - run: php -d ffi.enable=1 smartwire-php/test/stream_816_test.php
+      # (#816) a fatal error inside foreach: the shutdown function drains the stream
+      - run: php -d ffi.enable=1 smartwire-php/test/stream_fatal_816_test.php
+      # (#817) getSqlState() of a server error from error-rules.json; no match gives null
+      - run: php -d ffi.enable=1 smartwire-php/test/sqlstate_817_test.php
 
   other-runtimes:
     needs: changes
@@ -572,6 +623,8 @@ jobs:
       - run: julia --project=. test/unit_tests.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/values_456_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/nchar_790_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/float_bind_677_test.jl
         working-directory: smartwire-drivers/smartwire-julia
@@ -590,9 +643,14 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/forward_secrecy_134_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: julia --project=. test/tls_cert_level_752_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tls_floor_179_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tx_state_237_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/multistmt_counts_716_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/rowcount_total_635_test.jl
         working-directory: smartwire-drivers/smartwire-julia
@@ -611,6 +669,12 @@ jobs:
       - run: julia --project=. test/commit_ignored_282_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/tcp_keepalive_257_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#817) a server error carries the SQLSTATE of error-rules.json
+      - run: julia --project=. test/sqlstate_817_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#816) the row stream: flat memory, timeout, early end with no cancel
+      - run: julia --project=. test/stream_816_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with: {otp-version: "26", elixir-version: "1.16"}
@@ -650,7 +714,17 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/rowcount_total_635_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/multistmt_counts_716_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/security_level_238_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/port_range_755_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#752) a certificate check at security_level 1 is refused; at 0 it asks for TLS
+      - run: elixir test/tls_cert_level_752_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#753) a Kerberos-mapped user gets a text that names Kerberos
+      - run: elixir test/kerberos_text_753_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/forward_secrecy_134_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
@@ -671,12 +745,20 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/auth_error_273_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/nonfinite_793_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/sqlstate_817_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/stream_816_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/logfile_524_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/values_455_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/timestamp_micro_791_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/float_bind_677_test.R
         working-directory: smartwire-drivers/smartwire-r
@@ -692,7 +774,12 @@ jobs:
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/rowcount_total_635_test.R
         working-directory: smartwire-drivers/smartwire-r
+      - run: Rscript test/batch_counts_716_test.R
+        working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/decode_drain_454_test.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/unload_datestyle_466_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#753) a Kerberos-mapped user gets a text that names Kerberos
+      - run: Rscript test/kerberos_text_753_test.R
         working-directory: smartwire-drivers/smartwire-r

@@ -3,7 +3,7 @@
 //! Creates SW466_RS and drops it.
 //!
 //!   SMARTWIRE_TEST_HOSTS="a,b" SMARTWIRE_TEST_USER=.. SMARTWIRE_TEST_PASSWORD=.. \
-//!   SMARTWIRE_TEST_DB=SWTEST cargo run --example unload_datestyle_466_e2e
+//!   SMARTWIRE_TEST_DB=<test-db> cargo run --example unload_datestyle_466_e2e
 use smartwire_rs::{ConnectOpts, Connection};
 
 fn main() {
@@ -27,7 +27,7 @@ fn main() {
             Err(e) => { check(false, &label, &format!("connect: {e}")); continue; }
         };
         let r = c.query("SET DATESTYLE TO 'GERMAN'");
-        check(matches!(&r, Err(e) if e.0.contains("#488")), &label, "SET DATESTYLE refused");
+        check(matches!(&r, Err(e) if e.message().contains("#488")), &label, "SET DATESTYLE refused");
         check(c.query("SELECT DATE '2024-03-04'").is_ok(), &label, "query after the refusal");
         let _ = c.query("DROP TABLE SW466_RS IF EXISTS");
         c.query("CREATE TABLE SW466_RS (i INTEGER, v VARCHAR(20))").unwrap();

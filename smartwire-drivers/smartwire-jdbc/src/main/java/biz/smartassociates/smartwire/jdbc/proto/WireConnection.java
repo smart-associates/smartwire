@@ -248,6 +248,39 @@ public final class WireConnection {
      * (version negotiation, secure_session, expectN, GSS continuation) so
      * none of them repeat the same mistake.
      */
+    /**
+     * #686: the server refused the login and gave its reason (wrong password,
+     * missing database). The connection layer maps the text to a SQLSTATE.
+     */
+    public static final class LoginRejectedException extends IOException {
+        public LoginRejectedException(String serverText){ super(serverText); }
+    }
+
+    /**
+     * #686: the text of a handshake ERROR frame. NPS sends a rejected login as
+     * a bare NUL-terminated string after the 'E' (NPS 7.2 and 11.2); other
+     * versions send a 4-byte pad and a length. Decide on ONE byte, then read
+     * byte-wise: a fixed-size read blocks for a shorter text until the server
+     * closes the socket, and the text is lost. Same rule as the Python driver.
+     */
+    String readHandshakeError() throws IOException {
+        int first=in.read();
+        if(first>=32 && first<127){
+            java.io.ByteArrayOutputStream buf=new java.io.ByteArrayOutputStream();
+            buf.write(first);
+            while(buf.size()<65536){
+                int b;
+                try { b=in.read(); } catch(IOException e){ break; }   // the server closed after the text
+                if(b<=0) break;
+                buf.write(b);
+            }
+            return new String(buf.toByteArray(), StandardCharsets.UTF_8).trim();
+        }
+        if(first<0) throw new EOFException("the server closed the connection after an error frame with no text");
+        readN(3);   // rest of the pad
+        return new String(readN(readI32()), StandardCharsets.UTF_8).trim();
+    }
+
     private String readErrorBody() throws IOException {
         return new String(readN(readI32()), StandardCharsets.UTF_8).trim();
     }
@@ -887,7 +920,11 @@ public final class WireConnection {
 
         // 6. authenticate
         int t=readByte(); if(t=='N') t=readByte();
-        if(t!='R'){ byte[] e=readN(200); throw new IOException("auth: not 'R' ("+(char)t+"): "+new String(e,StandardCharsets.UTF_8).trim()); }
+        // #686: read the whole error text. readN(200) waited for 200 bytes; the
+        // NPS text is shorter, the server closed the socket, and the reason
+        // ("Password authentication failed ...") was lost in an EOFException.
+        if(t=='E') throw new LoginRejectedException(readHandshakeError());
+        if(t!='R') throw new IOException("auth: the server sent '"+(char)t+"' where it must send 'R'");
         int code=readI32();
         // With Kerberos requested, a password code is a downgrade: refuse it
         // before the password or its salted hash is written (#57).
@@ -928,7 +965,7 @@ public final class WireConnection {
                 backendKey=((k[4]&0xFF)<<24)|((k[5]&0xFF)<<16)|((k[6]&0xFF)<<8)|(k[7]&0xFF);
                 haveBackendKey=true; }
             else if(r=='Z'){ break; }
-            else if(r=='E'){ byte[] e=readN(500); throw new IOException("auth-resp 'E': "+new String(e,StandardCharsets.UTF_8).trim()); }
+            else if(r=='E'){ throw new LoginRejectedException(readHandshakeError()); }   // #686: was readN(500)
             else if(r=='N'){ /* notice */ }
         }
         // Session bootstrap. Setting nz_encoding to 'utf8' makes the server
@@ -974,6 +1011,24 @@ public final class WireConnection {
         if(typmodHeader<0) LOG.warning("the typmod probe gave no header; ResultSetMetaData reports precision 0 (not known) for this session");
     }
     public boolean isOpen(){ return sock!=null && !sock.isClosed(); }
+
+    /**
+     * #828: the read timeout of the socket, in ms (0 = none). Returns the old
+     * value, or -1 when the socket is not open. The timeout of a socket read
+     * restarts at each read, so it is a no-data deadline: a server that keeps
+     * sending never hits it, and a dead peer ends the read with a timeout.
+     */
+    public int setIdleReadTimeout(int ms){
+        try {
+            if(sock==null || sock.isClosed()) return -1;
+            int old=sock.getSoTimeout();
+            sock.setSoTimeout(ms);
+            return old;
+        } catch(IOException e){
+            LOG.warning("the driver cannot set the socket read timeout: "+e.getMessage());
+            return -1;
+        }
+    }
 
     /** #281: the typmod header of this session, or -1 when not measured. */
     int typmodHeader = -1;
@@ -1147,6 +1202,16 @@ public final class WireConnection {
         /** The column shape without the rows (names, types, modifiers). */
         public Result shape(){ return new Result(colNames,oids,typmods,typmodHeader); }
         public int cols(){ return colNames.length; }
+        /** #816: true while rows of this set wait on the socket (a streamed set). */
+        public volatile boolean more;
+        /** #816: the rows of this set that earlier batches gave and dropped from {@link #rows}. */
+        public long consumed;
+        /** #816: the results of the statements after a streamed set, known when the answer ends; else null. */
+        public java.util.List<Step> tail;
+        /** #816: the error that ended the answer of a streamed set after it left the caller's hands, or null. */
+        public IOException failure;
+        /** #816: the driver sent a cancel request for this set (Statement.cancel or the query timeout; #828: never a close). */
+        public volatile boolean cancelSent;
     }
 
     /**
@@ -1536,6 +1601,89 @@ public final class WireConnection {
         return new int[]{(int)year,(int)month,(int)day};
     }
 
+    /** #816: the rows per batch of a streamed row set; 0 reads the whole answer
+     *  before query() returns. A Statement sets it for its own run only, so
+     *  metadata and session queries always read whole answers. */
+    public int fetchSize = 0;
+
+    /** #816: the state of one answer between two reads of it. */
+    static final class Pending {
+        Result res, cur;
+        int stored, maxRows, fetch;
+        java.io.OutputStream unloadFile;
+        /** Where the 'C' of each statement adds its Step. */
+        java.util.List<Step> steps;
+        /** The set that streams; its Step is already in the list. */
+        Result streamed;
+        /** No pause: read the whole rest of the answer. */
+        boolean noPause;
+        /** Read rows but do not keep them (an early close). */
+        boolean discard;
+        boolean paused;
+    }
+    /** #816: the answer that has rows on the socket, or null. While it is set,
+     *  the session is mid-answer: no other query may go out before it ends. */
+    private volatile Pending open;
+
+    /** #816: true while a streamed row set has unread rows on the socket. */
+    // No lock: Connection.close() reads these while another thread can block
+    // in query() under the wire lock (a stalled probe, #349). close() must
+    // never wait for that lock (#188).
+    public boolean hasOpenStream(){ return open!=null; }
+    /** #816: the streamed set that has unread rows, or null. */
+    public Result openResult(){ Pending p=open; return p==null ? null : p.cur; }
+
+    /** #816 resume modes: the next batch; the whole rest kept in memory; the rest read and dropped. */
+    public static final int RESUME_NEXT=0, RESUME_BUFFER=1, RESUME_DISCARD=2;
+
+    /**
+     * #816: read more of the streamed set r. keepFrom: the rows of the buffer
+     * before this index are done and go. RESUME_NEXT reads up to the next
+     * batch (fetch rows) or the end of the set. RESUME_BUFFER keeps every
+     * remaining row (a second query needs the socket, and the caller can
+     * still read the set). RESUME_DISCARD reads the rest and keeps no row
+     * (the caller closed the set before its end). The driver never closes
+     * the socket in the middle of an answer for this: a client close under a
+     * running query restarts NPS 7.2 (#188). Each mode reads to the 'Z' once
+     * the set ends, so the results of later statements land in r.tail.
+     */
+    public synchronized void resume(Result r, int mode, int fetch, int keepFrom) throws IOException {
+        Pending p=open;
+        if(p==null || p.cur!=r) return;   // the set already ended
+        if(mode!=RESUME_BUFFER){
+            int k=Math.max(0, Math.min(keepFrom, r.rows.size()));
+            if(mode==RESUME_DISCARD) k=r.rows.size();
+            if(k==r.rows.size()) r.rows.clear(); else r.rows.subList(0,k).clear();
+            r.consumed+=k;
+        }
+        if(mode!=RESUME_NEXT) p.noPause=true;
+        p.discard = mode==RESUME_DISCARD;
+        if(fetch>0) p.fetch=fetch;
+        if(r.tail==null){ r.tail=new java.util.ArrayList<>(); p.steps=r.tail; }
+        open=null; p.paused=false;
+        readAnswer(p);
+    }
+
+    /**
+     * #816: a new query needs the socket while a streamed set is open. JDBC
+     * applications expect the open ResultSet to stay readable (for example
+     * a loop that runs an UPDATE for each row), so the driver reads the rest
+     * of the set into memory first. An error in that rest is kept on the set
+     * and thrown when the caller reads to it; this query goes on. Only a
+     * broken link reaches this caller.
+     */
+    private void bufferOpen() throws IOException {
+        Pending p=open;
+        if(p==null) return;
+        Result r=p.cur;
+        LOG.fine("a new query on the session while a streamed result set is open: the driver reads the rest of it into memory first");
+        try { resume(r, RESUME_BUFFER, 0, 0); }
+        catch(IOException e){
+            r.failure=e;
+            if(!isOpen()) throw e;
+        }
+    }
+
     /**
      * Run a text query and decode the response stream into a {@link Result}
      * (or null for statements that return no rows).
@@ -1552,6 +1700,7 @@ public final class WireConnection {
         // send with the read of another query. A cancel uses its own socket
         // and close() takes no lock, so neither waits for a running query.
         if(!isOpen()) throw new IOException("connection is closed");   // rule F: a broken link closed it
+        bufferOpen();   // #816: never send while a streamed answer is still on the socket
         if(remoteSourceRewrite && ANNOUNCED_CLIENT_TYPE==Wire.CLIENT_TYPE_ODBC) sql=RemoteSource.rewrite(sql);   // #107
         byte[] qb=sql.getBytes(StandardCharsets.UTF_8);
         byte[] msg=new byte[6+qb.length];
@@ -1560,14 +1709,6 @@ public final class WireConnection {
         setReading(true);   // #188: from the send until the 'Z'
         try { out.write(msg); out.flush(); }
         catch (IOException e) { setReading(false); closeQuietly(); throw e; }   // rule F: a part-sent query desyncs the session
-        Result res=null;
-        Result cur=null;           // #150: the row set of the statement that runs now
-        // #150 (security review): maxRows counts the rows stored for the WHOLE
-        // query, over all its row sets, so a script of many SELECTs cannot
-        // store maxRows rows per statement. JDBC defines the limit per
-        // ResultSet; for one statement the two rules are the same, and for a
-        // script this rule keeps the #161 memory bound.
-        int stored=0;
         lastUpdateCount=-1;
         lastSteps.clear();
         lastDroppedSteps=0;
@@ -1582,9 +1723,24 @@ public final class WireConnection {
         loadWatchdog=null;
         lastNotices.clear();
         dbos=null;                 // descriptor is per-statement
+        Pending p=new Pending();
+        p.steps=lastSteps; p.maxRows=maxRows; p.fetch=fetchSize;
+        return readAnswer(p);
+    }
+
+    /** Read the answer of the query in p up to its 'Z', or (#816) up to a
+     *  pause of a streamed set. resume() calls it again for the rest. */
+    private Result readAnswer(Pending p) throws IOException {
+        // #150 (security review): maxRows (p.maxRows) counts the rows stored for the WHOLE
+        // query, over all its row sets, so a script of many SELECTs cannot
+        // store maxRows rows per statement. JDBC defines the limit per
+        // ResultSet; for one statement the two rules are the same, and for a
+        // script this rule keeps the #161 memory bound.
         // Unload target file: opened when the server announces it ('u'),
         // written by the data blocks ('U'), closed on EXTAB_SOCK_DONE.
-        java.io.OutputStream unloadFile=null;
+        java.io.OutputStream unloadFile=p.unloadFile;
+        Result res=p.res, cur=p.cur;
+        int stored=p.stored;
         // Rule F: true once the answer is read up to its 'Z' (or an 'E' was
         // drained to 'Z'). An IOException before that leaves the read
         // position unknown, so the socket is closed and every later call
@@ -1597,6 +1753,13 @@ public final class WireConnection {
             switch(r){
             case 'Z': {               // ReadyForQuery: len (always 0) + empty body
                 readN(readI32());
+                // #740: the server sends nothing after its 'Z' until the next
+                // query. Bytes that wait here (for example a duplicate 'Z')
+                // mean the read position is unknown. Without this check each
+                // later query read the answer of the query before it, as a
+                // success. A comment-only query gets a lone 'Z' (#149), so the
+                // next answer cannot show a stray 'Z'; only this check can.
+                if(in.available()>0) throw malformed(in.available()+" unread bytes after the 'Z' (for example a duplicate 'Z'); the protocol position is unknown");
                 setReading(false);    // #188: in step; the drain deadline no longer applies
                 synced=true;
                 // #320 (choice): a load that the driver refused locally and that
@@ -1608,6 +1771,7 @@ public final class WireConnection {
                     throw new IOException(m); }
                 // #184: an abort with no ERROR after it must not read as success.
                 if(extAborted) throw new IOException("external table: the server aborted the load (parser abort) and sent no error text");
+                if(p.streamed!=null) p.streamed.more=false;   // #816
                 return res;
             }
             case 'I': {                // EmptyQueryResponse
@@ -1620,6 +1784,10 @@ public final class WireConnection {
             }
             case 'T': {                // row descriptor: col count, then per-col name/oid/len/mod/fmt
                 rbuf=readN(readI32()); rpos=0;
+                // #740: a statement ends with its 'C'. A second descriptor
+                // before that 'C' replaced the first row set, and its rows
+                // were lost with no error.
+                if(cur!=null) throw malformed("second 'T' row descriptor before the 'C' of the first result");
                 int n=gI16(); String[] nm=new String[n]; int[] oids=new int[n]; int[] mods=new int[n];
                 // #281: keep the type modifier: it holds the length of
                 // CHAR/VARCHAR and the precision and scale of NUMERIC.
@@ -1630,8 +1798,8 @@ public final class WireConnection {
             case 'D': {                // data row: null bitmap (MSB first), then length-prefixed values
                 rbuf=readN(readI32()); rpos=0;
                 if(cur==null) throw malformed("'D' data row before any row descriptor");   // #160: never an NPE
-                if(maxRows>0 && stored>=maxRows){ cur.droppedRows++; cur.cap=maxRows; break; }   // #161: read past, never store
-                if(lastSteps.size()>=MAX_STEPS) break;    // #150: a result past the cap is not stored
+                if(p.maxRows>0 && stored>=p.maxRows){ cur.droppedRows++; cur.cap=p.maxRows; break; }   // #161: read past, never store
+                if(p.steps.size()>=MAX_STEPS) break;    // #150: a result past the cap is not stored
                 int n=cur.cols(); int bmBytes=(n+7)/8;
                 // #81: bitmap and every inclLen are bounded by the body bytes
                 // before any allocation; otherwise close and fail.
@@ -1649,7 +1817,12 @@ public final class WireConnection {
                     byte[] v=new byte[vlen]; System.arraycopy(rbuf,rpos,v,0,vlen); rpos+=vlen;
                     row[i]= decodeText(cur.oids[i], v);
                 }
+                // #740: bytes after the last value are values the descriptor
+                // does not have. A silent drop gives a wrong row as a success.
+                if(rpos!=rbuf.length) throw malformed("'D' row has "+(rbuf.length-rpos)+" bytes after its "+n+" values");
+                if(p.discard && cur==p.streamed) break;   // #816: an early close keeps no row (the checks above still ran)
                 cur.rows.add(row); stored++;
+                if(pause(p,cur)){ p.res=res; p.stored=stored; p.unloadFile=unloadFile; return cur; }
                 break;
             }
             case 'C': {                // CommandComplete: tag like "INSERT 0 5" / "UPDATE 3" / "SELECT"
@@ -1658,8 +1831,14 @@ public final class WireConnection {
                 long count=parseCommandTag(tag);
                 // #150: the tag ends one statement. Keep its result in order;
                 // the next 'T' starts the row set of the next statement.
-                if(lastSteps.size()<MAX_STEPS)
-                    lastSteps.add(cur!=null ? new Step(cur,-1,tag) : new Step(null,Math.max(count,0),tag));
+                if(cur!=null && cur==p.streamed){
+                    // #816: the streamed set ends. Its Step went out at the
+                    // pause; read the rest of the answer whole (later results
+                    // go to the tail of the set).
+                    p.noPause=true; p.discard=false;
+                }
+                else if(p.steps.size()<MAX_STEPS)
+                    p.steps.add(cur!=null ? new Step(cur,-1,tag) : new Step(null,Math.max(count,0),tag));
                 else lastDroppedSteps++;   // read on to 'Z'; the Statement raises the loss
                 cur=null;
                 break;
@@ -1675,6 +1854,7 @@ public final class WireConnection {
                 drainToReady();
                 setReading(false);    // #188
                 synced=true;
+                if(p.streamed!=null) p.streamed.more=false;   // #816
                 // #292: after a failed local-file load the server answers
                 // 'E' "Transaction rolled back by client". That text alone
                 // does not say why, so the local reason comes first. The
@@ -1706,9 +1886,12 @@ public final class WireConnection {
             case 'Y': {
                 rbuf=readN(readI32()); rpos=0;
                 if(cur==null || dbos==null) throw malformed("'Y' tuple before its row descriptor");   // #160: never an NPE
-                if(maxRows>0 && stored>=maxRows){ cur.droppedRows++; cur.cap=maxRows; break; }   // #161: read past, never store
-                if(lastSteps.size()>=MAX_STEPS) break;    // #150: a result past the cap is not stored
-                cur.rows.add(decodeDbosTuple(cur.cols())); stored++;
+                if(p.maxRows>0 && stored>=p.maxRows){ cur.droppedRows++; cur.cap=p.maxRows; break; }   // #161: read past, never store
+                if(p.steps.size()>=MAX_STEPS) break;    // #150: a result past the cap is not stored
+                String[] tuple=decodeDbosTuple(cur.cols());
+                if(p.discard && cur==p.streamed) break;   // #816: an early close keeps no row
+                cur.rows.add(tuple); stored++;
+                if(pause(p,cur)){ p.res=res; p.stored=stored; p.unloadFile=unloadFile; return cur; }
                 break;
             }
             // ---- external-table data channel (REMOTESOURCE 'jdbc') --------
@@ -1745,6 +1928,7 @@ public final class WireConnection {
         }
         } catch (IOException e) {
             if(!synced) closeQuietly();
+            if(p.streamed!=null) p.streamed.more=false;   // #816: no more rows come
             // #292: the link broke after a failed load (or the load watchdog
             // closed it). Report the local reason with the I/O error, and
             // clear it, so that no later call can report it.
@@ -1762,17 +1946,40 @@ public final class WireConnection {
             throw e;
         } catch(OutOfMemoryError e){
             oomPending=!synced;   // #473: the answer is not read to its 'Z'; drainAfterOom reads the rest
+            if(p.streamed!=null) p.streamed.more=false;   // #816
             throw e;
         } finally {
-            setReading(false);
+            // #816: a paused answer is still on the socket; the session stays busy (#188).
+            if(!p.paused) setReading(false);
             // #292: stop the watchdog of a failed load. This waits for a
             // cancel send in progress to end (EOF of its socket), so a late
             // cancel cannot reach the next statement (#188 F2 addendum 3).
             LoadWatchdog g=loadWatchdog;
             if(g!=null){ loadWatchdog=null; g.finish(); }
             // Never leak the unload file handle on an error path.
-            if(unloadFile!=null){ try{ unloadFile.close(); }catch(IOException ignore){} }
+            if(unloadFile!=null && !p.paused){ try{ unloadFile.close(); }catch(IOException ignore){} }
         }
+    }
+
+    /**
+     * #816: pause after a full batch of the set that runs now. Only the first
+     * read of the answer can start a stream, and only one set per answer
+     * streams; any set after it is read whole. The Step of the set goes to
+     * the results now (the 'C' comes later), so the caller gets the
+     * ResultSet at once.
+     */
+    private boolean pause(Pending p, Result cur){
+        if(p.noPause || p.fetch<=0 || cur.rows.size()<p.fetch) return false;
+        if(p.streamed==null){
+            if(p.steps.size()>=MAX_STEPS) return false;
+            p.streamed=cur;
+            p.steps.add(new Step(cur,-1,"SELECT"));
+        } else if(p.streamed!=cur) return false;
+        cur.more=true;
+        p.cur=cur;
+        p.paused=true;
+        open=p;
+        return true;
     }
 
     private void closeQuietly(){

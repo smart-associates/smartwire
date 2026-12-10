@@ -32,7 +32,8 @@ Other keys: `User` (an alias of `Username`), `SslVerify` (none, ca or
 full), `SslRootCert`, `RequireForwardSecrecy`, `Kerberos`,
 `KerberosUsername`, `KerberosPassword`, `KerberosDomain`,
 `RemoteSourceRewrite`, `LocalDataDir`, `TcpKeepalive`, `TcpKeepaliveIdle`,
-`TcpKeepaliveInterval`, `TcpKeepaliveCount` and `Session.<name>`. Keys are not
+`TcpKeepaliveInterval`, `TcpKeepaliveCount`, `DrainTimeout` and
+`Session.<name>`. Keys are not
 case-sensitive. `Open()` refuses an unknown key and a bad value of
 `Port`, `SecurityLevel`, `SslVerify` or `RequireForwardSecrecy` before it
 connects (#227). The error names the key and the allowed values, so a
@@ -130,6 +131,7 @@ the other quote character, or double the quote: `Password='"abc"'`.
 - The cancel request dials the connected address of the session socket,
   not a new DNS lookup of the host name.
 - `Close()` or `Dispose()` while a statement runs on another thread
+  (not a statement that streams to an open data reader, see #816)
   cancels the statement, waits for the drain, and closes only then. It
   sends no ROLLBACK after that cancel: the server rolls back an open
   transaction when the session ends.
@@ -198,6 +200,62 @@ the other quote character, or double the quote: `Password='"abc"'`.
 - `ExecuteReader` of a statement with no result set (INSERT, EXPLAIN, SHOW)
   returns a reader with `FieldCount` 0. Before, it threw "statement
   returned no result set".
+
+## Streaming results (#816)
+
+`ExecuteReader` returns at the first result set. The reader reads the rows
+from the socket as `Read()` or `ReadAsync()` moves on, through a buffer of
+at most 1024 rows. Memory stays flat: 1M rows need no more memory than 10.
+
+- An error before the first result set throws from `ExecuteReader`. An
+  error after some rows throws from `Read`, with its `SqlState`.
+- Until the reader reaches the end of the last result set or is closed, the
+  connection is busy. Another command on it throws `SmartWireException`
+  "connection busy: a data reader is open on this connection". Nothing is
+  sent, and the reader goes on. This is also true when the whole answer is
+  already in the buffer. A reader that never reaches its end and is never
+  closed keeps the connection busy until `Connection.Close`.
+- `Close` or `Dispose` before the end reads the rest of the answer and drops
+  it. The driver sends no cancel, so an open transaction stays usable, and it
+  never closes the socket under a running answer (NPS 7.2 restarts then,
+  #188). `Close` throws a server error in the rest; `Dispose` writes it to
+  stderr as a WARNING. The transaction state has it in both cases. To stop
+  a long result early, call `cmd.Cancel()` first.
+- `DrainTimeout` (connection-string key, seconds, default 60) limits that
+  drain. The limit starts again at each message from the server, so a slow
+  but live answer does not fail. The limit counts whole messages: one very
+  wide row on a slow link must arrive within the limit. When the server
+  sends nothing for this time, the driver closes the connection. The reader's `Close`, and
+  `Connection.Close` with an open reader, then throw an error. The
+  server may still run the statement, and it rolls back an open transaction.
+- The `CancellationToken` of `ReadAsync` covers the wait for a row. It sends
+  the server cancel for this statement only. The driver then reads the
+  answer to its end, and the connection stays usable.
+- `CommandTimeout` counts only the time that the driver waits for the
+  server, as in SqlClient. While the reader's buffer is full and the caller
+  does not read, the timeout pauses: a slow caller is never timed out. When a
+  server stalls longer than the timeout, the driver cancels the statement,
+  drops the rest and reads the answer to its end. The next `Read` throws
+  "query timeout expired" with `SqlState` 57014. After a `Cancel()` or a
+  token cancel, the next `Read` throws "statement cancelled" with 57014.
+  After any cancel, the reader never ends as a success.
+- A reader that is never disposed keeps its producer thread (it wakes every
+  100 ms) and keeps the connection busy. `Connection.Close` sends no cancel
+  (an early end only drains): it drains the statement (with `DrainTimeout`), ends the thread and frees the connection. After
+  `Connection.Close`, the reader throws on `Read`, also when the rest of the
+  answer was already in its buffer.
+- `RecordsAffected` and the reader's `Notices` are complete after the last
+  row is read or the reader is closed.
+- `ExecuteScalar` and `ExecuteNonQuery` still read the whole answer.
+
+## SQLSTATE of a server error (#817)
+
+NPS sends no SQLSTATE, only the error text. `SmartWireException.SqlState`
+(the `DbException.SqlState` override) gives the code that the rows of
+`error-rules.json` give for the text: for example 42P01 for "relation does
+not exist" and 22012 for "Divide by 0". The message keeps the server text
+unchanged. A text that matches no row gives `null`. The file is a copy of
+the Python driver's `error-rules.json`; a test checks that the two are equal.
 
 ## Parameter values (#439)
 

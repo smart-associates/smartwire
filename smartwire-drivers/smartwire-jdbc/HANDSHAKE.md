@@ -44,7 +44,7 @@ DB name: `Conn_send_database` sends `[len][int16 HSV2_DB(2)][string dbname]`,
 read `'N'` ok / `'E'` fail. (Called in the startup DB step.)
 
 ## 3b. send_handshake_version4  (hsVersion 6/4) — TODO read+port
-Newer layout; devcp4d (NPS 11) likely negotiates CP_VERSION_6. Port from
+Newer layout; the NPS 11.2 lab appliance (NPS 11) likely negotiates CP_VERSION_6. Port from
 nzgo `Conn_send_handshake_version4` (conn.go). Same primitives.
 
 ## 4. Conn_authenticate
@@ -72,7 +72,7 @@ command number). Read control-byte stream:
 sends **dbos tuples** (`X` = column descriptors, `Y` = data) — decode per
 PROTOCOL.md §8; CHAR/VARCHAR via Latin9, NVARCHAR/etc UTF-8.
 
-## Increment-1 test (must pass on devnz AND devcp4d before removing the throw)
+## Increment-1 test (must pass on the NPS 7.2 lab appliance AND the NPS 11.2 lab appliance before removing the throw)
 ```
 DriverManager.getConnection("jdbc:smartwire://nzhost.smart.lab:5480/DEVELOPMENT?user=admin&password=password&securityLevel=0")
   → SELECT 1                              (int decode)

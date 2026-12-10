@@ -5,6 +5,7 @@ on a code path that picks one database for create and another for drop or
 report. No lab access.
 """
 import importlib.util
+import json
 import os
 import sys
 
@@ -58,14 +59,73 @@ def test_fallback_is_named_in_the_note(monkeypatch):
             pass
 
     monkeypatch.setattr(C, "connect", lambda system, database: Conn())
-    system = {"name": "s", "database": "SWTEST", "test_database": "SMARTWIRE_DEV"}
+    system = {"name": "s", "database": "LABDB", "test_database": "SMARTWIRE_DEV"}
     db, note = C.resolve_database(system, {})
-    assert db == "SWTEST"
-    assert "SMARTWIRE_DEV missing" in note and "using SWTEST" in note
+    assert db == "LABDB"
+    assert "SMARTWIRE_DEV missing" in note and "using LABDB" in note
 
 
 def test_report_names_the_database_it_used():
     corpus = {"cases": []}
-    rep = compare.compare(corpus, [{"driver": "d", "system": "s", "database": "SWTEST", "cases": {}}])
-    assert rep[0]["database"] == "SWTEST"
-    assert "SWTEST" in compare.render(rep, 0)
+    rep = compare.compare(corpus, [{"driver": "d", "system": "s", "database": "LABDB", "cases": {}}])
+    assert rep[0]["database"] == "LABDB"
+    assert "LABDB" in compare.render(rep, 0)
+
+
+def test_existing_database_without_tables_is_used(monkeypatch):
+    """SMARTWIRE_DEV exists but holds no SWDIFF tables: setup loads it there (#693)."""
+
+    class Cur(FakeCursor):
+        def fetchone(self):
+            return (1,)  # the database exists in _V_DATABASE
+
+    class Conn:
+        def cursor(self):
+            return Cur()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(C, "connect", lambda system, database: Conn())
+    system = {"name": "s", "database": "LABDB", "test_database": "SMARTWIRE_DEV"}
+    db, note = C.resolve_database(system, {})
+    assert db == "SMARTWIRE_DEV"
+    assert note is None
+
+
+def test_existing_database_the_login_cannot_open_falls_back_and_says_why(monkeypatch):
+    """A database that exists but cannot be opened must not stop the run (#693)."""
+
+    class Cur(FakeCursor):
+        def fetchone(self):
+            return (1,)
+
+    class Conn:
+        def cursor(self):
+            return Cur()
+
+        def close(self):
+            pass
+
+    def fake_connect(system, database):
+        if database == "SMARTWIRE_DEV":
+            raise RuntimeError("permission denied for database SMARTWIRE_DEV")
+        return Conn()
+
+    monkeypatch.setattr(C, "connect", fake_connect)
+    system = {"name": "s", "database": "LABDB", "test_database": "SMARTWIRE_DEV"}
+    db, note = C.resolve_database(system, {})
+    assert db == "LABDB"
+    assert "SMARTWIRE_DEV" in note and "permission denied" in note and "using LABDB" in note
+
+
+def test_load_creates_the_prefixed_tables_in_the_chosen_database():
+    """setup's load DDL names the run's tables, so it does not touch other runs (#693)."""
+    corpus = json.load(open(os.path.join(HERE, "corpus.json"), encoding="utf-8"))
+    cur = FakeCursor()
+    setup_mod.load_tables(cur, C.apply_prefix(corpus, "SWDIFF_PFX123_"))
+    drops = [q for q in cur.sql if q.startswith("DROP TABLE")]
+    creates = [q for q in cur.sql if q.startswith("CREATE TABLE")]
+    assert drops and len(drops) == len(corpus["tables"])
+    assert all("SWDIFF_PFX123_" in q for q in drops + creates)
+    assert len(creates) == len(corpus["tables"])

@@ -82,6 +82,12 @@ final class FakeWire {
     FakeWire I() throws IOException { return msg('I', new byte[]{0}); }
     FakeWire Z() throws IOException { return msg('Z', new byte[0]); }
 
+    /** #740: ends the bytes of one answer. With ends set, available() reports
+     *  the unread bytes before the next end, as a real socket does when the
+     *  server sent more than one answer. With no ends, available() is 0. */
+    private final List<Integer> ends = new ArrayList<>();
+    FakeWire end() { ends.add(server.size()); return this; }
+
     /** A complete one-row, one-column SELECT answer. */
     FakeWire select(String col, String v) throws IOException { return P().T(col).D(v).C("SELECT"); }
 
@@ -166,6 +172,11 @@ final class FakeWire {
                     try { gateOpen.await(); } catch (InterruptedException e) { throw new IOException(e); }
                 }
                 return pos < all.length ? all[pos++] & 0xFF : -1;
+            }
+            @Override public int available() {
+                if (pos == 0) return 0;
+                for (int e : ends) { if (e == pos) return 0; if (e > pos) return e - pos; }
+                return 0;
             }
             @Override public int read(byte[] b, int o, int l) throws IOException {
                 if (l == 0) return 0;

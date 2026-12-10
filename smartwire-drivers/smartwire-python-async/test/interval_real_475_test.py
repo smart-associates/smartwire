@@ -48,7 +48,7 @@ CASES = [
     ((100 * DAY, 0), "100 days"),
 ]
 
-REALS = [(1.1, "1.1"), (123456.789, "123457"), (0.1, "0.1"), (1e30, "1e+30"),
+REALS = [(1.1, "1.1"), (123456.789, "123456.79"), (0.1, "0.1"), (1e30, "1e+30"),
          (3.4e38, "3.4e+38"), (1e-30, "1e-30"), (-2.5, "-2.5")]
 
 
@@ -61,7 +61,7 @@ def main():
         got = dbos(sa._T_FLOAT, raw)
         assert got == want, (v, got, want)
         typed = dbos(sa._T_FLOAT, raw, text=False)
-        assert typed == float(want), (v, typed)
+        assert typed == struct.unpack('<f', raw)[0], (v, typed)
     print("all ok")
 
 

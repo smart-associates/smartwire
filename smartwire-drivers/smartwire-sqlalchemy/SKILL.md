@@ -11,15 +11,15 @@ Alembic through a `smartwire://` engine. **Always install the internal
 build, never stock IBM/nzalchemy** — stock 11.1.1 does not work on
 SQLAlchemy 2.0.
 
-## Canonical version: `11.1.1+smart.21`
+## Canonical version: `11.1.1+smart.22`
 Pairs with the smart smartwire-python driver (`smartwire-python 1.17.6+smart.x`) — install both.
 smartwire-sqlalchemy is the SQLAlchemy dialect layer; smartwire-python is the driver underneath
 that carries the charset + external-table + parameter fixes. See
 `smartwire-python`.
 
 ## Where to get it
-- **This skill ships both wheels**: `wheels/smartwire_sqlalchemy-11.1.1+smart.21-py3-none-any.whl`
-  and `wheels/smartwire_python-1.17.6+smart.24-py3-none-any.whl`.
+- **This skill ships both wheels**: `wheels/smartwire_sqlalchemy-11.1.1+smart.22-py3-none-any.whl`
+  and the smartwire-python wheel `wheels/smartwire_python-*.whl`.
 - Fork source: the out-of-tree fork repo `smartwire-sqlalchemy-smart`, branch
   `smart/sqlalchemy2-compat`; its `README-SMART.md` has the full detail.
 - NOT vendored into SMF — SMF uses smartwire-python directly, not SQLAlchemy. This is
@@ -27,8 +27,8 @@ that carries the charset + external-table + parameter fixes. See
 
 ## Install
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.24-py3-none-any.whl
-pip install wheels/smartwire_sqlalchemy-11.1.1+smart.21-py3-none-any.whl
+pip install wheels/smartwire_python-*.whl
+pip install wheels/smartwire_sqlalchemy-11.1.1+smart.22-py3-none-any.whl
 ```
 ```python
 from sqlalchemy import create_engine
@@ -90,8 +90,8 @@ the smartwire-python skill).
 - Rebase on new IBM releases; bump `11.1.x+smart.N` in
   `smartwire_sqlalchemy/__init__.py`; rebuild the wheel; refresh this skill's wheels.
 - Re-run the E2E matrix after any change: reflection + DML + multilingual
-  round-trip on an NPS 7.2 box AND an NPS 11 box (lab: devnz <appliance-ip>,
-  devcp4d <appliance-ip>; admin/password).
+  round-trip on an NPS 7.2 box AND an NPS 11 box (lab: the NPS 7.2 lab appliance,
+  the NPS 11.2 lab appliance; the lab admin login (local config only)).
 
 ## External-facing write-up
 Commercial blog post: `blog.html` (Smart Associates web theme, publication-

@@ -1,7 +1,7 @@
 //! (#158) Live E2E: empty SQL, transactions after an error, notices and
 //! multi-statement SQL. Run:
 //!   SMARTWIRE_TEST_HOSTS="hostA,hostB" SMARTWIRE_TEST_USER=u SMARTWIRE_TEST_PASSWORD=p \
-//!   SMARTWIRE_TEST_DB=SWTEST cargo run --example tx_notices_158_e2e
+//!   SMARTWIRE_TEST_DB=<test-db> cargo run --example tx_notices_158_e2e
 //! It creates SWR_158_T and drops it at the end.
 use smartwire_rs::{ConnectOpts, Connection, Error, Result};
 
@@ -10,8 +10,8 @@ const T: &str = "SWR_158_T";
 fn main() {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let (hosts, user, pwd) = (env("SMARTWIRE_TEST_HOSTS"), env("SMARTWIRE_TEST_USER"), env("SMARTWIRE_TEST_PASSWORD"));
-    let db = Some(env("SMARTWIRE_TEST_DB")).filter(|d| !d.is_empty()).unwrap_or_else(|| "SWTEST".into());
-    if hosts.is_empty() || user.is_empty() {
+    let db = Some(env("SMARTWIRE_TEST_DB")).filter(|d| !d.is_empty()).unwrap_or_default();
+    if hosts.is_empty() || user.is_empty() || db.is_empty() {
         println!("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD (and SMARTWIRE_TEST_DB)");
         std::process::exit(2);
     }
@@ -19,14 +19,14 @@ fn main() {
     for host in hosts.split(',') {
         let opts = ConnectOpts::new(host, &db, &user, &pwd);
         let mut ck = Checks { host: host.into(), pass: 0, fail: 0 };
-        if let Err(e) = run(&opts, &mut ck) { ck.bad("run", &e.0); }
+        if let Err(e) = run(&opts, &mut ck) { ck.bad("run", &e.message()); }
         // cleanup, always
         if let Ok(mut c) = Connection::connect(&opts) {
             let _ = c.execute(&format!("DROP TABLE {T} IF EXISTS"));
             match c.query(&format!("SELECT objname FROM _v_object_data WHERE objname LIKE 'SWR_%'")) {
                 Ok(Some(r)) if r.rows.is_empty() => ck.ok("cleanup: no SWR_ objects remain"),
                 Ok(r) => ck.bad("cleanup", &format!("objects remain: {r:?}")),
-                Err(e) => ck.bad("cleanup", &e.0),
+                Err(e) => ck.bad("cleanup", &e.message()),
             }
         }
         println!("[{host}] passed {} failed {}", ck.pass, ck.fail);
@@ -51,8 +51,8 @@ impl Checks {
 }
 
 fn one(c: &mut Connection, sql: &str) -> Result<String> {
-    let rows = c.query(sql)?.ok_or_else(|| Error(format!("{sql}: no rows")))?;
-    rows.rows.first().and_then(|r| r[0].clone()).ok_or_else(|| Error(format!("{sql}: empty result")))
+    let rows = c.query(sql)?.ok_or_else(|| Error::new(format!("{sql}: no rows")))?;
+    rows.rows.first().and_then(|r| r[0].clone()).ok_or_else(|| Error::new(format!("{sql}: empty result")))
 }
 
 fn count(other: &mut Connection) -> Result<String> { one(other, &format!("SELECT COUNT(*) FROM {T}")) }
@@ -66,10 +66,10 @@ fn run(opts: &ConnectOpts, ck: &mut Checks) -> Result<()> {
     // ---- A: empty, blank and comment-only SQL ----
     for sql in ["", "   "] {
         let r = c.query(sql);
-        ck.check(&format!("A {sql:?} refused"), r.as_ref().is_err_and(|e| e.0.contains("empty")), || format!("{r:?}"));
+        ck.check(&format!("A {sql:?} refused"), r.as_ref().is_err_and(|e| e.message().contains("empty")), || format!("{r:?}"));
     }
     let r = c.query("\0");
-    ck.check("A NUL SQL refused", r.as_ref().is_err_and(|e| e.0.contains("NUL")), || format!("{r:?}"));
+    ck.check("A NUL SQL refused", r.as_ref().is_err_and(|e| e.message().contains("NUL")), || format!("{r:?}"));
     for sql in ["-- c", "/* c */"] {
         let r = c.query(sql);
         ck.check(&format!("A {sql:?} gives no result"), matches!(r, Ok(None)), || format!("{r:?}"));
@@ -158,7 +158,7 @@ fn run(opts: &ConnectOpts, ck: &mut Checks) -> Result<()> {
         && v[0].rows.as_ref().unwrap().rows[0][0].as_deref() == Some("1")
         && v[1].rows.as_ref().unwrap().rows[0][0].as_deref() == Some("2")), || format!("{r:?}"));
     let r = c.query("SELECT 1; SELECT 2");
-    ck.check("D query refuses two sets", r.as_ref().is_err_and(|e| e.0.contains("query_all")), || format!("{r:?}"));
+    ck.check("D query refuses two sets", r.as_ref().is_err_and(|e| e.message().contains("query_all")), || format!("{r:?}"));
     let r = c.query_all(&format!("INSERT INTO {T} VALUES (5); SELECT i FROM {T} ORDER BY i; SELECT COUNT(*) FROM {T}"));
     ck.check("D DML + two real-table scans", matches!(&r, Ok(v) if v.len() == 3 && v[0].update_count == 1
         && v[1].rows.as_ref().unwrap().rows.len() == 5
@@ -186,7 +186,7 @@ fn run(opts: &ConnectOpts, ck: &mut Checks) -> Result<()> {
     let part = c.take_partial_results();
     let n = count(&mut other);
     ck.check("R2 query() of two sets: error says executed, results kept, INSERT committed",
-             r.as_ref().is_err_and(|e| e.0.contains("executed")) && part.len() == 3
+             r.as_ref().is_err_and(|e| e.message().contains("executed")) && part.len() == 3
                  && part[0].update_count == 1 && matches!(&n, Ok(v) if v == "7"),
              || format!("{r:?} {} {n:?}", part.len()));
 
@@ -217,7 +217,7 @@ fn run(opts: &ConnectOpts, ck: &mut Checks) -> Result<()> {
 
     // gap: a refused external-table path inside a tx keeps the tx healthy
     let dir = std::env::temp_dir().join(format!("swr_158_dir_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| Error(e.to_string()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| Error::new(e.to_string()))?;
     let mut o2 = opts.clone();
     o2.local_data_dir = Some(dir.to_string_lossy().into_owned());
     let mut d = Connection::connect(&o2)?;
@@ -230,7 +230,7 @@ fn run(opts: &ConnectOpts, ck: &mut Checks) -> Result<()> {
     let rc = d.commit();
     let n = count(&mut other)?;
     ck.check("gap: refused unload in a tx, the tx stays healthy and commits",
-             r.as_ref().is_err_and(|e| e.0.contains("refused")) && healthy && rc.is_ok()
+             r.as_ref().is_err_and(|e| e.message().contains("refused")) && healthy && rc.is_ok()
                  && n.parse::<i64>().ok() == before.parse::<i64>().ok().map(|b| b + 1),
              || format!("{r:?} healthy={healthy} {rc:?} {before}->{n}"));
     let _ = std::fs::remove_dir_all(&dir);

@@ -2,7 +2,7 @@
 name: smartwire-jdbc
 description: Smart Associates open-source pure-Java JDBC driver for IBM® Netezza® (NPS) — no ODBC, no manual nzjdbc.jar. Use when building/continuing the JDBC driver or connecting a JVM tool (DBeaver, Trino, Spark, Spring Boot) to Netezza. Driver #1 of the native-drivers program; implements the wire protocol in ../smartwire-drivers-program/PROTOCOL.md, announcing as ODBC (the universal client type).
 ---
-# SmartWire JDBC Driver (Smart Associates) — `biz.smartassociates:smartwire-jdbc`
+# SmartWire JDBC Driver (Smart Associates) — `biz.smart-associates:smartwire-jdbc`
 
 Driver #1 of the native-drivers program. Pure-Java Type 4 JDBC driver, no
 JNI, no OS-level ODBC: drop the jar on the classpath and
@@ -23,7 +23,7 @@ because today they force a manual `nzjdbc.jar` download from IBM.
   copied from either. ("Ported
   byte-for-byte" previously appeared here and was misread as code reuse.)
 - **URL:** `jdbc:smartwire://host[:port]/database[?user=&password=&securityLevel=0]`.
-- **Group/artifact:** `biz.smartassociates:smartwire-jdbc` (Maven Central target).
+- **Group/artifact:** `biz.smart-associates:smartwire-jdbc` (Maven Central target).
 
 ## Build increments (honest status)
 - **Increment 0 — DONE & tested (this commit):**
@@ -38,7 +38,7 @@ because today they force a manual `nzjdbc.jar` download from IBM.
 - **Increment 1a — DONE & tested live:** `proto/NpsConnection` — socket +
   version negotiation + secure-session + HSV2 handshake (announce JDBC
   type 3) + auth (MD5 on NPS 7.2 / SHA256 on NPS 11.2) → ReadyForQuery.
-  Verified live on devnz (CP_VERSION 3, MD5) AND devcp4d (CP_VERSION 5,
+  Verified live on the NPS 7.2 lab appliance (CP_VERSION 3, MD5) AND the NPS 11.2 lab appliance (CP_VERSION 5,
   SHA256) via `src/test/java/LiveConnectTest.java`. Exact bytes in
   `HANDSHAKE.md`.
 - **Increment 1b — DONE & tested live:** query channel. Row-channel messages
@@ -115,8 +115,8 @@ suffices for now — zero runtime deps.)
 ## Acceptance bar (from the program)
 Connect + query + params on NPS 7.2 AND NPS 11; multilingual round-trip
 (incl. LATIN9 CHAR/VARCHAR); external tables both gens; injection-safe
-params; container-safe connect. Lab: devnz <appliance-1>, devcp4d
-nzhost2.smart.lab; admin/password.
+params; container-safe connect. Lab: the NPS 7.2 lab appliance <appliance-1>, the NPS 11.2 lab appliance
+nzhost2.smart.lab; the lab admin login (local config only).
 
 ---
 

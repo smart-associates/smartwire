@@ -171,6 +171,10 @@ public sealed class SmartWireConnection : DbConnection
                 "TcpKeepaliveInterval must be a whole number of seconds from 1 to 32767");
             Wire.TcpKeepAliveCount = ParseIntKey(p, "tcpkeepalivecount", "TcpKeepaliveCount", 4, 1, 127,
                 "TcpKeepaliveCount must be a whole number from 1 to 127");
+            // #816: the no-data limit (seconds) of the drain after an early
+            // end of a data reader. Default 60; it starts again at each message.
+            Wire.DrainTimeout = TimeSpan.FromSeconds(ParseIntKey(p, "draintimeout", "DrainTimeout", 60, 1, 2_000_000,
+                "DrainTimeout must be a whole number of seconds from 1 to 2000000"));
             string host = p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required");
             // #227: check the numbers before any I/O. SecurityLevel=9 was sent
             // to the server as is, and the driver then blamed the answer
@@ -225,6 +229,9 @@ public sealed class SmartWireConnection : DbConnection
         }
     }
 
+    /// <summary>#816: the no-data limit, in seconds, of the drain after an
+    /// early end of a data reader (connection-string key DrainTimeout).</summary>
+    public int DrainTimeoutSeconds => (int)Wire.DrainTimeout.TotalSeconds;
     /// <summary>The session query_timeout in seconds (0 = no limit): the
     /// default <see cref="SmartWireCommand.CommandTimeout"/> of every command
     /// on this connection (#102).</summary>
@@ -261,19 +268,38 @@ public sealed class SmartWireConnection : DbConnection
         }
     }
 
-    public override void Close()
+    /// <summary>#816: Close throws when it drained an open data reader and
+    /// the DrainTimeout passed (the connection is closed then). Dispose
+    /// writes that error to stderr as a WARNING and never throws.</summary>
+    public override void Close() => CloseCore(true);
+
+    private void CloseCore(bool throwError)
     {
         // F2 addendum 4: a statement on another thread is cancelled and
         // drained first; the socket is never closed under it at once.
         Wire.CloseAfterDrain();
+        // #816: an open reader of the closed session holds nothing any more.
+        // PR #821 review: the reader refuses use, so its buffered rows never
+        // read as a complete result.
+        if (Wire.OpenReader is { } open) open.ConnectionClosed = true;
+        Wire.OpenReader = null;
         _state = ConnectionState.Closed;
         // The server rolls back an open transaction when the session ends.
         WireClosed();
+        // PR #839 review: a DrainTimeout expiry must not read as a clean close.
+        if (Wire.CloseDrainError is { } e)
+        {
+            Wire.CloseDrainError = null;
+            if (throwError) throw e;
+            string w = "smartwire: WARNING - " + e.Message;
+            Console.Error.WriteLine(w);
+            SessionSettings.Debug?.Invoke(w);
+        }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) Close();
+        if (disposing) CloseCore(false);
         base.Dispose(disposing);
     }
 
@@ -292,7 +318,7 @@ public sealed class SmartWireConnection : DbConnection
         "SecurityLevel", "SslVerify", "SslRootCert", "RequireForwardSecrecy",
         "Kerberos", "KerberosUsername", "KerberosPassword", "KerberosDomain",
         "RemoteSourceRewrite", "LocalDataDir",
-        "TcpKeepalive", "TcpKeepaliveIdle", "TcpKeepaliveInterval", "TcpKeepaliveCount",
+        "TcpKeepalive", "TcpKeepaliveIdle", "TcpKeepaliveInterval", "TcpKeepaliveCount", "DrainTimeout",
     };
 
     private static readonly HashSet<string> KnownKeySet =
@@ -510,7 +536,8 @@ public sealed class SmartWireConnection : DbConnection
     internal T Tracked<T>(string sql, Func<string, T> send)
     {
         // #155 rule F: one statement at a time, refused before any state change.
-        if (!Monitor.TryEnter(Wire.IoLock)) throw new SmartWireException(WireProtocol.BusyError);
+        Wire.CheckNoReader(); // #816
+        if (!Monitor.TryEnter(Wire.IoLock)) throw Wire.Busy();
         try
         {
             _notices = Array.Empty<string>();
@@ -901,7 +928,7 @@ public sealed class SmartWireConnection : DbConnection
         {
             Tracked("COMMIT", TxSend);
         }
-        catch (SmartWireException e) when (e.Message == WireProtocol.BusyError || e.SqlState == "08007"
+        catch (SmartWireException e) when (WireProtocol.IsBusy(e) || e.SqlState == "08007"
                                            || (e.SqlState == "40000" && !_inTx))
         {
             // busy: refused before the send. 08007: see Tracked (#248).

@@ -8,8 +8,8 @@
        Clean-room implementation of the NPS wire protocol — see
        ../smartwire-drivers-program/PROTOCOL.md. No JNI, no OS-level
        ODBC: drop the jar on the classpath and connect. Intended for
-       Maven Central under the biz.smartassociates group. -->
-  <groupId>biz.smartassociates</groupId>
+       Maven Central under the biz.smart-associates group. -->
+  <groupId>biz.smart-associates</groupId>
   <artifactId>smartwire-jdbc</artifactId>
   <version>0.2.8</version>
   <packaging>jar</packaging>
@@ -261,6 +261,11 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.CancelDrain188Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- #816: 1,000,000 streamed rows must fit in a 64 MB heap -->
+                <java classname="biz.smartassociates.smartwire.jdbc.Stream816Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true">
+                    <jvmarg value="-Xmx64m"/>
+                </java>
                 <java classname="biz.smartassociates.smartwire.jdbc.Review208Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.proto.ForwardSecrecy134Test"
@@ -355,8 +360,8 @@
        Release step (online, with the signing key in the gpg agent):
          mvn -Prelease clean verify
        Add -Dgpg.keyname=<key id> to choose a key. Without -Prelease the build
-       is unchanged. Upload to Central (the publishing plugin or the portal) is
-       a separate owner step. -->
+       is unchanged. Upload to Central: mvn -Prelease deploy (see
+       docs/jdbc-maven-central.md). -->
   <profiles>
     <profile>
       <id>release</id>
@@ -404,6 +409,21 @@
                 <goals><goal>sign</goal></goals>
               </execution>
             </executions>
+          </plugin>
+          <!-- Uploads the signed bundle to the Central Portal. The Portal user
+               token lives in ~/.m2/settings.xml under <server><id>central</id>
+               (in CI the jdbc-release workflow writes it from secrets). It is
+               never in this file. autoPublish=false: the owner checks the
+               deployment in the Portal and presses Publish. -->
+          <plugin>
+            <groupId>org.sonatype.central</groupId>
+            <artifactId>central-publishing-maven-plugin</artifactId>
+            <version>0.12.0</version>
+            <extensions>true</extensions>
+            <configuration>
+              <publishingServerId>central</publishingServerId>
+              <autoPublish>false</autoPublish>
+            </configuration>
           </plugin>
         </plugins>
       </build>
