@@ -94,6 +94,12 @@ pub fn exists_refusal(path: &str) -> OpenFail {
          connection option unload_overwrite = true (GH #656)"))
 }
 
+/// (#656) True when `f` is the refusal from `exists_refusal`.
+pub fn is_exists_refusal(f: &OpenFail) -> bool {
+    matches!(f, OpenFail::Violation(m) if m.contains(EXISTS_MARK))
+}
+const EXISTS_MARK: &str = "exists already; the driver does";
+
 /// (#656) True when `path` names a FIFO (not followed through a link).
 pub fn is_fifo(path: &str) -> bool {
     #[cfg(unix)]
@@ -115,6 +121,9 @@ pub fn open_checked_mode(path: &str, load: bool, root: &str, exclusive: bool) ->
     // 1. a link at the final component
     if let Ok(m) = std::fs::symlink_metadata(p) {
         if m.file_type().is_symlink() {
+            // (#656) For an exclusive open a link is a name that exists: the
+            // log path then moves on to a fresh name.
+            if exclusive && !load { return Err(exists_refusal(path)); }
             return Err(violation(format!(
                 "external-table path refused: {path:?} is a symbolic link (GH #51); \
                  local_data_dir does not allow links to be followed")));

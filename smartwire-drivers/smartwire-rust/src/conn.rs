@@ -938,6 +938,23 @@ impl Connection {
         Some(resolved.to_string_lossy().into_owned())
     }
 
+    /// (#656, owner decision) Open a load log, bad or stats file: exclusive,
+    /// no symlink follow. When the name exists, try name.2, name.3 and so on,
+    /// so an old log is never appended to, replaced or lost. Returns the file
+    /// and the name used.
+    fn open_log_unique(&self, path: &str) -> std::result::Result<(std::fs::File, String), OpenFail> {
+        const MAX_SUFFIX: u32 = 1000;
+        for n in 1..=MAX_SUFFIX {
+            let name = if n == 1 { path.to_string() } else { format!("{path}.{n}") };
+            match self.open_ext_file(&name, false, true) {
+                Err(e) if extopen::is_exists_refusal(&e) => continue,
+                r => return r.map(|f| (f, name)),
+            }
+        }
+        Err(OpenFail::Violation(format!(
+            "{path:?} and the names {path:?}.2 to .{MAX_SUFFIX} exist already (#656)")))
+    }
+
     /// (#51) Open a path that `checked_ext_path` allowed. With
     /// `local_data_dir` unset this is the plain open, unchanged. With it set,
     /// the final component is opened without following a link and the opened
@@ -2605,8 +2622,16 @@ impl Connection {
         let prev_refused = self.ext_refused.clone();
         let mut skipped: Option<String> = None;
         let opened = match self.checked_ext_path(&path) {
-            Some(log_to) => match self.open_ext_file(&log_to, false, !self.unload_overwrite) {
-                Ok(f) => Some(f),
+            Some(log_to) => match self.open_log_unique(&log_to) {
+                Ok((f, used)) => {
+                    if used != log_to {
+                        let msg = format!("the server's log file {log_to:?} exists already; the driver \
+                                           wrote the new log to {used:?} (#656)");
+                        eprintln!("WARNING: smartwire: {msg}");
+                        self.push_notice(format!("WARNING: {msg}"));
+                    }
+                    Some(f)
+                }
                 Err(OpenFail::Violation(why)) => { skipped = Some(why); None }
                 Err(OpenFail::Io(e)) => { skipped = Some(format!("{log_to}: {e}")); None }
             },
@@ -3506,8 +3531,10 @@ mod tests {
         r.expect("a log problem must not fail the load");
         assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
         assert_eq!(left, 4, "the stream is drained to the terminator");
-        assert!(c.notices.iter().any(|n| n.starts_with("WARNING:") && n.contains("was not written")),
+        // #656: the link is not followed; the log goes to a fresh name.
+        assert!(c.notices.iter().any(|n| n.starts_with("WARNING:") && n.contains("job.nzlog.2")),
                 "{:?}", c.notices);
+        assert_eq!(std::fs::read(t.root.join("job.nzlog.2")).unwrap(), b"INJECTED");
         assert_eq!(t.outside_text(), "secret", "the outside file must not be written");
     }
 
@@ -3701,27 +3728,22 @@ mod tests {
         assert!(!ConnectOpts::default().unload_overwrite, "the default must refuse");
     }
 
-    /// The server names the log file too: an existing log file is kept; the
-    /// log is skipped with a WARNING, and the load does not fail.
+    /// (#656, owner decision) An existing log file is kept; the new log goes
+    /// to job.nzlog.2, then job.nzlog.3, and the notice names it. Even with
+    /// unload_overwrite set.
     #[test]
-    fn log_file_refuses_existing_file_656() {
+    fn log_file_unique_name_656() {
         let t = Tree::new("656l");
         let log = t.root.join("job.nzlog");
         std::fs::write(&log, b"KEEP-ME\n").unwrap();
-        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut c = t.conn(client);
-        c.unload_overwrite = false;
-        let mut d = b"/tmp".to_vec(); d.push(0);
-        server.write_all(&(d.len() as i32).to_be_bytes()).unwrap();
-        server.write_all(&d).unwrap();
-        server.write_all(b"job\0").unwrap();
-        server.write_all(&1i32.to_be_bytes()).unwrap();
-        server.write_all(&4i32.to_be_bytes()).unwrap();
-        server.write_all(b"LOG!").unwrap();
-        server.write_all(&0i32.to_be_bytes()).unwrap();
-        c.ext_receive_log_file().expect("a log problem must not fail the load");
-        assert!(c.ext_refused.is_none(), "{:?}", c.ext_refused);
-        assert!(c.notices.iter().any(|n| n.contains("unload_overwrite")), "{:?}", c.notices);
+        for (k, body) in [b"LOG2", b"LOG3"].iter().enumerate() {
+            let (r, c, left) = log_frame(&t, "/tmp", "job", *body);
+            r.expect("a log must not fail the load");
+            assert_eq!(left, 4, "the stream is drained to the terminator");
+            let want = format!("{}.{}", log.to_string_lossy(), k + 2);
+            assert!(c.notices.iter().any(|n| n.contains(&want)), "{:?}", c.notices);
+            assert_eq!(std::fs::read(&want).unwrap(), body.to_vec());
+        }
         assert_eq!(std::fs::read(&log).unwrap(), b"KEEP-ME\n");
     }
 
