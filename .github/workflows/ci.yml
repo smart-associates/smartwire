@@ -395,6 +395,9 @@ jobs:
         working-directory: smartwire-drivers/smartwire-go/driver-src
         run: |
           for os in linux darwin windows; do GOOS=$os GOARCH=amd64 go build ./...; done
+          # #874: vet the test files for Windows too. A test helper behind a
+          # Unix-only build tag broke the Windows test build, and go build skips tests.
+          GOOS=windows go vet ./...
       - name: e2e harnesses compile
         working-directory: smartwire-drivers/smartwire-go/test
         run: |
