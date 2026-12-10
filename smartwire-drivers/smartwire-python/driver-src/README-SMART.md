@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.63`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.65`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.63-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.65-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.65 (December 2026) — executemany of a large INSERT batch is a bulk load (#842)
+
+- #842: executemany() sent one statement per set and waited for each answer: 1000 rows took 12 s on NPS 11.2. Now, under autocommit, a plain `INSERT INTO t VALUES (?, ...)` batch of at least `executemany_bulk_rows` sets (default 20) loads through an external table from a temporary client file, in the #835 batch transaction: 1000 rows in 0.7 s, 10000 rows in 0.6 s (NPS 11.2); 100 rows in 0.6 s instead of 4.8 s (NPS 7.2). A bad row rolls back all sets, and the `DataError` names each failed set from the load log. A value the text form cannot carry exactly keeps the per-set path. `connect(executemany_bulk_rows=0)` turns the bulk path off.
 
 ## smart.63 (December 2026) — an unload does not replace a file that exists (#656)
 

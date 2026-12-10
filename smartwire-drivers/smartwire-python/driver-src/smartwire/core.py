@@ -1634,9 +1634,23 @@ class Cursor():
         self.clear()
         rowcounts = []
         sets = iter(param_sets)
-        first = list(islice(sets, 2))
-        sets = chain(first, sets)
         c = self._c
+        # #842: the bulk threshold (0 = off); read ahead that many sets.
+        bulk_min = getattr(c, "executemany_bulk_rows", 0) or 0
+        first = []
+        try:
+            for item in islice(sets, max(2, bulk_min)):
+                first.append(item)
+        except Exception as exc:
+            # The read-ahead must not move an error of the caller's
+            # iterator before the sets that came first (#835): raise it
+            # where the per-set path reaches it.
+            def _raise_later(err=exc):
+                raise err
+                yield
+            sets = _raise_later()
+            bulk_min = 0
+        sets = chain(first, sets)
         # #835: under autocommit NPS commits after every statement, and a
         # commit per row made 1000 rows take 143 s on NPS 7.2. For a DML
         # batch of two or more sets the driver opens ONE transaction and
@@ -1651,11 +1665,29 @@ class Cursor():
                     # the batch transaction in the middle: old path.
                     and _tx_end_statements(operation) == (0, 0))
         self._batch_fail = None
+        # #842: a large plain INSERT batch goes through the bulk path. It
+        # runs only inside the #835 batch transaction, so a bad row rolls
+        # back every set (all-or-nothing).
+        bulk = None
+        if (batch_tx and bulk_min > 0 and len(first) >= bulk_min
+                and isinstance(operation, str)
+                and getattr(smartwire, "paramstyle", "qmark") in
+                ("qmark", "format")):
+            m = _BULK_INSERT_RES[smartwire.paramstyle].match(operation)
+            if m is not None:
+                bulk = m
         if batch_tx:
             c._autocommit = False
             self._batch_tx = True
         try:
-            self._executemany_sets(operation, sets, rowcounts)
+            if bulk is not None:
+                # The bulk path loads the sets it can; the sets from the
+                # first one it cannot take run one by one after it, in the
+                # same transaction.
+                done, sets = self._executemany_bulk(c, bulk, sets)
+                rowcounts.extend([1] * done)
+            if sets is not None:
+                self._executemany_sets(operation, sets, rowcounts)
             if batch_tx:
                 try:
                     c.commit()
@@ -1677,6 +1709,16 @@ class Cursor():
                     # The set error text is written only now, after the
                     # ROLLBACK, so that it states the observed outcome.
                     self._executemany_error(*self._batch_fail)
+                elif getattr(exc, "executemany_failed_sets", None):
+                    # #842: the bulk path names every bad set.
+                    exc.executemany_rowcount = 0
+                    exc.args = ("%s; %s" % (exc.args[0], (
+                        "all sets are rolled back: executemany ran them in "
+                        "one transaction, none is committed"
+                        if self._batch_rb_ok else
+                        "the ROLLBACK was not confirmed, so the driver "
+                        "closed the connection; the server rolls back the "
+                        "transaction of a closed session")),) + exc.args[1:]
             raise
         finally:
             if batch_tx:
@@ -1685,6 +1727,168 @@ class Cursor():
 
         self._row_count = -1 if -1 in rowcounts else sum(rowcounts)
         return self
+
+    def _executemany_bulk(self, c, m, sets):
+        """#842: load the sets of an INSERT batch through an external table
+        from a temporary client file. Returns (number of sets loaded,
+        iterator of the sets still to run one by one, or None).
+
+        The sets stream into the file (no full copy in memory). At the
+        first set that the text form cannot carry exactly (_NotBulk), the
+        file ends; the sets before it load in bulk, and that set and the
+        rest run one by one in the same transaction. A file setup error
+        (local_data_dir missing, full or read-only) logs a WARNING and
+        keeps the per-set path. Runs inside the #835 batch transaction;
+        the caller commits, or rolls back on an exception."""
+        import shutil
+        import tempfile
+        table, cols = m.group(1), m.group(2)
+        width = 1 + m.group(4).count(",")
+        # SAMEAS needs the file columns in the table order: the INSERT
+        # must name all columns in that order, or none. NPS folds an
+        # unquoted name to upper case; a quoted mixed-case column does not
+        # match an unquoted name.
+        probe = c.cursor()
+        probe.execute("SELECT * FROM %s LIMIT 0" % table)
+        names = [d[0] for d in (probe.description or ())]
+        coltypes = _bulk_columns(probe.ps["row_desc"] if probe.ps else (),
+                                 getattr(c, "_varlena64", None))
+        probe.close()
+        if len(names) != width or (cols is not None and [
+                x.strip().upper() for x in cols.split(",")] != names):
+            return 0, sets
+        root = getattr(c, "_local_data_dir", None)
+        try:
+            # A private directory (mode 0700), inside local_data_dir when
+            # it is set; the data file is created with O_EXCL (#656).
+            work = tempfile.mkdtemp(
+                prefix="smartwire-bulk-",
+                dir=os.path.realpath(root) if root else None)
+        except OSError as exc:
+            c.log.warning("executemany: the bulk path cannot create its "
+                          "temporary directory (%s); the sets run one by "
+                          "one (#842)", exc)
+            return 0, sets
+        try:
+            data = os.path.join(work, "rows.txt")
+            try:
+                fd = os.open(data, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                             getattr(os, "O_NOFOLLOW", 0) |
+                             getattr(os, "O_CLOEXEC", 0) |
+                             getattr(os, "O_BINARY", 0), 0o600)
+            except OSError as exc:
+                c.log.warning("executemany: the bulk path cannot create its "
+                              "data file (%s); the sets run one by one "
+                              "(#842)", exc)
+                return 0, sets
+            kept = []          # for a rerun; None past _BULK_RERUN_MAX
+            n = 0
+            stop = None        # the first set the bulk path cannot take
+            with os.fdopen(fd, "w", encoding="ascii", newline="\n") as f:
+                for r in sets:
+                    try:
+                        if not isinstance(r, (list, tuple)) or \
+                                len(r) != width:
+                            raise _NotBulk("set shape")
+                        line = "|".join(_bulk_text(v, coltypes[k])
+                                        for k, v in enumerate(r))
+                    except _NotBulk as why:
+                        c.log.debug("executemany: set %d and later run one "
+                                    "by one (%s)", n + 1, why)
+                        stop = r
+                        break
+                    try:
+                        f.write(line + "\n")
+                    except OSError as exc:
+                        if kept is None:
+                            raise
+                        c.log.warning("executemany: the bulk data file "
+                                      "cannot be written (%s); the sets run "
+                                      "one by one (#842)", exc)
+                        return 0, chain(kept, [r], sets)
+                    n += 1
+                    if kept is not None:
+                        kept.append(r)
+                        if len(kept) > _BULK_RERUN_MAX:
+                            kept = None
+            rest = None if stop is None else chain([stop], sets)
+            if n == 0:
+                return 0, rest
+            sql = ("INSERT INTO %s SELECT * FROM EXTERNAL '%s' SAMEAS %s "
+                   "USING (REMOTESOURCE 'odbc' DELIMITER '|' "
+                   "ESCAPECHAR '\\' NULLVALUE '\\N' ENCODING 'internal' "
+                   "DATESTYLE 'YMD' DATEDELIM '-' CTRLCHARS TRUE "
+                   "CRINSTRING TRUE MAXERRORS %d LOGDIR '%s')"
+                   % (table, _sql_literal_path(data), table, n,
+                      _sql_literal_path(work)))
+            try:
+                self.execute(sql)
+            except Error as exc:
+                # A statement error (for example a NUMERIC overflow in the
+                # INSERT) names no set. Roll back and run the sets one by
+                # one: that error then names the exact set.
+                if kept is None or getattr(c, "_sock", None) is None:
+                    if kept is None and exc.args and \
+                            isinstance(exc.args[0], str):
+                        exc.args = ("%s [executemany: the bulk load of %d "
+                                    "sets failed; the batch is too large to "
+                                    "run again one by one, so the failed "
+                                    "set is not known]" % (exc.args[0], n),
+                                    ) + exc.args[1:]
+                    raise
+                c.log.warning("executemany: the bulk load failed (%s); the "
+                              "driver rolls back and runs the sets one by "
+                              "one (#842)", exc)
+                if not self._batch_rollback(c):
+                    raise
+                return 0, (iter(kept) if rest is None else chain(kept, rest))
+            loaded = self._row_count
+            c.log.info("executemany: %d sets loaded through an external "
+                       "table (#842)", loaded)
+            if loaded == n:
+                return n, rest
+            raise self._bulk_bad_rows(work, n, loaded)
+        finally:
+            try:
+                shutil.rmtree(work)
+            except OSError as exc:
+                c.log.warning("executemany: cannot remove the temporary "
+                              "directory %r: %s", work, exc)
+
+    def _bulk_bad_rows(self, work, n, loaded):
+        """#842: the error for a bulk load that skipped rows. The set
+        numbers come from the "Found bad records" list of the .nzlog file;
+        its input row number is the set number."""
+        bad = []
+        for name in sorted(os.listdir(work)):
+            if not name.endswith(".nzlog") and ".nzlog." not in name:
+                continue
+            with open(os.path.join(work, name), encoding="utf-8",
+                      errors="replace") as f:
+                for line in f:
+                    hit = _BULK_BAD_RE.match(line)
+                    if hit:
+                        bad.append((int(hit.group(1)), int(hit.group(2)),
+                                    hit.group(3).strip(),
+                                    hit.group(4).strip()))
+        missing = n - (loaded if loaded >= 0 else 0)
+        if bad and len(bad) == missing:
+            shown = "; ".join("set %d (column %d, %s): %s" % b
+                              for b in bad[:10])
+            more = "" if len(bad) <= 10 else "; and %d more" % (len(bad) - 10)
+            text = ("executemany: %d of %d parameter sets failed: %s%s"
+                    % (len(bad), n, shown, more))
+            sets = [b[0] for b in bad]
+        else:
+            text = ("executemany: the server loaded %d of %d parameter "
+                    "sets, and the driver cannot name the failed sets "
+                    "(the load log lists %d)" % (loaded, n, len(bad)))
+            sets = [b[0] for b in bad] or [0]
+        exc = DataError(text)
+        exc.executemany_failed_sets = sets
+        exc.executemany_failed_set = sets[0]
+        exc.executemany_rowcount = 0
+        return exc
 
     def _batch_rollback(self, c):
         """#835: end the batch transaction after a failure. Returns True
@@ -2079,6 +2283,160 @@ def _is_statement_list_safe(sql):
         return _is_statement_list(sql)
     except ProgrammingError:
         return True
+
+
+# #842: executemany of a large INSERT batch loads the rows through an
+# external table (REMOTESOURCE) from a temporary client file: one
+# statement instead of one round trip per row (1000 rows on NPS 11.2:
+# 0.7 s instead of 12 s). Only a plain "INSERT INTO t [(all columns)]
+# VALUES (?, ..., ?)" with positional sets qualifies.
+def _bulk_insert_re(ph):
+    """#842: the plain INSERT that the bulk path takes, with only the
+    placeholder ph of the active paramstyle: a statement that fails on the
+    per-set path must not pass on the bulk path."""
+    ph = re.escape(ph)
+    return re.compile(
+        r"^\s*INSERT\s+INTO\s+([A-Za-z_][A-Za-z0-9_$]*"
+        r"(?:\.[A-Za-z_][A-Za-z0-9_$]*){0,2})\s*"
+        r"(?:\(\s*([A-Za-z_][A-Za-z0-9_$]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_$]*)*)"
+        r"\s*\))?\s*VALUES\s*\(\s*(" + ph + r")((?:\s*,\s*" + ph +
+        r")*)\s*\)\s*;?\s*$", re.IGNORECASE)
+
+
+_BULK_INSERT_RES = {"qmark": _bulk_insert_re("?"),
+                    "format": _bulk_insert_re("%s")}
+# #842: the sets that the bulk path keeps in memory, so that a statement
+# error can run them again one by one (the error then names the set).
+# A larger batch streams with no copy; its statement error names no set.
+_BULK_RERUN_MAX = 50000
+# A line of the "Found bad records" list of an .nzlog file:
+#   1: 6(16) [3, DATE] month greater than 12, "2024-13-45"[|]
+_BULK_BAD_RE = re.compile(
+    r"^\s*\d+:\s+(\d+)\(\d+\)\s+\[(\d+),\s*([^\]]*)\]\s*(.*)$")
+
+
+class _NotBulk(Exception):
+    """#842: a value or a statement that the bulk path does not take; the
+    batch runs on the per-set path."""
+
+
+# #842: the column types (type OID) that the bulk path loads, and the
+# Python types it takes for each. Any other column or value type keeps the
+# per-set path, so that the server sees the same value as a bound one.
+_BULK_INT_OIDS = frozenset((2500, 21, 23, 20))        # BYTEINT .. BIGINT
+_BULK_TEXT_OIDS = frozenset((1042, 1043, 2522, 2530))  # (N)CHAR, (N)VARCHAR
+
+
+def _bulk_columns(row_desc, varlena64):
+    """#842: [(type OID, NUMERIC scale or None)] of the probe result. The
+    scale decoding is the measured one of python-async #577: the typmod
+    has a header of 12 (NPS 7.2) or 16 (64-bit varlena, NPS 11.2)."""
+    cols = []
+    for f in row_desc:
+        oid, scale = f["type_oid"], None
+        tm = f.get("type_modifier", -1)
+        if oid == 1700 and varlena64 is not None and tm is not None:
+            off = 16 if varlena64 else 12
+            if tm >= off:
+                sc = (tm & 0xFFFF) - off
+                if 0 <= sc <= (tm >> 16):
+                    scale = sc
+        cols.append((oid, scale))
+    return cols
+
+
+def _bulk_number(v):
+    """#842: the positional text of an int, float or Decimal, and its
+    number of digits after the point. The external-table parser refuses
+    an exponent (measured: "1e-07" in a NUMERIC column)."""
+    if isinstance(v, bool):
+        raise _NotBulk("bool for a number column")
+    if isinstance(v, int):
+        return str(v), 0
+    if isinstance(v, float):
+        if v != v or v in (float("inf"), float("-inf")):
+            raise _NotBulk("float %r" % v)
+        v = Decimal(repr(v))
+    if not isinstance(v, Decimal) or not v.is_finite():
+        raise _NotBulk("value %r" % (v,))
+    if not -30 <= v.adjusted() <= 38:
+        raise _NotBulk("Decimal %r" % v)
+    text = format(v, "f")
+    return text, (len(text) - text.index(".") - 1) if "." in text else 0
+
+
+def _bulk_text(v, col=None):
+    """#842: the external-table text of one bound value for a column
+    (type OID, NUMERIC scale). The file uses DELIMITER '|', ESCAPECHAR
+    '\\' and NULLVALUE '\\N': a NULL is the unescaped two characters \\N,
+    and every backslash, '|', CR and LF of a value is escaped, so a value
+    never reads as NULL or as a delimiter. Raises _NotBulk when the value
+    and the column type do not pair exactly as on the bound path: for
+    example a NUMERIC value with more digits after the point than the
+    scale (the bound path rounds it, the external table refuses it)."""
+    if v is None:
+        return "\\N"
+    oid, scale = col if col is not None else (None, None)
+    if oid is None:
+        pass
+    elif oid in _BULK_INT_OIDS:
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise _NotBulk("%s for an integer column" % type(v).__name__)
+    elif oid == 1700:
+        text, places = _bulk_number(v)
+        if places and (scale is None or places > scale):
+            raise _NotBulk("more digits after the point than the scale")
+        return text
+    elif oid in (700, 701):
+        return _bulk_number(v)[0]
+    elif oid == 16:
+        if not isinstance(v, bool):
+            raise _NotBulk("%s for a BOOLEAN column" % type(v).__name__)
+    elif oid == 1082:
+        if type(v) is not date:
+            raise _NotBulk("%s for a DATE column" % type(v).__name__)
+    elif oid in (1114, 1184):
+        if not isinstance(v, Datetime):
+            raise _NotBulk("%s for a TIMESTAMP column" % type(v).__name__)
+    elif oid == 1083:
+        if not isinstance(v, datetime.time):
+            raise _NotBulk("%s for a TIME column" % type(v).__name__)
+    elif oid in _BULK_TEXT_OIDS:
+        if not isinstance(v, str):
+            raise _NotBulk("%s for a text column" % type(v).__name__)
+    else:
+        raise _NotBulk("column type %d" % oid)
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, (int, float, Decimal)):
+        return _bulk_number(v)[0]
+    if isinstance(v, Datetime):
+        if v.tzinfo is not None:
+            raise _NotBulk("aware datetime")
+        # A pandas.Timestamp with nanoseconds writes 9 digits; the bound
+        # path keeps microseconds: per-set path.
+        if getattr(v, "nanosecond", 0):
+            raise _NotBulk("nanoseconds")
+        return v.isoformat(sep=" ")
+    if isinstance(v, date):
+        return v.isoformat()
+    if isinstance(v, datetime.time):
+        if v.tzinfo is not None:
+            raise _NotBulk("aware time")
+        return v.isoformat()
+    if isinstance(v, str):
+        # Non-ASCII text depends on the column type (LATIN9 CHAR/VARCHAR,
+        # UTF-8 NCHAR/NVARCHAR) and a NUL cannot travel: per-set path.
+        if not v.isascii() or "\0" in v:
+            raise _NotBulk("text")
+        return (v.replace("\\", "\\\\").replace("|", "\\|")
+                .replace("\r", "\\\r").replace("\n", "\\\n"))
+    raise _NotBulk(type(v).__name__)
+
+
+def _sql_literal_path(p):
+    """#842: a client path as an SQL string literal body."""
+    return p.replace("'", "''")
 
 
 def _tx_end_statements(sql):
@@ -2527,6 +2885,11 @@ class Connection():
     # #656: True writes an unload whose file exists to a new name with a
     # time stamp; unload_overwrite=True wins over it.
     _unload_timestamp = False
+    # #842: executemany of a plain INSERT batch with at least this many
+    # sets loads through an external table; 0 turns the bulk path off.
+    executemany_bulk_rows = 20
+    # #842: True for a 64-bit varlena session; None when unknown.
+    _varlena64 = None
     # #292: the local reason of a failed load and the guard of its answer.
     _extab_load_error = None
     _extab_load_path = None
@@ -2606,7 +2969,8 @@ class Connection():
             session=None, require_forward_secrecy=False,
             tcp_keepalive_idle=60, tcp_keepalive_interval=15,
             tcp_keepalive_count=4, text_values=False,
-            unload_overwrite=False, unload_timestamp=False):
+            unload_overwrite=False, unload_timestamp=False,
+            executemany_bulk_rows=20):
         # #656: the server names the unload file. Without local_data_dir it
         # can name any client file, so the driver must not replace an
         # existing file unless the caller asks for it.
@@ -2614,6 +2978,19 @@ class Connection():
             "unload_overwrite", unload_overwrite)
         self._unload_timestamp = handshake.parse_bool_option(
             "unload_timestamp", unload_timestamp)
+        # #842: see the class attribute.
+        if isinstance(executemany_bulk_rows, str):
+            executemany_bulk_rows = executemany_bulk_rows.strip()
+        try:
+            bulk_rows = int(executemany_bulk_rows)
+        except (TypeError, ValueError):
+            raise InterfaceError("executemany_bulk_rows must be an integer "
+                                 "(0 turns the bulk path off): %r"
+                                 % (executemany_bulk_rows,))
+        if isinstance(executemany_bulk_rows, bool) or bulk_rows < 0:
+            raise InterfaceError("executemany_bulk_rows must be 0 or more: "
+                                 "%r" % (executemany_bulk_rows,))
+        self.executemany_bulk_rows = bulk_rows
         # #342: text_values=True gives table results as str (DATE, TIME,
         # TIMESTAMP, NUMERIC), the form before smart.29.
         self._text_values = handshake.parse_bool_option("text_values",
@@ -3163,6 +3540,10 @@ class Connection():
             self._read = response.read
             self._write = response.write
             self._backend_key_data = getattr(hs, "backend_key_data", None)
+            # #842: a 64-bit varlena session (CP_VERSION 5 and 6) adds a
+            # header of 16, not 12, to the typmod of a column.
+            self._varlena64 = getattr(hs, "_hsVersion", None) in (
+                handshake.CP_VERSION_5, handshake.CP_VERSION_6)
         else:
             why = hs.server_error
             hs.close_hard()
