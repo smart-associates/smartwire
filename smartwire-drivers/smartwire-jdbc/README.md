@@ -31,7 +31,7 @@ URL form: `jdbc:smartwire://host[:port]/database[?user=&password=&securityLevel=
 
 URL rules (#597):
 
-- Write an IPv6 address in brackets: `jdbc:smartwire://[::1]:5480/SWTEST`.
+- Write an IPv6 address in brackets: `jdbc:smartwire://[::1]:5480/<database>`.
 - The driver decodes `%xx` escapes (UTF-8) in the database and in the query keys and values. Write `%26` for `&`, `%3D` for `=`, `%23` for `#` and `%25` for `%`. A `+` stays a `+`.
 - The URL must name the database, or the `database` property must give it. One host only: the driver refuses a multi-host URL.
 
