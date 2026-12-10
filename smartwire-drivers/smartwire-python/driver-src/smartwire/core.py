@@ -2609,6 +2609,48 @@ def _log_open_flags():
             | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0))
 
 
+def _unload_unlink(path, **kw):
+    # #862: a test replaces this to make the removal fail.
+    os.unlink(path, **kw)
+
+
+def _created_unload(name, fh, st):
+    """#862: the record of an unload file that this statement created:
+    (name, file, fstat, parent directory fd or None). The parent fd is
+    opened now and checked to hold the same file, so that the removal later
+    cannot be redirected by a swapped directory component. Where the
+    platform has no dir_fd (Windows), or the check fails, the fd is None
+    and the removal uses the name."""
+    dfd = None
+    if os.stat in os.supports_dir_fd and os.unlink in os.supports_dir_fd:
+        try:
+            dfd = os.open(os.path.dirname(name) or ".",
+                          os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                          | getattr(os, "O_CLOEXEC", 0))
+            now = os.stat(os.path.basename(name), dir_fd=dfd,
+                          follow_symlinks=False)
+            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                os.close(dfd)
+                dfd = None
+        except OSError:
+            if dfd is not None:
+                os.close(dfd)
+            dfd = None
+    return (name, fh, st, dfd)
+
+
+def _forget_unloads(created):
+    """#862: drop the records (a statement ended well, or the cleanup
+    ran) and close their directory fds."""
+    for rec in created:
+        if rec[3] is not None:
+            try:
+                os.close(rec[3])
+            except OSError:
+                pass
+    del created[:]
+
+
 class _DiscardFile(object):
     """#195: the sink of an unload whose file could not be opened. It reads
     nothing back and keeps no byte; the statement fails after 'Z'."""
@@ -4940,7 +4982,7 @@ class Connection():
             self._remove_failed_unloads(exc)
             raise
         finally:
-            self._unload_created = []
+            _forget_unloads(self._unload_created)
 
     def _remove_failed_unloads(self, exc):
         """#862: remove each file that this statement created exclusively,
@@ -4949,20 +4991,26 @@ class Connection():
         stays. The original error stays the error; a failed removal is
         logged at WARNING and added to the error text, never hidden."""
         problems = []
-        for name, fh, st in self._unload_created:
+        for name, fh, st, dfd in self._unload_created:
             try:
                 fh.close()  # Windows cannot remove an open file
             except Exception:
                 pass  # the close error is already in the statement error
+            # #862 review: compare and remove relative to the parent
+            # directory fd that was opened at the create, so that a swapped
+            # directory component cannot redirect the removal. Without
+            # dir_fd support (Windows), the name is used: a limit.
+            base = os.path.basename(name) if dfd is not None else name
+            kw = {"dir_fd": dfd} if dfd is not None else {}
             try:
-                now = os.lstat(name)
+                now = os.stat(base, follow_symlinks=False, **kw)
                 if (not stat.S_ISREG(now.st_mode)
                         or (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino)):
                     self.log.warning("unload failed: the name %r now points "
                                      "at another file; the driver does not "
                                      "remove it (#862)", name)
                     continue
-                os.unlink(name)
+                _unload_unlink(base, **kw)
                 self.log.warning("unload failed: the driver removed the "
                                  "incomplete file %r (#862)", name)
             except FileNotFoundError:
@@ -4972,6 +5020,7 @@ class Connection():
                         "file %r: %s (#862)" % (name, rm_exc))
                 self.log.warning("%s", note)
                 problems.append(note)
+        _forget_unloads(self._unload_created)
         if not problems:
             return
         if len(exc.args) == 1 and isinstance(exc.args[0], str):
@@ -5321,6 +5370,12 @@ class Connection():
                 self._pos_known = True
                 self.handle_COMMAND_COMPLETE(data, cursor)
                 self._end_result_set(cursor)
+                if self._extab_refused is None:
+                    # #862 review: this statement of the SQL text ended
+                    # well, so its unload file is a good result. An error
+                    # of a LATER statement must not remove it. A local file
+                    # error (recorded, raised at 'Z') keeps the file listed.
+                    _forget_unloads(self._unload_created)
                 self.log.debug("Response received from "
                                "backend: %s", str(data, self._client_encoding))
                 continue
@@ -5447,7 +5502,8 @@ class Connection():
                         try:
                             st = os.fstat(fh.fileno())
                             if stat.S_ISREG(st.st_mode):
-                                self._unload_created.append((fname, fh, st))
+                                self._unload_created.append(
+                                    _created_unload(fname, fh, st))
                         except (OSError, AttributeError, ValueError):
                             pass  # devnull sink of a refused path
                     self.log.debug("Successfully opened file: %s", fname)

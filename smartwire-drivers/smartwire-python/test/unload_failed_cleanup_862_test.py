@@ -101,6 +101,33 @@ def test_swapped_name_is_not_removed():
     print("ok   swapped name: the other file stays")
 
 
+def test_swapped_directory_not_followed():
+    # #862 review: a swapped directory component must not redirect the
+    # removal. The parent fd from the create is used (where dir_fd exists).
+    if os.unlink not in os.supports_dir_fd:
+        print("skip swapped directory: no dir_fd on this platform")
+        return
+    top = os.path.realpath(tempfile.mkdtemp())
+    d = os.path.join(top, "d")
+    os.mkdir(d)
+    target = os.path.join(d, "unload.dat")
+
+    def swap():
+        os.rename(d, d + ".moved")
+        os.mkdir(d)
+        with open(target, "wb") as f:
+            f.write(b"other\n")
+
+    _fails(_connection(FailingNps(target, on_data=swap)))
+    with open(target, "rb") as f:
+        assert f.read() == b"other\n", "the file in the new directory changed"
+    assert not os.path.exists(os.path.join(d + ".moved", "unload.dat")), \
+        "the created file in the moved directory was not removed"
+    import shutil
+    shutil.rmtree(top)
+    print("ok   swapped directory: the removal uses the parent fd")
+
+
 def test_overwrite_mode_keeps_file():
     base = os.path.realpath(tempfile.mkdtemp())
     target = os.path.join(base, "unload.dat")
@@ -119,23 +146,48 @@ def test_failed_removal_is_in_the_error():
     base = os.path.realpath(tempfile.mkdtemp())
     target = os.path.join(base, "unload.dat")
     c = _connection(FailingNps(target))
-    real = os.unlink
+    real = core._unload_unlink
 
     def refuse(p, *a, **k):
-        if p == target:
-            raise PermissionError(13, "Permission denied", p)
-        return real(p, *a, **k)
+        raise PermissionError(13, "Permission denied", p)
 
-    os.unlink = refuse
+    core._unload_unlink = refuse
     try:
         text = _fails(c)
     finally:
-        os.unlink = real
+        core._unload_unlink = real
     assert "maxerrors" in text, text
     assert "could not remove" in text and target in text, text
     os.remove(target)
     os.rmdir(base)
     print("ok   failed removal: the server error stays, the error names it")
+
+
+class TwoStatementNps(FakeNps):
+    """Statement 1 unloads well ('C'); statement 2 fails ('E'), then 'Z'."""
+
+    def _send_data(self):
+        self.out += b"U\x00\x00\x00\x00" + b"\x00\x00\x00\x00"
+        self.out += struct.pack("!ii", core.EXTAB_SOCK_DATA, 4) + b"1|a\n"
+        self.out += struct.pack("!i", core.EXTAB_SOCK_DONE)
+        self._frame(b"C", b"INSERT 0 1\x00")
+        self._frame(b"E", b"ERROR:  division by zero\x00")
+        self._z()
+
+
+def test_later_statement_error_keeps_earlier_file():
+    # #862 review: an error of a LATER statement of the SQL text must not
+    # remove the file that an EARLIER statement unloaded well.
+    base = os.path.realpath(tempfile.mkdtemp())
+    target = os.path.join(base, "unload.dat")
+    c = _connection(TwoStatementNps(target))
+    text = _fails(c)
+    assert "division by zero" in text, text
+    with open(target, "rb") as f:
+        assert f.read() == b"1|a\n", "the good unload file was removed"
+    os.remove(target)
+    os.rmdir(base)
+    print("ok   later statement fails: the earlier good file stays")
 
 
 def test_success_keeps_file():
