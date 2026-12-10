@@ -101,6 +101,18 @@ internal static class Log518
                 "#518 C: '../name' is written as name inside LocalDataDir: " + r);
             wp.Dispose();
 
+            // E. (#656 review) An existing FIFO at a log name counts as taken:
+            // the log goes to name.2 and nothing is written into the FIFO.
+            if (OperatingSystem.IsLinux())
+            {
+                string fifo = Path.Combine(root, "SW656_F.SWTEST.nzlog");
+                System.Diagnostics.Process.Start("mkfifo", fifo)!.WaitForExit();
+                (r, wp) = Load(null, root, "SW656_F.SWTEST");
+                T.Check(r == "OK" && File.Exists(fifo + ".2") && File.ReadAllText(fifo + ".2") == "log text\n",
+                    $"#656 E: a FIFO log name is taken, the log goes to .2: {r} | {string.Join("|", wp.LastNotices)}");
+                wp.Dispose();
+            }
+
             // D. (#656) An existing log file is kept, with and without
             // LocalDataDir; the new log goes to name.2, then name.3.
             foreach (var ldd in new[] { root, null })

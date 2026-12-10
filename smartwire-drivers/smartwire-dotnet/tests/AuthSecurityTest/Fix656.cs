@@ -39,6 +39,12 @@ internal static class Fix656
                 var (mf, _) = Contain51.QMode(Contain51.Unload(fifo, "piped"), null, false);
                 T.Check(mf == "OK" && reader.Wait(10000) && reader.Result == "piped", $"#656 an existing FIFO still works: {mf}");
             }
+            if (OperatingSystem.IsLinux())
+            {
+                // #656 review: with UnloadOverwrite=true a device is refused.
+                var (md, _) = Contain51.QMode(Contain51.Unload("/dev/zero", "ROW\n"), null, true);
+                T.Check(md.Contains("not a regular file"), $"#656 overwrite to a device is refused: {md}");
+            }
         }
         finally { Directory.Delete(dir, true); }
 
