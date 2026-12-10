@@ -499,6 +499,8 @@ jobs:
       - run: ruby smartwire-ruby/test/unload_datestyle_keepalive_466_test.rb
       # (#656) an unload never replaces a file without unload_overwrite; logs take a fresh name
       - run: ruby smartwire-ruby/test/unload_overwrite_656_test.rb
+      # (#862) a failed unload removes the file that it created
+      - run: ruby smartwire-ruby/test/unload_cleanup_862_test.rb
       - run: ruby smartwire-ruby/test/ssl_strip_63_test.rb
       - run: ruby smartwire-ruby/test/nonfinite_93_test.rb
       - run: ruby smartwire-ruby/test/exttab_parent_swap_98_test.rb

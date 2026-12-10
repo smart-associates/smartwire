@@ -890,6 +890,59 @@ module SmartWire
     # CommandComplete 'C' closes one statement (live NPS 7.2 and 11.2:
     # "SELECT 1; SELECT 2" gives P T D C P T D C Z).
     def run_query(sql, sink = nil)
+      @unl_created = nil
+      begin
+        results = run_query_body(sql, sink)
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        # (#862) The statement failed: remove the file that it created.
+        note = ext_unl_cleanup
+        add_note_to(e, note) if note
+        raise
+      end
+      @unl_created = nil # a success keeps the file
+      results
+    end
+
+    # (#862) Remember a file that this statement created by an exclusive
+    # create (a regular file, not a FIFO, not the null device).
+    def ext_unl_record(f, path)
+      st = f.stat
+      @unl_created = [path, st.dev, st.ino] if st.file?
+    rescue SystemCallError
+      nil
+    end
+
+    # (#862) The statement failed. Remove the file that it created, so that
+    # the caller can run the same unload again: a partial file must not stay
+    # behind as if it were a good result. The name is removed only when it
+    # still points at the created file (device and inode of lstat, no link
+    # followed). Returns a note when the removal failed (also a WARNING).
+    def ext_unl_cleanup
+      path, dev, ino = @unl_created
+      @unl_created = nil
+      return nil unless path
+
+      begin
+        st = File.lstat(path)
+        File.unlink(path) if st.file? && !st.symlink? && st.dev == dev && st.ino == ino
+        nil
+      rescue Errno::ENOENT
+        nil
+      rescue SystemCallError => e
+        note = "the driver could not remove the partial unload file #{path.inspect}: #{e.message}"
+        warn "smartwire: WARNING - #{note}"
+        note
+      end
+    end
+
+    # The original error stays the error: the note goes at the end of its text.
+    def add_note_to(err, note)
+      text = "#{err.message} (#{note})"
+      err.define_singleton_method(:to_s) { text }
+      err.define_singleton_method(:message) { text }
+    end
+
+    def run_query_body(sql, sink = nil)
       driver_error = false
       @stream_stopped = false # (#816) the stream ended early and was drained
       streamed = false        # (#816) a row set of this call went to the sink
@@ -2903,7 +2956,10 @@ module SmartWire
 
       # (#656) Only an unload may replace a file, and only with unload_overwrite.
       begin
-        open_ext_file(target, true, false, replace: !log && @unload_overwrite == true, log: log)
+        replace = !log && @unload_overwrite == true
+        f = open_ext_file(target, true, false, replace: replace, log: log)
+        ext_unl_record(f, target) if !log && !replace
+        f
       rescue ExtExists
         raise unless !log && @unload_timestamp == true && @unload_overwrite != true
 
@@ -2925,6 +2981,7 @@ module SmartWire
         begin
           # target passed checked_ext_path; a suffix keeps the same directory.
           f = open_ext_file(cand, true, false, replace: false)
+          ext_unl_record(f, cand)
           warn "WARNING: smartwire: the unload file #{target.inspect} exists already; " \
                "the unload went to #{cand.inspect} (unload_timestamp, #656)"
           return f
