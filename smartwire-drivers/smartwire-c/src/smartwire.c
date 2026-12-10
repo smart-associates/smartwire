@@ -110,6 +110,12 @@ typedef struct {
     int timed_out;             /* the timeout sent the cancel */
     int user_cancelled;        /* smartwire_cancel() ran during the statement */
     int resent;                /* the second CancelRequest went out (addendum 4) */
+    /* (#816) smartwire_stream_close() reads the rest and drops it, with no
+     * cancel (owner decision). A wait of more than idle_ms for the next data
+     * fails the read, so a silent server cannot block the close. The limit
+     * starts again at each read. 0 = no limit. */
+    int idle_ms;
+    int idle_expired;          /* the limit passed: close with no cancel */
     unsigned start_epoch;
 } sw_qstate;
 
@@ -126,6 +132,12 @@ struct smartwire_conn {
 #endif
     long long update_count;
     char err[512];
+    /* (#817) The last server error text (cut) and its SQLSTATE from the
+     * rules; "" when no rule matched. smartwire_sqlstate() gives the code
+     * only while c->err still holds that text. */
+    char *srv_err;             /* the full server text (malloc), or NULL */
+    char srv_state[6];
+    char state_out[6];
     nz_dbos dbos;  /* valid while dbos.ftype != NULL */
     /* GH #5: owned copy — the caller's opts struct may be stack memory that is
      * gone by the time an external-table statement runs. NULL = unrestricted. */
@@ -206,8 +218,43 @@ struct smartwire_conn {
      * a statement waits at most io_timeout_ms (0 = no limit). */
     int nonblocking;
     int io_timeout_ms;
+    /* (#816) The open stream, or NULL. While a stream is open, every other
+     * query call on the connection is refused: the socket still carries the
+     * rest of the stream's answer. */
+    struct smartwire_stream *stream;
+    /* (#816) The drain timeout of an early stream end, in ms; 0 = none. */
+    int drain_timeout_ms;
 };
 #define SW_MAX_NOTICES 100
+
+/* (#816) The state of one answer while the library reads it. A normal call
+ * keeps it on the stack. A stream keeps it in the smartwire_stream, so that
+ * smartwire_stream_next() goes on where the last call stopped. */
+typedef struct {
+    const char *sql;
+    /* res = the result of the statement being read; NULL between statements.
+     * Each CommandComplete 'C' closes one statement (live NPS 7.2 and 11.2:
+     * "SELECT 1; SELECT 2" gives P T D C P T D C Z). */
+    smartwire_result *res;
+    FILE *unload;
+    int have_err;              /* a statement error is recorded in c->err */
+    /* (#264) Set just before a `goto fail` when the failing message was read
+     * whole: the stream is in step, so cancel and drain, and keep the
+     * connection. Every other failure lost the position. */
+    int at_boundary;
+    int ntags;                 /* CommandComplete tags read so far (#251) */
+    /* (#282) A notice of the statement being read that says "COMMIT
+     * ignored"; empty between statements. */
+    char ignored[256];
+    /* (#816) Stream mode. sres is the row set that the stream hands out: the
+     * stream owns it, so the reader never frees it and never puts it into
+     * c->results. It holds one row at a time. */
+    int stream;
+    smartwire_result *sres;
+    long long rows_out;        /* rows handed out from sres */
+    int skip_rows;             /* a later row-returning statement: drop its rows */
+    int discard;               /* smartwire_stream_close(): drop all that comes */
+} sw_rd;
 #define SW_MAX_NOTICE_BYTES (1024 * 1024)
 
 /* Record an external-table containment refusal without disturbing the wire. */
@@ -480,6 +527,7 @@ static int sw_wait_io(smartwire_conn *c, short ev)
             if (errno != EINTR) { nz_set_err(c, "poll: %s", strerror(errno)); return -1; }
         }
     }
+    long long wait_start = sw_now_ms();          /* (#816) for q->idle_ms */
     for (;;) {
         if (sw_check_deadlines(c)) return -1;
         long long now = sw_now_ms();
@@ -488,6 +536,17 @@ static int sw_wait_io(smartwire_conn *c, short ev)
         if (q->drain_at && !q->resent && q->drain_at - sw_drain_ms / 2 < until)
             until = q->drain_at - sw_drain_ms / 2;
         if (!q->drain_at && q->timeout_at && q->timeout_at < until) until = q->timeout_at;
+        if (q->idle_ms) {
+            if (now >= wait_start + q->idle_ms) {
+                nz_set_err(c, "the server sent no data for %d ms (the drain timeout) while the "
+                              "library read the rest of a stream that was closed early; the "
+                              "library closed the connection. The server may still run the "
+                              "statement, and it rolls back an open transaction", q->idle_ms);
+                q->idle_expired = 1;
+                return -1;
+            }
+            if (wait_start + q->idle_ms < until) until = wait_start + q->idle_ms;
+        }
         if (until < now) until = now;
         struct pollfd p = { c->fd, ev, 0 };
         int r = poll(&p, 1, (int)(until - now));
@@ -1337,6 +1396,18 @@ static int result_add_row(smartwire_result *r, char **row, size_t *lens)
     return 0;
 }
 
+/* (#816) Free the rows of r and keep its columns and tag: a stream holds one
+ * row at a time in the same result. */
+static void result_clear_rows(smartwire_result *r)
+{
+    for (int i = 0; i < r->nrows; i++) {
+        for (int c = 0; c < r->ncols; c++) free(r->rows[i][c]);
+        free(r->rows[i]);
+        free(r->lens[i]);
+    }
+    r->nrows = 0;
+}
+
 void smartwire_result_free(smartwire_result *r)
 {
     if (!r) return;
@@ -1855,6 +1926,7 @@ static const unsigned char EXT_ERROR_FRAME[12] = {
     0, 0, 0, EXTAB_ERROR, 0, 2, 'E', 'R', 0, 2, 'O', 'R'
 };
 static void sw_abandon(smartwire_conn *c);
+static void sw_note_server_error(smartwire_conn *c, const char *text);   /* (#817) */
 static void sw_close_broken(smartwire_conn *c);
 
 static int ext_load_error(smartwire_conn *c)
@@ -2070,7 +2142,9 @@ static void sw_err_append(smartwire_conn *c, const char *fmt, const char *arg)
 static void sw_abandon(smartwire_conn *c)
 {
     if (c->fd >= 0) {
-        if (c->have_key) {
+        /* (#816, owner decision) The drain of an early stream end sends no
+         * cancel, also when its drain timeout passes. */
+        if (c->have_key && !(c->q && c->q->idle_expired)) {
             char why[256];
             if (sw_cancel_request(c, why, sizeof why))
                 sw_err_append(c, " (the cancel before the close failed: %s)", why);
@@ -2128,6 +2202,7 @@ static int sw_recover(smartwire_conn *c)
         } else if (r == 'E' && !*srv) {
             body[strcspn((char *)body, "\r\n")] = 0;
             snprintf(srv, sizeof srv, "%s", (char *)body);
+            sw_note_server_error(c, srv);                        /* (#817) */
         }
         free(body);
         if (r == 'Z') { at_z = 1; break; }
@@ -2237,6 +2312,93 @@ static int sw_contains_ci(const char *hay, const char *needle)
 #define SW_ABORTED_MSG "the transaction is aborted because an earlier statement " \
                        "failed; roll back (SQLSTATE 25P02)"
 
+/* (#817) NPS sends no SQLSTATE in its error frame (live, 7.2 and 11.2): the
+ * frame holds only the text. These rows map the text to a SQLSTATE. They are
+ * a copy of the active rows of the sync Python driver's error-rules.json, in
+ * rule_order; `make check` fails when the copy is stale. First match wins (a
+ * case-insensitive substring). No match gives no code: never a guess. */
+/* BEGIN GENERATED sqlstate rules (tools/gen_sqlstate_rules.py) */
+static const struct { int rule_order; const char *match; const char *sqlstate; }
+sw_sqlstate_rules[] = {
+    { 10, "field cannot contain null values", "23502" },
+    { 20, "cannot insert a duplicate key", "23505" },
+    { 30, "divide by 0", "22012" },
+    { 40, "too large for column", "22001" },
+    { 50, "out of range", "22003" },
+    { 55, "numeric overflow", "22003" },
+    { 56, "bit arithmetic", "22003" },
+    { 57, "precision range error", "22003" },
+    { 60, "pg_atoi: error in", "22P02" },
+    { 65, "input format", "22P02" },
+    { 70, "external representation", "22007" },
+    { 75, "invalid date.", "22007" },
+    { 76, "can't take sqrt of a negative number", "2201F" },
+    { 77, "can't take log of zero", "2201E" },
+    { 78, "can't take log of a negative number", "2201E" },
+    { 79, "result is a nan", "22000" },
+    { 80, "password authentication failed", "28P01" },
+    { 90, "relation does not exist", "42P01" },
+    { 100, "already exists", "42P07" },
+    { 110, "expecting a keyword", "42601" },
+    { 120, "query was cancelled", "57014" },
+};
+/* END GENERATED sqlstate rules */
+
+/* (#817) Remember a server error text and its SQLSTATE. */
+static void sw_note_server_error(smartwire_conn *c, const char *text)
+{
+    free(c->srv_err);
+    c->srv_err = strdup(text);          /* NULL on no memory: then no code */
+    c->srv_state[0] = 0;
+    for (size_t i = 0; i < sizeof sw_sqlstate_rules / sizeof sw_sqlstate_rules[0]; i++)
+        if (sw_contains_ci(text, sw_sqlstate_rules[i].match)) {
+            snprintf(c->srv_state, sizeof c->srv_state, "%s", sw_sqlstate_rules[i].sqlstate);
+            break;
+        }
+}
+
+/* (#817) Where c->err holds the last server text, or NULL. c->err has a
+ * fixed size, so a long text (with a prefix of the library) can be cut at
+ * its end: then the cut part must equal the start of the full server text,
+ * and at least 16 bytes of it must be there. */
+static const char *sw_find_server_text(const smartwire_conn *c)
+{
+    if (!c->srv_err || !c->srv_err[0]) return NULL;
+    size_t m = strlen(c->srv_err);
+    size_t elen = strlen(c->err);
+    int cut = elen + 1 >= sizeof c->err;
+    for (const char *p = strchr(c->err, c->srv_err[0]); p; p = strchr(p + 1, c->srv_err[0])) {
+        size_t n = strlen(p);
+        if (n >= m) {
+            if (strncmp(p, c->srv_err, m) == 0) return p;
+        } else if (cut && n >= 16 && strncmp(p, c->srv_err, n) == 0) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+const char *smartwire_sqlstate(const smartwire_conn *c)
+{
+    if (!c || !c->err[0]) return "";
+    smartwire_conn *m = (smartwire_conn *)c;     /* state_out is a cache */
+    /* A code the library made itself is in its text: "(SQLSTATE 25P02)".
+     * A server text can hold user data (a value in the error), so a code
+     * INSIDE the server text never counts: the library writes its own code
+     * before the server text that it quotes. */
+    const char *srv = sw_find_server_text(c);
+    const char *p = strstr(c->err, "(SQLSTATE ");
+    if (p && (!srv || p < srv) && strlen(p) >= 16 && p[15] == ')') {
+        memcpy(m->state_out, p + 10, 5);
+        m->state_out[5] = 0;
+        return m->state_out;
+    }
+    /* A server error: only while the error still holds the server text, so
+     * a later client error never gets the code of an old server error. */
+    if (c->srv_state[0] && srv) return c->srv_state;
+    return "";
+}
+
 /* Record the FIRST statement error of a call; later ones are consequences. */
 static void sw_stmt_error(smartwire_conn *c, int *have_err, const char *fmt, const char *arg)
 {
@@ -2253,6 +2415,7 @@ static void sw_stmt_error(smartwire_conn *c, int *have_err, const char *fmt, con
  */
 static int sw_run_ex(smartwire_conn *c, const char *sql, int internal);
 static int sw_run_core(smartwire_conn *c, const char *sql, int internal);
+static int sw_read_answer(smartwire_conn *c, sw_rd *rd);
 
 static int sw_run(smartwire_conn *c, const char *sql) { return sw_run_ex(c, sql, 0); }
 
@@ -2273,26 +2436,28 @@ static void sw_err_prefix(smartwire_conn *c, const char *pre)
  *   is rolled back with a deadline, so no half-done transaction is left.
  *   A transaction the caller opened earlier stays FAILED: the caller ends it
  *   (#153 rules), so later statements never run outside it by surprise. */
-static int sw_run_ex(smartwire_conn *c, const char *sql, int internal)
+/* (#816) The start and the end of one statement, shared by sw_run_ex() and
+ * the stream calls. sw_stmt_begin() marks the statement as running (from now
+ * on smartwire_cancel() sends a CancelRequest) and starts its timeout. */
+static void sw_stmt_begin(smartwire_conn *c, sw_qstate *q, int internal)
 {
-    sw_qstate q;
-    memset(&q, 0, sizeof q);
+    memset(q, 0, sizeof *q);
     /* A ROLLBACK the library sends itself always has a deadline. */
-    q.timeout_ms = internal ? sw_drain_ms : c->query_timeout_ms;
-    sw_qstate *outer = c->q;
-    int in_tx_before = c->in_tx;
+    q->timeout_ms = internal ? sw_drain_ms : c->query_timeout_ms;
     /* (addendum 4) Read the start epoch under the cancel lock, BEFORE the
      * statement is marked as running: a cancel sent after that point bumps
      * the epoch later and is seen; none can fall between the two. */
     pthread_mutex_lock(&c->cancel_mu);
-    q.start_epoch = atomic_load(&c->cancel_epoch);
-    if (!outer) c->stmt_no = ++c->stmt_seq;    /* smartwire_cancel() may send now */
+    q->start_epoch = atomic_load(&c->cancel_epoch);
+    if (!c->q) c->stmt_no = ++c->stmt_seq;     /* smartwire_cancel() may send now */
     pthread_mutex_unlock(&c->cancel_mu);
-    if (q.timeout_ms > 0) q.timeout_at = sw_now_ms() + q.timeout_ms;
-    c->q = &q;
-    int rc = sw_run_core(c, sql, internal);
-    c->q = outer;
-    if (!outer) {
+    if (q->timeout_ms > 0) q->timeout_at = sw_now_ms() + q->timeout_ms;
+}
+
+/* top = the statement is not nested in another one (c->q is back to NULL). */
+static int sw_stmt_end(smartwire_conn *c, sw_qstate *q, int top, int in_tx_before, int rc)
+{
+    if (top) {
         /* (F2 addendum 3) The statement is over: no new cancel is sent for
          * it, and every cancel already on its way finishes its EOF read
          * (the server has then applied it) before the next statement can
@@ -2303,11 +2468,11 @@ static int sw_run_ex(smartwire_conn *c, const char *sql, int internal)
         sw_wait_inflight(c, sw_cancel_io_ms + 1000);
         pthread_mutex_unlock(&c->cancel_mu);
     }
-    if (!(q.timed_out || q.user_cancelled) || rc == 0 || c->closed) return rc;
+    if (!(q->timed_out || q->user_cancelled) || rc == 0 || c->closed) return rc;
 
     char pre[128];
-    if (q.timed_out)
-        snprintf(pre, sizeof pre, "query timed out after %d ms and was cancelled", q.timeout_ms);
+    if (q->timed_out)
+        snprintf(pre, sizeof pre, "query timed out after %d ms and was cancelled", q->timeout_ms);
     else
         snprintf(pre, sizeof pre, "statement cancelled by smartwire_cancel()");
     sw_err_prefix(c, pre);
@@ -2323,10 +2488,25 @@ static int sw_run_ex(smartwire_conn *c, const char *sql, int internal)
     return rc;
 }
 
+static int sw_run_ex(smartwire_conn *c, const char *sql, int internal)
+{
+    sw_qstate q;
+    sw_qstate *outer = c->q;
+    int in_tx_before = c->in_tx;
+    sw_stmt_begin(c, &q, internal);
+    c->q = &q;
+    int rc = sw_run_core(c, sql, internal);
+    c->q = outer;
+    return sw_stmt_end(c, &q, !outer, in_tx_before, rc);
+}
+
 /* internal = 1: a ROLLBACK the library sends for the caller's COMMIT. Its
  * notices are ADDED to those of the caller's call, not put in their place
  * (#153 review: a failed COMMIT lost its own notices). */
-static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
+/* (#816) Check and send one SQL text; the answer is not read yet. Returns
+ * 0 when the text went out, or -1 with c->err set (refused, or the write
+ * failed and the connection was abandoned). */
+static int sw_send_query(smartwire_conn *c, const char *sql, int internal)
 {
     c->err[0] = 0;
     /* (#264 review S1) A refusal belongs to the statement that recorded it.
@@ -2389,21 +2569,35 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
         return -1;
     }
 
-    /* res = the result of the statement being read; NULL between statements.
-     * Each CommandComplete 'C' closes one statement (live NPS 7.2 and 11.2:
-     * "SELECT 1; SELECT 2" gives P T D C P T D C Z). */
-    smartwire_result *res = NULL;
-    FILE *unload = NULL;
-    int have_err = 0;          /* a statement error is recorded in c->err */
-    /* (#264) Set just before a `goto fail` when the failing message was read
-     * whole: the stream is in step, so cancel and drain, and keep the
-     * connection. Every other failure lost the position. */
-    int at_boundary = 0;
-    int ntags = 0;             /* CommandComplete tags read so far (#251) */
-    /* (#282) A notice of the statement being read that says "COMMIT
-     * ignored"; empty between statements. */
-    char ignored[256] = "";
+    return 0;
+}
 
+static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
+{
+    if (sw_send_query(c, sql, internal)) return -1;
+    sw_rd rd;
+    memset(&rd, 0, sizeof rd);
+    rd.sql = sql;
+    return sw_read_answer(c, &rd);
+}
+
+/* (#816) Read the answer of the statement that sw_send_query() sent.
+ * Non-stream mode: read to ReadyForQuery; returns 0, or -1 with c->err set.
+ * Stream mode (rd->stream): also return 1 when the row descriptor of the
+ * stream arrives and after each row, so that the caller reads the socket
+ * only as fast as it takes rows. All state of the read is in *rd, so the
+ * next call goes on where this one stopped. */
+/* (#816) Drop the result being read, but never the row set of a stream:
+ * the stream owns it, and the caller may still read its column names. */
+static void sw_rd_free_res(sw_rd *rd)
+{
+    if (rd->res != rd->sres) smartwire_result_free(rd->res);
+    rd->res = NULL;
+}
+
+static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
+{
+    const char *sql = rd->sql;
     for (;;) {
         int r = read_byte(c);
         if (r < 0) goto fail;
@@ -2415,7 +2609,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
             free(body);
-            if (unload) { fclose(unload); unload = NULL; }
+            if (rd->unload) { fclose(rd->unload); rd->unload = NULL; }
             /* (#292) The load failed on the client and the server has now
              * answered to its end: the error is the local reason plus the
              * server text, and the session stays open. An open transaction
@@ -2427,17 +2621,19 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 nz_set_err(c, "%s; server: %s", local,
                            c->ext_load_srv[0] ? c->ext_load_srv : "no error text");
                 c->ext_load_failed = 0;
-                load_failed_now = have_err = 1;
+                load_failed_now = rd->have_err = 1;
                 if (c->in_tx) c->tx_failed = 1;
             }
+            /* (#816) The row set of a stream stays with the stream. */
+            if (rd->res && rd->res == rd->sres) rd->res = NULL;
             /* A statement with rows but no tag still counts (not seen live). */
-            if (res) {
-                if (have_err) smartwire_result_free(res);
-                else if (results_push(c, res)) {
-                    smartwire_result_free(res); res = NULL;
+            if (rd->res) {
+                if (rd->have_err) sw_rd_free_res(rd);
+                else if (results_push(c, rd->res)) {
+                    sw_rd_free_res(rd); rd->res = NULL;
                     nz_set_err(c, "out of memory"); return -1;
                 }
-                res = NULL;
+                rd->res = NULL;
             }
             /* GH #5: the server is ready again, so the connection is back in
              * sync and a recorded containment refusal can now be surfaced as
@@ -2458,7 +2654,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
              * PostgreSQL) ends the transaction there; follow JDBC #140 and
              * send ROLLBACK, so client and server agree that it is over. A
              * failed ROLLBACK closes the connection (rule F). */
-            if (have_err && c->in_tx && !c->closed && sw_first_keyword_is(sql, "COMMIT")) {
+            if (rd->have_err && c->in_tx && !c->closed && sw_first_keyword_is(sql, "COMMIT")) {
                 char why[512];
                 snprintf(why, sizeof why, "%s", c->err);
                 int rbrc = sw_run_ex(c, "ROLLBACK", 1);
@@ -2468,7 +2664,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 c->in_tx = 0;
                 c->tx_failed = 0;
             }
-            return have_err ? -1 : 0;
+            return rd->have_err ? -1 : 0;
         } else if (r == 'I') {
             /* (#153) EmptyQueryResponse. Live NPS 7.2 and 11.2 frame it like
              * every other message: marker, int32 length 1, one NUL byte, and
@@ -2483,7 +2679,20 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
-            if (!res && !(res = result_new())) {
+            /* (#816) A stream hands out the rows of ONE statement. A second
+             * row-returning statement in the same SQL text fails the stream:
+             * its rows are read and dropped, so the connection stays in step.
+             * smartwire_stream_close() drops every row set that comes. */
+            if (rd->discard || (rd->stream && rd->sres && !rd->res)) {
+                free(body);
+                if (!rd->discard)
+                    sw_stmt_error(c, &rd->have_err, "%s", "a stream reads the rows of one "
+                                  "statement, but the SQL text has a second statement that "
+                                  "returns rows; use smartwire_query_multi()");
+                rd->skip_rows = 1;
+                continue;
+            }
+            if (!rd->res && !(rd->res = result_new())) {
                 free(body); nz_set_err(c, "out of memory"); goto fail;
             }
             /* (#36) Every count, name and fixed field comes from the wire and
@@ -2491,10 +2700,10 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
              * already exist were allocated for the current ncols, and
              * smartwire_result_free walks ncols per row, so the column count
              * must not change once a row exists. */
-            if (res->nrows) {
+            if (rd->res->nrows || (rd->res == rd->sres && rd->rows_out)) {
                 free(body);
                 nz_set_err(c, "protocol error: row descriptor 'T' after %d row(s)",
-                           res->nrows);
+                           rd->res->nrows);
                 goto fail;
             }
             if (len < 2) {
@@ -2503,17 +2712,17 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 goto fail;
             }
             int n = (body[0] << 8) | body[1];
-            for (int k = 0; k < res->ncols; k++) free(res->names[k]);
-            free(res->names); free(res->oids);
-            res->names = NULL; res->oids = NULL; res->ncols = 0;
+            for (int k = 0; k < rd->res->ncols; k++) free(rd->res->names[k]);
+            free(rd->res->names); free(rd->res->oids);
+            rd->res->names = NULL; rd->res->oids = NULL; rd->res->ncols = 0;
             if (n) {
-                res->names = calloc((size_t)n, sizeof(char *));
-                res->oids = calloc((size_t)n, sizeof(int32_t));
-                if (!res->names || !res->oids) {
+                rd->res->names = calloc((size_t)n, sizeof(char *));
+                rd->res->oids = calloc((size_t)n, sizeof(int32_t));
+                if (!rd->res->names || !rd->res->oids) {
                     free(body); nz_set_err(c, "out of memory"); goto fail;
                 }
             }
-            res->ncols = n;                   /* names[] is NULL-filled: free-safe */
+            rd->res->ncols = n;                   /* names[] is NULL-filled: free-safe */
             size_t off = 2, blen = (size_t)len;
             for (int i = 0; i < n; i++) {
                 const unsigned char *nul = memchr(body + off, 0, blen - off);
@@ -2525,24 +2734,34 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                                n, len, i + 1);
                     goto fail;
                 }
-                res->names[i] = strdup((const char *)body + off);
-                if (!res->names[i]) { free(body); nz_set_err(c, "out of memory"); goto fail; }
+                rd->res->names[i] = strdup((const char *)body + off);
+                if (!rd->res->names[i]) { free(body); nz_set_err(c, "out of memory"); goto fail; }
                 off = (size_t)(nul - body) + 1;
-                res->oids[i] = be32(body + off);
+                rd->res->oids[i] = be32(body + off);
                 off += 4 + 2 + 4 + 1;
             }
+            free(body);
+            /* (#816) The columns of the stream are known: give control back
+             * to smartwire_stream_open() before any row is read. */
+            if (rd->stream && !rd->sres) { rd->sres = rd->res; return 1; }
+        } else if ((r == 'D' || r == 'Y') && (rd->discard || rd->skip_rows)) {
+            /* (#816) Rows that nobody reads: read each frame and drop it, so
+             * the memory stays flat while the stream is drained. */
+            int32_t len;
+            unsigned char *body = read_body(c, &len);
+            if (!body) goto fail;
             free(body);
         } else if (r == 'D') {                          /* PG-style row */
             /* (#153 review) Rows need the column count of a row descriptor.
              * A row without one is a broken stream (rule F), never a result. */
-            if (!res) {
+            if (!rd->res) {
                 nz_set_err(c, "protocol error: data row 'D' before a row descriptor 'T'");
                 goto fail;
             }
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
-            int n = res->ncols;
+            int n = rd->res->ncols;
             size_t blen = (size_t)len, bml = ((size_t)n + 7) / 8;
             /* (#36) the null bitmap must fit before any bit of it is read */
             if (blen < bml) {
@@ -2559,7 +2778,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
              * length (it can hold a NUL). Allocate lens only for such rows. */
             size_t *tlens = NULL;
             for (int i = 0; i < n; i++)
-                if (res->oids[i] == 2568 || res->oids[i] == 2569) {
+                if (rd->res->oids[i] == 2568 || rd->res->oids[i] == 2569) {
                     tlens = calloc((size_t)n, sizeof(size_t));
                     if (!tlens) { free(row); free(body); nz_set_err(c, "out of memory"); goto fail; }
                     break;
@@ -2592,7 +2811,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 /* (#663) The text row path (a query with no FROM) must give
                  * the value the table path gives for the same type. NPS sends
                  * BOOLEAN as t/f and VARBINARY as the text X'00FF'. */
-                if (res->oids[i] == 16 && vlen == 1 && (row[i][0] == 't' || row[i][0] == 'f')) {
+                if (rd->res->oids[i] == 16 && vlen == 1 && (row[i][0] == 't' || row[i][0] == 'f')) {
                     const char *w = row[i][0] == 't' ? "true" : "false";
                     char *nv = realloc(row[i], strlen(w) + 1);
                     if (!nv) {
@@ -2600,7 +2819,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                         free(row); free(tlens); free(body); nz_set_err(c, "out of memory"); goto fail;
                     }
                     row[i] = nv; strcpy(row[i], w); vlen = strlen(w);
-                } else if (res->oids[i] == 2568 || res->oids[i] == 2569) {
+                } else if (rd->res->oids[i] == 2568 || rd->res->oids[i] == 2569) {
                     /* Wrong bytes must never look like data: a text that is
                      * not X'<hex>' is a protocol error. */
                     size_t hl = vlen >= 3 ? vlen - 3 : 0;
@@ -2631,11 +2850,14 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             }
             if (tlens)   /* a NULL cell has length -1 by value_len, not this array */
                 for (int i = 0; i < n; i++) if (!row[i]) tlens[i] = 0;
-            if (result_add_row(res, row, tlens)) {
+            /* (#816) A stream keeps only the row the caller reads now. */
+            if (rd->res == rd->sres) result_clear_rows(rd->res);
+            if (result_add_row(rd->res, row, tlens)) {
                 for (int k = 0; k < n; k++) free(row[k]);
                 free(row); free(tlens); free(body); nz_set_err(c, "out of memory"); goto fail;
             }
             free(body);
+            if (rd->res == rd->sres) { rd->rows_out++; return 1; }
         } else if (r == 'X') {                          /* dbos descriptor */
             int32_t len;
             unsigned char *body = read_body(c, &len);
@@ -2644,7 +2866,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             free(body);
             if (perr) { nz_set_err(c, "malformed dbos descriptor 'X' (or out of memory)"); goto fail; }
         } else if (r == 'Y') {                          /* dbos data tuple */
-            if (!res) {                                 /* (#153 review), as 'D' */
+            if (!rd->res) {                                 /* (#153 review), as 'D' */
                 nz_set_err(c, "protocol error: dbos tuple 'Y' before a row descriptor 'T'");
                 goto fail;
             }
@@ -2667,7 +2889,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             }
             const unsigned char *rec = body + 4;        /* skip int32 recLen */
             size_t rlen = (size_t)len - 4;
-            int n = res->ncols;
+            int n = rd->res->ncols;
             char **row = calloc(n ? (size_t)n : 1, sizeof(char *));
             size_t *lens = calloc(n ? (size_t)n : 1, sizeof(size_t));
             if (!row || !lens) { free(row); free(lens); free(body); nz_set_err(c, "out of memory"); goto fail; }
@@ -2704,11 +2926,13 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 row[i] = vb.p ? vb.p : strdup("");
                 lens[i] = vb.p ? vb.len : 0;
             }
-            if (result_add_row(res, row, lens)) {
+            if (rd->res == rd->sres) result_clear_rows(rd->res);     /* (#816) */
+            if (result_add_row(rd->res, row, lens)) {
                 for (int k = 0; k < n; k++) free(row[k]);
                 free(row); free(lens); free(body); nz_set_err(c, "out of memory"); goto fail;
             }
             free(body);
+            if (rd->res == rd->sres) { rd->rows_out++; return 1; }
         } else if (r == 'C') {                          /* CommandComplete tag */
             int32_t len;
             unsigned char *body = read_body(c, &len);
@@ -2724,12 +2948,12 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             /* (#251) The first tag answers the first statement. A COMMIT
              * answered with ROLLBACK was rolled back (a server-side abort
              * the client did not see): it must never read as success. */
-            int first_tag = ntags++ == 0;
+            int first_tag = rd->ntags++ == 0;
             if (first_tag && strcmp(tag, "ROLLBACK") == 0 && sw_is_commit(sql)) {
-                sw_stmt_error(c, &have_err, "%s", SW_COMMIT_ROLLED_BACK);
-                smartwire_result_free(res); res = NULL;
+                sw_stmt_error(c, &rd->have_err, "%s", SW_COMMIT_ROLLED_BACK);
+                sw_rd_free_res(rd); rd->res = NULL;
                 free(body);
-                ignored[0] = 0;
+                rd->ignored[0] = 0;
                 continue;
             }
             /* (#282) NPS 7.2 and 11.2 answer the COMMIT of a transaction that
@@ -2737,44 +2961,46 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
              * "transaction is aborted, COMMIT ignored; now accepting
              * queries", and roll back. The tag alone reads as success, so
              * the notice of THIS statement decides. */
-            if (strcmp(tag, "COMMIT") == 0 && ignored[0]) {
-                sw_stmt_error(c, &have_err, SW_COMMIT_IGNORED, ignored);
-                smartwire_result_free(res); res = NULL;
+            if (strcmp(tag, "COMMIT") == 0 && rd->ignored[0]) {
+                sw_stmt_error(c, &rd->have_err, SW_COMMIT_IGNORED, rd->ignored);
+                sw_rd_free_res(rd); rd->res = NULL;
                 free(body);
-                ignored[0] = 0;
+                rd->ignored[0] = 0;
                 continue;
             }
-            ignored[0] = 0;
+            rd->ignored[0] = 0;
             if (strcmp(tag, "*ABORT STATE*") == 0) {
                 /* The server ignored this statement: it must never read as
                  * success. Normally refused before the send (tx_failed); this
                  * catches a failed transaction the client did not see. */
                 c->in_tx = 1; c->tx_failed = 1;
-                sw_stmt_error(c, &have_err, "the server ignored the statement: %s",
+                sw_stmt_error(c, &rd->have_err, "the server ignored the statement: %s",
                               SW_ABORTED_MSG);
-                smartwire_result_free(res); res = NULL;
+                sw_rd_free_res(rd); rd->res = NULL;
                 free(body);
                 continue;
             }
-            if (!res && !(res = result_new())) {
+            if (!rd->res && !(rd->res = result_new())) {
                 free(body); nz_set_err(c, "out of memory"); goto fail;
             }
             long long v;
             if (sscanf(tag, "INSERT %*d %lld", &v) == 1)
-                res->update_count = v;
+                rd->res->update_count = v;
             else if (sscanf(tag, "UPDATE %lld", &v) == 1 ||
                      sscanf(tag, "DELETE %lld", &v) == 1)
-                res->update_count = v;
-            res->tag = (char *)body;                    /* the result owns it */
+                rd->res->update_count = v;
+            rd->res->tag = (char *)body;                    /* the result owns it */
+            /* (#816) The tag of the stream's statement stays on the stream. */
+            if (rd->res == rd->sres) { rd->res = NULL; continue; }
             /* After a statement error the server runs nothing more (live: "SELECT
              * 1; SELECT 1/0; SELECT 3" gives T D C E Z), but never let a
              * later result pass as part of a failed call. */
-            if (have_err) smartwire_result_free(res);
-            else if (results_push(c, res)) {
-                smartwire_result_free(res); res = NULL;
+            if (rd->have_err) sw_rd_free_res(rd);
+            else if (results_push(c, rd->res)) {
+                sw_rd_free_res(rd); rd->res = NULL;
                 nz_set_err(c, "out of memory"); goto fail;
             }
-            res = NULL;
+            rd->res = NULL;
         } else if (r == 'E') {
             /* Server error. Keep reading to ReadyForQuery BEFORE returning, or
              * the connection desyncs one message per statement (found live).
@@ -2784,6 +3010,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             if (!body) goto fail;
             char *nl = (char *)body;
             nl[strcspn(nl, "\r\n")] = 0;
+            if (!rd->have_err) sw_note_server_error(c, nl);      /* (#817) */
             /* (#292) After our load ERROR frame, this is the server's own
              * text. The local reason stays first in the error; the two
              * join at 'Z'. */
@@ -2791,20 +3018,20 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
                 if (!c->ext_load_srv[0])
                     snprintf(c->ext_load_srv, sizeof c->ext_load_srv, "%s", nl);
             } else
-                sw_stmt_error(c, &have_err, "%s", nl);
+                sw_stmt_error(c, &rd->have_err, "%s", nl);
             free(body);
             if (c->in_tx) c->tx_failed = 1;             /* (#153) */
-            ignored[0] = 0;                             /* (#282) */
+            rd->ignored[0] = 0;                             /* (#282) */
             /* The failed statement's partial rows are not a result. */
-            smartwire_result_free(res); res = NULL;
+            sw_rd_free_res(rd); rd->res = NULL;
         } else if (r == 'N') {                          /* (#153) NoticeResponse */
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
             notice_add(c, (const char *)body);          /* text up to its NUL */
             if (sw_contains_ci((const char *)body, "COMMIT ignored")) {
-                snprintf(ignored, sizeof ignored, "%s", (const char *)body);
-                ignored[strcspn(ignored, "\r\n")] = 0;
+                snprintf(rd->ignored, sizeof rd->ignored, "%s", (const char *)body);
+                rd->ignored[strcspn(rd->ignored, "\r\n")] = 0;
             }
             free(body);
         } else if (r == 'P' || r == 'L') {              /* portal/log */
@@ -2814,12 +3041,12 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             free(body);
         /* ---- external-table data channel (REMOTESOURCE 'odbc') ---------- */
         } else if (r == 'u') {
-            unload = ext_unload_init(c);
-            if (!unload) goto fail;
+            rd->unload = ext_unload_init(c);
+            if (!rd->unload) goto fail;
         } else if (r == 'U') {
-            if (!unload) { nz_set_err(c, "'U' before 'u'"); goto fail; }
-            int uerr = ext_unload_data(c, unload);
-            unload = NULL;                              /* closed by handler */
+            if (!rd->unload) { nz_set_err(c, "'U' before 'u'"); goto fail; }
+            int uerr = ext_unload_data(c, rd->unload);
+            rd->unload = NULL;                              /* closed by handler */
             if (uerr) goto fail;
         } else if (r == 'l') {
             if (ext_load_file(c)) goto fail;
@@ -2830,7 +3057,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
              * 'Z': read on, the session stays open. */
             if (c->ext_load_failed) continue;
             nz_set_err(c, "external table: cancelled by server (parser abort)");
-            at_boundary = 1;           /* (#264) the abort was read whole */
+            rd->at_boundary = 1;           /* (#264) the abort was read whole */
             goto fail;
         } else if (r == 'e') {
             if (ext_receive_log(c)) goto fail;
@@ -2843,7 +3070,7 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
             if (!body) goto fail;
             free(body);
             nz_set_err(c, "unexpected message type 0x%02x", r);
-            at_boundary = 1;
+            rd->at_boundary = 1;
             goto fail;
         } else {
             /* Its frame is not known: the position is lost. */
@@ -2856,8 +3083,8 @@ fail:
     /* An I/O or protocol failure before 'Z': the stream position is unknown,
      * so no result of this call is trustworthy, and the next call would read
      * the rest of this answer as its own. Close the connection (#153). */
-    if (unload) fclose(unload);
-    smartwire_result_free(res);
+    if (rd->unload) fclose(rd->unload);
+    sw_rd_free_res(rd);
     results_clear(c);
     /* (#292) The answer to the failed load did not end well: keep the local
      * reason in front of what went wrong. */
@@ -2872,7 +3099,7 @@ fail:
     /* (#251) The COMMIT may or may not have taken effect: never report it
      * as rolled back (or as committed). */
     if (sw_is_commit(sql)) sw_err_prefix(c, SW_COMMIT_UNKNOWN);
-    if (at_boundary && sw_recover(c) == 0) return -1;
+    if (rd->at_boundary && sw_recover(c) == 0) return -1;
     sw_abandon(c);
     return -1;
 }
@@ -2946,9 +3173,15 @@ static int sw_sets_datestyle(const char *q)
     return 0;
 }
 
+#define SW_STREAM_BUSY "a stream is open on this connection: read it to the end " \
+                       "or call smartwire_stream_close() first; nothing was sent"
+
 static int sw_begin_call(smartwire_conn *c, const char *sql)
 {
     if (c->busy) return -2;
+    /* (#816) Refuse before anything is cleared: the stream still owns the
+     * notices and the socket. */
+    if (c->stream) { nz_set_err(c, "%s", SW_STREAM_BUSY); return -1; }
     c->err[0] = 0;
     c->update_count = -1;
     results_clear(c);
@@ -3082,6 +3315,7 @@ smartwire_result *smartwire_query_multi(smartwire_conn *c, const char *sql)
 smartwire_result *smartwire_next_result(smartwire_conn *c)
 {
     if (!c || c->busy) return NULL;                     /* re-entrant: refused */
+    if (c->stream) { nz_set_err(c, "%s", SW_STREAM_BUSY); return NULL; }   /* (#816) */
     if (c->result_pos < c->nresults) {
         smartwire_result *r = sw_take(c, c->result_pos);
         c->result_pos++;
@@ -3094,6 +3328,157 @@ smartwire_result *smartwire_next_result(smartwire_conn *c)
         c->deferred_err[0] = 0;
     }
     return NULL;
+}
+
+/* ---- streams (#816) -------------------------------------------------------
+ *
+ * smartwire_query() reads the whole answer before it returns, so the memory
+ * grows with the row count (1M one-column rows: 343 MB). A stream reads one
+ * row from the socket for each smartwire_stream_next() call, so the memory
+ * stays flat. The reader is the same code as for smartwire_query()
+ * (sw_read_answer() in stream mode), so every protocol rule stays the same.
+ */
+#define SW_STREAM_CLOSED "the connection was closed before the end of the stream: " \
+                         "the rest of the rows was read and dropped"
+
+struct smartwire_stream {
+    smartwire_conn *c;         /* NULL after smartwire_close() drained it */
+    sw_qstate q;               /* the deadlines of the stream's statement */
+    sw_rd rd;
+    char *sql;                 /* owned copy: the reader needs it to the end */
+    int in_tx_before;
+    int done;                  /* the answer was read to its end, or failed */
+    int rc;                    /* 0, or -1: the stream failed */
+    char err[256];             /* (#816) why the stream failed when c is gone */
+    long long caller_since;    /* when control went back to the caller; 0 = never */
+};
+
+
+static void sw_stream_finish(smartwire_stream *s, int rc)
+{
+    smartwire_conn *c = s->c;
+    s->done = 1;
+    s->rc = sw_stmt_end(c, &s->q, 1, s->in_tx_before, rc);
+    if (s->rc == 0) c->update_count = sw_call_count(c);
+    c->stream = NULL;
+    /* The notice callbacks run after the read to 'Z', as in sw_exec(). */
+    c->busy = 1;
+    if (c->notice_fn)
+        for (int i = 0; i < c->nnotices && c->fd >= 0; i++)
+            c->notice_fn(c->notice_arg, c->notices[(c->notice_start + i) % SW_MAX_NOTICES]);
+    c->busy = 0;
+}
+
+/* Read on to the next row (1), the end (0) or a failure (-1). */
+static int sw_stream_pump(smartwire_stream *s)
+{
+    smartwire_conn *c = s->c;
+    /* The query timeout counts only the time the library waits for the
+     * server. The time the caller held a row is not the server's: move the
+     * deadline on by it, so a slow consumer never loses rows to a timeout
+     * while the server has already sent them. */
+    if (s->caller_since && s->q.timeout_at && !s->q.drain_at)
+        s->q.timeout_at += sw_now_ms() - s->caller_since;
+    s->caller_since = 0;
+    c->q = &s->q;
+    int r = sw_read_answer(c, &s->rd);
+    c->q = NULL;
+    if (r == 1) { s->caller_since = sw_now_ms(); return 1; }
+    sw_stream_finish(s, r);
+    return s->rc;
+}
+
+/* Read the rest of the answer and drop it. Returns 0 (the connection is in
+ * step), 1 (in step, but the server reported an error: smartwire_error()),
+ * or -1 (the drain failed and the connection is closed). */
+static int sw_stream_drain(smartwire_stream *s)
+{
+    smartwire_conn *c = s->c;
+    s->rd.discard = 1;
+    if (s->caller_since && s->q.timeout_at && !s->q.drain_at)     /* as sw_stream_pump() */
+        s->q.timeout_at += sw_now_ms() - s->caller_since;
+    s->caller_since = 0;
+    /* (#816, owner decision) An early close NEVER sends a cancel, in or
+     * out of a transaction: it reads the rest of the answer and drops it.
+     * Only smartwire_cancel() and the query timeout cancel a statement. A
+     * server that sends nothing for c->drain_timeout_ms fails the read; the
+     * connection is then given up as after any broken read (#264). */
+    s->q.idle_ms = c->drain_timeout_ms;
+    c->q = &s->q;
+    int r = sw_read_answer(c, &s->rd);
+    c->q = NULL;
+    sw_stream_finish(s, r);
+    if (c->closed) return -1;
+    if (s->rc == 0) return 0;
+    return 1;
+}
+
+smartwire_stream *smartwire_stream_open(smartwire_conn *c, const char *sql)
+{
+    if (!c) return NULL;
+    if (sw_begin_call(c, sql)) return NULL;     /* re-entrant, stream open, NULL sql */
+    smartwire_stream *s = calloc(1, sizeof *s);
+    if (!s || !(s->sql = strdup(sql))) {
+        free(s);
+        nz_set_err(c, "out of memory");
+        return NULL;
+    }
+    s->c = c;
+    s->rd.sql = s->sql;
+    s->rd.stream = 1;
+    s->in_tx_before = c->in_tx;
+    sw_stmt_begin(c, &s->q, 0);
+    c->q = &s->q;
+    int rc = sw_send_query(c, s->sql, 0);
+    c->q = NULL;
+    if (rc) {
+        (void)sw_stmt_end(c, &s->q, 1, s->in_tx_before, -1);
+        free(s->sql); free(s);
+        return NULL;
+    }
+    c->stream = s;
+    /* Read to the row descriptor (1), or to the end of an answer with no
+     * rows (0). A failure before the first row returns NULL: the reader has
+     * read the answer to its end, or closed a broken connection. */
+    if (sw_stream_pump(s) < 0) {
+        smartwire_result_free(s->rd.sres);
+        free(s->sql); free(s);
+        return NULL;
+    }
+    return s;
+}
+
+int smartwire_stream_next(smartwire_stream *s)
+{
+    if (!s) return -1;
+    if (s->rd.sres) result_clear_rows(s->rd.sres);  /* the last row is no longer valid */
+    if (s->done || !s->c) return s->rc ? -1 : 0;
+    if (s->c->busy) return -1;                        /* from a notice callback */
+    return sw_stream_pump(s);
+}
+
+const char *smartwire_stream_error(const smartwire_stream *s)
+{
+    if (!s) return "stream is NULL";
+    if (s->err[0]) return s->err;
+    return s->c ? smartwire_error(s->c) : "";
+}
+
+const smartwire_result *smartwire_stream_result(const smartwire_stream *s)
+{
+    return s ? s->rd.sres : NULL;
+}
+
+int smartwire_stream_close(smartwire_stream *s)
+{
+    if (!s) return 0;
+    int rc = 0;
+    if (s->c && !s->done && !s->c->busy) rc = sw_stream_drain(s);
+    else if (!s->c) rc = s->rc;                       /* smartwire_close() drained it */
+    smartwire_result_free(s->rd.sres);
+    free(s->sql);
+    free(s);
+    return rc;
 }
 
 /* ---- injection-safe parameter interpolation -----------------------------------
@@ -4068,6 +4453,7 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     if (!c) { close(fd); snprintf(errbuf, errlen, "out of memory"); return NULL; }
     c->fd = fd;
     c->update_count = -1;
+    c->drain_timeout_ms = 60000;       /* (#816) owner default: 60 s */
     c->peer = peer;                    /* (#188) the cancel socket dials this */
     c->peerlen = peerlen;
     pthread_mutex_init(&c->cancel_mu, NULL);
@@ -4562,6 +4948,20 @@ void smartwire_close(smartwire_conn *c)
      * Closing while another thread is INSIDE a call on c is not allowed (the
      * header says so): to stop that call, use smartwire_cancel(), and close
      * after the call has returned. */
+    /* (#816) An open stream: read the rest of its answer (or cancel, then
+     * read) before the socket closes. NPS 7.2 restarts when a client closes
+     * its socket under a running statement (#188). The caller still frees
+     * the stream with smartwire_stream_close(). */
+    if (c->stream) {
+        smartwire_stream *s = c->stream;
+        (void)sw_stream_drain(s);
+        /* The caller did not read to the end: the rows that were drained
+         * are lost. That must never read as a complete result, so the
+         * stream fails. */
+        s->rc = -1;
+        snprintf(s->err, sizeof s->err, "%s", SW_STREAM_CLOSED);
+        s->c = NULL;
+    }
     pthread_mutex_lock(&c->cancel_mu);
     sw_cv_wait_ms(c, sw_has_inflight, sw_cancel_io_ms + 1000);
     pthread_mutex_unlock(&c->cancel_mu);
@@ -4583,6 +4983,7 @@ void smartwire_close(smartwire_conn *c)
     results_clear(c);                                   /* (#153) */
     notices_clear(c);
     free(c->local_data_dir);
+    free(c->srv_err);                                   /* (#817) */
     pthread_cond_destroy(&c->cancel_cv);
     pthread_mutex_destroy(&c->cancel_mu);
     free(c);
@@ -4644,6 +5045,11 @@ int smartwire_tls_forward_secret(const smartwire_conn *c)
 }
 
 void smartwire_free_string(char *s) { free(s); }
+
+void smartwire_set_drain_timeout(smartwire_conn *c, int timeout_ms)
+{
+    if (c) c->drain_timeout_ms = timeout_ms > 0 ? timeout_ms : 0;
+}
 
 void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms)
 {

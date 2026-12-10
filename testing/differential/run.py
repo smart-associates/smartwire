@@ -2,11 +2,15 @@
 """Run the differential corpus through each driver on each test system.
 
   run.py [--systems nps72,nps112] [--drivers python,jdbc] [--no-setup] [--keep] [--out DIR]
+         [--prefix SWDIFF_XXXXXX_]
 
-1. setup.py loads the SWDIFF_* tables (skip with --no-setup).
+1. setup.py loads the tables of this run (skip with --no-setup).
 2. Each runner of runners.json runs once per system; its stdout is the result.
 3. compare.py prints the matrix: pass / differs / error per driver and system.
-4. setup.py --drop removes the SWDIFF_* tables (skip with --keep).
+4. setup.py --drop removes the tables of this run (skip with --keep).
+
+Each run has its own table prefix (SWDIFF_<random6>_, #693). Two runs at once
+never share a table. The runners get a copy of the corpus with this prefix.
 
 Credentials go to each runner in a 0600 file in a private temporary
 directory, never on the command line. Reports name systems, not hosts.
@@ -23,9 +27,24 @@ import compare
 import swdiff_common as C
 
 
+def write_run_corpus(out_dir, prefix):
+    """Write a copy of corpus.json with this run's table prefix. Return its path.
+
+    The runners read this copy, so their SQL names the tables of this run.
+    The expected values come from corpus.json, which this function never changes.
+    """
+    with open(os.path.join(C.HERE, "corpus.json"), encoding="utf-8") as f:
+        corpus = json.load(f)
+    path = os.path.join(out_dir, "corpus_%s.json" % prefix.strip("_"))
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(C.apply_prefix(corpus, prefix), f, ensure_ascii=False)
+    return path
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--systems")
+    ap.add_argument("--prefix")
     ap.add_argument("--drivers")
     ap.add_argument("--no-setup", action="store_true")
     ap.add_argument("--keep", action="store_true")
@@ -40,12 +59,14 @@ def main():
     runners = [r for r in reg if (r["name"] in want if want else r["enabled"])]
     if want and len(runners) != len(want):
         sys.exit("unknown driver(s): %s" % (set(want) - {r["name"] for r in runners}))
-    sys_arg = ["--systems", ",".join(s["name"] for s in syss)]
+    prefix = a.prefix or C.new_prefix()
+    print("table prefix: %s" % prefix)
+    sys_arg = ["--systems", ",".join(s["name"] for s in syss), "--prefix", prefix]
     if not a.no_setup:
         subprocess.run([sys.executable, os.path.join(C.HERE, "setup.py")] + sys_arg, check=True)
     os.makedirs(a.out, exist_ok=True)
-    corpus_path = os.path.join(C.HERE, "corpus.json")
     tmp = tempfile.mkdtemp(prefix="swdiff_")
+    corpus_path = write_run_corpus(tmp, prefix)
     results = []
     try:
         for s in syss:
@@ -81,7 +102,7 @@ def main():
         shutil.rmtree(tmp, ignore_errors=True)
         if not a.no_setup and not a.keep:
             subprocess.run([sys.executable, os.path.join(C.HERE, "setup.py"), "--drop"] + sys_arg)
-    with open(corpus_path, encoding="utf-8") as f:
+    with open(os.path.join(C.HERE, "corpus.json"), encoding="utf-8") as f:
         corpus = json.load(f)
     report = compare.compare(corpus, results)
     with open(os.path.join(a.out, "report.json"), "w", encoding="utf-8") as f:

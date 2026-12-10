@@ -65,5 +65,5 @@ mod sqlstate;
 #[cfg(feature = "tls")]
 mod tls;
 
-pub use cancel::CancelHandle;
+pub use cancel::{CancelHandle, DEFAULT_DRAIN_TIMEOUT};
 pub use conn::{Column, ConnectOpts, Connection, Error, QueryIter, Result, Rows, StatementResult, TlsInfo, Transaction, Value, MAX_NOTICES, MAX_NOTICE_BYTES};
