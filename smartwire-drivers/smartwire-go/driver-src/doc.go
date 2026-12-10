@@ -197,15 +197,22 @@ Transactions are started by calling Begin.
 
 # Supported Data Types
 
-This package returns the following types for values from the Netezza backend:
+This package returns the following Go types for values from the Netezza backend:
 
-  - integer types byteint, smallint, integer, and bigint are returned as int8, int 16, int 32 and int64 respectively
-  - floating-point types real and double precision are returned as float32 and float64 respectively
+  - integer types byteint, smallint, integer and bigint are all returned as int64
+  - floating-point types real and double precision are both returned as float64
   - character types char, varchar, nchar and nvarchar are returned as string
-  - temporal types date, time, timetz, timestamp, interval and timestamptz are
-    returned as string
-  - numeric and geometry are returned as string
+  - date, time, timetz and timestamp are returned as time.Time. A time has the
+    date 0000-01-01. A timetz keeps its zone offset. A date or timestamp before
+    year 1 follows the astronomical year (1 BC is year 0).
+  - interval is returned as string, in the text form of the server
+  - numeric is returned as string, so that no precision is lost
+  - varbinary is returned as []byte
   - the boolean type is returned as bool
+  - geometry (st_geometry) is returned as string from a table column and as
+    []byte from an expression
+
+A NULL is returned as nil.
 
 # External table
 
