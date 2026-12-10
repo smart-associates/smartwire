@@ -2433,10 +2433,16 @@ defmodule SmartWire do
 
     key = {__MODULE__, :ext_refused}
     prev = Process.get(key)
-    # (#656) The server names the log file too: it always opens exclusive, so
-    # it never replaces a file and never follows a symlink. An existing file
-    # is skipped with the warning below; the load still succeeds.
-    f = open_ext_write(conn, checked_ext_path(conn, log_path), true)
+    # (#656, owner decision) The server names the log file too: it opens
+    # exclusive, so it never replaces a file, never appends and never follows
+    # a symlink. When the name exists, the log goes to a fresh name, and the
+    # warning names it. The load still succeeds.
+    target = checked_ext_path(conn, log_path)
+    {f, used} = open_ext_log(conn, target, 1)
+
+    if used != nil and used != target,
+      do: Logger.warning("smartwire: the server's log file #{inspect(target)} exists; " <>
+                           "the log was written to #{inspect(used)}")
 
     if Process.get(key) != prev do
       why = Process.get(key)
@@ -2446,6 +2452,39 @@ defmodule SmartWire do
 
     receive_log_blocks(conn, f)
     File.close(f)
+  end
+
+  # (#656) The first free name of NAME, NAME.2, NAME.3, ... Returns {io, name}.
+  @ext_log_max_tries 1000
+  defp open_ext_log(_conn, nil, _k), do: {elem(File.open(null_device(), [:append, :binary]), 1), nil}
+
+  defp open_ext_log(_conn, target, k) when k > @ext_log_max_tries do
+    ext_refuse("no free name for #{inspect(target)} after #{@ext_log_max_tries} tries")
+    {elem(File.open(null_device(), [:append, :binary]), 1), nil}
+  end
+
+  defp open_ext_log(conn, target, k) do
+    cand = if k == 1, do: target, else: "#{target}.#{k}"
+    # A name that exists (a symlink too) moves on to the next name before the
+    # open, so the local_data_dir symlink refusal never drops the log. The
+    # exclusive open below still guards a name that appears after this check.
+    taken = match?({:ok, %{type: t}} when t != :other, File.lstat(cand))
+
+    case if(taken, do: {:exists, nil}, else: open_ext_new(conn, cand)) do
+      {:ok, f} ->
+        {f, cand}
+
+      {:exists, _} ->
+        open_ext_log(conn, target, k + 1)
+
+      {:refused, reason} ->
+        ext_refuse(reason)
+        {elem(File.open(null_device(), [:append, :binary]), 1), nil}
+
+      {:error, reason} ->
+        ext_refuse("cannot open #{cand}: #{:file.format_error(reason)}")
+        {elem(File.open(null_device(), [:append, :binary]), 1), nil}
+    end
   end
 
   defp receive_log_blocks(conn, f) do
@@ -2580,7 +2619,7 @@ defmodule SmartWire do
 
         f
 
-      {:refused, reason} ->
+      {tag, reason} when tag in [:refused, :exists] ->
         ext_refuse(reason)
         {:ok, f} = File.open(null_device(), [:append, :binary])
         f
@@ -2606,7 +2645,7 @@ defmodule SmartWire do
       {:error, :eexist} ->
         case File.lstat(target) do
           {:ok, %{type: :other}} -> open_ext_file(conn, target, [:append, :binary], true)
-          _ -> {:refused, exists_refusal(target)}
+          _ -> {:exists, exists_refusal(target)}
         end
 
       other ->

@@ -5,6 +5,8 @@
 # appliance; the entry point is SmartWire.query/2. Dummy data only.
 Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
+ExUnit.start(autorun: false)
+require Logger
 
 fail = fn m -> IO.puts("FAILED: #{m}"); System.halt(1) end
 check = fn cond, m -> if not cond, do: fail.(m) end
@@ -106,10 +108,17 @@ end
 tag = fn t -> <<?C, 0::32, (byte_size(t) + 1)::signed-32, t::binary, 0>> end
 send_frames = fn frames -> fn s -> :ok = :gen_tcp.send(s, frames); Process.sleep(300); :ok end end
 File.write!(root <> "/OLD.SWTEST.nzlog", "old log\n")
-{res, _} = run.([local_data_dir: root], "SELECT 1",
-                send_frames.(logframe.("/tmp", "OLD.SWTEST", "new") <> tag.("INSERT 0 1") <> ready))
-check.(match?({:ok, _}, res), "#656 existing log failed the load: #{inspect(res)}")
-check.(File.read!(root <> "/OLD.SWTEST.nzlog") == "old log\n", "#656 existing log replaced")
+for {k, txt} <- [{2, "new"}, {3, "newer"}] do
+  log = ExUnit.CaptureLog.capture_log(fn ->
+    {res, _} = run.([local_data_dir: root], "SELECT 1",
+                    send_frames.(logframe.("/tmp", "OLD.SWTEST", txt) <> tag.("INSERT 0 1") <> ready))
+    check.(match?({:ok, _}, res), "#656 existing log failed the load: #{inspect(res)}")
+  end)
+  used = root <> "/OLD.SWTEST.nzlog.#{k}"
+  check.(File.read!(root <> "/OLD.SWTEST.nzlog") == "old log\n", "#656 existing log replaced")
+  check.(File.read(used) == {:ok, txt}, "#656 the log did not go to #{used}")
+  check.(String.contains?(log, used), "#656 the warning does not name #{used}: #{inspect(log)}")
+end
 victim = root <> "/logvictim656.txt"
 File.write!(victim, "VICTIM")
 File.ln_s!(victim, root <> "/LNK.SWTEST.nzlog")
@@ -117,7 +126,8 @@ File.ln_s!(victim, root <> "/LNK.SWTEST.nzlog")
                 send_frames.(logframe.(root, "LNK.SWTEST", "evil") <> tag.("INSERT 0 1") <> ready))
 check.(match?({:ok, _}, res), "#656 symlink log failed the load: #{inspect(res)}")
 check.(File.read!(victim) == "VICTIM", "#656 log symlink followed: #{inspect(File.read!(victim))}")
-IO.puts("ok #656 a log file is never replaced and never follows a symlink")
+check.(File.read(root <> "/LNK.SWTEST.nzlog.2") == {:ok, "evil"}, "#656 the log beside a symlink did not go to .2")
+IO.puts("ok #656 a log file is never replaced, goes to a fresh name, never follows a symlink")
 
 # ---- #466: a relative name lands in local_data_dir -------------------------
 File.rm("rel466.txt")
