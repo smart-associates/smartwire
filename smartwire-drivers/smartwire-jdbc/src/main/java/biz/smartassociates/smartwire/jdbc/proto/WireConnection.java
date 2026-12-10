@@ -1743,6 +1743,7 @@ public final class WireConnection {
         // The connection now stays open after a failed load, so a reason
         // that an earlier call left must never fail this healthy call.
         extRefused=null; extStepMark=-1;
+        unlCreated=null;           // #862: no file of an older call
         loadWatchdog=null;
         lastNotices.clear();
         dbos=null;                 // descriptor is per-statement
@@ -1852,6 +1853,7 @@ public final class WireConnection {
                 rbuf=readN(readI32());
                 String tag=new String(rbuf,StandardCharsets.UTF_8).trim();
                 long count=parseCommandTag(tag);
+                unlCreated=null;   // #862: this statement is complete; its file is a result, not a partial file
                 // #150: the tag ends one statement. Keep its result in order;
                 // the next 'T' starts the row set of the next statement.
                 if(cur!=null && cur==p.streamed){
@@ -1952,6 +1954,7 @@ public final class WireConnection {
             }
         }
         } catch (IOException e) {
+            e=unlCleanup(e);   // #862: the statement failed; remove the unload file that it created
             if(!synced) closeQuietly();
             if(p.streamed!=null) p.streamed.more=false;   // #816: no more rows come
             // #292: the link broke after a failed load (or the load watchdog
@@ -2119,8 +2122,9 @@ public final class WireConnection {
             // unloadOverwrite=true. The refused file is never opened for write.
             // #656 review (same rule as the other drivers): an existing FIFO
             // is accepted. It is opened without create or truncate.
-            f=openExtOut(checked, isFifo(checked.toPath()) ? OUT_FIFO
-                : unloadOverwrite ? OUT_TRUNCATE : OUT_CREATE_NEW);
+            int outMode=isFifo(checked.toPath()) ? OUT_FIFO : unloadOverwrite ? OUT_TRUNCATE : OUT_CREATE_NEW;
+            f=openExtOut(checked, outMode);
+            if(outMode==OUT_CREATE_NEW) unlRecord(checked.toPath());   // #862
             if(extTestUnloadOut!=null) f=extTestUnloadOut.apply(f);
         } catch (java.nio.file.FileAlreadyExistsException exists) {
             // #656 owner decision: with unloadTimestamp=true, a taken name sends
@@ -2196,6 +2200,7 @@ public final class WireConnection {
             if(java.nio.file.Files.exists(f.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue;
             try {
                 java.io.OutputStream o=openExtOut(f, OUT_CREATE_NEW);
+                unlRecord(f.toPath());   // #862
                 addNotice("WARNING: external table: the unload file '"+fname+"' exists; the driver"
                     +" wrote the rows to '"+f.getPath()+"' and did not change the existing file (GH #656).");
                 return o;
@@ -2203,6 +2208,69 @@ public final class WireConnection {
         }
         throw new IOException("external table unload refused: the file '"+fname+"' exists, and the names '"
             +base+"' to '"+base+"."+MAX_LOG_SUFFIX+"' are all taken (GH #656)");
+    }
+
+    // ---- #862: remove the file that a failed unload created ------------------
+    /** The unload file that the statement being read created by an exclusive
+     *  create: its real path and its identity (the file key; where a file
+     *  system has none, as on Windows, nothing is removed and a WARNING says so). It belongs to ONE
+     *  statement: the CommandComplete tag clears it, so an error of a LATER
+     *  statement of the same SQL text never removes it. */
+    private java.nio.file.Path unlPath;
+    private Object unlKey;
+    private Object unlCreated;
+
+    private void unlRecord(java.nio.file.Path p){
+        try {
+            java.nio.file.attribute.BasicFileAttributes a=java.nio.file.Files.readAttributes(
+                p,java.nio.file.attribute.BasicFileAttributes.class,java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            if(!a.isRegularFile()) return;
+            unlPath=p.toRealPath(java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            unlKey=a.fileKey();
+            unlCreated=Boolean.TRUE;
+        } catch(IOException|RuntimeException e){ unlCreated=null; }
+    }
+
+    /**
+     * The statement failed. Remove the file that it created, so that the
+     * caller can run the same unload again: a partial file must not stay
+     * behind as if it were a good result. The name is removed only when it
+     * still points at the created file (the file key, no link followed). The
+     * original error stays the error; a failed removal is a WARNING and a
+     * note at the end of the text. Java has no directory handle for a delete,
+     * so a swap of a parent directory between the check and the delete is a
+     * limit of this driver: the check and the delete both name the real path
+     * that the open gave, and the file key must match first.
+     */
+    private IOException unlCleanup(IOException e){
+        if(unlCreated==null) return e;
+        unlCreated=null;
+        java.nio.file.Path p=unlPath;
+        String note=null;
+        if(unlKey==null){
+            // No file key (Windows): the creation time is not an identity (NTFS keeps it for
+            // a re-created file of the same name), so the driver cannot prove that the name
+            // still holds the file that it created. It removes nothing and says so.
+            note="the driver cannot remove the partial unload file '"+p+"' on this platform; remove it before you run the unload again";
+            LOG.warning("smartwire: "+note);
+            if(e.getClass()==IOException.class) return new IOException(e.getMessage()+" ("+note+")", e);
+            return e;
+        }
+        try {
+            java.nio.file.attribute.BasicFileAttributes a=java.nio.file.Files.readAttributes(
+                p,java.nio.file.attribute.BasicFileAttributes.class,java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            boolean same=a.isRegularFile() && !a.isSymbolicLink()
+                && unlKey.equals(a.fileKey());
+            if(same) java.nio.file.Files.deleteIfExists(p);
+        } catch(java.nio.file.NoSuchFileException gone){
+            /* already gone */
+        } catch(IOException|RuntimeException x){
+            note="the driver could not remove the partial unload file '"+p+"': "+x;
+            LOG.warning("smartwire: "+note);
+        }
+        if(note==null) return e;
+        if(e.getClass()==IOException.class) return new IOException(e.getMessage()+" ("+note+")", e);
+        return e;   // a subclass keeps its type; the WARNING above carries the note
     }
 
     /** int16 read straight from the stream (not from rbuf). */
@@ -2410,6 +2478,11 @@ public final class WireConnection {
             extCheckOpened(p,key,false);
             // #656 review: OUT_FIFO writes only to a FIFO; every other mode
             // only to a regular file (a FIFO must never be truncated).
+            // #859: this check is by PATH, because Java has no fstat on a channel.
+            // The path can change between the open and this call. extCheckOpened
+            // above narrows the window: it compares the file key of the name
+            // with the key that was read before the open (no link followed).
+            // A swap in the remaining window is a limit of this driver.
             boolean regular=java.nio.file.Files.isRegularFile(p,java.nio.file.LinkOption.NOFOLLOW_LINKS);
             if(mode==OUT_FIFO ? regular : !regular)
                 throw new ExtRefusedException("external-table path refused: the opened file '"+p+"' is "

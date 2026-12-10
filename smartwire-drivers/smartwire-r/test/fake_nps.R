@@ -82,3 +82,6 @@ fake_err <- function(expr) {
   if (is.null(e)) stop("expected an error, but the call succeeded", call. = FALSE)
   e
 }
+
+# (#816) One-column data rows with the values from..to.
+rows_of <- function(from, to) do.call(c, lapply(from:to, function(i) fD(as.character(i))))
