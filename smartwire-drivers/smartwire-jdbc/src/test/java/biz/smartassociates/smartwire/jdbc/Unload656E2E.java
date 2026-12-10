@@ -70,7 +70,9 @@ public class Unload656E2E {
                             java.sql.SQLWarning wn = s.getWarnings();
                             String all = "";
                             for (; wn != null; wn = wn.getNextWarning()) all += wn.getMessage() + " | ";
-                            check(l + ": warning names #656", all.contains("GH #656"), all);
+                            Path log2 = Path.of(log + ".2");
+                            check(l + ": second log written under the new name", Files.size(log2) > 0, "" + Files.exists(log2));
+                            check(l + ": warning names the new log file", all.contains(log2.toString()), all);
                             try (ResultSet r = s.executeQuery("SELECT COUNT(*) FROM T656J_DST")) { r.next(); check(l + ": two loads, two rows", r.getInt(1) == 2, "" + r.getInt(1)); }
                         }
                         s.execute("DROP TABLE T656J_DST");

@@ -2150,6 +2150,8 @@ public final class WireConnection {
      *  false: the unload refuses an existing file and leaves it unchanged. */
     public boolean unloadOverwrite = false;
     static final int OUT_APPEND=0, OUT_TRUNCATE=1, OUT_CREATE_NEW=2;
+    /** #656: the highest NAME.n the driver tries for a server log file. */
+    static final int MAX_LOG_SUFFIX=1000;
     /** #381: milliseconds for the TCP connect and each login read (0 = no limit). */
     public int loginTimeoutMs = 0;
 
@@ -2654,16 +2656,27 @@ public final class WireConnection {
         }
         java.io.OutputStream sink=null;
         try {
-            java.io.File f=checkedExtTabFile(new java.io.File(logDir, fn.toString()+suffix));
-            // #656: the server names the log and bad file. An append opened an
-            // existing file or followed a link to any client file. The open is
-            // now exclusive (CREATE_NEW, no link follow); an existing name
-            // discards the log with the warning below and never fails the load.
-            sink=openExtOut(f, OUT_CREATE_NEW);
-        } catch (java.nio.file.FileAlreadyExistsException exists) {
-            addNotice("WARNING: external table: the driver discarded the server log file '"
-                +fn+suffix+"': the file '"+exists.getFile()+"' exists, and the driver does not"
-                +" replace or follow it (GH #656). Remove the file or set another LOGDIR.");
+            // #656 (owner decision): the server names the log and bad file. An
+            // append wrote into an existing file or followed a link to any
+            // client file. Now each open is exclusive (CREATE_NEW, no link
+            // follow). When the name exists, the log goes to the first free
+            // name NAME.2, NAME.3, ... so no log is lost and no file is changed.
+            String base=fn.toString()+suffix;
+            java.io.File used=null;
+            for(int i=1;i<=MAX_LOG_SUFFIX && sink==null;i++){
+                java.io.File f=checkedExtTabFile(new java.io.File(logDir, i==1?base:base+"."+i));
+                // Skip a taken name (a link too) without an open. CREATE_NEW below
+                // still refuses a name that appears after this check.
+                if(java.nio.file.Files.exists(f.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue;
+                try { sink=openExtOut(f, OUT_CREATE_NEW); used=f; }
+                catch(java.nio.file.FileAlreadyExistsException race){ /* taken meanwhile: next name */ }
+            }
+            if(sink==null)
+                throw new IOException("the names '"+base+"' to '"+base+"."+MAX_LOG_SUFFIX
+                    +"' all exist (GH #656). Remove old log files or set another LOGDIR.");
+            if(!used.getName().equals(base))
+                addNotice("WARNING: external table: the server log file '"+base+"' exists; the driver"
+                    +" wrote the log to '"+used.getPath()+"' and did not change the existing file (GH #656).");
         } catch (IOException refuse) {
             // #350: the server sends the log AFTER the load, so the rows are
             // already in (and, with autocommit, committed). A failure here

@@ -307,6 +307,18 @@ microseconds, half to even, the same rule as the server's own cast (measured on
 NPS 7.2 and 11.2): `.123456789` is stored as `.123457`, and `.1234565` as
 `.123456`. A fraction such as `.9999995` carries into the next second.
 
+## External-table files: no overwrite (#656)
+
+The server sends the names of the local files that the driver writes. The
+driver never replaces or follows an existing file:
+
+- An unload to an existing file fails with an error that names the file. The
+  file stays unchanged. Set the connection property `unloadOverwrite=true` to
+  replace the file.
+- When a `.nzlog`, `.nzbad` or `.nzstats` name exists, the driver writes the
+  log to the first free name `NAME.2`, `NAME.3`, up to `NAME.1000`. A
+  `SQLWarning` names the new file. The load does not fail.
+
 ## Batch fast path (opt-in, `batchExternalTable=true`)
 
 By default a `PreparedStatement` batch runs one INSERT per row (#138). With

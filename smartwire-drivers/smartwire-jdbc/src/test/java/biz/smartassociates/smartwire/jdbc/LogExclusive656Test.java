@@ -8,9 +8,10 @@ import java.nio.file.Path;
 
 /**
  * #656: the server names the load log and bad files (.nzlog, .nzbad). The
- * driver must open them exclusively and never follow a link: an existing file
- * or link is not written (the log is discarded with a warning, #350), and the
- * load does not fail. Runs with and without localDataDir.
+ * driver must open them exclusively and never follow a link. Owner decision:
+ * an existing file or link is not written; the log goes to the first free name
+ * NAME.2, NAME.3, ... and a warning names it. The load does not fail (#350).
+ * Runs with and without localDataDir.
  */
 public class LogExclusive656Test {
     static int checks;
@@ -42,8 +43,22 @@ public class LogExclusive656Test {
                 expect(l + "a link at the bad file name is not followed",
                     new String(Files.readAllBytes(victim), StandardCharsets.UTF_8).equals("PRECIOUS\n"),
                     new String(Files.readAllBytes(victim), StandardCharsets.UTF_8));
-                expect(l + "a warning names the discarded log",
-                    w.lastNotices.stream().anyMatch(n -> n.contains("T.SWTEST.nzlog")), String.valueOf(w.lastNotices));
+                Path log2 = dir.resolve("T.SWTEST.nzlog.2"), bad2 = dir.resolve("T.SWTEST.nzbad.2");
+                expect(l + "the log goes to the next free name",
+                    Files.exists(log2) && new String(Files.readAllBytes(log2), StandardCharsets.UTF_8).equals("new log\n"), "missing");
+                expect(l + "the bad file goes to the next free name, not through the link",
+                    Files.isRegularFile(bad2, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    && new String(Files.readAllBytes(bad2), StandardCharsets.UTF_8).equals("bad row\n"), "missing");
+                expect(l + "a warning names the new log file",
+                    w.lastNotices.stream().anyMatch(n -> n.contains(log2.toString())), String.valueOf(w.lastNotices));
+                // A third load with .2 taken goes to .3.
+                FakeWire h = new FakeWire();
+                h.e(dir.toString(), "T.SWTEST", 1, "third\n").C("INSERT 0 1").Z();
+                WireConnection w3 = h.wire();
+                if (confined) w3.localDataDir = dir.toString();
+                w3.query("INSERT INTO t SELECT * FROM EXTERNAL 'x'");
+                expect(l + "the next load goes to .3",
+                    new String(Files.readAllBytes(dir.resolve("T.SWTEST.nzlog.3")), StandardCharsets.UTF_8).equals("third\n"), "missing");
                 expect(l + "the session stays in step", "7".equals(w.query("SELECT 7").rows.get(0)[0]), "");
 
                 // A new log name is still written.

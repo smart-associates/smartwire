@@ -12,7 +12,8 @@ string still says 0.2.8 until the 0.2.9 release changes it.
   connection property `unloadOverwrite=true` to replace the file.
   The server-named load log and bad files (.nzlog, .nzbad) now open
   exclusively and never follow a link. An existing file stays unchanged: the
-  driver discards the log with a warning, and the load does not fail.
+  driver writes the log to the first free name (`NAME.2`, `NAME.3`, up to
+  `NAME.1000`), a warning names that file, and the load does not fail.
 - **Fixed: a large result no longer needs memory for all its rows (#816).**
   A result set reads its rows in batches of the fetch size (default 1000)
   as `next()` advances. 1,000,000 rows run in `-Xmx64m`. An early close reads
