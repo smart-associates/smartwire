@@ -123,6 +123,10 @@ public sealed class SmartWireCommand : DbCommand
         sink.Started.Wait();
         var reader = new SmartWireDataReader(sink, this, () => TryCancel(Interlocked.Read(ref run.Value)));
         reader.Start(); // waits for the first result set; throws an early error
+        // #880: ADO.NET contract. With CloseConnection, closing the reader
+        // closes the connection. Set after Start: an error in ExecuteReader
+        // itself leaves the connection open, as before.
+        reader.CloseConnectionOnClose = (behavior & CommandBehavior.CloseConnection) != 0 ? conn : null;
         return reader;
     }
 
