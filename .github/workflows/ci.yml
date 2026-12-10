@@ -92,6 +92,7 @@ jobs:
           python test/kerberos_mutual_test.py
           python test/exttab_symlink_test.py
           python test/unload_no_overwrite_656_test.py
+          python test/unload_failed_cleanup_862_test.py
           python test/ssl_strip_verify_test.py
           python test/security_71_72_test.py
           python test/kerberos_load_99_test.py

@@ -1076,6 +1076,7 @@ class Connection:
         # existing log file; connect(unload_overwrite=True) replaces them.
         self._unload_overwrite = False
         self._unload_timestamp = False   # #656: NAME.YYYYMMDD-HHMMSS
+        self._unload_created: list = []   # #862: (name, file, stat) of this statement
         # #577: the session uses 64-bit varlena (set by the handshake).
         self._varlena64 = False
         # (#29) A load whose client file cannot be read: the ERROR frame is
@@ -1703,6 +1704,57 @@ class Connection:
                 self._abandon()
 
     async def _run(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
+        """#862: run the SQL text; when it fails, remove each unload file
+        that this statement created by an exclusive create. Before, a failed
+        unload left a 0-byte or partial file, and the #656 no-overwrite rule
+        then refused every retry. The caller holds _busy."""
+        self._unload_created = []
+        try:
+            return await self._run_once(sql, stream)
+        except BaseException as exc:
+            self._remove_failed_unloads(exc)
+            raise
+        finally:
+            self._unload_created = []
+
+    def _remove_failed_unloads(self, exc: BaseException) -> None:
+        """#862: remove a created file only when the name still points at
+        it (same st_dev and st_ino, lstat: no link follow); a swapped name
+        stays. The original error stays the error; a failed removal is
+        logged at WARNING and added to the error text, never hidden."""
+        import stat as _stat
+        problems = []
+        for name, f, st in getattr(self, "_unload_created", ()):
+            try:
+                f.close()   # Windows cannot remove an open file
+            except Exception:
+                pass        # the statement error already reports the file
+            try:
+                now = _os.lstat(name)
+                if not _stat.S_ISREG(now.st_mode) or \
+                        (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                    _log.warning("smartwire_async: unload failed: the name %r now"
+                                 " points at another file; the driver does not"
+                                 " remove it (#862)", name)
+                    continue
+                _os.unlink(name)
+                _log.warning("smartwire_async: unload failed: the driver removed"
+                             " the incomplete file %r (#862)", name)
+            except FileNotFoundError:
+                continue
+            except OSError as rm_exc:
+                note = (f"the driver could not remove the incomplete unload file"
+                        f" {name!r}: {rm_exc} (#862)")
+                _log.warning("smartwire_async: %s", note)
+                problems.append(note)
+        if not problems:
+            return
+        if len(exc.args) == 1 and isinstance(exc.args[0], str):
+            exc.args = (f"{exc.args[0]}; {'; '.join(problems)}",)
+        elif hasattr(exc, "add_note"):
+            exc.add_note("; ".join(problems))
+
+    async def _run_once(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
         """Send one simple query and read its answer. The caller holds _busy."""
         try:
             return await self._query_inner(sql, stream)
@@ -2593,6 +2645,7 @@ class Connection:
         # send the bytes to os.devnull so nothing lands outside the allowlist and
         # no temp litter is left. The statement fails at 'Z'.
         target = self._checked_ext_path(path)
+        name_used = target
         try:
             try:
                 f = self._open_ext_append(target)
@@ -2605,6 +2658,7 @@ class Connection:
                     raise
                 stamped = f"{target}.{_dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
                 f, name = _open_unique(stamped, self._open_ext_new)
+                name_used = name
                 note = (f"unload: the file {target!r} exists; the driver wrote the"
                         f" data to {name!r} (unload_timestamp, #656)")
                 _log.warning("smartwire_async: %s", note)
@@ -2620,6 +2674,17 @@ class Connection:
             # Ack and discard; the query fails at 'Z' with the OS error.
             self._ext_refuse(f"unload: cannot open the file {target!r}: {exc}")
             f = open(_os.devnull, "ab")
+        if not getattr(self, "_unload_overwrite", False):
+            # #862: without overwrite, a regular file here is one that this
+            # statement created exclusively; remember its identity, so that
+            # a failure removes it. A FIFO and os.devnull are not regular.
+            import stat as _stat
+            try:
+                st = _os.fstat(f.fileno())
+                if _stat.S_ISREG(st.st_mode):
+                    self._unload_created.append((name_used, f, st))
+            except (OSError, AttributeError, ValueError):
+                pass
         self._w.write(b"\0\0\0\0")                # ack: file open, start sending
         await self._drain()
         return f
