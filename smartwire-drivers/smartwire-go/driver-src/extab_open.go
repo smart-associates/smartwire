@@ -337,12 +337,30 @@ type unloadCreated struct {
 	name string
 	file *os.File
 	info os.FileInfo
+	dfd  int // the parent directory fd (Linux), or -1
+}
+
+// newUnloadCreated records a created unload file and, where the platform
+// allows, its parent directory fd (#862 review).
+func newUnloadCreated(name string, f *os.File, fi os.FileInfo) unloadCreated {
+	return unloadCreated{name, f, fi, unloadParentFd(name, fi)}
+}
+
+// forgetUnloads drops the records and closes their directory fds (#862).
+func (cn *conn) forgetUnloads() {
+	for _, c := range cn.unloadCreated {
+		if c.dfd >= 0 {
+			unloadCloseFd(c.dfd)
+		}
+	}
+	cn.unloadCreated = nil
 }
 
 // unloadRemove and unloadBeforeCleanup let a test make the removal fail or
 // swap the name (#862).
 var (
 	unloadRemove        = os.Remove
+	unloadRemoveAt      = unloadUnlinkAt
 	unloadBeforeCleanup func()
 )
 
@@ -355,22 +373,38 @@ var (
 // logged as a WARNING and added to the error text, never hidden.
 func (cn *conn) removeFailedUnloads(err error) error {
 	created := cn.unloadCreated
-	cn.unloadCreated = nil
+	defer cn.forgetUnloads()
 	if len(created) > 0 && unloadBeforeCleanup != nil {
 		unloadBeforeCleanup()
 	}
 	var problems []string
 	for _, c := range created {
 		c.file.Close() // Windows cannot remove an open file; a second Close is harmless
-		now, lerr := os.Lstat(c.name)
-		if lerr != nil {
-			continue // already gone
+		var same bool
+		var rm func() error
+		if c.dfd >= 0 {
+			// Linux: relative to the parent fd of the create (#862 review).
+			base := filepath.Base(c.name)
+			s, exists, serr := unloadSameAt(c.dfd, base, c.info)
+			if !exists && serr == nil {
+				continue // already gone
+			}
+			same = s
+			rm = func() error { return unloadRemoveAt(c.dfd, base) }
+		} else {
+			now, lerr := os.Lstat(c.name)
+			if lerr != nil {
+				continue // already gone
+			}
+			same = now.Mode().IsRegular() && os.SameFile(now, c.info)
+			name := c.name
+			rm = func() error { return unloadRemove(name) }
 		}
-		if !now.Mode().IsRegular() || !os.SameFile(now, c.info) {
+		if !same {
 			elog.Infof(chopPath(funName()), "WARNING: unload failed: the name %q now points at another file; the driver does not remove it (#862)", c.name)
 			continue
 		}
-		if rerr := unloadRemove(c.name); rerr != nil && !os.IsNotExist(rerr) {
+		if rerr := rm(); rerr != nil && !os.IsNotExist(rerr) {
 			note := fmt.Sprintf("the driver could not remove the incomplete unload file %q: %v (#862)", c.name, rerr)
 			elog.Infof(chopPath(funName()), "WARNING: %s", note)
 			problems = append(problems, note)

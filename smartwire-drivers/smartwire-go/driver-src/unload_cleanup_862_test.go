@@ -9,6 +9,7 @@ package smartwire
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -94,9 +95,48 @@ func TestFailedUnloadRemovalErrorInText862(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "out.dat")
 	cn, _ := scriptedConn(failedUnload862(target))
 	unloadRemove = func(string) error { return os.ErrPermission }
-	defer func() { unloadRemove = os.Remove }()
+	unloadRemoveAt = func(int, string) error { return os.ErrPermission }
+	defer func() { unloadRemove = os.Remove; unloadRemoveAt = unloadUnlinkAt }()
 	_, _, err := cn.simpleExec("unload")
 	if err == nil || !strings.Contains(err.Error(), refusedRow862) || !strings.Contains(err.Error(), "could not remove") {
 		t.Fatalf("error %v: want the server error and the removal failure", err)
+	}
+}
+
+func TestLaterStatementErrorKeepsEarlierFile862(t *testing.T) {
+	// #862 review: an error of a LATER statement must not remove the file
+	// that an EARLIER statement unloaded well.
+	target := filepath.Join(t.TempDir(), "out.dat")
+	cn, _ := scriptedConn(unloadRequest(target), unloadData("1|a\n"), wireTag("INSERT 0 1"),
+		wireError("ERROR:  division by zero"), wireReady())
+	if _, _, err := cn.simpleExec("unload; select 1/0"); err == nil {
+		t.Fatal("no error")
+	}
+	if b, _ := os.ReadFile(target); string(b) != "1|a\n" {
+		t.Fatalf("the good unload file was removed or changed: %q", b)
+	}
+}
+
+func TestSwappedDirectoryNotFollowed862(t *testing.T) {
+	// #862 review: on Linux the removal uses the parent fd of the create.
+	if runtime.GOOS != "linux" {
+		t.Skip("the parent-fd removal is Linux only")
+	}
+	d := filepath.Join(t.TempDir(), "d")
+	os.Mkdir(d, 0o700)
+	target := filepath.Join(d, "out.dat")
+	cn, _ := scriptedConn(failedUnload862(target))
+	unloadBeforeCleanup = func() {
+		os.Rename(d, d+".moved")
+		os.Mkdir(d, 0o700)
+		os.WriteFile(target, []byte("other\n"), 0o600)
+	}
+	defer func() { unloadBeforeCleanup = nil }()
+	cn.simpleExec("unload")
+	if b, _ := os.ReadFile(target); string(b) != "other\n" {
+		t.Fatalf("the file in the new directory changed: %q", b)
+	}
+	if _, err := os.Stat(filepath.Join(d+".moved", "out.dat")); !os.IsNotExist(err) {
+		t.Fatalf("the created file in the moved directory was not removed: %v", err)
 	}
 }
