@@ -1151,11 +1151,52 @@ print.smartwire_result <- function(x, ...) {
 # "smartwire_error", also an I/O or protocol error from a helper, so one
 # handler catches them all. Such an error carries no results: after it, no
 # result of the call is trustworthy.
-.sw_run <- function(con, sql)
-  tryCatch(.sw_run_core(con, sql), error = function(e) {
-    if (inherits(e, "smartwire_error")) stop(e)
-    stop(.sw_error(conditionMessage(e)))
+# (#862) A failed unload removes the file that it created (see
+# .ext_remove_failed_unload()); the original error stays the error.
+.sw_run <- function(con, sql) {
+  # A nested call (the ROLLBACK that a failed COMMIT sends) keeps the record
+  # of the outer call.
+  outer <- con$unload_created
+  con$unload_created <- NULL
+  r <- tryCatch(.sw_run_core(con, sql), error = function(e) {
+    note <- .ext_remove_failed_unload(con)
+    if (!inherits(e, "smartwire_error")) e <- .sw_error(conditionMessage(e))
+    if (!is.null(note)) e$message <- paste0(e$message, " (warning: ", note, ")")
+    stop(e)
   })
+  con$unload_created <- outer
+  r
+}
+
+# (#862) After a failed unload, remove the file that the statement created by
+# an exclusive open, so that a retry is not refused by the #656 rule and no
+# partial file looks like a good result. The driver removes it only when the
+# name still points at that file: no symbolic link, a regular file, the same
+# mode, an mtime not before the create, and exactly the bytes the driver
+# wrote. LIMIT: base R has no fstat() and file.info() shows no inode, so a
+# file swapped in under the name with the same size, mode and a later mtime
+# cannot be told apart. NULL when all is done; else a note for the error text.
+# Log, bad and stats files are never recorded here, so never removed.
+.ext_remove_failed_unload <- function(con) {
+  rec <- con$unload_created
+  con$unload_created <- NULL
+  if (is.null(rec)) return(NULL)
+  p <- rec$path
+  lnk <- suppressWarnings(Sys.readlink(p))
+  now <- .ext_info(p)
+  same <- !is.null(now) && !is.null(rec$info0) && !(!is.na(lnk) && nzchar(lnk)) &&
+    .ext_is_regular(p) && (isTRUE(now$size == rec$bytes) || (isTRUE(rec$partial) && isTRUE(now$size <= rec$bytes))) &&
+    isTRUE(now$mode == rec$info0$mode) && isTRUE(now$mtime >= rec$info0$mtime)
+  if (!same) {
+    if (is.null(now) && !(!is.na(lnk) && nzchar(lnk))) return(NULL)   # already gone
+    return(paste0("the driver did not remove the partial unload file '", p,
+                  "': the name no longer points at the file that it created"))
+  }
+  ok <- tryCatch(file.remove(p), warning = function(w) FALSE, error = function(e) FALSE)
+  if (!isTRUE(ok))
+    return(paste0("the driver could not remove the partial unload file '", p, "'"))
+  NULL
+}
 
 .sw_run_core <- function(con, sql) {
   # (#29) (#263) A closed connection says why it broke, when it broke.
@@ -1604,6 +1645,8 @@ print.smartwire_result <- function(x, ...) {
       .sw_set_err(st, .sw_commit_ignored_msg(st$commit_ignored), "40000")
     if (identical(toupper(sub(" .*", "", tag)), "COMMIT") && is.null(st$err))
       st$committed <- TRUE
+    # (#862) The statement of an unload ended well: its file is a result.
+    if (is.null(st$err)) con$unload_created <- NULL
     st$commit_ignored <- NULL
     st$n_done <- st$n_done + 1L
     # (#237) The transaction state follows the tags in stream order, so
@@ -2128,7 +2171,10 @@ sw_query_params <- function(con, sql, params) {
 # mode, so nothing is ever truncated.
 .ext_open_new <- function(con, path) {
   fh <- tryCatch(suppressWarnings(.open_ext_file(con, path, "wxb")), error = function(e) e)
-  if (!inherits(fh, "error")) return(fh)
+  if (!inherits(fh, "error")) {
+    con$ext_new_created <- path          # (#862) this call created the file
+    return(fh)
+  }
   if (grepl("^external-table path refused", conditionMessage(fh))) stop(fh)
   lnk <- suppressWarnings(Sys.readlink(path))
   is_link <- !is.na(lnk) && nzchar(lnk)
@@ -2280,19 +2326,43 @@ sw_query_params <- function(con, sql, params) {
   target <- .checked_ext_path(con, path)
   # (#656) Exclusive unless unload_overwrite: an existing file is refused, the
   # data goes to the null device (no partial file) and the statement fails at 'Z'.
+  con$ext_new_created <- NULL
   fh <- if (!isTRUE(con$unload_overwrite) && isTRUE(con$unload_timestamp))
     .ext_open_stamped(con, target)
   else .open_ext_write(con, target, excl = !isTRUE(con$unload_overwrite))
-  writeBin(as.raw(c(0, 0, 0, 0)), con$s); flush(con$s)
+  # (#862) Remember a file that this statement created by an exclusive open
+  # (the default or the timestamp name; not overwrite, not a FIFO), with its
+  # state at the create and the count of bytes the driver writes to it.
+  if (!is.null(con$ext_new_created)) {
+    p <- con$ext_new_created
+    con$unload_created <- list(path = p, info0 = .ext_info(p), bytes = 0)
+  }
+  con$ext_new_created <- NULL
+  # (#862 review) A failed acknowledgement must not leave the file open.
+  tryCatch({ writeBin(as.raw(c(0, 0, 0, 0)), con$s); flush(con$s) },
+           error = function(e) { try(close(fh), silent = TRUE); stop(e) })
   fh
 }
 
 .ext_unload_data <- function(con, fh) {
+  # (#862 review) Close the file on every exit: a socket error, a timeout or
+  # a write error (disk full) left it open, so the size on disk did not match
+  # and the failed-unload removal kept a partial file (and on Windows an open
+  # handle blocks the removal). A second close of a closed handle is caught.
+  on.exit(try(close(fh), silent = TRUE), add = TRUE)
   .sw_read(con, 4)                         # leading pad, per reference impl
   repeat {
     status <- .unpack_i32(.sw_read(con, 4))
     if (status == .SW$EXTAB_DATA) {
-      writeBin(.sw_read(con, .unpack_i32(.sw_read(con, 4))), fh)
+      chunk <- .sw_read(con, .unpack_i32(.sw_read(con, 4)))
+      # A failed write can leave part of the chunk on disk: the removal then
+      # accepts any size up to the bytes that the driver tried to write.
+      if (!is.null(con$unload_created))
+        con$unload_created$bytes <- con$unload_created$bytes + length(chunk)
+      tryCatch(writeBin(chunk, fh), error = function(e) {
+        if (!is.null(con$unload_created)) con$unload_created$partial <- TRUE
+        stop(e)
+      })
     } else if (status == .SW$EXTAB_DONE) { close(fh); return(invisible()) }
     else if (status == .SW$EXTAB_ERROR) {
       emsg <- rawToChar(.sw_read(con, .unpack_i16(.sw_read(con, 2))))

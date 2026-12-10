@@ -825,3 +825,6 @@ jobs:
       # (#816) streamed results: flat memory, no cancel on an early end
       - run: Rscript test/stream_816_test.R
         working-directory: smartwire-drivers/smartwire-r
+      # (#862) a failed unload removes the file that it created
+      - run: Rscript test/unload_cleanup_862_test.R
+        working-directory: smartwire-drivers/smartwire-r
