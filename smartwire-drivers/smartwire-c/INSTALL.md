@@ -41,10 +41,11 @@ Expected: no error output, exit code 0. Verify:
 rpm -ql smartwire
 ```
 
-Expected: seven files: `/usr/local/lib/libsmartwire.so`,
-`/usr/local/lib/libsmartwire.a`, `/usr/local/include/smartwire.h`, the two
-setup scripts in `/usr/local/share/smartwire/setup/` and the two licence files
-in `/usr/share/licenses/smartwire/`.
+Expected: eight files: `/usr/local/lib/libsmartwire.so`,
+`/usr/local/lib/libsmartwire.a`, `/usr/local/include/smartwire.h`,
+`/etc/ld.so.conf.d/smartwire.conf`, the two setup scripts in
+`/usr/local/share/smartwire/setup/` and the two licence files in
+`/usr/share/licenses/smartwire/`.
 
 ### DEB
 

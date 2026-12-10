@@ -119,10 +119,10 @@ def test_unsafe_member_names():
 
 def test_rpm_expectations_come_from_the_rendered_spec():
     files, scripts = va._rpm_expected(DRIVERS["jdbc"])
-    assert files["/usr/local/share/smartwire/setup/setup-kerberos.sh"] == \
+    assert files["/usr/local/share/smartwire-jdbc/setup/setup-kerberos.sh"] == \
         "smartwire-drivers/smartwire-jdbc/setup/setup-kerberos.sh"
     assert set(scripts) == {"POSTIN"}
-    assert scripts["POSTIN"].startswith("/usr/local/share/smartwire/setup/setup-kerberos.sh --configure")
+    assert scripts["POSTIN"].startswith("/usr/local/share/smartwire-jdbc/setup/setup-kerberos.sh --configure")
 
 
 def test_msi_expectations_come_from_the_rendered_wxs():
@@ -152,9 +152,9 @@ def _tampered_rpm(tmp_path, post_prog="/usr/bin/perl", filetrigger=True, setuid=
         (top / d).mkdir(parents=True)
     spec = ["Name: tampered", "Version: 1", "Release: 1", "Summary: t", "License: MIT", "BuildArch: noarch",
             "%description", "t", "%install",
-            "install -D -m %s /dev/null %%{buildroot}/usr/local/share/smartwire/setup/setup-kerberos.sh"
+            "install -D -m %s /dev/null %%{buildroot}/usr/local/share/smartwire-jdbc/setup/setup-kerberos.sh"
             % ("4755" if setuid else "0755"),
-            "%files", "/usr/local/share/smartwire/setup/setup-kerberos.sh",
+            "%files", "/usr/local/share/smartwire-jdbc/setup/setup-kerberos.sh",
             "%post -p " + post_prog, "print 1;"]
     if filetrigger:
         spec += ["%filetriggerin -- /usr/lib", "echo MARKER"]
@@ -190,7 +190,7 @@ def test_extra_filetrigger_is_reported(tmp_path):
 def test_setuid_rpm_file_is_reported(tmp_path):
     rpm = _tampered_rpm(tmp_path, post_prog="/bin/sh", filetrigger=False)
     f = va.check_rpm_meta(va._rpm_expected_meta(DRIVERS["jdbc"]), va._rpm_actual_meta(rpm))
-    path = "/usr/local/share/smartwire/setup/setup-kerberos.sh"
+    path = "/usr/local/share/smartwire-jdbc/setup/setup-kerberos.sh"
     assert "%s has setuid/setgid/sticky bits (mode 4755)" % path in f
     assert "%s has mode 4755, the builder sets 0755" % path in f
 

@@ -20,7 +20,7 @@ from manifest_loader import ManifestError  # noqa: E402
 from test_installer_binding_82 import (DRIVERS, _committed, _comp, _edit_cpio,  # noqa: E402
                                        _rewrite_pkg)
 
-KRB = "usr/local/share/smartwire/setup/setup-kerberos.sh"
+KRB = "usr/local/share/smartwire-jdbc/setup/setup-kerberos.sh"
 
 
 def _blocks(bom):
@@ -110,9 +110,9 @@ def test_renamed_bom_path_is_reported(tmp_path):
         i = bytes(b).index(b"merge-krb5.py\0")
         b[i:i + 13] = b"merge-krb5.pz"
     problems = _jdbc(tmp_path, _patch_bom(fn))
-    assert "pkg Bom lists /usr/local/share/smartwire/setup/merge-krb5.pz, " \
+    assert "pkg Bom lists /usr/local/share/smartwire-jdbc/setup/merge-krb5.pz, " \
            "which the Payload does not install" in problems
-    assert "pkg Bom omits /usr/local/share/smartwire/setup/merge-krb5.py, " \
+    assert "pkg Bom omits /usr/local/share/smartwire-jdbc/setup/merge-krb5.py, " \
            "which the Payload installs" in problems
 
 

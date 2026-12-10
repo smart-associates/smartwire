@@ -582,11 +582,11 @@ def _pkg_expected(driver):
     from renderers import package_name
     name = package_name(driver)
     files = {p.dest: (p.src, int(p.mode, 8)) for p in driver.payloads["pkg"]}
-    files[build._KERBEROS_INSTALLED_PATH] = (build._KERBEROS_SCRIPT_SRC, 0o755)
-    files[build._MERGE_INSTALLED_PATH] = (build._MERGE_SCRIPT_SRC, 0o644)
+    files[build.kerberos_installed_path(name)] = (build._KERBEROS_SCRIPT_SRC, 0o755)
+    files[build.merge_installed_path(name)] = (build._MERGE_SCRIPT_SRC, 0o644)
     jdbc = name == "smartwire-jdbc"
     if jdbc:
-        files[build._DBEAVER_INSTALLED_PATH] = (build._DBEAVER_SCRIPT_SRC, 0o755)
+        files[build.dbeaver_installed_path(name)] = (build._DBEAVER_SCRIPT_SRC, 0o755)
     scripts = {"postinstall": build._postinstall_script(driver, jdbc)}
     # (#112) The Kerberos setup also travels in Scripts; root runs that copy.
     for src in (build._KERBEROS_SCRIPT_SRC, build._MERGE_SCRIPT_SRC):

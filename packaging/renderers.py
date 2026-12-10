@@ -215,6 +215,16 @@ def _environment():
     )
 
 
+def setup_dir(name):
+    """The setup-script directory of package `name`, the same on every format.
+
+    Every package has its own directory, so two packages never ship the same
+    path: rpm and pkg would otherwise share one owner-less copy, and a removal
+    of one package could not remove its files (Issue #903).
+    """
+    return "/usr/local/share/%s/setup" % name
+
+
 def render(driver, fmt):
     """Render `driver` for `fmt`. Raises ManifestError if the pair is invalid."""
     if fmt not in FORMATS:
@@ -237,6 +247,7 @@ def render(driver, fmt):
         driver=driver,
         fmt=fmt,
         name=package_name(driver),
+        setup_dir=setup_dir(package_name(driver)),
         payloads=driver.payloads[fmt],
         tls=driver.tls.get(fmt, False),
         # Resolved by the loader so each dependency carries its own version,

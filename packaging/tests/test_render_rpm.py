@@ -23,7 +23,9 @@ def test_kerberos_postinstall_ships_for_every_rpm_driver(drivers):
     for key in DRIVERS:
         spec = render(drivers[key], "rpm")
         assert "setup-kerberos.sh" in spec
-        assert "/usr/local/share/smartwire/setup/setup-kerberos.sh --configure" in spec
+        # Issue #903: each package runs the copy in its own setup directory.
+        name = package_name(drivers[key])
+        assert "/usr/local/share/%s/setup/setup-kerberos.sh --configure" % name in spec
 
 
 def test_dbeaver_registration_only_printed_not_run_as_root(drivers):

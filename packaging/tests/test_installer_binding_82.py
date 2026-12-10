@@ -189,7 +189,7 @@ def test_setuid_payload_file_and_extra_file_are_reported(tmp_path):
         _edit_cpio(m, "Payload", fn)
     out = _rewrite_pkg(_committed("macos-smartwire-jdbc-*.pkg"), str(tmp_path / "x.pkg"), change)
     problems, _ = va.inspect(DRIVERS["jdbc"], "pkg", out)
-    assert "/usr/local/share/smartwire/setup/setup-kerberos.sh mode 4755, the builder stages 755" in problems
+    assert "/usr/local/share/smartwire-jdbc/setup/setup-kerberos.sh mode 4755, the builder stages 755" in problems
     assert "file not produced by the builder: /etc/sudoers.d/zz" in problems
 
 
@@ -202,7 +202,7 @@ def test_changed_payload_bytes_are_shipped_with_their_hash(tmp_path):
         _edit_cpio(m, "Payload", fn)
     out = _rewrite_pkg(_committed("macos-smartwire-jdbc-*.pkg"), str(tmp_path / "x.pkg"), change)
     _p, shipped = va.inspect(DRIVERS["jdbc"], "pkg", out)
-    h = dict((d, x) for d, _s, x in shipped)["/usr/local/share/smartwire/setup/setup-kerberos.sh"]
+    h = dict((d, x) for d, _s, x in shipped)["/usr/local/share/smartwire-jdbc/setup/setup-kerberos.sh"]
     assert h != va._sha256(os.path.join(REPO, "smartwire-drivers/smartwire-jdbc/setup/setup-kerberos.sh"))
 
 

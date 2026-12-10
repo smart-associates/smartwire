@@ -28,7 +28,7 @@ sudo rpm -i redhat_fedora-smartwire-dotnet-<version>.rpm
 
 Expected: exit code 0, no error lines. Verify: `rpm -ql smartwire-dotnet`
 should list `/usr/local/lib/smartwire/SmartAssociates.SmartWire.dll`, the two
-setup scripts in `/usr/local/share/smartwire/setup/` and the licence files.
+setup scripts in `/usr/local/share/smartwire-dotnet/setup/` and the licence files.
 
 ### DEB
 
@@ -46,6 +46,14 @@ sudo installer -pkg macos-smartwire-dotnet-<version>.pkg -target /
 ```
 
 Expected: `installer: The install was successful.`
+
+**Setup scripts on macOS (#903).** The pkg installs its setup scripts in
+`/usr/local/share/smartwire-dotnet/setup/`. Before 0.2.10 they were in
+`/usr/local/share/smartwire/setup/`, the directory of the C package
+(`smartwire`). The postinstall script removes those old copies only when
+`pkgutil --pkg-info biz.smartassociates.smartwire` finds no C package
+receipt. While the C package is installed, it owns these files and they
+stay.
 
 ### MSI (Windows)
 

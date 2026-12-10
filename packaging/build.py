@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 from manifest_loader import DRIVERS, FORMATS, ManifestError, load_manifest
-from renderers import package_name, release_build, render
+from renderers import package_name, release_build, render, setup_dir
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Published in every rpm's BUILDHOST header, so it must not name a real machine.
@@ -172,12 +172,9 @@ def _build_rpm(driver, fmt, control, out_dir):
 
 
 def deb_setup_dir(name):
-    """The setup-script directory of one .deb. dpkg refuses two packages that
-    ship the same path, so every deb has its own directory: the base
-    smartwire package keeps /usr/local/share/smartwire/setup, and
-    smartwire-jdbc, -dotnet, -php and -rust use /usr/local/share/<package>/setup.
-    rpm and pkg accept identical shared files and keep the shared path."""
-    return "/usr/local/share/%s/setup" % name
+    """The setup-script directory of one .deb: renderers.setup_dir, the same
+    directory as the rpm and the pkg of that package (Issue #903)."""
+    return setup_dir(name)
 
 
 def deb_extra_files(name):
@@ -350,9 +347,19 @@ _DBEAVER_SCRIPT_SRC = "smartwire-drivers/smartwire-jdbc/setup/setup-dbeaver.sh"
 # setup-kerberos.sh itself was ever copied into the payload -- its python
 # helper never was. Must travel with it in every format that ships Kerberos.
 _MERGE_SCRIPT_SRC = "smartwire-drivers/smartwire-jdbc/setup/merge-krb5.py"
-_KERBEROS_INSTALLED_PATH = "/usr/local/share/smartwire/setup/setup-kerberos.sh"
-_DBEAVER_INSTALLED_PATH = "/usr/local/share/smartwire/setup/setup-dbeaver.sh"
-_MERGE_INSTALLED_PATH = "/usr/local/share/smartwire/setup/merge-krb5.py"
+def kerberos_installed_path(name):
+    """Installed path of setup-kerberos.sh in package `name` (Issue #903)."""
+    return setup_dir(name) + "/setup-kerberos.sh"
+
+
+def dbeaver_installed_path(name):
+    """Installed path of setup-dbeaver.sh in package `name` (Issue #903)."""
+    return setup_dir(name) + "/setup-dbeaver.sh"
+
+
+def merge_installed_path(name):
+    """Installed path of merge-krb5.py in package `name` (Issue #903)."""
+    return setup_dir(name) + "/merge-krb5.py"
 
 
 def _build_pkg(driver, fmt, control, out_dir):
@@ -400,7 +407,7 @@ def _build_pkg(driver, fmt, control, out_dir):
     # this build. Kerberos benefits ANY GSSAPI-using client (not just Java),
     # so every pkg-built driver ships it; DBeaver only ever loads a JDBC
     # driver, so only smartwire-jdbc ships that one.
-    kerberos_installed = os.path.join(staging, _KERBEROS_INSTALLED_PATH.lstrip("/"))
+    kerberos_installed = os.path.join(staging, kerberos_installed_path(name).lstrip("/"))
     os.makedirs(os.path.dirname(kerberos_installed), exist_ok=True)
     shutil.copy2(os.path.join(_REPO_ROOT, _KERBEROS_SCRIPT_SRC), kerberos_installed)
     os.chmod(kerberos_installed, 0o755)
@@ -408,13 +415,13 @@ def _build_pkg(driver, fmt, control, out_dir):
     # _MERGE_SCRIPT_SRC comment above for the failure this fixes (observed
     # live: a second pkg installed on the same Mac hit the merge path and
     # failed with the helper missing).
-    merge_installed = os.path.join(staging, _MERGE_INSTALLED_PATH.lstrip("/"))
+    merge_installed = os.path.join(staging, merge_installed_path(name).lstrip("/"))
     shutil.copy2(os.path.join(_REPO_ROOT, _MERGE_SCRIPT_SRC), merge_installed)
     os.chmod(merge_installed, 0o644)
 
     ship_dbeaver_registration = (name == "smartwire-jdbc")
     if ship_dbeaver_registration:
-        dbeaver_installed = os.path.join(staging, _DBEAVER_INSTALLED_PATH.lstrip("/"))
+        dbeaver_installed = os.path.join(staging, dbeaver_installed_path(name).lstrip("/"))
         shutil.copy2(os.path.join(_REPO_ROOT, _DBEAVER_SCRIPT_SRC), dbeaver_installed)
         os.chmod(dbeaver_installed, 0o755)
 
@@ -550,6 +557,36 @@ def _deb_postinst_script(ship_dbeaver_registration, setup_dir, package="smartwir
     return "\n".join(lines)
 
 
+# (#903) Before 0.2.10 the php, dotnet and jdbc pkgs put their setup
+# scripts in the setup directory of the C package. These are the old paths.
+_C_PACKAGE = "smartwire"
+_C_PKG_ID = "biz.smartassociates.smartwire"
+_OLD_SHARED_SETUP_DIR = "/usr/local/share/smartwire/setup"
+_OLD_SHARED_SETUP_FILES = ("setup-kerberos.sh", "merge-krb5.py", "setup-dbeaver.sh")
+_PKGUTIL = "/usr/sbin/pkgutil"
+
+
+def _old_setup_cleanup(old_dir, pkgutil, c_pkg_id):
+    """Shell text that removes the old shared copies of the setup scripts
+    (Issue #903), but only when the C package receipt is absent.
+
+    The C package owns these files. pkgutil --pkg-info exits 0 when the
+    receipt exists and 1 when it does not; any other result (pkgutil missing
+    or failed) keeps the files, so a failed check never deletes them.
+    """
+    files = " ".join('"%s/%s"' % (old_dir, f) for f in _OLD_SHARED_SETUP_FILES)
+    return "\n".join([
+        "# (#903) Remove the old copies of the setup scripts from the directory",
+        "# of the C package, only when the C package is not installed.",
+        '"%s" --pkg-info %s >/dev/null 2>&1' % (pkgutil, c_pkg_id),
+        "C_RECEIPT=$?",
+        'if [ "$C_RECEIPT" -eq 1 ]; then',
+        "  rm -f %s" % files,
+        '  rmdir "%s" "%s" 2>/dev/null || true' % (old_dir, os.path.dirname(old_dir)),
+        "fi",
+    ])
+
+
 def _postinstall_script(driver, ship_dbeaver_registration):
     """Runs the Kerberos auto-config (always) and, for smartwire-jdbc, the
     DBeaver driver registration, after pkgbuild's payload copy.
@@ -568,6 +605,9 @@ def _postinstall_script(driver, ship_dbeaver_registration):
     whole package install over an optional convenience step.
     """
     lines = ["#!/bin/sh", "set -u", ""]
+    if package_name(driver) != _C_PACKAGE:
+        lines.append(_old_setup_cleanup(_OLD_SHARED_SETUP_DIR, _PKGUTIL, _C_PKG_ID))
+        lines.append("")
     # (#112) The copy beside this postinstall, in installer(8)'s private
     # Scripts directory. setup-kerberos.sh finds merge-krb5.py beside itself.
     lines.append('SCRIPTS_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)')
@@ -591,12 +631,12 @@ def _postinstall_script(driver, ship_dbeaver_registration):
             # this because `env` -- not the inline assignment -- is the
             # command sudo actually execs, so env_reset has nothing to strip.
             "  sudo -u \"$CONSOLE_USER\" -H env SMARTWIRE_JAR=/usr/local/share/java/smartwirejdbc.jar \\\n"
-            '    "' + _DBEAVER_INSTALLED_PATH + '" --install-dbeaver || true\n'
+            '    "' + dbeaver_installed_path(package_name(driver)) + '" --install-dbeaver || true\n'
             "else\n"
             '  echo "note: could not identify a logged-in console user -- skipping"\n'
             '  echo "note: automatic DBeaver driver registration. Run this once, as"\n'
             '  echo "note: the user who will use DBeaver:"\n'
-            '  echo "note:   ' + _DBEAVER_INSTALLED_PATH + ' --install-dbeaver"\n'
+            '  echo "note:   ' + dbeaver_installed_path(package_name(driver)) + ' --install-dbeaver"\n'
             "fi"
         )
     lines.append("")
