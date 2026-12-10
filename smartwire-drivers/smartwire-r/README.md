@@ -37,6 +37,90 @@ n <- sw_execute(con, "UPDATE customers SET active = false WHERE id = 42")
 sw_close(con)
 ```
 
+## API reference
+
+You load the driver with `source()`. It defines the public functions `sw_*`
+and `print.smartwire_result`. Names that start with a dot are internal. For
+the rules of transactions, timeout, cancel and unload, see
+[Transactions, empty SQL and multi-statement text](#transactions-empty-sql-and-multi-statement-text)
+and [Long statements, timeouts, interrupts and close](#long-statements-timeouts-interrupts-and-close).
+For streaming, see [Streamed results](#streamed-results-816).
+
+### `sw_connect()`
+
+```r
+sw_connect(host, database, user, password,
+           port = 5480L, security_level = 0L,
+           local_data_dir = NULL, query_timeout = NULL,
+           unload_overwrite = FALSE, unload_timestamp = FALSE,
+           drain_seconds = NULL)
+```
+
+Returns the connection, an environment. A bad argument stops with an error
+before any network I/O.
+
+| Argument | Type | Default | Purpose |
+|---|---|---|---|
+| `host` | character | required | Netezza host name. The driver resolves it once. |
+| `database` | character | required | Database name. |
+| `user` | character | required | User name. |
+| `password` | character | required | Password. |
+| `port` | integer | `5480L` | Appliance port. |
+| `security_level` | whole number 0..3 | `0L` | `0` prefer unsecured, `1` only unsecured. `2` and `3` stop with an error, because base R sockets cannot do TLS. |
+| `local_data_dir` | character or `NULL` | `NULL` | Confines external-table file access to this directory. |
+| `query_timeout` | positive number (s) or `NULL` | `NULL` | Longest run of a statement. `NULL` waits as long as the socket lives. At the limit the driver cancels and raises an error with sqlstate `57014`. |
+| `unload_overwrite` | logical | `FALSE` | Replace an existing unload file. Only `TRUE` counts. |
+| `unload_timestamp` | logical | `FALSE` | Write to `NAME.YYYYMMDD-HHMMSS` when the unload name is taken. Only `TRUE` counts. |
+| `drain_seconds` | positive number (s) or `NULL` | `NULL` | Longest wait with no data when the driver drains an answer after an early end of a streamed result. `NULL` uses the R option `smartwire.drain_seconds`, else 60. |
+
+```r
+con <- sw_connect("nps-host", "DEV", "admin", "secret", query_timeout = 300)
+```
+
+### Functions
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `sw_query(con, sql)` | `data.frame`, or `NULL` invisibly | Run `sql`. Columns are character, `NA` is SQL NULL, and `attr(df, "oids")` holds the type OIDs. A text with several statements gives the rows of the last statement that returns rows. |
+| `sw_query_multi(con, sql)` | list of lists | One list for each statement: `data` (data.frame or `NULL`), `tag` (command tag or `NA`) and `update_count`. |
+| `sw_query_params(con, sql, params)` | as `sw_query` | Run `sql` with `?` placeholders. `params` is a list of single values. `NULL` and `NA` bind as NULL. A raw vector binds as bytes. |
+| `sw_execute(con, sql)` | integer | Total row count of INSERT, UPDATE and DELETE (`0` when there is none). |
+| `sw_update_count(con)` | integer | Row count of the last call. `-1` when there is none. |
+| `sw_transaction_status(con)` | character | `"idle"`, `"active"`, `"failed"` or `"closed"`. |
+| `sw_close(con)` | `TRUE`, invisibly | Close the connection. It cancels and drains a running statement first. |
+| `sw_send_query(con, sql, timeout = con$query_timeout)` | `smartwire_result` | Start a streamed result for one statement. `timeout` is in seconds: the total wait for the server. |
+| `sw_column_info(res)` | `data.frame` | Columns `name` and `oid` of a streamed result. |
+| `sw_fetch(res, n = 1000L)` | `data.frame` | Next rows, at most `n`. `n = -1` or `Inf` reads all the rest. After the end, a data.frame with 0 rows. |
+| `sw_has_completed(res)` | logical | `TRUE` when the answer has ended and every row was fetched. |
+| `sw_clear_result(res)` | logical, invisibly | End a streamed result. It reads the rest of the answer and drops it, with no cancel. `TRUE` when the connection is usable. |
+| `sw_cancel(res)` | logical, invisibly | Cancel a streamed result on the server, then drop the rest. `TRUE` when the connection is usable. |
+
+Errors: every error of a query call has the class `smartwire_error`, with the
+fields `message`, `results`, `sqlstate` and `rule`. `results` holds the results
+of the statements before a failed one in a multi-statement text. `sqlstate`
+comes from the `error-rules.json` table, or the driver sets it (`25P02`,
+`40000`, `08006`, `57014`); it is `NULL` when no rule matches. Parameter errors
+(a missing or extra parameter, `NaN`, `Inf`, a value that is not one item)
+stop with an ordinary error.
+
+```r
+rs <- tryCatch(sw_query_multi(con, "SELECT 1 AS a; SELECT 2 AS b"),
+               smartwire_error = function(e) e$results)
+
+res <- sw_send_query(con, "SELECT id, name FROM big_table")
+while (!sw_has_completed(res)) {
+  df <- sw_fetch(res, 5000)
+}
+sw_clear_result(res)
+```
+
+### R options
+
+| Option | Default | Purpose |
+|---|---|---|
+| `smartwire.cancel_seconds` | `5` | Seconds that the driver waits for the server to close the cancel connection. |
+| `smartwire.drain_seconds` | `10` for the drain after a cancel or at close, `60` for the drain after an early end of a streamed result | Longest wait for the rest of an answer. The `drain_seconds` argument of `sw_connect()` overrides the value for streamed results. |
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |

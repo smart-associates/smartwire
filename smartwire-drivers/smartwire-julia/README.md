@@ -127,6 +127,116 @@ protocol and cipher. The option also needs a TLS session. With it, `security_lev
 for TLS as level 2 does, level 1 is refused before any network I/O, and a
 server that declines TLS is refused before any authentication byte.
 
+## API reference
+
+The module `SmartWire` has no `export` list. Call every name with the module
+prefix, for example `SmartWire.connect`. For the behaviour of cancel,
+transactions, TLS and unload, see [Quick start](#quick-start). For streaming,
+see [Large results](#large-results-stream-the-rows-816).
+
+### `SmartWire.connect` keywords
+
+`SmartWire.connect(; host, database, user, ...) -> Connection`. A refusal or
+an error closes the socket and rethrows. Invalid values throw `SmartWireError`
+before any network I/O.
+
+| Keyword | Type | Default | Purpose |
+|---|---|---|---|
+| `host` | `String` | required | Netezza host name. |
+| `database` | `String` | required | Database name. |
+| `user` | `String` | required | User name. |
+| `password` | `Union{String,Nothing}` | `nothing` | Password. Ignored when `kerberos=true`. |
+| `port` | `Integer` | `5480` | Appliance port. |
+| `security_level` | `Integer` | `0` | `0` prefer unsecured, `1` only unsecured, `2` prefer TLS, `3` only TLS. Must be 0 to 3, and not a `Bool`. |
+| `kerberos` | `Bool` | `false` | Log in from the Kerberos ticket cache. |
+| `ssl_verify` | `String` | `"none"` | `"none"`, `"ca"` or `"full"`. Another value throws. |
+| `ssl_root_cert` | `Union{String,Nothing}` | `nothing` | PEM file of the appliance certificate or its CA. Implies `"ca"`. |
+| `local_data_dir` | `Union{String,Nothing}` | `nothing` | Confines external-table file access to this directory. |
+| `require_forward_secrecy` | `Bool` | `false` | Refuse a TLS session without forward secrecy. |
+| `unload_overwrite` | `Bool` | `false` | Replace an existing unload file. |
+| `unload_timestamp` | `Bool` | `false` | Write to `NAME.YYYYMMDD-HHMMSS` when the unload name is taken. |
+| `tcp_keepalive` | `Union{Bool,AbstractString}` | `true` | TCP keepalive. A string must be `true`/`false`, `1`/`0`, `yes`/`no` or `on`/`off`. |
+| `tcp_keepalive_idle` | `Integer` | `60` | Seconds of idle time before the first probe. |
+| `tcp_keepalive_interval` | `Integer` | `15` | Seconds between probes (Linux and macOS only). |
+| `tcp_keepalive_count` | `Integer` | `4` | Failed probes before the drop (Linux and macOS only). |
+| `drain_timeout` | positive finite `Real` | `60` | Seconds of no data that the drain after an early stream end waits for each message. |
+
+The three `tcp_keepalive_*` values must be integers from 1 to 2147483647.
+`ssl_verify` or `ssl_root_cert` with `security_level=1` throws.
+
+```julia
+conn = SmartWire.connect(host="nps-host", database="DEV", user="admin",
+                         password="secret", security_level=2,
+                         ssl_verify="ca", ssl_root_cert="/path/to/nps.pem")
+```
+
+### Functions
+
+| Signature | Returns | Purpose |
+|---|---|---|
+| `SmartWire.query(c::Connection, sql::String)` | `Result` | Run `sql`. A text with several statements gives one result: the last statement that returns rows, else the last statement. |
+| `SmartWire.query_multi(c::Connection, sql::String)` | `Vector{Result}` | Run `sql` and return one `Result` for each statement. On a failure at statement k, the error holds the results of statements 1 to k-1. |
+| `SmartWire.query_params(c::Connection, sql::String, params::Vector)` | `Result` | Run `sql` with `?` placeholders bound by client-side quoting. |
+| `SmartWire.execute(c::Connection, sql::String)` | `Int` | Row count of the INSERT, UPDATE and DELETE statements (`0` when there is none). |
+| `SmartWire.stream(c::Connection, sql::String; timeout=nothing)` | `Stream` | Run a SELECT and read rows as you take them. |
+| `SmartWire.stream(f::Function, c::Connection, sql::String; timeout=nothing)` | value of `f` | The do-block form. It ends the stream when the block ends. |
+| `SmartWire.cancel(c::Connection)` | `Bool` | Cancel the statement that runs in another task. `false` when none runs. |
+| `SmartWire.close(c::Connection)` | none | Close the connection. It cancels and drains a running statement first. |
+| `SmartWire.close(s::Stream)` | `nothing` | End a stream. It reads the rest of the answer and drops it. |
+| `SmartWire.sqlstate_for(server_text[, rules])` | `String` or `nothing` | The SQLSTATE that `error-rules.json` gives for a server error text. |
+
+Notes:
+
+- `query` with empty or blank SQL throws and sends nothing.
+- `query_params`: a missing or extra parameter, a NUL byte in a string, `NaN`
+  or `Inf`, a non-numeric `Real` and a collection other than `Vector{UInt8}`
+  throw `SmartWireError`. `missing` and `nothing` bind as NULL. A
+  `Vector{UInt8}` binds as a hex literal.
+- `stream` accepts a `timeout` of `nothing` or a positive finite number of
+  seconds. At the deadline it throws `SmartWireError` with `sqlstate` `"57014"`.
+- While a stream is open, any other statement on the connection throws.
+- `Connection` fields that a caller can read: `host`, `database`, `user`,
+  `local_data_dir`, `closed`.
+
+```julia
+res = SmartWire.query_params(conn, "SELECT * FROM customers WHERE name = ?",
+                             ["O'Brien"])
+SmartWire.stream(conn, "SELECT id, name FROM big"; timeout=60) do s
+    for row in s
+        println(row[1])
+    end
+end
+```
+
+### Types
+
+`SmartWire.Result` (immutable struct):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `columns` | `Vector{Tuple{String,Int32}}` | `(name, type OID)` for each column. |
+| `rows` | `Vector{Vector{Union{String,Missing}}}` | Row values as text. `missing` is SQL NULL. |
+| `update_count` | `Int` | Total row count of INSERT, UPDATE and DELETE; `-1` when none. |
+
+`SmartWire.Stream` (iterate it; element type `Vector{Union{String,Missing}}`):
+
+| Field | Meaning |
+|---|---|
+| `columns` | `(name, type OID)` pairs. |
+| `update_count` | Total after the end, as in `query`. |
+| `rows_read` | Number of rows that the driver read from the socket. |
+
+`SmartWire.SmartWireError <: Exception`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `msg` | `String` | Server text, or a client message. |
+| `results` | `Vector{Result}` | Results of earlier statements of a multi-statement text. Empty for other errors. |
+| `sqlstate` | `Union{String,Nothing}` | SQLSTATE from `error-rules.json`. `nothing` when no rule matches or the error is client-side. |
+| `sqlstate_rule` | `Union{Int,Nothing}` | `rule_order` of the rule that matched. |
+
+`SmartWire.Connection` is the type of the value that `connect` returns.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |

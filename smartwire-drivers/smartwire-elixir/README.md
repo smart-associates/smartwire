@@ -174,6 +174,112 @@ driver closes the socket before any authentication byte and returns
 for TLS as level 2 does, level 1 is refused before any network I/O, and a
 server that declines TLS is refused before any authentication byte.
 
+## API reference
+
+All public functions are in the module `SmartWire`. The connection is the
+`%SmartWire{}` struct that `connect/1` returns. Use it from one process at a
+time. For transactions, timeout, cancel and unload rules, see
+[Quick start](#quick-start). For streaming, see
+[Streamed rows](#streamed-rows-816).
+
+### `SmartWire.connect/1` options
+
+`connect(opts)` takes a keyword list and returns `{:ok, %SmartWire{}}` or
+`{:error, message}`. A missing `:host`, `:database`, `:user` or `:password`
+raises `KeyError`. An unknown key returns `{:error, message}` before any
+network I/O, with a "did you mean" hint when a known key is close.
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `:host` | string | required | Netezza host name. |
+| `:database` | string | required | Database name. |
+| `:user` | string | required | User name. |
+| `:password` | string | required | Password. |
+| `:port` | integer 1..65535 | `5480` | Appliance port. |
+| `:security_level` | integer 0..3 | `0` | `0` prefer unsecured, `1` only unsecured, `2` prefer TLS, `3` only TLS. |
+| `:ssl_verify` | string | `"none"` | `"none"`, `"ca"` or `"full"`. |
+| `:ssl_root_cert` | string | none | PEM file of the appliance certificate or its CA. |
+| `:require_forward_secrecy` | boolean | `false` | Refuse a TLS session without forward secrecy. A non-boolean raises `ArgumentError`. |
+| `:local_data_dir` | string | none | Confines external-table file access to this directory. It must exist. |
+| `:unload_overwrite` | boolean | `false` | Replace an existing unload file. |
+| `:unload_timestamp` | boolean | `false` | Write to `NAME.YYYYMMDD-HHMMSS` when the unload name is taken. |
+| `:timeout` | integer, ms | `30_000` | Longest wait for the server. Then the driver cancels the statement. |
+| `:drain_timeout` | integer, ms | `60_000` | Longest wait with no data when the driver drains an answer after an early end. |
+| `:tcp_keepalive` | boolean | `true` | TCP keepalive. |
+| `:tcp_keepalive_idle` | integer 1..32767, s | `60` | Idle time before the first probe. |
+| `:tcp_keepalive_interval` | integer 1..32767, s | `15` | Time between probes. |
+| `:tcp_keepalive_count` | integer 1..127 | `4` | Failed probes before the drop. |
+
+`:unload_overwrite` and `:unload_timestamp` accept only `true` or `false`.
+Another value returns `{:error, message}`. `:ssl_verify` or `:ssl_root_cert`
+with `security_level: 1` returns an error before any network I/O. Kerberos is
+not supported, see [Kerberos](#kerberos).
+
+```elixir
+{:ok, conn} = SmartWire.connect(host: "nps-host", database: "DEV",
+                                user: "admin", password: "secret",
+                                security_level: 2, ssl_verify: "ca",
+                                ssl_root_cert: "/path/to/nps.pem")
+```
+
+### Functions
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `connect(opts)` | `{:ok, conn}` or `{:error, message}` | Open a connection. |
+| `fetch_peer_certificate(opts)` | `{:ok, pem}` or `{:error, reason}` | Fetch the TLS certificate of the appliance without verification (trust on first use). `opts` are the options of `connect/1`. The function ignores `:ssl_verify` and `:ssl_root_cert`, and forces `security_level: 2`. |
+| `close(conn)` | `:ok` | Close the connection. It cancels and drains a running statement first. |
+| `query(conn, sql)` | `{:ok, %SmartWire.Result{}}` or `{:error, message}` | Run `sql`. A text with several statements gives the last result that has columns. |
+| `query!(conn, sql)` | `%SmartWire.Result{}` | As `query/2`. Raises `SmartWire.Error` on failure. |
+| `query_multi(conn, sql)` | `{:ok, [%SmartWire.Result{}]}` or `{:error, message}` | One result for each statement, in order. `[]` for a text with no statement. |
+| `query_multi!(conn, sql)` | `[%SmartWire.Result{}]` | As `query_multi/2`. Raises `SmartWire.Error` on failure. |
+| `query_params(conn, sql, params)` | `{:ok, result}` or `{:error, message}` | Run `sql` with `?` placeholders bound by client-side quoting. `nil` binds as NULL. |
+| `execute(conn, sql)` | `{:ok, count}` or `{:error, message}` | Total row count of INSERT, UPDATE and DELETE (`0` when there is none). |
+| `execute!(conn, sql)` | `count` | As `execute/2`. Raises `SmartWire.Error` on failure. |
+| `stream(conn, sql, opts \\ [])` | `SmartWire.RowStream` (an `Enumerable`) | Run a query and give its rows lazily. |
+| `transaction_status(conn)` | `:idle`, `:active` or `:failed` | The transaction state that the driver keeps. |
+| `cancel(conn)` | `boolean` | Stop the statement that runs on `conn`. Call it from another process. `false` when none runs. |
+| `forward_secret?(protocol, key_exchange)` | `boolean` | `true` when a TLS session with this protocol and key exchange has forward secrecy. |
+
+Empty or blank SQL returns `{:error, "empty SQL statement: ..."}` and sends
+nothing. A call on a closed connection returns `{:error, "connection is closed"}`.
+
+`stream/3` options:
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `:batch_size` | integer | `1000` | Rows to read from the socket in one batch. |
+| `:with_columns` | boolean | `false` | Emit `{:columns, [{name, oid}]}` before the rows of each result set. |
+| `:timeout` | integer, ms | `conn.timeout` | One budget for all waits for the server. |
+| `:drain_timeout` | integer, ms | `conn.drain_timeout` | Longest wait with no data when the driver drains after an early end. |
+
+A `stream/3` failure raises `SmartWire.Error`.
+
+```elixir
+{:ok, res} = SmartWire.query_params(conn, "SELECT * FROM customers WHERE name = ?", ["O'Brien"])
+SmartWire.stream(conn, "SELECT id, name FROM big", batch_size: 500)
+|> Enum.take(10)
+```
+
+### Types
+
+`SmartWire.Result` struct:
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `columns` | `[{name, type_oid}]` | `[]` | Column names and type OIDs. |
+| `rows` | `[[String.t() \| nil]]` | `[]` | Row values as text. `nil` is SQL NULL. |
+| `update_count` | integer | `-1` | Total row count of INSERT, UPDATE and DELETE. `-1` when none. |
+
+`SmartWire.Error` exception, fields `message`, `sqlstate` and `rule`.
+`sqlstate` is the code from `error-rules.json`, and `rule` is the `rule_order`
+of the row that matched. Both are `nil` when no row matches.
+`SmartWire.Error.map_sqlstate(text)` returns `{sqlstate, rule_order}` or
+`{nil, nil}`.
+
+`SmartWire.RowStream` is the `Enumerable` that `stream/3` returns. It has no
+`count`, `member?` or `slice` shortcut.
+
 ## Streamed rows (#816)
 
 `query/2` keeps the whole result in memory. `SmartWire.stream/3` gives the
