@@ -14,7 +14,7 @@ import java.util.Properties;
  * #656 live: an unload to an existing local file fails with a clear error and
  * leaves the file unchanged; unloadOverwrite=true replaces it; the session
  * stays usable after the refusal. Tables T656J_* in the test database
- * (SMARTWIRE_TEST_DATABASE, a scratch database), dropped at the end.
+ * (SMARTWIRE_TEST_DB, a scratch database), dropped at the end.
  */
 public class Unload656E2E {
     static int failed, passed;
@@ -22,8 +22,8 @@ public class Unload656E2E {
     public static void main(String[] a) throws Exception {
         String hosts = System.getenv("SMARTWIRE_TEST_HOSTS"), user = System.getenv("SMARTWIRE_TEST_USER");
         String pwd = System.getenv("SMARTWIRE_TEST_PASSWORD");
-        String db = System.getenv("SMARTWIRE_TEST_DATABASE");
-        if (hosts == null || user == null || pwd == null || db == null) { System.out.println("set SMARTWIRE_TEST_HOSTS, _USER, _PASSWORD, _DATABASE"); System.exit(2); }
+        String db = System.getenv("SMARTWIRE_TEST_DB");
+        if (hosts == null || user == null || pwd == null || db == null) { System.out.println("set SMARTWIRE_TEST_HOSTS, _USER, _PASSWORD, _DB"); System.exit(2); }
         int n = 0;
         for (String h : hosts.split(",")) {
             String l = "appliance " + (++n);
