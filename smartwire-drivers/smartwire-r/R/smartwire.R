@@ -1611,9 +1611,32 @@ sw_query_params <- function(con, sql, params) {
   is_link <- !is.na(lnk) && nzchar(lnk)
   if (!is_link && !file.exists(path)) stop(fh)       # not EEXIST: report the real error
   if (!is_link && .ext_is_fifo(path)) return(.open_ext_file(con, path, "ab"))
-  stop("external-table path refused: the file '", path, "' exists, and the ",
-       "driver does not replace an existing file. Remove the file, or, for an unload, connect with ",
-       "unload_overwrite = TRUE to replace it", call. = FALSE)
+  # A classed condition: the log writer (#656) tries the next free name on it.
+  stop(structure(class = c("smartwire_ext_exists", "error", "condition"), list(
+    message = paste0("external-table path refused: the file '", path, "' exists, and the ",
+      "driver does not replace an existing file. Remove the file, or, for an unload, ",
+      "connect with unload_overwrite = TRUE to replace it"), call = NULL)))
+}
+
+# (#656, owner decision) A log, bad or stats file never replaces a file, never
+# appends to one and is never discarded because the name exists. It opens
+# exclusive (no symlink follow); when the name exists, it takes the first free
+# name of NAME.2, NAME.3, ... Returns list(fh, used); used is NULL on a refusal.
+.ext_log_max_tries <- 1000L
+.open_ext_log <- function(con, target) {
+  if (is.null(target)) return(list(fh = file(nullfile(), "ab"), used = NULL))
+  for (k in seq_len(.ext_log_max_tries)) {
+    cand <- if (k == 1L) target else paste0(target, ".", k)
+    # A name that exists (a symlink too) moves on before the open, so the
+    # local_data_dir symlink refusal never drops the log. The exclusive open
+    # still guards a name that appears after this check.
+    lnk <- suppressWarnings(Sys.readlink(cand))
+    if (file.exists(cand) || (!is.na(lnk) && nzchar(lnk))) next
+    fh <- tryCatch(.ext_open_new(con, cand), smartwire_ext_exists = function(e) NULL)
+    if (!is.null(fh)) return(list(fh = fh, used = cand))
+  }
+  stop("external-table path refused: no free name for '", target, "' after ",
+       .ext_log_max_tries, " tries", call. = FALSE)
 }
 
 # Base R file.info() shows no file type, so ask test(1). Windows has no FIFO
@@ -1768,10 +1791,20 @@ sw_query_params <- function(con, sql, params) {
   if (!is.null(con$local_data_dir)) log_path <- file.path(con$local_data_dir, basename(log_path))
   prev_refused <- con$ext_refused
   log_to <- .checked_ext_path(con, log_path)
-  # (#656) The server names the log file too: it always opens exclusive, so it
-  # never replaces a file and never follows a symlink. An existing file is
-  # skipped with the warning below; the load still succeeds.
-  fh <- tryCatch(.open_ext_write(con, log_to, excl = TRUE), error = function(e) {
+  # (#656, owner decision) The server names the log file too: it opens
+  # exclusive, so it never replaces a file, never appends and never follows a
+  # symlink. When the name exists, the log goes to a fresh name, and the
+  # warning names it. The load still succeeds.
+  fh <- tryCatch({
+    lo <- tryCatch(.open_ext_log(con, log_to), error = function(e) {
+      if (!grepl("^external-table path refused", conditionMessage(e))) stop(e)
+      .ext_refuse(con, conditionMessage(e))
+      list(fh = file(nullfile(), "ab"), used = NULL)
+    })
+    if (!is.null(lo$used) && !identical(lo$used, log_to))
+      .sw_warn("the server's log file '", log_to, "' exists; the log was written to '", lo$used, "'")
+    lo$fh
+  }, error = function(e) {
     # An open that fails (a directory with that name, no rights): the log
     # stream is in flight, so drain it into the null device below.
     con$ext_refused <- prev_refused

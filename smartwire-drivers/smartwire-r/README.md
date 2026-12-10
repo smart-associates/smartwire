@@ -57,8 +57,9 @@ creates a new file. When the file exists, the statement fails with the path
 and the option name, and the file keeps its content. Call
 `sw_connect(..., unload_overwrite = TRUE)` to replace an existing file. An
 existing FIFO is always accepted. A log or bad file that the server names is
-never replaced and never follows a symbolic link: the driver skips it with a
-warning, and the load succeeds.
+never replaced, never appended to and never follows a symbolic link. When
+the name exists, the driver writes the log to the first free name of
+`NAME.2`, `NAME.3`, ..., and a warning names that file. The load succeeds.
 
 ## Transactions, empty SQL and multi-statement text
 

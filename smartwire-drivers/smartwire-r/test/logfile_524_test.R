@@ -68,30 +68,37 @@ local({
 })
 
 # 4. (#656) An existing log file is never replaced, and a symlink with the
-# log's name is never followed (with or without local_data_dir). Each is a
-# warning; the load succeeds.
+# log's name is never followed (with or without local_data_dir). The log goes
+# to NAME.2, then NAME.3, and a warning names it; the load succeeds.
 local({
   f <- fake_open()
   on.exit(fake_close(f))
-  dir <- tempfile("sw656"); dir.create(dir)
+  dir <- tempfile("sw656"); dir.create(dir); dir <- normalizePath(dir)
   f$con$local_data_dir <- dir
   writeLines("old log", file.path(dir, "OLD.SWTEST.nzlog"))
-  fake_serve(f, logframe("/tmp", "OLD.SWTEST", charToRaw("new")), fC("INSERT 0 1"), fZ())
-  w <- NULL
-  r <- withCallingHandlers(
-    sw_query_multi(f$con, "insert into t select * from external 'x'"),
-    warning = function(cnd) { w <<- c(w, conditionMessage(cnd)); invokeRestart("muffleWarning") })
-  stopifnot(identical(r[[1]]$update_count, 1L),
-            identical(readLines(file.path(dir, "OLD.SWTEST.nzlog")), "old log"),
-            any(grepl("log file", w, fixed = TRUE)))
-  if (.Platform$OS.type == "unix") {
-    f$con$local_data_dir <- NULL
-    victim <- file.path(dir, "victim656.txt"); writeLines("VICTIM", victim)
-    file.symlink(victim, file.path(dir, "LNK.SWTEST.nzlog"))
+  for (k in 2:3) {
+    txt <- paste0("new", k)
+    fake_serve(f, logframe("/tmp", "OLD.SWTEST", charToRaw(txt)), fC("INSERT 0 1"), fZ())
+    w <- NULL
+    r <- withCallingHandlers(
+      sw_query_multi(f$con, "insert into t select * from external 'x'"),
+      warning = function(cnd) { w <<- c(w, conditionMessage(cnd)); invokeRestart("muffleWarning") })
+    used <- file.path(dir, paste0("OLD.SWTEST.nzlog.", k))
+    stopifnot(identical(r[[1]]$update_count, 1L),
+              identical(readLines(file.path(dir, "OLD.SWTEST.nzlog")), "old log"),
+              identical(readChar(used, 100L), txt),
+              any(grepl(used, w, fixed = TRUE)))
+  }
+  victim <- file.path(dir, "victim656.txt"); writeLines("VICTIM", victim)
+  file.symlink(victim, file.path(dir, "LNK.SWTEST.nzlog"))
+  for (ldd in list(dir, NULL)) {
+    f$con$local_data_dir <- ldd
     fake_serve(f, logframe(dir, "LNK.SWTEST", charToRaw("evil")), fC("INSERT 0 1"), fZ())
     r <- suppressWarnings(sw_query_multi(f$con, "insert into t select * from external 'x'"))
     stopifnot(identical(r[[1]]$update_count, 1L), identical(readLines(victim), "VICTIM"))
   }
+  stopifnot(identical(readChar(file.path(dir, "LNK.SWTEST.nzlog.2"), 100L), "evil"),
+            identical(readChar(file.path(dir, "LNK.SWTEST.nzlog.3"), 100L), "evil"))
   unlink(dir, recursive = TRUE)
-  cat("ok existing_log_not_replaced_656\n")
+  cat("ok existing_log_goes_to_a_fresh_name_656\n")
 })
