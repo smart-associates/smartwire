@@ -362,6 +362,16 @@ CLR type that `GetFieldType` gives:
   `NAME.YYYYMMDD-HHMMSS` (local time, then `.2`, `.3`) with a WARNING;
   `UnloadOverwrite` wins when both are set.
 
+### Release notes: behaviour changes in #862
+
+- When an unload fails, the driver removes the file that it created in
+  that statement (the default exclusive create or an `UnloadTimestamp`
+  name). It removes the file only while the name still points at that
+  file. The server error stays the error; a failed removal adds a WARNING.
+  `UnloadOverwrite=true`, a FIFO, and log, bad and stats files are never
+  removed. An error in a later statement of the same SQL text keeps the
+  file of an earlier statement that completed.
+
 ### Release notes: behaviour changes in #859
 
 - macOS and Windows: an unload file opens with no link follow
