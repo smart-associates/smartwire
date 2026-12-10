@@ -50,6 +50,120 @@ catalog.
   "batch_size": 1000 }
 ```
 
+## API reference
+
+The package has two console commands, `tap-smartwire` and `target-smartwire`
+(entry points `smartwire_singer.tap:main` and `smartwire_singer.target:main`).
+Both read a JSON config file. For type and value rules, see
+[Value and load rules](#value-and-load-rules).
+
+### Connection keys (tap and target)
+
+Both commands use these keys in the config file.
+
+| Key | Type | Default | Purpose |
+|---|---|---|---|
+| `host` | string | required | Netezza host name. |
+| `database` | string | required | Database name. |
+| `user` | string | required | User name. |
+| `password` | string | none | Password. Optional when `kerberos` is `true`. |
+| `port` | integer | `5480` | Appliance port. |
+| `security_level` | integer | `0` | `0` prefer unsecured, `1` only unsecured, `2` prefer TLS, `3` only TLS. |
+| `kerberos` | boolean | `false` | Log in with the Kerberos ticket cache of the caller. |
+| `ssl_verify` | string | `"none"` | `"none"`, `"ca"` or `"full"`. |
+| `ssl_root_cert` | string | none | PEM file with the appliance certificate or its CA. |
+| `local_data_dir` | string | none | Local directory for external-table data. |
+
+A missing `host`, `database` or `user` key raises `KeyError`. The tools always
+set `text_values=True` on the connection.
+
+### tap-smartwire
+
+```text
+tap-smartwire --config CONFIG [--discover] [--catalog CATALOG] [--state STATE]
+```
+
+| Option | Purpose |
+|---|---|
+| `--config` | Required. Path to the config JSON. |
+| `--discover` | Emit a Singer catalog instead of records. |
+| `--catalog`, `--properties` | Singer catalog. The tap runs only the selected streams. A selected stream that is not in the config is an error. |
+| `--state` | State from the last run. A saved `STATE` message (with a `value` key) is also accepted. |
+
+Stream keys in the tap config. Use `streams`, or one top-level `sql`, or one
+top-level `table`. If none of the three is present, the tap exits with an error.
+
+| Key | Type | Default | Purpose |
+|---|---|---|---|
+| `streams` | list | none | List of stream objects (next table). |
+| `sql` | string | none | One query. The stream name is the value of `stream`, or `"query"`. |
+| `table` | string | none | One table. The stream name is the table name. |
+| `stream` | string | `"query"` | Stream name for a top-level `sql`. |
+
+Keys of one stream object in `streams`:
+
+| Key | Type | Default | Purpose |
+|---|---|---|---|
+| `stream` | string | required | Stream name. |
+| `sql` | string | none | Query text. Takes priority over `table`. |
+| `table` | string | none | Table to read. The tap runs `SELECT * FROM <table>`. |
+| `key_properties` | list of strings | `[]` | Primary key columns. Names must match `[A-Za-z_][A-Za-z0-9_$]{0,127}`. |
+| `replication_key` | string | none | Column for incremental extract. Same name rule. |
+
+Replication modes:
+
+| Mode | When | Behaviour |
+|---|---|---|
+| `FULL_TABLE` | No `replication_key` | The tap reads all rows at each run. |
+| `INCREMENTAL` | `replication_key` set | The tap reads rows with a key `>=` the bookmark, in key order, and emits `STATE` with `{"bookmarks": {stream: {"replication_key", "replication_key_value"}}}`. |
+
+In a catalog, the stream metadata `replication-key` sets the key, and
+`replication-method` of `FULL_TABLE` clears it. A `replication_key` that is not
+a column of the result raises `ValueError`.
+
+The tap emits `SCHEMA`, `RECORD` and `STATE` messages as JSON lines on stdout.
+With `--discover` it emits one catalog (`tap_stream_id`, `stream`, `schema`,
+`key_properties`, and metadata `selected-by-default`, `table-key-properties`,
+`forced-replication-method`, `valid-replication-keys`). The schema of a
+NUMERIC column has `x-precision` and `x-scale`. A character column has
+`maxLength`.
+
+### target-smartwire
+
+```text
+target-smartwire --config CONFIG
+```
+
+The target reads Singer messages on stdin. It handles `SCHEMA` (create the
+table if absent), `RECORD` (load) and `STATE` (commit, then echo the message on
+stdout). It ignores `ACTIVATE_VERSION` and other types. A `RECORD` before its
+`SCHEMA` raises `ValueError`, and the run rolls back.
+
+Target keys, in addition to the connection keys:
+
+| Key | Type | Default | Purpose |
+|---|---|---|---|
+| `batch_size` | integer | `1000` | Number of records to buffer for each stream before the target writes them. |
+| `schema` | string | `""` | Text put in front of each table name. The code joins it as is, so include the dot: `"STAGE."`. |
+
+Stream and column names must match `[A-Za-z_][A-Za-z0-9_$]*` (up to 128
+characters). Other names raise `ValueError`. This is an SQL-injection guard.
+
+### Example
+
+```bash
+tap-smartwire --config tap.json --state state.json \
+  | target-smartwire --config target.json > state.out.json
+```
+
+`tap.json` with an incremental stream:
+
+```json
+{ "host": "nps", "database": "DEV", "user": "admin", "password": "secret",
+  "streams": [ { "stream": "SALES", "table": "sales",
+                 "key_properties": ["ID"], "replication_key": "UPDATED_AT" } ] }
+```
+
 ## Behaviour
 
 - Types map both ways: NPS OID → JSON-Schema on extract, JSON-Schema → NPS
