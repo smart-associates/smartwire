@@ -164,26 +164,26 @@ logframe = fn dir, name, content ->
 end
 tag = fn t -> <<?C, 0::32, (byte_size(t) + 1)::signed-32, t::binary, 0>> end
 send_frames = fn frames -> fn s -> :ok = :gen_tcp.send(s, frames); Process.sleep(300); :ok end end
-File.write!(root <> "/OLD.SWTEST.nzlog", "old log\n")
+File.write!(root <> "/OLD.LOGDB.nzlog", "old log\n")
 for {k, txt} <- [{2, "new"}, {3, "newer"}] do
   log = ExUnit.CaptureLog.capture_log(fn ->
     {res, _} = run.([local_data_dir: root], "SELECT 1",
-                    send_frames.(logframe.("/tmp", "OLD.SWTEST", txt) <> tag.("INSERT 0 1") <> ready))
+                    send_frames.(logframe.("/tmp", "OLD.LOGDB", txt) <> tag.("INSERT 0 1") <> ready))
     check.(match?({:ok, _}, res), "#656 existing log failed the load: #{inspect(res)}")
   end)
-  used = root <> "/OLD.SWTEST.nzlog.#{k}"
-  check.(File.read!(root <> "/OLD.SWTEST.nzlog") == "old log\n", "#656 existing log replaced")
+  used = root <> "/OLD.LOGDB.nzlog.#{k}"
+  check.(File.read!(root <> "/OLD.LOGDB.nzlog") == "old log\n", "#656 existing log replaced")
   check.(File.read(used) == {:ok, txt}, "#656 the log did not go to #{used}")
   check.(String.contains?(log, used), "#656 the warning does not name #{used}: #{inspect(log)}")
 end
 victim = root <> "/logvictim656.txt"
 File.write!(victim, "VICTIM")
-File.ln_s!(victim, root <> "/LNK.SWTEST.nzlog")
+File.ln_s!(victim, root <> "/LNK.LOGDB.nzlog")
 {res, _} = run.([], "SELECT 1",
-                send_frames.(logframe.(root, "LNK.SWTEST", "evil") <> tag.("INSERT 0 1") <> ready))
+                send_frames.(logframe.(root, "LNK.LOGDB", "evil") <> tag.("INSERT 0 1") <> ready))
 check.(match?({:ok, _}, res), "#656 symlink log failed the load: #{inspect(res)}")
 check.(File.read!(victim) == "VICTIM", "#656 log symlink followed: #{inspect(File.read!(victim))}")
-check.(File.read(root <> "/LNK.SWTEST.nzlog.2") == {:ok, "evil"}, "#656 the log beside a symlink did not go to .2")
+check.(File.read(root <> "/LNK.LOGDB.nzlog.2") == {:ok, "evil"}, "#656 the log beside a symlink did not go to .2")
 IO.puts("ok #656 a log file is never replaced, goes to a fresh name, never follows a symlink")
 
 # ---- #466: a relative name lands in local_data_dir -------------------------
