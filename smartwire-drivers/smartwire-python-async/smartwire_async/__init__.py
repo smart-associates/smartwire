@@ -2550,11 +2550,34 @@ class Connection:
                     target, _os.O_WRONLY | _os.O_CREAT | _os.O_EXCL | _os.O_APPEND
                     | getattr(_os, "O_CLOEXEC", 0) | getattr(_os, "O_BINARY", 0),
                     0o666), "ab")
-            # #656: unload_overwrite=True replaces a file, never through a link.
-            return _truncate_regular(_os.fdopen(_os.open(
-                target, _os.O_WRONLY | _os.O_CREAT | _os.O_APPEND
-                | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_CLOEXEC", 0)
-                | getattr(_os, "O_BINARY", 0), 0o666), "ab"))
+            # #656: unload_overwrite=True replaces a regular file or writes a
+            # FIFO, never through a link. Review: the decision is on the fstat
+            # of the handle; a device (a disk, a tty) is refused. O_NONBLOCK:
+            # a FIFO with no reader fails at once (ENXIO); cleared after.
+            try:
+                fd = _os.open(target, _os.O_WRONLY | _os.O_CREAT | _os.O_APPEND
+                              | getattr(_os, "O_NONBLOCK", 0)
+                              | getattr(_os, "O_NOFOLLOW", 0)
+                              | getattr(_os, "O_CLOEXEC", 0)
+                              | getattr(_os, "O_BINARY", 0), 0o666)
+            except OSError as exc:
+                if exc.errno == 6:  # ENXIO
+                    raise OSError(6, "the FIFO has no reader; start the reader"
+                                     " before the unload", target)
+                raise
+            try:
+                mode = _os.fstat(fd).st_mode
+                if _stat.S_ISREG(mode):
+                    _os.ftruncate(fd, 0)
+                elif not _stat.S_ISFIFO(mode):
+                    raise OSError(22, "it is neither a regular file nor a FIFO;"
+                                      " the driver does not write to it", target)
+                if hasattr(_os, "set_blocking"):
+                    _os.set_blocking(fd, True)
+            except BaseException:
+                _os.close(fd)
+                raise
+            return _os.fdopen(fd, "ab")
         f = self._open_contained(target, True, exclusive=exclusive)
         # #466 (owner decision): an unload replaces the file; append made a
         # repeated export duplicate the rows. The truncate comes after the
@@ -3217,6 +3240,26 @@ def _keepalive_flag(value) -> bool:
                          "no connection was opened")
 
 
+def _bool_option(name: str, value) -> bool:
+    """#656: a boolean connect option: a bool, 0/1, or the strings
+    true/false, 1/0, yes/no, on/off; None is False. Anything else raises
+    before I/O (as smartwire-python parse_bool_option)."""
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "1", "yes", "on"):
+            return True
+        if v in ("false", "0", "no", "off", ""):
+            return False
+    raise SmartWireError(f"{name} must be true or false (got {value!r}); "
+                         "no connection was opened")
+
+
 def _check_keepalive_options(values) -> List[int]:
     """#257: each option is an integer 1..max (bool and str refused), checked
     before any network I/O."""
@@ -3401,6 +3444,10 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     # #450: a truth test made any non-empty string ("no", "off") turn
     # keepalive ON. Accept a bool or true/false/1/0/yes/no/on/off only.
     tcp_keepalive = _keepalive_flag(tcp_keepalive)
+    # #656 review: the same rule as smartwire-python parse_bool_option; a
+    # typo ("ture") raises before any network I/O, never reads as False.
+    unload_overwrite = _bool_option("unload_overwrite", unload_overwrite)
+    unload_timestamp = _bool_option("unload_timestamp", unload_timestamp)
     # #751: an empty or a non-text TLS option must fail here, never turn
     # the certificate check off.
     ssl_verify, ssl_root_cert = _check_tls_options(ssl_verify, ssl_root_cert)
@@ -3447,12 +3494,8 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         c.port = port
         c._text_values = text_values         # #453
         c._drain_timeout = float(drain_timeout)   # #816
-        c._unload_overwrite = (unload_overwrite.strip().lower() in ("1", "true", "yes", "on")
-                               if isinstance(unload_overwrite, str)
-                               else bool(unload_overwrite))   # #656
-        c._unload_timestamp = (unload_timestamp.strip().lower() in ("1", "true", "yes", "on")
-                               if isinstance(unload_timestamp, str)
-                               else bool(unload_timestamp))   # #656
+        c._unload_overwrite = unload_overwrite   # #656, checked above
+        c._unload_timestamp = unload_timestamp   # #656, checked above
         c._local_data_dir = local_data_dir   # GH #5; None = unrestricted
         c._ext_refused = None
         await _login(c, reader, writer, host=host, database=database, user=user,
