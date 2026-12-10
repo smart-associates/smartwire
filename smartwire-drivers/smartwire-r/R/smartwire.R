@@ -1674,13 +1674,31 @@ sw_query_params <- function(con, sql, params) {
 # fails at 'Z', the session stays usable). With a reader, the probe holds a
 # write end open while the normal open runs, so that open cannot block and
 # the reader sees no early end of file. The probe closes after the open.
+# A test sets .sw_test_hook to act between two steps of an open. NULL in
+# normal use.
+.sw_test_hook <- NULL
 .ext_open_fifo <- function(con, path) {
+  # fifo() creates a FIFO when the name is missing: check again just before.
+  if (!.ext_is_fifo(path))
+    stop("external-table path refused: '", path, "' is no longer a FIFO", call. = FALSE)
   probe <- tryCatch(fifo(path, "wb", blocking = FALSE),
                     warning = function(w) NULL, error = function(e) NULL)
   if (is.null(probe))
     stop("external-table path refused: '", path, "' is a FIFO with no reader; ",
          "start the reader before the statement", call. = FALSE)
   on.exit(try(close(probe), silent = TRUE), add = TRUE)
+  if (is.function(.sw_test_hook)) .sw_test_hook("after_probe", path)
+  # (#656 re-review) The reader can leave between the probe and the open, and
+  # then the blocking "ab" open would wait for ever. A read end of our own,
+  # opened non-blocking (that never waits), keeps the open from blocking. It
+  # closes before any byte is written, so it reads none of the data. With no
+  # reader left, the first write fails with an error, never a hang.
+  own <- tryCatch(fifo(path, "rb", blocking = FALSE), warning = function(w) NULL,
+                  error = function(e) NULL)
+  if (is.null(own))
+    stop("external-table path refused: '", path, "' could not be opened as a FIFO",
+         call. = FALSE)
+  on.exit(try(close(own), silent = TRUE), add = TRUE)
   suppressWarnings(.open_ext_file(con, path, "ab"))
 }
 

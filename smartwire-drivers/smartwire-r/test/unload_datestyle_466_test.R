@@ -87,6 +87,23 @@ for (d in list(root, NULL)) {
 }
 cat("ok #656 unload_timestamp writes a taken name to NAME.YYYYMMDD-HHMMSS\n")
 
+# #656 re-review: the reader leaves between the probe and the open. The
+# write open must not block for ever. A test hook closes the reader end that
+# the probe saw, right after the probe.
+if (.Platform$OS.type == "unix") {
+  ff <- file.path(root, "race656.fifo"); unlink(ff); system2("mkfifo", ff)
+  rd <- NULL
+  .sw_test_hook <<- function(stage, path) {
+    if (stage == "after_probe" && !is.null(rd)) { close(rd); rd <<- NULL }
+  }
+  rd <- fifo(ff, "rb", blocking = FALSE)
+  t0 <- Sys.time()
+  r <- unload(NULL, ff)
+  dt <- as.numeric(Sys.time() - t0, units = "secs")
+  .sw_test_hook <<- NULL
+  check(dt < 10, paste("#656 the FIFO open blocked after the reader left:", dt, "s"))
+}
+
 # #656: by default an existing file or a symlink is refused, and the file
 # keeps its content. A new file is created. An existing FIFO is accepted.
 for (d in list(root, NULL)) {
