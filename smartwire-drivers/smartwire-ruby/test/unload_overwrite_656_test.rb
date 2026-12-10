@@ -1,0 +1,107 @@
+#!/usr/bin/env ruby
+# Offline test for #656: an unload must not replace an existing client file
+# unless unload_overwrite is set. A server-named log file is created
+# exclusively and never follows a symlink. With and without local_data_dir.
+# A loopback TCPServer plays the appliance.
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+require 'smartwire'
+require 'socket'
+require 'stringio'
+require 'timeout'
+require 'tmpdir'
+
+$failures = 0
+def check(cond, msg)
+  if cond
+    puts "ok #{msg}"
+  else
+    $failures += 1
+    warn "FAILED: #{msg}"
+  end
+end
+
+READY = "Z\xFF\xFF\xFF\xFF".b + [0].pack('N')
+
+def unload(dir, path, payload, overwrite)
+  server = TCPServer.new('127.0.0.1', 0)
+  t = Thread.new do
+    conn = server.accept
+    conn.read(5)
+    nil while conn.read(1) != "\0"
+    conn.write("u\xFF\xFF\xFF\xFF".b + ("\0" * 26) + [path.bytesize + 1].pack('N') + path.b + "\0")
+    conn.read(4)
+    conn.write("U\xFF\xFF\xFF\xFF".b + ("\0" * 4) + [1, payload.bytesize].pack('N N') + payload + [3].pack('N'))
+    conn.write(READY)
+    conn.flush
+    conn.read(1)
+    conn.close
+  end
+  c = SmartWire::Client.send(:new)
+  c.instance_variable_set(:@s, TCPSocket.new('127.0.0.1', server.addr[1]))
+  c.instance_variable_set(:@host, 'fake.example')
+  c.instance_variable_set(:@local_data_dir, dir)
+  c.unload_overwrite = overwrite
+  err = nil
+  begin
+    Timeout.timeout(10) { c.query('SELECT 1') }
+  rescue SmartWire::Error, Timeout::Error => e
+    err = e
+  end
+  t.join(5)
+  err
+ensure
+  server&.close
+end
+
+def log_stream(dir, name, body)
+  d = dir + "\0"
+  [d.bytesize].pack('N') + d + name + "\0" + [1].pack('N') + [body.bytesize].pack('N') + body + [0].pack('N')
+end
+
+def receive_log(local, payload)
+  c = SmartWire::Client.allocate
+  c.instance_variable_set(:@local_data_dir, local)
+  c.instance_variable_set(:@ext_refused, nil)
+  c.instance_variable_set(:@s, StringIO.new(payload.b))
+  old = $stderr
+  $stderr = StringIO.new
+  begin
+    c.send(:ext_receive_log_file)
+    [c.instance_variable_get(:@ext_refused), $stderr.string]
+  ensure
+    $stderr = old
+  end
+end
+
+Dir.mktmpdir('sw656_') do |dir|
+  [dir, nil].each do |root|
+    tag = root ? 'local_data_dir set' : 'no local_data_dir'
+    target = File.join(dir, 'keep.txt')
+    File.binwrite(target, "PRECIOUS\n")
+    e = unload(root, target, "ROW\n", false)
+    check(e && e.message.include?(target) && e.message.include?('unload_overwrite'),
+          "#{tag}: existing file refused (#{e&.message})")
+    check(File.binread(target) == "PRECIOUS\n", "#{tag}: the existing file keeps its content")
+    e = unload(root, target, "ROW\n", true)
+    check(e.nil? && File.binread(target) == "ROW\n", "#{tag}: unload_overwrite = true replaces (#{e&.message})")
+    fresh = File.join(dir, "new#{root ? 1 : 0}.txt")
+    e = unload(root, fresh, "NEW\n", false)
+    check(e.nil? && File.binread(fresh) == "NEW\n", "#{tag}: a new file is created (#{e&.message})")
+    File.delete(target)
+
+    # Log files: an existing file and a symlink are left alone, the load stays a success.
+    victim = File.join(dir, 'victim.txt')
+    File.binwrite(victim, 'KEEP')
+    File.binwrite(File.join(dir, 'LE.nzlog'), 'OLDLOG')
+    File.symlink(victim, File.join(dir, 'LS.nzlog'))
+    refused, err = receive_log(root, log_stream(dir, 'LE', 'EVIL'))
+    check(refused.nil? && err.include?('WARNING') && File.binread(File.join(dir, 'LE.nzlog')) == 'OLDLOG',
+          "#{tag}: an existing log file is not replaced, a warning names it")
+    refused, = receive_log(root, log_stream(dir, 'LS', 'EVIL'))
+    check(refused.nil? && File.binread(victim) == 'KEEP', "#{tag}: a log symlink is not followed")
+    %w[LE.nzlog LS.nzlog victim.txt].each { |f| File.delete(File.join(dir, f)) }
+  end
+end
+
+exit 1 if $failures.positive?
+puts 'unload_overwrite_656_test: all passed'

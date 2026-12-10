@@ -20,7 +20,7 @@ end
 
 READY = "Z\xFF\xFF\xFF\xFF".b + [0].pack('N')
 
-def unload(dir, path, payload)
+def unload(dir, path, payload, overwrite: true)
   server = TCPServer.new('127.0.0.1', 0)
   t = Thread.new do
     conn = server.accept
@@ -38,6 +38,7 @@ def unload(dir, path, payload)
   c.instance_variable_set(:@s, TCPSocket.new('127.0.0.1', server.addr[1]))
   c.instance_variable_set(:@host, 'fake.example')
   c.instance_variable_set(:@local_data_dir, dir)
+  c.unload_overwrite = overwrite # #656: the #466 replace needs the option
   err = nil
   begin
     Timeout.timeout(10) { c.query('SELECT 1') }
