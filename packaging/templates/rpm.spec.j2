@@ -90,6 +90,7 @@ install -D -m 0755 %{_sourcedir}/smartwire-drivers/smartwire-jdbc/setup/setup-db
 {% endfor %}
 {{ setup_dir }}/setup-kerberos.sh
 {{ setup_dir }}/merge-krb5.py
+%dir /usr/share/licenses/{{ name }}
 %license /usr/share/licenses/%{name}/LICENSE
 %license /usr/share/licenses/%{name}/NOTICE
 {% if name == "smartwire-jdbc" %}

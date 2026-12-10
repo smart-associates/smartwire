@@ -156,3 +156,11 @@ def test_verify_accepts_an_owned_rpm_directory_only_908(drivers):
     assert va.check_rpm_meta(exp, owned) == []
     other = dict(base, files={"/usr/local/lib": (0o040755, "root", "root")})
     assert va.check_rpm_meta(exp, other) == ["rpm member /usr/local/lib is not a regular file"]
+
+
+def test_rpm_owns_its_licence_directory_908(drivers):
+    # %license with an absolute path does not own the parent folder, so an
+    # erase left an empty /usr/share/licenses/<name> (review of PR #910).
+    for key in DRIVERS:
+        name = package_name(drivers[key])
+        assert "/usr/share/licenses/%s" % name in _owned(render(drivers[key], "rpm"))
