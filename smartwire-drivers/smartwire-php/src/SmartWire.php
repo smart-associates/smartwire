@@ -215,6 +215,7 @@ final class SmartWire
         int smartwire_tls_forward_secret(const smartwire_conn *c);
         void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
         int smartwire_set_unload_overwrite(smartwire_conn *c, int on);
+        int smartwire_set_unload_timestamp(smartwire_conn *c, int on);
         void smartwire_set_drain_timeout(smartwire_conn *c, int timeout_ms);
         typedef struct smartwire_stream smartwire_stream;
         smartwire_stream *smartwire_stream_open(smartwire_conn *c, const char *sql);
@@ -742,6 +743,19 @@ final class SmartWire
     {
         $this->requireOpen();
         self::$ffi->smartwire_set_unload_overwrite($this->conn, $on ? 1 : 0);
+    }
+
+    /**
+     * (#656) Unload timestamp option, off by default. With true, an unload
+     * to a name that is taken writes NAME.YYYYMMDD-HHMMSS (local time), then
+     * .2, .3 and so on, and a WARNING names the new file. Each name is
+     * created exclusively, and no symlink is followed. setUnloadOverwrite(true)
+     * wins when both are on.
+     */
+    public function setUnloadTimestamp(bool $on): void
+    {
+        $this->requireOpen();
+        self::$ffi->smartwire_set_unload_timestamp($this->conn, $on ? 1 : 0);
     }
 
     public function transactionStatus(): int

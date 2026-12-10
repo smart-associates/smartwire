@@ -62,7 +62,7 @@ function fake_server($srv, string $path): void
     exit(0);
 }
 
-function attempt(string $lib, string $path, bool $overwrite): ?string
+function attempt(string $lib, string $path, bool $overwrite, bool $timestamp = false): ?string
 {
     $srv = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
     $port = (int) substr(strrchr(stream_socket_get_name($srv, false), ':'), 1);
@@ -73,6 +73,7 @@ function attempt(string $lib, string $path, bool $overwrite): ?string
     try {
         $nz = SmartWire::connect('127.0.0.1', 'DB', 'u656', 'dummy', $port, 0, $lib);
         if ($overwrite) $nz->setUnloadOverwrite(true);
+        if ($timestamp) $nz->setUnloadTimestamp(true);
         try {
             $nz->query("CREATE EXTERNAL TABLE '$path' USING (REMOTESOURCE 'odbc') AS SELECT 1");
         } catch (SmartWireException $e) {
@@ -107,6 +108,15 @@ try {
     $err = attempt($lib, "$dir/lnk", true);
     check($err !== null && file_get_contents($target) === "BEHIND\n",
           "setUnloadOverwrite(true) refuses a symlink ($err)");
+
+    // setUnloadTimestamp(true): a taken name goes to NAME.YYYYMMDD-HHMMSS.
+    file_put_contents($target, "OLD\n");
+    $err = attempt($lib, $target, false, true);
+    $stamped = glob("$target.*");
+    check($err === null && file_get_contents($target) === "OLD\n" && count($stamped) === 1
+          && preg_match('/\.\d{8}-\d{6}$/', $stamped[0]) && file_get_contents($stamped[0]) === "NEW\n",
+          'setUnloadTimestamp(true) writes NAME.YYYYMMDD-HHMMSS (' . ($err ?? 'ok') . ')');
+    foreach ($stamped as $f) unlink($f);
 
     $fresh = "$dir/new.txt";
     $err = attempt($lib, $fresh, false);
