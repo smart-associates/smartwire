@@ -92,13 +92,21 @@ $target = "$dir/keep.txt";
 try {
     file_put_contents($target, "PRECIOUS\n");
     $err = attempt($lib, $target, false);
-    check($err !== null && str_contains($err, $target) && str_contains($err, 'unload_overwrite'),
+    check($err !== null && str_contains($err, $target) && str_contains($err, 'setUnloadOverwrite(true)')
+          && !str_contains($err, 'smartwire_set_unload_overwrite'),
           "existing file refused by default ($err)");
     check(file_get_contents($target) === "PRECIOUS\n", 'the existing file keeps its content');
 
     $err = attempt($lib, $target, true);
     check($err === null && file_get_contents($target) === "NEW\n",
           'setUnloadOverwrite(true) replaces the file');
+
+    // With setUnloadOverwrite(true), a symlink is still refused.
+    file_put_contents($target, "BEHIND\n");
+    symlink($target, "$dir/lnk");
+    $err = attempt($lib, "$dir/lnk", true);
+    check($err !== null && file_get_contents($target) === "BEHIND\n",
+          "setUnloadOverwrite(true) refuses a symlink ($err)");
 
     $fresh = "$dir/new.txt";
     $err = attempt($lib, $fresh, false);

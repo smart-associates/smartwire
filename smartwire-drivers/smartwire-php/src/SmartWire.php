@@ -1071,6 +1071,9 @@ final class SmartWire
     private static function failure(string $err, string $sql, array $results,
                                     ?string $libState = null): SmartWireException
     {
+        // (#656) libsmartwire names its C function; a PHP user sets the
+        // option with setUnloadOverwrite(), so the message names that.
+        $err = str_replace('smartwire_set_unload_overwrite(conn, 1)', 'setUnloadOverwrite(true)', $err);
         $state = self::DRIVER_SQLSTATES[$err] ?? null;
         if ($state === null) {
             foreach (self::DRIVER_SQLSTATE_PREFIXES as $prefix => $s) {
