@@ -504,6 +504,8 @@ jobs:
       - run: ruby smartwire-ruby/test/unload_datestyle_keepalive_466_test.rb
       # (#656) an unload never replaces a file without unload_overwrite; logs take a fresh name
       - run: ruby smartwire-ruby/test/unload_overwrite_656_test.rb
+      # (#862) a failed unload removes the file that it created
+      - run: ruby smartwire-ruby/test/unload_cleanup_862_test.rb
       - run: ruby smartwire-ruby/test/ssl_strip_63_test.rb
       - run: ruby smartwire-ruby/test/nonfinite_93_test.rb
       - run: ruby smartwire-ruby/test/exttab_parent_swap_98_test.rb
@@ -602,6 +604,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#656) an unload never replaces a file without setUnloadOverwrite(true)
       - run: php -d ffi.enable=1 smartwire-php/test/unload_overwrite_656_test.php
+      # (#862) a failed unload removes the file that it created
+      - run: php -d ffi.enable=1 smartwire-php/test/unload_cleanup_862_test.php
       # (#786) auth code 2 or 7 without Kerberos: the text names the user name too
       - run: php -d ffi.enable=1 smartwire-php/test/auth_code2_786_test.php
       # (#664) no-FROM BOOLEAN and VARBINARY match the table path
@@ -654,6 +658,9 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       # (#466, #488, #450) unload replaces the file, SET DATESTYLE refused, tcp_keepalive values
       - run: julia --project=. test/unload_datestyle_466_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#862) a failed unload removes the file that it created
+      - run: julia --project=. test/unload_cleanup_862_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/ssl_strip_63_test.jl
         working-directory: smartwire-drivers/smartwire-julia
