@@ -624,6 +624,9 @@ pub struct Connection {
     unload_overwrite: bool,
     /// (#656) ConnectOpts::unload_timestamp.
     unload_timestamp: bool,
+    /// (#862) The unload file that this statement created by an exclusive
+    /// create: path, device and inode. Removed when the statement fails.
+    unl_created: Option<(String, u64, u64)>,
     /// A containment refusal recorded mid-statement, surfaced at 'Z'.
     ///
     /// It cannot be returned where it happens: the external-table channel is
@@ -957,6 +960,16 @@ impl Connection {
     /// unload_overwrite wins when both are set.
     fn open_unload_target(&mut self, target: &str) -> std::result::Result<std::fs::File, OpenFail> {
         let exclusive = !self.unload_overwrite;
+        self.unl_created = None;
+        let opened = self.open_unload_target_inner(target, exclusive);
+        if let (Ok((f, used)), true) = (&opened, exclusive) {
+            self.record_created(f, used);
+        }
+        opened.map(|(f, _)| f)
+    }
+
+    fn open_unload_target_inner(&mut self, target: &str, exclusive: bool)
+        -> std::result::Result<(std::fs::File, String), OpenFail> {
         match self.open_ext_file(target, false, exclusive) {
             Err(e) if exclusive && self.unload_timestamp && extopen::is_exists_refusal(&e) => {
                 let stamped = format!("{target}.{}", extopen::local_stamp());
@@ -965,11 +978,63 @@ impl Connection {
                                    rows to {used:?} (unload_timestamp, #656)");
                 eprintln!("WARNING: smartwire: {msg}");
                 self.push_notice(format!("WARNING: {msg}"));
-                Ok(f)
+                Ok((f, used))
             }
-            r => r,
+            r => r.map(|f| (f, target.to_string())),
         }
     }
+
+    /// (#862) Remember a file that this statement created by an exclusive
+    /// create (a regular file, not a FIFO, not the null device).
+    #[cfg(unix)]
+    fn record_created(&mut self, f: &std::fs::File, path: &str) {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = f.metadata() {
+            if m.file_type().is_file() {
+                self.unl_created = Some((path.to_string(), m.dev(), m.ino()));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    fn record_created(&mut self, _f: &std::fs::File, _path: &str) {}
+
+    /// (#862) The statement ended. When it failed, remove the file that it
+    /// created, so that the caller can run the same unload again: a partial
+    /// file must not stay behind as if it were a good result. The name is
+    /// removed only when it still points at the created file (device and
+    /// inode, no link followed). The original error stays the error; a
+    /// failed removal is a WARNING and a note at the end of the text.
+    fn unload_cleanup(&mut self, result: Result<()>) -> Result<()> {
+        let Some((path, dev, ino)) = self.unl_created.take() else { return result; };
+        let Err(e) = result else { return Ok(()); };
+        let note = Self::remove_if_same(&path, dev, ino);
+        match note {
+            None => Err(e),
+            Some(n) => {
+                eprintln!("WARNING: smartwire: {n}");
+                Err(Error { message: format!("{} ({n})", e.message), sqlstate: e.sqlstate })
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn remove_if_same(path: &str, dev: u64, ino: u64) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(format!("the driver could not check the partial unload file {path:?}: {e}")),
+            Ok(m) if m.file_type().is_file() && m.dev() == dev && m.ino() == ino => {
+                match std::fs::remove_file(path) {
+                    Ok(()) => None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => Some(format!("the driver could not remove the partial unload file {path:?}: {e}")),
+                }
+            }
+            Ok(_) => None, // the name points at another file now: keep it
+        }
+    }
+    #[cfg(not(unix))]
+    fn remove_if_same(_path: &str, _dev: u64, _ino: u64) -> Option<String> { None }
 
     fn open_log_unique(&self, path: &str) -> std::result::Result<(std::fs::File, String), OpenFail> {
         const MAX_SUFFIX: u32 = 1000;
@@ -1377,7 +1442,7 @@ impl Connection {
                                        opts.host, opts.port)))?));
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
-            local_data_dir: opts.local_data_dir.clone(), unload_overwrite: opts.unload_overwrite, unload_timestamp: opts.unload_timestamp, ext_refused: None,
+            local_data_dir: opts.local_data_dir.clone(), unload_overwrite: opts.unload_overwrite, unload_timestamp: opts.unload_timestamp, unl_created: None, ext_refused: None,
             ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
@@ -2036,6 +2101,7 @@ impl Connection {
     /// After the answer was read (or failed): take the results, and close
     /// the connection when the stream position is unknown.
     fn finish_answer(&mut self, result: Result<()>) -> Result<Vec<StatementResult>> {
+        let result = self.unload_cleanup(result);   // #862
         let result = result.map(|()| std::mem::take(&mut self.results));
         // (#29, #292) The load could not read its client file. The cause is
         // the local reason. The server answered the 12-byte ERROR frame with
@@ -3452,7 +3518,7 @@ mod tests {
     fn fake_conn(sock: std::os::unix::net::UnixStream) -> Connection {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
-            local_data_dir: None, unload_overwrite: false, unload_timestamp: false, ext_refused: None,
+            local_data_dir: None, unload_overwrite: false, unload_timestamp: false, unl_created: None, ext_refused: None,
             ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
@@ -3719,6 +3785,82 @@ mod tests {
             }
             assert_eq!(std::fs::read(&target).unwrap(), b"ROW\n", "root={with_root}");
         }
+    }
+
+    // ---- (#862) a failed unload removes the file that it created
+
+    /// Frames of one unload statement: 'u' + path, 'U' + one data block and DONE,
+    /// then an optional server error 'E', then 'Z'.
+    fn unload_statement(server: &mut std::os::unix::net::UnixStream, path: &str, fail: bool) {
+        let m = [0u8; 4];
+        server.write_all(b"u").unwrap(); server.write_all(&m).unwrap();
+        unload_input(server, path);
+        server.write_all(b"U").unwrap(); server.write_all(&m).unwrap();
+        server.write_all(&[0u8; 4]).unwrap();
+        server.write_all(&EXTAB_SOCK_DATA.to_be_bytes()).unwrap();
+        server.write_all(&4i32.to_be_bytes()).unwrap(); server.write_all(b"a,b\n").unwrap();
+        server.write_all(&EXTAB_SOCK_DONE.to_be_bytes()).unwrap();
+        if fail {
+            let t = b"ERROR: a value holds the delimiter\0";
+            server.write_all(b"E").unwrap(); server.write_all(&m).unwrap();
+            server.write_all(&(t.len() as i32).to_be_bytes()).unwrap(); server.write_all(t).unwrap();
+        }
+        server.write_all(b"Z").unwrap(); server.write_all(&m).unwrap();
+        server.write_all(&0i32.to_be_bytes()).unwrap();
+    }
+
+    #[test]
+    fn failed_unload_removes_its_file_862() {
+        let t = Tree::new("862a");
+        let target = t.root.join("out.csv");
+        for with_root in [true, false] {
+            let _ = std::fs::remove_file(&target);
+            let name = target.to_string_lossy().into_owned();
+            let make = |client| if with_root { let mut c = t.conn(client); c.unload_overwrite = false; c } else { fake_conn(client) };
+            // the failed statement
+            let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut c = make(client);
+            unload_statement(&mut server, &name, true);
+            let e = c.query_all("insert into x select * from ext").err().expect("the statement fails");
+            assert!(e.message().contains("delimiter") && !e.message().contains("could not"), "root={with_root}: {}", e.message());
+            assert!(!target.exists(), "root={with_root}: the partial file must be removed");
+            // the same unload again succeeds, and a success keeps the file
+            let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut c = make(client);
+            unload_statement(&mut server, &name, false);
+            c.query_all("insert into x select * from ext").expect("the retry works");
+            assert_eq!(std::fs::read(&target).unwrap(), b"a,b\n", "root={with_root}");
+        }
+    }
+
+    #[test]
+    fn failed_unload_keeps_a_swapped_name_862() {
+        let t = Tree::new("862b");
+        let target = t.root.join("out.csv");
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        unload_input(&mut server, &target.to_string_lossy());
+        let mut f = c.ext_unload_init().unwrap();
+        f.write_all(b"partial").unwrap();
+        drop(f);
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&target, b"someone else").unwrap();
+        let r = c.unload_cleanup(Err(Error::new("unload failed")));
+        assert_eq!(r.err().unwrap().message(), "unload failed");
+        assert_eq!(std::fs::read(&target).unwrap(), b"someone else", "a swapped name stays");
+    }
+
+    #[test]
+    fn failed_unload_with_overwrite_keeps_the_file_862() {
+        let t = Tree::new("862c");
+        let target = t.root.join("out.csv");
+        std::fs::write(&target, b"old").unwrap();
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut c = fake_conn(client);
+        c.unload_overwrite = true;
+        unload_statement(&mut server, &target.to_string_lossy(), true);
+        assert!(c.query_all("insert into x select * from ext").is_err());
+        assert!(target.exists(), "overwrite mode never removes");
     }
 
     // ---- (#656) an unload never replaces an existing file unless asked
