@@ -8,6 +8,9 @@
 //!   query_iter() and print the peak memory (VmHWM). Run each mode in its
 //!   own process. Use ONE host (NPS 11.2): the load is too heavy for 7.2.
 //!   T816R_BIG stays until a run with "drop".
+//! slow (#822, NPS 11.2): 10,000 rows, a 2 s query timeout, and a 400 ms
+//!   pause per 1,000 rows (4 s in all). Every row must arrive. It creates
+//!   T822R_TEN and T822R_ROWS and drops them.
 //! Every mode drops T816R_SMALL; "drop" also drops T816R_BIG.
 use smartwire_rs::{ConnectOpts, Connection, Result};
 
@@ -34,6 +37,7 @@ fn main() {
         let r = match mode.as_str() {
             "small" => small(&opts, &mut ck),
             "whole" | "stream" => big(&opts, &mut ck, mode == "stream"),
+            "slow" => slow(&opts, &mut ck),
             "drop" => Ok(()),
             m => { println!("unknown mode {m}"); std::process::exit(2) }
         };
@@ -130,5 +134,30 @@ fn big(opts: &ConnectOpts, ck: &mut Checks, stream: bool) -> Result<()> {
     println!("[{}] mode={} rows={rows} VmHWM before={before} KiB after={after} KiB growth={} KiB time={:?}",
              ck.host, if stream { "query_iter" } else { "query" }, after.saturating_sub(before), t.elapsed());
     ck.check("1M rows read", rows == 1_000_000, || format!("{rows}"));
+    Ok(())
+}
+
+fn slow(opts: &ConnectOpts, ck: &mut Checks) -> Result<()> {
+    let mut c = Connection::connect(opts)?;
+    c.execute("DROP TABLE T822R_ROWS IF EXISTS")?;
+    c.execute("DROP TABLE T822R_TEN IF EXISTS")?;
+    c.execute("CREATE TABLE T822R_TEN (D INT) DISTRIBUTE ON RANDOM")?;
+    let v: Vec<String> = (0..10).map(|i| format!("INSERT INTO T822R_TEN VALUES ({i})")).collect();
+    c.query_all(&v.join(";"))?;
+    c.execute("CREATE TABLE T822R_ROWS AS SELECT a.D + 10*b.D + 100*c.D + 1000*d.D AS N \
+               FROM T822R_TEN a, T822R_TEN b, T822R_TEN c, T822R_TEN d DISTRIBUTE ON RANDOM")?;
+    c.set_query_timeout(Some(std::time::Duration::from_secs(2)));
+    let t = std::time::Instant::now();
+    let mut n = 0u64;
+    let mut err = None;
+    for r in c.query_iter("SELECT N FROM T822R_ROWS")? {
+        match r { Ok(_) => n += 1, Err(e) => { err = Some(e); break; } }
+        if n % 1000 == 0 { std::thread::sleep(std::time::Duration::from_millis(400)); }
+    }
+    println!("[{}] slow consumer: rows={n} time={:?} error={err:?}", ck.host, t.elapsed());
+    ck.check("slow consumer under a 2 s timeout reads all 10,000 rows", n == 10_000 && err.is_none(), || format!("{n} {err:?}"));
+    c.set_query_timeout(None);
+    c.execute("DROP TABLE T822R_ROWS")?;
+    c.execute("DROP TABLE T822R_TEN")?;
     Ok(())
 }
