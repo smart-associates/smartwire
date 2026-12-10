@@ -861,12 +861,23 @@ public sealed class WireProtocol : IDisposable
                 break;
             }
             case AUTH_REQ_KRB5:
-                LastKerberosAuthCode = AUTH_REQ_KRB5;
-                DoKrb5Auth();
-                break;
             case AUTH_REQ_GSS:
-                LastKerberosAuthCode = AUTH_REQ_GSS;
-                DoGssApiAuth();
+                LastKerberosAuthCode = code;
+                try
+                {
+                    if (code == AUTH_REQ_KRB5) DoKrb5Auth(); else DoGssApiAuth();
+                }
+                catch (Exception e) when (password is not null && !RequireKerberos && !_krb5Opts.HasExplicitCredential)
+                {
+                    // #786: NPS sends this code also for a user name that does
+                    // not exist. The caller gave a password and did not ask for
+                    // Kerberos, so a Kerberos error alone points the wrong way
+                    // after a mistyped name. Name both causes; keep the detail.
+                    throw new SmartWireException(
+                        $"the server asks for Kerberos login for user '{user}' (authentication code {code}). "
+                      + "NPS sends this code also when the user name does not exist: check the user name, "
+                      + $"or connect with Kerberos (Kerberos=true). Kerberos detail: {e.Message}", e);
+                }
                 break;
             default: throw new SmartWireException($"unsupported auth code {code}");
         }
