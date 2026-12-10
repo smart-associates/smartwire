@@ -85,7 +85,7 @@ from .json import JSON
 from .json import JSONB
 '''
 
-__version__ = "11.1.1+smart.22"
+__version__ = "11.1.1+smart.23"
 
 _registry.register(
     "smartwire.pyodbc", "smartwire_sqlalchemy.pyodbc", "NetezzaDialect_pyodbc"
@@ -107,6 +107,10 @@ _registry.register(
     "smartwire", "smartwire_sqlalchemy.smartwire", "NetezzaDialect_smartwire"
 )
 
+# Only names that this module defines. The old list had a missing comma
+# ("UNICODE" "ARRAY" joined into one string) and names that were never
+# imported here, so "from smartwire_sqlalchemy import *" raised AttributeError
+# (#891).
 __all__ = (
     "BOOLEAN",
     "BOOL",
@@ -152,18 +156,6 @@ __all__ = (
     "TEXT",
     "ABSTIME",
 
-    "UNICODE"
-    
-    "ARRAY",
-    "dialect",
-    "HSTORE",
-    "hstore",
-    "JSON",
-    "JSONB",
-    "Any",
-    "All",
-    "aggregate_order_by",
-    "insert",
-    "Insert",
+    "UNICODE",
     "CreateTableAs",
 )
