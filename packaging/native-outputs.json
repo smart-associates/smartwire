@@ -1,15 +1,15 @@
 {
-  "_note": "Build 97 (0.2.9, branch fix/782-784-packaging): linux and portable from the Linux build host; darwin from the Mac build host",
+  "_note": "Build 98 (0.2.9, branch fix/782-784-packaging): linux and portable from the Linux build host; darwin from the Mac build host",
   "darwin": {
-    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "71b02e0c1c97114e933c68cb08b9990b441159936de1022ee746ab710a6ef8fd",
+    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "8700715a233a4a5e66f675d92795b3de3178ef1a6b46a2046e1d0f510c46b128",
     "smartwire-drivers/smartwire-c/build/libsmartwire.dylib": "eb9a9de64a9d68ab767b6ec08ee1e83e9be52bb83006438bf3ebe384c7f3053b"
   },
   "linux": {
     "smartwire-drivers/smartwire-c/build/libsmartwire.a": "c09edf7f3bfc78545116a36a38b1466403f18a0dab5771a9105f55d2052c9374",
     "smartwire-drivers/smartwire-c/build/libsmartwire.so": "0f8b8e32daa5282e0ac0d8c6dcd95dac67dcff0ca655101d94d572762460cb49",
-    "smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe": "aa1ac03985dbbd9fd79ef45f90770b17286baf4aab5a7f255e5d973ed196477c"
+    "smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe": "ae4b28aea592bd588cce09c577fcdf87ebeec8c62d24185e974cb49d20ee99c3"
   },
   "portable": {
-    "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll": "36a52af1d636c4cbbdc9d22f027477da2f2ca517e6c15823c1a12b055c6368ee"
+    "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll": "cf262e1b7032039a9a991923deeed1d2359d7abf3073906dfe3d51529fb97f8e"
   }
 }
