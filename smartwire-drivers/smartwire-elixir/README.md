@@ -120,7 +120,12 @@ Transactions, empty SQL and several statements (#237):
   existing FIFO is always accepted.
   With `unload_timestamp: true`, an unload to a taken name writes to `NAME.YYYYMMDD-HHMMSS`
   (local time), then `.2`, `.3`, ..., and a warning names that file.
-  `unload_overwrite: true` wins when both options are set. A log or bad file that the server names
+  `unload_overwrite: true` wins when both options are set.
+  Known limits: Erlang has no O_NOFOLLOW open. The driver checks the name
+  before the open, and the opened handle (fstat) after it. A symbolic link
+  swapped in during the open is refused before any byte is written, but the
+  open can create an empty file at the target of a dangling link. A FIFO with
+  no reader fails after 5 s, not at once. A log or bad file that the server names
   is never replaced, never appended to and never follows a symbolic link.
   When the name exists, the driver writes the log to the first free name of
   `NAME.2`, `NAME.3`, ..., and a warning names that file. The load succeeds.

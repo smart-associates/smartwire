@@ -42,8 +42,12 @@ run = fn opts, sql, script ->
   end)
 
   {:ok, sock} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 5_000)
+  {hook, opts} = Keyword.pop(opts, :ext_hook)
   conn = struct(SmartWire, [transport: :gen_tcp, sock: sock, host: "h", database: "d", user: "u"] ++ opts)
-  t = Task.async(fn -> SmartWire.query(conn, sql) end)
+  t = Task.async(fn ->
+    if hook, do: Process.put({SmartWire, :ext_test_hook}, hook)
+    SmartWire.query(conn, sql)
+  end)
   result = case Task.yield(t, 15_000) || Task.shutdown(t, :brutal_kill) do
     {:ok, r} -> r
     _ -> :timeout
@@ -131,6 +135,26 @@ for opts <- [[local_data_dir: root], []] do
   check.(match?({:ok, _}, res) and File.read!(t) == "ROW\n", "#656 overwrite must win: #{inspect(res)}")
 end
 IO.puts("ok #656 unload_timestamp writes a taken name to NAME.YYYYMMDD-HHMMSS")
+
+# ---- #656 re-review: a link swapped in for the open and back after it ------
+# The name checks before and after the open pass; only the check of the
+# OPENED handle sees that the open followed the link. Nothing reaches the
+# link target. The swap runs in the query process through a test hook.
+for opts <- [[local_data_dir: root], []] do
+  victim = root <> "/svictim656.txt"
+  File.write!(victim, "VICTIM")
+  t = root <> "/swap656.txt"
+  File.write!(t, "OLD")
+  hook = fn
+    :before_open, p -> File.rename!(p, p <> ".away"); File.ln_s!(victim, p)
+    :after_open, p -> File.rm!(p); File.rename!(p <> ".away", p)
+  end
+  {res, _} = run.([unload_overwrite: true, ext_hook: hook] ++ opts, "SELECT 1", unload_script.(t))
+  check.(match?({:error, _}, res), "#656 swap-and-restore not refused (#{inspect(opts)}): #{inspect(res)}")
+  check.(File.read!(victim) == "VICTIM", "#656 swap-and-restore wrote the link target: #{inspect(File.read!(victim))}")
+  check.(File.read!(t) == "OLD", "#656 swap-and-restore changed the file")
+end
+IO.puts("ok #656 the opened handle is checked: a swap-and-restore link is refused")
 
 # ---- #656: by default an existing file is refused and keeps its content ----
 for opts <- [[local_data_dir: root], []] do

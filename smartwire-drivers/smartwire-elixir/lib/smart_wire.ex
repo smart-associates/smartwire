@@ -3361,7 +3361,8 @@ defmodule SmartWire do
         # (#656) In exclusive mode the file is new or a FIFO: never truncate.
         # (#656 review) lstat, never stat: open_ext_replace verified that the
         # name is no link; truncate only a regular file.
-        if not excl and match?({:ok, %{type: :regular}}, File.lstat(target)) do
+        # (#656 re-review) the type of the OPENED handle decides, not the name.
+        if not excl and match?({:ok, %{type: :regular}}, handle_info(f)) do
           {:ok, 0} = :file.position(f, 0)
           :ok = :file.truncate(f)
         end
@@ -3407,6 +3408,31 @@ defmodule SmartWire do
 
   # (#656 review) lstat type :other is a FIFO, a socket or a device. Accept
   # only a real FIFO: test(1) -p does not follow a link once lstat showed none.
+  # (#656 re-review) The handle's fstat and the name's lstat show the same
+  # inode, device and type, and the name is no link.
+  # A test sets {SmartWire, :ext_test_hook} in the process dictionary to swap
+  # a file around the open (#656 re-review: swap-and-restore race). Unset in
+  # normal use, so this is a no-op.
+  defp ext_test_hook(stage, path) do
+    case Process.get({__MODULE__, :ext_test_hook}) do
+      nil -> :ok
+      f -> f.(stage, path)
+    end
+  end
+
+  # fstat of an open handle, as a File.Stat (Erlang returns a record).
+  defp handle_info(f) do
+    case :file.read_file_info(f) do
+      {:ok, r} -> {:ok, File.Stat.from_record(r)}
+      other -> other
+    end
+  end
+
+  defp handle_matches?({:ok, h}, {:ok, n}),
+    do: n.type != :symlink and same_file?(h, n)
+
+  defp handle_matches?(_, _), do: false
+
   defp real_fifo?(path) do
     match?({:unix, _}, :os.type()) and
       match?({_, 0}, System.cmd("test", ["-p", path], stderr_to_stdout: true))
@@ -3433,16 +3459,25 @@ defmodule SmartWire do
         refuse.("is not a regular file or a FIFO; the driver replaces only a regular file")
 
       true ->
+        ext_test_hook(:before_open, target)
+
         opened =
           if match?({:ok, %{type: :other}}, pre),
             do: open_fifo_bounded(conn, target),
             else: open_ext_file(conn, target, [:append, :binary], true)
 
+        ext_test_hook(:after_open, target)
+
         case opened do
           {:ok, f} ->
             post = File.lstat(target)
+            # (#656 re-review) Check the OPENED handle, not only the name: a
+            # link swapped in and out around the open would make the open
+            # follow it. The handle must be the file that lstat showed.
+            handle = handle_info(f)
 
             same =
+              handle_matches?(handle, post) and
               case {pre, post} do
                 {_, {:ok, %{type: :symlink}}} -> false
                 {{:ok, a}, {:ok, b}} -> same_file?(a, b)
@@ -3494,7 +3529,17 @@ defmodule SmartWire do
     send(wd, {ref, :done})
     receive do: ({:DOWN, ^mon, _, _, _} -> :ok)
     fired = receive do: ({^ref, :fired} -> true), after: (0 -> false)
-    still_fifo = match?({:ok, %{type: :other}}, File.lstat(target)) and real_fifo?(target)
+    # (#656 re-review) the OPENED handle must be the FIFO that lstat shows.
+    still_fifo =
+      case result do
+        {:ok, f} ->
+          post = File.lstat(target)
+          match?({:ok, %{type: :other}}, post) and real_fifo?(target) and
+            handle_matches?(handle_info(f), post)
+
+        _ ->
+          true
+      end
 
     case result do
       {:ok, f} when fired or not still_fifo ->
