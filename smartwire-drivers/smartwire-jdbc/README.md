@@ -476,6 +476,90 @@ never another user's profile), refuse to run while DBeaver is open (it
 would silently discard the change on next exit), and never touch DBeaver's
 own bundled `netezza` driver entry.
 
+## API reference
+
+The driver class is `biz.smartassociates.smartwire.jdbc.SmartWireDriver`. It implements `java.sql.Driver`, and JDBC 4.0 service discovery registers it. The JDBC interfaces it implements are `Driver`, `Connection`, `Statement`, `PreparedStatement`, `CallableStatement`, `ResultSet`, `ResultSetMetaData` and `DatabaseMetaData`, plus in-memory `Clob`, `Blob` and `NClob` values. `jdbcCompliant()` returns `false`. Applications use the standard JDBC methods; the sections below list the SmartWire-specific parts.
+
+### URL
+
+```
+jdbc:smartwire://host[:port]/database[?key=value&key=value]
+```
+
+`SmartWireDriver.URL_PREFIX` is `jdbc:smartwire:`. `acceptsURL(url)` is `true` for a URL that starts with it. `connect(url, info)` returns `null` for another URL. It throws SQLSTATE 08001 for a URL that is not well formed or has no database, and HY024 for a bad property. The default port is `5480`. The default host of `SmartWireDriver.parse` is `localhost`. For the URL rules, key matching and duplicate keys, see [Quick start](#quick-start).
+
+### Connection properties
+
+Give a property in the URL query or in the `Properties` object. The driver matches keys without case. It refuses an unknown key with HY024. `Driver.getPropertyInfo` returns this list with the descriptions.
+
+| Property | Type | Default | Meaning |
+|---|---|---|---|
+| `user` | string | none | User name. With Kerberos, leave it empty to use the ticket principal. |
+| `password` | string | none | Password for the MD5 or SHA-256 login. Not used with Kerberos. |
+| `database` (alias `dbname`) | string | none | Database. Replaces the database of the URL path. |
+| `securityLevel` | `0`, `1`, `2`, `3` | `0` | `0` prefer cleartext, `1` only cleartext, `2` prefer TLS, `3` only TLS. |
+| `sslVerify` | `none`, `ca`, `full` | `none` | TLS server check. `ca` checks the chain (use with `sslRootCert`). `full` adds the host name. |
+| `sslRootCert` | file path | none | PEM file with the appliance certificate or its CA. Implies `sslVerify=ca`. |
+| `kerberos` | boolean | `false` | `true` requires a completed Kerberos mutual authentication. |
+| `krb5Keytab` | file path | none | Keytab for an unattended Kerberos login. |
+| `krb5Principal` | string | none | Principal for the keytab or the ticket cache. |
+| `winSsoHelper` | boolean | unset | Windows SSPI helper. Unset tries it, `false` never, `true` requires it. |
+| `winSsoHelperPath` | file path | none | Path of the Windows SSPI helper executable. |
+| `requireForwardSecrecy` | boolean | `false` | `true` refuses cleartext and TLS sessions without forward secrecy. See [TLS forward secrecy](#tls-forward-secrecy-134). |
+| `localDataDir` | directory | none | Confines the local file access of external tables to this directory. |
+| `unloadOverwrite` | boolean | `false` | `true` lets an external-table unload replace an existing local file. |
+| `unloadTimestamp` | boolean | `false` | `true` writes an unload whose file name is taken to `NAME.YYYYMMDD-HHMMSS`. See [External-table files](#external-table-files-no-overwrite-656). |
+| `remoteSourceRewrite` | boolean | `true` | `true` rewrites `REMOTESOURCE 'jdbc'` or `'dotnet'` to `'odbc'`. See [Client type and REMOTESOURCE](#client-type-and-remotesource-107). |
+| `batchExternalTable` | boolean | `false` | `true` sends an `INSERT ... VALUES` batch as one external-table load. See [Batch fast path](#batch-fast-path-opt-in-batchexternaltabletrue). |
+| `tcpKeepAlive` | boolean | `true` | TCP keepalive on the session socket. |
+| `tcpKeepAliveIdle` | integer, 1..32767 | `60` | Seconds of silence before the first probe. |
+| `tcpKeepAliveInterval` | integer, 1..32767 | `15` | Seconds between probes. |
+| `tcpKeepAliveCount` | integer, 1..127 | `4` | Probes with no answer before the OS drops the connection. See [TCP keepalive](#tcp-keepalive-257). |
+| `loginTimeout` (alias `connectTimeout`) | seconds | `0` | Limit of the TCP connect and each read of the login. `0` is no limit. It never applies to a query. |
+| `socketTimeout` | seconds | `0` | Alias of `session.query_timeout`. The driver cancels the statement and drains the answer; the socket stays open. |
+| `drainTimeout` | seconds, 1..2147483 | `60` | Time without data while a close reads the rest of an open result set. After it the driver closes the socket and the close throws 08006. |
+| `ApplicationName` | string | none | Alias of `session.client_application_name`. |
+| `session.<name>` | per setting | per setting | A session setting that the catalog `session-settings.json` lists. |
+
+The catalog `smartwire-drivers/session-settings.json` defines the `session.<name>` keys. The active rows are `time_zone`, `client_application_name`, `client_workstation_name`, `client_user_id`, `client_accounting_string`, `priority`, `query_timeout`, `inlist_threshold`, `show_deleted_records`, `serializable`, `max_query_restarts`, `enable_hashjoin`, `enable_mergejoin`, `enable_nestloop`, `enable_seqscan`, `enable_jit_stats`, `enable_jit_join`, `enable_factrel_planner` and `factrel_size_threshold`. The contract is in `docs/session-settings.md`.
+
+```java
+Properties p = new Properties();
+p.setProperty("user", "admin");
+p.setProperty("password", "secret");
+p.setProperty("securityLevel", "3");
+p.setProperty("sslVerify", "full");
+p.setProperty("sslRootCert", "/etc/ssl/nps-ca.pem");
+p.setProperty("session.query_timeout", "300");
+Connection c = DriverManager.getConnection("jdbc:smartwire://nps-host:5480/DEVELOPMENT", p);
+```
+
+### SmartWire-specific classes and methods
+
+| Member | Purpose |
+|---|---|
+| `SmartWireDriver.URL_PREFIX` | `String` constant `jdbc:smartwire:`. |
+| `SmartWireDriver.parse(String url, Properties info)` | Returns the public class `SmartWireDriver.Params` (the parsed host, port, database and options). Throws `SQLException` for a bad URL. |
+| `SmartWireDriver.getParentLogger()` | Returns the `java.util.logging` logger `biz.smartassociates.smartwire.jdbc`, the parent of every driver logger. |
+| `Connection.abort(Executor)` | Returns at once. The close (cancel, drain, close) runs on the executor. |
+| `Connection.isValid(int timeout)` | Runs a probe query. Returns `false` when `timeout` seconds pass with no answer. A negative value throws HY024. |
+| `Cli` (public class, `main(String[])`) | `java -jar smartwirejdbc.jar --install-dbeaver`, `--uninstall-dbeaver` (each with optional `--dbeaver-config <path>`), `--version` and `--help`. See [One-click DBeaver setup](#one-click-dbeaver-setup). |
+
+### Optional methods that throw SQLFeatureNotSupportedException
+
+These methods throw `SQLFeatureNotSupportedException` (SQLSTATE `0A000` for `Connection`, `ResultSet` and `DatabaseMetaData`).
+
+| Interface | Methods |
+|---|---|
+| `Connection` | `setSavepoint()`, `setSavepoint(String)`, `rollback(Savepoint)`, `releaseSavepoint(Savepoint)`, `createSQLXML()`, `createArrayOf(...)`, `createStruct(...)`, `prepareStatement(String, int[])`, `prepareStatement(String, String[])`, and `setNetworkTimeout(Executor, int)` with a value above `0`. Use `isValid(timeout)` or `setQueryTimeout` instead of a network timeout. |
+| `Statement` | `getGeneratedKeys()`, and `execute`, `executeUpdate` and `executeLargeUpdate` with `int[]` or `String[]` column arguments. `RETURN_GENERATED_KEYS` also throws, because NPS has no generated keys. `NO_GENERATED_KEYS` runs the plain call. |
+| `PreparedStatement` | `setArray`, `setAsciiStream` (all three forms), `setRef`, `setRowId`, `setSQLXML`, `setUnicodeStream`, `setURL`. |
+| `CallableStatement` | Every method with a parameter name (`getX(String)`, `setX(String, ...)`, `registerOutParameter(String, ...)`), and `getArray`, `getBlob`, `getClob`, `getNClob`, `getRef`, `getRowId`, `getSQLXML`, `getURL`, `getCharacterStream`, `getNCharacterStream` and `getObject` with a type map or a class. NPS has no OUT parameters other than the return value, so use the index forms. |
+| `ResultSet` | All scroll methods (`absolute`, `relative`, `first`, `last`, `previous`, `beforeFirst`, `afterLast`), all `updateX` methods and `insertRow`, `updateRow`, `deleteRow`, `refreshRow`, `cancelRowUpdates`, `moveToInsertRow`, `moveToCurrentRow`, `rowInserted`, `rowUpdated`, `rowDeleted`, and `getArray`, `getRef`, `getRowId`, `getSQLXML`, `getURL`, `getAsciiStream`, `getUnicodeStream` and `getObject` with a type map. A result set is `TYPE_FORWARD_ONLY` and `CONCUR_READ_ONLY`. |
+| `DatabaseMetaData` | `getAttributes(...)`. Every other method that the driver does not implement returns a conservative default (`false`, `0` or an empty string), never an exception. |
+
+The driver accepts a request for a scrollable or updatable type on `createStatement`, `prepareStatement` and `prepareCall`. It runs the statement as `TYPE_FORWARD_ONLY` and `CONCUR_READ_ONLY` and adds a warning to the connection. See [Honest edges](#honest-edges) and [Large results stream](#large-results-stream-816).
+
 ## Licence and attribution
 
 The driver implements the NPS wire protocol described in
