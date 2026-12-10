@@ -1,7 +1,7 @@
 """Live: index skip (#850) and String/Unicode default length (#851).
 
 Environment: SMARTWIRE_TEST_HOSTS (comma-separated), SMARTWIRE_TEST_USER,
-SMARTWIRE_TEST_PASSWORD, SMARTWIRE_TEST_DB (default SWTEST),
+SMARTWIRE_TEST_PASSWORD, SMARTWIRE_TEST_DB (required),
 SMARTWIRE_TEST_PORT (default 5480). Makes the tables T850_* and drops them.
 Exit codes: 0 = pass on every host; 1 = a check failed; 2 = no host is set.
 """
@@ -28,7 +28,7 @@ def run(host):
         "smartwire", username=os.environ["SMARTWIRE_TEST_USER"],
         password=os.environ["SMARTWIRE_TEST_PASSWORD"], host=host,
         port=int(os.environ.get("SMARTWIRE_TEST_PORT", "5480")),
-        database=os.environ.get("SMARTWIRE_TEST_DB", "SWTEST")))
+        database=os.environ["SMARTWIRE_TEST_DB"]))
     try:
         # #850: pandas default index=True.
         df = pd.DataFrame({"a": [1, 2]}, index=pd.Index([5, 6], name="k"))
