@@ -614,7 +614,7 @@ class SmartWireStatement implements Statement {
     /** #102: a real cancel. It does nothing when no statement of this
      *  Statement runs, so it never reaches another session or statement. */
     @Override public void cancel() throws SQLException {
-        if (closed) throw new SQLException("Statement is closed");
+        if (closed) throw new SQLException("Statement is closed", "HY010");   // #861: same state as CallableStatement
         if (batchActive) batchCancelled = true;   // review L4: also between two batch statements
         if (connection.cancelRunning(this)) return;
         // #816: no read runs now, but a streamed set of this statement can
@@ -631,8 +631,8 @@ class SmartWireStatement implements Statement {
     @Override public boolean isWrapperFor(Class<?> iface) { return iface.isInstance(this); }
 
     void checkOpen() throws SQLException {
-        if (closed) throw new SQLException("Statement is closed");
-        if (connection.isClosed()) throw new SQLException("Connection is closed");   // (#29)
+        if (connection.isClosed()) throw new SQLException("Connection is closed", "08003");   // (#29)
+        if (closed) throw new SQLException("Statement is closed", "HY010");   // #861: same state as CallableStatement
     }
     static SQLFeatureNotSupportedException unsupported(String what) {
         return new SQLFeatureNotSupportedException("netezza-jdbc: " + what + " not supported yet");
