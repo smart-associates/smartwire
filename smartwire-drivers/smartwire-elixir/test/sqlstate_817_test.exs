@@ -24,6 +24,11 @@ IO.puts("ok #817 error-rules.json is byte-equal to the Python copy (#{n_rows} ro
 check.(SmartWire.Error.map_sqlstate("ERROR:  Divide by 0") == {"22012", 30}, "divide by 0 must map to 22012")
 check.(SmartWire.Error.map_sqlstate("ERROR:  no such words here") == {nil, nil}, "no match must give nil")
 
+# 2b. The code goes only on an error that holds the server text.
+src = {"22012", 30, "ERROR:  Divide by 0"}
+check.(SmartWire.error_struct("ERROR:  Divide by 0; more", src).sqlstate == "22012", "guard: text present -> code")
+check.(SmartWire.error_struct("connection is closed", src).sqlstate == nil, "guard: a later driver error must not carry the server code")
+
 # 3. Through the API, on a fake appliance.
 script = fn
   "SELECT 1/0" -> {:send, ScriptedNps.err("Divide by 0")}
