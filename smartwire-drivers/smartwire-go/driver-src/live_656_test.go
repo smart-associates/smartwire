@@ -51,6 +51,33 @@ func TestLive656UnloadExclusive(t *testing.T) {
 				db.Close()
 				t.Logf("root=%v: refusal ok, file kept", root != "")
 			}
+			// unloadtimestamp=true: a taken name gives NAME.YYYYMMDD-HHMMSS.
+			{
+				db := live152OpenDSN(t, live152DSN(host)+" unloadtimestamp=true")
+				ctx := context.Background()
+				c, _ := db.Conn(ctx)
+				c.ExecContext(ctx, "DROP TABLE T656G_GOT IF EXISTS")
+				c.ExecContext(ctx, "CREATE TABLE T656G_GOT (i INTEGER)")
+				c.ExecContext(ctx, "INSERT INTO T656G_GOT VALUES (5)")
+				target := filepath.Join(dir, "t656t.txt")
+				os.WriteFile(target, []byte("KEEP-ME\n"), 0644)
+				if _, err := c.ExecContext(ctx, "CREATE EXTERNAL TABLE '"+target+"' USING (REMOTESOURCE 'golang' DELIMITER '|') AS SELECT * FROM T656G_GOT"); err != nil {
+					t.Fatalf("timestamp unload: %v", err)
+				}
+				var notes []string
+				c.Raw(func(dc any) error { notes = dc.(*conn).Notices(); return nil })
+				m, _ := filepath.Glob(target + ".2???????-??????")
+				if len(m) != 1 || !strings.Contains(strings.Join(notes, "|"), m[0]) {
+					t.Fatalf("timestamp file %v, notices %q", m, notes)
+				}
+				if b, _ := os.ReadFile(m[0]); string(b) != "5\n" {
+					t.Fatalf("timestamp file holds %q", b)
+				}
+				t.Logf("timestamp file %s", filepath.Base(m[0]))
+				c.ExecContext(ctx, "DROP TABLE T656G_GOT IF EXISTS")
+				c.Close()
+				db.Close()
+			}
 			db := live152OpenDSN(t, live152DSN(host)+" unloadoverwrite=true")
 			defer db.Close()
 			ctx := context.Background()

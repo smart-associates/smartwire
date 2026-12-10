@@ -36,6 +36,31 @@ fn main() {
             if !(ok && alive) { fails += 1; if let Err(e) = &r { println!("  {}", e.message()); } }
             let _ = c.query("DROP TABLE T656G_RS IF EXISTS");
         }
+        // unload_timestamp: a taken name gives NAME.YYYYMMDD-HHMMSS (local time).
+        {
+            let mut o = ConnectOpts::new(host, &env("SMARTWIRE_TEST_DB"), &env("SMARTWIRE_TEST_USER"),
+                                         &env("SMARTWIRE_TEST_PASSWORD"));
+            o.unload_timestamp = true;
+            let mut c = Connection::connect(&o).expect("connect");
+            let _ = c.query("DROP TABLE T656G_RST IF EXISTS");
+            c.query("CREATE TABLE T656G_RST (i INTEGER)").unwrap();
+            c.query("INSERT INTO T656G_RST VALUES (5)").unwrap();
+            let target = format!("{dir}/t656t.txt");
+            std::fs::write(&target, b"KEEP-ME\n").unwrap();
+            let r = c.query(&format!("CREATE EXTERNAL TABLE '{target}' USING (REMOTESOURCE 'odbc' \
+                DELIMITER '|') AS SELECT * FROM T656G_RST"));
+            let notes = c.notices().to_vec();
+            let made: Vec<String> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("t656t.txt.") && n.len() == "t656t.txt.".len() + 15).collect();
+            let ok = r.is_ok() && made.len() == 1
+                && std::fs::read_to_string(format!("{dir}/{}", made[0])).unwrap_or_default() == "5\n"
+                && notes.iter().any(|n| n.contains(&made[0]))
+                && std::fs::read_to_string(&target).unwrap_or_default() == "KEEP-ME\n";
+            println!("{} host{} timestamp: rows in {:?}", if ok { "ok  " } else { "FAIL" }, k + 1, made);
+            if !ok { fails += 1; println!("  {:?} {notes:?}", r.err().map(|e| e.message().to_string())); }
+            let _ = c.query("DROP TABLE T656G_RST IF EXISTS");
+        }
         // Log rule: two loads with the same log name; the second log goes to
         // name.2 and a WARNING notice names it.
         {
