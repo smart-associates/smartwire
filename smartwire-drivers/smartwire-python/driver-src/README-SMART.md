@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.67`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.68`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.67-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.68-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.68 (December 2026) — the module imports on Python 3.14 (#882)
+
+- #882: the `_encode_sql()` docstring held a literal lone surrogate. Python 3.14 refuses such a string constant at import (`UnicodeEncodeError`). The docstring now escapes the backslash. A new test scans every driver-src string constant for lone surrogates.
 
 ## smart.67 (December 2026) — a failed unload removes the file that it created (#862); TLS options at securityLevel 0 and 1 (#868)
 
