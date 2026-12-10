@@ -38,12 +38,13 @@ public class ExtTabParentSwap122Test {
     }
 
     static Object call(WireConnection wc, String name, File f) throws Exception {
-        // #466: openExtOut takes a truncate flag; an unload passes true.
+        // #466/#656: openExtOut takes an output mode; OUT_TRUNCATE (1) is the
+        // unloadOverwrite=true open, the path with the most file access.
         boolean open = name.equals("openExtOut");
-        Method m = open ? WireConnection.class.getDeclaredMethod(name, File.class, boolean.class)
+        Method m = open ? WireConnection.class.getDeclaredMethod(name, File.class, int.class)
                         : WireConnection.class.getDeclaredMethod(name, File.class);
         m.setAccessible(true);
-        try { return open ? m.invoke(wc, f, true) : m.invoke(wc, f); }
+        try { return open ? m.invoke(wc, f, WireConnection.OUT_TRUNCATE) : m.invoke(wc, f); }
         catch (InvocationTargetException e) {
             if (e.getCause() instanceof Exception) throw (Exception) e.getCause();
             throw e;
