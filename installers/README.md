@@ -12,8 +12,8 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-12-10): all 14 installers are current, build 98, version 0.2.9.**
-> Build 98 builds the 0.2.9 installers. It is not yet published as a release.
+> **Rebuild status (2026-12-10): all 14 installers are current, build 99, version 0.2.9.**
+> Build 99 is the installer build for release 0.2.9, from main with all its PRs.
 > The deb and rpm add an ld.so.conf.d entry and run ldconfig after install and removal (#782). The Rust
 > packages are gone (#784); Rust users use the crate with Cargo.
 > `smartwire-php` 0.2.9 needs `smartwire` (libsmartwire) 0.2.9 or later.
@@ -21,7 +21,7 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 > Mac (`.pkg`). The whole-package gate passed (`verify_installers.py --strict`:
 > 14 checked, 0 failures, 0 unverified), and every pkg passed
 > `verify_artifact.py` on the Mac
-> (`packaging/proof/transcripts/installers-build-98.log`).
+> (`packaging/proof/transcripts/installers-build-99.log`).
 > Not done: an install and uninstall test of every package on each platform.
 
 ## Which package do I want?
