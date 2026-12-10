@@ -163,7 +163,9 @@ These changes alter what your code receives. Read them before you upgrade.
   REMOTESOURCE`) refuses to replace an existing client file, and the
   statement fails with an error that names the file. Set the connection option
   `unloadoverwrite=true` to replace the file. An existing FIFO still receives
-  the rows. A load log, bad or stats file never replaces an existing file:
+  the rows. Set `unloadtimestamp=true` to write a taken name to
+  `NAME.YYYYMMDD-HHMMSS` (local time, then `.2`, `.3`) with a WARNING
+  notice; `unloadoverwrite` wins when both are set. A load log, bad or stats file never replaces an existing file:
   the driver writes it to a fresh name (job.nzlog.2) and a notice names it.
 
 ## Licence and attribution

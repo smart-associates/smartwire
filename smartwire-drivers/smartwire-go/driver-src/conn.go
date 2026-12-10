@@ -2260,7 +2260,7 @@ func isDriverSetting(key string) bool {
 		return true
 	case "password":
 		return true
-	case "sslmode", "sslcert", "sslkey", "sslrootcert", "localdatadir", "unloadoverwrite":
+	case "sslmode", "sslcert", "sslkey", "sslrootcert", "localdatadir", "unloadoverwrite", "unloadtimestamp":
 		return true
 	case "fallback_application_name":
 		return true

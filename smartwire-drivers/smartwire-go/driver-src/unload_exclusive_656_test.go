@@ -229,3 +229,62 @@ func TestUnloadFifoNoReader656(t *testing.T) {
 		}
 	}
 }
+
+// unloadtimestamp=true (owner decision, #656): a taken name gives
+// NAME.YYYYMMDD-HHMMSS, then .2; the old files keep their content, and the
+// notice names the new file. unloadoverwrite wins when both are set.
+func TestUnloadTimestamp656(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	fixed := time.Date(2026, 12, 10, 9, 8, 7, 0, time.Local)
+	timeNow = func() time.Time { return fixed }
+	defer func() { timeNow = time.Now }()
+	for _, withRoot := range []bool{false, true} {
+		root := t.TempDir()
+		target := filepath.Join(root, "t656.dat")
+		os.WriteFile(target, []byte("KEEP-ME\n"), 0644)
+		opts := values{"unloadtimestamp": "true"}
+		if withRoot {
+			opts["localdatadir"] = root
+		}
+		stamped := target + ".20261210-090807"
+		for i, want := range []string{stamped, stamped + ".2"} {
+			cn := &conn{c: newFeedConn(unloadScript(target, []byte("ROW\n"))), opts: opts}
+			if _, _, err := cn.simpleExec("select 1"); err != nil {
+				t.Fatalf("root=%v unload %d: %v", withRoot, i, err)
+			}
+			if b, _ := os.ReadFile(want); string(b) != "ROW\n" {
+				t.Fatalf("root=%v: %s holds %q", withRoot, want, b)
+			}
+			if n := strings.Join(cn.Notices(), "|"); !strings.Contains(n, want) {
+				t.Fatalf("root=%v: notice does not name %s: %q", withRoot, want, n)
+			}
+		}
+		if b, _ := os.ReadFile(target); string(b) != "KEEP-ME\n" {
+			t.Fatalf("root=%v: old file changed: %q", withRoot, b)
+		}
+		// A symlink at the stamped name is a taken name, never followed.
+		os.Remove(stamped + ".2")
+		victim := filepath.Join(root, "victim")
+		os.WriteFile(victim, []byte("V\n"), 0644)
+		os.Symlink(victim, stamped+".2")
+		cn := &conn{c: newFeedConn(unloadScript(target, []byte("ROW\n"))), opts: opts}
+		if _, _, err := cn.simpleExec("select 1"); err != nil {
+			t.Fatalf("root=%v: %v", withRoot, err)
+		}
+		if b, _ := os.ReadFile(victim); string(b) != "V\n" {
+			t.Fatalf("root=%v: symlink followed", withRoot)
+		}
+		// Both options: overwrite wins.
+		opts["unloadoverwrite"] = "true"
+		cn = &conn{c: newFeedConn(unloadScript(target, []byte("NEW\n"))), opts: opts}
+		if _, _, err := cn.simpleExec("select 1"); err != nil {
+			t.Fatalf("root=%v overwrite+timestamp: %v", withRoot, err)
+		}
+		if b, _ := os.ReadFile(target); string(b) != "NEW\n" {
+			t.Fatalf("root=%v: overwrite did not win: %q", withRoot, b)
+		}
+	}
+	if err := checkConnKeys(values{"unloadtimestamp": "maybe"}); err == nil {
+		t.Fatal("a bad unloadtimestamp value was accepted")
+	}
+}

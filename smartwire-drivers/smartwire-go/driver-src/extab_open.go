@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // errDirSwapped marks an open that found a symbolic link, or a path outside
@@ -63,12 +64,28 @@ const maxLogSuffix = 1000
 // name.3 and so on, so an old log is never appended to, replaced or lost.
 // It returns the file and the name it used.
 func (cn *conn) openLogUnique(path string) (*os.File, string, error) {
+	return cn.openUniqueName(path)
+}
+
+// timeNow is time.Now; a test can fix the clock.
+var timeNow = time.Now
+
+// unloadTimestamp reports the unloadtimestamp connection option (#656).
+func (cn *conn) unloadTimestamp() bool {
+	v, err := strconv.ParseBool(cn.opts["unloadtimestamp"])
+	return err == nil && v
+}
+
+// openUniqueName opens path, then path.2, path.3 and so on, exclusively and
+// with no symlink follow, and returns the file and the name used (#656).
+// An existing FIFO counts as a taken name.
+func (cn *conn) openUniqueName(path string) (*os.File, string, error) {
 	for n := 1; n <= maxLogSuffix; n++ {
 		name := path
 		if n > 1 {
 			name = fmt.Sprintf("%s.%d", path, n)
 		}
-		f, err := cn.openExtTabMode(name, true, true, false)
+		f, err := cn.openExtTabMode(name, true, true, false) // a FIFO name is taken
 		if errors.Is(err, errExtTabExists) {
 			continue
 		}
@@ -134,7 +151,7 @@ func (cn *conn) openExtTabMode(path string, forWrite, exclusive, allowFifo bool)
 	}
 	f, err := cn.openExtTabMode2(path, forWrite, flag)
 	if err != nil && flag&os.O_EXCL != 0 && errors.Is(err, os.ErrExist) {
-		exists := fmt.Errorf("%w: %w: the unload file %q exists already; the driver does not overwrite an existing file. Remove the file, choose a new name, or set the connection option unloadoverwrite=true (#656)", errExtTabRefused, errExtTabExists, path)
+		exists := fmt.Errorf("%w: %w: the unload file %q exists already; the driver does not overwrite an existing file. Remove the file, choose a new name, or set the connection option unloadoverwrite=true or unloadtimestamp=true (#656)", errExtTabRefused, errExtTabExists, path)
 		if !allowFifo {
 			return nil, exists
 		}
@@ -290,6 +307,19 @@ func truncateRegular(f *os.File) error {
 // and the statement fails at ReadyForQuery, as the containment refusal does.
 func (cn *conn) openExtTabSink(path string, exclusive bool) (*os.File, error) {
 	f, err := cn.openExtTabMode(path, true, exclusive, true)
+	if exclusive && errors.Is(err, errExtTabExists) && cn.unloadTimestamp() {
+		// #656 (owner decision): with unloadtimestamp=true a taken name gives
+		// NAME.YYYYMMDD-HHMMSS (local time), then .2, .3; each open is
+		// exclusive and never follows a symlink. unloadoverwrite wins: this
+		// code runs only when the open is exclusive.
+		var used string
+		f, used, err = cn.openUniqueName(path + "." + timeNow().Format("20060102-150405"))
+		if err == nil {
+			msg := fmt.Sprintf("the unload file %q exists already; the driver wrote the rows to %q (unloadtimestamp, #656)", path, used)
+			elog.Infof(chopPath(funName()), "WARNING: %s", msg)
+			cn.addNotice("WARNING: " + msg)
+		}
+	}
 	if errors.Is(err, errExtTabRefused) {
 		cn.extRefuse(err.Error())
 		return os.OpenFile(os.DevNull, os.O_WRONLY|os.O_APPEND, 0644)
