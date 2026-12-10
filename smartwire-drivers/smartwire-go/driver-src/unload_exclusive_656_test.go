@@ -161,3 +161,36 @@ func TestUnloadOverwriteRefusesSymlink656(t *testing.T) {
 		t.Fatalf("symlink target changed: %q", b)
 	}
 }
+
+// With unloadoverwrite=true a device is refused: the opened handle must be a
+// regular file or a FIFO (#656 review).
+func TestUnloadOverwriteRefusesDevice656(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	cn := &conn{c: newFeedConn(unloadScript("/dev/zero", []byte("ROW\n"))), opts: values{"unloadoverwrite": "true"}}
+	if _, _, err := cn.simpleExec("select 1"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("unload to a device not refused: %v", err)
+	}
+}
+
+// An existing FIFO at a log name counts as taken: the log goes to name.2 and
+// nothing is written into the FIFO (#656 review).
+func TestLogFileFifoIsTaken656(t *testing.T) {
+	elog.Initialize("OFF", "", "")
+	root := t.TempDir()
+	log := filepath.Join(root, "job.nzlog")
+	if err := syscall.Mkfifo(log, 0600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	feed := append(append(be32(4), []byte("LOG2")...), be32(0)...)
+	cn := &conn{c: newFeedConn(feed), opts: values{}}
+	cn.getFileFromBE(root, "job", 1)
+	if b, _ := os.ReadFile(log + ".2"); string(b) != "LOG2" {
+		t.Fatalf("log not in .2: %q, notices %q", b, cn.Notices())
+	}
+}
+
+func TestUnloadOverwriteYesRefused656(t *testing.T) {
+	if err := checkConnKeys(values{"unloadoverwrite": "yes"}); err == nil {
+		t.Fatal("unloadoverwrite=yes was accepted and would read as false")
+	}
+}

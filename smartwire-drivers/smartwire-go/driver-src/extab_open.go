@@ -68,7 +68,7 @@ func (cn *conn) openLogUnique(path string) (*os.File, string, error) {
 		if n > 1 {
 			name = fmt.Sprintf("%s.%d", path, n)
 		}
-		f, err := cn.openExtTabMode(name, true, true)
+		f, err := cn.openExtTabMode(name, true, true, false)
 		if errors.Is(err, errExtTabExists) {
 			continue
 		}
@@ -101,7 +101,7 @@ func (cn *conn) extTabRoot() string {
 // the resolved path stays inside the root. A refusal returns an error that
 // wraps errExtTabRefused; other open errors are returned as they are.
 func (cn *conn) openExtTab(path string, forWrite bool) (*os.File, error) {
-	return cn.openExtTabMode(path, forWrite, false)
+	return cn.openExtTabMode(path, forWrite, false, true)
 }
 
 // unloadOverwrite reports the unloadoverwrite connection option (#656).
@@ -116,7 +116,9 @@ func (cn *conn) unloadOverwrite() bool {
 // is still opened, because a reader process waits on it and it holds no data.
 // Any other existing path is refused with errExtTabRefused, and the file
 // keeps its content.
-func (cn *conn) openExtTabMode(path string, forWrite, exclusive bool) (*os.File, error) {
+//
+// allowFifo false (a log file) counts an existing FIFO as a taken name.
+func (cn *conn) openExtTabMode(path string, forWrite, exclusive, allowFifo bool) (*os.File, error) {
 	flag := os.O_RDONLY
 	if forWrite {
 		// #466 (owner decision): an unload replaces the file. Append made a
@@ -129,10 +131,26 @@ func (cn *conn) openExtTabMode(path string, forWrite, exclusive bool) (*os.File,
 	}
 	f, err := cn.openExtTabFlag(path, forWrite, flag)
 	if err != nil && flag&os.O_EXCL != 0 && errors.Is(err, os.ErrExist) {
-		if li, lerr := os.Lstat(path); lerr == nil && li.Mode()&os.ModeNamedPipe != 0 {
-			return cn.openExtTabFlag(path, forWrite, os.O_WRONLY)
+		exists := fmt.Errorf("%w: %w: the unload file %q exists already; the driver does not overwrite an existing file. Remove the file, choose a new name, or set the connection option unloadoverwrite=true (#656)", errExtTabRefused, errExtTabExists, path)
+		if !allowFifo {
+			return nil, exists
 		}
-		return nil, fmt.Errorf("%w: %w: the unload file %q exists already; the driver does not overwrite an existing file. Remove the file, choose a new name, or set the connection option unloadoverwrite=true (#656)", errExtTabRefused, errExtTabExists, path)
+		// The name check is only a hint. Reopen with no create, no
+		// truncate and no symlink follow, then require that the OPENED
+		// handle is a FIFO before any write: a regular file swapped in
+		// between is never written.
+		if li, lerr := os.Lstat(path); lerr != nil || li.Mode()&os.ModeNamedPipe == 0 {
+			return nil, exists
+		}
+		ff, ferr := cn.openExtTabFlag(path, forWrite, os.O_WRONLY)
+		if ferr != nil {
+			return nil, ferr
+		}
+		if fi, serr := ff.Stat(); serr != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+			ff.Close()
+			return nil, exists
+		}
+		return ff, nil
 	}
 	return f, err
 }
@@ -150,7 +168,15 @@ func (cn *conn) openExtTabFlag(path string, forWrite bool, flag int) (*os.File, 
 		if err != nil && forWrite && isSymlinkOpenError(err) {
 			return nil, fmt.Errorf("%w: the unload file %q is a symbolic link; the driver does not follow a link for a write, also with unloadoverwrite=true (#656)", errExtTabRefused, path)
 		}
-		if err == nil && forWrite {
+		if err == nil && forWrite && path != os.DevNull {
+			// #656: the opened handle must be a regular file or a FIFO
+			// before any truncate or write (never a device).
+			if fi, serr := f.Stat(); serr != nil || !(fi.Mode().IsRegular() || fi.Mode()&os.ModeNamedPipe != 0) {
+				f.Close()
+				return nil, fmt.Errorf("%w: the unload file %q is not a regular file or a FIFO (#656)", errExtTabRefused, path)
+			}
+		}
+		if err == nil && forWrite && flag&os.O_CREATE != 0 { // not on the FIFO reopen
 			err = truncateRegular(f)
 		}
 		return f, err
@@ -220,7 +246,7 @@ func (cn *conn) openExtTabFlag(path string, forWrite bool, flag int) (*os.File, 
 			return nil, refuse("which changed during the open")
 		}
 	}
-	if forWrite {
+	if forWrite && flag&os.O_CREATE != 0 { // #656: the FIFO reopen (no O_CREATE) never truncates
 		if err := truncateRegular(f); err != nil {
 			return nil, err
 		}
@@ -246,7 +272,7 @@ func truncateRegular(f *os.File) error {
 // extRefuse and the null device is opened instead, so the protocol continues
 // and the statement fails at ReadyForQuery, as the containment refusal does.
 func (cn *conn) openExtTabSink(path string, exclusive bool) (*os.File, error) {
-	f, err := cn.openExtTabMode(path, true, exclusive)
+	f, err := cn.openExtTabMode(path, true, exclusive, true)
 	if errors.Is(err, errExtTabRefused) {
 		cn.extRefuse(err.Error())
 		return os.OpenFile(os.DevNull, os.O_WRONLY|os.O_APPEND, 0644)
