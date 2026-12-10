@@ -100,6 +100,15 @@ class FakeNps:
                         writer.write(frame("C", b"SELECT\0") + z())
                     else:
                         writer.write(cancelled())
+                elif word == "PACED":                # #856: 100 rows each 10 ms until a cancel
+                    writer.write(DESC)
+                    for lo in range(0, n, 100):
+                        if self.cancel.is_set():
+                            break
+                        writer.write(b"".join(row(i) for i in range(lo, min(lo + 100, n))))
+                        await writer.drain()
+                        await asyncio.sleep(0.01)
+                    writer.write(cancelled() if self.cancel.is_set() else frame("C", b"SELECT\0") + z())
                 elif word == "STALL":                # n rows, then silence until a cancel
                     writer.write(DESC)
                     await self.rows(writer, n)
@@ -375,10 +384,17 @@ async def timed_close(s):
 
 
 async def t_task_cancel_in_caller_code(conn, nps):
+    # #856: the server paces its rows, so only a short tail is in flight
+    # when the cancel comes. With "ROWS 500000" the server had sent about
+    # 478000 rows before the cancel reached it; the drain of that tail took
+    # 3 to 5 s, and at 5 s (half of _DRAIN_SECONDS) the driver correctly
+    # sends the cancel once more (#188, lost cancel). The test then saw 2.
+    # The caller sleeps longer than the server needs for a row, so the
+    # cancel lands in the caller's code, not in the driver's wait.
     async def consume():
-        async with conn.stream("ROWS 500000") as s:
+        async with conn.stream("PACED 500000") as s:
             async for _ in s:
-                await asyncio.sleep(0)     # the cancel lands here, in the caller's code
+                await asyncio.sleep(0.01)  # the cancel lands here, in the caller's code
     task = asyncio.ensure_future(consume())
     await asyncio.sleep(0.3)
     task.cancel()
