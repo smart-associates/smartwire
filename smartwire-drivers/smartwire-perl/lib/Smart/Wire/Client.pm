@@ -2199,6 +2199,8 @@ sub _remove_failed_unloads {
     my $list = shift or return '';
     my @bad;
     for my $f (@$list) {
+        # Core Perl has no unlinkat: the lstat comes immediately before the
+        # unlink. A swap between the two can still win (see README, #862).
         my @st = lstat($f->{path});
         unless (@st && -f _ && $st[0] == $f->{dev} && $st[1] == $f->{ino}) {
             push @bad, "the unload file '$f->{path}' was not removed: the name no longer "
