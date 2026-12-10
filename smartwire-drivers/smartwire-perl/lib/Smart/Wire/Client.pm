@@ -294,6 +294,7 @@ sub connect {
         # which lets a man-in-the-middle choose these paths.
         local_data_dir => $o{local_data_dir},
         unload_overwrite => $o{unload_overwrite} ? 1 : 0,   # #656
+        unload_timestamp => $o{unload_timestamp} ? 1 : 0,   # #656
         ext_refused    => undef,
         port           => $port,
         rbuf => '', rpos => 0,     # read buffer (#188)
@@ -1936,6 +1937,14 @@ sub _ext_exists_refusal {
          . "(connect(unload_overwrite => 1) or \$client->unload_overwrite(1)) (#656)";
 }
 
+# (#656) Get or set the unload timestamp option. 0 (default). 1: an unload
+# to a taken name writes NAME.YYYYMMDD-HHMMSS (then .2, .3). Overwrite wins.
+sub unload_timestamp {
+    my $self = shift;
+    $self->{unload_timestamp} = $_[0] ? 1 : 0 if @_;
+    return $self->{unload_timestamp} ? 1 : 0;
+}
+
 # (#656) Get or set the unload overwrite policy. 0 (default): an unload
 # refuses a file that exists already. 1: an unload replaces it. A log file
 # is never replaced.
@@ -2105,6 +2114,24 @@ sub _open_ext_write {
         my ($fh, $why) = $self->_open_ext_file($target, 1, 0,
             replace => !$log && $self->{unload_overwrite}, log => $log);
         return $fh if $fh;
+        # (#656, owner decision) The name is taken and unload_timestamp is on:
+        # write NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, ... Each try is
+        # exclusive with no symlink follow. Overwrite wins (it never gets here).
+        if (!$log && $self->{unload_timestamp} && !$self->{unload_overwrite}
+            && $why =~ /exists already/) {
+            require POSIX;
+            my $stamp = POSIX::strftime('%Y%m%d-%H%M%S', localtime);
+            for my $n (1 .. 1000) {
+                my $cand = $n == 1 ? "$target.$stamp" : "$target.$stamp.$n";
+                ($fh, $why) = $self->_open_ext_file($cand, 1, 0);
+                if ($fh) {
+                    warn "smartwire: WARNING - the unload file '$target' exists already; "
+                       . "the unload went to '$cand' (unload_timestamp, #656)\n";
+                    return $fh;
+                }
+                last unless $why =~ /exists already/;
+            }
+        }
         if ($log && $why =~ /^external-table path refused/) {
             # (#656) A log file is not data: skip it, never fail the statement.
             warn "smartwire: WARNING - log file '$target' skipped: $why. "

@@ -20,7 +20,7 @@ sub spew { my ($f, $d) = @_; open my $h, '>', $f or die "$f: $!"; print {$h} $d;
 
 # Returns the refusal text, or undef when the unload succeeded.
 sub unload {
-    my ($dir, $path, $overwrite, $data) = @_;
+    my ($dir, $path, $overwrite, $data, $timestamp) = @_;
     socketpair(my $cli, my $srv, AF_UNIX, SOCK_STREAM, PF_UNSPEC) or die "socketpair: $!";
     my $pid = fork() // die "fork: $!";
     if (!$pid) {
@@ -35,6 +35,7 @@ sub unload {
     close $srv;
     my $self = bless { s => $cli, local_data_dir => $dir }, 'Smart::Wire::Client';
     $self->unload_overwrite($overwrite);
+    $self->unload_timestamp($timestamp);
     local $SIG{ALRM} = sub { die "TIMEOUT\n" };
     alarm 10;
     my $ok = eval { my $fh = $self->_ext_unload_init; $self->_ext_unload_data($fh); 1 };
@@ -90,6 +91,21 @@ for my $with_root (1, 0) {
           && (slurp("$root/LS.nzlog.2") // '') eq 'EVIL',
           "$tag: a log symlink is not followed, the log goes to LS.nzlog.2");
 }
+# unload_timestamp: a taken name goes to NAME.YYYYMMDD-HHMMSS, then .2;
+# overwrite wins when both are on.
+for my $with_root (1, 0) {
+    my $root = Cwd::realpath(tempdir(CLEANUP => 1));
+    my $t = "$root/t.csv";
+    spew($t, "OLD\n");
+    my $e1 = unload($with_root ? $root : undef, $t, 0, "A\n", 1);
+    my $e2 = unload($with_root ? $root : undef, $t, 0, "B\n", 1);
+    opendir(my $dh, $root) or die; my @st = grep { /^t\.csv\.\d{8}-\d{6}(\.2)?$/ } readdir $dh; closedir $dh;
+    check(!defined $e1 && !defined $e2 && slurp($t) eq "OLD\n" && @st == 2,
+          "timestamp (root=$with_root): two stamped files, the taken file is kept (@st)");
+    my $e = unload($with_root ? $root : undef, $t, 1, "OW\n", 1);
+    check(!defined $e && slurp($t) eq "OW\n", "timestamp (root=$with_root): overwrite wins");
+}
+
 # A FIFO with no reader: refused at once, never a hang.
 for my $with_root (1, 0) {
     for my $ow (0, 1) {
