@@ -1,0 +1,80 @@
+Installers, build 99 (SMARTWIRE_BUILD_NUMBER=99), 2026-12-10, version 0.2.9,
+from branch release/build-99 at origin/main f8738fca.
+Hosts are not named here (see test_no_internal_identifiers_in_repo.py).
+
+Why: the final installer build for release 0.2.9, from main after all PRs
+were merged. Build 99 was never used before. This build does not tag or
+publish a release.
+
+Driver outputs: the committed JDBC jar matches a clean rebuild
+(check_jdbc_jar.py, 84 entries); the build did not change it. The three
+wheels rebuilt from driver-src match the shipped wheels (5 copies).
+
+Linux (rpm, deb): python3 build.py --driver <d> --format <rpm|deb>, d in
+libnz php jdbc dotnet, and --format msi for jdbc dotnet (the .wxs).
+All 10 exit 0. rpm Release: 99.
+  verify_artifact.py: 8 of 8 OK.
+
+Windows (msi): the 2 .wxs and the 7 referenced files (including
+packaging/templates/license.rtf) went to the Windows host as one zip over
+WinRM stdin. Zip SHA-256 and all 9 file SHA-256 matched on arrival.
+WiX ran from an uploaded build.ps1 with powershell -NoProfile
+-ExecutionPolicy Bypass -File. No Defender exclusion was added.
+wix build -arch x64 -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext
+(WiX 5.0.2): both exit 0. Downloaded .msi SHA-256 equal the Windows ones.
+  verify_artifact.py: jdbc OK (2 files), dotnet OK (1).
+
+macOS (pkg): from a tar of the tracked files of the working tree (with the
+Linux pins in place) plus the Linux-built .NET assembly; tar SHA-256 checked
+on arrival; a git index built from the Linux file list (1601 files). Run
+under caffeinate:
+  libnz, php:   python3 build.py --driver <d> --format pkg
+  jdbc, dotnet: python3 build.py --driver <d> --format pkg --skip-build
+  All 4 exit 0. verify_artifact.py on the Mac: 4 of 4 OK.
+  Downloaded .pkg SHA-256 equal the Mac ones.
+
+packaging/native-outputs.json: linux and portable on the Linux host, darwin
+on the Mac host with the Linux result in place (update_native_pins.py). The
+linux, portable and _note sections of the Mac result equal the Linux ones.
+update_native_pins.py --check: no change.
+
+Payloads compared with build 98 (SHA-256):
+  No source of a payload changed after build 98 (git diff of the C, .NET,
+  PHP and JDBC sources, the setup scripts, packaging/templates, build.py,
+  manifest.yaml, LICENSE and NOTICE: empty). The tracked payloads
+  (smartwirejdbc.jar, smartwire.h, SmartWire.php, ld.so.conf and the setup
+  scripts) are the same files.
+  Pinned build outputs that are equal: libsmartwire.so, libsmartwire.a
+  (Linux), libsmartwire.dylib (macOS).
+  Pinned build outputs that differ:
+    smartwire-sso-helper.exe (linux), SmartAssociates.SmartWire.dll
+    (portable), libsmartwire.a (darwin).
+  These three builds do not give the same bytes for the same source. For
+  example, the sso-helper source did not change from build 97 to build 98,
+  and its pin changed then too.
+
+publish.py --prune: 14 published, 0 missing. sha256sum -c SHA256SUMS: 14 OK.
+verify_installers.py --strict: 14 checked, 0 failures, 0 unverified.
+verify_installers.py (the CI mode, clean worktree): 14 checked, 0 failures,
+0 unverified. test_native_pins_92.py: 6 passed.
+
+Artifacts (bytes):
+  macos-smartwire-0.2.9.pkg                        188251
+  macos-smartwire-dotnet-0.2.9.pkg                 128085
+  macos-smartwire-jdbc-0.2.9.pkg                   344673
+  macos-smartwire-php-0.2.9.pkg                     58056
+  redhat_fedora-smartwire-0.2.9.rpm                100640
+  redhat_fedora-smartwire-dotnet-0.2.9.rpm         110115
+  redhat_fedora-smartwire-jdbc-0.2.9.rpm           331820
+  redhat_fedora-smartwire-php-0.2.9.rpm             45581
+  ubuntu_debian-smartwire-0.2.9.deb                 86972
+  ubuntu_debian-smartwire-dotnet-0.2.9.deb          96736
+  ubuntu_debian-smartwire-jdbc-0.2.9.deb           326300
+  ubuntu_debian-smartwire-php-0.2.9.deb             38100
+  windows-smartwire-dotnet-0.2.9.msi               839680
+  windows-smartwire-jdbc-0.2.9.msi                1097728
+
+No build process was left on the Windows or the Mac host.
+
+Not done: an install and uninstall test of every package on each platform;
+live appliance and Kerberos checks of the installed packages.
