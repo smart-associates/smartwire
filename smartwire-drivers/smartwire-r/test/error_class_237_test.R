@@ -30,7 +30,7 @@ local({
   sw_query_ok()
   fake_serve(f, fE("Divide by 0"), fZ())                         # server error
   e <- fake_err(sw_query(f$con, "select 1/0"))
-  stopifnot(is_sw(e), is.null(e$sqlstate))
+  stopifnot(is_sw(e), identical(e$sqlstate, "22012"))   # (#817) from error-rules.json
   fake_serve(f, fD("1"), fZ())                                   # protocol error
   e <- fake_err(sw_query_multi(f$con, "select 1"))
   stopifnot(is_sw(e), grepl("protocol error", conditionMessage(e)))
