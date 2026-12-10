@@ -107,6 +107,38 @@ async def test_log_existing_kept_and_link_not_followed():
     print("ok   log: existing file kept, new log in .2/.3, link never followed")
 
 
+async def test_fifo_swap_and_link_to_fifo_refused():
+    # #656 review: the FIFO stat follows links and can race. (a) stat says
+    # FIFO, the name is a regular file: not emptied, also without the
+    # option. (b) a link to a real FIFO: refused, not followed.
+    import stat as st
+    from unittest import mock
+    real_stat = os.stat
+    with tempfile.TemporaryDirectory() as tmp:
+        root = os.path.realpath(tmp)
+        target = os.path.join(root, "out.txt")
+        fifo = os.path.join(root, "p")
+        os.mkfifo(fifo)
+        link = os.path.join(root, "l")
+        os.symlink(fifo, link)
+
+        def fake(path, *a, **k):
+            r = real_stat(path, *a, **k)
+            if path == target:
+                return os.stat_result((st.S_IFIFO | 0o600,) + tuple(r)[1:])
+            return r
+        for use_root in (None, root):
+            for ow in (False, True):
+                _existing(target)
+                with mock.patch.object(smartwire_async._os, "stat", fake):
+                    err, _ = await _query(_u_frame(target, b"ROW\n") + READY, use_root, ow)
+                assert err is not None, "a swapped FIFO was written"
+                assert _read(target) == OLD, "the swapped file was changed"
+                err, _ = await _query(_u_frame(link, b"ROW\n") + READY, use_root, ow)
+                assert err is not None, "a link to a FIFO was followed"
+    print("ok   FIFO swapped for a file: kept; link to a FIFO: refused")
+
+
 def test_connect_option():
     p = inspect.signature(smartwire_async.connect).parameters["unload_overwrite"]
     assert p.default is False
@@ -116,7 +148,8 @@ def test_connect_option():
 async def main():
     failed = 0
     for t in (test_unload_existing_refused,
-              test_log_existing_kept_and_link_not_followed):
+              test_log_existing_kept_and_link_not_followed,
+              test_fifo_swap_and_link_to_fifo_refused):
         try:
             await t()
         except AssertionError as exc:

@@ -2358,7 +2358,7 @@ class Connection:
         finally:
             _os.close(cur)
 
-    def _open_contained(self, target, write, exclusive=False):
+    def _open_contained(self, target, write, exclusive=False, fifo=False):
         """Open an external-table file with local_data_dir set (#37, #51, #98).
 
         Where os.open takes dir_fd, every component below the canonical root
@@ -2374,6 +2374,8 @@ class Connection:
         flags = (_os.O_WRONLY | _os.O_CREAT | _os.O_APPEND) if write else _os.O_RDONLY
         if write and exclusive:
             flags |= _os.O_EXCL   # #656: FileExistsError for a file that exists
+        if write and fifo:
+            flags = _os.O_WRONLY  # #656 review: open a FIFO, never create it
         flags |= nofollow | getattr(_os, "O_CLOEXEC", 0)
         root = _os.path.realpath(self._local_data_dir)
         before = None
@@ -2414,6 +2416,8 @@ class Connection:
             why = "the file changed between the check and the open"
         elif _stat.S_ISFIFO(st.st_mode):
             pass
+        elif fifo:
+            why = "it is no longer a FIFO (#656)"
         elif not _stat.S_ISREG(st.st_mode):
             why = "it is neither a regular file nor a FIFO"
         elif st.st_nlink != 1:
@@ -2504,6 +2508,19 @@ class Connection:
         # #656: create the file with O_EXCL, so that a file or a link that
         # exists is never truncated, unless the caller set unload_overwrite.
         exclusive = not fifo and not getattr(self, "_unload_overwrite", False)
+        if fifo:
+            # #656 review: the stat above follows links and can race. Open
+            # with no create, no truncate and no link follow, and require a
+            # FIFO on the handle: a FIFO swapped for a file is not emptied.
+            if getattr(self, "_local_data_dir", None):
+                f = self._open_contained(target, True, fifo=True)
+                return f if f is not None else open(_os.devnull, "ab")
+            fd = _os.open(target, _os.O_WRONLY | getattr(_os, "O_NOFOLLOW", 0)
+                          | getattr(_os, "O_CLOEXEC", 0) | getattr(_os, "O_BINARY", 0))
+            if not _stat.S_ISFIFO(_os.fstat(fd).st_mode):
+                _os.close(fd)
+                raise FileExistsError(17, "not a FIFO", target)  # EEXIST
+            return _os.fdopen(fd, "ab")
         if not getattr(self, "_local_data_dir", None):
             if exclusive:
                 return _os.fdopen(_os.open(
