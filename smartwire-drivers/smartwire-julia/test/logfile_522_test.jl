@@ -85,5 +85,41 @@ check(isfile(joinpath(root, "evil.nzlog")) && !isfile(joinpath(base, "evil.nzlog
       "a log name with a path part stays inside local_data_dir")
 println("ok log_name_cannot_escape")
 
+# 4. #656: an existing log file is never replaced, and a symlink with the
+# log's name is never followed. The log goes to NAME.2 (then NAME.3), and a
+# warning names the new file. The load does not fail.
+write(joinpath(root, "OLD.SWTEST.nzlog"), "old log\n")
+for (k, txt) in ((2, "new"), (3, "newer"))
+    (err, c, logger) = receive(root, logbody("/tmp", "OLD.SWTEST", txt))
+    used = joinpath(root, "OLD.SWTEST.nzlog.$k")
+    check(err === nothing && c.ext_refused === nothing, "#656 existing log: no error, got $err $(c.ext_refused)")
+    check(read(joinpath(root, "OLD.SWTEST.nzlog"), String) == "old log\n", "#656 existing log keeps its content")
+    check(isfile(used) && read(used, String) == txt, "#656 the log goes to $used")
+    check(any(r -> occursin(used, string(r.message)), logger.logs), "#656 the warning names $used")
+end
+if !Sys.iswindows()
+    plain = realpath(mktempdir())
+    victim = joinpath(base, "victim656.txt")
+    write(victim, "VICTIM")
+    symlink(victim, joinpath(plain, "LNK.SWTEST.nzlog"))
+    (err, c, logger) = receive(nothing, logbody(plain, "LNK.SWTEST", "evil"))
+    check(err === nothing, "#656 symlink log: no error, got $err")
+    check(read(victim, String) == "VICTIM", "#656 a log symlink is not followed: $(repr(read(victim, String)))")
+    check(read(joinpath(plain, "LNK.SWTEST.nzlog.2"), String) == "evil", "#656 the log beside a symlink goes to .2")
+end
+# #656 review: a FIFO with the log's name counts as taken: the log goes to
+# NAME.2 and is kept, with and without local_data_dir.
+if !Sys.iswindows()
+    for ldd in (true, false)
+        d = realpath(mktempdir())
+        run(`mkfifo $(joinpath(d, "FF.LOGDB.nzlog"))`)
+        (err, c, logger) = receive(ldd ? d : nothing, logbody(d, "FF.LOGDB", "kept"))
+        two = joinpath(d, "FF.LOGDB.nzlog.2")
+        check(err === nothing && c.ext_refused === nothing && isfile(two) && read(two, String) == "kept",
+              "#656 a FIFO log name is taken (root=$ldd): $err $(c.ext_refused) $(readdir(d))")
+    end
+end
+println("ok existing_log_not_replaced_656")
+
 failures == 0 || (println(stderr, "$failures FAILED"); exit(1))
 println("all ok")

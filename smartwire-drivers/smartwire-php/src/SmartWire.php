@@ -214,6 +214,8 @@ final class SmartWire
         const char *smartwire_tls_cipher(const smartwire_conn *c);
         int smartwire_tls_forward_secret(const smartwire_conn *c);
         void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
+        int smartwire_set_unload_overwrite(smartwire_conn *c, int on);
+        int smartwire_set_unload_timestamp(smartwire_conn *c, int on);
         void smartwire_set_drain_timeout(smartwire_conn *c, int timeout_ms);
         typedef struct smartwire_stream smartwire_stream;
         smartwire_stream *smartwire_stream_open(smartwire_conn *c, const char *sql);
@@ -729,6 +731,33 @@ final class SmartWire
         self::$ffi->smartwire_set_query_timeout($this->conn, $milliseconds);
     }
 
+    /**
+     * (#656) Unload overwrite policy. By default an unload (an external
+     * table that writes a client file) creates a NEW file and fails when
+     * the file exists already: the existing file keeps its content. The
+     * server names that path, so a silent replace could destroy any client
+     * file. Call setUnloadOverwrite(true) to let an unload replace an
+     * existing file. libsmartwire applies the rule; this sets its option.
+     */
+    public function setUnloadOverwrite(bool $on): void
+    {
+        $this->requireOpen();
+        self::$ffi->smartwire_set_unload_overwrite($this->conn, $on ? 1 : 0);
+    }
+
+    /**
+     * (#656) Unload timestamp option, off by default. With true, an unload
+     * to a name that is taken writes NAME.YYYYMMDD-HHMMSS (local time), then
+     * .2, .3 and so on, and a WARNING names the new file. Each name is
+     * created exclusively, and no symlink is followed. setUnloadOverwrite(true)
+     * wins when both are on.
+     */
+    public function setUnloadTimestamp(bool $on): void
+    {
+        $this->requireOpen();
+        self::$ffi->smartwire_set_unload_timestamp($this->conn, $on ? 1 : 0);
+    }
+
     public function transactionStatus(): int
     {
         if ($this->conn === null) {
@@ -1056,6 +1085,9 @@ final class SmartWire
     private static function failure(string $err, string $sql, array $results,
                                     ?string $libState = null): SmartWireException
     {
+        // (#656) libsmartwire names its C function; a PHP user sets the
+        // option with setUnloadOverwrite(), so the message names that.
+        $err = str_replace('smartwire_set_unload_overwrite(conn, 1)', 'setUnloadOverwrite(true)', $err);
         $state = self::DRIVER_SQLSTATES[$err] ?? null;
         if ($state === null) {
             foreach (self::DRIVER_SQLSTATE_PREFIXES as $prefix => $s) {

@@ -497,6 +497,8 @@ jobs:
       - run: ruby smartwire-ruby/test/numeric_literal_test.rb
       - run: ruby smartwire-ruby/test/local_data_dir_51_test.rb
       - run: ruby smartwire-ruby/test/unload_datestyle_keepalive_466_test.rb
+      # (#656) an unload never replaces a file without unload_overwrite; logs take a fresh name
+      - run: ruby smartwire-ruby/test/unload_overwrite_656_test.rb
       - run: ruby smartwire-ruby/test/ssl_strip_63_test.rb
       - run: ruby smartwire-ruby/test/nonfinite_93_test.rb
       - run: ruby smartwire-ruby/test/exttab_parent_swap_98_test.rb
@@ -571,6 +573,8 @@ jobs:
       - run: perl smartwire-perl/test/float_bind_677_test.pl
       # (#466, #488, #450) unload replaces the file, SET DATESTYLE refused, tcp_keepalive values
       - run: perl smartwire-perl/test/unload_datestyle_466_test.pl
+      # (#656) an unload never replaces a file without unload_overwrite; logs take a fresh name
+      - run: perl smartwire-perl/test/unload_overwrite_656_test.pl
       # (#520) a load log outside local_data_dir never fails the load
       - run: perl smartwire-perl/test/load_log_520_test.pl
       - run: php smartwire-php/test/library_resolution_test.php
@@ -587,6 +591,8 @@ jobs:
       - run: perl smartwire-perl/test/stream_816_test.pl
       - run: make -C smartwire-c all
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
+      # (#656) an unload never replaces a file without setUnloadOverwrite(true)
+      - run: php -d ffi.enable=1 smartwire-php/test/unload_overwrite_656_test.php
       # (#664) no-FROM BOOLEAN and VARBINARY match the table path
       - run: php -d ffi.enable=1 smartwire-php/test/text_row_types_664_test.php
       # (#175) multi-statement results, notices, transaction status, SQLSTATE

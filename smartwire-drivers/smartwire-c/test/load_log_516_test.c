@@ -72,8 +72,9 @@ int main(void)
     buf[0] = 0;
     f = fopen(out, "r");
     if (f) { if (!fgets(buf, sizeof buf, f)) buf[0] = 0; fclose(f); }
-    check(r == 0 && !C.ext_refused && !strcmp(buf, "KEEP"), "a refused log is skipped, not an error, nothing written outside");
-    check(C.nnotices == 1 && strstr(C.notices[C.notice_start], "load log file skipped"), "a notice says the log was skipped");
+    check(r == 0 && !C.ext_refused && !strcmp(buf, "KEEP"), "a refused log is not an error, nothing written outside");
+    /* #656: the symlink name exists, so the log goes to a fresh name. */
+    check(C.nnotices == 1 && strstr(C.notices[C.notice_start], "SW516B.SWTEST.nzlog.2"), "a notice names the fresh log name");
     close(g_fd); close(C.fd);
 
     /* 3: local_data_dir unset: the server path is used unchanged */

@@ -29,7 +29,8 @@ sub unload {
         exit 0;
     }
     close $srv;
-    my $self = bless { s => $cli, local_data_dir => $dir }, 'Smart::Wire::Client';
+    # #656: the #466 replace needs unload_overwrite
+    my $self = bless { s => $cli, local_data_dir => $dir, unload_overwrite => 1 }, 'Smart::Wire::Client';
     local $SIG{ALRM} = sub { die "TIMEOUT\n" };
     alarm 10;
     my $ok = eval { my $fh = $self->_ext_unload_init; $self->_ext_unload_data($fh); 1 };
