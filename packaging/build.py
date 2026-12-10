@@ -206,9 +206,42 @@ def deb_extra_files(name):
 DEB_SCRIPT_MODE = 0o755
 
 
-def deb_control_scripts(name):
-    """Maintainer scripts every .deb carries in DEBIAN/, besides control (#69)."""
-    return {"postinst": _deb_postinst_script(name == "smartwire-jdbc", deb_setup_dir(name), name)}
+LD_CONF_DIR = "/etc/ld.so.conf.d/"
+
+
+def ships_ld_conf(payloads):
+    """True when a payload puts a file in /etc/ld.so.conf.d/ (Issue #782)."""
+    return any(p.dest.startswith(LD_CONF_DIR) for p in payloads)
+
+
+def deb_control_scripts(name, payloads=()):
+    """Maintainer scripts every .deb carries in DEBIAN/, besides control (#69).
+
+    A package that ships an ld.so.conf.d entry also gets a postrm. The postrm
+    rebuilds the loader cache after remove and purge, so the cache does not
+    keep the removed library (Issue #782).
+    """
+    scripts = {"postinst": _deb_postinst_script(name == "smartwire-jdbc", deb_setup_dir(name), name)}
+    if ships_ld_conf(payloads):
+        scripts["postrm"] = _deb_postrm_script()
+    return scripts
+
+
+def _deb_postrm_script():
+    """dpkg postrm: rebuild the loader cache after remove or purge (#782)."""
+    return "\n".join([
+        "#!/bin/sh",
+        "set -e",
+        "",
+        'case "$1" in',
+        "  remove|purge)",
+        "    ldconfig || true",
+        "    ;;",
+        "esac",
+        "",
+        "exit 0",
+        "",
+    ])
 
 
 def _build_deb(driver, fmt, control, out_dir):
@@ -248,7 +281,7 @@ def _build_deb(driver, fmt, control, out_dir):
         os.makedirs(os.path.dirname(target), exist_ok=True)
         shutil.copy2(os.path.join(_REPO_ROOT, src), target)
         os.chmod(target, mode)
-    for script, text in deb_control_scripts(name).items():
+    for script, text in deb_control_scripts(name, driver.payloads[fmt]).items():
         script_path = os.path.join(stage, "DEBIAN", script)
         with open(script_path, "w", encoding="utf-8") as fh:
             fh.write(text)

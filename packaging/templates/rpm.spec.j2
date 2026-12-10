@@ -126,6 +126,13 @@ else
 fi
 echo "note:   /usr/local/share/smartwire/setup/setup-dbeaver.sh --install-dbeaver"
 {% endif %}
+{% if ld.conf %}
+
+{# After an erase the ld.so.conf.d entry and the library are gone. ldconfig
+    rebuilds the cache so it does not keep the removed library (Issue #782). -#}
+%postun
+/sbin/ldconfig || :
+{% endif %}
 
 %changelog
 * Tue Jul 28 2026 Smart Associates <info@smart-associates.biz> - {{ driver.version }}-1
