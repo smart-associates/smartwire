@@ -56,6 +56,14 @@ async def run(label, host, tmp):
         res = await conn.query("SELECT 42")
         check(label, "connection in step", res.rows[0][0] == 42)
         await conn.close()
+        conn = await _conn(host, unload_timestamp=True)
+        await conn.query(unload)
+        new = [n for n in os.listdir(tmp) if n.startswith("out.txt.")]
+        check(label, "unload_timestamp: new stamped file, old kept",
+              len(new) == 1 and open(path).read() == OLD
+              and open(os.path.join(tmp, new[0])).read().strip() == "1", new)
+        os.remove(os.path.join(tmp, new[0]))
+        await conn.close()
         conn = await _conn(host, unload_overwrite=True)
         await conn.query(unload)
         check(label, "unload_overwrite=True replaces the file",

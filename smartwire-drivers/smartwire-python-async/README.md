@@ -216,7 +216,10 @@ negotiates `ECDHE-RSA-AES256-GCM-SHA384`.
 The server names the client file of an unload. An unload never replaces
 a file that exists: the query raises `SmartWireError` with the path, and
 the file stays as it was. `connect(unload_overwrite=True)` replaces the
-file, but never through a symbolic link. A FIFO is opened without create
+file, but never through a symbolic link. `connect(unload_timestamp=True)`
+writes the data to `NAME.YYYYMMDD-HHMMSS` (local time), then `.2`, `.3`,
+..., with a WARNING and a notice that name the new file; overwrite wins.
+A FIFO is opened without create
 or truncate, and the driver writes only when the opened handle is a FIFO.
 
 A load log, bad-row or statistics file (`.nzlog`, `.nzbad`, `.nzstats`)

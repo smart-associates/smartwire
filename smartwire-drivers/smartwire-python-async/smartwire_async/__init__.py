@@ -1075,6 +1075,7 @@ class Connection:
         # #656: False refuses an unload to a file that exists and keeps an
         # existing log file; connect(unload_overwrite=True) replaces them.
         self._unload_overwrite = False
+        self._unload_timestamp = False   # #656: NAME.YYYYMMDD-HHMMSS
         # #577: the session uses 64-bit varlena (set by the handshake).
         self._varlena64 = False
         # (#29) A load whose client file cannot be read: the ERROR frame is
@@ -2499,6 +2500,16 @@ class Connection:
             _notify(note)
         return f
 
+    def _open_ext_new(self, target):
+        """#656: create a new unload file exclusively, with no link follow."""
+        if getattr(self, "_local_data_dir", None):
+            f = self._open_contained(target, True, exclusive=True)
+            return f if f is not None else open(_os.devnull, "ab")
+        return _os.fdopen(_os.open(
+            target, _os.O_WRONLY | _os.O_CREAT | _os.O_EXCL | _os.O_APPEND
+            | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_CLOEXEC", 0)
+            | getattr(_os, "O_BINARY", 0), 0o666), "ab")
+
     def _open_ext_append(self, target):
         """Open an unload or log target for append. A refused target sends the
         data to os.devnull and the statement fails at 'Z'."""
@@ -2560,7 +2571,21 @@ class Connection:
         # no temp litter is left. The statement fails at 'Z'.
         target = self._checked_ext_path(path)
         try:
-            f = self._open_ext_append(target)
+            try:
+                f = self._open_ext_append(target)
+            except FileExistsError:
+                # #656 (owner decision): unload_timestamp=True writes to
+                # NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, ...; each
+                # open is exclusive with no link follow. Overwrite wins.
+                if not getattr(self, "_unload_timestamp", False) or \
+                        getattr(self, "_unload_overwrite", False):
+                    raise
+                stamped = f"{target}.{_dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+                f, name = _open_unique(stamped, self._open_ext_new)
+                note = (f"unload: the file {target!r} exists; the driver wrote the"
+                        f" data to {name!r} (unload_timestamp, #656)")
+                _log.warning("smartwire_async: %s", note)
+                _add_notices(self.notices, [note])
         except FileExistsError:
             # #656: ack and discard as for a refused path; fail at 'Z'.
             self._ext_refuse(f"unload: the file {target!r} exists; the driver does not"
@@ -3255,7 +3280,8 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                   tcp_keepalive_count: int = 4,
                   text_values: bool = False,
                   drain_timeout: float = 60.0,
-                  unload_overwrite: bool = False) -> Connection:
+                  unload_overwrite: bool = False,
+                  unload_timestamp: bool = False) -> Connection:
     """Open a connection. security_level: 0 prefer unsecured (default),
     1 only unsecured, 2 prefer TLS, 3 only TLS. Any other value raises
     SmartWireError before any network I/O (#233). A failed or cancelled
@@ -3284,8 +3310,10 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
 
     unload_overwrite (#656): False (the default) refuses an unload to a client
     file that exists (the file stays as it was; the query raises after the
-    server answer). True replaces the file, never through a link. A FIFO is
-    always written. A log, bad-row or statistics file never replaces or
+    server answer). True replaces the file, never through a link.
+    unload_timestamp (#656): True writes an unload whose file exists to
+    NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, ..., with a WARNING and
+    a notice; unload_overwrite wins. A FIFO is always written. A log, bad-row or statistics file never replaces or
     extends a file that exists: it gets a fresh name (T.nzlog.2), and the
     WARNING and the notice name it.
     local_data_dir (GH #5): confine external-table local file I/O to this
@@ -3422,6 +3450,9 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         c._unload_overwrite = (unload_overwrite.strip().lower() in ("1", "true", "yes", "on")
                                if isinstance(unload_overwrite, str)
                                else bool(unload_overwrite))   # #656
+        c._unload_timestamp = (unload_timestamp.strip().lower() in ("1", "true", "yes", "on")
+                               if isinstance(unload_timestamp, str)
+                               else bool(unload_timestamp))   # #656
         c._local_data_dir = local_data_dir   # GH #5; None = unrestricted
         c._ext_refused = None
         await _login(c, reader, writer, host=host, database=database, user=user,

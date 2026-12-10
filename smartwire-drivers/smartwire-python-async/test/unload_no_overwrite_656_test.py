@@ -25,12 +25,14 @@ import logdir_513_test as l513  # noqa: E402
 
 OLD = b"precious data\n"
 OVERWRITE = [False]
+TS = [False]
 _init = Connection.__init__
 
 
 def _patched(self, *a, **k):
     _init(self, *a, **k)
     self._unload_overwrite = OVERWRITE[0]
+    self._unload_timestamp = TS[0]
 
 
 Connection.__init__ = _patched
@@ -139,6 +141,26 @@ async def test_fifo_swap_and_link_to_fifo_refused():
     print("ok   FIFO swapped for a file: kept; link to a FIFO: refused")
 
 
+def _fifo_reader(path, got):
+    """Attach the reader BEFORE the unload (#656: no reader is refused):
+    a non-blocking open for read returns at once; the thread then reads to
+    EOF in blocking mode."""
+    import threading
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    os.set_blocking(fd, True)
+    # A FIFO read returns EOF while no writer is open: hold one until the
+    # caller calls t.done() after the unload.
+    hold = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+
+    def read():
+        with os.fdopen(fd, "rb") as f:
+            got.append(f.read())
+    t = threading.Thread(target=read)
+    t.done = lambda: os.close(hold)
+    t.start()
+    return t
+
+
 async def test_fifo_without_reader():
     # #656 review: no reader -> a clear error at once, no hang, in step;
     # with a reader the data arrives.
@@ -152,13 +174,44 @@ async def test_fifo_without_reader():
                 _query(_u_frame(fifo, b"ROW\n") + READY, use_root), 10)
             assert err is not None and "no reader" in err, err
             got = []
-            t = threading.Thread(target=lambda: got.append(open(fifo, "rb").read()))
-            t.start()
-            await asyncio.sleep(0.2)
+            t = _fifo_reader(fifo, got)
             err, _ = await _query(_u_frame(fifo, b"ROW\n") + READY, use_root)
+            t.done()
             t.join(5)
             assert err is None and got == [b"ROW\n"], (err, got)
     print("ok   FIFO: no reader refused at once; reader gets data")
+
+
+async def test_timestamp_option():
+    # #656 (owner decision): unload_timestamp writes NAME.YYYYMMDD-HHMMSS,
+    # then .2; the old file stays; overwrite wins.
+    from unittest import mock
+
+    class Fixed(smartwire_async._dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 10, 9, 8, 7)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = os.path.realpath(tmp)
+        target = os.path.join(root, "out.txt")
+        for use_root in (None, root):
+            _existing(target)
+            TS[0] = True
+            with mock.patch.object(smartwire_async._dt, "datetime", Fixed):
+                for _ in range(2):
+                    err, _ = await _query(_u_frame(target, b"ROW\n") + READY, use_root)
+                    assert err is None, err
+            assert _read(target) == OLD, "the existing file was changed"
+            stamped = target + ".20261210-090807"
+            assert _read(stamped) == b"ROW\n" and _read(stamped + ".2") == b"ROW\n", \
+                os.listdir(root)
+            os.remove(stamped)
+            os.remove(stamped + ".2")
+            err, _ = await _query(_u_frame(target, b"ROW\n") + READY, use_root, True)
+            TS[0] = False
+            assert err is None and _read(target) == b"ROW\n", "overwrite did not win"
+            assert os.listdir(root) == ["out.txt"], os.listdir(root)
+    print("ok   unload_timestamp: NAME.YYYYMMDD-HHMMSS, then .2; overwrite wins")
 
 
 def test_connect_option():
@@ -172,7 +225,8 @@ async def main():
     for t in (test_unload_existing_refused,
               test_log_existing_kept_and_link_not_followed,
               test_fifo_swap_and_link_to_fifo_refused,
-              test_fifo_without_reader):
+              test_fifo_without_reader,
+              test_timestamp_option):
         try:
             await t()
         except AssertionError as exc:
