@@ -88,3 +88,17 @@ local({
             file.exists(t))
   cat("ok note_joins_the_original_error\n")
 })
+
+# 6. (Rust #862 review) Two statements: the unload of statement 1 succeeds,
+#    statement 2 fails. The file of statement 1 is a good result and stays.
+local({
+  f <- fake_open(); on.exit(fake_close(f))
+  t <- file.path(dir, "out6.txt")
+  do.call(fake_serve, list(f, fu(t), fUdata("ROW1\n"), fC("CREATE EXTERNAL TABLE"),
+                           fE("Divide by 0"), fZ()))
+  e <- tryCatch({ sw_query(f$con, paste("create external table 'x' using (remotesource 'odbc')",
+                                         "as select 1; select 1/0")); NULL }, error = function(e) e)
+  stopifnot(!is.null(e), grepl("Divide by 0", conditionMessage(e)),
+            !grepl("warning:", conditionMessage(e)), identical(readLines(t), "ROW1"))
+  cat("ok later_failure_keeps_earlier_unload_file\n")
+})
