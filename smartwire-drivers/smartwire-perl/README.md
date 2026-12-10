@@ -194,6 +194,26 @@ A query with no FROM clause gives the same value as the table path: BOOLEAN
 is `true` or `false`, VARBINARY is a byte string of the raw bytes. A
 VARBINARY text that is not `X'<hex>'` dies.
 
+## A failed unload (#862)
+
+When an unload fails, the driver removes the file that it created in that
+statement by an exclusive create. A retry with the same name then works.
+The driver keeps the file in these cases:
+
+- `unload_overwrite` is 1: the driver replaced the file; it did not create it.
+- The target is a FIFO, or a log, bad or stats file.
+- An earlier statement of the same SQL text wrote the file and ended
+  without an error. Only the failed statement loses its file.
+- The name no longer points at the file that the driver created. The driver
+  gives a WARNING, and the error text says that the file was not removed.
+
+Remaining race: core Perl has no `unlinkat`, so the driver cannot remove
+the file relative to a directory handle. It compares the device and inode
+of the name by `lstat` immediately before `unlink`. A process that swaps
+the name between that `lstat` and the `unlink` can make the driver remove
+the new file. Only a process with write access to the directory can do
+this. Use a `local_data_dir` that only the driver user can write.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |

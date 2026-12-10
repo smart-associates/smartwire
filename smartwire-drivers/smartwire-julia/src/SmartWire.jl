@@ -331,12 +331,17 @@ mutable struct Connection
     # NAME.YYYYMMDD-HHMMSS (local time) instead of a refusal. Off by default;
     # unload_overwrite wins when both are set.
     unload_timestamp::Bool
+    # (#862) The unload file that the statement being read created by an
+    # exclusive create: (dirfd, name, device, inode) or nothing. It belongs to
+    # ONE statement: the CommandComplete tag clears it, so an error of a later
+    # statement of the same SQL text never removes it.
+    unl_created::Any
 
     Connection(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed) =
         new(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed,
             nothing, false, Int32(0), Int32(0), ReentrantLock(), 0, 0, 0, nothing,
             false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1, false, false,
-            nothing, nothing, 0, Inf, false, nothing, nothing, 0, 60.0, 0.0, false, false)
+            nothing, nothing, 0, Inf, false, nothing, nothing, 0, 60.0, 0.0, false, false, nothing)
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -976,9 +981,12 @@ function connect_session!(c::Connection, user, password, security_level, kerbero
         # password when the server demanded a ticket — and never silently
         # attempt GSSAPI when the caller didn't ask for it.
         if !kerberos
-            throw(SmartWireError("server requires Kerberos authentication for " *
-                "user '$user' (auth code $code) — pass kerberos=true to " *
-                "SmartWire.connect() instead of a password"))
+            # #786: NPS sends this code also when the user name does not
+            # exist, so the text must not send a mistyped name to Kerberos only.
+            throw(SmartWireError("the server asks for Kerberos login for user " *
+                "'$user' (authentication code $code). NPS sends this code also " *
+                "when the user name does not exist: check the user name, or " *
+                "connect with Kerberos (pass kerberos=true to SmartWire.connect())"))
         end
         if code == AUTH_KRB5
             kerberos_sendauth!(c)
@@ -1862,7 +1870,19 @@ function run_statement(c::Connection, sql::String; sink=nothing)
         c.query_task = current_task()
     end
     try
-        return run_query(c, sql; sink=sink)
+        unl_drop!(c)
+        local r
+        try
+            r = run_query(c, sql; sink=sink)
+        catch e
+            note = unl_cleanup!(c)
+            note === nothing || !(e isa SmartWireError) ||
+                (e = SmartWireError(e.msg * " (" * note * ")", e.results, e.sqlstate, e.sqlstate_rule))
+            throw(e)
+        end
+        # (#862) A statement error does not throw here: it is the second value.
+        note = r[2] === nothing ? (unl_drop!(c); nothing) : unl_cleanup!(c)
+        return note === nothing ? r : (r[1], string(r[2], " (", note, ")"))
     finally
         end_statement(c)
     end
@@ -1992,6 +2012,7 @@ function run_query(c::Connection, sql::String; sink=nothing)
                 row = dbos_decode(dbos, body, length(columns))
                 sink === nothing ? push!(rows, row) : stream_row!(sink, row)
             elseif r == 'C' # CommandComplete: tag like "INSERT 0 5"
+                unl_drop!(c)   # (#862) this statement is complete: its file is a result
                 tag = split(String(body), '\0')[1]
                 note_tx_tag!(c, tag)
                 # (#253) Tag k answers statement k of the text. When the
@@ -3053,7 +3074,82 @@ function ext_unload_init(c::Connection)
         open_ext_write(c, target; excl=!c.unload_overwrite)
     end
     raw_write(c, UInt8[0, 0, 0, 0])   # ack: file open, start sending
+    c.unload_overwrite || unl_record!(c, io)
     io
+end
+
+# (#862) Remember a file that an unload created by an exclusive create (a
+# regular file, not a FIFO, not the null device). The directory that holds it
+# is opened from the kernel path of the OPENED file, so a swap of a path
+# component later cannot redirect the removal.
+function unl_record!(c::Connection, io)
+    if Sys.iswindows()
+        # Windows: no inode identity and no directory handle, so the driver cannot prove
+        # that the name still holds the file that it created. It removes nothing and
+        # unl_cleanup! says so.
+        isfile(stat(io)) && (c.unl_created = (Cint(-1), basename(string(io.name)), 0, 0, ""))
+        return
+    end
+    try
+        st = stat(io)
+        isfile(st) || return
+        real = ext_fd_path(io)
+        real === nothing && return
+        real = replace(real, r" \(deleted\)$" => "")
+        dirp, name = dirname(real), basename(real)
+        isempty(name) && return
+        dfd = ccall(:open, Cint, (Cstring, Cint), dirp, Cint(Base.Filesystem.JL_O_RDONLY))
+        dfd < 0 && return
+        unl_drop!(c)
+        c.unl_created = (dfd, name, st.device, st.inode, dirp)
+    catch
+        nothing
+    end
+    nothing
+end
+
+function unl_drop!(c::Connection)
+    u = c.unl_created
+    u === nothing || ccall(:close, Cint, (Cint,), u[1])
+    c.unl_created = nothing
+    nothing
+end
+
+# (#862) The statement failed: remove the file that it created, so that the
+# caller can run the same unload again. The name is removed only when it
+# still points at the created file (device and inode, no link followed). The
+# original error stays the error; a failed removal is a WARNING and a note.
+# The name is looked up in the directory that holds the file, through its
+# descriptor (/proc/self/fd/N), never through a path a swapped parent could
+# redirect. Residual limit: between the check and the unlink another process
+# with write access to that directory can swap the name; POSIX has no unlink
+# by inode. Returns a note when the removal failed.
+function unl_cleanup!(c::Connection)
+    u = c.unl_created
+    u === nothing && return nothing
+    dfd, name, dev, ino, dirp = u
+    if Sys.iswindows()
+        unl_drop!(c)
+        note = "the driver cannot remove the partial unload file \"$name\" on Windows; remove it before you run the unload again"
+        @warn "smartwire: $note"
+        return note
+    end
+    note = nothing
+    path = Sys.islinux() ? "/proc/self/fd/$dfd/$name" : joinpath(dirp, name)   # no /proc: by name
+    try
+        st = lstat(path)
+        if ispath(st) && isfile(st) && !islink(st) && st.device == dev && st.inode == ino
+            rm(path)
+        end
+    catch e
+        if !(e isa Base.IOError && e.code == Base.UV_ENOENT) && !(e isa SystemError && e.errnum == Libc.ENOENT)
+            note = "the driver could not remove the partial unload file \"$name\": $(sprint(showerror, e))"
+            @warn "smartwire: $note"
+        end
+    finally
+        unl_drop!(c)
+    end
+    note
 end
 
 function ext_unload_data(c::Connection, io)

@@ -233,6 +233,15 @@ class SmartWireStatement implements Statement {
             // #349: the server answered with an error text: give it a SQLSTATE,
             // so a caller (Spring, a tool) can classify it. A failure with no
             // server answer keeps the old form.
+            // #871: a local-file error of an external-table load or unload. Its
+            // SQLSTATE was null, and the suffix counted the tag of the failed
+            // statement itself as a statement that ran before it.
+            if (e instanceof WireConnection.ExtLocalFailure) {
+                int before = ((WireConnection.ExtLocalFailure) e).stepsBefore;
+                if (SmartWireConnection.serverAnswered(e))
+                    throw SqlStates.exception(failPrefix + e.getMessage() + ranBefore(before), e.getMessage(), e);
+                throw new SQLException(failPrefix + e.getMessage() + ranBefore(before), "HY000", e);
+            }
             if (SmartWireConnection.serverAnswered(e))
                 throw SqlStates.exception(failPrefix + e.getMessage() + ranBefore(), e.getMessage(), e);
             throw new SQLException(failPrefix + e.getMessage() + ranBefore(), e);
@@ -252,9 +261,15 @@ class SmartWireStatement implements Statement {
      * caller must know. Empty when the first statement failed.
      */
     private String ranBefore() {
+        return ranBefore(-1);
+    }
+
+    /** limit: the count of statements that were complete before the failing one, or -1 for all kept results. */
+    private String ranBefore(int limit) {
         java.util.List<WireConnection.Step> done = connection.lastSteps();
-        if (done == null || done.isEmpty()) return "";
-        return " (statement " + (done.size() + 1) + " of the SQL text failed; the " + done.size()
+        int n = done == null ? 0 : (limit >= 0 ? Math.min(limit, done.size()) : done.size());
+        if (n == 0) return "";
+        return " (statement " + (n + 1) + " of the SQL text failed; the " + n
             + " statement(s) before it ran" + (connection.inTransaction() ? ")" : " and are committed)");
     }
 
@@ -614,7 +629,7 @@ class SmartWireStatement implements Statement {
     /** #102: a real cancel. It does nothing when no statement of this
      *  Statement runs, so it never reaches another session or statement. */
     @Override public void cancel() throws SQLException {
-        if (closed) throw new SQLException("Statement is closed");
+        if (closed) throw new SQLException("Statement is closed", "HY010");   // #861: same state as CallableStatement
         if (batchActive) batchCancelled = true;   // review L4: also between two batch statements
         if (connection.cancelRunning(this)) return;
         // #816: no read runs now, but a streamed set of this statement can
@@ -631,8 +646,8 @@ class SmartWireStatement implements Statement {
     @Override public boolean isWrapperFor(Class<?> iface) { return iface.isInstance(this); }
 
     void checkOpen() throws SQLException {
-        if (closed) throw new SQLException("Statement is closed");
-        if (connection.isClosed()) throw new SQLException("Connection is closed");   // (#29)
+        if (connection.isClosed()) throw new SQLException("Connection is closed", "08003");   // (#29)
+        if (closed) throw new SQLException("Statement is closed", "HY010");   // #861: same state as CallableStatement
     }
     static SQLFeatureNotSupportedException unsupported(String what) {
         return new SQLFeatureNotSupportedException("netezza-jdbc: " + what + " not supported yet");

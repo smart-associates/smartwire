@@ -305,14 +305,17 @@ func truncateRegular(f *os.File) error {
 // openExtTabSink opens an unload or log target. A #51 refusal is recorded with
 // extRefuse and the null device is opened instead, so the protocol continues
 // and the statement fails at ReadyForQuery, as the containment refusal does.
-func (cn *conn) openExtTabSink(path string, exclusive bool) (*os.File, error) {
+//
+// It also returns the name it opened: the timestamp name can differ from
+// path (#862 removes that file when the statement fails).
+func (cn *conn) openExtTabSink(path string, exclusive bool) (*os.File, string, error) {
+	used := path
 	f, err := cn.openExtTabMode(path, true, exclusive, true)
 	if exclusive && errors.Is(err, errExtTabExists) && cn.unloadTimestamp() {
 		// #656 (owner decision): with unloadtimestamp=true a taken name gives
 		// NAME.YYYYMMDD-HHMMSS (local time), then .2, .3; each open is
 		// exclusive and never follows a symlink. unloadoverwrite wins: this
 		// code runs only when the open is exclusive.
-		var used string
 		f, used, err = cn.openUniqueName(path + "." + timeNow().Format("20060102-150405"))
 		if err == nil {
 			msg := fmt.Sprintf("the unload file %q exists already; the driver wrote the rows to %q (unloadtimestamp, #656)", path, used)
@@ -322,7 +325,95 @@ func (cn *conn) openExtTabSink(path string, exclusive bool) (*os.File, error) {
 	}
 	if errors.Is(err, errExtTabRefused) {
 		cn.extRefuse(err.Error())
-		return os.OpenFile(os.DevNull, os.O_WRONLY|os.O_APPEND, 0644)
+		nf, nerr := os.OpenFile(os.DevNull, os.O_WRONLY|os.O_APPEND, 0644)
+		return nf, os.DevNull, nerr
 	}
-	return f, err
+	return f, used, err
+}
+
+// unloadCreated is a file that this statement created by an exclusive
+// create (#862): the name used and the identity of the opened file.
+type unloadCreated struct {
+	name string
+	file *os.File
+	info os.FileInfo
+	dfd  int // the parent directory fd (Linux), or -1
+}
+
+// newUnloadCreated records a created unload file and, where the platform
+// allows, its parent directory fd (#862 review).
+func newUnloadCreated(name string, f *os.File, fi os.FileInfo) unloadCreated {
+	return unloadCreated{name, f, fi, unloadParentFd(name, fi)}
+}
+
+// forgetUnloads drops the records and closes their directory fds (#862).
+func (cn *conn) forgetUnloads() {
+	for _, c := range cn.unloadCreated {
+		if c.dfd >= 0 {
+			unloadCloseFd(c.dfd)
+		}
+	}
+	cn.unloadCreated = nil
+}
+
+// unloadRemove and unloadBeforeCleanup let a test make the removal fail or
+// swap the name (#862).
+var (
+	unloadRemove        = os.Remove
+	unloadRemoveAt      = unloadUnlinkAt
+	unloadBeforeCleanup func()
+)
+
+// removeFailedUnloads runs when a statement fails (#862). Before, a failed
+// unload left a 0-byte or partial file, and the #656 no-overwrite rule then
+// refused every retry. It removes each file that this statement created by
+// an exclusive create, but only when the name still points at that file
+// (os.SameFile on Lstat: device and inode, no symlink follow); a swapped
+// name stays. The original error stays the error. A failed removal is
+// logged as a WARNING and added to the error text, never hidden.
+func (cn *conn) removeFailedUnloads(err error) error {
+	created := cn.unloadCreated
+	defer cn.forgetUnloads()
+	if len(created) > 0 && unloadBeforeCleanup != nil {
+		unloadBeforeCleanup()
+	}
+	var problems []string
+	for _, c := range created {
+		c.file.Close() // Windows cannot remove an open file; a second Close is harmless
+		var same bool
+		var rm func() error
+		if c.dfd >= 0 {
+			// Linux: relative to the parent fd of the create (#862 review).
+			base := filepath.Base(c.name)
+			s, exists, serr := unloadSameAt(c.dfd, base, c.info)
+			if !exists && serr == nil {
+				continue // already gone
+			}
+			same = s
+			rm = func() error { return unloadRemoveAt(c.dfd, base) }
+		} else {
+			now, lerr := os.Lstat(c.name)
+			if lerr != nil {
+				continue // already gone
+			}
+			same = now.Mode().IsRegular() && os.SameFile(now, c.info)
+			name := c.name
+			rm = func() error { return unloadRemove(name) }
+		}
+		if !same {
+			elog.Infof(chopPath(funName()), "WARNING: unload failed: the name %q now points at another file; the driver does not remove it (#862)", c.name)
+			continue
+		}
+		if rerr := rm(); rerr != nil && !os.IsNotExist(rerr) {
+			note := fmt.Sprintf("the driver could not remove the incomplete unload file %q: %v (#862)", c.name, rerr)
+			elog.Infof(chopPath(funName()), "WARNING: %s", note)
+			problems = append(problems, note)
+			continue
+		}
+		elog.Infof(chopPath(funName()), "WARNING: unload failed: the driver removed the incomplete file %q (#862)", c.name)
+	}
+	if len(problems) == 0 || err == nil {
+		return err
+	}
+	return fmt.Errorf("%w; %s", err, strings.Join(problems, "; "))
 }
