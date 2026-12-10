@@ -53,7 +53,7 @@ The article groups every fix by topic, with the groups that matter most first. E
 | Security | 36 |
 | Data correctness | 29 |
 | Transactions and error handling | 14 |
-| Reliability | 13 |
+| Reliability | 14 |
 | Performance | 8 |
 | Compatibility | 23 |
 | JDBC (our own driver) | 61 |
@@ -744,6 +744,25 @@ real cancel request, read the server's answer to the end within a deadline,
 and close the socket only if that fails. Both were live-tested on NPS 7.2
 and NPS 11.2 with a query that runs a few seconds, and the next statement on
 the same connection got its own answer.
+
+`Python · Go` **Closing a connection during a query can restart NPS 7.2 (nzpy and nzgo).**
+`close()` in nzpy (`core.py` line 1670) sends Terminate and closes the socket
+at once. It sends no cancel request and waits for nothing. `__exit__` (line
+1122) and `__del__` (line 1128) call it, so a `with` block that ends on an
+error and a garbage-collected connection do the same. `Close` in nzgo
+(`conn.go` lines 1515-1529) does the same: it sends `X` and closes the socket
+in a deferred call. A query can be running at that moment, for example after a
+socket timeout, after Ctrl-C during `execute`, when another thread closes the
+connection, or when the process exits. On NPS 7.2 a client that closes its
+socket during a query makes the backend abort (status 134). The whole system
+then restarts and stays offline for about five minutes. We measured this in
+the appliance logs. It is a defect of the server. A driver can avoid it: it
+sends the NPS cancel request first and reads to ReadyForQuery before it closes.
+Our drivers now do this with a bounded wait, and close the socket at once only
+if the wait fails. We did not run the stock IBM drivers against NPS 7.2 for
+this item, because the test would restart the appliance. The evidence is the
+upstream code at the fork points and the appliance logs. The cancel request
+itself is in the previous item.
 
 `Go` A malformed connection string as the first use of the driver crashed the
 process with a nil pointer panic. `parseOpts` (`conn.go` line 660) reports
