@@ -108,7 +108,7 @@ Keys of one stream object in `streams`:
 | `sql` | string | none | Query text. Takes priority over `table`. |
 | `table` | string | none | Table to read. The tap runs `SELECT * FROM <table>`. |
 | `key_properties` | list of strings | `[]` | Primary key columns. Names must match `[A-Za-z_][A-Za-z0-9_$]{0,127}`. |
-| `replication_key` | string | none | Column for incremental extract. Same name rule. |
+| `replication_key` | string | none | Column for incremental extract. Same name rule. Rows with a NULL value here are sent only by the first run or a `FULL_TABLE` sync, never by a later incremental run. Use a NOT NULL column, or `FULL_TABLE` replication, when the column can be NULL. |
 
 Replication modes:
 
@@ -116,6 +116,16 @@ Replication modes:
 |---|---|---|
 | `FULL_TABLE` | No `replication_key` | The tap reads all rows at each run. |
 | `INCREMENTAL` | `replication_key` set | The tap reads rows with a key `>=` the bookmark, in key order, and emits `STATE` with `{"bookmarks": {stream: {"replication_key", "replication_key_value"}}}`. |
+
+An incremental sync selects rows with `replication_key >= bookmark`, in key
+order. A row whose replication key is NULL matches no comparison. The first
+run sends such a row, because it has no bookmark. A `FULL_TABLE` sync sends it
+too. No later incremental run sends it. Use a NOT NULL replication key column,
+or `FULL_TABLE` replication, for a table where the key can be NULL.
+
+If the last row in key order has a NULL replication key, the tap does not
+update the bookmark in that run. The next run reads the rows again from the
+older bookmark.
 
 In a catalog, the stream metadata `replication-key` sets the key, and
 `replication-method` of `FULL_TABLE` clears it. A `replication_key` that is not
@@ -207,8 +217,11 @@ Tap:
   is not lost. The rows with the bookmark's key value come again at each run:
   use a target that upserts on `key_properties` (target-smartwire does).
 - A row with a NULL replication key is read by the first run, which has no
-  bookmark. Later runs do not read it, because NULL matches no comparison.
-  This is the Singer convention: use a key column without NULL.
+  bookmark, and by a `FULL_TABLE` sync. Later incremental runs do not read it,
+  because NULL matches no comparison. Use a NOT NULL replication key column,
+  or `FULL_TABLE` replication, when the key can be NULL.
+- If the last row in key order has a NULL replication key, the bookmark does
+  not move in that run, so the next run reads those rows again.
 - BYTEINT is a JSON integer. VARBINARY and BINARY are base64 text with the
   schema `{"type": ["string","null"], "contentEncoding": "base64"}`.
 
