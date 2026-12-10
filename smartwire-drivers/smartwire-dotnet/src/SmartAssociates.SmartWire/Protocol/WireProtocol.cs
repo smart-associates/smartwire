@@ -1107,7 +1107,7 @@ public sealed class WireProtocol : IDisposable
             LastRefusedInStep = false;
             // (#29) a load error ends the session and closes the connection
             if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
-            lock (_runLock) { WaitForCancels(); _runId++; _running = true; _drainTimedOut = false; _loadGuardFired = false; _cancelSent = false; }
+            lock (_runLock) { WaitForCancels(); _runId++; _running = true; _drainTimedOut = false; _idleTimedOut = false; _loadGuardFired = false; _cancelSent = false; }
             _inStep = false;
             NpsResult? result;
             bool late;
@@ -1124,9 +1124,10 @@ public sealed class WireProtocol : IDisposable
             {
                 // #155 rule F: the reply was not read to its 'Z', so the next
                 // statement would read the rest of this one. Close.
-                bool drainTimedOut;
-                lock (_runLock) drainTimedOut = _drainTimedOut;
+                bool drainTimedOut, idleTimedOut;
+                lock (_runLock) { drainTimedOut = _drainTimedOut; idleTimedOut = _idleTimedOut; }
                 Dispose();
+                if (idleTimedOut) throw new SmartWireException(IdleDrainError(DrainTimeout), e);
                 if (drainTimedOut && _loadGuardFired)
                     throw new SmartWireException(
                         $"the server did not answer the failed external-table load within {CancelDrainBound.TotalSeconds:0} s; "
@@ -1151,6 +1152,8 @@ public sealed class WireProtocol : IDisposable
                     _running = false;
                     _drainTimer?.Dispose();
                     _drainTimer = null;
+                    _idleTimer?.Dispose();
+                    _idleTimer = null;
                     _resendTimer?.Dispose();
                     _resendTimer = null;
                     // F2 addendum 2: return only after any cancel of this
@@ -1323,6 +1326,36 @@ public sealed class WireProtocol : IDisposable
         ClosePending = true;
         long runId = 0;
         lock (_runLock) if (_running) runId = _runId;
+        // #816 (owner decision 2026-12-09): the running statement streams to
+        // an open data reader. Close ends that stream early, so it drains
+        // only and sends NO cancel. The DrainTimeout watchdog bounds a
+        // silent server; a live server sends on until 'Z'.
+        if (runId != 0 && OpenReader is { } reader && reader.ProducerThreadId != Environment.CurrentManagedThreadId)
+        {
+            reader.Discard = true;
+            StartIdleDrain();
+            // PR #839 review: a bounded wait. The watchdog closes the socket
+            // after DrainTimeout with no data; the margin covers the end of
+            // the producer. A server that still trickles past it is closed
+            // under (with a warning), as in the cancel path below.
+            bool held = Monitor.TryEnter(_ioLock, DrainTimeout + TimeSpan.FromSeconds(5));
+            if (!held)
+            {
+                string w = $"smartwire: WARNING - close: the drain of the open data reader did not end within {DrainTimeout.TotalSeconds:0.###} s + 5 s; closing under it";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }
+            try
+            {
+                Dispose();
+                // PR #839 review: the DrainTimeout expiry must reach the
+                // caller of Close, not only the reader's end error.
+                lock (_runLock)
+                    if (_idleTimedOut) CloseDrainError = new SmartWireException(IdleDrainError(DrainTimeout));
+            }
+            finally { if (held) Monitor.Exit(_ioLock); }
+            return;
+        }
         if (runId != 0)
         {
             try { CancelRunning(runId); }
@@ -1349,6 +1382,10 @@ public sealed class WireProtocol : IDisposable
     /// <summary>PR #194 review: Close() runs. The server rolls back an open
     /// transaction when the session ends, so no ROLLBACK is sent then.</summary>
     internal volatile bool ClosePending;
+
+    /// <summary>#816, PR #839 review: Close drained an open data reader and
+    /// the DrainTimeout passed. Connection.Close throws it after the close.</summary>
+    internal SmartWireException? CloseDrainError;
 
     /// <summary>Cancel requests sent or in progress (guarded by _runLock).</summary>
     private int _cancelsInFlight;
@@ -1404,6 +1441,63 @@ public sealed class WireProtocol : IDisposable
     private Timer? _drainTimer;
     private Timer? _resendTimer;
     private bool _drainTimedOut;
+
+    /// <summary>#816 (owner decision 2026-12-09): the no-data limit of the
+    /// drain after an early end of a streamed result (connection-string key
+    /// DrainTimeout, seconds, default 60). The limit starts again at each
+    /// message from the server, so a slow but live answer never fails.</summary>
+    internal TimeSpan DrainTimeout = TimeSpan.FromSeconds(60);
+    private Timer? _idleTimer;
+    private volatile bool _idleArmed;
+    private bool _idleTimedOut;
+
+    internal static string IdleDrainError(TimeSpan t) =>
+        $"the server sent no data for {t.TotalSeconds:0.###} s (DrainTimeout) while the driver read the rest of the "
+      + "answer after an early end of the data reader, so the driver closed the connection; the server may still "
+      + "run the statement, and it rolls back an open transaction";
+
+    /// <summary>
+    /// #816: the caller ended a streamed result early (reader Close or
+    /// Dispose, or Connection.Close). The producer reads the rest and drops
+    /// it. This sends NO cancel: an early end only drains (owner decision
+    /// 2026-12-09; a cancel is only for an explicit cancel and the query
+    /// timeout). When the server sends nothing for DrainTimeout, the
+    /// watchdog closes the socket, and the blocked read fails.
+    /// </summary>
+    internal void StartIdleDrain()
+    {
+        lock (_runLock)
+        {
+            if (!_running || _inStep || _idleTimer is not null) return;
+            long runId = _runId;
+            _idleArmed = true;
+            _idleTimer = new Timer(_ =>
+            {
+                lock (_runLock)
+                {
+                    if (!_running || runId != _runId || _inStep) return;
+                    _idleTimedOut = true;
+                    try { _s.Dispose(); } catch (Exception) { /* closing */ }
+                    try { _tcp?.Dispose(); } catch (Exception) { /* closing */ }
+                }
+                string w = "smartwire: WARNING - " + IdleDrainError(DrainTimeout);
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }, null, DrainTimeout, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    /// <summary>#816: a message came from the server: the no-data limit of
+    /// an early-end drain starts again.</summary>
+    private void IdleRestart()
+    {
+        if (!_idleArmed) return;
+        lock (_runLock)
+        {
+            if (_idleTimer is null) { _idleArmed = false; return; }
+            _idleTimer.Change(DrainTimeout, Timeout.InfiniteTimeSpan);
+        }
+    }
 
     /// <summary>
     /// #188: after the CancelRequest the running Query() reads on to 'Z'
@@ -1606,6 +1700,7 @@ public sealed class WireProtocol : IDisposable
             while (true)
             {
                 byte r = ReadByte();
+                IdleRestart();
                 ReadN(4); // 4-byte marker follows every control byte
                 switch ((char)r)
                 {
@@ -1806,6 +1901,7 @@ public sealed class WireProtocol : IDisposable
         while (true)
         {
             byte r = ReadByte();
+            IdleRestart();
             ReadN(4);
             // Every message here has a length, 'I' too (#155, measured).
             var body = ReadN(ReadI32());

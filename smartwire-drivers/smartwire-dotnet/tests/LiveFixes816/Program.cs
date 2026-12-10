@@ -62,6 +62,38 @@ foreach (var host in hosts.Split(','))
         Check(Convert.ToInt64(Scalar("SELECT COUNT(*) FROM T816N_SMALL")) == 65, "#816 early dispose in a transaction keeps the transaction");
     }
     finally { Exec("DROP TABLE T816N_SMALL"); }
+    // #816 DrainTimeout (owner decision 2026-12-09): an early Close drains
+    // with no cancel and no error; Connection.Close with an open reader too.
+    // Small table T816D_NET only (safe on NPS 7.2).
+    try { Exec("DROP TABLE T816D_NET"); } catch (SmartWireException) { }
+    Exec("CREATE TABLE T816D_NET (ID INT)");
+    try
+    {
+        Exec("INSERT INTO T816D_NET VALUES (1)");
+        for (int i = 0; i < 6; i++) Exec($"INSERT INTO T816D_NET SELECT ID + {1 << i} FROM T816D_NET");
+        using (var d = new SmartWireConnection($"Host={host};Database={db};Username={user};Password={pass};DrainTimeout=5"))
+        {
+            d.Open();
+            Check(d.DrainTimeoutSeconds == 5, "#816 DrainTimeout=5 is read");
+            using var cmd = d.CreateCommand();
+            cmd.CommandText = "SELECT ID FROM T816D_NET ORDER BY ID";
+            string err = "no error";
+            try { using var r = cmd.ExecuteReader(); r.Read(); r.Read(); r.Read(); r.Close(); }
+            catch (Exception e) { err = e.Message; }
+            Check(err == "no error", $"#816 an early Close after 3 of 64 rows drains with no error: {err}");
+            cmd.CommandText = "SELECT 42";
+            Check(Convert.ToInt32(cmd.ExecuteScalar()) == 42, "#816 the next statement after the drain");
+            cmd.CommandText = "SELECT ID FROM T816D_NET ORDER BY ID";
+            var open = cmd.ExecuteReader();
+            open.Read();
+            var sw = Stopwatch.StartNew();
+            d.Close();
+            Check(sw.ElapsedMilliseconds < 10000, $"#816 Connection.Close with an open reader drains and ends ({sw.ElapsedMilliseconds} ms)");
+            open.Dispose();
+        }
+        Check(Convert.ToInt64(Scalar("SELECT COUNT(*) FROM T816D_NET")) == 64, "#816 the server is still fine after the drains");
+    }
+    finally { Exec("DROP TABLE T816D_NET"); }
     if (!big) continue;
     // #816 heavy: 1M rows with flat memory, and a token cancel mid-stream.
     try { Exec("DROP TABLE T816N_BIG"); } catch (SmartWireException) { }
