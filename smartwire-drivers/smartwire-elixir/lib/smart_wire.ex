@@ -3015,14 +3015,25 @@ defmodule SmartWire do
   # drivers use the parent directory fd.
   defp remove_failed_unloads(message) do
     created = Process.delete({__MODULE__, :unload_created}) || []
+    # (#862 review) On Windows Erlang reports inode 0, so same_file? cannot
+    # tell the created file from another file put at the same name. The
+    # driver does not remove the file there; a warning and the error text
+    # name it (a stated limit). A test sets the OS type.
+    windows = match?({:win32, _}, Process.get({__MODULE__, :ext_test_os}, :os.type()))
 
     problems =
       for {name, f, st} <- Enum.reverse(created), reduce: [] do
         acc ->
-          File.close(f) # Windows cannot remove an open file; a second close is harmless
+          File.close(f) # a second close is harmless
           ext_test_hook(:before_cleanup, name)
 
-          case File.lstat(name) do
+          case if(windows, do: :windows, else: File.lstat(name)) do
+            :windows ->
+              note = "the driver did not remove the incomplete unload file #{inspect(name)}: on Windows " <>
+                       "it cannot prove that the name still points at the file it created (#862)"
+              Logger.warning("smartwire: " <> note)
+              [note | acc]
+
             {:ok, %{type: :regular} = now} ->
               if same_file?(st, now) do
                 rm = Process.get({__MODULE__, :ext_test_rm}, &File.rm/1)

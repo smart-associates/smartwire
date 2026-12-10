@@ -121,5 +121,14 @@ check.(match?({:error, _}, res), "no error: #{inspect(res)}")
 check.(File.read(target) == {:ok, "1|a\n"}, "the good unload file of the earlier statement was removed")
 IO.puts("ok #862 later statement fails: the earlier good file stays")
 
+# ---- (#862 review) Windows: no inode, so no removal; the error says so ------
+target = base <> "/win.dat"
+win = fn -> Process.put({SmartWire, :ext_test_os}, {:win32, :nt}) end
+res = run.([], unload.(target, true), win)
+{:error, msg} = res
+check.(msg =~ "did not remove" and msg =~ target, "the Windows limit is not in the error: #{msg}")
+check.(File.exists?(target), "the file was removed on Windows")
+IO.puts("ok #862 Windows: the file stays, the error names it")
+
 File.rm_rf!(base)
 IO.puts("[OK] unload_cleanup_862_test")
