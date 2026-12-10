@@ -68,6 +68,46 @@ still say `nzpyida`: the database on the appliance that holds the Analytic
 Executable functions (see below), and the upstream documentation prose in
 `driver-src/docs/` (its module paths and imports are updated).
 
+## Changes from IBM nzpyida
+
+Compared with IBM nzpyida at fork point `3d889d0`. This table lists API-visible differences only. Each row was checked against `git show 3d889d0:nzpyida/<file>`. The table "Changes from upstream" below gives the reasons, the internal changes and the offline proofs.
+
+| Kind | Item | IBM nzpyida | This build |
+|---|---|---|---|
+| CHANGED | Package and import name | `nzpyida` | `smartwire_pyida` (distribution `smartwire-pyida`) |
+| CHANGED | Driver | `import nzpy` (IBM nzpy) | `import smartwire as nzpy` (smartwire-python) |
+| CHANGED | Dict `dsn`: accepted keys | Reads 7 keys (`host`, `port`, `database`, `securityLevel`, `logLevel`, `user`, `password`); ignores every other key without an error | Passes every `smartwire.connect()` option; an unknown key raises `IdaDataBaseError` |
+| CHANGED | Dict `dsn`: `port` default | `0` was passed to the driver | `5480` when `port` is missing or 0 or less |
+| CHANGED | Dict `dsn`: `logLevel` default | `0` (DEBUG) | Not passed; the driver default (no level) applies |
+| CHANGED | `IdaDataBase(dsn, uid, pwd)` with a wrong argument type | `ValueError: unsupported format character` (bad message format) | `TypeError` with the argument name |
+| CHANGED | `autocommit` | A process-wide environment variable `AUTOCOMMIT` (set by `utils.set_autocommit()`) decided the commit | Each `IdaDataBase` keeps the mode of its own constructor argument |
+| CHANGED | `utils.set_autocommit()` | Set `AUTOCOMMIT` for all connections | No effect on a connection; emits `DeprecationWarning` |
+| CHANGED | `IdaDataBase.reconnect()` | Reconnected at the driver default | Keeps the `autocommit` setting of the constructor |
+| CHANGED | `ida_query()`, `ida_scalar_query()`, empty or comment-only SQL | Not checked; the server answer gave `TypeError` or `None` | `ValueError("no SQL statement...")`; a non-`str` query raises `TypeError`; nothing is sent |
+| CHANGED | After a failed statement with `autocommit=False` | Later statements and `commit()` read as success | Later statements raise `IdaDataBaseError` and are not sent; `commit()` rolls back and raises; `rollback()` clears the state |
+| CHANGED | `IdaDataBase.add_column()` with `autocommit=False` | Committed the open transaction first | Raises `IdaDataBaseError` before it sends anything |
+| CHANGED | `statistics.train_test_split()` | `commit()` in every mode | Commits only an autocommit connection |
+| CHANGED | `ida_query()` of a multi-statement query | First result set only | Result of the last statement, read through `nextset()`; a fetch error raises |
+| CHANGED | `as_idadataframe()`, `append()` | Wrote a value that is not `str`, `bool` or `datetime` unquoted; text with a backslash changed; used `np.array_split` | One literal function (`utils.sql_literal`); column type from `pandas.api.types`; row slices |
+| CHANGED | `IdaDataFrame.mad()` and `IdaSeries.mad()` | Deviation from `abs(mean)` | Deviation from the mean |
+| CHANGED | `IdaSeries.min()`, `.max()`, one-column `mean`, `std`, `var`, `median`, `sum`, `count`, `quantile` | Read `result[0]` (`FutureWarning` on pandas 2, `KeyError` on pandas 3) | Read `.iloc[0]` |
+| CHANGED | `describe()` on a small table | `IndexError` | Works; one-column `describe()` returns floats |
+| CHANGED | `cov()`, `corr()` install check | Read `_V_OBJECT` (permission error for a least-privilege user) | Calls the function with constant arguments |
+| CHANGED | Filters and `loc` with `%` or `'` in a value | `%` raised an error or changed; a list became a Python repr | Quoted as SQL literals; `%` doubled |
+| CHANGED | `ae.NZFunTApply` column list | Joined the column names unquoted (`",".join(columns)`) | Each name quoted through `result_builder.compress_columns_string()` |
+| CHANGED | INZA calls (`ModelManager`, `train_test_split`, `cov()`, `corr()`, model wrappers) with a comma or double quote in a value | The value could add or replace a procedure parameter | `ValueError` before any CALL (`utils.inza_value()`) |
+| CHANGED | `ae` package name | Not checked | Checked by `ae.shaper.check_package_name()` |
+| CHANGED | Install requirements | `pandas`, `numpy`, `six`, `pypyodbc`, `pyodbc`, `lazy`, `nzpy` | `pandas`, `numpy`, `six`, `lazy`, `smartwire-python`; extras `odbc` (pyodbc) and `jdbc` (JayDeBeApi, JPype) |
+| CHANGED | ODBC connect probe | `select count(*) from _V_OBJECT` | `select count(*) from _v_dual` |
+| NEW | `jdbc:smartwire:` URL prefix | Raised `IdaDataBaseError` (only `jdbc:db2:` and `jdbc:netezza:`) | Accepted; `autocommit=False` raises `IdaDataBaseError` |
+| NEW | Dict `dsn` keys `ssl_verify`, `ssl_root_cert` | None | Merged into the `ssl` dict of the driver |
+| NEW | `utils.quote_identifier()`, `quote_names()`, `quote_string()`, `sql_literal()`, `inza_value()`, `inza_list_item()` | None | Quoting and value checks that every SQL builder uses |
+| NEW | `ae.result_builder.table_sql()`, `ae.shaper.check_package_name()` | None | Quoted table name; package name check |
+| NEW | `smartwire_pyida.__version__` | None | `"1.2+smart.19"` |
+| REMOVED | Dependency on `pypyodbc` | Required | Not required |
+| REMOVED | Effect of the `AUTOCOMMIT` environment variable | Decided the commit of every connection | None |
+| REMOVED | Sample data `ae/datasets/` (15 MB of CSV) and upstream test suites in the wheel | Shipped | Not in this fork |
+
 ## Changes from upstream
 
 | Change | Reason |
@@ -159,6 +199,667 @@ this part of the package. The INZA model wrappers do not need them.
 > Source: the Analytic Executable test of 2026-10-08 on NPS 7.2.1.11
 > (FeatureFactory runbook `docs/runbooks/analytic-executables-python-setup.md`,
 > section 8.3).
+
+## API reference
+
+Everything below is read from `driver-src/smartwire_pyida` on `main`. The import name is `smartwire_pyida`. The package exports `IdaDataBase`, `IdaDataFrame`, `IdaSeries`, `IdaGeoDataFrame`, `IdaGeoSeries`, `concat` and `merge`, plus the sub-packages `analytics`, `ae` and `feature_selection`. Signatures and one-line purposes are taken from the source and its docstrings. The class and function names are IBM nzpyida's: the docstrings of upstream (which still name `ibmdbpy` or Db2 in places) apply. See "Changes from IBM nzpyida" for what this fork changes.
+
+### Connect: `IdaDataBase`
+
+`IdaDataBase(dsn, uid='', pwd='', autocommit=True, verbose=False)` opens a connection. `dsn` selects the connection type:
+
+| `dsn` | Type | Notes |
+|---|---|---|
+| a `dict` | `smartwire` (default path) | Keys are the parameters of `smartwire.connect()` (see the API reference of [`smartwire-python`](../smartwire-python/README.md#api-reference)), plus `ssl_verify` and `ssl_root_cert`. `host` and `database` default to `''`, `securityLevel` to `0`, and `port` to `5480` when it is missing or 0 or less. `user` and `password` may be given in the dict or as `uid` and `pwd` (not both). A key that `smartwire.connect()` does not accept raises `IdaDataBaseError`. See "TLS and file confinement with the connection dict". |
+| `'jdbc:smartwire:...'` | JDBC | Uses the smartwire JDBC jar. `autocommit=False` raises `IdaDataBaseError`. |
+| `'jdbc:netezza:...'` | JDBC | IBM `nzjdbc3.jar`. `autocommit=False` adds `;autocommit=false` to the URL. |
+| `'jdbc:db2:...'` | JDBC | Db2. Any other `jdbc:` prefix raises `IdaDataBaseError`. |
+| any other `str` | ODBC | A DSN name. Needs `pyodbc` (the extra `odbc`). |
+
+`dsn`, `uid` and `pwd` must be `str` for a non-dict `dsn`; otherwise `TypeError`. `autocommit` is kept for the life of the instance and for `reconnect()`. `verbose=True` prints each SQL request. A failed connection raises `IdaDataBaseError`.
+
+```python
+from smartwire_pyida import IdaDataBase, IdaDataFrame
+
+idadb = IdaDataBase({"host": "nps.example.com", "database": "SALES",
+                     "user": "u", "password": "p", "securityLevel": 2})
+idadf = IdaDataFrame(idadb, "SALES_FACT")
+print(idadf.head())
+idadb.close()
+```
+
+| Member | Purpose |
+|---|---|
+| **class `IdaDataBase(dsn, uid='', pwd='', autocommit=True, verbose=False)`** | An IdaDataBase instance represents a reference to a remote Netezza Warehouse database. Raises `ImportError`, `IdaDataBaseError`. |
+| `.current_schema` (property) | Get the current user schema name as a string. |
+| `.show_tables(show_all=False)` | Show tables and views that are available in self. |
+| `.show_models()` | Show models that are available in the database. |
+| `.exists_table_or_view(objectname)` | Check if a table or view exists in self. Raises `TypeError`. |
+| `.exists_table(tablename)` | Check if a table exists in self. Raises `TypeError`. |
+| `.exists_view(viewname)` | Check if a view exists in self. Raises `TypeError`. |
+| `.exists_model(modelname)` | Check if a model exists in self. Raises `TypeError`. |
+| `.is_table_or_view(objectname)` | Check if an object is a table or a view in self. Raises `ValueError`. |
+| `.is_table(tablename)` | Check if an object is a table in self. Raises `ValueError`. |
+| `.is_view(viewname)` | Check if an object is a view in self. Raises `ValueError`. |
+| `.is_model(modelname)` | Check if an object is a model in self. Raises `ValueError`. |
+| `.ida_query(query, silent=False, first_row_only=False, autocommit=False)` | Prepare, execute and format the result of a query in a dataframe or in a Tuple. |
+| `.ida_scalar_query(query, silent=False, autocommit=False)` | Prepare and execute a query and return only the first element as a string. |
+| `.as_idadataframe(dataframe, tablename=None, clear_existing=False, primary_key=None, indexer=None)` | Upload a dataframe and return its corresponding IdaDataFrame. Raises `TypeError`, `NameError`, `PrimaryKeyError`. |
+| `.drop_table(tablename)` | Drop a table in the database. Raises `ValueError`, `TypeError`. |
+| `.drop_view(viewname)` | Drop a view in the database. Raises `ValueError`, `TypeError`. |
+| `.drop_model(modelname)` | Drop a model in the database. Raises `ValueError`, `TypeError`. |
+| `.rename(idadf, newname)` | Rename a table referenced by an IdaDataFrame in Db2 Warehouse. Raises `ValueError`, `TypeError`, `NameError`. |
+| `.add_column(idadf, column=None, colname=None, ncat=10)` | Add physically a column to the dataset. |
+| `.add_column_id(idadf, column_id='ID', destructive=False)` | Add an ID column to an IdaDataFrame. Raises `TypeError`, `ValueError`. |
+| `.delete_column(idadf, column_name, destructive=False)` | Delete a column in an idaDataFrame. Raises `TypeError`, `ValueError`. |
+| `.append(idadf, df, maxnrow=None)` | Append rows of a DataFrame to an IdaDataFrame. Raises `TypeError`, `ValueErrpr`. |
+| `.commit()` | Commit operations in the database. |
+| `.rollback()` | Rollback operations in the database. |
+| `.close()` | Close the IdaDataBase connection. |
+| `.reconnect()` | Try to reopen the connection. |
+| `.to_def_case(text)` | Converts the given object to the default case on this database. |
+
+`utils.set_autocommit()` has no effect on an `IdaDataBase`: pass `autocommit=` to the constructor.
+
+### Data frames and series
+
+`IdaDataFrame(idadb, tablename, indexer=None)` is a reference to a table or view: it holds no data until you ask for it. `IdaSeries` is one column. `IdaGeoDataFrame` and `IdaGeoSeries` add the ST_GEOMETRY methods.
+
+```python
+idadf = IdaDataFrame(idadb, "IRIS")
+idadf["sepal_length"].mean()
+idadf[idadf["species"] == "setosa"].head()
+```
+
+#### `IdaDataFrame` (`smartwire_pyida.frame`)
+
+| Signature | Purpose |
+|---|---|
+| **class `IdaDataFrame(idadb, tablename, indexer=None)`** | An IdaDataFrame object is a reference to a table in a remote Db2 Warehouse database. |
+| `.internal_state` (property) | InternalState instances manage the state of an IdaDataFrame instance and allow several non-destructive data manipulation methods, such as the selection, projection,... |
+| `.name` (property) | No description in the source. |
+| `.indexer` (property) | The indexer attribute refers to the name of a column that should be used to index the table. |
+| `.type` (property) | Type of self: 'Table', 'View'  or 'Unknown'. |
+| `.dtypes` (property) | Data type in database for each column in self. |
+| `.index` (property) | Index containing the row names in self. |
+| `.get_columns` (property) | No description in the source. |
+| `.columns` (property) | Index containing the column names in self. |
+| `.org_columns_names` (property) | No description in the source. |
+| `.axes` (property) | List containing IdaDataFrame.columns and IdaDataFrame.index attributes. |
+| `.shape` (property) | Tuple containing number of rows and number of columns. |
+| `.empty` (property) | Boolean that is True if the table is empty (no rows). |
+| `.exists()` | Convenience function delegated from IdaDataBase. |
+| `.is_view()` | Convenience function delegated from IdaDataBase. |
+| `.is_table()` | Convenience function delegated from IdaDataBase. |
+| `.get_primary_key()` | Get the name of the primary key of self, if there is one. |
+| `.ida_query(query, silent=False, first_row_only=False, autocommit=False)` | Convenience function delegated from IdaDataBase. |
+| `.ida_scalar_query(query, silent=False, autocommit=False)` | Convenience function delegated from IdaDataBase. |
+| `.print()` | No description in the source. |
+| `.head(nrow=5, sort=True)` | Print the n first rows of the instance, n is set to 5 by default. |
+| `.tail(nrow=5, sort=True)` | Print the n last rows of the instance, n is set to 5 by default. |
+| `.pivot_table(values=None, columns=None, max_entries=1000, sort=None, factor_threshold=20, interactive=False, aggfunc='count')` | Compute an aggregation function over all rows of each column that is specified as a value on the dataset. |
+| `.groupby(by)` | Creates the groupby object |
+| `.join(other, on: str=None, how: str='left', lsuffix: str='_x', rsuffix: str='_y')` | Implement pandas-like interface to join tables |
+| `.merge(right, how: str='inner', on=None, left_on=None, right_on=None, left_index: bool=False, right_index: bool=False, suffixes: List[str]=['_x', '_y'], indicator: bool=False)` | Implement pandas-like interface to merge IdaDataFrames |
+| `.sort(columns=None, axis=0, ascending=True, inplace=False)` | Sort the IdaDataFrame row wise or column wise. Raises `ValueError`. |
+| `.levels(columns=None)` | Return the numbers of distinct values |
+| `.count_groupby(columns=None, count_only=False, having=None)` | Count the occurence of the values of a column or group of columns |
+| `.mean_freq_of_instance(columns=None)` | Return the average occurence of the values of a column or group of columns |
+| `.unique(column)` | Return the unique values of a column |
+| `.info(buf=None)` | Some information about current IdaDataFrame. |
+| `.describe(percentiles=[0.25, 0.5, 0.75])` | A basic statistical summary about current IdaDataFrame. |
+| `.summary()` | A basic statistical summary about current IdaDataFrame. |
+| `.cov()` | Compute the covariance matrix, composed of covariance coefficients between all pairs of columns in self. |
+| `.corr(method='pearson', features=None, ignore_indexer=True)` | Compute the correlation matrix, composed of correlation coefficients between all pairs of columns in self. |
+| `.train_test_split(train_table, test_table, id, fraction, seed)` | Split the table into train and test sets |
+| `.corrwith(other)` | Compute the correlation matrix, composed of correlation coefficients between the columns of self and the columns of another IdaDataFrame. |
+| `.mode()` | Compute the most common value for each non numeric column self. |
+| `.quantile(q=0.5)` | Compute row wise quantiles for each numeric column. |
+| `.mad()` | Compute the mean absolute distance for all numeric columns of self. |
+| `.min()` | Compute the minimum value for all numerics column of self. |
+| `.max()` | Compute the maximum value over for all numeric columns of self. |
+| `.count()` | Compute the count of non-missing values for all columns of self. |
+| `.count_distinct()` | Compute the count of distinct values for all numeric columns of self. |
+| `.std()` | Compute the standard deviation for all numeric columns of self. |
+| `.within_class_var(target, features=None, ignore_indexer=True)` | No description in the source. |
+| `.within_class_std(target, features=None, ignore_indexer=True)` | No description in the source. |
+| `.var()` | Compute the variance for all numeric columns of self. |
+| `.mean()` | Compute the mean for each numeric columns of self. |
+| `.mean_groupby(groupby, features=None)` | No description in the source. |
+| `.sum()` | Compute the sum of values for all numeric columns of self. |
+| `.median()` | Compute the median for all numeric columns of self. |
+| `.rank()` | Compute the rank over all entries for all columns of self. |
+| `.save_as(tablename, clear_existing=False)` | Save self as a table name in the remote database with the name tablename. |
+| `.as_dataframe()` | Download and return an in-memory representation of the dataset as a Pandas DataFrame. |
+| `.commit()` | Commit operations in the database. |
+| `.rollback()` | Rollback operations in the database. |
+| `.delete_na(columns, logic='any', inplace=False)` | Filter rows containing NULL values. |
+
+#### `IdaSeries` (`smartwire_pyida.series`)
+
+| Signature | Purpose |
+|---|---|
+| **class `IdaSeries(idadb, tablename, indexer, column)`** (base `smartwire_pyida.IdaDataFrame`) | IdaSeries can be considered as a different version of IdaDataFrame objects that have only one column and can be thus represented as pandas.Series to the user. |
+| `.columns` (property) | No description in the source. |
+| `.column` (property) | No description in the source. |
+| `.org_columns_names` (property) | No description in the source. |
+| `.min()` | No description in the source. |
+| `.max()` | No description in the source. |
+
+#### `IdaGeoDataFrame` (`smartwire_pyida.geo_frame`)
+
+| Signature | Purpose |
+|---|---|
+| **class `IdaGeoDataFrame(idadb, tablename, indexer=None, geometry=None)`** (base `IdaDataFrame`) | An IdaGeoDataFrame container inherits from IdaDataFrame. |
+| `.geometry` (property) | Returns an IdaGeoSeries with the column whose name is stored in _geometry_colname attribute. Raises `AttributeError`. |
+| `.from_IdaDataFrame(cls, idadf, geometry=None)` | Creates an IdaGeoDataFrame from an IdaDataFrame. Raises `TypeError`. |
+| `.set_geometry(column_name)` | Receives a column name to set as the "geometry" column of the IdaDataFrame. Raises `KeyError`, `TypeError`. |
+| `.equals(ida2)` | Valid types for the column in the calling IdaGeoDataFrame: ST_Geometry or one of its subtypes. |
+| `.distance(ida2, unit=None)` | Valid types for the column in the calling IdaGeoDataFrame: ST_Geometry or one of its subtypes. |
+| `.crosses(ida2)` | Valid types for the column in the calling IdaGeoDataFrame: ST_Geometry or one of its subtypes. |
+| `.intersects(ida2)` | Valid types for the column in the calling IdaGeoDataFrame: ST_Geometry or one of its subtypes. |
+| `.overlaps(ida2)` | Valid types for the column in the calling IdaGeoDataFrame: ST_Geometry or one of its subtypes. |
+| `.touches(ida2)` | Valid types for the column in the calling IdaGeoDataFrame: ST_Geometry or one of its subtypes. |
+| `.disjoint(ida2)` | Valid types for the column in the calling IdaGeoDataFrame: ST_Geometry or one of its subtypes. |
+| `.contains(ida2)` | Valid types for the column in the calling IdaGeoDataFrame: ST_Geometry or one of its subtypes. |
+| `.within(ida2)` | Valid types for the column in the calling IdaGeoDataFrame: ST_Geometry or one of its subtypes. |
+| `.mbr_intersects(ida2)` | This method takes a second IdaGeoDataFrame an an input and checks if the Minimum Bounding rectangles of the geometries from both IdaGeoDataFrames intersect and stores... |
+| `.difference(ida2)` | This method takes a second IdaGeoDataFrame an an input and returns the difference of the geometries from both IdaGeoDataFrames as a new geometry stored in the RESULT... |
+| `.intersection(ida2)` | This method takes a second IdaGeoDataFrame an an input and returns the intersection of the geometries from both IdaGeoDataFrames as a new geometry stored in the... |
+| `.union(ida2)` | This method takes a second IdaGeoDataFrame an an input and returns the union of the geometries from both IdaGeoDataFrames as a new geometry stored in the RESULT... |
+
+#### `IdaGeoSeries` (`smartwire_pyida.geo_series`)
+
+| Signature | Purpose |
+|---|---|
+| **class `IdaGeoSeries(idadb, tablename, indexer, column)`** (base `smartwire_pyida.IdaSeries`) | An IdaSeries whose column must have geometry type. |
+| `.from_IdaSeries(cls, idaseries)` | Creates an IdaGeoSeries from an IdaSeries, ensuring that the column of the given IdaSeries has geometry type. |
+| `.min()` | No description in the source. |
+| `.max()` | No description in the source. |
+| `.buffer(distance, unit=None)` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.centroid()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.convex_hull()` | The convex hull of a shape, also called convex envelope or convex closure, is the smallest convex set that contains it. |
+| `.boundary()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.envelope()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry. |
+| `.exterior_ring()` | Valid types for the column in the calling IdaGeoSeries: ST_Polygon. |
+| `.mbr()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.end_point()` | Valid types for the column in the calling IdaGeoSeries: ST_LINESTRING. |
+| `.start_point()` | Valid types for the column in the calling IdaGeoSeries: ST_LINESTRING. |
+| `.srid()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.geometry_type()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry. |
+| `.area(unit=None)` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.dimension()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry. |
+| `.length(unit=None)` | Valid types for the column in the calling IdaGeoSeries: ST_LINESTRING, ST_MULTILINESTRING. |
+| `.perimeter(unit=None)` | Valid types for the column in the calling IdaGeoSeries: ST_POLYGON, ST_MULTIPOLYGON. |
+| `.num_geometries()` | Valid types for the column in the calling IdaGeoSeries: ST_MULTIPOINT, ST_MULTIPOLYGON, ST_MULTILINESTRING. |
+| `.num_interior_ring()` | Valid types for the column in the calling IdaGeoSeries: ST_POLYGON. |
+| `.num_points()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.coord_dim()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.is_3d()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.is_measured()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.max_m()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.max_x()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.max_y()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.max_z()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.min_m()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.min_x()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.min_y()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.min_z()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.m()` | Valid types for the column in the calling IdaGeoSeries: ST_POINT. |
+| `.x()` | Valid types for the column in the calling IdaGeoSeries: ST_POINT. |
+| `.y()` | Valid types for the column in the calling IdaGeoSeries: ST_POINT. |
+| `.z()` | Valid types for the column in the calling IdaGeoSeries: ST_POINT. |
+| `.is_closed()` | Valid types for the column in the calling IdaGeoSeries: ST_LINESTRING, ST_MULTILINESTRING. |
+| `.is_empty()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+| `.is_simple()` | Valid types for the column in the calling IdaGeoSeries: ST_Geometry or one of its subtypes. |
+
+#### Joins (`smartwire_pyida.join_tables`)
+
+| Signature | Purpose |
+|---|---|
+| `concat(objs: List[IdaDataFrame], axis: int=0, join: str='outer', keys: List[str]=None)` | Implement pandas-like interface to concateate IdaDataFrames |
+| `merge(left: IdaDataFrame, right: IdaDataFrame, how: str='inner', on=None, left_on=None, right_on=None, left_index: bool=False, right_index: bool=False, suffixes: List[str]=['_x', '_y'], indicator: bool=False)` | Implement pandas-like interface to merge IdaDataFrames |
+
+#### Group by (`smartwire_pyida.groupby`)
+
+| Signature | Purpose |
+|---|---|
+| **class `IdaDataFrameGroupBy(in_df, columns_to_aggregate, by_column)`** | Class representing groupby object, that is object created from IdaDataFrame. |
+| `.count()` | Aggregates all columns with COUNT method. |
+| `.sum()` | Aggregates all columns with SUM method. |
+| `.min()` | Aggregates all columns with MIN method. |
+| `.max()` | Aggregates all columns with MAX method. |
+| `.mean()` | Aggregates all columns with AVG method. |
+
+#### Statistics (`smartwire_pyida.statistics`)
+
+These functions sit behind the matching `IdaDataFrame` and `IdaSeries` methods.
+
+| Signature | Purpose |
+|---|---|
+| `pivot_table(idadf, values=None, columns=None, max_entries=1000, sort=None, factor_threshold=None, interactive=False, aggfunc='count')` | See IdaDataFrame.pivot_table |
+| `summary(idadf)` | No description in the source. |
+| `describe(idadf, percentiles=[0.25, 0.5, 0.75])` | See IdaDataFrame.describe |
+| `quantile(idadf, q=0.5)` | See IdaDataFrame.quantile |
+| `cov(idadf, other=None)` | No description in the source. |
+| `cov_old(idadf, other=None)` | See IdaDataFrame.cov |
+| `corr(idadf)` | No description in the source. |
+| `train_test_split(idadf, train_table, test_table, id, fraction, seed)` | No description in the source. |
+| `corr_old(idadf, features=None, ignore_indexer=True)` | See IdaDataFrame.corr |
+| `mad(idadf)` | See IdaDataFrame.mad |
+| `ida_min(idadf)` | See idadataFrame.min |
+| `ida_max(idadf)` | See idadataFrame.max |
+| `count(idadf)` | See IdaDataFrame.count |
+| `count_distinct(idadf)` | See IdaDataFrame.count_distinct |
+| `std(idadf)` | See IdaDataFrame.std |
+| `var(idadf)` | See IdaDataFrame.var |
+| `mean(idadf)` | See IdaDataFrame.mean |
+| `ida_sum(idadf)` | See IdaDataFrame.sum |
+| `median(idadf)` | See IdaDataFrame.median |
+
+#### Aggregation, filtering, indexing, SQL and internal state
+
+| Signature | Purpose |
+|---|---|
+| `aggregate_idadf(idadf, method, other, swap=False)` | Modify internal state variables to represent the aggregation of columns of an IdaDataFrame or IdaSeries in ibmdbpy. Raises `ValueError`, `TypeError`. |
+
+| Signature | Purpose |
+|---|---|
+| **class `FilterQuery(columns, tablename, method, value)`** | FilterQueries are used to represent the filtering of an IdaDataFrame in ibmdbpy. Raises `IdaDataBaseError`. |
+| `.query` (property) | Return an SQL query like "SELECT * FROM %s WHERE <WHERESTR>", where <WHERESTR> is the value of the attribute "wherestr". |
+
+| Signature | Purpose |
+|---|---|
+| **class `Loc(idadf)`** | The Loc class is used to select and project IdaDataFrames. |
+
+| Signature | Purpose |
+|---|---|
+| `ida_query(idadb, query, silent=False, first_row_only=False, autocommit=False)` | See IdaDataBase.ida_query |
+| `ida_scalar_query(idadb, query, silent=False, autocommit=False)` | See IdaDataBase.ida_scalar_query |
+
+| Signature | Purpose |
+|---|---|
+| `idadf_state(function=None, force=False)` | View management for IdaDataFrame. |
+| **class `InternalState(idadf)`** | Records and maintains an internal state of an IdaDataFrame. |
+| `.columndict` (property) | Returns an ordered dictionnary that contains available columns as keys and their "real" expression as values, exactly in the way they should appear in modified SQL... |
+| `.views` (property) | Returns the set of all views, including the cumulating view. |
+| `.current_state` (property) | If some temporary view have been created, i.e. |
+| `.update(filter_query=None)` | Update _views and/or _cumulative with an SQL select expression that corresponds to the lastest modification of the internal state. |
+| `.get_state()` | Returns the sql query corresponding to the current state of the IdaDataFrame. |
+| `.get_columns()` | Returns a string containing selected columns in the current state. |
+| `.get_order()` | Returns the "Order by" clause of a corresponding SQL query, according to the value of the attribute order. |
+| `.is_default()` | Checks if the InternalState object corresponds to the default values. |
+| `.set_order(order, ascending)` | Changes order in the internal state of the IdaDataframe. |
+| `.reset_order()` | Resets the state to original order. |
+| `.stop_cumulating_columns()` | Management of views to ensure that some specific operations such as Filter, order, selection are registred in the list of views so that the real order of operation is... |
+
+### Exceptions (`smartwire_pyida.exceptions`)
+
+| Signature | Purpose |
+|---|---|
+| **class `Error(message)`** (base `Exception`) | This is the base class of all other exceptions thrown by ibmdbpy. |
+| **class `IdaDataBaseError()`** (base `Error`) | This exception is raised when an error occurs while you manipulate the IdaDataBase interface. |
+| **class `IdaDataFrameError()`** (base `Error`) | This exception is raised when an error occurs while you manipulate the IdaDataFrame interface. |
+| **class `PrimaryKeyError()`** (base `Error`) | This exception is raised when an error occurs because of a missing or eroneous primary key column. |
+| **class `IdaKMeansError()`** (base `Error`) | This exception is raised when an error related to the ibmdbpy KMeans clustering occurs. |
+| **class `IdaAssociationRulesError()`** (base `Error`) | This exception is raised when an error related to ibmdbpy Association Rules occurs. |
+| **class `IdaNaiveBayesError()`** (base `Error`) | This exception is raised when an error related to ibmdbpy Naive Bayes occurs. |
+| **class `IdaGeoDataFrameError()`** (base `Error`) | This exception is raised when an error occurs while you manipulate the IdaDataFrame |
+
+`IdaDataBase` raises `IdaDataBaseError` for connection, DDL and SQL failures. `ida_query()` raises `ValueError` for empty, blank or comment-only SQL and `TypeError` for a query that is not a `str`.
+
+### Utilities (`smartwire_pyida.utils`)
+
+| Signature | Purpose |
+|---|---|
+| `quote_identifier(name)` | Return name as a delimited SQL identifier: in double quotes, with each double quote inside it doubled. Raises `ValueError`. |
+| `quote_names(names)` | Return the names, each one a delimited identifier, separated by ", ". |
+| `inza_value(key, value, quoted=False)` | GH #60, #70: the one check for a value that goes into an INZA parameter string ("key=value,key=value"). |
+| `inza_list_item(key, value, separator=';')` | GH #60, #70: check one entry of an INZA list parameter (A;B). |
+| `quote_string(text)` | Return text as an SQL string literal: in single quotes, with each single quote inside it doubled. Raises `ValueError`. |
+| `sql_literal(value, smallint=False)` | Return the SQL literal for one value. Raises `ValueError`. |
+| `set_verbose(is_verbose)` | Set the environment variable “VERBOSE” to ‘TRUE’ or ‘FALSE’. |
+| `set_autocommit(is_autocommit)` | Set the environment variable “AUTOCOMMIT” to ‘True’ or ‘False’. |
+| `timed(function)` | Measure the elapsed time of custom functions of the package. |
+| `query_yes_no(question, default=None)` | Ask a yes/no question via raw_input() and return its answer. |
+| `chunklist(l, n)` | Yield successive n-sized chunks from l. |
+| `silent(function)` | Decorate that silent the function it decorates, i.e SQL queries will not be printed. |
+| `to_nK(dataframe, nKrow)` | Create a version of the dataframe that has n Krows. |
+| `extend_dataset(df, n)` | Extend a dataframe horizontaly by duplicating its columns n times |
+| `check_tablename(tablename, default_upper=True)` | This function converts the string to the given case. |
+| `check_viewname(viewname, default_upper=True)` | Convenience function for checking view names, which have the same prerequisites as table names. |
+| `check_modelname(modelname, default_upper=True)` | Convenience function for checking model names, which have the same prerequisites as table names. |
+
+### In-database analytics (`smartwire_pyida.analytics`)
+
+The classes wrap the INZA analytic procedures. Each model class takes `(idadb, model_name)`, trains with `fit()`, and scores with `predict()` and `score()`. INZA must be installed on the appliance.
+
+```python
+from smartwire_pyida.analytics import KMeans
+km = KMeans(idadb, "KM_IRIS")
+km.fit(idadf, id_column="ID", k=3)
+```
+
+#### Models and helpers (`analytics.model_manager`)
+
+| Signature | Purpose |
+|---|---|
+| **class `ModelManager(idadb: IdaDataBase)`** | Manages in-database models. |
+| `.list_models()` | Retrieve existing models (in the current database) and returns result as a data frame. |
+| `.model_exists(name: str)` | Checks if a model with the given name exists. |
+| `.drop_model(name: str)` | Drops the model with the given name. |
+| `.copy_model(name: str, copy_name: str)` | Duplicates the given analytics model to a new model with the given new name. |
+| `.alter_model(model: str, name: str=None, owner: str=None, description: str=None, copyright: str=None, app_name: str=None, app_version: str=None, category: str=None)` | Alters the properties of the given model |
+| `.grant_model(model: str, privilege: str, user: List[str]=None, group: List[str]=None, grant_option: bool=False)` | Grants one or more privileges on an analytics model to users and/or groups |
+| `.revoke_model(model: str, privilege: List[str], user: List[str]=None, group: List[str]=None)` | Revokes one or more privileges on an analytics model from users and/or groups |
+| `.list_privileges(user: str=None, grant: bool=False)` | Lists the effective privileges of a selected or all users on all models for which you have the LIST privilege |
+
+#### Auto delete context (`analytics.auto_delete_context`)
+
+| Signature | Purpose |
+|---|---|
+| **class `AutoDeleteContext(idadb: IdaDataBase)`** | Context manager to lazy removal of temporary tables associated to data frames. |
+| `.current()` | Returns an instance of AutoDeleteContext assigned to the current thread or None if nothing is assigned. |
+| `.add_table_to_delete(table_name: str)` | Register a table to be deleted when this context exits. |
+
+#### Analytics utilities (`analytics.utils`)
+
+| Signature | Purpose |
+|---|---|
+| `map_to_props(data: Dict[str, Any])` | Maps the given dictionary of attributes into coma separated list of key/value pairs. |
+| `materialize_df(df: IdaDataFrame)` | Creates a view associated to the given data frame in the database. |
+| `make_temp_table_name(prefix: str='DATA_FRAME_')` | Generate temp table name. |
+| `get_auto_delete_context(out_table_attr_name: str)` | Returns an auto delete context manager assigned to the current thread. Raises `RuntimeError`. |
+| `call_proc_df_in_out(proc: str, in_df: IdaDataFrame, params: dict, out_table: str=None, copy_indexer=False)` | Generic function for data processing. |
+| `out_str_to_df(out_str: str)` | No description in the source. |
+| `q(txt)` | Quotes the given object. |
+
+#### Predictive modelling base (`analytics.predictive.predictive_modeling`)
+
+| Signature | Purpose |
+|---|---|
+| **class `PredictiveModeling(idadb: IdaDataBase, model_name: str)`** | Generic class for predictive modeling algorithms. |
+| `.describe()` | Returns model description. |
+
+#### Classification (`analytics.predictive.classification`)
+
+| Signature | Purpose |
+|---|---|
+| **class `Classification(idadb: IdaDataBase, model_name: str)`** (base `PredictiveModeling`) | Base class for classification algorithms. |
+| `.predict(in_df: IdaDataFrame, out_table: str=None, id_column: str=None)` | Makes predictions based on this model. |
+| `.score(in_df: IdaDataFrame, target_column: str, id_column: str=None)` | Scores the model. |
+| `.conf_matrix(in_df: IdaDataFrame, target_column: str, id_column: str=None, out_matrix_table: str=None)` | Makes a predition for a test data set given by the user and returns a confusion matrix, together with other stats (ACC and WACC). |
+| `.cross_validation(in_df: IdaDataFrame, target_column: str, id_column: str=None, out_table: str=None, folds: int=10, rand_seed: float=None)` | Performs a cross validation on <in_df> data for given model. |
+
+#### Decision trees (`analytics.predictive.decision_trees`)
+
+| Signature | Purpose |
+|---|---|
+| **class `DecisionTreeClassifier(idadb: IdaDataBase, model_name: str)`** (base `Classification`) | Decision tree based classifier. |
+| `.fit(in_df: IdaDataFrame, target_column: str, id_column: str=None, in_columns: List[str]=None, col_def_type: str=None, col_def_role: str=None, col_properties_table: str=None, weights: str=None, eval_measure: str=None, min_improve: float=0.02, min_split: int=50, max_depth: int=10, val_table: str=None, val_weights: str=None, qmeasure: str=None, statistics: str=None)` | Grows the decision tree and stores its model in the database. |
+| `.predict(in_df: IdaDataFrame, out_table: str=None, id_column: str=None, prob: bool=False, out_table_prob: str=None)` | Makes predictions based on this model. |
+
+#### Regression trees (`analytics.predictive.regression_trees`)
+
+| Signature | Purpose |
+|---|---|
+| **class `DecisionTreeRegressor(idadb: IdaDataBase, model_name: str)`** (base `Regression`) | Decision tree based regressor |
+| `.fit(in_df: IdaDataFrame, target_column: str, id_column: str=None, in_columns: List[str]=None, col_def_type: str=None, col_def_role: str=None, col_properties_table: str=None, eval_measure: str=None, min_improve: float=0.1, min_split: int=50, max_depth: int=10, val_table: str=None, qmeasure: str=None, statistics: str=None)` | This function creates a regression tree model based on provided data and store it in a database. |
+| `.predict(in_df: IdaDataFrame, out_table: str=None, id_column: str=None, variance: bool=False)` | Makes predictions based on this model. |
+
+#### Regression (`analytics.predictive.regression`)
+
+| Signature | Purpose |
+|---|---|
+| **class `Regression(idadb: IdaDataBase, model_name: str)`** (base `PredictiveModeling`) | Base class for regression algorithms. |
+| `.predict(in_df: IdaDataFrame, out_table: str=None, id_column: str=None)` | Makes predictions based on this model. |
+| `.score(in_df: IdaDataFrame, target_column: str, id_column: str=None)` | Scores the model. |
+| `.score_all(in_df: IdaDataFrame, target_column: str, id_column: str=None)` | Scores the model using MSE, MAE, RSE and RAE. |
+
+#### Linear regression (`analytics.predictive.linear_regression`)
+
+| Signature | Purpose |
+|---|---|
+| **class `LinearRegression(idadb: IdaDataBase, model_name: str)`** (base `Regression`) | Linear regression predictive model. |
+| `.fit(in_df: IdaDataFrame, target_column: str, id_column: str=None, in_columns: List[str]=None, nominal_colums: str=None, col_def_type: str=None, col_def_role: str=None, col_properties_table: str=None, use_svd_solver: bool=False, intercept: bool=True, calculate_diagnostics: bool=False)` | Creates a linear regression model based on provided data and store it in a database. |
+
+#### Generalised linear models (`analytics.predictive.glm`)
+
+| Signature | Purpose |
+|---|---|
+| **class `GLM(idadb: IdaDataBase, model_name: str)`** (base `Regression`) | General Linear Regression model |
+| `.fit(in_df: IdaDataFrame, target_column: str, id_column: str=None, in_columns: List[str]=None, intercept: bool=True, interaction: str='', family_param: float=-1, link: str='logit', link_param: float=1, max_iter: int=20, epsilon: float=0.001, tolerance: float=1e-07, method: str='irls', trials: str='', debug: bool=False, col_def_type: str=None, col_def_role: str=None, col_properties_table: str=None)` | in_df : IdaDataFrame the input data frame |
+| `.predict(in_df: IdaDataFrame, out_table: str=None, id_column: str=None, debug: bool=False)` | in_df : IdaDataFrame the input data frame |
+| **class `BernoulliRegressor(idadb: IdaDataBase, model_name: str)`** (base `GLM`) | No description in the source. |
+| **class `BinomialRegressor(idadb: IdaDataBase, model_name: str)`** (base `GLM`) | No description in the source. |
+| **class `PoissonRegressor(idadb: IdaDataBase, model_name: str)`** (base `GLM`) | No description in the source. |
+| **class `NegativeBinomialRegressor(idadb: IdaDataBase, model_name: str)`** (base `GLM`) | No description in the source. |
+| **class `GaussianRegressor(idadb: IdaDataBase, model_name: str)`** (base `GLM`) | No description in the source. |
+| **class `WaldRegressor(idadb: IdaDataBase, model_name: str)`** (base `GLM`) | No description in the source. |
+| **class `GammaRegressor(idadb: IdaDataBase, model_name: str)`** (base `GLM`) | No description in the source. |
+
+#### Naive Bayes (`analytics.predictive.naive_bayes`)
+
+| Signature | Purpose |
+|---|---|
+| **class `NaiveBayesClassifier(idadb: IdaDataBase, model_name: str)`** (base `Classification`) | Naive Bayes classifier |
+| `.fit(in_df: IdaDataFrame, target_column: str, id_column: str=None, in_columns: List[str]=None, col_def_type: str=None, col_def_role: str=None, col_properties_table: str=None, disc: str=None, bins: int=10)` | Builds a Naive Bayes model. |
+| `.predict(in_df: IdaDataFrame, out_table: str=None, id_column: str=None, out_table_prob: str=None, mestimation: str=None)` | Makes predictions based on this model. |
+
+#### Bayesian networks (`analytics.predictive.bayesian_networks`)
+
+| Signature | Purpose |
+|---|---|
+| **class `TreeBayesNetwork(idadb: IdaDataBase, model_name: str)`** (base `Regression`) | No description in the source. |
+| `.fit(in_df: IdaDataFrame, in_columns: List[str]=None, base_index: int=777, sample_size: int=None, talk: str=None, size_warning: str=None, edge_lab_sort: str=None, col_def_type: str=None, col_def_role: str=None, col_properties_table: str=None)` | Builds a tree-like Bayesian Network for continuous variables. |
+| `.predict(in_df: IdaDataFrame, target_column: str=None, id_column: str=None, prediction_type: str='best', out_table: str=None)` | Makes predictions based on this model. |
+| `.score(in_df: IdaDataFrame, target_column: str=None, id_column: str=None, prediction_type: str='best')` | Scores the model. |
+| **class `BinaryTreeBayesNetwork(idadb: IdaDataBase, model_name: str)`** (base `TreeBayesNetwork`) | No description in the source. |
+| **class `TreeAgumentedNetwork(idadb: IdaDataBase, model_name: str)`** (base `TreeBayesNetwork`) | No description in the source. |
+| `.fit(in_df: IdaDataFrame, in_model: str, class_column: str, edge_lab_sort: str=None)` | Parameters ---------- in_df : IdaDataFrame the input data frame |
+| **class `MultiTreeBayesNetwork(idadb: IdaDataBase, model_name: str)`** (base `TreeBayesNetwork`) | No description in the source. |
+| `.fit(in_df: IdaDataFrame, class_column: str, in_columns: List[str]=None, base_index: int=None, sample_size: int=None, talk: str=None, edge_lab_sort: str=None, col_def_type: str=None, col_def_role: str=None, col_properties_table: str=None)` | Parameters ---------- in_df : IdaDataFrame the input data frame |
+| **class `TreeBayesNetworkBase(idadb: IdaDataBase, model_name: str)`** (base `PredictiveModeling`) | No description in the source. |
+| **class `TreeBayesNetwork1G(idadb: IdaDataBase, model_name: str)`** (base `TreeBayesNetworkBase`) | No description in the source. |
+| `.grow(in_df: IdaDataFrame, in_columns: List[str]=None, base_index: int=777, sample_size: int=330000, talk: str=None, no_check: str=None, edge_lab_sort: str=None, col_def_type: str=None, col_def_role: str=None, col_properties_table: str=None)` | Parameters ---------- in_df : IdaDataFrame the input data frame |
+| **class `TreeBayesNetwork2G(idadb, model_name)`** (base `TreeBayesNetworkBase`) | No description in the source. |
+| `.grow(in_df: IdaDataFrame, in_columns: List[str]=None, base_index: int=777, talk: str=None, no_check: str=None, edge_lab_sort: str=None, col_def_type: str=None, col_def_role: str=None, col_properties_table: str=None)` | Builds a tree-like Bayesian Network for continuous variables. |
+| **class `TreeBayesNetwork1G2P(idadb, model_name)`** (base `TreeBayesNetworkBase`) | No description in the source. |
+| `.grow(in_df: IdaDataFrame, in_columns: List[str]=None, base_index: int=777, talk: str=None, no_check: str=None, edge_lab_sort: str=None, col_def_type: str=None, col_def_role: str=None, col_properties_table: str=None)` | This stored procedure builds a tree-like Bayesian Network for continuous variables. |
+
+#### K-means (`analytics.predictive.kmeans`)
+
+| Signature | Purpose |
+|---|---|
+| **class `KMeans(idadb: IdaDataBase, model_name: str)`** (base `PredictiveModeling`) | KMeans clustering. |
+| `.fit(in_df: IdaDataFrame, id_column: str=None, in_columns: List[str]=None, col_def_type: str=None, col_def_role: str=None, col_properties_table: str=None, out_table: str=None, distance: str='norm_euclidean', k: int=3, max_iter: int=5, rand_seed: int=12345, id_based: bool=False, statistics: str=None, transform: str='L')` | Creates and trains a model for clustering based on provided data and store it in a database. |
+| `.predict(in_df: IdaDataFrame, out_table: str=None, id_column: str=None)` | Makes predictions based on this model. |
+| `.score(in_df: IdaDataFrame, target_column: str, id_column: str=None)` | Scores the model. |
+
+#### Bisecting k-means (`analytics.predictive.bisecting_kmeans`)
+
+| Signature | Purpose |
+|---|---|
+| **class `BisectingKMeans(idadb: IdaDataBase, model_name: str)`** (base `PredictiveModeling`) | Divisive Clustering |
+| `.fit(in_df: IdaDataFrame, id_column: str=None, target_column: str=None, in_columns: List[str]=None, col_def_type: str=None, col_def_role: str=None, col_properties_table: str=None, out_table: str=None, distance: str='euclidean', max_iter: int=5, min_split: int=5, max_depth: int=3, rand_seed: int=12345)` | Builds a Hierarchical Clustering model using a divisive method (top-down). |
+| `.predict(in_df: IdaDataFrame, out_table: str=None, id_column: str=None, level: int=-1)` | Makes predictions based on this model. |
+| `.score(in_df: IdaDataFrame, target_column: str, id_column: str=None, level: int=-1)` | Scores the model. |
+
+#### Two-step clustering (`analytics.predictive.two_step_clustering`)
+
+| Signature | Purpose |
+|---|---|
+| **class `TwoStepClustering(idadb: IdaDataBase, model_name: str)`** (base `PredictiveModeling`) | Divisive Clustering |
+| `.fit(in_df: IdaDataFrame, id_column: str=None, target_column: str=None, in_columns: List[str]=None, col_def_type: str=None, col_def_role: str=None, col_properties_table: str=None, out_table: str=None, k: int=0, max_k: int=20, bins: int=10, statistics: str=None, rand_seed: int=12345, distance: str='loglikelihood', distance_threshold: float=None, distance_threshold_factor: float=2.0, epsilon: float=0.0, node_capacity: int=6, leaf_capacity: int=8, max_leaves: int=1000, outlier_fraction: float=0.0)` | Builds a TwoStep Clustering model that first distributes the input data into a hierarchical tree structure according to the distance between the data records, then... |
+| `.predict(in_df: IdaDataFrame, out_table: str=None, id_column: str=None)` | Makes predictions based on this model. |
+| `.score(in_df: IdaDataFrame, target_column: str, id_column: str=None)` | Scores the model. |
+
+#### K nearest neighbours (`analytics.predictive.knn`)
+
+| Signature | Purpose |
+|---|---|
+| **class `KNeighborsClassifier(idadb: IdaDataBase, model_name: str)`** (base `Classification`) | K-neighbors based classifier. |
+| `.fit(in_df: IdaDataFrame, target_column: str, id_column: str=None, in_columns: List[str]=None, col_def_type: str=None, col_def_role: str=None, col_properties_table: str=None)` | Builds a K-Nearest Neighbors Classification or Regression model. |
+| `.predict(in_df: IdaDataFrame, out_table: str=None, id_column: str=None, distance: str='euclidean', k: int=3, stand: bool=True, fast: bool=True, weights: str=None)` | Applies a K-Nearest Neighbors model to generate classification or regression predictions for a data frame. |
+| `.score(in_df: IdaDataFrame, target_column: str, id_column: str=None, distance: str='euclidean', k: int=3, stand: bool=True, fast: bool=True, weights: str=None)` | Scores the model and returns classification error ratio. |
+| `.conf_matrix(in_df: IdaDataFrame, target_column: str, id_column: str=None, out_matrix_table: str=None, distance: str='euclidean', k: int=3, stand: bool=True, fast: bool=True, weights: str=None)` | Makes a predition for a test data set given by the user and returns a confusion matrix, together with other stats (ACC and WACC). |
+
+#### Association rules (`analytics.predictive.association_rules`)
+
+| Signature | Purpose |
+|---|---|
+| **class `ARule(idadb: IdaDataBase, model_name: str)`** (base `PredictiveModeling`) | No description in the source. |
+| `.fit(in_df: IdaDataFrame, transaction_id_column: str='tid', item_column: str='item', by_column: str=None, level: int=1, max_set_size: int=6, support: float=None, support_type: str='percent', confidence: float=0.5)` | This function builds an Association Rules model. |
+| `.predict(in_df: IdaDataFrame, out_table: str=None, transaction_id_column: str='tid', item_column: str='item', by_column: str=None, scoring_type: str='exclusiveRecommend', name_map_column: str=None, item_name_column: str='item', item_name_mapped_column: str='item_name', min_size: int=1, max_size: int=64, min_support: float=0.0, max_support: float=1.0, min_confidence: float=0.0, max_confidence: float=1.0, min_lift: float=None, max_lift: float=None, min_conviction: float=0.0, max_conviction: float=None, min_affinity: float=0.0, max_affinity: float=1.0, min_leverage: float=-0.25, max_leverage: float=1.0)` | Makes predictions based on this model. |
+
+#### Time series (`analytics.predictive.timeseries`)
+
+| Signature | Purpose |
+|---|---|
+| **class `TimeSeries(idadb: IdaDataBase, model_name: str)`** (base `PredictiveModeling`) | Time Series Model |
+| `.fit_predict(in_df: IdaDataFrame, time_column: str, target_column: str, by_column: str=None, out_table: str=None, description_table: str=None, algorithm: str='ExponentialSmoothing', interpolation_method: str='linear', from_time=None, to_time=None, forecast_horizon: str=None, forecast_times: str=None, trend: str=None, seasonality: str=None, period: float=None, unit: str=None, p: int=None, d: int=None, q: int=None, sp: int=None, sd: int=None, sq: int=None, saesonally_adjusted_table: str=None)` | Predicts future values of series of timed numeric values |
+
+#### Distribution (`analytics.exploration.distribution`)
+
+| Signature | Purpose |
+|---|---|
+| `moments(in_df: IdaDataFrame, in_column: str, by_column: str=None, out_table: str=None)` | Moments are quantities used to describe certain aspects of continuous attribute distributions. |
+| `quantile(in_df: IdaDataFrame, in_column: str, quantiles: List[int], out_table: str=None)` | Quantiles constitute a convenient and intuitive description of continuous attribute distribution that allow observation of location, dispersion, and asymmetry. |
+| `outliers(in_df: IdaDataFrame, in_column: str, multiplier: float=1.5, out_table: str=None)` | Outliers are the values below the first quartile or above the third quartile by more than the inter-quartile range multiplied by a coefficient of the attribute, which... |
+| `unitable(in_df: IdaDataFrame, in_column: str, out_table: str=None)` | A univariate frequency table describes the distribution of a discrete attribute by providing the occurrence count for each unique value. |
+| `bitable(in_df: IdaDataFrame, in_column: List[str], freq: bool=False, cum: bool=False, out_table: str=None)` | A bivariate frequency table describes the joint probability distribution of two discrete attributes, by providing the occurrence count for each distinct combination... |
+| `histogram(in_df: IdaDataFrame, in_column: str, nbreaks: int=None, right: bool=True, btable: str=None, bcolumn: str=None, density: bool=False, midpoints: bool=False, freq: bool=False, cum: bool=False, out_table: str=None)` | A histogram is a frequency table counterpart for continuous attributes. |
+
+#### Relation identification (`analytics.exploration.relation_identification`)
+
+| Signature | Purpose |
+|---|---|
+| `corr(in_df: IdaDataFrame, in_column: List[str], by_column: str=None, out_table: str=None)` | This stored procedure calculates the correlation between two numeric input columns, either in the whole input table or within the groups defined in the column... |
+| `cov(in_df: IdaDataFrame, in_column: List[str], by_column: str=None, out_table: str=None)` | This function calculates the covariance of two numeric input columns, either in the whole input table or within the groups defined in the column specified by... |
+| `covariance_matrix(in_df: IdaDataFrame, in_column: List[str], out_table: str=None, by_column: str=None)` | This function calculates the matrix of covariances between pairs of numeric input columns divided into two sets X and Y, either in the whole input table or within the... |
+| `spearman_corr(in_df: IdaDataFrame, in_column: List[str], by_column: str=None, out_table: str=None)` | This function calculates the Spearman rank correlation between two columns whose values are ordered in their respective domain, either in the whole input table or... |
+| `mutual_info(in_df: IdaDataFrame, in_column: List[str], by_column: str=None, out_table: str=None)` | This function calculates the mutual information of two input columns, either in the whole input table or within the groups defined in the column specified by... |
+| `chisq(in_df: IdaDataFrame, in_column: List[str], out_table: str=None, by_column: str=None)` | This function calculates the Chi-square value between two input columns, either in the whole input table or within the groups defined in the column specified by... |
+| `t_me_test(in_df: IdaDataFrame, in_column: str, mean_value: float, by_column: str=None, out_table: str=None)` | This function calculates the t-Student statistics of an input column with the expected mean, either in the whole input table or within the groups defined in the... |
+| `t_umd_test(in_df: IdaDataFrame, in_column: str, class_column: str, out_table: str=None, by_column: str=None)` | This function calculates the t-Student statistics of a column whose values are split into two classes, either in the whole input table or within the groups defined in... |
+| `t_pmd_test(in_df: IdaDataFrame, in_column: List[str], expected_diff: float, out_table: str=None, by_column: str=None)` | This function calculates the t-Student statistics of two paired columns, either in the whole input table or within the groups defined in the column specified by... |
+| `t_ls_test(in_df: IdaDataFrame, in_column: List[str], slope: float, by_column: str=None, out_table: str=None)` | This function calculates the t-Student statistics between two input columns, either in the whole input table or within the groups defined in the column specified by... |
+| `mww_test(in_df: IdaDataFrame, in_column: str, class_column: str, by_column: str=None, out_table: str=None)` | This function executes the Mann-Whitney-Wilcoxon test on a column whose values are split into two classes, either in the whole input table or within the groups... |
+| `wilcoxon_test(in_df: IdaDataFrame, in_column: List[str], by_column: str=None, out_table: str=None)` | This function executes the Wilcoxon test on two numeric columns, either in the whole input table or within the groups defined in the column specified by parameter <by>. |
+| `canonical_corr(in_df: IdaDataFrame, in_column: List[str], by_column: str=None, out_table: str=None)` | This function calculates the canonical correlation of two sets of input columns, either in the whole input table or within the groups defined in the column specified... |
+| `anova_crd_test(in_df: IdaDataFrame, in_column: List[str], treatment_column: str, by_column: str=None, out_table: str=None)` | This function analyzes the variance of one or several observations for different treatments. |
+| `anova_rbd_test(in_df: IdaDataFrame, in_column: str, treatment_column: str, block_column: str, by_column: str=None, out_table: str=None)` | This function analyzes the variance of one or several observations for different blocks of treatments. |
+| `manova_one_way_test(in_df: IdaDataFrame, in_column: str, factor1_column: str, id_column: str=None, by_column: str=None, table_type: str='trcv', out_table: str=None, timecheck: str=None)` | This function performs one-way analysis of variance/covariance aiming to tell whether or not the groups of data identified by factor1 have the same mean value in all... |
+| `manova_two_way_test(in_df: IdaDataFrame, in_column: str, factor1_column: str, factor2_column: str, table_type: str, id_column: str=None, by_column: str=None, out_table: str=None, timecheck: str=None)` | This function performs Two-way analysis of variance/covariance aiming to tell whether or not the groups of data identified by factor1 have the same mean value in all... |
+
+#### Discretisation (`analytics.transform.discretization`)
+
+| Signature | Purpose |
+|---|---|
+| **class `Discretization(idadb: IdaDataBase)`** | Generic class for handling data discretization. |
+| `.fit(in_df: IdaDataFrame, out_table: str=None)` | Create bins limits based on the given data frame. |
+| `.apply(in_df: IdaDataFrame, in_bin_df: IdaDataFrame, keep_org_values: bool=False, out_table: str=None)` | Apply discretization limits to the given data frame. |
+| **class `EWDisc(idadb: IdaDataBase, bins: int=10)`** (base `Discretization`) | Discretization with equal width and the given number of bins. |
+| `ew_disc(in_df: IdaDataFrame, bins: int=10, keep_org_values: bool=False, out_table: str=None)` | Discretizes the given data frame with equal width and the given number of bins. |
+| **class `EFDisc(idadb: IdaDataBase, bins: int=10, bin_precision: float=0.1)`** (base `Discretization`) | Discretization with equal frequency of data. |
+| `ef_disc(in_df: IdaDataFrame, bins: int=10, bin_precision: float=0.1, keep_org_values: bool=False, out_table: str=None)` | Discretizes the given data frame with equal frequency of data. |
+| **class `EMDisc(idadb: IdaDataBase, target: str)`** (base `Discretization`) | Discretization based on minimizing entropy of the data in the target column. |
+| `em_disc(in_df: IdaDataFrame, target: str, keep_org_values: bool=False, out_table: str=None)` | Discretizes the given data frame based on minimizing entropy of the data in the target column. |
+
+#### Data preparation (`analytics.transform.preparation`)
+
+| Signature | Purpose |
+|---|---|
+| `std_norm(in_df: IdaDataFrame, in_column: List[str], id_column: str=None, by_column: str=None, out_table: str=None)` | Standardization and normalization transformations use the original continuous attribute a to generate a new continuous attribute a ' that has a different range or... |
+| `impute_data(in_df: IdaDataFrame, in_column: str=None, method: str=None, numeric_value: float=-1, nominal_value: str='missing', out_table: str=None)` | Many analytic algorithms require that the data set has no missing attribute values. |
+| `random_sample(in_df: IdaDataFrame, size: int=None, fraction: float=None, by_column: str=None, out_signature: str=None, rand_seed: int=None, out_table: str=None)` | Random sampling procedures are a vital component of many analytical systems. |
+| `train_test_split(in_df: IdaDataFrame, out_table_train: str=None, out_table_test: str=None, id_column: str=None, fraction: float=0.5, rand_seed: float=None)` | Parameters ---------- in_df : IdaDataFrame the input data frame |
+
+### Feature selection (`smartwire_pyida.feature_selection`)
+
+| Signature | Purpose |
+|---|---|
+| `entropy(idadf, target=None, mode='normal', execute=True, ignore_indexer=True)` | Compute the entropy for a set of features in an IdaDataFrame. |
+| `entropy_stats(idadf, target=None, mode='normal', execute=True, ignore_indexer=True)` | Similar to ibmdbby.feature_selection.entropy.entrop but use DB2 statistics to speed the computation. |
+
+| Signature | Purpose |
+|---|---|
+| `info_gain(idadf, target=None, features=None, ignore_indexer=True)` | Compute the information gain / mutual information coefficients between a set of features and a set of target in an IdaDataFrame. |
+
+| Signature | Purpose |
+|---|---|
+| `gain_ratio(idadf, target=None, features=None, symmetry=True, ignore_indexer=True)` | Compute the gain ratio coefficients between a set of features and a set of target in an IdaDataFrame. |
+
+| Signature | Purpose |
+|---|---|
+| `su(idadf, target=None, features=None, ignore_indexer=True)` | Compute the symmetric uncertainty coefficients between a set of features and a set of target in an IdaDataFrame. |
+| `outer_su(idadf1, key1, idadf2, key2, target=None, features1=None, features2=None)` | Compute the symmetric uncertainty coefficients between a set of features and a set of target from two different IdaDataFrames on a particular key. |
+
+| Signature | Purpose |
+|---|---|
+| `gini_pairwise(idadf, target=None, features=None, ignore_indexer=True)` | Compute the conditional gini coefficients between a set of features and a set of target in an IdaDataFrame. |
+| `gini(idadf, features=None, ignore_indexer=True)` | Compute the gini coefficients for a set of features in an IdaDataFrame. |
+
+| Signature | Purpose |
+|---|---|
+| `chisquared(idadf, target=None, features=None, ignore_indexer=True)` | Compute the Chi-Squared statistics coefficients between a set of features and a set of target in an IdaDataFrame. |
+
+| Signature | Purpose |
+|---|---|
+| `ttest(idadf, target=None, features=None, ignore_indexer=True)` | Compute the t-statistics values of a set of features against a set of target attributes. Raises `TypeError`. |
+
+### Analytic Executables (`smartwire_pyida.ae`)
+
+Read "Server requirements for Analytic Executables" first: this part is unchanged from upstream and not supported.
+
+| Signature | Purpose |
+|---|---|
+| **class `NZFunApply(df, output_signature, output_table=None, fun_ref=None, code_str=None, fun_name=None, columns=None, merge_output_with_df=False, id='ID')`** | No description in the source. |
+| `.get_result()` | No description in the source. |
+| `.build_udtf_shaper_ae_code_fun_as_ref(fun, columns, output_signature)` | No description in the source. |
+| `.build_udtf_shaper_ae_code_fun_as_str(code_str, fun_name, columns, output_signature)` | No description in the source. |
+
+| Signature | Purpose |
+|---|---|
+| **class `NZFunTApply(df, parallel, output_signature=None, output_table=None, fun_ref=None, code_str=None, fun_name=None, columns=None, merge_output_with_df=False, id='ID')`** | No description in the source. |
+| `.get_result()` | No description in the source. |
+| `.build_udtf_shaper_ae_code_fun_as_ref(fun, columns, output_signature)` | No description in the source. |
+| `.build_udtf_shaper_ae_code_fun_as_str(code_str, fun_name, columns, output_signature)` | No description in the source. |
+
+| Signature | Purpose |
+|---|---|
+| **class `NZFunGroupedApply(df, index, output_signature, output_table=None, fun_ref=None, code_str=None, fun_name=None, columns=None, merge_output_with_df=False, id='ID')`** | No description in the source. |
+| `.get_result()` | No description in the source. |
+| `.build_udtf_shaper_ae_code_fun_as_str(code_str, fun_name, columns, output_signature)` | No description in the source. |
+| `.build_udtf_shaper_ae_code_fun_as_ref(fun, columns, output_signature)` | No description in the source. |
+| `.get_base_shaper_host(columns, fun_name, output_signature)` | No description in the source. |
+
+| Signature | Purpose |
+|---|---|
+| **class `NZClassTApply(df, fun, input_class, parallel, output_signature, output_table=None)`** | No description in the source. |
+| `.get_result()` | No description in the source. |
+| `.build_udtf_shaper_ae_code(fun, columns, output_signature)` | No description in the source. |
+| `.get_base_shaper(columns, fun, output_signature)` | No description in the source. |
+
+| Signature | Purpose |
+|---|---|
+| **class `NZInstall(idadb, package_name)`** | No description in the source. |
+| `.getResultCode()` | No description in the source. |
+
+| Signature | Purpose |
+|---|---|
+| `check_package_name(package_name)` | Return package_name when it is a plain package name. |
+| `get_base_shaper_tapply(columns, fun_name, output_signature)` | No description in the source. |
+| `get_base_shaper_groupedapply(columns, fun_name, output_signature)` | No description in the source. |
+| `get_base_shaper(output_signature)` | No description in the source. |
+| `get_base_shaper_apply(columns, fun_name, output_signature)` | No description in the source. |
+| `get_base_shaper_install(output_signature, package_name)` | No description in the source. |
+
+| Signature | Purpose |
+|---|---|
+| `table_sql(db, name)` | Return the table name as SQL. |
+| `build_result(output_table, merge_output, db, df, output_signature, table_name, query, id)` | No description in the source. |
+| `compress_columns_string(columns)` | Return the column list for an AE call: each name quoted, in blocks of 64 inside NZAEMULTIARG(...), then the rest. |
 
 ## Licence
 

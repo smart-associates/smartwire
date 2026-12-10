@@ -359,6 +359,173 @@ These changes alter what your code receives. Read them before you upgrade.
   `connect(executemany_bulk_rows=N)` sets the threshold; 0 turns the bulk
   path off. The driver deletes the temporary file after the load.
 
+## API reference
+
+Everything below is read from `driver-src/smartwire` on `main`. The module is `smartwire` (`import smartwire`). The DB-API values are `apilevel = "2.0"`, `threadsafety = 1` (share the module, not a connection or a cursor) and `paramstyle = "qmark"` (`?` markers). This section lists names, signatures and defaults. The sections above explain the behaviour in detail.
+
+### `smartwire.connect(...)`
+
+`connect()` returns a `Connection`. It validates every option before it opens a socket.
+
+```python
+import smartwire
+
+conn = smartwire.connect(user="alice", host="nps-host.example.com",
+                         database="SYSTEM", password="...", securityLevel=2)
+```
+
+| Option | Type | Default | What it does |
+|---|---|---|---|
+| `user` | str | required | Database user name. |
+| `host` | str | `'localhost'` | Server host name. |
+| `unix_sock` | str | `None` | Path of a Unix socket. Use it instead of `host`. |
+| `port` | int | `5480` | NPS port. |
+| `database` | str | `None` | Database name. |
+| `password` | str | `None` | Password. The driver ignores it when `kerberos=True`. |
+| `ssl` | bool or dict | `None` | Ask for TLS. A dict takes `ssl_verify` (`'none'`, `'ca'` or `'full'`), `ca_certs` (path of a CA file) and `ciphers` (OpenSSL cipher string). A TLS request at `securityLevel=0` raises the level to 2. At `securityLevel=1` it raises `InterfaceError`. See "TLS cipher list". |
+| `securityLevel` | int | `0` | 0 prefer cleartext, 1 cleartext only, 2 prefer TLS, 3 TLS only. Any other value raises `ProgrammingError` before a socket opens. |
+| `timeout` | float | `None` | Socket timeout in seconds. Must be `None` or a finite number above 0. |
+| `application_name` | str | `None` | Accepted for upstream compatibility. The driver does not use it. Use `session={"application_name": ...}`. |
+| `max_prepared_statements` | int | `1000` | Accepted for upstream compatibility. The driver does not use it. |
+| `datestyle` | str | `'ISO'` | `'ISO'` is the only value the driver reads. See "Dates and `connect()` options". |
+| `logLevel` | int or None | `-1` | `-1` or `None` sets no level (the application's logging decides). 0 DEBUG, 1 INFO, 2 WARNING, or a `logging` level. |
+| `tcp_keepalive` | bool | `True` | TCP keepalive. See "TCP keepalive (#257)". |
+| `char_varchar_encoding` | str | `'latin9'` | Python codec for CHAR and VARCHAR. An unknown codec raises before a socket opens. |
+| `logOptions` | `LogOptions` | `LogOptions.Inherit` | `Inherit` follows the application's logging. `Logfile` also writes a log file. |
+| `pgOptions` | str | `None` | Sent to the server in the startup message. |
+| `kerberos` | bool | `False` | Authenticate from the Kerberos ticket cache. See "Kerberos authentication". |
+| `local_data_dir` | str | `None` | Confine the client files of external tables to this directory. `None` accepts every server-named path. See "External tables". |
+| `session` | dict | `None` | Session settings, for example `{"query_timeout": 30}`. The highest source of the settings in `docs/session-settings.md`. |
+| `require_forward_secrecy` | bool | `False` | Refuse a TLS session without forward secrecy, and refuse cleartext. See "TLS forward secrecy (#134)". |
+| `tcp_keepalive_idle` | int | `60` | Seconds of idle time before the first probe (1 to 32767). |
+| `tcp_keepalive_interval` | int | `15` | Seconds between probes (1 to 32767). |
+| `tcp_keepalive_count` | int | `4` | Number of probes (1 to 127). |
+| `text_values` | bool | `False` | `True` returns the string form of NUMERIC, DATE, TIME and TIMESTAMP from a table. See "Behaviour changes in 0.2.9". |
+| `unload_overwrite` | bool | `False` | `True` lets an external-table unload replace an existing client file. |
+| `unload_timestamp` | bool | `False` | `True` writes an unload whose file exists to `NAME.YYYYMMDD-HHMMSS`. `unload_overwrite=True` wins. |
+| `executemany_bulk_rows` | int | `20` | Bulk-load threshold of `executemany()`. 0 turns it off. |
+
+Boolean options also accept the strings `'true'` and `'false'`. An unknown value raises before a socket opens.
+
+### `smartwire.session_state(session_id, **connect_options)`
+
+Returns a `SessionCheck` named tuple `(state, status, command, reason)`. `state` is `SESSION_RUNNING` (`'running'`), `SESSION_GONE` (`'gone'`) or `SESSION_UNKNOWN` (`'unknown'`). It opens a new connection with `connect_options`, reads one `_V_SESSION` row, and closes the connection. It never raises for a server or network problem: the state is `'unknown'` and `reason` says why. A `session_id` that is not an integer raises `ProgrammingError`. See "Did the lost session still run? (#258)".
+
+```python
+check = smartwire.session_state(conn.session_id, user="alice", host="nps-host.example.com",
+                                database="SYSTEM", password="...")
+```
+
+### `Connection`
+
+| Member | Signature or type | Purpose |
+|---|---|---|
+| `cursor()` | `-> Cursor` | Creates a cursor on this connection. |
+| `commit()` | `-> None` | Commits the open transaction. With none open, it sends nothing. Raises `TransactionRolledBackError` for a failed transaction and `CommitOutcomeUnknownError` when the link breaks during the COMMIT. |
+| `rollback()` | `-> None` | Rolls back the open transaction. With none open, it sends nothing. |
+| `close()` | `-> None` | Closes the connection. An open transaction is rolled back by the server. Raises `ConnectionClosedError` when already closed. |
+| `cancel()` | `-> bool` | Sends a cancel request for the running statement. Safe to call from another thread. Returns `False` when no statement runs. |
+| `autocommit` | property, bool, default `True` | `False` starts a transaction with `BEGIN` before the first statement. Setting `True` with an open transaction commits it. |
+| `in_transaction` | bool, read it | `True` while a transaction is open. |
+| `session_id` | property, int or `None` | Server session id (`_V_SESSION.PID`). It stays readable after the connection is lost. |
+| `query_timeout` | number, seconds | Per-statement limit. It starts from the `query_timeout` session setting. 0 means no limit. A statement over the limit raises `QueryTimeoutError`. |
+| `executemany_bulk_rows` | int | The value of the connect option. |
+| `with` | context manager | `__exit__` calls `close()` and ignores `ConnectionClosedError`. |
+
+The connection also carries the exception classes as attributes (`conn.Error`, `conn.DatabaseError`, `conn.InterfaceError`, `conn.OperationalError`, `conn.ProgrammingError`, `conn.IntegrityError`, `conn.InternalError`, `conn.NotSupportedError`, `conn.Warning`, `conn.ConnectionClosedError`, `conn.CommitOutcomeUnknownError`), as the DB-API extension asks.
+
+### `Cursor`
+
+```python
+with conn.cursor() as cur:
+    cur.execute("SELECT id, name FROM t WHERE id > ?", [10])
+    for row in cur:
+        print(row)
+```
+
+| Member | Signature or type | Purpose |
+|---|---|---|
+| `execute` | `(operation, args=None, stream=None) -> Cursor` | Runs one SQL text. `args` is a sequence of `?` values. `stream` is a file-like object for COPY. Blank SQL raises `ProgrammingError`. `SET DATESTYLE` raises `NotSupportedError`. A statement in a failed transaction raises `TransactionAbortedError`. A timezone-aware `datetime` argument raises `InterfaceError`. |
+| `executemany` | `(operation, param_sets) -> Cursor` | Runs the statement for each parameter set. See "Behaviour changes in 0.2.9" for the one-transaction and bulk-load rules. |
+| `fetchone` | `() -> tuple or None` | Next row, or `None` at the end. |
+| `fetchmany` | `(num=None) -> tuple` | Next `num` rows (default `arraysize`). A negative size raises `ProgrammingError`. |
+| `fetchall` | `() -> tuple` | All remaining rows. |
+| `nextset` | `() -> True or None` | Moves to the next result set of a multi-statement text. See "Multi-statement SQL and `nextset()`". |
+| `cancel` | `() -> bool` | Cancels the statement of this cursor. `False` when it runs none. |
+| `close` | `() -> None` | Closes the cursor. It reads the rest of an open result first. |
+| `clear` | `() -> None` | Resets rows, rowcount and notices. `arraysize` stays set. |
+| `setinputsizes`, `setoutputsize` | `(...)` | No-ops, as the DB-API allows. |
+| `description` | property | `None`, or a tuple of 7-item tuples `(name, type_code, None, None, None, None, None)`. |
+| `rowcount` | property, int | Rows produced or affected. -1 when unknown. |
+| `arraysize` | int, default `1` | Default size of `fetchmany()`. |
+| `fetch_size` | int, default `1000` | Rows per read of an open result. 0 reads all. A value that is not an integer of 0 or more raises `ProgrammingError`. See "Large results stream (#408)". |
+| `query_timeout` | number or `None` | Per-cursor limit in seconds. `None` uses the connection value. 0 means no limit. |
+| `notices` | deque | Server notices of the last `execute()`. |
+| `connection` | property | The connection (the DB-API extension warns on use). |
+
+### Exceptions
+
+All classes are in the `smartwire` namespace and derive from PEP 249: `Warning`, `Error`, `InterfaceError`, `DatabaseError`, `DataError`, `OperationalError`, `IntegrityError`, `InternalError`, `ProgrammingError`, `NotSupportedError`, plus the array errors `ArrayContentNotSupportedError`, `ArrayContentNotHomogenousError` and `ArrayDimensionsNotConsistentError`. The driver adds these:
+
+| Class | Base | Raised when |
+|---|---|---|
+| `QueryTimeoutError` | `OperationalError` | The `query_timeout` limit ended a statement. |
+| `TransactionAbortedError` | `InternalError` | A statement ran in a failed transaction (`sqlstate` 25P02). |
+| `TransactionRolledBackError` | `OperationalError` | `commit()` ended in a rollback (`sqlstate` 40000). |
+| `CommitOutcomeUnknownError` | `OperationalError` | The link broke during COMMIT (`sqlstate` 08007). |
+| `ClientFileError` | `OperationalError`, `ProgrammingError` | An external-table client file failed locally. |
+| `ConnectionClosedError` | `InterfaceError` | The connection is closed (`smartwire.core`). |
+
+A server error is raised as `ServerProgrammingError`, `ServerIntegrityError`, `ServerDataError` or `ServerOperationalError` (in `smartwire.core`). Each has `sqlstate`, `sqlstate_source` and `rule` attributes. The mapping is in `error-rules.json`.
+
+### Types and constants
+
+- Constructors: `Date`, `Time`, `Timestamp`, `DateFromTicks`, `TimeFromTicks`, `TimestampFromTicks`, `Binary`, and the PostgreSQL helpers `Interval`, `PGEnum`, `PGJson`, `PGJsonb`, `PGText`, `PGTsvector`, `PGVarchar`.
+- Type objects: `STRING`, `NUMBER`, `DATETIME`, `BINARY`, `ROWID`. A type object compares equal to each `type_code` of its group.
+- `LogOptions`: `Disabled`, `Inherit`, `Logfile`.
+- `SESSION_RUNNING`, `SESSION_GONE`, `SESSION_UNKNOWN`, `SessionCheck`.
+
+## Changes from IBM nzpy
+
+Compared with IBM nzpy at fork point `76434bb`. Rows are verified against `git show 76434bb:nzpy/core.py`, `nzpy/__init__.py` and `nzpy/handshake.py`.
+
+| Kind | Item | IBM nzpy | This build |
+|---|---|---|---|
+| CHANGED | Module name | `import nzpy` | `import smartwire` (package `smartwire-python`) |
+| CHANGED | `connect()` `port` | `5432` | `5480` |
+| CHANGED | `connect()` `char_varchar_encoding` | `'latin'` (Latin-1) | `'latin9'` (ISO 8859-15) |
+| CHANGED | `connect()` `logLevel` | `0` (DEBUG) | `-1` (no level; the application decides) |
+| CHANGED | `connect()` `application_name`, `max_prepared_statements` | Sent to the server or used | Accepted, not used |
+| CHANGED | `securityLevel` | Any value passed to the server | Only the integers 0 to 3; otherwise `ProgrammingError` |
+| CHANGED | `timeout` | Passed to `settimeout()` unchecked | `None` or a finite number above 0; otherwise a driver error |
+| CHANGED | `ssl` dict | `ca_certs` only | Also `ssl_verify` and `ciphers`; a TLS request raises `securityLevel` 0 to 2 |
+| CHANGED | `Cursor.execute()` string parameters | Single quotes not doubled | Single quotes doubled |
+| CHANGED | `Cursor.execute()` blank SQL | Sent to the server (empty-query answer) | Raises `ProgrammingError`, nothing is sent |
+| CHANGED | `Cursor.execute()` with `autocommit=False` | After the first `commit()` each statement committed at once | `BEGIN` for each transaction; `TransactionAbortedError` after an error |
+| CHANGED | `Cursor.executemany()` | One round trip and one commit for each set | One transaction under autocommit; bulk load from 20 sets |
+| CHANGED | `Cursor.fetchmany()` | Negative size not checked | Negative size raises `ProgrammingError` |
+| CHANGED | `Cursor.clear()` | Reset `arraysize` to 1 | `arraysize` stays set |
+| CHANGED | `Cursor.close()` | Dropped the connection reference | Also reads the rest of an open result and empties cached rows |
+| CHANGED | `Cursor.description` | 2 items filled | 7 items; items 3 to 7 are `None` |
+| CHANGED | `Connection.commit()` | Sent COMMIT always; a failed transaction read as success | No-op with no transaction; `TransactionRolledBackError` or `CommitOutcomeUnknownError` |
+| CHANGED | `Connection.rollback()` | Did not check the answer | Raises `OperationalError` unless the answer has the ROLLBACK tag |
+| CHANGED | `Connection.close()` | Sent terminate at once | Cancels and drains a statement that runs on another thread first |
+| CHANGED | `STRING`, `NUMBER`, `DATETIME`, `ROWID` | Single type OID integers | `DBAPITypeObject` that matches every OID of its group |
+| CHANGED | `__all__` | List of objects (`import *` raised `TypeError`) | List of names, plus the new names |
+| CHANGED | Table results | NUMERIC, DATE, TIME and TIMESTAMP as strings | `Decimal`, `date`, `time`, `datetime` (`text_values=True` restores strings) |
+| CHANGED | VARBINARY, ST_GEOMETRY | Decoded as text | `bytes` |
+| CHANGED | External tables | `REMOTESOURCE 'python'` | Announces client type ODBC and adapts `REMOTESOURCE` |
+| NEW | `connect()` options | | `kerberos`, `local_data_dir`, `session`, `require_forward_secrecy`, `tcp_keepalive_idle`, `tcp_keepalive_interval`, `tcp_keepalive_count`, `text_values`, `unload_overwrite`, `unload_timestamp`, `executemany_bulk_rows` |
+| NEW | `smartwire.session_state()`, `SessionCheck`, `SESSION_RUNNING`, `SESSION_GONE`, `SESSION_UNKNOWN` | | Check a lost session |
+| NEW | `Connection.cancel()`, `Cursor.cancel()` | | Cancel request on a new socket |
+| NEW | `Connection.session_id`, `Connection.query_timeout`, `Connection.executemany_bulk_rows` | | Session id, time limit, bulk threshold |
+| NEW | `Cursor.nextset()` | | Multi-statement results |
+| NEW | `Cursor.fetch_size`, `Cursor.query_timeout` | | Streaming read size and time limit |
+| NEW | `QueryTimeoutError`, `TransactionAbortedError`, `TransactionRolledBackError`, `CommitOutcomeUnknownError`, `ClientFileError` | | Typed errors |
+| NEW | `ServerProgrammingError`, `ServerIntegrityError`, `ServerDataError`, `ServerOperationalError` | | Server errors with `sqlstate`, `sqlstate_source`, `rule` |
+| NEW | `ssl` keys `ssl_verify`, `ciphers` | | Certificate check level and cipher list |
+| REMOVED | `nzpy.core.interval2tm`, `nzpy.core.EncodeTimeSpan` | Module functions (not in `__all__`) | Gone; the driver formats intervals with `IntervalToText` |
+
 ## Licence and attribution
 
 This is a derivative work of IBM/nzpy, used and redistributed under the
