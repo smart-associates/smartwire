@@ -1956,6 +1956,8 @@ sub _open_ext_file {
         if (!$ok && $!{EEXIST}) {
             return (undef, _ext_exists_refusal($path)) unless -p $path && !-l $path;
             $ok = sysopen($fh, $path, O_WRONLY | $extra);
+            # The name can change after the check: the OPENED file must be a FIFO.
+            if ($ok && !-p $fh) { close $fh; return (undef, _ext_exists_refusal($path)) }
         }
         return (undef, $link_msg) if !$ok && $!{ELOOP};
         return (undef, "cannot open $path: $!") unless $ok;
@@ -2012,6 +2014,8 @@ sub _open_ext_file {
         ($walked, $wfh) = $nofollow ? $self->_ext_walk_open($path, $flags) : (0);
         $fh = $wfh if $walked;
         $opened = $walked ? defined $fh : sysopen($fh, $path, $flags, 0666);
+        # The name can change after the check: the OPENED file must be a FIFO.
+        if ($opened && !-p $fh) { close $fh; return (undef, _ext_exists_refusal($path)) }
     }
     unless ($opened) {
         # O_DIRECTORY|O_NOFOLLOW on a symlink component gives ENOTDIR.
