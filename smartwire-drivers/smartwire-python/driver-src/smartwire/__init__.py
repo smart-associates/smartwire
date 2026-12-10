@@ -102,8 +102,10 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
     # session settings in docs/session-settings.md.
     # unload_overwrite (#656): False (the default) refuses an unload to a
     # client file that exists: the file stays as it is, and execute raises
-    # after the server answer. True replaces the file. A FIFO is always
-    # written. Strings 'true'/'false' are accepted.
+    # after the server answer. True replaces the file (never through a
+    # link). A FIFO is always written. A log, bad-row or statistics file
+    # never replaces a file that exists: it gets a fresh name (T.nzlog.2).
+    # Strings 'true'/'false' are accepted.
     # local_data_dir (#37): confine the client files that the server names in
     # external-table frames ('l' load, 'u' unload, 'e' log) to this
     # directory, by canonical path. None (the default) keeps the old

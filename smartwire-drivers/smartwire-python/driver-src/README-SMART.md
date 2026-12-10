@@ -64,7 +64,7 @@ against:
 
 ## smart.63 (December 2026) — an unload does not replace a file that exists (#656)
 
-- #656: **Behaviour change.** An unload truncated the client file that the server named, also a file that existed. Without `local_data_dir` the server can name any file of the client user. Now the driver creates the file with `O_CREAT|O_EXCL`: a file or a link that exists stays as it was, and `execute()` raises `ClientFileError` after the server answer. The error names the path and the option. `connect(unload_overwrite=True)` replaces the file, as before. A FIFO is always written.
+- #656: **Behaviour change.** An unload truncated the client file that the server named, also a file that existed. Without `local_data_dir` the server can name any file of the client user. Now the driver creates the file with `O_CREAT|O_EXCL`: a file or a link that exists stays as it was, and `execute()` raises `ClientFileError` after the server answer. The error names the path and the option. `connect(unload_overwrite=True)` replaces the file, but never follows a link. A FIFO is always written. A load log, bad-row or statistics file opens exclusively and never follows a link. When the name exists, the driver writes the new file to a fresh name (`T.nzlog.2`, `T.nzlog.3`, ...), and the WARNING and the cursor notice name it. The old file is never appended to or replaced.
 
 ## smart.62 (December 2026) — the default port is 5480 (#750)
 

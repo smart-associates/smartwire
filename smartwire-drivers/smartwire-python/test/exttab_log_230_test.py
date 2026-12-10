@@ -92,7 +92,9 @@ def test_log_refused_inside_too_is_skipped_without_error(tmp):
             assert f.read() == b"ORIGINAL", "the file outside was written"
         assert stream.read() == b""
         text = " ".join(cur.notices)
-        assert "not written" in text and "symlink" in text, cur.notices
+        # #656: the link is never followed; the log gets a fresh name.
+        assert "srvlog.nzlog.2" in text, cur.notices
+        os.remove(os.path.join(root, "srvlog.nzlog.2"))
     print("ok   a log file that is refused inside local_data_dir too: "
           "skipped, no error, the outside file is untouched")
 
@@ -104,7 +106,12 @@ def test_log_open_error_is_skipped_without_error(tmp):
     os.mkdir(os.path.join(root, "srvlog.nzlog"))
     conn, _, stream = ldd._conn(
         _e_frame(tmp, "srvlog", b"LOGDATA") + ldd.READY, root)
-    exc, cur = _run(conn)
+    # #656: an existing name gets a fresh name; one try makes it an error.
+    tries, core._LOG_NAME_TRIES = core._LOG_NAME_TRIES, 1
+    try:
+        exc, cur = _run(conn)
+    finally:
+        core._LOG_NAME_TRIES = tries
     assert exc is None, exc
     assert stream.read() == b"", "the driver did not read to 'Z'"
     assert "not written" in " ".join(cur.notices), cur.notices

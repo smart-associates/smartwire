@@ -73,6 +73,28 @@ def run(label, host, tmp):
         cur.execute(unload)
         check(label, "unload to a new file written",
               open(path).read().strip() == "1")
+        # Log files: a load with LOGDIR; the second load must not touch the
+        # first .nzlog and must write <name>.nzlog.2.
+        src = os.path.join(tmp, "in.txt")
+        with open(src, "w") as f:
+            f.write("2\n")
+        logdir = os.path.join(tmp, "logs")
+        os.mkdir(logdir)
+        load = ("INSERT INTO %s SELECT * FROM EXTERNAL '%s' (i int) USING "
+                "(REMOTESOURCE 'odbc' DELIMITER '|' LOGDIR '%s')"
+                % (t, src, logdir))
+        cur.execute(load)
+        first = sorted(os.listdir(logdir))
+        snap = {n: open(os.path.join(logdir, n), "rb").read() for n in first}
+        cur.execute(load)
+        second = sorted(os.listdir(logdir))
+        new = [n for n in second if n not in first]
+        check(label, "second load: old logs unchanged", all(
+            open(os.path.join(logdir, n), "rb").read() == snap[n]
+            for n in first))
+        check(label, "second load: new logs under .2 names",
+              bool(new) and all(n.endswith(".2") for n in new),
+              "%s -> %s" % (first, new))
     finally:
         cur.execute("DROP TABLE " + t)
         conn.close()

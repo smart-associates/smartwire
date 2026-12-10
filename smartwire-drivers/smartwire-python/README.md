@@ -235,6 +235,11 @@ of that name exists, the file stays as it was and `execute()` raises
 `ClientFileError` with the path. Remove the file first, or connect with
 `unload_overwrite=True` to replace it. A FIFO is always written.
 
+A load log, bad-row or statistics file (`.nzlog`, `.nzbad`, `.nzstats`)
+never replaces or extends a file that exists. The driver writes the new
+file to a fresh name (`T.nzlog.2`, `T.nzlog.3`, ...), and the WARNING and
+the cursor notice name it.
+
 Write it once, in one dialect. The driver rewrites the `REMOTESOURCE` value
 to `odbc`, which every appliance generation accepts from this driver.
 

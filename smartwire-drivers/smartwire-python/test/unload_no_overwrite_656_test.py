@@ -73,6 +73,16 @@ def test_dangling_symlink_refused():
     c = _connection(FakeNps(target))
     _refused(c, target)
     assert not os.path.exists(os.path.join(base, "elsewhere"))
+    # unload_overwrite=True replaces a file, but never through a link.
+    c = _connection(FakeNps(target))
+    c._unload_overwrite = True
+    try:
+        c.cursor().execute(UNLOAD_SQL)
+    except core.Error:
+        pass
+    else:
+        raise AssertionError("unload_overwrite=True followed a link")
+    assert not os.path.exists(os.path.join(base, "elsewhere"))
     os.remove(target)
     os.rmdir(base)
     print("ok   dangling symlink: refused, nothing created")
@@ -131,38 +141,42 @@ def _log_conn(payload, ldd=None, overwrite=False):
     return c
 
 
-def test_existing_log_file_kept():
-    # #656: a server-named log file that exists stays as it was. The rows
-    # are loaded, so this is a notice, not an error (#345).
+def test_existing_log_file_kept_new_name():
+    # #656 (owner decision): a log file that exists stays as it was; the
+    # new log goes to a fresh name (T.nzlog.2, ...). Not an error (#345).
     for ldd in (False, True):
-        base = os.path.realpath(tempfile.mkdtemp())
-        target = _existing(base, "T.nzlog")
-        c = _log_conn(b"new log", ldd and base)
-        c.getFileFromBE(base, "T", 1)
-        assert c._extab_refused is None, c._extab_refused
-        with open(target, "rb") as f:
-            assert f.read() == OLD, "the existing log file was changed"
-        c = _log_conn(b"new log", ldd and base, overwrite=True)
-        c.getFileFromBE(base, "T", 1)
-        with open(target, "rb") as f:
-            assert f.read() == b"new log", "unload_overwrite did not replace"
-        os.remove(target)
-        os.rmdir(base)
-    print("ok   existing log file: kept; unload_overwrite=True replaces it")
+        for overwrite in (False, True):
+            base = os.path.realpath(tempfile.mkdtemp())
+            target = _existing(base, "T.nzlog")
+            for n, body in ((2, b"log two"), (3, b"log three")):
+                c = _log_conn(body, ldd and base, overwrite)
+                assert c.getFileFromBE(base, "T", 1) is not False
+                assert c._extab_refused is None, c._extab_refused
+                with open(target + ".%d" % n, "rb") as f:
+                    assert f.read() == body, "the new log is missing"
+            with open(target, "rb") as f:
+                assert f.read() == OLD, "the existing log file was changed"
+            for name in os.listdir(base):
+                os.remove(os.path.join(base, name))
+            os.rmdir(base)
+    print("ok   existing log file: kept; new log written to T.nzlog.2, .3")
 
 
 def test_log_symlink_not_followed():
-    base = os.path.realpath(tempfile.mkdtemp())
-    victim = os.path.join(base, "victim")
-    os.symlink(victim, os.path.join(base, "T.nzbad"))
-    for ow in (False, True):
-        c = _log_conn(b"evil", None, overwrite=ow)
+    for ldd in (False, True):
+        base = os.path.realpath(tempfile.mkdtemp())
+        victim = os.path.join(base, "victim")
+        link = os.path.join(base, "T.nzbad")
+        os.symlink(victim, link)
+        c = _log_conn(b"rows", ldd and base)
         c.getFileFromBE(base, "T", 2)
         assert not os.path.exists(victim), "the log open followed a link"
-    os.remove(os.path.join(base, "T.nzbad"))
-    os.rmdir(base)
-    print("ok   log file symlink: never followed")
-
+        with open(link + ".2", "rb") as f:
+            assert f.read() == b"rows"
+        for name in os.listdir(base):
+            os.remove(os.path.join(base, name))
+        os.rmdir(base)
+    print("ok   log file symlink: never followed; new log in T.nzbad.2")
 
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())

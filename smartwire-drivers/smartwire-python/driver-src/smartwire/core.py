@@ -2075,6 +2075,32 @@ def _add_notice(cursor, notice):
         total -= len(notices.pop(0))
 
 
+_LOG_NAME_TRIES = 1000
+
+
+def _open_unique(path, opener):
+    """#656 (owner decision): open a server-named log, bad-row or
+    statistics file exclusively. When the name exists (a file, a link or a
+    directory), try path.2, path.3 and so on. The old file is never
+    appended to, replaced or followed, and no log is lost. Returns
+    (file object or None, name used). Raises the last FileExistsError when
+    every name is taken."""
+    last = None
+    for n in range(1, _LOG_NAME_TRIES + 1):
+        name = path if n == 1 else "%s.%d" % (path, n)
+        try:
+            return opener(name), name
+        except FileExistsError as exc:
+            last = exc
+    raise last
+
+
+def _log_open_flags():
+    # #656: exclusive create, never follow a link at the final component.
+    return (os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0))
+
+
 class _DiscardFile(object):
     """#195: the sink of an unload whose file could not be opened. It reads
     nothing back and keeps no byte; the statement fails after 'Z'."""
@@ -5611,21 +5637,15 @@ class Connection():
             if target is not None:
                 # The containment checks of the open itself (#51, #98).
                 try:
-                    fh = self._open_contained(
-                        target, True, "wb+",
-                        exclusive=not self._unload_overwrite)
-                except FileExistsError as exc:
-                    # #656: the log file exists; keep it as it is.
-                    if os.path.islink(target):
-                        refused = ("%s is a symlink; local_data_dir refuses "
-                                   "a symlink" % (target,))
-                    elif os.path.isdir(target):
-                        refused = "%s: %s" % (target, exc)
-                    else:
-                        refused = ("%s exists; the driver does not "
-                                   "overwrite it (connect with "
-                                   "unload_overwrite=True to replace it)"
-                                   % (target,))
+                    first = target
+                    fh, target = _open_unique(
+                        target, lambda n: self._open_contained(
+                            n, True, "wb+", exclusive=True))
+                    if fh is not None and target != first:
+                        note = ((note + "; ") if note else "") + (
+                            "the external-table log file %r exists; the "
+                            "driver wrote the new log to %r (#656)"
+                            % (first, target))
                 except OSError as exc:
                     # For example a read-only directory. The stream must
                     # still be read to its end.
@@ -5657,6 +5677,17 @@ class Connection():
                              getattr(os, "O_CLOEXEC", 0) |
                              getattr(os, "O_BINARY", 0), 0o666)
                 return os.fdopen(fd, mode)
+            if target != os.devnull and "+" in mode:
+                # #656: unload_overwrite=True replaces a regular file, but
+                # never follows a link at the final component.
+                fd = os.open(target, os.O_CREAT | os.O_RDWR |
+                             getattr(os, "O_NOFOLLOW", 0) |
+                             getattr(os, "O_CLOEXEC", 0) |
+                             getattr(os, "O_BINARY", 0), 0o666)
+                fh = os.fdopen(fd, mode)
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    fh.truncate(0)
+                return fh
             return open(target, mode)
         fh = self._open_contained(target, True, mode, exclusive=exclusive)
         return fh if fh is not None else open(os.devnull, mode)
@@ -6022,34 +6053,21 @@ class Connection():
             fh, fullpath = self._log_file(fullpath, cursor)
         else:
             try:
-                # #656: the server names this file. Never follow a link
-                # (O_NOFOLLOW), and never replace a file that exists
-                # (O_EXCL) unless unload_overwrite=True. The rows are
-                # loaded at this point, so an existing file is not an
-                # error (#345): the log goes to nowhere with a WARNING
-                # and a cursor notice, and execute succeeds.
-                flags = (os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-                         | getattr(os, "O_CLOEXEC", 0)
-                         | getattr(os, "O_BINARY", 0))
-                if self._unload_overwrite:
-                    flags |= os.O_TRUNC
-                else:
-                    flags |= os.O_EXCL
-                fh = os.fdopen(os.open(fullpath, flags, 0o666), "wb+")
-            except FileExistsError as exc:
-                if os.path.isdir(fullpath) and not os.path.islink(fullpath):
-                    # A directory of that name: an open error (#345).
-                    _failed("open", exc)
-                else:
+                # #656 (owner decision): the server names this file. Open
+                # it exclusively and never follow a link. When the name
+                # exists, write to a fresh name (T.nzlog.2, ...): never
+                # append, replace or discard. The WARNING names the file.
+                first = fullpath
+                fh, fullpath = _open_unique(
+                    first, lambda n: os.fdopen(
+                        os.open(n, _log_open_flags(), 0o666), "wb+"))
+                if fullpath != first:
                     note = ("the external-table log file %r exists; the "
-                            "driver did not overwrite it and did not write "
-                            "the new log. Connect with unload_overwrite=True "
-                            "to replace it (#656)" % (fullpath,))
+                            "driver wrote the new log to %r (#656)"
+                            % (first, fullpath))
                     self.log.warning("%s", note)
                     if cursor is not None:
                         _add_notice(cursor, note)
-                fh = _DiscardFile()
-                status = False
             except OSError as exc:
                 _failed("open", exc)
                 fh = _DiscardFile()
