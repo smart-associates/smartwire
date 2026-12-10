@@ -3763,10 +3763,13 @@ async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.St
     # didn't ask for Kerberos) would silently discard that password.
     if code in (_AUTH_KRB5, _AUTH_GSS):
         if not kerberos:
+            # #786: NPS sends the same code for a user name that does not
+            # exist; a mistyped name must not read as "use Kerberos" only.
             raise SmartWireError(
-                f"server requires Kerberos authentication for user "
-                f"'{user}' (auth code {code}) — pass kerberos=True to "
-                "smartwire_async.connect() instead of a password")
+                f"the server asks for Kerberos login for user '{user}'"
+                f" (authentication code {code}). NPS sends this code also"
+                " when the user name does not exist: check the user name,"
+                " or connect with kerberos=True to use Kerberos")
         await _run_kerberos(c, code)
         # Both exchanges consume their own 'R'+AUTH_OK on success; the
         # post-auth drain loop below resumes exactly as it does for

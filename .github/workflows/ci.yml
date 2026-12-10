@@ -91,6 +91,7 @@ jobs:
           python test/literal_nul_test.py
           python test/kerberos_mutual_test.py
           python test/exttab_symlink_test.py
+          python test/auth_code2_786_test.py
           python test/unload_no_overwrite_656_test.py
           python test/unload_failed_cleanup_862_test.py
           python test/ssl_strip_verify_test.py
@@ -200,6 +201,7 @@ jobs:
           python test/executemany_671_test.py
           python test/executemany_835_test.py
           python test/bc_midnight_file_errors_676_test.py
+          python test/auth_code2_786_test.py
           python test/unload_no_overwrite_656_test.py
           python test/executemany_bulk_842_test.py
           python test/unload_failed_cleanup_862_test.py
