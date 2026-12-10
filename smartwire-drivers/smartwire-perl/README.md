@@ -214,6 +214,129 @@ the name between that `lstat` and the `unlink` can make the driver remove
 the new file. Only a process with write access to the directory can do
 this. Use a `local_data_dir` that only the driver user can write.
 
+## API reference
+
+There are two layers. `DBD::SmartWire` is the DBI driver (`lib/DBD/SmartWire.pm`). `Smart::Wire::Client` is the native client (`lib/Smart/Wire/Client.pm`) that the DBI driver uses. The behaviour of each area is in the [DBI](#dbi-recommended) and [Direct client](#direct-client) sections of this README. Kerberos is not supported (see [Kerberos](#kerberos)).
+
+### Connection options
+
+The DSN has the form `dbi:SmartWire:key=value;key=value`. Keys are case-insensitive. An unknown DSN key fails the connect. User and password are the second and third argument of `DBI->connect`. The same options go to `Smart::Wire::Client->connect(%opts)` by name.
+
+Each key marked "attribute" can also be given in the DBI connect attribute hash with the prefix `sw_`, for example `{ sw_ssl_verify => 'ca' }`. A DSN value wins over an attribute.
+
+| Key | Attribute | Type | Default | Meaning |
+|---|---|---|---|---|
+| `host` | no | string | none, required | Appliance host name. |
+| `port` | no | integer | `5480` | TCP port, 1 to 65535. Anything else croaks before any I/O. |
+| `database`, `db`, `dbname` | no | string | none | Database name. The three keys are aliases. |
+| `security_level` | `sw_security_level` | `0` to `3` | `0` | `0` prefer unsecured, `1` only unsecured, `2` prefer TLS, `3` only TLS. |
+| `ssl_verify` | `sw_ssl_verify` | `none`, `ca`, `full` | `none` | `none` encrypts and does not verify. `ca` validates the chain against `ssl_root_cert` or the system store. `full` adds a host name check. `ca` and `full` ask for TLS: level 0 becomes 2, and level 1 croaks. |
+| `ssl_root_cert` | `sw_ssl_root_cert` | path | unset | PEM file with the appliance certificate or its CA. Setting it asks for TLS in the same way. |
+| `local_data_dir` | `sw_local_data_dir` | path | unset (no limit) | The driver refuses an external-table path outside this directory. |
+| `unload_overwrite` | `sw_unload_overwrite` | boolean | `0` | `1` lets an unload replace an existing client file. |
+| `unload_timestamp` | `sw_unload_timestamp` | boolean | `0` | `1` writes `NAME.YYYYMMDD-HHMMSS` when the name is taken. Overwrite wins. |
+| `require_forward_secrecy` | `sw_require_forward_secrecy` | boolean | off | Refuse a TLS session without forward secrecy, before any authentication byte. Accepts `1/0`, `true/false`, `yes/no`, `on/off`. Any other value is refused. |
+| `tcp_keepalive` | `sw_tcp_keepalive` | boolean | on | `0` turns TCP keepalive off. An empty value is refused. |
+| `tcp_keepalive_idle` | `sw_tcp_keepalive_idle` | integer | `60` | Idle seconds before the first probe. 1 to 32767. |
+| `tcp_keepalive_interval` | `sw_tcp_keepalive_interval` | integer | `15` | Seconds between probes. 1 to 32767. |
+| `tcp_keepalive_count` | `sw_tcp_keepalive_count` | integer | `4` | Unanswered probes before the OS drops the link. 1 to 127. |
+| `drain_timeout` | `sw_drain_timeout` | seconds, above 0 | `60` | No-data limit while a stream ends early. |
+
+`Smart::Wire::Client->connect` takes every key above as a hash key, and also `user` and `password`. `DBD::SmartWire` passes the DBI user name and password to them.
+
+```perl
+my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT;'
+    . 'security_level=3;ssl_verify=ca;ssl_root_cert=/etc/nz/ca.pem',
+    'admin', 'secret', { RaiseError => 1 });
+```
+
+### DBI driver methods
+
+`DBI->connect` returns a database handle, or sets `$DBI::errstr`. `DBD::SmartWire->data_sources` returns `('dbi:SmartWire:')`. The driver implements these methods. Every other DBI method keeps the behaviour that DBI gives it.
+
+| Method | Returns | Purpose |
+|---|---|---|
+| `$dbh->prepare($sql)` | statement handle | Prepare a statement. `?` placeholders in string literals, quoted identifiers and comments do not count. |
+| `$dbh->do($sql, \%attr, @bind)` | rows affected | DBI default. For a text with several statements: the total of the INSERT, UPDATE and DELETE counts. |
+| `$dbh->commit` / `$dbh->rollback` | true, or undef on error | End the open transaction. With no open transaction, `commit` warns `commit ineffective with AutoCommit enabled` and returns true. A closed connection is an error. |
+| `$dbh->ping` | `1` or `0` | `SELECT 1`. In a failed transaction or with an open stream it sends nothing and reports whether the socket is open. |
+| `$dbh->disconnect` | `1` | Close the connection. |
+| `$dbh->{AutoCommit}` | `1` or `0` | Default `1`. Set `0` and the driver sends `BEGIN` before the first statement of each unit of work. `commit` or `rollback` ends it. |
+| `$sth->bind_param($index, $value, $type)` | `1` | Bind a value. A numeric DBI type binds a bare number. Any other type binds quoted text. With no type, the Perl value decides. |
+| `$sth->execute(@bind)` | rows affected, `'0E0'` for none, `-1` for a streamed `SELECT` | Run the statement. A one-statement text streams. A new `execute` ends the open stream first. |
+| `$sth->execute_for_fetch($fetch, $status)` | tuples and rows | Also `execute_array`. It stops at the first failed set and names it in the error. |
+| `$sth->fetchrow_arrayref` | array reference, or undef at the end | The base of every `fetch*` method. A streamed result reads each row from the socket. |
+| `$sth->rows` | integer | Rows affected, or the rows of the result. For a stream, the rows fetched so far. |
+| `$sth->finish` | `1` | End the statement. An open stream is read to its end and dropped. It sends no cancel. |
+| `$sth->cancel` | `1`, `0` | Ask the server to stop the running statement. Call it from an alarm handler. The statement fails with `Query was cancelled.`. |
+| `$sth->{NAME}` | array reference | Column names after `execute`. |
+
+Errors: `$h->err`, `$h->errstr` and `$h->state`. The state is the SQLSTATE that the driver maps from the server text. DBI gives `S1000` when no rule matches. See the SQLSTATE paragraph of [DBI](#dbi-recommended).
+
+```perl
+my $sth = $dbh->prepare('SELECT id, name FROM customers WHERE name = ?');
+$sth->execute("O'Brien");
+while (my @row = $sth->fetchrow_array) { print "@row\n" }
+
+$dbh->do('BEGIN');
+$dbh->do('INSERT INTO t VALUES (1)');
+$dbh->commit;
+```
+
+### Smart::Wire::Client methods
+
+Create the client with `Smart::Wire::Client->connect(%opts)`. It croaks when the connect fails or an option is invalid. The package variable `$Smart::Wire::Client::VERSION` holds the version.
+
+| Method | Returns | Purpose |
+|---|---|---|
+| `query($sql)` | `{ columns => [{name, oid}, ...], rows => [[...], ...], tag, update_count }`, or `undef` | Run SQL. For a text with several statements: the last result that has columns. `undef` when none has. A server error dies with a `Smart::Wire::Client::Error`. |
+| `query_multi($sql)` | array reference, one result per statement | Every result, in order. A row-returning statement gives `{ columns, rows, tag, update_count }`. Any other gives `{ tag, update_count }`. When statement K fails: `statement K of the text failed: ...`. |
+| `query_params($sql, @params)` | as `query()` | Run SQL with `?` placeholders. A `{ value => $v, type => 'text' }` or `type => 'number'` hash forces the binding. `undef` is SQL NULL. Croaks when the count of parameters differs from the count of placeholders. |
+| `query_stream($sql)` | `Smart::Wire::Client::Stream` | Stream the rows of ONE statement with flat memory. Croaks for a text of more than one statement. |
+| `do($sql)` | integer | Run DDL or DML. Returns the affected rows, `0` when the tag has none. |
+| `last_update_count` | integer | Affected rows of the last call, `-1` when none. |
+| `transaction_status` | `'idle'`, `'active'` or `'failed'` | Transaction state, kept from command tags and errors. |
+| `closed_in_transaction` | `1` or `0` | `1` when the connection closed while a transaction was open. The server rolled it back. |
+| `cancel` | `1` or `0` | Send the cancel request. `1` when the server took it, `0` when no statement runs. Call it from a signal handler. |
+| `unload_overwrite([$on])` | `1` or `0` | Get or set the unload overwrite policy. |
+| `unload_timestamp([$on])` | `1` or `0` | Get or set the unload timestamp option. |
+| `disconnect` | `1` | Close the connection. While a statement runs, it sends the cancel request and the connection closes when the statement has ended. |
+
+`Smart::Wire::Client::render_params($sql, @params)` is a plain function that gives the SQL text with the parameters bound. It does not send anything.
+
+```perl
+my $c = Smart::Wire::Client->connect(host => 'nps-host', database => 'DEVELOPMENT',
+    user => 'admin', password => 'secret');
+my $res = $c->query_params('SELECT id FROM customers WHERE name = ?', "O'Brien");
+my $all = $c->query_multi('SELECT 1 AS a; SELECT 2 AS b');
+my $st  = $c->query_stream('SELECT id FROM big_table');
+while (my $row = $st->next_row) { print "$row->[0]\n" }
+```
+
+### Smart::Wire::Client::Stream
+
+Returned by `query_stream`. One connection carries one answer at a time: while a stream is open, another statement on the connection fails with `busy: a streamed result is open on this connection`.
+
+| Method | Returns | Purpose |
+|---|---|---|
+| `columns` | array reference of `{ name, oid }`, or `undef` | The columns. `undef` when the statement gives no rows. |
+| `next_row` | array reference, or `undef` at the end | The next row. An `undef` value in the row is SQL NULL. A server error or a lost link dies. |
+| `finish` | `1` | End the stream early. It reads and drops the rest and sends no cancel. Going out of scope does the same. |
+
+### Smart::Wire::Client::Error
+
+A server error from the client is an object. As a string, it is the unchanged error text. It is always true in boolean context.
+
+| Method | Returns | Purpose |
+|---|---|---|
+| `sqlstate` | 5-character code, or `undef` | The SQLSTATE. A `(SQLSTATE xxxxx)` in the text wins. Otherwise the driver maps the server text with `Smart::Wire::ErrorRules`. `undef` when no rule matches. |
+| `message` | string | The error text. |
+
+```perl
+eval { $c->query('SELECT * FROM no_such_table'); 1 }
+    or warn $@->sqlstate // 'none', ' ', $@->message;   # 42P01 ...
+```
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |

@@ -279,6 +279,138 @@ foreach ($nz->stream('SELECT id, name FROM big_table') as $row) {
 
 `SmartWireException::getSqlState()` gives the SQLSTATE of a server error, for example `42P01` for a missing table. NPS sends no SQLSTATE, so libsmartwire maps the server text with the rows of `error-rules.json`. A text that matches no row gives `null`. The message keeps the server text unchanged. The driver codes `25P02`, `40000` and `08007` work as before.
 
+## API reference
+
+All classes are in the namespace `SmartAssociates\SmartWire`. The source is `src/SmartWire.php`. Rows hold strings. A PHP `null` is SQL NULL. For the behaviour of each area, see the linked sections of this README.
+
+| Class | Purpose |
+|---|---|
+| `SmartWire` | A connection. Created with `SmartWire::connect()` or `SmartWire::connectKerberos()`. |
+| `SmartWireResult` | The result of one statement, by column position. |
+| `SmartWireException` | Every error of the driver. Extends `\RuntimeException`. |
+
+### Connect
+
+`SmartWire` has a private constructor. Use one of the two static methods.
+
+```php
+public static function connect(string $host, string $database, string $user,
+    string $password, int $port = 5480, int $securityLevel = 0,
+    ?string $libPath = null, ?string $localDataDir = null,
+    ?string $sslVerify = null, ?string $sslRootCert = null,
+    bool $requireForwardSecrecy = false, int $drainTimeoutMs = 60000): SmartWire
+
+public static function connectKerberos(string $host, string $database,
+    string $user = '', int $port = 5480, int $securityLevel = 0,
+    ?string $libPath = null, ?string $localDataDir = null,
+    ?string $sslVerify = null, ?string $sslRootCert = null,
+    bool $requireForwardSecrecy = false, int $drainTimeoutMs = 60000): SmartWire
+```
+
+Both throw `SmartWireException` when the connect fails. The message holds the reason from libsmartwire. `connectKerberos()` uses the ticket cache (`KRB5CCNAME`) and has no `$password`. `$host` must be the fully qualified name in the appliance keytab.
+
+| Parameter | Type | Default | Meaning |
+|---|---|---|---|
+| `$host` | `string` | required | Appliance host name. |
+| `$database` | `string` | required | Database name. |
+| `$user` | `string` | required (`''` for Kerberos) | User name. |
+| `$password` | `string` | required (`connect()` only) | Password. |
+| `$port` | `int` | `5480` | TCP port. An integer from 1 to 65535. Anything else throws before any network I/O. |
+| `$securityLevel` | `int` | `0` | `0` prefer unsecured, `1` only unsecured, `2` prefer TLS, `3` only TLS. |
+| `$libPath` | `?string` | `null` | Path of `libsmartwire.so`, `.dylib` or `smartwire.dll`. When `null`, the driver uses the `SMARTWIRE_LIB` environment variable, then the install location of the libnz package. The library loads once per process. |
+| `$localDataDir` | `?string` | `null` (no limit) | The driver refuses an external-table file path outside this directory. |
+| `$sslVerify` | `?string` | `null` (same as `'none'`) | `'none'` encrypts and does not verify. `'ca'` validates the chain against `$sslRootCert` or the system store. `'full'` adds a host name check. `'ca'` and `'full'` require TLS. |
+| `$sslRootCert` | `?string` | `null` | PEM file with the appliance certificate or its CA. Setting it implies `'ca'`. |
+| `$requireForwardSecrecy` | `bool` | `false` | Refuse a TLS session without forward secrecy, before the login. See [TLS forward secrecy](#tls-forward-secrecy-134-and-the-tls-floor-179). |
+| `$drainTimeoutMs` | `int` | `60000` | Drain timeout in ms for an early end of `stream()`. `0` is no limit. Allowed 0 to 2147483647. |
+
+TCP keepalive has no PHP option. The driver leaves it at the libsmartwire default, which is on.
+
+```php
+$nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret',
+    securityLevel: 3, sslVerify: 'ca', sslRootCert: '/etc/smartwire/appliance.pem',
+    requireForwardSecrecy: true);
+$nz2 = SmartWire::connectKerberos('nps.example.com', 'DEVELOPMENT');
+```
+
+### Constants
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `SmartWire::VERSION` | `'0.2.8'` | Version string that the installer reads. |
+| `SmartWire::MIN_LIBRARY_VERSION` | `'0.2.9'` | Oldest libsmartwire that has every function the driver binds. |
+| `SmartWire::TX_IDLE` | `0` | No transaction is open. |
+| `SmartWire::TX_ACTIVE` | `1` | A `BEGIN` is open. |
+| `SmartWire::TX_FAILED` | `2` | A statement failed in the open transaction. Only `ROLLBACK` is sent. |
+
+### SmartWire: run SQL
+
+| Method | Returns | Purpose and errors |
+|---|---|---|
+| `query(string $sql): array` | `list<array<string,?string>>`, rows keyed by column name | Run SQL. Empty for DDL and DML. A multi-statement text gives the rows of the last statement that returns rows. Throws `SmartWireException` on a server error, empty SQL, a SQL text with a NUL byte, a statement in a failed transaction, and two columns with the same name. |
+| `queryParams(string $sql, array $params): array` | as `query()` | Run SQL with `?` placeholders. The driver quotes each value on the client. `null` is SQL NULL, `true` is `'1'`, `false` is `'0'`, a float is the shortest text that reads back equal. An array, a resource, NAN or INF throws before anything is sent. |
+| `queryResult(string $sql, array $params = []): SmartWireResult` | one `SmartWireResult` | Run SQL and return the whole result by column position. Use it when two columns can have the same name. |
+| `queryMulti(string $sql): array` | `list<SmartWireResult>` | One result per statement, in order. When a statement fails, the exception carries the earlier results in `getResults()`. |
+| `stream(string $sql): \Generator` | rows keyed by column name, one per `foreach` step | Read rows one at a time, with flat memory. See [Large results: stream()](#large-results-stream-816). |
+| `execute(string $sql): int` | affected rows, `0` when the tag has none | Run DDL or DML and discard the rows. |
+| `updateCount(): int` | affected rows, `-1` when none | Row count of the last call. For a multi-statement text, the total of the INSERT, UPDATE and DELETE counts. |
+| `close(): void` | none | Close the connection. A later call throws `connection closed`. |
+
+```php
+foreach ($nz->query('SELECT id, name FROM customers') as $row) { echo $row['NAME'] ?? 'NULL'; }
+$nz->queryParams('SELECT * FROM customers WHERE name = ?', ["O'Brien"]);
+$n = $nz->execute("DELETE FROM t WHERE id < 10");
+foreach ($nz->stream('SELECT id FROM big_table') as $row) { /* flat memory */ }
+$results = $nz->queryMulti('SELECT 1; SELECT 2');   // two SmartWireResult
+```
+
+### SmartWire: settings, state and TLS
+
+| Method | Returns | Purpose |
+|---|---|---|
+| `setQueryTimeout(int $milliseconds): void` | none | Statement timeout. `0` (default) is none. Allowed 0 to 2147483647. On timeout the call throws `query timed out after N ms and was cancelled` and the connection stays usable. PHP has no `cancel()` method. See [Query timeout](#query-timeout-188). |
+| `setDrainTimeout(int $milliseconds): void` | none | Drain timeout for an early end of `stream()`. Default 60000. `0` is no limit. |
+| `setUnloadOverwrite(bool $on): void` | none | `true` lets an unload replace an existing client file. Default off. |
+| `setUnloadTimestamp(bool $on): void` | none | `true` writes `NAME.YYYYMMDD-HHMMSS` when the name is taken. Default off. Overwrite wins when both are on. |
+| `transactionStatus(): int` | `TX_IDLE`, `TX_ACTIVE` or `TX_FAILED` | Transaction state. A closed connection is `TX_IDLE`. |
+| `notices(): array` | `list<string>` | Notices of the last query call, oldest first. The driver keeps the newest 100, at most 1 MiB. |
+| `setNoticeHandler(?callable $handler): void` | none | Call `$handler(string $notice)` once for each notice after each query call. An exception from the handler is logged and dropped. `null` removes it. |
+| `tlsInfo(): ?array` | `['protocol' => string, 'cipher' => string, 'forward_secret' => bool]`, or `null` without TLS | The TLS session of this connection. |
+| `SmartWire::drainOpenStreams(): void` | none | Internal. The shutdown function that reads the rest of every open stream. Do not call it. |
+
+Details: [Multi-statement results, notices and transactions](#multi-statement-results-notices-and-transactions-175).
+
+### SmartWireResult
+
+Created by `queryResult()` and `queryMulti()`. Final class.
+
+| Method | Returns | Purpose |
+|---|---|---|
+| `getRows(): array` | `list<array<string,?string>>` | Rows keyed by column name. Throws `SmartWireException` when two columns have the same name. |
+| `getValues(): array` | `list<list<?string>>` | Rows as lists in column order: `$values[$row][$col]`. Works with duplicate names. |
+| `getColumns(): array` | `list<string>` | Column names in order. `[]` for DDL and DML. |
+| `getTag(): ?string` | command tag, or `null` | For example `"INSERT 0 5"`. `null` for comment-only SQL. |
+| `getUpdateCount(): int` | count, `-1` when none | Affected rows of this statement. |
+
+The constructor `new SmartWireResult(array $values, array $columns, ?string $tag, int $updateCount)` is public, but the driver creates the objects.
+
+### SmartWireException
+
+| Member | Returns | Purpose |
+|---|---|---|
+| `__construct(string $message = '', ?string $sqlState = null, array $results = [], ?\Throwable $previous = null)` | | The driver calls it. |
+| `getSqlState(): ?string` | 5-character code, or `null` | SQLSTATE of a server error. NPS sends none, so the driver maps the server text. `null` when no rule matches. See [SQLSTATE of a server error](#sqlstate-of-a-server-error-817). |
+| `getResults(): array` | `list<SmartWireResult>` | The results of the statements before the failed one in a `queryMulti()` call. |
+| `getMessage()` | `string` | The server text, unchanged. Inherited. |
+
+```php
+try {
+    $nz->query('SELECT * FROM no_such_table');
+} catch (SmartWireException $e) {
+    echo $e->getSqlState(), ' ', $e->getMessage();   // 42P01 ...
+}
+```
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2, via smartwire)
 
 | Capability | Status |
