@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.65`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.67`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.65-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.67-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.67 (December 2026) — a failed unload removes the file that it created (#862)
+
+- #862: a failed unload (a server error, a client write error, a cancel or a timeout) left a 0-byte or partial file, and the #656 no-overwrite rule then refused every retry. Now the driver removes the file when this statement created it by an exclusive create and the name still points at that file (same device and inode, no link follow). The original error stays the error; a failed removal is logged at WARNING and added to the error text. `unload_overwrite=True`, a FIFO, and the log, bad and stats files keep their behaviour. A successful unload keeps the file.
 
 ## smart.65 (December 2026) — executemany of a large INSERT batch is a bulk load (#842)
 

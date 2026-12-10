@@ -4901,6 +4901,58 @@ class Connection():
         return "connection.query_timeout"
 
     def _execute_wire_gen(self, cursor, query, vals, stream_rows):
+        """Run one SQL text. #862: when the statement fails, remove the
+        unload files that this statement created by an exclusive create.
+        Before, a failed unload left a 0-byte or partial file, and the
+        #656 no-overwrite rule then refused every retry of the unload."""
+        self._unload_created = []
+        try:
+            return (yield from self._execute_wire_body(cursor, query, vals,
+                                                       stream_rows))
+        except BaseException as exc:
+            self._remove_failed_unloads(exc)
+            raise
+        finally:
+            self._unload_created = []
+
+    def _remove_failed_unloads(self, exc):
+        """#862: remove each file that this statement created exclusively,
+        but only when the name still points at that file (same st_dev and
+        st_ino, lstat: no link follow). Another file at the name (a swap)
+        stays. The original error stays the error; a failed removal is
+        logged at WARNING and added to the error text, never hidden."""
+        problems = []
+        for name, fh, st in self._unload_created:
+            try:
+                fh.close()  # Windows cannot remove an open file
+            except Exception:
+                pass  # the close error is already in the statement error
+            try:
+                now = os.lstat(name)
+                if (not stat.S_ISREG(now.st_mode)
+                        or (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino)):
+                    self.log.warning("unload failed: the name %r now points "
+                                     "at another file; the driver does not "
+                                     "remove it (#862)", name)
+                    continue
+                os.unlink(name)
+                self.log.warning("unload failed: the driver removed the "
+                                 "incomplete file %r (#862)", name)
+            except FileNotFoundError:
+                continue
+            except OSError as rm_exc:
+                note = ("the driver could not remove the incomplete unload "
+                        "file %r: %s (#862)" % (name, rm_exc))
+                self.log.warning("%s", note)
+                problems.append(note)
+        if not problems:
+            return
+        if len(exc.args) == 1 and isinstance(exc.args[0], str):
+            exc.args = ("%s; %s" % (exc.args[0], "; ".join(problems)),)
+        elif hasattr(exc, "add_note"):
+            exc.add_note("; ".join(problems))
+
+    def _execute_wire_body(self, cursor, query, vals, stream_rows):
 
         self.error = None
         self._extab_refused = None
@@ -5361,6 +5413,16 @@ class Connection():
                             self.log.warning("%s", note)
                             if cursor is not None:
                                 _add_notice(cursor, note)
+                    if not is_fifo and excl and fname != os.devnull \
+                            and not isinstance(fh, _DiscardFile):
+                        # #862: this statement created the file; remember
+                        # its identity, so that a failure removes it.
+                        try:
+                            st = os.fstat(fh.fileno())
+                            if stat.S_ISREG(st.st_mode):
+                                self._unload_created.append((fname, fh, st))
+                        except (OSError, AttributeError, ValueError):
+                            pass  # devnull sink of a refused path
                     self.log.debug("Successfully opened file: %s", fname)
                     # file open successfully, send status back to datawriter
                     buf = bytearray(i_pack(0))
