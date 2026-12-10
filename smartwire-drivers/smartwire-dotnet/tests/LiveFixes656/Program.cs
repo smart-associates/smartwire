@@ -40,6 +40,26 @@ foreach (var host in hosts.Split(','))
             Console.WriteLine($"{(ok && alive ? "ok  " : "FAIL")} host{hostNo} root={root} overwrite={overwrite} alive={alive}{(ok ? "" : "  [" + r + "]")}");
             Exec("DROP TABLE T656G_DN");
         }
+        // Log rule: two loads with the same log name; the second log goes to
+        // name.2 and a WARNING notice names it.
+        {
+            using var c = new SmartWireConnection($"Host={host};Database={db};Username={user};Password={pass};LocalDataDir={dir}");
+            c.Open();
+            void Exec(string sql) { using var cmd = c.CreateCommand(); cmd.CommandText = sql; cmd.ExecuteNonQuery(); }
+            string data = Path.Combine(dir, "in.txt");
+            File.WriteAllText(data, "1\n2\n");
+            try { Exec("DROP TABLE T656G_DNL"); } catch (SmartWireException) { }
+            Exec("CREATE TABLE T656G_DNL (i INT)");
+            string load = $"INSERT INTO T656G_DNL SELECT * FROM EXTERNAL '{data}' (i INT) USING (REMOTESOURCE 'dotnet' DELIMITER '|' LOGDIR '{dir}')";
+            Exec(load);
+            Exec(load);
+            var notes = c.Notices.ToList();
+            bool two = Directory.GetFiles(dir).Any(f => f.EndsWith(".nzlog.2"));
+            bool named = notes.Any(n => n.Contains(".nzlog.2"));
+            if (!(two && named)) fails++;
+            Console.WriteLine($"{(two && named ? "ok  " : "FAIL")} host{hostNo} log rule: second log in .nzlog.2, notice names it{(two && named ? "" : "  [file=" + two + " notices=" + string.Join("|", notes) + "]")}");
+            Exec("DROP TABLE T656G_DNL");
+        }
     }
     catch (Exception e) { fails++; Console.WriteLine($"FAIL host{hostNo}: {e.GetType().Name}: {e.Message}"); }
     finally { Directory.Delete(dir, true); }
