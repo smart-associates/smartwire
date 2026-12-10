@@ -149,6 +149,7 @@ struct smartwire_conn {
      * (then .2, .3, ...). unload_overwrite wins when both are set. */
     int unload_timestamp;
     int ext_exists;    /* (#656) set when the last write open met an existing name */
+    int ext_log_open;  /* (#656) a log open: an existing FIFO counts as a taken name */
     /* A containment refusal cannot abandon the statement where it happens: the
      * external-table data channel is mid-conversation, and returning early
      * leaves the connection one message out of phase for every later statement
@@ -1803,7 +1804,8 @@ static int ext_open_unload_target(smartwire_conn *c, int dirfd, const char *name
     }
     if (errno != EEXIST) return fd;
     struct stat ls;
-    if (fstatat(dirfd, name, &ls, AT_SYMLINK_NOFOLLOW) == 0 && S_ISFIFO(ls.st_mode)) {
+    if (!c->ext_log_open && fstatat(dirfd, name, &ls, AT_SYMLINK_NOFOLLOW) == 0
+        && S_ISFIFO(ls.st_mode)) {
         /* The name can change after the check: open with no create and no
          * link, then require that the OPENED file is a FIFO. */
         int ff = openat(dirfd, name, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
@@ -1898,7 +1900,7 @@ static FILE *ext_open_checked2(smartwire_conn *c, const char *path, int load, in
          * Re-open without O_CREAT; O_NOFOLLOW still refuses a symlink, and
          * the fstat() checks below run on the opened descriptor. */
         struct stat ls;
-        if (lstat(path, &ls) == 0 && S_ISFIFO(ls.st_mode)) {
+        if (!c->ext_log_open && lstat(path, &ls) == 0 && S_ISFIFO(ls.st_mode)) {
             fd = ext_open_beneath(root, path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, &escape);
             /* Check-then-open: the OPENED file must still be a FIFO, or an
              * existing regular file swapped in would take the rows. */
@@ -2232,21 +2234,32 @@ static int ext_load_file(smartwire_conn *c)
 static FILE *ext_open_log(smartwire_conn *c, const char *path, int *violation,
                           char *used, size_t usedlen)
 {
-    char cand[1100];
+    char cand[PATH_MAX + 64];
     for (int n = 1; n <= 1000; n++) {
-        if (n == 1) snprintf(cand, sizeof cand, "%s", path);
-        else if (snprintf(cand, sizeof cand, "%s.%d", path, n) >= (int)sizeof cand) {
-            errno = ENAMETOOLONG; return NULL;
+        /* A name that does not fit is refused, never cut short: a cut name
+         * is a path the user never named. */
+        int w = n == 1 ? snprintf(cand, sizeof cand, "%s", path)
+                       : snprintf(cand, sizeof cand, "%s.%d", path, n);
+        if (w < 0 || w >= (int)sizeof cand) {
+            *violation = 1;
+            nz_set_err(c, "external-table write refused: the log file name \"%.200s...\" "
+                       "is too long (#656)", path);
+            errno = ENAMETOOLONG;
+            return NULL;
         }
         c->ext_exists = 0;
         *violation = 0;
         FILE *f = NULL;
+        /* (#656) A log never goes into an existing FIFO: a FIFO at the name
+         * counts as taken, and the log goes to the next free name. */
+        c->ext_log_open = 1;
         if (c->local_data_dir) {
             f = ext_open_checked2(c, cand, 0, 0, violation);
         } else {
             int fd = ext_open_unload_target(c, AT_FDCWD, cand, cand, 0, 1, violation);
             if (fd >= 0 && !(f = fdopen(fd, "wb"))) { int e = errno; close(fd); errno = e; }
         }
+        c->ext_log_open = 0;
         if (f) { snprintf(used, usedlen, "%s", cand); return f; }
         if (!c->ext_exists) return NULL;            /* another failure: stop */
     }
@@ -2257,7 +2270,7 @@ static FILE *ext_open_log(smartwire_conn *c, const char *path, int *violation,
 static void ext_log_renamed(smartwire_conn *c, const char *asked, const char *used)
 {
     if (strcmp(asked, used) == 0) return;
-    char msg[2400];
+    char msg[2 * (PATH_MAX + 64) + 160];
     snprintf(msg, sizeof msg, "load log file \"%s\" exists already; the driver wrote "
              "the log to \"%s\" (#656)", asked, used);
     notice_add(c, msg);
@@ -2279,7 +2292,7 @@ static int ext_receive_log(smartwire_conn *c)
     if (read_i32(c, &type)) { free(dir); free(name.p); return -1; }
     const char *suffix = type == 1 ? ".nzlog" : type == 2 ? ".nzbad"
                        : type == 3 ? ".nzstats" : ".log";
-    char path[1024];
+    char path[PATH_MAX + 64];
     FILE *f = NULL;
     if (c->local_data_dir) {
         /* #516: the server names its own log directory (default /tmp), which
@@ -2306,7 +2319,7 @@ static int ext_receive_log(smartwire_conn *c)
             int violation = 0;
             /* #656: a log file is server-named too: exclusive, no link,
              * a fresh name when it exists. */
-            char used[1100];
+            char used[PATH_MAX + 64];
             f = ext_open_log(c, path, &violation, used, sizeof used);
             if (f) ext_log_renamed(c, path, used);
             if (!f) snprintf(why, sizeof why, "%s",
@@ -2321,18 +2334,25 @@ static int ext_receive_log(smartwire_conn *c)
         }
         free(dir); free(name.p);
     } else {
-        snprintf(path, sizeof path, "%s/%s%s", dir, name.p ? name.p : "", suffix);
+        /* #656: a name that does not fit is skipped, never cut short. */
+        int plen = snprintf(path, sizeof path, "%s/%s%s", dir, name.p ? name.p : "", suffix);
         free(dir); free(name.p);
+        if (plen < 0 || plen >= (int)sizeof path) path[0] = 0;
         /* #656: the server names this path. Create the log file exclusively
          * and never follow a symlink, so a log cannot replace or redirect into
          * a client file. When the name exists, write to a fresh name. A log
          * that still cannot be written is skipped with a warning: the load
          * result stays a success (the #516 rule). */
         int violation = 0;
-        char keep[sizeof c->err], used[1100];
+        char keep[sizeof c->err], used[PATH_MAX + 64];
         memcpy(keep, c->err, sizeof keep);
-        f = ext_open_log(c, path, &violation, used, sizeof used);
-        if (f) ext_log_renamed(c, path, used);
+        if (path[0]) {
+            f = ext_open_log(c, path, &violation, used, sizeof used);
+            if (f) ext_log_renamed(c, path, used);
+        } else {
+            violation = 1;
+            nz_set_err(c, "the log file path from the server is too long (#656)");
+        }
         if (!f) {
             char msg[768];
             snprintf(msg, sizeof msg, "load log file skipped: %s",

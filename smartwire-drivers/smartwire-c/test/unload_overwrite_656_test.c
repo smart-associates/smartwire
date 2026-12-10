@@ -195,6 +195,63 @@ int main(void)
         expect_file(tgt, "OW\n", "#656 overwrite and timestamp together: overwrite wins");
         snprintf(cmd, sizeof cmd, "rm -rf '%s'", real); assert(system(cmd) == 0);
     }
+    /* A FIFO at a log name counts as taken: the log goes to NAME.2, with a
+     * reader on the FIFO and without one. The FIFO gets no byte. */
+    for (int with_root = 1; with_root >= 0; with_root--) {
+        for (int reader = 0; reader <= 1; reader++) {
+            char log[PATH_MAX + 64], two[PATH_MAX + 80], got[64] = "", nm[16];
+            snprintf(nm, sizeof nm, "F%d%d", with_root, reader);
+            snprintf(log, sizeof log, "%s/%s.nzlog", ROOT, nm);
+            snprintf(two, sizeof two, "%s.2", log);
+            assert(mkfifo(log, 0600) == 0);
+            int rd = reader ? open(log, O_RDONLY | O_NONBLOCK) : -1;
+            begin(with_root, 0);
+            unsigned char b[4];
+            int32_t dl = (int32_t)strlen(ROOT) + 1;
+            put_i32(b, (uint32_t)dl); assert(write(g_fd, b, 4) == 4);
+            assert(write(g_fd, ROOT, (size_t)dl) == dl);
+            assert(write(g_fd, nm, strlen(nm) + 1) == (ssize_t)strlen(nm) + 1);
+            put_i32(b, 1); assert(write(g_fd, b, 4) == 4);
+            put_i32(b, 6); assert(write(g_fd, b, 4) == 4);
+            assert(write(g_fd, "LOGTXT", 6) == 6);
+            put_i32(b, 0); assert(write(g_fd, b, 4) == 4);
+            int r = ext_receive_log(&C);
+            FILE *o = fopen(two, "rb");
+            if (o) { size_t n = fread(got, 1, sizeof got - 1, o); got[n] = 0; fclose(o); }
+            char pipe_bytes[16]; ssize_t pn = reader ? read(rd, pipe_bytes, sizeof pipe_bytes) : 0;
+            if (r != 0 || strcmp(got, "LOGTXT") || pn > 0) {
+                fprintf(stderr, "FAIL #656 FIFO log root=%d reader=%d: .2=[%s] fifo=%zd\n",
+                        with_root, reader, got, pn);
+                return 1;
+            }
+            printf("ok #656 FIFO at the log name (root=%d, reader=%d): the log went to .2\n",
+                   with_root, reader);
+            if (rd >= 0) close(rd);
+            close(g_fd); close(C.fd);
+            unlink(log); unlink(two);
+        }
+    }
+
+    /* A log path that does not fit is skipped with a notice, never cut short. */
+    {
+        static char longdir[PATH_MAX + 200];
+        memset(longdir, 'a', sizeof longdir - 1); longdir[0] = '/'; longdir[sizeof longdir - 1] = 0;
+        begin(0, 0);
+        unsigned char b[4];
+        int32_t dl = (int32_t)strlen(longdir) + 1;
+        put_i32(b, (uint32_t)dl); assert(write(g_fd, b, 4) == 4);
+        assert(write(g_fd, longdir, (size_t)dl) == dl);
+        assert(write(g_fd, "LONG", 5) == 5);
+        put_i32(b, 1); assert(write(g_fd, b, 4) == 4);
+        put_i32(b, 0); assert(write(g_fd, b, 4) == 4);
+        int r = ext_receive_log(&C);
+        if (r != 0 || C.nnotices != 1 || !strstr(C.notices[C.notice_start], "too long")) {
+            fprintf(stderr, "FAIL #656 long log path: r=%d notices=%d\n", r, C.nnotices);
+            return 1;
+        }
+        printf("ok #656 a log path that does not fit is skipped with a notice\n");
+        close(g_fd); close(C.fd);
+    }
     assert(smartwire_set_unload_overwrite(NULL, 1) == -1);
     unlink(target); rmdir(ROOT);
     return 0;
