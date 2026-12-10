@@ -12,16 +12,16 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-12-09): all 18 installers are current, build 95, version 0.2.8.**
-> Build 95 is not a release. It rebuilds the 0.2.8 installers from main after
-> the 0.2.9 fixes that merged since build 94, so that the installers match
-> the committed driver outputs (#58). The release version stays 0.2.8.
+> **Rebuild status (2026-12-10): all 14 installers are current, build 96, version 0.2.8.**
+> Build 96 is not a release. It rebuilds the 0.2.8 installers for the deb and
+> rpm ldconfig change (#782) and the 0.2.9 fixes on main. The Rust packages are
+> gone (#784). The release version stays 0.2.8.
 > `smartwire-php` 0.2.8 needs `smartwire` (libsmartwire) 0.2.8 or later.
 > Built on Linux (`.rpm`/`.deb`), the Windows host (`.msi`, WiX 5.0.2) and the
 > Mac (`.pkg`). The whole-package gate passed (`verify_installers.py --strict`:
-> 18 checked, 0 failures, 0 unverified), and every pkg passed
+> 14 checked, 0 failures, 0 unverified), and every pkg passed
 > `verify_artifact.py` on the Mac
-> (`packaging/proof/transcripts/installers-build-95.log`).
+> (`packaging/proof/transcripts/installers-build-96.log`).
 > Not done: an install and uninstall test of every package on each platform.
 
 ## Which package do I want?
