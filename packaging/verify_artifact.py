@@ -369,20 +369,33 @@ def _read_bom(data, what):
                             % (what, len(entries), count))
 
     # Resolve each path once (memoised), so a deep chain costs linear time.
-    paths = {}
+    # Each entry also keeps one flag: does any part of its path name "..".
+    # A child inherits the flag from its parent, so the check costs one step
+    # per entry. Re-scanning the full path for every entry costs time that
+    # grows with the depth, so a deep chain would cost quadratic time.
+    # The table holds each path relative to the root ("." for the root), so
+    # each entry costs one string copy, not two.
+    rels = {}
+    climbs = {}
+
+    def shown(rel):
+        return "." if rel == "." else "./" + rel
 
     def resolve(fid):
         pending = []
+        pending_set = set()     # the same ids as pending, for a fast loop check
         cur = fid
-        while cur not in paths:
-            if cur not in entries or cur in pending:
+        while cur not in rels:
+            if cur not in entries or cur in pending_set:
                 raise ManifestError("%s path id %d has a bad parent chain" % (what, fid))
             pending.append(cur)
+            pending_set.add(cur)
             parent, name, _info = entries[cur]
             if parent == 0:
                 if name != ".":
                     raise ManifestError("%s top-level entry %r is not the root ." % (what, name))
-                paths[cur] = "."
+                rels[cur] = "."
+                climbs[cur] = False
                 pending.pop()
                 break
             cur = parent
@@ -391,18 +404,22 @@ def _read_bom(data, what):
             parent, name, _info = entries[cur]
             if name in ("", ".", "..") or "/" in name:
                 raise ManifestError("%s has a bad path name %r" % (what, name))
-            paths[cur] = paths[parent] + "/" + name
-        return paths[fid]
+            if rels[parent] == ".":             # a child of the root
+                rels[cur] = name
+            else:
+                rels[cur] = "".join((rels[parent], "/", name))
+            # A backslash also separates parts, as _unsafe_member treats it.
+            climbs[cur] = climbs[parent] or ".." in name.replace("\\", "/").split("/")
+        return rels[fid]
 
     out = {}
     for fid, (_parent, _name, info) in entries.items():
-        path = resolve(fid)
-        rel = path[2:] if path.startswith("./") else path
-        if path != "." and _unsafe_member(rel):
-            raise ManifestError("%s path leaves the install root: %s" % (what, path))
+        rel = resolve(fid)
+        if rel != "." and (climbs[fid] or rel.startswith("/")):
+            raise ManifestError("%s path leaves the install root: %s" % (what, shown(rel)))
         typ, _u1, _arch, mode, uid, gid, _mt, size, _u2, ck = info
         if rel in out:
-            raise ManifestError("%s has duplicate path %s" % (what, path))
+            raise ManifestError("%s has duplicate path %s" % (what, shown(rel)))
         out[rel] = (typ, mode, uid, gid, size, ck)
     return out
 
