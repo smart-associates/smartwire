@@ -124,10 +124,14 @@ internal static class Contain51
             // 4. FIFO inside root still works for unload
             string fifo = Path.Combine(dir, "pipe");
             Sh("mkfifo", fifo);
-            var reader = Task.Run(() => File.ReadAllText(fifo));
-            (m, _) = Q(Unload(fifo, "piped"), dir);
-            bool got = reader.Wait(10000);
-            T.Check(m == "OK" && got && reader.Result == "piped", $"#51 unload into FIFO inside root works, got: {m}");
+            // #656: the reader opens first; an open with no reader is refused.
+            string piped;
+            using (var reader = Fix656.OpenFifoReader(fifo))
+            {
+                (m, _) = Q(Unload(fifo, "piped"), dir);
+                piped = Fix656.ReadNow(reader);
+            }
+            T.Check(m == "OK" && piped == "piped", $"#51 unload into FIFO inside root works, got: {m}");
 
             // 5. control: LocalDataDir unset, overwrite set -> link refused (#656)
             string sym2 = Path.Combine(dir, "sym2.dat");

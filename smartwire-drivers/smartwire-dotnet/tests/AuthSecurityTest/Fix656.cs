@@ -5,6 +5,26 @@ using SmartAssociates.SmartWire;
 // connection string sets UnloadOverwrite=true. An existing FIFO still opens.
 internal static class Fix656
 {
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int COpen(string path, int flags, int mode);
+
+    /// <summary>#656: open the read end of a FIFO first and without a wait
+    /// (O_RDONLY | O_NONBLOCK), so the driver's write open finds a reader.
+    /// The rows stay in the pipe until the test reads them.</summary>
+    internal static FileStream OpenFifoReader(string fifo)
+    {
+        int fd = COpen(fifo, 0x800 /* O_NONBLOCK */, 0);
+        if (fd < 0) throw new IOException("cannot open the FIFO reader");
+        return new FileStream(new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)fd, true), FileAccess.Read, 1);
+    }
+
+    internal static string ReadNow(FileStream r)
+    {
+        var b = new byte[256];
+        int n = r.Read(b, 0, b.Length);
+        return System.Text.Encoding.UTF8.GetString(b, 0, Math.Max(n, 0));
+    }
+
     public static void Run()
     {
         if (OperatingSystem.IsWindows()) { Console.WriteLine("Fix656: skipped on Windows"); return; }
@@ -35,9 +55,20 @@ internal static class Fix656
             {
                 string fifo = Path.Combine(dir, "pipe");
                 Process.Start("mkfifo", fifo)!.WaitForExit();
-                var reader = Task.Run(() => File.ReadAllText(fifo));
-                var (mf, _) = Contain51.QMode(Contain51.Unload(fifo, "piped"), null, false);
-                T.Check(mf == "OK" && reader.Wait(10000) && reader.Result == "piped", $"#656 an existing FIFO still works: {mf}");
+                using (var reader = OpenFifoReader(fifo))
+                {
+                    var (mf, _) = Contain51.QMode(Contain51.Unload(fifo, "piped"), null, false);
+                    T.Check(mf == "OK" && ReadNow(reader) == "piped", $"#656 an existing FIFO still works: {mf}");
+                }
+                // #656 review: a FIFO with no reader is refused at once (no
+                // hang), the statement fails, and nothing waits.
+                foreach (var (ldd, ow) in new[] { ((string?)null, false), (null, true), (dir, false), (dir, true) })
+                {
+                    var t = Task.Run(() => Contain51.QMode(Contain51.Unload(fifo, "lost"), ldd, ow).msg);
+                    bool done = t.Wait(15000);
+                    T.Check(done && t.Result.Contains("no reader"),
+                        $"#656 FIFO with no reader refused, root={ldd ?? "null"} overwrite={ow}: {(done ? t.Result : "HANG")}");
+                }
             }
             if (OperatingSystem.IsLinux())
             {

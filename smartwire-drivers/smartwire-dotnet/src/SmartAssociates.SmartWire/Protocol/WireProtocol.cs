@@ -2049,6 +2049,38 @@ public sealed class WireProtocol : IDisposable
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "close", SetLastError = true)]
     private static extern int SysClose(int fd);
 
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
+    private static extern int SysFcntl(int fd, int cmd, int arg);
+
+    /// <summary>#656 review: O_NONBLOCK on the Linux architectures that .NET
+    /// supports. A write open of a FIFO with no reader then fails with ENXIO
+    /// instead of a wait without end.</summary>
+    private const int O_NONBLOCK = 0x800, ENXIO = 6;
+
+    /// <summary>#656 review: put a descriptor back in blocking mode after the
+    /// non-blocking open, so the writes to a FIFO wait for the reader.</summary>
+    private static void ClearNonBlock(int fd)
+    {
+        int fl = SysFcntl(fd, 3 /* F_GETFL */, 0);
+        if (fl < 0 || SysFcntl(fd, 4 /* F_SETFL */, fl & ~O_NONBLOCK) < 0)
+            throw new IOException($"cannot clear O_NONBLOCK: errno {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()}");
+    }
+
+    /// <summary>#656 review: off Linux, .NET has no non-blocking open. A write
+    /// open of a FIFO with no reader would wait without end, so the open runs
+    /// with a deadline. On a timeout the open is refused; the waiting thread
+    /// ends when a reader comes, and the late handle is closed.</summary>
+    private static FileStream? OpenWithDeadline(string path, FileMode mode)
+    {
+        var t = Task.Run(() => new FileStream(path, mode, FileAccess.Write));
+        if (t.Wait(TimeSpan.FromSeconds(10))) return t.Result;
+        t.ContinueWith(x => { if (x.Status == TaskStatus.RanToCompletion) x.Result.Dispose(); });
+        return null;
+    }
+
+    private static string NoReaderRefusal(string path) =>
+        $"the unload file \"{path}\" is a FIFO with no reader; start the reader first (GH #656)";
+
     /// <summary>Tests: runs after the #122 walk opened the root, so a test can
     /// swap a directory in the race window.</summary>
     internal static Action? ExtTestAfterRoot;
@@ -2091,8 +2123,8 @@ public sealed class WireProtocol : IDisposable
         };
         const int O_WRONLY = 0x1, O_CREAT = 0x40, O_CLOEXEC = 0x80000;
         const int O_EXCL = 0x80;   // #656: create only, never open an existing file
-        return (write ? O_WRONLY | O_CREAT : 0) | (write && exclusive ? O_EXCL : 0)
-             | O_CLOEXEC | noFollow; // #466: no append
+        return (write ? O_WRONLY | O_CREAT | O_NONBLOCK : 0) | (write && exclusive ? O_EXCL : 0)
+             | O_CLOEXEC | noFollow; // #466: no append; #656 review: no hang on a FIFO
     }
 
     /// <summary>
@@ -2133,9 +2165,10 @@ public sealed class WireProtocol : IDisposable
                 if (!allowFifo || !IsFifo(path)) { refused = ExistsRefusal(path); return null; }
                 exclusive = false;
             }
-            var fs = write
-                ? new FileStream(path, exclusive ? FileMode.CreateNew : FileMode.OpenOrCreate, FileAccess.Write)
+            FileStream? fs = write
+                ? OpenWithDeadline(path, exclusive ? FileMode.CreateNew : FileMode.OpenOrCreate)
                 : File.OpenRead(path);
+            if (fs is null) { refused = NoReaderRefusal(path); return null; }
             if (IsLink(path)) { fs.Dispose(); refused = "the final component became a symbolic link"; return null; }
             // #466: an unload replaces the file, truncated after the checks.
             if (write && fs.CanSeek) fs.SetLength(0);
@@ -2149,6 +2182,7 @@ public sealed class WireProtocol : IDisposable
         {
             int errno = openErrno;
             if (errno == ELOOP) { refused = "the final component is a symbolic link"; return null; }
+            if (errno == ENXIO && write) { refused = NoReaderRefusal(path); return null; }
             if (errno == EEXIST && exclusive)
             {
                 // #656: O_EXCL found a name. A FIFO still opens (a reader
@@ -2161,6 +2195,7 @@ public sealed class WireProtocol : IDisposable
             if (errno == 13) throw new UnauthorizedAccessException($"Access to the path '{path}' is denied.");
             throw new IOException($"cannot open '{path}': errno {errno}");
         }
+        if (write) { try { ClearNonBlock(fd); } catch { SysClose(fd); throw; } }
         var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)fd, ownsHandle: true);
         try
         {
@@ -2331,12 +2366,18 @@ public sealed class WireProtocol : IDisposable
                     // #656 review: reopen with no create, no truncate and no
                     // link follow; the OPENED handle must be the FIFO.
                     int ffd = SysOpen(target, LinuxReopenFlags(), 0);
+                    if (ffd < 0 && System.Runtime.InteropServices.Marshal.GetLastPInvokeError() == ENXIO)
+                    {
+                        ExtRefuse($"external-table path refused: {NoReaderRefusal(target)}");
+                        return Stream.Null;
+                    }
                     if (ffd < 0 || FdType(ffd) != S_IFIFO)
                     {
                         if (ffd >= 0) SysClose(ffd);
                         ExtRefuse($"external-table path refused: {ExistsRefusal(target)}");
                         return Stream.Null;
                     }
+                    ClearNonBlock(ffd);
                     return new FileStream(new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)ffd, true), FileAccess.Write);
                 }
             }
@@ -2362,9 +2403,15 @@ public sealed class WireProtocol : IDisposable
                         ExtRefuse($"external-table path refused: \"{target}\" {linkRefusal}");
                         return Stream.Null;
                     }
+                    if (errno == ENXIO)
+                    {
+                        ExtRefuse($"external-table path refused: {NoReaderRefusal(target)}");
+                        return Stream.Null;
+                    }
                     if (errno == 13) throw new UnauthorizedAccessException($"Access to the path '{target}' is denied.");
                     throw new IOException($"cannot open '{target}': errno {errno}");
                 }
+                ClearNonBlock(fd);
                 int type = FdType(fd);
                 if (type != S_IFREG && type != S_IFIFO)
                 {
@@ -2377,7 +2424,13 @@ public sealed class WireProtocol : IDisposable
             }
             else
             {
-                plain = new FileStream(target, FileMode.OpenOrCreate, FileAccess.Write);
+                var opened = OpenWithDeadline(target, FileMode.OpenOrCreate);
+                if (opened is null)
+                {
+                    ExtRefuse($"external-table path refused: {NoReaderRefusal(target)}");
+                    return Stream.Null;
+                }
+                plain = opened;
                 if (IsLink(target))
                 {
                     plain.Dispose();
