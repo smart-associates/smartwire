@@ -323,7 +323,10 @@ driver never replaces or follows an existing file:
 
 - An unload to an existing file fails with an error that names the file. The
   file stays unchanged. Set the connection property `unloadOverwrite=true` to
-  replace the file.
+  replace the file. Or set `unloadTimestamp=true`: the driver then writes the
+  rows to a new file `NAME.YYYYMMDD-HHMMSS` (local time), or `.2`, `.3` when
+  that name is taken too, and a `SQLWarning` names the new file. When both
+  options are `true`, `unloadOverwrite` wins.
 - The driver never follows a symbolic link, also with `unloadOverwrite=true`.
   An unload to an existing FIFO is accepted: the driver writes to the FIFO and
   does not create or truncate a file.

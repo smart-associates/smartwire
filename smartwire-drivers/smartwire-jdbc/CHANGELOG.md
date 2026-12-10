@@ -10,6 +10,8 @@ string still says 0.2.8 until the 0.2.9 release changes it.
   client file. An unload to an existing file now fails with an error that
   names the file and the property, and the file stays unchanged. Set the
   connection property `unloadOverwrite=true` to replace the file.
+  Or set `unloadTimestamp=true` to write the rows to a new file
+  `NAME.YYYYMMDD-HHMMSS`. `unloadOverwrite` wins when both are set.
   The server-named load log and bad files (.nzlog, .nzbad) now open
   exclusively and never follow a link. An existing file stays unchanged: the
   driver writes the log to the first free name (`NAME.2`, `NAME.3`, up to

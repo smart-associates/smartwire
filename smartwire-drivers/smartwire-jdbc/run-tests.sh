@@ -97,6 +97,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.LocaleRoot633Test
   biz.smartassociates.smartwire.jdbc.proto.Unload466Test
   biz.smartassociates.smartwire.jdbc.proto.Unload656Test
+  biz.smartassociates.smartwire.jdbc.proto.UnloadTimestamp656Test
   biz.smartassociates.smartwire.jdbc.LogExclusive656Test
   biz.smartassociates.smartwire.jdbc.NoFrom674Test
   biz.smartassociates.smartwire.jdbc.TimeBind685Test

@@ -97,6 +97,32 @@ public class Unload656E2E {
                     s.execute("DROP TABLE T656J_SRC");
                 }
             }
+            // #656: unloadTimestamp=true writes a taken name to NAME.YYYYMMDD-HHMMSS.
+            {
+                Properties p = new Properties();
+                p.setProperty("password", pwd);
+                p.setProperty("unloadTimestamp", "true");
+                try (Connection c = DriverManager.getConnection("jdbc:smartwire://" + h + ":5480/" + db + "?user=" + user, p);
+                     Statement s = c.createStatement()) {
+                    try { s.execute("DROP TABLE T656J_SRC"); } catch (SQLException ignore) { }
+                    s.execute("CREATE TABLE T656J_SRC (ID INT)");
+                    s.execute("INSERT INTO T656J_SRC VALUES (42)");
+                    Files.write(f, "OLD\n".getBytes(StandardCharsets.UTF_8));
+                    String err = null;
+                    try { s.execute("CREATE EXTERNAL TABLE '" + f + "' USING (REMOTESOURCE 'jdbc' DELIMITER '|') AS SELECT * FROM T656J_SRC"); }
+                    catch (SQLException e) { err = e.getMessage(); }
+                    Path ts = null;
+                    try (var ls = Files.list(dir)) { ts = ls.filter(x -> x.getFileName().toString().matches("t656j\\.dat\\.\\d{8}-\\d{6}")).findFirst().orElse(null); }
+                    String all = "";
+                    for (java.sql.SQLWarning wn = s.getWarnings(); wn != null; wn = wn.getNextWarning()) all += wn.getMessage() + " | ";
+                    check(l + ": unloadTimestamp writes NAME.YYYYMMDD-HHMMSS", err == null && ts != null
+                        && new String(Files.readAllBytes(ts), StandardCharsets.UTF_8).trim().equals("42"), err + " / " + ts);
+                    check(l + ": unloadTimestamp leaves the old file", new String(Files.readAllBytes(f), StandardCharsets.UTF_8).equals("OLD\n"), "changed");
+                    check(l + ": unloadTimestamp warning names the new file", ts != null && all.contains(ts.toString()), all);
+                    s.execute("DROP TABLE T656J_SRC");
+                    if (ts != null) Files.delete(ts);
+                }
+            }
             Files.deleteIfExists(f); Files.deleteIfExists(dir);
         }
         System.out.println((failed == 0 ? "[OK]" : "[FAIL]") + " Unload656E2E: " + passed + " passed, " + failed + " failed");

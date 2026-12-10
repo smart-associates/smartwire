@@ -2098,8 +2098,15 @@ public final class WireConnection {
                 : unloadOverwrite ? OUT_TRUNCATE : OUT_CREATE_NEW);
             if(extTestUnloadOut!=null) f=extTestUnloadOut.apply(f);
         } catch (java.nio.file.FileAlreadyExistsException exists) {
-            if(extRefused==null) extRefused="external table unload refused: the file '"+fname
-                +"' exists; set the connection property unloadOverwrite=true to replace it (GH #656)";
+            // #656 owner decision: with unloadTimestamp=true, a taken name sends
+            // the rows to NAME.YYYYMMDD-HHMMSS (local time), then .2, .3. Each
+            // open is exclusive with no link follow, so no file is changed.
+            if(unloadTimestamp){
+                try { f=openTimestampedUnload(fname); }
+                catch(IOException e){ if(extRefused==null) extRefused=e.getMessage(); }
+            } else if(extRefused==null) extRefused="external table unload refused: the file '"+fname
+                +"' exists; set the connection property unloadOverwrite=true to replace it,"
+                +" or unloadTimestamp=true to write a new file with a time stamp (GH #656)";
         } catch (IOException refuse) {
             if(extRefused==null) extRefused=refuse.getMessage();
         }
@@ -2152,6 +2159,27 @@ public final class WireConnection {
         }
     }
 
+    /** #656: open NAME.YYYYMMDD-HHMMSS, or .2, .3 ... when that is taken too. */
+    private java.io.OutputStream openTimestampedUnload(String fname) throws IOException {
+        java.time.Clock c=unloadClock!=null?unloadClock:java.time.Clock.systemDefaultZone();
+        String base=fname+"."+java.time.LocalDateTime.now(c).format(
+            java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss",java.util.Locale.ROOT));
+        for(int i=1;i<=MAX_LOG_SUFFIX;i++){
+            java.io.File f=checkedExtTabFile(new java.io.File(i==1?base:base+"."+i));
+            // A taken name (a link or a FIFO too) is skipped; CREATE_NEW refuses
+            // a name that appears after this check.
+            if(java.nio.file.Files.exists(f.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue;
+            try {
+                java.io.OutputStream o=openExtOut(f, OUT_CREATE_NEW);
+                addNotice("WARNING: external table: the unload file '"+fname+"' exists; the driver"
+                    +" wrote the rows to '"+f.getPath()+"' and did not change the existing file (GH #656).");
+                return o;
+            } catch(java.nio.file.FileAlreadyExistsException race){ /* next name */ }
+        }
+        throw new IOException("external table unload refused: the file '"+fname+"' exists, and the names '"
+            +base+"' to '"+base+"."+MAX_LOG_SUFFIX+"' are all taken (GH #656)");
+    }
+
     /** int16 read straight from the stream (not from rbuf). */
     private int readI16s() throws IOException { byte[] b=readN(2); return ((b[0]&0xFF)<<8)|(b[1]&0xFF); }
 
@@ -2169,6 +2197,11 @@ public final class WireConnection {
     /** #656: true lets an unload replace an existing local file. Default
      *  false: the unload refuses an existing file and leaves it unchanged. */
     public boolean unloadOverwrite = false;
+    /** #656 owner decision: true writes an unload with a taken name to
+     *  NAME.YYYYMMDD-HHMMSS (then .2, .3). Default false. unloadOverwrite wins. */
+    public boolean unloadTimestamp = false;
+    /** Tests: the clock for the unloadTimestamp name; null is the system clock. */
+    public static volatile java.time.Clock unloadClock;
     /** Output modes. OUT_FIFO (#656 review): open an existing FIFO, no create, no truncate. */
     static final int OUT_APPEND=0, OUT_TRUNCATE=1, OUT_CREATE_NEW=2, OUT_FIFO=3;
     /** #656: the highest NAME.n the driver tries for a server log file. */
