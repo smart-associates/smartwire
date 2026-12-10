@@ -58,12 +58,12 @@ our $imp_data_size = 0;
 # Any other key is refused, so a misspelt security option cannot be
 # dropped in silence (#87).
 our %DSN_KEYS = map { $_ => 1 } qw(host port database db dbname
-    security_level ssl_verify ssl_root_cert local_data_dir
+    security_level ssl_verify ssl_root_cert local_data_dir unload_overwrite
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
     tcp_keepalive_interval tcp_keepalive_count);
 # Security options that the connect attribute hash can also give, with the
 # driver prefix: { sw_ssl_verify => 'full', ... }. A DSN value wins.
-our @ATTR_KEYS = qw(security_level ssl_verify ssl_root_cert local_data_dir
+our @ATTR_KEYS = qw(security_level ssl_verify ssl_root_cert local_data_dir unload_overwrite
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
     tcp_keepalive_interval tcp_keepalive_count);
 
@@ -97,6 +97,7 @@ sub connect {
             ssl_verify     => $p{ssl_verify},
             ssl_root_cert  => $p{ssl_root_cert},
             local_data_dir => $p{local_data_dir},
+            unload_overwrite => $p{unload_overwrite},
             require_forward_secrecy => $p{require_forward_secrecy},
             tcp_keepalive          => $p{tcp_keepalive},
             tcp_keepalive_idle     => $p{tcp_keepalive_idle},
@@ -447,6 +448,12 @@ The PEM file of the CA, or of the pinned appliance certificate.
 The directory that confines external-table file I/O. Unset, the
 appliance can name any client file.
 
+=item unload_overwrite
+
+0 (default) or 1 (#656). With 0, an unload refuses a client file that
+exists already, and the existing file keeps its content. With 1, an unload
+replaces it.
+
 =item require_forward_secrecy
 
 0 (default) or 1 (#134). NPS 7.2 negotiates TLS 1.2 with RSA key exchange,
@@ -468,7 +475,7 @@ Windows default applies; the driver warns.
 
 =back
 
-security_level, ssl_verify, ssl_root_cert, local_data_dir,
+security_level, ssl_verify, ssl_root_cert, local_data_dir, unload_overwrite,
 require_forward_secrecy and the tcp_keepalive options can also come
 from the connect attributes with the C<sw_> prefix. A DSN value wins.
 An unknown DSN key fails the connect with an error.

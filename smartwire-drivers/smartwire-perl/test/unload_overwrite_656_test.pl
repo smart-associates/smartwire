@@ -1,0 +1,84 @@
+#!/usr/bin/env perl
+# Offline test for #656: an unload must not replace an existing client file
+# unless unload_overwrite is set. A server-named log file is created
+# exclusively and never follows a symlink. With and without local_data_dir.
+# A fork()ed child plays the appliance.
+use strict;
+use warnings;
+use FindBin;
+use lib "$FindBin::Bin/../lib";
+use Socket;
+use IO::Handle;
+use Cwd ();
+use File::Temp qw(tempdir);
+use Smart::Wire::Client;
+
+my $failures = 0;
+sub check { my ($ok, $msg) = @_; if ($ok) { print "ok $msg\n" } else { $failures++; warn "FAILED: $msg\n" } }
+sub slurp { my $f = shift; open my $h, '<', $f or return undef; binmode $h; local $/; my $d = <$h>; close $h; $d }
+sub spew { my ($f, $d) = @_; open my $h, '>', $f or die "$f: $!"; print {$h} $d; close $h }
+
+# Returns the refusal text, or undef when the unload succeeded.
+sub unload {
+    my ($dir, $path, $overwrite, $data) = @_;
+    socketpair(my $cli, my $srv, AF_UNIX, SOCK_STREAM, PF_UNSPEC) or die "socketpair: $!";
+    my $pid = fork() // die "fork: $!";
+    if (!$pid) {
+        close $cli;
+        $srv->autoflush(1);
+        print {$srv} ("\0" x 26) . pack('N', length($path) + 1) . $path . "\0";
+        read($srv, my $ack, 4);
+        print {$srv} ("\0" x 4) . pack('NN', 1, length $data) . $data . pack('N', 3);
+        1 while read($srv, my $b, 4096);
+        exit 0;
+    }
+    close $srv;
+    my $self = bless { s => $cli, local_data_dir => $dir }, 'Smart::Wire::Client';
+    $self->unload_overwrite($overwrite);
+    local $SIG{ALRM} = sub { die "TIMEOUT\n" };
+    alarm 10;
+    my $ok = eval { my $fh = $self->_ext_unload_init; $self->_ext_unload_data($fh); 1 };
+    alarm 0;
+    close $cli;
+    waitpid $pid, 0;
+    return $ok ? $self->{ext_refused} : $@;
+}
+
+sub recv_log {
+    my ($ldd, $dir, $name) = @_;
+    my $payload = pack('N', length($dir) + 1) . "$dir\0" . "$name\0" . pack('N', 1)
+                . pack('N', 4) . 'EVIL' . pack('N', 0);
+    open(my $fh, '<', \$payload) or die;
+    my $self = bless { s => $fh, local_data_dir => $ldd, ext_refused => undef }, 'Smart::Wire::Client';
+    my @w; local $SIG{__WARN__} = sub { push @w, @_ };
+    my $ok = eval { $self->_ext_receive_log_file; 1 };
+    return ($ok, $self->{ext_refused}, "@w");
+}
+
+for my $with_root (1, 0) {
+    my $root = Cwd::realpath(tempdir(CLEANUP => 1));
+    my $tag = $with_root ? 'local_data_dir set' : 'no local_data_dir';
+    my $ldd = $with_root ? $root : undef;
+    my $t = "$root/keep.txt";
+    spew($t, "PRECIOUS\n");
+    my $err = unload($ldd, $t, 0, "ROW\n");
+    check(defined $err && index($err, $t) >= 0 && $err =~ /unload_overwrite/,
+          "$tag: existing file refused (" . ($err // 'no error') . ')');
+    check((slurp($t) // '') eq "PRECIOUS\n", "$tag: the existing file keeps its content");
+    $err = unload($ldd, $t, 1, "ROW\n");
+    check(!defined $err && (slurp($t) // '') eq "ROW\n", "$tag: unload_overwrite(1) replaces " . ($err // ''));
+    $err = unload($ldd, "$root/new.txt", 0, "NEW\n");
+    check(!defined $err && (slurp("$root/new.txt") // '') eq "NEW\n", "$tag: a new file is created " . ($err // ''));
+
+    # Log files: an existing file and a symlink are left alone; the statement is not failed.
+    spew("$root/victim.txt", 'KEEP');
+    spew("$root/LE.nzlog", 'OLDLOG');
+    symlink("$root/victim.txt", "$root/LS.nzlog") or die "symlink: $!";
+    my ($ok, $ref, $w) = recv_log($ldd, $root, 'LE');
+    check($ok && !defined $ref && $w =~ /WARNING/ && slurp("$root/LE.nzlog") eq 'OLDLOG',
+          "$tag: an existing log file is not replaced, a warning names it");
+    ($ok, $ref, $w) = recv_log($ldd, $root, 'LS');
+    check($ok && !defined $ref && slurp("$root/victim.txt") eq 'KEEP', "$tag: a log symlink is not followed");
+}
+exit 1 if $failures;
+print "unload_overwrite_656_test: all passed\n";

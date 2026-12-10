@@ -281,6 +281,7 @@ sub connect {
         # scenario precisely because certificate verification is off by default,
         # which lets a man-in-the-middle choose these paths.
         local_data_dir => $o{local_data_dir},
+        unload_overwrite => $o{unload_overwrite} ? 1 : 0,   # #656
         ext_refused    => undef,
         port           => $port,
         rbuf => '', rpos => 0,     # read buffer (#188)
@@ -1758,15 +1759,52 @@ sub _ext_below_subdir {
     return $dir ne $root;
 }
 
+# (#656, owner decision) The server names an unload or log path. Refuse a
+# file that exists already: a silent replace could destroy any client file.
+# The text starts with "external-table path refused", so the caller takes the
+# refusal path and the protocol stays in step.
+sub _ext_exists_refusal {
+    my ($path) = @_;
+    return "external-table path refused: the file '$path' exists already. The driver "
+         . "does not replace a file unless you set the unload_overwrite option "
+         . "(connect(unload_overwrite => 1) or \$client->unload_overwrite(1)) (#656)";
+}
+
+# (#656) Get or set the unload overwrite policy. 0 (default): an unload
+# refuses a file that exists already. 1: an unload replaces it. A log file
+# is never replaced.
+sub unload_overwrite {
+    my $self = shift;
+    $self->{unload_overwrite} = $_[0] ? 1 : 0 if @_;
+    return $self->{unload_overwrite} ? 1 : 0;
+}
+
 sub _open_ext_file {
-    my ($self, $path, $write, $check_root) = @_;
+    my ($self, $path, $write, $check_root, %opt) = @_;
     my $cfg = $self->{local_data_dir};
+    my $replace = $write && $opt{replace} ? 1 : 0;
     my $fh;
     unless (defined $cfg && length $cfg) {
-        # #466 (owner decision): an unload replaces the file. Append made a
-        # repeated export duplicate the rows.
-        open($fh, $write ? '>' : '<', $path)
-            or return (undef, "cannot open $path: $!");
+        unless ($write) {
+            open($fh, '<', $path) or return (undef, "cannot open $path: $!");
+            binmode $fh;
+            return ($fh, undef);
+        }
+        # (#656) O_EXCL makes the existence check and the create one atomic
+        # step: an existing file keeps its data and no partial file appears.
+        # A FIFO holds no data to lose and stays allowed. A log file never
+        # follows a symlink. $replace restores the #466 truncate.
+        my $extra = $opt{log} ? $self->_ext_nofollow_flag : 0;
+        require POSIX;
+        my $ok = sysopen($fh, $path, O_WRONLY | O_CREAT | $extra
+                         | ($replace ? POSIX::O_TRUNC() : POSIX::O_EXCL()), 0666);
+        if (!$ok && $!{EEXIST}) {
+            return (undef, _ext_exists_refusal($path)) unless -p $path && !-l $path;
+            $ok = sysopen($fh, $path, O_WRONLY | $extra);
+        }
+        return (undef, "external-table path refused: '$path' is a symbolic link "
+                     . "and a log file never follows links") if !$ok && $!{ELOOP};
+        return (undef, "cannot open $path: $!") unless $ok;
         binmode $fh;
         return ($fh, undef);
     }
@@ -1783,7 +1821,11 @@ sub _open_ext_file {
     }
     # #466: no O_APPEND; the file is emptied after the checks below, so a
     # refused file (a hard link) keeps its content.
-    my $flags = ($write ? (O_WRONLY | O_CREAT) : O_RDONLY) | $nofollow;
+    # (#656) O_EXCL unless the caller allows a replace; it also refuses a
+    # symlink in the final component.
+    require POSIX;
+    my $flags = ($write ? (O_WRONLY | O_CREAT | ($replace ? 0 : POSIX::O_EXCL())) : O_RDONLY)
+              | $nofollow;
     # (#109) Walk from a root descriptor where the platform allows it, so a
     # parent directory swapped after the check cannot move the O_CREAT
     # outside the root. Otherwise keep the name-based open.
@@ -1798,7 +1840,16 @@ sub _open_ext_file {
                      . "local_data_dir, and this platform has no safe descriptor walk for "
                      . "a write there; write the file directly in local_data_dir");
     }
-    unless ($walked ? defined $fh : sysopen($fh, $path, $flags, 0666)) {
+    my $opened = $walked ? defined $fh : sysopen($fh, $path, $flags, 0666);
+    if (!$opened && $write && $!{EEXIST}) {
+        # (#656) A FIFO that exists is allowed; the checks below still run.
+        return (undef, _ext_exists_refusal($path)) unless -p $path && !-l $path;
+        $flags = O_WRONLY | $nofollow;
+        ($walked, $wfh) = $nofollow ? $self->_ext_walk_open($path, $flags) : (0);
+        $fh = $wfh if $walked;
+        $opened = $walked ? defined $fh : sysopen($fh, $path, $flags, 0666);
+    }
+    unless ($opened) {
         # O_DIRECTORY|O_NOFOLLOW on a symlink component gives ENOTDIR.
         return (undef, "external-table path refused: '$path' is a symbolic link "
                      . "and local_data_dir forbids following links")
@@ -1856,9 +1907,17 @@ sub _open_ext_file {
 sub _open_ext_write {
     my ($self, $target, $what) = @_;
     if (defined $target) {
-        my ($fh, $why) = $self->_open_ext_file($target, 1, 0);
+        my $log = $what eq 'log file';
+        # (#656) Only an unload may replace a file, and only with unload_overwrite.
+        my ($fh, $why) = $self->_open_ext_file($target, 1, 0,
+            replace => !$log && $self->{unload_overwrite}, log => $log);
         return $fh if $fh;
-        if ($why =~ /^external-table path refused/) {
+        if ($log && $why =~ /^external-table path refused/) {
+            # (#656) A log file is not data: skip it, never fail the statement.
+            warn "smartwire: WARNING - log file '$target' skipped: $why. "
+               . "The statement result is not affected.\n";
+        }
+        elsif ($why =~ /^external-table path refused/) {
             $self->_ext_refuse($why);
         }
         else {
@@ -2026,7 +2085,7 @@ sub _open_log_write {
         local $self->{ext_refused};
         my $ok = $self->_checked_ext_path($p);
         return (undef, $self->{ext_refused}) unless defined $ok;
-        my ($fh, $why) = $self->_open_ext_file($ok, 1, 0);
+        my ($fh, $why) = $self->_open_ext_file($ok, 1, 0, log => 1);   # #656: never replace a log
         return ($fh, $why);
     };
     my ($fh, $why) = $try->("$dir/$name$suffix");
