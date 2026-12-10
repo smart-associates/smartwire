@@ -24,7 +24,7 @@ foreach (var host in hosts.Split(','))
     string dir = Directory.CreateTempSubdirectory("dn466_").FullName;
     try
     {
-        using var c = new SmartWireConnection($"Host={host};Database={db};Username={user};Password={pass};LocalDataDir={dir};TcpKeepalive=no");
+        using var c = new SmartWireConnection($"Host={host};Database={db};Username={user};Password={pass};LocalDataDir={dir};TcpKeepalive=no;UnloadOverwrite=true");
         c.Open();
         void Exec(string sql) { using var cmd = c.CreateCommand(); cmd.CommandText = sql; cmd.ExecuteNonQuery(); }
         object? Scalar(string sql) { using var cmd = c.CreateCommand(); cmd.CommandText = sql; return cmd.ExecuteScalar(); }

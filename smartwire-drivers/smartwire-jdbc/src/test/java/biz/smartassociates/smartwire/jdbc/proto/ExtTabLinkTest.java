@@ -70,7 +70,9 @@ public class ExtTabLinkTest {
         check(plain.exists(), "plain file created");
         if (haveSymlink) {
             WireConnection open = unloadInit(null, link);
-            check(extRefused(open) == null, "unset localDataDir does not refuse a link");
+            // #656: without unloadOverwrite, an existing name (a link too) is refused.
+            String why = extRefused(open);
+            check(why != null && why.contains("unloadOverwrite"), "unset localDataDir: an existing link is refused by #656: " + why);
         }
 
         System.out.println("[OK] ExtTabLinkTest: " + checks + " checks passed");
@@ -112,6 +114,8 @@ public class ExtTabLinkTest {
         wire.write(p);
         WireConnection wc = new WireConnection();
         wc.localDataDir = root.getPath();
+        // #656: overwrite on, so the link checks (not the exists refusal) must fire.
+        wc.unloadOverwrite = true;
         wc.in = new ByteArrayInputStream(wire.toByteArray());
         wc.out = new ByteArrayOutputStream();
         Method m = WireConnection.class.getDeclaredMethod("extUnloadInit");
