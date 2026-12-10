@@ -97,6 +97,19 @@ internal static class Log518
             T.Check(r == "OK" && File.Exists(Path.Combine(root, "dn518_esc.nzlog")) && !File.Exists(Path.Combine(Path.GetTempPath(), "dn518_esc.nzlog")),
                 "#518 C: '../name' is written as name inside LocalDataDir: " + r);
             wp.Dispose();
+
+            // D. (#656) The server names the log file too: an existing log
+            // file is kept, with and without LocalDataDir; the load succeeds.
+            foreach (var ldd in new[] { root, null })
+            {
+                string keep = Path.Combine(root, "SW656_K.SWTEST.nzlog");
+                File.WriteAllText(keep, "KEEP-ME\n");
+                (r, wp) = Load(ldd, root, "SW656_K.SWTEST");
+                T.Check(r == "OK" && File.ReadAllText(keep) == "KEEP-ME\n"
+                    && wp.LastNotices.Any(n => n.Contains("UnloadOverwrite")),
+                    $"#656 D root={ldd ?? "null"}: an existing log file is kept, load OK: {r} | {string.Join("|", wp.LastNotices)}");
+                wp.Dispose();
+            }
         }
         finally
         {

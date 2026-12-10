@@ -1960,12 +1960,12 @@ public sealed class WireProtocol : IDisposable
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "statx", SetLastError = true)]
     private static extern int SysStatx(int dirfd, string path, int flags, uint mask, byte[] buf);
 
-    private const int ELOOP = 40;
+    private const int ELOOP = 40, EEXIST = 17;
     private const ushort S_IFMT = 0xF000, S_IFREG = 0x8000, S_IFIFO = 0x1000;
 
     /// <summary>Linux open(2) flags. O_NOFOLLOW is 0x20000 on x86/x64 and
     /// 0x8000 on the asm-generic ABI (arm64); the other flags are shared.</summary>
-    private static int LinuxFlags(bool write)
+    private static int LinuxFlags(bool write, bool exclusive = false)
     {
         // O_NOFOLLOW differs per Linux architecture. Map the known ones and
         // fail closed on any other: a wrong value would silently follow links.
@@ -1983,7 +1983,9 @@ public sealed class WireProtocol : IDisposable
                 $"LocalDataDir: O_NOFOLLOW is not known for architecture {arch}; refusing the external-table file"),
         };
         const int O_WRONLY = 0x1, O_CREAT = 0x40, O_CLOEXEC = 0x80000;
-        return (write ? O_WRONLY | O_CREAT : 0) | O_CLOEXEC | noFollow; // #466: no append
+        const int O_EXCL = 0x80;   // #656: create only, never open an existing file
+        return (write ? O_WRONLY | O_CREAT : 0) | (write && exclusive ? O_EXCL : 0)
+             | O_CLOEXEC | noFollow; // #466: no append
     }
 
     /// <summary>
@@ -2001,7 +2003,7 @@ public sealed class WireProtocol : IDisposable
     /// checked for a link (ReparsePoint/LinkTarget) before and after the open.
     /// That leaves a short race window and no hard-link check there.
     /// </remarks>
-    private FileStream? OpenContained(string path, bool write, out string? refused)
+    private FileStream? OpenContained(string path, bool write, out string? refused, bool exclusive = false)
     {
         refused = null;
         if (!OperatingSystem.IsLinux())
@@ -2017,7 +2019,14 @@ public sealed class WireProtocol : IDisposable
                 return null;
             }
             if (IsLink(path)) { refused = "the final component is a symbolic link"; return null; }
-            var fs = write ? new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write) : File.OpenRead(path);
+            if (write && exclusive && File.Exists(path))
+            {
+                if (!IsFifo(path)) { refused = ExistsRefusal(path); return null; }
+                exclusive = false;
+            }
+            var fs = write
+                ? new FileStream(path, exclusive ? FileMode.CreateNew : FileMode.OpenOrCreate, FileAccess.Write)
+                : File.OpenRead(path);
             if (IsLink(path)) { fs.Dispose(); refused = "the final component became a symbolic link"; return null; }
             // #466: an unload replaces the file, truncated after the checks.
             if (write && fs.CanSeek) fs.SetLength(0);
@@ -2025,12 +2034,20 @@ public sealed class WireProtocol : IDisposable
         }
 
         string real = "";
-        int fd = OpenBeneath(path, write, out refused, out int openErrno);
+        int fd = OpenBeneath(path, write, out refused, out int openErrno, exclusive);
         if (refused is not null) return null;
         if (fd < 0)
         {
             int errno = openErrno;
             if (errno == ELOOP) { refused = "the final component is a symbolic link"; return null; }
+            if (errno == EEXIST && exclusive)
+            {
+                // #656: O_EXCL found a name. A FIFO still opens (a reader
+                // waits on it); any other entry, a link included, is refused.
+                if (IsFifo(path)) return OpenContained(path, write, out refused, exclusive: false);
+                refused = ExistsRefusal(path);
+                return null;
+            }
             if (errno == 2) throw new FileNotFoundException($"Could not find file '{path}'.", path);
             if (errno == 13) throw new UnauthorizedAccessException($"Access to the path '{path}' is denied.");
             throw new IOException($"cannot open '{path}': errno {errno}");
@@ -2097,7 +2114,7 @@ public sealed class WireProtocol : IDisposable
     /// before anything is created outside the root. Returns the descriptor,
     /// or -1 with err set to the errno, or -1 with refused set.
     /// </summary>
-    private int OpenBeneath(string path, bool write, out string? refused, out int err)
+    private int OpenBeneath(string path, bool write, out string? refused, out int err, bool exclusive = false)
     {
         refused = null;
         err = 0;
@@ -2140,7 +2157,7 @@ public sealed class WireProtocol : IDisposable
                     }
                 }
             }
-            int leaf = SysOpenAt(dfd, Path.GetFileName(full), LinuxFlags(write), Convert.ToInt32("666", 8));
+            int leaf = SysOpenAt(dfd, Path.GetFileName(full), LinuxFlags(write, exclusive), Convert.ToInt32("666", 8));
             if (leaf < 0) err = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
             return leaf;
         }
@@ -2157,13 +2174,49 @@ public sealed class WireProtocol : IDisposable
         return fi.Exists && (fi.Attributes & FileAttributes.ReparsePoint) != 0;
     }
 
+    /// <summary>#656: allow an unload to replace a client file that exists.
+    /// The default (false) refuses the unload and keeps the file unchanged.</summary>
+    public bool UnloadOverwrite { get; set; }
+
+    /// <summary>#656: the refusal text for an unload file that exists.</summary>
+    private static string ExistsRefusal(string path) =>
+        $"the unload file \"{path}\" exists already; the driver does not overwrite an existing file. "
+        + "Remove the file, choose a new name, or set UnloadOverwrite=true in the connection string (GH #656)";
+
+    /// <summary>#656: true when path names a FIFO (a link is not followed).
+    /// Only Linux can tell; elsewhere an existing name is never a FIFO.</summary>
+    private static bool IsFifo(string path)
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        var st = new byte[256];
+        const int AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100;
+        const uint STATX_TYPE = 0x1;
+        return SysStatx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, STATX_TYPE, st) == 0
+            && (BitConverter.ToUInt16(st, 28) & S_IFMT) == S_IFIFO;
+    }
+
     /// <summary>Open an unload/log target. Unset LocalDataDir: unchanged. A
     /// #51 refusal records the reason and returns Stream.Null, so the bytes go
-    /// nowhere and the statement fails at ReadyForQuery.</summary>
-    private Stream OpenExtWrite(string target)
+    /// nowhere and the statement fails at ReadyForQuery.
+    /// #656: with exclusive set (an unload, UnloadOverwrite false), the file is
+    /// created with CreateNew / O_EXCL. The server names the file, so a plain
+    /// create could replace any client file the user can write.</summary>
+    private Stream OpenExtWrite(string target, bool exclusive = false)
     {
         if (LocalDataDir is null)
         {
+            if (exclusive)
+            {
+                try { return new FileStream(target, FileMode.CreateNew, FileAccess.Write); }
+                catch (IOException) when (File.Exists(target) || IsLink(target))
+                {
+                    if (!IsFifo(target))
+                    {
+                        ExtRefuse($"external-table path refused: {ExistsRefusal(target)}");
+                        return Stream.Null;
+                    }
+                }
+            }
             // #466: an unload replaces the file (a FIFO is not truncated).
             var plain = new FileStream(target, FileMode.OpenOrCreate, FileAccess.Write);
             if (plain.CanSeek) plain.SetLength(0);
@@ -2171,7 +2224,7 @@ public sealed class WireProtocol : IDisposable
         }
         FileStream? fs;
         string? why;
-        try { fs = OpenContained(target, write: true, out why); }
+        try { fs = OpenContained(target, write: true, out why, exclusive); }
         catch (Exception e) when (e is not IOException and not UnauthorizedAccessException)
         {
             why = $"the LocalDataDir check could not run: {e.GetType().Name}: {e.Message}";
@@ -2199,7 +2252,7 @@ public sealed class WireProtocol : IDisposable
         string? target = CheckedExtTabPath(path);
         Stream f = target is null
             ? Stream.Null
-            : OpenExtWrite(target);
+            : OpenExtWrite(target, exclusive: !UnloadOverwrite);
         _s.Write(new byte[] { 0, 0, 0, 0 });
         _s.Flush();
         return f;
@@ -2483,7 +2536,7 @@ public sealed class WireProtocol : IDisposable
                     ExtRefuse($"the server log file name \"{file}\" has no file name part");
             }
             string? logTo = _extRefused is null ? CheckedExtTabPath(path) : null;
-            if (logTo is not null) f = OpenExtWrite(logTo);
+            if (logTo is not null) f = OpenExtWrite(logTo, exclusive: !UnloadOverwrite);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
         {

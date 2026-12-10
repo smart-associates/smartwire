@@ -31,7 +31,7 @@ Connection string keys: `Host`, `Port` (5480), `Database`, `Username`,
 Other keys: `User` (an alias of `Username`), `SslVerify` (none, ca or
 full), `SslRootCert`, `RequireForwardSecrecy`, `Kerberos`,
 `KerberosUsername`, `KerberosPassword`, `KerberosDomain`,
-`RemoteSourceRewrite`, `LocalDataDir`, `TcpKeepalive`, `TcpKeepaliveIdle`,
+`RemoteSourceRewrite`, `LocalDataDir`, `UnloadOverwrite`, `TcpKeepalive`, `TcpKeepaliveIdle`,
 `TcpKeepaliveInterval`, `TcpKeepaliveCount` and `Session.<name>`. Keys are not
 case-sensitive. `Open()` refuses an unknown key and a bad value of
 `Port`, `SecurityLevel`, `SslVerify` or `RequireForwardSecrecy` before it
@@ -341,6 +341,14 @@ CLR type that `GetFieldType` gives:
 - VARBINARY and ST_GEOMETRY are `byte[]` in `GetValue`, and `GetBytes`
   works. `GetString` gives one character per byte. Before, a computed
   value gave the text `X'FF01'`, and a table value gave the raw text.
+
+### Release notes: behaviour changes in #656
+
+- An unload refuses to replace a local file that exists. The statement
+  fails with an error that names the file, and the file keeps its content.
+  The same rule applies to the server's load log files; a refused log is
+  skipped with a notice. Set `UnloadOverwrite=true` in the connection
+  string to replace the files. An existing FIFO still receives the rows.
 
 ### Release notes: behaviour changes in #518
 

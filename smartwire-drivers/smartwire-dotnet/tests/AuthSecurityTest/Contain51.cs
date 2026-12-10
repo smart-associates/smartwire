@@ -11,7 +11,7 @@ internal static class Contain51
 {
     private static readonly byte[] Z = Frame('Z', Array.Empty<byte>());
 
-    private static byte[] Unload(string path, string data) => Cat(
+    internal static byte[] Unload(string path, string data) => Cat(
         new[] { (byte)'u', (byte)0, (byte)0, (byte)0, (byte)0 }, new byte[26],
         BE(Encoding.UTF8.GetByteCount(path)), Encoding.UTF8.GetBytes(path),
         new[] { (byte)'U', (byte)0, (byte)0, (byte)0, (byte)0 }, new byte[4],
@@ -21,9 +21,13 @@ internal static class Contain51
         new[] { (byte)'l', (byte)0, (byte)0, (byte)0, (byte)0 }, new byte[4],
         Encoding.UTF8.GetBytes(path), new byte[] { 0 }, new byte[4], new byte[4], BE(4096), Z);
 
-    private static (string msg, byte[] written) Q(byte[] server, string? dir)
+    // The #51 and #466 tests reach the link checks and the replace, so they
+    // set UnloadOverwrite; the #656 tests call QMode with false.
+    private static (string msg, byte[] written) Q(byte[] server, string? dir) => QMode(server, dir, true);
+
+    internal static (string msg, byte[] written) QMode(byte[] server, string? dir, bool overwrite)
     {
-        var wp = new WireProtocol { LocalDataDir = dir };
+        var wp = new WireProtocol { LocalDataDir = dir, UnloadOverwrite = overwrite };
         var ss = new ScriptStream(server);
         wp.UseStream(ss);
         var t = Task.Run(() =>
