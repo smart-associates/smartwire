@@ -69,7 +69,7 @@ only Kerberos logins to the appliance. nzpy gave no answer to the server's
 Kerberos request (`AUTH_REQ_KRB5`), so the connection hung. Now
 `kerberos=True` logs in from the caller's ticket cache with no password.
 nzalchemy and nzpyida pass the option to the driver, so they get it too. The
-The next item has the security rules for this login.
+next item has the security rules for this login.
 
 `Python` We added Kerberos to nzpy. It is opt-in, and when the caller asks for it the
 server must prove its identity. A failed AP-REP check, a context without the
