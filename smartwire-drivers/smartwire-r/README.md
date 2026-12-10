@@ -60,6 +60,15 @@ existing FIFO is always accepted.
 With `unload_timestamp = TRUE`, an unload to a taken name writes to `NAME.YYYYMMDD-HHMMSS`
 (local time), then `.2`, `.3`, ..., and a warning names that file.
 `unload_overwrite = TRUE` wins when both options are set.
+When an unload fails, the driver removes the file that the statement
+created (the default name or the timestamp name), so a retry works and no
+partial file stays (#862). It removes the file only when the name still
+points at that file: no symbolic link, the same mode, and exactly the bytes
+that the driver wrote. Base R has no fstat() and shows no inode, so a file
+swapped in with the same size and mode cannot be detected. The original
+error stays the error; when the driver does not remove the file, a warning
+joins the error text. Overwrite mode, a FIFO and the log, bad and stats
+files are never removed.
 
 Known limits: base R has no O_NOFOLLOW open and cannot fstat an open
 connection. The driver checks the name (link, size, mtime, mode) before and

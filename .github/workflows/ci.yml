@@ -792,3 +792,6 @@ jobs:
       # (#753) a Kerberos-mapped user gets a text that names Kerberos
       - run: Rscript test/kerberos_text_753_test.R
         working-directory: smartwire-drivers/smartwire-r
+      # (#862) a failed unload removes the file that it created
+      - run: Rscript test/unload_cleanup_862_test.R
+        working-directory: smartwire-drivers/smartwire-r
