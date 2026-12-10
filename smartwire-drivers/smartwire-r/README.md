@@ -50,6 +50,16 @@ sw_close(con)
 | TLS | ❌ honestly refused - base R sockets cannot do TLS; front with stunnel/ssh if you need an encrypted hop |
 | Kerberos authentication | ❌ honestly refused - see "Kerberos" below |
 
+## Unload to an existing file (#656)
+
+An unload (an external table or `REMOTESOURCE` write to a client file)
+creates a new file. When the file exists, the statement fails with the path
+and the option name, and the file keeps its content. Call
+`sw_connect(..., unload_overwrite = TRUE)` to replace an existing file. An
+existing FIFO is always accepted. A log or bad file that the server names is
+never replaced and never follows a symbolic link: the driver skips it with a
+warning, and the load succeeds.
+
 ## Transactions, empty SQL and multi-statement text
 
 NPS sends no transaction status, so the driver keeps it from the command
