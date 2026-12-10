@@ -365,6 +365,24 @@ func (cn *conn) nextRespMsg() (typ byte, body readBuf, tag string, err error) {
 			}
 		}
 	}()
+	defer func() {
+		// #862: a failed statement removes the unload files that it
+		// created; 'Z' with no error ends the statement and keeps them.
+		// Registered after the #292 guard, so it runs first.
+		if r := recover(); r != nil {
+			cn.removeFailedUnloads(nil)
+			panic(r)
+		}
+		if err != nil {
+			err = cn.removeFailedUnloads(err)
+		} else if typ == 'Z' || (typ == 'C' && cn.extRefused == "" && cn.extLoadErr == "") {
+			// #862 review: a command tag ends this statement of the SQL
+			// text well, so its unload file is a good result; an error of
+			// a LATER statement must not remove it. A recorded local file
+			// error keeps the file listed.
+			cn.forgetUnloads()
+		}
+	}()
 	typ, body, tag, err = cn.nextRespMsg1()
 	returned = true
 	return
@@ -514,10 +532,19 @@ func (cn *conn) unloadInit() error {
 	}
 	// #51: no-follow, link count 1. #656: never replace an existing file
 	// unless the user set unloadoverwrite=true.
-	fh, err := cn.openExtTabSink(unloadTarget, !cn.unloadOverwrite())
+	exclusive := !cn.unloadOverwrite()
+	fh, used, err := cn.openExtTabSink(unloadTarget, exclusive)
 	if err != nil {
 		elog.Fatalf(chopPath(funName()), err.Error())
 		return err
+	}
+	if exclusive && used != os.DevNull {
+		// #862: this statement created a regular file here (an existing
+		// FIFO is not regular). Remember its identity, so that a failed
+		// statement removes it.
+		if fi, serr := fh.Stat(); serr == nil && fi.Mode().IsRegular() {
+			cn.unloadCreated = append(cn.unloadCreated, newUnloadCreated(used, fh, fi))
+		}
 	}
 	elog.Debugln(chopPath(funName()), "Successfully opened file: ", fh.Name())
 	cn.unloadFile = fh

@@ -102,6 +102,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.NoFrom674Test
   biz.smartassociates.smartwire.jdbc.TimeBind685Test
   biz.smartassociates.smartwire.jdbc.proto.ConnectErrors686Test
+  biz.smartassociates.smartwire.jdbc.UnloadCleanup862Test
   biz.smartassociates.smartwire.jdbc.proto.AuthCode2786Test
   biz.smartassociates.smartwire.jdbc.State861Test
   biz.smartassociates.smartwire.jdbc.proto.KerberosCause867Test

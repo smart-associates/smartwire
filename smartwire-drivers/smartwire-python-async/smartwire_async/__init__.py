@@ -1058,6 +1058,45 @@ class RowStream:
         await self._core.aclose()
 
 
+
+def _unload_unlink(path, **kw):
+    """#862: a test replaces this to make the removal fail."""
+    _os.unlink(path, **kw)
+
+
+def _created_unload(name, f, st):
+    """#862: (name, file, fstat, parent directory fd or None) of an unload
+    file that this statement created. The parent fd is opened now and checked
+    to hold the same file, so a later removal cannot be redirected by a
+    swapped directory component. Without dir_fd (Windows), or when the check
+    fails, the fd is None and the removal uses the name."""
+    import stat as _stat
+    dfd = None
+    if _os.stat in _os.supports_dir_fd and _os.unlink in _os.supports_dir_fd:
+        try:
+            dfd = _os.open(_os.path.dirname(name) or ".", _os.O_RDONLY
+                           | getattr(_os, "O_DIRECTORY", 0) | getattr(_os, "O_CLOEXEC", 0))
+            now = _os.stat(_os.path.basename(name), dir_fd=dfd, follow_symlinks=False)
+            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                _os.close(dfd)
+                dfd = None
+        except OSError:
+            if dfd is not None:
+                _os.close(dfd)
+            dfd = None
+    return (name, f, st, dfd)
+
+
+def _forget_unloads(created):
+    """#862: drop the records and close their directory fds."""
+    for rec in created:
+        if rec[3] is not None:
+            try:
+                _os.close(rec[3])
+            except OSError:
+                pass
+    del created[:]
+
 class Connection:
     """One NPS connection. One in-flight statement at a time — hold it in a
     pool or open one per task for concurrency."""
@@ -1076,6 +1115,7 @@ class Connection:
         # existing log file; connect(unload_overwrite=True) replaces them.
         self._unload_overwrite = False
         self._unload_timestamp = False   # #656: NAME.YYYYMMDD-HHMMSS
+        self._unload_created: list = []   # #862: (name, file, stat) of this statement
         # #577: the session uses 64-bit varlena (set by the handshake).
         self._varlena64 = False
         # (#29) A load whose client file cannot be read: the ERROR frame is
@@ -1703,6 +1743,63 @@ class Connection:
                 self._abandon()
 
     async def _run(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
+        """#862: run the SQL text; when it fails, remove each unload file
+        that this statement created by an exclusive create. Before, a failed
+        unload left a 0-byte or partial file, and the #656 no-overwrite rule
+        then refused every retry. The caller holds _busy."""
+        self._unload_created = []
+        try:
+            return await self._run_once(sql, stream)
+        except BaseException as exc:
+            self._remove_failed_unloads(exc)
+            raise
+        finally:
+            _forget_unloads(self._unload_created)
+
+    def _remove_failed_unloads(self, exc: BaseException) -> None:
+        """#862: remove a created file only when the name still points at
+        it (same st_dev and st_ino, lstat: no link follow); a swapped name
+        stays. The original error stays the error; a failed removal is
+        logged at WARNING and added to the error text, never hidden."""
+        import stat as _stat
+        problems = []
+        for name, f, st, dfd in getattr(self, "_unload_created", ()):
+            try:
+                f.close()   # Windows cannot remove an open file
+            except Exception:
+                pass        # the statement error already reports the file
+            # #862 review: compare and remove relative to the parent directory
+            # fd opened at the create, so a swapped directory component cannot
+            # redirect the removal. Without dir_fd (Windows) the name is used.
+            base = _os.path.basename(name) if dfd is not None else name
+            kw = {"dir_fd": dfd} if dfd is not None else {}
+            try:
+                now = _os.stat(base, follow_symlinks=False, **kw)
+                if not _stat.S_ISREG(now.st_mode) or \
+                        (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                    _log.warning("smartwire_async: unload failed: the name %r now"
+                                 " points at another file; the driver does not"
+                                 " remove it (#862)", name)
+                    continue
+                _unload_unlink(base, **kw)
+                _log.warning("smartwire_async: unload failed: the driver removed"
+                             " the incomplete file %r (#862)", name)
+            except FileNotFoundError:
+                continue
+            except OSError as rm_exc:
+                note = (f"the driver could not remove the incomplete unload file"
+                        f" {name!r}: {rm_exc} (#862)")
+                _log.warning("smartwire_async: %s", note)
+                problems.append(note)
+        _forget_unloads(self._unload_created)
+        if not problems:
+            return
+        if len(exc.args) == 1 and isinstance(exc.args[0], str):
+            exc.args = (f"{exc.args[0]}; {'; '.join(problems)}",)
+        elif hasattr(exc, "add_note"):
+            exc.add_note("; ".join(problems))
+
+    async def _run_once(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
         """Send one simple query and read its answer. The caller holds _busy."""
         try:
             return await self._query_inner(sql, stream)
@@ -1892,6 +1989,12 @@ class Connection:
                     type_error = type_error or self._dbos.type_error
                     await self._take_row(res, row, results, stream, type_error)
                 elif ch == "C":        # CommandComplete: tag like "INSERT 0 5"
+                    if getattr(self, "_ext_refused", None) is None:
+                        # #862 review: this statement of the SQL text ended
+                        # well, so its unload file is a good result; an error
+                        # of a LATER statement must not remove it. A local
+                        # file error (raised at 'Z') keeps the file listed.
+                        _forget_unloads(self._unload_created)
                     res.command_tag = (await self._read_body()).split(b"\0")[0].decode("utf-8", "replace").strip()
                     tag = res.command_tag.split()
                     if len(tag) >= 3 and tag[0] == "INSERT":
@@ -2593,6 +2696,7 @@ class Connection:
         # send the bytes to os.devnull so nothing lands outside the allowlist and
         # no temp litter is left. The statement fails at 'Z'.
         target = self._checked_ext_path(path)
+        name_used = target
         try:
             try:
                 f = self._open_ext_append(target)
@@ -2605,6 +2709,7 @@ class Connection:
                     raise
                 stamped = f"{target}.{_dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
                 f, name = _open_unique(stamped, self._open_ext_new)
+                name_used = name
                 note = (f"unload: the file {target!r} exists; the driver wrote the"
                         f" data to {name!r} (unload_timestamp, #656)")
                 _log.warning("smartwire_async: %s", note)
@@ -2620,6 +2725,17 @@ class Connection:
             # Ack and discard; the query fails at 'Z' with the OS error.
             self._ext_refuse(f"unload: cannot open the file {target!r}: {exc}")
             f = open(_os.devnull, "ab")
+        if not getattr(self, "_unload_overwrite", False):
+            # #862: without overwrite, a regular file here is one that this
+            # statement created exclusively; remember its identity, so that
+            # a failure removes it. A FIFO and os.devnull are not regular.
+            import stat as _stat
+            try:
+                st = _os.fstat(f.fileno())
+                if _stat.S_ISREG(st.st_mode):
+                    self._unload_created.append(_created_unload(name_used, f, st))
+            except (OSError, AttributeError, ValueError):
+                pass
         self._w.write(b"\0\0\0\0")                # ack: file open, start sending
         await self._drain()
         return f
