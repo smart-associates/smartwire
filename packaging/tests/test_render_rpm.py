@@ -112,3 +112,47 @@ def test_render_rejects_unsupported_format_with_stated_reason(drivers):
     with pytest.raises(ManifestError) as excinfo:
         render(drv, "msi")
     assert drv.unsupported["msi"] in str(excinfo.value)
+
+
+# Issue #908: an erase must remove the directories that the package created.
+# rpm removes only the directories that %files lists with %dir.
+_SHARED_SYSTEM_DIRS = {"/usr", "/usr/local", "/usr/local/lib", "/usr/local/share",
+                       "/usr/local/include", "/usr/local/share/java", "/etc",
+                       "/etc/ld.so.conf.d", "/usr/share/licenses"}
+
+
+def _owned(spec):
+    return {l.split(None, 1)[1] for l in spec.split("%files", 1)[1].splitlines()
+            if l.startswith("%dir ")}
+
+
+def test_rpm_owns_its_setup_directory_908(drivers):
+    for key in DRIVERS:
+        name = package_name(drivers[key])
+        owned = _owned(render(drivers[key], "rpm"))
+        assert "/usr/local/share/%s/setup" % name in owned
+        assert "/usr/local/share/%s" % name in owned
+
+
+def test_rpm_owns_usr_local_lib_smartwire_908(drivers):
+    for key in ("php", "dotnet"):
+        assert "/usr/local/lib/smartwire" in _owned(render(drivers[key], "rpm"))
+    assert "/usr/local/lib/smartwire" not in _owned(render(drivers["jdbc"], "rpm"))
+
+
+def test_rpm_never_owns_a_shared_system_directory_908(drivers):
+    for key in DRIVERS:
+        assert not _owned(render(drivers[key], "rpm")) & _SHARED_SYSTEM_DIRS
+
+
+def test_verify_accepts_an_owned_rpm_directory_only_908(drivers):
+    # verify_artifact must accept the %dir members of the rebuilt rpm, and
+    # still reject a directory that the spec does not own.
+    import verify_artifact as va
+    exp = va._rpm_expected_meta(drivers["php"])
+    assert "/usr/local/lib/smartwire" in exp["dirs"]
+    base = {"progs": dict(exp["progs"]), "forbidden": {}, "filetriggers": False}
+    owned = dict(base, files={"/usr/local/lib/smartwire": (0o040755, "root", "root")})
+    assert va.check_rpm_meta(exp, owned) == []
+    other = dict(base, files={"/usr/local/lib": (0o040755, "root", "root")})
+    assert va.check_rpm_meta(exp, other) == ["rpm member /usr/local/lib is not a regular file"]

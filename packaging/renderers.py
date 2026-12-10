@@ -225,6 +225,27 @@ def setup_dir(name):
     return "/usr/local/share/%s/setup" % name
 
 
+def owned_dirs(name, payloads):
+    """Directories that the package `name` creates and must own (Issue #908).
+
+    rpm removes on erase only the directories that a package lists with %dir.
+    Without them, an erase leaves empty /usr/local/share/<name>/setup and
+    /usr/local/lib/smartwire folders. Only a directory whose own name starts
+    with "smartwire" (and the folders under it) belongs to us. A shared
+    system directory such as /usr/local/lib or /usr/local/share/java is never
+    listed: rpm would then try to remove it, or conflict with filesystem.
+    """
+    dirs = set()
+    for path in [setup_dir(name) + "/x"] + [p.dest for p in payloads]:
+        parts = path.split("/")[:-1]
+        for i, part in enumerate(parts):
+            if part.startswith("smartwire"):
+                for j in range(i + 1, len(parts) + 1):
+                    dirs.add("/".join(parts[:j]))
+                break
+    return sorted(dirs)
+
+
 def render(driver, fmt):
     """Render `driver` for `fmt`. Raises ManifestError if the pair is invalid."""
     if fmt not in FORMATS:
@@ -249,6 +270,7 @@ def render(driver, fmt):
         name=package_name(driver),
         setup_dir=setup_dir(package_name(driver)),
         payloads=driver.payloads[fmt],
+        owned_dirs=owned_dirs(package_name(driver), driver.payloads[fmt]),
         tls=driver.tls.get(fmt, False),
         # Resolved by the loader so each dependency carries its own version,
         # not this driver's — the two diverge as soon as one is released alone.
