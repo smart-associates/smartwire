@@ -106,5 +106,20 @@ check.(match?({:error, "ERROR:  External Table" <> _}, res), "the server error m
 check.(msg =~ "could not remove" and msg =~ target, "the removal failure is hidden: #{msg}")
 IO.puts("ok #862 failed removal: in the error text")
 
+# ---- (#862 review) a later statement error keeps the earlier good file -----
+target = base <> "/two.dat"
+two = fn s ->
+  :ok = :gen_tcp.send(s, <<?u, 0::32, 0::80, 0::128, (byte_size(target) + 1)::signed-32>> <> target <> <<0>>)
+  {:ok, <<0::32>>} = :gen_tcp.recv(s, 4, 30_000)
+  :ok = :gen_tcp.send(s, <<?U, 0::32, 0::32, 1::signed-32, 4::signed-32, "1|a\n", 3::signed-32>>)
+  body = "ERROR:  division by zero" <> <<0>>
+  :ok = :gen_tcp.send(s, <<?C, 0::32, 11::signed-32, "INSERT 0 1", 0>> <>
+                         <<?E, 0::32, byte_size(body)::signed-32>> <> body <> ready)
+end
+res = run.([], two, none)
+check.(match?({:error, _}, res), "no error: #{inspect(res)}")
+check.(File.read(target) == {:ok, "1|a\n"}, "the good unload file of the earlier statement was removed")
+IO.puts("ok #862 later statement fails: the earlier good file stays")
+
 File.rm_rf!(base)
 IO.puts("[OK] unload_cleanup_862_test")

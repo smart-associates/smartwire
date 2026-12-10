@@ -2572,6 +2572,12 @@ defmodule SmartWire do
         # CommandComplete: tag like "INSERT 0 5" / "UPDATE 3"
         tag = read_body(conn) |> :binary.split(<<0>>) |> hd()
 
+        # (#862 review) This statement of the SQL text ended well, so its
+        # unload file is a good result: an error of a LATER statement must not
+        # remove it. A recorded local file error keeps the file listed.
+        if Process.get({__MODULE__, :ext_refused}) == nil and Process.get({__MODULE__, :ext_load_err}) == nil,
+          do: Process.delete({__MODULE__, :unload_created})
+
         # (#237) Each tag closes one statement (live: "SELECT 1; SELECT 2"
         # gives P T D C P T D C Z). The tag "*ABORT STATE*" means that the
         # server ignored the statement: it must never read as success.
@@ -3002,6 +3008,11 @@ defmodule SmartWire do
   # device, no symlink follow); a swapped name stays. The original error
   # stays the error; a failed removal is logged as a warning and added to the
   # error text, never hidden. Returns the error text.
+  #
+  # (#862 review) Limit: Erlang has no openat, fstatat or unlinkat, so the
+  # check and the removal use the name. A directory component swapped between
+  # the check and the removal is not detected. The Python and Go (Linux)
+  # drivers use the parent directory fd.
   defp remove_failed_unloads(message) do
     created = Process.delete({__MODULE__, :unload_created}) || []
 
