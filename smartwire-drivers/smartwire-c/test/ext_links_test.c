@@ -187,8 +187,8 @@ int main(void)
     close(rd); close(g_fd); close(C.fd);
     printf("ok fifo_unload\n");
 
-    /* control: local_data_dir unset follows a link only with unload_overwrite
-     * set (#656: by default an existing name, a link too, is refused) */
+    /* local_data_dir unset: a link is refused, with unload_overwrite off and
+     * on (#656: the driver never writes through a link) */
     snprintf(p, sizeof p, "%s/link", ROOT);
     begin(0);
     C.unload_overwrite = 0;
@@ -199,10 +199,10 @@ int main(void)
     begin(0);
     C.unload_overwrite = 1;
     f = do_unload(p);
-    assert(f && !C.ext_refused);
+    assert(f && C.ext_refused);
     fclose(f);
     close(g_fd); close(C.fd);
-    printf("ok unset_local_data_dir_unchanged\n");
+    printf("ok unset_local_data_dir_link_refused\n");
 
     printf("ALL OK\n");
     char cmd[300];

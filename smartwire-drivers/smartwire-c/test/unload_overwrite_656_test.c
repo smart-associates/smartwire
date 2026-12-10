@@ -77,6 +77,20 @@ int main(void)
         snprintf(what, sizeof what, "#656 %s: unload_overwrite=1 replaces", tag);
         expect_file(target, "ROW\n", what);
 
+        /* With unload_overwrite on, a symlink is still refused, and the
+         * file behind it keeps its content. */
+        {
+            char lnk[PATH_MAX + 32];
+            snprintf(lnk, sizeof lnk, "%s/lnk%d", ROOT, with_root);
+            f = fopen(target, "wb"); fputs("BEHIND\n", f); fclose(f);
+            assert(symlink(target, lnk) == 0);
+            begin(with_root, 1);
+            if (!unload(lnk, "EVIL\n")) { fprintf(stderr, "FAIL #656 %s: link followed\n", tag); return 1; }
+            snprintf(what, sizeof what, "#656 %s: unload_overwrite=1 refuses a symlink", tag);
+            expect_file(target, "BEHIND\n", what);
+            unlink(lnk);
+        }
+
         snprintf(fresh, sizeof fresh, "%s/new%d.txt", ROOT, with_root);
         begin(with_root, 0);
         if (unload(fresh, "NEW\n")) { fprintf(stderr, "FAIL new file refused: %s\n", C.ext_refused_err); return 1; }

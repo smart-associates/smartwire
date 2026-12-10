@@ -1745,13 +1745,39 @@ static int ext_open_unload_target(smartwire_conn *c, int dirfd, const char *name
                                   const char *shown, int replace, int nofollow,
                                   int *violation)
 {
-    int fd = openat(dirfd, name, O_WRONLY | O_CREAT | O_CLOEXEC
-                    | (nofollow ? O_NOFOLLOW : 0)
-                    | (replace ? O_TRUNC : O_EXCL), 0666);
-    if (fd >= 0 || errno != EEXIST || replace) return fd;
+    (void)nofollow;   /* (#656) every write target refuses a symlink now */
+    /* (#656, coordinator decision) Never follow a symlink, also with
+     * unload_overwrite on: a replace may only hit a regular file. O_TRUNC is
+     * not in the open: the file is emptied after fstat() shows a regular file. */
+    int fd = openat(dirfd, name, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW
+                    | (replace ? 0 : O_EXCL), 0666);
+    if (fd < 0 && (errno == ELOOP || errno == EMLINK)) {
+        *violation = 1;
+        nz_set_err(c, "external-table write refused: \"%s\" is a symbolic link; the "
+                   "driver never writes through a link, also with unload_overwrite (#656).",
+                   shown);
+        errno = ELOOP;
+        return -1;
+    }
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) != 0) { int e = errno; close(fd); errno = e; return -1; }
+        if (S_ISFIFO(st.st_mode)) return fd;
+        if (!S_ISREG(st.st_mode)) {
+            close(fd);
+            *violation = 1;
+            nz_set_err(c, "external-table write refused: \"%s\" is not a regular file "
+                       "or a FIFO (#656).", shown);
+            errno = EINVAL;
+            return -1;
+        }
+        if (replace && ftruncate(fd, 0) != 0) { int e = errno; close(fd); errno = e; return -1; }
+        return fd;
+    }
+    if (errno != EEXIST) return fd;
     struct stat ls;
     if (fstatat(dirfd, name, &ls, AT_SYMLINK_NOFOLLOW) == 0 && S_ISFIFO(ls.st_mode))
-        return openat(dirfd, name, O_WRONLY | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0));
+        return openat(dirfd, name, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
     ext_refuse_existing(c, shown, violation);
     errno = EEXIST;
     return -1;
