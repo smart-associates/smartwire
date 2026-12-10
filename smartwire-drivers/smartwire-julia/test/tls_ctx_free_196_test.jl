@@ -9,6 +9,10 @@ include("../src/SmartWire.jl")
 using .SmartWire
 using Sockets
 
+# #889: the missing path is inside a fresh temporary directory, so no other
+# process on a shared host can have created it.
+const MISSING_PEM = joinpath(mktempdir(), "ca.pem")
+
 if !isfile("/proc/self/statm")
     println("skip #196: /proc/self/statm is not available on this system")
     exit(0)
@@ -49,7 +53,7 @@ c = newconn()
 cases = [
     ("an invalid ssl_verify", 3000, () -> try SmartWire.upgrade_tls!(c, "bogus") catch; end),
     ("an unreadable ssl_root_cert", 3000,
-     () -> try SmartWire.upgrade_tls!(c, "ca", "/nonexistent/ca.pem") catch; end),
+     () -> try SmartWire.upgrade_tls!(c, "ca", MISSING_PEM) catch; end),
     ("a failed handshake", 1000, () -> begin
         h = newconn()
         try SmartWire.upgrade_tls!(h, "none") catch; end
