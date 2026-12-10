@@ -123,12 +123,18 @@ def test_per_set_paths():
     cases = [
         ("below the threshold", [(k + 100,) for k in range(N)], 30, SQL),
         ("option 0", [(k + 100,) for k in range(N)], 0, SQL),
-        ("non-ASCII text", [(k,) for k in range(N - 1)] + [("é",)], 20, SQL),
-        ("bytes", [(k,) for k in range(N - 1)] + [(b"x",)], 20, SQL),
+        ("non-ASCII text in set 1", [("é",)] + [(k,) for k in range(N - 1)],
+         20, SQL),
+        ("bytes in set 1", [(b"x",)] + [(k,) for k in range(N - 1)], 20, SQL),
         ("a column list", [(k + 100,) for k in range(N)], 20,
          "INSERT INTO t (j) VALUES (?)"),
         ("a literal in VALUES", [(k + 100,) for k in range(N)], 20,
          "INSERT INTO t VALUES (?, 1)"),
+        # Review: only the placeholder of the active paramstyle (qmark).
+        ("a %s placeholder", [(k + 100,) for k in range(N)], 20,
+         "INSERT INTO t VALUES (%s)"),
+        ("a quoted column", [(k + 100,) for k in range(N)], 20,
+         'INSERT INTO t ("i") VALUES (?)'),
         ("a dict set", [{"a": k} for k in range(N)], 20, SQL),
     ]
     for name, sets, threshold, sql in cases:
@@ -145,6 +151,83 @@ def test_per_set_paths():
           "list, literal, dict")
 
 
+class MixedCaseNps(BulkNps):
+    """The table column is the quoted mixed-case name "Ii"."""
+
+    def _frame(self, kind, body):
+        if kind == b"T":
+            body = body.replace(b"I\x00", b"Ii\x00", 1)
+        return super()._frame(kind, body)
+
+
+def test_column_names_fold_as_the_server():
+    # Review: NPS folds an unquoted name to upper case. "(i)" names the
+    # column I: bulk path. A quoted mixed-case column "Ii" is not the
+    # unquoted name ii (the per-set path fails on it too): no bulk path.
+    srv = BulkNps()
+    c = base._connection(srv)
+    c.cursor().executemany("INSERT INTO t (i) VALUES (?)",
+                           [(k + 100,) for k in range(N)])
+    assert len(_bulk_sent(srv)) == 1, srv.sent
+    srv = MixedCaseNps()
+    c = base._connection(srv)
+    try:
+        c.cursor().executemany("INSERT INTO t (ii) VALUES (?)",
+                               [(k + 100,) for k in range(N)])
+    except core.Error:
+        pass
+    assert not _bulk_sent(srv), srv.sent
+    print("ok   column names: unquoted folds to upper; quoted mixed case "
+          "does not match")
+
+
+def test_not_bulk_set_mid_stream():
+    # Review: the sets stream into the file. The first set the text form
+    # cannot carry ends the file; it and the later sets run one by one.
+    srv = BulkNps()
+    c = base._connection(srv)
+    cur = c.cursor()
+    sets = [(k + 100,) for k in range(N)]
+    sets[22] = ("\u00e9",)
+
+    def gen():
+        for s in sets:
+            yield s
+    try:
+        cur.executemany(SQL, gen())
+    except core.Error:
+        pass  # the fake table t(i) refuses the text; the path is the point
+    assert len(_bulk_sent(srv)) == 1 and len(srv.files[0]) == 22, srv.files
+    srv = BulkNps()
+    c = base._connection(srv)
+    cur = c.cursor()
+    sets[22] = (122,)
+    sets[23] = (b"x",)
+    try:
+        cur.executemany(SQL, iter(sets))
+    except core.Error as exc:
+        assert getattr(exc, "executemany_failed_set", None) == 24, exc
+    assert len(srv.files[0]) == 23, srv.files
+    print("ok   a set the bulk path cannot take: sets before it in bulk, "
+          "it and later sets one by one, set number right")
+
+
+def test_file_setup_error_keeps_per_set_path():
+    # Review: local_data_dir missing: WARNING, the per-set path, no error.
+    srv = BulkNps()
+    c = base._connection(srv)
+    c._local_data_dir = os.path.join(tempfile.gettempdir(),
+                                     "smartwire-842-no-such-dir", "x")
+    msgs = []
+    c.log.warning = lambda m, *a: msgs.append(m % a)
+    cur = c.cursor()
+    cur.executemany(SQL, [(k + 100,) for k in range(N)])
+    assert not _bulk_sent(srv), srv.sent
+    assert srv.committed == [k + 100 for k in range(N)], srv.committed
+    assert cur.rowcount == N and any("one by one" in m for m in msgs), msgs
+    print("ok   local_data_dir missing: WARNING, the per-set path loads all")
+
+
 def test_text_form():
     t = core._bulk_text
     assert t(None) == "\\N"
@@ -159,7 +242,9 @@ def test_text_form():
     assert t(1e-07) == "0.0000001" and t(2.5) == "2.5", t(1e-07)
     assert t(-1.5e20) == "-150000000000000000000", t(-1.5e20)
     assert t(datetime.datetime(2024, 1, 2, 3, 4, 5, 6)) == "2024-01-02 03:04:05.000006"
-    for bad in (float("nan"), 1e-40, 1e300, decimal.Decimal("Infinity"), "\x00", "é",
+    class Ts(datetime.datetime):
+        nanosecond = 7   # as pandas.Timestamp: isoformat writes 9 digits
+    for bad in (Ts(2024, 1, 1), float("nan"), 1e-40, 1e300, decimal.Decimal("Infinity"), "\x00", "é",
                 datetime.datetime(2024, 1, 1, tzinfo=datetime.timezone.utc)):
         try:
             t(bad)
@@ -209,7 +294,26 @@ def test_statement_error_reruns_per_set():
     else:
         raise AssertionError("no error")
     assert srv.committed == [], srv.committed
-    print("ok   bulk statement error: rolled back, per-set run, exact set")
+    # Review: a batch larger than _BULK_RERUN_MAX keeps no copy of its
+    # sets (a generator of millions of sets streams). Its statement error
+    # cannot run again and says that no set is known.
+    old = core._BULK_RERUN_MAX
+    core._BULK_RERUN_MAX = 5
+    try:
+        srv = BulkNps()
+        srv.fail_bulk = True
+        c = base._connection(srv)
+        try:
+            c.cursor().executemany(SQL, ((k + 100,) for k in range(N)))
+        except core.Error as exc:
+            assert "too large to run again" in str(exc), exc
+        else:
+            raise AssertionError("no error")
+        assert srv.committed == [] and _tx_words(srv)[-1] == "rollback"
+    finally:
+        core._BULK_RERUN_MAX = old
+    print("ok   bulk statement error: rolled back, per-set run, exact set; "
+          "no copy past _BULK_RERUN_MAX")
 
 
 def test_column_types():

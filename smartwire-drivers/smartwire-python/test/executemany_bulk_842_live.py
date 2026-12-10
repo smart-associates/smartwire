@@ -45,9 +45,15 @@ def rows(n):
         out.append((k, None if k % 7 == 0 else "v|%d\\x\n\r'N" % k,
                     datetime.date(2024, 1, 1) + datetime.timedelta(days=k % 400),
                     datetime.datetime(2024, 2, 3, 4, 5, 6, k % 1000000),
-                    Decimal("%d.25" % (k % 1000)), k / 3.0, k % 2 == 0))
-    out[1] = (1, "\\N", None, None, None, None, None)
-    out[2] = (2, "NULL", None, None, None, None, None)
+                    Decimal("%d.25" % (k % 1000)), k / 3.0, k % 2 == 0,
+                    ("", " a", "a ", "   ", "abcde")[k % 5]))
+    out[1] = (1, "\\N", None, None, None, None, None, "\\N")
+    out[2] = (2, "NULL", None, None, None, None, None, "NULL")
+    # Empty, leading, trailing and spaces-only text in VARCHAR and CHAR
+    # (review): the bulk path must store what the per-set path stores.
+    out[3] = (3, "", None, None, None, None, None, "")
+    out[4] = (4, "  lead and trail  ", None, None, None, None, None, " x ")
+    out[5] = (5, "    ", None, None, None, None, None, "     ")
     return out
 
 
@@ -56,7 +62,7 @@ def table(cur):
     if cur.fetchone()[0]:
         cur.execute("DROP TABLE " + T)
     cur.execute("CREATE TABLE %s (i int, v varchar(40), d date, ts timestamp,"
-                " n numeric(10,2), f double precision, b boolean)"
+                " n numeric(10,2), f double precision, b boolean, c char(5))"
                 " DISTRIBUTE ON RANDOM" % T)
 
 
@@ -66,7 +72,7 @@ def content(cur):
 
 
 def run(label, host, n):
-    sql = "INSERT INTO %s VALUES (?,?,?,?,?,?,?)" % T
+    sql = "INSERT INTO %s VALUES (?,?,?,?,?,?,?,?)" % T
     data = rows(n)
     conn = _conn(host)
     cur = conn.cursor()
@@ -93,8 +99,8 @@ def run(label, host, n):
         bad = list(data)
         # Values of the right Python type that the server refuses: a
         # NUMERIC(10,2) overflow and a text longer than VARCHAR(40).
-        bad[6] = (6, "x", None, None, Decimal("123456789.25"), None, None)
-        bad[n - 1] = (n - 1, "y" * 41, None, None, None, None, None)
+        bad[6] = (6, "x", None, None, Decimal("123456789.25"), None, None, None)
+        bad[n - 1] = (n - 1, "y" * 41, None, None, None, None, None, None)
         try:
             cur.executemany(sql, bad)
             check(label, "bad rows raise", False, "no error")
@@ -108,7 +114,7 @@ def run(label, host, n):
         cur.execute("SELECT 42")
         check(label, "connection in step", cur.fetchone()[0] == 42)
         uni = list(data[:50])
-        uni[3] = (3, "café", None, None, None, None, None)
+        uni[3] = (3, "café", None, None, None, None, None, None)
         cur.executemany(sql, uni)
         cur.execute("SELECT v FROM %s WHERE i = 3" % T)
         check(label, "non-ASCII text keeps the per-set path",
