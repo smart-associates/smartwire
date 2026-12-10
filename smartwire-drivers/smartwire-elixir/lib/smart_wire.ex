@@ -44,7 +44,7 @@ defmodule SmartWire do
   end
 
   defstruct [:transport, :sock, :host, :database, :user, :local_data_dir,
-             :port, :peer, :backend, :state, timeout: 30_000]
+             :unload_overwrite, :port, :peer, :backend, :state, timeout: 30_000]
 
   # ---- HSV2 handshake opcodes / auth codes / the master key ----------------
 
@@ -96,8 +96,8 @@ defmodule SmartWire do
   # an option of another driver: it was ignored, so `ssl_verfy: "full"` or
   # `securitylevl: 3` connected with no certificate check and no error.
   @connect_keys [:host, :port, :database, :user, :password, :security_level,
-                 :require_forward_secrecy, :local_data_dir, :timeout, :tcp_keepalive,
-                 :tcp_keepalive_idle, :tcp_keepalive_interval, :tcp_keepalive_count,
+                 :require_forward_secrecy, :local_data_dir, :unload_overwrite, :timeout,
+                 :tcp_keepalive, :tcp_keepalive_idle, :tcp_keepalive_interval, :tcp_keepalive_count,
                  :ssl_verify, :ssl_root_cert]
 
   @doc false
@@ -126,7 +126,8 @@ defmodule SmartWire do
   `:user` (required), `:password` (required), `:port` (default 5480),
   `:security_level` (0 prefer unsecured [default], 1 only unsecured,
   2 prefer TLS, 3 only TLS; any other value returns `{:error, message}` before
-  any network I/O, #238), `:local_data_dir` (default none), `:timeout`
+  any network I/O, #238), `:local_data_dir` (default none),
+  `:unload_overwrite` (default false: an unload refuses an existing file, #656), `:timeout`
   (milliseconds a read may wait, default 30_000),
   `:require_forward_secrecy` (default false), `:ssl_verify` and
   `:ssl_root_cert`. An unknown key returns `{:error, message}` before any network
@@ -245,6 +246,8 @@ defmodule SmartWire do
       conn = %__MODULE__{transport: :gen_tcp, sock: sock, host: host, peer: peer,
                          database: database, user: user,
                          local_data_dir: Keyword.get(opts, :local_data_dir),
+                         # (#656) only an explicit true replaces an existing unload file
+                         unload_overwrite: Keyword.get(opts, :unload_overwrite) == true,
                          port: port, timeout: Keyword.get(opts, :timeout, 30_000),
                          # running statement number, cancels in flight, statement counter,
                          # and (#237) the transaction state: open (1/0), failed (1/0)
@@ -2252,7 +2255,10 @@ defmodule SmartWire do
     # Refused: keep speaking the protocol (ack and stream as usual) but send the
     # bytes to the null device, so nothing lands outside local_data_dir. The
     # statement fails at 'Z'.
-    f = open_ext_write(conn, checked_ext_path(conn, path))
+    # (#656, owner decision) The server names the file, so an unload creates a
+    # NEW file and refuses an existing one, unless the caller set
+    # unload_overwrite. A refusal writes nothing and fails the statement at 'Z'.
+    f = open_ext_write(conn, checked_ext_path(conn, path), conn.unload_overwrite != true)
     transport_send(conn, <<0, 0, 0, 0>>)
     f
   end
@@ -2427,7 +2433,10 @@ defmodule SmartWire do
 
     key = {__MODULE__, :ext_refused}
     prev = Process.get(key)
-    f = open_ext_write(conn, checked_ext_path(conn, log_path))
+    # (#656) The server names the log file too: it always opens exclusive, so
+    # it never replaces a file and never follows a symlink. An existing file
+    # is skipped with the warning below; the load still succeeds.
+    f = open_ext_write(conn, checked_ext_path(conn, log_path), true)
 
     if Process.get(key) != prev do
       why = Process.get(key)
@@ -2538,9 +2547,9 @@ defmodule SmartWire do
 
   # Unload and log open: a refusal goes to the null device, as a containment
   # refusal does; the statement fails at ReadyForQuery.
-  defp open_ext_write(_conn, nil), do: elem(File.open(null_device(), [:append, :binary]), 1)
+  defp open_ext_write(_conn, nil, _excl), do: elem(File.open(null_device(), [:append, :binary]), 1)
 
-  defp open_ext_write(conn, target) do
+  defp open_ext_write(conn, target, excl) do
     result =
       if below_subdir?(conn, target) do
         # (#122) Erlang has no openat or O_NOFOLLOW, so there is no safe
@@ -2553,7 +2562,9 @@ defmodule SmartWire do
            "write the file directly in local_data_dir (#122)"}
       else
         # (#122) The containment check of the opened file also runs for a write.
-        open_ext_file(conn, target, [:append, :binary], true)
+        if excl,
+          do: open_ext_new(conn, target),
+          else: open_ext_file(conn, target, [:append, :binary], true)
       end
 
     case result do
@@ -2561,7 +2572,8 @@ defmodule SmartWire do
         # (#466, owner decision) An unload replaces the file: append made a
         # repeated export duplicate the rows. The truncate comes after the
         # checks, so a refused file keeps its content. A FIFO is left as is.
-        if match?({:ok, %{type: :regular}}, File.stat(target)) do
+        # (#656) In exclusive mode the file is new or a FIFO: never truncate.
+        if not excl and match?({:ok, %{type: :regular}}, File.stat(target)) do
           {:ok, 0} = :file.position(f, 0)
           :ok = :file.truncate(f)
         end
@@ -2583,6 +2595,30 @@ defmodule SmartWire do
         f
     end
   end
+
+  # (#656) Open a NEW file: :exclusive is O_CREAT|O_EXCL, so the open itself
+  # fails when the name exists (a file or a symlink, which it never follows),
+  # and no check-then-open race can replace a file. An existing FIFO stays
+  # allowed: a write to a FIFO destroys no stored data. Its open uses append
+  # mode, so a FIFO swapped for a file after the lstat is never emptied.
+  defp open_ext_new(conn, target) do
+    case open_ext_file(conn, target, [:write, :exclusive, :binary], true) do
+      {:error, :eexist} ->
+        case File.lstat(target) do
+          {:ok, %{type: :other}} -> open_ext_file(conn, target, [:append, :binary], true)
+          _ -> {:refused, exists_refusal(target)}
+        end
+
+      other ->
+        other
+    end
+  end
+
+  defp exists_refusal(target),
+    do:
+      "external-table write refused: the file #{inspect(target)} exists, and the driver " <>
+        "does not replace an existing file. Remove the file, or, for an unload, connect with " <>
+        "unload_overwrite: true to replace it"
 
   # (#122) True when the real directory of target is not the real root. An
   # unresolvable directory counts as below, so the caller refuses.

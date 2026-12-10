@@ -1,4 +1,5 @@
-# Offline tests for #466 (an unload replaces the file; a relative name
+# Offline tests for #656 (an unload or log never replaces an existing file
+# unless unload_overwrite is set), #466 (an unload with the option replaces the file; a relative name
 # resolves against local_data_dir), #488 (SET DATESTYLE is refused before the
 # send) and #450 (tcp_keepalive values). A loopback fake server plays the
 # appliance; the entry point is SmartWire.query/2. Dummy data only.
@@ -60,15 +61,63 @@ unload_script = fn path ->
   end
 end
 
-# ---- #466: two unloads to a file with old content leave one copy ----------
-target = root <> "/out.txt"
-File.write!(target, String.duplicate("OLD-ROW\n", 5))
-for _ <- 1..2 do
-  {res, _} = run.([local_data_dir: root], "SELECT 1", unload_script.(target))
-  check.(match?({:ok, _}, res), "unload failed: #{inspect(res)}")
+# ---- #466 + #656: with unload_overwrite, two unloads leave one copy ---------
+for opts <- [[local_data_dir: root], []] do
+  target = root <> "/out.txt"
+  File.write!(target, String.duplicate("OLD-ROW\n", 5))
+  for _ <- 1..2 do
+    {res, _} = run.([unload_overwrite: true] ++ opts, "SELECT 1", unload_script.(target))
+    check.(match?({:ok, _}, res), "unload failed (#{inspect(opts)}): #{inspect(res)}")
+  end
+  check.(File.read!(target) == "ROW\n", "#466 unload appended: #{inspect(File.read!(target))}")
 end
-check.(File.read!(target) == "ROW\n", "#466 unload appended: #{inspect(File.read!(target))}")
-IO.puts("ok #466 an unload replaces the file")
+IO.puts("ok #466 an unload with unload_overwrite replaces the file")
+
+# ---- #656: by default an existing file is refused and keeps its content ----
+for opts <- [[local_data_dir: root], []] do
+  keep = root <> "/keep656.txt"
+  File.write!(keep, "OLD-ROW\n")
+  {res, _} = run.(opts, "SELECT 1", unload_script.(keep))
+  check.(match?({:error, m} when is_binary(m), res) and String.contains?(elem(res, 1), keep) and
+           String.contains?(elem(res, 1), "unload_overwrite"),
+         "#656 existing file not refused (#{inspect(opts)}): #{inspect(res)}")
+  check.(File.read!(keep) == "OLD-ROW\n", "#656 old content lost: #{inspect(File.read!(keep))}")
+  # A symlink is never followed, with or without local_data_dir.
+  victim = root <> "/victim656.txt"
+  File.write!(victim, "VICTIM")
+  link = root <> "/link656.txt"
+  File.rm(link)
+  File.ln_s!(victim, link)
+  {res, _} = run.(opts, "SELECT 1", unload_script.(link))
+  check.(match?({:error, _}, res) and File.read!(victim) == "VICTIM",
+         "#656 symlink followed (#{inspect(opts)}): #{inspect(res)}")
+  new = root <> "/new656.txt"
+  File.rm(new)
+  {res, _} = run.(opts, "SELECT 1", unload_script.(new))
+  check.(match?({:ok, _}, res) and File.read!(new) == "ROW\n", "#656 new file not created: #{inspect(res)}")
+end
+IO.puts("ok #656 an unload never replaces an existing file by default")
+
+# ---- #656: a server-named log file is never replaced, never followed ------
+logframe = fn dir, name, content ->
+  <<?e, 0::32, (byte_size(dir) + 1)::signed-32, dir::binary, 0, name::binary, 0, 1::signed-32,
+    byte_size(content)::signed-32, content::binary, 0::signed-32>>
+end
+tag = fn t -> <<?C, 0::32, (byte_size(t) + 1)::signed-32, t::binary, 0>> end
+send_frames = fn frames -> fn s -> :ok = :gen_tcp.send(s, frames); Process.sleep(300); :ok end end
+File.write!(root <> "/OLD.SWTEST.nzlog", "old log\n")
+{res, _} = run.([local_data_dir: root], "SELECT 1",
+                send_frames.(logframe.("/tmp", "OLD.SWTEST", "new") <> tag.("INSERT 0 1") <> ready))
+check.(match?({:ok, _}, res), "#656 existing log failed the load: #{inspect(res)}")
+check.(File.read!(root <> "/OLD.SWTEST.nzlog") == "old log\n", "#656 existing log replaced")
+victim = root <> "/logvictim656.txt"
+File.write!(victim, "VICTIM")
+File.ln_s!(victim, root <> "/LNK.SWTEST.nzlog")
+{res, _} = run.([], "SELECT 1",
+                send_frames.(logframe.(root, "LNK.SWTEST", "evil") <> tag.("INSERT 0 1") <> ready))
+check.(match?({:ok, _}, res), "#656 symlink log failed the load: #{inspect(res)}")
+check.(File.read!(victim) == "VICTIM", "#656 log symlink followed: #{inspect(File.read!(victim))}")
+IO.puts("ok #656 a log file is never replaced and never follows a symlink")
 
 # ---- #466: a relative name lands in local_data_dir -------------------------
 File.rm("rel466.txt")

@@ -140,7 +140,9 @@ case File.ln(secret, root <> "/hard.dat") do
     check.(match?({:error, "external table load failed" <> _}, res) and reply == {:error_frame, "ER", "OR"},
            "load of a hard link must send EXTAB_ERROR and no data: #{inspect({res, reply})}")
     IO.puts("ok #51 load: hard link refused")
-    {res, _} = run.(opts, unload_script.(root <> "/hard.dat"))
+    # (#656) unload_overwrite: the hard-link guard must still fire on an
+    # existing name when the caller allows a replace.
+    {res, _} = run.([unload_overwrite: true] ++ opts, unload_script.(root <> "/hard.dat"))
     check.(match?({:error, "external-table path refused" <> _}, res), "unload to a hard link must be refused: #{inspect(res)}")
     check.(File.read(secret) == {:ok, "DUMMY-SECRET-123"}, "unload to a hard link must not write the outside file")
     IO.puts("ok #51 unload: hard link refused")

@@ -114,6 +114,12 @@ Transactions, empty SQL and several statements (#237):
 - An unload or log file that the driver cannot open fails the statement
   when the server is ready again ("cannot open ..."). The driver reads the
   data to the end and writes it nowhere, and the connection stays open.
+- An unload creates a new file (#656). When the file exists, the statement
+  fails with the path and the option name, and the file keeps its content.
+  Connect with `unload_overwrite: true` to replace an existing file. An
+  existing FIFO is always accepted. A log or bad file that the server names
+  is never replaced and never follows a symbolic link: the driver skips it
+  with a warning, and the load succeeds.
 - `SmartWire.query_multi(conn, "SELECT 1 AS a; SELECT 2 AS b")` returns
   `{:ok, [result_a, result_b]}`, one result per statement in order. An error
   in any statement returns `{:error, message}`; the statements before it ran.
