@@ -1,8 +1,8 @@
 #!/usr/bin/env Rscript
 # Live test (#816, #817) against real appliances. It creates T816R_N (1024
-# rows) in SWTEST and drops it at the end.
+# rows) in the test database and drops it at the end.
 #   SMARTWIRE_TEST_HOSTS="hostA,hostB" SMARTWIRE_TEST_USER=... \
-#   SMARTWIRE_TEST_PASSWORD=... [SMARTWIRE_TEST_DB=SWTEST] Rscript test/stream_816_live.R [mode]
+#   SMARTWIRE_TEST_PASSWORD=... SMARTWIRE_TEST_DB=... Rscript test/stream_816_live.R [mode]
 # mode "small" (default): small queries only, safe on NPS 7.2.
 # mode "mem_stream" / "mem_query": read 1,048,576 rows (a cross join) once,
 #   with sw_fetch(5000) or with sw_query(), and print the peak memory of the
@@ -11,9 +11,9 @@ src_path <- if (file.exists("R/smartwire.R")) "R/smartwire.R" else "../R/smartwi
 source(src_path)
 hosts <- strsplit(Sys.getenv("SMARTWIRE_TEST_HOSTS"), ",")[[1]]
 user <- Sys.getenv("SMARTWIRE_TEST_USER"); pass <- Sys.getenv("SMARTWIRE_TEST_PASSWORD")
-db <- Sys.getenv("SMARTWIRE_TEST_DB", "SWTEST")
+db <- Sys.getenv("SMARTWIRE_TEST_DB")
 mode <- commandArgs(TRUE)[1]; if (is.na(mode)) mode <- "small"
-if (!length(hosts) || user == "" || pass == "") {
+if (!length(hosts) || user == "" || pass == "" || db == "") {
   cat("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD\n")
   quit(status = 2)
 }

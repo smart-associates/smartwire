@@ -21,7 +21,7 @@ local({
 local({
   r <- .sw_error_rules()
   stopifnot(length(r) >= 20L, all(diff(vapply(r, `[[`, 0, "rule_order")) > 0))
-  stopifnot(identical(.sw_sqlstate_for("ERROR:  relation does not exist SWTEST.ADMIN.X")$sqlstate, "42P01"))
+  stopifnot(identical(.sw_sqlstate_for("ERROR:  relation does not exist TESTDB.ADMIN.X")$sqlstate, "42P01"))
   stopifnot(identical(.sw_sqlstate_for("ERROR:  Divide by 0")$sqlstate, "22012"))
   stopifnot(identical(.sw_sqlstate_for("ERROR:  Divide by 0")$rule, 30))
   stopifnot(is.null(.sw_sqlstate_for("ERROR:  something new")))
@@ -45,11 +45,11 @@ local({
 local({
   f <- fake_open()
   on.exit(fake_close(f))
-  fake_serve(f, fE("relation does not exist SWTEST.ADMIN.NO_SUCH_TAB_XYZ"), fZ())
+  fake_serve(f, fE("relation does not exist TESTDB.ADMIN.NO_SUCH_TAB_XYZ"), fZ())
   e <- fake_err(sw_query(f$con, "select * from no_such_tab_xyz"))
   stopifnot(inherits(e, "smartwire_error"), identical(e$sqlstate, "42P01"),
             identical(e$rule, 90),
-            identical(conditionMessage(e), "ERROR:  relation does not exist SWTEST.ADMIN.NO_SUCH_TAB_XYZ"))
+            identical(conditionMessage(e), "ERROR:  relation does not exist TESTDB.ADMIN.NO_SUCH_TAB_XYZ"))
   fake_serve(f, fE("unknown thing"), fZ())
   e <- fake_err(sw_query(f$con, "select 1"))
   stopifnot(is.null(e$sqlstate), identical(conditionMessage(e), "ERROR:  unknown thing"))
