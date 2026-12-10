@@ -1912,6 +1912,23 @@ sub _ext_below_subdir {
 # file that exists already: a silent replace could destroy any client file.
 # The text starts with "external-table path refused", so the caller takes the
 # refusal path and the protocol stays in step.
+# (#656) A FIFO with no reader would block the open for ever. Every write
+# open carries O_NONBLOCK: ENXIO then means "no reader", and the unload is
+# refused (the statement drains to 'Z'). O_NONBLOCK is cleared after the
+# open, so the writes block as normal.
+sub _ext_no_reader {
+    my ($path) = @_;
+    return "external-table path refused: the FIFO '$path' has no reader, so the unload "
+         . "cannot start. Start the reader first (#656)";
+}
+
+sub _ext_clear_nonblock {
+    my ($fh) = @_;
+    require POSIX;
+    my $fl = fcntl($fh, POSIX::F_GETFL(), 0);
+    return defined $fl && fcntl($fh, POSIX::F_SETFL(), $fl & ~POSIX::O_NONBLOCK());
+}
+
 sub _ext_exists_refusal {
     my ($path) = @_;
     return "external-table path refused: the file '$path' exists already. The driver "
@@ -1951,16 +1968,19 @@ sub _open_ext_file {
                      . "never writes through a link, also with unload_overwrite (#656)";
         return (undef, $link_msg) if !$extra && -l $path;
         require POSIX;
-        my $ok = sysopen($fh, $path, O_WRONLY | O_CREAT | $extra
+        my $nb = POSIX::O_NONBLOCK();
+        my $ok = sysopen($fh, $path, O_WRONLY | O_CREAT | $extra | $nb
                          | ($replace ? 0 : POSIX::O_EXCL()), 0666);
         if (!$ok && $!{EEXIST}) {
             return (undef, _ext_exists_refusal($path)) unless -p $path && !-l $path;
-            $ok = sysopen($fh, $path, O_WRONLY | $extra);
+            $ok = sysopen($fh, $path, O_WRONLY | $extra | $nb);
             # The name can change after the check: the OPENED file must be a FIFO.
             if ($ok && !-p $fh) { close $fh; return (undef, _ext_exists_refusal($path)) }
         }
+        return (undef, _ext_no_reader($path)) if !$ok && $!{ENXIO};
         return (undef, $link_msg) if !$ok && $!{ELOOP};
         return (undef, "cannot open $path: $!") unless $ok;
+        unless (_ext_clear_nonblock($fh)) { my $e = $!; close $fh; return (undef, "cannot open $path: $e") }
         unless (-p $fh) {
             unless (-f $fh) {
                 close $fh;
@@ -1990,7 +2010,8 @@ sub _open_ext_file {
     # (#656) O_EXCL unless the caller allows a replace; it also refuses a
     # symlink in the final component.
     require POSIX;
-    my $flags = ($write ? (O_WRONLY | O_CREAT | ($replace ? 0 : POSIX::O_EXCL())) : O_RDONLY)
+    my $flags = ($write ? (O_WRONLY | O_CREAT | POSIX::O_NONBLOCK() | ($replace ? 0 : POSIX::O_EXCL()))
+                        : O_RDONLY)
               | $nofollow;
     # (#109) Walk from a root descriptor where the platform allows it, so a
     # parent directory swapped after the check cannot move the O_CREAT
@@ -2010,12 +2031,16 @@ sub _open_ext_file {
     if (!$opened && $write && $!{EEXIST}) {
         # (#656) A FIFO that exists is allowed; the checks below still run.
         return (undef, _ext_exists_refusal($path)) unless -p $path && !-l $path;
-        $flags = O_WRONLY | $nofollow;
+        $flags = O_WRONLY | POSIX::O_NONBLOCK() | $nofollow;
         ($walked, $wfh) = $nofollow ? $self->_ext_walk_open($path, $flags) : (0);
         $fh = $wfh if $walked;
         $opened = $walked ? defined $fh : sysopen($fh, $path, $flags, 0666);
         # The name can change after the check: the OPENED file must be a FIFO.
         if ($opened && !-p $fh) { close $fh; return (undef, _ext_exists_refusal($path)) }
+    }
+    return (undef, _ext_no_reader($path)) if !$opened && $write && $!{ENXIO};
+    if ($opened && $write && !_ext_clear_nonblock($fh)) {
+        my $e = $!; close $fh; return (undef, "cannot open $path: $e");
     }
     unless ($opened) {
         # O_DIRECTORY|O_NOFOLLOW on a symlink component gives ENOTDIR.

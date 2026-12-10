@@ -90,5 +90,18 @@ for my $with_root (1, 0) {
           && (slurp("$root/LS.nzlog.2") // '') eq 'EVIL',
           "$tag: a log symlink is not followed, the log goes to LS.nzlog.2");
 }
+# A FIFO with no reader: refused at once, never a hang.
+for my $with_root (1, 0) {
+    for my $ow (0, 1) {
+        my $root = Cwd::realpath(tempdir(CLEANUP => 1));
+        my $fifo = "$root/noreader";
+        require POSIX;
+        POSIX::mkfifo($fifo, 0600) or die "mkfifo: $!";
+        my $err = unload($with_root ? $root : undef, $fifo, $ow, "ROW\n");
+        check(defined $err && $err =~ /no reader/,
+              "FIFO with no reader refused (root=$with_root, overwrite=$ow) (" . ($err // 'none') . ')');
+        unlink $fifo;
+    }
+}
 exit 1 if $failures;
 print "unload_overwrite_656_test: all passed\n";
