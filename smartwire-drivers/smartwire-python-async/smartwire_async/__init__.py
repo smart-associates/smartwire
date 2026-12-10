@@ -1058,6 +1058,45 @@ class RowStream:
         await self._core.aclose()
 
 
+
+def _unload_unlink(path, **kw):
+    """#862: a test replaces this to make the removal fail."""
+    _os.unlink(path, **kw)
+
+
+def _created_unload(name, f, st):
+    """#862: (name, file, fstat, parent directory fd or None) of an unload
+    file that this statement created. The parent fd is opened now and checked
+    to hold the same file, so a later removal cannot be redirected by a
+    swapped directory component. Without dir_fd (Windows), or when the check
+    fails, the fd is None and the removal uses the name."""
+    import stat as _stat
+    dfd = None
+    if _os.stat in _os.supports_dir_fd and _os.unlink in _os.supports_dir_fd:
+        try:
+            dfd = _os.open(_os.path.dirname(name) or ".", _os.O_RDONLY
+                           | getattr(_os, "O_DIRECTORY", 0) | getattr(_os, "O_CLOEXEC", 0))
+            now = _os.stat(_os.path.basename(name), dir_fd=dfd, follow_symlinks=False)
+            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                _os.close(dfd)
+                dfd = None
+        except OSError:
+            if dfd is not None:
+                _os.close(dfd)
+            dfd = None
+    return (name, f, st, dfd)
+
+
+def _forget_unloads(created):
+    """#862: drop the records and close their directory fds."""
+    for rec in created:
+        if rec[3] is not None:
+            try:
+                _os.close(rec[3])
+            except OSError:
+                pass
+    del created[:]
+
 class Connection:
     """One NPS connection. One in-flight statement at a time — hold it in a
     pool or open one per task for concurrency."""
@@ -1715,7 +1754,7 @@ class Connection:
             self._remove_failed_unloads(exc)
             raise
         finally:
-            self._unload_created = []
+            _forget_unloads(self._unload_created)
 
     def _remove_failed_unloads(self, exc: BaseException) -> None:
         """#862: remove a created file only when the name still points at
@@ -1724,20 +1763,25 @@ class Connection:
         logged at WARNING and added to the error text, never hidden."""
         import stat as _stat
         problems = []
-        for name, f, st in getattr(self, "_unload_created", ()):
+        for name, f, st, dfd in getattr(self, "_unload_created", ()):
             try:
                 f.close()   # Windows cannot remove an open file
             except Exception:
                 pass        # the statement error already reports the file
+            # #862 review: compare and remove relative to the parent directory
+            # fd opened at the create, so a swapped directory component cannot
+            # redirect the removal. Without dir_fd (Windows) the name is used.
+            base = _os.path.basename(name) if dfd is not None else name
+            kw = {"dir_fd": dfd} if dfd is not None else {}
             try:
-                now = _os.lstat(name)
+                now = _os.stat(base, follow_symlinks=False, **kw)
                 if not _stat.S_ISREG(now.st_mode) or \
                         (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
                     _log.warning("smartwire_async: unload failed: the name %r now"
                                  " points at another file; the driver does not"
                                  " remove it (#862)", name)
                     continue
-                _os.unlink(name)
+                _unload_unlink(base, **kw)
                 _log.warning("smartwire_async: unload failed: the driver removed"
                              " the incomplete file %r (#862)", name)
             except FileNotFoundError:
@@ -1747,6 +1791,7 @@ class Connection:
                         f" {name!r}: {rm_exc} (#862)")
                 _log.warning("smartwire_async: %s", note)
                 problems.append(note)
+        _forget_unloads(self._unload_created)
         if not problems:
             return
         if len(exc.args) == 1 and isinstance(exc.args[0], str):
@@ -1944,6 +1989,12 @@ class Connection:
                     type_error = type_error or self._dbos.type_error
                     await self._take_row(res, row, results, stream, type_error)
                 elif ch == "C":        # CommandComplete: tag like "INSERT 0 5"
+                    if getattr(self, "_ext_refused", None) is None:
+                        # #862 review: this statement of the SQL text ended
+                        # well, so its unload file is a good result; an error
+                        # of a LATER statement must not remove it. A local
+                        # file error (raised at 'Z') keeps the file listed.
+                        _forget_unloads(self._unload_created)
                     res.command_tag = (await self._read_body()).split(b"\0")[0].decode("utf-8", "replace").strip()
                     tag = res.command_tag.split()
                     if len(tag) >= 3 and tag[0] == "INSERT":
@@ -2682,7 +2733,7 @@ class Connection:
             try:
                 st = _os.fstat(f.fileno())
                 if _stat.S_ISREG(st.st_mode):
-                    self._unload_created.append((name_used, f, st))
+                    self._unload_created.append(_created_unload(name_used, f, st))
             except (OSError, AttributeError, ValueError):
                 pass
         self._w.write(b"\0\0\0\0")                # ack: file open, start sending

@@ -84,27 +84,70 @@ async def test_failed_removal_in_error():
     with tempfile.TemporaryDirectory() as tmp:
         root = os.path.realpath(tmp)
         target = os.path.join(root, "out.txt")
-        real = os.unlink
+        real = smartwire_async._unload_unlink
 
         def refuse(p, *a, **k):
-            if p == target:
-                raise PermissionError(13, "Permission denied", p)
-            return real(p, *a, **k)
+            raise PermissionError(13, "Permission denied", p)
 
-        os.unlink = refuse
+        smartwire_async._unload_unlink = refuse
         try:
             err, _ = await _query(_failing(target), None)
         finally:
-            os.unlink = real
+            smartwire_async._unload_unlink = real
         assert err and "maxerrors" in err, err
         assert "could not remove" in err and target in err, err
     print("ok   failed removal: the server error stays, the error names it")
 
 
+async def test_later_statement_error_keeps_earlier_file():
+    # #862 review: an error of a LATER statement must not remove the file
+    # that an EARLIER statement unloaded well.
+    with tempfile.TemporaryDirectory() as tmp:
+        target = os.path.join(os.path.realpath(tmp), "out.txt")
+        tag = b"INSERT 0 1\0"
+        script = (_u_frame(target, b"1|a\n") + b"C" + MARK + i32(len(tag)) + tag
+                  + b"E" + MARK + i32(len(b"ERROR:  division by zero\0"))
+                  + b"ERROR:  division by zero\0" + READY)
+        err, _ = await _query(script, None)
+        assert err and "division by zero" in err, err
+        with open(target, "rb") as f:
+            assert f.read() == b"1|a\n", "the good unload file was removed"
+    print("ok   later statement fails: the earlier good file stays")
+
+
+async def test_swapped_directory_not_followed():
+    # #862 review: the removal uses the parent fd from the create.
+    with tempfile.TemporaryDirectory() as tmp:
+        d = os.path.join(os.path.realpath(tmp), "d")
+        os.mkdir(d)
+        target = os.path.join(d, "out.txt")
+        real = smartwire_async.Connection._remove_failed_unloads
+
+        def swap_dir(self, exc):
+            os.rename(d, d + ".moved")
+            os.mkdir(d)
+            with open(target, "wb") as f:
+                f.write(b"other\n")
+            return real(self, exc)
+
+        smartwire_async.Connection._remove_failed_unloads = swap_dir
+        try:
+            err, _ = await _query(_failing(target), None)
+        finally:
+            smartwire_async.Connection._remove_failed_unloads = real
+        with open(target, "rb") as f:
+            assert f.read() == b"other\n", "the file in the new directory changed"
+        assert not os.path.exists(os.path.join(d + ".moved", "out.txt")), \
+            "the created file in the moved directory was not removed"
+    print("ok   swapped directory: the removal uses the parent fd")
+
+
 async def main():
     failed = 0
     for t in (test_failed_unload_removed_then_retry, test_swapped_name_not_removed,
-              test_overwrite_and_success_keep_file, test_failed_removal_in_error):
+              test_overwrite_and_success_keep_file, test_failed_removal_in_error,
+              test_later_statement_error_keeps_earlier_file,
+              test_swapped_directory_not_followed):
         try:
             await t()
         except Exception as exc:
