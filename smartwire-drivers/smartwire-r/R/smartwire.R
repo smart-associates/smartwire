@@ -78,7 +78,7 @@
 sw_connect <- function(host, database, user, password,
                        port = 5480L, security_level = 0L,
                        local_data_dir = NULL, query_timeout = NULL,
-                       unload_overwrite = FALSE) {
+                       unload_overwrite = FALSE, unload_timestamp = FALSE) {
   if (!is.null(query_timeout) &&
       (!is.numeric(query_timeout) || length(query_timeout) != 1L ||
        is.na(query_timeout) || query_timeout <= 0))
@@ -107,6 +107,9 @@ sw_connect <- function(host, database, user, password,
   # (#656, owner decision) An unload never replaces an existing file unless the
   # caller sets this: the server names the file. Only an explicit TRUE counts.
   con$unload_overwrite <- isTRUE(unload_overwrite)
+  # (#656, owner decision) A taken unload name goes to NAME.YYYYMMDD-HHMMSS
+  # instead of a refusal. Off by default; unload_overwrite wins.
+  con$unload_timestamp <- isTRUE(unload_timestamp)
   con$ext_refused <- NULL
   con$closed <- FALSE                      # (#29) set when the server ends the session
   # (#237) Transaction state, kept from the command tags: NPS sends no
@@ -1681,6 +1684,27 @@ sw_query_params <- function(con, sql, params) {
   suppressWarnings(.open_ext_file(con, path, "ab"))
 }
 
+# (#656, owner decision) unload_timestamp: when the unload name is taken,
+# write to NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, ... Each name opens
+# exclusive with no symlink follow, and a warning names the file. An existing
+# FIFO at NAME is still written as is. A refusal goes to the null device.
+.ext_open_stamped <- function(con, target) {
+  if (is.null(target)) return(file(nullfile(), "ab"))
+  tryCatch({
+    fh <- tryCatch(.ext_open_new(con, target), smartwire_ext_exists = function(e) NULL)
+    if (is.null(fh)) {
+      lo <- .open_ext_log(con, paste0(target, ".", format(Sys.time(), "%Y%m%d-%H%M%S")))
+      .sw_warn("the unload file '", target, "' exists; the data was written to '", lo$used, "'")
+      fh <- lo$fh
+    }
+    fh
+  }, error = function(e) {
+    if (!grepl("^external-table path refused", conditionMessage(e))) stop(e)
+    .ext_refuse(con, conditionMessage(e))
+    file(nullfile(), "ab")
+  })
+}
+
 .ext_is_regular <- function(path) {
   if (.Platform$OS.type != "unix") return(isFALSE(file.info(path)$isdir))
   identical(suppressWarnings(system2("test", c("-f", shQuote(path)))), 0L)
@@ -1718,7 +1742,9 @@ sw_query_params <- function(con, sql, params) {
   target <- .checked_ext_path(con, path)
   # (#656) Exclusive unless unload_overwrite: an existing file is refused, the
   # data goes to the null device (no partial file) and the statement fails at 'Z'.
-  fh <- .open_ext_write(con, target, excl = !isTRUE(con$unload_overwrite))
+  fh <- if (!isTRUE(con$unload_overwrite) && isTRUE(con$unload_timestamp))
+    .ext_open_stamped(con, target)
+  else .open_ext_write(con, target, excl = !isTRUE(con$unload_overwrite))
   writeBin(as.raw(c(0, 0, 0, 0)), con$s); flush(con$s)
   fh
 }

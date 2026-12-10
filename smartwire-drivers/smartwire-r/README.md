@@ -56,7 +56,10 @@ An unload (an external table or `REMOTESOURCE` write to a client file)
 creates a new file. When the file exists, the statement fails with the path
 and the option name, and the file keeps its content. Call
 `sw_connect(..., unload_overwrite = TRUE)` to replace an existing file. An
-existing FIFO is always accepted. A log or bad file that the server names is
+existing FIFO is always accepted.
+With `unload_timestamp = TRUE`, an unload to a taken name writes to `NAME.YYYYMMDD-HHMMSS`
+(local time), then `.2`, `.3`, ..., and a warning names that file.
+`unload_overwrite = TRUE` wins when both options are set. A log or bad file that the server names is
 never replaced, never appended to and never follows a symbolic link. When
 the name exists, the driver writes the log to the first free name of
 `NAME.2`, `NAME.3`, ..., and a warning names that file. The load succeeds.

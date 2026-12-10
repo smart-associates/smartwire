@@ -27,7 +27,7 @@ session <- function(dir, server, body) {
   list(caught = caught, got = got, con = con)
 }
 
-unload <- function(dir, path, overwrite = FALSE) {
+unload <- function(dir, path, overwrite = FALSE, stamp = FALSE) {
   pl <- charToRaw(path)
   session(dir, function(ss) {
     writeBin(c(raw(26), .pack_i32(length(pl) + 1L), pl, as.raw(0),
@@ -35,6 +35,7 @@ unload <- function(dir, path, overwrite = FALSE) {
     flush(ss)
   }, function(con) {
     con$unload_overwrite <- overwrite
+    con$unload_timestamp <- stamp
     fh <- .ext_unload_init(con); .ext_unload_data(con, fh)
   })
 }
@@ -64,6 +65,27 @@ if (.Platform$OS.type == "unix") {
         paste("#656 overwrite through a symlink not refused:", r$con$ext_refused))
   check(identical(readLines(victim), "VICTIM"), "#656 overwrite changed the link target")
 }
+
+# #656 (owner decision): unload_timestamp writes a taken name to
+# NAME.YYYYMMDD-HHMMSS, then .2; a warning names it; overwrite wins.
+for (d in list(root, NULL)) {
+  t <- file.path(root, "ts656.txt")
+  unlink(Sys.glob(paste0(t, "*"))); writeLines("OLD", t)
+  for (k in 1:2) {
+    w <- NULL
+    r <- withCallingHandlers(unload(d, t, stamp = TRUE),
+      warning = function(x) { w <<- c(w, conditionMessage(x)); invokeRestart("muffleWarning") })
+    names <- basename(Sys.glob(paste0(t, ".*")))
+    check(is.null(r$caught) && is.null(r$con$ext_refused), paste("#656 stamp:", r$con$ext_refused))
+    check(length(names) == k && all(grepl("^ts656\\.txt\\.[0-9]{8}-[0-9]{6}(\\.2)?$", names)),
+          paste("#656 stamp names:", paste(names, collapse = ",")))
+    check(any(vapply(names, function(n) any(grepl(n, w, fixed = TRUE)), TRUE)), "#656 the warning names the file")
+  }
+  check(identical(readLines(t), "OLD"), "#656 stamp changed the old file")
+  r <- unload(d, t, overwrite = TRUE, stamp = TRUE)
+  check(identical(readLines(t), "ROW"), "#656 overwrite must win over the stamp")
+}
+cat("ok #656 unload_timestamp writes a taken name to NAME.YYYYMMDD-HHMMSS\n")
 
 # #656: by default an existing file or a symlink is refused, and the file
 # keeps its content. A new file is created. An existing FIFO is accepted.
