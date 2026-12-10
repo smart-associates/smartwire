@@ -23,13 +23,13 @@ public class LogExclusive656Test {
             String l = confined ? "localDataDir: " : "no localDataDir: ";
             try {
                 Files.write(victim, "PRECIOUS\n".getBytes(StandardCharsets.UTF_8));
-                Path existing = dir.resolve("T.SWTEST.nzlog");
+                Path existing = dir.resolve("T.DB1.nzlog");
                 Files.write(existing, "OLD LOG\n".getBytes(StandardCharsets.UTF_8));
-                Files.createSymbolicLink(dir.resolve("T.SWTEST.nzbad"), victim);
+                Files.createSymbolicLink(dir.resolve("T.DB1.nzbad"), victim);
 
                 FakeWire f = new FakeWire();
-                f.e(dir.toString(), "T.SWTEST", 1, "new log\n")
-                 .e(dir.toString(), "T.SWTEST", 2, "bad row\n")
+                f.e(dir.toString(), "T.DB1", 1, "new log\n")
+                 .e(dir.toString(), "T.DB1", 2, "bad row\n")
                  .C("INSERT 0 1").Z().select("A", "7").Z();
                 WireConnection w = f.wire();
                 if (confined) w.localDataDir = dir.toString();
@@ -43,7 +43,7 @@ public class LogExclusive656Test {
                 expect(l + "a link at the bad file name is not followed",
                     new String(Files.readAllBytes(victim), StandardCharsets.UTF_8).equals("PRECIOUS\n"),
                     new String(Files.readAllBytes(victim), StandardCharsets.UTF_8));
-                Path log2 = dir.resolve("T.SWTEST.nzlog.2"), bad2 = dir.resolve("T.SWTEST.nzbad.2");
+                Path log2 = dir.resolve("T.DB1.nzlog.2"), bad2 = dir.resolve("T.DB1.nzbad.2");
                 expect(l + "the log goes to the next free name",
                     Files.exists(log2) && new String(Files.readAllBytes(log2), StandardCharsets.UTF_8).equals("new log\n"), "missing");
                 expect(l + "the bad file goes to the next free name, not through the link",
@@ -53,20 +53,20 @@ public class LogExclusive656Test {
                     w.lastNotices.stream().anyMatch(n -> n.contains(log2.toString())), String.valueOf(w.lastNotices));
                 // A third load with .2 taken goes to .3.
                 FakeWire h = new FakeWire();
-                h.e(dir.toString(), "T.SWTEST", 1, "third\n").C("INSERT 0 1").Z();
+                h.e(dir.toString(), "T.DB1", 1, "third\n").C("INSERT 0 1").Z();
                 WireConnection w3 = h.wire();
                 if (confined) w3.localDataDir = dir.toString();
                 w3.query("INSERT INTO t SELECT * FROM EXTERNAL 'x'");
                 expect(l + "the next load goes to .3",
-                    new String(Files.readAllBytes(dir.resolve("T.SWTEST.nzlog.3")), StandardCharsets.UTF_8).equals("third\n"), "missing");
+                    new String(Files.readAllBytes(dir.resolve("T.DB1.nzlog.3")), StandardCharsets.UTF_8).equals("third\n"), "missing");
                 expect(l + "the session stays in step", "7".equals(w.query("SELECT 7").rows.get(0)[0]), "");
 
                 // Review of PR #841: an existing FIFO counts as taken (next name),
                 // and a link that appears between the check and the open also
                 // moves the log to the next name; it is never dropped.
-                Path nzstats = dir.resolve("T.SWTEST.nzstats");
+                Path nzstats = dir.resolve("T.DB1.nzstats");
                 new ProcessBuilder("mkfifo", nzstats.toString()).inheritIO().start().waitFor();
-                Path raceName = dir.resolve("T.SWTEST.nzlog.4");
+                Path raceName = dir.resolve("T.DB1.nzlog.4");
                 java.util.concurrent.atomic.AtomicBoolean raced = new java.util.concurrent.atomic.AtomicBoolean();
                 WireConnection.extTestBeforeLogOpen = file -> {
                     if (file.toPath().equals(raceName) && raced.compareAndSet(false, true)) {
@@ -75,17 +75,17 @@ public class LogExclusive656Test {
                 };
                 try {
                     FakeWire k = new FakeWire();
-                    k.e(dir.toString(), "T.SWTEST", 3, "stats\n").e(dir.toString(), "T.SWTEST", 1, "fourth\n")
+                    k.e(dir.toString(), "T.DB1", 3, "stats\n").e(dir.toString(), "T.DB1", 1, "fourth\n")
                      .C("INSERT 0 1").Z();
                     WireConnection wk = k.wire();
                     if (confined) wk.localDataDir = dir.toString();
                     wk.query("INSERT INTO t SELECT * FROM EXTERNAL 'x'");
                     expect(l + "a FIFO log name counts as taken",
-                        new String(Files.readAllBytes(dir.resolve("T.SWTEST.nzstats.2")), StandardCharsets.UTF_8).equals("stats\n"), "missing");
+                        new String(Files.readAllBytes(dir.resolve("T.DB1.nzstats.2")), StandardCharsets.UTF_8).equals("stats\n"), "missing");
                     expect(l + "the race hook fired", raced.get(), "no");
                     expect(l + "a link that appears in the window moves the log to the next name",
-                        Files.isRegularFile(dir.resolve("T.SWTEST.nzlog.5"), java.nio.file.LinkOption.NOFOLLOW_LINKS)
-                        && new String(Files.readAllBytes(dir.resolve("T.SWTEST.nzlog.5")), StandardCharsets.UTF_8).equals("fourth\n"),
+                        Files.isRegularFile(dir.resolve("T.DB1.nzlog.5"), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                        && new String(Files.readAllBytes(dir.resolve("T.DB1.nzlog.5")), StandardCharsets.UTF_8).equals("fourth\n"),
                         String.valueOf(wk.lastNotices));
                     expect(l + "the race link target is unchanged",
                         new String(Files.readAllBytes(victim), StandardCharsets.UTF_8).equals("PRECIOUS\n"), "changed");
@@ -94,7 +94,7 @@ public class LogExclusive656Test {
                 // A new log name is still written.
                 Files.delete(existing);
                 FakeWire g = new FakeWire();
-                g.e(dir.toString(), "T.SWTEST", 1, "fresh\n").C("INSERT 0 1").Z();
+                g.e(dir.toString(), "T.DB1", 1, "fresh\n").C("INSERT 0 1").Z();
                 WireConnection w2 = g.wire();
                 if (confined) w2.localDataDir = dir.toString();
                 w2.query("INSERT INTO t SELECT * FROM EXTERNAL 'x'");

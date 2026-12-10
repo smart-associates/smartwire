@@ -122,7 +122,7 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Conn828E2E:SMARTWIRE_TEST_HOSTS"
   "PrepE2E:SMARTWIRE_TEST_HOSTS"
   "ExtTabE2E:SMARTWIRE_TEST_HOSTS"
-  # #656: an unload refuses an existing file unless unloadOverwrite=true.
+  # #656: an unload refuses an existing file unless unloadOverwrite=true. Also needs SMARTWIRE_TEST_DATABASE (a scratch database).
   "biz.smartassociates.smartwire.jdbc.Unload656E2E:SMARTWIRE_TEST_HOSTS"
   "LiveConnectTest:SMARTWIRE_TEST_HOSTS"
   "TlsTest:SMARTWIRE_TEST_HOSTS"
