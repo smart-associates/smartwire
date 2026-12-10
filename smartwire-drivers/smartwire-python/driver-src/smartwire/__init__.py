@@ -71,7 +71,7 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
             require_forward_secrecy=False, tcp_keepalive_idle=60,
             tcp_keepalive_interval=15, tcp_keepalive_count=4,
             text_values=False, unload_overwrite=False,
-            unload_timestamp=False):
+            unload_timestamp=False, executemany_bulk_rows=20):
     # logLevel (#567): -1 (the default) or None sets no level: the driver
     # logger follows the application's logging configuration (WARNING when
     # the application configures nothing). The default is an int, so that
@@ -111,6 +111,13 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
     # True writes an unload whose file exists to NAME.YYYYMMDD-HHMMSS (local
     # time), then .2, .3, ..., with a WARNING and a cursor notice that name
     # the new file. unload_overwrite=True wins over it.
+    # executemany_bulk_rows (#842): executemany() of a plain
+    # "INSERT INTO t [(all columns)] VALUES (?, ...)" batch with at least
+    # this many sets, under autocommit, loads the rows through an external
+    # table from a temporary client file (one statement, one commit). A bad
+    # row rolls back every set, and the DataError names each failed set.
+    # A value the text form cannot carry exactly (bytes, non-ASCII text,
+    # NaN, an aware datetime) keeps the per-set path. 0 turns it off.
     # local_data_dir (#37): confine the client files that the server names in
     # external-table frames ('l' load, 'u' unload, 'e' log) to this
     # directory, by canonical path. None (the default) keeps the old
@@ -144,7 +151,8 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
                       tcp_keepalive_count=tcp_keepalive_count,
                       text_values=text_values,
                       unload_overwrite=unload_overwrite,
-                      unload_timestamp=unload_timestamp)
+                      unload_timestamp=unload_timestamp,
+                      executemany_bulk_rows=executemany_bulk_rows)
 
 
 # #258: the result of session_state().
