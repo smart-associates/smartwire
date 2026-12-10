@@ -401,6 +401,93 @@ static void sw_sigpipe_unblock(sw_sigpipe_guard *g)
 #define SW_SIGPIPE_END   }
 #endif
 
+#if !defined(SMARTWIRE_NO_TLS) && defined(MSG_NOSIGNAL)
+/* (#746 reopened) The guard above covered SSL_write and SSL_connect only.
+ * OpenSSL also writes from SSL_read (an alert after a bad record or an
+ * unexpected EOF), from SSL_shutdown and from a renegotiation. On a dead
+ * peer that write() raised SIGPIPE and killed the host process (exit 141).
+ * A guard around each call is easy to forget at the next call site, so the
+ * TLS session gets its own socket BIO that sends with MSG_NOSIGNAL. Every
+ * byte that OpenSSL writes goes through sw_bio_write(), so no SSL_* call
+ * can raise SIGPIPE, and the process-wide SIGPIPE action stays unchanged.
+ * The BIO copies the behaviour of BIO_s_socket that libssl reads: the
+ * retry flags, the EOF flag (OpenSSL 3 needs it to report an unexpected
+ * EOF) and the fd. It never closes the fd: smartwire_close() does. */
+static int sw_bio_fd(BIO *b) { return (int)(intptr_t)BIO_get_data(b); }
+
+static int sw_bio_retry(int e)
+{
+    return e == EINTR || e == EAGAIN || e == EWOULDBLOCK || e == EINPROGRESS || e == EALREADY;
+}
+
+static int sw_bio_write(BIO *b, const char *d, int n)
+{
+    BIO_clear_retry_flags(b);
+    ssize_t r = send(sw_bio_fd(b), d, (size_t)n, MSG_NOSIGNAL);
+    if (r < 0 && sw_bio_retry(errno)) BIO_set_retry_write(b);
+    return (int)r;
+}
+
+static int sw_bio_read(BIO *b, char *d, int n)
+{
+    if (!d) return 0;
+    BIO_clear_retry_flags(b);
+    ssize_t r = recv(sw_bio_fd(b), d, (size_t)n, 0);
+    if (r < 0 && sw_bio_retry(errno)) BIO_set_retry_read(b);
+    else if (r == 0) BIO_set_flags(b, BIO_FLAGS_IN_EOF);
+    return (int)r;
+}
+
+static int sw_bio_puts(BIO *b, const char *s) { return sw_bio_write(b, s, (int)strlen(s)); }
+
+static long sw_bio_ctrl(BIO *b, int cmd, long num, void *ptr)
+{
+    (void)num;
+    switch (cmd) {
+    case BIO_C_GET_FD:
+        if (ptr) *(int *)ptr = sw_bio_fd(b);
+        return sw_bio_fd(b);
+    case BIO_CTRL_EOF:   return BIO_test_flags(b, BIO_FLAGS_IN_EOF) != 0;
+    case BIO_CTRL_FLUSH: return 1;
+    case BIO_CTRL_GET_CLOSE: return BIO_NOCLOSE;
+    case BIO_CTRL_SET_CLOSE: return 1;
+    default: return 0;
+    }
+}
+
+static BIO_METHOD *sw_bio_method;
+static void sw_bio_method_init(void)
+{
+    BIO_METHOD *m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK |
+                                 BIO_TYPE_DESCRIPTOR, "smartwire socket");
+    if (m && BIO_meth_set_write(m, sw_bio_write) && BIO_meth_set_read(m, sw_bio_read) &&
+        BIO_meth_set_puts(m, sw_bio_puts) && BIO_meth_set_ctrl(m, sw_bio_ctrl))
+        sw_bio_method = m;
+    else if (m)
+        BIO_meth_free(m);
+}
+
+/* Bind the TLS session to fd. Returns 1, or 0 when OpenSSL is out of
+ * memory: the caller must then fail the connect, never fall back to a
+ * BIO that can raise SIGPIPE. */
+static int sw_ssl_bind_fd(SSL *ssl, int fd)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, sw_bio_method_init);
+    if (!sw_bio_method) return 0;
+    BIO *b = BIO_new(sw_bio_method);
+    if (!b) return 0;
+    BIO_set_data(b, (void *)(intptr_t)fd);
+    BIO_set_init(b, 1);
+    SSL_set_bio(ssl, b, b);
+    return 1;
+}
+#elif !defined(SMARTWIRE_NO_TLS)
+/* No MSG_NOSIGNAL (macOS): sw_nosigpipe_fd() gave the socket SO_NOSIGPIPE,
+ * so the stock socket BIO cannot raise SIGPIPE. */
+static int sw_ssl_bind_fd(SSL *ssl, int fd) { return SSL_set_fd(ssl, fd) == 1; }
+#endif
+
 /* Send the 16-byte CancelRequest (int32 16, int32 80877102, pid, key) in
  * PLAINTEXT on a NEW socket, then read that socket to EOF: the server closes
  * it after it applied the cancel (libpq does the same). Only then may the
@@ -4966,7 +5053,7 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
             if (!is_ip && X509_VERIFY_PARAM_set1_host(vp, host, 0) != 1)
                 FAIL("could not set the expected certificate hostname \"%s\"", host);
         }
-        SSL_set_fd(c->ssl, fd);
+        if (!sw_ssl_bind_fd(c->ssl, fd)) FAIL("could not attach the TLS session to the socket");
         int sslc;
         SW_SIGPIPE_BEGIN
         sslc = SSL_connect(c->ssl);
