@@ -1943,17 +1943,32 @@ sub _open_ext_file {
         # step: an existing file keeps its data and no partial file appears.
         # A FIFO holds no data to lose and stays allowed. A log file never
         # follows a symlink. $replace restores the #466 truncate.
-        my $extra = $opt{log} ? $self->_ext_nofollow_flag : 0;
+        # (#656, coordinator decision) Never follow a symlink, also with
+        # unload_overwrite on: a replace may only hit a regular file. The
+        # file is emptied after the stat, not by O_TRUNC in the open.
+        my $extra = $self->_ext_nofollow_flag;
+        my $link_msg = "external-table path refused: '$path' is a symbolic link; the driver "
+                     . "never writes through a link, also with unload_overwrite (#656)";
+        return (undef, $link_msg) if !$extra && -l $path;
         require POSIX;
         my $ok = sysopen($fh, $path, O_WRONLY | O_CREAT | $extra
-                         | ($replace ? POSIX::O_TRUNC() : POSIX::O_EXCL()), 0666);
+                         | ($replace ? 0 : POSIX::O_EXCL()), 0666);
         if (!$ok && $!{EEXIST}) {
             return (undef, _ext_exists_refusal($path)) unless -p $path && !-l $path;
             $ok = sysopen($fh, $path, O_WRONLY | $extra);
         }
-        return (undef, "external-table path refused: '$path' is a symbolic link "
-                     . "and a log file never follows links") if !$ok && $!{ELOOP};
+        return (undef, $link_msg) if !$ok && $!{ELOOP};
         return (undef, "cannot open $path: $!") unless $ok;
+        unless (-p $fh) {
+            unless (-f $fh) {
+                close $fh;
+                return (undef, "external-table path refused: '$path' is not a regular file or a FIFO (#656)");
+            }
+            if ($replace && !truncate($fh, 0)) {
+                my $e = $!; close $fh;
+                return (undef, "cannot empty $path: $e");
+            }
+        }
         binmode $fh;
         return ($fh, undef);
     }

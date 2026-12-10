@@ -67,6 +67,12 @@ for my $with_root (1, 0) {
     check((slurp($t) // '') eq "PRECIOUS\n", "$tag: the existing file keeps its content");
     $err = unload($ldd, $t, 1, "ROW\n");
     check(!defined $err && (slurp($t) // '') eq "ROW\n", "$tag: unload_overwrite(1) replaces " . ($err // ''));
+    # With unload_overwrite on, a symlink is still refused.
+    spew($t, "BEHIND\n");
+    symlink($t, "$root/lnk") or die "symlink: $!";
+    $err = unload($ldd, "$root/lnk", 1, "EVIL\n");
+    check(defined $err && slurp($t) eq "BEHIND\n", "$tag: unload_overwrite(1) refuses a symlink (" . ($err // 'none') . ')');
+    unlink "$root/lnk";
     $err = unload($ldd, "$root/new.txt", 0, "NEW\n");
     check(!defined $err && (slurp("$root/new.txt") // '') eq "NEW\n", "$tag: a new file is created " . ($err // ''));
 
