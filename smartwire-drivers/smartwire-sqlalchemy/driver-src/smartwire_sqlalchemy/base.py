@@ -729,7 +729,21 @@ class NetezzaTypeCompiler(compiler.GenericTypeCompiler):
         return "ABSTIME"
 
     def visit_unicode(self, type_, **kw):
-        return "NVARCHAR(%d)" % type_.length
+        # Unicode() has no length by default, and "%d" % None raised
+        # TypeError (#851). Use dialect.text_length, as visit_text does.
+        return self.visit_NVARCHAR(type_, **kw)
+
+    def visit_VARCHAR(self, type_, **kw):
+        # NPS refuses VARCHAR without a length. String() and cast(x, String)
+        # have none, so use dialect.text_length (#851). A given length wins.
+        return self._render_string_type(
+            "VARCHAR", type_.length or self.dialect.text_length, type_.collation)
+
+    def visit_NVARCHAR(self, type_, **kw):
+        # As visit_VARCHAR, for national characters (#851).
+        return self._render_string_type(
+            "NVARCHAR", type_.length or self.dialect.text_length,
+            getattr(type_, "collation", None))
 
    #Check usage of following types
     def visit_HSTORE(self, type_, **kw):

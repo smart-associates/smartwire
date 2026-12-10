@@ -167,6 +167,17 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   driver on a scripted server) and the DROP SESSION check in
   `test/transactions_157_live.py`.
 
+## Unreleased (December 2026) - String and Unicode get a default length (#851)
+
+- NPS refuses `VARCHAR` and `NVARCHAR` without a length. `String()`,
+  `Unicode()`, `VARCHAR()` and `NVARCHAR()` with no length now compile to
+  `VARCHAR(n)` or `NVARCHAR(n)`, in DDL and in `CAST`. n is
+  `dialect.text_length` (default 4000, the same default as `Text`). A given
+  length wins. Set `engine.dialect.text_length` to change it. NPS limits a
+  row to 65535 bytes, and the NPS maximum is 64000 for `VARCHAR` and 16000
+  for `NVARCHAR`.
+- `Unicode()` with no length raised `TypeError`. It compiles now.
+
 ## Unreleased (December 2026) - indexes are skipped (#850)
 
 - NPS has no indexes and refuses `CREATE INDEX`. The dialect now compiles
