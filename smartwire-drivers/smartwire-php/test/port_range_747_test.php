@@ -32,13 +32,16 @@ if ($srv === false) {
 }
 stream_set_blocking($srv, false);
 
+// #889: a library path inside a fresh temporary directory that is never created.
+$missingLib = sys_get_temp_dir() . '/sw747_' . bin2hex(random_bytes(8)) . '/libsmartwire.so';
+
 foreach ([70000, 65536, 0, -1, -5480] as $port) {
     foreach (['connect', 'connectKerberos'] as $m) {
         try {
             if ($m === 'connect') {
-                SmartWire::connect('127.0.0.1', 'D', 'u', 'p', $port, 0, '/nonexistent/libsmartwire.so');
+                SmartWire::connect('127.0.0.1', 'D', 'u', 'p', $port, 0, $missingLib);
             } else {
-                SmartWire::connectKerberos('127.0.0.1', 'D', 'u', $port, 0, '/nonexistent/libsmartwire.so');
+                SmartWire::connectKerberos('127.0.0.1', 'D', 'u', $port, 0, $missingLib);
             }
             check(false, "$m port $port: no error");
         } catch (SmartWireException $e) {
