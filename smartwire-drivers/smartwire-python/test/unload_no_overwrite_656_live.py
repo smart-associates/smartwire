@@ -3,7 +3,7 @@ stays as it was. unload_overwrite=True replaces it.
 
 Runs only when SMARTWIRE_TEST_HOSTS is set (comma-separated host names).
 Other variables: SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD,
-SMARTWIRE_TEST_DB (default SWTEST), SMARTWIRE_TEST_PORT (default 5480).
+SMARTWIRE_TEST_DB (required), SMARTWIRE_TEST_PORT (default 5480).
 Exit codes: 0 = pass on every host; 1 = a check failed; 2 = no host is set.
 """
 import os
@@ -27,7 +27,7 @@ def check(label, what, ok, detail=""):
 def _conn(host, **kw):
     c = smartwire.connect(
         host=host, port=int(os.environ.get("SMARTWIRE_TEST_PORT", "5480")),
-        database=os.environ.get("SMARTWIRE_TEST_DB", "SWTEST"),
+        database=os.environ["SMARTWIRE_TEST_DB"],
         user=os.environ["SMARTWIRE_TEST_USER"],
         password=os.environ["SMARTWIRE_TEST_PASSWORD"], logLevel=40,
         timeout=30, **kw)
