@@ -1,5 +1,11 @@
 # smartwire-jdbc changelog
 
+## 0.2.10 (December 2026)
+
+No change in the JDBC driver. The version string follows the release. The
+installers put the setup scripts in `/usr/local/share/smartwire-jdbc/setup/`
+on every format (#903).
+
 ## 0.2.9 (December 2026)
 
 These changes came after the 0.2.8 release (PR #236). The driver version

@@ -1,6 +1,6 @@
 [package]
 name = "smartwire"
-version = "0.2.9"
+version = "0.2.10"
 edition = "2021"
 description = "Smart Associates pure-Rust driver for IBM Netezza (NPS) — no ODBC, no C libraries. Implements the NPS wire protocol over a plain TcpStream."
 license = "MIT"
