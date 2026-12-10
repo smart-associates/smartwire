@@ -996,6 +996,7 @@ sub _query_start {
     # stay flat; the caller finishes the stream or uses a second connection.
     Carp::croak(BUSY_MSG) if $self->{stream};
     $self->{failed_statement} = undef;
+    $self->{unload_created} = [];    # #862: the files that this text creates
     Carp::croak('connection is closed') unless $self->{s};
     utf8::encode($sql) if utf8::is_utf8($sql);
     # #237: NPS answers an empty or blank text with EmptyQueryResponse. That
@@ -1049,6 +1050,8 @@ sub _query {
 sub _query_end {
     my ($self, $sql, $err, @res) = @_;
     delete @$self{qw(load_fail load_guard)};    # #292: they end with the statement
+    # #862: take the list now; the #237 ROLLBACK below starts a new text.
+    my $created = delete $self->{unload_created};
     my $q = $self->{q};
     # Review of PR #295: read these now. The #237 ROLLBACK below runs a
     # nested query that sets them again for its own text.
@@ -1139,6 +1142,12 @@ sub _query_end {
     # #817 (review of PR #827): a server error gives an error object with
     # ->sqlstate; as a string it is the same text as before. Only server
     # text is mapped: a driver-made text stays a plain string.
+    if ($err) {
+        # #862: the original error stays the error; only a failed removal
+        # adds its text.
+        my $more = _remove_failed_unloads($created);
+        $err = _strip_at($err) . $more . "\n" if $more && !ref $err;
+    }
     $err = Smart::Wire::Client::Error->new($err) if $err && $srv_err && !ref $err;
     die $err if $err;
     return $res[0] // [];
@@ -1307,6 +1316,10 @@ sub _step {
     }
     elsif ($r eq 'C') {   # CommandComplete: tag like "INSERT 0 5"
         my $tag = $self->_body;
+        # #862: the statement ended without an error, so an unload file
+        # that it created is a good result: a later failure in the same
+        # text must not remove it.
+        $self->{unload_created} = [];
         $tag =~ s/\0.*$//s;
         $self->_note_tx_tag($tag);
         my ($th) = split ' ', uc $tag;
@@ -2124,7 +2137,10 @@ sub _open_ext_write {
         # (#656) Only an unload may replace a file, and only with unload_overwrite.
         my ($fh, $why) = $self->_open_ext_file($target, 1, 0,
             replace => !$log && $self->{unload_overwrite}, log => $log);
-        return $fh if $fh;
+        if ($fh) {
+            $self->_note_unload_created($target, $fh) if !$log && !$self->{unload_overwrite};
+            return $fh;
+        }
         # (#656, owner decision) The name is taken and unload_timestamp is on:
         # write NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, ... Each try is
         # exclusive with no symlink follow. Overwrite wins (it never gets here).
@@ -2136,6 +2152,7 @@ sub _open_ext_write {
                 my $cand = $n == 1 ? "$target.$stamp" : "$target.$stamp.$n";
                 ($fh, $why) = $self->_open_ext_file($cand, 1, 0);
                 if ($fh) {
+                    $self->_note_unload_created($cand, $fh);
                     warn "smartwire: WARNING - the unload file '$target' exists already; "
                        . "the unload went to '$cand' (unload_timestamp, #656)\n";
                     return $fh;
@@ -2159,6 +2176,40 @@ sub _open_ext_write {
         or Carp::croak("$what: cannot open null device: $!");
     binmode $nfh;
     return $nfh;
+}
+
+# #862: an unload that fails must not leave its file behind: the #656 rule
+# then refuses the retry, and a partial file can read as a good result. Note
+# a file only when this statement created it: an exclusive create (O_EXCL)
+# of a regular file. A replace (unload_overwrite) and a FIFO are not noted,
+# and log, bad and stats files never come here.
+sub _note_unload_created {
+    my ($self, $path, $fh) = @_;
+    return unless -f $fh;          # a FIFO stays, the reader owns it
+    my @st = stat(_);
+    push @{ $self->{unload_created} //= [] }, { path => $path, dev => $st[0], ino => $st[1] };
+}
+
+# #862: after a failed statement, remove the unload files that it created.
+# Remove a file only when the name still points at the same file (device
+# and inode by lstat, so a symlink or a swapped file is never removed). The
+# statement error stays the error. A failed removal gives a WARNING, and
+# its text is added to the error. Returns that added text, or ''.
+sub _remove_failed_unloads {
+    my $list = shift or return '';
+    my @bad;
+    for my $f (@$list) {
+        my @st = lstat($f->{path});
+        unless (@st && -f _ && $st[0] == $f->{dev} && $st[1] == $f->{ino}) {
+            push @bad, "the unload file '$f->{path}' was not removed: the name no longer "
+                     . "points at the file that the driver created";
+            next;
+        }
+        next if unlink $f->{path};
+        push @bad, "the unload file '$f->{path}' was not removed: $!";
+    }
+    warn "smartwire: WARNING - $_ (#862)\n" for @bad;
+    return join('', map { "; $_" } @bad);
 }
 
 sub _ext_unload_init {
