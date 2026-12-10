@@ -488,6 +488,10 @@ module SmartWire
     # true: an unload replaces it. A log file is never replaced.
     attr_accessor :unload_overwrite
 
+    # (#656) false (default). true: an unload to a taken name writes
+    # NAME.YYYYMMDD-HHMMSS (then .2, .3). unload_overwrite wins when both are on.
+    attr_accessor :unload_timestamp
+
     # security_level: 0 prefer unsecured (default), 1 only unsecured,
     # 2 prefer TLS, 3 only TLS.
     #
@@ -550,7 +554,7 @@ module SmartWire
     # statements later follow the timeout and cancel rules of #query.
     def self.connect(host:, database:, user:, password: nil, port: 5480, security_level: 0,
                      kerberos: false, ssl_verify: 'none', ssl_root_cert: nil,
-                     local_data_dir: nil, require_forward_secrecy: false, unload_overwrite: false,
+                     local_data_dir: nil, require_forward_secrecy: false, unload_overwrite: false, unload_timestamp: false,
                      connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
                      tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
                      drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS)
@@ -587,6 +591,7 @@ module SmartWire
 
       client = new
       client.unload_overwrite = unload_overwrite == true
+      client.unload_timestamp = unload_timestamp == true
       client.instance_variable_set(:@stream_drain_seconds, drain_seconds)
       client.instance_variable_set(:@keepalive,
                                    tcp_keepalive ? [tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count] : nil)
@@ -2890,10 +2895,37 @@ module SmartWire
       return File.open(File::NULL, 'ab') if target.nil?
 
       # (#656) Only an unload may replace a file, and only with unload_overwrite.
-      open_ext_file(target, true, false, replace: !log && @unload_overwrite == true, log: log)
+      begin
+        open_ext_file(target, true, false, replace: !log && @unload_overwrite == true, log: log)
+      rescue ExtExists
+        raise unless !log && @unload_timestamp == true && @unload_overwrite != true
+
+        open_unload_timestamped(target)
+      end
     rescue ExtPathRefused => e
       ext_refuse(e.message)
       File.open(File::NULL, 'ab')
+    end
+
+    # (#656, owner decision) The unload name is taken and unload_timestamp is
+    # on: write NAME.YYYYMMDD-HHMMSS (local time), then .2, .3, ... Each try is
+    # exclusive with no symlink follow (the same open as the first try). A
+    # WARNING names the new file.
+    def open_unload_timestamped(target)
+      stamp = Time.now.strftime('%Y%m%d-%H%M%S')
+      (1..1000).each do |n|
+        cand = n == 1 ? "#{target}.#{stamp}" : "#{target}.#{stamp}.#{n}"
+        begin
+          # target passed checked_ext_path; a suffix keeps the same directory.
+          f = open_ext_file(cand, true, false, replace: false)
+          warn "WARNING: smartwire: the unload file #{target.inspect} exists already; " \
+               "the unload went to #{cand.inspect} (unload_timestamp, #656)"
+          return f
+        rescue ExtExists
+          next
+        end
+      end
+      raise ExtPathRefused, "external-table write refused: no free timestamped name after #{target.inspect} (#656)"
     end
 
     def ext_unload_init

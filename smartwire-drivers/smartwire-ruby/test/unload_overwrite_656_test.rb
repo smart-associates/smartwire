@@ -22,7 +22,7 @@ end
 
 READY = "Z\xFF\xFF\xFF\xFF".b + [0].pack('N')
 
-def unload(dir, path, payload, overwrite)
+def unload(dir, path, payload, overwrite, timestamp = false)
   server = TCPServer.new('127.0.0.1', 0)
   t = Thread.new do
     conn = server.accept
@@ -41,6 +41,7 @@ def unload(dir, path, payload, overwrite)
   c.instance_variable_set(:@host, 'fake.example')
   c.instance_variable_set(:@local_data_dir, dir)
   c.unload_overwrite = overwrite
+  c.unload_timestamp = timestamp
   err = nil
   begin
     Timeout.timeout(10) { c.query('SELECT 1') }
@@ -113,6 +114,24 @@ Dir.mktmpdir('sw656_') do |dir|
           File.exist?(fresh_ls) && File.binread(fresh_ls) == 'EVIL',
           "#{tag}: a log symlink is not followed, the log goes to LS.nzlog.2")
     %w[LE.nzlog LE.nzlog.2 LS.nzlog LS.nzlog.2 victim.txt].each { |f| File.delete(File.join(dir, f)) }
+  end
+end
+
+# unload_timestamp: a taken name goes to NAME.YYYYMMDD-HHMMSS, then .2;
+# overwrite wins when both are on.
+Dir.mktmpdir('sw656ts_') do |dir|
+  [dir, nil].each do |root|
+    tag = root ? 'local_data_dir set' : 'no local_data_dir'
+    t = File.join(dir, 't.csv')
+    File.binwrite(t, "OLD\n")
+    e1 = unload(root, t, "A\n", false, true)
+    e2 = unload(root, t, "B\n", false, true)
+    stamped = Dir.children(dir).grep(/\At\.csv\.\d{8}-\d{6}(\.2)?\z/)
+    check(e1.nil? && e2.nil? && File.binread(t) == "OLD\n" && stamped.size == 2,
+          "#{tag}: timestamp gives two stamped files, the taken file is kept (#{stamped.inspect} #{e1&.message} #{e2&.message})")
+    e = unload(root, t, "OW\n", true, true)
+    check(e.nil? && File.binread(t) == "OW\n", "#{tag}: overwrite and timestamp together: overwrite wins")
+    Dir.children(dir).each { |f| File.delete(File.join(dir, f)) }
   end
 end
 
