@@ -101,6 +101,7 @@ if !Sys.iswindows()
     # the reader is a separate process: opening a FIFO for write blocks until it exists
     out = joinpath(base, "fifo.got")
     p = run(pipeline(`cat $fifo`, stdout=out), wait=false)
+    sleep(1)   # #656: the open fails at once without a reader, so let cat open first
     (err, c) = unload(root, fifo)
     wait(p)
     check(err === nothing && c.ext_refused === nothing && slurp(out) == "PAYLOAD",

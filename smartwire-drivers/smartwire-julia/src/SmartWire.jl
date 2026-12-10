@@ -2761,6 +2761,24 @@ function ext_open_new(path::AbstractString)
     ext_open_fifo(path)
 end
 
+# #656 (review): a write open of a FIFO blocks until a reader opens the other
+# end, so a FIFO with no reader hung the statement. Every write open adds
+# O_NONBLOCK: a FIFO with no reader then fails at once with ENXIO, and the
+# statement fails at 'Z' with a clear reason. A regular file ignores the flag.
+# After the open the flag is cleared, so later writes block as usual.
+const EXT_O_NONBLOCK = Sys.iswindows() ? 0 : Int(Base.Filesystem.JL_O_NONBLOCK)
+function ext_clear_nonblock(fd::Cint)
+    EXT_O_NONBLOCK == 0 && return
+    F_GETFL, F_SETFL = Cint(3), Cint(4)          # the same on Linux and macOS
+    fl = ccall(:fcntl, Cint, (Cint, Cint), fd, F_GETFL)
+    fl < 0 && throw(SystemError("fcntl(F_GETFL)", Libc.errno()))
+    ccall(:fcntl, Cint, (Cint, Cint, Cint), fd, F_SETFL, fl & ~Cint(EXT_O_NONBLOCK)) < 0 &&
+        throw(SystemError("fcntl(F_SETFL)", Libc.errno()))
+    nothing
+end
+ext_fifo_no_reader(path) = ExtPathRefused("external-table path refused: \"$path\" is a " *
+    "FIFO with no reader; start the reader before the statement")
+
 # #656: open an existing name only when it is a FIFO. Append mode never
 # empties a file, and the opened handle must be a FIFO, so a swap of the FIFO
 # for a regular file between the check and the open destroys nothing.
@@ -2770,8 +2788,16 @@ function ext_open_fifo(path::AbstractString)
     (s !== nothing && ispath_fifo(s)) || throw(ext_exists_refusal(path))
     # O_WRONLY without O_CREAT or O_TRUNC: Julia's "a" mode seeks, which a FIFO
     # refuses (ESPIPE). Windows has no FIFO here, so it never reaches this line.
-    fd = ccall(:open, Cint, (Cstring, Cint), path, Cint(Base.Filesystem.JL_O_WRONLY))
-    fd < 0 && throw(SystemError("opening file \"$path\"", Libc.errno()))
+    # O_NOFOLLOW: a link swapped in after the lstat is never followed.
+    fl = Base.Filesystem.JL_O_WRONLY | EXT_O_NONBLOCK | ext_nofollow_flag()
+    fd = ccall(:open, Cint, (Cstring, Cint), path, Cint(fl))
+    if fd < 0
+        err = Libc.errno()
+        err == Libc.ENXIO && throw(ext_fifo_no_reader(path))
+        err == Libc.ELOOP && throw(ext_link_refusal(path))
+        throw(SystemError("opening file \"$path\"", err))
+    end
+    ext_clear_nonblock(fd)
     io = Base.fdio(fd, true)
     if !ispath_fifo(stat(io))
         Base.close(io)
@@ -2793,13 +2819,15 @@ function ext_open_replace(path::AbstractString)
     nofollow = Sys.iswindows() ? 0 : ext_nofollow_flag()
     pre = nothing
     io = if nofollow != 0
-        flags = Base.Filesystem.JL_O_WRONLY | Base.Filesystem.JL_O_CREAT | nofollow
+        flags = Base.Filesystem.JL_O_WRONLY | Base.Filesystem.JL_O_CREAT | nofollow | EXT_O_NONBLOCK
         fd = ccall(:open, Cint, (Cstring, Cint, Cint), path, Cint(flags), Cint(0o666))
         if fd < 0
             err = Libc.errno()
             err == Libc.ELOOP && throw(ext_link_refusal(path))
+            err == Libc.ENXIO && throw(ext_fifo_no_reader(path))
             throw(SystemError("opening file \"$path\"", err))
         end
+        ext_clear_nonblock(fd)
         Base.fdio(fd, true)
     else
         pre = try (x = lstat(path); ispath(x) ? x : nothing) catch; nothing end
@@ -2851,7 +2879,7 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
     end
     io = if nofollow != 0
         flags = (write ? (Base.Filesystem.JL_O_WRONLY | Base.Filesystem.JL_O_CREAT |
-                          0) : Base.Filesystem.JL_O_RDONLY) | nofollow
+                          EXT_O_NONBLOCK) : Base.Filesystem.JL_O_RDONLY) | nofollow
         # #656: an unload asks for a NEW file. O_EXCL makes the open fail with
         # EEXIST when the name exists, so no existing file is ever replaced.
         excl_flags = excl ? flags | Base.Filesystem.JL_O_EXCL : flags
@@ -2875,8 +2903,10 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
         end
         if fd < 0
             errno == Libc.ELOOP && throw(ExtPathRefused(link_msg))
+            write && errno == Libc.ENXIO && throw(ext_fifo_no_reader(path))
             throw(SystemError("opening file \"$path\"", errno))
         end
+        write && ext_clear_nonblock(fd)
         Base.fdio(fd, true)
     else
         open(path, write ? "a" : "r")

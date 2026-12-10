@@ -100,8 +100,18 @@ for with_root in (true, false)
     if !Sys.iswindows()
         f = joinpath(r, "fifo656")
         run(`mkfifo $f`)
+        # #656 review: a FIFO with no reader must not hang. The statement fails
+        # with a clear reason, and the session stays usable (the drain ran).
+        for ow in (false, true)
+            t0 = time()
+            (err, c) = unload(with_root ? r : nothing, f; overwrite=ow)
+            check(time() - t0 < 5 && c.ext_refused !== nothing && occursin("no reader", c.ext_refused),
+                  "#656 FIFO with no reader (root=$with_root, overwrite=$ow): $err $(c.ext_refused)")
+            check(err === nothing, "#656 FIFO with no reader: the stream must drain: $err")
+        end
         # The reader is a separate process: a FIFO open blocks until both ends exist.
         rd = open(`timeout 20 cat $f`)
+        sleep(1)   # the open no longer waits for a reader (#656 review): let cat open first
         (err, c) = unload(with_root ? r : nothing, f)
         got = read(rd, String)
         check(err === nothing && c.ext_refused === nothing && got == "PAYLOAD",
