@@ -1776,8 +1776,14 @@ static int ext_open_unload_target(smartwire_conn *c, int dirfd, const char *name
     }
     if (errno != EEXIST) return fd;
     struct stat ls;
-    if (fstatat(dirfd, name, &ls, AT_SYMLINK_NOFOLLOW) == 0 && S_ISFIFO(ls.st_mode))
-        return openat(dirfd, name, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fstatat(dirfd, name, &ls, AT_SYMLINK_NOFOLLOW) == 0 && S_ISFIFO(ls.st_mode)) {
+        /* The name can change after the check: open with no create and no
+         * link, then require that the OPENED file is a FIFO. */
+        int ff = openat(dirfd, name, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+        struct stat fs;
+        if (ff >= 0 && fstat(ff, &fs) == 0 && S_ISFIFO(fs.st_mode)) return ff;
+        if (ff >= 0) close(ff);
+    }
     ext_refuse_existing(c, shown, violation);
     errno = EEXIST;
     return -1;
@@ -1858,6 +1864,14 @@ static FILE *ext_open_checked2(smartwire_conn *c, const char *path, int load, in
         struct stat ls;
         if (lstat(path, &ls) == 0 && S_ISFIFO(ls.st_mode)) {
             fd = ext_open_beneath(root, path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC, &escape);
+            /* Check-then-open: the OPENED file must still be a FIFO, or an
+             * existing regular file swapped in would take the rows. */
+            struct stat fs;
+            if (fd >= 0 && (fstat(fd, &fs) != 0 || !S_ISFIFO(fs.st_mode))) {
+                close(fd);
+                ext_refuse_existing(c, path, violation);
+                return NULL;
+            }
         } else {
             ext_refuse_existing(c, path, violation);
             return NULL;
