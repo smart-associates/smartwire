@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.22`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.23`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -189,6 +189,14 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   indexes. They stay in `CREATE TABLE`. A `UNIQUE` `Index(...)` is skipped
   with a louder WARNING, because it no longer keeps uniqueness. NPS does not
   enforce `UNIQUE` in any case.
+
+## smart.23 (December 2026) - star import works (#891)
+
+- `__all__` had a missing comma (`"UNICODE" "ARRAY"` became one string) and
+  names that the module never defines (`ARRAY`, `dialect`, `HSTORE`, `JSON`
+  and others). `from smartwire_sqlalchemy import *` raised `AttributeError`.
+  `__all__` now lists only names the module defines. Test:
+  `test/star_import_891_test.py`. The upstream nzalchemy has the same defect.
 
 ## smart.22 (December 2026) - commit error keeps the server reason, more quoted keywords (#806, #807)
 
