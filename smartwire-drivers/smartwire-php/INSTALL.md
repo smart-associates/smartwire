@@ -64,6 +64,14 @@ a plain-English message** if it's missing, rather than installing a driver
 that will fail at first use. If you see that message, install
 `macos-smartwire-<version>.pkg` first.
 
+**Setup scripts on macOS (#903).** The pkg installs its setup scripts in
+`/usr/local/share/smartwire-php/setup/`. Before 0.2.10 they were in
+`/usr/local/share/smartwire/setup/`, the directory of the C package
+(`smartwire`). The postinstall script removes those old copies only when
+`pkgutil --pkg-info biz.smartassociates.smartwire` finds no C package
+receipt. While the C package is installed, it owns these files and they
+stay.
+
 ## 4. Verify it worked
 
 ```bash

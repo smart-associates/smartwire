@@ -60,6 +60,22 @@ dpkg -l smartwire-jdbc
 Expected: a line starting `ii  smartwire-jdbc  <version>`. The leading `ii` (not
 `iF` or `rc`) means fully installed and configured.
 
+### macOS (.pkg)
+
+```bash
+sudo installer -pkg macos-smartwire-jdbc-<version>.pkg -target /
+```
+
+Expected: `installer: The install was successful.`
+
+**Setup scripts on macOS (#903).** The pkg installs its setup scripts in
+`/usr/local/share/smartwire-jdbc/setup/`. Before 0.2.10 they were in
+`/usr/local/share/smartwire/setup/`, the directory of the C package
+(`smartwire`). The postinstall script removes those old copies only when
+`pkgutil --pkg-info biz.smartassociates.smartwire` finds no C package
+receipt. While the C package is installed, it owns these files and they
+stay.
+
 ### MSI (Windows)
 
 Double-click `windows-smartwire-jdbc-<version>.msi`, or silently:

@@ -557,6 +557,36 @@ def _deb_postinst_script(ship_dbeaver_registration, setup_dir, package="smartwir
     return "\n".join(lines)
 
 
+# (#903) Before 0.2.10 the php, dotnet and jdbc pkgs put their setup
+# scripts in the setup directory of the C package. These are the old paths.
+_C_PACKAGE = "smartwire"
+_C_PKG_ID = "biz.smartassociates.smartwire"
+_OLD_SHARED_SETUP_DIR = "/usr/local/share/smartwire/setup"
+_OLD_SHARED_SETUP_FILES = ("setup-kerberos.sh", "merge-krb5.py", "setup-dbeaver.sh")
+_PKGUTIL = "/usr/sbin/pkgutil"
+
+
+def _old_setup_cleanup(old_dir, pkgutil, c_pkg_id):
+    """Shell text that removes the old shared copies of the setup scripts
+    (Issue #903), but only when the C package receipt is absent.
+
+    The C package owns these files. pkgutil --pkg-info exits 0 when the
+    receipt exists and 1 when it does not; any other result (pkgutil missing
+    or failed) keeps the files, so a failed check never deletes them.
+    """
+    files = " ".join('"%s/%s"' % (old_dir, f) for f in _OLD_SHARED_SETUP_FILES)
+    return "\n".join([
+        "# (#903) Remove the old copies of the setup scripts from the directory",
+        "# of the C package, only when the C package is not installed.",
+        '"%s" --pkg-info %s >/dev/null 2>&1' % (pkgutil, c_pkg_id),
+        "C_RECEIPT=$?",
+        'if [ "$C_RECEIPT" -eq 1 ]; then',
+        "  rm -f %s" % files,
+        '  rmdir "%s" "%s" 2>/dev/null || true' % (old_dir, os.path.dirname(old_dir)),
+        "fi",
+    ])
+
+
 def _postinstall_script(driver, ship_dbeaver_registration):
     """Runs the Kerberos auto-config (always) and, for smartwire-jdbc, the
     DBeaver driver registration, after pkgbuild's payload copy.
@@ -575,6 +605,9 @@ def _postinstall_script(driver, ship_dbeaver_registration):
     whole package install over an optional convenience step.
     """
     lines = ["#!/bin/sh", "set -u", ""]
+    if package_name(driver) != _C_PACKAGE:
+        lines.append(_old_setup_cleanup(_OLD_SHARED_SETUP_DIR, _PKGUTIL, _C_PKG_ID))
+        lines.append("")
     # (#112) The copy beside this postinstall, in installer(8)'s private
     # Scripts directory. setup-kerberos.sh finds merge-krb5.py beside itself.
     lines.append('SCRIPTS_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)')

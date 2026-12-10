@@ -106,3 +106,76 @@ def test_the_check_finds_a_shared_path(drivers):
         return paths
     found = collisions(drivers, "pkg", shared)
     assert found == {build.kerberos_installed_path("smartwire"): ["jdbc", "libnz"]}
+
+
+# ---- pkg postinstall: remove the old shared copies (review of #903) ---------
+
+import subprocess  # noqa: E402
+
+OLD_FILES = ("setup-kerberos.sh", "merge-krb5.py", "setup-dbeaver.sh")
+
+
+def _run_cleanup(tmp_path, pkgutil_exit):
+    """Run the cleanup text against a temporary old directory. pkgutil_exit
+    None means the pkgutil program does not exist."""
+    share = tmp_path / "share" / "smartwire"
+    old = share / "setup"
+    old.mkdir(parents=True)
+    for f in OLD_FILES:
+        (old / f).write_text("old\n")
+    pkgutil = tmp_path / "pkgutil"
+    if pkgutil_exit is not None:
+        pkgutil.write_text("#!/bin/sh\nexit %d\n" % pkgutil_exit)
+        pkgutil.chmod(0o755)
+    text = build._old_setup_cleanup(str(old), str(pkgutil), build._C_PKG_ID)
+    script = tmp_path / "postinstall"
+    script.write_text("#!/bin/sh\nset -u\n" + text + "\nexit 0\n")
+    rc = subprocess.call(["sh", str(script)])
+    return rc, old, share
+
+
+def test_cleanup_keeps_the_files_while_the_c_package_is_installed(tmp_path):
+    rc, old, _share = _run_cleanup(tmp_path, 0)
+    assert rc == 0
+    assert sorted(p.name for p in old.iterdir()) == sorted(OLD_FILES)
+
+
+def test_cleanup_removes_the_files_when_the_c_package_is_absent(tmp_path):
+    rc, old, share = _run_cleanup(tmp_path, 1)
+    assert rc == 0
+    assert not old.exists() and not share.exists()
+
+
+@pytest.mark.parametrize("pkgutil_exit", [None, 2])
+def test_cleanup_keeps_the_files_when_the_check_fails(tmp_path, pkgutil_exit):
+    # A missing or failed pkgutil is not "no receipt": nothing is deleted.
+    rc, old, _share = _run_cleanup(tmp_path, pkgutil_exit)
+    assert rc == 0
+    assert sorted(p.name for p in old.iterdir()) == sorted(OLD_FILES)
+
+
+def test_cleanup_keeps_other_files_in_the_old_directory(tmp_path):
+    share = tmp_path / "share" / "smartwire"
+    (share / "setup").mkdir(parents=True)
+    (share / "setup" / "local-note.txt").write_text("kept\n")
+    pkgutil = tmp_path / "pkgutil"
+    pkgutil.write_text("#!/bin/sh\nexit 1\n")
+    pkgutil.chmod(0o755)
+    text = build._old_setup_cleanup(str(share / "setup"), str(pkgutil), build._C_PKG_ID)
+    assert subprocess.call(["sh", "-c", text]) == 0
+    assert (share / "setup" / "local-note.txt").read_text() == "kept\n"
+
+
+def test_shipped_postinstall_carries_the_cleanup_only_outside_the_c_package(drivers):
+    real = build._old_setup_cleanup(build._OLD_SHARED_SETUP_DIR, build._PKGUTIL, build._C_PKG_ID)
+    assert build._C_PKG_ID == "biz.smartassociates.%s" % build._C_PACKAGE
+    for key, drv in drivers.items():
+        if not drv.payloads.get("pkg"):
+            continue
+        script = build._postinstall_script(drv, package_name(drv) == "smartwire-jdbc")
+        if package_name(drv) == build._C_PACKAGE:
+            assert "#903" not in script and "rm -f" not in script
+        else:
+            # The cleanup runs before the Kerberos setup.
+            assert real in script
+            assert script.index(real) < script.index("--configure")
