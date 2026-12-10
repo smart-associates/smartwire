@@ -33,6 +33,8 @@ static void begin(int with_root)
     C.fd = sv[0];
     g_fd = sv[1];
     if (with_root) C.local_data_dir = strdup(ROOT);
+    /* #656: overwrite on, so the #51/#98 guards (not the exists check) fire */
+    C.unload_overwrite = 1;
 }
 
 static void srv_write(const void *p, size_t n) { assert(write(g_fd, p, n) == (ssize_t)n); }
@@ -185,9 +187,17 @@ int main(void)
     close(rd); close(g_fd); close(C.fd);
     printf("ok fifo_unload\n");
 
-    /* control: local_data_dir unset keeps the old behaviour (follows a link) */
+    /* control: local_data_dir unset follows a link only with unload_overwrite
+     * set (#656: by default an existing name, a link too, is refused) */
     snprintf(p, sizeof p, "%s/link", ROOT);
     begin(0);
+    C.unload_overwrite = 0;
+    f = do_unload(p);
+    assert(f && C.ext_refused);
+    fclose(f);
+    close(g_fd); close(C.fd);
+    begin(0);
+    C.unload_overwrite = 1;
     f = do_unload(p);
     assert(f && !C.ext_refused);
     fclose(f);

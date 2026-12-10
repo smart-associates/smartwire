@@ -23,6 +23,7 @@ static void begin(int with_root)
     C.fd = sv[0];
     g_fd = sv[1];
     if (with_root) C.local_data_dir = strdup(ROOT);
+    C.unload_overwrite = 1;   /* #656: the #466 replace needs the option */
 }
 
 static void unload(const char *path, const char *data)

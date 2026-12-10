@@ -188,6 +188,10 @@ build/unload_datestyle_466_test: test/unload_datestyle_466_test.c src/smartwire.
 	@mkdir -p build
 	$(CC) $(CFLAGS) -D_GNU_SOURCE -D_FORTIFY_SOURCE=2 -o $@ test/unload_datestyle_466_test.c -ldl
 
+build/unload_overwrite_656_test: test/unload_overwrite_656_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -D_FORTIFY_SOURCE=2 -o $@ test/unload_overwrite_656_test.c -ldl
+
 build/ext_links_test: test/ext_links_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -D_GNU_SOURCE -D_FORTIFY_SOURCE=2 -o $@ test/ext_links_test.c -ldl
@@ -290,7 +294,8 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
        build/read_until_tls_307_test build/poll_error_307_test build/float_roundtrip_308_test \
        build/extab_error_292_test build/keepalive_257_test build/nchar_pad_376_test \
        build/datetime_493_test build/unload_datestyle_466_test build/security_level_494_test build/tls_cert_level_752_test \
-       build/load_log_516_test build/value_len_532_test build/text_row_types_663_test build/sigpipe_746_test
+       build/load_log_516_test build/value_len_532_test build/text_row_types_663_test build/sigpipe_746_test \
+       build/unload_overwrite_656_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
@@ -305,7 +310,7 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
 	./build/nchar_pad_376_test && ./build/datetime_493_test && \
 	./build/unload_datestyle_466_test && ./build/security_level_494_test && ./build/tls_cert_level_752_test && \
 	./build/load_log_516_test && ./build/value_len_532_test && \
-	./build/text_row_types_663_test && ./build/sigpipe_746_test
+	./build/text_row_types_663_test && ./build/sigpipe_746_test && ./build/unload_overwrite_656_test
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
 # reported before anything blames the appliance.

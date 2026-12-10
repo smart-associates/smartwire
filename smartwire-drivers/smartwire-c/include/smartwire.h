@@ -204,6 +204,18 @@ typedef struct {
 } smartwire_opts;
 
 /*
+ * (#656) Unload overwrite policy. An unload (an external table that writes a
+ * client file) creates a NEW file by default and fails when the file exists
+ * already: the existing file keeps its content, and no partial file appears.
+ * A FIFO that exists is still allowed. A load log file is not data and is
+ * still replaced. on = 1 lets an unload replace an existing file; on = 0
+ * restores the default. Returns 0, or -1 for a NULL connection. This is a
+ * function and not a smartwire_opts field, so the size of that struct does
+ * not change.
+ */
+int smartwire_set_unload_overwrite(smartwire_conn *c, int on);
+
+/*
  * Open a connection from an options struct. Returns NULL on failure and writes
  * a human-readable reason into errbuf.
  */
