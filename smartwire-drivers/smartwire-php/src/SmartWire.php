@@ -210,6 +210,7 @@ final class SmartWire
         const char *smartwire_tls_cipher(const smartwire_conn *c);
         int smartwire_tls_forward_secret(const smartwire_conn *c);
         void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
+        int smartwire_set_unload_overwrite(smartwire_conn *c, int on);
         C;
 
     /** (#134) SMARTWIRE_REQUIRE_FORWARD_SECRECY in smartwire.h */
@@ -565,6 +566,20 @@ final class SmartWire
             throw new SmartWireException('the query timeout must be 0 (none) to 2147483647 milliseconds');
         }
         self::$ffi->smartwire_set_query_timeout($this->conn, $milliseconds);
+    }
+
+    /**
+     * (#656) Unload overwrite policy. By default an unload (an external
+     * table that writes a client file) creates a NEW file and fails when
+     * the file exists already: the existing file keeps its content. The
+     * server names that path, so a silent replace could destroy any client
+     * file. Call setUnloadOverwrite(true) to let an unload replace an
+     * existing file. libsmartwire applies the rule; this sets its option.
+     */
+    public function setUnloadOverwrite(bool $on): void
+    {
+        $this->requireOpen();
+        self::$ffi->smartwire_set_unload_overwrite($this->conn, $on ? 1 : 0);
     }
 
     public function transactionStatus(): int
