@@ -86,8 +86,17 @@ for (d in list(root, NULL)) {
   if (.Platform$OS.type == "unix") {
     fifo <- file.path(root, "fifo656"); unlink(fifo)
     system2("mkfifo", fifo)
+    # #656 review: a FIFO with no reader fails at once; the session drains.
+    for (ow in c(FALSE, TRUE)) {
+      t0 <- Sys.time()
+      r <- unload(d, fifo, overwrite = ow)
+      check(as.numeric(Sys.time() - t0, units = "secs") < 5 && is.null(r$caught) &&
+              !is.null(r$con$ext_refused) && grepl("no reader", r$con$ext_refused),
+            paste("#656 FIFO with no reader:", ow, r$con$ext_refused))
+    }
     out <- tempfile()
     system2("sh", c("-c", shQuote(sprintf("timeout 20 cat %s > %s", fifo, out))), wait = FALSE)
+    Sys.sleep(1)   # the open no longer waits for a reader: let cat open first
     r <- unload(d, fifo)
     for (i in 1:50) if (file.exists(out) && length(readLines(out)) > 0) break else Sys.sleep(0.1)
     check(is.null(r$con$ext_refused) && identical(readLines(out), "ROW"),

@@ -1610,7 +1610,7 @@ sw_query_params <- function(con, sql, params) {
   lnk <- suppressWarnings(Sys.readlink(path))
   is_link <- !is.na(lnk) && nzchar(lnk)
   if (!is_link && !file.exists(path)) stop(fh)       # not EEXIST: report the real error
-  if (!is_link && .ext_is_fifo(path)) return(.open_ext_file(con, path, "ab"))
+  if (!is_link && .ext_is_fifo(path)) return(.ext_open_fifo(con, path))
   # A classed condition: the log writer (#656) tries the next free name on it.
   stop(structure(class = c("smartwire_ext_exists", "error", "condition"), list(
     message = paste0("external-table path refused: the file '", path, "' exists, and the ",
@@ -1653,7 +1653,7 @@ sw_query_params <- function(con, sql, params) {
   fifo <- !is.null(pre) && .ext_is_fifo(path)
   if (!is.null(pre) && !fifo && !.ext_is_regular(path))
     refuse("is not a regular file or a FIFO; the driver replaces only a regular file")
-  fh <- .open_ext_file(con, path, "ab")
+  fh <- if (fifo) .ext_open_fifo(con, path) else .open_ext_file(con, path, "ab")
   ok <- FALSE
   on.exit(if (!ok) try(close(fh), silent = TRUE), add = TRUE)
   post <- .ext_info(path)
@@ -1663,6 +1663,22 @@ sw_query_params <- function(con, sql, params) {
   if (!fifo) fh <- .ext_truncate(fh, path)
   ok <- TRUE
   fh
+}
+
+# (#656 review) A write open of a FIFO blocks until a reader opens the other
+# end. A non-blocking fifo() probe opens first: with no reader it fails at
+# once, and the driver refuses the FIFO with a clear reason (the statement
+# fails at 'Z', the session stays usable). With a reader, the probe holds a
+# write end open while the normal open runs, so that open cannot block and
+# the reader sees no early end of file. The probe closes after the open.
+.ext_open_fifo <- function(con, path) {
+  probe <- tryCatch(fifo(path, "wb", blocking = FALSE),
+                    warning = function(w) NULL, error = function(e) NULL)
+  if (is.null(probe))
+    stop("external-table path refused: '", path, "' is a FIFO with no reader; ",
+         "start the reader before the statement", call. = FALSE)
+  on.exit(try(close(probe), silent = TRUE), add = TRUE)
+  suppressWarnings(.open_ext_file(con, path, "ab"))
 }
 
 .ext_is_regular <- function(path) {
