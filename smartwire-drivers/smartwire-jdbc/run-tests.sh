@@ -104,6 +104,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.proto.ConnectErrors686Test
   biz.smartassociates.smartwire.jdbc.proto.AuthCode2786Test
   biz.smartassociates.smartwire.jdbc.State861Test
+  biz.smartassociates.smartwire.jdbc.proto.KerberosCause867Test
   biz.smartassociates.smartwire.jdbc.NChar688Test
   biz.smartassociates.smartwire.jdbc.Escape689Test
   biz.smartassociates.smartwire.jdbc.ClientInfo691Test
