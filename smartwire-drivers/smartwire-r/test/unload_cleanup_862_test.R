@@ -102,3 +102,64 @@ local({
             !grepl("warning:", conditionMessage(e)), identical(readLines(t), "ROW1"))
   cat("ok later_failure_keeps_earlier_unload_file\n")
 })
+
+# 7. (#862 review) The connection breaks in the middle of the data: the file
+#    closes, its size matches the bytes written, and the driver removes it.
+#    Before, the handle stayed open and the note said the name changed. The
+#    fake appliance is a child process, so it can read the acknowledgement
+#    before it breaks the connection.
+source(file.path(here, "test/fake_nps_proc.R"), local = TRUE)
+local({
+  t <- file.path(dir, "out7.txt")
+  f <- fake_proc_start(sprintf('
+    q <- read_query()
+    p <- charToRaw("%s")
+    send(charToRaw("u"), raw(4), raw(26), .pack_i32(length(p) + 1L), p, as.raw(0))
+    ack <- readBin(main, "raw", 4L)
+    d <- charToRaw("ROW1\\n")
+    send(charToRaw("U"), raw(4), raw(4), .pack_i32(1L), .pack_i32(length(d)), d,
+         .pack_i32(1L), .pack_i32(100L), charToRaw("PART"))
+    Sys.sleep(0.3)
+    close(main)', t))
+  # The open connections at the moment of the removal (garbage collection
+  # could close a leaked handle later and hide the fault).
+  assign("open_at_removal", NULL, envir = globalenv())
+  trace(".ext_remove_failed_unload", quote(assign("open_at_removal",
+        showConnections(all = TRUE)[, "description"], envir = globalenv())),
+        at = 1, print = FALSE, where = globalenv())
+  on.exit(untrace(".ext_remove_failed_unload", where = globalenv()), add = TRUE)
+  gcinfo(FALSE)
+  # A leaked handle shows as R's "closing unused connection" warning when
+  # garbage collection closes it.
+  leaks <- character(0)
+  e <- withCallingHandlers({
+    r <- tryCatch({ sw_query(f$con, "create external table 'x' using (remotesource 'odbc') as select 1"); NULL },
+                  error = function(e) e)
+    gc(); r
+  }, warning = function(w) {
+    if (grepl("unused connection", conditionMessage(w))) leaks <<- c(leaks, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  })
+  stopifnot(length(leaks) == 0L)
+  stopifnot(!is.null(e), !is.null(open_at_removal), !(t %in% open_at_removal),
+            !grepl("warning:", conditionMessage(e)), !file.exists(t))
+  cat("ok mid_data_break_closes_and_removes\n")
+})
+
+# 8. (#862 review) .ext_unload_data() closes the file on a mid-data break.
+#    The test holds the handle, so garbage collection cannot close it and
+#    hide the fault.
+local({
+  f <- fake_open(); on.exit(fake_close(f))
+  t <- file.path(dir, "out8.txt")
+  fh <- file(t, "wb")
+  d <- charToRaw("ROW1\n")
+  fake_serve(f, raw(4), .pack_i32(1L), .pack_i32(length(d)), d,
+             .pack_i32(1L), .pack_i32(100L), charToRaw("PART"))
+  close(f$ss)
+  e <- tryCatch({ .ext_unload_data(f$con, fh); NULL }, error = function(e) e)
+  still_open <- tryCatch(isOpen(fh), error = function(e) FALSE)
+  if (still_open) close(fh)
+  stopifnot(!is.null(e), !still_open)
+  cat("ok unload_data_closes_on_break\n")
+})

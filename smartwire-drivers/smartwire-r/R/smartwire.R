@@ -671,7 +671,7 @@ sw_query_multi <- function(con, sql) {
   lnk <- suppressWarnings(Sys.readlink(p))
   now <- .ext_info(p)
   same <- !is.null(now) && !is.null(rec$info0) && !(!is.na(lnk) && nzchar(lnk)) &&
-    .ext_is_regular(p) && isTRUE(now$size == rec$bytes) &&
+    .ext_is_regular(p) && (isTRUE(now$size == rec$bytes) || (isTRUE(rec$partial) && isTRUE(now$size <= rec$bytes))) &&
     isTRUE(now$mode == rec$info0$mode) && isTRUE(now$mtime >= rec$info0$mtime)
   if (!same) {
     if (is.null(now) && !(!is.na(lnk) && nzchar(lnk))) return(NULL)   # already gone
@@ -1818,19 +1818,31 @@ sw_query_params <- function(con, sql, params) {
     con$unload_created <- list(path = p, info0 = .ext_info(p), bytes = 0)
   }
   con$ext_new_created <- NULL
-  writeBin(as.raw(c(0, 0, 0, 0)), con$s); flush(con$s)
+  # (#862 review) A failed acknowledgement must not leave the file open.
+  tryCatch({ writeBin(as.raw(c(0, 0, 0, 0)), con$s); flush(con$s) },
+           error = function(e) { try(close(fh), silent = TRUE); stop(e) })
   fh
 }
 
 .ext_unload_data <- function(con, fh) {
+  # (#862 review) Close the file on every exit: a socket error, a timeout or
+  # a write error (disk full) left it open, so the size on disk did not match
+  # and the failed-unload removal kept a partial file (and on Windows an open
+  # handle blocks the removal). A second close of a closed handle is caught.
+  on.exit(try(close(fh), silent = TRUE), add = TRUE)
   .sw_read(con, 4)                         # leading pad, per reference impl
   repeat {
     status <- .unpack_i32(.sw_read(con, 4))
     if (status == .SW$EXTAB_DATA) {
       chunk <- .sw_read(con, .unpack_i32(.sw_read(con, 4)))
-      writeBin(chunk, fh)
+      # A failed write can leave part of the chunk on disk: the removal then
+      # accepts any size up to the bytes that the driver tried to write.
       if (!is.null(con$unload_created))
         con$unload_created$bytes <- con$unload_created$bytes + length(chunk)
+      tryCatch(writeBin(chunk, fh), error = function(e) {
+        if (!is.null(con$unload_created)) con$unload_created$partial <- TRUE
+        stop(e)
+      })
     } else if (status == .SW$EXTAB_DONE) { close(fh); return(invisible()) }
     else if (status == .SW$EXTAB_ERROR) {
       emsg <- rawToChar(.sw_read(con, .unpack_i16(.sw_read(con, 2))))
