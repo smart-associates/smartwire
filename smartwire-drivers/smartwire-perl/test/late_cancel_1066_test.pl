@@ -44,7 +44,7 @@ sub fake {
     if ($pid) { close $w; close $ls; return ($port, $pid, $r) }
     close $r;
     $SIG{PIPE} = 'IGNORE';
-    my (@report, @timers, $main, $oncancel, $armed, $flood);
+    my (@report, @timers, $main, $oncancel, $armed, $flood, $trickle_end);
     my ($mbuf, $in_tx, $aborted, $flooded) = ('', 0, 0, 0);
     my $sel = IO::Select->new($ls);
     my $end = time + 120;
@@ -63,6 +63,7 @@ sub fake {
             elsif ($op eq 'rollbacktag') { $put->(ok_tag('ROLLBACK')); ($in_tx, $aborted) = (0, 0) }
             elsif ($op eq 'ignored')     { $put->($IGNORED . ok_tag('COMMIT')); ($in_tx, $aborted) = (0, 0) }
             elsif ($op eq 'flood')       { $flood = 1; $put->($T1) }
+            elsif ($op eq 'trickle')     { $flood = 2; $trickle_end = time + 30; $put->($T1) }
             elsif ($op =~ /^wait([\d.]+)$/) { my @rest = @ops; push @timers, [time + $1, sub { $run->(@rest) }]; return }
         }
     };
@@ -72,7 +73,13 @@ sub fake {
         @timers = grep { $_->[0] > $now } @timers;
         $_->[1]->() for @due;
         if ($flood && $main) {    # rows without end, 64 MiB at most
-            if ($flooded > (64 << 20)) { $flood = 0; push @report, 'flood ended'; $put->(ok_tag('SELECT 9')) }
+            if ($flooded > (64 << 20) || ($flood == 2 && time > $trickle_end)) { $flood = 0; push @report, 'flood ended'; $put->(ok_tag('SELECT 9')) }
+            elsif ($flood == 2) {
+                # One row each 2 ms: the reader always waits a short time
+                # for data, on a fast host too, and never as long as the probe.
+                $flooded += syswrite($main, drow('x' x 100)) // 0;
+                select(undef, undef, undef, 0.002);
+            }
             elsif (IO::Select->new($main)->can_write(0)) {
                 my $chunk = drow('x' x 100) x 400;
                 $flooded += syswrite($main, $chunk) // 0;
@@ -240,7 +247,9 @@ for my $k (1, 2) {   # 1. A die (the alarm timeout) while the complete answer wa
         local $Smart::Wire::Client::HOLD_MAX_READ  = $bound eq 'time' ? 0.3 : 1e9;
         my ($port, $pid, $r) = fake();
         my $c = conn($port);
-        my $st = $c->query_stream('X:flood,oncancel=cancelled');
+        # The time bound needs a slow answer: a fast host reads the flood
+        # in less read time than the bound.
+        my $st = $c->query_stream($bound eq 'time' ? 'X:trickle,oncancel=cancelled' : 'X:flood,oncancel=cancelled');
         $st->next_row for 1 .. 3;
         check($c->cancel && $c->{hold} && !$c->{cancel_sent}, "bound $bound: the cancel is held while rows wait");
         my $n = 0;
@@ -418,7 +427,7 @@ for my $k (1, 2) {   # 1. A die (the alarm timeout) while the complete answer wa
 if (eval { require DBI; 1 }) {   # 14. DBI: cancel on a handle that does not run does nothing.
     my ($port, $pid, $r) = fake();
     my $dbh = DBI->connect("dbi:SmartWire:host=127.0.0.1;port=$port;database=D", 'u', 'p',
-                           { RaiseError => 0, PrintError => 0 }) or die $DBI::errstr;
+                           { RaiseError => 0, PrintError => 0 }) or die DBI->errstr;
     my $a = $dbh->prepare('X:rows=500,oncancel=cancelled');
     my $b = $dbh->prepare('SELECT 42');
     $a->execute;
