@@ -547,6 +547,15 @@ pub struct ConnectOpts {
     /// an error: the server may still run the statement, and it rolls back
     /// an open transaction. An early end never sends a cancel. Must be > 0.
     pub drain_timeout: std::time::Duration,
+    /// (#947) The decoder of CHAR, VARCHAR and VARFIXEDCHAR values:
+    /// "latin9" (default, ISO-8859-15), "latin1" (ISO-8859-1) or "utf8".
+    /// Also accepted, case-insensitive: "latin-9", "iso-8859-15", "latin",
+    /// "iso-8859-1" and "utf-8". Set it to the character set of the
+    /// database. NCHAR, NVARCHAR and JSON are always UTF-8.
+    /// [`Connection::connect`] refuses an unknown value before any network
+    /// I/O. With "utf8", a value that is not valid UTF-8 fails the query
+    /// with SQLSTATE 22021; the driver never replaces the bytes.
+    pub char_varchar_encoding: String,
 }
 
 /// (#134 review) The same defaults as [`ConnectOpts::new`] with empty host,
@@ -578,6 +587,7 @@ impl ConnectOpts {
             tcp_keepalive_interval: 15,
             tcp_keepalive_count: 4,
             drain_timeout: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
+            char_varchar_encoding: "latin9".into(),
         }
     }
 
@@ -606,6 +616,7 @@ impl ConnectOpts {
             tcp_keepalive_interval: 15,
             tcp_keepalive_count: 4,
             drain_timeout: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
+            char_varchar_encoding: "latin9".into(),
         }
     }
 }
@@ -657,6 +668,14 @@ pub struct Connection {
     /// server text. The connection stays open. Only a lost link or the guard
     /// deadline closes it.
     ext_load_error: Option<String>,
+    /// (#947) ConnectOpts::char_varchar_encoding.
+    char_enc: latin9::CharEncoding,
+    /// (#947) The first CHAR or VARCHAR value of this call that the encoding
+    /// could not decode, and the count of results kept before its result
+    /// set. Like `ext_refused`, it is recorded mid-answer and surfaced at
+    /// 'Z' (or with the server error): a return mid-answer closes the
+    /// connection, and a close mid-query restarts NPS 7.2.
+    decode_error: Option<(String, usize)>,
     closed: bool,
     /// (#158) NoticeResponse texts of the last statement, oldest first.
     notices: Vec<String>,
@@ -1420,6 +1439,9 @@ impl Connection {
                 "security_level {} is not valid: use 0 to 3 (0 prefer unsecured, 1 only unsecured, \
                  2 prefer secured, 3 only secured); no connection was opened", opts.security_level)));
         }
+        // (#947) An unknown encoding fails here. A silent fall-back to
+        // LATIN9 would give wrong text in every row with no error.
+        let char_enc = latin9::CharEncoding::parse(&opts.char_varchar_encoding).map_err(Error::new)?;
         // (#816) A zero drain_timeout would fail every early end at once.
         if opts.drain_timeout.is_zero() {
             return Err(Error::new(
@@ -1492,7 +1514,7 @@ impl Connection {
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
             local_data_dir: opts.local_data_dir.clone(), unload_overwrite: opts.unload_overwrite, unload_timestamp: opts.unload_timestamp, unl_created: None, ext_refused: None,
-            ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, char_enc, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
@@ -2197,6 +2219,7 @@ impl Connection {
         self.tx_failed = false;
         self.ext_refused = None;
         self.ext_load_error = None;
+        self.decode_error = None;
     }
 
     /// (#158) The NoticeResponse texts of the last call (`query`,
@@ -2249,6 +2272,10 @@ impl Connection {
 
     /// (#188) The query timeout; see [`Connection::set_query_timeout`].
     pub fn query_timeout(&self) -> Option<std::time::Duration> { self.query_timeout }
+
+    /// (#947) The canonical name of the CHAR and VARCHAR decoder: "latin9",
+    /// "latin1" or "utf8"; see [`ConnectOpts::char_varchar_encoding`].
+    pub fn char_varchar_encoding(&self) -> &'static str { self.char_enc.name() }
 
     /// (#188) A handle that cancels the running query from another thread;
     /// see [`CancelHandle`]. `None` when the server sent no BackendKeyData.
@@ -2347,11 +2374,25 @@ impl Connection {
                     // back in sync, and a recorded refusal can now be
                     // surfaced. (#247) So can a rolled-back COMMIT; when both
                     // happened, the error reports both, the COMMIT first.
-                    return match (self.commit_answer.take(), self.ext_refused.take()) {
-                        (Some(c), Some(r)) => Err(Error::new(format!(
-                            "{c}; the client also refused an external-table path: {r}"))),
-                        (Some(c), None) => Err(Error::new(c)),
-                        (None, Some(r)) => Err(Error::new(r)),
+                    let other = match (self.commit_answer.take(), self.ext_refused.take()) {
+                        (Some(c), Some(r)) => Some(format!(
+                            "{c}; the client also refused an external-table path: {r}")),
+                        (Some(c), None) => Some(c),
+                        (None, Some(r)) => Some(r),
+                        (None, None) => None,
+                    };
+                    // (#947) A value that could not be decoded fails the
+                    // call now that the connection is in step again. The
+                    // incomplete result set and the later ones are not kept,
+                    // so take_partial_results() never gives missing rows.
+                    let decode = self.decode_error.take().map(|(why, keep)| {
+                        self.results.truncate(keep);
+                        why
+                    });
+                    return match (other, decode) {
+                        (Some(o), Some(d)) => Err(Error::new(format!("{o}; also: {d}"))),
+                        (Some(o), None) => Err(Error::new(o)),
+                        (None, Some(d)) => Err(Error::new(d)),
                         (None, None) => Ok(Step::Done),
                     };
                 }
@@ -2435,9 +2476,26 @@ impl Connection {
                     let body = self.read_body()?;
                     let rs = st.rows.as_mut().ok_or_else(|| Error::new("'Y' before 'T'"))?;
                     let d = self.dbos.as_ref().ok_or_else(|| Error::new("'Y' before 'X'"))?;
-                    let row = d.decode_tuple(&body, rs.columns.len())?;
-                    if st.stream { return Ok(st.yield_row(row)); }
-                    rs.rows.push(row);
+                    // (#947) After a value that could not be decoded, the
+                    // rows of this call are incomplete: drop the later rows,
+                    // but still check that each message is well formed.
+                    match d.decode_tuple(&body, rs.columns.len(), self.char_enc)? {
+                        Ok(_) if self.decode_error.is_some() => {}
+                        Ok(row) => {
+                            if st.stream { return Ok(st.yield_row(row)); }
+                            rs.rows.push(row);
+                        }
+                        Err((col, why)) => {
+                            if self.decode_error.is_none() {
+                                let name = rs.columns.get(col).map(|c| c.name.as_str()).unwrap_or("");
+                                self.decode_error = Some((format!(
+                                    "[22021] column {} ({name}): the bytes of a CHAR or VARCHAR value are not \
+                                     valid {} ({why}); set char_varchar_encoding to the character set of the \
+                                     database. The rows of this result set were not returned",
+                                    col + 1, self.char_enc.name()), self.results.len()));
+                            }
+                        }
+                    }
                 }
                 b'C' => { // CommandComplete: tag like "INSERT 0 5" / "UPDATE 3"
                     let body = self.read_body()?;
@@ -2499,6 +2557,13 @@ impl Connection {
                     // the COMMIT tag as "committed" (review of #289).
                     if let Some(why) = &self.commit_answer {
                         msg = format!("{why}; then a later statement failed: {msg}");
+                    }
+                    // (#947) A value that could not be decoded earlier in
+                    // this call belongs to it. Left set, it failed the NEXT
+                    // query.
+                    if let Some((why, keep)) = self.decode_error.take() {
+                        self.results.truncate(keep);
+                        msg = format!("{msg} (the client also could not decode a value: {why})");
                     }
                     self.drain_to_ready()?;
                     self.commit_answer = None;
@@ -2927,7 +2992,12 @@ impl DbosDesc {
         Ok(p)
     }
 
-    fn decode_tuple(&self, body: &[u8], cols: usize) -> Result<Vec<Option<String>>> {
+    /// Decode one dbos tuple. The outer error is a malformed message: the
+    /// stream position is lost. (#947) The inner error is a CHAR or VARCHAR
+    /// value that `enc` cannot decode: the column index and the reason. The
+    /// message itself is whole, so the caller can read on to 'Z'.
+    fn decode_tuple(&self, body: &[u8], cols: usize, enc: latin9::CharEncoding)
+        -> Result<std::result::Result<Vec<Option<String>>, (usize, String)>> {
         let mut p = Cursor::new(body);
         let rec_len = p.i32()?;
         if rec_len < 0 { return Err(malformed(format!("negative dbos record length {rec_len}"))); }
@@ -2947,10 +3017,17 @@ impl DbosDesc {
                 NZ_DOUBLE => fmt_float(f64::from_bits(le_i64(rec, pos)? as u64), f64_digits),
                 NZ_FLOAT => fmt_float(f32::from_bits(le_i32(rec, pos)? as u32) as f64, f32_digits),
                 NZ_BOOL => (if sl(rec, pos, 1)?[0] != 0 { "true" } else { "false" }).to_string(),
-                NZ_CHAR => latin9::decode(sl(rec, pos, flen)?), // fixed-width, LATIN9
+                // (#947) CHAR, VARCHAR and VARFIXEDCHAR use char_varchar_encoding.
+                NZ_CHAR => match enc.decode(sl(rec, pos, flen)?) { // fixed-width
+                    Ok(s) => s,
+                    Err(why) => return Ok(Err((i, why))),
+                },
                 NZ_VARCHAR | NZ_VARFIXEDCHAR => {
                     let n = vlen(le_u16(rec, pos)?)?; // length includes itself
-                    let mut s = latin9::decode(sl(rec, pos + 2, n)?);
+                    let mut s = match enc.decode(sl(rec, pos + 2, n)?) {
+                        Ok(s) => s,
+                        Err(why) => return Ok(Err((i, why))),
+                    };
                     if self.ftype[i] == NZ_VARFIXEDCHAR {
                         let c = s.chars().count(); if c < flen { s.push_str(&" ".repeat(flen - c)); } // CHAR stored varying: pad
                     }
@@ -3043,7 +3120,7 @@ impl DbosDesc {
             };
             row.push(Some(v));
         }
-        Ok(row)
+        Ok(Ok(row))
     }
 }
 
@@ -3243,7 +3320,7 @@ mod tests {
         fn one(d: &DbosDesc, rec: Vec<u8>) -> Vec<Option<String>> {
             let mut body = (rec.len() as i32).to_be_bytes().to_vec();
             body.extend(rec);
-            d.decode_tuple(&body, d.num_fields).unwrap()
+            d.decode_tuple(&body, d.num_fields, Default::default()).unwrap().unwrap()
         }
         let iv = |us: i64, months: i32| {
             let d = desc(vec![NZ_INTERVAL], vec![12], vec![0], vec![true], 12);
@@ -3576,7 +3653,7 @@ mod tests {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
             local_data_dir: None, unload_overwrite: false, unload_timestamp: false, unl_created: None, ext_refused: None,
-            ext_load_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, char_enc: Default::default(), decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
@@ -7261,6 +7338,167 @@ END_PROC;";
         assert_eq!(first_value(c.query("SELECT 42")), "42");
         assert_eq!(first_value(c.query("SELECT 43")), "43");
         assert_eq!(sent_queries(server, c), ["SELECT 42", "SELECT 43"]);
+    }
+
+    // ---- (#947) char_varchar_encoding --------------------------------------
+
+    /// "€uro Š ž œ Ÿ" as LATIN9 bytes.
+    const EURO_L9: &[u8] = b"\xa4uro \xa6 \xb8 \xbd \xbe";
+
+    /// The rows of one text column "V" in dbos format: 'T', 'X', one 'Y'
+    /// per value. `ftype` NZ_VARCHAR (length-prefixed) or NZ_CHAR (fixed,
+    /// every value `size` bytes).
+    fn dbos_text_rows(ftype: i32, size: i32, vals: &[&[u8]]) -> Vec<u8> {
+        let mut t = 1i16.to_be_bytes().to_vec();
+        t.extend_from_slice(b"V\0");
+        t.extend_from_slice(&1043i32.to_be_bytes());
+        t.extend_from_slice(&(-1i16).to_be_bytes());
+        t.extend_from_slice(&(-1i32).to_be_bytes());
+        t.push(0);
+        let mut f = frame(b'T', &t);
+        let fixed = (ftype == NZ_CHAR) as i32;
+        f.extend(dbos_desc(1, &[[ftype, size, size, 0, 0, 0, 0, fixed, 0]]));
+        for v in vals {
+            let mut rec = if fixed == 1 { Vec::new() } else { ((v.len() + 2) as u16).to_le_bytes().to_vec() };
+            rec.extend_from_slice(v);
+            let mut body = (rec.len() as i32).to_be_bytes().to_vec();
+            body.extend(rec);
+            f.extend(frame(b'Y', &body));
+        }
+        f
+    }
+    fn dbos_text_answer(ftype: i32, size: i32, vals: &[&[u8]]) -> Vec<u8> {
+        let mut f = dbos_text_rows(ftype, size, vals);
+        f.extend(tag("SELECT"));
+        f.extend(ready());
+        f
+    }
+    fn conn_with(enc: &str, input: &[u8]) -> (std::os::unix::net::UnixStream, Connection) {
+        let (server, mut c) = scripted(input);
+        c.char_enc = latin9::CharEncoding::parse(enc).unwrap();
+        (server, c)
+    }
+
+    /// (#947) Each value decodes CHAR and VARCHAR with its own table. The
+    /// issue's live values: LATIN9 gives the text unchanged, LATIN1 gives
+    /// the LATIN1 characters of the same bytes.
+    #[test]
+    fn char_varchar_encoding_each_value_947() {
+        let utf8 = "€uro Š ž œ Ÿ".as_bytes();
+        for (enc, bytes, want) in [
+            ("latin9", EURO_L9, "€uro Š ž œ Ÿ"),
+            ("latin1", EURO_L9, "¤uro ¦ ¸ ½ ¾"),
+            ("utf8", utf8, "€uro Š ž œ Ÿ"),
+        ] {
+            for ftype in [NZ_VARCHAR, NZ_CHAR] {
+                let (_s, mut c) = conn_with(enc, &dbos_text_answer(ftype, bytes.len() as i32, &[bytes]));
+                assert_eq!(first_value(c.query("SELECT V FROM T")), want, "{enc} type {ftype}");
+            }
+        }
+        // The default is LATIN9.
+        assert_eq!(ConnectOpts::default().char_varchar_encoding, "latin9");
+        let (_s, mut c) = scripted(&dbos_text_answer(NZ_VARCHAR, 20, &[EURO_L9]));
+        assert_eq!(c.char_varchar_encoding(), "latin9");
+        assert_eq!(first_value(c.query("SELECT V FROM T")), "€uro Š ž œ Ÿ");
+    }
+
+    /// (#947) An unknown value is refused before any network I/O. A silent
+    /// fall-back to LATIN9 would give wrong text in every row.
+    #[test]
+    fn unknown_char_varchar_encoding_is_refused_before_any_io_947() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        for enc in ["", "latin2", "cp1252", "utf-16", "ebcdic"] {
+            let mut o = opts_for(l.local_addr().unwrap().port());
+            o.char_varchar_encoding = enc.into();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || { let _ = tx.send(Connection::connect(&o).err()); });
+            let e = rx.recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap_or_else(|_| panic!("{enc:?}: connect did not refuse at once"))
+                .expect("refused");
+            assert!(e.message().contains("char_varchar_encoding") && e.message().contains("not valid")
+                    && e.message().contains("no connection was opened"), "{enc:?}: {}", e.message());
+            assert!(l.accept().is_err(), "{enc:?}: no connection was opened");
+        }
+        // Each accepted spelling passes the check and opens the socket.
+        for enc in ["latin9", "LATIN-9", "iso-8859-15", "latin1", "Latin", "ISO-8859-1", "utf8", "UTF-8"] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut o = opts_for(l.local_addr().unwrap().port());
+            o.char_varchar_encoding = enc.into();
+            std::thread::spawn(move || { let _ = Connection::connect(&o); });
+            let (s, _) = l.accept().unwrap_or_else(|e| panic!("{enc}: no connection: {e}"));
+            drop(s);
+        }
+    }
+
+    /// (#947) utf8 and bytes that are not UTF-8: the query fails with
+    /// 22021 and the column. No row, NULL or replacement character comes
+    /// back. The driver reads the answer to 'Z', so the connection stays
+    /// open and in step.
+    #[test]
+    fn invalid_utf8_fails_the_query_and_keeps_the_connection_947() {
+        for ftype in [NZ_VARCHAR, NZ_CHAR] {
+            let good: &[u8] = b"ok ";
+            let bad: &[u8] = b"\xa4ur";
+            let mut input = dbos_text_answer(ftype, 3, &[good, bad, good]);
+            input.extend(select_answer("42"));
+            let (_s, mut c) = conn_with("utf8", &input);
+            let e = c.query("SELECT V FROM T").expect_err("bytes that are not UTF-8 must fail");
+            assert_eq!(e.sqlstate(), Some("22021"), "{}", e.message());
+            assert!(e.message().contains("column 1 (V)") && e.message().contains("utf8"), "{}", e.message());
+            assert!(!c.closed, "the connection must stay open");
+            assert!(c.take_partial_results().is_empty(), "no incomplete result set");
+            assert_eq!(first_value(c.query("SELECT 42")), "42", "the connection must stay in step");
+        }
+    }
+
+    /// (#947) The same in stream mode: the good row before the bad one
+    /// comes back, then the error, then the end. No later row comes back.
+    #[test]
+    fn invalid_utf8_fails_the_stream_947() {
+        let mut input = dbos_text_answer(NZ_VARCHAR, 3, &[b"one", b"\xff\xfe", b"two"]);
+        input.extend(select_answer("42"));
+        let (_s, mut c) = conn_with("utf-8", &input);
+        {
+            let mut it = c.query_iter("SELECT V FROM T").expect("stream starts");
+            assert_eq!(it.next().unwrap().unwrap()[0].as_deref(), Some("one"));
+            let e = it.next().expect("an error item").expect_err("the bad value must fail");
+            assert_eq!(e.sqlstate(), Some("22021"), "{}", e.message());
+            assert!(it.next().is_none(), "no row after the error");
+        }
+        assert!(!c.closed);
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+    }
+
+    /// (#947) Two statements: the result of the first stays a partial
+    /// result, the incomplete set of the second does not.
+    #[test]
+    fn invalid_utf8_keeps_earlier_results_only_947() {
+        let mut input = one_int_column();
+        input.extend(select_rows(&["7"]));
+        input.extend(tag("SELECT"));
+        input.extend(dbos_text_rows(NZ_VARCHAR, 3, &[b"\xa4"]));
+        input.extend(tag("SELECT"));
+        input.extend(ready());
+        let (_s, mut c) = conn_with("utf8", &input);
+        assert!(c.query_all("SELECT 7; SELECT V FROM T").is_err());
+        let partial = c.take_partial_results();
+        assert_eq!(partial.len(), 1, "only the complete first result");
+        assert_eq!(partial[0].rows.as_ref().unwrap().rows[0][0].as_deref(), Some("7"));
+    }
+
+    /// (#947) A server error after the bad value: one error that carries
+    /// both, and the record does not fail the NEXT query.
+    #[test]
+    fn invalid_utf8_then_server_error_947() {
+        let mut input = dbos_text_rows(NZ_VARCHAR, 3, &[b"\xa4"]);
+        input.extend(error("ERROR:  division by zero"));
+        input.extend(ready());
+        input.extend(select_answer("42"));
+        let (_s, mut c) = conn_with("utf8", &input);
+        let e = c.query("SELECT V, 1/0 FROM T").expect_err("must fail");
+        assert!(e.message().contains("division by zero") && e.message().contains("22021"), "{}", e.message());
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
     }
 }
 
