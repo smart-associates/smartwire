@@ -30,7 +30,8 @@ from one process at a time (wrap in your own GenServer/pool for sharing).
 ## Status — COMPLETE & live-tested (2026-07-22)
 All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 lab appliance (NPS 11.2, SHA-256):
 - Both result formats (PG 'D' + dbos 'X'/'Y' full type matrix via binary
-  pattern matching; numeric ≤38 via Elixir bignums; LATIN9 char/varchar;
+  pattern matching; numeric ≤38 via Elixir bignums; LATIN9 char/varchar
+  by default, `char_varchar_encoding:` latin1 or utf8 (#954);
   UTF-8 n-types); error-drain on 'E'.
 - Injection-safe `?` params (hostile input inert); real update counts.
 - External tables both directions + .nzlog/.nzbad; NUL-in-path handled.

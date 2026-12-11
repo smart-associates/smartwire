@@ -66,6 +66,7 @@ class FakeNps:
         self.late_cancel = False     # apply the cancel late, as a busy server can
         self.pending_cancel = False
         self.hang_rollback = False
+        self.hang_seconds = 30       # HANG answers "late" after this with no cancel
 
     async def serve(self, reader, writer):
         try:
@@ -102,7 +103,7 @@ class FakeNps:
                 elif u == "HANG":
                     self.cancelled.clear()
                     try:
-                        await asyncio.wait_for(self.cancelled.wait(), 30)
+                        await asyncio.wait_for(self.cancelled.wait(), self.hang_seconds)
                         writer.write(frame("E", b"ERROR:  Query was cancelled.\n\0") + z())
                     except asyncio.TimeoutError:
                         writer.write(select("late") + z())
@@ -194,17 +195,20 @@ async def t_drain_timeout_closes(conn, nps):
 
 async def t_no_key_drains(conn, nps):
     # No BackendKeyData: no cancel request; the drain reads the answer.
+    # #978 review M1 (docs/session-settings.md 9.10 step 3): only a sent
+    # cancel starts the drain deadline. With no cancel the statement runs
+    # on, and the driver reads its answer to the end: a close at a deadline
+    # would close the socket mid-query, and NPS 7.2 restarts.
     old = smartwire_async._DRAIN_SECONDS
     smartwire_async._DRAIN_SECONDS = 0.5
+    nps.hang_seconds = 1.5
     try:
         await timed_out(conn, "HANG")
-        await asyncio.sleep(0.6)
+        r = await conn.query("SELECT 1")      # waits for the drain
+        check(r.rows == [["1"]], f"the next statement reads its own answer: {r.rows}")
         check(not any(e[0] == "cancel" for e in nps.events), "no cancel request without a key")
-        try:
-            await conn.query("SELECT 1")
-            check(False, "a drain that ran out of time closes the connection")
-        except SmartWireError as e:
-            check("closed" in str(e), str(e))
+        check(("eof",) not in nps.events and not conn._closed,
+              f"no close mid-query: {nps.events}")
     finally:
         smartwire_async._DRAIN_SECONDS = old
 
