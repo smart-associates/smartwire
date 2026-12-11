@@ -4,7 +4,7 @@ Before 0.2.12 the driver distribution was smartwire-python 1.17.6+smart.N.
 From 0.2.12 the driver is the distribution smartwire, and smartwire-python
 0.2.12 is an alias that depends on it. Both hold the files smartwire/*.
 
-`pip install smartwire-python==0.2.12` over the old wheel installs smartwire
+`pip install smartwire-python==0.2.13` over the old wheel installs smartwire
 0.2.12 first and then uninstalls the old smartwire-python, whose RECORD
 lists the same files: pip reports success, and `import smartwire` fails.
 The PyPI pages and the READMEs document the safe order (uninstall the old
