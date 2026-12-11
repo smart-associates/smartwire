@@ -276,6 +276,55 @@ end
 c4.autocommit = true
 check(!t.seen.any? { |s| s.include?('VICTIM') }, 'the bytes after the NUL never reached the server')
 check(c4.query('SELECT 1').rows == [['1']], 'the connection is in step after the refusal')
+
+# ---- (#1026 M4) an interrupt inside the on_notice handler ----------------------------
+# Ctrl-C (Thread#raise Interrupt) or Timeout.timeout while the handler runs.
+# add_notice catches only StandardError, so the exception left the read of
+# the answer, and the driver closed the socket while the statement still
+# ran on the server (NPS 7.2 restarts). Now the driver cancels, reads the
+# answer to 'Z', then raises the exception: the connection stays usable.
+SmartWire::Client.drain_seconds = 3
+nfake = FakeNps.new do |sql, sock, _f|
+  if sql == 'STEP'
+    sock.write(notice('step 1')); sock.flush
+    sleep 1.0 # the statement still runs on the server
+  end
+  sock.write(row_desc + data_row(1) + done + ready)
+end
+cn = connect(nfake, on_notice: ->(_t) { sleep 0.3 }) # a handler that blocks briefly (a log write)
+main = Thread.current
+Thread.new { sleep 0.1; main.raise(Interrupt) }
+err = begin; cn.query('STEP'); nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+check(err.is_a?(Interrupt), "Interrupt in the handler reaches the caller: #{err.inspect}")
+check(!cn.closed? && !nfake.main_eof, 'Interrupt in the handler: the socket stayed open')
+check(nfake.cancels.size == 1, "Interrupt in the handler: one cancel: #{nfake.cancels.size}")
+check(!cn.closed? && cn.query('SELECT 1').rows == [['1']], 'Interrupt in the handler: the connection is in step')
+err = begin; Timeout.timeout(0.15) { cn.query('STEP') }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+check(err.is_a?(Timeout::Error), "Timeout in the handler reaches the caller: #{err.inspect}")
+check(!cn.closed? && !nfake.main_eof, 'Timeout in the handler: the socket stayed open')
+check(!cn.closed? && cn.query('SELECT 1').rows == [['1']], 'Timeout in the handler: the connection is in step')
+cn.close
+# A handler that raises a non-StandardError itself, also for a notice that
+# arrives DURING the drain: the drain keeps the exception and reads on.
+twice = FakeNps.new do |_sql, sock, _f|
+  sock.write(notice('one')); sock.flush
+  sleep 0.3
+  sock.write(notice('two')); sock.flush
+  sleep 0.3
+  sock.write(row_desc + data_row(1) + done + ready)
+end
+calls = 0
+cn = connect(twice, on_notice: ->(_t) { calls += 1; raise Interrupt })
+err = begin; cn.query('X'); nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+check(err.is_a?(Interrupt) && calls == 2, "the handler's Interrupt reaches the caller after both notices: #{err.inspect} #{calls}")
+check(!cn.closed? && !twice.main_eof, 'a handler raise during the drain: the socket stayed open')
+cn.on_notice(nil)
+check(!cn.closed? && cn.query('SELECT 1').rows == [['1']], 'a handler raise during the drain: the connection is in step')
+cn.close
+twice.close
+nfake.close
+SmartWire::Client.drain_seconds = 4
+
 c4.close
 t.fake.close
 finish!

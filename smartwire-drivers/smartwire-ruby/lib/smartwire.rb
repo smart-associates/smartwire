@@ -1390,7 +1390,10 @@ module SmartWire
     # statement would read it. The driver logs the error as a WARNING.
     MAX_NOTICES = 100
     MAX_NOTICE_CHARS = 1 << 20
-    def add_notice(text)
+    # (#1026) in_drain: the drain after a cancel or an early end runs it.
+    # There an exception that is not a StandardError is kept for the end
+    # of the drain (raise_drain_exc), so the drain reads on to 'Z'.
+    def add_notice(text, in_drain: false)
       text = text[-MAX_NOTICE_CHARS..] if text.length > MAX_NOTICE_CHARS
       @notices << text
       @notices.shift while @notices.size > MAX_NOTICES
@@ -1402,6 +1405,10 @@ module SmartWire
         h.call(text)
       rescue StandardError => e
         warn "smartwire: WARNING - the on_notice handler raised #{e.class}: #{e.message}; the statement goes on"
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        raise unless in_drain
+
+        @drain_exc ||= e
       end
     end
 
@@ -1811,7 +1818,22 @@ module SmartWire
           raise err
         when 'N' # notice
           text = read_body.split("\0").first.to_s.strip
-          add_notice(text) # (#983) the caller gets every notice
+          # (#983) The caller gets every notice. (#1026) The handler runs in
+          # the middle of the answer. An exception that is not a
+          # StandardError (Interrupt, the exception of Timeout.timeout,
+          # Fiber#raise) or a throw leaves it: then cancel and drain to 'Z'
+          # as for an interrupt in a read (#188), and the exception goes on.
+          # Before, the driver closed the socket under the running statement.
+          notice_ok = false
+          begin
+            add_notice(text)
+            notice_ok = true
+          ensure
+            unless notice_ok
+              @interrupted = $!.is_a?(Exception) ? $! : true
+              Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql) }
+            end
+          end
           # (#282) Keep a "COMMIT ignored" notice until the tag of its
           # statement arrives (any case: match it case-insensitively).
           ignored = text if text.match?(/commit ignored/i)
@@ -2406,7 +2428,7 @@ module SmartWire
 
         body = read_n_until(len, deadline) or return false
         note_tx_tag(body) if r == 'C'
-        add_notice(body.split("\0").first.to_s.strip) if r == 'N' # (#983) also while a drain runs
+        add_notice(body.split("\0").first.to_s.strip, in_drain: true) if r == 'N' # (#983) also while a drain runs
         # (#237) The cancelled statement failed: inside a transaction, NPS
         # has aborted the transaction. Later statements must raise 25P02 and
         # COMMIT must raise 40000, never read as success.
