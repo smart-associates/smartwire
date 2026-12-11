@@ -323,7 +323,7 @@ try {
         }
         check(str_contains($msg, 'is too old') && str_contains($msg, 'version 0.2.8')
               && str_contains($msg, 'no smartwire_connect_opts2()')
-              && str_contains($msg, '0.2.9 or later'),
+              && str_contains($msg, SmartWire::MIN_LIBRARY_VERSION . ' or later'),
               "library without smartwire_connect_opts2: clear SmartWireException ($msg)");
     }
     @unlink("$stubDir/libnoopts2.so");

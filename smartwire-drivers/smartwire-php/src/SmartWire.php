@@ -184,6 +184,7 @@ final class SmartWire
             int         tcp_keepalive_interval;
             int         tcp_keepalive_count;
             const char *char_varchar_encoding;
+            const char *const *session;
         } smartwire_opts;
         smartwire_conn *smartwire_connect_opts(const smartwire_opts *opts,
                             char *errbuf, size_t errlen);
@@ -225,6 +226,34 @@ final class SmartWire
         int smartwire_stream_close(smartwire_stream *s);
         const char *smartwire_stream_error(const smartwire_stream *s);
         const char *smartwire_sqlstate(const smartwire_conn *c);
+        const char *smartwire_libversion(void);
+        int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen);
+        smartwire_stream *smartwire_stream_open_params(smartwire_conn *c, const char *sql,
+                                   int nparams, const char *const *params);
+        int smartwire_begin(smartwire_conn *c);
+        int smartwire_commit(smartwire_conn *c);
+        int smartwire_rollback(smartwire_conn *c);
+        int smartwire_get_int64(const smartwire_result *r, int row, int col, long long *out);
+        int smartwire_get_double(const smartwire_result *r, int row, int col, double *out);
+        int smartwire_get_bool(const smartwire_result *r, int row, int col, int *out);
+        typedef struct {
+            int year, month, day;
+            int hour, minute, second, microsecond;
+            int has_offset;
+            int offset_seconds;
+        } smartwire_datetime;
+        int smartwire_get_datetime(const smartwire_result *r, int row, int col,
+                                   smartwire_datetime *out, size_t out_size);
+        typedef struct smartwire_stmt smartwire_stmt;
+        smartwire_stmt *smartwire_prepare(smartwire_conn *c, const char *sql);
+        int smartwire_stmt_nparams(const smartwire_stmt *st);
+        smartwire_result *smartwire_stmt_execute(smartwire_conn *c, const smartwire_stmt *st,
+                                   int nparams, const char *const *params);
+        smartwire_stream *smartwire_stmt_stream(smartwire_conn *c, const smartwire_stmt *st,
+                                   int nparams, const char *const *params);
+        int smartwire_execute_batch(smartwire_conn *c, const smartwire_stmt *st, int nsets,
+                                   const char *const *params, long long *counts, int *failed_set);
+        void smartwire_stmt_free(smartwire_stmt *st);
         C;
 
     /** (#134) SMARTWIRE_REQUIRE_FORWARD_SECRECY in smartwire.h */
@@ -500,8 +529,15 @@ final class SmartWire
         }
     }
 
-    /** Oldest libsmartwire that has every function in CDEF. */
-    public const MIN_LIBRARY_VERSION = '0.2.9';
+    /**
+     * Oldest libsmartwire that has every function in CDEF. (#985) The
+     * transaction, typed-value, prepare and batch functions came with
+     * 0.2.12 (#981), in the same change as smartwire_opts.session. So a
+     * library that binds CDEF also reads the session field: an older
+     * library, which would ignore the session settings in silence, fails
+     * the bind with an error that names this version.
+     */
+    public const MIN_LIBRARY_VERSION = '0.2.12';
 
     /**
      * Bind CDEF to the library. FFI::cdef resolves EVERY function at once,
@@ -784,10 +820,48 @@ final class SmartWire
      * itself opened is rolled back; one you opened earlier stays failed
      * (TX_FAILED) until your ROLLBACK.
      *
-     * There is no cancel() method: PHP runs one call at a time, so no PHP
-     * code can run while a query call waits. The timeout is the way to stop
-     * a statement from PHP.
+     * PHP runs one call at a time, so no PHP code can run while a query()
+     * call waits: the timeout is the way to stop such a statement. Inside a
+     * stream, cancel() stops it too (#985).
      */
+    /**
+     * (#985) Cancel the statement that runs on this connection. PHP runs
+     * one call at a time, so a statement runs while PHP code runs only
+     * inside a stream: call cancel() in the foreach body of stream() (or
+     * between fetch() calls of an unbuffered SmartWirePDOStatement) to stop
+     * a statement whose other rows you do not need. A break alone does not
+     * stop it: the break reads the rest of the answer, with no cancel.
+     *
+     * libsmartwire (smartwire_cancel()) sends the NPS CancelRequest on a new
+     * socket and waits until the server applied it. It never closes the
+     * socket of the connection (NPS 7.2 restarts when a client does,
+     * #188). The next row read then throws the server text with SQLSTATE
+     * 57014, after libsmartwire read the answer to its end, and the
+     * connection stays usable. The cancel key goes in plaintext, also on a
+     * TLS session (NPS has no TLS cancel). A cancel during row delivery on
+     * NPS 7.2 is under investigation (#1045).
+     *
+     * @return bool true when the request was sent; false when no statement
+     *         runs (nothing is sent)
+     * @throws SmartWireException when the request could not be sent, and
+     *         after close()
+     */
+    public function cancel(): bool
+    {
+        $this->requireOpen();
+        $ffi = self::$ffi;
+        $errbuf = $ffi->new('char[512]');
+        $rc = (int) $ffi->smartwire_cancel($this->conn, $errbuf, 512);
+        if ($rc === 0) {
+            return true;
+        }
+        if ($rc === 1) {
+            return false;
+        }
+        // A failed send must never read as "nothing to cancel".
+        throw new SmartWireException('cancel failed: ' . (\FFI::string($errbuf) ?: 'no reason given'));
+    }
+
     /**
      * (#816) The drain timeout of an early stream end: the longest wait for
      * the next data while a break out of stream() reads the rest of the
