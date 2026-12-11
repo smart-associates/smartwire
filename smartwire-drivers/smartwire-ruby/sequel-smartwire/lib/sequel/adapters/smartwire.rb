@@ -23,8 +23,9 @@ require 'smartwire'
 
 module Sequel
   module SmartWire
-    # Column OIDs of binary types: their values become Sequel::SQL::Blob.
-    BLOB_OIDS = [17, 2568, 2569].freeze
+    # Column OIDs of binary types: their values become Sequel::SQL::Blob
+    # (VARBINARY 2568, a hex literal 2569, ST_GEOMETRY 2552, live NPS).
+    BLOB_OIDS = [17, 2552, 2568, 2569].freeze
 
     class Database < Sequel::Database
       set_adapter_scheme :smartwire

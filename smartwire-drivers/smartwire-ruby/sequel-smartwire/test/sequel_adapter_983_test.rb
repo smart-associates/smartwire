@@ -41,7 +41,7 @@ fake = FakeNps.new do |sql, c, _f|
     failed = false if up != 'BEGIN'
     c.write(done(up) + ready)
   when /\ASELECT \* FROM "ITEMS"/
-    c.write(desc(['ID', 23], ['PRICE', 1700], ['D', 1082], ['TS', 1114], ['B', 2568], ['NAME', 1043]) +
+    c.write(desc(['ID', 23], ['PRICE', 1700], ['D', 1082], ['TS', 1184], ['B', 2568], ['NAME', 1043]) +
             text_row('1', '12345678901234567890.12', '2024-02-29', '2024-02-29 10:11:12.5', "X'00FF'", 'a') +
             text_row('2', '0.10', nil, nil, nil, 'b') + done + ready)
   when /\AINSERT INTO "ITEMS"/ then c.write(done('INSERT 0 1') + ready)

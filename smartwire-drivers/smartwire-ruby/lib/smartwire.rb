@@ -124,7 +124,9 @@ module SmartWire
   NUMERIC_OID = 1700
   BOOL_OID = 16
   DATE_OID = 1082
-  TIMESTAMP_OID = 1114
+  # NPS sends a TIMESTAMP column as OID 1184 (live 7.2 and 11.2), with no
+  # zone in the text; 1114 is the PostgreSQL OID. Both mean TIMESTAMP.
+  TIMESTAMP_OIDS = [1114, 1184].freeze
   DATE_RE = /\A(\d{4,})-(\d\d)-(\d\d)( BC)?\z/.freeze
   TIMESTAMP_RE = /\A(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(?:\.(\d{1,6}))?( BC)?\z/.freeze
   FLOAT_WORDS = { 'NaN' => Float::NAN, 'Infinity' => Float::INFINITY, '-Infinity' => -Float::INFINITY }.freeze
@@ -154,7 +156,7 @@ module SmartWire
       m = DATE_RE.match(text) or raise ArgumentError
       require 'date'
       Date.new(astro_year(m[1], m[4]), m[2].to_i, m[3].to_i, Date::GREGORIAN)
-    when TIMESTAMP_OID
+    when *TIMESTAMP_OIDS
       m = TIMESTAMP_RE.match(text) or raise ArgumentError
       h, mi, sec = m[4].to_i, m[5].to_i, m[6].to_i
       raise ArgumentError if h > 23 || mi > 59 || sec > 59

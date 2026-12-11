@@ -44,6 +44,9 @@ check(t.is_a?(Time) && t.utc? && [t.year, t.month, t.day, t.hour, t.min, t.sec, 
 t = cast.call('0001-01-01 00:00:00 BC', 1114)
 check(t.year.zero?, "TIMESTAMP 1 BC is year 0: #{t.inspect}")
 check(cast.call('2024-06-30 10:00:00', 1114).usec.zero?, 'TIMESTAMP without a fraction')
+# Live NPS 7.2 and 11.2 send a TIMESTAMP column as OID 1184.
+t = cast.call('2024-06-30 23:59:58.5', 1184)
+check(t.is_a?(Time) && t.usec == 500_000 && t.hour == 23, "TIMESTAMP as OID 1184 -> Time: #{t.inspect}")
 check(cast.call('10:00:00.5', 1083) == '10:00:00.5', 'TIME stays a String')
 check(cast.call('1 day 02:00:00', 1186) == '1 day 02:00:00', 'INTERVAL stays a String')
 check(cast.call('abc', 1043) == 'abc', 'VARCHAR stays a String')
@@ -77,7 +80,7 @@ def text_row(*vals)
   msg('D', bm.pack('C*') + vals.compact.map { |v| [v.bytesize + 4].pack('l>') + v.b }.join)
 end
 
-COLS = [['I', 23], ['N', 1700], ['B', 16], ['D', 1082], ['T', 1114], ['F', 701], ['V', 1043], ['X', 2568], ['Z', 23]].freeze
+COLS = [['I', 23], ['N', 1700], ['B', 16], ['D', 1082], ['T', 1184], ['F', 701], ['V', 1043], ['X', 2568], ['Z', 23]].freeze
 fake = FakeNps.new do |sql, c, _f|
   case sql
   when 'ROW' then c.write(desc(*COLS) + text_row('7', '1.50', 't', '2024-01-02', '2024-01-02 03:04:05.5', '2.5', 'v', "X'00FF'", nil) + done + ready)
