@@ -12,7 +12,8 @@
 # The option :fail_set (a text prefix) answers a "set ..." statement that
 # starts with it with an error.
 # The option :auth replaces the answer to the login; the server then waits
-# :hold ms (default 200) and closes. The option :refuse_op (an HSV2 opcode,
+# :hold ms (default 200) and closes. The option :auth_fun runs a function on
+# the socket before the answer to the login (a Kerberos exchange, #1072). The option :refuse_op (an HSV2 opcode,
 # such as 2 for the database) answers that step with :refuse_bytes and
 # closes.
 defmodule ScriptedNps do
@@ -43,7 +44,7 @@ defmodule ScriptedNps do
 
   def connect(port, opts \\ []) do
     SmartWire.connect(
-      [host: "127.0.0.1", port: port, database: "SWTEST", user: "u", password: "p"] ++ opts
+      [host: "127.0.0.1", port: port, database: "TESTDB", user: "u", password: "p"] ++ opts
     )
   end
 
@@ -81,12 +82,24 @@ defmodule ScriptedNps do
   end
 
   defp answer_login(s, st, opts) do
-    case Keyword.get(opts, :auth) do
-      nil ->
-        :ok =
-          :gen_tcp.send(s, "R" <> <<0::32>> <> msg("K", <<1::signed-32, 2::signed-32>>) <> z())
+    # The option :auth_fun (#1072) runs an authentication exchange of its own
+    # on the socket first. :ok goes on with the normal answer; any other
+    # result closes the socket.
+    pre =
+      case Keyword.get(opts, :auth_fun) do
+        nil -> :ok
+        fun -> fun.(s)
+      end
 
-        loop(s, st, "")
+    case if(pre == :ok, do: Keyword.get(opts, :auth), else: :closed) do
+      :closed ->
+        :gen_tcp.close(s)
+
+      nil ->
+        # The option :no_key leaves out the 'K' (BackendKeyData) message.
+        key = if Keyword.get(opts, :no_key), do: "", else: msg("K", <<1::signed-32, 2::signed-32>>)
+        # A client that refused the login has closed the socket already.
+        if :gen_tcp.send(s, "R" <> <<0::32>> <> key <> z()) == :ok, do: loop(s, st, "")
 
       bytes ->
         :gen_tcp.send(s, "R" <> <<0::32>> <> bytes)
