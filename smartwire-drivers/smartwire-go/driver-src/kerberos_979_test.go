@@ -328,11 +328,12 @@ func TestKerberosGSSWithAPRep979(t *testing.T) {
 func TestKerberosRequestedRefusesDowngrade979(t *testing.T) {
 	_, tk := krbFixture(t)
 	useTicket(t, tk, nil)
-	for _, code := range []byte{AUTH_REQ_PASSWORD, AUTH_REQ_MD5, AUTH_REQ_SHA256, AUTH_REQ_OK} {
+	// PR #1034 review N6: AUTH_REQ_CRYPT is a password code too.
+	for _, code := range []byte{AUTH_REQ_PASSWORD, AUTH_REQ_CRYPT, AUTH_REQ_MD5, AUTH_REQ_SHA256, AUTH_REQ_OK} {
 		got := make(chan []byte, 1)
 		_, ok, err := krbAuth(t, nil, func(s net.Conn) {
 			msg := []byte{'R', 0, 0, 0, code}
-			if code == AUTH_REQ_MD5 || code == AUTH_REQ_SHA256 {
+			if code == AUTH_REQ_CRYPT || code == AUTH_REQ_MD5 || code == AUTH_REQ_SHA256 {
 				msg = append(msg, 's', 'a') // the salt
 			}
 			s.Write(msg)
