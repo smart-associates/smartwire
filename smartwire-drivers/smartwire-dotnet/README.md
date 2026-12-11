@@ -87,6 +87,13 @@ NULL, an empty string or U+FFFD for such a value. The driver reads the
 rest of the answer first, so the connection stays open. The server
 statement did not fail, so an open transaction continues.
 
+The same rule applies to NCHAR, NVARCHAR and JSON values and to every
+value of a text-format row (a SELECT with no FROM), whatever the key
+says (#995). A data reader throws the error when `Read()` comes to the
+refused row. A reader that you close before that row, or a result set
+that you skip with `NextResult()`, does not throw it: you read no wrong
+value. A server error is always thrown.
+
 ```csharp
 var cs = "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret;char_varchar_encoding=utf8";
 ```

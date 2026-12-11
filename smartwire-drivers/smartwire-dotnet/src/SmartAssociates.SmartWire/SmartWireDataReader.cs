@@ -86,6 +86,9 @@ internal sealed class RowStream : IRowSink
 
     public void Set(NpsResult header) { if (!Dropping()) Put(header); }
     public void Row(Func<string?[]> decode) { if (!Dropping()) Put(decode()); }
+    /// <summary>#995: the mark of a row that the decoder refused.</summary>
+    internal static readonly object FailedRow = new();
+    public void RowFailed() { if (!Dropping()) Put(FailedRow); }
     public void Done(long updateCount)
     {
         if (updateCount < 0) return;
@@ -236,7 +239,7 @@ public sealed class SmartWireDataReader : DbDataReader
     {
         _s.Finished.Wait();
         ReleaseConnection();
-        if (_s.EndError is { } e) { _errorSeen = true; ExceptionDispatchInfo.Capture(e).Throw(); }
+        if (_s.EndError is { } e && !Unread(e)) { _errorSeen = true; ExceptionDispatchInfo.Capture(e).Throw(); }
         // A cancel request reached the run and rows were dropped: the end is
         // not the real end of the result, so it must never read as success.
         if (_s.DroppedAfterCancel)
@@ -262,7 +265,7 @@ public sealed class SmartWireDataReader : DbDataReader
             if (_setHadRow) return true;
             if (ReferenceEquals(_r, NoSet) || _closed) return false;
             Take(block: true);
-            return _peek is string?[];
+            return _peek is string?[] || ReferenceEquals(_peek, RowStream.FailedRow);
         }
     }
     private bool _closed;
@@ -317,7 +320,7 @@ public sealed class SmartWireDataReader : DbDataReader
         _s.Finished.Wait();
         _ended = true;
         ReleaseConnection();
-        if (_s.EndError is { } e && !_errorSeen)
+        if (_s.EndError is { } e && !_errorSeen && !Unread(e))
         {
             _errorSeen = true;
             if (throwError) ExceptionDispatchInfo.Capture(e).Throw();
@@ -359,8 +362,30 @@ public sealed class SmartWireDataReader : DbDataReader
     {
         if (_peek is string?[] row) { _cur = row; _peek = null; _setHadRow = true; return true; }
         _cur = null;
+        if (ReferenceEquals(_peek, RowStream.FailedRow))
+        {
+            // #995: the caller came to a row that the decoder refused. The
+            // statement error (SQLSTATE 22021) comes after the end of the
+            // answer, so read the rest and throw it.
+            _peek = null;
+            _failedRowReached = true;
+            while (_s.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+                while (_s.Reader.TryRead(out _)) { }
+            _ended = true;
+            ThrowEnd();
+            throw new SmartWireException("a value of the result could not be decoded", "22021");
+        }
         return false;
     }
+
+    /// <summary>#995: Read() came to a row that the decoder refused.</summary>
+    private bool _failedRowReached;
+
+    /// <summary>#995: a decode error (SQLSTATE 22021, the server statement
+    /// did not fail) of a row that the caller never came to. The caller
+    /// read no wrong value, so the error is not thrown; a server error
+    /// always is.</summary>
+    private bool Unread(Exception e) => e is SmartWireException { DecodeOnly: true } && !_failedRowReached;
 
     /// <summary>#816: ReadAsync does real I/O. It waits for the next row
     /// without a thread. The token covers the wait: it sends the server

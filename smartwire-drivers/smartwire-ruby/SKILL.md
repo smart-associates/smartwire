@@ -23,7 +23,8 @@ ODBC, no native client packages. `require 'smartwire'` and connect.
 ## Status — COMPLETE & live-tested (2026-07-22)
 All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 lab appliance (NPS 11.2, SHA-256):
 - Both result formats (PG 'D' + dbos 'X'/'Y' full type matrix; numeric ≤38
-  via Ruby bignums; LATIN9 char/varchar; UTF-8 n-types); error-drain on 'E'.
+  via Ruby bignums; char/varchar decode by char_varchar_encoding, default
+  LATIN9 (#950); UTF-8 n-types); error-drain on 'E'.
 - Injection-safe `?` params (hostile input inert); real update counts.
 - External tables both directions + .nzlog/.nzbad; NUL-in-path handled.
 - TLS security_level 2/3 via OpenSSL::SSL: TLS 1.2 minimum, @SECLEVEL=1,
