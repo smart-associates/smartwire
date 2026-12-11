@@ -622,6 +622,11 @@ jobs:
       # (#816) DBI fetch reads rows from the socket as the caller asks
       - run: perl smartwire-perl/test/stream_816_test.pl
       - run: make -C smartwire-c all
+      # (#1033) every PHP connect reads the session files: the PHP steps
+      # below run with both files switched off (an empty path)
+      - run: |
+          echo "SMARTWIRE_SESSION_MACHINE_FILE=" >> "$GITHUB_ENV"
+          echo "SMARTWIRE_SESSION_USER_FILE=" >> "$GITHUB_ENV"
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#656) an unload never replaces a file without setUnloadOverwrite(true)
       - run: php -d ffi.enable=1 smartwire-php/test/unload_overwrite_656_test.php
