@@ -833,7 +833,9 @@ int smartwire_get_datetime(const smartwire_result *r, int row, int col,
  *   smartwire_stmt_free(st);
  *
  * smartwire_prepare() returns NULL with smartwire_error(c) for NULL, empty
- * or unterminated SQL text, and sends nothing.
+ * or unterminated SQL text, and sends nothing. It keeps the state of the
+ * last call: unread results of smartwire_query_multi(), the notices and
+ * smartwire_update_count() stay as they were.
  */
 typedef struct smartwire_stmt smartwire_stmt;
 smartwire_stmt *smartwire_prepare(smartwire_conn *c, const char *sql);
@@ -867,7 +869,9 @@ smartwire_stream *smartwire_stmt_stream(smartwire_conn *c, const smartwire_stmt 
  * set K of N failed" and says what happened to the other sets; then every
  * counts[i] is -1 and *failed_set is K (0 when no set failed, for example a
  * failed COMMIT or a refusal). failed_set may be NULL. smartwire_sqlstate()
- * gives the SQLSTATE of the error.
+ * gives the SQLSTATE of the error. A message that the server answers with
+ * fewer results than sets and no error is a protocol error (08P01): the
+ * batch rolls back its own transaction and returns -1.
  */
 int smartwire_execute_batch(smartwire_conn *c, const smartwire_stmt *st, int nsets,
                            const char *const *params, long long *counts, int *failed_set);

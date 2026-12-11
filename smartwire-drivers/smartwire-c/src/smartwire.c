@@ -4641,7 +4641,13 @@ struct smartwire_stmt {
 smartwire_stmt *smartwire_prepare(smartwire_conn *c, const char *sql)
 {
     if (!c) return NULL;
-    if (sw_begin_call(c, sql)) return NULL;       /* NULL sql, a stream is open */
+    /* (#1033 review) prepare sends nothing, so it must not clear the state
+     * of the last call: sw_begin_call() would drop the unread results of a
+     * smartwire_query_multi(), its notices and its update count. Check only
+     * what makes the connection unusable now. */
+    if (c->busy) return NULL;
+    if (c->stream) { nz_set_err(c, "%s", SW_STREAM_BUSY); return NULL; }
+    if (!sql) { nz_set_err(c, "SQL text is NULL: nothing to prepare"); return NULL; }
     if (sw_blank(sql)) {
         nz_set_err(c, "empty SQL statement: nothing to prepare");
         return NULL;
@@ -4745,23 +4751,35 @@ static int sw_batch_fail(smartwire_conn *c, int k, int nsets, const char *state,
     return -1;
 }
 
+/* (#1033 review) A refusal before the send: the header promises that
+ * every counts[i] is -1 after a -1 return. Without this, a caller that
+ * reads counts[] after a refusal saw the counts of an older batch. */
+static int sw_batch_refuse(int nsets, long long *counts)
+{
+    if (counts) for (int i = 0; i < nsets; i++) counts[i] = -1;
+    return -1;
+}
+
 int smartwire_execute_batch(smartwire_conn *c, const smartwire_stmt *st, int nsets,
                            const char *const *params, long long *counts, int *failed_set)
 {
     if (failed_set) *failed_set = 0;
-    if (!c) return -1;
-    if (sw_begin_call(c, st ? st->sql : "")) return -1;
+    if (!c) return sw_batch_refuse(nsets, counts);
+    if (sw_begin_call(c, st ? st->sql : "")) return sw_batch_refuse(nsets, counts);
     if (nsets < 0) { nz_set_err(c, "batch: %d parameter sets: nothing was sent", nsets); return -1; }
     int np = st ? st->sc.n : 0;
-    if (sw_stmt_args(c, st, nsets > 0 ? np : 0, params)) return -1;
+    if (sw_stmt_args(c, st, nsets > 0 ? np : 0, params)) return sw_batch_refuse(nsets, counts);
     if (!st->batchable) {
         nz_set_err(c, "batch: the statement must be ONE INSERT, UPDATE or DELETE: "
                       "nothing was sent");
-        return -1;
+        return sw_batch_refuse(nsets, counts);
     }
     if (nsets == 0) return 0;
     /* (#153) A FAILED transaction refuses every statement but ROLLBACK. */
-    if (c->tx_failed) { nz_set_err(c, "batch: %s; nothing was sent", SW_ABORTED_MSG); return -1; }
+    if (c->tx_failed) {
+        nz_set_err(c, "batch: %s; nothing was sent", SW_ABORTED_MSG);
+        return sw_batch_refuse(nsets, counts);
+    }
 
     /* No transaction open: run all sets in one, so a failure rolls back
      * every set (all or nothing, as the Python driver, #835). */
@@ -4836,6 +4854,29 @@ int smartwire_execute_batch(smartwire_conn *c, const smartwire_stmt *st, int nse
             else
                 state = "the sets before it ran in the open transaction, which is still open";
             return sw_batch_fail(c, bad, nsets, state, why, counts, failed_set);
+        }
+        if (ran != k - done) {
+            /* (#1033 review) No error, but not one result per set: the
+             * server ran an unknown part of the message. The counts would
+             * be stale and the total wrong, so this is a protocol error,
+             * never a success. Only the transaction of the batch itself is
+             * rolled back; the caller owns an open transaction. */
+            char why[512];
+            snprintf(why, sizeof why, "the server answered %d of %d parameter sets of a "
+                     "message with no error (SQLSTATE 08P01)", ran, k - done);
+            free(msg.p);
+            const char *state;
+            if (own_tx && !c->closed) {
+                int rbrc = sw_exec(c, "ROLLBACK");
+                results_clear(c);
+                state = rbrc ? "protocol error; the ROLLBACK of the batch transaction failed"
+                             : "protocol error; all sets are rolled back, none is committed";
+            } else if (own_tx)
+                state = "protocol error; the connection is closed, no set is committed";
+            else
+                state = "protocol error; the open transaction holds an unknown part of the "
+                        "batch: roll it back";
+            return sw_batch_fail(c, 0, nsets, state, why, counts, failed_set);
         }
         done = k;
     }

@@ -273,11 +273,126 @@ static void chunk_tests(void)
     end_conn();
 }
 
+/* (#1033 review) j. Every -1 return sets every counts[i] to -1, also a
+ *    refusal before the send. The counts start at 7, so a count that was
+ *    not written stays 7. */
+static int all_minus1(const long long *counts, int n)
+{
+    for (int i = 0; i < n; i++) if (counts[i] != -1) return 0;
+    return 1;
+}
+
+static void refuse_counts_tests(void)
+{
+    long long counts[3];
+    int bad = -9;
+    const char *sets[] = {"1", "2", "3"};
+    begin_conn();
+    smartwire_stmt *ins = smartwire_prepare(&C, "INSERT INTO T VALUES (?)");
+    smartwire_stmt *sel = smartwire_prepare(&C, "SELECT ?");
+
+#define PRESET() do { counts[0] = counts[1] = counts[2] = 7; } while (0)
+    PRESET();
+    CHECK(smartwire_execute_batch(NULL, ins, 3, sets, counts, &bad) == -1 && all_minus1(counts, 3),
+          "refused batch, NULL connection: counts -1");
+    PRESET();
+    CHECK(smartwire_execute_batch(&C, NULL, 3, sets, counts, &bad) == -1 && all_minus1(counts, 3),
+          "refused batch, NULL statement: counts -1");
+    PRESET();
+    CHECK(smartwire_execute_batch(&C, ins, 3, NULL, counts, &bad) == -1 && all_minus1(counts, 3),
+          "refused batch, NULL parameter array: counts -1");
+    PRESET();
+    CHECK(smartwire_execute_batch(&C, sel, 3, sets, counts, &bad) == -1 && all_minus1(counts, 3),
+          "refused batch, a SELECT: counts -1");
+    PRESET();
+    C.busy = 1;
+    CHECK(smartwire_execute_batch(&C, ins, 3, sets, counts, &bad) == -1 && all_minus1(counts, 3),
+          "refused batch, connection busy: counts -1");
+    C.busy = 0;
+    PRESET();
+    C.tx_failed = 1;
+    CHECK(smartwire_execute_batch(&C, ins, 3, sets, counts, &bad) == -1 && all_minus1(counts, 3) &&
+          strcmp(smartwire_sqlstate(&C), "25P02") == 0,
+          "refused batch, FAILED transaction: counts -1, 25P02");
+    C.tx_failed = 0;
+#undef PRESET
+    CHECK(strcmp(sent_sql(), "") == 0, "the refused batches send nothing");
+    smartwire_stmt_free(ins);
+    smartwire_stmt_free(sel);
+    end_conn();
+}
+
+/* (#1033 review) k. Fewer CommandComplete tags than sets, with no error:
+ *    a protocol error. The batch must not report success with old counts.
+ *    It rolls back its own transaction, sets every count to -1 and gives
+ *    SQLSTATE 08P01. In the caller's transaction it sends no ROLLBACK. */
+static void short_answer_tests(void)
+{
+    long long counts[3] = {7, 7, 7};
+    int bad = -9;
+    const char *sets[] = {"1", "2", "3"};
+    begin_conn();
+    smartwire_stmt *st = smartwire_prepare(&C, "INSERT INTO T VALUES (?)");
+    answer_tag("BEGIN");
+    frame_C("INSERT 0 1"); frame_Z();             /* 1 tag for 3 sets */
+    answer_tag("ROLLBACK");
+    int rc = smartwire_execute_batch(&C, st, 3, sets, counts, &bad);
+    sent_sql();
+    CHECK(rc == -1 && all_minus1(counts, 3) && bad == 0 &&
+          strcmp(smartwire_sqlstate(&C), "08P01") == 0 && strstr(smartwire_error(&C), "1 of 3"),
+          "short answer, own transaction: -1, counts -1, 08P01 (rc %d, bad %d: %s)",
+          rc, bad, smartwire_error(&C));
+    CHECK(strstr(sent_buf, "|ROLLBACK|") && !strstr(sent_buf, "COMMIT") &&
+          smartwire_transaction_status(&C) == SMARTWIRE_TX_IDLE,
+          "short answer, own transaction: ROLLBACK, no COMMIT [%s]", sent_buf);
+
+    answer_tag("BEGIN");
+    smartwire_begin(&C);
+    sent_sql();
+    counts[0] = counts[1] = counts[2] = 7;
+    frame_C("INSERT 0 1"); frame_C("INSERT 0 1"); frame_Z();   /* 2 tags for 3 sets */
+    rc = smartwire_execute_batch(&C, st, 3, sets, counts, &bad);
+    sent_sql();
+    CHECK(rc == -1 && all_minus1(counts, 3) && strcmp(smartwire_sqlstate(&C), "08P01") == 0 &&
+          !strstr(sent_buf, "ROLLBACK") && !strstr(sent_buf, "COMMIT"),
+          "short answer, caller's transaction: -1, no ROLLBACK sent (%s) [%s]",
+          smartwire_error(&C), sent_buf);
+    answer_tag("ROLLBACK");
+    smartwire_rollback(&C);
+    sent_sql();
+    smartwire_stmt_free(st);
+    end_conn();
+}
+
+/* (#1033 review) l. prepare sends nothing and must not clear the state of
+ *    the last call: the unread results of a smartwire_query_multi() stay. */
+static void prepare_keeps_state_tests(void)
+{
+    begin_conn();
+    frame_C("INSERT 0 1"); frame_C("INSERT 0 2"); frame_Z();
+    smartwire_result *r = smartwire_query_multi(&C, "INSERT INTO T VALUES (1); INSERT INTO T VALUES (2)");
+    CHECK(r != NULL, "query_multi of two INSERTs (%s)", r ? "" : smartwire_error(&C));
+    smartwire_result_free(r);
+    smartwire_stmt *st = smartwire_prepare(&C, "INSERT INTO T VALUES (?)");
+    CHECK(st != NULL, "prepare between the results");
+    smartwire_result *r2 = smartwire_next_result(&C);
+    CHECK(r2 && strcmp(smartwire_result_tag(r2), "INSERT 0 2") == 0,
+          "prepare keeps the unread second result (%s)", r2 ? smartwire_result_tag(r2) : "NULL");
+    smartwire_result_free(r2);
+    smartwire_stmt_free(st);
+    /* a refusal still reports its error */
+    CHECK(!smartwire_prepare(&C, NULL) && strstr(smartwire_error(&C), "NULL"), "prepare NULL still refused");
+    end_conn();
+}
+
 int main(void)
 {
     prepare_tests();
     batch_tests();
     chunk_tests();
+    refuse_counts_tests();
+    short_answer_tests();
+    prepare_keeps_state_tests();
     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     printf("stmt_981_test: all passed\n");
     return 0;
