@@ -21,7 +21,7 @@ Small queries only (NPS 7.2 restarts when a client closes mid-query). The
 tables are dropped at the end.
 
 Environment: SMARTWIRE_TEST_HOSTS (comma-separated), SMARTWIRE_TEST_USER,
-SMARTWIRE_TEST_PASSWORD, SMARTWIRE_TEST_DB (default SWTEST),
+SMARTWIRE_TEST_PASSWORD, SMARTWIRE_TEST_DB (required),
 SMARTWIRE_TEST_PORT (default 5480).
 Exit codes: 0 = pass on every host; 1 = a check failed; 2 = no host is set.
 """
@@ -47,7 +47,7 @@ def check(label, what, ok, detail=""):
 def connect(host, **kw):
     return smartwire.connect(
         host=host, port=int(os.environ.get("SMARTWIRE_TEST_PORT", "5480")),
-        database=os.environ.get("SMARTWIRE_TEST_DB", "SWTEST"),
+        database=os.environ["SMARTWIRE_TEST_DB"],
         user=os.environ["SMARTWIRE_TEST_USER"],
         password=os.environ["SMARTWIRE_TEST_PASSWORD"], **kw)
 
@@ -171,7 +171,7 @@ def run_sqlalchemy(label, host):
         "smartwire", username=os.environ["SMARTWIRE_TEST_USER"],
         password=os.environ["SMARTWIRE_TEST_PASSWORD"], host=host,
         port=int(os.environ.get("SMARTWIRE_TEST_PORT", "5480")),
-        database=os.environ.get("SMARTWIRE_TEST_DB", "SWTEST"),
+        database=os.environ["SMARTWIRE_TEST_DB"],
         query={"char_varchar_encoding": "utf8"}))
     try:
         seen = None
