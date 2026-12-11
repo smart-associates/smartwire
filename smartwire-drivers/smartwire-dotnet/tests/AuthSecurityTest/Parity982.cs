@@ -24,7 +24,7 @@ internal static class Parity982
     }
 
     private static string Cs(Nps f, string extra = "") =>
-        $"Host=127.0.0.1;Port={f.Port};Database=SWTEST;Username=u;Password=p{extra}";
+        $"Host=127.0.0.1;Port={f.Port};Database=FAKEDB;Username=u;Password=p{extra}";
 
     // ---- the provider factory ---------------------------------------------
 
@@ -47,7 +47,7 @@ internal static class Parity982
         // the driver's parser reads it back unchanged.
         using var f = new Nps();
         var b = gen.CreateConnectionStringBuilder()!;
-        b["Host"] = "127.0.0.1"; b["Port"] = f.Port; b["Database"] = "SWTEST"; b["Username"] = "u";
+        b["Host"] = "127.0.0.1"; b["Port"] = f.Port; b["Database"] = "FAKEDB"; b["Username"] = "u";
         const string pw = "a;b\"c'd";
         b["Password"] = pw;
         string got = SmartWireConnection.Parse(b.ConnectionString).GetValueOrDefault("password") ?? "<none>";
