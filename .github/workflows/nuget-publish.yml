@@ -1,0 +1,147 @@
+# Publish the SmartWire .NET driver (package "SmartAssociates.SmartWire") to
+# nuget.org (Issue #941).
+#
+# A tag "dotnet-vX.Y.Z" starts it. X.Y.Z must equal PackageVersion in the
+# project file. (Version in the project file is the assembly version: it
+# moves with the installer release, not with this tag.) nuget.org never
+# accepts one version a second time. So every check runs before the publish
+# job, and the publish job waits for an approval.
+#
+# 1. The check job has no secret, no environment and no OIDC token. It
+#    refuses a tag whose commit is not on main, and a tag whose version
+#    differs from PackageVersion. It runs the commands of the .NET job in
+#    ci.yml. Then "dotnet pack" writes the package, and
+#    scripts/ci/registry_packages.py nupkg checks it: the file list, the
+#    metadata rules of Issue #941, and the trademark notice in the README of
+#    the package. The job uploads that one file as an artifact.
+# 2. The publish job runs in the environment "nuget". An admin creates that
+#    environment: it allows only the tags dotnet-v*, and it needs the owner's
+#    approval. The job runs no code of the repository: it publishes the file
+#    that the check job checked.
+#
+# Login: nuget.org Trusted Publishing, no stored key
+# (https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing).
+# The policy on nuget.org names the repository owner smart-associates, the
+# repository smartwire, the workflow file nuget-publish.yml and the
+# environment nuget. Do not rename this file or the environment.
+# The last step does the documented exchange with curl, because the action
+# NuGet/login is not on the action allow-list of this organisation:
+#   a. It gets the GitHub OIDC token for the audience https://www.nuget.org
+#      (https://docs.github.com/en/actions/reference/security/oidc):
+#        curl -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+#          "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https%3A%2F%2Fwww.nuget.org"
+#      The token is the field "value" of the answer.
+#   b. It sends the token to nuget.org (the request of the Microsoft page
+#      above, and of NuGet/login 1.2.0):
+#        POST https://www.nuget.org/api/v2/token
+#        Authorization: Bearer <OIDC token>
+#        Content-Type: application/json
+#        {"username": "<nuget.org user name>", "tokenType": "ApiKey"}
+#      The answer 200 has the field "apiKey": a key for one hour.
+#   c. It pushes the package with that key.
+# Each answer other than 200, and each empty token or key, stops the step.
+# The step masks the token and the key in the log before it uses them.
+# The user name is the repository variable NUGET_USER: the nuget.org profile
+# name (not the e-mail address) of the user who made the policy.
+# The publish job must stay on a GitHub-hosted runner.
+#
+# workflow_dispatch runs the check job only. Use it for a trial before the
+# tag. A manual run never publishes.
+#
+# After a failed publish job, use "Re-run failed jobs" only. Each run gets a
+# new key, and nuget.org refuses a version that it already has.
+# scripts/ci/tests/test_registry_packages_941.py checks this file.
+name: nuget-publish
+
+on:
+  push:
+    tags: ["dotnet-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Test, pack and check the package
+    runs-on: ubuntu-latest
+    defaults: {run: {working-directory: smartwire-drivers/smartwire-dotnet}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # fetch-depth 0 gets origin/main for the check below.
+        with: {persist-credentials: false, fetch-depth: 0}
+      - name: The tagged commit is on main
+        if: github.event_name == 'push'
+        # A dotnet-v* tag on a commit that never passed the main CI gate must
+        # not publish.
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on origin/main"
+            exit 1
+          fi
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with: {dotnet-version: "8.0.x"}
+      - name: The tag version must equal PackageVersion
+        if: github.event_name == 'push'
+        run: |
+          version=$(dotnet msbuild src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj -getProperty:PackageVersion)
+          python3 ../../scripts/ci/registry_packages.py tag dotnet-v "$GITHUB_REF_NAME" "$version"
+      # The commands of the .NET job in ci.yml.
+      - run: dotnet run --project tests/ErrorFrameTest
+      - run: dotnet run --project tests/AuthSecurityTest
+      - run: dotnet run --project tests/SessionSettingsTest
+      - run: dotnet run --project tests/TlsPinTest
+      - name: Write the package and check its files and metadata
+        # SmartWireNuGetBuild=true adds the repository URL (see the project file).
+        run: |
+          version=$(dotnet msbuild src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj -getProperty:PackageVersion)
+          dotnet pack -c Release -p:SmartWireNuGetBuild=true src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj -o "$RUNNER_TEMP/package"
+          test "$(ls "$RUNNER_TEMP/package" | wc -l)" = 1
+          ls -l "$RUNNER_TEMP/package"
+          python3 ../../scripts/ci/registry_packages.py nupkg "$RUNNER_TEMP/package/SmartAssociates.SmartWire.$version.nupkg" "$version"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: nuget-package, path: "${{ runner.temp }}/package/", if-no-files-found: error}
+
+  publish:
+    name: Publish SmartAssociates.SmartWire to nuget.org
+    needs: check
+    # A manual run stops here.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/dotnet-v')
+    runs-on: ubuntu-latest
+    environment:
+      name: nuget
+      url: https://www.nuget.org/packages/SmartAssociates.SmartWire
+    # The OIDC token for Trusted Publishing, in this job only.
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: nuget-package, path: package}
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with: {dotnet-version: "8.0.x"}
+      - name: Publish (permanent)
+        shell: bash
+        env:
+          NUGET_USER: ${{ vars.NUGET_USER }}
+          NUGET_TOKEN_URL: https://www.nuget.org/api/v2/token
+          NUGET_SOURCE: https://api.nuget.org/v3/index.json
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ -n "$NUGET_USER" ] || fail "The repository variable NUGET_USER is empty"
+          [ "$(ls package/SmartAssociates.SmartWire.*.nupkg | wc -l)" = 1 ] || fail "Not exactly one package file"
+          answer=$(mktemp)
+          trap 'rm -f "$answer"' EXIT
+
+          code=$(curl -sS -o "$answer" -w '%{http_code}' -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https%3A%2F%2Fwww.nuget.org") || fail "No answer from the GitHub OIDC provider"
+          [ "$code" = 200 ] || fail "The GitHub OIDC provider answered HTTP $code"
+          oidc=$(jq -er '.value | strings | select(length > 0)' "$answer") || fail "The GitHub OIDC answer has no token"
+          echo "::add-mask::$oidc"
+
+          request=$(jq -cn --arg user "$NUGET_USER" '{username: $user, tokenType: "ApiKey"}')
+          code=$(curl -sS -o "$answer" -w '%{http_code}' -X POST "$NUGET_TOKEN_URL" -H "Content-Type: application/json" -H "Authorization: Bearer $oidc" -H "User-Agent: smartwire-nuget-publish" -d "$request") || fail "No answer from the nuget.org token service"
+          [ "$code" = 200 ] || fail "The nuget.org token service answered HTTP $code: $(jq -r '.error? | strings' "$answer" 2>/dev/null | head -c 300)"
+          key=$(jq -er '.apiKey | strings | select(length > 0)' "$answer") || fail "The nuget.org answer has no apiKey"
+          echo "::add-mask::$key"
+
+          dotnet nuget push package/SmartAssociates.SmartWire.*.nupkg --api-key "$key" --source "$NUGET_SOURCE"
