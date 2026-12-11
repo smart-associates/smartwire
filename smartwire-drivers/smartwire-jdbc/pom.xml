@@ -264,6 +264,9 @@
                 <!-- #1064: no cancel after the complete answer, and the late 'E' (9.10.1) -->
                 <java classname="biz.smartassociates.smartwire.jdbc.LateCancel1064Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- #1076: metadata queries and connection-level calls are runs; close cancels and drains them -->
+                <java classname="biz.smartassociates.smartwire.jdbc.MetaRun1076Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <!-- #816: 1,000,000 streamed rows must fit in a 64 MB heap -->
                 <java classname="biz.smartassociates.smartwire.jdbc.Stream816Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true">

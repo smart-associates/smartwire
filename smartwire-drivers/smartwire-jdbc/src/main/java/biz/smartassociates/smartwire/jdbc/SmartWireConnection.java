@@ -643,7 +643,9 @@ final class SmartWireConnection implements Connection {
             if (id == 0 || runThread == Thread.currentThread()) return;
         }
         try {
-            if (wire.hasBackendKey()) cancelRunning(st);
+            // #1076: by run id, so a run with no statement (a metadata query,
+            // commit(), a probe) is cancelled too.
+            if (wire.hasBackendKey()) cancelRun(id);
         } catch (SQLException | RuntimeException e) {
             LOG.warning("close(): the cancel of the running statement failed: " + e.getMessage());
         }
@@ -676,10 +678,14 @@ final class SmartWireConnection implements Connection {
         long id;
         synchronized (cancelLock) {
             st = running; id = runId;
-            if (id == 0 || runThread == Thread.currentThread() || st == null || !sts.contains(st)) return true;
+            if (id == 0 || runThread == Thread.currentThread()) return true;
+            // #1076: a run with no statement (st == null) is a metadata query
+            // or a connection-level call of this handle: the pool gives the
+            // physical connection to one handle at a time.
+            if (st != null && !sts.contains(st)) return true;
         }
         try {
-            if (wire != null && wire.hasBackendKey()) cancelRunning(st);
+            if (wire != null && wire.hasBackendKey()) cancelRun(id);
         } catch (SQLException | RuntimeException e) {
             LOG.warning("pooled handle close: the cancel of the running statement failed: " + e.getMessage());
         }
@@ -1150,7 +1156,20 @@ final class SmartWireConnection implements Connection {
     final Object queryLock = new Object();
 
     private WireConnection.Result tracked(String sql) throws IOException, SQLException {
-        synchronized (queryLock) { return tracked0(sql); }
+        synchronized (queryLock) {
+            // #1076: every query that the driver sends is a run. A metadata
+            // query, a session probe, commit() and rollback() had no run, so
+            // close() and abort() from another thread did not see them and
+            // closed the socket under the running query (NPS 7.2 restarts
+            // then, 9.10). A query inside the run of a statement keeps that run.
+            long own = 0;
+            synchronized (cancelLock) { if (runId == 0) own = beginRun(null); }
+            try {
+                return tracked0(sql);
+            } finally {
+                if (own != 0) { endRun(own); awaitCancels(); }
+            }
+        }
     }
 
     private WireConnection.Result tracked0(String sql) throws IOException, SQLException {
