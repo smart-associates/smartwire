@@ -211,3 +211,17 @@ A held cancel can still cross a complete answer, for example at the 30 s bound. 
 3. A COMMIT that the server answers after a late cancel aborted the transaction is reported as rolled back (40000), never as committed.
 
 A drain that must end before its 'Z' sends any held cancel before it closes the socket (9.10 step 4).
+
+### 9.11 Decoding JSON, JSONB and JSONPATH (#1063, owner decision 2026-12-11)
+NPS 11.2 has no fixed wire encoding for these types. Measured on NPS 11.2.1.10 in a LATIN9 database (#1063): when every character of a value exists in LATIN9, the server stores and sends the value in LATIN9 (`é` is `e9`, `€` is `a4`). When one character does not exist in LATIN9, the server keeps the UTF-8 bytes of the whole value (`é ż` is `c3a9 20 c5bc`). The rule is the same for the table path and the text-row path, and for a literal, a bound parameter and a cast. The wire has no encoding marker.
+
+A driver decodes a JSON, JSONB or JSONPATH value like this:
+1. Decode the bytes as UTF-8.
+2. If the bytes are not valid UTF-8, decode them as LATIN9.
+3. Never raise 22021 for these types.
+
+A connection option `json_encoding` (`auto` by default, or `utf8` or `latin9`) forces one decode. With `utf8`, invalid bytes raise 22021 under the decode-error rule.
+
+Limit of the server: a LATIN9 value whose bytes are also valid UTF-8 (for example `Ã©`, bytes `c3a9`) reads as the UTF-8 character (`é`). The bytes cannot show this case. Each driver documents it.
+
+NCHAR and NVARCHAR stay strict UTF-8. CHAR, VARCHAR and the unknown type 18 decode through `char_varchar_encoding`. NPS 7.2 has no JSON types.
