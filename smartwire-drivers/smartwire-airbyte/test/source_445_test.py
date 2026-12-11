@@ -36,7 +36,10 @@ class _Conn:
                     [["2020-02-29 12:00:00.5", N38, N3810, "NaN"],
                      [None, "-.5", "0", "Infinity"]])
 
-    def stream(self, sql, fetch_size=1000, timeout=None):
+    def stream(self, sql, params=None, fetch_size=1000, timeout=None):
+        if params is not None:   # as smartwire_async 0.3.27 stream(sql, params)
+            import smartwire_async
+            sql = smartwire_async._render_params(sql, params)
         # #992: the read streams its rows.
         from _fake_stream import FakeRowStream
         r = self._result(sql)

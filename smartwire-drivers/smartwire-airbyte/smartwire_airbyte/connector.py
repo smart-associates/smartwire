@@ -498,6 +498,7 @@ def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int,
             for name in selected:
                 spec, entry = by_name[name], selected[name]
                 sql, cursor_col, cursor = spec["sql"], None, None
+                params: Optional[List[Any]] = None
                 old: Dict[str, Any] = {}
                 if entry.get("sync_mode") == "incremental":
                     # #992: rows from the saved cursor on, in cursor order,
@@ -517,16 +518,16 @@ def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int,
                     if (isinstance(saved, list) and [str(x).upper() for x in saved]
                             == [cursor_col.upper()] and old.get("cursor") is not None):
                         cursor = old["cursor"]
-                        # The bound value: the rendering of query_params,
-                        # as conn.stream() takes SQL text only.
-                        sql = smartwire_async._render_params(
-                            sql + f' WHERE "{cursor_col}" >= ?', [cursor])
+                        # A bound value: smartwire_async 0.3.27 (#978)
+                        # stream() binds it as query_params does.
+                        sql += f' WHERE "{cursor_col}" >= ?'
+                        params = [cursor]
                     sql += f' ORDER BY "{cursor_col}"'
                 # #992: the rows come as the connector reads them; each
                 # RECORD goes out before the next row is read. An early end
                 # (an error) drains the rest with no cancel (#816 rule).
                 count = 0
-                async with c.stream(sql) as rows:
+                async with c.stream(sql, params) as rows:
                     head = None
                     async for row in rows:
                         if head is None:

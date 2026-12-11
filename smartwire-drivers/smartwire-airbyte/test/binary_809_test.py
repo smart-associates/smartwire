@@ -30,7 +30,9 @@ class _Res:
 
 
 class _Conn:
-    def stream(self, sql, fetch_size=1000, timeout=None):
+    def stream(self, sql, params=None, fetch_size=1000, timeout=None):
+        if params is not None:   # as smartwire_async 0.3.27 stream(sql, params)
+            sql = smartwire_async._render_params(sql, params)
         # #992: the read streams its rows.
         from _fake_stream import FakeRowStream
         r = _Res()

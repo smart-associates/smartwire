@@ -33,7 +33,9 @@ class _Conn:
             raise AssertionError("query() keeps every row in memory: %s" % sql)
         return type("R", (), {"columns": COLS, "rows": [], "column_info": []})()
 
-    def stream(self, sql, fetch_size=1000, timeout=None):
+    def stream(self, sql, params=None, fetch_size=1000, timeout=None):
+        if params is not None:   # as smartwire_async 0.3.27 stream(sql, params)
+            sql = smartwire_async._render_params(sql, params)
         LOG.append(("stream", sql))
         rows = list(TABLE)
         m = re.search(r"""WHERE "TS" >= '([^']*)'""", sql)
