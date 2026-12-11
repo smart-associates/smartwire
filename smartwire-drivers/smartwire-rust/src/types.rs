@@ -326,7 +326,7 @@ impl FromStr for Interval {
         while let Some(tok) = toks.next() {
             if tok.contains(':') {
                 let (neg, clock) = match tok.strip_prefix('-') { Some(c) => (true, c), None => (false, tok.strip_prefix('+').unwrap_or(tok)) };
-                let us = parse_clock(clock, i64::MAX / 3_600_000_000).ok_or_else(bad)?;
+                let us = parse_clock(clock, i64::MAX / 3_600_000_000 - 1).ok_or_else(bad)?; // no overflow
                 micros = micros.checked_add(if neg { -us } else { us }).ok_or_else(bad)?;
                 continue;
             }
