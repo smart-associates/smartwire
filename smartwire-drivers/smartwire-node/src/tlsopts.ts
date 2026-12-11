@@ -93,7 +93,14 @@ export function tlsConnectOptions(raw: net.Socket, host: string, choice: TlsChoi
     // (Node 22.9 and later; an older Node fails closed on such a chain.)
     opts.allowPartialTrustChain = true;
   }
-  if (choice.mode === "ca") opts.checkServerIdentity = () => undefined;
+  if (choice.mode === "ca") {
+    opts.checkServerIdentity = () => undefined;
+  } else {
+    // "full": check the name against the host that the caller gave. With an
+    // IP host there is no servername (SNI takes no IP), and Node then checks
+    // against "localhost": a certificate for "localhost" passed for any IP.
+    opts.checkServerIdentity = (_name, cert) => tls.checkServerIdentity(host, cert);
+  }
   return opts;
 }
 

@@ -17,9 +17,10 @@ let key: Buffer;
 let cert: Buffer;
 let otherCert: Buffer;
 
-function makeCert(name: string, cn: string): void {
+function makeCert(name: string, cn: string, san?: string): void {
   // A missing openssl must fail the suite, never skip it.
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", `/CN=${cn}`,
+    ...(san ? ["-addext", `subjectAltName=${san}`] : []),
     "-keyout", path.join(dir, `${name}.key`), "-out", path.join(dir, `${name}.pem`)], { stdio: "ignore" });
 }
 
@@ -27,6 +28,9 @@ before(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "smartwire-node-tls-"));
   makeCert("server", "appliance.example");
   makeCert("other", "other.example");
+  makeCert("ip", "appliance.example", "IP:127.0.0.1");
+  makeCert("ip2", "appliance.example", "IP:127.0.0.2");
+  makeCert("lh", "localhost", "DNS:localhost");
   key = fs.readFileSync(path.join(dir, "server.key"));
   cert = fs.readFileSync(path.join(dir, "server.pem"));
   otherCert = fs.readFileSync(path.join(dir, "other.pem"));
@@ -90,6 +94,40 @@ describe("certificate check", () => {
       await f.stop();
     }
   });
+
+  // M2: with an IP host, Node had no host name to check and compared the
+  // certificate against "localhost". The check must use the real IP address.
+  for (const [name, ok, why] of [
+    ["ip", true, "an IP SAN equal to the host passes"],
+    ["ip2", false, "an IP SAN of another address is refused"],
+    ["lh", false, "a DNS SAN \"localhost\" does not match the IP host"],
+  ] as const) {
+    it(`"full" with an IP host: ${why}`, async () => {
+      const k = fs.readFileSync(path.join(dir, `${name}.key`));
+      const crt = fs.readFileSync(path.join(dir, `${name}.pem`));
+      const f = await new FakeNps({ security: "S", tlsOptions: { key: k, cert: crt } }).start();
+      try {
+        const opts = { ...target(f), sslRootCert: crt, sslVerify: "full" as const, logger: { warn: () => undefined } };
+        if (ok) {
+          const c = await connect(opts);
+          await c.close();
+        } else {
+          let c;
+          try {
+            c = await connect(opts);
+          } catch (e) {
+            assert.match((e as Error).message, /certificate check failed/);
+            assert.equal(f.sent(3).length, 0, "no USER may reach a server that failed the check");
+            return;
+          }
+          await c.close(); // a test that fails must not leave a socket open
+          assert.fail("the certificate check passed a certificate for another host");
+        }
+      } finally {
+        await f.stop();
+      }
+    });
+  }
 
   it("\"none\" encrypts with no check and warns", async () => {
     const f = await server();
@@ -164,7 +202,11 @@ describe("TLS options (unit)", () => {
     const o = tlsConnectOptions(new net.Socket(), "appliance.example", checkTlsOptions(undefined, undefined), quiet);
     assert.equal(o.minVersion, "TLSv1.2");
     assert.equal(o.rejectUnauthorized, true);
-    assert.equal(o.checkServerIdentity, undefined, "full: Node's host name check stays");
+    // "full": the check uses the host that the caller gave, never "localhost".
+    const check = o.checkServerIdentity as (n: string, c: unknown) => Error | undefined;
+    const peer = (san: string) => ({ subject: { CN: "x" }, subjectaltname: san }) as never;
+    assert.equal(check("localhost", peer("DNS:appliance.example")), undefined);
+    assert.ok(check("appliance.example", peer("DNS:localhost")) instanceof Error);
   });
 
   it("\"ca\" checks the chain but not the host name; a pinned certificate is a trust anchor", () => {
