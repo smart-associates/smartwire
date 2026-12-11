@@ -87,6 +87,7 @@ var (
 	sessionNumberRE      = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
 	sessionOffsetRE      = regexp.MustCompile(`(?i)(^[+\-0-9])|((^|/)(gmt|utc|ut|uct)[+\-]?[0-9])|[+]`)
 	sessionSectionRE     = regexp.MustCompile(`^(.+):([0-9]+)/(.+)$`)
+	sessionZoneNameRE    = regexp.MustCompile(`^[A-Za-z0-9_+/-]+$`)
 )
 
 // parseSessionCatalog reads a catalog file and applies the load-time rules
@@ -324,6 +325,13 @@ func sessionLiteral(r *sessionRow, value, source string) (interface{}, string, e
 		canonical, err := sessionTimezone(text)
 		if err != nil {
 			return nil, "", bad(err.Error())
+		}
+		// PR #1034 review N2: the canonical name comes from a file name of
+		// the zone database (ZONEINFO can name any folder), not from a
+		// fixed list. Accept only the characters of IANA zone names, so
+		// that the name can never end the SQL literal.
+		if !sessionZoneNameRE.MatchString(canonical) {
+			return nil, "", bad(fmt.Sprintf("the time zone name %q has characters outside [A-Za-z0-9_+/-]", canonical))
 		}
 		return canonical, "'" + canonical + "'", nil
 	}

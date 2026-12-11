@@ -571,3 +571,29 @@ func TestSessionSiteCatalogNumberQueryTimeout1034(t *testing.T) {
 		t.Fatalf("resolveSession: %v", err)
 	}
 }
+
+// PR #1034 review N2: a zone name from the zone database (ZONEINFO can name
+// any folder) with a quote or another character outside the IANA set is
+// refused, so it can never end the SQL literal.
+func TestSessionTimezoneLiteralChars1034(t *testing.T) {
+	idx := sessionZoneIndex()
+	if idx == nil {
+		t.Skip("no zone index")
+	}
+	zone := "timezone"
+	row := &sessionRow{Name: &zone, Apply: "set", Type: "timezone"}
+	for _, name := range []string{"Evil/x'; DROP TABLE t; --", "Evil/a b", "Evil/a\\b"} {
+		key := strings.ToLower(name)
+		idx[key] = name
+		_, lit, err := sessionLiteral(row, name, "test")
+		delete(idx, key)
+		if err == nil || !strings.Contains(err.Error(), "characters outside") {
+			t.Errorf("%q: literal %q, err %v", name, lit, err)
+		}
+	}
+	idx["good/zone_1-2"] = "Good/Zone_1-2"
+	defer delete(idx, "good/zone_1-2")
+	if _, lit, err := sessionLiteral(row, "good/zone_1-2", "test"); err != nil || lit != "'Good/Zone_1-2'" {
+		t.Fatalf("a valid name: %q %v", lit, err)
+	}
+}
