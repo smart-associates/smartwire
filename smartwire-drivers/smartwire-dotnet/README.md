@@ -32,8 +32,8 @@ Other keys: `User` (an alias of `Username`), `SslVerify` (none, ca or
 full), `SslRootCert`, `RequireForwardSecrecy`, `Kerberos`,
 `KerberosUsername`, `KerberosPassword`, `KerberosDomain`,
 `RemoteSourceRewrite`, `LocalDataDir`, `UnloadOverwrite`, `UnloadTimestamp`, `TcpKeepalive`,
-`TcpKeepaliveIdle`, `TcpKeepaliveInterval`, `TcpKeepaliveCount`, `DrainTimeout`
-and `Session.<name>`. Keys are not
+`TcpKeepaliveIdle`, `TcpKeepaliveInterval`, `TcpKeepaliveCount`, `DrainTimeout`,
+`char_varchar_encoding` and `Session.<name>`. Keys are not
 case-sensitive. `Open()` refuses an unknown key and a bad value of
 `Port`, `SecurityLevel`, `SslVerify` or `RequireForwardSecrecy` before it
 connects (#227). The error names the key and the allowed values, so a
@@ -62,6 +62,33 @@ Upgrade note (0.2.9): a value that starts with `"` or `'` is now a quoted
 value. A password such as `"abc"` now loses its quotes, and a password
 such as `"abc` (no closing quote) is refused. Write such a password in
 the other quote character, or double the quote: `Password='"abc"'`.
+
+## Text encoding of CHAR and VARCHAR (#949)
+
+The appliance sends CHAR, VARCHAR and VARFIXEDCHAR values of a table in
+the stored encoding of the database. The driver decodes them as LATIN9
+(ISO-8859-15) by default. The connection string key
+`char_varchar_encoding` selects another encoding:
+
+| Value | Also accepted | Encoding |
+|---|---|---|
+| `latin9` (default) | `latin-9`, `iso-8859-15` | ISO-8859-15 |
+| `latin1` | `latin`, `iso-8859-1` | ISO-8859-1 |
+| `utf8` | `utf-8` | UTF-8 |
+
+The key and the value are not case-sensitive. NCHAR, NVARCHAR and JSON
+are always UTF-8. `Open()` refuses an unknown or empty value before it
+connects. The driver never falls back to LATIN9 in silence.
+
+With `utf8`, bytes that are not valid UTF-8 fail the statement with
+SQLSTATE 22021. The error names the column. The driver never returns
+NULL, an empty string or U+FFFD for such a value. The driver reads the
+rest of the answer first, so the connection stays open. The server
+statement did not fail, so an open transaction continues.
+
+```csharp
+var cs = "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret;char_varchar_encoding=utf8";
+```
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
@@ -454,6 +481,7 @@ The format is `Key=Value;Key=Value`. Keys are not case-sensitive. `Open()` refus
 | `TcpKeepaliveInterval` | integer, 1..32767 | `15` | Seconds between probes. |
 | `TcpKeepaliveCount` | integer, 1..127 | `4` | Probes with no answer before the OS drops the connection. |
 | `DrainTimeout` | integer seconds, 1..2000000 | `60` | Time without a server message before an early reader end closes the connection. See [Streaming results](#streaming-results-816). |
+| `char_varchar_encoding` | `latin9`, `latin1`, `utf8` | `latin9` | The encoding of CHAR, VARCHAR and VARFIXEDCHAR bytes. See [Text encoding of CHAR and VARCHAR](#text-encoding-of-char-and-varchar-949). |
 | `Session.<name>` | per setting | per setting | A session setting of the catalog `session-settings.json`, for example `Session.time_zone=Europe/Warsaw`. |
 
 Boolean keys accept `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off` for `UnloadOverwrite`, `UnloadTimestamp` and `TcpKeepalive`. `Kerberos`, `RemoteSourceRewrite` and `RequireForwardSecrecy` accept `true` and `false` only. The active `Session.<name>` settings are `time_zone`, `client_application_name`, `client_workstation_name`, `client_user_id`, `client_accounting_string`, `priority`, `query_timeout`, `inlist_threshold`, `show_deleted_records`, `serializable`, `max_query_restarts`, `enable_hashjoin`, `enable_mergejoin`, `enable_nestloop`, `enable_seqscan`, `enable_jit_stats`, `enable_jit_join`, `enable_factrel_planner` and `factrel_size_threshold`. The contract is in `docs/session-settings.md`. A value cannot contain `;`.
