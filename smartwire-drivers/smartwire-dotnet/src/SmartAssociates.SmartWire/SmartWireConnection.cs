@@ -18,6 +18,8 @@ namespace SmartAssociates.SmartWire;
 /// network I/O (#227). The known keys are in <see cref="KnownKeys"/>.
 /// <c>char_varchar_encoding</c> (#949): <c>latin9</c> (default),
 /// <c>latin1</c> or <c>utf8</c>, the decoder of CHAR and VARCHAR bytes.
+/// <c>json_encoding</c> (#1063): <c>auto</c> (default: UTF-8, else LATIN9),
+/// <c>utf8</c> or <c>latin9</c>, the decoder of JSON, JSONB and JSONPATH bytes.
 ///
 /// Kerberos: triggers automatically the moment the appliance's hba rule asks
 /// for it (auth code KRB5=2 or GSS=7 — see WireProtocol.DoGssApiAuth) — no
@@ -207,6 +209,9 @@ public sealed class SmartWireConnection : DbConnection
             // unknown or empty value fails here, before any I/O: a silent
             // fallback would decode a UTF-8 database wrong with no error.
             Wire.CharVarcharEncoding = CharVarchar.Parse(p.GetValueOrDefault("char_varchar_encoding"));
+            // #1063: the decoder of JSON, JSONB and JSONPATH (default auto:
+            // UTF-8, else LATIN9). A bad value fails here, before any I/O.
+            Wire.JsonEncoding = CharVarchar.ParseJson(p.GetValueOrDefault("json_encoding"));
             string host = p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required");
             // #227: check the numbers before any I/O. SecurityLevel=9 was sent
             // to the server as is, and the driver then blamed the answer
@@ -703,7 +708,7 @@ public sealed class SmartWireConnection : DbConnection
         "Kerberos", "KerberosUsername", "KerberosPassword", "KerberosDomain",
         "RemoteSourceRewrite", "LocalDataDir", "UnloadOverwrite", "UnloadTimestamp",
         "TcpKeepalive", "TcpKeepaliveIdle", "TcpKeepaliveInterval", "TcpKeepaliveCount", "DrainTimeout",
-        "char_varchar_encoding",
+        "char_varchar_encoding", "json_encoding",
         "Pooling", "MaxPoolSize", "ConnectionIdleLifetime", "PoolTimeout",
     };
 

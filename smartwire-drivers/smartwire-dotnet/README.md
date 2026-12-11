@@ -33,7 +33,7 @@ full), `SslRootCert`, `RequireForwardSecrecy`, `Kerberos`,
 `KerberosUsername`, `KerberosPassword`, `KerberosDomain`,
 `RemoteSourceRewrite`, `LocalDataDir`, `UnloadOverwrite`, `UnloadTimestamp`, `TcpKeepalive`,
 `TcpKeepaliveIdle`, `TcpKeepaliveInterval`, `TcpKeepaliveCount`, `DrainTimeout`,
-`char_varchar_encoding`, `Pooling`, `MaxPoolSize`, `ConnectionIdleLifetime`,
+`char_varchar_encoding`, `json_encoding`, `Pooling`, `MaxPoolSize`, `ConnectionIdleLifetime`,
 `PoolTimeout` and `Session.<name>`. Keys are not
 case-sensitive. `Open()` refuses an unknown key and a bad value of
 `Port`, `SecurityLevel`, `SslVerify` or `RequireForwardSecrecy` before it
@@ -77,7 +77,7 @@ the stored encoding of the database. The driver decodes them as LATIN9
 | `latin1` | `latin`, `iso-8859-1` | ISO-8859-1 |
 | `utf8` | `utf-8` | UTF-8 |
 
-The key and the value are not case-sensitive. NCHAR, NVARCHAR and JSON
+The key and the value are not case-sensitive. NCHAR and NVARCHAR
 are always UTF-8. `Open()` refuses an unknown or empty value before it
 connects. The driver never falls back to LATIN9 in silence.
 
@@ -87,7 +87,7 @@ NULL, an empty string or U+FFFD for such a value. The driver reads the
 rest of the answer first, so the connection stays open. The server
 statement did not fail, so an open transaction continues.
 
-The same rule applies to NCHAR, NVARCHAR and JSON values and to every
+The same rule applies to NCHAR and NVARCHAR values and to every other
 value of a text-format row (a SELECT with no FROM), whatever the key
 says (#995). A data reader throws the error when `Read()` comes to the
 refused row. A reader that you close before that row, or a result set
@@ -97,6 +97,30 @@ value. A server error is always thrown.
 ```csharp
 var cs = "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret;char_varchar_encoding=utf8";
 ```
+
+### JSON, JSONB and JSONPATH (#1063)
+
+NPS 11.2 has no fixed encoding for these types. When every character of
+a value exists in LATIN9, the server sends the value in LATIN9. When one
+character does not exist in LATIN9, the server sends the whole value in
+UTF-8. The bytes have no marker. The driver therefore decodes a JSON,
+JSONB or JSONPATH value as UTF-8, and when the bytes are not valid UTF-8,
+as LATIN9. It never fails such a value with SQLSTATE 22021.
+
+The connection string key `json_encoding` forces one decoder:
+
+| Value | Also accepted | Decoder |
+|---|---|---|
+| `auto` (default) | | UTF-8; LATIN9 when the bytes are not valid UTF-8 |
+| `utf8` | `utf-8` | UTF-8 only; other bytes fail with SQLSTATE 22021 |
+| `latin9` | `latin-9`, `iso-8859-15` | LATIN9 only |
+
+Limit of the server: a LATIN9 value whose bytes are also valid UTF-8
+reads as the UTF-8 text. For example, the LATIN9 text `Ã©` has the bytes
+`c3 a9`, and the driver reads `é`. The bytes cannot show this case. Set
+`json_encoding=latin9` when all JSON text of the database is LATIN9.
+`char_varchar_encoding` does not change the JSON rule. NPS 7.2 has no
+JSON types.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
@@ -598,6 +622,7 @@ The format is `Key=Value;Key=Value`. Keys are not case-sensitive. `Open()` refus
 | `TcpKeepaliveCount` | integer, 1..127 | `4` | Probes with no answer before the OS drops the connection. |
 | `DrainTimeout` | integer seconds, 1..2000000 | `60` | Time without a server message before an early reader end closes the connection. See [Streaming results](#streaming-results-816). |
 | `char_varchar_encoding` | `latin9`, `latin1`, `utf8` | `latin9` | The encoding of CHAR, VARCHAR and VARFIXEDCHAR bytes. See [Text encoding of CHAR and VARCHAR](#text-encoding-of-char-and-varchar-949). |
+| `json_encoding` | `auto`, `utf8`, `latin9` | `auto` | The decoder of JSON, JSONB and JSONPATH bytes. See [JSON, JSONB and JSONPATH](#json-jsonb-and-jsonpath-1063). |
 | `Pooling` | boolean | `false` | `true` turns on the connection pool. See [ADO.NET provider parts](#adonet-provider-parts-982). |
 | `MaxPoolSize` | integer, 1..10000 | `100` | The most open sessions of one pool. |
 | `ConnectionIdleLifetime` | integer seconds, 1..86400 | `300` | An idle pooled session older than this is closed. |

@@ -820,6 +820,8 @@ public sealed class SmartWireDataReader : DbDataReader
         // #438: OIDs that NPS 7.2 and 11.2 send (measured live).
         2500 => "BYTEINT", 1184 => "TIMESTAMP", 1186 => "INTERVAL", 1266 => "TIMETZ",
         2568 => "VARBINARY", 2552 => "ST_GEOMETRY",
+        // #1063: the JSON types of NPS 11.2 (measured live).
+        2652 => "JSON", 2653 => "JSONB", 2654 => "JSONPATH",
         _ => "OTHER",
     };
     public override Type GetFieldType(int ordinal) => FieldType(_r.Columns[ordinal].Oid);

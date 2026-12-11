@@ -106,6 +106,12 @@ public sealed class WireProtocol : IDisposable
     /// <summary>#949: the decoder of CHAR, VARCHAR and VARFIXEDCHAR in a
     /// table scan (connection string key char_varchar_encoding).</summary>
     internal CharVarcharEncoding CharVarcharEncoding { get; set; } = CharVarcharEncoding.Latin9;
+    /// <summary>#1063: the decoder of JSON, JSONB and JSONPATH values
+    /// (connection string key json_encoding).</summary>
+    internal JsonEncoding JsonEncoding { get; set; } = JsonEncoding.Auto;
+    /// <summary>#1063: the type OIDs of JSON, JSONB and JSONPATH in a
+    /// text-format row description (measured on NPS 11.2).</summary>
+    internal const int OidJson = 2652, OidJsonb = 2653, OidJsonpath = 2654;
     /// <summary>#949: the first CHAR or VARCHAR decode error of this answer.
     /// The reader keeps no row after it, reads on to 'Z' and then fails the
     /// statement, so the connection stays in step.</summary>
@@ -2494,7 +2500,11 @@ public sealed class WireProtocol : IDisposable
                                 int inclLen = p.I32(); // includes its own 4 bytes
                                 // On our UTF-8 session every 'D'-format value is UTF-8.
                                 // #995: strict, so invalid bytes are an error, never U+FFFD.
-                                row[i] = CharVarchar.Utf8(p.Take(inclLen - 4), i, "a text-format");
+                                // #1063: a JSON, JSONB or JSONPATH value comes in
+                                // LATIN9 or UTF-8 on this path too.
+                                row[i] = cur.Columns[i].Oid is OidJson or OidJsonb or OidJsonpath
+                                    ? CharVarchar.DecodeJson(JsonEncoding, p.Take(inclLen - 4), i)
+                                    : CharVarchar.Utf8(p.Take(inclLen - 4), i, "a text-format");
                                 if (cur.Columns[i].Oid is 2568 or 2552) row[i] = BinaryText(row[i]!);
                             }
                             return row;
@@ -2518,7 +2528,7 @@ public sealed class WireProtocol : IDisposable
                     case 'X': // dbos tuple descriptor (real-table scans)
                     {
                         var body = await ReadNA(await ReadI32A(async).ConfigureAwait(false), async).ConfigureAwait(false);
-                        _dbos = Malformed("'X' dbos descriptor", () => DbosDesc.Parse(body, CharVarcharEncoding));
+                        _dbos = Malformed("'X' dbos descriptor", () => DbosDesc.Parse(body, CharVarcharEncoding, JsonEncoding));
                         break;
                     }
                     case 'Y': // dbos data tuple
