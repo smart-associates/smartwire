@@ -2,8 +2,8 @@
 
 ## 0.2.12 (December 2026)
 
-- **Changed: the Maven name and description.** They name IBM Netezza
-  Performance Server and IBM PureData System for Analytics.
+- **Changed: the Maven name and description.** They now name the two
+  supported server product lines, as the README does.
 - **Fixed: a login with an unknown user gave SQLSTATE 08001 (#1038).** NPS
   asks for Kerberos when it does not know the user. When the caller did not
   ask for Kerberos, the driver now gives SQLSTATE 28000 (invalid
