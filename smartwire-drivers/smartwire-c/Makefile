@@ -127,6 +127,13 @@ build/float_roundtrip_308_test: test/float_roundtrip_308_test.c src/smartwire.c 
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/float_roundtrip_308_test.c $(LDLIBS) -lm
 
+# (#948) Unity build, socketpair fake server: char_varchar_encoding picks the
+# decode of CHAR and VARCHAR; invalid UTF-8 fails with the column, and the
+# connection stays in step.
+build/char_encoding_948_test: test/char_encoding_948_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/char_encoding_948_test.c -ldl -lpthread
+
 build/nchar_pad_376_test: test/nchar_pad_376_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/nchar_pad_376_test.c $(LDLIBS)
@@ -287,6 +294,10 @@ build/cancel_e2e: test/cancel_e2e.c build/libsmartwire.a
 build/live_816_e2e: test/live_816_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/live_816_e2e.c build/libsmartwire.a $(LDLIBS)
 
+# (#948) Live proof: char_varchar_encoding latin9, latin1 and utf8. Opt-in.
+build/live_948_e2e: test/live_948_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/live_948_e2e.c build/libsmartwire.a $(LDLIBS)
+
 build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/verify_e2e.c build/libsmartwire.a $(LDLIBS)
 
@@ -321,7 +332,8 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
        build/datetime_493_test build/unload_datestyle_466_test build/security_level_494_test build/tls_cert_level_752_test \
        build/load_log_516_test build/value_len_532_test build/text_row_types_663_test build/sigpipe_746_test build/stream_816_test \
        build/sqlstate_817_test \
-       build/unload_overwrite_656_test build/unload_cleanup_862_test build/auth_code2_786_test
+       build/unload_overwrite_656_test build/unload_cleanup_862_test build/auth_code2_786_test \
+       build/char_encoding_948_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
@@ -338,6 +350,7 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
 	./build/load_log_516_test && ./build/value_len_532_test && \
 	./build/text_row_types_663_test && ./build/sigpipe_746_test && \
 	./build/stream_816_test && ./build/sqlstate_817_test && ./build/unload_overwrite_656_test && ./build/unload_cleanup_862_test && ./build/auth_code2_786_test && \
+	./build/char_encoding_948_test && \
 	python3 tools/gen_sqlstate_rules.py --check
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
