@@ -37,8 +37,11 @@ The build needs Python 3 only. It needs no Eclipse, no Maven and no network.
    cd packaging && python3 -m pytest -q tests/test_dbeaver_plugin_1042.py
    ```
 
-The same commit gives the same archive bytes. The default qualifier is
-`v` plus the UTC commit time of HEAD. Use `--qualifier` to set it.
+Two builds from the same commit with the same Python version give the same
+archive bytes. Another Python or zlib version can compress to other bytes.
+The default qualifier is `v` plus the UTC commit time of HEAD, to the second
+(`vYYYYMMDDHHMMSS`). Use `--qualifier` to set it. The build stops if the pom
+version is not a release version (for example `0.2.12-SNAPSHOT`).
 
 ## Install
 
@@ -98,24 +101,32 @@ this folder.
 
 ## Install without the user interface
 
-DBeaver contains the Eclipse p2 director. Close DBeaver first.
+DBeaver contains the Eclipse p2 director. The director runs inside the
+DBeaver install and changes the profile of that install (`DefaultProfile`,
+from `configuration/config.ini`). Thus the commands need no `-destination`
+and no `-profile`. These are the forms that were tested on DBeaver CE 26.3.0
+(Linux tar.gz and Windows zip).
 
-On Linux, from the DBeaver folder:
+1. Close DBeaver.
+2. Open a terminal in the DBeaver folder (the folder that holds `dbeaver` or `dbeaverc.exe`).
+3. On Linux, type:
 
-```
-./dbeaver -nosplash -application org.eclipse.equinox.p2.director \
-  -repository "jar:file:/path/to/smartwire-dbeaver-<version>.zip!/" \
-  -installIU biz.smartassociates.smartwire.dbeaver.feature.group
-```
+   ```
+   ./dbeaver -nosplash -consoleLog -application org.eclipse.equinox.p2.director -repository "jar:file:/path/to/smartwire-dbeaver-<version>.zip!/" -installIU biz.smartassociates.smartwire.dbeaver.feature.group
+   ```
 
-On Windows, from the DBeaver folder:
+   On Windows, type:
 
-```
-dbeaverc.exe -nosplash -application org.eclipse.equinox.p2.director -repository "jar:file:/C:/path/to/smartwire-dbeaver-<version>.zip!/" -installIU biz.smartassociates.smartwire.dbeaver.feature.group
-```
+   ```
+   dbeaverc.exe -nosplash -consoleLog -application org.eclipse.equinox.p2.director -repository "jar:file:/C:/path/to/smartwire-dbeaver-<version>.zip!/" -installIU biz.smartassociates.smartwire.dbeaver.feature.group
+   ```
 
-To remove the plug-in, use `-uninstallIU biz.smartassociates.smartwire.dbeaver.feature.group`
-and no `-repository`.
+4. Make sure that the output shows `is satisfiable` and `Operation completed`.
+5. Make sure that `configuration/org.eclipse.equinox.simpleconfigurator/bundles.info` has a line that starts with `biz.smartassociates.smartwire.dbeaver`.
+
+To remove the plug-in, type the same command with
+`-uninstallIU biz.smartassociates.smartwire.dbeaver.feature.group` and no
+`-repository`.
 
 ## Microsoft Store version
 

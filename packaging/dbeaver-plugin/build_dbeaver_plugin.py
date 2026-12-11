@@ -11,11 +11,14 @@ The script makes three things, with the Python standard library only:
    Help > Install New Software > Add > Archive.
 
 The script writes the p2 metadata itself, so the build needs no Eclipse,
-no Maven and no network. The output is reproducible: the same commit and
-qualifier give the same bytes (fixed zip times, sorted entries).
+no Maven and no network. Two builds from the same commit and qualifier
+with the same Python version give the same bytes (fixed zip times, fixed
+entry order, fixed zip attributes). Other zlib versions can compress to
+other bytes.
 
 <V> is the driver version from smartwire-drivers/smartwire-jdbc/pom.xml plus
-a qualifier. The default qualifier is "v" + the UTC commit time of HEAD.
+a qualifier. The default qualifier is "v" + the UTC commit time of HEAD,
+to the second (vYYYYMMDDHHMMSS).
 
 Usage:
     python3 packaging/dbeaver-plugin/build_dbeaver_plugin.py [--out DIR] [--qualifier Q]
@@ -25,6 +28,7 @@ import datetime
 import hashlib
 import io
 import os
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -66,7 +70,13 @@ def driver_version():
     version = root.find("m:version", ns)
     if version is None or not version.text:
         raise SystemExit("no <version> in %s" % POM)
-    return version.text.strip()
+    text = version.text.strip()
+    # An OSGi version is major.minor.micro.qualifier with numeric parts.
+    # A Maven -SNAPSHOT or any other suffix would give a bad bundle version
+    # and an archive that points at a driver that is not on Maven Central.
+    if not re.fullmatch(r"\d+\.\d+\.\d+", text):
+        raise SystemExit("pom version %r is not a release version (major.minor.micro)" % text)
+    return text
 
 
 def commit_epoch():
@@ -144,6 +154,9 @@ def make_zip(entries, date_time):
             info = zipfile.ZipInfo(name, date_time=date_time)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
+            # Unix as the "made by" system on every platform, so the header
+            # bytes do not change with the build host.
+            info.create_system = 3
             zf.writestr(info, data)
     return buf.getvalue()
 
@@ -184,12 +197,17 @@ def content_xml(version, timestamp_ms):
         "        <required namespace='org.eclipse.equinox.p2.iu' name='%s' range='0.0.0'>\n"
         "          <filter>(!(org.eclipse.equinox.p2.exclude.import=true))</filter>\n"
         "        </required>\n" % b for b in REQUIRED_BUNDLES)
+    # The p2 publisher writes this manifest instruction for every bundle
+    # unit. DBeaver 26.3.0 has the same form in its own profile, for example
+    # for org.jkiss.dbeaver.ext.netezza: Bundle-SymbolicName and Bundle-Version.
+    manifest_instruction = "Bundle-SymbolicName: %s;singleton:=true&#xA;Bundle-Version: %s" % (
+        BUNDLE_ID, version)
     bundle_reqs = "".join(
         "        <required namespace='osgi.bundle' name='%s' range='0.0.0'/>\n" % b
         for b in REQUIRED_BUNDLES)
     units = []
     units.append(
-        "    <unit id='%(b)s' version='%(v)s'>\n"
+        "    <unit id='%(b)s' version='%(v)s' singleton='true'>\n"
         "      <update id='%(b)s' range='[0.0.0,%(v)s)' severity='0'/>\n"
         "%(props)s"
         "      <provides size='4'>\n"
@@ -207,8 +225,14 @@ def content_xml(version, timestamp_ms):
         "        <artifact classifier='osgi.bundle' id='%(b)s' version='%(v)s'/>\n"
         "      </artifacts>\n"
         "      <touchpoint id='org.eclipse.equinox.p2.osgi' version='1.0.0'/>\n"
+        "      <touchpointData size='1'>\n"
+        "        <instructions size='1'>\n"
+        "          <instruction key='manifest'>%(manifest)s</instruction>\n"
+        "        </instructions>\n"
+        "      </touchpointData>\n"
         "    </unit>\n" % {
             "b": BUNDLE_ID, "v": version, "reqs": bundle_reqs, "nreq": len(REQUIRED_BUNDLES),
+            "manifest": manifest_instruction,
             "props": _props([("org.eclipse.equinox.p2.name",
                               "SmartWire (Netezza) driver entry for DBeaver"),
                              ("org.eclipse.equinox.p2.provider", VENDOR)], 6)})
@@ -328,7 +352,7 @@ def build(out_dir, qualifier=None):
     epoch = commit_epoch()
     stamp = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc)
     if qualifier is None:
-        qualifier = stamp.strftime("v%Y%m%d%H%M")
+        qualifier = stamp.strftime("v%Y%m%d%H%M%S")
     version = "%s.%s" % (driver_version(), qualifier)
     # Zip times cannot be earlier than 1980; the commit time always is later.
     date_time = stamp.timetuple()[:6]
@@ -356,7 +380,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", default=os.path.join(HERE, "build"),
                         help="output folder (default: packaging/dbeaver-plugin/build)")
-    parser.add_argument("--qualifier", help="version qualifier (default: v<UTC commit time>)")
+    parser.add_argument("--qualifier", help="version qualifier (default: v<UTC commit time to the second>)")
     args = parser.parse_args(argv)
     path = build(args.out, args.qualifier)
     data = read_bytes(path)

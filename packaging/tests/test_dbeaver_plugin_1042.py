@@ -10,7 +10,7 @@ DBeaver and the Eclipse p2 installer read:
   library, Netezza dialect and meta model), and that it has no <replace>,
   so the built-in Netezza driver stays as it is;
 - the icons (present, same bytes as docs/dbeaver/icons, correct sizes);
-- the checksums in artifacts.xml, and a reproducible build.
+- the checksums in artifacts.xml, the p2 unit form, and a reproducible build.
 
 The live proof (install into DBeaver CE, connect to both appliances) is in
 the PR of Issue #1042. It needs DBeaver and the lab, so it is not part of CI.
@@ -237,7 +237,138 @@ def test_artifacts_xml_checksums_match_the_jars(built):
         assert props["download.checksum.sha-256"] == hashlib.sha256(data).hexdigest()
 
 
+def _p2_properties(text):
+    """Parse a Java properties file of the p2.index form (key=value, backslash escapes)."""
+    props = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", "!")):
+            continue
+        key, value = line.split("=", 1)
+        props[key.strip()] = re.sub(r"\\(.)", r"\1", value.strip())
+    return props
+
+
 def test_p2_index_names_the_xml_repositories(built):
-    text = built["archive"].read("p2.index").decode("ascii")
-    assert "metadata.repository.factory.order=content.xml" in text
-    assert "artifact.repository.factory.order=artifacts.xml" in text
+    props = _p2_properties(built["archive"].read("p2.index").decode("ascii"))
+    assert props == {
+        "version": "1",
+        "metadata.repository.factory.order": "content.xml,!",
+        "artifact.repository.factory.order": "artifacts.xml,!",
+    }
+
+
+def _units(built):
+    root = ET.fromstring(built["archive"].read("content.xml"))
+    return root, {u.get("id"): u for u in root.find("units")}
+
+
+def _filter_text(element):
+    found = element.find("filter")
+    return None if found is None else found.text.strip()
+
+
+def test_every_size_attribute_matches_its_children(built):
+    for name in ("content.xml", "artifacts.xml"):
+        root = ET.fromstring(built["archive"].read(name))
+        for element in root.iter():
+            if element.get("size") is not None:
+                assert element.get("size") == str(len(list(element))), (name, element.tag)
+
+
+def test_bundle_unit_matches_the_publisher_form(built):
+    _, units = _units(built)
+    v = built["version"]
+    unit = units[BUNDLE_ID]
+    # The manifest says singleton:=true; the unit must say the same.
+    assert unit.get("singleton") == "true"
+    update = unit.find("update")
+    assert (update.get("id"), update.get("range"), update.get("severity")) == (
+        BUNDLE_ID, "[0.0.0,%s)" % v, "0")
+    provides = unit.find("provides")
+    assert provides.get("size") == "4"
+    assert [(p.get("namespace"), p.get("name")) for p in provides] == [
+        ("org.eclipse.equinox.p2.iu", BUNDLE_ID),
+        ("osgi.bundle", BUNDLE_ID),
+        ("osgi.identity", BUNDLE_ID),
+        ("org.eclipse.equinox.p2.eclipse.type", "bundle"),
+    ]
+    requires = unit.find("requires")
+    assert requires.get("size") == "3"
+    assert all(r.get("namespace") == "osgi.bundle" and _filter_text(r) is None for r in requires)
+    touchpoint = unit.find("touchpoint")
+    assert (touchpoint.get("id"), touchpoint.get("version")) == ("org.eclipse.equinox.p2.osgi", "1.0.0")
+    instructions = unit.findall("touchpointData/instructions/instruction")
+    assert [(i.get("key"), i.text) for i in instructions] == [(
+        "manifest",
+        "Bundle-SymbolicName: %s;singleton:=true\nBundle-Version: %s" % (BUNDLE_ID, v))]
+    artifacts = unit.findall("artifacts/artifact")
+    assert [(a.get("classifier"), a.get("id"), a.get("version")) for a in artifacts] == [
+        ("osgi.bundle", BUNDLE_ID, v)]
+
+
+def test_feature_units_match_the_publisher_form(built):
+    _, units = _units(built)
+    v = built["version"]
+    jar = units[BUNDLE_ID + ".feature.jar"]
+    assert _filter_text(jar) == "(org.eclipse.update.install.features=true)"
+    assert [(i.get("key"), i.text) for i in jar.findall("touchpointData/instructions/instruction")] == [
+        ("zipped", "true")]
+    assert jar.find("provides").get("size") == "3"
+    group = units[BUNDLE_ID + ".feature.group"]
+    assert group.get("singleton") == "false"
+    update = group.find("update")
+    assert (update.get("id"), update.get("range")) == (BUNDLE_ID + ".feature.group", "[0.0.0,%s)" % v)
+    requires = list(group.find("requires"))
+    assert group.find("requires").get("size") == "5"
+    filters = {r.get("name"): _filter_text(r) for r in requires}
+    assert filters == {
+        "org.jkiss.dbeaver.model": "(!(org.eclipse.equinox.p2.exclude.import=true))",
+        "org.jkiss.dbeaver.ext.generic": "(!(org.eclipse.equinox.p2.exclude.import=true))",
+        "org.jkiss.dbeaver.ext.netezza": "(!(org.eclipse.equinox.p2.exclude.import=true))",
+        BUNDLE_ID: None,
+        BUNDLE_ID + ".feature.jar": "(org.eclipse.update.install.features=true)",
+    }
+
+
+def _all_zip_infos(built):
+    infos = list(built["archive"].infolist())
+    infos += list(built["bundle"].infolist()) + list(built["feature"].infolist())
+    return infos
+
+
+def test_zip_entries_have_fixed_attributes(built):
+    for info in _all_zip_infos(built):
+        assert info.create_system == 3, info.filename
+        assert info.external_attr == 0o644 << 16, info.filename
+        assert info.date_time == built["archive"].infolist()[0].date_time
+
+
+def test_zip_header_does_not_follow_the_build_platform(monkeypatch, tmp_path):
+    # zipfile sets create_system from sys.platform (0 on Windows). The build
+    # must write 3 on every platform, so a Windows build gives the same headers.
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", "1797000000")
+    builder = _load_builder()
+    normal = builder.build(str(tmp_path / "normal"), QUALIFIER)
+    monkeypatch.setattr(zipfile.sys, "platform", "win32")
+    as_windows = builder.build(str(tmp_path / "win"), QUALIFIER)
+    with open(normal, "rb") as h1, open(as_windows, "rb") as h2:
+        assert h1.read() == h2.read()
+
+
+def test_default_qualifier_is_the_commit_time_to_the_second(monkeypatch, tmp_path):
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", "1797000000")
+    path = _load_builder().build(str(tmp_path))
+    # 1797000000 = 2026-12-11 14:40:00 UTC.
+    assert os.path.basename(path) == "smartwire-dbeaver-%s.v20261211144000.zip" % _pom_version()
+
+
+@pytest.mark.parametrize("bad", ["0.2.12-SNAPSHOT", "0.2", "0.2.12.1", "0.2.x", "0.2.12-rc1"])
+def test_a_non_release_pom_version_stops_the_build(monkeypatch, tmp_path, bad):
+    pom = tmp_path / "pom.xml"
+    pom.write_text('<project xmlns="http://maven.apache.org/POM/4.0.0"><version>%s</version></project>' % bad)
+    builder = _load_builder()
+    monkeypatch.setattr(builder, "POM", str(pom))
+    with pytest.raises(SystemExit):
+        builder.build(str(tmp_path / "out"), QUALIFIER)
+    assert not (tmp_path / "out").exists() or not list((tmp_path / "out").iterdir())
