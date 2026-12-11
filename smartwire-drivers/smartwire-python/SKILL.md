@@ -10,7 +10,7 @@ Any Python project connecting to Netezza with smartwire-python, on any NPS gener
 cannot do client-side external tables on NPS 7.x, and legacy SQL written
 with `REMOTESOURCE 'odbc'` breaks on NPS 11.x.
 
-## Canonical version: `0.2.12`
+## Canonical version: `0.2.13`
 This is THE Python build to use in every Smart Associates project until a
 newer SmartWire release supersedes it. Never `pip install nzpy` from PyPI.
 From 0.2.12 (#941) the distribution is `smartwire` (`pip install smartwire`)
@@ -22,7 +22,7 @@ wrong order pip removes the module and reports success; repair it with
 `pip install --force-reinstall --no-deps smartwire`.
 
 ## Where to get it
-- **This skill ships it**: `wheels/smartwire-0.2.12-py3-none-any.whl`
+- **This skill ships it**: `wheels/smartwire-0.2.13-py3-none-any.whl`
   (alongside this SKILL.md) — copy into any project.
 - Fork source: the out-of-tree fork repo `smartwire-python-smart`, branch
   `smart/remotesource-nps7`. The wheel above is what that repo's `dist/`

@@ -1,4 +1,4 @@
-# smartwire (smartwire-python) - Smart Associates build for IBM® Netezza® (`0.2.12`)
+# smartwire (smartwire-python) - Smart Associates build for IBM® Netezza® (`0.2.13`)
 
 The Python DB-API 2.0 driver for IBM Netezza Performance Server (NPS) and
 IBM PureData System for Analytics. Install it with `pip install smartwire`
@@ -251,7 +251,7 @@ wire-level design (ported from, and verified consistent with, the
 
 ```bash
 pip install smartwire                                        # from PyPI, from 0.2.12
-pip install wheels/smartwire-0.2.12-py3-none-any.whl         # the wheel in this folder
+pip install wheels/smartwire-0.2.13-py3-none-any.whl         # the wheel in this folder
 ```
 
 `smartwire-python` on PyPI is an alias: it installs `smartwire` of the same
@@ -296,7 +296,7 @@ Before 0.2.12, the SmartWire repository shipped the wheels
 `smartwire_pyida-1.2+smart.N`. The old `smartwire-python` and the new
 `smartwire` hold the same `smartwire` module files.
 
-**Warning:** if you install `smartwire-python` 0.2.12 while the old
+**Warning:** if you install `smartwire-python` 0.2.13 while the old
 `smartwire-python` is installed, pip removes the `smartwire` module and
 reports success. The same occurs if you install `smartwire` and then remove
 the old `smartwire-python`. After that, `import smartwire` fails with
@@ -310,11 +310,11 @@ Do these steps once, in this order:
    pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida
    ```
 
-2. Install the package with the version pinned. pip sorts 0.2.12 below the
+2. Install the package with the version pinned. pip sorts 0.2.13 below the
    old version numbers, so `pip install --upgrade` keeps an old wheel:
 
    ```
-   pip install "smartwire==0.2.12"
+   pip install "smartwire==0.2.13"
    ```
 
 3. Make sure that the import works:
@@ -596,6 +596,25 @@ DDL:
   CACHE clause.
 - A table with a foreign key needs the referred table first.
 
+**Warning: review reconstructed DDL before you run it, if another user
+owns the object or can change it.** A column default, a view definition
+and a procedure body are text that the owner of the object wrote. The DDL
+contains that text, and it runs with your rights when you run the DDL.
+Read the DDL of each such object before you execute it.
+
+The module limits what this text can do, but it cannot judge its meaning:
+
+- A name and a comment are always a quoted identifier or a quoted literal.
+- A column default, a view definition and every other SQL fragment of the
+  catalog must be one piece of one statement. The SQL lexer of the driver
+  checks it. A `;` outside a literal, a literal or a comment that does not
+  end, and a `--` comment at the end of the text are refused. A view
+  definition may end with one `;`.
+- A procedure body with the word `END_PROC` in it is refused, in any
+  letter case and in any place. The word would close the body early.
+- A refused object raises `catalog.CatalogError`. The call gives no DDL
+  for it.
+
 Every query and every DDL rule is data: the file `catalog-queries.json` in
 the package, a copy of `smartwire-drivers/catalog-queries.json`. The file
 holds one row for each query, with the NPS versions that it applies to.
@@ -826,7 +845,7 @@ Compared with IBM nzpy at fork point `76434bb`. Rows are verified against `git s
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire-0.2.12.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire-0.2.13.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
 `setup.py`). Four files are new: `kerberos.py`, `session.py`,
