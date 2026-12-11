@@ -1006,6 +1006,16 @@ fn sets_datestyle(sql: &str) -> bool {
     false
 }
 
+/// (#1054, contract section 6) One DEBUG line per applied session setting,
+/// with its source and value, through the `log` facade. Without the `log`
+/// feature the crate has no logger, and this does nothing.
+#[cfg(feature = "log")]
+fn log_applied_setting(s: &session::Resolved) {
+    log::debug!(target: "smartwire", "session setting {} = {:?} applied (from {})", s.name, s.value, s.source);
+}
+#[cfg(not(feature = "log"))]
+fn log_applied_setting(_s: &session::Resolved) {}
+
 /// (#158) True when the first keyword of `sql`, after blanks and comments,
 /// is `kw` (ASCII, any case).
 fn first_keyword_is(sql: &str, kw: &str) -> bool {
@@ -1857,11 +1867,13 @@ impl Connection {
                             "session setting '{}' failed: {} (from {}); the connection is closed",
                             s.name, e.message(), s.source), e.sqlstate()));
                     }
+                    log_applied_setting(s);
                 }
                 None if s.name == "query_timeout" => {
                     let secs: u64 = s.value.parse().map_err(|_| Error::new(format!(
                         "session setting 'query_timeout': {:?} is not a number of seconds (from {})", s.value, s.source)))?;
                     timeout = Some(std::time::Duration::from_secs(secs));
+                    log_applied_setting(s);
                 }
                 None => return Err(Error::new(format!(
                     "session setting '{}': apply=client is not implemented by this driver (from {})", s.name, s.source))),
@@ -4835,6 +4847,33 @@ mod tests {
         assert_eq!(&sent[SESSION_STATEMENTS..], ["SET CLIENT_APPLICATION_NAME TO 'it''s me'", "SET SERIALIZABLE TO TRUE"],
                    "{sent:?}");
         assert_eq!(c.query_timeout(), Some(std::time::Duration::from_secs(45)));
+    }
+
+    /// (#1054, contract section 6) With the `log` feature, each applied
+    /// setting gives one DEBUG line with its name, value and source.
+    #[cfg(feature = "log")]
+    #[test]
+    fn applied_settings_are_logged_at_debug_1054() {
+        static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        struct Cap;
+        impl log::Log for Cap {
+            fn enabled(&self, _m: &log::Metadata) -> bool { true }
+            fn log(&self, r: &log::Record) {
+                if r.target() == "smartwire" { LINES.lock().unwrap().push(format!("{} {}", r.level(), r.args())); }
+            }
+            fn flush(&self) {}
+        }
+        let _ = log::set_logger(&Cap);
+        log::set_max_level(log::LevelFilter::Debug);
+        let (port, _rx) = serve_login_recording(SESSION_STATEMENTS + 1, Vec::new());
+        let mut o = opts_for(port);
+        o.session = vec![("client_name".into(), "app1054".into()), ("query_timeout".into(), "45".into())];
+        let _c = Connection::connect(&o).expect("connect");
+        let lines = LINES.lock().unwrap().clone();
+        for want in ["DEBUG session setting client_application_name = \"app1054\" applied (from ConnectOpts::session)",
+                     "DEBUG session setting query_timeout = \"45\" applied (from ConnectOpts::session)"] {
+            assert!(lines.iter().any(|l| l == want), "missing {want:?} in {lines:?}");
+        }
     }
 
     /// (#980) A failed SET fails the connect, names the setting, the server

@@ -20,8 +20,15 @@ name = "smartwire_rs"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
+# (#1054) Optional: the DEBUG line per applied session setting that
+# docs/session-settings.md section 6 asks for. The default build has no
+# dependency and logs nothing at DEBUG.
+log = { version = "0.4", optional = true }
 
 [features]
 # TLS via the system OpenSSL (see src/tls.rs). Off by default so the
 # zero-dependency core builds everywhere; enable for securityLevel 2/3.
 tls = []
+# (#1054) Log each applied session setting at DEBUG level through the `log`
+# crate facade (the application picks the logger).
+log = ["dep:log"]
