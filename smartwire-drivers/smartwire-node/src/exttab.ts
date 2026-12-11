@@ -129,17 +129,18 @@ interface Created {
 }
 
 /**
- * True when p is root or below it. The file systems of Windows and macOS
- * ignore case by default, so the compare ignores case there: a refusal
- * then never depends on how the server spells the path.
+ * True when p is root or below it. Both paths must be canonical: from
+ * realpath.native, which gives the case on the disk on Windows and macOS.
+ * The compare is exact. A case-insensitive compare is wrong: a volume can
+ * be case-sensitive (APFS, an NTFS directory), and then two different
+ * directories compare equal and a path outside passes the check.
  */
-export function inside(root: string, p: string, platform: string = process.platform): boolean {
-  if (platform === "win32" || platform === "darwin") {
-    root = root.toLowerCase();
-    p = p.toLowerCase();
-  }
+export function inside(root: string, p: string): boolean {
   return p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 }
+
+/** The canonical path, with the case that the disk stores. */
+const realpath = (p: string): string => fs.realpathSync.native(p);
 
 function errno(e: unknown): string | undefined {
   return (e as NodeJS.ErrnoException).code;
@@ -201,7 +202,7 @@ export class ExtStatement {
 
   private root(): string | undefined {
     if (this.o.localDataDir === undefined) return undefined;
-    return fs.realpathSync(this.o.localDataDir);
+    return realpath(this.o.localDataDir);
   }
 
   /**
@@ -227,7 +228,7 @@ export class ExtStatement {
     const full = path.isAbsolute(candidate) ? candidate : path.join(root, candidate);
     let resolved: string;
     try {
-      resolved = path.join(fs.realpathSync(path.dirname(full)), base);
+      resolved = path.join(realpath(path.dirname(full)), base);
     } catch (e) {
       this.refuse(`external-table path refused: the server asked for ${JSON.stringify(candidate)}, whose directory cannot be resolved: ${(e as Error).message}`);
       return undefined;
@@ -281,7 +282,7 @@ export class ExtStatement {
       real = fdRealPath(fd);
       if (real === undefined) {
         // No kernel path: resolve the name again; it must be the same file.
-        real = fs.realpathSync(target);
+        real = realpath(target);
         const now = fs.statSync(real, { bigint: true });
         if (now.dev !== st.dev || now.ino !== st.ino) why = "the file changed between the check and the open";
       }
@@ -491,7 +492,7 @@ export class ExtStatement {
       // A load reads a file that exists: resolve the whole path too, so a
       // link inside the root that points out is refused.
       try {
-        const real = fs.realpathSync(target);
+        const real = realpath(target);
         if (!inside(this.root() as string, real)) {
           this.refuse(`external-table path refused: the server asked for ${JSON.stringify(target)}, a symlink that resolves to ` +
             `${JSON.stringify(real)}, outside localDataDir`);

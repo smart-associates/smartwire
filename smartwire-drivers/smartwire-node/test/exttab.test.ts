@@ -615,9 +615,23 @@ describe("review items", () => {
     }
   });
 
-  it("the containment compare ignores case on Windows and macOS only", () => {
-    assert.equal(inside("/Data/Root", "/data/root/x", "darwin"), true);
-    assert.equal(inside("/Data/Root", "/data/root/x", "linux"), false);
-    assert.equal(inside("/data/root", "/data/rootx", "darwin"), false, "a sibling with the same prefix is outside");
+  it("the containment compare is exact: a directory that differs only in case is outside, on every platform", async () => {
+    // Linux file systems are case-sensitive: "Data" and "data" are two
+    // directories. Claim macOS: the check must still refuse the other one.
+    const root = path.join(dir, "Data");
+    const other = path.join(dir, "data");
+    fs.mkdirSync(root);
+    fs.mkdirSync(other);
+    const real = Object.getOwnPropertyDescriptor(process, "platform") as PropertyDescriptor;
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    try {
+      const conn = await open({ localDataDir: root }, unloadAnswer(path.join(other, "t.dat"), [Buffer.from("A")]));
+      await assert.rejects(conn.query("unload"), /outside localDataDir/);
+    } finally {
+      Object.defineProperty(process, "platform", real);
+    }
+    assert.deepEqual(fs.readdirSync(other), [], "no file is written in the other directory");
+    assert.equal(inside("/data/root", "/data/rootx"), false, "a sibling with the same prefix is outside");
+    assert.equal(inside("/data/root", "/data/root/x"), true);
   });
 });
