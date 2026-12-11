@@ -227,7 +227,7 @@ jobs:
         # The package imports smartwire at load time: install the shipped wheel.
         working-directory: smartwire-drivers/smartwire-pyida
         run: |
-          pip install ../smartwire-python/wheels/smartwire_python-*.whl
+          pip install ../smartwire-python/wheels/smartwire-[0-9]*.whl
           pip install "pandas>=3" numpy six lazy
           python test/upload_test.py
           python test/quoting_test.py
@@ -285,73 +285,47 @@ jobs:
           python smartwire-arrow/test/encoding_958_test.py
           python smartwire-arrow/test/unload_990_test.py
           python smartwire-arrow/test/stream_990_test.py
-      - name: rebuild the three wheels from driver-src
+      - name: rebuild the four Python packages from source
+        # #941: the same build as .github/workflows/pypi-publish.yml: each
+        # wheel is built from its sdist, so a file missing from an sdist
+        # fails here and not at release time. PIP_CONSTRAINT pins the build
+        # tools, also inside the isolated build environment.
+        env:
+          PIP_CONSTRAINT: ${{ github.workspace }}/.github/python-build-constraints.txt
         run: |
-          pip install --upgrade setuptools wheel
-          for d in smartwire-drivers/smartwire-python/driver-src \
-                   smartwire-drivers/smartwire-sqlalchemy/driver-src; do
-            (cd "$d" && rm -rf dist build ./*.egg-info && python setup.py -q bdist_wheel)
-          done
-          # smartwire-pyida has a pyproject.toml and no setup.py.
-          (cd smartwire-drivers/smartwire-pyida/driver-src && rm -rf dist build ./*.egg-info \
-             && python -m pip wheel -q --no-deps -w dist .)
+          pip install -c .github/python-build-constraints.txt build twine trove-classifiers
+          rm -rf build-dist
+          python scripts/ci/python_packages.py build build-dist
+          ls -l build-dist
+      - name: python packages build byte-reproducibly (#941)
+        # PyPI refuses a file name that it already has with other bytes. A
+        # second build of the same commit, from another folder and with
+        # another umask, must give the same bytes.
+        env:
+          PIP_CONSTRAINT: ${{ github.workspace }}/.github/python-build-constraints.txt
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/copy" HEAD
+          (umask 002 && python "$RUNNER_TEMP/copy/scripts/ci/python_packages.py" build "$RUNNER_TEMP/build2")
+          python scripts/ci/python_packages.py same build-dist "$RUNNER_TEMP/build2"
+          git worktree remove --force "$RUNNER_TEMP/copy"
       - name: shipped wheels must match the driver-src rebuild
         # The wheel under wheels/ is the artifact customers install; this is
         # the gate against the stale-wheel failure mode (a fix present in the
         # source but absent from what actually shipped). dist-info metadata is
-        # excluded (setuptools stamps its own version there); every code
-        # member must be byte-identical.
+        # excluded; every code member and Requires-Dist must be the same.
+        # scripts/ci/python_packages.py holds the rule (#941).
+        run: python scripts/ci/python_packages.py match build-dist
+      - name: python packages have one version and the PyPI metadata (#941)
         run: |
-          python - <<'EOF'
-          import glob, hashlib, os, sys, zipfile
-          bad = []
-          checked = 0
-          # Each wheel can have copies in the wheels/ of other drivers that
-          # depend on it (#12): every copy must be the rebuild too.
-          shipped_all = glob.glob("smartwire-drivers/*/wheels/*.whl")
-          for src in ["smartwire-drivers/smartwire-python/driver-src/dist",
-                      "smartwire-drivers/smartwire-sqlalchemy/driver-src/dist",
-                      "smartwire-drivers/smartwire-pyida/driver-src/dist"]:
-              built_list = glob.glob(src + "/*.whl")
-              if len(built_list) != 1:
-                  bad.append("%s: %d wheels built, want exactly 1" % (src, len(built_list)))
-                  continue
-              built = built_list[0]
-              name = os.path.basename(built)
-              dist = name.split("-")[0]
-              copies = [w for w in shipped_all if os.path.basename(w).split("-")[0] == dist]
-              own = os.path.join(os.path.dirname(os.path.dirname(src)), "wheels", name)
-              if not os.path.exists(own):
-                  bad.append("%s: missing, the rebuild is %s" % (own, name))
-              for shipped in copies:
-                  if os.path.basename(shipped) != name:
-                      bad.append("%s: stale copy, the rebuild is %s" % (shipped, name))
-                      continue
-                  checked += 1
-                  a, b = zipfile.ZipFile(built), zipfile.ZipFile(shipped)
-                  code = lambda z: {n for n in z.namelist() if ".dist-info/" not in n}
-                  if code(a) != code(b):
-                      bad.append("%s: member list differs from rebuild" % shipped)
-                      continue
-                  for n in sorted(code(a)):
-                      if (hashlib.sha256(a.read(n)).digest()
-                              != hashlib.sha256(b.read(n)).digest()):
-                          bad.append("%s: %s differs from driver-src rebuild" % (shipped, n))
-                  # #139: a pin change in pyproject.toml/setup.py changes only
-                  # dist-info, so compare the declared dependencies too.
-                  def requires(z):
-                      meta = [n for n in z.namelist() if n.endswith(".dist-info/METADATA")]
-                      text = z.read(meta[0]).decode("utf-8") if meta else ""
-                      return sorted(l for l in text.splitlines() if l.startswith("Requires-Dist:"))
-                  ra, rb = requires(a), requires(b)
-                  if ra != rb:
-                      bad.append("%s: Requires-Dist differs from rebuild: shipped %s, rebuilt %s"
-                                 % (shipped, sorted(set(rb) - set(ra)), sorted(set(ra) - set(rb))))
-          if bad:
-              print("STALE WHEELS:\n  " + "\n  ".join(bad))
-              sys.exit(1)
-          print("shipped wheels match their driver-src rebuild (%d copies)" % checked)
-          EOF
+          python scripts/ci/python_packages.py check build-dist --sdist
+          python -m twine check --strict build-dist/*
+      - name: smartwire-python alias over an old wheel, documented recovery (#941)
+        # The PyPI pages tell users how to upgrade from a repository wheel
+        # smartwire-python 1.17.6+smart.N. This runs the hazard, the
+        # recovery and the safe order in new venvs with no package index.
+        run: |
+          pip download -q --only-binary=:all: -d "$RUNNER_TEMP/wheelhouse" scramp looseversion
+          python smartwire-drivers/smartwire-python/test/alias_upgrade_941_test.py build-dist "$RUNNER_TEMP/wheelhouse"
       - name: renamed dialect resolves, old namespace gone
         run: |
           pip install sqlalchemy scramp looseversion alembic
@@ -367,8 +341,9 @@ jobs:
               pass
           else:
               raise SystemExit("the netezza:// dialect namespace must not be registered")
-          import smartwire
-          assert "+smart" in smartwire.__version__
+          import importlib.metadata, smartwire
+          # #941: the module and the installed wheel name one version.
+          assert smartwire.__version__ == importlib.metadata.version("smartwire"), smartwire.__version__
           print("dialect smartwire:// ->", d.__name__, "| driver", smartwire.__version__)
           EOF
           python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_test.py
@@ -395,9 +370,10 @@ jobs:
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
           python - <<'EOF'
-          import importlib.util
+          import importlib.metadata, importlib.util
           import smartwire_pyida
-          assert "+smart" in smartwire_pyida.__version__, smartwire_pyida.__version__
+          # #941: the module and the installed wheel name one version.
+          assert smartwire_pyida.__version__ == importlib.metadata.version("smartwire-pyida"), smartwire_pyida.__version__
           assert importlib.util.find_spec("nzpyida") is None, "an nzpyida module is installed"
           print("smartwire_pyida", smartwire_pyida.__version__, "from", smartwire_pyida.__file__)
           EOF

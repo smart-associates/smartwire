@@ -1,0 +1,162 @@
+# Publish the SmartWire Python packages to PyPI (Issue #941).
+#
+# A tag "py-vX.Y.Z" starts it. Do not rename this file: the owner registers
+# the file name pypi-publish.yml as the trusted publisher on PyPI.
+#
+# 1. The build job refuses a tag whose commit is not on main. It rebuilds the
+#    wheel and the sdist of all four packages from source with
+#    "scripts/ci/python_packages.py build" and checks them:
+#    - the build tools have the versions in .github/python-build-constraints.txt
+#      (PIP_CONSTRAINT reaches the isolated build environment too);
+#    - the build is byte-reproducible: SOURCE_DATE_EPOCH is the commit time,
+#      so a second run of one tag gives the same bytes (ci.yml proves this
+#      with a second build of each pull request);
+#    - every package has version X.Y.Z, and the tag is py-vX.Y.Z;
+#    - the rebuilt wheels have the code and Requires-Dist of the committed
+#      wheels (the CI rule "shipped wheels must match");
+#    - the PyPI metadata rules (product names, keywords, URLs, classifiers);
+#    - twine check --strict.
+#    It uploads the files of each package as a separate artifact.
+# 2. One publish job per package uploads only that package's files with PyPI
+#    Trusted Publishing (OIDC). No token is stored. smartwire goes first; the
+#    other three need it only at install time.
+#
+# PyPI binds a trusted publisher (owner, repository, workflow, environment)
+# to one project only, so each package publishes from its own environment.
+# Each environment allows only tags py-v* and needs the owner's approval.
+#
+#   package               environment       PyPI project
+#   smartwire             pypi              smartwire
+#   smartwire-python      pypi-python       smartwire-python
+#   smartwire-sqlalchemy  pypi-sqlalchemy   smartwire-sqlalchemy
+#   smartwire-pyida       pypi-pyida        smartwire-pyida
+#
+# workflow_dispatch builds the same files and publishes them to TestPyPI
+# instead, from the environments testpypi, testpypi-python,
+# testpypi-sqlalchemy and testpypi-pyida. Those environments do not exist
+# yet: an admin must create them (and register them on TestPyPI) before the
+# first manual run, or GitHub creates them with no protection at that run.
+# A manual run never publishes to PyPI.
+#
+# After a partial publish (for example smartwire is on PyPI and one of the
+# other three failed), use "Re-run failed jobs" only. PyPI refuses a file
+# name that it already has, and this workflow does not skip existing files
+# on purpose: a refusal shows that a file on PyPI is not this build.
+# scripts/ci/tests/test_python_packages_941.py checks this file.
+name: pypi-publish
+
+on:
+  push:
+    tags: ["py-v*"]
+  workflow_dispatch:
+    inputs:
+      index:
+        description: "Package index of a manual run (PyPI only from a py-v* tag)"
+        type: choice
+        options: [testpypi]
+        default: testpypi
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and check the four Python packages
+    runs-on: ubuntu-latest
+    env:
+      # pip reads this file in every install, also in the isolated build
+      # environment of "python -m build" (setuptools, wheel).
+      PIP_CONSTRAINT: ${{ github.workspace }}/.github/python-build-constraints.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # fetch-depth 0 gets origin/main for the check below.
+        with: {persist-credentials: false, fetch-depth: 0}
+      - name: The tagged commit is on main
+        if: github.event_name == 'push'
+        # A py-v* tag on a commit that never passed the main CI gate must
+        # not publish.
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on origin/main"
+            exit 1
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.11"}
+      - name: Install the build tools
+        run: python -m pip install -c .github/python-build-constraints.txt build twine trove-classifiers
+      - name: Build each sdist, then each wheel from its sdist
+        run: |
+          python scripts/ci/python_packages.py build dist
+          ls -l dist
+      - name: One version, the tag version, and the PyPI metadata rules
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          if [ -n "$TAG" ]; then
+            python scripts/ci/python_packages.py check dist --sdist --tag "$TAG"
+          else
+            python scripts/ci/python_packages.py check dist --sdist
+          fi
+      - name: The rebuilt wheels match the committed wheels
+        run: python scripts/ci/python_packages.py match dist
+      - name: twine check
+        run: python -m twine check --strict dist/*
+      - name: Split the files by package
+        run: |
+          for name in smartwire smartwire_python smartwire_sqlalchemy smartwire_pyida; do
+            mkdir -p "out/$name"
+            mv dist/"$name"-[0-9]* "out/$name/"
+          done
+          test -z "$(ls dist)"  # every file belongs to one package
+          ls -lR out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: dist-smartwire, path: out/smartwire/, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: dist-smartwire-python, path: out/smartwire_python/, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: dist-smartwire-sqlalchemy, path: out/smartwire_sqlalchemy/, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: dist-smartwire-pyida, path: out/smartwire_pyida/, if-no-files-found: error}
+
+  publish-smartwire:
+    name: Publish smartwire
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.event_name == 'push' && 'pypi' || 'testpypi' }}
+      url: ${{ github.event_name == 'push' && 'https://pypi.org/p/smartwire' || 'https://test.pypi.org/p/smartwire' }}
+    # The OIDC token for Trusted Publishing, in this job only.
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: dist-smartwire, path: dist}
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: ${{ github.event_name == 'push' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
+          packages-dir: dist/
+
+  publish-others:
+    name: Publish ${{ matrix.package }}
+    needs: publish-smartwire
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {package: smartwire-python, environment: pypi-python}
+          - {package: smartwire-sqlalchemy, environment: pypi-sqlalchemy}
+          - {package: smartwire-pyida, environment: pypi-pyida}
+    environment:
+      name: ${{ github.event_name == 'push' && matrix.environment || format('test{0}', matrix.environment) }}
+      url: ${{ github.event_name == 'push' && format('https://pypi.org/p/{0}', matrix.package) || format('https://test.pypi.org/p/{0}', matrix.package) }}
+    # The OIDC token for Trusted Publishing, in this job only.
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: "dist-${{ matrix.package }}", path: dist}
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: ${{ github.event_name == 'push' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
+          packages-dir: dist/

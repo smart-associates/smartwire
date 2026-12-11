@@ -1,0 +1,58 @@
+# smartwire-python: the alias package of the SmartWire Python driver (#941).
+#
+# Owner decision 2026-12-11: `pip install smartwire` installs the driver, and
+# `pip install smartwire-python` must give the same result. This package has
+# no code. It only depends on `smartwire` of the same version.
+#
+# The version must equal the smartwire version
+# (../driver-src/smartwire/_version.py). scripts/ci/python_packages.py checks
+# it in CI and in .github/workflows/pypi-publish.yml.
+
+[build-system]
+# 77 or later: the SPDX licence expression and license-files below.
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smartwire-python"
+version = "0.2.12"
+description = "Alias of smartwire, the Python DB-API driver for IBM Netezza Performance Server (NPS) and IBM PureData System for Analytics."
+readme = {file = "PYPI.md", content-type = "text/markdown"}
+# Apache-2.0, the licence of the driver that this alias installs. The alias
+# holds no code, so one licence for the pair is the simplest true statement.
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{name = "Smart Associates", email = "smartwire-support@smart.associates"}]
+maintainers = [{name = "Smart Associates", email = "smartwire-support@smart.associates"}]
+requires-python = ">=3.9"
+# Exactly the same version: the alias never selects another driver release.
+dependencies = ["smartwire==0.2.12"]
+# #941: the search terms of every SmartWire package.
+keywords = ["netezza", "ibm-netezza", "nps", "netezza-performance-server", "puredata",
+            "puredata-system-for-analytics", "ibm", "data-warehouse", "database", "driver",
+            "dbapi", "pep-249", "sql", "kerberos", "tls"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Database",
+    "Topic :: Database :: Front-Ends",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[project.urls]
+Homepage = "https://smart-associates.biz"
+Source = "https://github.com/smart-associates/smartwire"
+Documentation = "https://github.com/smart-associates/smartwire/blob/main/smartwire-drivers/smartwire-python/README.md"
+Issues = "https://github.com/smart-associates/smartwire/issues"
+Changelog = "https://github.com/smart-associates/smartwire/blob/main/smartwire-drivers/smartwire-python/driver-src/README-SMART.md"
+
+[tool.setuptools]
+# No code: the wheel holds only its metadata and the licence.
+packages = []
+py-modules = []

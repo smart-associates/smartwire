@@ -85,7 +85,11 @@ from .json import JSON
 from .json import JSONB
 '''
 
-__version__ = "11.1.1+smart.23"
+# #941: the SmartWire release number, the same for every SmartWire Python
+# package on PyPI (PyPI refuses a "+smart.N" local version). setup.py reads
+# this line. The IBM base (nzalchemy master a844fbe, after 11.1.1) is in the
+# package description.
+__version__ = "0.2.12"
 
 _registry.register(
     "smartwire.pyodbc", "smartwire_sqlalchemy.pyodbc", "NetezzaDialect_pyodbc"
