@@ -170,7 +170,7 @@ selects the decoder. Set it to the character set of the database.
 | `latin1`, `latin`, `iso-8859-1` | ISO 8859-1 |
 | `utf8`, `utf-8` | UTF-8, strict |
 
-- NCHAR, NVARCHAR and JSON are always UTF-8.
+- NCHAR and NVARCHAR are always UTF-8. JSON, JSONB and JSONPATH have their own rule: see [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063).
 - `Connection::connect` refuses any other value before any network I/O.
 - With `utf8`, a value that is not valid UTF-8 fails the call with SQLSTATE
   `22021`. The error names the column. The driver never gives NULL, an empty
@@ -185,6 +185,99 @@ let mut opts = ConnectOpts::new("nps-host", "DEVELOPMENT", "admin", "password");
 opts.char_varchar_encoding = "utf8".into();
 let mut conn = Connection::connect(&opts)?;
 ```
+
+## JSON, JSONB and JSONPATH encoding (#1063)
+
+NPS 11.2 has no fixed wire encoding for JSON, JSONB and JSONPATH values. Measured in a LATIN9 database: when every character of a value exists in LATIN9, the server sends LATIN9 bytes (`é` is `e9`). When one character does not exist in LATIN9, the server sends the UTF-8 bytes of the whole value. `ConnectOpts::json_encoding` selects the decoder. The rule is the same for a table column and for an expression with no FROM.
+
+| Value (case-insensitive) | Decoder |
+|---|---|
+| `auto` (default) | UTF-8. When the bytes are not valid UTF-8: LATIN9. It never fails. |
+| `utf8`, `utf-8` | UTF-8, strict. A value that is not valid UTF-8 fails the call with SQLSTATE `22021`. |
+| `latin9`, `latin-9`, `iso-8859-15` | ISO 8859-15 for every value. |
+
+- Limit of the server: a LATIN9 value whose bytes are also valid UTF-8 reads as the UTF-8 text with `auto`. Example: the stored text `Ã©` has the bytes `c3 a9` and reads as `é`. The bytes cannot show this case. Use `latin9` if your data holds such values and no character outside LATIN9.
+- `Connection::connect` refuses any other value before any network I/O.
+- A `22021` error never fails an open transaction.
+- NPS 7.2 has no JSON types.
+
+```rust
+let mut opts = ConnectOpts::new("nps-host", "DEVELOPMENT", "admin", "password");
+opts.json_encoding = "utf8".into();
+```
+
+## Catalog and DDL (#1013)
+
+`Connection::catalog()` gives the catalog API. Every catalog query and every DDL rule comes from the shared file `catalog-queries.json`, which the crate embeds. The driver holds no catalog SQL in its code.
+
+```rust
+let mut cat = conn.catalog();
+for t in cat.tables(None, Some("ADMIN"), None)?.iter() {
+    println!("{:?} {:?}", t.get("schema"), t.get("tablename"));
+}
+let cols = cat.columns(None, "ADMIN", "CUSTOMERS")?;      // attname, format_type, attnotnull, coldefault ...
+let keys = cat.keys(None, "ADMIN", "CUSTOMERS")?;         // primary, unique, foreign, referencing
+for statement in cat.ddl_table(None, "ADMIN", "CUSTOMERS")? {
+    println!("{statement}");
+}
+```
+
+| Method of `Catalog` | Result |
+|---|---|
+| `nps_version()` | The version numbers of the server, for example `[11, 2, 1, 10]`. |
+| `databases(pattern)` | The databases. |
+| `schemas(database, schema_pattern)` | The schemas. |
+| `tables(database, schema_pattern, table_pattern)` | The tables of every table type. |
+| `views(database, schema_pattern, view_pattern)` | The views. |
+| `columns(database, schema, relation)` | The columns of one table or view. |
+| `procedures(database, schema_pattern, procedure_pattern)` | The stored procedures. |
+| `synonyms(database, schema_pattern, synonym_pattern)` | The synonyms. |
+| `sequences(database, schema_pattern, sequence_pattern)` | The sequences. |
+| `keys(database, schema, relation)` | `Keys`: the primary key, the unique keys, the foreign keys, and the foreign keys that refer to the table. |
+| `ddl_table`, `ddl_view`, `ddl_procedure`, `ddl_synonym`, `ddl_sequence` | The CREATE statements of one object, and its COMMENT statements, each with its terminator. |
+| `ddl(kind, params)` | The same for a rule of the file, by name. |
+| `query(key, params)` | Any query of the file, by key, for example `distribution_columns`. |
+| `query_all_databases(key, params)` | A list query for all databases. When NPS refuses the cross-database view, the driver reads each database in turn. |
+
+- `database: None` reads the current database. A pattern is a LIKE pattern; `None` matches every name. `_` and `%` are wildcards: use `catalog::escape_like(name)` to match a name as such.
+- Give each name as NPS stores it: an unquoted name is upper case.
+- A value is a bound parameter. A database, schema or sequence name that becomes an identifier is quoted, with `"` doubled. An empty identifier and a NUL byte are refused before anything is sent.
+- The rows are `CatalogRows`. The column names are those of the `columns` list of the query in the file. `row.get("name")` gives `None` for SQL NULL.
+- A failed read is an error, never an empty list. A lookup of one object that finds no row is an error (`no such object`). A list with no match is an empty list.
+- `ddl_table` renders a permanent table: columns, types, NOT NULL, DEFAULT, constraints, `DISTRIBUTE ON` and `ORGANIZE ON`. It refuses an external table and a temporary table.
+- NPS keeps the text of a procedure signature as the CREATE statement wrote it. The rendered DDL quotes the name, so the `proceduresignature` column of a recreated procedure holds the quotes.
+
+**Review the DDL of objects that another user owns.** A column default, a
+view definition, a type text and a procedure body come from the catalog as
+text that the owner of the object wrote. The driver refuses an object when
+such a value could end its place in the DDL text: a `;` outside literals, a
+literal, quoted name or comment with no end, or the text `END_PROC` inside a
+procedure body. The error message contains `catalog::UNSAFE_DDL`. These
+checks do not make the DDL safe to run. A default expression, a view query
+and a procedure body still run with your rights when you run the DDL or use
+the object. Read the DDL of an object that you do not own before you run it.
+
+## Connection pool (#1014)
+
+The feature `r2d2` adds `pool::R2d2Manager` for the `r2d2` pool:
+
+```rust
+use smartwire_rs::{ConnectOpts, pool::R2d2Manager};
+let pool = r2d2::Pool::builder().max_size(8)
+    .build(R2d2Manager::new(ConnectOpts::new("nps-host", "DEV", "admin", "pw")))?;
+let mut conn = pool.get()?;
+conn.query("SELECT 1")?;
+```
+
+A pooled session goes to the next borrower only when it is the session that a new connect gives:
+
+1. At checkin the driver rolls back an open transaction. When the ROLLBACK fails, the driver closes the connection.
+2. A session that a statement can have changed is discarded, not reused. The check is an allowlist and it fails closed: `SET`, `RESET`, `ALTER SESSION`, `CALL`, `EXEC`, `EXECUTE`, `CREATE TEMP TABLE`, `SELECT ... INTO TEMP`, an unknown keyword and text that the driver cannot read all mark the session. `pool::changes_session(sql)` is the check.
+3. The driver cannot see a change inside a procedure that a SELECT calls. Call `conn.mark_session_dirty()` after such a statement.
+4. The query timeout and the drain timeout go back to the values of the connect.
+5. At checkout the pool runs `Connection::ping()` (r2d2 `test_on_check_out`, on by default).
+
+For another pool library, call `Connection::recycle()` at checkin and discard the connection when it gives an error.
 
 ## Session settings (#980)
 
@@ -213,7 +306,14 @@ On Windows the driver cannot check the file security without a dependency, so it
 
 The package is `smartwire`. The library you import is `smartwire_rs`. Everything below is exported from the crate root: `Connection`, `ConnectOpts`, `Value`, `Rows`, `Row`, `FromSql`, `ColumnIndex`, `Numeric`, `Date`, `Time`, `Timestamp`, `TimeTz`, `Interval`, the `params!` macro, `CLIENT_VERSION`, `Column`, `StatementResult`, `QueryIter`, `Transaction`, `TlsInfo`, `CancelHandle`, `Error`, `Result`, `MAX_NOTICES`, `MAX_NOTICE_BYTES` and `DEFAULT_DRAIN_TIMEOUT`. The source is `src/conn.rs` and `src/cancel.rs`. For the behaviour of each area, see the linked sections of this README.
 
-The crate has one cargo feature, `tls`. It is off by default and links the system OpenSSL. Without it, `security_level` 2 or 3 fails with an error and does not downgrade.
+The default build has no dependency. Each cargo feature is off by default:
+
+| Feature | What it adds | Dependency |
+|---|---|---|
+| `tls` | TLS (`security_level` 2 or 3). Without it, such a connect fails with an error and does not downgrade. | the system OpenSSL |
+| `r2d2` | `pool::R2d2Manager`, a pool of sync connections. See [Connection pool](#connection-pool-1014). | `r2d2` |
+| `log` | One DEBUG line for each applied session setting, through the `log` facade. | `log` |
+| `tokio`, `bb8`, `deadpool` | `AsyncConnection`, `RowStream` and two async pool adapters. They run the sync client on one thread per connection. They are extras: the sync client is the supported interface. | `tokio` (channels only), `futures-core`, `bb8`, `deadpool` |
 
 ### ConnectOpts
 
@@ -246,6 +346,7 @@ The crate has one cargo feature, `tls`. It is off by default and links the syste
 | `tcp_keepalive_count` | `u32` | `4` | Unanswered probes before the OS drops the link. Valid 1 to 127. |
 | `drain_timeout` | `std::time::Duration` | `DEFAULT_DRAIN_TIMEOUT` (60 s) | No-data limit while a `query_iter()` stream ends early. Must be greater than 0. |
 | `char_varchar_encoding` | `String` | `"latin9"` | Decoder of CHAR, VARCHAR and VARFIXEDCHAR values. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-947). |
+| `json_encoding` | `String` | `"auto"` | Decoder of JSON, JSONB and JSONPATH values. See [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063). |
 | `session` | `Vec<(String, String)>` | empty | Session settings of this connection, for example `("time_zone", "Europe/Warsaw")`. See [Session settings](#session-settings-980). |
 
 See [TLS](#tls), [TLS 1.2 floor](#tls-12-floor-179), [TCP keepalive](#tcp-keepalive-257) and [CHAR and VARCHAR encoding](#char-and-varchar-encoding-947).
@@ -287,6 +388,13 @@ let mut conn = Connection::connect(&opts)?;
 | `set_drain_timeout(&mut self, d: Duration)` | `Result<()>` | Set the drain timeout. Zero is an error. |
 | `drain_timeout(&self)` | `Duration` | The current drain timeout. |
 | `char_varchar_encoding(&self)` | `&'static str` | The CHAR and VARCHAR decoder: `"latin9"`, `"latin1"` or `"utf8"`. |
+| `json_encoding(&self)` | `&'static str` | The JSON decoder: `"auto"`, `"utf8"` or `"latin9"`. |
+| `catalog(&mut self)` | `Catalog<'_>` | The catalog API and the DDL reconstruction. See [Catalog and DDL](#catalog-and-ddl-1013). |
+| `recycle(&mut self)` | `Result<()>` | The checkin of a pool: rollback, reset, idle check. An error means: discard the connection. |
+| `ping(&mut self)` | `Result<()>` | The health check of a pool checkout: one `SELECT 1` round trip. |
+| `session_changed(&self)` | `bool` | True when a statement can have changed the session. |
+| `mark_session_dirty(&mut self)` | `()` | Mark the session as changed, so that a pool discards the connection. |
+| `is_closed(&self)` | `bool` | True when the connection is closed. |
 | `cancel_handle(&self)` | `Option<CancelHandle>` | A handle that cancels the running query from another thread. `None` when the server sent no cancel key. |
 
 `query()` and `execute()` refuse `SET DATESTYLE` before anything is sent, because the driver reads ISO dates only.
@@ -517,6 +625,31 @@ dropped half-way, so cancel it from another thread with the `CancelHandle`.
 `CancelHandle::cancel()` returns `Ok(false)` and sends nothing when no
 statement runs. The end of each call waits for a cancel request in flight,
 so a cancel never stops the next statement.
+
+### No cancel after the complete answer (#1070)
+
+A cancel request that reaches NPS after the complete answer, while the
+session is idle in a transaction, aborts that transaction. NPS 11.2 then
+sends one more error after the answer. So the driver sends a cancel only
+when the answer cannot be complete:
+
+- When the reader waits on the server, the cancel goes out at once, and
+  `cancel()` waits until the server confirms it.
+- When bytes of the answer are already received, the driver holds the
+  cancel and reads on. `cancel()` then returns `Ok(true)` at once. At the
+  end of the answer the held cancel is void, and nothing is sent.
+- The driver sends a held cancel when a 5 ms look at the socket finds no
+  byte, after 8 MiB or 1 s of reading, or 30 s after the request. The 30 s
+  limit also applies when the caller has stopped reading a row iterator. A
+  held cancel that cannot be sent is a WARNING on stderr.
+
+A cancel can still cross a complete answer. In a transaction the driver
+then reads the late error of the server (it waits at most 0.5 s). The call
+fails with SQLSTATE `57014`, the transaction is failed, and the connection
+stays usable: roll back. When the late error comes later, the next
+statement reads it first and fails with `57014`; it is never read as the
+answer of that statement. A COMMIT after such an abort fails with `40000`
+(rolled back), never as committed.
 
 ### Forward secrecy (#134)
 
