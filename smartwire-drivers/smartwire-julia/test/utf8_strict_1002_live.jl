@@ -47,6 +47,28 @@ for h in hosts
         r = SmartWire.query(c, "SELECT 'café €' AS L FROM I1002_UTF8 WHERE K = 1")
         check(r.rows == [["café €"]], "table literal = $(repr(r.rows))")
         check(!c.in_tx && !c.tx_failed && !c.closed, "the connection is healthy")
+        # NPS 11 and later (measured 2026-12-11): a JSON value keeps the bytes
+        # of its literal. A literal whose characters all fit in the database
+        # character set (LATIN9) is stored in LATIN9, so the stored JSON is
+        # not UTF-8. The strict check must give 22021, never wrong text, and
+        # the open transaction must stay usable (decode-error rule).
+        v = SmartWire.query(c, "SELECT VERSION()").rows[1][1]
+        m = match(r"Release (\d+)", v)
+        if m !== nothing && parse(Int, m.captures[1]) >= 11
+            SmartWire.query(c, "DROP TABLE I1002_UTF8")
+            SmartWire.query(c, "CREATE TABLE I1002_UTF8 (K INT, J JSON)")
+            SmartWire.query(c, "INSERT INTO I1002_UTF8 VALUES (1, '{\"a\":\"café €\"}')")
+            SmartWire.query(c, "BEGIN")
+            e = try SmartWire.query(c, "SELECT J FROM I1002_UTF8"); nothing catch x; x end
+            check(e isa SmartWire.SmartWireError && e.sqlstate == "22021" &&
+                  occursin("column 1 (J)", e.msg) && occursin("JSON", e.msg),
+                  "JSON stored in LATIN9 gives 22021: $(e === nothing ? "no error" : e.msg)")
+            check(c.in_tx && !c.tx_failed, "the transaction is not marked failed")
+            r = SmartWire.query(c, "SELECT K FROM I1002_UTF8")
+            check(r.rows == [["1"]], "the next statement in the transaction runs")
+            SmartWire.query(c, "COMMIT")
+            check(!c.in_tx && !c.closed, "COMMIT ends the transaction")
+        end
     catch e
         global fails += 1
         println("FAIL unexpected error: ", sprint(showerror, e))
