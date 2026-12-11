@@ -2,7 +2,9 @@
 # for the list of changes. Original work Copyright (c) 2020 IBM; licensed
 # under the Apache License 2.0 (see LICENSE).
 
+import contextlib
 import errno
+import io
 import os
 import stat
 import datetime
@@ -412,6 +414,63 @@ class _ExactFile(object):
             #  Not set yet (for example during copy): do not recurse.
             raise AttributeError(name)
         return getattr(self._raw, name)
+
+
+class _WatchedRaw(io.RawIOBase):
+    """#1025: the raw socket stream under the buffered socket file.
+
+    Every socket read of the connection goes through readinto. The
+    connection (``owner``, set after the login) then knows when the reader
+    must wait for the server, and when a byte is already here. A cancel
+    request sent while the complete answer ('Z' included) is already here
+    reaches an idle session, and NPS aborts an open transaction then. So a
+    cancel waits until a read finds no byte (Connection._watched_recv)."""
+
+    def __init__(self, sock):
+        io.RawIOBase.__init__(self)
+        # makefile(buffering=0) gives the plain SocketIO and counts the
+        # file on the socket, as makefile("rwb") does.
+        self._inner = sock.makefile(mode="rwb", buffering=0)
+        self._sockobj = sock
+        self.owner = None
+
+    def readable(self):
+        return True
+
+    def writable(self):
+        return True
+
+    def readinto(self, b):
+        owner = self.owner
+        if owner is None:
+            return self._inner.readinto(b)
+        return owner._watched_recv(self, b)
+
+    def write(self, b):
+        return self._inner.write(b)
+
+    def close(self):
+        try:
+            self._inner.close()
+        finally:
+            io.RawIOBase.close(self)
+
+
+# The socket class at import time (tests patch socket.socket).
+_SOCKET_TYPE = socket.socket
+
+
+def _socket_file(sock):
+    """The buffered socket file of a connection (#1025): as
+    makefile("rwb") of the socket, but its socket reads go through
+    _WatchedRaw."""
+    if not isinstance(sock, _SOCKET_TYPE):
+        # A test double: a plain socket file, not watched.
+        return _ExactFile(sock.makefile(mode="rwb"))
+    raw = _WatchedRaw(sock)
+    f = _ExactFile(io.BufferedRWPair(raw, raw, io.DEFAULT_BUFFER_SIZE))
+    f._watch = raw
+    return f
 
 
 class DatabaseError(Error):
@@ -2241,6 +2300,9 @@ MAX_NOTICES = 100
 MAX_NOTICE_BYTES = 1 << 20
 # Rule F2: the longest time to drain an interrupted answer to ReadyForQuery.
 DRAIN_SECONDS = 10
+
+# A context manager that does nothing (a connection with no cancel lock).
+_NO_LOCK = contextlib.nullcontext()
 # #408: the rows that the driver reads from the socket at one time for a
 # result. execute() returns after the first batch, and each fetch reads the
 # next batch when it needs one, so the memory does not grow with the result.
@@ -3304,7 +3366,7 @@ class Connection():
             elif unix_sock is not None:
                 self._usock.connect(unix_sock)
 
-            self._sock = _ExactFile(self._usock.makefile(mode="rwb"))
+            self._sock = _socket_file(self._usock)
             if tcp_keepalive:
                 self._usock.setsockopt(
                     socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
@@ -3648,6 +3710,8 @@ class Connection():
             self._read = response.read
             self._write = response.write
             self._backend_key_data = getattr(hs, "backend_key_data", None)
+            # #1025: from now on the connection watches its socket reads.
+            self._watch_socket_file()
             # #842: a 64-bit varlena session (CP_VERSION 5 and 6) adds a
             # header of 16, not 12, to the typmod of a column.
             self._varlena64 = getattr(hs, "_hsVersion", None) in (
@@ -3782,20 +3846,17 @@ class Connection():
                     cursor is not None and self._running_cursor is not cursor):
                 return False        # s.9.9.4: nothing runs, key or not
             self._require_cancel_key("cancel()")
-            ticket = self._cancel_ticket()
             run = self._running
-            self._cancel_inflight += 1
-        try:
-            sent = self._send_cancel(ticket)
-            if sent:
-                # #572: only a sent cancel lets the end of this run read
-                # "Transaction rolled back by client" as a cancel. The end
-                # of the run waits for this send; the next run resets it.
-                with cv:
-                    self._user_cancelled = run
-            return sent
-        finally:
-            self._cancel_done(cv)
+            wake = self._late_cancel_wait()
+        if wake is not None:
+            # #1025: the answer can be complete already. A helper thread
+            # sends the cancel only when the reader must wait for the
+            # server, so that this call never blocks on a paused stream.
+            t = threading.Thread(target=self._cancel_after_wake,
+                                 args=(run, wake, "cancel"), daemon=True)
+            t.start()
+            return True
+        return self._cancel_send_for(run, "cancel")
 
     def _cancel_if_running(self, seq):
         # The timer thread: cancel only the run that started it (s.9.6.2).
@@ -3803,22 +3864,202 @@ class Connection():
         with cv:
             if self._running != seq:
                 return
+            wake = self._late_cancel_wait()
+        if wake is not None:
+            self._cancel_after_wake(seq, wake, "timeout")
+            return
+        self._cancel_send_for(seq, "timeout")
+
+    def _cancel_after_wake(self, seq, wake, kind):
+        """#1025: wait until the reader releases the cancel (it must wait
+        for the server, or a bound passed) or the statement ends. Then send
+        it only when the statement still runs."""
+        self.log.info("%s: the cancel request waits until the driver has "
+                      "read the bytes that are already here",
+                      "query_timeout" if kind == "timeout" else "cancel()")
+        wake.wait()
+        try:
+            self._cancel_send_for(seq, kind)
+        except Exception as exc:
+            self.log.warning("cancel(): the cancel was not sent: %s", exc)
+
+    def _cancel_send_for(self, seq, kind):
+        """Send the cancel of run seq. kind "timeout": the query_timeout
+        timer; "cancel": cancel(). Returns True when a request was sent."""
+        cv = self._cancel_cv()
+        with cv:
+            if self._running != seq:
+                # #1025: the answer reached 'Z' first. A cancel now would
+                # reach an idle session and abort its transaction.
+                return False
             ticket = self._cancel_ticket()
             self._cancel_inflight += 1
+            self._late_cancel_sent = True
         try:
-            self._send_cancel(ticket)
-        except Exception as exc:
-            # s.9.9.3: the statement runs on, and a later error of it is
-            # not a timeout.
-            self.log.warning("query_timeout: the cancel was not sent, the "
-                             "statement runs on: %s", exc)
-        else:
-            # #188: a timeout counts only after a successful send. The end
-            # of the statement waits for this send, so it sees the flag.
+            try:
+                sent = self._send_cancel(ticket)
+            except Exception as exc:
+                if kind != "timeout":
+                    raise
+                # s.9.9.3: the statement runs on, and a later error of it
+                # is not a timeout.
+                self.log.warning("query_timeout: the cancel was not sent, "
+                                 "the statement runs on: %s", exc)
+                return False
             with cv:
-                self._timed_out = seq
+                if kind == "timeout":
+                    # #188: a timeout counts only after a successful send.
+                    # The end of the statement waits for this send, so it
+                    # sees the flag.
+                    self._timed_out = seq
+                elif sent:
+                    # #572: only a sent cancel lets the end of this run
+                    # read "Transaction rolled back by client" as a cancel.
+                    self._user_cancelled = seq
+            return sent
         finally:
             self._cancel_done(cv)
+
+    # #1025: the bounds of a cancel that waits for the reader (the same
+    # values as the Go driver). A probe read waits LATE_CANCEL_PROBE_WAIT
+    # for a byte; no byte means that the statement still runs. More than
+    # LATE_CANCEL_MAX_BYTES read (more than the socket buffers hold) or
+    # LATE_CANCEL_MAX_READ seconds spent in socket reads without 'Z' mean
+    # that the server still sends: the cancel goes out.
+    LATE_CANCEL_PROBE_WAIT = 0.005
+    LATE_CANCEL_MAX_BYTES = 8 << 20
+    LATE_CANCEL_MAX_READ = 1.0
+    # #1025: the longest wait for a late 'E' after a statement that ended
+    # although a cancel went out for it (measured on NPS 11.2: the 'E' is
+    # on the socket before the server closes the cancel socket).
+    LATE_CANCEL_ERROR_WAIT = 0.5
+
+    # #1025 state. _sock_waiting: the reader waits in a socket read with
+    # no byte here. _late_wake: the Event of a cancel that waits for the
+    # reader. _late_inline: the interrupt whose cancel the reader sends
+    # itself (rule F recovery). _late_cancel_sent: a cancel request went
+    # out during the current (or last) statement.
+    _sock_watched = False
+    _sock_waiting = False
+    _late_wake = None
+    _late_inline = None
+    _late_bytes = 0
+    _late_read = 0.0
+    _late_cancel_sent = False
+    _ext_loading = False
+    _drain_saw_error = False
+
+    def _watch_socket_file(self):
+        """#1025: let the socket file report its socket reads to this
+        connection. A file that is not from _socket_file (a test double)
+        is not watched: a cancel then goes out at once, as before."""
+        raw = getattr(self._sock, "_watch", None) if isinstance(
+            self._sock, _ExactFile) else None
+        if isinstance(raw, _WatchedRaw):
+            raw.owner = self
+            self._sock_watched = True
+        else:
+            self._sock_watched = False
+
+    def _late_cancel_wait(self):
+        """#1025, caller holds the cancel lock: None when the cancel must go
+        out now, else the Event to wait for. The cancel goes out now when
+        the reader waits for the server, when a cancel went out already for
+        this statement, when an external-table load sends a file (the
+        reader does not read then), or when the socket reads are not
+        watched."""
+        if (not self._sock_watched or self._sock_waiting
+                or self._late_cancel_sent or self._ext_loading):
+            return None
+        if self._late_wake is None:
+            self._late_wake = threading.Event()
+            self._late_bytes, self._late_read = 0, 0.0
+        return self._late_wake
+
+    def _release_late_cancel(self):
+        """#1025, caller holds the cancel lock: let a waiting cancel go out.
+        Returns the interrupt whose cancel the caller must send itself."""
+        wake, self._late_wake = self._late_wake, None
+        if wake is not None:
+            wake.set()
+        inline, self._late_inline = self._late_inline, None
+        return inline
+
+    def _watched_recv(self, raw, b):
+        """#1025: every socket read of the connection. When a cancel waits,
+        take the bytes that are already here first (a probe read), and let
+        the cancel go out when a probe finds no byte or a bound passes.
+        Else mark the wait for the server, so that a cancel goes out at
+        once (rule as the Go driver's readSock)."""
+        cv = self._cancel_cv()
+        inline = None
+        with cv:
+            waiting = (self._late_wake is not None
+                       or self._late_inline is not None)
+            probe = waiting and (
+                self._late_bytes < self.LATE_CANCEL_MAX_BYTES
+                and self._late_read < self.LATE_CANCEL_MAX_READ)
+            if waiting and not probe:
+                self.log.info("the answer did not reach 'Z' within the read "
+                              "bounds: the driver sends the cancel request")
+                inline = self._release_late_cancel()
+            if not probe:
+                self._sock_waiting = True
+        if probe:
+            n = self._probe_recv(raw, b)
+            if n is not None:
+                return n
+            with cv:
+                inline = self._release_late_cancel()
+                self._sock_waiting = True
+        try:
+            if inline is not None:
+                # The rule F recovery: this thread sends the cancel, then
+                # waits for the answer of the server.
+                self._cancel_for_drain(inline)
+            return raw._inner.readinto(b)
+        finally:
+            self._sock_waiting = False
+
+    def _probe_recv(self, raw, b):
+        """#1025: read the bytes that are here, with a short wait. Returns
+        the count (0 at EOF), or None when no byte came."""
+        import ssl
+        sock = raw._sockobj
+        start = _monotonic()
+        try:
+            old = sock.gettimeout()
+        except OSError:
+            return None
+        n = None
+        try:
+            sock.settimeout(self.LATE_CANCEL_PROBE_WAIT)
+            try:
+                n = sock.recv_into(b)
+            except (socket.timeout, BlockingIOError, InterruptedError,
+                    ssl.SSLWantReadError):
+                n = None
+        finally:
+            try:
+                sock.settimeout(old)
+            except OSError:
+                pass
+            took = _monotonic() - start
+            with self._cancel_cv():
+                self._late_bytes += n or 0
+                self._late_read += took
+        return n
+
+    def _answer_at_z(self):
+        """#1025: the answer reached 'Z'. A cancel that still waits for the
+        reader is void: the statement does not run any more."""
+        if getattr(self, "_cancel_lock", None) is None:
+            self._release_late_cancel()   # a test double with no lock
+            return
+        with self._cancel_cv():
+            self._running = None
+            self._running_cursor = None
+            self._release_late_cancel()
 
     def _require_cancel_key(self, what):
         if self._backend_key_data is None:
@@ -3892,6 +4133,9 @@ class Connection():
             if s is not None:
                 s.close()
         self.log.info("cancel request sent for backend pid %s", pid)
+        # #1025: a late cancel can abort an idle transaction; the end of
+        # the statement reads its answer.
+        self._late_cancel_sent = True
         return True
 
     def handle_ERROR_RESPONSE(self, data, ps):
@@ -4051,6 +4295,10 @@ class Connection():
         # #408: an open result can still change the transaction state (an
         # error after its rows fails the transaction). Read it first.
         self._end_stream(any_thread=True)
+        # #1025: a late cancel answer aborts the transaction on the server.
+        # Read it before the COMMIT, because NPS answers the COMMIT of an
+        # aborted transaction with the tag COMMIT and rolls back.
+        self._absorb_late_cancel()
         if not self.in_transaction:
             return
         if self._tx_failed:
@@ -4671,8 +4919,20 @@ class Connection():
                                                          stream_rows)
         except BaseException as exc:
             pending = None
+            self._drain_saw_error = False
+            clean = False
             if self._sent and not self._at_z:
                 pending = self._recover_stream(exc, query)
+                # #1025: the drain read the rest of the answer from the
+                # bytes that were already here, with no cancel and no
+                # server error: the statement completed on the server, and
+                # its transaction is intact.
+                clean = (self._sock is not None and self._at_z
+                         and not self._late_cancel_sent
+                         and self.error is None
+                         and not self._drain_saw_error
+                         and isinstance(exc, (KeyboardInterrupt,
+                                              _StreamAbandoned)))
             elif (self._sock is not None
                   and isinstance(exc, (ConnectionClosedError, OSError))):
                 # EOF or a socket error outside an answer (for example the
@@ -4687,6 +4947,12 @@ class Connection():
                 self._tx_failed = False
             elif self._client_refused:
                 # The server statement succeeded: follow its tags only.
+                self._track_tx()
+            elif clean:
+                self.log.warning("the interrupt came after the server had "
+                                 "sent the complete answer: the statement "
+                                 "completed, no cancel was sent, and the "
+                                 "transaction stays usable")
                 self._track_tx()
             elif self._sent:
                 # "BEGIN; bad" ends with the BEGIN applied: follow the tags,
@@ -4704,6 +4970,7 @@ class Connection():
                 "the server ignored the statement: the transaction is "
                 "aborted because an earlier statement in it failed; call "
                 "rollback()")
+        self._late_cancel_error()
         return response
 
     def _recover_stream(self, exc, query=None):
@@ -4737,7 +5004,7 @@ class Connection():
             try:
                 if timed_out:
                     self._reopen_reader()
-                self._cancel_for_drain(exc)
+                self._cancel_or_wait_for_drain(exc)
                 resend = None
                 if getattr(self, "_backend_key_data", None) is not None:
                     # F2 addendum 4: a cancel can be lost (sent before the
@@ -4753,6 +5020,9 @@ class Connection():
                     if resend is not None:
                         resend.cancel()
                         resend.join()
+                    # #1025: a drain that read 'Z' from the bytes that
+                    # were already here sent no cancel, and needs none.
+                    self._late_inline = None
                 why = "the drain to ReadyForQuery did not finish"
             except BaseException as drain_exc:
                 why = "the drain to ReadyForQuery failed (%r)" % (drain_exc,)
@@ -4773,7 +5043,26 @@ class Connection():
         self.log.warning("no ReadyForQuery at half the drain deadline (%s "
                          "s): the cancel is sent once more",
                          DRAIN_SECONDS / 2.0)
+        lock = getattr(self, "_cancel_lock", None)
+        with self._cancel_cv() if lock is not None else _NO_LOCK:
+            self._release_late_cancel()   # #1025: no second send by it
         self._cancel_for_drain(exc)
+
+    def _cancel_or_wait_for_drain(self, exc):
+        """#1025: the rule F recovery. Before, the cancel went out at once.
+        When the complete answer ('Z' included) is already here (Ctrl-C
+        while the driver decodes the last rows), that cancel reached an
+        idle session, and NPS aborted the open transaction. Now the drain
+        reads the bytes that are already here first, and the reader sends
+        the cancel only when it must wait for the server or a bound passes
+        (_watched_recv). A socket that is not watched cancels at once."""
+        if (not self._sock_watched or self._backend_key_data is None
+                or getattr(self, "_cancel_lock", None) is None):
+            self._cancel_for_drain(exc)
+            return
+        with self._cancel_cv():
+            self._late_inline = exc
+            self._late_bytes, self._late_read = 0, 0.0
 
     def _note_interrupt(self, ki, where):
         """#188: a second Ctrl-C during the recovery. A close now would
@@ -4791,8 +5080,9 @@ class Connection():
         socket continues the stream."""
         if not isinstance(self._usock, socket.socket):
             return  # a test double: its reader still works
-        f = _ExactFile(self._usock.makefile(mode="rwb"))
+        f = _socket_file(self._usock)
         self._sock = f
+        self._watch_socket_file()
         self._read, self._write, self._flush = f.read, f.write, f.flush
 
     def _cancel_for_drain(self, exc):
@@ -4961,6 +5251,8 @@ class Connection():
             body = self._read(i_unpack(self._read(4))[0])
             if code == COMMAND_COMPLETE:
                 self._record_tag(body)
+            elif code == ERROR_RESPONSE:
+                self._drain_saw_error = True    # #1025
             self._pos_known = True
             return None
         return False
@@ -5124,6 +5416,10 @@ class Connection():
         if self.status == CONN_EXECUTING:
             self._read(4)
             self._check_idle_stream()
+        elif self._late_cancel_sent:
+            # #1025: _late_cancel_error read the length word already; a
+            # late cancel answer can still come after its wait.
+            self._check_idle_stream()
 
         buf = bytearray(b'P\xFF\xFF\xFF\xFF')
 
@@ -5173,6 +5469,9 @@ class Connection():
                 self._running_cursor = cursor
                 self._timed_out = None
                 self._user_cancelled = None
+                # #1025: no cancel went out for this statement yet.
+                self._late_cancel_sent = False
+                self._late_wake = self._late_inline = None
             if timeout:
                 timer = threading.Timer(timeout, self._cancel_if_running,
                                         (seq,))
@@ -5217,6 +5516,9 @@ class Connection():
                 with cv:
                     self._running = None
                     self._running_cursor = None
+                    # #1025: a cancel that waits for the reader is void
+                    # now; its thread sees that nothing runs.
+                    self._release_late_cancel()
                     # #188: a cancel() or timer send that started before
                     # this point must finish before the next statement.
                     self._wait_cancels(cv)
@@ -5454,13 +5756,11 @@ class Connection():
                 self.log.debug("Response received from "
                                "backend: %s", str(data, self._client_encoding))
                 continue
-            if response == READY_FOR_QUERY:
+            if response == READY_FOR_QUERY or response == b"L":
                 self._at_z = True
                 self._pos_known = True
-                return True
-            if response == b"L":
-                self._at_z = True
-                self._pos_known = True
+                # #1025: from here a cancel would reach an idle session.
+                self._answer_at_z()
                 return True
             if response == b"0":
                 pass
@@ -5640,7 +5940,16 @@ class Connection():
                 fh = None
 
             if response == b"l":
-                self.xferTable()
+                # #1025: the reader does not read while the driver sends
+                # the load file, so a cancel must not wait for the reader.
+                with self._cancel_cv() if getattr(
+                        self, "_cancel_lock", None) is not None else _NO_LOCK:
+                    self._ext_loading = True
+                    self._release_late_cancel()
+                try:
+                    self.xferTable()
+                finally:
+                    self._ext_loading = False
 
             if response == b"x":  # handle Ext Tbl parser abort
                 self._read(4)
@@ -5768,26 +6077,115 @@ class Connection():
         Bytes that wait here (for example a second 'Z') would be read as
         the start of the next answer, and every later call would get the
         answer of the call before it. Look without a wait; data closes the
-        connection."""
-        import ssl
-        f, sock = self._sock, self._usock
-        if not isinstance(f, _ExactFile) or not isinstance(sock, socket.socket):
-            return  # a test double with no socket
-        old = sock.gettimeout()
-        try:
-            sock.settimeout(0)
-            try:
-                waiting = f.peek(1)
-            except (BlockingIOError, ssl.SSLWantReadError):
-                waiting = b""
-        finally:
-            try:
-                sock.settimeout(old)
-            except OSError:
-                pass
+        connection. #1025: the one exception is the late answer of a cancel
+        that went out during the last statement."""
+        waiting = self._peek_within(0)
+        late = 0
+        while waiting[:1] == ERROR_RESPONSE and self._late_cancel_sent \
+                and late < 2:
+            late += 1
+            text = self._read_late_cancel_frames()
+            self._read(4)   # the length word of the late 'Z'
+            self._late_cancel_marks_tx(text)
+            waiting = self._peek_within(0)
         if waiting:
             self._malformed_frame("%r after ReadyForQuery, before the next "
                                   "query" % bytes(waiting[:1]))
+
+    def _absorb_late_cancel(self):
+        """#1025: read a late cancel answer that is already here, between
+        statements (see _check_idle_stream)."""
+        if (not self._late_cancel_sent or not self._sock_watched
+                or self._stream is not None or self._sock is None):
+            return
+        if self.status == CONN_EXECUTING:
+            self._read(4)       # the length word of the last 'Z'
+            self.status = None
+        self._check_idle_stream()
+
+    def _peek_within(self, wait):
+        """The bytes that are here (at least one), or b"" when none came in
+        `wait` seconds. Reads nothing. b"" for a test double with no
+        socket."""
+        import select
+        import ssl
+        f, sock = self._sock, self._usock
+        if not isinstance(f, _ExactFile) or not isinstance(sock, socket.socket):
+            return b""  # a test double with no socket
+        end = _monotonic() + wait
+        while True:
+            old = sock.gettimeout()
+            try:
+                sock.settimeout(0)
+                try:
+                    waiting = f.peek(1)
+                except (BlockingIOError, ssl.SSLWantReadError):
+                    waiting = b""
+            finally:
+                try:
+                    sock.settimeout(old)
+                except OSError:
+                    pass
+            left = end - _monotonic()
+            if waiting or left <= 0:
+                return waiting or b""
+            select.select([sock], [], [], min(left, 0.05))
+
+    def _read_late_cancel_frames(self):
+        """#1025: read the late answer of a cancel: 'E' then 'Z' (measured
+        on NPS 11.2: the server sends both when the cancel reaches a session
+        that is idle in a transaction). The length word of the 'Z' stays
+        unread, as after every answer. Returns the server text."""
+        self._pos_known = False
+        if self._read(1) != ERROR_RESPONSE:
+            self._malformed_frame("late cancel answer without an error")
+        self._read(4)
+        body = self._read(i_unpack(self._read(4))[0])
+        if self._read(1) != READY_FOR_QUERY:
+            self._malformed_frame("late cancel error without ReadyForQuery")
+        self._read(4)
+        self._pos_known = True
+        return body.decode(self._client_encoding, "replace").rstrip("\x00 \n")
+
+    def _late_cancel_marks_tx(self, text):
+        """#1025: the late cancel aborted the transaction on the server.
+        Mark it failed, so that commit() raises and does not report a
+        commit that the server did not do."""
+        self.log.warning("a cancel request reached the server after the "
+                         "statement had ended; server: %s%s", text,
+                         "; the open transaction is aborted"
+                         if self.in_transaction else "")
+        if self.in_transaction:
+            self._tx_failed = True
+
+    def _late_cancel_error(self):
+        """#1025: a cancel went out for the statement that just ended, and
+        the statement ended without an error. When the cancel came too late,
+        NPS aborts the open transaction and sends 'E' and 'Z' after the 'Z'
+        of the answer. Read them (bounded wait), mark the transaction
+        failed, and raise: the work of the transaction is lost. Returns
+        when no late answer comes."""
+        if not (self._late_cancel_sent and self.in_transaction
+                and self._sock_watched and self.status == CONN_EXECUTING):
+            return
+        self._read(4)       # the length word of the 'Z' of the answer
+        self.status = None  # the next execute must not read it again
+        if self._peek_within(self.LATE_CANCEL_ERROR_WAIT)[:1] \
+                != ERROR_RESPONSE:
+            return
+        text = self._read_late_cancel_frames()
+        self.status = CONN_EXECUTING    # the length word of the late 'Z'
+        self._late_cancel_sent = False
+        self._late_cancel_marks_tx(text)
+        why = ("the statement ended, but its cancel request reached the "
+               "server after the end: the server aborted the open "
+               "transaction; call rollback(); server: %s" % text)
+        if self._timed_out is not None:
+            raise QueryTimeoutError("query timeout expired: " + why)
+        exc = ServerOperationalError(why)
+        exc.sqlstate = "57014"
+        exc.sqlstate_source = "cancel"
+        raise exc
 
     def _malformed_dbos(self, msg):
         """#72: a malformed DBOS descriptor or row leaves the stream in an

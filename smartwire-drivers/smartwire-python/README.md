@@ -438,11 +438,11 @@ check = smartwire.session_state(conn.session_id, user="alice", host="nps-host.ex
 | `commit()` | `-> None` | Commits the open transaction. With none open, it sends nothing. Raises `TransactionRolledBackError` for a failed transaction and `CommitOutcomeUnknownError` when the link breaks during the COMMIT. |
 | `rollback()` | `-> None` | Rolls back the open transaction. With none open, it sends nothing. |
 | `close()` | `-> None` | Closes the connection. An open transaction is rolled back by the server. Raises `ConnectionClosedError` when already closed. |
-| `cancel()` | `-> bool` | Sends a cancel request for the running statement. Safe to call from another thread. Returns `False` when no statement runs. |
+| `cancel()` | `-> bool` | Sends a cancel request for the running statement. Safe to call from another thread. Returns `False` when no statement runs. When the answer may be complete already (an open stream), the request goes out only when the driver must wait for the server, so that a cancel never aborts an idle transaction (#1025). |
 | `autocommit` | property, bool, default `True` | `False` starts a transaction with `BEGIN` before the first statement. Setting `True` with an open transaction commits it. |
 | `in_transaction` | bool, read it | `True` while a transaction is open. |
 | `session_id` | property, int or `None` | Server session id (`_V_SESSION.PID`). It stays readable after the connection is lost. |
-| `query_timeout` | number, seconds | Per-statement limit. It starts from the `query_timeout` session setting. 0 means no limit. A statement over the limit raises `QueryTimeoutError`. |
+| `query_timeout` | number, seconds | Per-statement limit. It starts from the `query_timeout` session setting. 0 means no limit. A statement over the limit raises `QueryTimeoutError`. The cancel goes out only while the server still works on the statement: never after the complete answer is here (#1025). |
 | `executemany_bulk_rows` | int | The value of the connect option. |
 | `with` | context manager | `__exit__` calls `close()` and ignores `ConnectionClosedError`. |
 
