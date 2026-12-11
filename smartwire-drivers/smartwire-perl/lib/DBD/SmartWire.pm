@@ -793,6 +793,6 @@ NULLABLE is 2 (not known). C<< $dbh->type_info >> gives the NPS types.
 
 =head1 AUTHOR
 
-Smart Associates Limited, E<lt>info@smart-associates.bizE<gt>
+Smart Associates Limited, E<lt>smartwire-support@smart.associatesE<gt>
 
 =cut

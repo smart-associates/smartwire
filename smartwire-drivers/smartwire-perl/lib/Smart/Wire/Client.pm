@@ -3586,6 +3586,6 @@ and NPS 11.2. See DBD::SmartWire for the DBI interface.
 
 =head1 AUTHOR
 
-Smart Associates Limited, E<lt>info@smart-associates.bizE<gt>
+Smart Associates Limited, E<lt>smartwire-support@smart.associatesE<gt>
 
 =cut
