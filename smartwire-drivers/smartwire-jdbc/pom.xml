@@ -261,6 +261,9 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.CancelDrain188Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- #1064: no cancel after the complete answer, and the late 'E' (9.10.1) -->
+                <java classname="biz.smartassociates.smartwire.jdbc.LateCancel1064Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <!-- #816: 1,000,000 streamed rows must fit in a 64 MB heap -->
                 <java classname="biz.smartassociates.smartwire.jdbc.Stream816Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true">

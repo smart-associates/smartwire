@@ -172,8 +172,18 @@ public final class WireConnection {
         }
         int oldTimeout=0;
         try { oldTimeout=sock.getSoTimeout(); } catch(IOException | RuntimeException e){ return false; }
-        try { if(haveBackendKey) sendCancel(); }
-        catch(IOException | RuntimeException e){ LOG.warning("cancel after the OutOfMemoryError failed: "+e); }
+        // #1064 (9.10.1): the rest of the answer can be here already ('Z'
+        // included). The cancel waits until a read must wait for the server;
+        // the reader then sends it itself (watchedRead).
+        boolean held=false;
+        if(haveBackendKey){
+            if(watched){ synchronized(holdLock){ hold=new Hold(-1,true,true); holdBytes=0; holdReadNanos=0; } held=true; }
+            else {
+                try { sendCancel(); }
+                catch(IOException | RuntimeException e){ LOG.warning("cancel after the OutOfMemoryError failed: "+e); }
+            }
+        }
+        boolean ok=false;
         long until=System.nanoTime()+deadlineMs*1_000_000L;
         try {
             skipBytes(skip, until);
@@ -199,13 +209,15 @@ public final class WireConnection {
                     continue;
                 }
                 skipBytes(len, until);
-                if(t=='Z') return true;
+                if(t=='Z'){ ok=true; return true; }
             }
         } catch(IOException | RuntimeException | OutOfMemoryError e){
             // Any failure of the drain (also a second OutOfMemoryError): the caller closes.
             LOG.warning("the drain after the OutOfMemoryError failed: "+e);
             return false;
         } finally {
+            // #1064: the 'Z' voids the held cancel; a failed drain sends it before the caller closes.
+            if(held){ if(ok) voidHold(true); else sendHeldBeforeClose(); }
             try { if(sock!=null && !sock.isClosed()) sock.setSoTimeout(oldTimeout); } catch(IOException ignore){ }
         }
     }
@@ -452,8 +464,8 @@ public final class WireConnection {
                 + "pass against one: use sslVerify=ca with the certificate "
                 + "pinned, which still defeats an active man-in-the-middle.", e);
         }
+        in = watchedStream(ssl.getInputStream(), sock.getInputStream());   // #1064
         sock = ssl;
-        in = new BufferedInputStream(ssl.getInputStream());
         out = new BufferedOutputStream(ssl.getOutputStream());
     }
 
@@ -510,8 +522,8 @@ public final class WireConnection {
             offerOnlyForwardSecret(ssl);   // #134
             try { ssl.startHandshake(); }
             catch (javax.net.ssl.SSLHandshakeException e) { belowTls12Floor(e); noCommonForwardSecretSuite(e); staticRsaDisabled(e); throw e; }
+            in=watchedStream(ssl.getInputStream(), sock.getInputStream());   // #1064
             sock=ssl;
-            in=new BufferedInputStream(ssl.getInputStream());
             out=new BufferedOutputStream(ssl.getOutputStream());
         } catch(java.security.GeneralSecurityException e){
             throw new IOException("TLS upgrade failed: "+e.getMessage(),e);
@@ -907,7 +919,7 @@ public final class WireConnection {
         sock.setTcpNoDelay(true);
         applyKeepAlive(sock);   // #257: before the first byte, so the whole session has it
         peerAddr=sock.getInetAddress(); peerPort=sock.getPort();   // #188: the cancel dials this peer
-        in=new BufferedInputStream(sock.getInputStream()); out=new BufferedOutputStream(sock.getOutputStream());
+        in=watchedStream(sock.getInputStream(), null); out=new BufferedOutputStream(sock.getOutputStream());   // #1064
 
         // 1. version negotiation
         int version=6;
@@ -1220,9 +1232,344 @@ public final class WireConnection {
                 if(left<=0) throw new java.net.SocketTimeoutException("cancel: the server did not close the cancel socket within "
                     +total+" ms, so it is not certain that the cancel was applied");
                 c.setSoTimeout((int)Math.min(Integer.MAX_VALUE,left));
-                try { if(ci.read(skip)<0) return; }
+                try { if(ci.read(skip)<0){ noteCancelSent(); return; } }
                 catch(java.net.SocketTimeoutException e){ /* the loop reports the deadline */ }
             }
+        }
+    }
+
+    // ---- #1064: no cancel after the complete answer (session-settings 9.10.1) ----
+    // A CancelRequest that reaches NPS after the 'Z' of a statement, while
+    // the session is idle in a transaction, aborts that transaction. NPS 11.2
+    // then sends an extra 'E' ("Query was cancelled.") and 'Z' (#1025). If the
+    // driver read them as the answer of the next statement, every later
+    // statement read the answer of the statement before it: wrong data that
+    // looks like success. So a cancel goes out at once only while the reader
+    // waits on the server; else it is held while the reader takes the bytes
+    // that are already here, and the 'Z' voids it.
+
+    /** 9.10.1: a probe read that finds no byte within this time sends the held cancel. Tests change it. */
+    public static volatile long lateCancelProbeMs = 5;
+    /** 9.10.1: bytes read after the cancel moment with no 'Z' that send the held cancel. */
+    public static volatile long lateCancelMaxBytes = 8L << 20;
+    /** 9.10.1: time spent in reads after the cancel moment with no 'Z' that sends the held cancel. */
+    public static volatile long lateCancelMaxReadMs = 1000;
+    /** 9.10.1: the wall-clock bound of a held cancel; it applies also when nobody reads. Tests shorten it. */
+    public static volatile long lateCancelCapMs = 30_000;
+    /** 9.10.1: the longest wait for the late 'E' after a statement whose cancel went out (in a transaction). */
+    public static volatile long lateCancelErrorWaitMs = 500;
+
+    /** Tests: runs on the query thread after the query went out, before the driver reads its answer. */
+    public static volatile java.util.function.Consumer<String> afterSendForTests;
+
+    private final Object holdLock = new Object();
+    /** The held cancel of the running query, or null. Guarded by holdLock. */
+    private Hold hold;
+    /** The reader waits in a socket read with no byte here. Guarded by holdLock. */
+    private boolean sockWaiting;
+    /** An external-table load sends its file (the reader does not read). Guarded by holdLock. */
+    private boolean extSending;
+    /** The reader is inside a socket read call, and the number of that call. Guarded by holdLock. */
+    private boolean inRead;
+    private long readSeq;
+    /** Bytes and read time since the cancel moment of the held cancel. Guarded by holdLock. */
+    private long holdBytes, holdReadNanos;
+    /** The query number that a cancel went out for (-1: none). Guarded by holdLock. */
+    private long sentGen = -1;
+    /** A cancel went out, and its late answer ('E' and 'Z') can still come. Guarded by holdLock. */
+    private boolean lateArmed;
+    /** The socket reads go through WatchedIn (false for a test stream: a cancel then goes out at once). */
+    private volatile boolean watched;
+    /** TLS: the plain socket stream under the TLS layer (bytes there are not yet decrypted). */
+    private volatile InputStream plainIn;
+
+    /**
+     * #1064: a cancel that waits for the reader. await() returns true when
+     * the cancel must go out (a probe miss, a read bound, or the wall-clock
+     * cap), false when the 'Z' voided it. Only one thread sends it (claim).
+     */
+    public final class Hold {
+        static final int WAIT=0, SEND=1, VOID=2;
+        private int state;
+        private boolean claimed;
+        /** The query number that the cancel is for. */
+        public final long gen;
+        /** true: a pause of a streamed set does not void it (Statement.cancel between two batches). */
+        final boolean untilZ;
+        /** The reader sends this cancel itself at the release (the drain of an OutOfMemoryError). */
+        final boolean inline;
+        private final long start=System.nanoTime();
+        /** The read call that was in progress at the last look (-1: none). */
+        private long seenRead=-1;
+        /** True when the reader is still inside the read call of the last look. */
+        private boolean readerStuck(){
+            synchronized(holdLock){
+                if(hold!=this) return false;
+                boolean stuck=inRead && readSeq==seenRead;
+                seenRead=inRead ? readSeq : -1;
+                return stuck;
+            }
+        }
+        Hold(long gen, boolean untilZ, boolean inline){ this.gen=gen; this.untilZ=untilZ; this.inline=inline; }
+
+        /** Wait for the release or the void; at the cap the cancel goes out. */
+        public boolean await() throws InterruptedException {
+            synchronized(this){
+                while(state==WAIT){
+                    long left=lateCancelCapMs-(System.nanoTime()-start)/1_000_000L;
+                    if(left<=0){
+                        // 9.10.1: the cap also applies when nobody reads (a paused set).
+                        LOG.info("a held cancel request reached the bound of "+lateCancelCapMs+" ms; the driver sends it");
+                        state=SEND;
+                        break;
+                    }
+                    // A reader that is blocked inside one socket read (a TLS
+                    // record that is only partly here) takes no probe: the
+                    // wait looks at it each probe time, and a read that did
+                    // not return since the last look is a wait on the server.
+                    wait(Math.max(1,Math.min(left,lateCancelProbeMs)));
+                    if(state==WAIT && readerStuck()){
+                        LOG.fine("the reader waits on the server inside one read; the driver sends the held cancel");
+                        state=SEND;
+                    }
+                }
+            }
+            if(state==SEND) unhold(this);
+            return state==SEND;
+        }
+        /** True for the one thread that may send this cancel. */
+        public synchronized boolean claim(){ if(state!=SEND || claimed) return false; claimed=true; return true; }
+        /** True when the 'Z' (or the end of the read) voided the cancel. */
+        public synchronized boolean voided(){ return state==VOID; }
+        synchronized boolean settle(int s){ if(state!=WAIT) return false; state=s; notifyAll(); return true; }
+    }
+
+    /** A hold that the 'Z' voided before it started: the answer is complete, send nothing. */
+    private Hold voidedHold(){ Hold h=new Hold(-1,false,false); h.settle(Hold.VOID); return h; }
+
+    private void unhold(Hold h){ synchronized(holdLock){ if(hold==h) hold=null; } }
+
+    /**
+     * #1064 (9.10.1): may a cancel for the running query go out now? null:
+     * yes, send at once (the reader waits on the server, an external-table
+     * load sends its file, a cancel for this query already went out, or the
+     * reads are not watched). Else a Hold: call await(), and send only when
+     * it returns true and claim() gives true. A hold that is voided at once
+     * means that the answer is complete (the 'Z' was read): send nothing.
+     * untilZ: a pause of a streamed set does not void the hold.
+     */
+    public Hold holdCancel(boolean untilZ){
+        long gen=busyGeneration();
+        synchronized(holdLock){
+            if(gen<0) return voidedHold();
+            if(!watched || sockWaiting || extSending || sentGen==gen) return null;
+            if(hold!=null && hold.gen==gen) return hold;   // 9.10.1 rule 5: one cancel send per statement
+            hold=new Hold(gen,untilZ,false);
+            holdBytes=0; holdReadNanos=0;
+            return hold;
+        }
+    }
+
+    /** Release the held cancel (caller holds holdLock); returns it when the reader must send it itself. */
+    private Hold releaseLocked(){
+        Hold h=hold;
+        if(h==null) return null;
+        hold=null;
+        h.settle(Hold.SEND);
+        return h.inline && h.claim() ? h : null;
+    }
+
+    /** Void the held cancel at the 'Z' (all), or at the end of a read call (only the holds of that read). */
+    private void voidHold(boolean atZ){
+        synchronized(holdLock){
+            Hold h=hold;
+            if(h==null || (!atZ && h.untilZ)) return;
+            hold=null;
+            h.settle(Hold.VOID);
+        }
+    }
+
+    /**
+     * #1064 (9.10.1, 9.10 step 4): a drain that ends before its 'Z' closes
+     * the socket. A held cancel goes out first, in this thread, so the
+     * server stops the query before the close (a close under a running
+     * query restarts NPS 7.2).
+     */
+    private void sendHeldBeforeClose(){
+        Hold h;
+        synchronized(holdLock){
+            h=hold;
+            if(h==null) return;
+            hold=null;
+            h.settle(Hold.SEND);
+            if(!h.claim()) return;
+        }
+        try { sendCancel(); }
+        catch(IOException | RuntimeException e){ LOG.warning("the held cancel request before the close failed: "+e.getMessage()); }
+    }
+
+    /** A cancel request went out (the server closed its socket). */
+    private void noteCancelSent(){
+        long gen=busyGeneration();
+        synchronized(holdLock){ if(gen>=0) sentGen=gen; lateArmed=true; }
+    }
+
+    /** #1064: the bytes that are here and wait for a read (TLS: also the bytes that are not yet decrypted). */
+    private int bytesHere(InputStream raw) throws IOException {
+        InputStream p=plainIn;
+        return raw.available()+(p!=null ? p.available() : 0);
+    }
+
+    /**
+     * #1064: every socket read of the session goes through here (under the
+     * BufferedInputStream). While a cancel is held, a read takes the bytes
+     * that are here (probe); a probe miss or a read bound sends the cancel.
+     * Else it marks the wait on the server, so a cancel goes out at once.
+     * A probe looks with available() only: it never loses or reorders a
+     * byte, and it does not touch the read deadline of the socket.
+     */
+    private int watchedRead(InputStream raw, byte[] b, int off, int len) throws IOException {
+        Hold inline=null;
+        boolean probe;
+        synchronized(holdLock){
+            Hold h=hold;
+            probe=h!=null && holdBytes<lateCancelMaxBytes && holdReadNanos<lateCancelMaxReadMs*1_000_000L;
+            if(h!=null && !probe){
+                LOG.info("the answer did not reach its 'Z' within the read bounds after the cancel moment; the driver sends the held cancel");
+                inline=releaseLocked();
+            }
+        }
+        if(probe){
+            long t0=System.nanoTime();
+            int n=-2;
+            try {
+                long until=t0+lateCancelProbeMs*1_000_000L;
+                while(true){
+                    if(bytesHere(raw)>0){
+                        synchronized(holdLock){ inRead=true; readSeq++; }
+                        try { n=raw.read(b,off,len); }
+                        finally { synchronized(holdLock){ inRead=false; } }
+                        break;
+                    }
+                    if(System.nanoTime()-until>=0) break;
+                    java.util.concurrent.locks.LockSupport.parkNanos(250_000L);
+                }
+            } finally {
+                synchronized(holdLock){ holdReadNanos+=System.nanoTime()-t0; if(n>0) holdBytes+=n; }
+            }
+            if(n!=-2) return n;
+            synchronized(holdLock){
+                inline=releaseLocked();   // 9.10.1: no byte within the probe time: the query still runs
+            }
+        }
+        // The reader waits on the server only when no byte is here: with
+        // bytes here, the read returns at once, and the 'Z' can be in them.
+        boolean none=bytesHere(raw)<=0;
+        synchronized(holdLock){ sockWaiting=none; inRead=true; readSeq++; }
+        try {
+            if(inline!=null){
+                try { sendCancel(); }
+                catch(IOException | RuntimeException e){ LOG.warning("the held cancel request failed: "+e.getMessage()); }
+            }
+            return raw.read(b,off,len);
+        } finally {
+            synchronized(holdLock){ sockWaiting=false; inRead=false; }
+        }
+    }
+
+    /** #1064: the session socket stream; every read goes through watchedRead. */
+    private final class WatchedIn extends InputStream {
+        private final InputStream raw;
+        WatchedIn(InputStream raw){ this.raw=raw; }
+        @Override public int read() throws IOException {
+            byte[] one=new byte[1];
+            int n;
+            do { n=read(one,0,1); } while(n==0);
+            return n<0 ? -1 : one[0]&0xFF;
+        }
+        @Override public int read(byte[] b, int off, int len) throws IOException {
+            if(len==0) return 0;
+            return watchedRead(raw,b,off,len);
+        }
+        @Override public int available() throws IOException { return raw.available(); }
+        @Override public void close() throws IOException { raw.close(); }
+    }
+
+    /** #1064: the buffered session stream over the watched socket stream. plain: TLS only, the stream under it. */
+    private InputStream watchedStream(InputStream raw, InputStream plain){
+        plainIn=plain;
+        watched=true;
+        return new BufferedInputStream(new WatchedIn(raw));
+    }
+
+    /** #1064: an external-table load sends its file: the reader does not read, so a cancel goes out at once. */
+    private void setExtSending(boolean v){
+        Hold inline=null;
+        synchronized(holdLock){
+            extSending=v;
+            if(v) inline=releaseLocked();
+        }
+        if(inline!=null){
+            try { sendCancel(); }
+            catch(IOException | RuntimeException e){ LOG.warning("the held cancel request failed: "+e.getMessage()); }
+        }
+    }
+
+    /** #1064: a cancel went out, and its late answer can still come. */
+    public boolean lateCancelPossible(){ synchronized(holdLock){ return lateArmed; } }
+
+    /** #1064: the next byte without a read, or -1 when none is here or the stream cannot look ahead. */
+    private int peekHere() throws IOException {
+        if(!in.markSupported() || in.available()<=0) return -1;
+        in.mark(1);
+        int b=in.read();
+        in.reset();
+        return b;
+    }
+
+    /**
+     * #1064: the late answer of a cancel that crossed the 'Z': 'E' and 'Z'
+     * after the answer. Wait at most waitMs for it, read it, and return the
+     * server text; null when none came. Bytes that are not a late 'E' mean
+     * that the protocol position is unknown: the socket closes (#740).
+     */
+    public synchronized String takeLateCancel(long waitMs) throws IOException {
+        synchronized(holdLock){ if(!lateArmed) return null; }
+        if(open!=null || !isOpen()) return null;   // a paused set reads the rest first
+        long until=System.nanoTime()+waitMs*1_000_000L;
+        while(in.available()<=0 && (plainIn==null || plainIn.available()<=0)){
+            if(System.nanoTime()-until>=0) return null;
+            java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+        }
+        String text=null;
+        for(int i=0;i<2;i++){   // a cancel and its resend can both cross the 'Z'
+            int t=readByte();
+            if(t!='E') throw malformed("0x"+Integer.toHexString(t)+" after the 'Z', where only the late answer of a cancel can come; the protocol position is unknown");
+            readN(4);
+            String m=new String(readN(readLen(0, MAX_MESSAGE_BYTES, "late error length")),StandardCharsets.UTF_8).trim();
+            int z=m.indexOf('\0'); if(z>=0) m=m.substring(0,z).trim();
+            if(text==null) text=m;
+            if(readByte()!='Z') throw malformed("the late error of a cancel came without its 'Z'");
+            readN(4); readN(readI32());
+            if(peekHere()!='E') break;
+        }
+        if(in.available()>0) throw malformed(in.available()+" unread bytes after the late answer of a cancel; the protocol position is unknown");
+        synchronized(holdLock){ lateArmed=false; }
+        LOG.warning("a cancel request reached the server after the statement had ended; server: "+text);
+        return text;
+    }
+
+    /**
+     * #1064: the late answer of an earlier cancel was waiting before this
+     * query. The driver read it and did not send the query. The message
+     * starts with "query error:" (the server answered).
+     */
+    public static final class LateCancelAbort extends IOException {
+        public final String serverText;
+        public LateCancelAbort(String serverText){
+            super("query error: "+serverText+" (the cancel request of an earlier statement reached the server after"
+                +" that statement had ended, and the server aborted the open transaction; the driver did not send this statement)");
+            this.serverText=serverText;
         }
     }
 
@@ -1244,11 +1591,21 @@ public final class WireConnection {
     /** #188: the number of the query that waits for its 'Z' now, or -1 when none does. */
     public long busyGeneration(){ synchronized(abortLock){ return reading ? queryGen : -1; } }
 
-    private void setReading(boolean v){ synchronized(abortLock){ if(v) queryGen++; reading=v; } }
+    private void setReading(boolean v){
+        synchronized(abortLock){ if(v) queryGen++; reading=v; }
+        // #1064 (9.10.1): the 'Z' (or the end of the answer) voids a held
+        // cancel: a cancel now would reach an idle session.
+        if(!v) voidHold(true);
+    }
 
     /** #188: true while a query waits for its 'Z'. */
     public boolean isBusy(){ synchronized(abortLock){ return reading; } }
-    public void close() throws IOException { if(sock!=null) sock.close(); }
+    public void close() throws IOException {
+        // #1064 (9.10 step 4): a close while a query still waits for its 'Z'
+        // sends a held cancel first, so the server stops the query.
+        if(isBusy()) sendHeldBeforeClose();
+        if(sock!=null) sock.close();
+    }
 
     // ---- Query + result decoding (increment 1b) --------------------------
     // Minimal result: column names, type OIDs, rows as decoded Strings. NPS
@@ -1819,6 +2176,19 @@ public final class WireConnection {
         // and close() takes no lock, so neither waits for a running query.
         if(!isOpen()) throw new IOException("connection is closed");   // rule F: a broken link closed it
         bufferOpen();   // #816: never send while a streamed answer is still on the socket
+        // #1064 (9.10.1): the late answer of a cancel that crossed the 'Z' of
+        // an earlier answer. Read it here, never as the answer of this query,
+        // and do not send this query: the server aborted the transaction.
+        if(lateCancelPossible()){
+            String late=takeLateCancel(0);
+            synchronized(holdLock){ lateArmed=false; }   // this query starts a new window
+            if(late!=null){
+                // This query has no tags and no results of its own.
+                lastTxTag=null; tagsAfterTxTag=0; sawAbortState=false;
+                lastUpdateCount=-1; lastSteps.clear(); lastDroppedSteps=0; lastNotices.clear();
+                throw new LateCancelAbort(late);
+            }
+        }
         if(remoteSourceRewrite && ANNOUNCED_CLIENT_TYPE==Wire.CLIENT_TYPE_ODBC) sql=RemoteSource.rewrite(sql);   // #107
         byte[] qb=sql.getBytes(StandardCharsets.UTF_8);
         byte[] msg=new byte[6+qb.length];
@@ -1827,6 +2197,8 @@ public final class WireConnection {
         setReading(true);   // #188: from the send until the 'Z'
         try { out.write(msg); out.flush(); }
         catch (IOException e) { setReading(false); closeQuietly(); throw e; }   // rule F: a part-sent query desyncs the session
+        java.util.function.Consumer<String> sentHook=afterSendForTests;
+        if(sentHook!=null) sentHook.accept(sql);
         lastUpdateCount=-1;
         lastSteps.clear();
         lastDroppedSteps=0;
@@ -1879,7 +2251,11 @@ public final class WireConnection {
                 // later query read the answer of the query before it, as a
                 // success. A comment-only query gets a lone 'Z' (#149), so the
                 // next answer cannot show a stray 'Z'; only this check can.
-                if(in.available()>0) throw malformed(in.available()+" unread bytes after the 'Z' (for example a duplicate 'Z'); the protocol position is unknown");
+                // #1064: the one exception is the late answer ('E', 'Z') of a
+                // cancel that went out for this answer and crossed its 'Z'.
+                // The caller reads it (takeLateCancel), before any other query.
+                if(in.available()>0 && !(lateCancelPossible() && peekHere()=='E'))
+                    throw malformed(in.available()+" unread bytes after the 'Z' (for example a duplicate 'Z'); the protocol position is unknown");
                 setReading(false);    // #188: in step; the drain deadline no longer applies
                 synced=true;
                 // #320 (choice): a load that the driver refused locally and that
@@ -2056,7 +2432,8 @@ public final class WireConnection {
             }
             case 'l': {                // load: server asks us to stream a client-side file up
                 if(extRefused==null) extStepMark=p.steps.size();   // #871
-                extLoadFile();
+                setExtSending(true);   // #1064: the reader does not read while the file goes up
+                try { extLoadFile(); } finally { setExtSending(false); }
                 break;
             }
             case 'x': {                // external-table parser abort
@@ -2079,7 +2456,7 @@ public final class WireConnection {
         }
         } catch (IOException e) {
             e=unlCleanup(e);   // #862: the statement failed; remove the unload file that it created
-            if(!synced) closeQuietly();
+            if(!synced){ sendHeldBeforeClose(); closeQuietly(); }   // #1064: 9.10 step 4
             if(p.streamed!=null) p.streamed.more=false;   // #816: no more rows come
             // #292: the link broke after a failed load (or the load watchdog
             // closed it). Report the local reason with the I/O error, and
@@ -2103,6 +2480,7 @@ public final class WireConnection {
         } finally {
             // #816: a paused answer is still on the socket; the session stays busy (#188).
             if(!p.paused) setReading(false);
+            else voidHold(false);   // #1064: a timer or cancel of this read call ends with it
             // #292: stop the watchdog of a failed load. This waits for a
             // cancel send in progress to end (EOF of its socket), so a late
             // cancel cannot reach the next statement (#188 F2 addendum 3).
