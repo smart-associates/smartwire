@@ -215,6 +215,8 @@ my $c = Smart::Wire::Client->connect(host => 'nps-host', database => 'DEVELOPMEN
 - Every value gives Perl character strings.
 - Under `utf8`, bytes that are not valid UTF-8 fail the statement. The error names the column, the byte and its offset, and has SQLSTATE `22021` (`$dbh->state`, or `$@->sqlstate` from the client). The value never becomes NULL, an empty string or a replacement character. The driver reads the rest of the answer first and sends no cancel, so the connection stays usable. A streamed result gives the rows before the bad row, then the error.
 - A query with no FROM (for example `SELECT 'abc'`) returns text in the session encoding, UTF-8. The option does not apply there.
+- (#1001) NCHAR, NVARCHAR, JSON, JSONB, JSONPATH and every value of a text row (a query with no FROM) must be valid UTF-8 in every mode. Invalid bytes fail the statement with SQLSTATE `22021`, and the error names the column, the byte and its offset. The driver reads the rest of the answer first and sends no cancel.
+- A decode error (`22021`) does not mark a transaction failed: the next statement and `COMMIT` work. When the server also sends an error in the same answer, the server error wins and the transaction is failed. Rows that the caller never fetches (an early `finish`) never raise a decode error.
 
 ## A failed unload (#862)
 

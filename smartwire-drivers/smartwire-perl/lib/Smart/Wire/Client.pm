@@ -1313,6 +1313,10 @@ sub _step {
     elsif ($r eq 'D') {   # PG-style row: null bitmap (MSB first) + len-prefixed values
         my $body = $self->_body;
         Carp::croak("'D' before 'T'") unless $rq->{res};
+        # #1001: after a decode error, and in an early end of a stream, read
+        # and drop the rest of the rows, as the 'Y' path does (#951). A row
+        # that the caller never fetches must never raise a decode error.
+        return '' if defined $self->{char_err} || $self->{discard_rows};
         my $n  = @{ $rq->{res}{columns} };
         my $bm = substr($body, 0, int(($n + 7) / 8));
         my $pos = length $bm;
@@ -1339,8 +1343,17 @@ sub _step {
                 push @row, pack('H*', $1);
                 next;
             }
-            utf8::decode($v);    # UTF-8 session: every 'D' value is UTF-8
-            push @row, $v;
+            # UTF-8 session: every 'D' value is UTF-8. #1001: utf8::decode
+            # left invalid bytes in the value with no error. The strict check
+            # records the error; it goes to the caller at 'Z' (SQLSTATE 22021).
+            my $u = eval { _utf8_strict($v, $i, 'a text-format') };
+            if (!defined $u) {
+                my $e = $@;
+                die $e unless ref $e eq 'HASH';
+                $self->{char_err} = $self->_decode_err_text($e);
+                return '';
+            }
+            push @row, $u;
         }
         push @{ $rq->{res}{rows} }, \@row;
         return 'row';
@@ -1368,12 +1381,7 @@ sub _step {
         if (!$row) {
             my $e = $@;
             die $e unless ref $e eq 'HASH' && defined $e->{col};    # a malformed row
-            my $name = $rq->{res}{columns}[ $e->{col} ]{name} // '';
-            $self->{char_err} = sprintf(
-                'column %d (%s): the bytes of a CHAR or VARCHAR value are not valid UTF-8 '
-                . '(invalid byte 0x%02x at byte offset %d); set char_varchar_encoding to the '
-                . "encoding of the database (SQLSTATE 22021)",
-                $e->{col} + 1, $name, $e->{byte}, $e->{at});
+            $self->{char_err} = $self->_decode_err_text($e);
             return '';
         }
         push @{ $rq->{res}{rows} }, $row;
@@ -1469,6 +1477,20 @@ sub _step {
         Carp::croak('unexpected message type ' . sprintf('0x%02x', ord $r));
     }
     return '';
+}
+
+# #951, #1001: the text of a decode error ({ col, byte, at, kind }) of the
+# current result. It names the column (number and name), the byte and its
+# offset, and carries SQLSTATE 22021. Only a CHAR or VARCHAR error (no kind)
+# names the char_varchar_encoding option: the other types are always UTF-8.
+sub _decode_err_text {
+    my ($self, $e) = @_;
+    my $name = $self->{rq}{res}{columns}[ $e->{col} ]{name} // '';
+    my $kind = $e->{kind} // 'a CHAR or VARCHAR';
+    return sprintf('column %d (%s): the bytes of %s value are not valid UTF-8 '
+        . '(invalid byte 0x%02x at byte offset %d)%s (SQLSTATE 22021)',
+        $e->{col} + 1, $name, $kind, $e->{byte}, $e->{at},
+        defined $e->{kind} ? '' : '; set char_varchar_encoding to the encoding of the database');
 }
 
 # After a server error: consume the stream up to ReadyForQuery so the
@@ -2611,8 +2633,10 @@ sub _dbos_decode {
         elsif ($t == SW_NCHAR || $t == SW_NVARCHAR
             || $t == SW_JSON || $t == SW_JSONB || $t == SW_JSONPATH) {
             my $len = unpack('v', substr($rec, $pos, 2)) - 2;
-            $v = substr($rec, $pos + 2, $len);
-            utf8::decode($v);
+            # #1001: NPS stores these types as UTF-8. utf8::decode left
+            # invalid bytes in the value with no error, so they reached the
+            # caller as data. The strict check dies with the column instead.
+            $v = _utf8_strict(substr($rec, $pos + 2, $len), $i, 'an NCHAR, NVARCHAR or JSON');
             # #485: the dbos size of NCHAR(n) is n, the character count (not
             # bytes), so pad to $flen characters, as the server text does.
             $v .= ' ' x ($flen - length($v)) if $t == SW_NCHAR && length($v) < $flen;
@@ -2676,8 +2700,8 @@ sub _dbos_decode {
         else {             # SW_UNKNOWN and anything unhandled: varying text
             my $len = unpack('v', substr($rec, $pos, 2)) - 2;
             $len = 0 if $len < 0;
-            $v = substr($rec, $pos + 2, $len);
-            utf8::decode($v);
+            # #1001: the same strict check as NVARCHAR: never invalid bytes as data.
+            $v = _utf8_strict(substr($rec, $pos + 2, $len), $i, 'a text');
         }
         push @row, $v;
     }
@@ -2715,6 +2739,20 @@ sub _char_decode {
     utf8::decode($b);
     utf8::upgrade($b);    # an ASCII-only value gets the utf8 flag too
     return $b;
+}
+
+# #1001: the bytes of an NCHAR, NVARCHAR, JSON or text value (column index
+# $i) as a Perl character string. The session is UTF-8 (nz_encoding utf8), so
+# these bytes must be well-formed UTF-8 in every char_varchar_encoding mode.
+# Invalid bytes die with { col, byte, at, kind }; the caller names the column
+# and raises SQLSTATE 22021 after the end of the answer.
+sub _utf8_strict {
+    my ($b, $i, $kind) = @_;
+    my $v = eval { _char_decode('utf8', $b, $i) };
+    return $v if defined $v;
+    my $e = $@;
+    $e->{kind} = $kind if ref $e eq 'HASH';
+    die $e;
 }
 
 # LATIN9 (ISO 8859-15) → Perl string. LATIN9 == LATIN1 except 8 positions.
