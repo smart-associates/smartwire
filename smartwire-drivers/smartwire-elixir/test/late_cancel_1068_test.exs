@@ -205,13 +205,15 @@ defmodule LateCancel1068Test do
     flood =
       {:exchange, head,
        fn s ->
-         # At most 64 MiB, then a normal end. A cancel stops the flood.
+         # At most 512 MiB, then a normal end. A cancel stops the flood. The
+         # limit is far above the 8 MiB bound: a fast computer sends 64 MiB
+         # in less time than the test waits before its cancel/1.
          stopped =
-           Enum.reduce_while(1..1024, false, fn _, _ ->
+           Enum.reduce_while(1..8192, false, fn _, _ ->
              if cancels(st) > 0, do: {:halt, true}, else: (:gen_tcp.send(s, row); {:cont, false})
            end)
 
-         :gen_tcp.send(s, if(stopped, do: @late, else: ctag("SELECT 1024") <> z()))
+         :gen_tcp.send(s, if(stopped, do: @late, else: ctag("SELECT 8192") <> z()))
        end}
 
     script_for(st, %{"SELECT flood" => flood})

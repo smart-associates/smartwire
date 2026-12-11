@@ -209,8 +209,16 @@ defmodule Catalog1039Test do
       end
     end)
     check("another error in a database raises", raised(fn -> Catalog.all_databases(c, "tables") end) =~ "failed in database \"DB1\": ")
-    script(st, fn _ -> {:send, err("out of memory")} end)
-    check("another error of the cross-database view raises", raised(fn -> Catalog.all_databases(c, "tables") end) =~ "out of memory")
+    # Only the cross-database view fails here: a fallback would give rows.
+    script(st, fn sql ->
+      cond do
+        sql =~ "_v_table_xdb" -> {:send, err("out of memory")}
+        sql =~ "_v_database" -> {:send, text(Catalog.query_row("databases", [11, 2])["columns"], [["DB1", "o", "1", "s", "e"]])}
+        true -> {:send, text(tcols, [trow_vals.("T1")])}
+      end
+    end)
+    m = raised(fn -> Catalog.all_databases(c, "tables") end)
+    check("another error of the cross-database view raises, with no fallback", is_binary(m) and m =~ "out of memory", inspect(m))
 
     # ddl/3 end to end: the driver reads each source of the object.
     vrow = Catalog.query_row("view", [11, 2])
