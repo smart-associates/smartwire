@@ -237,6 +237,40 @@ typedef struct {
      * opts_size covers it. The older entry points use LATIN9.
      */
     const char *char_varchar_encoding;
+
+    /*
+     * (#981, after 0.2.11) Session settings of this connection: a list of
+     * name, value pairs that ends with a NULL name, for example
+     *
+     *     const char *const sess[] = { "time_zone", "Europe/Warsaw",
+     *                                  "priority", "low", NULL };
+     *     opts.session = sess;
+     *
+     * The names and the rules are the catalog session-settings.json (the
+     * library carries a copy); docs/session-settings.md is the contract.
+     * Four sources give settings, lowest first: the machine file
+     * /etc/smartwire/session.conf, the user file ~/.smartwire/session.conf,
+     * the environment variables SMARTWIRE_SESSION_<NAME>, and this field.
+     * A higher source replaces the value of a lower one, setting by
+     * setting. The files and the environment apply to EVERY connect entry
+     * point; only smartwire_connect_opts2() reads this field, and only when
+     * opts_size covers it. SMARTWIRE_SESSION_MACHINE_FILE and
+     * SMARTWIRE_SESSION_USER_FILE replace the file paths (an empty value
+     * switches the file off). SMARTWIRE_SESSION_CATALOG names a site
+     * catalog that replaces or adds rows.
+     *
+     * The library checks every name, value and file before any network
+     * I/O. An unknown name, an inactive row, a bad value, a name given
+     * twice in one source, or a file that is not safe (a symbolic link,
+     * group-writable or world-writable, or the wrong owner) fails the
+     * connect, and no socket opens. After the login the library runs one
+     * SET statement for each setting, in the rule_order of the catalog. A
+     * failed SET closes the connection and fails the connect with the
+     * setting name, the server text and the source. No setting given means
+     * no extra statement. query_timeout (seconds) is the default of
+     * smartwire_set_query_timeout(), which replaces it.
+     */
+    const char *const *session;
 } smartwire_opts;
 
 /*
@@ -311,7 +345,8 @@ smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *opts,
  * smartwire_connect_opts() and smartwire_connect_opts_flags() read only the
  * 0.2.8 fields and always use the keepalive defaults. Pass sizeof(smartwire_opts)
  * here to set keepalive. (#948) The library reads char_varchar_encoding only
- * when opts_size covers it; a smaller struct gets LATIN9.
+ * when opts_size covers it; a smaller struct gets LATIN9. (#981) The same
+ * holds for session: a smaller struct gives no connection settings.
  */
 smartwire_conn *smartwire_connect_opts2(const smartwire_opts *opts, size_t opts_size,
                     unsigned int flags, char *errbuf, size_t errlen);

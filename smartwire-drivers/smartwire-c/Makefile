@@ -152,6 +152,12 @@ build/stmt_981_test: test/stmt_981_test.c test/fake_wire_981.h src/smartwire.c i
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/stmt_981_test.c -ldl -lpthread
 
+# (#981) Session settings: the resolve rules offline, and the SET statements
+# against a forked fake appliance.
+build/session_981_test: test/session_981_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/session_981_test.c -ldl -lpthread
+
 build/nchar_pad_376_test: test/nchar_pad_376_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/nchar_pad_376_test.c $(LDLIBS)
@@ -324,6 +330,11 @@ build/live_1005_e2e: test/live_1005_e2e.c build/libsmartwire.a
 build/live_981_e2e: test/live_981_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/live_981_e2e.c build/libsmartwire.a $(LDLIBS)
 
+# (#981) Live session settings (opt-in; a unity build that walks the catalog).
+build/live_981_session_e2e: test/live_981_session_e2e.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/live_981_session_e2e.c $(LDLIBS) -lpthread
+
 build/verify_e2e: test/verify_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/verify_e2e.c build/libsmartwire.a $(LDLIBS)
 
@@ -360,7 +371,8 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
        build/sqlstate_817_test \
        build/unload_overwrite_656_test build/unload_cleanup_862_test build/auth_code2_786_test \
        build/char_encoding_948_test build/utf8_strict_1005_test \
-       build/tx_981_test build/typed_981_test build/stmt_981_test
+       build/tx_981_test build/typed_981_test build/stmt_981_test \
+       build/session_981_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
@@ -379,6 +391,7 @@ check: build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test
 	./build/stream_816_test && ./build/sqlstate_817_test && ./build/unload_overwrite_656_test && ./build/unload_cleanup_862_test && ./build/auth_code2_786_test && \
 	./build/char_encoding_948_test && ./build/utf8_strict_1005_test && \
 	./build/tx_981_test && ./build/typed_981_test && ./build/stmt_981_test && \
+	./build/session_981_test && python3 tools/gen_session_catalog.py --check && \
 	python3 tools/gen_sqlstate_rules.py --check
 
 # `test` = the live matrix. Runs `check` first so a local logic regression is
