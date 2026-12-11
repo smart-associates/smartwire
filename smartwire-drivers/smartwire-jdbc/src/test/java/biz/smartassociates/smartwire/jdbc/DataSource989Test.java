@@ -215,8 +215,11 @@ public class DataSource989Test {
             Connection h = pc.getConnection();
             h.setAutoCommit(false);
             try (Statement st = h.createStatement()) { st.executeUpdate("INSERT INTO T VALUES (1)"); }
-            h.close();
+            // #1031 S3: the pool hears first, then close() throws to the application.
+            String closeState = state(h::close);
             check(ev.got.size() == 1 && ev.got.get(0).startsWith("error"), "failed cleanup: connectionErrorOccurred, got " + ev.got);
+            check(!"no error".equals(closeState) && ev.got.get(0).equals("error " + closeState),
+                "failed cleanup: close() throws the error of the event, got " + closeState);
         }
         // (7) The ROLLBACK answer does not end the transaction (no ROLLBACK tag):
         // auto-commit on would COMMIT it, so the handle close must not switch it
@@ -228,9 +231,27 @@ public class DataSource989Test {
             Connection h = pc.getConnection();
             h.setAutoCommit(false);
             try (Statement st = h.createStatement()) { st.executeUpdate("INSERT INTO T VALUES (1)"); }
-            h.close();
+            check("25000".equals(state(h::close)), "transaction left open: close() throws 25000");
             check(!f.queries().contains("COMMIT"), "a transaction left open is never committed: " + f.queries());
-            check(ev.got.size() == 1 && ev.got.get(0).startsWith("error"), "transaction left open: connectionErrorOccurred, got " + ev.got);
+            check(ev.got.equals(List.of("error 25000")), "transaction left open: connectionErrorOccurred, got " + ev.got);
+            // #1031 M2: no new handle on the dirty session. Its commit() would
+            // commit the work of the previous borrower.
+            check("08003".equals(state(pc::getConnection)), "getConnection after a failed cleanup: 08003");
+            check(!f.queries().contains("COMMIT"), "no COMMIT after the refused getConnection: " + f.queries());
+        }
+        // (7b) #1031 M2: the same failure inside getConnection (the pool asks
+        // for a new handle while the old one holds a transaction).
+        {
+            FakeWire f = new FakeWire().C("BEGIN").Z().C("INSERT 0 1").Z().C("SELECT").Z().C("COMMIT").Z();
+            Events ev = new Events();
+            PooledConnection pc = pool(f, ev);
+            Connection h = pc.getConnection();
+            h.setAutoCommit(false);
+            try (Statement st = h.createStatement()) { st.executeUpdate("INSERT INTO T VALUES (1)"); }
+            check("08003".equals(state(pc::getConnection)), "getConnection whose cleanup of the old handle fails: 08003");
+            check(h.isClosed() && ev.got.equals(List.of("error 25000")), "the old handle is closed, the pool heard: " + ev.got);
+            check("08003".equals(state(pc::getConnection)), "the next getConnection is refused too");
+            check(!f.queries().contains("COMMIT"), "no COMMIT: " + f.queries());
         }
         closeDuringRun();
     }

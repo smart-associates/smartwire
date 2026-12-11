@@ -37,8 +37,10 @@ import javax.sql.StatementEventListener;
  * </ol>
  * When a step fails, or the physical connection is closed, the listeners
  * get connectionErrorOccurred instead, and the pool must drop the
- * connection. A connection-class error (SQLSTATE 08) of any call through
- * the handle also sends connectionErrorOccurred.
+ * connection. Connection.close() then throws the error to the application,
+ * and getConnection() refuses every new handle with SQLSTATE 08003 (#1031).
+ * A connection-class error (SQLSTATE 08) of any call through the handle
+ * also sends connectionErrorOccurred.
  *
  * <p>Statement pooling is not offered: the driver keeps no server-side
  * statements, so the statement event listeners are kept and never called.
@@ -51,6 +53,13 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
     private final List<StatementEventListener> statementListeners = new CopyOnWriteArrayList<>();
     private Handle current;
     private boolean closed;
+    /**
+     * #1031: a handle cleanup failed, or the application aborted the
+     * connection. The session can hold the work of a previous borrower
+     * (an open transaction), so no new handle may use it: a commit() of
+     * the next borrower would commit that work. The pool must drop it.
+     */
+    private boolean broken;
 
     SmartWirePooledConnection(SmartWireConnection physical) {
         this.physical = physical;
@@ -60,9 +69,18 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
     public synchronized Connection getConnection() throws SQLException {
         if (closed || physical.isClosed())
             throw new SQLException("the pooled connection is closed", "08003");
+        if (broken)
+            throw new SQLException("the pooled connection is not usable: an earlier handle cleanup failed or the"
+                + " application aborted it; the pool must drop it", "08003");
         // JDBC: one logical handle at a time. A new handle closes the old one
         // (with its cleanup, but with no event: the pool asked for the new one).
-        if (current != null) current.closeHandle(false);
+        // #1031: when that cleanup fails, no new handle is given (see broken).
+        if (current != null) {
+            SQLException err = current.closeHandle(false);
+            if (err != null)
+                throw new SQLException("the pooled connection is not usable: the cleanup of the previous handle failed: "
+                    + err.getMessage(), "08003", err);
+        }
         Handle h = new Handle();
         h.proxy = (Connection) Proxy.newProxyInstance(SmartWirePooledConnection.class.getClassLoader(),
             new Class<?>[]{Connection.class}, h);
@@ -123,9 +141,14 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
                 }
             }
             if ("close".equals(name) && m.getParameterCount() == 0) {
+                SQLException err = null;
                 synchronized (SmartWirePooledConnection.this) {
-                    if (!closed) closeHandle(true);
+                    if (!closed) err = closeHandle(true);
                 }
+                // #1031 (JDBC javadoc of connectionErrorOccurred): the driver
+                // tells the pool first, then throws the error to the application.
+                // Before, a failed cleanup returned from close() as a success.
+                if (err != null) throw err;
                 return null;
             }
             if ("isClosed".equals(name) && m.getParameterCount() == 0) return closed || physical.isClosed();
@@ -199,8 +222,12 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
                 });
         }
 
-        /** The cleanup of a logical close (see the class comment). Caller holds the pooled-connection lock. */
-        void closeHandle(boolean event) {
+        /**
+         * The cleanup of a logical close (see the class comment). Caller holds
+         * the pooled-connection lock. Returns the error of a failed cleanup
+         * (the listeners got connectionErrorOccurred), or null.
+         */
+        SQLException closeHandle(boolean event) {
             closed = true;
             if (current == this) current = null;
             List<Statement> all;
@@ -231,11 +258,13 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
                 err = new SQLException("the cleanup of the connection handle failed: " + e, "08006", e);
             }
             if (err != null) {
+                broken = true;   // #1031: set before the event, so a listener that asks for a handle is refused
                 LOG.warning("the cleanup of a closed connection handle failed; the pool must drop the connection: " + err.getMessage());
                 fireError(err);
-            } else if (event) {
-                fireClosed();
+                return err;
             }
+            if (event) fireClosed();
+            return null;
         }
     }
 }
