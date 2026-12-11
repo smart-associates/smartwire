@@ -186,6 +186,29 @@ opts.char_varchar_encoding = "utf8".into();
 let mut conn = Connection::connect(&opts)?;
 ```
 
+## Session settings (#980)
+
+The driver applies NPS session settings (time zone, client name, priority, optimizer switches, query timeout and more) to every new connection. The settings come from the shared catalog `session-settings.json`, which the crate embeds. The contract is `docs/session-settings.md` in the repository. The driver reads four sources. A higher source replaces the value of a lower source, setting by setting:
+
+1. The machine file `/etc/smartwire/session.conf`. It must be owned by root.
+2. The user file `~/.smartwire/session.conf`. It must be owned by you or by root.
+3. The environment variables `SMARTWIRE_SESSION_<NAME>`, for example `SMARTWIRE_SESSION_TIME_ZONE=Europe/Warsaw`.
+4. `ConnectOpts::session`.
+
+```rust
+let mut opts = ConnectOpts::new("nps-host", "DEVELOPMENT", "admin", "password");
+opts.session = vec![("time_zone".into(), "Europe/Warsaw".into()),
+                    ("client_application_name".into(), "Finance ETL".into()),
+                    ("query_timeout".into(), "600".into())];
+let mut conn = Connection::connect(&opts)?;
+```
+
+The files are INI files with a `[default]` section and an optional `[host:port/database]` section, which wins over `[default]`. The driver refuses a file that is a symbolic link, that is group-writable or world-writable, or that has the wrong owner. `SMARTWIRE_SESSION_MACHINE_FILE` and `SMARTWIRE_SESSION_USER_FILE` replace the two paths; an empty value switches that file off. `SMARTWIRE_SESSION_CATALOG` names a site catalog that can switch a row off or add a `SET` row.
+
+`connect()` checks every name and value of every source before it opens the socket. An unknown name, a value out of range, an offset as a time zone, or a bad file is an error, and no connection opens. After the login, the driver runs one `SET` statement for each setting, in the `rule_order` of the catalog. If a statement fails, `connect()` closes the connection and the error names the setting, the server text and the source. `query_timeout` (seconds, 0 = no limit) becomes the default of `set_query_timeout()`. A query timeout with no cancel key from the server fails each statement before the driver sends it.
+
+On Windows the driver cannot check the file security without a dependency, so it refuses a machine file, user file or site catalog that exists. Use the environment variables or `ConnectOpts::session` there.
+
 ## API reference
 
 The package is `smartwire`. The library you import is `smartwire_rs`. Everything below is exported from the crate root: `Connection`, `ConnectOpts`, `Value`, `Rows`, `Column`, `StatementResult`, `QueryIter`, `Transaction`, `TlsInfo`, `CancelHandle`, `Error`, `Result`, `MAX_NOTICES`, `MAX_NOTICE_BYTES` and `DEFAULT_DRAIN_TIMEOUT`. The source is `src/conn.rs` and `src/cancel.rs`. For the behaviour of each area, see the linked sections of this README.
@@ -223,6 +246,7 @@ The crate has one cargo feature, `tls`. It is off by default and links the syste
 | `tcp_keepalive_count` | `u32` | `4` | Unanswered probes before the OS drops the link. Valid 1 to 127. |
 | `drain_timeout` | `std::time::Duration` | `DEFAULT_DRAIN_TIMEOUT` (60 s) | No-data limit while a `query_iter()` stream ends early. Must be greater than 0. |
 | `char_varchar_encoding` | `String` | `"latin9"` | Decoder of CHAR, VARCHAR and VARFIXEDCHAR values. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-947). |
+| `session` | `Vec<(String, String)>` | empty | Session settings of this connection, for example `("time_zone", "Europe/Warsaw")`. See [Session settings](#session-settings-980). |
 
 See [TLS](#tls), [TLS 1.2 floor](#tls-12-floor-179), [TCP keepalive](#tcp-keepalive-257) and [CHAR and VARCHAR encoding](#char-and-varchar-encoding-947).
 

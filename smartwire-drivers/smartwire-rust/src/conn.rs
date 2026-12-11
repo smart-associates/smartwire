@@ -16,6 +16,7 @@ use crate::hash;
 use crate::kerberos;
 use crate::keepalive;
 use crate::latin9;
+use crate::session;
 
 // ---- wire constants (HSV2 handshake opcodes, auth codes, client types) ----
 
@@ -564,6 +565,15 @@ pub struct ConnectOpts {
     /// I/O. With "utf8", a value that is not valid UTF-8 fails the query
     /// with SQLSTATE 22021; the driver never replaces the bytes.
     pub char_varchar_encoding: String,
+    /// (#980) Session settings of this connection: (name, value) pairs of
+    /// the shared catalog `session-settings.json`, for example
+    /// `("time_zone", "Europe/Warsaw")` or `("query_timeout", "600")`.
+    /// They win over the machine file, the user file and the environment
+    /// variables `SMARTWIRE_SESSION_<NAME>` (see `docs/session-settings.md`).
+    /// [`Connection::connect`] checks every name and value of every source
+    /// before any network I/O, and runs the `SET` statements after the
+    /// login. A statement that fails closes the connection.
+    pub session: Vec<(String, String)>,
 }
 
 /// (#134 review) The same defaults as [`ConnectOpts::new`] with empty host,
@@ -596,6 +606,7 @@ impl ConnectOpts {
             tcp_keepalive_count: 4,
             drain_timeout: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
             char_varchar_encoding: "latin9".into(),
+            session: Vec::new(),
         }
     }
 
@@ -625,6 +636,7 @@ impl ConnectOpts {
             tcp_keepalive_count: 4,
             drain_timeout: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
             char_varchar_encoding: "latin9".into(),
+            session: Vec::new(),
         }
     }
 }
@@ -1469,6 +1481,11 @@ impl Connection {
                               only cleartext; use security_level 2 or 3, or remove the certificate \
                               setting (no connection was opened)"));
         }
+        // (#980) Session settings: every name, value and file is checked
+        // here, before any network I/O. A bad one never reaches the server.
+        let settings = session::Env::process()
+            .and_then(|env| session::resolve(&opts.host, opts.port, &opts.database, &opts.session, &env))
+            .map_err(|e| Error::new(format!("{e}; no connection was opened")))?;
         // (#257) Bad keepalive values fail before any socket opens.
         if opts.tcp_keepalive {
             keepalive::validate(opts.tcp_keepalive_idle, opts.tcp_keepalive_interval, opts.tcp_keepalive_count)
@@ -1710,8 +1727,43 @@ impl Connection {
         c.hs_ctl = None;
         c.install_timer(Some(Box::new(ctl)));
         c.set_drain_timeout(opts.drain_timeout)?;
+        c.apply_session_settings(&settings)?;
         guard.0 = None;   // connected: the connection owns the socket now
         Ok(c)
+    }
+
+    /// (#980) Run the `SET` statements of the session settings in
+    /// `rule_order`, and take the client setting `query_timeout`. A failed
+    /// statement is never skipped: the driver closes the connection and
+    /// the error names the setting, the server text and the source.
+    fn apply_session_settings(&mut self, settings: &[session::Resolved]) -> Result<()> {
+        // The timeout limits the statements of the caller; it is taken
+        // after the SET statements, so they run as the bootstrap does.
+        let mut timeout = None;
+        for s in settings {
+            match &s.sql {
+                Some(sql) => {
+                    // (#488) A site row that sets DateStyle would break the
+                    // date decoding: the same guard as query().
+                    let r = refuse_set_datestyle(sql).and_then(|_| self.run(sql));
+                    if let Err(e) = r {
+                        self.close_stream();
+                        return Err(Error::with_sqlstate(format!(
+                            "session setting '{}' failed: {} (from {}); the connection is closed",
+                            s.name, e.message(), s.source), e.sqlstate()));
+                    }
+                }
+                None if s.name == "query_timeout" => {
+                    let secs: u64 = s.value.parse().map_err(|_| Error::new(format!(
+                        "session setting 'query_timeout': {:?} is not a number of seconds (from {})", s.value, s.source)))?;
+                    timeout = Some(std::time::Duration::from_secs(secs));
+                }
+                None => return Err(Error::new(format!(
+                    "session setting '{}': apply=client is not implemented by this driver (from {})", s.name, s.source))),
+            }
+        }
+        if timeout.is_some() { self.set_query_timeout(timeout); }
+        Ok(())
     }
 
     /// Placeholder that the `tls` feature replaces; without it, refuse
@@ -2012,6 +2064,14 @@ impl Connection {
         // (#247) Only a link lost IN this call makes a COMMIT outcome unknown.
         // On a connection closed before, nothing is sent.
         let was_closed = self.closed;
+        // (#980, contract 9.6.1) A query timeout that the driver cannot
+        // enforce is an error before the statement is sent, never a
+        // statement that runs without its limit.
+        if self.query_timeout.is_some() && self.cancel_target.is_none() && !self.closed {
+            self.results.clear();
+            return Err(Error::new("query_timeout is set but the server sent no cancel key, so the driver \
+                                   cannot enforce it"));
+        }
         // (#188) A CancelHandle sends only while this call runs.
         let call = self.run_state.begin();
         // A local handle: a close inside the call drops self.timer.
@@ -4557,9 +4617,85 @@ mod tests {
             }
             s.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
             let mut sink = Vec::new();
-            let _ = s.read_to_end(&mut sink);
+            // "<EOF>": the client closed the socket; "<OPEN>": it did not.
+            let _ = tx.send(if s.read_to_end(&mut sink).is_ok() { "<EOF>".into() } else { "<OPEN>".into() });
         });
         (port, rx)
+    }
+
+    /// (#980) The session settings run after the bootstrap, in rule_order,
+    /// and query_timeout becomes the timeout of every call.
+    #[test]
+    fn session_settings_run_after_the_bootstrap_980() {
+        let (port, rx) = serve_login_recording(SESSION_STATEMENTS + 2, Vec::new());
+        let mut o = opts_for(port);
+        o.session = vec![("serializable".into(), "on".into()), ("client_name".into(), "it's me".into()),
+                         ("query_timeout".into(), "45".into())];
+        let c = Connection::connect(&o).expect("connect");
+        let sent: Vec<String> = rx.try_iter().collect();
+        assert_eq!(&sent[SESSION_STATEMENTS..], ["SET CLIENT_APPLICATION_NAME TO 'it''s me'", "SET SERIALIZABLE TO TRUE"],
+                   "{sent:?}");
+        assert_eq!(c.query_timeout(), Some(std::time::Duration::from_secs(45)));
+    }
+
+    /// (#980) A failed SET fails the connect, names the setting, the server
+    /// text and the source, and closes the socket.
+    #[test]
+    fn failed_session_setting_closes_the_connection_980() {
+        let mut answers = vec![answer(&["SET"]); SESSION_STATEMENTS];
+        answers.push(failed_answer("ERROR:  bad priority"));
+        let (port, rx) = serve_login_recording(SESSION_STATEMENTS + 1, answers);
+        let mut o = opts_for(port);
+        o.session = vec![("priority".into(), "low".into())];
+        let e = Connection::connect(&o).err().expect("the connect must fail");
+        assert!(e.message().starts_with("session setting 'priority' failed: ERROR:  bad priority (from ConnectOpts::session)"),
+                "{}", e.message());
+        let rest: Vec<String> = rx.iter().take(SESSION_STATEMENTS + 2).collect();
+        assert_eq!(rest[SESSION_STATEMENTS], "ALTER SESSION SET PRIORITY TO LOW");
+        assert_eq!(rest.last().map(String::as_str), Some("<EOF>"), "the socket must be closed: {rest:?}");
+    }
+
+    /// (#980, #488) A site catalog row that sets DateStyle is refused and
+    /// not sent: the date decoding needs ISO.
+    #[test]
+    fn session_setting_of_datestyle_is_refused_980() {
+        let (server, mut c) = scripted(&[]);
+        let r = session::Resolved { name: "ds".into(), apply: "set".into(), sql: Some("SET DATESTYLE TO SQL".into()),
+                                    value: "SQL".into(), source: "test".into(), rule_order: 1 };
+        let e = c.apply_session_settings(&[r]).unwrap_err();
+        assert!(e.message().starts_with("session setting 'ds' failed: ") && e.message().contains("DateStyle"), "{}", e.message());
+        assert!(c.closed);
+        assert!(sent_queries(server, c).is_empty(), "nothing may be sent");
+    }
+
+    /// (#980) A bad name or value fails before any network I/O.
+    #[test]
+    fn bad_session_setting_is_refused_before_any_io_980() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        for (n, v, want) in [("no_such", "1", "unknown session setting 'no_such'"),
+                             ("priority", "urgent", "is not one of"),
+                             ("time_zone", "+05:30", "is an offset")] {
+            let mut o = opts_for(l.local_addr().unwrap().port());
+            o.session = vec![(n.into(), v.into())];
+            let e = Connection::connect(&o).err().expect("refused");
+            assert!(e.message().contains(want) && e.message().contains("no connection was opened"), "{}", e.message());
+            assert!(l.accept().is_err(), "{n}: no connection was opened");
+        }
+    }
+
+    /// (#980, contract 9.6.1) A query timeout without a cancel key fails
+    /// the statement before it is sent.
+    #[test]
+    fn query_timeout_without_a_cancel_key_is_refused_980() {
+        let (server, mut c) = scripted(&select_answer("1"));
+        assert!(c.cancel_target.is_none());
+        c.set_query_timeout(Some(std::time::Duration::from_secs(5)));
+        let e = c.query("SELECT 1").unwrap_err();
+        assert!(e.message().contains("no cancel key"), "{}", e.message());
+        c.set_query_timeout(None);
+        assert_eq!(first_value(c.query("SELECT 1")), "1");
+        assert_eq!(sent_queries(server, c), vec!["SELECT 1".to_string()], "the refused statement was not sent");
     }
     fn read_p_text(s: &mut std::net::TcpStream) -> Option<String> {
         let mut head = [0u8; 5];
