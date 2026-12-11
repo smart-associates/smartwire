@@ -10,6 +10,9 @@
 # Plain-script convention (no ExUnit dependency).
 Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
+# (#1073) No session file of this machine can reach the test.
+System.put_env("SMARTWIRE_SESSION_MACHINE_FILE", "")
+System.put_env("SMARTWIRE_SESSION_USER_FILE", "")
 
 defmodule FsCapture do
   # An Erlang :logger handler that forwards each event to the test process.

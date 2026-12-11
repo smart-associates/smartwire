@@ -1,3 +1,16 @@
+# The other source files of the driver that this file calls. Under Mix the
+# compiler has them (Code.ensure_compiled/1 waits for each). A plain
+# `elixir script.exs` that loads only this file gets them here, so that such
+# a script needs no list of files.
+for {mod, file} <- [{SmartWire.Dbos, "smart_wire/dbos.ex"}, {SmartWire.Json, "smart_wire/json.ex"},
+                    {SmartWire.Session, "smart_wire/session.ex"},
+                    {SmartWire.Kerberos, "smart_wire/kerberos.ex"}] do
+  case Code.ensure_compiled(mod) do
+    {:module, _} -> :ok
+    _ -> Code.require_file(file, __DIR__)
+  end
+end
+
 defmodule SmartWire do
   @moduledoc """
   Smart Associates pure-Elixir driver for IBM Netezza (NPS).
@@ -85,14 +98,18 @@ defmodule SmartWire do
     A decoded result set. `columns` is a list of `{name, type_oid}`; `rows`
     holds lists of `String.t() | nil` (nil = SQL NULL) rendered exactly as
     the appliance's text format. `update_count` carries the affected-row
-    count for DML (-1 when the command tag had none).
+    count for DML (-1 when the command tag had none). `notices` holds the
+    NOTICE texts that the server sent for the statement, oldest first, at
+    most the last 100 (#1073, contract 9.7).
     """
-    defstruct columns: [], rows: [], update_count: -1, num_rows: nil
+    defstruct columns: [], rows: [], update_count: -1, num_rows: nil, notices: []
   end
 
   defstruct [:transport, :sock, :host, :database, :user, :local_data_dir,
              :unload_overwrite, :unload_timestamp, :port, :peer, :backend, :state, timeout: 30_000,
-             drain_timeout: 60_000, char_varchar_encoding: :latin9]
+             drain_timeout: 60_000, char_varchar_encoding: :latin9,
+             # (#1063) :auto, :utf8 or :latin9; (#1073) seconds, 0 = no limit
+             json_encoding: :auto, query_timeout: 0]
 
   # ---- HSV2 handshake opcodes / auth codes / the master key ----------------
 
@@ -121,6 +138,9 @@ defmodule SmartWire do
 
   @doc false
   def client_version, do: @client_version
+
+  @no_key_msg "query_timeout is set but the server sent no cancel key, so the driver cannot enforce it"
+  @max_notices 100
 
   @auth_req_ok 0
   @auth_req_password 3
@@ -153,7 +173,8 @@ defmodule SmartWire do
                  :require_forward_secrecy, :local_data_dir, :unload_overwrite, :unload_timestamp, :timeout,
                  :drain_timeout, :tcp_keepalive, :tcp_keepalive_idle, :tcp_keepalive_interval,
                  :tcp_keepalive_count,
-                 :ssl_verify, :ssl_root_cert, :char_varchar_encoding]
+                 :ssl_verify, :ssl_root_cert, :char_varchar_encoding,
+                 :json_encoding, :session, :kerberos]
 
   @doc false
   def connect_keys, do: @connect_keys
@@ -258,7 +279,48 @@ defmodule SmartWire do
     with :ok <- unknown_option_error(opts),
          :ok <- unload_overwrite_error(opts),
          {:ok, enc} <- char_varchar_encoding(opts),
-         do: connect_checked(Keyword.put(opts, :char_varchar_encoding, enc))
+         {:ok, jenc} <- json_encoding(opts),
+         :ok <- kerberos_error(opts),
+         do: connect_checked(opts |> Keyword.put(:char_varchar_encoding, enc) |> Keyword.put(:json_encoding, jenc))
+  end
+
+  # (#1063, contract 9.11) auto (default), utf8 or latin9, as a string or an
+  # atom, case ignored. An unknown value is an error before any network I/O.
+  @json_encodings %{"auto" => :auto, "utf8" => :utf8, "utf-8" => :utf8, "latin9" => :latin9,
+                    "latin-9" => :latin9, "iso-8859-15" => :latin9}
+
+  defp json_encoding(opts) do
+    case Keyword.fetch(opts, :json_encoding) do
+      :error ->
+        {:ok, :auto}
+
+      {:ok, v} ->
+        name = if is_binary(v) or (is_atom(v) and v != nil), do: String.downcase(to_string(v))
+
+        case Map.fetch(@json_encodings, name) do
+          {:ok, enc} -> {:ok, enc}
+          :error -> {:error, "invalid json_encoding #{inspect(v)}; allowed values: auto (default), utf8, latin9; nothing was sent"}
+        end
+    end
+  end
+
+  # (#1072) Only a boolean. With kerberos: true the driver never sends a
+  # password, so a password next to it is a contradiction: refuse it, and
+  # never choose one of the two in silence.
+  defp kerberos_error(opts) do
+    case Keyword.get(opts, :kerberos, false) do
+      false ->
+        :ok
+
+      true ->
+        if Keyword.get(opts, :password) in [nil, ""],
+          do: :ok,
+          else: {:error, "kerberos: true and a password cannot both be given: with Kerberos the driver " <>
+                           "never sends a password; nothing was sent"}
+
+      v ->
+        {:error, "kerberos must be true or false, got #{inspect(v)}; nothing was sent"}
+    end
   end
 
   # (#954) The spellings of the Python driver, case ignored. An unknown value
@@ -304,7 +366,9 @@ defmodule SmartWire do
     port = Keyword.get(opts, :port, 5480)
     database = Keyword.fetch!(opts, :database)
     user = Keyword.fetch!(opts, :user)
-    password = Keyword.fetch!(opts, :password)
+    kerberos = Keyword.get(opts, :kerberos, false) == true
+    # With Kerberos there is no password: nil can never be sent.
+    password = if kerberos, do: nil, else: Keyword.fetch!(opts, :password)
     level = Keyword.get(opts, :security_level, 0)
 
     require_fs = Keyword.get(opts, :require_forward_secrecy, false)
@@ -356,6 +420,9 @@ defmodule SmartWire do
              else: :ok
            ),
          {:ok, keepalive_opts} <- keepalive_options(opts),
+         # (#1073) The session settings of every source, checked before any
+         # network I/O: a refused file or a bad value never costs a login.
+         {:ok, sess} <- SmartWire.Session.resolve(host, port, database, Keyword.get(opts, :session)),
          {:ok, sock} <-
            :gen_tcp.connect(String.to_charlist(host), port,
              [:binary, active: false, nodelay: true] ++ keepalive_opts, 10_000) do
@@ -376,13 +443,20 @@ defmodule SmartWire do
                          drain_timeout: Keyword.get(opts, :drain_timeout, 60_000),
                          # (#954) checked in connect/1: :latin9, :latin1 or :utf8
                          char_varchar_encoding: Keyword.fetch!(opts, :char_varchar_encoding),
+                         json_encoding: Keyword.fetch!(opts, :json_encoding),
+                         query_timeout: sess.query_timeout || 0,
                          # running statement number, cancels in flight, statement counter,
                          # and (#237) the transaction state: open (1/0), failed (1/0);
                          # (#816) stream open, close asked by another process,
-                         # and that close's drain failed
-                         state: :atomics.new(8, signed: true)}
+                         # and that close's drain failed;
+                         # (#1068, contract 9.10.1) 9: the run whose reader waits
+                         # on the server, 10: the run of a held cancel, 11: the
+                         # run whose cancel went out (or minus the run whose
+                         # answer is complete), 12: the run that sends an
+                         # external-table file, 13: a late 'E' can still come
+                         state: :atomics.new(13, signed: true)}
       try do
-        {:ok, do_connect(conn, user, password, level, opts)}
+        {:ok, do_connect(conn, user, password, level, opts, sess)}
       rescue
         e in Error ->
           close(conn)
@@ -609,7 +683,7 @@ defmodule SmartWire do
                          "#{div(drain_ms(), 1000)} s after the cancel; closing the connection")
 
       !resent and el >= div(drain_ms(), 2) ->
-        cancel(conn)
+        resend_cancel(conn)
         wait_other_statement(conn, start, true)
 
       true ->
@@ -619,6 +693,18 @@ defmodule SmartWire do
   end
 
   defp close_now(%__MODULE__{transport: t, sock: sock} = conn) do
+    # (#1068, 9.10.1) A close that comes before the 'Z' sends a held cancel
+    # first: the statement may still run. The check reads only the shared
+    # state, so it also works when another process closes (close/1 at its
+    # drain deadline, or the disconnect of a pool): that process has no
+    # statement flags of its own.
+    st = conn.state
+
+    if st != nil and conn.backend != nil do
+      run = :atomics.get(st, 1)
+      if run != 0 and :atomics.get(st, 10) == run, do: release_held(conn, st, run)
+    end
+
     if t == :ssl, do: :ssl.close(sock), else: :gen_tcp.close(sock)
     # (#237) The server rolls back an open transaction when the session ends,
     # so the next call reports the closed connection, not a failed transaction.
@@ -711,6 +797,9 @@ defmodule SmartWire do
       stream_is_open?(conn) ->
         {:error, error_struct(@busy_msg, nil)}
 
+      no_key_timeout?(conn) ->
+        {:error, error_struct(@no_key_msg <> "; nothing was sent", nil)}
+
       true ->
       Process.delete({__MODULE__, :sqlstate})
 
@@ -742,13 +831,20 @@ defmodule SmartWire do
 
   defp query_multi_sent(conn, sql) do
     begin_statement(conn)
+    start_query_timer(conn)
     # (#716) The session state before the text: only a session that was in
     # autocommit before the text can say "committed" afterwards.
     was_idle = not tx_open?(conn) and not tx_failed?(conn)
 
     try do
       result = run_query(conn, sql)
-      if Process.get({__MODULE__, :cancelled}), do: after_cancel(conn, sql, nil), else: {:ok, result}
+
+      cond do
+        Process.get({__MODULE__, :cancelled}) -> after_cancel(conn, sql, nil)
+        # (#1068) The cancel of cancel/1 crossed the complete answer.
+        late = Process.get({__MODULE__, :late_err}) -> {:error, late_text(late)}
+        true -> {:ok, result}
+      end
     rescue
       e in Error ->
         cond do
@@ -761,7 +857,11 @@ defmodule SmartWire do
             # session ends. A failure at a message boundary is recovered
             # before it gets here (recover_at_boundary/2). Our rule (stricter
             # than C): cancel before any close, as the statement may still run.
-            cancel_then_close(conn)
+            # (#1068) Not when the link is already closed (by the server, or
+            # by close/1 of another process, which sent its cancel first):
+            # the session is over, and a cancel after the close can only
+            # reach a new session that got the same backend pid (9.9.7).
+            if link_closed?(e.message), do: close_now(conn), else: cancel_then_close(conn)
             {:error, "#{e.message}; the connection is closed"}
 
           !Process.get({__MODULE__, :cancelled}) ->
@@ -770,7 +870,7 @@ defmodule SmartWire do
           Process.get({__MODULE__, :busy}) ->
             # the drain did not reach 'Z': the stream is out of step
             close_now(conn)
-            {:error, "timeout: the statement ran longer than #{conn.timeout} ms; after the " <>
+            {:error, timeout_text(conn) <> "; after the " <>
                        "cancel request: #{e.message}; the connection is closed"}
 
           true ->
@@ -855,6 +955,9 @@ defmodule SmartWire do
   # (#237 review S1) The stream position is unknown, so no drain is possible.
   # The statement may still run, and a close under it restarts NPS 7.2: send
   # the cancel request first (it waits until the server has applied it).
+  defp link_closed?(msg),
+    do: Enum.any?(["recv: :closed", "recv: :einval", "connection is closed"], &String.contains?(msg, &1))
+
   defp cancel_then_close(conn) do
     if conn.backend, do: send_cancel(conn)
     close_now(conn)
@@ -887,7 +990,9 @@ defmodule SmartWire do
     # "insert 3; update 2; select 1" gave 2. With none, -1 stays.
     count = Enum.reduce(results, -1, fn r, acc -> if r.update_count >= 0, do: max(acc, 0) + r.update_count, else: acc end)
     pick = results |> Enum.reverse() |> Enum.find(List.last(results), &(&1.columns != []))
-    %{pick | update_count: count}
+    # (#1073) The notices of every statement of the text, at most the last 100.
+    notices = results |> Enum.flat_map(& &1.notices) |> Enum.take(-@max_notices)
+    %{pick | update_count: count, notices: notices}
   end
 
   @doc """
@@ -906,13 +1011,83 @@ defmodule SmartWire do
     :atomics.add(st, 2, 1)
 
     try do
-      if :atomics.get(st, 1) == 0, do: false, else: send_cancel(conn)
+      run = :atomics.get(st, 1)
+      sent = :atomics.get(st, 11)
+
+      cond do
+        run == 0 ->
+          false
+
+        # (#1068) The reader has read the 'Z': the statement is complete, and
+        # a cancel now could only abort an idle transaction.
+        sent == -run ->
+          false
+
+        # One cancel per run: a second call sends nothing.
+        sent == run ->
+          true
+
+        # The reader waits on the server, or sends an external-table file:
+        # send at once.
+        :atomics.get(st, 9) == run or :atomics.get(st, 12) == run ->
+          claim_cancel(st, run) and send_cancel(conn)
+
+        true ->
+          # (#1068, 9.10.1) The complete answer can be in the buffers: hold
+          # the cancel. The reader sends it, or the timer at the 30 s bound.
+          :atomics.put(st, 10, run)
+
+          if :atomics.get(st, 9) == run do
+            claim_cancel(st, run) and send_cancel(conn)
+          else
+            start_cap_timer(conn, run)
+            true
+          end
+      end
     after
       :atomics.sub(st, 2, 1)
     end
   end
 
+  # (9.6.1, 9.9.4) No cancel key: an error only while a statement runs.
+  def cancel(%__MODULE__{backend: nil, state: st}) when st != nil do
+    if :atomics.get(st, 1) != 0,
+      do: raise(Error, message: "cancel: the server sent no cancel key, so the driver cannot cancel the statement"),
+      else: false
+  end
+
   def cancel(_conn), do: false
+
+  # (#1068, 9.10.1) The 30 s bound of a held cancel. It also applies when
+  # the caller has stopped reading (a paused stream).
+  defp start_cap_timer(%{state: st} = conn, run) do
+    spawn(fn ->
+      Process.sleep(late_cap_ms())
+      :atomics.add(st, 2, 1)
+
+      try do
+        if :atomics.get(st, 10) == run and claim_cancel(st, run) do
+          Logger.warning("smartwire: the held cancel request goes out at the #{late_cap_ms()} ms bound")
+          send_cancel(conn)
+        end
+      after
+        :atomics.sub(st, 2, 1)
+      end
+    end)
+  end
+
+  # (#188, 9.10 step 3) The second cancel request at half the drain time.
+  # Only while the cancel of this run went out and no 'Z' came.
+  defp resend_cancel(%{state: st} = conn) do
+    :atomics.add(st, 2, 1)
+
+    try do
+      run = :atomics.get(st, 1)
+      if run != 0 and :atomics.get(st, 11) == run, do: send_cancel(conn)
+    after
+      :atomics.sub(st, 2, 1)
+    end
+  end
 
   # ---- cancel and drain (#188) -------------------------------------------------
 
@@ -921,18 +1096,57 @@ defmodule SmartWire do
   defp drain_ms, do: Application.get_env(:smart_wire, :cancel_drain_ms, 10_000)
 
   defp begin_statement(%{state: st}) do
-    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err, :unload_created, :decode_err],
+    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err, :unload_created, :decode_err,
+              :late, :late_err, :stmt_until, :hold_timeout],
         do: Process.delete({__MODULE__, k})
     Process.put({__MODULE__, :in_query}, true)
     if st, do: :atomics.put(st, 1, :atomics.add_get(st, 3, 1))
   end
 
+  # (#1073, contract section 7) The moment at which the statement has run
+  # for query_timeout seconds. 0 means no limit.
+  defp start_query_timer(%{query_timeout: qt}) when is_integer(qt) and qt > 0,
+    do: Process.put({__MODULE__, :stmt_until}, System.monotonic_time(:millisecond) + qt * 1000)
+
+  defp start_query_timer(_conn), do: :ok
+
+  # (9.6.1) A timeout is never left unenforced in silence.
+  defp no_key_timeout?(%{query_timeout: qt, backend: nil}) when is_integer(qt) and qt > 0, do: true
+  defp no_key_timeout?(_conn), do: false
+
+  @doc """
+  The connection with another query timeout, in seconds (#1073). 0 means no
+  limit. The session setting `query_timeout` gives the default; this value
+  replaces it for the statements that run on the returned struct:
+
+      SmartWire.query(SmartWire.put_query_timeout(conn, 5), "SELECT ...")
+
+  When a statement runs longer, the driver sends the NPS cancel request and
+  the statement returns `{:error, "timeout: the query timeout expired ..."}`.
+  The connection stays open.
+  """
+  def put_query_timeout(%__MODULE__{} = conn, seconds) when is_integer(seconds) and seconds >= 0 and seconds <= 2_147_483,
+    do: %{conn | query_timeout: seconds}
+
+  def put_query_timeout(%__MODULE__{}, seconds),
+    do: raise(ArgumentError, "query_timeout must be an integer from 0 to 2147483 (seconds), got #{inspect(seconds)}")
+
+  defp timeout_text(conn) do
+    u = Process.get({__MODULE__, :stmt_until})
+
+    if u != nil and (Process.get({__MODULE__, :hold_timeout}) == true or System.monotonic_time(:millisecond) >= u),
+      do: "timeout: the query timeout expired: the statement ran longer than the query_timeout of #{conn.query_timeout} s",
+      else: "timeout: the statement ran longer than #{conn.timeout} ms"
+  end
+
   defp end_statement(%{state: st}) do
-    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err, :in_query, :results, :stmt_err, :server_err, :co, :decode_err],
+    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err, :in_query, :results, :stmt_err, :server_err, :co, :decode_err,
+              :late, :late_err, :late_pending, :stmt_until, :hold_timeout, :notices],
         do: Process.delete({__MODULE__, k})
 
     if st do
       :atomics.put(st, 1, 0)
+      :atomics.put(st, 10, 0)
       wait_cancels(st, System.monotonic_time(:millisecond) + @cancel_ms)
     end
   end
@@ -985,6 +1199,12 @@ defmodule SmartWire do
         server_msg ->
           " and was cancelled (#{server_msg})"
 
+        # (#1068, 9.10.1) The cancel crossed the complete answer, and the
+        # server aborted the open transaction after the 'Z'.
+        late = Process.get({__MODULE__, :late_err}) ->
+          "; the statement ended, but the cancel request reached the server after the end: " <>
+            "the server aborted the open transaction; roll back (server: #{late})"
+
         co_now.commit_tags > 0 and co_now.after_commit ->
           "; the driver sent a cancel request, but the server reported no cancel: the COMMIT " <>
             "answered with the tag COMMIT before the cancel, so that COMMIT committed" <> tx_hint
@@ -999,7 +1219,7 @@ defmodule SmartWire do
             "statement may have run to its end: its outcome is unknown" <> tx_hint
       end
 
-    {:error, "timeout: the statement ran longer than #{conn.timeout} ms" <> what <> rolled}
+    {:error, timeout_text(conn) <> what <> rolled}
   end
 
   defp rollback_needed?(sql, tag) do
@@ -1033,6 +1253,9 @@ defmodule SmartWire do
   @commit_unknown "commit outcome unknown: the link was lost before the server answered COMMIT, so " <>
                     "the server may or may not have committed; the driver sent no ROLLBACK. Check " <>
                     "the data before you run the transaction again (SQLSTATE 08007)"
+  @commit_late_abort "the transaction was rolled back, not committed: a cancel request reached " <>
+                       "the server after the statement before the COMMIT had ended, and the server " <>
+                       "aborted the transaction (SQLSTATE 40000)"
   @commit_done "the server answered COMMIT with the tag COMMIT before the link was lost, so that " <>
                  "COMMIT committed"
 
@@ -1051,7 +1274,9 @@ defmodule SmartWire do
       commit_tags: 0, count_bad: false, commit_err: nil,
       # (#282) a "COMMIT ignored" notice before the next tag, one that came
       # after a COMMIT tag, and whether the last message was a COMMIT tag
-      ci_pending: nil, ci_after: nil, after_commit: false
+      ci_pending: nil, ci_after: nil, after_commit: false,
+      # (#1068) a late cancel aborted the transaction before this answer
+      late_abort: false
     })
   end
 
@@ -1094,6 +1319,9 @@ defmodule SmartWire do
     # statement; a procedure that raises the same words has another tag.
     ci = c.ci_pending || c.ci_after
     if ci && head == "COMMIT", do: co_commit_err(ci_error(ci))
+    # (#1068, 9.10.1 rule 2.3) A COMMIT that the server answers after a late
+    # cancel aborted the transaction is a rollback, with or without a notice.
+    if head == "COMMIT" and c.late_abort, do: co_commit_err(@commit_late_abort)
     t
   end
 
@@ -1107,11 +1335,23 @@ defmodule SmartWire do
   # the tag) or the next statement's: at_ready/0 and commit_outcome/1 decide.
   defp on_notice(body) do
     text = body |> :binary.split(<<0>>) |> hd() |> String.trim()
+    keep_notice(text)
 
     if String.contains?(String.downcase(text), "commit ignored") do
       if co().after_commit, do: co_put(ci_after: text), else: co_put(ci_pending: text)
     end
   end
+
+  # (#1073, contract 9.7) The NOTICE texts of the statement, newest first,
+  # at most the last 100: a statement that sends millions of notices must
+  # not fill the memory. The driver drops the older ones.
+  defp keep_notice(text) do
+    text = if String.valid?(text), do: text, else: :unicode.characters_to_binary(text, :latin1, :utf8)
+    list = Process.get({__MODULE__, :notices}, [])
+    Process.put({__MODULE__, :notices}, [text | Enum.take(list, @max_notices - 1)])
+  end
+
+  defp take_notices, do: (Process.delete({__MODULE__, :notices}) || []) |> Enum.reverse()
 
   # (#282) Any message but a notice, a tag or 'Z' belongs to the next
   # statement. A notice that came after a COMMIT tag then counts only if the
@@ -1524,6 +1764,10 @@ defmodule SmartWire do
     batch = Keyword.get(opts, :batch_size, 1000)
     conn = %{conn | timeout: Keyword.get(opts, :timeout, conn.timeout),
                     drain_timeout: Keyword.get(opts, :drain_timeout, conn.drain_timeout)}
+    # (#1073) In a stream the timeout is a budget of the waits for the
+    # server (the time of the caller between rows never counts), so the
+    # query timeout is a second limit of that budget.
+    conn = if conn.query_timeout > 0, do: %{conn | timeout: min(conn.timeout || 30_000, conn.query_timeout * 1000)}, else: conn
 
     refuse =
       cond do
@@ -1531,6 +1775,7 @@ defmodule SmartWire do
         st == nil -> "the connection is closed"
         :atomics.get(st, 6) == 1 -> @busy_msg
         sets_datestyle?(sql) -> @datestyle_refused
+        no_key_timeout?(conn) -> @no_key_msg <> "; nothing was sent"
         blank_sql?(sql) -> "empty SQL statement: nothing was sent to the server"
         tx_failed?(conn) and not first_keyword_is?(sql, "ROLLBACK") -> @aborted_msg
         true -> nil
@@ -1687,6 +1932,12 @@ defmodule SmartWire do
 
     first =
       try do
+        # (#1068) As run_query/2: a late 'E' is read before the send.
+        absorb_late(conn)
+
+        if tx_failed?(conn) and not first_keyword_is?(sql, "ROLLBACK"),
+          do: raise(Error, message: @aborted_msg)
+
         transport_send(conn, <<?P, 0xFF, 0xFF, 0xFF, 0xFF>> <> sql <> <<0>>)
         co_put(sent: true, sql: sql, kws: :lazy, first_commit: first_keyword_is?(sql, "COMMIT"))
         Process.put({__MODULE__, :busy}, true)
@@ -1799,9 +2050,17 @@ defmodule SmartWire do
     conn = rd.conn
     r = read_byte(conn)
     read_n(conn, 4)
-    unless r in [?N, ?C, ?Z], do: on_other_message()
+    # (#1068) As recv_loop/5: a late 'E' in front of this answer.
+    first = first_message(conn, r)
+    unless r in [?N, ?C, ?Z] or first == :late, do: on_other_message()
 
-    case r do
+    case if(first == :no, do: r, else: first) do
+      :late ->
+        reader_batch(rd, n, acc)
+
+      {:err, emsg} ->
+        server_error(conn, emsg, nil)
+
       ?T ->
         # A new result set: its {:columns, _} element comes before its rows.
         cols = msg_columns(conn)
@@ -1859,7 +2118,7 @@ defmodule SmartWire do
 
       ?Z ->
         read_body(conn)
-        at_ready()
+        at_ready(conn)
 
         cond do
           msg = Process.delete({__MODULE__, :stmt_err}) -> raise Error, message: msg
@@ -1884,11 +2143,17 @@ defmodule SmartWire do
 
   # The answer reached 'Z'. A cancel after a timeout makes it an error.
   defp reader_ok(rd, rows) do
-    if Process.get({__MODULE__, :cancelled}) do
-      {:error, msg} = after_cancel(rd.conn, rd.sql, nil)
-      {:error, rd, error_struct(msg, Process.get({__MODULE__, :sqlstate}))}
-    else
-      {:end, rd, rows}
+    cond do
+      Process.get({__MODULE__, :cancelled}) ->
+        {:error, msg} = after_cancel(rd.conn, rd.sql, nil)
+        {:error, rd, error_struct(msg, Process.get({__MODULE__, :sqlstate}))}
+
+      # (#1068) The cancel of cancel/1 crossed the complete answer.
+      late = Process.get({__MODULE__, :late_err}) ->
+        {:error, rd, error_struct(late_text(late), nil)}
+
+      true ->
+        {:end, rd, rows}
     end
   end
 
@@ -1952,7 +2217,11 @@ defmodule SmartWire do
 
         r == ?Z ->
           read_body(conn)
-          at_ready()
+          at_ready(conn)
+
+          if late = Process.get({__MODULE__, :late_err}),
+            do: Logger.warning("smartwire: after the early end of a stream: " <> late_text(late))
+
           :ok
 
         r == ?E ->
@@ -2036,7 +2305,7 @@ defmodule SmartWire do
     mode != "none" or Keyword.get(opts, :ssl_root_cert) != nil
   end
 
-  defp do_connect(conn, user, password, level, tls_opts) do
+  defp do_connect(conn, user, password, level, tls_opts, sess) do
     # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
     send_msg(conn, <<@hsv2_client_begin::16, 6::16>>)
     hs_version = negotiate_version(conn, 6)
@@ -2103,7 +2372,7 @@ defmodule SmartWire do
 
     # 5. authenticate: 'R' + int32 code; MD5/SHA-256 of salt||password,
     # base64 with trailing '=' stripped.
-    conn = %{conn | backend: authenticate(conn, password)}
+    conn = %{conn | backend: authenticate(conn, password, Keyword.get(tls_opts, :kerberos, false) == true)}
 
     # 6. session bootstrap. (#1024, owner decision 2026-12-11) The FIRST
     # statement announces the client version: NPS 11.2 refuses JSON, JSONB
@@ -2115,6 +2384,27 @@ defmodule SmartWire do
     # encoding — see decode paths) + ISO dates.
     run_query(conn, "set nz_encoding to 'utf8'")
     run_query(conn, "set DateStyle to 'ISO'")
+
+    # (#1073, contract section 6) The session settings, in rule_order, one
+    # statement each. A statement that fails is never skipped: the connect
+    # fails with the setting name, the server text and the source, and
+    # connect/1 closes the socket.
+    for set <- sess.sets do
+      Logger.debug("smartwire: session setting #{set.name} = #{set.literal} (from #{set.source})")
+
+      try do
+        run_query(conn, set.sql)
+      rescue
+        e in Error ->
+          reraise Error,
+                  [message: "session setting '#{set.name}' failed: #{e.message} (from #{set.source}); the connection is closed"],
+                  __STACKTRACE__
+      end
+    end
+
+    if sess.query_timeout,
+      do: Logger.debug("smartwire: session setting query_timeout = #{sess.query_timeout} (from #{sess.timeout_source})")
+
     conn
   end
 
@@ -2129,7 +2419,7 @@ defmodule SmartWire do
     end
   end
 
-  defp authenticate(conn, password) do
+  defp authenticate(conn, password, kerberos) do
     t = case read_byte(conn) do
       ?N -> read_byte(conn)
       b -> b
@@ -2138,6 +2428,37 @@ defmodule SmartWire do
 
     <<code::signed-32>> = read_n(conn, 4)
     cond do
+      # (#1072) kerberos: true means that the server must prove its identity
+      # with an AP-REP. A server that lets the client in with no Kerberos
+      # exchange, or asks for a password, has proved nothing: refuse. The
+      # driver has no password here and never falls back to one.
+      kerberos and code != 2 ->
+        why =
+          cond do
+            code == @auth_req_ok -> "accepted the login with no Kerberos exchange"
+            code in [@auth_req_password, @auth_req_md5, @auth_req_sha256] -> "asks for a password login (authentication code #{code})"
+            code in [7, 8] -> "asks for the GSS-API login (authentication code #{code}), in which NPS sends no AP-REP"
+            true -> "asks for authentication code #{code}"
+          end
+
+        raise Error,
+          message:
+            "kerberos: true was given, but the server #{why}, so it did not prove its identity; " <>
+              "the driver refuses the connection and sends no password"
+
+      code == 2 and kerberos ->
+        kerberos_sendauth(conn)
+
+      # (#753, #1072) The server asks for Kerberos and the caller did not.
+      # NPS also asks for it for a user that does not exist. The driver
+      # never starts Kerberos by itself.
+      code == 2 ->
+        raise Error,
+          message:
+            "the server asks for Kerberos login (authentication code 2); give the connect option " <>
+              "kerberos: true to log in with the Kerberos ticket of this user (see the Kerberos " <>
+              "section of the Elixir README). NPS also asks for Kerberos when the user does not exist on the server"
+
       code == @auth_req_ok -> :ok
       code == @auth_req_password -> send_msg(conn, password <> <<0>>)
       code in [@auth_req_md5, @auth_req_sha256] ->
@@ -2150,16 +2471,73 @@ defmodule SmartWire do
       # Kerberos-mapped user, and also for a user that does not exist. The text
       # "unsupported auth code 2" named neither cause. Say what the server asks
       # for, that this driver lacks it, and who supports it.
-      code in [1, 2] ->
+      code in [1, 7, 8] ->
         raise Error,
           message:
-            "the server asks for Kerberos (GSS) login (authentication code #{code}), " <>
-              "which this driver does not support (see the Kerberos section of the Elixir README); " <>
-              "use the C, Python, Python-async, JDBC, .NET, Rust, Ruby, Julia or PHP driver for " <>
-              "Kerberos. NPS also asks for it when the user does not exist on the server"
+            "the server asks for a Kerberos (GSS) login with authentication code #{code}, " <>
+              "which this driver does not support: it has only the Kerberos 5 login of " <>
+              "authentication code 2 (see the Kerberos section of the Elixir README). " <>
+              "NPS also asks for Kerberos when the user does not exist on the server"
       true -> raise Error, message: "unsupported auth code #{code}"
     end
     auth_response(conn, nil)
+  end
+
+  # (#1072) The krb5 "sendauth" exchange of authentication code 2, as
+  # libsmartwire and the Python driver do it. The helper program makes the
+  # AP-REQ BEFORE the first byte goes out: a failure of Kerberos then leaves
+  # no half exchange on the wire. Lengths here count only the bytes after
+  # them (the other messages of the handshake count their own 4 bytes).
+  #   -> int32 19 "KRB5_SENDAUTH_V1.0\0", int32 8 "netezza\0"
+  #   <- 1 byte, 0 = accepted
+  #   -> int32 n, the bare AP-REQ
+  #   <- int32 status (0 = accepted), int32 n, the bare AP-REP
+  # The AP-REP is the ONLY proof that the peer holds the service key. A
+  # missing AP-REP, a bad one, or a helper that fails is a refused
+  # connection. There is no path from here to a password login.
+  @max_krb_token 1024 * 1024
+
+  defp kerberos_sendauth(conn) do
+    {port, ap_req} =
+      case SmartWire.Kerberos.start(conn.host) do
+        {:ok, port, ap_req} -> {port, ap_req}
+        {:error, msg} -> raise Error, message: msg <> "; the driver sent no login data"
+      end
+
+    try do
+      transport_send(conn, <<19::32, "KRB5_SENDAUTH_V1.0", 0>>)
+      transport_send(conn, <<8::32, "netezza", 0>>)
+
+      case read_byte(conn) do
+        0 -> :ok
+        ack -> raise Error, message: "Kerberos: the server refused the sendauth handshake (answer byte #{ack}); " <>
+                                      "Kerberos may not be enabled for this database or user"
+      end
+
+      transport_send(conn, <<byte_size(ap_req)::32>> <> ap_req)
+      <<status::signed-32>> = read_n(conn, 4)
+
+      if status != 0 do
+        raise Error, message: "Kerberos: the server refused the AP-REQ (status #{status}): the ticket is for " <>
+                                "another service principal, or the keytab of the server does not match the KDC"
+      end
+
+      <<len::signed-32>> = read_n(conn, 4)
+
+      if len <= 0 or len > @max_krb_token do
+        raise Error, message: "Kerberos: the server sent no AP-REP (length #{len}), so it did not prove its " <>
+                                "identity; the driver refuses the connection"
+      end
+
+      ap_rep = read_n(conn, len)
+
+      case SmartWire.Kerberos.verify(port, ap_rep) do
+        :ok -> :ok
+        {:error, msg} -> raise Error, message: msg <> "; the driver refuses the connection"
+      end
+    after
+      SmartWire.Kerberos.close(port)
+    end
   end
 
   # Consume the auth response stream up to ReadyForQuery ('Z'). Returns the
@@ -2589,8 +2967,13 @@ defmodule SmartWire do
   # Returns one %Result{} per statement, in order, or raises Error.
   defp run_query(conn, sql) do
     Process.delete({__MODULE__, :server_err})
+    Process.delete({__MODULE__, :notices})
     co_reset()
     if blank_sql?(sql), do: raise(Error, message: "empty SQL statement: nothing was sent to the server")
+    # (#1068) A late 'E' of the last statement is read first, never as the
+    # answer of this one. It fails the open transaction, so the check below
+    # refuses the statement, and a COMMIT becomes a ROLLBACK with 40000.
+    absorb_late(conn)
 
     # (#237) In a failed transaction NPS ignores every statement and still
     # answers with a tag, and it answers COMMIT with "COMMIT" while it rolls
@@ -2662,13 +3045,15 @@ defmodule SmartWire do
   end
 
   # (#254) A message that ends the answer of the statement, at 'Z'.
-  defp at_ready do
+  defp at_ready(conn) do
     # (#282) 'Z' right after a COMMIT tag and its notice: the notice is that
     # COMMIT's, as no other statement came.
     c = co()
     if c.after_commit and c.ci_after, do: co_commit_err(ci_error(c.ci_after))
     co_put(z_seen: true, ci_after: nil)
     Process.delete({__MODULE__, :busy})
+    # (#1068) A cancel that went out can cross the complete answer.
+    late_after_z(conn)
   end
 
   # The response loop. State: result | dbos descriptor | update count |
@@ -2676,8 +3061,39 @@ defmodule SmartWire do
   defp recv_loop(conn, res, dbos, count, unload) do
     r = read_byte(conn)
     read_n(conn, 4)
-    unless r in [?N, ?C, ?Z], do: on_other_message()
-    dispatch(r, conn, res, dbos, count, unload)
+
+    case first_message(conn, r) do
+      :late ->
+        recv_loop(conn, res, dbos, count, unload)
+
+      {:err, emsg} ->
+        on_other_message()
+        server_error(conn, emsg, unload)
+
+      :no ->
+        unless r in [?N, ?C, ?Z], do: on_other_message()
+        dispatch(r, conn, res, dbos, count, unload)
+    end
+  end
+
+  # A server error of a statement. Drain to ReadyForQuery BEFORE raising, or
+  # the connection desyncs one message per statement (found live).
+  defp server_error(conn, emsg, unload) do
+    if unload, do: File.close(unload)
+    # (#237) An error inside a transaction leaves it failed on the server.
+    if tx_open?(conn), do: set_tx(conn, 1, 1)
+    drain_to_ready(conn)
+    Process.put({__MODULE__, :server_err}, true)
+
+    # (#817) Keep the code of the FIRST server error of the call: a later
+    # ROLLBACK that the driver sends must not replace it.
+    e = Error.server(emsg)
+    unless Process.get({__MODULE__, :sqlstate}), do: Process.put({__MODULE__, :sqlstate}, {e.sqlstate, e.rule, emsg})
+
+    case Process.get({__MODULE__, :ext_load_err}) do
+      nil -> raise e
+      local -> raise %{e | message: load_failure_message(local, emsg)}
+    end
   end
 
   # (#816) One message whose type byte and marker are read. The stream
@@ -2688,7 +3104,7 @@ defmodule SmartWire do
       ?Z ->
         # ReadyForQuery: length (always 0) + empty body — statement done
         read_body(conn)
-        at_ready()
+        at_ready(conn)
 
         # A containment refusal is raised only now: raising where it happened
         # would leave the connection out of phase for the next statement.
@@ -2771,24 +3187,8 @@ defmodule SmartWire do
         recv_loop(conn, nil, dbos, parse_tag(tag, count), unload)
 
       ?E ->
-        # Server error. Drain to ReadyForQuery BEFORE raising, or the
-        # connection desyncs one message per statement (found live).
         emsg = read_body(conn) |> :binary.split(<<0>>) |> hd() |> String.trim()
-        if unload, do: File.close(unload)
-        # (#237) An error inside a transaction leaves it failed on the server.
-        if tx_open?(conn), do: set_tx(conn, 1, 1)
-        drain_to_ready(conn)
-        Process.put({__MODULE__, :server_err}, true)
-
-        # (#817) Keep the code of the FIRST server error of the call: a later
-        # ROLLBACK that the driver sends must not replace it.
-        e = Error.server(emsg)
-        unless Process.get({__MODULE__, :sqlstate}), do: Process.put({__MODULE__, :sqlstate}, {e.sqlstate, e.rule, emsg})
-
-        case Process.get({__MODULE__, :ext_load_err}) do
-          nil -> raise e
-          local -> raise %{e | message: load_failure_message(local, emsg)}
-        end
+        server_error(conn, emsg, unload)
 
       x when x in [?N, ?P, ?L] ->
         body = read_body(conn)
@@ -2860,6 +3260,9 @@ defmodule SmartWire do
   # 'D' PG-style row: null bitmap (MSB first) + length-prefixed values.
   # On our UTF-8 session every 'D'-format value is UTF-8. Returns {:row, row},
   # or {:charset, e} for a value that is not UTF-8 (#1003).
+  # The type OIDs of JSON, JSONB and JSONPATH in a row description (NPS 11.2).
+  @json_oids [2652, 2653, 2654]
+
   defp msg_text_row(conn, res) do
     body = read_body(conn)
     res || recover_at_boundary(conn, "'D' before 'T'")
@@ -2891,8 +3294,17 @@ defmodule SmartWire do
       vals = Enum.reverse(vals)
 
       try do
-        for {v, i} <- Enum.with_index(vals), v != nil,
-            do: SmartWire.Dbos.strict_utf8(v, i, "a text value")
+        # (#1063, contract 9.11) A JSON, JSONB or JSONPATH value has no fixed
+        # encoding on the wire, in a text row too (measured on NPS 11.2):
+        # UTF-8, else LATIN9, under json_encoding. Every other value is UTF-8.
+        vals =
+          for {v, i} <- Enum.with_index(vals) do
+            cond do
+              v == nil -> nil
+              elem(oids, i) in @json_oids -> SmartWire.Dbos.json_text(v, conn.json_encoding, i, "a JSON, JSONB or JSONPATH value")
+              true -> SmartWire.Dbos.strict_utf8(v, i, "a text value")
+            end
+          end
 
         {:row, for({v, i} <- Enum.with_index(vals), do: v && text_row_value(v, elem(oids, i)))}
       rescue
@@ -2925,7 +3337,7 @@ defmodule SmartWire do
 
     whole_frame(conn, "Y", fn ->
       try do
-        {:row, SmartWire.Dbos.decode_tuple(dbos, body, length(res.columns), enc)}
+        {:row, SmartWire.Dbos.decode_tuple(dbos, body, length(res.columns), enc, conn.json_encoding)}
       rescue
         e in SmartWire.Dbos.CharsetError -> {:charset, e}
       end
@@ -2988,7 +3400,7 @@ defmodule SmartWire do
 
     case r do
       ?Z ->
-        at_ready()
+        at_ready(conn)
         server
 
       ?C ->
@@ -3082,7 +3494,7 @@ defmodule SmartWire do
         body = read_body(conn)
         if r == ?C, do: on_tag(conn, body |> :binary.split(<<0>>) |> hd())
         if r == ?N, do: on_notice(body)
-        if r == ?Z, do: at_ready()
+        if r == ?Z, do: at_ready(conn)
         if r == ?Z, do: :ok, else: drain_to_ready(conn)
     end
   end
@@ -3094,8 +3506,8 @@ defmodule SmartWire do
     unless Process.get({__MODULE__, :stmt_err}) do
       r =
         case res do
-          nil -> %Result{update_count: count}
-          r -> %Result{columns: r.columns, rows: Enum.reverse(r.rows), update_count: count}
+          nil -> %Result{update_count: count, notices: take_notices()}
+          r -> %Result{columns: r.columns, rows: Enum.reverse(r.rows), update_count: count, notices: take_notices()}
         end
 
       Process.put({__MODULE__, :results}, [r | Process.get({__MODULE__, :results}, [])])
@@ -3428,7 +3840,18 @@ defmodule SmartWire do
     # EXTAB_ERROR, or the server waits for ever. See ext_load_fail.
     case open_ext_file(conn, path, [:read, :binary], true) do
       {:ok, f} ->
-        result = stream_file(conn, f, block_size)
+        # (#1068, 9.10.1) The reader does not read while it sends the file,
+        # so a cancel must go out at once and not wait for the reader.
+        st = conn.state
+        if st, do: :atomics.put(st, 12, :atomics.get(st, 1))
+
+        result =
+          try do
+            stream_file(conn, f, block_size)
+          after
+            if st, do: :atomics.put(st, 12, 0)
+          end
+
         File.close(f)
         case result do
           :ok -> transport_send(conn, <<@extab_done::signed-32>>)
@@ -4112,16 +4535,322 @@ defmodule SmartWire do
         # (#816 review) In a stream the timeout is one budget for all the
         # waits for the server of the statement, not a new limit per read.
         case Process.get({__MODULE__, :budget_until}) do
-          nil -> conn.timeout || 30_000
-          u -> max(u - System.monotonic_time(:millisecond), 0)
+          nil ->
+            base = conn.timeout || 30_000
+
+            # (#1073) The read never waits past the query timeout moment.
+            case Process.get({__MODULE__, :stmt_until}) do
+              nil -> base
+              u -> min(base, max(u - System.monotonic_time(:millisecond), 0))
+            end
+
+          u ->
+            max(u - System.monotonic_time(:millisecond), 0)
         end
 
       d -> max(min(d, Process.get({__MODULE__, :resend_at}) || d) - System.monotonic_time(:millisecond), 0)
     end
   end
 
-  defp transport_recv(%{transport: :gen_tcp, sock: s} = c, n), do: :gen_tcp.recv(s, n, recv_timeout(c))
-  defp transport_recv(%{transport: :ssl, sock: s} = c, n), do: :ssl.recv(s, n, recv_timeout(c))
+  defp transport_recv_t(%{transport: :gen_tcp, sock: s}, n, t), do: :gen_tcp.recv(s, n, t)
+  defp transport_recv_t(%{transport: :ssl, sock: s}, n, t), do: :ssl.recv(s, n, t)
+
+  # ---- no cancel after the complete answer (#1068, contract 9.10.1) ------------
+  #
+  # A cancel request that reaches NPS after the 'Z' of a statement, while the
+  # session is idle in a transaction, aborts that transaction, and NPS 11.2
+  # then sends an extra 'E' and 'Z'. So cancel/1 sends at once only when the
+  # reader waits on the server. Else it holds the cancel, and the reader
+  # takes the bytes that are already received. The reader sends the held
+  # cancel at the first of: a probe read that finds no byte within 5 ms,
+  # 8 MiB read, or 1 s of reading. A timer sends it after 30 s. A 'Z' makes
+  # the held cancel void.
+  @probe_ms 5
+  @late_max_bytes 8 * 1024 * 1024
+  @late_max_read_us 1_000_000
+  @late_gap_us 10_000
+  @late_wait_ms 500
+
+  # The 1 s bound of reading after the timeout moment. A test can move it.
+  defp late_read_us, do: Application.get_env(:smart_wire, :late_cancel_read_ms, div(@late_max_read_us, 1000)) * 1000
+
+  defp late_cap_ms, do: Application.get_env(:smart_wire, :late_cancel_cap_ms, 30_000)
+
+  # Every read of an answer goes through here while a statement runs.
+  defp sock_read(%{state: st} = conn, n) when st != nil do
+    run = :atomics.get(st, 1)
+
+    if run != 0 and Process.get({__MODULE__, :busy}) do
+      hold_at_query_timeout(conn, st, run)
+      held = :atomics.get(st, 10) == run
+      if held and late_bounds_passed?() do
+        Logger.debug("smartwire: the held cancel request goes out at a read bound: #{inspect(Process.get({__MODULE__, :late}))}")
+        release_held(conn, st, run)
+      end
+
+      timeout_cancel_sent(st, run)
+      t0 = System.monotonic_time(:microsecond)
+
+      case transport_recv_t(conn, n, @probe_ms) do
+        {:ok, data} = ok ->
+          if held, do: late_account(byte_size(data), t0)
+          ok
+
+        {:error, :timeout} ->
+          # No byte within 5 ms: the reader now waits on the server. A
+          # cancel/1 that comes from now on sends at once. The check of slot
+          # 10 after the write of slot 9 closes the race with cancel/1, which
+          # writes slot 10 and then reads slot 9.
+          :atomics.put(st, 9, run)
+
+          try do
+            if :atomics.get(st, 10) == run do
+              Logger.debug("smartwire: the held cancel request goes out: no byte came within #{@probe_ms} ms")
+              release_held(conn, st, run)
+            end
+
+            timeout_cancel_sent(st, run)
+            # The time left is read again here, after the probe: a wait that
+            # ends before the deadline would look like the deadline itself.
+            transport_recv_t(conn, n, recv_timeout(conn))
+          after
+            :atomics.put(st, 9, 0)
+          end
+
+        other ->
+          other
+      end
+    else
+      transport_recv_t(conn, n, recv_timeout(conn))
+    end
+  end
+
+  defp sock_read(conn, n), do: transport_recv_t(conn, n, recv_timeout(conn))
+
+  # (#1073 with 9.10.1) The query timeout moment came while the reader takes
+  # bytes that are already received: the complete answer can be among them,
+  # so the cancel is held, as for cancel/1. (When the moment comes while the
+  # reader waits on the server, the read times out and on_timeout/2 sends
+  # the cancel at once.)
+  defp hold_at_query_timeout(conn, st, run) do
+    u = Process.get({__MODULE__, :stmt_until})
+
+    if u != nil and !Process.get({__MODULE__, :hold_timeout}) and !Process.get({__MODULE__, :cancelled}) and
+         System.monotonic_time(:millisecond) >= u do
+      Process.put({__MODULE__, :hold_timeout}, true)
+
+      if conn.backend != nil and :atomics.get(st, 11) != run and :atomics.get(st, 10) != run do
+        :atomics.put(st, 10, run)
+        start_cap_timer(conn, run)
+      end
+    end
+  end
+
+  # The held cancel of the query timeout went out (from the reader, or from
+  # the timer at the 30 s bound): from now on the statement is a cancelled
+  # statement with ONE drain deadline, as after on_timeout/2.
+  defp timeout_cancel_sent(st, run) do
+    if Process.get({__MODULE__, :hold_timeout}) == true and !Process.get({__MODULE__, :cancelled}) and
+         :atomics.get(st, 11) == run do
+      Process.put({__MODULE__, :cancelled}, true)
+      now = System.monotonic_time(:millisecond)
+      Process.put({__MODULE__, :deadline}, now + drain_ms())
+      Process.put({__MODULE__, :resend_at}, now + div(drain_ms(), 2))
+    end
+  end
+
+  # The time in the reads and the short gaps between them, after the
+  # reader first saw the held cancel. A long gap is the caller's own work
+  # (a paused stream) and does not count.
+  defp late_account(bytes, t0) do
+    t1 = System.monotonic_time(:microsecond)
+    {b, r, last} = Process.get({__MODULE__, :late}, {0, 0, nil})
+    gap = if last != nil and t0 - last < @late_gap_us, do: max(t0 - last, 0), else: 0
+    Process.put({__MODULE__, :late}, {b + bytes, r + (t1 - t0) + gap, t1})
+  end
+
+  defp late_bounds_passed? do
+    {b, r, _} = Process.get({__MODULE__, :late}, {0, 0, nil})
+    b >= @late_max_bytes or r >= late_read_us()
+  end
+
+  # Only one cancel goes out for one run. Slot 11 holds the run whose cancel
+  # went out, or minus the run whose 'Z' the reader read first.
+  defp claim_cancel(st, run) do
+    cur = :atomics.get(st, 11)
+
+    cond do
+      run == 0 or cur == run or cur == -run -> false
+      :atomics.get(st, 1) != run -> false
+      :atomics.compare_exchange(st, 11, cur, run) == :ok -> true
+      true -> claim_cancel(st, run)
+    end
+  end
+
+  defp release_held(conn, st, run) do
+    if claim_cancel(st, run), do: send_cancel(conn)
+    :ok
+  end
+
+  # At 'Z': a held cancel is void. Returns true when a cancel of this run
+  # went out before the 'Z' (it can cross the complete answer).
+  defp mark_complete(st, run) do
+    :atomics.put(st, 10, 0)
+    cur = :atomics.get(st, 11)
+
+    cond do
+      run == 0 or cur == -run -> false
+      cur == run -> true
+      :atomics.compare_exchange(st, 11, cur, -run) == :ok -> false
+      true -> mark_complete(st, run)
+    end
+  end
+
+  # (#1068, 9.10.1 rule 2.1) A cancel of this run went out, the answer
+  # ended without an error, and the session is in a transaction: the
+  # cancel may have aborted it after the 'Z'. Wait at most 0.5 s for the
+  # late 'E' and its 'Z'. When none comes, the next statement looks first.
+  defp late_after_z(%{state: st} = conn) when st != nil do
+    run = :atomics.get(st, 1)
+
+    cond do
+      not mark_complete(st, run) or not tx_open?(conn) ->
+        :ok
+
+      tx_failed?(conn) ->
+        # The answer ended with an error: as a rule the cancel caused it, and
+        # no second 'E' comes. Not certain (the statement can fail by itself
+        # while the cancel crosses), so the next statement looks first. No
+        # wait here: every cancel in a transaction would pay it.
+        :atomics.put(st, 13, 1)
+
+      true ->
+        # A cancel/1 of another process can still be on its way: wait until
+        # the server has applied it (its connection is closed), and only then
+        # start the 0.5 s wait for the late 'E'.
+        wait_cancels(st, System.monotonic_time(:millisecond) + @cancel_ms)
+
+        case late_answer(conn, @late_wait_ms) do
+          nil ->
+            :atomics.put(st, 13, 1)
+
+          text ->
+            set_tx(conn, 1, 1)
+            Process.put({__MODULE__, :late_err}, text)
+        end
+    end
+
+    :ok
+  end
+
+  defp late_after_z(_conn), do: :ok
+
+  # (#1068, 9.10.1 rule 2.2) Before the next statement or COMMIT: read a
+  # late 'E' that is already here. It never becomes the answer of the next
+  # statement, and the connection stays open.
+  defp absorb_late(%{state: st} = conn) when st != nil do
+    if :atomics.exchange(st, 13, 0) == 1 do
+      case late_answer(conn, @probe_ms) do
+        nil ->
+          # Not here yet. It can still come in front of the answer of the
+          # statement that is sent now: first_message/2 looks for it.
+          Process.put({__MODULE__, :late_pending}, true)
+          :ok
+
+        text ->
+          if tx_open?(conn), do: set_tx(conn, 1, 1)
+
+          Logger.warning(
+            "smartwire: a cancel request reached the server after the last statement had " <>
+              "ended; the server aborted the open transaction (server: #{text})"
+          )
+      end
+    end
+
+    :ok
+  end
+
+  defp absorb_late(_conn), do: :ok
+
+  # (#1068, 9.10.1 rule 2.2) The first message of an answer, when a late 'E'
+  # was possible and had not come before the send. An 'E' with the cancel
+  # text, for a statement whose own cancel did not go out, is that late 'E':
+  # the server sent it and its 'Z' before it read this statement. Read both,
+  # fail the transaction and go on: the real answer of this statement
+  # follows. Without this the statement took the late 'E' as its answer and
+  # every later statement read the answer of the statement before it.
+  # Returns :late, {:err, text} (another 'E': its body is read) or :no.
+  defp first_message(%{state: st} = conn, r) do
+    pending = Process.delete({__MODULE__, :late_pending})
+
+    if pending == true and r == ?E and st != nil do
+      text = read_body(conn) |> :binary.split(<<0>>) |> hd() |> String.trim()
+      run = :atomics.get(st, 1)
+
+      if String.contains?(String.downcase(text), "cancel") and :atomics.get(st, 11) != run do
+        case read_byte(conn) do
+          ?Z ->
+            read_n(conn, 4)
+            read_body(conn)
+
+          other ->
+            raise Error, message: "the server sent message #{other} after a late cancel error, not ReadyForQuery"
+        end
+
+        if tx_open?(conn), do: set_tx(conn, 1, 1)
+        co_put(late_abort: true)
+
+        Logger.warning(
+          "smartwire: a cancel request reached the server after the last statement had " <>
+            "ended; the server aborted the open transaction (server: #{text})"
+        )
+
+        :late
+      else
+        {:err, text}
+      end
+    else
+      :no
+    end
+  end
+
+  # The late answer: 'E' and then 'Z'. nil when no byte comes in `wait` ms.
+  # Any other message after a 'Z' means the stream is out of step: close.
+  defp late_answer(conn, wait) do
+    case transport_recv_t(conn, 1, wait) do
+      {:error, :timeout} ->
+        nil
+
+      {:ok, "E"} ->
+        read_n(conn, 4)
+        text = read_body(conn) |> :binary.split(<<0>>) |> hd() |> String.trim()
+
+        case read_byte(conn) do
+          ?Z ->
+            read_n(conn, 4)
+            read_body(conn)
+            text
+
+          other ->
+            close_now(conn)
+            raise Error, message: "the server sent message #{other} after a late cancel error, " <>
+                                    "not ReadyForQuery; the connection is closed"
+        end
+
+      {:ok, <<b>>} ->
+        close_now(conn)
+        raise Error, message: "the server sent message #{b} after ReadyForQuery, before the " <>
+                                "next statement; the connection is closed"
+
+      {:error, why} ->
+        raise Error, message: "recv: #{inspect(why)}"
+    end
+  end
+
+  defp late_text(text),
+    do:
+      "the statement ended, but its cancel request reached the server after the end: the " <>
+        "server aborted the open transaction; roll back (server: #{text}) (SQLSTATE 57014)"
 
   defp read_n(_conn, 0), do: <<>>
   defp read_n(conn, n) do
@@ -4136,7 +4865,7 @@ defmodule SmartWire do
   end
 
   defp read_n_now(conn, n) do
-    case transport_recv(conn, n) do
+    case sock_read(conn, n) do
       {:ok, data} when byte_size(data) == n -> data
       {:ok, data} -> data <> read_n(conn, n - byte_size(data))
       {:error, :timeout} -> on_timeout(conn, n)
@@ -4159,6 +4888,11 @@ defmodule SmartWire do
         send_cancel(conn)
         read_n(conn, n)
 
+      # A read that ends before the drain deadline is not the deadline: read
+      # on. Without this an early wake closed the session at half time.
+      (d = Process.get({__MODULE__, :deadline})) != nil and System.monotonic_time(:millisecond) < d ->
+        read_n(conn, n)
+
       Process.get({__MODULE__, :deadline}) != nil ->
         # (#292) After a failed load the guard sends a cancel at the full
         # deadline too, then closes (the cancel first: a close under a running
@@ -4176,7 +4910,10 @@ defmodule SmartWire do
 
       Process.get({__MODULE__, :busy}) && conn.backend != nil ->
         Process.put({__MODULE__, :cancelled}, true)
-        send_cancel(conn)
+        # (#1068) The read waited on the server, so send at once; but only
+        # one cancel per run (a cancel/1 may have sent it already).
+        st = conn.state
+        if st == nil or claim_cancel(st, :atomics.get(st, 1)), do: send_cancel(conn)
         now = System.monotonic_time(:millisecond)
         Process.put({__MODULE__, :deadline}, now + drain_ms())
         Process.put({__MODULE__, :resend_at}, now + div(drain_ms(), 2))

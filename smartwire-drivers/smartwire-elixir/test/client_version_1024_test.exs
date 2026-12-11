@@ -9,6 +9,9 @@
 # Run: elixir test/client_version_1024_test.exs
 Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
+# (#1073) No session file of this machine can reach the test.
+System.put_env("SMARTWIRE_SESSION_MACHINE_FILE", "")
+System.put_env("SMARTWIRE_SESSION_USER_FILE", "")
 Code.require_file("support/scripted_nps.exs", __DIR__)
 
 defmodule ClientVersion1024Test do

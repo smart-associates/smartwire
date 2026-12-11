@@ -1,6 +1,8 @@
-# Test for #1003: NCHAR, NVARCHAR, JSON, JSONB and JSONPATH values of a table
-# row (DBOS) and every value of a text row (a query with no FROM, the 'D'
-# message) must be valid UTF-8. A bad byte fails the call with SQLSTATE
+# Test for #1003: NCHAR and NVARCHAR values of a table row (DBOS) and every
+# value of a text row (a query with no FROM, the 'D' message) must be valid
+# UTF-8. (#1063, contract 9.11) JSON, JSONB and JSONPATH are the exception:
+# bytes that are not valid UTF-8 decode as LATIN9, never as an error; the
+# test json_1063_test.exs has the option json_encoding. A bad byte fails the call with SQLSTATE
 # 22021 and the column name. The driver first reads the answer to its end and
 # sends no cancel, so the connection stays usable, and an open transaction
 # is not failed (coordinator rule of PR #967). Before the fix the bytes went
@@ -11,6 +13,9 @@
 # Run: elixir test/utf8_strict_1003_test.exs
 Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
+# (#1073) No session file of this machine can reach the test.
+System.put_env("SMARTWIRE_SESSION_MACHINE_FILE", "")
+System.put_env("SMARTWIRE_SESSION_USER_FILE", "")
 Code.require_file("support/scripted_nps.exs", __DIR__)
 
 defmodule Utf8Strict1003Test do
@@ -105,9 +110,16 @@ defmodule Utf8Strict1003Test do
 
     for {t, what} <- names, enc <- [:latin9, :latin1, :utf8] do
       r = raised(fn -> one(t, @bad, enc) end)
-      check("type #{t} under #{enc}: invalid UTF-8 raises CharsetError",
-            match?(%SmartWire.Dbos.CharsetError{index: 0, offset: 3, byte: 0xE9, hint: false}, r) and
-              r.what == what, inspect(r))
+
+      if t in [30, 31, 32] do
+        # (#1063) never 22021: the bytes are LATIN9
+        check("type #{t} under #{enc}: bytes that are not UTF-8 decode as LATIN9", r == {:value, "café"}, inspect(r))
+      else
+        check("type #{t} under #{enc}: invalid UTF-8 raises CharsetError",
+              match?(%SmartWire.Dbos.CharsetError{index: 0, offset: 3, byte: 0xE9, hint: false}, r) and
+                r.what == what, inspect(r))
+      end
+
       v = one(t, @good, enc)
       want = if t == 25, do: String.pad_trailing(@good, 20), else: @good
       check("type #{t} under #{enc}: valid UTF-8 is unchanged", v == want, inspect(v))
@@ -162,9 +174,14 @@ defmodule Utf8Strict1003Test do
     check("a text row with valid UTF-8 reads unchanged", r.rows == [[@good, ~s({"a":"é"})]], inspect(r.rows))
 
     call_checks(c, st, "tN", "1 (N)", "an NVARCHAR value")
-    call_checks(c, st, "tJ", "2 (J)", "a JSON value")
+    # (#1063) JSON bytes that are not UTF-8 are LATIN9, in a table row and in a text row.
+    r = SmartWire.query(c, "tJ")
+    check("tJ: a JSON value in LATIN9 reads as text, no error",
+          match?({:ok, %{rows: [[@good, "{}"], [@good, ~s({"a":"café"})]]}}, r), inspect(r))
     call_checks(c, st, "dA", "1 (A)", "a text value")
-    call_checks(c, st, "dB", "2 (B)", "a text value")
+    r = SmartWire.query(c, "dB")
+    check("dB: a JSON value in LATIN9 in a text row reads as text, no error",
+          match?({:ok, %{rows: [[@good, ~s({"a":"é"})]]}}, r), inspect(r))
 
     # Streams: the rows before the bad row come first, then 22021; a caller
     # that stops before the bad row gets no error.
