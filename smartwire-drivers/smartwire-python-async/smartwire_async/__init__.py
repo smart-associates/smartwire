@@ -2566,7 +2566,7 @@ class Connection:
 
         A failure raises SmartWireError. Its text names the failed set and
         says which sets are committed. `executemany_failed_set` is the
-        1-based number of that set (None when COMMIT failed) and
+        1-based number of that set (None when BEGIN or COMMIT failed) and
         `executemany_rowcount` the rows that stay done (0 when the batch is
         rolled back, -1 when the outcome is unknown). conn.notices holds
         the notices of every set."""
@@ -2587,7 +2587,9 @@ class Connection:
                     and not _has_tx_control(sql))
         was_in_tx = self._in_tx
         notices: List[str] = []
-        state = {"sets": 0, "rows": 0, "failed": None}
+        # Review S3: "begun" and "all_ran" tell a failed BEGIN and a failed
+        # COMMIT apart in the error text.
+        state = {"sets": 0, "rows": 0, "failed": None, "begun": False, "all_ran": False}
 
         async def run_sets():
             for params in itertools.chain(first, sets):
@@ -2606,18 +2608,20 @@ class Connection:
         try:
             if batch_tx:
                 async with self.transaction():
+                    state["begun"] = True
                     await run_sets()
+                    state["all_ran"] = True
             else:
                 await run_sets()
         except SmartWireError as e:
-            self._explain_executemany_failure(e, state, batch_tx, was_in_tx)
+            self._explain_executemany_failure(e, state, batch_tx, was_in_tx, sql)
             raise
         finally:
             self.notices = notices
         return state["rows"]
 
     def _explain_executemany_failure(self, e: "SmartWireError", state: dict, batch_tx: bool,
-                                     was_in_tx: bool) -> None:
+                                     was_in_tx: bool, sql: str) -> None:
         """#978: add to the error which set failed and what is committed.
         The commit claim follows the rule of #716: "committed" only when it
         is sure, never as a guess."""
@@ -2625,12 +2629,21 @@ class Connection:
         e.executemany_failed_set = k
         before = ("no set ran before it" if ran == 0 else
                   "set 1 ran" if ran == 1 else f"sets 1-{ran} ran")
+        where = f"set {k} failed"
         if isinstance(e, CommitOutcomeUnknownError):
             e.executemany_rowcount = -1
             fate = f"all {ran} sets ran in one transaction; the outcome of its COMMIT is unknown"
-        elif batch_tx and k is None:
+            where = "COMMIT failed"
+        elif batch_tx and not state["begun"]:
+            # Review S3: BEGIN failed (for example on a busy connection).
+            # Before, the text said "COMMIT failed".
+            e.executemany_rowcount = 0
+            fate = "no set ran: nothing is committed"
+            where = "BEGIN failed"
+        elif batch_tx and state["all_ran"]:
             e.executemany_rowcount = 0
             fate = f"all {ran} sets ran in one transaction, and COMMIT failed: none is committed"
+            where = "COMMIT failed"
         elif batch_tx:
             if self._in_tx and not self._closed:
                 e.executemany_rowcount = -1
@@ -2640,17 +2653,28 @@ class Connection:
                 e.executemany_rowcount = 0
                 fate = (f"{before}; all sets are rolled back: executemany ran them in one"
                         " transaction, none is committed")
-        elif was_in_tx:
+        elif was_in_tx and self._in_tx and not _has_tx_control(sql):
             e.executemany_rowcount = rows
             fate = (f"{before} ({rows} rows) and are NOT committed: "
                     + ("the transaction is aborted, call rollback()" if self._tx_failed
                        else "they are in the open transaction"))
-        else:
+        elif not was_in_tx and not self._in_tx and not _has_tx_control(sql):
             # Autocommit: each earlier set got its own answer, so it is
             # committed. The failed set is not claimed.
             e.executemany_rowcount = rows
             fate = f"{before} ({rows} rows) and are committed" if ran else before
-        where = f"set {k} failed" if k is not None else "COMMIT failed"
+        elif ran == 0:
+            e.executemany_rowcount = 0
+            fate = before
+        else:
+            # Review S4 (the #716 rule): SQL text with its own transaction
+            # control, or a transaction state that changed, gives no claim.
+            e.executemany_rowcount = -1
+            fate = (f"{before} ({rows} rows); executemany cannot tell which of them are"
+                    " committed: the SQL text has its own transaction control, or the"
+                    " transaction state changed")
+        if k is None and where.startswith("set"):
+            where = "reading the parameter sets failed"
         e.args = (f"{e.args[0] if e.args else ''} [executemany: {where}; {fate}]",) + e.args[1:]
 
     async def query_params(self, sql: str, params: Sequence) -> Result:

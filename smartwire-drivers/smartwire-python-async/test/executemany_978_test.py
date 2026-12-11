@@ -58,6 +58,7 @@ class FakeNps:
         self.sql = []
         self.in_tx = False
         self.aborted = False
+        self.fail = set()       # "COMMIT" or "ROLLBACK": answer it with an error
 
     async def serve(self, reader, writer):
         try:
@@ -66,7 +67,12 @@ class FakeNps:
                 sql = (await reader.readuntil(b"\0"))[:-1].decode()
                 self.sql.append(sql)
                 head = sql.split()[0].upper()
-                if head == "BEGIN":
+                if head in self.fail:
+                    # The transaction stays open (a ROLLBACK that failed) or
+                    # is aborted (a COMMIT that failed).
+                    out = frame("E", f"ERROR:  {head} refused (test)\n".encode() + b"\0")
+                    self.aborted = self.in_tx
+                elif head == "BEGIN":
                     self.in_tx, self.aborted = True, False
                     out = tag("BEGIN")
                 elif head in ("COMMIT", "ROLLBACK"):
@@ -170,7 +176,7 @@ async def t_open_transaction(conn, nps):
 async def t_plain_path_failure(conn, nps):
     # DDL is not batched: each set commits on its own.
     try:
-        await conn.executemany("CREATE TABLE ? (k INT)", [("t1",), ("bad",), ("t3",)])
+        await conn.executemany("COMMENT ON TABLE t IS ?", [("t1",), ("bad",), ("t3",)])
         check(False, "set 2 must fail")
     except SmartWireError as e:
         check("set 2" in str(e) and "set 1 ran" in str(e) and "are committed" in str(e),
@@ -230,9 +236,89 @@ async def t_notices(conn, nps):
           f"the notices of every set reach conn.notices, in order: {conn.notices}")
 
 
+async def t_begin_failure_named(conn, nps):
+    """Review S3: a BEGIN that fails is reported as BEGIN, never as COMMIT."""
+    slow = asyncio.ensure_future(conn.query("COMMENT ON TABLE t IS 'x'"))
+    await asyncio.sleep(0)            # the connection is busy: BEGIN is refused
+    try:
+        await conn.executemany(INS, [(1, "a"), (2, "b")])
+        check(False, "a busy connection must refuse")
+    except SmartWireError as e:
+        text = str(e)
+        check("BEGIN failed" in text and "COMMIT" not in text and "no set ran" in text,
+              f"the error names BEGIN: {text}")
+        check(e.executemany_failed_set is None and e.executemany_rowcount == 0,
+              f"no set, no row: {e.executemany_failed_set} {e.executemany_rowcount}")
+    await slow
+    check(not any(s.startswith("INSERT") for s in nps.sql), f"no set was sent: {nps.sql}")
+
+
+async def t_commit_failure_named(conn, nps):
+    """Review S5: a COMMIT that fails is named, and nothing is committed."""
+    nps.fail.add("COMMIT")
+    try:
+        await conn.executemany(INS, [(1, "a"), (2, "b")])
+        check(False, "COMMIT must fail")
+    except SmartWireError as e:
+        text = str(e)
+        check("COMMIT failed" in text and "none is committed" in text
+              and "all 2 sets ran" in text, f"the error names COMMIT: {text}")
+        check(e.executemany_failed_set is None and e.executemany_rowcount == 0,
+              f"no failed set, row count 0: {e.executemany_failed_set} {e.executemany_rowcount}")
+    nps.fail.clear()
+    check(not conn.in_transaction, "no transaction is open")
+
+
+async def t_rollback_not_confirmed(conn, nps):
+    """Review S5: a batch whose ROLLBACK fails never says "rolled back"."""
+    nps.fail.add("ROLLBACK")
+    try:
+        await conn.executemany(INS, [(1, "a"), (2, "bad")])
+        check(False, "set 2 must fail")
+    except SmartWireError as e:
+        text = str(e)
+        check("ROLLBACK of the batch transaction was not confirmed" in text
+              and "none is committed" not in text, f"no rollback claim: {text}")
+        check(e.executemany_rowcount == -1, f"the outcome is unknown: {e.executemany_rowcount}")
+    check(conn.in_transaction, "the driver still sees the open transaction")
+    nps.fail.clear()
+    await conn.rollback()
+
+
+async def t_tx_control_no_commit_claim(conn, nps):
+    """Review S4 (#716 rule): SQL text with its own transaction control
+    never gets the claim "committed", nor "NOT committed"."""
+    for before in (False, True):
+        nps.sql.clear()
+        if before:
+            await conn.begin()
+        try:
+            await conn.executemany("INSERT INTO t VALUES (?); COMMIT", [(1,), (2,), ("bad",)])
+            check(False, "set 3 must fail")
+        except SmartWireError as e:
+            text = str(e)
+            check("set 3 failed" in text and "sets 1-2 ran" in text
+                  and "and are committed" not in text and "NOT committed" not in text
+                  and "cannot tell" in text,
+                  f"no commit claim ({before}): {text}")
+            check(e.executemany_rowcount == -1, f"the outcome is unknown: {e.executemany_rowcount}")
+        if conn.in_transaction:
+            await conn.rollback()
+    nps.sql.clear()
+    try:
+        await conn.executemany("BEGIN; INSERT INTO t VALUES (?)", [(1,), (2,), ("bad",)])
+        check(False, "set 3 must fail")
+    except SmartWireError as e:
+        check("and are committed" not in str(e), f"no commit claim for BEGIN text: {e}")
+    if conn.in_transaction:
+        await conn.rollback()
+
+
 async def amain():
     for fn in (t_no_sets, t_one_set_autocommit, t_batch_one_transaction, t_batch_failure_rolls_back,
-               t_open_transaction, t_plain_path_failure, t_bad_sets, t_iterator_error, t_notices):
+               t_open_transaction, t_plain_path_failure, t_bad_sets, t_iterator_error, t_notices,
+               t_begin_failure_named, t_commit_failure_named, t_rollback_not_confirmed,
+               t_tx_control_no_commit_claim):
         await with_conn(fn)
 
 
