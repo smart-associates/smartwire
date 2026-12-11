@@ -1,0 +1,120 @@
+#!/usr/bin/env ruby
+# Test for #983, part 2: typed values.
+# - typed: false (the default) keeps every value a String: old callers see
+#   no change.
+# - typed: true gives Integer, BigDecimal (NUMERIC, no precision loss),
+#   Float, true/false, Date (proleptic Gregorian, BC too), Time (UTC, with
+#   the wall clock of the TIMESTAMP and every microsecond) and binary
+#   Strings. TIME, TIMETZ, INTERVAL and text stay Strings.
+# - A value that does not parse raises ValueDecodeError after the whole
+#   answer is read: never a wrong value, and the connection stays usable.
+# - Binding: Date (also BC), Time (also BC) and SmartWire::Blob (X'..').
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+require 'smartwire'
+require 'bigdecimal'
+require 'date'
+require_relative 'fake_nps_816'
+
+SmartWire::Client.drain_seconds = 4
+cast = ->(text, oid) { SmartWire.cast_value(text, oid) }
+
+# ---- 1. one value per type -------------------------------------------------
+check(cast.call('42', 23) == 42 && cast.call('42', 23).is_a?(Integer), 'INT4 -> Integer')
+check(cast.call('-128', 2500) == -128, 'BYTEINT -> Integer')
+check(cast.call('-32768', 21) == -32_768, 'SMALLINT -> Integer')
+check(cast.call('-9223372036854775808', 20) == -9_223_372_036_854_775_808, 'BIGINT min -> Integer')
+big = '-12345678901234567890123456.789012345678'
+v = cast.call(big, 1700)
+check(v.is_a?(BigDecimal) && v.to_s('F') == big, "NUMERIC(38) keeps every digit: #{v.inspect}")
+check(cast.call('0.10', 1700) == BigDecimal('0.1'), 'NUMERIC 0.10')
+check(cast.call('1.5', 701) == 1.5 && cast.call('0.1', 700) == 0.1, 'DOUBLE and REAL -> Float')
+check(cast.call('NaN', 701).nan?, 'DOUBLE NaN')
+check(cast.call('-Infinity', 701) == -Float::INFINITY && cast.call('Infinity', 700) == Float::INFINITY, 'infinities')
+check(cast.call('true', 16) == true && cast.call('false', 16) == false, 'BOOLEAN -> true/false')
+d = cast.call('2024-02-29', 1082)
+check(d.is_a?(Date) && d == Date.new(2024, 2, 29), "DATE -> Date: #{d.inspect}")
+# Proleptic Gregorian, as NPS: 1500-03-01 is not the Julian 1500-03-01.
+d = cast.call('1500-03-01', 1082)
+check(d.jd == Date.new(1500, 3, 1, Date::GREGORIAN).jd && d.to_s == '1500-03-01', "DATE 1500 is Gregorian: #{d.jd}")
+d = cast.call('0044-03-15 BC', 1082)
+check(d.year == -43 && d.month == 3 && d.day == 15, "DATE 44 BC is year -43: #{d.inspect}")
+t = cast.call('2024-06-30 23:59:58.000123', 1114)
+check(t.is_a?(Time) && t.utc? && [t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec] == [2024, 6, 30, 23, 59, 58, 123],
+      "TIMESTAMP -> UTC Time with microseconds: #{t.inspect} #{t.usec}")
+t = cast.call('0001-01-01 00:00:00 BC', 1114)
+check(t.year.zero?, "TIMESTAMP 1 BC is year 0: #{t.inspect}")
+check(cast.call('2024-06-30 10:00:00', 1114).usec.zero?, 'TIMESTAMP without a fraction')
+check(cast.call('10:00:00.5', 1083) == '10:00:00.5', 'TIME stays a String')
+check(cast.call('1 day 02:00:00', 1186) == '1 day 02:00:00', 'INTERVAL stays a String')
+check(cast.call('abc', 1043) == 'abc', 'VARCHAR stays a String')
+bin = "\x00\xFF'".b
+check(cast.call(bin, 2568).equal?(bin), 'VARBINARY stays the binary String')
+check(cast.call(nil, 23).nil?, 'NULL stays nil')
+[['x1', 23], ['1.2.3', 1700], ['2024-13-01', 1082], ['tru', 16], ['2024-01-01 25:00:00', 1114]].each do |text, oid|
+  cast.call(text, oid)
+  check(false, "#{text.inspect} (OID #{oid}) must raise")
+rescue SmartWire::ValueDecodeError => e
+  check(e.message.include?(text) && e.sqlstate == '22P02', "bad #{text.inspect}: #{e.message}")
+end
+
+# ---- 2. binding typed values -----------------------------------------------
+c0 = SmartWire::Client.allocate
+lit = ->(v) { c0.send(:literal, v) }
+check(lit.call(Date.new(2024, 2, 29)) == "'2024-02-29'", "Date literal: #{lit.call(Date.new(2024, 2, 29))}")
+check(lit.call(Date.new(-43, 3, 15)) == "'0044-03-15 BC'", "BC Date literal: #{lit.call(Date.new(-43, 3, 15))}")
+check(lit.call(Time.utc(0, 1, 1, 0, 0, 0)) == "'0001-01-01 00:00:00.000000 BC'", "BC Time literal: #{lit.call(Time.utc(0, 1, 1))}")
+check(lit.call(Time.utc(2024, 1, 2, 3, 4, 5, 6)) == "'2024-01-02 03:04:05.000006'", 'Time literal unchanged')
+check(lit.call(SmartWire::Blob.new("\x00\xFF'".b)) == "X'00ff27'", "Blob literal: #{lit.call(SmartWire::Blob.new("\x00\xFF'".b))}")
+check(lit.call(SmartWire::Blob.new('')) == "X''", 'empty Blob')
+check(lit.call(BigDecimal('-12345678901234567890.123456789')) == ' -12345678901234567890.123456789', 'BigDecimal literal')
+
+# ---- 3. over the wire --------------------------------------------------------
+def desc(*cols) = msg('T', [cols.size].pack('s>') + cols.map { |n, oid| "#{n}\0" + [oid, -1, -1].pack('l> s> l>') + "\0" }.join)
+
+def text_row(*vals)
+  bm = Array.new((vals.size + 7) / 8, 0)
+  vals.each_with_index { |v, i| bm[i / 8] = (bm[i / 8] || 0) | (0x80 >> (i % 8)) unless v.nil? }
+  msg('D', bm.pack('C*') + vals.compact.map { |v| [v.bytesize + 4].pack('l>') + v.b }.join)
+end
+
+COLS = [['I', 23], ['N', 1700], ['B', 16], ['D', 1082], ['T', 1114], ['F', 701], ['V', 1043], ['X', 2568], ['Z', 23]].freeze
+fake = FakeNps.new do |sql, c, _f|
+  case sql
+  when 'ROW' then c.write(desc(*COLS) + text_row('7', '1.50', 't', '2024-01-02', '2024-01-02 03:04:05.5', '2.5', 'v', "X'00FF'", nil) + done + ready)
+  when 'BADROW' then c.write(desc(['I', 23]) + text_row('1') + text_row('zz') + text_row('3') + done + ready)
+  else c.write(row_desc + data_row(1) + done + ready)
+  end
+end
+c = connect(fake)
+row = c.query('ROW').rows[0]
+check(row == ['7', '1.50', 'true', '2024-01-02', '2024-01-02 03:04:05.5', '2.5', 'v', "\x00\xFF".b, nil],
+      "typed: false keeps Strings (backward compatible): #{row.inspect}")
+check(c.typed == false, 'typed is false by default')
+c.close
+
+c = connect(fake, typed: true)
+row = c.query('ROW').rows[0]
+want = [7, BigDecimal('1.5'), true, Date.new(2024, 1, 2), Time.utc(2024, 1, 2, 3, 4, Rational(55, 10)), 2.5, 'v', "\x00\xFF".b, nil]
+check(row == want, "typed: true: #{row.inspect}")
+check(row[1].is_a?(BigDecimal) && row[4].usec == 500_000, 'BigDecimal and microseconds')
+got = []
+c.each_row('ROW') { |r| got << r }
+check(got == [want], "each_row gives typed rows: #{got.inspect}")
+begin
+  c.query('BADROW')
+  check(false, 'a bad INT4 text must raise')
+rescue SmartWire::ValueDecodeError => e
+  check(e.message.include?('column 1 (I)'), "names the column: #{e.message}")
+end
+check(c.query('SELECT 1').rows == [[1]], 'the connection is in step after the decode error')
+c.typed = false
+check(c.query('SELECT 1').rows == [['1']], 'typed = false switches back to Strings')
+begin
+  connect(fake, typed: 'yes')
+  check(false, 'typed must be true or false')
+rescue SmartWire::Error => e
+  check(e.message.include?('typed'), e.message)
+end
+c.close
+fake.close
+finish!

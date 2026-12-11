@@ -101,6 +101,86 @@ module SmartWire
     def sqlstate = '22021'
   end
 
+  # (#983) A value that typed: true cannot convert (the server text does not
+  # parse as its type). The driver read the whole answer before it raised.
+  class ValueDecodeError < Error
+    def sqlstate = '22P02'
+  end
+
+  # (#983) Binary data for a parameter: it binds as the hex literal X'..',
+  # which NPS stores in VARBINARY as the same bytes. A plain String binds as
+  # text. The value is a String with the bytes.
+  class Blob < String
+    def initialize(bytes = '')
+      super(bytes.to_s.b)
+    end
+  end
+
+  # (#983) OIDs that typed: true converts. Every other type stays a String:
+  # TIME, TIMETZ and INTERVAL have no exact Ruby class.
+  INTEGER_OIDS = [20, 21, 23, 2500].freeze
+  FLOAT_OIDS = [700, 701].freeze
+  NUMERIC_OID = 1700
+  BOOL_OID = 16
+  DATE_OID = 1082
+  TIMESTAMP_OID = 1114
+  DATE_RE = /\A(\d{4,})-(\d\d)-(\d\d)( BC)?\z/.freeze
+  TIMESTAMP_RE = /\A(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(?:\.(\d{1,6}))?( BC)?\z/.freeze
+  FLOAT_WORDS = { 'NaN' => Float::NAN, 'Infinity' => Float::INFINITY, '-Infinity' => -Float::INFINITY }.freeze
+
+  # (#983) The Ruby value of the server text of one value (typed: true).
+  # Integer for the integer types; BigDecimal for NUMERIC (every digit);
+  # Float for REAL and DOUBLE; true or false; Date for DATE and a UTC Time
+  # for TIMESTAMP, both in the proleptic Gregorian calendar as NPS (Ruby's
+  # default calendar is Julian before 1582) and with year 0 for 1 BC. A
+  # TIMESTAMP has no zone: the Time is UTC with the same wall clock, because
+  # a local Time cannot hold a wall clock in a daylight-saving gap. Text
+  # that does not parse raises ValueDecodeError: a guess would be wrong
+  # data with no sign.
+  def self.cast_value(text, oid)
+    return text if text.nil?
+
+    case oid
+    when *INTEGER_OIDS then Integer(text, 10)
+    when NUMERIC_OID
+      raise ArgumentError unless text.match?(/\A[+-]?(\d+(\.\d*)?|\.\d+)\z/)
+
+      require 'bigdecimal'
+      BigDecimal(text)
+    when *FLOAT_OIDS then FLOAT_WORDS.fetch(text) { Float(text) }
+    when BOOL_OID then { 'true' => true, 'false' => false }.fetch(text) { raise ArgumentError }
+    when DATE_OID
+      m = DATE_RE.match(text) or raise ArgumentError
+      require 'date'
+      Date.new(astro_year(m[1], m[4]), m[2].to_i, m[3].to_i, Date::GREGORIAN)
+    when TIMESTAMP_OID
+      m = TIMESTAMP_RE.match(text) or raise ArgumentError
+      h, mi, sec = m[4].to_i, m[5].to_i, m[6].to_i
+      raise ArgumentError if h > 23 || mi > 59 || sec > 59
+
+      usec = m[7] ? m[7].ljust(6, '0').to_i : 0
+      y, mo, d = astro_year(m[1], m[8]), m[2].to_i, m[3].to_i
+      raise ArgumentError unless mo.between?(1, 12) && d.between?(1, 31)
+
+      t = Time.utc(y, mo, d, h, mi, sec + Rational(usec, 1_000_000))
+      raise ArgumentError unless t.month == mo && t.day == d # Time.utc rolls 02-30 over
+
+      t
+    else text
+    end
+  rescue ArgumentError, TypeError, Date::Error
+    raise ValueDecodeError, "the server text #{text.to_s[0, 60].inspect} of type OID #{oid} does not parse as its type"
+  end
+
+  # (#983) The text of a date or timestamp for NPS: year 0 and below get
+  # the BC form ("0044-03-15 BC" for Ruby year -43).
+  def self.bc_text(year, rest)
+    year <= 0 ? "#{format('%04d', 1 - year)}#{rest} BC" : "#{format('%04d', year)}#{rest}"
+  end
+
+  # (#983) NPS writes 1 BC as "0001 ... BC"; Ruby counts it as year 0.
+  def self.astro_year(digits, bc) = bc ? 1 - digits.to_i : digits.to_i
+
   # (#950) One value of the connect option char_varchar_encoding: the
   # canonical name and the Ruby encoding of the stored bytes.
   CharVarcharEncoding = Struct.new(:name, :encoding) do
@@ -597,7 +677,7 @@ module SmartWire
                      connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
                      tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
                      drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS, char_varchar_encoding: 'latin9',
-                     autocommit: true, on_notice: nil)
+                     autocommit: true, on_notice: nil, typed: false)
       # (#748) A port outside 1..65535 reaches the OS wrapped (70000 became
       # 4464) or as a raw SocketError, so the login went to another service.
       # Refuse it here, before any network I/O. A String is refused too.
@@ -635,6 +715,7 @@ module SmartWire
       unless [true, false].include?(autocommit)
         raise Error, "autocommit must be true or false, got #{autocommit.inspect}; nothing was sent"
       end
+      raise Error, "typed must be true or false, got #{typed.inspect}; nothing was sent" unless [true, false].include?(typed)
       unless on_notice.nil? || on_notice.respond_to?(:call)
         raise Error, "on_notice must respond to call (a Proc), got #{on_notice.class}; nothing was sent"
       end
@@ -645,6 +726,7 @@ module SmartWire
       client.unload_timestamp = unload_timestamp == true
       client.instance_variable_set(:@stream_drain_seconds, drain_seconds)
       client.instance_variable_set(:@notice_handler, on_notice)
+      client.typed = typed
       client.instance_variable_set(:@keepalive,
                                    tcp_keepalive ? [tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count] : nil)
       client.send(:do_connect, host, port, database, user, password, security_level, kerberos,
@@ -776,6 +858,17 @@ module SmartWire
     # back and raises TransactionRolledBackError (40000), as the Python and
     # JDBC drivers do (#140). NPS has no SAVEPOINT, so there are no nested
     # transactions.
+
+    # (#983) false (the default): every value is a String (nil is NULL), as
+    # before. true: SmartWire.cast_value converts the values of each row
+    # (Integer, BigDecimal, Float, true/false, Date, Time; see README).
+    attr_reader :typed
+
+    def typed=(value)
+      raise Error, "typed must be true or false, got #{value.inspect}" unless [true, false].include?(value)
+
+      @typed = value
+    end
 
     # (#983) true (the default): each statement commits on its own. false:
     # the driver sends BEGIN before the first statement, and the statements
@@ -1029,6 +1122,22 @@ module SmartWire
       ensure
         finish_statement
       end
+    end
+
+    # (#983) The row with each value converted (typed: true), or the
+    # ValueDecodeError (with the column) for the caller to raise at 'Z',
+    # after the rest of the answer is read: a raise in mid-answer would
+    # leave the answer on the socket.
+    def typed_row(row, columns)
+      row.each_with_index.map { |v, i| SmartWire.cast_value(v, columns[i].oid) }
+    rescue ValueDecodeError => e
+      i = row.each_index.find do |k|
+        SmartWire.cast_value(row[k], columns[k].oid)
+        false
+      rescue ValueDecodeError
+        true
+      end
+      ValueDecodeError.new("column #{i.to_i + 1} (#{columns[i.to_i]&.name}): #{e.message}")
     end
 
     # (#983) autocommit = false: open the transaction before the statement,
@@ -1330,6 +1439,8 @@ module SmartWire
         when 'D' # PG-style row: null bitmap (MSB first) + len-prefixed values
           body = read_body
           raise Error, "'D' before 'T'" unless res
+          next if pending.is_a?(ValueDecodeError) # (#983) drop the rest, raise at 'Z'
+
           n = res.columns.size
           bm = body[0, (n + 7) / 8]
           pos = bm.size
@@ -1343,6 +1454,10 @@ module SmartWire
             row[i] = text_row_value(body[pos, incl - 4].force_encoding('UTF-8'), res.columns[i].oid)
             pos += incl - 4
           end
+          if @typed
+            row = typed_row(row, res.columns)
+            (pending ||= row; next) if row.is_a?(ValueDecodeError)
+          end
           sink ? deliver(sink, row, sql) : res.rows << row
         when 'X' # dbos tuple descriptor (real-table scans)
           @dbos = DbosDesc.parse(read_body)
@@ -1354,13 +1469,17 @@ module SmartWire
           # answer and drop it: a close in mid-answer restarts NPS 7.2 (#188),
           # and a raise here would leave the answer on the socket. The error
           # goes to the caller at 'Z'.
-          next if pending.is_a?(CharDecodeError)
+          next if pending.is_a?(CharDecodeError) || pending.is_a?(ValueDecodeError)
 
           begin
             row = @dbos.decode_tuple(body, res.columns.size, @char_enc, res.columns)
           rescue CharDecodeError => e
             pending ||= e
             next
+          end
+          if @typed
+            row = typed_row(row, res.columns)
+            (pending ||= row; next) if row.is_a?(ValueDecodeError)
           end
           sink ? deliver(sink, row, sql) : res.rows << row
         when 'C' # CommandComplete: tag like "INSERT 0 5"
@@ -2864,7 +2983,12 @@ module SmartWire
       # the server refuses the ISO "T" form of DateTime. Send the wall-clock
       # time with all six digits of microseconds. NPS TIMESTAMP has no zone,
       # so the offset is not sent (the server ignored it before too).
-      when Time, DateTime then "'#{v.strftime('%Y-%m-%d %H:%M:%S.%6N')}'"
+      when Time, DateTime
+        # (#983) Year 0 and below are BC: NPS reads "0001-01-01 ... BC" for
+        # Ruby year 0, and refuses a minus year.
+        "'#{SmartWire.bc_text(v.year, v.strftime('-%m-%d %H:%M:%S.%6N'))}'"
+      when Date then "'#{SmartWire.bc_text(v.year, v.strftime('-%m-%d'))}'" # (#983) also BC
+      when Blob then "X'#{v.unpack1('H*')}'" # (#983) binary data as the hex literal
       when true then 'true'
       when false then 'false'
       when Integer then ' ' + v.to_s
