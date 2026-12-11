@@ -149,11 +149,15 @@ pub(crate) fn fake_nps(handler: impl Fn(&str) -> Reply + Send + Sync + 'static) 
                 t.extend_from_slice(&[b'Z', 0, 0, 0, 0]);
                 t.extend_from_slice(&0i32.to_be_bytes());
                 s.write_all(&t).unwrap();
-                for _ in 0..BOOTSTRAP {
+                for i in 0..BOOTSTRAP {
                     if read_query(&mut s).is_none() { return; }
+                    // Count the login before the last answer goes out. The
+                    // client returns from connect() when it reads that
+                    // answer, so a test that reads the count then never
+                    // sees the count of the login before.
+                    if i + 1 == BOOTSTRAP { lg.fetch_add(1, Ordering::SeqCst); }
                     s.write_all(&answer(&["SET VARIABLE"])).unwrap();
                 }
-                lg.fetch_add(1, Ordering::SeqCst);
                 while let Some(query) = read_query(&mut s) {
                     q.lock().unwrap().push(query.clone());
                     let ok = match handler(&query) {
