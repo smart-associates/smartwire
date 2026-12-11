@@ -39,7 +39,9 @@ public class LateCancel1064Test {
             lateErrorWithinTheWait();
             lateErrorFoundByTheNextStatement();
             lateErrorFoundByCommit();
+            lateErrorAfterTheNextStatementWentOut();
             cancelBetweenBeginAndTheStatement();
+            cancelWithNoQueryStopsTheRun();
             closeSendsTheHeldCancelFirst();
         } finally {
             WireConnection.afterSendForTests = null;
@@ -106,21 +108,39 @@ public class LateCancel1064Test {
         }
     }
 
-    /** A server that keeps sending with no 'Z': the read bound (bytes) sends the held cancel. */
+    /**
+     * A server that keeps sending with no 'Z': the read bounds send the held
+     * cancel, first the byte bound, then the read-time bound. The probe time
+     * is long here, so a pause of the flood cannot send the cancel.
+     */
     static void readBoundSendsTheHeldCancel() throws Exception {
-        long oldBytes = WireConnection.lateCancelMaxBytes;
-        WireConnection.lateCancelMaxBytes = 64 * 1024;
-        try (Fake f = new Fake(); SmartWireConnection c = f.connect(); Statement s = c.createStatement()) {
-            cancelOnceWritten(f, s, "FLOOD");
-            try { s.execute("FLOOD"); fail("FLOOD returned"); }
-            catch (SQLException e) {
-                expect("read bound: 57014", "57014".equals(e.getSQLState()), e.getSQLState() + " " + e.getMessage());
+        long oldBytes = WireConnection.lateCancelMaxBytes, oldRead = WireConnection.lateCancelMaxReadMs;
+        long oldProbe = WireConnection.lateCancelProbeMs;
+        try {
+            for (String bound : new String[]{"bytes", "read time"}) {
+                WireConnection.lateCancelProbeMs = 15_000;
+                WireConnection.lateCancelMaxBytes = bound.equals("bytes") ? 64 * 1024 : Long.MAX_VALUE / 4;
+                WireConnection.lateCancelMaxReadMs = bound.equals("bytes") ? 600_000 : 300;
+                try (Fake f = new Fake(); SmartWireConnection c = f.connect(); Statement s = c.createStatement()) {
+                    cancelOnceWritten(f, s, "FLOOD");
+                    long t0 = System.nanoTime();
+                    try { s.execute("FLOOD"); fail("FLOOD returned"); }
+                    catch (SQLException e) {
+                        expect("read bound (" + bound + "): 57014", "57014".equals(e.getSQLState()), e.getSQLState() + " " + e.getMessage());
+                    }
+                    WireConnection.afterSendForTests = null;
+                    double sec = (System.nanoTime() - t0) / 1e9;
+                    expect("read bound (" + bound + "): one cancel request, before the probe time", f.cancels.size() == 1 && sec < 10,
+                        f.cancels.size() + " after " + sec + " s");
+                    WireConnection.lateCancelProbeMs = oldProbe;
+                    expect("read bound (" + bound + "): the next SELECT returns its own answer", one(s, "SELECT 8") == 8, "");
+                }
             }
-            WireConnection.afterSendForTests = null;
-            expect("read bound: one cancel request", f.cancels.size() == 1, String.valueOf(f.cancels.size()));
-            expect("read bound: the next SELECT returns its own answer", one(s, "SELECT 8") == 8, "");
         } finally {
+            WireConnection.afterSendForTests = null;
             WireConnection.lateCancelMaxBytes = oldBytes;
+            WireConnection.lateCancelMaxReadMs = oldRead;
+            WireConnection.lateCancelProbeMs = oldProbe;
         }
     }
 
@@ -262,6 +282,39 @@ public class LateCancel1064Test {
         }
     }
 
+    /**
+     * The late 'E' is still on the way when the next statement goes out: it
+     * comes as the first message of that answer, and the answer of the
+     * statement follows. The driver reads both, so no later statement reads
+     * the answer of the statement before it.
+     */
+    static void lateErrorAfterTheNextStatementWentOut() throws Exception {
+        try (Fake f = new Fake(); SmartWireConnection c = f.connect(); Statement s = c.createStatement()) {
+            c.setAutoCommit(false);
+            s.execute("INSERT 1");
+            f.lateWithNextAnswer = true; f.applyDelayMs = 80;
+            Thread t = new Thread(() -> {
+                try { f.quickEndStarted.await(5, TimeUnit.SECONDS); s.cancel(); }
+                catch (Exception e) { System.out.println("cancel thread: " + e); }
+            });
+            t.start();
+            s.execute("QUICKEND");
+            t.join();
+            try { s.execute("INSERT 2"); fail("the INSERT returned as a success in the aborted transaction"); }
+            catch (SQLException e) {
+                expect("late 'E' with the next answer: 57014 with the server text",
+                    "57014".equals(e.getSQLState()) && e.getMessage().contains("Query was cancelled"), e.toString());
+            }
+            expect("late 'E' with the next answer: the connection is open", !c.isClosed() && !f.clientClosed, "");
+            try { c.commit(); fail("commit() returned"); }
+            catch (SQLException e) { expect("late 'E' with the next answer: commit() gives 40000", "40000".equals(e.getSQLState()), e.toString()); }
+            expect("late 'E' with the next answer: nothing was committed", f.commits == 0, "");
+            expect("late 'E' with the next answer: later statements read their own answers",
+                one(s, "SELECT 22") == 22 && one(s, "SELECT 23") == 23, "");
+            c.rollback();
+        }
+    }
+
     /** cancel() between the driver's BEGIN and the statement: the session is idle, so no cancel request. */
     static void cancelBetweenBeginAndTheStatement() throws Exception {
         try (Fake f = new Fake(); SmartWireConnection c = f.connect(); Statement s = c.createStatement()) {
@@ -278,8 +331,41 @@ public class LateCancel1064Test {
             }
             WireConnection.afterSendForTests = null;
             expect("cancel after BEGIN: no cancel request reached the idle session", f.idleCancelsInTx == 0, String.valueOf(f.idleCancelsInTx));
+            // Two correct outcomes: the driver did not send the statement (and
+            // rolled back its BEGIN), or the statement went out first and the
+            // cancel stopped it (the transaction is then failed). A rollback fits both.
+            c.rollback();
             expect("cancel after BEGIN: the connection is open and in step", !c.isClosed() && one(s, "SELECT 18") == 18, "");
             c.rollback();
+        }
+    }
+
+    /**
+     * The timeout of a run fires while no query of the run waits for its 'Z'
+     * (the session is idle): no cancel request goes out, and the run sends
+     * nothing more. Its next query is refused as cancelled.
+     */
+    static void cancelWithNoQueryStopsTheRun() throws Exception {
+        try (Fake f = new Fake(); SmartWireConnection c = f.connect()) {
+            SmartWireStatement st = (SmartWireStatement) c.createStatement();
+            long run = c.beginRun(st);
+            try {
+                expect("idle run: the cancel is accepted", c.cancelRun(run), "");
+                try { c.statementQuery("SELECT 31"); fail("the stopped run sent its next query"); }
+                catch (IOException e) {
+                    expect("idle run: the next query of the run is refused as cancelled",
+                        e.getMessage().contains("Query was cancelled") && e.getMessage().contains("did not send"), e.getMessage());
+                }
+                expect("idle run: the run counts as cancelled", c.wasCancelled(run), "");
+            } finally {
+                c.endRun(run);
+            }
+            Thread.sleep(200);
+            expect("idle run: no cancel request went out, and the query was not sent", f.cancels.isEmpty() && !f.queries.contains("SELECT 31"),
+                f.cancels.size() + " " + f.queries);
+            try (Statement s = c.createStatement()) {
+                expect("idle run: the next run works", one(s, "SELECT 32") == 32, "");
+            }
         }
     }
 
@@ -363,6 +449,8 @@ public class LateCancel1064Test {
         final CountDownLatch[] written = {new CountDownLatch(1)};
         final Object lock = new Object();
         volatile boolean running, cancelFlag, inTx, aborted, clientClosed, closedBeforeCancel, floodIgnoresCancel;
+        /** The late 'E' and 'Z' go out just before the answer of the next query (they were on the way). */
+        volatile boolean lateWithNextAnswer, latePending;
         volatile int commits, idleCancelsInTx, cancelledRunning;
         volatile long lateErrorDelayMs, applyDelayMs;
         volatile Socket session;
@@ -410,6 +498,7 @@ public class LateCancel1064Test {
                     if (running) { cancelFlag = true; lock.notifyAll(); }
                     else if (inTx && !aborted) { aborted = true; idleCancelsInTx++; late = true; }
                 }
+                if (late && lateWithNextAnswer) { latePending = true; late = false; }
                 if (late) {
                     // NPS 11.2 (#1025): the session is idle in a transaction; the
                     // cancel aborts it, and an extra 'E' and 'Z' follow.
@@ -495,6 +584,11 @@ public class LateCancel1064Test {
                     written[0] = new CountDownLatch(1);
                     // One answer goes out in one write, with its 'Z', as a fast server sends it.
                     ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    if (latePending) {
+                        latePending = false;
+                        msg(out, 'E', "ERROR:  Query was cancelled.");
+                        out.write('Z'); out.write(new byte[8]);
+                    }
                     boolean endTx = false;
                     synchronized (lock) { running = true; }
                     try {

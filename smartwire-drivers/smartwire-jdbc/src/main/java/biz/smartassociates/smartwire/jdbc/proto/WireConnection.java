@@ -177,7 +177,14 @@ public final class WireConnection {
         // the reader then sends it itself (watchedRead).
         boolean held=false;
         if(haveBackendKey){
-            if(watched){ synchronized(holdLock){ hold=new Hold(-1,true,true); holdBytes=0; holdReadNanos=0; } held=true; }
+            if(watched){
+                synchronized(holdLock){
+                    Hold old=hold;
+                    if(old!=null) old.settle(Hold.VOID);   // this drain sends the one cancel of the query
+                    hold=new Hold(-1,true,true); holdBytes=0; holdReadNanos=0;
+                }
+                held=true;
+            }
             else {
                 try { sendCancel(); }
                 catch(IOException | RuntimeException e){ LOG.warning("cancel after the OutOfMemoryError failed: "+e); }
@@ -1519,6 +1526,42 @@ public final class WireConnection {
         }
     }
 
+    /** #1064: this query went out while the late answer of an earlier cancel could still be on the way. Guarded by holdLock. */
+    private boolean lateCarry;
+    /** #1064: the count of messages of the current answer (the late answer can only be the first). */
+    private int answerMsgs;
+
+    /** #1064: an 'E' as the first message is the late answer of an earlier cancel (no cancel went out for this query). */
+    private boolean lateCarryFor(String emsg){
+        long gen;
+        synchronized(abortLock){ gen=queryGen; }
+        synchronized(holdLock){
+            if(!lateCarry || sentGen==gen || !emsg.contains("Query was cancelled")) return false;
+            lateCarry=false; lateArmed=false;
+            return true;
+        }
+    }
+
+    private void endLateCarry(){
+        long gen;
+        synchronized(abortLock){ gen=queryGen; }
+        synchronized(holdLock){
+            if(!lateCarry) return;
+            lateCarry=false;
+            if(sentGen!=gen) lateArmed=false;   // a cancel of this query keeps its own window
+        }
+    }
+
+    /** #1064: wait at most ms for a byte of the server; true when one is here. */
+    private boolean awaitBytes(long ms) throws IOException {
+        long until=System.nanoTime()+ms*1_000_000L;
+        while(in.available()<=0 && (plainIn==null || plainIn.available()<=0)){
+            if(System.nanoTime()-until>=0) return false;
+            java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+        }
+        return true;
+    }
+
     /** #1064: a cancel went out, and its late answer can still come. */
     public boolean lateCancelPossible(){ synchronized(holdLock){ return lateArmed; } }
 
@@ -1540,11 +1583,11 @@ public final class WireConnection {
     public synchronized String takeLateCancel(long waitMs) throws IOException {
         synchronized(holdLock){ if(!lateArmed) return null; }
         if(open!=null || !isOpen()) return null;   // a paused set reads the rest first
-        long until=System.nanoTime()+waitMs*1_000_000L;
-        while(in.available()<=0 && (plainIn==null || plainIn.available()<=0)){
-            if(System.nanoTime()-until>=0) return null;
-            java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
-        }
+        if(!awaitBytes(waitMs)) return null;
+        // Only an 'E' is the late answer. Another byte (a NOTICE that the
+        // server sends by itself) stays for the next answer, as before #1064.
+        int first=peekHere();
+        if(first>=0 && first!='E') return null;
         String text=null;
         for(int i=0;i<2;i++){   // a cancel and its resend can both cross the 'Z'
             int t=readByte();
@@ -1570,9 +1613,12 @@ public final class WireConnection {
      */
     public static final class LateCancelAbort extends IOException {
         public final String serverText;
-        public LateCancelAbort(String serverText){
+        public LateCancelAbort(String serverText){ this(serverText, false); }
+        /** sent: the statement went out before the late answer came; the server ignored it in the aborted transaction. */
+        public LateCancelAbort(String serverText, boolean sent){
             super("query error: "+serverText+" (the cancel request of an earlier statement reached the server after"
-                +" that statement had ended, and the server aborted the open transaction; the driver did not send this statement)");
+                +" that statement had ended, and the server aborted the open transaction; "
+                +(sent ? "the server did not run this statement)" : "the driver did not send this statement)"));
             this.serverText=serverText;
         }
     }
@@ -2219,10 +2265,14 @@ public final class WireConnection {
         // #1064 (9.10.1): the late answer of a cancel that crossed the 'Z' of
         // an earlier answer. Read it here, never as the answer of this query,
         // and do not send this query: the server aborted the transaction.
+        boolean carry=false;
         if(lateCancelPossible()){
             String late=takeLateCancel(0);
-            synchronized(holdLock){ lateArmed=false; }   // this query starts a new window
+            // Not here yet: it can still be on the way. Then it comes as the
+            // first message of the answer of this query (see the 'E' handler).
+            carry=late==null;
             if(late!=null){
+                synchronized(holdLock){ lateArmed=false; }
                 // This query has no tags and no results of its own.
                 lastTxTag=null; tagsAfterTxTag=0; sawAbortState=false;
                 lastUpdateCount=-1; lastSteps.clear(); lastDroppedSteps=0; lastNotices.clear();
@@ -2237,6 +2287,8 @@ public final class WireConnection {
         setReading(true);   // #188: from the send until the 'Z'
         try { out.write(msg); out.flush(); }
         catch (IOException e) { setReading(false); closeQuietly(); throw e; }   // rule F: a part-sent query desyncs the session
+        synchronized(holdLock){ lateCarry=carry; }
+        answerMsgs=0;
         java.util.function.Consumer<String> sentHook=afterSendForTests;
         if(sentHook!=null) sentHook.accept(sql);
         lastUpdateCount=-1;
@@ -2282,6 +2334,7 @@ public final class WireConnection {
         while(true){
             int r=readByte();
             readN(4);                 // 4-byte marker follows every control byte
+            answerMsgs++;
             switch(r){
             case 'Z': {               // ReadyForQuery: len (always 0) + empty body
                 readN(readI32());
@@ -2402,6 +2455,23 @@ public final class WireConnection {
                 // the whole session desyncs (found live: a failed DROP TABLE
                 // made every subsequent query return the wrong response).
                 drainToReady();
+                // #1064 (9.10.1): the late answer of a cancel of an EARLIER
+                // statement that was still on the way when this query went
+                // out. The server applied that cancel before this query (the
+                // cancel socket was at EOF), so this 'E' is not the answer of
+                // this query: the answer follows. Read it too, or every later
+                // statement reads the answer of the statement before it.
+                if(answerMsgs==1 && lateCarryFor(emsg)){
+                    boolean more=awaitBytes(lateCancelErrorWaitMs*4);
+                    if(more) drainToReady();
+                    else LOG.warning("after the late answer of a cancel request the server sent no answer for this statement within "
+                        +lateCancelErrorWaitMs*4+" ms");
+                    setReading(false);
+                    synced=true;
+                    if(p.streamed!=null) p.streamed.more=false;
+                    LOG.warning("a cancel request reached the server after its statement had ended; server: "+emsg);
+                    throw new LateCancelAbort(emsg, true);
+                }
                 setReading(false);    // #188
                 synced=true;
                 if(p.streamed!=null) p.streamed.more=false;   // #816
@@ -2521,6 +2591,7 @@ public final class WireConnection {
             // #816: a paused answer is still on the socket; the session stays busy (#188).
             if(!p.paused) setReading(false);
             else voidHold(false);   // #1064: a timer or cancel of this read call ends with it
+            endLateCarry();         // #1064: the window of a late answer ends with the first answer after it
             // #292: stop the watchdog of a failed load. This waits for a
             // cancel send in progress to end (EOF of its socket), so a late
             // cancel cannot reach the next statement (#188 F2 addendum 3).
