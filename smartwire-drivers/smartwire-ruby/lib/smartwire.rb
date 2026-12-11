@@ -1302,19 +1302,23 @@ module SmartWire
 
       reader = @stream_fiber
       @drain_exc = nil
-      ok = begin
-        !(@busy && @s) || drain_until(nil, idle: drain_seconds)
-      rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
-        warn "smartwire: WARNING - the read of the rest of the stream failed (#{e.message})"
-        false
+      begin
+        ok = begin
+          !(@busy && @s) || drain_until(nil, idle: drain_seconds)
+        rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
+          warn "smartwire: WARNING - the read of the rest of the stream failed (#{e.message})"
+          false
+        end
+      ensure
+        # (#1026 S-D) Also after a second interrupt that closed the socket.
+        @streaming = false
+        @stream_fiber = @open_stream = @wait_budget = nil
+        finish_statement
+        # (#1026) The suspended reader of the stream never resumes, so its
+        # claim on the connection ends here. (#1026 S-A) Never another
+        # caller's claim: a caller that took the claim over keeps it.
+        @cancel_mutex.synchronize { @owner = nil if @owner.equal?(reader) }
       end
-      @streaming = false
-      @stream_fiber = @open_stream = @wait_budget = nil
-      finish_statement
-      # (#1026) The suspended reader of the stream never resumes, so its
-      # claim on the connection ends here. (#1026 S-A) Never another
-      # caller's claim: a caller that took the claim over keeps it.
-      @cancel_mutex.synchronize { @owner = nil if @owner.equal?(reader) }
       close_quietly if !ok && @drain_exc # (#1026) the kept exception goes first
       raise_drain_exc
       return if ok
@@ -2675,9 +2679,20 @@ module SmartWire
     # transport error (Fiber#raise) is kept, and the drain reads on: a raise
     # out of the drain left the answer on the socket, and the driver then
     # closed the socket under the running statement (NPS 7.2 restarts).
+    # (#1026 S-D) A SECOND interrupt (Ctrl-C again, Thread#raise of an
+    # Interrupt or another SignalException) reaches the wait at once, also
+    # inside the masked drain. The user asks to stop now: the driver closes
+    # the socket and the interrupt goes on. The drain has no hard ceiling
+    # (a close under a running query restarts NPS 7.2, #188), so this is the
+    # one way out of a drain that waits for a slow server.
     def drain_wait(dir, left)
-      SmartWire.wait_ready(@s, dir, left)
+      Thread.handle_interrupt(SignalException => :immediate) { SmartWire.wait_ready(@s, dir, left) }
     rescue *DRIVER_ERRORS
+      raise
+    rescue SignalException => e
+      warn "smartwire: WARNING - a second interrupt (#{e.class}) during the drain; closing the connection " \
+           'under the running statement'
+      close_quietly
       raise
     rescue Exception => e # rubocop:disable Lint/RescueException
       @drain_exc ||= e

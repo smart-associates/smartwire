@@ -255,4 +255,69 @@ section('S-C session change allowlist') do
   fake.close
 end
 
+# ---- S-D --------------------------------------------------------------------
+section('S-D a second interrupt during the drain') do
+  SmartWire::Client.drain_seconds = 1
+  fake = FakeNps.new do |sql, c, _f|
+    case sql
+    when 'NEVER'
+      c.write(server_error('ERROR:  done late')) unless IO.select([c], nil, nil, 6.0)
+    when 'DRIP'
+      c.write(row_desc)
+      30.times { |i| c.write(data_row(i)); sleep 0.3 }
+      c.write(done + ready)
+    else c.write(row_desc + data_row(1) + done + ready)
+    end
+  end
+  mono = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+  dead = TCPServer.new('127.0.0.1', 0)
+  dead_port = dead.addr[1]
+  dead.close
+  { 'no cancel key' => ->(c) { c.instance_variable_set(:@backend_key, nil) },
+    'cancel send fails' => ->(c) { c.instance_variable_set(:@peer, ['127.0.0.1', dead_port]) } }.each do |label, prep|
+    c = connect(fake)
+    prep.call(c)
+    t0 = mono.call
+    th = Thread.new do
+      Timeout.timeout(0.3) { c.query('NEVER') }
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      e
+    end
+    sleep 1.5
+    th.raise(Interrupt, 'second interrupt')
+    ended = th.join(2.0)
+    dt = mono.call - t0
+    r = ended ? th.value : :still_running
+    check(ended && dt < 3.0, "S-D #{label}: the second interrupt ends the drain at once (#{dt.round(2)} s)")
+    check(r.is_a?(Interrupt) && r.message == 'second interrupt', "S-D #{label}: the second interrupt goes on (#{r.inspect})")
+    check(c.closed?, "S-D #{label}: the connection is closed")
+    th.kill if th.alive?
+    th.join(7)
+    c.close rescue nil
+  end
+  # The drain of an abandoned RowStream (a server that sends a row every 0.3 s).
+  c = connect(fake)
+  rs = c.each_row('DRIP')
+  rs.next
+  t0 = mono.call
+  th = Thread.new do
+    c.query('SELECT 1')
+  rescue Exception => e # rubocop:disable Lint/RescueException
+    e
+  end
+  sleep 1.0
+  th.raise(Interrupt, 'second interrupt')
+  ended = th.join(2.0)
+  dt = mono.call - t0
+  r = ended ? th.value : :still_running
+  check(ended && dt < 2.5, "S-D abandoned stream: the interrupt ends the drain at once (#{dt.round(2)} s)")
+  check(r.is_a?(Interrupt), "S-D abandoned stream: the interrupt goes on (#{r.inspect})")
+  check(c.closed?, 'S-D abandoned stream: the connection is closed')
+  th.kill if th.alive?
+  c.close rescue nil
+  fake.close
+ensure
+  SmartWire::Client.drain_seconds = 2
+end
+
 finish!
