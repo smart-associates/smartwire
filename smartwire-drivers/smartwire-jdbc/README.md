@@ -58,7 +58,7 @@ all parameters.
 | Capability | Status |
 |---|---|
 | Connect + authenticate (MD5 / SHA-256, negotiated) | Yes |
-| Full type decoding, real-table scans (dbos tuples) | Yes: every integer width, numeric to 38 digits, float, bool, date/time/timestamp/interval, char/varchar (LATIN9), nchar/nvarchar/json (UTF-8) |
+| Full type decoding, real-table scans (dbos tuples) | Yes: every integer width, numeric to 38 digits, float, bool, date/time/timestamp/interval, char/varchar (LATIN9 by default, see `char_varchar_encoding`), nchar/nvarchar/json (UTF-8) |
 | `PreparedStatement` with injection-safe binding | Yes, verified against hostile input |
 | External tables (bulk load and unload) + `.nzlog`/`.nzbad` retrieval | Yes, both directions |
 | TLS (`securityLevel` 2/3), including old self-signed appliance certificates | Yes |
@@ -405,6 +405,70 @@ The driver reads the column types from `_v_relation_column` for every
 batch (one small catalog query), so the next batch sees a change of the table.
 The driver does not cache them: a stale type is not sure to fail the load.
 
+## CHAR and VARCHAR encoding (#956)
+
+The driver sets the UTF-8 session (`set nz_encoding to 'utf8'`) at every
+login. Measured live on NPS 7.2 and NPS 11.2, the server then sends text in
+two forms:
+
+- A row that the server reads from a table (a dbos tuple) carries the
+  CHAR and VARCHAR bytes as they are stored. The server does not convert
+  them. NPS stores CHAR and VARCHAR as LATIN9 (ISO 8859-15), so `€` comes as
+  the one byte `0xA4`.
+- A row with no table (a query with no `FROM`, a catalog view) comes as
+  UTF-8 text. The server converts it.
+
+The connection property `char_varchar_encoding` sets how the driver decodes
+the stored bytes of a table row. It has no effect on a row with no table:
+the driver decodes that row as UTF-8 for every value. NCHAR, NVARCHAR and
+JSON values are UTF-8 for every value.
+
+| Value | What the driver does with the stored bytes | Use it when |
+|---|---|---|
+| `latin9` (default) | Decodes them as LATIN9. This is the behaviour before #956. | Always, unless you know that a loader stored other bytes. |
+| `latin1` | Decodes them as ISO 8859-1. The eight LATIN9 positions give `¤ ¦ ¨ ´ ¸ ¼ ½ ¾`, not `€ Š š Ž ž Œ œ Ÿ`. | Only to get the result of a driver that reads Latin-1. |
+| `utf8` | Decodes them as UTF-8. Bytes that are not valid UTF-8 fail the read with SQLSTATE 22021 (`SQLDataException`). The driver never puts U+FFFD in their place. | A loader (for example an external table of a UTF-8 file) stored UTF-8 bytes in CHAR or VARCHAR columns. |
+
+The driver accepts the spellings of `smartwire-python`, matched as Python
+matches a codec name. For example `ISO-8859-15`, `iso8859_15` and `l9` are
+`latin9`; `latin`, `Latin-1`, `iso-8859-1` and `cp819` are `latin1`; `UTF-8`,
+`utf_8` and `u8` are `utf8`. An empty value is the default. Any other value
+fails the connect with SQLSTATE HY024 before a socket opens. The error does
+not show the value.
+
+```
+jdbc:smartwire://nps-host:5480/DEV?user=u&char_varchar_encoding=utf8
+```
+
+The option changes only the read. The driver sends SQL text as UTF-8, and
+the server converts it to LATIN9 when it stores a CHAR or VARCHAR value. So
+with `utf8`, a value that you write through the driver is read back with
+error 22021 when it has a character above 127. Live results on both
+appliances for `€uro Š ž œ Ÿ` (test `CharEncoding956E2E`):
+
+| Stored bytes | `latin9` | `latin1` | `utf8` |
+|---|---|---|---|
+| LATIN9 (written through SQL) | `€uro Š ž œ Ÿ` | `¤uro ¦ ¸ ½ ¾` | error 22021 |
+| UTF-8 (stored with `chr()`) | the UTF-8 bytes as LATIN9 characters | the UTF-8 bytes as Latin-1 characters | `€uro Š ž œ Ÿ` |
+| no table (`SELECT '€uro Š ž œ Ÿ'`) | `€uro Š ž œ Ÿ` | `€uro Š ž œ Ÿ` | `€uro Š ž œ Ÿ` |
+| UTF-8 of `café ż €` (stored with `chr()`) | `cafÃ© ÅŒ â` + U+0082 + `¬` | `cafÃ© Å¼ â` + U+0082 + `¬` | `café ż €` |
+| no table (`SELECT 'café ż €'`) | `café ? €` | `café ? €` | `café ? €` |
+
+The last row shows that the server converts SQL text to LATIN9 also for a
+row with no table: `ż` is not in LATIN9, so the server gives `?`. Only bytes
+that a loader stores as they are can hold such a character, and only `utf8`
+reads them back.
+
+After error 22021 the server has completed the SQL text, and the driver has
+read the rest of the answer. The connection stays open. Error 22021 is a read
+error of the driver, not of the server, so it does not mark the transaction
+failed: inside a transaction, the next statement and `commit()` work, and no
+25P02 follows. When the server also sends an error in the same SQL text (for
+example `SELECT v FROM t; SELECT 1/0`), the driver reports the SQLSTATE of the
+server error, and the transaction is failed as for every server error. An
+early close of a result set (#816) reads the rest of the rows and drops them
+without a decode, so a bad value in a row that you never read gives no error.
+
 ## TCP keepalive (#257)
 
 NPS sends no signal when a connection dies. Without keepalive, a pooled or
@@ -519,6 +583,7 @@ Give a property in the URL query or in the `Properties` object. The driver match
 | `socketTimeout` | seconds | `0` | Alias of `session.query_timeout`. The driver cancels the statement and drains the answer; the socket stays open. |
 | `drainTimeout` | seconds, 1..2147483 | `60` | Time without data while a close reads the rest of an open result set. After it the driver closes the socket and the close throws 08006. |
 | `ApplicationName` | string | none | Alias of `session.client_application_name`. |
+| `char_varchar_encoding` | `latin9`, `latin1`, `utf8` (and the `smartwire-python` spellings) | `latin9` | Decode of the stored bytes of a CHAR or VARCHAR table value. `utf8` refuses bytes that are not UTF-8 with 22021. A row with no table is always UTF-8. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-956). |
 | `session.<name>` | per setting | per setting | A session setting that the catalog `session-settings.json` lists. |
 
 The catalog `smartwire-drivers/session-settings.json` defines the `session.<name>` keys. The active rows are `time_zone`, `client_application_name`, `client_workstation_name`, `client_user_id`, `client_accounting_string`, `priority`, `query_timeout`, `inlist_threshold`, `show_deleted_records`, `serializable`, `max_query_restarts`, `enable_hashjoin`, `enable_mergejoin`, `enable_nestloop`, `enable_seqscan`, `enable_jit_stats`, `enable_jit_join`, `enable_factrel_planner` and `factrel_size_threshold`. The contract is in `docs/session-settings.md`.

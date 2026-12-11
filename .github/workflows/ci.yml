@@ -657,6 +657,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/stream_fatal_816_test.php
       # (#817) getSqlState() of a server error from error-rules.json; no match gives null
       - run: php -d ffi.enable=1 smartwire-php/test/sqlstate_817_test.php
+      # (#952) char_varchar_encoding: each value, unknown value, invalid UTF-8 (22021)
+      - run: php -d ffi.enable=1 smartwire-php/test/char_varchar_encoding_952_test.php
 
   other-runtimes:
     needs: changes

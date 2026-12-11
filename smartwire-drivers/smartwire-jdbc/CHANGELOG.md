@@ -1,5 +1,21 @@
 # smartwire-jdbc changelog
 
+## Unreleased
+
+- **Added: the connection property `char_varchar_encoding` (#956).** The
+  values are `latin9` (the default and the behaviour before), `latin1` and
+  `utf8`, with the spellings of `smartwire-python`. The property sets how
+  the driver decodes the stored bytes of a CHAR or VARCHAR value of a table
+  row. On the UTF-8 session the server sends these bytes as they are stored
+  (LATIN9), and it sends a row with no table as UTF-8 (measured on NPS 7.2
+  and 11.2). With `utf8`, bytes that are not valid UTF-8 fail the read with
+  SQLSTATE 22021, and the connection stays open. An unknown value fails the
+  connect with HY024 before a socket opens. Error 22021 does not mark the
+  transaction failed: the next statement and `commit()` work. An early close
+  of a result set drops the rest of the rows without a decode. A CHAR that the server sends
+  without its trailing spaces is now padded in bytes to the declared width
+  before the decode, so a UTF-8 value gets the correct number of spaces.
+
 ## 0.2.11 (December 2026)
 
 No change in the JDBC driver. The version string follows the release. The
