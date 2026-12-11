@@ -687,6 +687,27 @@ public sealed class SmartWireConnection : DbConnection
     /// <see cref="SmartWireCommand.Notices"/> is in reach (#155).</summary>
     public new SmartWireCommand CreateCommand() => new SmartWireCommand(this);
 
+    /// <summary>#1015: the catalog API and the DDL reconstruction of this
+    /// connection: lists of databases, schemas, tables, views, columns,
+    /// procedures, synonyms, sequences and keys, and the CREATE text of a
+    /// table, view, procedure, synonym or sequence.</summary>
+    public SmartWireCatalog Catalog => new(this);
+
+    /// <summary>#1015: the ADO.NET schema collections. With no name: the
+    /// list of the collections (MetaDataCollections). The collections are
+    /// MetaDataCollections, Restrictions, DataSourceInformation, Databases,
+    /// Schemas, Tables, Views, Columns, Procedures, Synonyms, Sequences,
+    /// PrimaryKeys, UniqueKeys, ForeignKeys and ReferencingKeys. The
+    /// restrictions of a collection are the parameters of its query in
+    /// catalog-queries.json (see the Restrictions collection); a null
+    /// restriction takes the default. A failed read throws.</summary>
+    public override DataTable GetSchema() => GetSchema(DbMetaDataCollectionNames.MetaDataCollections, Array.Empty<string?>());
+    public override DataTable GetSchema(string collectionName) => GetSchema(collectionName, Array.Empty<string?>());
+    public override DataTable GetSchema(string collectionName, string?[] restrictionValues)
+    {
+        if (State != ConnectionState.Open) throw new InvalidOperationException("GetSchema: the connection is not open");
+        return Catalog.GetSchema(collectionName, restrictionValues);
+    }
 
     /// <summary>#656: UnloadOverwrite. Unset is false: an unload never
     /// replaces a client file that exists.</summary>

@@ -62,6 +62,8 @@ Async1016.Run();
 Late1055.Run();
 // #1063: JSON, JSONB and JSONPATH decode as UTF-8, else LATIN9
 Json1063.Run();
+// #1015: the catalog API, GetSchema and the DDL reconstruction
+Catalog1015.Run();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;

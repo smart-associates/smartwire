@@ -140,12 +140,78 @@ JSON types.
 | Exact NUMERIC(38): `GetSqlDecimal`, `GetFieldValue<SqlDecimal>` / `<BigInteger>` (#982) | ✅ |
 | Connection pool, opt-in (`Pooling=true`) (#982) | ✅ |
 | JSON, JSONB and JSONPATH columns on NPS 11.2 (#1024) | ✅ |
+| Catalog API, `GetSchema` and DDL reconstruction (#1015) | ✅ |
 
 The driver sends `SET CLIENT_VERSION = 'Release 12.0.5.0'` as the first
 statement of each session (#1024). NPS 11.2 sends JSON, JSONB and
 JSONPATH values only to a client of Release 11.2 or later; with no
 client version it fails with "Client does not support JSON datatype".
 NPS 7.2 accepts the statement. The values read as text.
+
+## Catalog API and DDL reconstruction (#1015)
+
+`connection.Catalog` lists the objects of the system and gives the CREATE
+text of an object. `connection.GetSchema` gives the same lists through
+the ADO.NET standard.
+
+```csharp
+using var conn = new SmartWireConnection(cs);
+conn.Open();
+var cat = conn.Catalog;
+
+DataTable tables = cat.Tables(schemaPattern: "ADMIN", tablePattern: "SALES%");
+DataTable columns = cat.Columns("ADMIN", "SALES_2026");
+DataTable keys = cat.PrimaryKey("ADMIN", "SALES_2026");
+
+string ddl = cat.TableDdl("ADMIN", "SALES_2026");
+// CREATE TABLE "ADMIN"."SALES_2026" ( ... ) DISTRIBUTE ON ("ID") ORGANIZE ON ("DAY");
+// COMMENT ON TABLE ... ; COMMENT ON COLUMN ... ;
+
+DataTable same = conn.GetSchema("Tables", new[] { null, "ADMIN", "SALES%", null });
+```
+
+- Lists: `Databases`, `Schemas`, `Tables`, `Views`, `Columns`,
+  `Procedures`, `Synonyms`, `Sequences`, `PrimaryKey`, `UniqueKeys`,
+  `ForeignKeys` and `ReferencingKeys`. Each gives a `DataTable`. The
+  column names are those of the catalog query, in lower case
+  (`database`, `schema`, `tablename`, `attname`, `format_type`, ...).
+- DDL: `TableDdl`, `ViewDdl`, `ProcedureDdl`, `SynonymDdl` and
+  `SequenceDdl` give the statements as one text. `Ddl(kind, parameters)`
+  gives them as a list. The table text has the columns, the types, NOT
+  NULL, DEFAULT, the primary, unique and foreign keys, `DISTRIBUTE ON`,
+  `ORGANIZE ON` and the `COMMENT` statements. The DDL rule refuses an
+  external table and a temporary table.
+- `Query(key, parameters)` and `QueryAsync` run a query of the catalog
+  file by its key (`QueryKeys` lists the keys). `DdlAsync` is the async
+  form of `Ddl`.
+- Every query and every DDL rule is a row of `catalog-queries.json`. The
+  driver embeds a byte-equal copy of the file that all SmartWire drivers
+  share, and picks the row for the version of the server. The driver code
+  holds no catalog SQL.
+- A name is the name as NPS stores it: an unquoted name is upper case, a
+  quoted name keeps its case. The driver does not fold the case. A
+  pattern is a LIKE pattern: `%` and `_` match, and a backslash before
+  `_` or `%` matches that character. A `null` pattern matches every name.
+  A `null` database is the current database.
+- A value goes into the SQL as a literal through the same function as a
+  command parameter (quotes doubled, a NUL refused). A database, schema
+  or sequence name that becomes an identifier is quoted.
+- A failed catalog read throws. It never gives an empty table. A list
+  with no match is an empty table with its columns. A lookup of one
+  object (`Columns`, `TableDdl` and the other DDL methods) that finds no
+  row throws "no such object".
+- `GetSchema()` lists the collections: `MetaDataCollections`,
+  `Restrictions`, `DataSourceInformation`, `Databases`, `Schemas`,
+  `Tables`, `Views`, `Columns`, `Procedures`, `Synonyms`, `Sequences`,
+  `PrimaryKeys`, `UniqueKeys`, `ForeignKeys`, `ReferencingKeys`, and
+  every other query key of the file under its own name. The restrictions
+  of a collection are the parameters of its query, in order (see the
+  `Restrictions` collection): for `Tables` they are `database`,
+  `schema_pattern`, `table_pattern` and `objtype_pattern`. `Columns` and
+  the key collections need `schema` and `relation`.
+- Limits: the lists read the catalog views of one database. The driver
+  does not use the cross-database `_xdb` views. A sequence DDL starts at
+  the next value of the sequence, as the catalog file says.
 
 ## ADO.NET provider parts (#982)
 
@@ -650,6 +716,8 @@ conn.Open();
 | `Open()` | `void` | Connects. Throws `SmartWireException` for a bad key or value or a failed login. |
 | `Close()` | `void` | Closes the connection. It drains a running statement first. It throws when a `DrainTimeout` ended an open reader. `Dispose` writes that error to stderr and never throws. |
 | `CreateCommand()` | `SmartWireCommand` | A typed command on this connection. |
+| `Catalog` | `SmartWireCatalog` | The catalog API and the DDL reconstruction. See [Catalog API and DDL reconstruction](#catalog-api-and-ddl-reconstruction-1015). |
+| `GetSchema()`, `GetSchema(string)`, `GetSchema(string, string?[])` | `DataTable` | The ADO.NET schema collections. A failed read throws. |
 | `BeginTransaction()`, `BeginTransaction(IsolationLevel)` | `SmartWireTransaction` via `DbTransaction` | Sends `BEGIN`. Every level but `Chaos` is accepted, and the transaction reports `Serializable`. A second transaction on the connection throws `InvalidOperationException`. |
 | `ChangeDatabase(string)` | `void` | Throws `NotSupportedException`. Open a new connection. |
 | `InTransaction` | `bool` | `true` while a transaction is open. |
