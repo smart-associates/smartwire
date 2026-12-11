@@ -109,6 +109,7 @@ NPS stores `CHAR`, `VARCHAR` and `VARFIXEDCHAR` values as bytes in the encoding 
 - Any other value raises `SmartWire::Error` at connect, before any network I/O. The driver never falls back to `latin9` in silence.
 - With `utf8`, bytes that are not valid UTF-8 raise `SmartWire::CharDecodeError` (SQLSTATE `22021`). The message names the column, the byte and its offset. The value never becomes `nil`, an empty String or U+FFFD in silence. The driver reads the rest of the answer before it raises, so the connection stays usable. `each_row` gives the rows before the bad row, then raises.
 - `Client#char_varchar_encoding` gives the canonical name of the connection: `'latin9'`, `'latin1'` or `'utf8'`.
+- (#1000) `NCHAR`, `NVARCHAR`, `JSON`, `JSONB`, `JSONPATH` and every value of a text row (a query with no FROM) must be valid UTF-8 in every mode. Invalid bytes raise `SmartWire::CharDecodeError` (SQLSTATE `22021`) that names the column, after the driver reads the rest of the answer. The error does not mark a transaction failed: the next statement and `COMMIT` work.
 - The option applies to table columns (the rows that NPS sends in its internal row format). A value that the server computes with no table (for example `SELECT 'abc'`) arrives as UTF-8 text of the session and does not use the option.
 
 ```ruby
