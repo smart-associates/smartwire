@@ -442,6 +442,13 @@ jobs:
       # deadpool) and the log feature; the default build has no dependency.
       - run: cargo test --all-features
         working-directory: smartwire-drivers/smartwire-rust
+      # (#1014) The sync pool adapter alone: it must not need the async code.
+      - run: cargo test --features r2d2
+        working-directory: smartwire-drivers/smartwire-rust
+      # (#1054) The Windows session-file check (advapi32) compiles only for
+      # Windows. A check for that target needs no linker.
+      - run: rustup target add x86_64-pc-windows-gnu && cargo check --target x86_64-pc-windows-gnu
+        working-directory: smartwire-drivers/smartwire-rust
 
   jvm:
     needs: changes
