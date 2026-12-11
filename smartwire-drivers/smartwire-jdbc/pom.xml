@@ -11,7 +11,7 @@
        Maven Central under the biz.smart-associates group. -->
   <groupId>biz.smart-associates</groupId>
   <artifactId>smartwire-jdbc</artifactId>
-  <version>0.2.12</version>
+  <version>0.2.13</version>
   <packaging>jar</packaging>
 
   <name>SmartWire JDBC driver for IBM Netezza and PureData System for Analytics</name>
@@ -340,6 +340,9 @@
                 <java classname="biz.smartassociates.smartwire.jdbc.DataSource989Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.CliHelpTest"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- #956: the reader of catalog-queries.json and the DDL reconstruction -->
+                <java classname="biz.smartassociates.smartwire.jdbc.Ddl956Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <!-- #1063: JSON, JSONB and JSONPATH read as UTF-8, else LATIN9 (9.11) -->
                 <java classname="biz.smartassociates.smartwire.jdbc.Json1063Test"

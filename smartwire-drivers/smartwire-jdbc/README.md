@@ -377,8 +377,10 @@ fake server: 1,000,000 one-column rows read in a 64 MB heap (`-Xmx64m`).
   answer, because that restarts NPS 7.2 (#188). The time of the close grows
   with the unread rows. To stop a large query, use `LIMIT`,
   `Statement.setMaxRows` or `Statement.cancel()`.
-- `Statement.cancel()` also works between two `next()` calls. The driver
-  sends the cancel, and the next `next()` throws SQLSTATE 57014.
+- `Statement.cancel()` also works between two `next()` calls. When the rest
+  of the set is already here, the driver sends no cancel and `next()` gives
+  the rows (#1064). Else the driver sends the cancel, and the next `next()`
+  throws SQLSTATE 57014.
 - When a second statement runs on the connection while a result set is
   open, the driver first reads the rest of the open set into memory. The
   open set stays readable. Memory then grows with the rest of that set, as
@@ -610,6 +612,70 @@ server error, and the transaction is failed as for every server error. An
 early close of a result set (#816) reads the rest of the rows and drops them
 without a decode, so a bad value in a row that you never read gives no error.
 
+## DDL reconstruction (#956)
+
+`connection.unwrap(SmartWireCatalog.class)` gives the DDL of an object from
+the catalog. A pooled handle gives it too.
+
+```java
+SmartWireCatalog cat = conn.unwrap(SmartWireCatalog.class);
+String ddl = cat.getDdl("table", "ADMIN", "ORDERS");          // one text, statements end with ';'
+List<String> stmts = cat.getDdlStatements("procedure", null, "ADMIN", "LOAD_DAY", "(DATE)");
+List<String> kinds = cat.getDdlKinds();                       // table, view, procedure, synonym, sequence
+```
+
+- The catalog queries and the DDL rules are data. The jar holds a byte-equal
+  copy of `catalog-queries.json`, the file that every SmartWire driver
+  ships. Each row has a version range, so the driver reads the server
+  version once per connection and takes the row for it.
+- A name is the name as NPS stores it: an unquoted name is upper case, and a
+  quoted name keeps its case. The driver does not fold the case.
+- `database`: `null` is the current database. `arguments` is only for a
+  procedure: the argument list as the catalog shows it, for example
+  `(INTEGER, CHARACTER VARYING(10))`.
+- A table gives `CREATE TABLE` with the columns, defaults, `NOT NULL`, the
+  primary, unique and foreign keys, `DISTRIBUTE ON` and `ORGANIZE ON`, then
+  one `COMMENT ON` statement for each comment.
+- The calls open no transaction. Inside a failed transaction they throw
+  25P02, as a metadata call does.
+- An object that does not exist is SQLSTATE 42704. An object that the rules
+  cannot rebuild (an external table, a temporary table) is 0A000. A failed
+  catalog read is the error of the server. The methods never return empty
+  DDL.
+- The driver puts each value into the SQL as a literal with the rules of
+  `PreparedStatement` (a quote is doubled, a NUL character is refused), and
+  each identifier in double quotes.
+
+`DatabaseMetaData` stays the JDBC interface for lists (tables, columns,
+`getPrimaryKeys`, `getImportedKeys`, `getExportedKeys`).
+
+## Query timeout and cancel: no cancel after the complete answer (#1064)
+
+A cancel request that reaches NPS after the end of a statement, while the
+session is idle in a transaction, makes NPS abort that transaction. So the
+query timeout, `Statement.cancel()` and a close from another thread do this:
+
+- When the driver waits for the server, the cancel request goes out at once.
+- When bytes of the answer are already here, the driver holds the cancel
+  while it reads them. The end of the answer voids the cancel. The driver
+  sends the held cancel when a read finds no byte for 5 ms, after 8 MiB or
+  1 s of reads with no end of the answer, or after 30 s (also when the
+  application reads no more rows of an open result set).
+- When the timeout or `cancel()` comes between the BEGIN of the driver and
+  the statement, the driver sends no cancel request and does not send the
+  statement. The call fails with SQLSTATE 57014.
+- A cancel can still reach the server after the end of the answer. In a
+  transaction NPS 11.2 then sends a late error. The driver waits at most
+  0.5 s for it and reads it. The call fails with 57014 (the timeout error
+  for a timeout), the transaction is failed (25P02 until `rollback()`, and
+  `commit()` throws 40000), and the connection stays open. When the late
+  error comes later, the next statement or `commit()` reads it first and
+  fails in the same way; the driver does not send that statement.
+- Metadata calls, `commit()`, `rollback()` and `isValid` are runs as a
+  statement is (#1076). `close()` and `abort()` from another thread, and the
+  close of a pooled connection, cancel them and read their answer before
+  they close the socket.
+
 ## TCP keepalive (#257)
 
 NPS sends no signal when a connection dies. Without keepalive, a pooled or
@@ -748,6 +814,7 @@ Connection c = DriverManager.getConnection("jdbc:smartwire://nps-host:5480/DEVEL
 | `SmartWireDriver.URL_PREFIX` | `String` constant `jdbc:smartwire:`. |
 | `SmartWireDriver.parse(String url, Properties info)` | Returns the public class `SmartWireDriver.Params` (the parsed host, port, database and options). Throws `SQLException` for a bad URL. |
 | `SmartWireDriver.getParentLogger()` | Returns the `java.util.logging` logger `biz.smartassociates.smartwire.jdbc`, the parent of every driver logger. |
+| `SmartWireCatalog` (public interface) | `getDdl`, `getDdlStatements`, `getDdlKinds` through `connection.unwrap(SmartWireCatalog.class)`. See [DDL reconstruction](#ddl-reconstruction-956). |
 | `Connection.abort(Executor)` | Returns at once. The close (cancel, drain, close) runs on the executor. |
 | `Connection.isValid(int timeout)` | Runs a probe query. Returns `false` when `timeout` seconds pass with no answer. A negative value throws HY024. |
 | `SmartWireDataSource`, `SmartWireConnectionPoolDataSource`, `SmartWirePooledConnection` | `javax.sql.DataSource`, `ConnectionPoolDataSource` and `PooledConnection`. See [DataSource and connection pools](#datasource-and-connection-pools-989). |

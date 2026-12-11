@@ -30,7 +30,7 @@ import java.util.concurrent.Executor;
  * {@link PreparedStatement}, savepoints, LOB factories, and the rest throw
  * {@link SQLFeatureNotSupportedException} until later increments.
  */
-final class SmartWireConnection implements Connection {
+final class SmartWireConnection implements Connection, SmartWireCatalog {
 
     private final WireConnection wire;
     private final String database;
@@ -1619,6 +1619,79 @@ final class SmartWireConnection implements Connection {
         if (name.matches("[A-Z_][A-Z0-9_$]*")) return name;
         return "\"" + name.replace("\"", "\"\"") + "\"";
     }
+    // ---- #956: DDL reconstruction (SmartWireCatalog) --------------------------
+
+    /** #956: the NPS release numbers of this session, read once (the catalog rows have version ranges). */
+    private int[] catalogVersion;
+
+    private int[] catalogVersion() throws SQLException {
+        synchronized (queryLock) {
+            if (catalogVersion != null) return catalogVersion;
+            java.util.List<java.util.Map<String, String>> rows =
+                catalogRows(CatalogQueries.query(CatalogQueries.shipped(), "nps_version", new int[]{7, 2}), "SELECT version() AS version");
+            if (rows.size() != 1 || rows.get(0).get("version") == null)
+                throw new SQLException("the server gave no version text; the driver cannot choose the catalog queries", "XX000");
+            catalogVersion = CatalogQueries.parseVersion(rows.get(0).get("version"));
+            return catalogVersion;
+        }
+    }
+
+    /**
+     * #956: run one catalog query. It never opens a transaction (metaQuery).
+     * A failed read is an error; the column count must match the 'columns'
+     * of the query row, so a changed view never gives a value under a wrong name.
+     */
+    private java.util.List<java.util.Map<String, String>> catalogRows(java.util.Map<String, Object> queryRow, String sql) throws SQLException {
+        WireConnection.Result r;
+        try { r = metaQuery(sql); }
+        catch (IOException e) {
+            String m = String.valueOf(e.getMessage());
+            if (serverAnswered(e)) throw SqlStates.exception("catalog query '" + queryRow.get("key") + "' failed: " + m, m, e);
+            throw new SQLException("catalog query '" + queryRow.get("key") + "' failed: " + m, isClosed() ? "08006" : null, e);
+        }
+        java.util.List<?> cols = (java.util.List<?>) queryRow.get("columns");
+        if (r == null) throw new SQLException("catalog query '" + queryRow.get("key") + "' gave no row set", "XX000");
+        if (r.more) throw new SQLException("catalog query '" + queryRow.get("key") + "': the row set is not complete", "XX000");
+        java.util.List<java.util.Map<String, String>> out = new java.util.ArrayList<>();
+        for (String[] row : r.rows) {
+            if (row.length != cols.size())
+                throw new SQLException("catalog query '" + queryRow.get("key") + "' gave " + row.length + " columns, not the "
+                    + cols.size() + " of catalog-queries.json", "XX000");
+            java.util.Map<String, String> m = new java.util.LinkedHashMap<>();
+            for (int i = 0; i < row.length; i++) m.put(cols.get(i).toString(), row[i]);
+            out.add(m);
+        }
+        return out;
+    }
+
+    @Override public java.util.List<String> getDdlKinds() throws SQLException {
+        checkOpen();
+        return CatalogQueries.ddlKinds(CatalogQueries.shipped(), catalogVersion());
+    }
+
+    @Override public String getDdl(String kind, String schema, String name) throws SQLException {
+        return String.join("\n", getDdlStatements(kind, null, schema, name, null));
+    }
+
+    @Override public java.util.List<String> getDdlStatements(String kind, String database, String schema, String name, String arguments)
+            throws SQLException {
+        checkOpen();
+        if (kind == null || kind.trim().isEmpty()) throw new SQLException("getDdl: the object kind is empty", "HY024");
+        java.util.Map<String, Object> doc = CatalogQueries.shipped();
+        int[] version = catalogVersion();
+        String k = kind.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!CatalogQueries.ddlKinds(doc, version).contains(k))
+            throw new SQLException("getDdl: no DDL rule for the object kind '" + k + "' on this server; the kinds are "
+                + CatalogQueries.ddlKinds(doc, version), "HY024");
+        java.util.Map<String, Object> params = CatalogQueries.ddlParams(CatalogQueries.ddlObject(doc, k, version),
+            database, getCatalog(), schema, name, arguments);
+        // One lock for all the queries of the object: no other statement of
+        // this connection runs between them.
+        synchronized (queryLock) {
+            return CatalogQueries.renderDdl(doc, k, version, params, this::catalogRows);
+        }
+    }
+
     @Override public DatabaseMetaData getMetaData() throws SQLException {
         checkOpen();
         return new SmartWireDatabaseMetaData(this, wire);

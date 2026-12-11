@@ -70,7 +70,9 @@ because today they force a manual `nzjdbc.jar` download from IBM.
     type matrix E2E'd both gens: int1/2/4/8, float4/8, numeric ≤4 words
     (LE words MSW-first two's complement → BigDecimal), bool, date/time/
     timestamp/interval/timetz, char/varchar (LATIN9 — STORED encoding,
-    session nz_encoding does not apply to dbos), nchar/nvarchar/json (UTF-8).
+    session nz_encoding does not apply to dbos), nchar/nvarchar (UTF-8).
+    #1063: json/jsonb/jsonpath decode as UTF-8, else LATIN9 (no fixed wire
+    encoding on NPS 11.2); property `json_encoding` (auto, utf8, latin9).
     #956: the property `char_varchar_encoding` (latin9 default, latin1, utf8;
     smartwire-python spellings) sets the decode of dbos CHAR/VARCHAR bytes;
     utf8 refuses bytes that are not UTF-8 with 22021. 'D' rows stay UTF-8.

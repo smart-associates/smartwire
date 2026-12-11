@@ -118,7 +118,7 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
                 }
                 h = new Handle();
                 h.proxy = (Connection) Proxy.newProxyInstance(SmartWirePooledConnection.class.getClassLoader(),
-                    new Class<?>[]{Connection.class}, h);
+                    new Class<?>[]{Connection.class, SmartWireCatalog.class}, h);   // #956: unwrap(SmartWireCatalog.class) gives the handle
                 current = h;
             }
         }
