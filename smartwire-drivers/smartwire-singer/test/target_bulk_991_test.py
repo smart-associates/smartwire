@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import tempfile
+import traceback
 from contextlib import redirect_stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -19,7 +20,16 @@ import smartwire_async  # noqa: E402
 from _fake_load import load_path, read_rows  # noqa: E402
 
 LOG, LOADS, OPTS, PATHS, STALE = [], [], [], [], []
-MODE = {"count_off": 0, "fail": None}
+MODE = {"count_off": 0, "fail": None, "rejects": False}
+SECRET = "SECRET-4711"
+# The .nzlog text of a reject, in the form measured on NPS 7.2 and 11.2.
+# The consumed text and the .nzbad file hold the row: SECRET must not leak.
+NZLOG = ("Load started at:11-Dec-26 18:19:26 CET\n\nFound bad records\n\n"
+         "bad #: input row #(byte offset to last char examined) [field #, declaration]"
+         " diagnostic, \"text consumed\"[last char examined]\n" + "-" * 40 + "\n"
+         "1: 2(22) [2, VARCHAR(20)] text field too long for column, \"" + SECRET + "\"[O]\n\n"
+         "Statistics\n\n  number of records read:      2\n"
+         "  number of bad records:       1\n  number of records loaded:    1\n")
 
 
 class _Res:
@@ -44,6 +54,12 @@ class _Conn:
             # A batch file must be gone before the next load (disk use).
             STALE.extend(q for q in PATHS if os.path.exists(os.path.dirname(q)))
             PATHS.append(load_path(sql))
+            if MODE["rejects"]:
+                d = os.path.dirname(PATHS[-1])
+                with open(os.path.join(d, "SWTEST.nzlog"), "w") as fh:
+                    fh.write(NZLOG)
+                with open(os.path.join(d, "SWTEST.nzbad"), "w") as fh:
+                    fh.write("2|" + SECRET + "\n")
             if MODE["fail"]:
                 self._tx_failed = True
                 raise smartwire_async.SmartWireError(MODE["fail"])
@@ -116,7 +132,9 @@ I = {"type": ["integer", "null"]}
 B = {"type": ["boolean", "null"]}
 D = {"type": ["string", "null"], "format": "date"}
 TRICKY = ["NULL", "null", "Null", "\\NULL", "", "a|b", "a\\b", "x\ny", "x\rz", "tab\tx",
-          "€ uro", "|", "\\", "\\\\|", " NULL "]
+          "€ uro", "|", "\\", "\\\\|", " NULL ",
+          # Control characters: NPS rejects them without CTRLCHARS 'TRUE'.
+          "bell\x07", "\x01\x1f", "esc\x1b[0m", "ff\x0cvt\x0b"]
 
 # 1. Every tricky string arrives as itself; None arrives as NULL.
 err = run([schema({"id": I, "s": S})] + [rec({"id": i, "s": v}) for i, v in enumerate(TRICKY)]
@@ -151,10 +169,52 @@ check("row count mismatch: ROLLBACK, no COMMIT", "ROLLBACK" in LOG and "COMMIT" 
 MODE["fail"] = "ERROR:  Bad numeric input format 'abc'"
 err = run([schema({"id": I, "a": S}, keys=["id"]), rec({"id": 1, "a": "x"})])
 MODE["fail"] = None
-check("load error raises the server text", isinstance(err, smartwire_async.SmartWireError)
+check("load error raises with the server text", isinstance(err, RuntimeError)
       and "Bad numeric" in str(err), repr(err))
 check("load error: no DROP into the aborted transaction",
       not any(str(x).startswith("DROP") for x in LOG) and "ROLLBACK" in LOG, LOG)
+
+# 4b. No row value in an error text or its traceback: the pipeline logs
+#     keep them. The counts, the input row, the field and the reason of the
+#     .nzlog file are given; the .nzbad file and the consumed text are not.
+
+
+def leaks(err):
+    return SECRET in "".join(traceback.format_exception(type(err), err, err.__traceback__))
+
+
+MODE["rejects"] = True
+MODE["count_off"] = 1
+err = run([schema({"id": I, "s": S}), rec({"id": 1, "s": "x"}), rec({"id": 2, "s": SECRET})])
+MODE["count_off"] = 0
+check("count mismatch: no row value in the error", err is not None and not leaks(err), repr(err))
+check("count mismatch: counts, input row, field and reason", "1 rows, not 2" in str(err)
+      and "rejected 1 row" in str(err) and "input row 2" in str(err)
+      and "field 2 (VARCHAR(20))" in str(err) and "text field too long for column" in str(err),
+      str(err))
+MODE["fail"] = "ERROR:  External Table : count of bad input rows reached maxerrors limit"
+err = run([schema({"id": I, "s": S}, keys=["id"]), rec({"id": 2, "s": SECRET})])
+check("maxerrors abort: reason of the .nzlog, no row value", err is not None
+      and "maxerrors" in str(err) and "text field too long for column" in str(err)
+      and not leaks(err), str(err))
+MODE["rejects"] = False
+MODE["fail"] = 'ERROR:  Bad int8 external representation "%s"' % SECRET
+err = run([schema({"id": I}), rec({"id": SECRET})])
+check("server error that quotes the value: value removed", err is not None
+      and "Bad int8 external representation" in str(err) and not leaks(err), str(err))
+MODE["fail"] = 'ERROR:  Bad int8 external representation "a"b%s"' % SECRET
+err = run([schema({"id": I}), rec({"id": 1})])
+MODE["fail"] = None
+check("value with a quote in it: nothing after the first quote", err is not None
+      and not leaks(err), str(err))
+for props, value, what in (({"d": D}, "-" + SECRET, "date"),
+                           ({"n": {"type": ["number", "null"]}}, SECRET, "number"),
+                           ({"n": {"type": ["number", "null"]}}, "1." + "7" * 20, "scale")):
+    key = list(props)[0]
+    err = run([schema(props), rec({key: value})])
+    check("bad %s value: refused with no value in the error" % what, err is not None
+          and value not in "".join(traceback.format_exception(type(err), err, err.__traceback__))
+          and "column " + key in str(err), str(err))
 
 # 5. The temp directory: the driver is confined to it, and it is removed
 #    after a good run and after a failed one.

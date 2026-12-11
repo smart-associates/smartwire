@@ -7,15 +7,15 @@ end. Exit 0 ok, 1 fail, 2 no host.
 Run (from smartwire-drivers): python smartwire-singer/test/stream_bulk_991_live.py
 
 Checks on each host:
-  - the tap streams 2000 rows (tricky strings, NULLs, a BC date, NUMERIC,
-    TIMESTAMP) and target-smartwire loads them with external tables
+  - the tap streams 2013 rows (tricky strings with control characters,
+    NULLs, a BC date, NUMERIC, TIMESTAMP) and target-smartwire loads them with external tables
     (batch_size 500): the target table equals the source;
   - a second run of the same messages replaces the rows (key_properties),
     with no duplicates;
   - an incremental run from the STATE bookmark reads only the rows from
     the bookmark on, and the target upserts them;
-  - a bad value fails the load: the run raises, rolls back, and the target
-    table keeps its rows;
+  - a bad value fails the load: the run raises with no row value in the
+    error, rolls back, and the target table keeps its rows;
   - no temp directory of the target is left.
 """
 import asyncio
@@ -33,7 +33,8 @@ from smartwire_singer import tap, target  # noqa: E402
 
 SRC, SEED, DST, BAD = "I991_SRC", "I991_SEED", "I991_DST", "I991_BAD"
 TRICKY = ["NULL", "null", "", "a|b", "a\\b", "x" + chr(10) + "y", "x" + chr(13) + "z",
-          "€ uro", "\\NULL", "tab" + chr(9) + "x"]
+          "€ uro", "\\NULL", "tab" + chr(9) + "x", "bell" + chr(7), chr(1) + chr(31)]
+N = len(TRICKY) + 1 + 2000  # tricky rows, the NULL row, the generated rows
 FAILS = []
 
 
@@ -84,7 +85,7 @@ def setup(host):
     for i, t in enumerate(TRICKY):
         stmts.append("INSERT INTO %s VALUES (%d, %s, %d.125, '2024-01-15', '2024-01-15 10:20:30.5',"
                      " true)" % (SRC, i + 1, lit(t), i))
-    stmts.append("INSERT INTO %s VALUES (11, NULL, NULL, '0044-03-15 BC', NULL, NULL)" % SRC)
+    stmts.append("INSERT INTO %s VALUES (%d, NULL, NULL, '0044-03-15 BC', NULL, NULL)" % (SRC, len(TRICKY) + 1))
     for off in (100, 1100):
         stmts.append("INSERT INTO %s SELECT k, 'r' || k, k * 0.5, '2000-01-01'::date + k,"
                      " '2001-01-01 00:00:00'::timestamp + cast(k || ' minutes' AS interval),"
@@ -134,7 +135,7 @@ def run(label, host):
         text = run_tap(host, stream)
         msgs = [json.loads(l) for l in text.splitlines()]
         n_rec = sum(1 for m in msgs if m["type"] == "RECORD")
-        check(label, "tap streamed 2011 records", n_rec == 2011, n_rec)
+        check(label, "tap streamed %d records" % N, n_rec == N, n_rec)
         state = [m for m in msgs if m["type"] == "STATE"][-1]["value"]
         check(label, "bookmark is the largest ID", state["bookmarks"][DST]["replication_key_value"]
               == "2099", state)
@@ -143,7 +144,7 @@ def run(label, host):
         src = asyncio.run(rows_of(host, q % SRC))
         dst = asyncio.run(rows_of(host, q % DST))
         diff = [(a, b) for a, b in zip(src, dst) if [a[0], a[1], a[3], a[5]] != [b[0], b[1], b[3], b[5]]]
-        check(label, "target equals source (ID, text, date, boolean)", len(src) == len(dst) == 2011
+        check(label, "target equals source (ID, text, date, boolean)", len(src) == len(dst) == N
               and not diff, (len(src), len(dst), diff[:3]))
         num = [(a[0], a[2], b[2]) for a, b in zip(src, dst)
                if (a[2] is None) != (b[2] is None) or (a[2] is not None and float(a[2]) != float(b[2]))]
@@ -151,14 +152,14 @@ def run(label, host):
         ts = [(a[0], a[4], b[4]) for a, b in zip(src, dst) if a[4] != b[4]]
         check(label, "TIMESTAMP values equal", not ts, ts[:3])
         tricky = [r[1] for r in dst[:len(TRICKY)]]
-        check(label, "tricky strings unchanged ('NULL', '', '|', LF, CR, ...)", tricky == TRICKY,
+        check(label, "tricky strings unchanged ('NULL', '|', LF, control chars)", tricky == TRICKY,
               tricky)
         check(label, "NULL stays NULL, BC date kept", dst[len(TRICKY)][1] is None
               and dst[len(TRICKY)][3] == "0044-03-15 BC", dst[len(TRICKY)])
 
         run_target(host, text)
         n = asyncio.run(rows_of(host, "SELECT count(*), count(DISTINCT id) FROM %s" % DST))[0]
-        check(label, "second run replaces rows (no duplicates)", n == ["2011", "2011"], n)
+        check(label, "second run replaces rows (no duplicates)", n == [str(N), str(N)], n)
 
         asyncio.run(sql_all(host, [
             "UPDATE %s SET s = 'changed' WHERE id = 2099" % SRC,
@@ -172,7 +173,7 @@ def run(label, host):
                                   % DST))
         n = asyncio.run(rows_of(host, "SELECT count(*) FROM %s" % DST))[0][0]
         check(label, "incremental upsert", got == [["2099", "changed"], ["3000", "new"]]
-              and n == "2012", (got, n))
+              and n == str(N + 1), (got, n))
 
         bad = "\n".join([
             json.dumps({"type": "SCHEMA", "stream": DST, "key_properties": ["ID"],
@@ -183,11 +184,12 @@ def run(label, host):
         try:
             run_target(host, bad)
             check(label, "bad value fails the load", False, "no error")
-        except sa.SmartWireError as e:
-            check(label, "bad value fails the load", "abc" in str(e), str(e))
+        except RuntimeError as e:
+            check(label, "bad value fails the load", "external representation" in str(e), str(e))
+            check(label, "error text has no row value (#991)", "abc" not in str(e), str(e))
         n = asyncio.run(rows_of(host, "SELECT count(*) FROM %s" % DST))[0][0]
         s1 = asyncio.run(rows_of(host, "SELECT s FROM %s WHERE id = 1" % DST))
-        check(label, "failed load rolled back: rows unchanged", n == "2012" and s1 == [["NULL"]],
+        check(label, "failed load rolled back: rows unchanged", n == str(N + 1) and s1 == [["NULL"]],
               (n, s1))
         check(label, "no temp directory left", ours() == before, (before, ours()))
     finally:

@@ -182,7 +182,8 @@ def _record_value(oid: int, v: Optional[str]) -> Any:
         elif len(v) >= 3 and v[:2] in ("X'", "x'") and v[-1] == "'":
             raw = bytes.fromhex(v[2:-1])
         else:
-            raise ValueError("VARBINARY text is not X'..': %r" % (v[:40],))
+            # No value in the text: it can be personal data (#991).
+            raise ValueError("VARBINARY text does not have the form X'..'")
         return base64.b64encode(raw).decode("ascii")
     return v   # dates/times/strings as ISO text (matches the schema format)
 

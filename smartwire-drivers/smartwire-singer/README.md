@@ -204,7 +204,14 @@ INSERT literal before.
   load and the directory at the end.
 - A value with a NUL character, a non-finite number, or a non-text value
   longer than its field (64 characters, 120 for NUMERIC) raises
-  `ValueError` before the load.
+  `ValueError` before the load. Other control characters load as they are
+  (`CTRLCHARS`).
+- No error text holds a row value, because the pipeline keeps the error
+  texts in its logs. A failed load gives the expected and loaded counts,
+  the number of rejected rows, and the input row, field number and reason
+  of the first reject (from the `.nzlog` file of NPS). The target never
+  reads the `.nzbad` file. The server text stops before its first quote,
+  because NPS quotes the bad value there.
 
 ### Example
 

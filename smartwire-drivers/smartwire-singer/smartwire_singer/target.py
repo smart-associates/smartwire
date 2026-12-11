@@ -174,17 +174,26 @@ def _bind(col: str, typ: str, v: Any) -> Any:
         return None
     scale = _numeric_scale(typ)          # #577: the column's own scale
     if scale is not None and not isinstance(v, bool):
-        d = _decimal.Decimal(str(v))
+        try:
+            d = _decimal.Decimal(str(v))
+        except _decimal.InvalidOperation:
+            raise ValueError(f"column {col}: a value is not a number for {typ}") from None
         ctx = _decimal.Context(prec=100)   # NUMERIC(38,x) needs 38 digits
         if d.is_finite() and d != d.quantize(
                 _decimal.Decimal(1).scaleb(-scale), context=ctx):
-            raise ValueError(f"column {col}: value {str(v)[:40]} needs more than "
+            # No value in the text: it can be personal data (#991).
+            raise ValueError(f"column {col}: a value needs more than "
                              f"{scale} decimal places of {typ}")
         return d
-    if typ == "timestamp" and isinstance(v, str):
-        return _nps_timestamp(v)
-    if typ == "date" and isinstance(v, str):
-        return _nps_date(v.strip())
+    # #991: a Python parse error quotes the value ("invalid literal for
+    # int() with base 10: 'x'"), so it is replaced with a text with no value.
+    try:
+        if typ == "timestamp" and isinstance(v, str):
+            return _nps_timestamp(v)
+        if typ == "date" and isinstance(v, str):
+            return _nps_date(v.strip())
+    except ValueError:
+        raise ValueError(f"column {col}: a value is not a valid {typ}") from None
     if typ.startswith("nvarchar(") and isinstance(v, str):
         width = int(typ[9:-1])
         if len(v) > width:
@@ -214,14 +223,15 @@ def _field_text(col: str, v: Any) -> str:
         s = int.__repr__(v)
     elif isinstance(v, float):
         if v != v or v in (float("inf"), float("-inf")):
-            raise ValueError(f"column {col}: {v!r} is not a finite number")
+            raise ValueError(f"column {col}: a value is NaN or infinite, not a finite number")
         s = float.__repr__(v)
     elif isinstance(v, (dict, list)):
         s = json.dumps(v, ensure_ascii=False, allow_nan=False)
     elif isinstance(v, _decimal.Decimal):
         if not v.is_finite():
             # NaN and Infinity have no NPS NUMERIC form: fail before the load.
-            raise ValueError(f"column {col}: {v} is not a finite number")
+            raise ValueError(f"column {col}: a decimal value is NaN or infinite, not a"
+                             " finite number")
         s = str(v)
     elif isinstance(v, (str, _dt.date, _dt.time)):
         s = str(v)
@@ -247,6 +257,58 @@ def _field_type(typ: str) -> str:
 
 def _sql_text(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
+
+
+# Row values can hold personal or secret data, and an error text goes to the
+# logs of the pipeline. So no error or log text of a load quotes a value.
+# The .nzlog file of NPS gives each reject as
+#   1: 2(22) [2, VARCHAR(20)] text field too long for column, "SECRET..."[O]
+# (measured on NPS 7.2 and 11.2): the input row, the field, its declaration
+# and the reason, then the consumed text. Only the parts before the text
+# are used. The .nzbad file holds the rejected rows themselves: it is never
+# read.
+_NZLOG_REJECT = re.compile(
+    r'^\s*\d+:\s+(\d+)\(\d+\)\s+\[(\d+),\s*([A-Za-z0-9_(), ]{1,40})\]\s+'
+    r'([A-Za-z][A-Za-z0-9 _()/.:-]{0,120}?),\s+"', re.M)
+_NZLOG_BAD_COUNT = re.compile(r"number of bad records:\s+(\d+)")
+
+
+def _reject_report(batch_dir: str) -> str:
+    """#991: the counts and the first reject of the .nzlog file, with no
+    row content. An unreadable log is said, never hidden."""
+    try:
+        names = sorted(f for f in os.listdir(batch_dir) if ".nzlog" in f)
+    except OSError as e:
+        return f"; the reject log cannot be read ({type(e).__name__})"
+    for f in names:
+        try:
+            with open(os.path.join(batch_dir, f), encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError as e:
+            return f"; the reject log cannot be read ({type(e).__name__})"
+        parts = []
+        count = _NZLOG_BAD_COUNT.findall(text)
+        if count:
+            parts.append(f"NPS rejected {count[-1]} row(s)")
+        m = _NZLOG_REJECT.search(text)
+        if m:
+            parts.append(f"first reject: input row {m.group(1)} of the batch, field"
+                         f" {m.group(2)} ({m.group(3)}): {m.group(4)}")
+        if parts:
+            return "; " + "; ".join(parts)
+    return "; NPS wrote no reject details"
+
+
+def _server_text(e: Exception) -> str:
+    """#991: the text of a load error up to its first quote. NPS quotes the
+    bad value at the end ('Bad int8 external representation "abc"'). A
+    value can hold a quote itself, so all text from the first quote on goes."""
+    state = getattr(e, "sqlstate", None)
+    text = str(e)
+    cut = min((i for i in (text.find('"'), text.find("'")) if i >= 0), default=-1)
+    if cut >= 0:
+        text = text[:cut].rstrip() + " <value removed>"
+    return f"{text} (SQLSTATE {state})" if state else text
 
 
 class _Stream:
@@ -406,8 +468,11 @@ class Target:
                                              f"too long for {st.types[c]}")
                         texts.append(t)
                     fh.write("|".join(texts) + "\n")
+            # CTRLCHARS: without it NPS rejects a string with a control
+            # character (codes 1-31 except TAB, LF, CR), which the INSERT
+            # path stored (measured on NPS 7.2 and 11.2).
             ext = ("EXTERNAL %s (%s) USING (REMOTESOURCE 'odbc' DELIMITER '|' ESCAPECHAR '\\'"
-                   " NULLVALUE '%s' MAXERRORS 1 LOGDIR %s)"
+                   " NULLVALUE '%s' CTRLCHARS 'TRUE' MAXERRORS 1 LOGDIR %s)"
                    % (_sql_text(path), ", ".join(f"{n} {t}" for n, t in fields), _NULL_TOKEN,
                       _sql_text(batch_dir)))
             collist = ", ".join(_col(c) for c in st.cols)
@@ -436,16 +501,17 @@ class Target:
             shutil.rmtree(batch_dir, ignore_errors=True)
 
     async def _count(self, sql: str, want: int, st: _Stream, batch_dir: str) -> None:
-        res = await self._conn.query(sql)
+        try:
+            res = await self._conn.query(sql)
+        except Exception as e:
+            # "from None": the cause holds the server text with the value,
+            # and the traceback in the log would show it.
+            raise RuntimeError(f"stream {st.table}: the load of {want} rows failed: "
+                               f"{_server_text(e)}{_reject_report(batch_dir)}") from None
         got = getattr(res, "update_count", -1)
         if got != want:
-            bad = ""
-            for name in sorted(os.listdir(batch_dir)):
-                if name.endswith(".nzbad"):
-                    with open(os.path.join(batch_dir, name), "rb") as fh:
-                        bad = "; first bad row: %r" % fh.read(200)
-                    break
-            raise RuntimeError(f"stream {st.table}: the load wrote {got} rows, not {want}{bad}")
+            raise RuntimeError(f"stream {st.table}: the load wrote {got} rows, not {want}"
+                               f"{_reject_report(batch_dir)}")
 
     async def flush_all(self) -> None:
         for st in self._streams.values():

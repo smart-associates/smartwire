@@ -3,8 +3,14 @@
 Measured on NPS 7.2 and 11.2 with DELIMITER '|' ESCAPECHAR '\\' NULLVALUE
 'NULL': a '\\' makes the next character plain text (also '|', LF and CR),
 and a field that is the NULL token with no escape, in any case, is NULL.
+Without CTRLCHARS 'TRUE', a field with a control character other than TAB,
+LF and CR rejects the row, and MAXERRORS 1 ends the load with an error.
 """
 import re
+
+import smartwire_async
+
+_CTRL = {chr(i) for i in range(1, 32)} - {"\t", "\n", "\r"}
 
 
 def load_path(sql):
@@ -43,4 +49,9 @@ def parse(data):
 
 def read_rows(sql):
     with open(load_path(sql), encoding="utf-8", newline="") as fh:
-        return parse(fh.read())
+        rows = parse(fh.read())
+    if not re.search(r"CTRLCHARS 'TRUE'", sql, re.I) and any(
+            v is not None and _CTRL & set(v) for row in rows for v in row):
+        raise smartwire_async.SmartWireError(
+            "ERROR:  External Table : count of bad input rows reached maxerrors limit")
+    return rows
