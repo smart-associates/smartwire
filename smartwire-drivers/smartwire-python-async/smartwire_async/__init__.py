@@ -88,7 +88,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.26"
+__version__ = "0.3.27"
 __all__ = ["connect", "create_pool", "Pool", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -340,6 +340,10 @@ class _Dbos:
     # codec cannot decode. The caller raises after the answer ends, as for
     # type_error, so the stream stays in step.
     char_error: Optional[Tuple[int, str]] = None
+    # #997: (field index, type name, reason) of the first NCHAR, NVARCHAR,
+    # JSON or unknown-type value that is not valid UTF-8. These types are
+    # always UTF-8, so char_varchar_encoding does not apply to them.
+    utf8_error: Optional[Tuple[int, str, str]] = None
 
     def __init__(self, body: bytes, text_values: bool = False,
                  encoding: str = _DEFAULT_CHAR_ENCODING):
@@ -347,6 +351,7 @@ class _Dbos:
         self.text_values = text_values
         self.encoding = encoding
         self.char_error = None
+        self.utf8_error = None
         # #453: the first value that cannot be typed (a BC date). The caller
         # raises after the answer ends, so the stream stays in step.
         self.type_error: Optional[str] = None
@@ -423,6 +428,19 @@ class _Dbos:
                 self.char_error = (i, exc.reason)
             return bytes(raw)
 
+    def _utf8(self, raw: bytes, i: int):
+        """#997: an NCHAR, NVARCHAR, JSON or unknown-type value. These are
+        always UTF-8. Before, errors="replace" turned bad bytes into U+FFFD
+        with no error, so damaged data read as good data. Now bad bytes
+        record utf8_error and stay raw bytes in the row; the caller raises
+        22021 after the 'Z', so the connection stays in step."""
+        try:
+            return str(raw, "utf-8")
+        except UnicodeDecodeError as exc:
+            if self.utf8_error is None:
+                self.utf8_error = (i, _DBOS_TYPE_NAMES.get(self.ftype[i], "text"), exc.reason)
+            return bytes(raw)
+
     def _varying(self, rec: bytes, p: int) -> bytes:
         ln = (rec[p] | (rec[p + 1] << 8)) - 2   # length includes itself
         return rec[p + 2:p + 2 + ln]
@@ -455,12 +473,12 @@ class _Dbos:
             s = self._char(self._varying(rec, p), i)
             return s.ljust(flen) if t == _T_VARFIXEDCHAR and isinstance(s, str) else s
         if t in (_T_NCHAR, _T_NVARCHAR, _T_JSON, _T_JSONB, _T_JSONPATH):
-            s = self._varying(rec, p).decode("utf-8", "replace")
+            s = self._utf8(self._varying(rec, p), i)
             # #453 (as sync #376): NCHAR(n) is fixed width, but the server
             # sends it without the trailing blanks. The field size is n
             # characters, not bytes (measured on NPS 7.2 and 11.2), so pad
             # to n code points. The old flen // 4 padded NCHAR(4) to 1.
-            return s.ljust(flen) if t == _T_NCHAR else s
+            return s.ljust(flen) if t == _T_NCHAR and isinstance(s, str) else s
         if t in (_T_BINARY, _T_VARBINARY, _T_GEOMETRY):
             # #449: binary data is bytes. Text decoding made 0xff into 'ÿ'
             # and lost the type; the caller could not tell bytes from text.
@@ -500,8 +518,13 @@ class _Dbos:
             if acc >= 1 << (32 * words - 1):   # sign
                 acc -= 1 << (32 * words)
             return _fmt_decimal(acc, scale)
-        # _T_UNKNOWN and anything unhandled: varying text
-        return self._varying(rec, p).decode("utf-8", "replace")
+        # _T_UNKNOWN and anything unhandled: varying text (#997: strict)
+        return self._utf8(self._varying(rec, p), i)
+
+
+# #997: the type names in the 22021 message of _Dbos._utf8.
+_DBOS_TYPE_NAMES = {_T_NCHAR: "NCHAR", _T_NVARCHAR: "NVARCHAR", _T_JSON: "JSON",
+                    _T_JSONB: "JSONB", _T_JSONPATH: "JSONPATH"}
 
 
 def _first_keyword(sql: str) -> str:
@@ -2111,9 +2134,20 @@ class Connection:
                             await self._malformed(f"column {i + 1} value length {incl} does "
                                                   f"not fit the row ({end - p} bytes left)")
                         p += 4
-                        # on our UTF-8 session every 'D' value is UTF-8
-                        row[i] = body[p:p + incl - 4].decode()
+                        # on our UTF-8 session every 'D' value is UTF-8.
+                        # #997: a strict decode raised UnicodeDecodeError in
+                        # the middle of the answer, and the driver closed the
+                        # connection. Keep the raw bytes, read on to 'Z', and
+                        # raise 22021 there.
+                        raw = body[p:p + incl - 4]
                         p += incl - 4
+                        try:
+                            row[i] = raw.decode()
+                        except UnicodeDecodeError as exc:
+                            row[i] = bytes(raw)
+                            if char_error is None:
+                                char_error = self._utf8_error_text(res, i, "text", exc.reason)
+                            continue
                         if res.columns[i][1] in _BINARY_TEXT_OIDS:
                             try:
                                 row[i] = _binary_text(row[i])
@@ -2126,7 +2160,8 @@ class Connection:
                                 type_error = type_error or str(exc)
                     if p != end:
                         await self._malformed(f"data row has {end - p} bytes after its last column")
-                    await self._take_row(res, row, results, stream, type_error)
+                    # #997: a stream gets no row at or after a bad value.
+                    await self._take_row(res, row, results, stream, type_error or char_error)
                 elif ch == "X":        # dbos tuple descriptor (real tables)
                     self._dbos = _Dbos(await self._read_body(), self._text_values,
                                        self._char_varchar_encoding)
@@ -2138,6 +2173,8 @@ class Connection:
                     type_error = type_error or self._dbos.type_error
                     if char_error is None and self._dbos.char_error is not None:
                         char_error = self._char_error_text(res, *self._dbos.char_error)
+                    if char_error is None and self._dbos.utf8_error is not None:
+                        char_error = self._utf8_error_text(res, *self._dbos.utf8_error)
                     # #945: a stream gets no row at or after a bad value.
                     await self._take_row(res, row, results, stream, type_error or char_error)
                 elif ch == "C":        # CommandComplete: tag like "INSERT 0 5"
@@ -2249,6 +2286,17 @@ class Connection:
         return (f"column {name}: the bytes of a CHAR or VARCHAR value are not valid"
                 f" {self._char_varchar_encoding} ({reason}); set char_varchar_encoding"
                 " to the encoding of the stored data (latin9, latin1 or utf8)")
+
+    @staticmethod
+    def _utf8_error_text(res: Result, i: int, kind: str, reason: str) -> str:
+        """#997: the message for a value of an always-UTF-8 type (NCHAR,
+        NVARCHAR, JSON, a text row) whose bytes are not valid UTF-8, with
+        the column number and name."""
+        name = f"{i + 1}"
+        if i < len(res.columns):
+            name += f" ({res.columns[i][0]})"
+        return (f"column {name}: the bytes of a {kind} value are not valid UTF-8 ({reason});"
+                " the value stays raw bytes in e.results")
 
     @staticmethod
     async def _take_row(res: Result, row: List[Any], results: List[Result],

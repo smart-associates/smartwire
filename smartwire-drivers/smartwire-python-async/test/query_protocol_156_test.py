@@ -494,12 +494,15 @@ async def t_cancel_commit(conn, nps):
 
 
 async def t_bad_utf8(conn, nps):
+    # #997: a 'D' value that is not UTF-8 is a data error, not a protocol
+    # error. The driver reads the answer to 'Z', raises 22021 and keeps the
+    # connection (before: a raw UnicodeDecodeError closed it).
     try:
         await conn.query("BADUTF")
         check(False, "a row that is not UTF-8 must raise")
-    except Exception as e:
-        check(isinstance(e, (SmartWireError, UnicodeDecodeError)), f"raises: {type(e).__name__}")
-    await expect_closed(conn, "bad UTF-8")
+    except SmartWireError as e:
+        check(e.sqlstate == "22021", f"sqlstate 22021: {e.sqlstate} {e}")
+    await expect_in_step(conn, "bad UTF-8")
 
 
 async def t_y_before_x(conn, nps):
