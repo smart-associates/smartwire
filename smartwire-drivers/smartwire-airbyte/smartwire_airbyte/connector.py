@@ -190,6 +190,16 @@ _SPEC = {
                               "order": 9},
             "local_data_dir": {"type": "string", "title": "Confine external-table files "
                                "to this directory", "order": 10},
+            # #960: a site that stores LATIN1 or UTF-8 bytes in CHAR and
+            # VARCHAR needs this field, or the source reads wrong text. The
+            # enum gives the UI the three values; a config file may also use
+            # the other spellings that smartwire_async accepts.
+            "char_varchar_encoding": {
+                "type": "string", "title": "CHAR/VARCHAR encoding",
+                "description": "The encoding of the stored bytes of CHAR and "
+                               "VARCHAR columns. NCHAR and NVARCHAR are always UTF-8.",
+                "enum": ["latin9", "latin1", "utf8"], "default": "latin9",
+                "order": 11},
         },
         # draft-07 conditional: password is required UNLESS kerberos=true.
         # "required": ["kerberos"] in the if-schema is load-bearing --
@@ -225,6 +235,9 @@ async def _connect(cfg: Dict[str, Any]):
         ssl_verify=cfg.get("ssl_verify", "none"),
         ssl_root_cert=cfg.get("ssl_root_cert"),
         local_data_dir=cfg.get("local_data_dir"),
+        # #960: the driver refuses an unknown value (or null) before any
+        # network I/O, so a typo never falls back to LATIN9 in silence.
+        char_varchar_encoding=cfg.get("char_varchar_encoding", "latin9"),
         # #453: smartwire_async gives typed values since 0.3.9. This
         # connector parses the server's text by type OID, and that text
         # keeps BC dates and the exact bookmark text, which typed values
