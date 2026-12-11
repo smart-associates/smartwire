@@ -56,8 +56,9 @@ static int decode(int type, int size, int enc, const char *val, nz_buf *b, nz_db
 }
 
 static const struct { int type; const char *name; } NTYPES[] = {
-    { T_NCHAR, "NCHAR" }, { T_NVARCHAR, "NVARCHAR" }, { T_JSON, "JSON" },
-    { T_JSONB, "JSONB" }, { T_JSONPATH, "JSONPATH" },
+    /* (#1063) JSON, JSONB and JSONPATH follow json_encoding now: see
+     * json_1063_test.c. */
+    { T_NCHAR, "NCHAR" }, { T_NVARCHAR, "NVARCHAR" },
 };
 
 static void decoder_tests(void)
@@ -224,9 +225,6 @@ static void wire_tests(void)
 {
     wire_dbos(T_NVARCHAR, 2530, "NVARCHAR");
     wire_dbos(T_NCHAR, 2522, "NCHAR");
-    wire_dbos(T_JSON, 114, "JSON");
-    wire_dbos(T_JSONB, 3802, "JSONB");
-    wire_dbos(T_JSONPATH, 4072, "JSONPATH");
 
     /* NVARCHAR valid: unchanged, also under utf8 */
     begin(SW_ENC_UTF8);

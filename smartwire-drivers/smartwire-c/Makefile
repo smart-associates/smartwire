@@ -66,7 +66,7 @@ else
 # deliberately no -lgssapi_krb5 here — a build host without Kerberos still
 # produces a working library (password auth unaffected). -ldl ships inside
 # glibc, so it adds no package dependency.
-LDLIBS   = -lssl -lcrypto -ldl
+LDLIBS   = -lssl -lcrypto -ldl -lpthread
 
 all: build/libsmartwire.so build/libsmartwire.a
 
@@ -147,6 +147,17 @@ build/utf8_strict_1005_test: test/utf8_strict_1005_test.c src/smartwire.c includ
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/utf8_strict_1005_test.c -ldl -lpthread
 
+# (#1063) JSON, JSONB and JSONPATH: UTF-8, else LATIN9 (session-settings 9.11).
+build/json_1063_test: test/json_1063_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/json_1063_test.c -ldl -lpthread
+
+# (#948 part 4) catalog API and DDL reconstruction: the same SQL and DDL as
+# the reference reader packaging/catalog_queries.py (catalog_948_cases.h)
+build/catalog_948_test: test/catalog_948_test.c test/catalog_948_cases.h test/fake_wire_981.h src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/catalog_948_test.c -ldl -lpthread
+
 # (#981) transaction helpers, typed accessors, prepared statements and batches
 build/tx_981_test: test/tx_981_test.c test/fake_wire_981.h src/smartwire.c include/smartwire.h
 	@mkdir -p build
@@ -226,6 +237,11 @@ build/tls_floor_test: test/tls_floor_test.c test/fake_tls_appliance.h src/smartw
 build/cancel_test: test/cancel_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/cancel_test.c -ldl -lpthread
+
+# (#1065) No cancel after the complete answer (session-settings 9.10.1).
+build/late_cancel_1065_test: test/late_cancel_1065_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/late_cancel_1065_test.c -ldl -lpthread
 
 # (#42) Unity build with stub GSSAPI entry points (no KDC, no ticket): a bad
 # AP-REP, an early GSS AUTH_OK and a bare AUTH_OK must all be refused.
@@ -338,6 +354,20 @@ build/live_1005_e2e: test/live_1005_e2e.c build/libsmartwire.a
 build/live_1024_json_e2e: test/live_1024_json_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/live_1024_json_e2e.c build/libsmartwire.a $(LDLIBS)
 
+# (#1063) Live: JSON, JSONB and JSONPATH decode (UTF-8, else LATIN9). Opt-in.
+build/live_1063_json_e2e: test/live_1063_json_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/live_1063_json_e2e.c build/libsmartwire.a $(LDLIBS)
+
+# (#1065) Live proof of the late cancel rule on NPS 11.2 (unity build: it
+# shortens the hold bounds). Opt-in: SMARTWIRE_TEST_ALLOW_CANCEL=1.
+build/live_1065_e2e: test/live_1065_e2e.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/live_1065_e2e.c $(LDLIBS) -lpthread
+
+# (#948 part 4) Live proof of the catalog API and the DDL round trip. Opt-in.
+build/live_948_catalog_e2e: test/live_948_catalog_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/live_948_catalog_e2e.c build/libsmartwire.a $(LDLIBS)
+
 # (#981) Live proof: transactions, batches, prepared statements, typed accessors. Opt-in.
 build/live_981_e2e: test/live_981_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/live_981_e2e.c build/libsmartwire.a $(LDLIBS)
@@ -373,7 +403,7 @@ build/issue264_e2e: test/issue264_e2e.c src/smartwire.c include/smartwire.h
 check: sw-env-check build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test \
        build/anon_tls_test build/krb_mutual_test build/version_test build/ext_links_test \
        build/param_lexer_test build/ext_guard_test build/protocol_sync_test \
-       build/forward_secrecy_test build/tls_floor_test build/cancel_test \
+       build/forward_secrecy_test build/tls_floor_test build/cancel_test build/late_cancel_1065_test \
        build/recover_264_test build/null_handle_275_test \
        build/ext_abandon_287_test build/auth_error_273_test \
        build/read_until_tls_307_test build/poll_error_307_test build/float_roundtrip_308_test \
@@ -382,15 +412,15 @@ check: sw-env-check build/error_frame_test build/decoder_bounds_test build/ssl_n
        build/load_log_516_test build/value_len_532_test build/text_row_types_663_test build/sigpipe_746_test build/stream_816_test \
        build/sqlstate_817_test \
        build/unload_overwrite_656_test build/unload_cleanup_862_test build/auth_code2_786_test \
-       build/char_encoding_948_test build/utf8_strict_1005_test \
-       build/tx_981_test build/typed_981_test build/stmt_981_test \
+       build/char_encoding_948_test build/utf8_strict_1005_test build/json_1063_test \
+       build/catalog_948_test build/tx_981_test build/typed_981_test build/stmt_981_test \
        build/session_981_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
 	./build/param_lexer_test && ./build/ext_guard_test && \
 	./build/protocol_sync_test && ./build/forward_secrecy_test && \
-	./build/tls_floor_test && ./build/cancel_test && \
+	./build/tls_floor_test && ./build/cancel_test && ./build/late_cancel_1065_test && \
 	./build/recover_264_test && ./build/null_handle_275_test && \
 	./build/ext_abandon_287_test && ./build/auth_error_273_test && \
 	./build/read_until_tls_307_test && ./build/poll_error_307_test && \
@@ -401,10 +431,12 @@ check: sw-env-check build/error_frame_test build/decoder_bounds_test build/ssl_n
 	./build/load_log_516_test && ./build/value_len_532_test && \
 	./build/text_row_types_663_test && ./build/sigpipe_746_test && \
 	./build/stream_816_test && ./build/sqlstate_817_test && ./build/unload_overwrite_656_test && ./build/unload_cleanup_862_test && ./build/auth_code2_786_test && \
-	./build/char_encoding_948_test && ./build/utf8_strict_1005_test && \
-	./build/tx_981_test && ./build/typed_981_test && ./build/stmt_981_test && \
+	./build/char_encoding_948_test && ./build/utf8_strict_1005_test && ./build/json_1063_test && \
+	./build/catalog_948_test && ./build/tx_981_test && ./build/typed_981_test && ./build/stmt_981_test && \
 	./build/session_981_test && $(MAKE) --no-print-directory session-ubsan && \
 	python3 tools/gen_session_catalog.py --check && \
+	python3 tools/gen_catalog_queries.py --check && \
+	python3 tools/gen_catalog_test_cases.py --check && \
 	python3 tools/gen_sqlstate_rules.py --check
 
 # (#1033 review) Proof that the recipes of `make check` see no session

@@ -211,9 +211,10 @@ typedef struct {
      * 0.2.12 the field type UNKNOWN). An NPS database keeps these types in one byte per character,
      * normally LATIN9. Some sites store LATIN1 text, or the raw UTF-8 bytes
      * of an application, in them; the LATIN9 decode then gives wrong
-     * characters with no error. NCHAR, NVARCHAR and JSON are always UTF-8.
-     * (#1005) The library checks them under every setting: an NCHAR,
-     * NVARCHAR, JSON, JSONB or JSONPATH value, or a value of a
+     * characters with no error. NCHAR and NVARCHAR are always UTF-8.
+     * (#1063) JSON, JSONB and JSONPATH follow json_encoding (below).
+     * (#1005) The library checks them under every setting: an NCHAR or
+     * NVARCHAR value, or a value of a
      * text-format row (a query with no FROM), whose bytes are not valid
      * UTF-8 fails the statement in the same way as below, with
      * "(SQLSTATE 22021)" and the column. The error alone does not fail an
@@ -277,6 +278,35 @@ typedef struct {
      * library that is loaded, not this header) is 0.2.12 or later.
      */
     const char *const *session;
+
+    /*
+     * (#1063, after 0.2.11) The decode of JSON, JSONB and JSONPATH values.
+     * NPS 11.2 has no fixed wire encoding for these types (measured): when
+     * every character of a value exists in LATIN9, the server sends the
+     * value in LATIN9; when one character does not, it sends the UTF-8
+     * bytes of the whole value. The wire has no marker.
+     *
+     *   NULL, "auto"                          UTF-8 when the bytes are valid
+     *                                         UTF-8, else LATIN9. Never an
+     *                                         error. The default.
+     *   "utf8", "utf-8"                       UTF-8 only: other bytes fail the
+     *                                         statement with "(SQLSTATE
+     *                                         22021)" and the column, as for
+     *                                         NVARCHAR
+     *   "latin9", "latin-9", "iso-8859-15"    LATIN9 only (never an error)
+     *
+     * The match ignores case. Any other value (also "") fails the connect
+     * before any network I/O. Limit of the server under auto: a LATIN9
+     * value whose bytes are also valid UTF-8 (for example the two
+     * characters of the bytes c3 a9) reads as the UTF-8 character. The
+     * bytes cannot show this case. NCHAR and NVARCHAR stay strict UTF-8;
+     * CHAR and VARCHAR follow char_varchar_encoding. NPS 7.2 has no JSON
+     * types.
+     *
+     * Only smartwire_connect_opts2() reads this field, and only when
+     * opts_size covers it. The older entry points use auto.
+     */
+    const char *json_encoding;
 } smartwire_opts;
 
 /*
@@ -352,7 +382,8 @@ smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *opts,
  * 0.2.8 fields and always use the keepalive defaults. Pass sizeof(smartwire_opts)
  * here to set keepalive. (#948) The library reads char_varchar_encoding only
  * when opts_size covers it; a smaller struct gets LATIN9. (#981) The same
- * holds for session: a smaller struct gives no connection settings.
+ * holds for session: a smaller struct gives no connection settings. (#1063)
+ * And for json_encoding: a smaller struct gets auto.
  */
 smartwire_conn *smartwire_connect_opts2(const smartwire_opts *opts, size_t opts_size,
                     unsigned int flags, char *errbuf, size_t errlen);
@@ -432,6 +463,42 @@ void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
  * that call return, then close.
  */
 int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen);
+
+/*
+ * (0.2.12, #1065) No cancel after the complete answer. A CancelRequest that
+ * reaches NPS after the end of a statement, while a transaction is open,
+ * aborts that transaction (measured on NPS 11.2). So the query timeout and
+ * smartwire_cancel() send the request at once only when the query thread
+ * waits for the server (or an external-table load sends its file, or a
+ * cancel of this statement went out before). When bytes of the answer are
+ * already received, the library HOLDS the cancel and reads on. It sends the
+ * held cancel at the first of these events: the reader finds no byte for
+ * 5 ms; 8 MiB read; 1 s of reading; 30 s of wall-clock time (a timer
+ * thread of the library, so the bound also holds when the caller does not
+ * read, for example a paused stream). When the reader reads the end of the
+ * answer first, the held cancel is void, nothing is sent, and the call
+ * returns its result.
+ *   - smartwire_cancel() returns 0 also when it holds the cancel. A later
+ *     send failure of a held cancel is a WARNING on stderr, and the
+ *     statement runs on. It returns 1 when the reader has read the end of
+ *     the answer already.
+ *   - A cancel can still cross a complete answer (for example at the 30 s
+ *     bound). In a transaction the server then sends a late error. The
+ *     library reads it (it waits at most 0.5 s at the end of the call, and
+ *     looks again before the next statement), so no later statement reads
+ *     it as its own answer. The call fails as a cancelled call (the server
+ *     text gives SQLSTATE 57014), the transaction is FAILED, and the
+ *     connection stays open. The next statement fails with 25P02, and a
+ *     COMMIT is rolled back and fails with 40000. ROLLBACK works.
+ *
+ * smartwire_cancel_signal() is the form for a signal handler: it only sets
+ * an atomic flag (async-signal-safe: no lock, no memory, no I/O). The query
+ * thread takes the flag at its next read or within 200 ms and then cancels
+ * as above. A flag that is set while no statement runs is dropped at the
+ * start of the next statement. While no call runs on c (a paused stream),
+ * the flag waits for the next call on c. Returns 0, or -1 for NULL.
+ */
+int smartwire_cancel_signal(smartwire_conn *c);
 
 /* Free a string returned by this library (e.g. smartwire_tls_peer_cert_pem). */
 void smartwire_free_string(char *s);
@@ -882,6 +949,97 @@ smartwire_stream *smartwire_stmt_stream(smartwire_conn *c, const smartwire_stmt 
 int smartwire_execute_batch(smartwire_conn *c, const smartwire_stmt *st, int nsets,
                            const char *const *params, long long *counts, int *failed_set);
 void smartwire_stmt_free(smartwire_stmt *st);
+
+/*
+ * (0.2.12, #948) Catalog API and DDL reconstruction.
+ *
+ * The catalog queries and the DDL rules are data: the library holds a copy
+ * of the shared file catalog-queries.json and reads its rows. The library
+ * picks, for each key, the first active row whose version range holds the
+ * NPS version of the session (read once with version()).
+ *
+ * `params` is a NULL-ended list of name, value pairs, for example
+ *   const char *p[] = { "schema", "ADMIN", "relation", "T1", NULL };
+ * or NULL for no parameter. A value NULL means "not given": the parameter
+ * takes the default of its row (a pattern takes '%'). The parameter names
+ * and kinds of each key are in the file. A name is the name exactly as NPS
+ * stores it: an unquoted name is upper case. Do not add quotes. The library
+ * quotes an identifier parameter and binds every other value as a literal.
+ * A pattern is a LIKE pattern; a backslash before '_' or '%' matches that
+ * character as such.
+ *
+ * `database` (or the parameter "database") names another database of the
+ * same appliance; NULL is the current database.
+ *
+ * Each call returns a result (free it with smartwire_result_free()), or
+ * NULL with smartwire_error(). A failure is never an empty result:
+ *   - an unknown key, an unknown parameter name, a required parameter with
+ *     no value, an empty identifier: NULL, and nothing was sent;
+ *   - a query that fails on the server: NULL with the server error;
+ *   - a lookup of ONE object (keys "table", "view", "columns", "synonym",
+ *     "procedure_definition", "sequence_attributes") that finds no row:
+ *     NULL, "found no row: no such object".
+ * A list query with no row (no table matches, no key on the table) returns
+ * a result with 0 rows.
+ */
+smartwire_result *smartwire_catalog_query(smartwire_conn *c, const char *key,
+                                          const char *const *params);
+/* The lists. A pattern NULL matches every name. */
+smartwire_result *smartwire_catalog_databases(smartwire_conn *c, const char *database_pattern);
+smartwire_result *smartwire_catalog_schemas(smartwire_conn *c, const char *database,
+                                            const char *schema_pattern);
+smartwire_result *smartwire_catalog_tables(smartwire_conn *c, const char *database,
+                                           const char *schema_pattern, const char *table_pattern);
+smartwire_result *smartwire_catalog_views(smartwire_conn *c, const char *database,
+                                          const char *schema_pattern, const char *view_pattern);
+smartwire_result *smartwire_catalog_procedures(smartwire_conn *c, const char *database,
+                                               const char *schema_pattern,
+                                               const char *procedure_pattern);
+smartwire_result *smartwire_catalog_synonyms(smartwire_conn *c, const char *database,
+                                             const char *schema_pattern,
+                                             const char *synonym_pattern);
+smartwire_result *smartwire_catalog_sequences(smartwire_conn *c, const char *database,
+                                              const char *schema_pattern,
+                                              const char *sequence_pattern);
+/* The columns of ONE table or view (schema and relation are exact names).
+ * No such relation is an error. */
+smartwire_result *smartwire_catalog_columns(smartwire_conn *c, const char *database,
+                                            const char *schema, const char *relation);
+/* The keys of ONE table. kind is "primary", "unique", "foreign" or
+ * "referencing" (the foreign keys of other tables that refer to this
+ * table). One row for each key column. A table with no such key gives a
+ * result with 0 rows. */
+smartwire_result *smartwire_catalog_keys(smartwire_conn *c, const char *kind,
+                                         const char *database, const char *schema,
+                                         const char *relation);
+/*
+ * The DDL of one object, built from the catalog rows. object is "table",
+ * "view", "procedure", "synonym" or "sequence". The parameters:
+ *   table      schema, relation            (database optional)
+ *   view       schema, view                (database optional)
+ *   procedure  schema, procedure, arguments (the text of the ARGUMENTS
+ *              column of smartwire_catalog_procedures(); database optional)
+ *   synonym    schema, synonym             (database optional)
+ *   sequence   database, schema, sequence  (all three required)
+ * Returns a result with one column "DDL" and one row for each statement,
+ * in the order in which they must run (CREATE first, then each COMMENT
+ * ON). Each statement ends with ';'. Returns NULL with smartwire_error()
+ * when the object does not exist, when a rule refuses it (for example an
+ * EXTERNAL TABLE), or when a catalog query fails: never part of the DDL.
+ * The DDL names the schema but not the database. The DDL of a table with a
+ * foreign key needs the referred table first.
+ *
+ * WARNING: a column default, a view definition and a procedure source are
+ * text that the owner of the object wrote. When you run the DDL of an
+ * object that another user owns, that text runs with YOUR rights. Review
+ * such DDL before you run it. The library refuses catalog text that would
+ * end its statement and start another one: a ';' outside a literal or a
+ * comment (one ';' at the end of a view definition is allowed), a literal,
+ * a quoted name or a comment with no end, and END_PROC in a procedure
+ * source. The library cannot judge what the text itself does.
+ */
+smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
+                                        const char *const *params);
 
 #ifdef __cplusplus
 }
