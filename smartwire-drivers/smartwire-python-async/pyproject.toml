@@ -20,4 +20,4 @@ dependencies = []
 [tool.setuptools.package-data]
 # #978: the session-settings catalog, a byte copy of
 # smartwire-drivers/session-settings.json (a test checks it).
-smartwire_async = ["error-rules.json", "session-settings.json"]
+smartwire_async = ["error-rules.json", "session-settings.json", "catalog-queries.json"]

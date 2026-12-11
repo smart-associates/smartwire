@@ -472,6 +472,59 @@ as the UTF-8 text with `auto`. Example: the stored text `Ã©` (bytes
 stores only LATIN9 text in the JSON types, set `json_encoding="latin9"`.
 NPS 7.2 has no JSON types.
 
+## Catalog and DDL (0.3.28, #1011)
+
+`smartwire_async.catalog` lists the objects of a database and writes the
+CREATE statement of an object. Every query and every DDL rule comes from
+the file `catalog-queries.json` in the package; the module holds no SQL.
+
+```python
+from smartwire_async import catalog
+
+tables = await catalog.tables(conn, schema_pattern="ADMIN")       # a list of dict rows
+cols = await catalog.columns(conn, "ORDERS", schema="ADMIN")
+keys = await catalog.keys(conn, "ORDERS", schema="ADMIN")
+print(await catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
+```
+
+| Function | Result |
+|---|---|
+| `databases(conn, pattern=None)` | The databases. |
+| `schemas(conn, pattern=None, database=None, include_system=False)` | The schemas of a database. |
+| `tables(conn, pattern=None, schema_pattern=None, database=None, objtype_pattern=None, include_system=False)` | The tables. |
+| `views(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The views. |
+| `columns(conn, relation, schema, database=None)` | The columns of one table or view, in column order. |
+| `procedures(conn, pattern=None, schema_pattern=None, database=None)` | The stored procedures, one row for each overload. |
+| `synonyms(conn, pattern=None, schema_pattern=None, database=None)` | The synonyms. |
+| `sequences(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The sequences. |
+| `keys(conn, relation, schema, database=None)` | A dict with the lists `primary_key`, `unique_keys`, `foreign_keys` and `referencing_keys`. |
+| `ddl(conn, kind, name, schema, database=None, **more)` | The DDL text of a `table`, `view`, `procedure`, `synonym` or `sequence`. |
+| `ddl_statements(...)` | The same DDL as a list of statements, in run order. |
+| `query(conn, key, **params)` | The rows of any query row of the file. |
+| `server_version(conn)` | The NPS version as a tuple, for example `(11, 2, 1, 10)`. |
+
+- All functions are coroutines. Each row is a `dict`; its keys are the
+  lower-case column names of the query row in the file.
+- A name is the name as NPS stores it: an unquoted name is upper case, and
+  a quoted name keeps its case. The module does not fold the case.
+- A pattern is a LIKE pattern, and `None` matches every name.
+  `catalog.escape_like(name)` gives the pattern that matches one name.
+- A value goes through the literal rules of `query_params()`. The module
+  checks and quotes a database name that becomes an identifier.
+- A failed read raises `SmartWireError`. A lookup of an object that does
+  not exist raises `catalog.ObjectNotFoundError`. A call never returns an
+  empty list for a failed read.
+- The table DDL has the columns, types, NOT NULL, DEFAULT, the constraints,
+  `DISTRIBUTE ON` and `ORGANIZE ON`, then the comments. The rules refuse an
+  external table and a temporary table with `catalog.CatalogError`.
+- A procedure needs `arguments=`, the ARGUMENTS text of `procedures()`, for
+  example `"(INTEGER, CHARACTER VARYING(20))"`. A sequence needs
+  `database=`.
+- To run the DDL, send each statement of `ddl_statements()` on its own: the
+  body of a procedure holds `;` characters.
+- A catalog call runs its queries one after the other on your connection.
+  Do not use that connection in another task at the same time.
+
 ## Column sizes (0.3.14, #577)
 
 `Result.column_info` holds one `Column` per result column: `name`,
