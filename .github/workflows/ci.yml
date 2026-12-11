@@ -65,6 +65,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.11"}
+      # The reproducible-jar test (#108) builds the JDBC jar with Maven. This
+      # hosted runner starts with an empty ~/.m2, so without the cache every
+      # run downloads from Maven Central and gets HTTP 429 (#1021).
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: {distribution: temurin, java-version: "17", cache: maven}
       - run: pip install -r packaging/requirements-dev.txt
       - run: python -m pytest tests -q
         working-directory: packaging
@@ -131,7 +136,13 @@ jobs:
           python test/sqlstate_817_test.py
           python test/stream_816_test.py
           python test/char_encoding_945_test.py
+          python test/session_settings_978_test.py
+          python test/executemany_978_test.py
+          python test/pool_978_test.py
+          python test/notices_978_test.py
           python test/utf8_strict_997_test.py
+          python test/stream_params_978_test.py
+          python test/client_version_1024_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -262,12 +273,18 @@ jobs:
           python smartwire-singer/test/inclusive_bookmark_811_test.py
           python smartwire-singer/test/binary_810_test.py
           python smartwire-singer/test/encoding_959_test.py
+          python smartwire-singer/test/stream_991_test.py
+          python smartwire-singer/test/target_bulk_991_test.py
           python smartwire-airbyte/test/numeric_ps_577_test.py
           python smartwire-airbyte/test/binary_809_test.py
           python smartwire-airbyte/test/encoding_960_test.py
+          python smartwire-airbyte/test/incremental_992_test.py
+          python smartwire-airbyte/test/destination_bulk_992_test.py
           python smartwire-arrow/test/numeric_ps_577_test.py
           python smartwire-arrow/test/binary_byteint_808_test.py
           python smartwire-arrow/test/encoding_958_test.py
+          python smartwire-arrow/test/unload_990_test.py
+          python smartwire-arrow/test/stream_990_test.py
       - name: rebuild the three wheels from driver-src
         run: |
           pip install --upgrade setuptools wheel
@@ -509,6 +526,32 @@ jobs:
         working-directory: smartwire-drivers/smartwire-dotnet
       - run: dotnet run --project tests/TlsPinTest
         working-directory: smartwire-drivers/smartwire-dotnet
+
+  node:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' node ') }}
+    name: node driver (lint, type check, offline tests) on Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 18: the oldest Node.js that package.json allows; 24: the current LTS.
+        node: ["18", "24"]
+    defaults: {run: {working-directory: smartwire-drivers/smartwire-node}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: {node-version: "${{ matrix.node }}"}
+      - run: npm ci
+      # ESLint 10 needs Node.js 20 or later, so the lint runs on the current LTS only.
+      - name: lint
+        if: ${{ matrix.node == '24' }}
+        run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      # The fake-server suite (TLS tests make their certificate with openssl).
+      # The live run (test/live.ts) needs lab appliances and runs outside CI.
+      - run: npm test
 
   scripting:
     needs: changes
