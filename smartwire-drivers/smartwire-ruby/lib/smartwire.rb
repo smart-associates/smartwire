@@ -1466,8 +1466,15 @@ module SmartWire
         run_query(sql, sink)
       ensure
         @wait_budget = nil unless sink
-        finish_statement
-        Thread.handle_interrupt(Object => :never) { late_public_cancel }
+        finish_statement(late: true)
+        Thread.handle_interrupt(Object => :never) do
+          late_public_cancel
+        ensure
+          @cancel_mutex.synchronize do
+            @late_reader = nil
+            @cancel_cv.broadcast # (#1026 S-E) a close that waits goes on
+          end
+        end
       end
     end
 
@@ -2218,9 +2225,14 @@ module SmartWire
     # #188: the statement has ended. Wait (at most 5 s) until every cancel
     # request from another thread has finished, so it cannot reach the next
     # statement.
-    def finish_statement
+    # late: (#1026 S-E) the late-cancel read follows (late_public_cancel).
+    # In the same step as the end of the statement, mark that read, so that
+    # Client#close from another thread waits for it and never closes the
+    # socket under it.
+    def finish_statement(late: false)
       @cancel_mutex.synchronize do
         @running = 0
+        @late_reader = Fiber.current if late
         @query_thread = nil
         @cancel_cv.broadcast
         deadline = mono + CANCEL_SECONDS
@@ -3084,10 +3096,19 @@ module SmartWire
 
     private
 
+    # (#1026 S-E) Under the claim lock: a statement of another thread runs,
+    # or its late-cancel read runs (a close under that read raised a raw
+    # IOError in the other thread).
+    def statement_elsewhere?
+      return true if @late_reader && !@late_reader.equal?(Fiber.current)
+
+      @running.nonzero? && @query_thread && @query_thread != Thread.current
+    end
+
     def wait_other_statement
       return unless @cancel_mutex # an instance built without initialize (tests)
 
-      other = @cancel_mutex.synchronize { @running.nonzero? && @query_thread && @query_thread != Thread.current }
+      other = @cancel_mutex.synchronize { statement_elsewhere? }
       return unless other
 
       start = mono
@@ -3095,7 +3116,7 @@ module SmartWire
       cancel
       resent = false
       @cancel_mutex.synchronize do
-        while @running.nonzero? && (left = start + limit - mono).positive?
+        while statement_elsewhere? && (left = start + limit - mono).positive?
           if !resent && mono - start >= limit / 2.0
             resent = true
             @cancel_mutex.unlock
@@ -3109,7 +3130,7 @@ module SmartWire
           wait_for = resent ? left : [left, start + (limit / 2.0) - mono].min
           @cancel_cv.wait(@cancel_mutex, wait_for) if wait_for.positive?
         end
-        return if @running.zero?
+        return unless statement_elsewhere?
       end
       warn 'smartwire: WARNING - the statement in another thread did not end within ' \
            "#{limit} s after the cancel; closing the connection"

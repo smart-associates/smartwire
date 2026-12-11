@@ -320,4 +320,44 @@ ensure
   SmartWire::Client.drain_seconds = 2
 end
 
+# ---- S-E --------------------------------------------------------------------
+section('S-E close waits for the late-cancel read') do
+  SmartWire::Client.drain_seconds = 3
+  fake = FakeNps.new do |sql, c, f|
+    case sql
+    when 'BEGIN' then c.write(msg('C', "BEGIN\0") + ready)
+    when 'X'
+      f.wait_cancel(3)
+      c.write(server_error('ERROR:  Query was cancelled.'))
+    else c.write(row_desc + data_row(1) + done + ready)
+    end
+  end
+  results = Hash.new(0)
+  3.times do |i|
+    c = connect(fake)
+    c.query('BEGIN')
+    th = Thread.new do
+      c.query('X')
+      :ok
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      e.class
+    end
+    sleep 0.1
+    if i.zero?
+      c.close # the close sends the cancel itself
+    else
+      # Client#cancel: the statement ends, and its late-cancel read waits
+      # 1 s. A close in that second must wait for the read.
+      c.cancel
+      sleep 0.3
+      c.close
+    end
+    results[th.value] += 1
+  end
+  check(results.keys == [SmartWire::Error], "S-E the statement ends with the server error, never a raw IOError (#{results.inspect})")
+  fake.close
+ensure
+  SmartWire::Client.drain_seconds = 2
+end
+
 finish!
