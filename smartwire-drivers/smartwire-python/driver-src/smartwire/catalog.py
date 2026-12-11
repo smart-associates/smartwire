@@ -47,7 +47,7 @@ __all__ = [
     "views", "columns", "procedures", "synonyms", "sequences", "keys", "ddl",
     "ddl_statements", "query", "build", "server_version", "escape_like",
     "quote_identifier", "document", "DDL_KINDS", "FILE_NAME",
-    "SUPPORTED_FILE_VERSION",
+    "SUPPORTED_FILE_VERSION", "VERSION_ATTRIBUTE", "parse_version",
 ]
 
 FILE_NAME = "catalog-queries.json"
@@ -64,8 +64,11 @@ _DDL_PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)(?::(ident|literal))?\}")
 _VIEW_RE = re.compile(r"^_v_[a-z0-9_]+$")
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _FALSE_TEXTS = ("", "f", "false", "0", "no")
-# The connection attribute that keeps the parsed server version.
-_VERSION_ATTR = "_catalog_nps_version"
+# The attribute of the connection object that keeps the parsed server
+# version. A wrapper of a connection (the SQLAlchemy dialect) can set it
+# to give a version that it already knows.
+VERSION_ATTRIBUTE = "_catalog_nps_version"
+_VERSION_ATTR = VERSION_ATTRIBUTE
 
 
 class CatalogError(core.Error):
