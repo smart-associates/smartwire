@@ -160,6 +160,39 @@ tbl = na.to_arrow(host="nps", database="DEV", user="admin", password="secret",
                   params=["EMEA"])
 ```
 
+### Stream functions (#990)
+
+`fetch_arrow` keeps every row in memory before it builds the table. The
+stream functions read the rows through `smartwire_async` `conn.stream()`
+(#816) and give one `RecordBatch` for each `batch_rows` rows. At most one
+batch of Python rows and the buffer of the driver (three `fetch_size`
+batches) are in memory at one time. The types are the types of `to_arrow`.
+
+| Signature | Returns | Purpose |
+|---|---|---|
+| `stream_arrow(*, host, database, user, password, sql, params=None, port=5480, security_level=0, char_varchar_encoding="latin9", batch_rows=10000, fetch_size=1000, timeout=None, **connect_opts)` | `pyarrow.RecordBatchReader` | Run ONE SELECT and read its rows as the caller reads the batches. Runs its own event loop: inside a running loop it raises `RuntimeError`. |
+| `stream_arrow_async(...)` | `ArrowBatchStream` | The same for an async application: `async with stream_arrow_async(...) as s: async for batch in s`. `s.schema` is the Arrow schema. |
+
+Rules:
+
+- The row order is the order of `sql`, so an `ORDER BY` stays.
+- `timeout` goes to `conn.stream()`: the driver cancels the statement when
+  the server is slower than that, and raises `SmartWireError` (57014).
+- An early end (`del reader`, a `break` and the end of `async with`, or
+  `await s.aclose()`) reads the rest of the answer and drops it, with no
+  cancel request. Then the connection closes. pyarrow keeps the batch
+  source until the reader object goes, so `reader.close()` alone does not
+  end the stream: drop the reader.
+- A NUMERIC value that does not fit its Arrow type raises `ValueError`
+  with the column name. A stream never changes a column type.
+
+```python
+reader = na.stream_arrow(host="nps", database="DEV", user="admin", password="secret",
+                         sql="SELECT * FROM sales ORDER BY id", batch_rows=50000)
+for batch in reader:
+    handle(batch)
+```
+
 ### Unload functions (#990)
 
 An unload lets the appliance write the rows through a transient external
