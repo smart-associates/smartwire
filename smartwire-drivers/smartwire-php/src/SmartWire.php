@@ -1548,7 +1548,8 @@ final class SmartWire
     /**
      * (#985) Give typed values: with true, query(), queryParams(),
      * queryResult(), queryMulti(), stream() and prepared statements give
-     *   - int for BYTEINT, SMALLINT, INTEGER and BIGINT,
+     *   - int for BYTEINT, SMALLINT, INTEGER, BIGINT and OID (the object
+     *     ids of the catalog views),
      *   - float for REAL and DOUBLE PRECISION,
      *   - bool for BOOLEAN,
      *   - \DateTimeImmutable in UTC for DATE (time 00:00:00) and TIMESTAMP
@@ -1596,6 +1597,266 @@ final class SmartWire
         // columns with the same name are no error here (#235).
         $this->queryResult($sql);
         return max(0, $this->updateCount());
+    }
+
+    /* ---- (#952) catalog API and DDL reconstruction ---------------------- */
+
+    /** (#952) The catalog document of this connection; null = the shipped copy. */
+    private ?SmartWireCatalog $catalog = null;
+
+    /** @var list<int>|null (#952) the NPS version, read once for each connection */
+    private ?array $npsVersion = null;
+
+    /**
+     * (#952) Use another catalog document for the catalog methods of this
+     * connection: the text of a catalog-queries.json file with a row that a
+     * site added or changed. null goes back to the shipped copy. The
+     * document is data that this application chose; no connection string
+     * and no environment variable can set it.
+     * @throws SmartWireException when the text is not a catalog document
+     */
+    public function setCatalog(?string $json): void
+    {
+        $this->catalog = $json === null ? null : new SmartWireCatalog($json);
+    }
+
+    private function catalogDoc(): SmartWireCatalog
+    {
+        return $this->catalog ?? SmartWireCatalog::shipped();
+    }
+
+    /**
+     * (#952) The version numbers of the server, for example [11, 2, 1, 10].
+     * The catalog query 'nps_version' reads them once for each connection.
+     * @return list<int>
+     */
+    public function npsVersion(): array
+    {
+        if ($this->npsVersion === null) {
+            $row = $this->catalogDoc()->versionQuery();
+            $rows = $this->catalogRun($row, []);
+            // A missing version must never select a query row by chance.
+            if (count($rows) !== 1 || !is_string($rows[0]['version'] ?? null)) {
+                throw new SmartWireException("the catalog query 'nps_version' gave no version text");
+            }
+            $this->npsVersion = SmartWireCatalog::parseVersion($rows[0]['version']);
+        }
+        return $this->npsVersion;
+    }
+
+    /**
+     * Run one query row and give its rows, keyed by the column names of the
+     * file. The values are PHP int, float and bool where the column has
+     * such a type, else strings; null is SQL NULL.
+     */
+    private function catalogRun(array $row, array $params, bool $allDatabases = false): array
+    {
+        [$sql, $values] = SmartWireCatalog::build($row, $params, $allDatabases);
+        $res = $this->withValueMode(self::VALUES_SCALAR, fn() => $this->queryResult($sql, $values));
+        $want = $row['columns'] ?? [];
+        $have = array_map('strtolower', $res->getColumns());
+        // The rows are keyed by the names of the file. If the server gives
+        // other columns, a value would get the name of another column.
+        if ($have !== $want) {
+            throw new SmartWireException(sprintf(
+                "the catalog query '%s' gave the columns (%s), not (%s) as the catalog file says",
+                $row['key'] ?? '?', implode(', ', $have), implode(', ', $want)));
+        }
+        $out = [];
+        foreach ($res->getValues() as $vals) {
+            $out[] = array_combine($want, $vals);
+        }
+        return $out;
+    }
+
+    /**
+     * (#952) Run the catalog query $key of catalog-queries.json and return
+     * its rows. Each row is an array keyed by the lower-case column names
+     * that the file gives for the query ('database', 'schema',
+     * 'tablename', ...). BOOLEAN and integer columns are PHP bool and int.
+     *
+     * The named methods below (tables(), columns(), ...) call this method.
+     * Use it directly for a key that has no method, for example a row that
+     * a site added (setCatalog()).
+     *
+     * Rules of the parameters (the file is the contract):
+     * - A name is the name as NPS stores it: an unquoted name is upper
+     *   case, a quoted name keeps its case. The driver does not fold the
+     *   case and adds the quotes itself.
+     * - A parameter that is absent or null takes its default; for a
+     *   pattern that is '%', which matches every name.
+     * - A pattern is an NPS LIKE pattern. '_' matches any one character and
+     *   backslash is the escape character: 'I952\_T' matches only I952_T.
+     * - 'database' reads the catalog of another database.
+     *
+     * A failed read throws. A query for one object (columns(), the DDL
+     * sources) throws with SQLSTATE 42704 when the object does not exist;
+     * it never gives an empty list for it.
+     *
+     * @param array<string, string|int|null> $params parameter name => value
+     * @param bool $allDatabases read the view that holds every database
+     *        (the _xdb view of the row); the user needs the right to read it
+     * @return list<array<string, string|int|float|bool|null>>
+     * @throws SmartWireException
+     */
+    public function catalogQuery(string $key, array $params = [], bool $allDatabases = false): array
+    {
+        $row = $this->catalogDoc()->query($key, $this->npsVersion());
+        return SmartWireCatalog::checkRows($row, $this->catalogRun($row, $params, $allDatabases));
+    }
+
+    /** (#952) The databases: database, owner, objid, defschema, encoding. */
+    public function databases(?string $pattern = null): array
+    {
+        return $this->catalogQuery('databases', ['database_pattern' => $pattern]);
+    }
+
+    /**
+     * (#952) The schemas: database, schema, owner, schemaid. The system
+     * schemas (schemaid up to 200000) are left out; $minSchemaId 0 lists
+     * them too.
+     */
+    public function schemas(?string $pattern = null, ?string $database = null, ?int $minSchemaId = null): array
+    {
+        return $this->catalogQuery('schemas', ['database' => $database, 'schema_pattern' => $pattern,
+                                               'min_schemaid' => $minSchemaId]);
+    }
+
+    /**
+     * (#952) The tables: database, schema, tablename, objtype ('TABLE',
+     * 'EXTERNAL TABLE', 'TEMP TABLE'), owner, description, objid.
+     */
+    public function tables(?string $schemaPattern = null, ?string $tablePattern = null,
+                           ?string $database = null, ?string $objtypePattern = null): array
+    {
+        return $this->catalogQuery('tables', ['database' => $database, 'schema_pattern' => $schemaPattern,
+            'table_pattern' => $tablePattern, 'objtype_pattern' => $objtypePattern]);
+    }
+
+    /** (#952) The views: database, schema, viewname, owner, description, objid. */
+    public function views(?string $schemaPattern = null, ?string $viewPattern = null,
+                          ?string $database = null): array
+    {
+        return $this->catalogQuery('views', ['database' => $database, 'schema_pattern' => $schemaPattern,
+                                             'view_pattern' => $viewPattern]);
+    }
+
+    /**
+     * (#952) The columns of one table, view or sequence, in order:
+     * attnum, attname, format_type ('CHARACTER VARYING(20)'), attnotnull,
+     * coldefault, description and more. Throws when the relation does not
+     * exist.
+     */
+    public function columns(string $schema, string $relation, ?string $database = null): array
+    {
+        return $this->catalogQuery('columns', ['database' => $database, 'schema' => $schema,
+                                               'relation' => $relation]);
+    }
+
+    /**
+     * (#952) The stored procedures: database, schema, procedure,
+     * proceduresignature, arguments ('(INTEGER, CHARACTER VARYING(20))'),
+     * returns and more. One row for each overload.
+     */
+    public function procedures(?string $schemaPattern = null, ?string $procedurePattern = null,
+                               ?string $database = null): array
+    {
+        return $this->catalogQuery('procedures', ['database' => $database, 'schema_pattern' => $schemaPattern,
+                                                  'procedure_pattern' => $procedurePattern]);
+    }
+
+    /** (#952) The synonyms: database, schema, synonym_name, refdatabase, refschema, refobjname, ... */
+    public function synonyms(?string $schemaPattern = null, ?string $synonymPattern = null,
+                             ?string $database = null): array
+    {
+        return $this->catalogQuery('synonyms', ['database' => $database, 'schema_pattern' => $schemaPattern,
+                                                'synonym_pattern' => $synonymPattern]);
+    }
+
+    /** (#952) The sequences: database, schema, seqname, owner, objid. */
+    public function sequences(?string $schemaPattern = null, ?string $sequencePattern = null,
+                              ?string $database = null): array
+    {
+        return $this->catalogQuery('sequences', ['database' => $database, 'schema_pattern' => $schemaPattern,
+                                                 'sequence_pattern' => $sequencePattern]);
+    }
+
+    /**
+     * (#952) The keys of one table: ['primary_key' => rows, 'unique_keys'
+     * => rows, 'foreign_keys' => rows, 'referencing_keys' => rows]. Each
+     * list has one row for each key column, in key order. foreign_keys are
+     * the keys of this table that refer to other tables; referencing_keys
+     * are the foreign keys of other tables that refer to this table. NPS
+     * records keys and does not enforce them. A table with no key gives
+     * four empty lists; a failed read throws.
+     * @return array<string, list<array<string, mixed>>>
+     */
+    public function keys(string $schema, string $relation, ?string $database = null): array
+    {
+        $p = ['database' => $database, 'schema' => $schema, 'relation' => $relation];
+        $out = [];
+        foreach (['primary_key', 'unique_keys', 'foreign_keys', 'referencing_keys'] as $key) {
+            $out[$key] = $this->catalogQuery($key, $p);
+        }
+        return $out;
+    }
+
+    /**
+     * (#952) The CREATE statements of one object, built from the catalog
+     * with the DDL rules of catalog-queries.json. $kind is 'table', 'view',
+     * 'procedure', 'synonym' or 'sequence'. The list holds the CREATE
+     * statement first, then one COMMENT ON statement for each comment.
+     * Each statement ends with ';'. Run them one by one with execute().
+     *
+     * $params takes the parameter names of the rule:
+     *   table      schema, relation, [database]
+     *   view       schema, view, [database]
+     *   procedure  schema, procedure, arguments, [database]; arguments is
+     *              the text of the ARGUMENTS column of procedures(), for
+     *              example '(INTEGER, CHARACTER VARYING(20))'
+     *   synonym    schema, synonym, [database]
+     *   sequence   database, schema, sequence (all three are needed)
+     *
+     * A table gives its columns, types, NOT NULL, DEFAULT, primary, unique
+     * and foreign keys, DISTRIBUTE ON and ORGANIZE ON. An object that does
+     * not exist throws (SQLSTATE 42704). An EXTERNAL TABLE or a TEMP TABLE
+     * throws (SQLSTATE 0A000). The result is never empty.
+     * @param array<string, string|null> $params
+     * @return list<string>
+     * @throws SmartWireException
+     */
+    public function ddlStatements(string $kind, array $params): array
+    {
+        return $this->catalogDoc()->renderDdl($kind, $this->npsVersion(), $params,
+            fn(string $key, array $p) => $this->catalogRun($this->catalogDoc()->query($key, $this->npsVersion()), $p));
+    }
+
+    /**
+     * (#952) The DDL of one object as one text: the statements of
+     * ddlStatements(), each on a new line. $name is the object name as NPS
+     * stores it. $arguments is needed for a procedure, and $database for a
+     * sequence.
+     *
+     *     echo $nz->ddl('table', 'ADMIN', 'ORDERS');
+     *     echo $nz->ddl('procedure', 'ADMIN', 'P', null, '(INTEGER)');
+     *
+     * @throws SmartWireException as ddlStatements()
+     */
+    public function ddl(string $kind, string $schema, string $name, ?string $database = null,
+                        ?string $arguments = null): string
+    {
+        $doc = $this->catalogDoc();
+        $version = $this->npsVersion();
+        $params = ['schema' => $schema, $doc->ddlNameParam($kind, $version) => $name];
+        // Pass 'database' and 'arguments' only when they have a value, or
+        // when the rule knows them: the rule then reports a missing one.
+        $known = $doc->ddlParamNames($kind, $version);
+        foreach (['database' => $database, 'arguments' => $arguments] as $k => $v) {
+            if ($v !== null || in_array($k, $known, true)) {
+                $params[$k] = $v;
+            }
+        }
+        return implode("\n", $this->ddlStatements($kind, $params));
     }
 
     /**
@@ -1731,7 +1992,9 @@ final class SmartWire
     {
         $ffi = self::$ffi;
         switch ($oid) {
-            case 20: case 21: case 23: case 2500:   // BIGINT, SMALLINT, INTEGER, BYTEINT
+            // (#952) OID is the type of the object ids in the catalog views
+            // (OBJID): an unsigned 32-bit number, so it fits a PHP int.
+            case 20: case 21: case 23: case 2500: case 26:   // BIGINT, SMALLINT, INTEGER, BYTEINT, OID
                 $out = self::$outBufs['i64'] ??= $ffi->new('long long');
                 $rc = (int) $ffi->smartwire_get_int64($res, $r, $c, \FFI::addr($out));
                 break;
@@ -3330,4 +3593,1957 @@ class SmartWirePDO extends \PDO
     }
 }
 
+}
+
+/**
+ * (#952) The reader of catalog-queries.json and the renderer of DDL.
+ *
+ * catalog-queries.json holds every catalog query and every DDL rule of the
+ * SmartWire drivers as data. This class picks the row for a key and the
+ * server version, builds the SQL text, and renders the DDL statements of an
+ * object. It holds no catalog SQL and no DDL rule: a change of a query or of
+ * a rule is a change of the file. The SmartWire catalog methods
+ * (tables(), columns(), ddl() and so on) use the copy that this file ships
+ * in SHIPPED_JSON. The copy is byte-equal to
+ * smartwire-drivers/catalog-queries.json (test/catalog_952_test.php proves
+ * it), and it is in this file because the SmartWire packages install one
+ * PHP file. SmartWire::setCatalog() takes another document, for a site that
+ * adds or changes a row.
+ */
+final class SmartWireCatalog
+{
+    /** @var array<string, mixed> the decoded document */
+    private array $doc;
+
+    private static ?self $shipped = null;
+
+    /**
+     * @param string|null $json the text of a catalog-queries.json document;
+     *        null = the copy that this file ships
+     * @throws SmartWireException when the text is not a catalog document
+     */
+    public function __construct(?string $json = null)
+    {
+        $doc = json_decode($json ?? self::SHIPPED_JSON, true);
+        // A document without these parts would give "no row" for every key.
+        // That must be an error here, with its cause, not at the first query.
+        if (!is_array($doc) || !is_array($doc['queries'] ?? null)
+            || !is_array($doc['ddl']['objects'] ?? null)
+            || !is_string($doc['ddl']['statement_terminator'] ?? null)
+            || $doc['ddl']['statement_terminator'] === '') {
+            throw new SmartWireException(
+                'the catalog document is not valid: it needs "queries", "ddl.objects" and '
+                . '"ddl.statement_terminator"' . (is_array($doc) ? '' : ' (' . json_last_error_msg() . ')'));
+        }
+        $this->doc = $doc;
+    }
+
+    /** The reader of the shipped copy (made once for each process). */
+    public static function shipped(): self
+    {
+        return self::$shipped ??= new self();
+    }
+
+    /**
+     * The numbers of an NPS version: 'Release 7.2.1.11-P2 [Build 7]' or
+     * '11.2.1.10' gives [11, 2, 1, 10].
+     * @return list<int>
+     */
+    public static function parseVersion(string $text): array
+    {
+        $at = strpos($text, 'Release');
+        $tail = $at === false ? $text : substr($text, $at + 7);
+        if (!preg_match('/\d+(?:\.\d+)*/', $tail, $m)) {
+            throw new SmartWireException("no NPS version in '$text'");
+        }
+        return array_map('intval', explode('.', $m[0]));
+    }
+
+    /** A bound compares on as many numbers as it has: max_nps "7.2" holds 7.2.1.11. */
+    private static function inRange(array $row, array $version): bool
+    {
+        foreach (['min_nps' => -1, 'max_nps' => 1] as $field => $bad) {
+            if (($row[$field] ?? null) === null) {
+                continue;
+            }
+            $bound = self::parseVersion((string) $row[$field]);
+            $have = array_slice($version, 0, count($bound));
+            if (($have <=> $bound) === $bad) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** The first active row, in rule_order, whose version range holds $version. */
+    private static function pick(array $rows, array $version, string $what): array
+    {
+        usort($rows, fn($a, $b) => ($a['rule_order'] ?? 0) <=> ($b['rule_order'] ?? 0));
+        foreach ($rows as $row) {
+            if (($row['is_active'] ?? false) === true && self::inRange($row, $version)) {
+                return $row;
+            }
+        }
+        throw new SmartWireException(sprintf(
+            'the catalog has no active row for %s on NPS %s', $what, implode('.', $version)));
+    }
+
+    /**
+     * The query row for $key on the server version $version.
+     * @param list<int> $version as parseVersion() gives it
+     */
+    public function query(string $key, array $version): array
+    {
+        return self::pick(array_values(array_filter($this->doc['queries'],
+            fn($r) => ($r['key'] ?? null) === $key)), $version, "the query '$key'");
+    }
+
+    /**
+     * The query row that reads the server version. No version is known
+     * before it runs, so this is the first active row of the key
+     * 'nps_version', whatever its version range is.
+     */
+    public function versionQuery(): array
+    {
+        $rows = array_values(array_filter($this->doc['queries'],
+            fn($r) => ($r['key'] ?? null) === 'nps_version' && ($r['is_active'] ?? false) === true));
+        usort($rows, fn($a, $b) => ($a['rule_order'] ?? 0) <=> ($b['rule_order'] ?? 0));
+        if ($rows === []) {
+            throw new SmartWireException("the catalog has no active row for the query 'nps_version'");
+        }
+        return $rows[0];
+    }
+
+    /** The DDL rule row of the object kind $name ('table', 'view', ...) on $version. */
+    public function ddlObject(string $name, array $version): array
+    {
+        return self::pick(array_values(array_filter($this->doc['ddl']['objects'],
+            fn($o) => ($o['object'] ?? null) === $name)), $version, "the DDL object '$name'");
+    }
+
+    /**
+     * A name as a quoted identifier: "My Table". A double quote in the name
+     * is doubled. The name is used as NPS stores it: no case folding.
+     * @throws SmartWireException for an empty name or a NUL byte
+     */
+    public static function quoteIdent(string $name): string
+    {
+        // An empty name must not mean "the current database" in silence,
+        // and a NUL byte would cut the SQL text short in the C library.
+        if ($name === '') {
+            throw new SmartWireException('an identifier is empty; nothing was sent');
+        }
+        if (strpos($name, "\0") !== false) {
+            throw new SmartWireException('an identifier contains a NUL byte; nothing was sent');
+        }
+        return '"' . str_replace('"', '""', $name) . '"';
+    }
+
+    /**
+     * A text as a string literal: 'customer''s name'. A single quote is
+     * doubled; NPS gives a backslash no meaning in a literal.
+     * @throws SmartWireException for a NUL byte
+     */
+    public static function quoteLiteral(string $text): string
+    {
+        if (strpos($text, "\0") !== false) {
+            throw new SmartWireException('a text for a literal contains a NUL byte; nothing was sent');
+        }
+        return "'" . str_replace("'", "''", $text) . "'";
+    }
+
+    /**
+     * The positions of each :name outside literals, quoted names and ::
+     * casts.
+     * @return list<array{0:int,1:int,2:string}> [start, end, name]
+     */
+    private static function namedParams(string $sql): array
+    {
+        $out = [];
+        $n = strlen($sql);
+        for ($i = 0; $i < $n;) {
+            $ch = $sql[$i];
+            if ($ch === "'" || $ch === '"') {
+                for ($j = $i + 1; $j < $n; $j++) {
+                    if ($sql[$j] === $ch) {
+                        if ($j + 1 < $n && $sql[$j + 1] === $ch) {     // '' or "" inside the text
+                            $j++;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                $i = $j + 1;
+                continue;
+            }
+            if ($ch === ':') {
+                if ($i + 1 < $n && $sql[$i + 1] === ':') {             // a cast such as '0'::NUMERIC
+                    $i += 2;
+                    continue;
+                }
+                if (preg_match('/\G[A-Za-z_][A-Za-z0-9_]*/', $sql, $m, 0, $i + 1)) {
+                    $out[] = [$i, $i + 1 + strlen($m[0]), $m[0]];
+                    $i += 1 + strlen($m[0]);
+                    continue;
+                }
+            }
+            $i++;
+        }
+        return $out;
+    }
+
+    /**
+     * Build the SQL text of a query row.
+     *
+     * {FROM} becomes the view of the row, with "<database>".. before it when
+     * the parameter 'database' has a value; {IDENT:x} becomes the quoted
+     * identifier x. Each :name of the kind 'value' or 'like' becomes a '?',
+     * and its value goes into the returned list, for
+     * SmartWire::queryParams(). Each :name of the kind 'int' becomes its
+     * digits. A parameter that is absent or null takes its default. A
+     * required parameter with no value is an error, never a NULL bind:
+     * "schema LIKE NULL" gives no rows, which reads as "no tables".
+     *
+     * @param array<string, mixed> $row a query row of the document
+     * @param array<string, string|int|null> $params parameter name => value
+     * @param bool $allDatabases read the _xdb view of the row, which holds
+     *        the rows of every database
+     * @return array{0:string,1:list<string>} the SQL text and the values of its '?'
+     * @throws SmartWireException for an unknown, missing or wrong parameter
+     */
+    public static function build(array $row, array $params = [], bool $allDatabases = false): array
+    {
+        $key = (string) ($row['key'] ?? '?');
+        $defs = [];
+        foreach ($row['params'] ?? [] as $p) {
+            $defs[$p['name']] = $p;
+        }
+        $unknown = array_diff(array_keys($params), array_keys($defs));
+        if ($unknown !== []) {
+            sort($unknown);
+            throw new SmartWireException(
+                "the catalog query '$key' has no parameter " . implode(', ', $unknown) . '; nothing was sent');
+        }
+        $values = [];
+        foreach ($defs as $name => $p) {
+            $v = $params[$name] ?? $p['default'] ?? null;
+            if ($v === null && !empty($p['required'])) {
+                throw new SmartWireException("the catalog query '$key' needs the parameter '$name'; nothing was sent");
+            }
+            if ($v !== null) {
+                $kind = $p['kind'] ?? '';
+                if ($kind === 'int') {
+                    // The digits go into the SQL text as they are, so only
+                    // an integer can pass.
+                    if (!is_int($v) && !(is_string($v) && preg_match('/^-?\d{1,18}$/', $v))) {
+                        throw new SmartWireException(
+                            "the catalog query '$key': the parameter '$name' must be an integer; nothing was sent");
+                    }
+                    $v = (int) $v;
+                } elseif (is_string($v) || is_int($v)) {
+                    $v = (string) $v;
+                    if ($kind === 'identifier') {
+                        self::quoteIdent($v);            // refuses '' and NUL now, before any other work
+                    } elseif (strpos($v, "\0") !== false) {
+                        throw new SmartWireException(
+                            "the catalog query '$key': the parameter '$name' contains a NUL byte; nothing was sent");
+                    }
+                } else {
+                    throw new SmartWireException(sprintf(
+                        "the catalog query '%s': the parameter '%s' is %s; it must be a string or an integer; nothing was sent",
+                        $key, $name, get_debug_type($v)));
+                }
+            }
+            $values[$name] = $v;
+        }
+        $database = $values['database'] ?? null;
+        if ($allDatabases) {
+            if (($row['xdb_view'] ?? null) === null) {
+                throw new SmartWireException(
+                    "the catalog query '$key' has no view of every database; nothing was sent");
+            }
+            if ($database !== null) {
+                throw new SmartWireException(
+                    "the catalog query '$key': give a database or ask for every database, not both; nothing was sent");
+            }
+        }
+        // {FROM}, {FROM:_v_view} and {IDENT:name} are filled in ONE pass: a
+        // value put in by one placeholder is never scanned again, so a
+        // database named "{IDENT:schema}" stays inside its quotes.
+        $sql = preg_replace_callback('/\{FROM(?::(_v_[a-z0-9_]+))?\}|\{IDENT:([a-z_][a-z0-9_]*)\}/',
+            function (array $m) use ($row, $values, $database, $allDatabases, $key) {
+                if (($m[2] ?? '') === '') {
+                    $other = $m[1] ?? '';
+                    if ($allDatabases) {
+                        if ($other !== '') {
+                            throw new SmartWireException(
+                                "the catalog query '$key' joins a second view, which has no form for every database; nothing was sent");
+                        }
+                        return $row['xdb_view'];
+                    }
+                    return ($database !== null ? self::quoteIdent($database) . '..' : '')
+                        . ($other !== '' ? $other : $row['view']);
+                }
+                $v = $values[$m[2]] ?? null;
+                if ($v === null) {
+                    throw new SmartWireException(
+                        "the catalog query '$key' needs the identifier '{$m[2]}'; nothing was sent");
+                }
+                return self::quoteIdent((string) $v);
+            }, (string) $row['sql']);
+        $out = '';
+        $ordered = [];
+        $last = 0;
+        foreach (self::namedParams($sql) as [$start, $end, $name]) {
+            if (!isset($defs[$name])) {
+                throw new SmartWireException(
+                    "the catalog query '$key' uses :$name, which is not in its params; nothing was sent");
+            }
+            $out .= substr($sql, $last, $start - $last);
+            if (($defs[$name]['kind'] ?? '') === 'int') {
+                $out .= (string) $values[$name];
+            } else {
+                $out .= '?';
+                $ordered[] = $values[$name];
+            }
+            $last = $end;
+        }
+        return [$out . substr($sql, $last), $ordered];
+    }
+
+    /**
+     * True for boolean true, a number other than 0, and a text other than
+     * '', 'f', 'false', '0' and 'no' (any case). null is false.
+     */
+    public static function isTrue($v): bool
+    {
+        if ($v === null) {
+            return false;
+        }
+        if (is_bool($v)) {
+            return $v;
+        }
+        if (is_int($v) || is_float($v)) {
+            return $v != 0;
+        }
+        return !in_array(strtolower(trim((string) $v)), ['', 'f', 'false', '0', 'no'], true);
+    }
+
+    /** True when a value is there: DEFAULT 0 is set, although '0' is not true. */
+    public static function isSet($v): bool
+    {
+        return $v !== null && $v !== '';
+    }
+
+    /** The test of a clause or of a part: 'if' is a BOOLEAN test, 'if_set' a presence test. */
+    private static function passes(array $spec, callable $get): bool
+    {
+        if (!empty($spec['if']) && !self::isTrue($get($spec['if']))) {
+            return false;
+        }
+        if (!empty($spec['if_set']) && !self::isSet($get($spec['if_set']))) {
+            return false;
+        }
+        return true;
+    }
+
+    /** The text of a value in a template: null is '', a boolean is true or false. */
+    private static function text($v): string
+    {
+        return $v === null ? '' : (is_bool($v) ? ($v ? 'true' : 'false') : (string) $v);
+    }
+
+    private static function fmt(string $template, callable $get): string
+    {
+        return preg_replace_callback('/\{([a-z_][a-z0-9_]*)(?::(ident|literal))?\}/',
+            function (array $m) use ($get) {
+                $v = $get($m[1]);
+                $how = $m[2] ?? '';
+                if ($how === 'ident') {
+                    // A NULL name is '' here, and quoteIdent() refuses it:
+                    // it must never become the identifier "".
+                    return self::quoteIdent(self::text($v));
+                }
+                return $how === 'literal' ? self::quoteLiteral(self::text($v)) : self::text($v);
+            }, $template);
+    }
+
+    /** A field comes from the lists of the group, the parts, the row, the object row, then the parameters. */
+    private static function lookup(array $clause, ?array $row, array $objRow, array $params, array $extra): callable
+    {
+        $parts = $clause['parts'] ?? [];
+        $get = function (string $name) use (&$get, $parts, $row, $objRow, $params, $extra) {
+            if (array_key_exists($name, $extra)) {
+                return $extra[$name];
+            }
+            if (isset($parts[$name])) {
+                $p = $parts[$name];
+                return self::fmt(self::passes($p, $get) ? $p['then'] : ($p['else'] ?? ''), $get);
+            }
+            foreach ([$row, $objRow, $params] as $src) {
+                if ($src !== null && array_key_exists($name, $src)) {
+                    return $src[$name];
+                }
+            }
+            throw new SmartWireException(
+                "the DDL field '$name' is not in the row, the object row or the parameters");
+        };
+        return $get;
+    }
+
+    /**
+     * Apply the empty_means of a query row: no row where it is 'not_found'
+     * is an error (no such object), never an empty answer.
+     */
+    public static function checkRows(array $row, array $rows): array
+    {
+        if ($rows === [] && ($row['empty_means'] ?? null) === 'not_found') {
+            throw new SmartWireException(
+                "the catalog query '" . ($row['key'] ?? '?') . "' found no row: no such object", '42704');
+        }
+        return $rows;
+    }
+
+    /**
+     * Render the DDL statements of one object.
+     *
+     * @param string $name the object kind: 'table', 'view', 'procedure', 'synonym', 'sequence'
+     * @param list<int> $version the server version, as parseVersion() gives it
+     * @param array<string, string|int|null> $params the parameters of the DDL rule
+     * @param callable(string, array): list<array<string, mixed>> $fetch runs
+     *        the query of a key with its parameters and gives the rows,
+     *        keyed by the lower-case column names of the file
+     * @return list<string> the statements in order, each with its terminator
+     * @throws SmartWireException when the object does not exist, a guard
+     *         refuses it, or a read fails. It never gives empty DDL.
+     */
+    public function renderDdl(string $name, array $version, array $params, callable $fetch): array
+    {
+        $obj = $this->ddlObject($name, $version);
+        $term = $this->doc['ddl']['statement_terminator'];
+        $shown = json_encode($params, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $known = array_column($obj['params'] ?? [], 'name');
+        $unknown = array_diff(array_keys($params), $known);
+        if ($unknown !== []) {
+            throw new SmartWireException(
+                "the DDL of a $name has no parameter " . implode(', ', $unknown) . '; nothing was sent');
+        }
+        $rows = [];
+        foreach ($obj['sources'] as $src => $key) {
+            $qrow = $this->query($key, $version);
+            $names = array_column($qrow['params'] ?? [], 'name');
+            $rows[$src] = self::checkRows($qrow, $fetch($key, array_intersect_key($params, array_flip($names))));
+        }
+        $found = $rows[$obj['object_source']];
+        if (count($found) !== 1) {
+            // Two object rows must not give the DDL of one of them.
+            throw new SmartWireException(sprintf('%s %s: %d object rows, not 1', $name, $shown, count($found)));
+        }
+        $objRow = $found[0];
+        foreach ($obj['guards'] ?? [] as $g) {
+            $v = $objRow[$g['field']] ?? null;
+            if ((array_key_exists('in', $g) && !in_array($v, $g['in'], true))
+                || (!empty($g['set']) && !self::isSet($v))) {
+                throw new SmartWireException(sprintf('%s %s: %s is %s: %s', $name, $shown, $g['field'],
+                    var_export($v, true), $g['reason'] ?? 'refused'), '0A000');
+            }
+        }
+        $statements = [];
+        $current = null;
+        foreach ($obj['clause_order'] as $cname) {
+            $clause = $obj['clauses'][$cname];
+            $hasSource = !empty($clause['source']);
+            $srcRows = array_values(array_filter($hasSource ? $rows[$clause['source']] : [$objRow],
+                fn($r) => self::passes($clause, fn($f) => $r[$f] ?? null)));
+            $items = [];
+            $groupBy = $clause['group_by'] ?? null;
+            if ($groupBy !== null && $groupBy !== '') {
+                $groups = [];
+                foreach ($srcRows as $r) {
+                    $v = $groupBy === '*' ? '*' : ($r[$groupBy] ?? null);
+                    $groups[$v === null ? "\0null" : 'v' . self::text($v)][] = $r;
+                }
+                foreach ($groups as $grp) {
+                    $extra = [];
+                    foreach ($clause['lists'] ?? [] as $listName => $field) {
+                        // A name that is missing or NULL is '' here, and
+                        // quoteIdent() refuses it.
+                        $extra[$listName] = implode(', ', array_map(
+                            fn($r) => self::quoteIdent(self::text($r[$field] ?? null)), $grp));
+                    }
+                    $items[] = self::fmt($clause['template'], self::lookup($clause, $grp[0], $objRow, $params, $extra));
+                }
+            } else {
+                foreach ($srcRows as $r) {
+                    $items[] = self::fmt($clause['template'], self::lookup($clause, $r, $objRow, $params, []));
+                }
+            }
+            if ($items !== []) {
+                if ($hasSource && !empty($clause['new_statement'])) {
+                    foreach ($items as $t) {
+                        $statements[] = ($clause['prefix'] ?? '') . $t . ($clause['suffix'] ?? '');
+                    }
+                    $current = null;
+                    continue;
+                }
+                $text = ($clause['prefix'] ?? '') . implode($clause['separator'] ?? '', $items) . ($clause['suffix'] ?? '');
+            } elseif ($hasSource && array_key_exists('if_empty', $clause)) {
+                $text = $clause['if_empty'];
+            } else {
+                continue;
+            }
+            if (!empty($clause['new_statement']) || $current === null) {
+                $statements[] = $text;
+                $current = count($statements) - 1;
+            } else {
+                $statements[$current] .= $text;
+            }
+        }
+        if ($statements === []) {
+            throw new SmartWireException("$name $shown: the DDL rule gave no statement");
+        }
+        return array_map(fn($s) => str_ends_with(rtrim($s), $term) ? $s : rtrim($s, "\n") . $term, $statements);
+    }
+
+    /**
+     * The name of the parameter that holds the object name of a DDL rule:
+     * the one parameter that is not 'database', 'schema' or 'arguments'.
+     */
+    public function ddlNameParam(string $name, array $version): string
+    {
+        $obj = $this->ddlObject($name, $version);
+        $own = array_values(array_diff(array_column($obj['params'] ?? [], 'name'),
+                                       ['database', 'schema', 'arguments']));
+        if (count($own) !== 1) {
+            throw new SmartWireException(
+                "the DDL rule of a $name has no single name parameter; use ddlStatements() with named parameters");
+        }
+        return $own[0];
+    }
+
+    /** The parameter names of the DDL rule of an object kind. @return list<string> */
+    public function ddlParamNames(string $name, array $version): array
+    {
+        return array_column($this->ddlObject($name, $version)['params'] ?? [], 'name');
+    }
+
+    /**
+     * The shipped copy of smartwire-drivers/catalog-queries.json, byte for
+     * byte (without the last newline). Do not edit it here: change the
+     * master file and run `php test/catalog_952_test.php --update`.
+     */
+    public const SHIPPED_JSON = <<<'SMARTWIRE_CATALOG_JSON'
+{
+  "_about": "Catalog queries and DDL rules that the SmartWire drivers share (#943). Rows are data: add or change a row, not code. A reader picks, for a key, the first row in rule_order with is_active=true whose version range holds the server version; min_nps and max_nps compare on as many numbers as they have, so max_nps '7.2' holds 7.2.1.11 and null means no limit. SQL placeholders: :name is a bound value of the 'params' list (a driver binds it in its own style); {FROM} is the 'view' of the row and {FROM:_v_x} names another view, each as \"<database>\"..view when the database parameter is set; {IDENT:name} is the parameter as a quoted identifier. Param kinds: 'value' (exact, as NPS stores the name: unquoted names are upper case), 'like' (a LIKE pattern, default '%'), 'int', 'identifier'. 'columns' lists the result columns in order. 'xdb_view' is the cross-database form of 'view' (one query for all databases) when it exists; NPS refuses it to a user without the right ('Permission denied'), so a reader falls back to the view of each database. Each driver ships a byte-equal copy of this file; the gate packaging/tests/test_catalog_queries_943.py fails when a copy differs. packaging/catalog_queries.py is the reference reader and validator.",
+  "version": 1,
+  "parameter_contract": {
+    "_about": "How a driver passes parameters. Read it as data; a driver must not guess.",
+    "identifier_case": "stored",
+    "identifier_case_about": "A 'value' or 'identifier' parameter is the name exactly as NPS stores it: an unquoted name is upper case, a quoted name keeps its case, spaces and hyphens. The driver must not fold the case and must not add quotes: the reader quotes an 'identifier' itself and binds a 'value' as text. An empty identifier is an error. NPS refuses a double quote inside a name (\"invalid character\", live 7.2 and 11.2); the reader still doubles one.",
+    "null_means_default": true,
+    "null_means_default_about": "A parameter that is absent or NULL takes its 'default' (for a 'like' pattern '%', which matches every name). A required parameter with no value is an error, never a NULL bind.",
+    "like_escape": "\\",
+    "like_escape_about": "NPS LIKE takes backslash as the escape character with no ESCAPE clause (live 7.2 and 11.2). To match a name that holds '_' or '%' as such, put a backslash before each '_', '%' and backslash: I943\\_T matches I943_T and not I943XT.",
+    "empty_means": [
+      "not_found",
+      "empty"
+    ],
+    "empty_means_about": "Per query: 'not_found' means no row is an error (no such object); 'empty' means no row is a valid answer (no keys, RANDOM distribution).",
+    "xdb_view_about": "Only a query with no 'value' parameter may have an xdb_view. An exact lookup reads the view of one database: the _xdb view would give the rows of every database with the same schema and name."
+  },
+  "queries": [
+    {
+      "key": "nps_version",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": null,
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT version() AS version",
+      "params": [],
+      "columns": [
+        "version"
+      ],
+      "used_by": [
+        "sqlalchemy _get_server_version_info"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "Gives 'Release 7.2.1.11-P2 [Build 7]' or 'Release 11.2.1.10 [Build 300]'. A reader takes the numbers after 'Release' and compares them with min_nps and max_nps."
+    },
+    {
+      "key": "databases",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": null,
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, owner, objid, defschema, encoding FROM _v_database WHERE database LIKE :database_pattern ORDER BY database",
+      "params": [
+        {
+          "name": "database_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        }
+      ],
+      "columns": [
+        "database",
+        "owner",
+        "objid",
+        "defschema",
+        "encoding"
+      ],
+      "used_by": [
+        "jdbc getCatalogs"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "_v_database is global: it has no per-database or _xdb form."
+    },
+    {
+      "key": "schemas",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_schema",
+      "xdb_view": "_v_schema_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, owner, schemaid FROM {FROM} WHERE schema LIKE :schema_pattern AND schemaid > :min_schemaid ORDER BY database, schema",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_schemaid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "owner",
+        "schemaid"
+      ],
+      "used_by": [
+        "jdbc getSchemas",
+        "sqlalchemy get_schema_names"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "min_schemaid (default 200000, as SQLAlchemy uses) hides the system schemas such as DEFINITION_SCHEMA and INFORMATION_SCHEMA; min_schemaid=0 lists them. The lab test database had no schema below 200000. The lab users get 'Permission denied' on the _xdb view."
+    },
+    {
+      "key": "tables",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_table",
+      "xdb_view": "_v_table_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND tablename LIKE :table_pattern AND objtype LIKE :objtype_pattern AND objid > :min_objid ORDER BY database, schema, tablename",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "table_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "objtype_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "tablename",
+        "objtype",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [
+        "jdbc getTables",
+        "sqlalchemy get_table_names",
+        "pyida ida_tables (reads _v_objects)"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "OBJTYPE is 'TABLE', 'EXTERNAL TABLE' or 'TEMP TABLE'. In a LIKE pattern '_' matches any one character: use the exact key 'table' for one table."
+    },
+    {
+      "key": "table",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_table",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM {FROM} WHERE schema = :schema AND tablename = :relation AND objid > :min_objid",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "tablename",
+        "objtype",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [
+        "sqlalchemy get_table_oid",
+        "sqlalchemy has_table"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "One table, by the names as NPS stores them (unquoted names are upper case). No row means no such table. OBJTYPE can be 'EXTERNAL TABLE' or 'TEMP TABLE': the table DDL rule refuses both."
+    },
+    {
+      "key": "views",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_view",
+      "xdb_view": "_v_view_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, viewname, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND viewname LIKE :view_pattern AND objid > :min_objid ORDER BY database, schema, viewname",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "view_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "viewname",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [
+        "jdbc getTables",
+        "sqlalchemy get_view_names"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "Every database also shows about 310 built-in system views (objid < 200000; 309 on 7.2, 311 on 11.2). min_objid=0 lists them too."
+    },
+    {
+      "key": "view",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_view",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, viewname, owner, description, definition FROM {FROM} WHERE schema = :schema AND viewname = :view",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "view",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "viewname",
+        "owner",
+        "description",
+        "definition"
+      ],
+      "used_by": [
+        "sqlalchemy get_view_definition"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "DEFINITION is the text that NPS keeps after it rewrites the view, with a ';' at the end, for example: SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC); The same on 7.2 and 11.2."
+    },
+    {
+      "key": "columns",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_column",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM {FROM} WHERE schema = :schema AND name = :relation ORDER BY attnum",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "relation_type",
+        "attnum",
+        "attname",
+        "format_type",
+        "attnotnull",
+        "coldefault",
+        "description",
+        "atttypid",
+        "attcolleng"
+      ],
+      "used_by": [
+        "jdbc getColumns",
+        "sqlalchemy get_columns"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "Works for a table, a view and a sequence (RELATION_TYPE TABLE, VIEW, SEQUENCE). FORMAT_TYPE carries the size: CHARACTER VARYING(20), NUMERIC(12,3), NATIONAL CHARACTER VARYING(30). COLDEFAULT is the catalog text: 'x'::\"NVARCHAR\" for a VARCHAR column with DEFAULT 'x', 0, NOW(). ATTNOTNULL is BOOLEAN."
+    },
+    {
+      "key": "distribution_columns",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_table_dist_map",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, tablename, distseqno, attname FROM {FROM} WHERE schema = :schema AND tablename = :relation ORDER BY distseqno",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "tablename",
+        "distseqno",
+        "attname"
+      ],
+      "used_by": [
+        "sqlalchemy get_table_options"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "No row means DISTRIBUTE ON RANDOM. DISTSEQNO keeps the order of DISTRIBUTE ON (CUST, ID)."
+    },
+    {
+      "key": "organize_columns",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_table_organize_column",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM {FROM} o JOIN {FROM:_v_table} t ON t.objid = o.objid WHERE o.schema = :schema AND o.tablename = :relation ORDER BY o.orgseqno",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "tablename",
+        "orgseqno",
+        "attname"
+      ],
+      "used_by": [
+        "sqlalchemy get_table_options"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "This view has no DATABASE and no OWNER column (7.2 and 11.2), so the query takes DATABASE from _v_table of the same database. No row means no ORGANIZE ON."
+    },
+    {
+      "key": "primary_key",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_keydata",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM {FROM} WHERE contype = 'p' AND schema = :schema AND relation = :relation ORDER BY conseq",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "constraintname",
+        "conseq",
+        "attname",
+        "deferrable",
+        "deferred"
+      ],
+      "used_by": [
+        "jdbc getPrimaryKeys",
+        "sqlalchemy get_pk_constraint"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "One row per key column. NPS records the key but does not enforce it. DEFERRABLE is 'NOT DEFERRABLE' and DEFERRED is 'INITIALLY IMMEDIATE' by default."
+    },
+    {
+      "key": "unique_keys",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_keydata",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM {FROM} WHERE contype = 'u' AND schema = :schema AND relation = :relation ORDER BY constraintname, conseq",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "constraintname",
+        "conseq",
+        "attname",
+        "deferrable",
+        "deferred"
+      ],
+      "used_by": [
+        "jdbc getIndexInfo",
+        "sqlalchemy get_unique_constraints"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "One row per key column, grouped by CONSTRAINTNAME."
+    },
+    {
+      "key": "foreign_keys",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_keydata",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM {FROM} WHERE contype = 'f' AND schema = :schema AND relation = :relation ORDER BY constraintname, conseq",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "constraintname",
+        "conseq",
+        "attname",
+        "pkdatabase",
+        "pkschema",
+        "pkrelation",
+        "pkattname",
+        "pkconseq",
+        "updt_type",
+        "del_type",
+        "match_type",
+        "deferrable",
+        "deferred",
+        "refconstrname"
+      ],
+      "used_by": [
+        "jdbc getImportedKeys",
+        "sqlalchemy get_foreign_keys"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "The keys of this table that refer to other tables. UPDT_TYPE and DEL_TYPE are 'NO ACTION', 'CASCADE' and so on. MATCH_TYPE is 'UNSPECIFIED'. REFCONSTRNAME is the referred key; it is '' (not NULL) on a primary or unique key row."
+    },
+    {
+      "key": "referencing_keys",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_keydata",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM {FROM} WHERE contype = 'f' AND pkschema = :schema AND pkrelation = :relation ORDER BY database, schema, relation, constraintname, conseq",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "constraintname",
+        "conseq",
+        "attname",
+        "pkdatabase",
+        "pkschema",
+        "pkrelation",
+        "pkattname",
+        "pkconseq",
+        "updt_type",
+        "del_type",
+        "match_type",
+        "deferrable",
+        "deferred",
+        "refconstrname"
+      ],
+      "used_by": [
+        "jdbc getExportedKeys"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "The foreign keys of other tables that refer to this table. NPS keeps a foreign key in the catalog of the database of the referring table."
+    },
+    {
+      "key": "procedures",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_procedure",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND procedure LIKE :procedure_pattern ORDER BY database, schema, procedure, proceduresignature",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "procedure_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "procedure",
+        "proceduresignature",
+        "arguments",
+        "numargs",
+        "returns",
+        "varargs",
+        "executedasowner",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [
+        "jdbc getProcedures",
+        "jdbc getProcedureColumns"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "_v_procedure has no _xdb form: read it in each database. ARGUMENTS is '(INTEGER, CHARACTER VARYING(20))'; a VARARGS procedure has '()' and VARARGS true. EXECUTEDASOWNER is BOOLEAN: false means EXECUTE AS CALLER."
+    },
+    {
+      "key": "procedure_definition",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_procedure",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, procedure, proceduresignature, arguments, returns, varargs, executedasowner, owner, description, proceduresource FROM {FROM} WHERE schema = :schema AND procedure = :procedure AND arguments = :arguments",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "procedure",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "arguments",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "procedure",
+        "proceduresignature",
+        "arguments",
+        "returns",
+        "varargs",
+        "executedasowner",
+        "owner",
+        "description",
+        "proceduresource"
+      ],
+      "used_by": [],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "One overload, by the name and ARGUMENTS as NPS stores them: P and (INTEGER, CHARACTER VARYING(20)). Do not look it up by PROCEDURESIGNATURE: NPS keeps the name there as the CREATE wrote it, so a quoted CREATE gives \"P\"(INTEGER) and an unquoted one P(INTEGER) (live 7.2). PROCEDURESOURCE is the text between BEGIN_PROC and END_PROC, with its newlines."
+    },
+    {
+      "key": "synonyms",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_synonym",
+      "xdb_view": "_v_synonym_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND synonym_name LIKE :synonym_pattern ORDER BY database, schema, synonym_name",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "synonym_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "synonym_name",
+        "refdatabase",
+        "refschema",
+        "refobjname",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "REFDATABASE, REFSCHEMA and REFOBJNAME name the object as the CREATE SYNONYM gave it."
+    },
+    {
+      "key": "synonym",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_synonym",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM {FROM} WHERE schema = :schema AND synonym_name = :synonym",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "synonym",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "synonym_name",
+        "refdatabase",
+        "refschema",
+        "refobjname",
+        "owner",
+        "description"
+      ],
+      "used_by": [],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": ""
+    },
+    {
+      "key": "sequences",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_sequence",
+      "xdb_view": "_v_sequence_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, seqname, owner, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND seqname LIKE :sequence_pattern AND objid > :min_objid ORDER BY database, schema, seqname",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "sequence_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "seqname",
+        "owner",
+        "objid"
+      ],
+      "used_by": [
+        "sqlalchemy has_sequence"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "_v_sequence has no START, INCREMENT or limits: see 'sequence_attributes'."
+    },
+    {
+      "key": "sequence_attributes",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": null,
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM {IDENT:database}.{IDENT:schema}.{IDENT:sequence}",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "identifier",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "sequence",
+          "kind": "identifier",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "sequence_name",
+        "data_type",
+        "datatype",
+        "last_value",
+        "increment_by",
+        "min_value",
+        "max_value",
+        "is_cycled",
+        "is_called",
+        "cache_value",
+        "start_with"
+      ],
+      "used_by": [],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "A sequence reads as a one-row relation. The lab users get 'Permission denied' on _vt_sequence. DATATYPE is the type OID: 20 BIGINT, 23 INTEGER, 21 SMALLINT, 2500 BYTEINT (live, 7.2 and 11.2); another OID gives a NULL DATA_TYPE, and the sequence DDL rule refuses it. START_WITH is LAST_VALUE before the first NEXT VALUE, else the next value; NPS hands out values from a cache, so a new sequence that starts there gives no value twice. Version difference: CACHE_VALUE of a default INTEGER sequence is 10000 on 7.2 and 100000 on 11.2. CREATE SEQUENCE has no CACHE clause, so the DDL omits it."
+    }
+  ],
+  "ddl": {
+    "_about": "DDL reconstruction rules as data (#943). A renderer picks the first active object row for the server version, in rule_order, as for the queries. It runs each query of 'sources' with the object parameters; the first row of 'object_source' is the object row. Each source keeps the 'empty_means' of its query: no row where it is 'not_found' is an error, never empty DDL, and more than one object row is an error too. Each guard of 'guards' must hold on the object row ({field, in: [values]} or {field, set: true}), else the renderer refuses with the guard reason. It then renders the clauses in 'clause_order'. A clause with 'new_statement' starts a new statement; with a 'source', each rendered row or group is a statement of its own. A clause without 'new_statement' adds its text to the current statement. The renderer gives the statements in order and adds 'statement_terminator' to each one that does not already end with it. Clause fields: 'source' (a source name; none means the object row only); 'if' (a field: render only a row where it is true); 'if_set' (a field: render only a row where it is not NULL and not ''); 'group_by' (a field: render once for each group of rows with the same value, in the order of the first row; '*' makes one group of all rows); 'lists' ({name: field}: in a group, the field of each row as a quoted identifier, joined with ', '); 'template'; 'separator' (between rendered rows or groups); 'prefix' and 'suffix' (around the joined text when it is not empty); 'if_empty' (the text when the source has no row); 'parts' ({name: {if or if_set, then, else}}: a template chosen by a field). Placeholders: {field} the raw text, {field:ident} a quoted identifier (\" doubled), {field:literal} a string literal (' doubled). A field comes from the current row, then the object row, then the parameters. A field is true when it is boolean true, a number other than 0, or a text other than '', 'f', 'false', '0', 'no' (any case); NULL is false. Use 'if' only for a BOOLEAN column and 'if_set' for a value: with 'if', a DEFAULT 0 reads as false (the live round trip lost one). The live run renders each active object, drops the object, runs the DDL and compares the catalog rows before and after.",
+    "statement_terminator": ";",
+    "objects": [
+      {
+        "object": "table",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": false,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "relation",
+            "kind": "value",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "table": "table",
+          "columns": "columns",
+          "primary_key": "primary_key",
+          "unique_keys": "unique_keys",
+          "foreign_keys": "foreign_keys",
+          "distribution_columns": "distribution_columns",
+          "organize_columns": "organize_columns"
+        },
+        "object_source": "table",
+        "guards": [
+          {
+            "field": "objtype",
+            "in": [
+              "TABLE"
+            ],
+            "reason": "only a permanent table: an EXTERNAL TABLE or a TEMP TABLE needs other DDL"
+          }
+        ],
+        "clause_order": [
+          "create",
+          "columns",
+          "primary_key",
+          "unique_keys",
+          "foreign_keys",
+          "close",
+          "distribute",
+          "organize",
+          "table_comment",
+          "column_comments"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE TABLE {schema:ident}.{tablename:ident}\n(\n"
+          },
+          "columns": {
+            "source": "columns",
+            "template": "    {attname:ident} {format_type}{default}{not_null}",
+            "separator": ",\n",
+            "parts": {
+              "default": {
+                "if_set": "coldefault",
+                "then": " DEFAULT {coldefault}",
+                "else": ""
+              },
+              "not_null": {
+                "if": "attnotnull",
+                "then": " NOT NULL",
+                "else": ""
+              }
+            }
+          },
+          "primary_key": {
+            "source": "primary_key",
+            "group_by": "constraintname",
+            "lists": {
+              "columns": "attname"
+            },
+            "template": ",\n    CONSTRAINT {constraintname:ident} PRIMARY KEY ({columns})"
+          },
+          "unique_keys": {
+            "source": "unique_keys",
+            "group_by": "constraintname",
+            "lists": {
+              "columns": "attname"
+            },
+            "template": ",\n    CONSTRAINT {constraintname:ident} UNIQUE ({columns})"
+          },
+          "foreign_keys": {
+            "source": "foreign_keys",
+            "group_by": "constraintname",
+            "lists": {
+              "columns": "attname",
+              "pk_columns": "pkattname"
+            },
+            "template": ",\n    CONSTRAINT {constraintname:ident} FOREIGN KEY ({columns}) REFERENCES {pkschema:ident}.{pkrelation:ident} ({pk_columns}) ON UPDATE {updt_type} ON DELETE {del_type}"
+          },
+          "close": {
+            "template": "\n)\n"
+          },
+          "distribute": {
+            "source": "distribution_columns",
+            "group_by": "*",
+            "lists": {
+              "columns": "attname"
+            },
+            "template": "DISTRIBUTE ON ({columns})",
+            "if_empty": "DISTRIBUTE ON RANDOM"
+          },
+          "organize": {
+            "source": "organize_columns",
+            "group_by": "*",
+            "lists": {
+              "columns": "attname"
+            },
+            "template": "\nORGANIZE ON ({columns})"
+          },
+          "table_comment": {
+            "if_set": "description",
+            "new_statement": true,
+            "template": "COMMENT ON TABLE {schema:ident}.{tablename:ident} IS {description:literal}"
+          },
+          "column_comments": {
+            "source": "columns",
+            "if_set": "description",
+            "new_statement": true,
+            "template": "COMMENT ON COLUMN {schema:ident}.{tablename:ident}.{attname:ident} IS {description:literal}"
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": "Clause order of NPS CREATE TABLE: columns, table constraints, DISTRIBUTE ON, ORGANIZE ON. A table with a foreign key needs the referred table first."
+      },
+      {
+        "object": "view",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": false,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "view",
+            "kind": "value",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "view": "view"
+        },
+        "object_source": "view",
+        "guards": [],
+        "clause_order": [
+          "create",
+          "comment"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE OR REPLACE VIEW {schema:ident}.{viewname:ident} AS\n{definition}"
+          },
+          "comment": {
+            "if_set": "description",
+            "new_statement": true,
+            "template": "COMMENT ON VIEW {schema:ident}.{viewname:ident} IS {description:literal}"
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": "DEFINITION already ends with ';', so the renderer adds no second terminator."
+      },
+      {
+        "object": "procedure",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": false,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "procedure",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "arguments",
+            "kind": "value",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "procedure": "procedure_definition"
+        },
+        "object_source": "procedure",
+        "guards": [],
+        "clause_order": [
+          "create",
+          "comment"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE OR REPLACE PROCEDURE {schema:ident}.{procedure:ident}{argument_list}\nRETURNS {returns}\n{execute_as}\nLANGUAGE NZPLSQL AS\nBEGIN_PROC{proceduresource}END_PROC",
+            "parts": {
+              "argument_list": {
+                "if": "varargs",
+                "then": "(VARARGS)",
+                "else": "{arguments}"
+              },
+              "execute_as": {
+                "if": "executedasowner",
+                "then": "EXECUTE AS OWNER",
+                "else": "EXECUTE AS CALLER"
+              }
+            }
+          },
+          "comment": {
+            "if_set": "description",
+            "new_statement": true,
+            "template": "COMMENT ON PROCEDURE {schema:ident}.{procedure:ident}{arguments} IS {description:literal}"
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": ""
+      },
+      {
+        "object": "synonym",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": false,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "synonym",
+            "kind": "value",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "synonym": "synonym"
+        },
+        "object_source": "synonym",
+        "guards": [],
+        "clause_order": [
+          "create"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE SYNONYM {schema:ident}.{synonym_name:ident} FOR {refdatabase:ident}.{refschema:ident}.{refobjname:ident}"
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": "A schema-qualified synonym name works on 7.2 and 11.2."
+      },
+      {
+        "object": "sequence",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "identifier",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "sequence",
+            "kind": "identifier",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "sequence": "sequence_attributes"
+        },
+        "object_source": "sequence",
+        "guards": [
+          {
+            "field": "data_type",
+            "set": true,
+            "reason": "the sequence has a DATATYPE OID that sequence_attributes does not know"
+          }
+        ],
+        "clause_order": [
+          "create"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE SEQUENCE {schema:ident}.{sequence:ident} AS {data_type} START WITH {start_with} INCREMENT BY {increment_by} MINVALUE {min_value} MAXVALUE {max_value} {cycle}",
+            "parts": {
+              "cycle": {
+                "if": "is_cycled",
+                "then": "CYCLE",
+                "else": "NO CYCLE"
+              }
+            }
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": "CREATE SEQUENCE on NPS has no CACHE clause; NPS sets the cache itself, and the default differs by version (see 'sequence_attributes')."
+      }
+    ]
+  }
+}
+SMARTWIRE_CATALOG_JSON;
 }

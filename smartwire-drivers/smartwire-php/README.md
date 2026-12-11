@@ -441,7 +441,7 @@ $counts = $nz->executeBatch('INSERT INTO t VALUES (?, ?)', [[1, 'a'], [2, 'b'], 
 
 | NPS type | PHP value |
 |---|---|
-| BYTEINT, SMALLINT, INTEGER, BIGINT | `int` |
+| BYTEINT, SMALLINT, INTEGER, BIGINT, OID (the object ids of the catalog views) | `int` |
 | REAL, DOUBLE PRECISION | `float` |
 | BOOLEAN | `bool` |
 | DATE, TIMESTAMP | `\DateTimeImmutable` in UTC (DATE at 00:00:00); the year is astronomical (44 BC is -43) |
@@ -483,6 +483,42 @@ Why not `new PDO('smartwire:...')`: a real PDO driver is a compiled PHP extensio
 - `getSmartWire()` gives the native connection, for `cancel()`, `executeBatch()`, `stream()` and `notices()`.
 - PHP 8.0 makes `queryString` read-only for a subclass, so it is unset there; `getQueryString()` works on every version.
 
+## Catalog and DDL (#952)
+
+The connection reads the NPS catalog and builds the CREATE statement of an object:
+
+```php
+$nz->databases();                          // every database
+$nz->schemas();                            // the schemas of the current database
+$nz->tables('ADMIN', 'ORD%');              // rows: database, schema, tablename, objtype, owner, description, objid
+$nz->views('ADMIN');
+$nz->columns('ADMIN', 'ORDERS');           // attnum, attname, format_type, attnotnull, coldefault, description, ...
+$nz->keys('ADMIN', 'ORDERS');              // ['primary_key' => [...], 'unique_keys' => [...], 'foreign_keys' => [...], 'referencing_keys' => [...]]
+$nz->procedures('ADMIN');
+$nz->synonyms('ADMIN');
+$nz->sequences('ADMIN');
+
+echo $nz->ddl('table', 'ADMIN', 'ORDERS'); // CREATE TABLE ... DISTRIBUTE ON ... ; COMMENT ON ...
+echo $nz->ddl('view', 'ADMIN', 'V_ORDERS');
+echo $nz->ddl('procedure', 'ADMIN', 'P', null, '(INTEGER, CHARACTER VARYING(20))');
+echo $nz->ddl('synonym', 'ADMIN', 'S');
+echo $nz->ddl('sequence', 'ADMIN', 'SEQ', 'SALES');   // a sequence needs the database name
+foreach ($nz->ddlStatements('table', ['schema' => 'ADMIN', 'relation' => 'ORDERS']) as $statement) {
+    $other->execute($statement);           // run the statements one by one
+}
+```
+
+- Each row is an array keyed by lower-case column names. An integer, an object id and a BOOLEAN column give `int` and `bool`; `null` is SQL NULL.
+- A name is the name as NPS stores it: an unquoted name is upper case (`ORDERS`), a quoted name keeps its case (`Orders`). The driver does not fold the case. It quotes each name itself, so do not add quotes.
+- A pattern is an NPS LIKE pattern. `_` matches any one character, and backslash is the escape character: `'ORD\_1'` matches only `ORD_1`. No pattern (or `null`) matches every name.
+- The last argument `$database` of each method reads the catalog of another database.
+- The table DDL has the columns, types, NOT NULL, DEFAULT, primary, unique and foreign keys, DISTRIBUTE ON and ORGANIZE ON, then one COMMENT ON statement for each comment. `ddl()` gives one text. `ddlStatements()` gives the list of statements. For a procedure, give the `arguments` text of `procedures()`.
+- A failed read throws. `columns()`, `ddl()` and `ddlStatements()` throw with SQLSTATE `42704` when the object does not exist. They never give an empty result for it. An EXTERNAL TABLE and a TEMP TABLE have no DDL rule: `ddl()` throws with SQLSTATE `0A000`.
+- NPS records primary, unique and foreign keys and does not enforce them.
+- The lists leave out the system objects (object id up to 200000). `catalogQuery('tables', ['min_objid' => 0])` lists them too.
+
+Every catalog query and every DDL rule is data: the driver carries a copy of `smartwire-drivers/catalog-queries.json`, the same file for every SmartWire driver. The driver holds no catalog SQL of its own. It picks the row for the version of the server (NPS 7.2 or 11.2), binds each value as a literal with the quotes doubled, and quotes each identifier. `catalogQuery($key, $params)` runs any query of the file by its key, with the parameter names of the file. `catalogQuery($key, $params, true)` reads the view of every database for the keys that have one; the user needs the right to read that view. `setCatalog($json)` gives one connection another document, for a site that adds or changes a row; `setCatalog(null)` goes back to the shipped copy.
+
 ## Async (#985)
 
 There is no async API. A fiber (Amp, ReactPHP, Revolt) can only wait without a block when the driver gives the event loop a socket to watch. libsmartwire has no such API: each call reads the socket to its end in C, so a fiber would block the whole event loop. An async PHP API needs a non-blocking libsmartwire API first.
@@ -501,6 +537,7 @@ All classes are in the namespace `SmartAssociates\SmartWire`. The source is `src
 | `SmartWireResult` | The result of one statement, by column position. |
 | `SmartWireStatement` | A prepared statement (#985). Created with `SmartWire::prepare()`. |
 | `SmartWireException` | Every error of the driver. Extends `\RuntimeException`. |
+| `SmartWireCatalog` | The reader of `catalog-queries.json` and the DDL renderer (#952). The catalog methods of `SmartWire` use it. |
 | `SmartWirePDO`, `SmartWirePDOStatement`, `SmartWirePDOException` | The PDO classes (#985). They exist when ext-pdo is loaded. |
 
 ### Connect
@@ -554,8 +591,8 @@ $nz2 = SmartWire::connectKerberos('nps.example.com', 'DEVELOPMENT');
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `SmartWire::VERSION` | `'0.2.8'` | Version string that the installer reads. |
-| `SmartWire::MIN_LIBRARY_VERSION` | `'0.2.9'` | Oldest libsmartwire that has every function the driver binds. |
+| `SmartWire::VERSION` | `'0.2.12'` | Version string that the installer reads. |
+| `SmartWire::MIN_LIBRARY_VERSION` | `'0.2.12'` | Oldest libsmartwire that has every function the driver binds. |
 | `SmartWire::TX_IDLE` | `0` | No transaction is open. |
 | `SmartWire::TX_ACTIVE` | `1` | A `BEGIN` is open. |
 | `SmartWire::TX_FAILED` | `2` | A statement failed in the open transaction. Only `ROLLBACK` is sent. |
@@ -596,6 +633,27 @@ $results = $nz->queryMulti('SELECT 1; SELECT 2');   // two SmartWireResult
 | `SmartWire::drainOpenStreams(): void` | none | Internal. The shutdown function that reads the rest of every open stream. Do not call it. |
 
 Details: [Multi-statement results, notices and transactions](#multi-statement-results-notices-and-transactions-175).
+
+### SmartWire: catalog and DDL (#952)
+
+Every method returns `list<array<string, string|int|float|bool|null>>` unless the table says otherwise, and throws `SmartWireException` when the read fails. See [Catalog and DDL](#catalog-and-ddl-952).
+
+| Method | Purpose |
+|---|---|
+| `databases(?string $pattern = null)` | The databases. |
+| `schemas(?string $pattern = null, ?string $database = null, ?int $minSchemaId = null)` | The schemas. |
+| `tables(?string $schemaPattern = null, ?string $tablePattern = null, ?string $database = null, ?string $objtypePattern = null)` | The tables. `objtype` is `TABLE`, `EXTERNAL TABLE` or `TEMP TABLE`. |
+| `views(?string $schemaPattern = null, ?string $viewPattern = null, ?string $database = null)` | The views. |
+| `columns(string $schema, string $relation, ?string $database = null)` | The columns of one table, view or sequence. Throws `42704` when it does not exist. |
+| `procedures(?string $schemaPattern = null, ?string $procedurePattern = null, ?string $database = null)` | The stored procedures, one row for each overload. |
+| `synonyms(?string $schemaPattern = null, ?string $synonymPattern = null, ?string $database = null)` | The synonyms. |
+| `sequences(?string $schemaPattern = null, ?string $sequencePattern = null, ?string $database = null)` | The sequences. |
+| `keys(string $schema, string $relation, ?string $database = null): array` | `['primary_key' => rows, 'unique_keys' => rows, 'foreign_keys' => rows, 'referencing_keys' => rows]` of one table. |
+| `ddl(string $kind, string $schema, string $name, ?string $database = null, ?string $arguments = null): string` | The DDL of a `table`, `view`, `procedure`, `synonym` or `sequence` as one text. |
+| `ddlStatements(string $kind, array $params): array` | The DDL as `list<string>`, one statement in each entry, with the parameter names of the file. |
+| `catalogQuery(string $key, array $params = [], bool $allDatabases = false): array` | Run a query of `catalog-queries.json` by its key. |
+| `npsVersion(): array` | The version numbers of the server, for example `[11, 2, 1, 10]`. Read once for each connection. |
+| `setCatalog(?string $json): void` | Use another catalog document on this connection; `null` is the shipped copy. |
 
 ### SmartWireResult
 
