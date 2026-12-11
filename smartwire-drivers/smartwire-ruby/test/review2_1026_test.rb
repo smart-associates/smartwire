@@ -24,6 +24,8 @@ require_relative 'fake_nps_816'
 SmartWire::Client.drain_seconds = 2
 
 def section(name)
+  return if ENV['ONLY'] && !name.start_with?(ENV['ONLY']) # run one section by hand
+
   puts "-- #{name}"
   yield
 rescue Exception => e # rubocop:disable Lint/RescueException
@@ -104,6 +106,53 @@ section('M-A timeout during COMMIT') do
         r.message.include?('open transaction'),
         "M-A autocommit false: the message names the open transaction, not autocommit (#{r.message rescue r})")
   c.close
+  fake.close
+end
+
+# ---- S-A --------------------------------------------------------------------
+section('S-A settle under the claim') do
+  fake = FakeNps.new do |sql, c, _f|
+    if sql == 'BIG'
+      c.write(row_desc)
+      40.times { |i| c.write(data_row(i)); sleep 0.01 }
+      c.write(done + ready)
+    else
+      c.write(row_desc + data_row(7) + done + ready)
+    end
+  end
+  hung = 0
+  wrong = []
+  6.times do
+    c = connect(fake)
+    rs = c.each_row('BIG')
+    rs.next
+    go = Queue.new
+    ths = Array.new(2) do
+      Thread.new do
+        go.pop
+        c.query('SELECT 7').rows
+      rescue SmartWire::Error => e
+        e.message.start_with?('busy') ? :busy : e
+      end
+    end
+    2.times { go << 1 }
+    res = ths.map { |t| t.join(4) ? t.value : :hung }
+    hung += res.count(:hung)
+    ths.each { |t| t.kill if t.alive? }
+    res.each { |r| wrong << r unless r == [['7']] || r == :busy || r == :hung }
+    check(res.include?([['7']]), "S-A one caller gets its own answer (#{res.inspect})")
+    after = c.closed? ? :closed : (c.query('SELECT 7').rows rescue $!)
+    check(after == [['7']], "S-A the connection is in step after the race (#{after.inspect})")
+    begin
+      rs.next
+      check(false, 'S-A the superseded RowStream raises')
+    rescue SmartWire::Error => e
+      check(e.message.include?('later statement'), "S-A the superseded RowStream says why (#{e.message})")
+    end
+    c.close rescue nil
+  end
+  check(hung.zero?, "S-A no caller hangs (#{hung} hung)")
+  check(wrong.empty?, "S-A no caller gets a wrong answer (#{wrong.inspect})")
   fake.close
 end
 

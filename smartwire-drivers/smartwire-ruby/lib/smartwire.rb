@@ -585,7 +585,7 @@ module SmartWire
     def close
       if @state == :open
         @state = :closed
-        @client.send(:end_open_stream, self)
+        @client.send(:close_stream, self)
       end
       @state = :closed if %i[new open done].include?(@state)
       nil
@@ -1078,7 +1078,7 @@ module SmartWire
     def commit
       raise Error, 'connection is closed' unless @s
 
-      settle_open_stream
+      settle_claimed
       return nil unless @in_tx
 
       execute('COMMIT')
@@ -1094,7 +1094,7 @@ module SmartWire
     def rollback
       raise Error, 'connection is closed' unless @s
 
-      settle_open_stream
+      settle_claimed
       return nil unless @in_tx
 
       execute('ROLLBACK')
@@ -1189,6 +1189,18 @@ module SmartWire
       end_open_stream(@open_stream)
     end
 
+    # (#1026 S-A) Read the rest of an abandoned RowStream under the claim of
+    # this caller, and give the claim back. A stream in use gives "busy".
+    def settle_claimed = with_owner { nil }
+
+    # (#1026 S-A) RowStream#close: read the rest of this stream under a claim,
+    # so that no other caller reads the socket at the same time.
+    def close_stream(stream)
+      return unless @streaming && @open_stream.equal?(stream)
+
+      with_owner { nil }
+    end
+
     # (#816) Read the rest of the answer of an open RowStream from the socket
     # and drop it. No cancel (owner decision). The suspended reader is never
     # resumed (a fiber cannot resume in another thread). The stream sits at
@@ -1197,6 +1209,7 @@ module SmartWire
     def end_open_stream(stream)
       return unless @streaming && @open_stream.equal?(stream)
 
+      reader = @stream_fiber
       @drain_exc = nil
       ok = begin
         !(@busy && @s) || drain_until(nil, idle: drain_seconds)
@@ -1208,8 +1221,9 @@ module SmartWire
       @stream_fiber = @open_stream = @wait_budget = nil
       finish_statement
       # (#1026) The suspended reader of the stream never resumes, so its
-      # claim on the connection ends here.
-      @cancel_mutex.synchronize { @owner = nil }
+      # claim on the connection ends here. (#1026 S-A) Never another
+      # caller's claim: a caller that took the claim over keeps it.
+      @cancel_mutex.synchronize { @owner = nil if @owner.equal?(reader) }
       close_quietly if !ok && @drain_exc # (#1026) the kept exception goes first
       raise_drain_exc
       return if ok
@@ -1230,7 +1244,6 @@ module SmartWire
 
     # (#816) The body of each_row. stream is the RowStream that runs it, or nil.
     def stream_rows(sql, timeout, stream, &blk)
-      settle_open_stream
       raise Error, DATESTYLE_REFUSED if SmartWire.sets_datestyle?(sql)
       unless timeout.nil? || (timeout.is_a?(Numeric) && !timeout.negative? && timeout.finite?)
         raise Error, "timeout must be 0 (no limit), a positive number of seconds or nil, got #{timeout.inspect}"
@@ -1284,17 +1297,24 @@ module SmartWire
     # (#1026) Run the block as the one caller of this connection. The claim
     # and its release cannot be split by an asynchronous exception: the
     # claim runs masked, and the ensure that releases it is already active.
+    # (#1026 S-A) A RowStream that no thread reads holds the claim through
+    # its suspended reader. The caller takes that claim over in the same
+    # step, and only then reads the rest of the stream (settle_open_stream).
+    # Before, the drain ran before the claim, so two callers could both
+    # pass while the stream was open, and the second read the answer of
+    # the first.
     def with_owner
       claimed = false
       begin
         Thread.handle_interrupt(Object => :never) do
           @cancel_mutex.synchronize do
-            raise Error, BUSY_OTHER if @owner
+            raise Error, (@streaming ? BUSY_MSG : BUSY_OTHER) if @owner && !abandoned_stream_owner?
 
             @owner = Fiber.current
           end
           claimed = true
         end
+        settle_open_stream
         yield
       ensure
         if claimed
@@ -1305,12 +1325,19 @@ module SmartWire
       end
     end
 
+    # (#1026 S-A) Under the claim lock: the claim belongs to the suspended
+    # reader of an open RowStream that no thread reads now.
+    def abandoned_stream_owner?
+      @streaming && (st = @open_stream) && !st.reading? && @owner.equal?(@stream_fiber) &&
+        !@stream_fiber.equal?(Fiber.current)
+    end
+
     def execute(sql, sink = nil)
       raise Error, 'connection is closed' unless @s # (#29) a load error ends the session
       # (#816) A second statement while a stream is open would interleave two
-      # answers on one socket. Refuse it; send nothing.
-      settle_open_stream if sink.nil?
-      # (#1026) stream_rows (the only caller with a sink) holds the claim.
+      # answers on one socket: with_owner refuses it or, for a stream that no
+      # thread reads, reads its rest first. (#1026) stream_rows (the only
+      # caller with a sink) holds the claim.
       return with_owner { execute_owned(sql, sink) } if sink.nil?
 
       execute_owned(sql, sink)
@@ -2788,7 +2815,7 @@ module SmartWire
       positions = SmartWire.placeholder_positions(tpl)
       return [] if sets.empty?
 
-      settle_open_stream
+      settle_claimed
       own_tx = sets.size > 1 && @autocommit && !@in_tx &&
                BATCH_TX_KEYWORDS.include?(SmartWire.statement_heads(tpl)&.first)
       begin_transaction if own_tx
@@ -2932,12 +2959,14 @@ module SmartWire
         # An open RowStream that no thread reads: drain it on the socket
         # (from any thread), then close. A failed drain already closed.
         if @open_stream && !@open_stream.reading?
-          st = @open_stream
-          st.send(:mark_ended, :lost)
+          @open_stream.send(:mark_ended, :lost)
           begin
-            end_open_stream(st)
+            # (#1026 S-A) Take the claim of the stream over, then drain it.
+            settle_claimed
           rescue ConnectionLostError
             nil # the connection is closed, which is what close asked for
+          rescue Error
+            nil # another caller runs a statement now: wait for it below
           end
         end
       end
