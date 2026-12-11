@@ -328,6 +328,7 @@ final class SmartWire
             int         tcp_keepalive_count;
             const char *char_varchar_encoding;
             const char *const *session;
+            const char *json_encoding;
         } smartwire_opts;
         smartwire_conn *smartwire_connect_opts(const smartwire_opts *opts,
                             char *errbuf, size_t errlen);
@@ -441,7 +442,8 @@ final class SmartWire
      *        'latin-9', 'iso-8859-15') = LATIN9, the NPS default; 'latin1'
      *        (also 'latin', 'iso-8859-1') = LATIN1; 'utf8' (also 'utf-8') =
      *        UTF-8. Case is ignored. The returned PHP strings are UTF-8.
-     *        NCHAR, NVARCHAR and JSON are always UTF-8. An unknown value
+     *        NCHAR and NVARCHAR are always UTF-8; JSON follows
+     *        $jsonEncoding. An unknown value
      *        throws before any network I/O. Under 'utf8', a value that is
      *        not valid UTF-8 fails the statement with SQLSTATE 22021 and the
      *        column name, never a silent wrong value.
@@ -459,6 +461,22 @@ final class SmartWire
      *        query_timeout (seconds) is the default of setQueryTimeout().
      *        false is sent as false and true as true; a float as its exact
      *        shortest text.
+     * @param string|null $jsonEncoding (#1063) the decode of JSON, JSONB
+     *        and JSONPATH values. NPS 11.2 has no fixed encoding for these
+     *        types: it sends LATIN9 bytes when every character of the value
+     *        exists in LATIN9, else the UTF-8 bytes of the whole value.
+     *        null or 'auto' = UTF-8 when the bytes are valid UTF-8, else
+     *        LATIN9; never an error. 'utf8' (also 'utf-8') = UTF-8 only: a
+     *        value that is not valid UTF-8 fails the statement with
+     *        SQLSTATE 22021. 'latin9' (also 'latin-9', 'iso-8859-15') =
+     *        LATIN9 only. Case is ignored. An unknown value throws before
+     *        any network I/O. Limit of the server under 'auto': a LATIN9
+     *        value whose bytes are also valid UTF-8 (for example the two
+     *        characters of the bytes c3 a9) reads as the UTF-8 character.
+     *        libsmartwire does the decode. A libsmartwire that does not
+     *        read this option decodes these types as UTF-8 only: null then
+     *        behaves as 'utf8', and 'auto' and 'latin9' throw before any
+     *        network I/O.
      */
     public static function connect(string $host, string $database, string $user,
                                    #[\SensitiveParameter] string $password, int $port = 5480,
@@ -470,7 +488,8 @@ final class SmartWire
                                    bool $requireForwardSecrecy = false,
                                    int $drainTimeoutMs = 60000,
                                    ?string $charVarcharEncoding = null,
-                                   array $session = []): self
+                                   array $session = [],
+                                   ?string $jsonEncoding = null): self
     {
         return self::connectOpts([
             'host' => $host, 'port' => $port, 'database' => $database,
@@ -481,6 +500,7 @@ final class SmartWire
             'require_forward_secrecy' => $requireForwardSecrecy,
             'drain_timeout_ms' => $drainTimeoutMs,
             'char_varchar_encoding' => $charVarcharEncoding,
+            'json_encoding' => $jsonEncoding,
         ], $libPath, 'connect failed');
     }
 
@@ -505,11 +525,35 @@ final class SmartWire
         if ($dt < 0 || $dt > 2147483647) {
             throw new SmartWireException('the drain timeout must be 0 (none) to 2147483647 milliseconds; nothing was sent');
         }
+        // (#1063) Check the json_encoding value here, before the library
+        // loads: an older library does not read the field, so it would
+        // take a wrong value in silence.
+        $json = $o['json_encoding'] ?? null;
+        if ($json !== null) {
+            $json = self::JSON_ENCODINGS[strtolower($json)] ?? null;
+            if ($json === null) {
+                throw new SmartWireException(sprintf(
+                    'json_encoding: unknown value %s (use auto, utf8 or latin9); nothing was sent',
+                    var_export(substr($o['json_encoding'], 0, 64), true)));
+            }
+        }
+        $o['json_encoding'] = $json;
         if (self::$ffi === null) {
             self::$libLoaded = $libPath ?? self::libraryPath();
             self::$ffi = self::load(self::$libLoaded);
         }
         $ffi = self::$ffi;
+        // (#1063) A libsmartwire that does not read json_encoding decodes
+        // JSON as UTF-8 only. 'utf8' is then what the library does. 'auto'
+        // and 'latin9' are not: refuse them, before any I/O, so the caller
+        // never gets another decode than the one that it asked for.
+        if ($json !== null && $json !== 'utf8' && !self::libraryReadsJsonEncoding()) {
+            throw new SmartWireException(sprintf(
+                'libsmartwire at %s (version %s) does not read json_encoding, so it would decode JSON '
+                . 'values as UTF-8 only; install a newer libnz package, or set SMARTWIRE_LIB or '
+                . '$libPath to a newer library; no connection was opened',
+                self::$libLoaded, self::libVersion($ffi)));
+        }
         // (#952) An older libsmartwire ignores char_varchar_encoding and
         // decodes CHAR and VARCHAR as LATIN9. Then 'utf8' would give wrong
         // characters with no error. Refuse the connect, before any I/O.
@@ -524,7 +568,7 @@ final class SmartWire
         $owned = [];
         try {
             foreach (['host', 'database', 'user', 'password', 'local_data_dir',
-                      'ssl_verify', 'ssl_root_cert', 'char_varchar_encoding'] as $f) {
+                      'ssl_verify', 'ssl_root_cert', 'char_varchar_encoding', 'json_encoding'] as $f) {
                 $v = $o[$f] ?? null;
                 if ($v === null) {
                     continue;
@@ -617,6 +661,7 @@ final class SmartWire
      *        token leaves the client on a non-forward-secret session.
      * @param string|null $charVarcharEncoding (#952) see connect().
      * @param array<string, string|int|float|bool> $session (#985) see connect().
+     * @param string|null $jsonEncoding (#1063) see connect().
      */
     public static function connectKerberos(string $host, string $database,
                                    string $user = '', int $port = 5480,
@@ -628,7 +673,8 @@ final class SmartWire
                                    bool $requireForwardSecrecy = false,
                                    int $drainTimeoutMs = 60000,
                                    ?string $charVarcharEncoding = null,
-                                   array $session = []): self
+                                   array $session = [],
+                                   ?string $jsonEncoding = null): self
     {
         // kerberos = 1: smartwire ignores password by contract, so none is set.
         // errbuf (in connectOpts) includes the explicit "run kinit" text when
@@ -642,6 +688,7 @@ final class SmartWire
             'require_forward_secrecy' => $requireForwardSecrecy,
             'drain_timeout_ms' => $drainTimeoutMs,
             'char_varchar_encoding' => $charVarcharEncoding,
+            'json_encoding' => $jsonEncoding,
         ], $libPath, 'kerberos connect failed');
     }
 
@@ -687,6 +734,32 @@ final class SmartWire
         return $out;
     }
 
+    /** (#1063) The spellings of json_encoding and the value that the library gets. */
+    private const JSON_ENCODINGS = ['auto' => 'auto', 'utf8' => 'utf8', 'utf-8' => 'utf8',
+                                    'latin9' => 'latin9', 'latin-9' => 'latin9', 'iso-8859-15' => 'latin9'];
+
+    /** (#1063) Cached result of libraryReadsJsonEncoding() for the bound library. */
+    private static ?bool $jsonRead = null;
+
+    /**
+     * (#1063) True when the bound libsmartwire reads
+     * smartwire_opts.json_encoding, so JSON, JSONB and JSONPATH values
+     * follow the option ('auto' by default). False for a library that
+     * decodes these types as UTF-8 only. The check is the one of
+     * libraryReadsEncoding(): a connect with an unknown json_encoding and
+     * with forward secrecy at security_level 1. A library that reads the
+     * field refuses the value first. Both checks run before any network
+     * I/O. Any other answer counts as "does not read".
+     * Throws before the first connect, when no library is bound yet.
+     */
+    public static function libraryReadsJsonEncoding(): bool
+    {
+        if (self::$ffi === null) {
+            throw new SmartWireException('no libsmartwire is loaded yet: connect first');
+        }
+        return self::$jsonRead ??= self::probeOption('json_encoding', 'json_encoding: unknown value');
+    }
+
     /** (#952) Path of the bound library, for error texts. */
     private static ?string $libLoaded = null;
 
@@ -705,9 +778,17 @@ final class SmartWire
      */
     private static function libraryReadsEncoding(\FFI $ffi): bool
     {
-        if (self::$encodingRead !== null) {
-            return self::$encodingRead;
-        }
+        return self::$encodingRead ??= self::probeOption('char_varchar_encoding', 'invalid char_varchar_encoding');
+    }
+
+    /**
+     * The probe of libraryReadsEncoding() and libraryReadsJsonEncoding():
+     * true when the library refuses an unknown value of the option $field
+     * with an error text that starts with $answer. No network I/O.
+     */
+    private static function probeOption(string $field, string $answer): bool
+    {
+        $ffi = self::$ffi;
         $owned = [];
         $cstr = function (string $v) use ($ffi, &$owned) {
             $buf = $ffi->new('char[' . (strlen($v) + 1) . ']', false);
@@ -722,16 +803,15 @@ final class SmartWire
             $opts->user = $cstr('probe');
             $opts->port = 1;
             $opts->security_level = 1;
-            $opts->char_varchar_encoding = $cstr('?probe');
+            $opts->$field = $cstr('?probe');
             $errbuf = $ffi->new('char[512]');
             $conn = $ffi->smartwire_connect_opts2(\FFI::addr($opts), \FFI::sizeof($opts),
                                                   self::FLAG_REQUIRE_FORWARD_SECRECY, $errbuf, 512);
             if (!self::isNullPtr($conn)) {
                 $ffi->smartwire_close($conn);
-                return self::$encodingRead = false;
+                return false;
             }
-            return self::$encodingRead =
-                str_starts_with(\FFI::string($errbuf), 'invalid char_varchar_encoding');
+            return str_starts_with(\FFI::string($errbuf), $answer);
         } finally {
             foreach ($owned as $buf) \FFI::free($buf);
         }
@@ -3010,7 +3090,7 @@ class SmartWirePDOStatement extends \PDOStatement
  *
  * DSN keys: host, port (5480), dbname (also database), security_level (0-3,
  * see SmartWire::connect()), kerberos (1 = Kerberos login, no password),
- * ssl_verify, ssl_root_cert, local_data_dir, char_varchar_encoding,
+ * ssl_verify, ssl_root_cert, local_data_dir, char_varchar_encoding, json_encoding,
  * require_forward_secrecy (0/1), drain_timeout_ms. An unknown key, a key
  * given twice and 'lib' throw: the library path comes only from the option
  * ATTR_LIB_PATH or SMARTWIRE_LIB, because a DSN often comes from
@@ -3039,7 +3119,7 @@ class SmartWirePDO extends \PDO
     public const ATTR_LIB_PATH = 1004;
 
     private const DSN_KEYS = ['host', 'port', 'dbname', 'database', 'security_level', 'kerberos', 'ssl_verify',
-                              'ssl_root_cert', 'local_data_dir', 'char_varchar_encoding',
+                              'ssl_root_cert', 'local_data_dir', 'char_varchar_encoding', 'json_encoding',
                               'require_forward_secrecy', 'drain_timeout_ms'];
 
     private SmartWire $nz;
@@ -3110,10 +3190,11 @@ class SmartWirePDO extends \PDO
             $this->nz = $int('kerberos', 0) !== 0
                 ? SmartWire::connectKerberos($d['host'], $db, (string) $username, $port, $level, $lib,
                       $d['local_data_dir'] ?? null, $d['ssl_verify'] ?? null, $d['ssl_root_cert'] ?? null, $fs,
-                      $drain, $d['char_varchar_encoding'] ?? null, $session)
+                      $drain, $d['char_varchar_encoding'] ?? null, $session, $d['json_encoding'] ?? null)
                 : SmartWire::connect($d['host'], $db, (string) $username, (string) $password, $port, $level,
                       $lib, $d['local_data_dir'] ?? null, $d['ssl_verify'] ?? null,
-                      $d['ssl_root_cert'] ?? null, $fs, $drain, $d['char_varchar_encoding'] ?? null, $session);
+                      $d['ssl_root_cert'] ?? null, $fs, $drain, $d['char_varchar_encoding'] ?? null, $session,
+                      $d['json_encoding'] ?? null);
         } catch (SmartWireException $e) {
             throw new SmartWirePDOException($e->getMessage(), '08001', $e);
         }

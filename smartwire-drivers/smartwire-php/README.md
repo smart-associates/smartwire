@@ -114,11 +114,13 @@ $nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret',
                          charVarcharEncoding: 'utf8');
 ```
 
-- NCHAR, NVARCHAR, JSON, JSONB and JSONPATH are always UTF-8. The option
-  does not change them. (#1005) Since 0.2.12, a value of these types whose
-  bytes are not valid UTF-8 fails the statement under every option value.
-  The message names the column, and `getSqlState()` gives `'22021'`.
-  Before, the driver returned the bytes as they came, with no error.
+- NCHAR and NVARCHAR are always UTF-8. The option does not change them.
+  (#1005) Since 0.2.12, a value of these types whose bytes are not valid
+  UTF-8 fails the statement under every option value. The message names
+  the column, and `getSqlState()` gives `'22021'`. Before, the driver
+  returned the bytes as they came, with no error.
+- JSON, JSONB and JSONPATH follow `jsonEncoding`: see
+  [Encoding of JSON, JSONB and JSONPATH](#encoding-of-json-jsonb-and-jsonpath-1063).
 - Text rows of a statement with no FROM come in the session encoding,
   UTF-8. The option does not change them. (#1005) A text-row value that is
   not valid UTF-8 fails in the same way, with `'22021'`.
@@ -137,6 +139,27 @@ $nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret',
   that names the library.
 
 Offline test: `php -d ffi.enable=1 test/char_varchar_encoding_952_test.php`.
+
+## Encoding of JSON, JSONB and JSONPATH (#1063)
+
+NPS 11.2 has no fixed encoding for JSON, JSONB and JSONPATH values. When every character of a value exists in LATIN9, the server sends the value in LATIN9. When one character does not, the server sends the UTF-8 bytes of the whole value. The bytes carry no marker. NPS 7.2 has no JSON types.
+
+The connection option `jsonEncoding` selects the decode. The PDO DSN key is `json_encoding`.
+
+| Value | Decode |
+|---|---|
+| `null`, `'auto'` (default) | UTF-8 when the bytes are valid UTF-8, else LATIN9. Never an error. |
+| `'utf8'`, `'utf-8'` | UTF-8 only. A value that is not valid UTF-8 fails the statement with SQLSTATE `22021`. |
+| `'latin9'`, `'latin-9'`, `'iso-8859-15'` | LATIN9 only. Never an error. |
+
+```php
+$nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret', jsonEncoding: 'latin9');
+```
+
+- The match ignores case. An unknown value throws before any network I/O.
+- The returned PHP strings are UTF-8.
+- Limit of the server under `'auto'`: a LATIN9 value whose bytes are also valid UTF-8 reads as the UTF-8 character. For example, the two LATIN9 characters of the bytes `c3 a9` read as `é`. The bytes cannot show this case. If the database holds only LATIN9 text, use `'latin9'`.
+- libsmartwire does the decode. A libsmartwire that does not read the option decodes these types as UTF-8 only. Then `null` behaves as `'utf8'`, and `'auto'` and `'latin9'` throw before any network I/O. `SmartWire::libraryReadsJsonEncoding()` tells which library is bound.
 
 ## Session settings from files and the environment (#981)
 
@@ -465,7 +488,7 @@ foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) { ... }
 
 Why not `new PDO('smartwire:...')`: a real PDO driver is a compiled PHP extension. It must be built for each PHP minor version, each thread-safety build and each platform, and installed with root rights next to PHP. The SmartWire packages install one PHP file over libsmartwire. The userland classes keep the PDO contract (the methods, the fetch modes, the attributes, the error modes and `PDOException` with the SQLSTATE as its code) with no build step. They need ext-pdo, which every common PHP build has (RHEL: the `php-pdo` package). Without ext-pdo, the classes do not exist, and the `SmartWire` API still works.
 
-- DSN keys: `host`, `port`, `dbname` (also `database`), `security_level`, `kerberos` (1 = Kerberos login), `ssl_verify`, `ssl_root_cert`, `local_data_dir`, `char_varchar_encoding`, `require_forward_secrecy`, `drain_timeout_ms`. An unknown key and a key given twice throw.
+- DSN keys: `host`, `port`, `dbname` (also `database`), `security_level`, `kerberos` (1 = Kerberos login), `ssl_verify`, `ssl_root_cert`, `local_data_dir`, `char_varchar_encoding`, `json_encoding`, `require_forward_secrecy`, `drain_timeout_ms`. An unknown key and a key given twice throw.
 - The DSN cannot name the library: `lib=` throws. A DSN often comes from configuration that a less-trusted party can edit, and loading a native library runs its code. Give the path in the option `SmartWirePDO::ATTR_LIB_PATH` or in `SMARTWIRE_LIB`.
 - The password, the DSN and the options are `#[\SensitiveParameter]`: on PHP 8.2 and later a stack trace does not show them.
 - Options: the PDO attributes, `SmartWirePDO::ATTR_LIB_PATH`, `SmartWirePDO::ATTR_SESSION` (session settings), `SmartWirePDO::ATTR_UNBUFFERED`, `SmartWirePDO::ATTR_QUERY_TIMEOUT_MS`. `ATTR_PERSISTENT` throws `IM001`: SmartWire keeps no connection between requests.
@@ -550,14 +573,14 @@ public static function connect(string $host, string $database, string $user,
     ?string $libPath = null, ?string $localDataDir = null,
     ?string $sslVerify = null, ?string $sslRootCert = null,
     bool $requireForwardSecrecy = false, int $drainTimeoutMs = 60000,
-    ?string $charVarcharEncoding = null, array $session = []): SmartWire
+    ?string $charVarcharEncoding = null, array $session = [], ?string $jsonEncoding = null): SmartWire
 
 public static function connectKerberos(string $host, string $database,
     string $user = '', int $port = 5480, int $securityLevel = 0,
     ?string $libPath = null, ?string $localDataDir = null,
     ?string $sslVerify = null, ?string $sslRootCert = null,
     bool $requireForwardSecrecy = false, int $drainTimeoutMs = 60000,
-    ?string $charVarcharEncoding = null, array $session = []): SmartWire
+    ?string $charVarcharEncoding = null, array $session = [], ?string $jsonEncoding = null): SmartWire
 ```
 
 Both throw `SmartWireException` when the connect fails. The message holds the reason from libsmartwire. `connectKerberos()` uses the ticket cache (`KRB5CCNAME`) and has no `$password`. `$host` must be the fully qualified name in the appliance keytab.
@@ -577,6 +600,8 @@ Both throw `SmartWireException` when the connect fails. The message holds the re
 | `$requireForwardSecrecy` | `bool` | `false` | Refuse a TLS session without forward secrecy, before the login. See [TLS forward secrecy](#tls-forward-secrecy-134-and-the-tls-floor-179). |
 | `$drainTimeoutMs` | `int` | `60000` | Drain timeout in ms for an early end of `stream()`. `0` is no limit. Allowed 0 to 2147483647. |
 | `$charVarcharEncoding` | `?string` | `null` (LATIN9) | Decode of CHAR and VARCHAR: `'latin9'`, `'latin1'` or `'utf8'`, with the spellings in [Encoding of CHAR and VARCHAR](#encoding-of-char-and-varchar-952). An unknown value throws before any network I/O. |
+| `$session` | `array` | `[]` | Session settings of this connection. See [Session settings per connection](#session-settings-per-connection-985). |
+| `$jsonEncoding` | `?string` | `null` (auto) | Decode of JSON, JSONB and JSONPATH: `'auto'`, `'utf8'` or `'latin9'`. See [Encoding of JSON, JSONB and JSONPATH](#encoding-of-json-jsonb-and-jsonpath-1063). An unknown value throws before any network I/O. |
 
 TCP keepalive has no PHP option. The driver leaves it at the libsmartwire default, which is on.
 

@@ -95,6 +95,8 @@ try {
     foreach (['mysql:host=x' => 'smartwire:', "smartwire:host=127.0.0.1;port=$port;dbname=DB;colour=red" => 'colour',
               "smartwire:host=127.0.0.1;port=1;dbname=DB" => 'SQLSTATE[08001]',
               // (#985 review) a DSN must never load a native library
+              // (#1063) the DSN key json_encoding reaches the connect, which checks the value
+              "smartwire:host=127.0.0.1;port=$port;dbname=DB;json_encoding=utf16" => 'json_encoding: unknown value',
               "smartwire:host=127.0.0.1;port=$port;dbname=DB;lib=/tmp/evil.so" => "DSN key 'lib' is not allowed",
               "smartwire:host=127.0.0.1;port=$port;dbname=DB;LIB=/tmp/evil.so" => "DSN key 'lib' is not allowed",
               // a key given twice: neither value wins in silence
