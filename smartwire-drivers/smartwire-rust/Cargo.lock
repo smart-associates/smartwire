@@ -229,7 +229,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smartwire"
-version = "0.2.11"
+version = "0.2.13"
 dependencies = [
  "bb8",
  "deadpool",

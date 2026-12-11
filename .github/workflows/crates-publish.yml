@@ -1,0 +1,101 @@
+# Publish the SmartWire Rust driver (crate "smartwire") to crates.io
+# (Issue #941).
+#
+# A tag "rust-vX.Y.Z" starts it. An upload to crates.io is permanent: a
+# version can never be replaced, and the code can never be deleted. So every
+# check runs before the publish job, and the publish job waits for an
+# approval.
+#
+# 1. The check job has no secret and no environment. It refuses a tag whose
+#    commit is not on main, and a tag whose version differs from the version
+#    in Cargo.toml. It runs the tests of the Rust job in ci.yml. It checks the
+#    file list of the package (scripts/ci/registry_packages.py crate-files):
+#    only the files that Cargo writes, README.md, LICENSE and the tracked
+#    files below src/. Then "cargo publish --dry-run" builds the package as
+#    crates.io gets it.
+# 2. The publish job runs in the environment "crates-io". An admin creates
+#    that environment: it allows only the tags rust-v*, it needs the owner's
+#    approval, and it holds the secret CARGO_REGISTRY_TOKEN (a crates.io API
+#    token with the scope "publish-new" for the first upload, then
+#    "publish-update" for the crate smartwire only). Only the last step gets
+#    the secret.
+#
+# workflow_dispatch runs the check job only. Use it for a trial before the
+# tag. A manual run never publishes.
+#
+# Trusted Publishing: crates.io allows it only after the first upload
+# ("initial publish requires an API token",
+# https://crates.io/docs/trusted-publishing). The documented GitHub method
+# uses the action rust-lang/crates-io-auth-action, which the action allow-list
+# of this organisation does not hold. For that reason this workflow uses the
+# API token. Do not rename this file: a trusted publisher configuration names
+# the file crates-publish.yml and the environment crates-io.
+#
+# After a failed publish job, use "Re-run failed jobs" only. crates.io refuses
+# a version that it already has.
+# scripts/ci/tests/test_registry_packages_941.py checks this file.
+name: crates-publish
+
+on:
+  push:
+    tags: ["rust-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Test and check the crate
+    runs-on: ubuntu-latest
+    defaults: {run: {working-directory: smartwire-drivers/smartwire-rust}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # fetch-depth 0 gets origin/main for the check below.
+        with: {persist-credentials: false, fetch-depth: 0}
+      - name: The tagged commit is on main
+        if: github.event_name == 'push'
+        # A rust-v* tag on a commit that never passed the main CI gate must
+        # not publish.
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on origin/main"
+            exit 1
+          fi
+      - name: The tag version must equal the Cargo.toml version
+        if: github.event_name == 'push'
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          python3 ../../scripts/ci/registry_packages.py tag rust-v "$GITHUB_REF_NAME" "$version"
+      # The tests of the Rust job in ci.yml. --locked refuses a Cargo.lock
+      # that does not match Cargo.toml.
+      - run: cargo test --locked
+      - run: cargo test --locked --features tls
+      - run: cargo test --locked --all-features
+      - run: cargo test --locked --features r2d2
+      - run: rustup target add x86_64-pc-windows-gnu && cargo check --locked --target x86_64-pc-windows-gnu
+      - name: The package holds only the library source, the README and the licence
+        run: |
+          cargo package --locked --list > "$RUNNER_TEMP/crate-files.txt"
+          cat "$RUNNER_TEMP/crate-files.txt"
+          python3 ../../scripts/ci/registry_packages.py crate-files "$RUNNER_TEMP/crate-files.txt"
+      - name: Build the package as crates.io gets it (no upload)
+        run: cargo publish --locked --dry-run
+
+  publish:
+    name: Publish smartwire to crates.io
+    needs: check
+    # A manual run stops here.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v')
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/smartwire
+    defaults: {run: {working-directory: smartwire-drivers/smartwire-rust}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - name: Publish (permanent)
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

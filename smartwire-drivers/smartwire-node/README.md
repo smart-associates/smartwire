@@ -10,14 +10,20 @@ It needs Node.js 18 or later. It is tested live on NPS 7.2 and NPS 11.2.
 
 ## Install
 
-The package is not on npm yet. Build it from this folder:
+```bash
+npm install smartwire
+```
+
+The source is in the folder `smartwire-drivers/smartwire-node` of the
+repository <https://github.com/smart-associates/smartwire>. To build the
+package from a checkout of the repository:
 
 ```bash
 cd smartwire-drivers/smartwire-node
 npm ci
 npm run build          # writes dist/
-npm pack               # writes smartwire-0.1.0.tgz
-npm install /path/to/smartwire-0.1.0.tgz   # in your project
+npm pack               # writes smartwire-<version>.tgz
+npm install /path/to/smartwire-<version>.tgz   # in your project
 ```
 
 ## Quick start
@@ -305,7 +311,9 @@ The driver applies the settings of the shared catalog `session-settings.json`
 after the login. The sources, from lowest to highest: the machine file
 (`/etc/smartwire/session.conf`), the user file (`~/.smartwire/session.conf`),
 `SMARTWIRE_SESSION_<NAME>` environment variables, and `connect({ session })`.
-The rules are in `docs/session-settings.md` of the repository. The setting
+The rules are in
+[docs/session-settings.md](https://github.com/smart-associates/smartwire/blob/main/docs/session-settings.md)
+of the repository. The setting
 `query_timeout` (seconds) gives the default query timeout. On Windows the
 driver refuses the machine and user files, because it cannot check their owner
 and access rights in pure JavaScript. Use the environment or
@@ -409,4 +417,4 @@ npx tsc -p tsconfig.json && node build/test/live970.js   # Kerberos and external
 MIT. Copyright (c) 2026 Smart Associates Limited. Contact:
 smartwire-support@smart.associates.
 
-*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
+*IBM®, Netezza® and PureData® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates Limited is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
