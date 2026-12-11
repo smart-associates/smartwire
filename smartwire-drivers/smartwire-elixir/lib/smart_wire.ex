@@ -227,10 +227,12 @@ defmodule SmartWire do
   ISO-8859-15), `"latin1"` (ISO-8859-1) or `"utf8"`. The spellings `latin9`,
   `latin-9`, `iso-8859-15`, `latin1`, `latin`, `iso-8859-1`, `utf8` and
   `utf-8` are accepted as a string or an atom, case ignored. Any other value
-  returns `{:error, message}` before any network I/O. NCHAR, NVARCHAR and
-  JSON are always UTF-8. A row of a query with no FROM comes as text in the
-  session encoding (UTF-8), and the option does not apply to it. Under
-  `utf8`, bytes that are not valid UTF-8 make the call return
+  returns `{:error, message}` before any network I/O. An untyped literal
+  (DBOS type 18) decodes as VARCHAR. NCHAR, NVARCHAR, JSON, JSONB and
+  JSONPATH are always UTF-8. A row of a query with no FROM comes as text in
+  the session encoding (UTF-8), and the option does not apply to it. Bytes
+  that are not valid UTF-8 in a UTF-8 value (#1003), or in a CHAR or VARCHAR
+  value under `utf8`, make the call return
   `{:error, message}` (SQLSTATE 22021) that names the column. The driver
   first reads the rest of the answer and sends no cancel request, so the
   connection stays open. The server ran the whole SQL text. The decode error
@@ -1725,8 +1727,18 @@ defmodule SmartWire do
         reader_batch(%{rd | cols: cols, dbos: nil}, n, [{:columns, cols} | acc])
 
       ?D ->
-        row = msg_text_row(conn, rd.cols && %Result{columns: rd.cols})
-        reader_batch(rd, n - 1, [row | acc])
+        res = rd.cols && %Result{columns: rd.cols}
+
+        case msg_text_row(conn, res) do
+          {:row, row} ->
+            reader_batch(rd, n - 1, [row | acc])
+
+          {:charset, e} ->
+            # (#1003) as the 'Y' branch below: the rows before the bad one first
+            err = charset_failure(conn, res, e)
+            if Process.get({__MODULE__, :server_err}), do: raise(err)
+            reader_ok(rd, Enum.reverse([{:decode_error, err} | acc]))
+        end
 
       ?X ->
         reader_batch(%{rd | dbos: msg_dbos(conn)}, n, acc)
@@ -2634,8 +2646,11 @@ defmodule SmartWire do
         recv_loop(conn, %Result{columns: msg_columns(conn), rows: []}, dbos, count, unload)
 
       ?D ->
-        row = msg_text_row(conn, res)
-        recv_loop(conn, %{res | rows: [row | res.rows]}, dbos, count, unload)
+        case msg_text_row(conn, res) do
+          {:row, row} -> recv_loop(conn, %{res | rows: [row | res.rows]}, dbos, count, unload)
+          # (#1003) as a bad CHAR value of a table row: read to 'Z', then raise
+          {:charset, e} -> raise charset_failure(conn, res, e)
+        end
 
       ?X ->
         recv_loop(conn, res, msg_dbos(conn), count, unload)
@@ -2756,32 +2771,47 @@ defmodule SmartWire do
   end
 
   # 'D' PG-style row: null bitmap (MSB first) + length-prefixed values.
-  # On our UTF-8 session every 'D'-format value is UTF-8.
+  # On our UTF-8 session every 'D'-format value is UTF-8. Returns {:row, row},
+  # or {:charset, e} for a value that is not UTF-8 (#1003).
   defp msg_text_row(conn, res) do
     body = read_body(conn)
     res || recover_at_boundary(conn, "'D' before 'T'")
     n = length(res.columns)
 
-    {row, _} =
-      whole_frame(conn, "D", fn ->
-        bm_bytes = div(n + 7, 8)
-        <<bm::binary-size(bm_bytes), rest::binary>> = body
-        oids = res.columns |> Enum.map(&elem(&1, 1)) |> List.to_tuple()
+    whole_frame(conn, "D", fn ->
+      bm_bytes = div(n + 7, 8)
+      <<bm::binary-size(bm_bytes), rest::binary>> = body
+      oids = res.columns |> Enum.map(&elem(&1, 1)) |> List.to_tuple()
 
+      # (#1003) The frame is cut into values first: a frame error stays a
+      # malformed message (recovered with a cancel). Then each value must be
+      # UTF-8. A bad value is a CharsetError, which comes back as a value: a
+      # raise inside whole_frame/3 would send a cancel for a decode error.
+      {vals, _} =
         Enum.reduce(0..(n - 1)//1, {[], rest}, fn i, {acc, bin} ->
           present = Bitwise.band(Bitwise.bsr(:binary.at(bm, div(i, 8)), 7 - rem(i, 8)), 1)
+
           if present == 1 do
             <<incl::signed-32, bin::binary>> = bin
             vlen = incl - 4
             <<v::binary-size(vlen), bin::binary>> = bin
-            {[text_row_value(v, elem(oids, i)) | acc], bin}
+            {[v | acc], bin}
           else
             {[nil | acc], bin}
           end
         end)
-      end)
 
-    Enum.reverse(row)
+      vals = Enum.reverse(vals)
+
+      try do
+        for {v, i} <- Enum.with_index(vals), v != nil,
+            do: SmartWire.Dbos.strict_utf8(v, i, "a text value")
+
+        {:row, for({v, i} <- Enum.with_index(vals), do: v && text_row_value(v, elem(oids, i)))}
+      rescue
+        e in SmartWire.Dbos.CharsetError -> {:charset, e}
+      end
+    end)
   end
 
   # 'X' dbos tuple descriptor (real-table scans use dbos, not 'D').
@@ -2829,10 +2859,13 @@ defmodule SmartWire do
   defp charset_failure(conn, res, e) do
     name = case Enum.at(res.columns, e.index) do {n, _} -> " (#{n})"; _ -> "" end
 
+    # (#1003) The hint names char_varchar_encoding only where that option
+    # decides the decode: NCHAR, NVARCHAR, JSON and text rows are UTF-8 always.
+    hint = if e.hint, do: "set char_varchar_encoding to the encoding of the database; ", else: ""
+
     what =
-      "column #{e.index + 1}#{name}: the bytes of a CHAR or VARCHAR value are not valid UTF-8 " <>
-        "(#{e.message}); set char_varchar_encoding to the encoding of the database; " <>
-        "the server ran the whole SQL text"
+      "column #{e.index + 1}#{name}: the bytes of #{e.what} are not valid UTF-8 " <>
+        "(#{e.message}); #{hint}the server ran the whole SQL text"
 
     # batch_note/4 must not say "statement k failed": the server ran them all.
     Process.put({__MODULE__, :decode_err}, true)

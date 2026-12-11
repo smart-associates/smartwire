@@ -825,6 +825,9 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/char_varchar_encoding_954_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      # (#1003) invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows is SQLSTATE 22021
+      - run: elixir test/utf8_strict_1003_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r
