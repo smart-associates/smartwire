@@ -341,7 +341,7 @@ impl Fields<'_> {
         if let Some((_, p)) = self.parts.iter().find(|(n, _)| n == name) {
             if depth > 8 { return Err(err(format!("DDL part {name:?} refers to itself"))); }
             let t = if self.passes(p, depth + 1)? { jstr(p, "then").unwrap_or("") } else { jstr(p, "else").unwrap_or("") };
-            return self.fmt(t, depth + 1).map(Some);
+            return self.fmt(t, depth + 1, false).map(Some);
         }
         for src in [self.row, Some(self.obj)].into_iter().flatten() {
             if src.has(name) { return Ok(src.get(name).map(str::to_string)); }
@@ -362,7 +362,15 @@ impl Fields<'_> {
     }
 
     /// `{field}`, `{field:ident}` and `{field:literal}`.
-    fn fmt(&self, template: &str, depth: usize) -> Result<String> {
+    ///
+    /// A raw value (`{field}`) of a row or a parameter is text that the
+    /// owner of the object wrote. It is checked before it goes in, so it
+    /// cannot end its place in the statement ([`check_fragment`],
+    /// [`check_body`]). Lists and parts are text of the renderer: their
+    /// values were checked when they were made. `ends` is true when the
+    /// template ends a statement; then a value at the end of the template
+    /// may end with one `;`.
+    fn fmt(&self, template: &str, depth: usize, ends: bool) -> Result<String> {
         let mut out = String::with_capacity(template.len() + 32);
         let mut rest = template;
         while let Some(i) = rest.find('{') {
@@ -381,7 +389,23 @@ impl Fields<'_> {
             }
             let v = self.get(name, depth)?;
             match (how, v) {
-                ("", v) => out.push_str(v.as_deref().unwrap_or("")),
+                ("", v) => {
+                    let raw = v.as_deref().unwrap_or("");
+                    let made_here = self.extra.iter().any(|(n, _)| n == name) || self.parts.iter().any(|(n, _)| n == name);
+                    if !made_here {
+                        let before = &template[..template.len() - tail.len()];
+                        let after = &tail[end.unwrap_or(0) + 1..];
+                        let checked = if before.ends_with(BODY_OPEN) && after.starts_with(BODY_CLOSE) {
+                            check_body(raw)
+                        } else {
+                            check_fragment(raw, ends && after.is_empty())
+                        };
+                        if let Err(why) = checked {
+                            return Err(err(format!("the catalog value {name:?} is refused: {why}: {UNSAFE_DDL}")));
+                        }
+                    }
+                    out.push_str(raw);
+                }
                 // A NULL name must never become a quoted word in DDL.
                 (_, None) => return Err(err(format!("DDL field {name:?} is NULL, so the DDL cannot name it"))),
                 ("ident", Some(v)) => out.push_str(&quote_ident(&v)?),
@@ -392,6 +416,90 @@ impl Fields<'_> {
         out.push_str(rest);
         Ok(out)
     }
+}
+
+/// The text in the error of a DDL request that the renderer refused
+/// because a catalog value could end its statement.
+pub const UNSAFE_DDL: &str = "a catalog value could end its place in the DDL text";
+
+/// The marks of a procedure body in NPS DDL. Between them the text is not
+/// SQL: only the close mark ends it.
+const BODY_OPEN: &str = "BEGIN_PROC";
+const BODY_CLOSE: &str = "END_PROC";
+
+/// Check a catalog value that goes into a statement as raw SQL text (a
+/// column default, a view definition, a type text). Another user can own
+/// the object, so the value must not end its place in the statement: the
+/// "DDL of one object" would then run other SQL. The check reads the text
+/// with the lexer rules of the driver and refuses:
+///
+/// - a `;` outside literals, names and comments (a second statement); with
+///   `final_semicolon`, one `;` at the end is allowed, because NPS keeps a
+///   view definition with it;
+/// - a literal, a quoted name or a block comment with no end, and a `--`
+///   comment that runs to the end of the value: each takes the text after
+///   the value into itself;
+/// - a nested block comment (the nesting rule of the server is not
+///   assumed) and a NUL byte.
+///
+/// The check does not make the DDL safe to run: a default expression, a
+/// view query and a procedure body still run with the rights of the user
+/// who runs the DDL.
+pub fn check_fragment(text: &str, final_semicolon: bool) -> std::result::Result<(), String> {
+    let b = text.as_bytes();
+    if b.contains(&0) { return Err("a NUL byte".into()); }
+    let n = b.len();
+    let mut i = 0;
+    while i < n {
+        let ch = b[i];
+        if ch == b'\'' || ch == b'"' {
+            i += 1;
+            loop {
+                if i >= n {
+                    return Err(if ch == b'\'' { "a string literal with no end" } else { "a quoted name with no end" }.into());
+                }
+                if b[i] == ch {
+                    i += 1;
+                    if i < n && b[i] == ch { i += 1; continue; }
+                    break;
+                }
+                i += 1;
+            }
+        } else if ch == b'-' && b.get(i + 1) == Some(&b'-') {
+            while i < n && b[i] != b'\n' && b[i] != b'\r' { i += 1; }
+            if i >= n { return Err("a -- comment that runs to the end of the value".into()); }
+        } else if ch == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            loop {
+                if i >= n { return Err("a block comment with no end".into()); }
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') { return Err("a nested block comment".into()); }
+                if b[i] == b'*' && b.get(i + 1) == Some(&b'/') { i += 2; break; }
+                i += 1;
+            }
+        } else if ch == b';' {
+            let only_space_after = b[i + 1..].iter().all(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'));
+            if !final_semicolon || !only_space_after {
+                return Err(format!("a ';' outside literals at byte offset {i}: a second statement"));
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Check a value that a template puts between BEGIN_PROC and END_PROC. The
+/// body ends at the first END_PROC, in any case, so a body with that text
+/// would end early and the rest would run as SQL. The check refuses the
+/// text also inside a longer word: the word rule of the server is not
+/// assumed.
+pub(crate) fn check_body(text: &str) -> std::result::Result<(), String> {
+    if text.as_bytes().contains(&0) { return Err("a NUL byte".into()); }
+    if text.to_ascii_uppercase().contains(BODY_CLOSE) {
+        return Err(format!("the text {BODY_CLOSE} inside the procedure body"));
+    }
+    Ok(())
 }
 
 /// Render the DDL statements of one object from its fetched source rows.
@@ -422,7 +530,12 @@ pub(crate) fn render(doc: &Json, obj: &Json, name: &str, params: &[(&str, &str)]
     let clauses = jobj(obj, "clauses");
     let mut statements: Vec<String> = Vec::new();
     let mut current: Option<usize> = None;
-    for cname in jarr(obj, "clause_order") {
+    let order = jarr(obj, "clause_order");
+    let clause_named = |n: &Json| match n {
+        Json::Str(n) => clauses.iter().find(|(c, _)| c == n).map(|(_, c)| c),
+        _ => None,
+    };
+    for (ci, cname) in order.iter().enumerate() {
         let Json::Str(cname) = cname else { continue; };
         let clause = clauses.iter().find(|(n, _)| n == cname).map(|(_, c)| c)
             .ok_or_else(|| err(format!("DDL object {name:?}: clause_order names the unknown clause {cname:?}")))?;
@@ -463,12 +576,19 @@ pub(crate) fn render(doc: &Json, obj: &Json, name: &str, params: &[(&str, &str)]
                     extra.push((list_name.clone(), names.join(", ")));
                 }
                 let f = Fields { extra: &extra, parts, row: Some(grp[0]), obj: obj_row, params };
-                items.push(f.fmt(template, 0)?);
+                items.push(f.fmt(template, 0, false)?);
             }
         } else {
+            // A template ends a statement when its clause makes one
+            // statement for each row, or when it renders the object row
+            // only and the next clause starts a new statement. Rows that a
+            // separator joins do not end a statement.
+            let ends = if source.is_some() { jbool(clause, "new_statement") } else {
+                order.get(ci + 1).is_none_or(|next| clause_named(next).is_some_and(|c| jbool(c, "new_statement")))
+            };
             for r in kept {
                 let f = Fields { extra: &no_extra, parts, row: Some(r), obj: obj_row, params };
-                items.push(f.fmt(template, 0)?);
+                items.push(f.fmt(template, 0, ends)?);
             }
         }
         let (prefix, suffix) = (jstr(clause, "prefix").unwrap_or(""), jstr(clause, "suffix").unwrap_or(""));

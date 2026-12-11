@@ -247,6 +247,16 @@ for statement in cat.ddl_table(None, "ADMIN", "CUSTOMERS")? {
 - `ddl_table` renders a permanent table: columns, types, NOT NULL, DEFAULT, constraints, `DISTRIBUTE ON` and `ORGANIZE ON`. It refuses an external table and a temporary table.
 - NPS keeps the text of a procedure signature as the CREATE statement wrote it. The rendered DDL quotes the name, so the `proceduresignature` column of a recreated procedure holds the quotes.
 
+**Review the DDL of objects that another user owns.** A column default, a
+view definition, a type text and a procedure body come from the catalog as
+text that the owner of the object wrote. The driver refuses an object when
+such a value could end its place in the DDL text: a `;` outside literals, a
+literal, quoted name or comment with no end, or the text `END_PROC` inside a
+procedure body. The error message contains `catalog::UNSAFE_DDL`. These
+checks do not make the DDL safe to run. A default expression, a view query
+and a procedure body still run with your rights when you run the DDL or use
+the object. Read the DDL of an object that you do not own before you run it.
+
 ## Connection pool (#1014)
 
 The feature `r2d2` adds `pool::R2d2Manager` for the `r2d2` pool:

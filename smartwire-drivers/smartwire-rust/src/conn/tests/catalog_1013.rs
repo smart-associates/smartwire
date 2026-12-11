@@ -352,3 +352,65 @@ fn ddl_through_the_connection() {
     assert!(c.catalog().ddl("view", &[("schema", "A"), ("view", "V"), ("x", "y")]).unwrap_err().message().contains("has no parameter"));
     assert_eq!(sent_queries(s, c).len(), 2, "a refused call sends nothing");
 }
+
+/// A raw catalog value (a column default here) is text of the owner of the
+/// object. A value that could end its place in the statement is refused:
+/// the DDL of one object must never carry a second statement.
+#[test]
+fn a_value_that_ends_its_place_in_the_ddl_is_refused() {
+    let doc = catalog::doc().unwrap();
+    let obj = catalog::ddl_object(doc, "table", &V112).unwrap();
+    let params = [("schema", "ADMIN"), ("relation", "T")];
+    for bad in ["0); DROP TABLE \"ADMIN\".\"X\"; --", "0;", "'x", "\"x", "0 -- note", "0 /* open", "0 /* a /* b */ */"] {
+        let mut src = table_sources("TABLE", &[]);
+        src[1].1.rows[1][8] = Some(bad.to_string());
+        let e = catalog::render(doc, obj, "table", &params, &src).unwrap_err();
+        assert!(e.message().contains(catalog::UNSAFE_DDL), "{bad:?}: {}", e.message());
+    }
+    // The same characters inside a literal, a name or a closed comment stay.
+    for good in ["'a;b--c'", "\"a;b\"", "0 /* ; */", "0 -- c\n"] {
+        let mut src = table_sources("TABLE", &[]);
+        src[1].1.rows[1][8] = Some(good.to_string());
+        let got = catalog::render(doc, obj, "table", &params, &src).unwrap();
+        assert!(got[0].contains(good), "{good:?}");
+    }
+}
+
+/// The rules of the two checks, one case for each.
+#[test]
+fn fragment_and_body_checks() {
+    assert!(catalog::check_fragment("SELECT 1;  \n", true).is_ok(), "one ';' at the end of a statement value");
+    assert!(catalog::check_fragment("SELECT 1;", false).is_err());
+    assert!(catalog::check_fragment("SELECT 1; SELECT 2", true).is_err());
+    assert!(catalog::check_fragment("a\0b", true).is_err());
+    assert!(catalog::check_fragment("'it''s' || \"q\"\"n\"", false).is_ok());
+    assert!(catalog::check_body("BEGIN RETURN 1; END;").is_ok(), "a body is not SQL: ';' is allowed");
+    assert!(catalog::check_body("BEGIN END; end_proc; DROP TABLE X;").is_err());
+    assert!(catalog::check_body("x\0").is_err());
+}
+
+/// A procedure body with the close mark is refused; a body with ';' and
+/// quotes is rendered as it is.
+#[test]
+fn procedure_body_cannot_close_itself() {
+    let doc = catalog::doc().unwrap();
+    let obj = catalog::ddl_object(doc, "procedure", &V112).unwrap();
+    let src_name = match obj.get("object_source") { Some(Json::Str(s)) => s.clone(), _ => panic!("no object_source") };
+    let cols = query_columns("procedure_definition");
+    let p = [("schema", "ADMIN"), ("procedure", "P"), ("arguments", "()")];
+    let mk = |body: &str| {
+        let row: Vec<Option<String>> = cols.iter().map(|c| Some(match c.as_str() {
+            "proceduresource" => body.to_string(),
+            "executedasowner" => "t".to_string(),
+            "varargs" => "f".to_string(),
+            "arguments" => "()".to_string(),
+            "returns" => "INTEGER".to_string(),
+            _ => "P".to_string(),
+        })).collect();
+        vec![(src_name.clone(), CatalogRows { columns: cols.clone(), rows: vec![row] })]
+    };
+    let got = catalog::render(doc, obj, "procedure", &p, &mk("\nBEGIN\n  RETURN 'a;b';\nEND;\n")).unwrap();
+    assert!(got[0].contains("BEGIN_PROC\nBEGIN\n  RETURN 'a;b';\nEND;\nEND_PROC"), "{}", got[0]);
+    let e = catalog::render(doc, obj, "procedure", &p, &mk("\nBEGIN END;\nEND_PROC;\nDROP TABLE X;\n")).unwrap_err();
+    assert!(e.message().contains(catalog::UNSAFE_DDL), "{}", e.message());
+}
