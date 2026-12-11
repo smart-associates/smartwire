@@ -81,10 +81,13 @@ pub fn decode(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Decode UTF-8 bytes leniently (invalid sequences become U+FFFD rather than
-/// failing the whole row). Used for NCHAR, NVARCHAR, JSON and text rows.
-pub fn utf8(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+/// Decode UTF-8 bytes strictly. Used for NCHAR, NVARCHAR, JSON and text
+/// rows, which the server always sends as UTF-8. (#964) The lossy decode
+/// changed bytes that are not UTF-8 into U+FFFD in silence, so a corrupt
+/// value read as good data. The error text names the reason; the caller
+/// adds the column.
+pub fn utf8(bytes: &[u8]) -> Result<String, String> {
+    CharEncoding::Utf8.decode(bytes)
 }
 
 #[cfg(test)]
@@ -132,5 +135,16 @@ mod tests {
     fn invalid_utf8_is_an_error_947() {
         let e = CharEncoding::Utf8.decode(EURO_L9).expect_err("LATIN9 bytes are not UTF-8");
         assert!(e.contains("invalid utf-8"), "{e}");
+    }
+
+    /// (#964) The decoder of NCHAR, NVARCHAR, JSON and text rows is strict:
+    /// bytes that are not UTF-8 are an error, never U+FFFD.
+    #[test]
+    fn utf8_is_strict_964() {
+        assert_eq!(utf8("café ż €".as_bytes()).unwrap(), "café ż €");
+        for bad in [EURO_L9, b"\xff", b"\xc3(", b"\xed\xa0\x80"] {
+            let e = utf8(bad).expect_err("not UTF-8");
+            assert!(e.contains("invalid utf-8"), "{e}");
+        }
     }
 }
