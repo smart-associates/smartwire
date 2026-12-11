@@ -206,12 +206,14 @@ typedef struct {
 
     /*
      * (#948, after 0.2.10) The decode of CHAR, VARCHAR and VARFIXEDCHAR table
-     * columns. An NPS database keeps these types in one byte per character,
+     * columns (also an untyped literal in a query with FROM, OID 705,
+     * which NPS sends as VARCHAR in the database encoding, and since
+     * 0.2.12 the field type UNKNOWN). An NPS database keeps these types in one byte per character,
      * normally LATIN9. Some sites store LATIN1 text, or the raw UTF-8 bytes
      * of an application, in them; the LATIN9 decode then gives wrong
      * characters with no error. NCHAR, NVARCHAR and JSON are always UTF-8.
      * (#1005) The library checks them under every setting: an NCHAR,
-     * NVARCHAR, JSON, JSONB, JSONPATH or unknown-type value, or a value of a
+     * NVARCHAR, JSON, JSONB or JSONPATH value, or a value of a
      * text-format row (a query with no FROM), whose bytes are not valid
      * UTF-8 fails the statement in the same way as below, with
      * "(SQLSTATE 22021)" and the column. The error alone does not fail an

@@ -1,6 +1,8 @@
 /*
- * Regression test for #1005: NCHAR, NVARCHAR, JSON, JSONB, JSONPATH, a value
- * of an unknown type and every text-format ('D') value must be valid UTF-8.
+ * Regression test for #1005: NCHAR, NVARCHAR, JSON, JSONB, JSONPATH and
+ * every text-format ('D') value must be valid UTF-8. (#1033 review) The
+ * field type UNKNOWN (18) is NOT in this list: it decodes like VARCHAR
+ * (test 6).
  * The server always sends these as UTF-8, whatever char_varchar_encoding
  * says. Before the fix the library copied the bytes as they came, so a
  * caller got invalid UTF-8 with no error.
@@ -55,7 +57,7 @@ static int decode(int type, int size, int enc, const char *val, nz_buf *b, nz_db
 
 static const struct { int type; const char *name; } NTYPES[] = {
     { T_NCHAR, "NCHAR" }, { T_NVARCHAR, "NVARCHAR" }, { T_JSON, "JSON" },
-    { T_JSONB, "JSONB" }, { T_JSONPATH, "JSONPATH" }, { T_UNKNOWN, "UNKNOWN" },
+    { T_JSONB, "JSONB" }, { T_JSONPATH, "JSONPATH" },
 };
 
 static void decoder_tests(void)
@@ -360,10 +362,45 @@ static void wire_tests(void)
     end();
 }
 
+/* ---- 6. an untyped literal (type 18) ------------------------------------ */
+
+/* (#1033 review) Measured 2026-12-11 on NPS 7.2 and NPS 11.2 (a LATIN9
+ * database): SELECT 'caf\u00e9' AS X FROM <table> comes back with the
+ * type OID 705 (unknown), field type 16 and the bytes 63 61 66 E9, and
+ * '\u20acuro' as A4 75 72 6F: the database encoding, as for VARCHAR. No
+ * query gave field type 18, so it follows the only evidence for the
+ * unknown type and decodes through char_varchar_encoding, as in the
+ * Python driver. The strict UTF-8 check of #1005 refused it. */
+static void untyped_tests(void)
+{
+    nz_buf b = {0};
+    nz_dbos d;
+    int rc = decode(T_UNKNOWN, 10, SW_ENC_LATIN9, "caf\xE9", &b, &d);
+    CHECK(rc == 0 && b.p && strncmp(b.p, "caf\xC3\xA9", b.len) == 0 && b.len == 5,
+          "type 18, latin9: 63 61 66 E9 is 'caf\u00e9' (rc %d)", rc);
+    free(b.p); b = (nz_buf){0};
+    rc = decode(T_UNKNOWN, 10, SW_ENC_LATIN9, "\xA4uro", &b, &d);
+    CHECK(rc == 0 && b.p && b.len == 6 && strncmp(b.p, "\xE2\x82\xACuro", 6) == 0,
+          "type 18, latin9: A4 is the euro sign (rc %d)", rc);
+    free(b.p); b = (nz_buf){0};
+    rc = decode(T_UNKNOWN, 10, SW_ENC_LATIN1, "\xA4", &b, &d);
+    CHECK(rc == 0 && b.p && b.len == 2 && strncmp(b.p, "\xC2\xA4", 2) == 0,
+          "type 18, latin1: A4 is the currency sign (rc %d)", rc);
+    free(b.p); b = (nz_buf){0};
+    rc = decode(T_UNKNOWN, 10, SW_ENC_UTF8, "caf\xE9", &b, &d);
+    CHECK(rc == DBOS_ENC && d.bad_off == 3 && d.bad_byte == 0xE9,
+          "type 18, utf8: E9 is refused as for VARCHAR (rc %d)", rc);
+    free(b.p); b = (nz_buf){0};
+    rc = decode(T_UNKNOWN, 10, SW_ENC_UTF8, "caf\xC3\xA9", &b, &d);
+    CHECK(rc == 0 && b.len == 5, "type 18, utf8: valid UTF-8 unchanged (rc %d)", rc);
+    free(b.p);
+}
+
 int main(void)
 {
     decoder_tests();
     wire_tests();
+    untyped_tests();
     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     printf("utf8_strict_1005_test: all passed\n");
     return 0;

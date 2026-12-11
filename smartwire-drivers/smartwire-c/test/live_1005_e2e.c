@@ -10,6 +10,8 @@
  *   with char_varchar_encoding latin9 and utf8, by smartwire_query() and by
  *   a stream; text rows SELECT '€uro Š ž œ Ÿ' and SELECT 'café ż €' read
  *   unchanged; the connection stays usable after each step.
+ *   (#1033 review) An untyped literal with FROM (OID 705) reads through
+ *   char_varchar_encoding: latin9 gives the text, utf8 gives 22021.
  */
 #include "smartwire.h"
 #include <stdio.h>
@@ -82,6 +84,34 @@ static void check_rows(const char *enc)
     r = smartwire_query(c, sql);
     CHECK(r && strcmp(smartwire_value(r, 0, 0), CAFE) == 0, "%s: text row 2 = [%s]", enc,
           r ? smartwire_value(r, 0, 0) : smartwire_error(c));
+    smartwire_result_free(r);
+    /* (#1033 review) An untyped literal with FROM has the OID 705
+     * (unknown) and is sent in the database encoding (LATIN9 here), as
+     * VARCHAR is. latin9 gives the text; utf8 refuses the LATIN9 byte with
+     * 22021 and the connection stays usable. A literal with a character
+     * outside LATIN9 comes back as NVARCHAR (OID 2530), UTF-8 under both
+     * settings. */
+    r = smartwire_query(c, "SELECT 'caf\xC3\xA9' AS U FROM I1005_NV WHERE K = 1");
+    if (strcmp(enc, "utf8") == 0)
+        CHECK(!r && strcmp(smartwire_sqlstate(c), "22021") == 0 &&
+              strstr(smartwire_error(c), "byte 0xe9 at byte offset 3"),
+              "%s: OID 705 'caf\u00e9' in a LATIN9 database is refused with 22021 (%s)", enc,
+              r ? "no error" : smartwire_error(c));
+    else
+        CHECK(r && smartwire_col_oid(r, 0) == 705 && strcmp(smartwire_value(r, 0, 0), "caf\xC3\xA9") == 0,
+              "%s: OID 705 'caf\u00e9' = [%s] (oid %d)", enc, r ? smartwire_value(r, 0, 0) : smartwire_error(c),
+              r ? smartwire_col_oid(r, 0) : 0);
+    smartwire_result_free(r);
+    if (strcmp(enc, "utf8") != 0) {
+        r = smartwire_query(c, "SELECT '\xE2\x82\xACuro' AS U FROM I1005_NV WHERE K = 1");
+        CHECK(r && smartwire_col_oid(r, 0) == 705 && strcmp(smartwire_value(r, 0, 0), "\xE2\x82\xACuro") == 0,
+              "%s: OID 705 euro sign = [%s]", enc, r ? smartwire_value(r, 0, 0) : smartwire_error(c));
+        smartwire_result_free(r);
+    }
+    r = smartwire_query(c, "SELECT '\xC5\xBC' AS U FROM I1005_NV WHERE K = 1");
+    CHECK(r && smartwire_col_oid(r, 0) == 2530 && strcmp(smartwire_value(r, 0, 0), "\xC5\xBC") == 0,
+          "%s: a literal outside LATIN9 is NVARCHAR [%s] (oid %d)", enc,
+          r ? smartwire_value(r, 0, 0) : smartwire_error(c), r ? smartwire_col_oid(r, 0) : 0);
     smartwire_result_free(r);
     r = smartwire_query(c, "SELECT 1");
     CHECK(r && strcmp(smartwire_value(r, 0, 0), "1") == 0, "%s: the connection stays usable", enc);

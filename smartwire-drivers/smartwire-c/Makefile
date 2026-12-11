@@ -334,6 +334,10 @@ build/live_948_e2e: test/live_948_e2e.c build/libsmartwire.a
 build/live_1005_e2e: test/live_1005_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/live_1005_e2e.c build/libsmartwire.a $(LDLIBS)
 
+# (#1024) Live: CLIENT_VERSION at login, JSON, JSONB and JSONPATH columns. Opt-in.
+build/live_1024_json_e2e: test/live_1024_json_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/live_1024_json_e2e.c build/libsmartwire.a $(LDLIBS)
+
 # (#981) Live proof: transactions, batches, prepared statements, typed accessors. Opt-in.
 build/live_981_e2e: test/live_981_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/live_981_e2e.c build/libsmartwire.a $(LDLIBS)

@@ -1251,7 +1251,8 @@ static int sw_char_decode(nz_dbos *d, nz_buf *b, const unsigned char *p, size_t 
 }
 
 /* (#1005) The check of a value that the server always sends as UTF-8
- * (NCHAR, NVARCHAR, JSON, JSONB, JSONPATH, an unknown type, a text-format
+ * (NCHAR, NVARCHAR, JSON, JSONB, JSONPATH, a type this library does not
+ * know, a text-format
  * row). Returns 0, or DBOS_NUTF8 with d->bad_off and d->bad_byte set. A
  * separate code from DBOS_ENC, because the error text must not send the
  * caller to char_varchar_encoding: that option has no effect on these
@@ -1611,7 +1612,22 @@ static int dbos_decode_field(nz_dbos *d, const unsigned char *rec,
         }
         return 0;
     }
-    default: {  /* T_UNKNOWN and anything unhandled: varying text */
+    case T_UNKNOWN: {
+        /* (#1033 review) The field type UNKNOWN (18). Measured 2026-12-11
+         * on NPS 7.2 and NPS 11.2 in a LATIN9 database: an untyped literal
+         * (SELECT 'caf\u00e9' AS X FROM T, also in a subquery or as
+         * ''::UNKNOWN) has the type OID 705 (unknown), but its field type
+         * is 16 (VARCHAR), and its bytes are in the database encoding (E9
+         * for e acute, A4 for the euro sign). A literal with a character
+         * outside LATIN9 comes back as NVARCHAR. No query gave field type
+         * 18. So the only evidence for the unknown type is the database
+         * encoding, and field type 18 decodes like VARCHAR, through
+         * char_varchar_encoding, as in the Python driver. */
+        uint16_t rawu = le16(rec + pos);
+        size_t n = rawu >= 2 ? (size_t)rawu - 2 : 0;
+        return sw_char_decode(d, b, rec + pos + 2, n);
+    }
+    default: {  /* anything unhandled: varying text */
         int n = (int)le16(rec + pos) - 2;
         if (n <= 0) return 0;
         /* (#1005) This text reaches the caller as UTF-8, so it must be
@@ -3794,7 +3810,7 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
                 int derr = dbos_decode_field(&c->dbos, rec, rlen, i, &vb);
                 if (derr == DBOS_ENC || derr == DBOS_NUTF8) {
                     /* (#948) The bytes are not valid in char_varchar_encoding.
-                     * (#1005) Or an NCHAR, NVARCHAR, JSON or unknown-type
+                     * (#1005) Or an NCHAR, NVARCHAR, JSON or other-type
                      * value is not valid UTF-8.
                      * The frame was read whole, so the stream is in step:
                      * record the error, drop this row and every later row,
@@ -3806,7 +3822,10 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
                                 i < rd->res->ncols && rd->res->names && rd->res->names[i]
                                 ? rd->res->names[i] : "?");
                     if (derr == DBOS_ENC)
-                        sw_rd_decode_error(c, rd, i + 1, cn, "a CHAR or VARCHAR value",
+                        sw_rd_decode_error(c, rd, i + 1, cn,
+                                           c->dbos.ftype[i] == T_UNKNOWN
+                                           ? "an untyped text value (type 18)"
+                                           : "a CHAR or VARCHAR value",
                                            c->dbos.bad_byte, c->dbos.bad_off,
                                            "set char_varchar_encoding to the encoding of "
                                            "the database");
