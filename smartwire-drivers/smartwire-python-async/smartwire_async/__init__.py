@@ -1590,13 +1590,14 @@ class Connection:
             # (#188: never a close mid-query), then raise. The caller waits
             # for the drain, so the connection is free when the error comes.
             handed_over = True
+            sent_before = self.cancels_sent
             if not work.done():
                 self._recovery = asyncio.ensure_future(self._cancel_and_drain(work))
                 await asyncio.shield(self._recovery)
             else:
                 self._busy = False
                 self._work = None
-            return self._timed_out(work, limit)
+            return self._timed_out(work, limit, self.cancels_sent > sent_before)
         except asyncio.CancelledError:
             if not handed_over and not work.done():
                 handed_over = True
@@ -1624,7 +1625,7 @@ class Connection:
                 " server sent no cancel key, so the driver cannot enforce it; nothing was sent")
         return limit
 
-    def _timed_out(self, work: asyncio.Future, limit: float) -> List[Result]:
+    def _timed_out(self, work: asyncio.Future, limit: float, sent: bool) -> List[Result]:
         """#978: the outcome of a statement after its query_timeout and
         the drain. A statement that ended by itself during the cancel
         returns its results: it ran to its end. A server error that is not
@@ -1637,11 +1638,17 @@ class Connection:
         exc = work.exception()
         if exc is None:
             return work.result()
-        text = str(exc).lower()
-        if isinstance(exc, SmartWireError) and ("cancelled" in text or "canceled" in text
-                                                or "transaction block is aborted" in text):
-            # NPS answers a cancel with "Query was cancelled." or, in
-            # NZPLSQL, "Current transaction block is aborted" (section 9.10).
+        text = str(exc)
+        # The answer to a cancel (as smartwire-python #572 and .NET #440):
+        # "Query was cancelled" (NPS 7.2); only after a cancel that was really
+        # sent, also "Current transaction block is aborted" (NZPLSQL, section
+        # 9.10) and "Transaction rolled back by client" (NPS 11.2, measured
+        # live for #978). The last text also ends a failed external-table
+        # load, so without a sent cancel it stays the plain error.
+        if isinstance(exc, SmartWireError) and (
+                "Query was cancelled" in text
+                or (sent and ("Current transaction block is aborted" in text
+                              or "Transaction rolled back by client" in text))):
             raise SmartWireError(why + "; the connection is usable", sqlstate="57014",
                                  results=exc.results) from exc
         raise exc

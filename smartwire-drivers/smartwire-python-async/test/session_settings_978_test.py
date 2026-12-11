@@ -96,10 +96,13 @@ class FakeNps:
             while True:
                 sql = (await reader.readuntil(b"\0"))[:-1].decode()
                 self.events.append(("sql", sql))
-                if sql == "HANG":
+                if sql in ("HANG", "HANG112"):
                     await self.cancelled.wait()
                     self.cancelled.clear()
-                    writer.write(frame("E", b"ERROR:  Query was cancelled.\n\0") + z())
+                    # NPS 7.2 and NPS 11.2 answer a cancel with other texts.
+                    text = (b"ERROR:  Transaction rolled back by client\n\0" if sql == "HANG112"
+                            else b"ERROR:  Query was cancelled.\n\0")
+                    writer.write(frame("E", text) + z())
                 elif sql == "COMMIT":
                     await asyncio.sleep(0.5)
                     writer.write(tag("COMMIT") + z())
@@ -321,6 +324,12 @@ async def t_timeout_cancels_and_drains(conn, nps):
     check(not conn._closed and not conn._busy, "the connection stays open and free")
     r = await conn.query("SELECT 42")
     check(r.rows == [[42]], f"the next statement reads its own answer: {r.rows}")
+    # NPS 11.2 answers the cancel with "Transaction rolled back by client".
+    try:
+        await conn.query("HANG112")
+        check(False, "the statement must time out")
+    except SmartWireError as e:
+        check(e.sqlstate == "57014", f"the NPS 11.2 cancel answer is a timeout too: {e}")
     n = conn.cancels_sent
     r = await conn.query("SELECT 43")
     check(r.rows == [[43]] and conn.cancels_sent == n, "a quick statement is not cancelled")
