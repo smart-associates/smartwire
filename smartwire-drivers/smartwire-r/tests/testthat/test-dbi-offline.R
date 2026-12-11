@@ -23,8 +23,16 @@ fD_na <- function(vals) {
 dbi_fake <- function(bigint = "integer64") {
   f <- fake_open()
   f$conn <- .sw_dbi_wrap(f$con, bigint)
+  # (#1018) The catalog reader picks its rows for the server version. The
+  # fake gives none, so the version of the connection is set here.
+  f$con$nps_version <- c(11L, 2L, 1L, 10L)
   f
 }
+# (#1018) The catalog reader checks the columns against the file.
+fT_tables <- function() fT_oids(c("DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID"),
+                                c(rep(1043L, 6L), 23L))
+fT_views <- function() fT_oids(c("DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "OBJID"),
+                               c(rep(1043L, 5L), 23L))
 
 test_that("typed columns follow the type OIDs", {
   f <- dbi_fake(); on.exit(fake_close(f))
@@ -263,8 +271,8 @@ test_that("dbWriteTable creates and fills the table in one transaction", {
   f <- dbi_fake(); on.exit(fake_close(f))
   # dbExistsTable: CURRENT_SCHEMA, then the tables and views queries (empty).
   fake_serve(f, fP(), fT_oids("S", 1043L), fD("ADMIN"), fC("SELECT 1"), fZ(),
-             fP(), fT_oids(c("DATABASE", "SCHEMA", "TABLENAME"), c(1043L, 1043L, 1043L)), fC("SELECT 0"), fZ(),
-             fP(), fT_oids(c("DATABASE", "SCHEMA", "VIEWNAME"), c(1043L, 1043L, 1043L)), fC("SELECT 0"), fZ(),
+             fP(), fT_tables(), fC("SELECT 0"), fZ(),
+             fP(), fT_views(), fC("SELECT 0"), fZ(),
              fP(), fC("BEGIN"), fZ(),
              fP(), fC("CREATE TABLE"), fZ(),
              fP(), fC("INSERT 0 1"), fC("INSERT 0 1"), fZ(),
@@ -282,8 +290,8 @@ test_that("dbWriteTable creates and fills the table in one transaction", {
 test_that("a failed dbWriteTable rolls its transaction back", {
   f <- dbi_fake(); on.exit(fake_close(f))
   f$con$current_schema <- "ADMIN"
-  fake_serve(f, fP(), fT_oids(c("DATABASE", "SCHEMA", "TABLENAME"), c(1043L, 1043L, 1043L)), fC("SELECT 0"), fZ(),
-             fP(), fT_oids(c("DATABASE", "SCHEMA", "VIEWNAME"), c(1043L, 1043L, 1043L)), fC("SELECT 0"), fZ(),
+  fake_serve(f, fP(), fT_tables(), fC("SELECT 0"), fZ(),
+             fP(), fT_views(), fC("SELECT 0"), fZ(),
              fP(), fC("BEGIN"), fZ(),
              fP(), fC("CREATE TABLE"), fZ(),
              fP(), fE("value too large for column"), fZ(),
@@ -297,9 +305,9 @@ test_that("a failed dbWriteTable rolls its transaction back", {
 test_that("dbWriteTable refuses an existing table without overwrite or append", {
   f <- dbi_fake(); on.exit(fake_close(f))
   f$con$current_schema <- "ADMIN"
-  fake_serve(f, fP(), fT_oids(c("DATABASE", "SCHEMA", "TABLENAME"), c(1043L, 1043L, 1043L)),
-             fD(c("TESTDB", "ADMIN", "I988_W")), fC("SELECT 1"), fZ(),
-             fP(), fT_oids(c("DATABASE", "SCHEMA", "VIEWNAME"), c(1043L, 1043L, 1043L)), fC("SELECT 0"), fZ())
+  fake_serve(f, fP(), fT_tables(),
+             fD_na(c("TESTDB", "ADMIN", "I988_W", "TABLE", "ADMIN", NA, "200500")), fC("SELECT 1"), fZ(),
+             fP(), fT_views(), fC("SELECT 0"), fZ())
   expect_error(dbWriteTable(f$conn, "I988_W", data.frame(a = 1)), "exists already")
   expect_error(dbWriteTable(f$conn, "I988_W", data.frame(a = 1), overwrite = TRUE, append = TRUE),
                "cannot both")

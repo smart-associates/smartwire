@@ -83,7 +83,7 @@ setClass("SmartwireConnection", contains = "DBIConnection",
 #'   case, so plain SQL with the same name finds the object.
 #' @param ... Passed to `sw_connect()` (see [smartwire-package]): `security_level`, `local_data_dir`,
 #'   `query_timeout`, `unload_overwrite`, `unload_timestamp`, `drain_seconds`,
-#'   `char_varchar_encoding`, `json_encoding`.
+#'   `char_varchar_encoding`, `json_encoding`, `session`.
 #' @return A `SmartwireConnection`.
 #' @export
 setMethod("dbConnect", "SmartwireDriver",
@@ -799,66 +799,50 @@ setMethod("dbRollback", "SmartwireConnection", function(conn, ...) {
 
 # ---- tables ---------------------------------------------------------------------
 
-# (#943, #988) The catalog queries of every driver are data: the file
-# catalog-queries.json, a byte copy of the master in smartwire-drivers/.
-.sw_catalog <- function() {
-  if (is.null(.SW$catalog)) {
-    path <- system.file("catalog-queries.json", package = "smartwire")
-    if (!nzchar(path)) stop("smartwire: catalog-queries.json is missing from the package", call. = FALSE)
-    doc <- .sw_json(paste(readLines(path, warn = FALSE, encoding = "UTF-8"), collapse = "\n"))
-    .SW$catalog <- doc
-  }
-  .SW$catalog
+# (#943, #988, #1018) The catalog queries of every driver are data: the
+# file catalog-queries.json, a byte copy of the master in
+# smartwire-drivers/. R/catalog.R reads it (versions, placeholders, quoting,
+# empty_means); the DBI methods below use that reader.
+
+# The SQL of one catalog query, with its parameters as literals. The
+# readers always give the server version; version = NULL takes the first
+# active row in rule_order, for the offline test of the SQL text only.
+.sw_catalog_sql <- function(key, args = list(), version = NULL) {
+  doc <- .sw_cat_doc()
+  row <- if (is.null(version)) {
+    rows <- Filter(function(r) identical(r$key, key) && isTRUE(r$is_active), doc$queries)
+    if (!length(rows)) stop(.sw_cat_error(paste0("no active catalog query '", key, "'")))
+    rows[[order(vapply(rows, function(r) as.numeric(r$rule_order), 0))[1]]]
+  } else .sw_cat_query_row(doc, key, version)
+  .sw_cat_build(row, args)
 }
 
-# The SQL of one catalog query, with its parameters as literals. kind
-# "like" and "value" are strings, "int" a whole number; {FROM} is the view.
-.sw_catalog_sql <- function(key, args = list()) {
-  q <- NULL
-  for (x in .sw_catalog()$queries)
-    if (identical(x$key, key) && isTRUE(x$is_active)) { q <- x; break }
-  if (is.null(q)) stop("smartwire: no active catalog query '", key, "'", call. = FALSE)
-  sql <- q$sql
-  parts <- strsplit(sql, "{FROM}", fixed = TRUE)[[1]]
-  sql <- paste(parts, collapse = q$view)
-  # The longest name first, so ":schema" never cuts ":schema_pattern".
-  ps <- q$params[order(-vapply(q$params, function(p) nchar(p$name), 0L))]
-  for (p in ps) {
-    if (identical(p$name, "database")) next
-    v <- if (!is.null(args[[p$name]])) args[[p$name]] else p$default
-    if (is.null(v)) stop("smartwire: catalog query '", key, "' needs ", p$name, call. = FALSE)
-    lit <- if (identical(p$kind, "int")) {
-      if (!is.numeric(v) || length(v) != 1L || v != round(v)) stop("smartwire: bad int ", p$name)
-      format(v, scientific = FALSE)
-    } else .sw_quote(as.character(v))
-    tok <- paste0(":", p$name)
-    # Split and join: a value can never be read as a pattern.
-    pieces <- strsplit(paste0(sql, " "), tok, fixed = TRUE)[[1]]
-    pieces[length(pieces)] <- sub(" $", "", pieces[length(pieces)])
-    sql <- paste(pieces, collapse = lit)
-  }
-  sql
-}
-
-# A LIKE pattern that matches the text exactly (NPS escapes with '\').
-.sw_like_exact <- function(s) gsub("([%_\\\\])", "\\\\\\1", s)
+# A LIKE pattern that matches the text exactly (the like_escape of the file).
+.sw_like_exact <- function(s) sw_like_escape(s)
 
 .sw_current_schema <- function(conn) {
   p <- conn@ptr
-  if (is.null(p$current_schema))
-    p$current_schema <- .sw_dbi_buffered(conn, "SELECT CURRENT_SCHEMA AS s")$data[[1]][1]
+  if (is.null(p$current_schema)) {
+    d <- .sw_dbi_buffered(conn, "SELECT CURRENT_SCHEMA AS s")$data
+    # (#1018) No row or a NULL must not become the schema NA: the catalog
+    # read would then look in no schema and say "no tables".
+    if (nrow(d) != 1L || !ncol(d) || is.na(d[[1]][1]))
+      stop(.sw_error("the server did not give the current schema"))
+    p$current_schema <- d[[1]][1]
+  }
   p$current_schema
 }
 
 # Table and view names of the current schema (or of one schema).
+# (#1018) The full reader of R/catalog.R: the row for the server version,
+# the columns checked against the file, and a failed read is an error,
+# never "no tables".
 .sw_list_relations <- function(conn, name = NULL, schema = NULL) {
   sch <- if (is.null(schema)) .sw_current_schema(conn) else .sw_fold_in(schema, conn@ptr)
   pat <- if (is.null(name)) "%" else .sw_like_exact(.sw_fold_in(name, conn@ptr))
-  t <- .sw_dbi_buffered(conn, .sw_catalog_sql("tables", list(
-    schema_pattern = .sw_like_exact(sch), table_pattern = pat)))$data
-  v <- .sw_dbi_buffered(conn, .sw_catalog_sql("views", list(
-    schema_pattern = .sw_like_exact(sch), view_pattern = pat)))$data
-  c(if (nrow(t)) t[[3]], if (nrow(v)) v[[3]])
+  t <- sw_catalog_query(conn@ptr, "tables", schema_pattern = .sw_like_exact(sch), table_pattern = pat)
+  v <- sw_catalog_query(conn@ptr, "views", schema_pattern = .sw_like_exact(sch), view_pattern = pat)
+  c(t$tablename, v$viewname)
 }
 
 #' @rdname dbConnect-SmartwireDriver-method
