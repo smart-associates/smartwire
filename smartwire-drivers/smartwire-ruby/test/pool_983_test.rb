@@ -112,6 +112,42 @@ pool2.checkin(c)
 fail_rollback = false
 check(c.closed? && pool2.stats[:open].zero?, "failed reset: closed and dropped #{pool2.stats}")
 
+# ---- a double checkin: exactly one wins ----------------------------------------
+# Thread A checks in; its reset is slow (0.4 s). Thread B checks in the same
+# connection during that reset. B must raise, and the idle list must hold
+# the connection once: never one connection for two callers.
+pool4 = SmartWire::Pool.new(size: 2, **opts)
+dc = pool4.checkout
+dc.define_singleton_method(:rollback) { sleep 0.4; super() }
+results = Queue.new
+ta = Thread.new do
+  pool4.checkin(dc)
+  results << :ok
+rescue StandardError => e
+  results << e
+end
+sleep 0.1
+tb = Thread.new do
+  pool4.checkin(dc)
+  results << :ok
+rescue StandardError => e
+  results << e
+end
+[ta, tb].each(&:join)
+outcomes = [results.pop, results.pop]
+check(outcomes.count(:ok) == 1, "exactly one checkin succeeds: #{outcomes.inspect}")
+err = outcomes.find { |o| o.is_a?(Exception) }
+check(err.is_a?(SmartWire::Error) && err.message.include?('not checked out'), "the other raises: #{err.inspect}")
+idle = pool4.instance_variable_get(:@idle)
+check(idle.count { |x| x.equal?(dc) } == 1, "the idle list holds it once: #{idle.size}")
+check(pool4.stats == { size: 2, open: 1, idle: 1, in_use: 0 }, "capacity count: #{pool4.stats}")
+x1 = pool4.checkout
+x2 = pool4.checkout
+check(!x1.equal?(x2), 'two checkouts get two different connections')
+pool4.checkin(x1)
+pool4.checkin(x2)
+pool4.close
+
 # ---- an error in the block: still checked in -------------------------------------
 begin
   pool2.with { |conn| conn.begin_transaction; raise ArgumentError, 'boom' }

@@ -32,6 +32,7 @@ module SmartWire
       @cond = ConditionVariable.new
       @idle = []                         # connections ready for a checkout
       @out = {}.compare_by_identity      # checked-out connections
+      @returning = {}.compare_by_identity # checked in, the reset runs now
       @opening = 0                       # connects that run now
       @closed = false
     end
@@ -60,7 +61,7 @@ module SmartWire
             @out[c] = true
             return c
           end
-          if @out.size + @idle.size + @opening < @size
+          if @out.size + @returning.size + @idle.size + @opening < @size
             @opening += 1
             break
           end
@@ -79,18 +80,32 @@ module SmartWire
     # reset fails, is closed and dropped. After #close the connection is
     # closed.
     def checkin(client)
+      # Claim the connection in ONE step under the lock: a second checkin of
+      # the same connection (also at the same time, from another thread)
+      # finds it gone and raises. A check here and a delete after the reset
+      # let both checkins reset it and put it in the idle list twice, so one
+      # connection went to two callers. While the reset runs, the connection
+      # counts in @returning, so the capacity count stays right.
       @mutex.synchronize do
-        raise Error, 'this connection is not checked out from this pool' unless @out.key?(client)
+        raise Error, 'this connection is not checked out from this pool' unless @out.delete(client)
+
+        @returning[client] = true
       end
-      ok = reset(client)
-      keep = false
-      @mutex.synchronize do
-        @out.delete(client)
-        keep = ok && !@closed
-        @idle.push(client) if keep
-        @cond.signal
+      ok = false
+      begin
+        ok = reset(client)
+      ensure
+        keep = false
+        @mutex.synchronize do
+          @returning.delete(client)
+          keep = ok && !@closed
+          @idle.push(client) if keep
+          @cond.signal
+        end
+        # Client#close cancels and drains a statement that still runs, and
+        # reads an open RowStream to its end: never a close mid-answer (#188).
+        discard(client) unless keep
       end
-      discard(client) unless keep
       nil
     end
 
@@ -111,7 +126,7 @@ module SmartWire
     # {size:, open:, idle:, in_use:}
     def stats
       @mutex.synchronize do
-        { size: @size, open: @idle.size + @out.size, idle: @idle.size, in_use: @out.size }
+        { size: @size, open: @idle.size + @out.size + @returning.size, idle: @idle.size, in_use: @out.size + @returning.size }
       end
     end
 
