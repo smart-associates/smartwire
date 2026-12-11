@@ -3064,7 +3064,13 @@ impl DbosDesc {
                     Ok(s) => s,
                     Err(why) => return Ok(Err((i, char_reason(enc, &why)))),
                 },
-                NZ_VARCHAR | NZ_VARFIXEDCHAR => {
+                // (#980) NZ_UNKNOWN (18) is an untyped value. Measured on
+                // 2026-12-11: NPS sends an untyped literal as VARCHAR in the
+                // database encoding, and no query gave type 18. If the
+                // server sends 18, its bytes are in the same encoding as
+                // VARCHAR, so it decodes the same way. Strict UTF-8 refused
+                // a LATIN9 value such as the euro sign.
+                NZ_VARCHAR | NZ_VARFIXEDCHAR | NZ_UNKNOWN => {
                     let n = vlen(le_u16(rec, pos)?)?; // length includes itself
                     let mut s = match enc.decode(sl(rec, pos + 2, n)?) {
                         Ok(s) => s,
@@ -3163,7 +3169,7 @@ impl DbosDesc {
                     }
                     format_decimal(acc, scale)
                 }
-                NZ_UNKNOWN | _ => { // untyped literal / unhandled: varying-text decode
+                _ => { // a type this decoder does not know: varying-text decode
                     let n = (le_u16(rec, pos)? as usize).saturating_sub(2);
                     // (#964) Strict UTF-8, as for NVARCHAR: never U+FFFD.
                     match latin9::utf8(sl(rec, pos + 2, n)?) {
@@ -7496,6 +7502,31 @@ END_PROC;";
         assert_eq!(first_value(c.query("SELECT V FROM T")), "€uro Š ž œ Ÿ");
     }
 
+    /// (#980) The untyped type 18 decodes like VARCHAR through
+    /// char_varchar_encoding: LATIN9 bytes read as LATIN9 text, and only
+    /// the "utf8" option refuses bytes that are not UTF-8, with the
+    /// option named in the error. A type the decoder does not know (99)
+    /// keeps strict UTF-8.
+    #[test]
+    fn unknown_type_18_decodes_like_varchar_980() {
+        for (enc, want) in [("latin9", "€uro Š ž œ Ÿ"), ("latin1", "¤uro ¦ ¸ ½ ¾")] {
+            let (_s, mut c) = conn_with(enc, &dbos_text_answer(NZ_UNKNOWN, 20, &[EURO_L9]));
+            assert_eq!(first_value(c.query("SELECT V")), want, "{enc}");
+        }
+        let (_s, mut c) = conn_with("utf8", &dbos_text_answer(NZ_UNKNOWN, 20, &["café".as_bytes()]));
+        assert_eq!(first_value(c.query("SELECT V")), "café");
+        let mut input = dbos_text_answer(NZ_UNKNOWN, 3, &[b"\xc3(x"]);
+        input.extend(select_answer("42"));
+        let (_s, mut c) = conn_with("utf8", &input);
+        let e = c.query("SELECT V").expect_err("not UTF-8 under utf8");
+        assert_eq!(e.sqlstate(), Some("22021"), "{}", e.message());
+        assert!(e.message().contains("char_varchar_encoding"), "{}", e.message());
+        assert!(!c.closed && !c.transaction_failed());
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        let (_s, mut c) = scripted(&dbos_text_answer(99, 20, &[EURO_L9]));
+        assert_eq!(c.query("SELECT V").unwrap_err().sqlstate(), Some("22021"));
+    }
+
     /// (#947) An unknown value is refused before any network I/O. A silent
     /// fall-back to LATIN9 would give wrong text in every row.
     #[test]
@@ -7613,7 +7644,7 @@ END_PROC;";
     #[test]
     fn valid_utf8_national_values_read_unchanged_964() {
         for text in ["€uro Š ž œ Ÿ", "café ż €"] {
-            for ftype in [NZ_NVARCHAR, NZ_JSON, NZ_UNKNOWN] {
+            for ftype in [NZ_NVARCHAR, NZ_JSON, 99] {
                 let b = text.as_bytes();
                 let (_s, mut c) = scripted(&dbos_text_answer(ftype, 40, &[b]));
                 assert_eq!(first_value(c.query("SELECT V FROM T")), text, "type {ftype}");
@@ -7629,7 +7660,7 @@ END_PROC;";
     #[test]
     fn invalid_utf8_in_nvarchar_json_fails_the_query_964() {
         for enc in ["latin9", "latin1", "utf8"] {
-            for ftype in [NZ_NVARCHAR, NZ_NCHAR, NZ_JSON, NZ_JSONB, NZ_JSONPATH, NZ_UNKNOWN] {
+            for ftype in [NZ_NVARCHAR, NZ_NCHAR, NZ_JSON, NZ_JSONB, NZ_JSONPATH, 99] {
                 let mut input = dbos_text_answer(ftype, 3, &[b"ok ", b"\xc3(x", b"ok "]);
                 input.extend(select_answer("42"));
                 let (_s, mut c) = conn_with(enc, &input);
