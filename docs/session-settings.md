@@ -15,6 +15,9 @@ A user sets NPS session settings (time zone, client name, priority, optimizer sw
 | JDBC | `smartwire-drivers/smartwire-jdbc/src/main/resources/biz/smartassociates/smartwire/jdbc/session-settings.json` |
 | .NET | `smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/session-settings.json` (EmbeddedResource) |
 | Python | `smartwire-drivers/smartwire-python/driver-src/smartwire/session-settings.json` (package data) |
+| Python async | `smartwire-drivers/smartwire-python-async/smartwire_async/session-settings.json` (package data) |
+| Node.js | `smartwire-drivers/smartwire-node/session-settings.json` |
+| Rust | `smartwire-drivers/smartwire-rust/src/session-settings.json` |
 
 A test in each driver fails when its copy differs from the source file.
 
@@ -169,7 +172,7 @@ The driver loads and checks the shipped catalog and the time zone list once per 
 ### 9.9 Rules added after the second review
 1. **Trust on every connect.** The driver runs the trust checks of the site catalog, the machine file and the user file on every connect. A cache may save only the parsing, never the trust check.
 2. **Long numbers.** An `int` or `number` input longer than 64 characters is the normal value error before any parse. A parse error is always the normal value error, never a runtime exception.
-3. **A cancel that fails.** If the timer cannot send the cancel, the driver logs a WARNING with the cause, and the statement runs on. The driver clears its "timeout fired" flag, so a later error of that statement is never reported as a timeout. A cancel connect error from `cancel()` is the driver's normal error class, and the driver closes the socket.
+3. **A cancel that fails.** If the timer cannot send the cancel, the driver logs a WARNING with the cause, and the statement runs on. The driver clears its "timeout fired" flag, so a later error of that statement is never reported as a timeout. A cancel connect error from `cancel()` is the driver's normal error class, and the driver closes the socket. Exception: a cancel that 9.10.1 holds is sent later by the driver, not by the `cancel()` call. `cancel()` then returns, and a later send failure is the WARNING of this rule.
 4. **cancel() with nothing to cancel.** When nothing of the object runs, `cancel()` returns and does nothing, whether or not the server sent a `K`. The no-key error of 9.6.1 applies only while a statement runs.
 5. **Number literal.** An integral value with a magnitude below 1e15 is its integer digits. Every other value is written in scientific form from its shortest round-trip digits: the first digit, then `.` and the other digits if there are any, then `e`, then the exponent with a `-` sign if negative, no `+` and no leading zeros. Examples: `1e15`, `1.5e20`, `1e-7`, `2.5e-10`.
 6. **Site row names.** A site row replaces a shipped row when their names are equal after normalisation (section 3).
@@ -177,7 +180,7 @@ The driver loads and checks the shipped catalog and the time zone list once per 
 
 ### 9.10 Cancel and drain (#188, owner decision 2026-12-07)
 NPS 7.2 aborts the backend and restarts the whole system for about 5 minutes when a client closes its socket while a query runs. On a cancel or a timeout, a driver therefore does these steps in this order:
-1. Send the CancelRequest (int32 16, int32 80877102, pid, key) in plaintext on a new socket. Read that socket to EOF: the server closes it after it has applied the cancel. One deadline of 5 s covers the connect, the write and the read.
+1. Send the CancelRequest (int32 16, int32 80877102, pid, key), at the moment that 9.10.1 gives, in plaintext on a new socket. Read that socket to EOF: the server closes it after it has applied the cancel. One deadline of 5 s covers the connect, the write and the read.
 2. Read the running query to its 'Z'. One deadline of about 10 s from the start of the cancel covers the cancel and this drain. A server that keeps sending data does not extend it.
 3. If the 'Z' has not arrived at half the drain deadline, send the CancelRequest once more: a cancel can be lost. Only a request that was really sent (EOF read) starts the deadline; after a failed send the statement runs on.
 4. Close the session only when the deadline has passed and the query still waits for its 'Z'. A deadline that fires after the 'Z' does nothing. Clear the transaction flags (rule F).
@@ -187,3 +190,24 @@ The cancel socket dials the connected peer address of the session, never a new D
 The server answers the cancelled query with `Query was cancelled.` or, inside an NZPLSQL statement, `Current transaction block is aborted. Must issue ROLLBACK to continue.`. Both are a cancel.
 
 The end of every call waits (at most 5 s) until every cancel send of the session has finished its EOF read, so a late cancel cannot reach the next statement. This closes the window of 9.6.5 for one session. A cancel that hits BEGIN, COMMIT or ROLLBACK leaves the transaction state unknown, so the driver sends ROLLBACK after the drain and reports that no transaction is open. After a COMMIT, the error says that the outcome of the COMMIT is not known. A decode or protocol error still closes at once, because the stream position is unknown.
+
+### 9.10.1 No cancel after the complete answer (#1025)
+A CancelRequest that reaches NPS after the 'Z' of the statement, while the session is idle in a transaction, aborts that transaction. Measured on NPS 11.2 (#1025): the server then sends an extra 'E' (`Query was cancelled.`) and 'Z' after the answer's 'Z'. Outside a transaction the server sends nothing. So a timeout or `cancel()` must not send a cancel for an answer that is already complete in the client's buffers.
+
+When a timeout fires or `cancel()` is called, the driver does this:
+1. It sends the cancel at once when one of these is true: the reader waits on the server (blocked in a socket read with no buffered byte); an external-table load sends its file; a cancel for this statement already went out; the transport cannot take a read deadline.
+2. Otherwise it holds the cancel while the reader takes bytes that are already received. It sends the held cancel at the first of these events:
+   - a probe read finds no byte within 5 ms;
+   - the reader has read 8 MiB after the timeout moment with no 'Z';
+   - the reader has spent 1 s reading after the timeout moment with no 'Z';
+   - 30 s of wall-clock time have passed since the timeout moment. A timer fires this bound, so it also applies when the caller has stopped reading.
+3. When the reader reads the 'Z', the held cancel is void, and the driver sends nothing.
+4. A probe never loses or reorders a byte, and it restores the read deadline that was in force.
+5. Only one cancel send runs for one statement.
+
+A held cancel can still cross a complete answer, for example at the 30 s bound. Then:
+1. If the session is in a transaction, the driver waits at most 0.5 s for the late 'E' and its 'Z' and reads them. It marks the transaction failed and raises the timeout error, or SQLSTATE 57014 for `cancel()`. The connection stays open.
+2. A late 'E' that the next statement or `commit()` finds first is read and handled in the same way, before that statement. The driver never reads it as the answer of the next statement and never closes the connection for it.
+3. A COMMIT that the server answers after a late cancel aborted the transaction is reported as rolled back (40000), never as committed.
+
+A drain that must end before its 'Z' sends any held cancel before it closes the socket (9.10 step 4).
