@@ -1301,7 +1301,7 @@ module SmartWire
       return unless @streaming && @open_stream.equal?(stream)
 
       reader = @stream_fiber
-      @drain_exc = nil
+      @drain_exc = @handler_exc = nil
       begin
         ok = begin
           !(@busy && @s) || drain_until(nil, idle: drain_seconds)
@@ -1488,7 +1488,7 @@ module SmartWire
       return unless at && @s && !@busy && @in_tx
 
       @last_cancel_at = at
-      @drain_exc = nil
+      @drain_exc = @handler_exc = nil
       close_quietly unless read_late_cancel_error
       raise_drain_exc
     rescue *DRIVER_ERRORS => e
@@ -1567,15 +1567,37 @@ module SmartWire
       total -= @notices.shift.length while total > MAX_NOTICE_CHARS && @notices.size > 1
       return unless (h = @notice_handler)
 
+      return call_handler_in_drain(h, text) if in_drain
+
       begin
         h.call(text)
       rescue StandardError => e
         warn "smartwire: WARNING - the on_notice handler raised #{e.class}: #{e.message}; the statement goes on"
-      rescue Exception => e # rubocop:disable Lint/RescueException
-        raise unless in_drain
-
-        @drain_exc ||= e
       end
+    end
+
+    # (#1026 S-F) The handler inside a drain runs in its own fiber. There a
+    # throw finds no catch and becomes UncaughtThrowError, which the driver
+    # can hold. Before, a throw (it is no exception) left the drain in the
+    # middle of the answer, and the driver closed the socket under the
+    # running statement with a wrong WARNING. The drain reads on to 'Z';
+    # raise_drain_exc then throws again or raises. A blocking fiber: under
+    # a Fiber scheduler a wait in the handler must not switch back into
+    # the drain.
+    def call_handler_in_drain(handler, text)
+      kept = Fiber.new(blocking: true) do
+        handler.call(text)
+        nil
+      rescue UncaughtThrowError => e
+        e # a throw: kept (UncaughtThrowError is a StandardError)
+      rescue StandardError => e
+        warn "smartwire: WARNING - the on_notice handler raised #{e.class}: #{e.message}; the statement goes on"
+        nil
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        e # UncaughtThrowError for a throw, or Interrupt, Timeout and others
+      end.resume
+      @handler_exc ||= kept if kept
+      nil
     end
 
     public
@@ -1763,7 +1785,7 @@ module SmartWire
 
       @busy = true # until this statement's 'Z' is read (#188)
       @interrupted = false
-      @drain_exc = nil # (#1026) an exception that a drain keeps until its end
+      @drain_exc = @handler_exc = nil # (#1026) an exception that a drain keeps until its end
       @drain_events = nil # (#1026 M-A) what the drain after a cancel read
       @completed_after_timeout = false # (#1026 M-A) set by timeout_outcome!
       @cancels_sent = 0 # (#1026) the cancels that went out for this statement
@@ -2254,7 +2276,7 @@ module SmartWire
     ensure
       unless ok
         @stream_stopped = true
-        Thread.handle_interrupt(Object => :never) { stop_stream(sql) }
+        Thread.handle_interrupt(Object => :never) { stop_stream(sql, original: true) }
       end
     end
 
@@ -2267,12 +2289,14 @@ module SmartWire
     # server that sends goes on, and a server that sends nothing for
     # drain_seconds ends with a close. The deadline wakes the socket wait.
     # Only Client#cancel and the each_row timeout send a cancel.
-    def stop_stream(_sql)
+    # original: (#1026) true when an exception or a throw of the caller is
+    # in flight (deliver): it goes on, and a drain exception is dropped.
+    def stop_stream(_sql, original: false)
       @stream_stopped = true
       @wait_budget = nil
       return unless @busy && @s
 
-      @drain_exc = nil
+      @drain_exc = @handler_exc = nil
       ok = begin
         drain_until(nil, idle: drain_seconds)
       rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
@@ -2280,7 +2304,7 @@ module SmartWire
         false
       end
       close_quietly if !ok && @drain_exc # (#1026) the kept exception goes first
-      raise_drain_exc
+      raise_drain_exc(original: original)
       stream_lost! unless ok
     end
 
@@ -2593,19 +2617,40 @@ module SmartWire
     # sent: true when the caller sent the first cancel already.
     # timeout: true for the query timeout of the driver (S1 below), false
     # for an interrupt of the caller (Timeout.timeout, Interrupt, Thread#raise).
+    # Every caller has an exception or a throw in flight (the interrupt,
+    # the timeout, the exception of the on_notice handler): that ORIGINAL
+    # goes on, never an exception of the on_notice handler that the drain
+    # kept (#1026 S-F).
     def cancel_and_drain(sql, sent: false, timeout: false)
       cancel_and_drain_body(sql, sent, timeout)
-      raise_drain_exc
+      raise_drain_exc(original: true)
     end
 
-    # (#1026) An exception that reached a wait of the drain (Fiber#raise:
-    # handle_interrupt does not hold it back, so Async::Task#stop arrives
-    # here). The drain went on to 'Z' (or its deadline); now it goes on.
-    def raise_drain_exc
-      return unless (e = @drain_exc)
+    # (#1026) Raise what the drain kept, after the drain read on to 'Z' (or
+    # its deadline). Two kinds:
+    # - @drain_exc: an exception from outside that reached a wait of the
+    #   drain (Fiber#raise: handle_interrupt does not hold it back, so
+    #   Async::Task#stop arrives here). It always goes on: a stop request
+    #   must not be lost.
+    # - @handler_exc: (#1026 S-F) an exception or a throw of the on_notice
+    #   handler during the drain. original: true when the exception or throw
+    #   that started the drain is in flight: that original goes on, and the
+    #   kept one is logged and dropped. Otherwise it goes on now: a throw is
+    #   thrown again with its tag and value.
+    def raise_drain_exc(original: false)
+      e = @drain_exc
+      h = @handler_exc
+      @drain_exc = @handler_exc = nil
+      if h && (e || original)
+        warn "smartwire: WARNING - the on_notice handler gave #{h.class} during the drain (#{h.message}); " \
+             'it was dropped: the exception that started the drain goes on'
+        h = nil
+      end
+      raise e if e
+      return unless h
 
-      @drain_exc = nil
-      raise e
+      throw h.tag, h.value if h.is_a?(UncaughtThrowError)
+      raise h
     end
 
     # (#1026) send_cancel_request inside a drain: an exception other than a

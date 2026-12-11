@@ -360,4 +360,63 @@ ensure
   SmartWire::Client.drain_seconds = 2
 end
 
+# ---- S-F --------------------------------------------------------------------
+class ReviewFirst < Exception; end # rubocop:disable Lint/InheritException
+class ReviewSecond < Exception; end # rubocop:disable Lint/InheritException
+section('S-F on_notice throw and raise during the drain') do
+  SmartWire::Client.drain_seconds = 3
+  fake = FakeNps.new do |sql, c, f|
+    case sql
+    when 'X'
+      c.write(msg('N', "NOTICE:  one\n\0"))
+      f.wait_cancel(3)
+      sleep 0.2
+      c.write(msg('N', "NOTICE:  two\n\0"))
+      sleep 0.2
+      c.write(server_error('ERROR:  Query was cancelled.'))
+    when 'ROWS'
+      c.write(row_desc + data_row(1) + data_row(2) + msg('N', "NOTICE:  late\n\0") + data_row(3) + done + ready)
+    else c.write(row_desc + data_row(1) + done + ready)
+    end
+  end
+  n = 0
+  c = connect(fake, on_notice: ->(_t) { n += 1; raise(n == 1 ? ReviewFirst : ReviewSecond, "from notice #{n}") })
+  r = begin
+    c.query('X')
+    :ok
+  rescue Exception => e # rubocop:disable Lint/RescueException
+    e
+  end
+  check(r.is_a?(ReviewFirst), "S-F the original exception goes on, not the drain one (#{r.class}: #{r.message rescue r})")
+  check(!c.closed? && (c.query('SELECT 1').rows rescue nil) == [['1']], 'S-F the connection stays usable after the drain')
+  c.close
+
+  n = 0
+  sleep 0.3 # the fake sees the close of the connection above
+  fake.main_eof = false
+  c = connect(fake, on_notice: ->(_t) { n += 1; throw :stop, n })
+  r = catch(:stop) { c.query('X'); :not_thrown }
+  check(r == 1, "S-F the first throw goes on with its value (#{r.inspect})")
+  check(n == 2, "S-F the drain read on to the second notice (#{n} notices)")
+  check(!c.closed?, 'S-F a throw during the drain does not close the socket mid-answer')
+  check(!fake.main_eof, 'S-F the server saw no close mid-query')
+  check((c.query('SELECT 1').rows rescue $!) == [['1']], 'S-F the connection is in step after the throw')
+  c.close
+
+  # A throw from the handler in the drain of an early stream end, with no
+  # exception in flight: the drain reads to 'Z', then the throw goes on.
+  c = connect(fake)
+  rs = c.each_row('ROWS')
+  rs.next
+  c.on_notice { |_t| throw :late, :caught }
+  r = catch(:late) { rs.close; :no_throw }
+  check(r == :caught, "S-F the throw of the drain goes on after the drain (#{r.inspect})")
+  c.on_notice(nil)
+  check(!c.closed? && (c.query('SELECT 1').rows rescue $!) == [['1']], 'S-F the connection is in step after the stream drain')
+  c.close
+  fake.close
+ensure
+  SmartWire::Client.drain_seconds = 2
+end
+
 finish!
