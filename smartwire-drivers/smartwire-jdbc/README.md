@@ -234,20 +234,29 @@ A pooled connection (`getPooledConnection()`) lends out one logical
 `Connection` at a time. When the application closes the logical handle,
 the driver makes the physical connection clean for the next borrower:
 
-1. It closes each statement of the handle. An open result set reads the
+1. When a statement of the handle still runs on another thread, it sends
+   the cancel request and waits for the end of the run, at most the cancel
+   and drain deadlines, as `Connection.close()` does (#188). When the
+   server sent no cancel key, the driver cannot cancel: after the
+   deadlines the close fails and the pool must drop the connection. The
+   socket stays open under the query.
+2. It closes each statement of the handle. An open result set reads the
    rest of its rows and drops them, so the socket never closes in the
    middle of an answer (#188).
-2. It rolls back an open transaction. Another thread that still runs a
-   statement of the handle finishes first: the close waits for it.
-3. It restores the session values that the handle changed through the
+3. It rolls back an open transaction.
+4. It restores the session values that the handle changed through the
    `Connection` API: `setReadOnly`, `setCatalog`, `setSchema` and the
    client info `ApplicationName` get the values of the first handle.
-4. It sets auto-commit on (it never sends COMMIT) and clears the warnings.
-5. It sends `connectionClosed` to the listeners.
+5. It sets auto-commit on (it never sends COMMIT) and clears the warnings.
+6. It sends `connectionClosed` to the listeners.
 
-The first `setCatalog` or `setSchema` through a pooled handle asks the
-server for the current value first (one extra query), so that the close
-can restore it.
+The first `setCatalog` or `setSchema` through a pooled handle reads the
+current catalog and schema in one query before the change, so that the
+close can restore both. After a `setCatalog`, the close restores the
+catalog and then the schema. The listeners are called with no lock of the
+driver held. A dead connection sends `connectionErrorOccurred` once.
+`PooledConnection.close()` does not wait for a handle close: it starts the
+physical close at once.
 
 When a step fails, or a call through the handle fails with an SQLSTATE of
 class 08, the listeners get `connectionErrorOccurred`, and the pool must
@@ -256,10 +265,11 @@ error, and `getConnection()` of the pooled connection refuses every new
 handle with SQLSTATE 08003: the session can still hold the work of the
 previous borrower. `Statement.getConnection()`,
 `DatabaseMetaData.getConnection()` and
-`ResultSet.getStatement().getConnection()` give the logical handle, and
-`unwrap(Statement.class)` or `unwrap(DatabaseMetaData.class)` gives the
-object of the handle. Only `unwrap(SmartWireConnection.class)` reaches the
-physical connection: do not close it. After the handle closes, its
+`ResultSet.getStatement().getConnection()` give the logical handle.
+`ResultSet.getStatement()`, `unwrap(Statement.class)` and
+`unwrap(DatabaseMetaData.class)` give the object of the handle. The
+physical connection never reaches the application: the driver has no
+public way to get it. After the handle closes, its
 `DatabaseMetaData` refuses every call with SQLSTATE 08003, as the handle
 does. The close does not reset what SQL text changed: a `SET` command
 (for example `SET CATALOG`, `SET SCHEMA`, `SET TIME ZONE` or a

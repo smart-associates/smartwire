@@ -528,6 +528,8 @@ class SmartWireStatement implements Statement {
     @Override public boolean isClosed() { return closed; }
     /** #1031: the logical handle of a pooled connection that made this statement, or null. */
     volatile Connection handle;
+    /** #1031: the statement object of that handle (ResultSet.getStatement gives it), or null. */
+    volatile Statement facade;
     /** The pooled handle when there is one (#1031), so that rs.getStatement().getConnection().close() closes only the handle. */
     @Override public Connection getConnection() { Connection h = handle; return h != null ? h : connection; }
     SmartWireConnection connectionForMeta() { return connection; }

@@ -166,6 +166,11 @@ public class Parity989E2E {
             // NPS refuses SET CATALOG in a read-only session: the catalog first.
             h1.setCatalog("SYSTEM");
             check(label, "pool session: setCatalog(SYSTEM) works on handle 1", "SYSTEM".equalsIgnoreCase(text(h1, "SELECT CURRENT_CATALOG")));
+            // (before setReadOnly: NPS refuses SET SCHEMA in a read-only session)
+            // #1031 MUST-1: a schema in the other database. The close must restore
+            // the schema of the FIRST database, not the one of SYSTEM.
+            h1.setSchema("ADMIN");
+            check(label, "pool session: setSchema(ADMIN) in SYSTEM works", "ADMIN".equalsIgnoreCase(text(h1, "SELECT CURRENT_SCHEMA")));
             h1.setReadOnly(true);
             try (Statement s = h1.createStatement()) {
                 s.executeUpdate("CREATE TABLE I989_RO (A INTEGER)");
