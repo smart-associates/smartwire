@@ -111,6 +111,8 @@ sub _warn_unverified_tls_once {
        . "pinning the appliance certificate from <data-dir>/security/server-cert.pem.\n";
 }
 
+use constant CLIENT_VERSION => 'Release 12.0.5.0';    # #1024: the release that the driver announces
+
 use constant TLS_VERSIONS => 'SSLv23:!SSLv2:!SSLv3:!TLSv1:!TLSv1_1';    # TLS 1.2 and later
 use constant TLS_CIPHERS  => 'DEFAULT:AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA256:'
                            . 'AES128-SHA256:AES256-SHA:AES128-SHA@SECLEVEL=1';
@@ -572,6 +574,11 @@ sub connect {
 
     # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
     # keep the stored encoding — see decode paths) + ISO dates.
+    # #1024 (owner decision): announce the client release first. NPS 11.2
+    # returns JSON, JSONB and JSONPATH natively only to a client of release
+    # 11.2 or later; with no CLIENT_VERSION, SELECT * on such a column
+    # fails. NPS 7.2 accepts the statement.
+    $self->query("SET CLIENT_VERSION = '" . CLIENT_VERSION . "'");
     $self->query("set nz_encoding to 'utf8'");
     {
         # #488: the only DateStyle statement the driver itself may send.

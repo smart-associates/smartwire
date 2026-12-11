@@ -279,6 +279,11 @@ the name between that `lstat` and the `unlink` can make the driver remove
 the new file. Only a process with write access to the directory can do
 this. Use a `local_data_dir` that only the driver user can write.
 
+## Changes in this version
+
+- **Behaviour change (#984): DBI `execute` of a text with several statements.** Before, the handle held only the LAST result set that had columns. Now the handle holds the FIRST set that has columns. Call `$sth->more_results` to move to the next set. Code that read the last set of such a text must call `more_results` until it returns false, or must send one statement for each `execute`. A text with one statement is not affected. `NAME`, `TYPE`, `PRECISION`, `SCALE` and `NUM_OF_FIELDS` follow the current set.
+- **Session start (#1024).** The first statement after login is `SET CLIENT_VERSION = 'Release 12.0.5.0'`. NPS 11.2 then returns JSON, JSONB and JSONPATH columns as text. Before, `SELECT *` on such a table failed on NPS 11.2.
+
 ## API reference
 
 There are two layers. `DBD::SmartWire` is the DBI driver (`lib/DBD/SmartWire.pm`). `Smart::Wire::Client` is the native client (`lib/Smart/Wire/Client.pm`) that the DBI driver uses. The behaviour of each area is in the [DBI](#dbi-recommended) and [Direct client](#direct-client) sections of this README. For Kerberos, see [Kerberos](#kerberos).

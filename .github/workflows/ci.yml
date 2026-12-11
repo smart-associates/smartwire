@@ -619,6 +619,7 @@ jobs:
       - run: sudo apt-get install -y libgssapi-perl
       - run: perl smartwire-perl/test/kerberos_gssapi_984_test.pl
       - run: perl smartwire-perl/test/dbi_parity_984_test.pl
+      - run: perl smartwire-perl/test/session_1024_984_test.pl
       # (#533) DOUBLE read and bound with all digits
       - run: perl smartwire-perl/test/double_533_test.pl
       - run: perl smartwire-perl/test/float_bind_677_test.pl

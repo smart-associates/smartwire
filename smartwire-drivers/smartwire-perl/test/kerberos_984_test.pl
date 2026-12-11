@@ -77,7 +77,7 @@ sub login {
         if ($go_on) {
             syswrite($c, 'R' . pack('N', 0)) unless $a{code} == 7;
             syswrite($c, msg('K', pack('l> l>', 77, 88)) . msg('Z'));
-            for (1 .. 3) {    # the two session SET statements, then SELECT 1
+            for (1 .. 4) {    # the three session SET statements, then SELECT 1
                 my $b = '';
                 while ($b !~ /\0\z/ || length $b < 6) { my $got = sysread($c, $b, 1, length $b); last unless $got }
                 last unless length $b;
