@@ -221,6 +221,8 @@ if Code.ensure_loaded?(DBConnection) do
     defp with_query_timeout(conn, opts) do
       case Keyword.fetch(opts, :query_timeout) do
         :error -> {:ok, conn}
+        # nil is "not given": a caller can pass the option on from its own options.
+        {:ok, nil} -> {:ok, conn}
         {:ok, n} -> {:ok, SmartWire.put_query_timeout(conn, n)}
       end
     rescue

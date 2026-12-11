@@ -232,6 +232,8 @@ defmodule DBConnection987Test do
     r = DB.query(pool, "SELECT 1", [], query_timeout: -1)
     check("a bad query_timeout is an error and nothing is sent",
           match?({:error, %SmartWire.Error{}}, r) and seen(st) == [], inspect({r, seen(st)}))
+    r = DB.query(pool, "SELECT 1", [], query_timeout: nil)
+    check("query_timeout: nil is as no option", match?({:ok, %{rows: [[1]]}}, r), inspect(r))
     {:ok, r} = DB.query(pool, "CALL noisy()")
     check("a result carries the notices of its statement", r.notices == ["NOTICE:  first", "NOTICE:  second"], inspect(r))
 

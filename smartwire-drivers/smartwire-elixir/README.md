@@ -540,7 +540,7 @@ Sources, lowest priority first:
 1. The machine file `/etc/smartwire/session.conf`
    (`SMARTWIRE_SESSION_MACHINE_FILE` names another file; an empty value
    switches the file off).
-2. The user file `~/.config/smartwire/session.conf`
+2. The user file `~/.smartwire/session.conf`
    (`SMARTWIRE_SESSION_USER_FILE`, with the same rules).
 3. The environment: `SMARTWIRE_SESSION_<NAME>`, for example
    `SMARTWIRE_SESSION_TIME_ZONE=Europe/Warsaw`.
