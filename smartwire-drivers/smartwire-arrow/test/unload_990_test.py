@@ -315,5 +315,36 @@ conn = FakeConn(COLS, FILE)
 tbl = run_with(conn, lambda: asyncio.run(smartwire_arrow.unload_arrow_async(sql="SELECT 1", **CFG)))
 check("unload_arrow_async gives the same rows", tbl.column("V").to_pylist() == EXPECT["V"], tbl)
 
+# 16. No row value in an error text: a value can be personal data, and
+#     the error texts go to logs. The error names the column (and the row
+#     where it can), never the value. The cause is not chained either.
+import traceback  # noqa: E402
+SECRET = "SECRET4711"
+
+
+def leaks(e):
+    return e is None or SECRET in "".join(traceback.format_exception(type(e), e, e.__traceback__))
+
+
+for cols, data, what in (([Column("IV", 1186)], b"3 " + SECRET.encode() + b"|0\n", "INTERVAL unit"),
+                         ([Column("IV", 1186)], b"1 day " + SECRET.encode() + b":00|0\n",
+                          "INTERVAL time part"),
+                         ([Column("I", 23)], SECRET.encode() + b"\n", "INT cast"),
+                         ([Column("D", 1082)], SECRET.encode() + b"\n", "DATE cast")):
+    conn = FakeConn(cols, data)
+    e = raises(lambda: run_with(conn, lambda: smartwire_arrow.unload_arrow(sql="SELECT 1", **CFG)))
+    check("unload: bad %s raises with no value in the error" % what,
+          isinstance(e, ValueError) and not leaks(e) and repr(cols[0].name) in str(e), repr(e))
+for oid, value, what in ((2568, "Z" + SECRET, "VARBINARY"), (23, SECRET, "INT"),
+                         (1082, SECRET + "-01-01", "DATE")):
+    e = raises(lambda: smartwire_arrow._to_table([("C", oid)], [["1" if oid == 23 else None],
+                                                                [value]]))
+    check("to_arrow: bad %s raises with the row and no value" % what,
+          isinstance(e, ValueError) and not leaks(e) and "'C'" in str(e) and "row 2" in str(e),
+          repr(e))
+e = raises(lambda: smartwire_arrow._to_table([("N", 1700, 5, 2)], [["1" + SECRET[-4:] + "000.5"]]))
+check("to_arrow: NUMERIC that does not fit: no value", isinstance(e, ValueError)
+      and "4711" not in "".join(traceback.format_exception(type(e), e, e.__traceback__)), repr(e))
+
 print("%d failure(s)" % failures)
 sys.exit(1 if failures else 0)

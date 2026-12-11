@@ -215,13 +215,14 @@ def _interval_text(text: str) -> str:
                 fields.append("00")
             if len(fields) != 3 or not all(f.isdigit() for f in fields) or (
                     dot and not frac.isdigit()):
-                raise ValueError("INTERVAL time part %r" % w)
+                # No value in the text: it can be personal data (#990).
+                raise ValueError("an INTERVAL time part has an unknown form")
             out.append(sign + ":".join(fields) + dot + frac)
             i += 1
             continue
         unit = _INTERVAL_UNITS.get(words[i + 1].lower()) if i + 1 < len(words) else None
         if unit is None or not w.lstrip("-").isdigit():
-            raise ValueError("INTERVAL text %r" % text)
+            raise ValueError("an INTERVAL text has an unknown form")
         n = int(w)
         out.append("%d %s%s" % (n, unit, "" if abs(n) == 1 else "s"))
         i += 2
@@ -268,8 +269,11 @@ def _convert(batch: pa.RecordBatch, specs: List[_Spec], codec: str) -> pa.Record
             if s.type in (pa.date32(), pa.timestamp("us")):
                 hint = ("; NPS writes the year of a BC date as NUL bytes in an external"
                         " table, so unload cannot read BC values: use to_arrow")
-            raise ValueError("smartwire_arrow: column %r (type OID %d): %s%s"
-                             % (s.name, s.oid, e, hint)) from e
+            # The pyarrow text quotes the value ("Failed to parse string:
+            # 'x'"), and a value can be personal data: it is not chained.
+            raise ValueError("smartwire_arrow: column %r (type OID %d): a value of the"
+                             " unload file does not convert to %s%s"
+                             % (s.name, s.oid, s.type, hint)) from None
     return pa.RecordBatch.from_arrays(arrays, schema=_schema(specs))
 
 

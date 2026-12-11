@@ -54,6 +54,9 @@ SPECIAL = [
     " '1 year -1 mon 1 day 00:00:00.5', NULL",
     "10, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, '-00:30:00',"
     " NULL",
+    # Control characters (codes 1-31): the unload must give them unchanged.
+    "11, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'bell' || chr(7) || chr(1) || chr(31),"
+    " 'esc' || chr(27), NULL, NULL, NULL, NULL, NULL",
 ]
 FAILS = []
 
@@ -126,7 +129,7 @@ def run(label, host):
     try:
         ref = na.to_arrow(sql="SELECT * FROM %s ORDER BY id" % T, **kw(host))
         tbl = na.unload_arrow(sql="SELECT * FROM %s;" % T, **kw(host)).sort_by("ID")
-        check(label, "unload_arrow: %d rows" % tbl.num_rows, tbl.num_rows == ref.num_rows == 1010,
+        check(label, "unload_arrow: %d rows" % tbl.num_rows, tbl.num_rows == ref.num_rows == 1000 + len(SPECIAL),
               (tbl.num_rows, ref.num_rows))
         check(label, "unload_arrow: schema equals to_arrow", tbl.schema == ref.schema,
               "\n%s\n%s" % (tbl.schema, ref.schema))
@@ -141,7 +144,7 @@ def run(label, host):
                                   parquet_options={"compression": "zstd"}, **kw(host))
             back = pq.read_table(dest).sort_by("ID")
             check(label, "unload_parquet: same table as unload_arrow",
-                  n == 1010 and back.equals(tbl), n)
+                  n == 1000 + len(SPECIAL) and back.equals(tbl), n)
         p = na.unload_arrow(sql="SELECT id, v FROM %s WHERE v = ? OR v = ?" % T,
                             params=["NULL", 'a|b\\c"q'], **kw(host)).sort_by("ID")
         check(label, "bound parameters", p.column("ID").to_pylist() == [1, 2], p.to_pydict())
@@ -171,7 +174,7 @@ def run(label, host):
             n = len(na.unload_arrow(sql="SELECT id FROM %s" % T, local_data_dir=root,
                                     **kw(host)))
             check(label, "local_data_dir: unload works, directory left empty",
-                  n == 1010 and os.listdir(root) == [], (n, os.listdir(root)))
+                  n == 1000 + len(SPECIAL) and os.listdir(root) == [], (n, os.listdir(root)))
         alive(label, host)
     finally:
         teardown(host)
