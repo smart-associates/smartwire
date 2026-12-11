@@ -13,6 +13,8 @@ public class Meta505Test {
 
     public static void main(String[] args) throws Exception {
         FakeWire f = new FakeWire();
+        // #1044: getTypeInfo reads the server release first (the JSON types).
+        f.T("VERSION").D("Release 11.2.1.10 [Build 300]").C("SELECT").Z();
         f.T("NAME", "ATTNAME", "FORMAT_TYPE", "ATTNUM", "ATTNOTNULL", "SCHEMA", "DATABASE", "DESCRIPTION", "COLDEFAULT")
             .D("T", "N1", "NUMERIC(18,4)", "1", "f", "ADMIN", "SWTEST", null, null)
             .D("T", "V1", "CHARACTER VARYING(20)", "2", "f", "ADMIN", "SWTEST", null, null)

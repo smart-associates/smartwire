@@ -57,14 +57,15 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
      * (NPS 11.2) or "Release 7.2.1.11-P2 [Build 7]" (NPS 7.2). A text with no
      * release number is an error: a 0 would read as a real version.
      */
-    private int releasePart(int group) throws SQLException {
+    /** The release {major, minor} of the server, from one version() query. */
+    private int[] release() throws SQLException {
         String v = getDatabaseProductVersion();
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("Release\\s+(\\d+)\\.(\\d+)").matcher(String.valueOf(v));
         if (!m.find()) throw new SQLException("the server version text has no release number: " + v);
-        return Integer.parseInt(m.group(group));
+        return new int[]{Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2))};
     }
-    @Override public int getDatabaseMajorVersion() throws SQLException { return releasePart(1); }
-    @Override public int getDatabaseMinorVersion() throws SQLException { return releasePart(2); }
+    @Override public int getDatabaseMajorVersion() throws SQLException { return release()[0]; }
+    @Override public int getDatabaseMinorVersion() throws SQLException { return release()[1]; }
     @Override public int getJDBCMajorVersion() { return DriverVersion.JDBC_MAJOR; }
     @Override public int getJDBCMinorVersion() { return DriverVersion.JDBC_MINOR; }
     @Override public String getUserName() { return wire.user; }
@@ -857,7 +858,9 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         };
         // #1044: the JSON types exist from NPS 11.0.10 (JSON), 11.1 (JSONB)
         // and 11.2 (JSONPATH). NPS 7.2 has none, so its list is unchanged.
-        types = withJsonTypes(types, releasePart(1), releasePart(2));
+        // A failed version read is an error here, never a list without the JSON types.
+        int[] rel = release();
+        types = withJsonTypes(types, rel[0], rel[1]);
         java.util.Arrays.sort(types, java.util.Comparator.comparingInt(t -> (Integer) t[1]));
         java.util.List<String[]> rows = new java.util.ArrayList<>();
         for (Object[] t : types) {
