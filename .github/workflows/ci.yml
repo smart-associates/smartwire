@@ -805,6 +805,8 @@ jobs:
       - run: julia --project=. test/query_timeout_986_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       # (#1041) the catalog API and the DDL reconstruction, with the catalog copy check
+      - run: julia --project=. test/catalog_1041_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       # (#986) DBInterface.jl and Tables.jl: package extension and include mode.
       # Only these tests need registry packages; the driver needs none.
       - run: julia --project=test/interfaces -e 'using Pkg; Pkg.instantiate()'

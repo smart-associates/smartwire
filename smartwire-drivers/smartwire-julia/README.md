@@ -225,6 +225,8 @@ before any network I/O.
 | `tcp_keepalive_count` | `Integer` | `4` | Failed probes before the drop (Linux and macOS only). |
 | `drain_timeout` | positive finite `Real` | `60` | Seconds of no data that the drain after an early stream end waits for each message. |
 | `char_varchar_encoding` | `AbstractString` | `"latin9"` | Decoder of CHAR, VARCHAR and VARFIXEDCHAR bytes: `latin9`, `latin1` or `utf8`. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-953). |
+| `json_encoding` | `AbstractString` | `"auto"` | Decoder of JSON, JSONB and JSONPATH values: `auto`, `utf8` or `latin9`. See [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063). |
+| `session` | `Dict`, `NamedTuple`, list of pairs or `nothing` | `nothing` | Session settings of this connection. See [Session settings](#session-settings-986). |
 
 The three `tcp_keepalive_*` values must be integers from 1 to 2147483647.
 `ssl_verify` or `ssl_root_cert` with `security_level=1` throws.
@@ -239,10 +241,10 @@ conn = SmartWire.connect(host="nps-host", database="DEV", user="admin",
 
 | Signature | Returns | Purpose |
 |---|---|---|
-| `SmartWire.query(c::Connection, sql::String)` | `Result` | Run `sql`. A text with several statements gives one result: the last statement that returns rows, else the last statement. |
-| `SmartWire.query_multi(c::Connection, sql::String)` | `Vector{Result}` | Run `sql` and return one `Result` for each statement. On a failure at statement k, the error holds the results of statements 1 to k-1. |
-| `SmartWire.query_params(c::Connection, sql::String, params::Vector)` | `Result` | Run `sql` with `?` placeholders bound by client-side quoting. |
-| `SmartWire.execute(c::Connection, sql::String)` | `Int` | Row count of the INSERT, UPDATE and DELETE statements (`0` when there is none). |
+| `SmartWire.query(c::Connection, sql::String; timeout=nothing)` | `Result` | Run `sql`. A text with several statements gives one result: the last statement that returns rows, else the last statement. |
+| `SmartWire.query_multi(c::Connection, sql::String; timeout=nothing)` | `Vector{Result}` | Run `sql` and return one `Result` for each statement. On a failure at statement k, the error holds the results of statements 1 to k-1. |
+| `SmartWire.query_params(c::Connection, sql::String, params::Vector; timeout=nothing)` | `Result` | Run `sql` with `?` placeholders bound by client-side quoting. |
+| `SmartWire.execute(c::Connection, sql::String; timeout=nothing)` | `Int` | Row count of the INSERT, UPDATE and DELETE statements (`0` when there is none). |
 | `SmartWire.stream(c::Connection, sql::String; timeout=nothing)` | `Stream` | Run a SELECT and read rows as you take them. |
 | `SmartWire.stream(f::Function, c::Connection, sql::String; timeout=nothing)` | value of `f` | The do-block form. It ends the stream when the block ends. |
 | `SmartWire.cancel(c::Connection)` | `Bool` | Cancel the statement that runs in another task. `false` when none runs. |
@@ -250,6 +252,11 @@ conn = SmartWire.connect(host="nps-host", database="DEV", user="admin",
 | `SmartWire.close(s::Stream)` | `nothing` | End a stream. It reads the rest of the answer and drops it. |
 | `SmartWire.sqlstate_for(server_text[, rules])` | `String` or `nothing` | The SQLSTATE that `error-rules.json` gives for a server error text. |
 | `SmartWire.char_varchar_encoding(c::Connection)` | `String` | The CHAR and VARCHAR decoder of the connection: `"latin9"`, `"latin1"` or `"utf8"`. |
+| `SmartWire.json_encoding(c::Connection)` | `String` | The JSON decoder of the connection: `"auto"`, `"utf8"` or `"latin9"`. |
+| `SmartWire.query_timeout(c::Connection)` | `Float64` | The default query timeout in seconds; `0` means no limit. |
+| `SmartWire.set_query_timeout!(c::Connection, seconds)` | `Float64` | Set the default query timeout. |
+| `SmartWire.session_settings(c::Connection)` | `Vector` of `(name, value, source)` | The session settings that `connect` applied. |
+| `SmartWire.Catalog.*` | rows or DDL text | The catalog API. See [Catalog and DDL](#catalog-and-ddl-1041). |
 
 Notes:
 
@@ -260,6 +267,9 @@ Notes:
   `Vector{UInt8}` binds as a hex literal.
 - `stream` accepts a `timeout` of `nothing` or a positive finite number of
   seconds. At the deadline it throws `SmartWireError` with `sqlstate` `"57014"`.
+- `timeout` of `query`, `query_multi`, `query_params` and `execute`: seconds,
+  `0` for no limit, or `nothing` for the default of the connection. See
+  [Query timeout and cancel](#query-timeout-and-cancel-986-1067).
 - While a stream is open, any other statement on the connection throws.
 - `Connection` fields that a caller can read: `host`, `database`, `user`,
   `local_data_dir`, `closed`.
@@ -395,7 +405,8 @@ set of the database, whatever the session encoding is. The connect keyword
 | `latin1`, `latin`, `iso-8859-1` | ISO-8859-1. |
 | `utf8`, `utf-8` | UTF-8, strict. |
 
-- NCHAR, NVARCHAR and JSON are always UTF-8.
+- NCHAR and NVARCHAR are always UTF-8. For JSON, JSONB and JSONPATH see
+  [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063).
 - Another value throws `SmartWireError` before any network I/O.
 - With `utf8`, a value that is not valid UTF-8 throws `SmartWireError` with
   `sqlstate == "22021"`. The message names the column. The driver reads the
@@ -418,3 +429,148 @@ VARBINARY text that is not `X'<hex>'` throws `SmartWireError`.
 ## TCP keepalive (#257)
 
 `connect` turns TCP keepalive on by default: first probe after 60 s idle, then every 15 s, and the connection drops after 4 lost probes. Options: `tcp_keepalive` (default `true`; `false` turns it off), `tcp_keepalive_idle`, `tcp_keepalive_interval`, `tcp_keepalive_count` (positive integers). libuv sets only the idle time, so the driver sets the interval and the count with `setsockopt` on Linux and macOS. On Windows the interval and the count keep the system values.
+
+## JSON, JSONB and JSONPATH encoding (#1063)
+
+NPS 11.2 has no fixed wire encoding for JSON, JSONB and JSONPATH. In a LATIN9
+database the server sends a value in LATIN9 when each of its characters exists
+in LATIN9, and in UTF-8 otherwise. The wire has no encoding marker.
+
+- `json_encoding="auto"` (the default): the driver decodes the bytes as UTF-8.
+  If the bytes are not valid UTF-8, it decodes them as LATIN9. It never throws
+  for these types.
+- `json_encoding="utf8"`: strict UTF-8. Invalid bytes throw a `SmartWireError`
+  with `sqlstate` `"22021"`. The error does not mark an open transaction as
+  failed.
+- `json_encoding="latin9"`: the driver always decodes as LATIN9.
+
+Limit of the server: a LATIN9 value whose bytes are also valid UTF-8 reads as
+the UTF-8 text under `auto`. Example: the LATIN9 text `Ã©` has the bytes
+`c3 a9`, and the driver reads it as `é`. The bytes cannot show this case. Use
+`json_encoding="latin9"` if all the JSON data of the database is LATIN9.
+
+NCHAR and NVARCHAR stay strict UTF-8. NPS 7.2 has no JSON types.
+
+## Session settings (#986)
+
+The driver applies NPS session settings (time zone, client name, priority,
+optimizer switches, query timeout) to each new connection, after the login.
+The list of settings is data: `src/session-settings.json`, an exact copy of
+the shared catalog of all SmartWire drivers.
+
+The sources, from the lowest precedence to the highest:
+
+1. The machine file `/etc/smartwire/session.conf`.
+2. The user file `~/.smartwire/session.conf`.
+3. Environment variables `SMARTWIRE_SESSION_<NAME>`.
+4. The connect option `session`.
+
+```julia
+conn = SmartWire.connect(host="nps-host", database="SALES", user="admin", password="secret",
+                         session=Dict("time_zone" => "Europe/Warsaw", "priority" => "LOW",
+                                      "query_timeout" => 600))
+SmartWire.session_settings(conn)   # [(name, value, source), ...]
+```
+
+```ini
+[default]
+time_zone = Europe/Warsaw
+client_application_name = Finance ETL
+
+[nps-host:5480/SALES]
+priority = LOW
+query_timeout = 600
+```
+
+- A name is not case-sensitive, and `-`, `.` and a blank are the same as `_`.
+- An unknown name, a setting that is switched off, a bad value, a name given
+  twice in one source and a refused SET statement are errors. The connect
+  fails, and the driver skips nothing.
+- The driver builds each SQL literal from the checked value. Raw input never
+  goes into SQL.
+- A time zone must be an IANA name that the client knows (`/usr/share/zoneinfo`,
+  or the folder that `TZDIR` names). An offset such as `+05:30` is refused,
+  because NPS uses UTC for it without an error.
+- File trust on Linux and macOS: the machine file must be owned by root. The
+  user file must be owned by the current user or by root. A file that is
+  group-writable or world-writable, a symbolic link, and a file in a folder
+  that is a symbolic link are refused. The driver checks and reads the same
+  open file. The checks run at each connect.
+- Windows: the Julia driver cannot read the owner and the access list of a
+  file with the standard library. It refuses a session file that exists. Use
+  the environment variables or the `session` option there.
+- `SMARTWIRE_SESSION_MACHINE_FILE` and `SMARTWIRE_SESSION_USER_FILE` replace
+  the two paths. An empty value switches the file off.
+- `SMARTWIRE_SESSION_CATALOG` names a site catalog with more rows. It has the
+  format of the shipped catalog and the trust rules of the machine file. A
+  site row replaces the shipped row with the same name, or adds a setting,
+  with no driver release.
+
+## Query timeout and cancel (#986, #1067)
+
+NPS has no server timeout. The driver cancels the statement itself.
+
+```julia
+SmartWire.set_query_timeout!(conn, 300)                 # default of the connection
+SmartWire.query(conn, "SELECT ..."; timeout=30)         # one call
+SmartWire.query(conn, "SELECT ..."; timeout=0)          # one call with no limit
+```
+
+- When a statement runs longer than its timeout, the driver sends a
+  CancelRequest. The call throws a `SmartWireError` with `sqlstate` `"57014"`.
+  The connection stays usable. An open transaction is failed: send ROLLBACK.
+- The session setting `query_timeout` gives the default. `0` means no limit.
+- If the server sent no cancel key, a statement with a timeout fails before
+  the driver sends it.
+- If the driver cannot send the cancel, it logs a warning, and the statement
+  runs on.
+- A timeout on COMMIT: the driver sends ROLLBACK, and the error says that the
+  outcome of the COMMIT is not known (`08007`). Check the data.
+- No cancel after the complete answer: a cancel that reaches NPS after the
+  end of a statement aborts an open transaction. When the answer can be
+  complete in the buffers of the client, the driver holds the cancel. It sends
+  the cancel only when a read gets no byte in 5 ms, after 8 MiB or 1 s of
+  reads with no end of the answer, or after 30 s. When the driver reads the
+  end of the answer, it drops the cancel.
+- If a cancel still arrives after the end of the answer, the server aborts
+  the transaction and sends one more error. The driver reads that error,
+  marks the transaction as failed and throws `57014`. A later COMMIT throws
+  "rolled back, not committed" (`40000`). The connection stays open.
+
+## Catalog and DDL (#1041)
+
+`SmartWire.Catalog` lists the objects of a database and gives the CREATE text
+of an object. Each catalog query and each DDL rule is data in
+`src/catalog-queries.json`, an exact copy of the shared file of all SmartWire
+drivers.
+
+```julia
+const Cat = SmartWire.Catalog
+Cat.databases(conn)
+Cat.schemas(conn)
+Cat.tables(conn; schema="ADMIN", pattern="SALES%")
+Cat.views(conn); Cat.procedures(conn); Cat.synonyms(conn); Cat.sequences(conn)
+Cat.columns(conn, "ADMIN", "ORDERS")
+Cat.keys(conn, "ADMIN", "ORDERS")              # primary_key, unique_keys, foreign_keys, referencing_keys
+for stmt in Cat.ddl(conn, "table", "ADMIN", "ORDERS")
+    println(stmt)
+end
+Cat.ddl(conn, "procedure", "ADMIN", "P"; arguments="(INTEGER, CHARACTER VARYING(20))")
+```
+
+- Each list is a `Vector` of `NamedTuple` rows, which is a Tables.jl table:
+  `DataFrame(Cat.tables(conn))` works. The column names come from the file.
+- A name is the name as NPS stores it. An unquoted name is upper case. The
+  functions do not change the case.
+- `pattern` and `schema` of a list function are LIKE patterns (`%`, `_`).
+  `Cat.like_escape(name)` gives the pattern for one exact name.
+- `database` reads the catalog of another database. `system=true` also lists
+  the system objects.
+- `Cat.ddl` gives a `Vector{String}`: one statement for each element, each
+  with its `;`. The kinds are `table`, `view`, `procedure`, `synonym` and
+  `sequence`. A table gives its columns, types, NOT NULL, DEFAULT,
+  constraints, `DISTRIBUTE ON` and `ORGANIZE ON`, then the COMMENT statements.
+- A failed read throws. An object that does not exist throws. The result is
+  never an empty list for an error.
+- Values go through the literal API of the driver. A name that becomes an
+  identifier is quoted. A NUL byte is refused.

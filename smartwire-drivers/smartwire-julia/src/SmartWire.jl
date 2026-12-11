@@ -4333,5 +4333,6 @@ end
 
 include("dbapi.jl")
 include("session.jl")
+include("catalog.jl")
 
 end # module
