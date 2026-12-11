@@ -5,7 +5,7 @@
 # json_encoding=utf8 gives 22021 for the LATIN9 value and keeps the
 # transaction. NPS 7.2 has no JSON types: the host is skipped.
 # Hosts: SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD,
-# SMARTWIRE_TEST_DB (required). Makes only I1063_J and drops it.
+# SMARTWIRE_TEST_DB (required). Makes only I1063_J and I1063_JB and drops them.
 # Run: julia --project=. test/json_encoding_1063_live.jl
 include("../src/SmartWire.jl")
 using .SmartWire
@@ -22,7 +22,9 @@ end
 threw(f) = try f(); nothing catch e; e end
 conn(h; kw...) = SW.connect(host=String(h), database=DB, user=ENV["SMARTWIRE_TEST_USER"],
                             password=ENV["SMARTWIRE_TEST_PASSWORD"]; kw...)
-drop(c) = try SW.query(c, "DROP TABLE I1063_J") catch end
+drop(c) = for t in ("I1063_J", "I1063_JB")
+    try SW.query(c, "DROP TABLE " * t) catch end
+end
 const L9 = "{\"a\":\"café €\"}"        # every character exists in LATIN9
 const U8 = "{\"a\":\"é ż\"}"           # 'ż' does not exist in LATIN9
 
@@ -38,19 +40,25 @@ for (hi, h) in enumerate(hosts)
     end
     try
         drop(c)
-        SW.query(c, "CREATE TABLE I1063_J (K INT, J JSON, B JSONB)")
-        SW.query_params(c, "INSERT INTO I1063_J VALUES (1, ?, ?)", [L9, L9])
-        SW.query_params(c, "INSERT INTO I1063_J VALUES (2, ?, ?)", [U8, U8])
-        r = SW.query(c, "SELECT J, B FROM I1063_J ORDER BY K")
+        # One table for each type: NPS refuses a record with both (size limit).
+        SW.query(c, "CREATE TABLE I1063_J (K INT, J JSON)")
+        SW.query(c, "CREATE TABLE I1063_JB (K INT, B JSONB)")
+        for t in ("I1063_J", "I1063_JB")
+            SW.query_params(c, "INSERT INTO $t VALUES (1, ?)", [L9])
+            SW.query_params(c, "INSERT INTO $t VALUES (2, ?)", [U8])
+        end
+        r = SW.query(c, "SELECT J FROM I1063_J ORDER BY K")
+        b = SW.query(c, "SELECT B FROM I1063_JB ORDER BY K")
         check(r.rows[1][1] == L9, "auto, table path, JSON stored in LATIN9: $(repr(r.rows[1][1]))")
         check(r.rows[2][1] == U8, "auto, table path, JSON stored in UTF-8: $(repr(r.rows[2][1]))")
-        check(occursin("café €", r.rows[1][2]) && occursin("é ż", r.rows[2][2]), "auto, table path, JSONB: $(repr(r.rows[1][2])) $(repr(r.rows[2][2]))")
+        check(occursin("café €", b.rows[1][1]) && occursin("é ż", b.rows[2][1]), "auto, table path, JSONB: $(repr(b.rows[1][1])) $(repr(b.rows[2][1]))")
         for (name, val) in (("LATIN9", L9), ("UTF-8", U8))
             r = SW.query_params(c, "SELECT CAST(? AS JSON) AS J", [val])
             check(r.rows == [[val]], "auto, text-row path, $name value: $(repr(r.rows)) (OID $(r.columns[1][2]))")
         end
         r = SW.query(c, "SELECT CAST('\$.a' AS JSONPATH) AS P")
-        check(r.rows == [["\$.a"]], "JSONPATH reads: $(repr(r.rows))")
+        # NPS gives the path back in its own form, with the key quoted.
+        check(r.rows == [["\$.\"a\""]], "JSONPATH reads: $(repr(r.rows))")
         SW.close(c)
 
         c = conn(h; json_encoding="utf8")
@@ -71,7 +79,7 @@ for (hi, h) in enumerate(hosts)
     finally
         c.closed && (c = conn(h))
         drop(c)
-        r = SW.query(c, "SELECT COUNT(*) FROM _V_TABLE WHERE TABLENAME = 'I1063_J'")
+        r = SW.query(c, "SELECT COUNT(*) FROM _V_TABLE WHERE TABLENAME IN ('I1063_J', 'I1063_JB')")
         check(r.rows == [["0"]], "the table is dropped")
         SW.close(c)
     end

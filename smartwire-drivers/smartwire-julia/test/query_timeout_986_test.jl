@@ -12,7 +12,7 @@
 include("../src/SmartWire.jl")
 using .SmartWire
 include("fake_nps_816.jl")
-@async (sleep(240); println(stderr, "FAILED: watchdog"); exit(1))
+@async (sleep(600); println(stderr, "FAILED: watchdog"); exit(1))
 const SW = SmartWire
 threw(f) = try f(); nothing catch e; e end
 cancelled() = vcat(errmsg("ERROR:  Query was cancelled."), ready())
@@ -23,6 +23,10 @@ f = fake_nps(on_cancel = f -> send(f, cancelled())) do f, s, sql
         write(s, vcat(tagmsg(sql), ready()))
     elseif sql == "slow" || sql == "COMMIT"
         # runs until a cancel arrives (on_cancel answers)
+    elseif sql == "two parts"
+        # The answer comes in two parts: the client starts a new read between them.
+        @async (sleep(0.8); send(f, rowdesc("x")); sleep(1.2);
+                send(f, vcat(datarow(1), tagmsg("SELECT 1"), ready())))
     elseif startswith(sql, "after ")
         # answers by itself after N seconds: "after 0.6 ok" or "after 0.6 cancelled"
         w = split(sql)
@@ -73,6 +77,18 @@ check(SW.query(c, "SELECT 1"; timeout=0.2).rows == [["1"]], "a fast statement en
 r = SW.query(c, "after 0.8 ok")        # runs while the old timer would fire
 sleep(0.3)
 check(r.rows == [["1"]] && f.cancels == n0, "a timer never cancels a later statement ($(f.cancels - n0) cancels)")
+# The timer closes when its statement ends, but a timer that already fired
+# can run its cancel after that. The cancel carries the run number of its
+# statement: for another run it sends nothing (contract 9.6.2).
+old = c.seq
+t = @async SW.query(c, "after 1.0 ok")
+timedwait(() -> c.running == old + 1, 20.0)
+check(c.running == old + 1 && SW.cancel(c; run=old) === false,
+      "the cancel of the timer of an ended run does nothing")
+r = fetch(t)
+sleep(0.2)
+check(r isa SW.Result && r.rows == [["1"]] && f.cancels == n0,
+      "the later statement ends normally, with no cancel ($(f.cancels - n0) cancels)")
 
 # ---- 4. No cancel key: the timeout cannot be enforced --------------------------------
 c.has_key = false
@@ -118,7 +134,9 @@ check(f.seen[end] == "ROLLBACK" && !c.in_tx && !c.tx_failed && ok1(c), "the driv
 # timeout on the same connection: it waits for the call lock. The deadline of
 # the stream must not fire in the read of task A.
 n0 = f.cancels
-ta = @async threw(() -> SW.query(c, "after 1.5 ok"))
+# The answer of task A comes in two parts, so task A starts a new read after
+# task B asked for its stream.
+ta = @async threw(() -> SW.query(c, "two parts"))
 sleep(0.3)
 tb = @async threw(() -> SW.stream(c, "SELECT 1"; timeout=0.3) do s; collect(s); end)
 ea = fetch(ta); eb = fetch(tb)

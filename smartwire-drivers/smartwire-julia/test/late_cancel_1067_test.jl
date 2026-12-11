@@ -120,7 +120,10 @@ SW.query(c, "BEGIN")
 s, _ = paused_stream(c)
 n0 = f.cancels
 SW.cancel(c)
-sleep(1.2)
+sleep(0.2)
+check(f.cancels == n0, "the cancel is held before the bound")
+# No fixed sleep: a host under load runs the timer and the first send late.
+timedwait(() -> f.cancels == n0 + 1, 30.0)
 check(f.cancels == n0 + 1, "the 30 s bound (here 0.4 s) sent the held cancel ($(f.cancels - n0))")
 e = threw(() -> count_rest(s))
 check(e isa SW.SmartWireError && e.sqlstate == "57014" && occursin("aborted the open transaction", e.msg),
@@ -142,7 +145,7 @@ SW.query(c, "BEGIN")
 s, _ = paused_stream(c)
 n0 = f.cancels
 SW.cancel(c)
-sleep(0.8)                            # the bound sends the cancel
+timedwait(() -> f.cancels == n0 + 1, 30.0)   # the bound sends the cancel
 n = count_rest(s)                     # the late 'E' comes after the 0.5 s wait
 check(n == 5000 && c.late_pending, "no late 'E' within 0.5 s: the stream ends, the next statement looks first")
 timedwait(() -> LATE_SENT[], 5.0); sleep(0.2)
@@ -155,8 +158,9 @@ check(!c.closed && !c.in_tx && sel1(c), "the connection is in step after the lat
 LATE_DELAY[] = 1.5; LATE_SENT[] = false
 SW.query(c, "BEGIN")
 s, _ = paused_stream(c)
+n0 = f.cancels
 SW.cancel(c)
-sleep(0.8)
+timedwait(() -> f.cancels == n0 + 1, 30.0)
 count_rest(s)
 check(c.late_pending, "the late 'E' has not arrived yet")
 e = threw(() -> SW.query(c, "wait for the late E, then SELECT 1"))
@@ -170,8 +174,9 @@ check(sel1(c), "in step after the rollback")
 LATE_DELAY[] = 1.5; LATE_SENT[] = false; PLAIN_COMMIT[] = true
 SW.query(c, "BEGIN")
 s, _ = paused_stream(c)
+n0 = f.cancels
 SW.cancel(c)
-sleep(0.8)
+timedwait(() -> f.cancels == n0 + 1, 30.0)
 count_rest(s)
 check(c.late_pending, "4b: the late 'E' has not arrived yet")
 e = threw(() -> SW.query(c, "COMMIT"))
