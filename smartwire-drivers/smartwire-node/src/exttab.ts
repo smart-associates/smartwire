@@ -48,6 +48,10 @@ export interface ExtOptions {
 export const extHooks = {
   unlink: (name: string): void => fs.unlinkSync(name),
   now: (): Date => new Date(),
+  /** Runs before the open of a file below localDataDir (a test swaps a directory here). */
+  beforeOpen: (_target: string): void => undefined,
+  /** Runs before the blocking open of a load FIFO (a test swaps the FIFO here). */
+  beforeFifoOpen: (_target: string): void => undefined,
 };
 
 /**
@@ -60,7 +64,12 @@ export class Sink {
 
   constructor(public fd: number | undefined, readonly name: string, private readonly fifo = false) {}
 
-  async write(data: Buffer): Promise<void> {
+  /**
+   * Write all of `data`. `stopped` tells when the statement is cancelled,
+   * timed out or its connection closed: a FIFO whose reader does not read
+   * then gets no more data, so the driver can read the answer to its end.
+   */
+  async write(data: Buffer, stopped: () => string | undefined = () => undefined): Promise<void> {
     if (this.fd === undefined || data.length === 0) return;
     let off = 0;
     try {
@@ -70,8 +79,11 @@ export class Sink {
           n = fs.writeSync(this.fd, data, off, data.length - off);
         } catch (e) {
           // A FIFO is open with O_NONBLOCK (no reader fails at once, never
-          // a hang). A full pipe gives EAGAIN: wait and write again.
+          // a hang). A full pipe gives EAGAIN: wait and write again, but
+          // only while the statement still runs.
           if (this.fifo && (e as NodeJS.ErrnoException).code === "EAGAIN") {
+            const why = stopped();
+            if (why !== undefined) throw new Error(`the FIFO reader does not read, and ${why}`, { cause: e });
             await new Promise((r) => setTimeout(r, 5));
             continue;
           }
@@ -97,6 +109,18 @@ export class Sink {
   }
 }
 
+/** The checked file of a load. */
+export interface LoadFile {
+  /** Open with O_NONBLOCK: read it directly only when it is not a FIFO. */
+  fd: number;
+  target: string;
+  fifo: boolean;
+  dev: bigint;
+  ino: bigint;
+  /** The flags of the blocking open of a FIFO. */
+  reopenFlags: number;
+}
+
 /** An unload file that this statement created, by its identity. */
 interface Created {
   name: string;
@@ -104,7 +128,16 @@ interface Created {
   ino: bigint;
 }
 
-function inside(root: string, p: string): boolean {
+/**
+ * True when p is root or below it. The file systems of Windows and macOS
+ * ignore case by default, so the compare ignores case there: a refusal
+ * then never depends on how the server spells the path.
+ */
+export function inside(root: string, p: string, platform: string = process.platform): boolean {
+  if (platform === "win32" || platform === "darwin") {
+    root = root.toLowerCase();
+    p = p.toLowerCase();
+  }
   return p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 }
 
@@ -231,6 +264,7 @@ export class ExtStatement {
     }
     let fd: number;
     try {
+      extHooks.beforeOpen(target);
       fd = fs.openSync(target, flags | O_NOFOLLOW, 0o666);
     } catch (e) {
       if (errno(e) === "ELOOP" || errno(e) === "EMLINK") {
@@ -240,9 +274,11 @@ export class ExtStatement {
       throw e;
     }
     let why: string | undefined;
+    let st: fs.BigIntStats | undefined;
+    let real: string | undefined;
     try {
-      const st = fs.fstatSync(fd, { bigint: true });
-      let real = fdRealPath(fd);
+      st = fs.fstatSync(fd, { bigint: true });
+      real = fdRealPath(fd);
       if (real === undefined) {
         // No kernel path: resolve the name again; it must be the same file.
         real = fs.realpathSync(target);
@@ -263,10 +299,25 @@ export class ExtStatement {
     }
     if (why !== undefined) {
       fs.closeSync(fd);
+      if ((flags & C.O_EXCL) !== 0 && st !== undefined) this.removeOwnNew(real ?? target, st);
       this.refuse(`external-table path refused: the server asked for ${JSON.stringify(target)}: ${why}`);
       throw new Refused();
     }
     return fd;
+  }
+
+  /**
+   * After a refused O_EXCL open (a directory swapped after the path check)
+   * the new empty file can lie outside localDataDir. Remove it, but only
+   * when the name still points at the file that this open created.
+   */
+  private removeOwnNew(name: string, st: fs.BigIntStats): void {
+    try {
+      const now = fs.lstatSync(name, { bigint: true });
+      if (now.isFile() && now.dev === st.dev && now.ino === st.ino && now.size === 0n) extHooks.unlink(name);
+    } catch (e) {
+      if (errno(e) !== "ENOENT") this.log.warn(`smartwire: cannot remove the refused new file ${name}: ${(e as Error).message}`);
+    }
   }
 
   /** Open a new file: O_EXCL, never through a link. */
@@ -299,6 +350,10 @@ export class ExtStatement {
     const fd = this.o.localDataDir !== undefined ? this.openContained(target, flags) : fs.openSync(target, flags | O_NOFOLLOW, 0o666);
     try {
       const st = fs.fstatSync(fd);
+      // A second hard link can be a file elsewhere that a truncate would empty.
+      if (st.isFile() && st.nlink !== 1) {
+        throw new Error(`${target} has ${st.nlink} hard links; the driver does not replace it`);
+      }
       if (st.isFile()) fs.ftruncateSync(fd, 0);
       else if (!st.isFIFO()) throw new Error(`${target} is neither a regular file nor a FIFO; the driver does not write to it`);
     } catch (e) {
@@ -415,10 +470,12 @@ export class ExtStatement {
   }
 
   /**
-   * The file of a load, opened for read. Returns the descriptor, or
-   * undefined after a refusal. An ordinary open error throws.
+   * The file of a load. The open uses O_NONBLOCK, so a FIFO with no writer
+   * never blocks the event loop; the caller opens a FIFO again, blocking, in
+   * the thread pool. Returns undefined after a refusal. An ordinary open
+   * error throws.
    */
-  openLoad(asked: string, block: number): number | undefined {
+  openLoad(asked: string, block: number): LoadFile | undefined {
     const target = this.checkedPath(asked);
     if (target === undefined) return undefined;
     if (!(block >= 1 && block <= MAX_EXT_BLOCK)) {
@@ -426,23 +483,38 @@ export class ExtStatement {
       this.refuse(`external-table load refused: the server block size ${block} is outside 1..${MAX_EXT_BLOCK}`);
       return undefined;
     }
-    if (this.o.localDataDir === undefined) return fs.openSync(target, C.O_RDONLY);
-    // A load reads a file that exists: resolve the whole path too, so a
-    // link inside the root that points out is refused.
-    try {
-      const real = fs.realpathSync(target);
-      if (!inside(this.root() as string, real)) {
-        this.refuse(`external-table path refused: the server asked for ${JSON.stringify(target)}, a symlink that resolves to ` +
-          `${JSON.stringify(real)}, outside localDataDir`);
-        return undefined;
+    const flags = C.O_RDONLY | O_NONBLOCK;
+    let fd: number;
+    if (this.o.localDataDir === undefined) {
+      fd = fs.openSync(target, flags);
+    } else {
+      // A load reads a file that exists: resolve the whole path too, so a
+      // link inside the root that points out is refused.
+      try {
+        const real = fs.realpathSync(target);
+        if (!inside(this.root() as string, real)) {
+          this.refuse(`external-table path refused: the server asked for ${JSON.stringify(target)}, a symlink that resolves to ` +
+            `${JSON.stringify(real)}, outside localDataDir`);
+          return undefined;
+        }
+      } catch (e) {
+        if (errno(e) !== "ENOENT") throw e;
       }
-    } catch (e) {
-      if (errno(e) !== "ENOENT") throw e;
+      try {
+        fd = this.openContained(target, flags);
+      } catch (e) {
+        if (e instanceof Refused) return undefined;
+        throw e;
+      }
     }
     try {
-      return this.openContained(target, C.O_RDONLY);
+      const st = fs.fstatSync(fd, { bigint: true });
+      return {
+        fd, target, fifo: st.isFIFO(), dev: st.dev, ino: st.ino,
+        reopenFlags: C.O_RDONLY | (this.o.localDataDir !== undefined ? O_NOFOLLOW : 0),
+      };
     } catch (e) {
-      if (e instanceof Refused) return undefined;
+      fs.closeSync(fd);
       throw e;
     }
   }

@@ -32,7 +32,7 @@ interface FakeGss {
  * completes the context, "throw" fails as GSSAPI does for a forged AP-REP,
  * "incomplete" returns with the context still open.
  */
-function fakeGss(o: { verify?: "ok" | "throw" | "incomplete"; completeAtFirst?: boolean } = {}): FakeGss {
+function fakeGss(o: { verify?: "ok" | "throw" | "incomplete"; completeAtFirst?: boolean; replyToken?: boolean } = {}): FakeGss {
   const f: FakeGss = { steps: [], mod: undefined as unknown as KerberosModule };
   f.mod = {
     GSS_C_MUTUAL_FLAG: 2,
@@ -42,7 +42,7 @@ function fakeGss(o: { verify?: "ok" | "throw" | "incomplete"; completeAtFirst?: 
       f.options = options;
       const c = {
         contextComplete: false,
-        async step(challenge: string): Promise<string> {
+        async step(challenge: string): Promise<string | null> {
           f.steps.push(Buffer.from(challenge, "base64"));
           if (challenge === "") {
             if (o.completeAtFirst) c.contextComplete = true;
@@ -50,7 +50,8 @@ function fakeGss(o: { verify?: "ok" | "throw" | "incomplete"; completeAtFirst?: 
           }
           if (o.verify === "throw") throw new Error("GSS major: Miscellaneous failure; minor: Bad integrity check");
           if (o.verify !== "incomplete") c.contextComplete = true;
-          return "";
+          // The real package (7.1.0) gives null, not "", when GSSAPI has no token.
+          return o.replyToken ? Buffer.from([0x60, 1, 0]).toString("base64") : null;
         },
       };
       return c;
@@ -208,6 +209,14 @@ describe("Kerberos GSS (code 7)", () => {
     const f = await server({ onAuth: gssServer({ token: false }) });
     await assert.rejects(connect({ ...target(f), kerberos: true, logger: quiet }), /AUTH_OK before mutual authentication was complete/);
     assert.equal(f.sessions.flatMap((x) => x.queries).length, 0, "no statement was sent");
+  });
+
+  it("refuses AUTH_OK when the last step still gave a token to send (the context is not done)", async () => {
+    kerberosLoader.platform = "win32"; // SSPI: contextComplete is true after every step
+    const g = fakeGss({ completeAtFirst: true, replyToken: true });
+    kerberosLoader.load = () => g.mod;
+    const f = await server({ onAuth: gssServer({ token: true }) });
+    await assert.rejects(connect({ ...target(f), kerberos: true, logger: quiet }), /AUTH_OK before mutual authentication was complete/);
   });
 
   it("SSPI (Windows) marks every step complete: AUTH_OK with no server token is still refused", async () => {

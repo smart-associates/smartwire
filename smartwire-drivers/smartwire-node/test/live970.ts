@@ -13,6 +13,7 @@
 // netezza/<host>. The run creates I970_* tables in the test database and
 // drops them at the end. It runs no cancel and no timeout (NPS 7.2).
 
+import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -156,6 +157,29 @@ async function exttab(base: ConnectOptions, label: string): Promise<void> {
     await c.rollback();
     const n4 = Number(Object.values((await c.query("SELECT COUNT(*) FROM I970_DST")).rows[0])[0]);
     check(n4 === 5, "the roll-back removed the rows of the transaction", `count=${n4}`);
+
+    // 10. FIFOs (POSIX): a writer with a pause between rows, and a reader.
+    if (process.platform !== "win32") {
+      const fin = path.join(dir, "in.fifo");
+      execFileSync("mkfifo", [fin]);
+      const w = spawn("sh", ["-c", "exec > \"$1\"; printf '6|zeta\\n'; sleep 0.5; printf '7|eta\\n'", "sh", fin], { stdio: "ignore" });
+      const before = Number(Object.values((await c.query("SELECT COUNT(*) FROM I970_DST")).rows[0])[0]);
+      const nf = await c.execute(`INSERT INTO I970_DST SELECT * FROM EXTERNAL '${fin}' (ID INTEGER, NAME VARCHAR(20)) ` +
+        `USING (REMOTESOURCE 'odbc' DELIMITER '|' LOGDIR '${dir}')`);
+      const after = Number(Object.values((await c.query("SELECT COUNT(*) FROM I970_DST")).rows[0])[0]);
+      check(nf === 2 && after === before + 2, "a load from a FIFO with a pause between rows loads every row", `rowCount=${nf}`);
+      w.kill();
+      const fout = path.join(dir, "out.fifo");
+      execFileSync("mkfifo", [fout]);
+      const copy = path.join(dir, "fifo-copy.dat");
+      const rd = spawn("sh", ["-c", "cat \"$1\" > \"$2\"", "sh", fout, copy], { stdio: "ignore" });
+      // Register the exit listener first: the reader can exit before execute() returns.
+      const readerDone = new Promise<void>((r) => rd.once("exit", () => r()));
+      await new Promise((r) => setTimeout(r, 300)); // the reader opens the FIFO
+      await c.execute(unload(fout));
+      await readerDone;
+      check(fs.readFileSync(copy, "utf8") === text, "an unload into a FIFO reaches its reader");
+    }
   } finally {
     await drop(c, "DROP TABLE I970_SRC");
     await drop(c, "DROP TABLE I970_DST");

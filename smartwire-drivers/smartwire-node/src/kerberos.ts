@@ -18,8 +18,11 @@ import { SmartWireError } from "./errors";
 
 /** The part of a KerberosClient of the "kerberos" package that the driver uses. */
 export interface GssClient {
-  /** One init_sec_context step. Input and output are base64; "" for none. */
-  step(challenge: string): Promise<string>;
+  /**
+   * One init_sec_context step. The input is base64 ("" for none). The
+   * output is base64, or null (version 7.1.0) when GSSAPI has no token to send.
+   */
+  step(challenge: string): Promise<string | null>;
   /** True when the security context is complete. */
   readonly contextComplete: boolean;
 }

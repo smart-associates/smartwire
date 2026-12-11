@@ -5,11 +5,12 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import * as tls from "node:tls";
 import { parseCharVarcharEncoding } from "./charenc";
 import { DbosDescriptor, parseDataRow, parseRowDescription } from "./decode";
 import { CommitOutcomeUnknownError, SmartWireError } from "./errors";
-import { checkExtOptions, ExtStatement, MAX_EXT_NAME, type ExtOptions, type Sink } from "./exttab";
+import { checkExtOptions, ExtStatement, extHooks, MAX_EXT_NAME, type ExtOptions, type LoadFile, type Sink } from "./exttab";
 import { kerberosError, kerberosLoader, servicePrincipal, stripGss, wrapGss, type GssClient, type KerberosModule } from "./kerberos";
 import { resolveSettings, settingStatements } from "./session";
 import {
@@ -76,6 +77,10 @@ const EXTAB_DONE = 3;
  */
 const EXTAB_ERROR_FRAME = Buffer.from([0, 0, 0, 2, 0, 2, 0x45, 0x52, 0, 2, 0x4f, 0x52]);
 const LOG_SUFFIX: Record<number, string> = { 1: ".nzlog", 2: ".nzbad", 3: ".nzstats" };
+const fsOpen = promisify(fs.open);
+const fsRead = promisify(fs.read);
+/** A wait on a local file ended because the statement stopped. */
+const STOPPED = Symbol("stopped");
 
 const ABORT_STATE = "*ABORT STATE*";
 const TX_ABORTED = "the transaction is aborted because an earlier statement failed; roll back " +
@@ -132,6 +137,8 @@ interface Run {
   done: boolean;
   timeoutMs: number;
   abortReason?: unknown;
+  /** Called once when a cancel starts (a wait on a local file stops then). */
+  wake?: () => void;
 }
 
 /** Errors that mean the link to the server is lost. */
@@ -507,7 +514,7 @@ export class Connection {
       client = await mod.initializeClient(servicePrincipal(this.host), {
         flags: mod.GSS_C_MUTUAL_FLAG, mechOID: mod.GSS_MECH_OID_KRB5,
       });
-      first = Buffer.from(await client.step(""), "base64");
+      first = Buffer.from((await client.step("")) ?? "", "base64");
     } catch (e) {
       throw kerberosError("context initialisation", e);
     }
@@ -571,15 +578,21 @@ export class Connection {
    */
   private async kerberosGss(mod: KerberosModule): Promise<void> {
     const [client, token] = await this.gssStart(mod);
+    if (token.length === 0) throw new SmartWireError("Kerberos: GSSAPI gave no first token");
     this.sendFramed(token);
     let serverTokens = 0;
+    let lastOut = token.length;
     for (;;) {
       const tag = await this.reader.byte();
       if (tag === 0x45) throw new SmartWireError(`GSS auth: authentication failed: ${await this.readErrorBody()} (frame 'E')`);
       if (tag !== 0x52) throw new SmartWireError(`GSS auth: expected 'R', got 0x${tag.toString(16).padStart(2, "0")}`);
       const code = await this.reader.int32();
       if (code === AUTH_OK) {
-        if (serverTokens === 0 || !client.contextComplete) {
+        // The context is complete only when GSSAPI has checked a server
+        // token and gave no token back. SSPI on Windows sets
+        // contextComplete after every step, so the "no output token" rule
+        // is the check that holds on every platform.
+        if (serverTokens === 0 || lastOut !== 0 || !client.contextComplete) {
           throw new SmartWireError("Kerberos: the server sent AUTH_OK before mutual authentication was complete (no " +
             "verified reply token from the server); the server is not authenticated, so the driver refuses to continue");
         }
@@ -589,11 +602,13 @@ export class Connection {
       const tokenIn = await this.readLp("GSS token");
       let out: Buffer;
       try {
-        out = Buffer.from(await client.step(tokenIn.toString("base64")), "base64");
+        // The "kerberos" package gives null when GSSAPI has no token to send.
+        out = Buffer.from((await client.step(tokenIn.toString("base64"))) ?? "", "base64");
       } catch (e) {
         throw kerberosError("check of the server token", e);
       }
       serverTokens++;
+      lastOut = out.length;
       if (out.length) this.sendFramed(out);
     }
   }
@@ -964,6 +979,7 @@ export class Connection {
   private requestCancel(run: Run, reason: CancelReason): void {
     if (run.done || run.cancelReason !== undefined) return;
     run.cancelReason = reason;
+    run.wake?.();
     this.sink?.release();
     const once = async (): Promise<void> => {
       if (run.done) return;
@@ -1242,7 +1258,7 @@ export class Connection {
         if (status === EXTAB_DATA) {
           const n = await this.reader.int32();
           if (n < 0 || n > MAX_MESSAGE) this.malformed(`external table data block length ${n}`);
-          await out.write(await this.reader.read(n));
+          await out.write(await this.reader.read(n), () => this.stopReason());
           if (out.error !== undefined) ext.refuse(`unload: ${out.error}`);
         } else if (status === EXTAB_DONE) {
           return;
@@ -1270,11 +1286,46 @@ export class Connection {
     if (guard) this.startLoadGuard();
   }
 
+  /** Why the running statement stops, or undefined while it runs. */
+  private stopReason(): string | undefined {
+    if (this.closed) return "the connection is closed";
+    const r = this.run?.cancelReason;
+    return r === undefined ? undefined : `the statement was cancelled (${r})`;
+  }
+
+  /**
+   * A promise that resolves when the running statement is cancelled (also
+   * by its timeout or AbortSignal) or the socket closes. A wait on a local
+   * file races it, so the event loop and the cancel stay in charge.
+   */
+  private stopWaiter(): { stopped: Promise<typeof STOPPED>; dispose: () => void } {
+    const run = this.run;
+    const sock = this.sock;
+    let resolve: (v: typeof STOPPED) => void = () => undefined;
+    const stopped = new Promise<typeof STOPPED>((r) => { resolve = r; });
+    const fire = (): void => resolve(STOPPED);
+    if (this.stopReason() !== undefined) fire();
+    if (run !== undefined) run.wake = fire;
+    sock.once("close", fire);
+    return {
+      stopped,
+      dispose: () => {
+        if (run !== undefined && run.wake === fire) run.wake = undefined;
+        sock.off("close", fire);
+      },
+    };
+  }
+
   /**
    * 'l': the server asks for the file of a load. A refused or failed file
    * gets the ERROR frame, never DONE: DONE reads as an empty file, and an
    * autocommit load would commit 0 rows. A cancel of the caller during the
    * load also sends the ERROR frame and stops the data.
+   *
+   * The reads run in the thread pool (fs.read), never on the event loop:
+   * a FIFO with a slow or silent writer must not stop the timers of the
+   * query timeout, the cancel and the guard. Only a read of 0 bytes is the
+   * end of the file: a pipe gives short reads in the middle of its data.
    */
   private async extLoad(ext: ExtStatement): Promise<void> {
     await this.reader.read(4); // pad
@@ -1285,47 +1336,113 @@ export class Connection {
     this.write(v);
     await this.reader.read(4); // format
     const block = await this.reader.int32();
-    let fd: number | undefined;
+    let file: LoadFile | undefined;
     try {
-      fd = ext.openLoad(name, block);
+      file = ext.openLoad(name, block);
     } catch (e) {
       ext.loadError = `load: cannot read ${name}: ${(e as Error).message}`;
       this.extSendLoadError(true);
       return;
     }
-    if (fd === undefined) {
+    if (file === undefined) {
       this.extSendLoadError(true);
       return;
     }
+    const f = file;
+    const stop = this.stopWaiter();
+    // A thread-pool open or read that a stop left behind: close its file when it ends.
+    let pending: Promise<unknown> | undefined;
+    let fd = f.fd;
+    const cancelled = (): void => {
+      ext.loadError = `the statement stopped during the load: ${this.stopReason() ?? "stopped"}`;
+      // The cancel request is on its way; the cancel drain bounds the wait.
+      if (!this.closed) this.extSendLoadError(false);
+    };
     try {
-      const buf = Buffer.alloc(block);
-      for (;;) {
-        if (this.run?.cancelReason !== undefined) {
-          // The cancel request is on its way; the cancel drain bounds the wait.
-          ext.loadError = `the statement was cancelled (${this.run.cancelReason}) during the load`;
-          this.extSendLoadError(false);
+      if (f.fifo) {
+        // The checked descriptor is non-blocking: a read of it gives 0 bytes
+        // before any writer opens. Open the FIFO again, blocking, in the
+        // thread pool, and require the same file.
+        extHooks.beforeFifoOpen(f.target);
+        const op = fsOpen(f.target, f.reopenFlags);
+        const got = await Promise.race([op, stop.stopped]);
+        if (got === STOPPED) {
+          pending = op.then((x) => fs.close(x, () => undefined), () => undefined);
+          this.unblockFifo(f.target);
+          cancelled();
           return;
         }
-        let n: number;
-        try {
-          n = fs.readSync(fd, buf, 0, block, null);
-        } catch (e) {
-          ext.loadError = `load: cannot read ${name}: ${(e as Error).message}`;
+        const st = fs.fstatSync(got, { bigint: true });
+        if (!st.isFIFO() || st.dev !== f.dev || st.ino !== f.ino) {
+          fs.closeSync(got);
+          ext.loadError = `load: ${name} changed between the check and the open`;
           this.extSendLoadError(true);
           return;
         }
-        if (n === 0) break; // #71: never spin on an empty read
-        const head = Buffer.alloc(8);
-        head.writeInt32BE(EXTAB_DATA, 0);
-        head.writeInt32BE(n, 4);
-        await this.writeWait(Buffer.concat([head, buf.subarray(0, n)]));
-        if (n < block) break; // a short block is the end of the file
+        fd = got; // the checked descriptor f.fd closes in the finally
+      }
+      const buf = Buffer.alloc(block);
+      for (;;) {
+        if (this.stopReason() !== undefined) {
+          cancelled();
+          return;
+        }
+        // Fill the block; only a read of 0 bytes ends the file.
+        let n = 0;
+        let eof = false;
+        while (n < block) {
+          const op = fsRead(fd, buf, n, block - n, null);
+          let got: { bytesRead: number } | typeof STOPPED;
+          try {
+            got = await Promise.race([op, stop.stopped]);
+          } catch (e) {
+            ext.loadError = `load: cannot read ${name}: ${(e as Error).message}`;
+            this.extSendLoadError(true);
+            return;
+          }
+          if (got === STOPPED) {
+            pending = op.catch(() => undefined);
+            if (f.fifo) this.unblockFifo(f.target);
+            cancelled();
+            return;
+          }
+          if (got.bytesRead === 0) {
+            eof = true;
+            break;
+          }
+          n += got.bytesRead;
+        }
+        if (n > 0) {
+          const head = Buffer.alloc(8);
+          head.writeInt32BE(EXTAB_DATA, 0);
+          head.writeInt32BE(n, 4);
+          await this.writeWait(Buffer.concat([head, buf.subarray(0, n)]));
+        }
+        if (eof) break;
       }
       const done = Buffer.alloc(4);
       done.writeInt32BE(EXTAB_DONE, 0);
       this.write(done);
     } finally {
-      fs.closeSync(fd);
+      stop.dispose();
+      const close = fd;
+      if (pending !== undefined) void pending.finally(() => fs.close(close, () => undefined));
+      else fs.closeSync(close);
+      if (f.fifo && fd !== f.fd) fs.closeSync(f.fd);
+    }
+  }
+
+  /**
+   * After a stop, a thread-pool open of a FIFO waits for a writer. Open the
+   * FIFO for write (non-blocking) and close it: the waiting open then ends.
+   * A read that waits on a silent writer ends when that writer writes or
+   * closes; the driver closes the file then.
+   */
+  private unblockFifo(target: string): void {
+    try {
+      fs.closeSync(fs.openSync(target, fs.constants.O_WRONLY | (fs.constants.O_NONBLOCK ?? 0)));
+    } catch {
+      // No reader is waiting (ENXIO), or the FIFO is gone: nothing to wake.
     }
   }
 

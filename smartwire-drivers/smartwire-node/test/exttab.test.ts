@@ -2,13 +2,14 @@
 // against the fake server: the wire bytes and the file-safety rules.
 
 import { strict as assert } from "node:assert";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { connect, type Connection, type SmartWireError } from "../src/index";
 import { timing } from "../src/connection";
-import { extHooks } from "../src/exttab";
+import { extHooks, inside } from "../src/exttab";
 import { C, E, FakeNps, Z, target, until, type FakeSession } from "./fakenps";
 
 const warnings: string[] = [];
@@ -470,5 +471,153 @@ describe("log files", () => {
     assert.equal(r.rowCount, 1);
     assert.match(r.notices.join(), /T\.nzlog" was not written: .*ENOENT/);
     assert.ok(warnings.some((w) => /was not written/.test(w)));
+  });
+});
+
+// ---- FIFOs (review of PR #1058) -------------------------------------------------
+
+describe("FIFOs", { skip: process.platform === "win32" }, () => {
+  const kids: ChildProcess[] = [];
+  afterEach(() => {
+    for (const k of kids) k.kill("SIGKILL");
+    kids.length = 0;
+  });
+  function fifo(name: string): string {
+    const p = path.join(dir, name);
+    execFileSync("mkfifo", [p]);
+    return p;
+  }
+  function sh(script: string, p: string): void {
+    kids.push(spawn("sh", ["-c", script, "sh", p], { stdio: "ignore" }));
+  }
+
+  it("a load from a FIFO with short writes sends every row (only a 0-byte read ends the file)", async () => {
+    const p = fifo("in.fifo");
+    sh("exec > \"$1\"; printf '1|a\\n'; sleep 0.3; printf '2|b\\n'", p);
+    let got: Awaited<ReturnType<typeof readLoad>> | undefined;
+    const conn = await open({}, async (_sql, s) => {
+      s.write(l(p));
+      s.write(i32(0, 65536));
+      got = await readLoad(s);
+      s.write(Buffer.concat([C("INSERT 0 2"), Z()]));
+    });
+    await conn.query("load");
+    assert.equal(got?.end, "done");
+    assert.equal(got?.data.toString(), "1|a\n2|b\n");
+  });
+
+  it("a silent FIFO writer never stops the event loop, and the query timeout ends the load", async () => {
+    const p = fifo("in.fifo");
+    sh("exec > \"$1\"; printf '1|a\\n'; sleep 30", p);
+    let ticks = 0;
+    const timer = setInterval(() => { ticks++; }, 50);
+    let got: Awaited<ReturnType<typeof readLoad>> | undefined;
+    try {
+      const conn = await open({}, async (_sql, s) => {
+        s.write(l(p));
+        s.write(i32(0, 65536));
+        got = await readLoad(s);
+        s.write(Buffer.concat([x(), E("ERROR:  Query was cancelled."), Z()]));
+      });
+      const t0 = Date.now();
+      await assert.rejects(conn.query("load", undefined, { timeout: 500 }), (err: SmartWireError) => err.sqlstate === "57014");
+      const waited = Date.now() - t0;
+      assert.ok(waited < 3000, `the timeout fired (after ${waited} ms)`);
+      assert.ok(ticks >= 6, `a 50 ms interval kept running during the stalled load (${ticks} ticks)`);
+      assert.equal(got?.end, "error", "the load ended with the ERROR frame");
+      assert.equal((f as FakeNps).cancels.length, 1, "the timeout sent the cancel request");
+      await usable(conn);
+    } finally {
+      clearInterval(timer);
+    }
+  });
+
+  it("a FIFO swapped between the check and the blocking open is refused", async () => {
+    const p = fifo("in.fifo");
+    extHooks.beforeFifoOpen = (t) => {
+      fs.unlinkSync(t);
+      execFileSync("mkfifo", [t]);
+      sh("exec > \"$1\"; printf 'other\\n'", t);
+    };
+    let got: Awaited<ReturnType<typeof readLoad>> | undefined;
+    const conn = await open({}, async (_sql, s) => {
+      s.write(l(p));
+      s.write(i32(0, 65536));
+      got = await readLoad(s);
+      s.write(Buffer.concat([x(), E("ERROR:  Transaction rolled back by client"), Z()]));
+    });
+    await assert.rejects(conn.query("load"), /changed between the check and the open/);
+    assert.equal(got?.end, "error");
+    assert.equal(got?.data.length, 0);
+  });
+
+  it("a FIFO with no writer at all: the open waits off the event loop, and a cancel ends it", async () => {
+    const p = fifo("in.fifo");
+    const ac = new AbortController();
+    let got: Awaited<ReturnType<typeof readLoad>> | undefined;
+    const conn = await open({}, async (_sql, s) => {
+      s.write(l(p));
+      s.write(i32(0, 65536));
+      setTimeout(() => ac.abort(), 300);
+      got = await readLoad(s);
+      s.write(Buffer.concat([x(), E("ERROR:  Query was cancelled."), Z()]));
+    });
+    await assert.rejects(conn.query("load", undefined, { signal: ac.signal }), (err: SmartWireError) => err.sqlstate === "57014");
+    assert.equal(got?.end, "error");
+    assert.equal(got?.data.length, 0);
+  });
+
+  it("an unload into a FIFO whose reader does not read ends at the query timeout", async () => {
+    const p = fifo("out.fifo");
+    sh("exec 3< \"$1\"; sleep 30", p);
+    await until(() => true);
+    await new Promise((r) => setTimeout(r, 200)); // the reader has opened the FIFO
+    const conn = await open({}, async (_sql, s) => {
+      s.write(u(p));
+      await s.reader.read(4);
+      s.write(U([Buffer.alloc(512 * 1024, 0x41)]));
+      await until(() => (f as FakeNps).cancels.length === 1, 5000);
+      s.write(Buffer.concat([E("ERROR:  Query was cancelled."), Z()]));
+    });
+    const t0 = Date.now();
+    await assert.rejects(conn.query("unload", undefined, { timeout: 500 }), (err: SmartWireError) => err.sqlstate === "57014");
+    assert.ok(Date.now() - t0 < 3000, "the unload ended at the timeout, not at the reader");
+    await usable(conn);
+  });
+});
+
+describe("review items", () => {
+  it("unloadOverwrite never truncates a file with a second hard link", async () => {
+    const out = path.join(dir, "t.dat");
+    fs.writeFileSync(out, "keep");
+    fs.linkSync(out, path.join(dir, "other"));
+    const conn = await open({ unloadOverwrite: true }, unloadAnswer(out, [Buffer.from("new")]));
+    await assert.rejects(conn.query("unload"), /2 hard links; the driver does not replace it/);
+    assert.equal(fs.readFileSync(path.join(dir, "other"), "utf8"), "keep");
+  });
+
+  it("a directory swapped after the path check: the refused new file outside localDataDir is removed", async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "sw970-swap-"));
+    try {
+      const sub = path.join(dir, "sub");
+      fs.mkdirSync(sub);
+      extHooks.beforeOpen = (t) => {
+        if (t.startsWith(sub + path.sep)) {
+          fs.rmdirSync(sub);
+          fs.symlinkSync(outside, sub);
+        }
+      };
+      const conn = await open({ localDataDir: dir }, unloadAnswer("sub/t.dat", [Buffer.from("A")]));
+      await assert.rejects(conn.query("unload"), /outside localDataDir/);
+      assert.deepEqual(fs.readdirSync(outside), [], "no file is left outside localDataDir");
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("the containment compare ignores case on Windows and macOS only", () => {
+    assert.equal(inside("/Data/Root", "/data/root/x", "darwin"), true);
+    assert.equal(inside("/Data/Root", "/data/root/x", "linux"), false);
+    assert.equal(inside("/data/root", "/data/rootx", "darwin"), false, "a sibling with the same prefix is outside");
   });
 });

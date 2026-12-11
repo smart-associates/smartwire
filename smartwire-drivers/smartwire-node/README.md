@@ -243,7 +243,12 @@ await conn.execute("INSERT INTO sales SELECT * FROM EXTERNAL '/data/in/sales.dat
   "USING (REMOTESOURCE 'odbc' DELIMITER '|' LOGDIR '/data/logs')");
 ```
 
-The server names the files, so the driver treats each name as untrusted:
+The server names the files, so the driver treats each name as untrusted.
+Without `localDataDir`, the server chooses the path of each file that the
+driver reads or writes: a false server (or an attacker between client and
+server) can then ask for any file that the client user can read. Against a
+server that you do not fully trust, set `localDataDir` and use TLS with a
+certificate check.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -267,6 +272,14 @@ The server names the files, so the driver treats each name as untrusted:
   the server does not end a failed load, the driver sends a cancel request
   at half the drain time and at the full drain time, and closes the
   connection only after both.
+- A load reads its file in the thread pool, never on the event loop. A
+  FIFO with a slow or silent writer does not stop the timers: the query
+  timeout, `cancel()` and an `AbortSignal` still end the statement. Only a
+  read of 0 bytes ends the file. A cancelled read of a FIFO whose writer
+  stays open and silent holds one thread of the pool until the writer
+  writes or closes.
+- An unload into a FIFO whose reader does not read stops at the query
+  timeout, `cancel()` or an `AbortSignal`.
 - A refusal never stops the protocol in the middle: the driver reads the
   answer to its end, then the statement fails with the reason.
 
