@@ -43,8 +43,8 @@ pip install wheels/smartwire_sqlalchemy-0.2.12-py3-none-any.whl
 
 From 0.2.12 the version is the SmartWire release number (before:
 `11.1.1+smart.N`), and the driver dependency is `smartwire` (before:
-`smartwire-python`). Uninstall an old `smartwire-python` 1.17.6+smart.N
-first: it holds the same `smartwire` module.
+`smartwire-python`). Read "Upgrade from a repository wheel" below before you
+install 0.2.12 over an old wheel.
 
 ```python
 from sqlalchemy import create_engine
@@ -70,6 +70,47 @@ registers `smartwire`:
 
 Change the URL and nothing else. Alembic and pandas pick the new scheme up
 from the connection string with no further change.
+
+### Upgrade from a repository wheel
+
+Before 0.2.12, the SmartWire repository shipped the wheels
+`smartwire_python-1.17.6+smart.N`, `smartwire_sqlalchemy-11.1.1+smart.N` and
+`smartwire_pyida-1.2+smart.N`. The old `smartwire-python` and the new
+`smartwire` hold the same `smartwire` module files.
+
+**Warning:** if you install `smartwire-python` 0.2.12 while the old
+`smartwire-python` is installed, pip removes the `smartwire` module and
+reports success. The same occurs if you install `smartwire` and then remove
+the old `smartwire-python`. After that, `import smartwire` fails with
+`ModuleNotFoundError`.
+
+Do these steps once, in this order:
+
+1. Remove all the old distributions:
+
+   ```
+   pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida
+   ```
+
+2. Install the package with the version pinned. pip sorts 0.2.12 below the
+   old version numbers, so `pip install --upgrade` keeps an old wheel:
+
+   ```
+   pip install "smartwire-sqlalchemy==0.2.12"
+   ```
+
+3. Make sure that the import works:
+
+   ```
+   python -c "import smartwire; print(smartwire.__version__)"
+   ```
+
+If `import smartwire` fails after an upgrade in another order, install the
+module files again:
+
+```
+pip install --force-reinstall --no-deps smartwire
+```
 
 ### Kerberos authentication (inherited from smartwire-python `+smart.6`, live-verified)
 

@@ -9,6 +9,15 @@ Usage:
 
     python_packages.py sources
         Print the source folder of each package, one per line.
+    python_packages.py build OUT_DIR
+        Build the sdist and the wheel (from the sdist) of each package into
+        OUT_DIR, byte-reproducibly: SOURCE_DATE_EPOCH is the commit time of
+        HEAD (or the value already set), the sdist is written again with
+        no time, owner or umask in it, and the wheel is built from it. Two
+        builds of one commit give the same bytes, so a re-run of the
+        publish workflow uploads the same files (#941).
+    python_packages.py same DIR_A DIR_B
+        Check that two builds hold the same files with the same bytes.
     python_packages.py check DIST_DIR [--tag TAG] [--sdist]
         Check the built wheels (and with --sdist the sdists) in DIST_DIR:
         one version for all packages, a plain release number, the PyPI
@@ -24,11 +33,16 @@ Each command prints what it checked and exits 1 on any failure.
 """
 import argparse
 import glob
+import gzip
 import hashlib
+import io
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -77,6 +91,13 @@ DOCS_PREFIX = SOURCE_URL + "/blob/main/"
 PRODUCT_NAMES = ("IBM Netezza Performance Server (NPS)",
                  "IBM PureData System for Analytics")
 DISCLAIMER = "Not affiliated with or endorsed by IBM."
+# The upgrade from a wheel smartwire_python-1.17.6+smart.N in the wrong order
+# removes the smartwire module while pip reports success
+# (smartwire-drivers/smartwire-python/test/alias_upgrade_941_test.py). Every
+# PyPI page must show the safe order and the recovery, and pin its own
+# version: pip sorts X.Y.Z below 1.17.6+smart.N.
+UPGRADE_COMMANDS = ("pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida",
+                    "pip install --force-reinstall --no-deps smartwire")
 # A link in Markdown, or a bare URL. PyPI renders a relative link badly.
 MD_LINK = re.compile(r"\]\(([^)\s]+)\)")
 BARE_URL = re.compile(r"\b(?:https?|ftp)://[^\s)>\]`\"']+")
@@ -157,6 +178,13 @@ def _first_paragraph(description):
         if para.strip() and not para.lstrip().startswith("#"):
             return " ".join(para.split())
     return ""
+
+
+def _check_upgrade(name, version, description, bad):
+    for cmd in UPGRADE_COMMANDS + ('pip install "%s==%s"' % (name, version),):
+        if cmd not in description:
+            bad.append("%s: the long description lacks the upgrade command %r"
+                       % (name, cmd))
 
 
 def _check_texts(name, meta, description, bad):
@@ -263,6 +291,7 @@ def check(dist_dir, tag=None, sdist=False):
             if EMAIL not in got:
                 bad.append("%s: %s must be %s, got %r" % (name, field, EMAIL, got))
         _check_texts(name, meta, description, bad)
+        _check_upgrade(name, version, description, bad)
         _check_urls(name, meta, description, bad)
         _check_keywords(pkg, meta, bad)
         _check_classifiers(name, meta, bad)
@@ -339,6 +368,124 @@ def match(dist_dir, root=REPO):
     return bad, checked
 
 
+def source_date_epoch(root=REPO):
+    """SOURCE_DATE_EPOCH if set, else the commit time of HEAD."""
+    value = os.environ.get("SOURCE_DATE_EPOCH")
+    if not value:
+        value = subprocess.check_output(
+            ["git", "-C", root, "log", "-1", "--format=%ct", "HEAD"], text=True).strip()
+    if not value.isdigit():
+        raise ValueError("SOURCE_DATE_EPOCH %r is not a whole number of seconds" % value)
+    return int(value)
+
+
+def _scratch(src):
+    """The build scratch of setuptools in a source folder."""
+    return (glob.glob(os.path.join(src, "*.egg-info"))
+            + [os.path.join(src, "build")])
+
+
+def normalise_sdist(src_path, dst_path, epoch):
+    """Write src_path again as dst_path with no time, owner or umask in it.
+
+    setuptools stamps the build time on the files that it writes (PKG-INFO,
+    setup.cfg, *.egg-info) and on the gzip header, and copies the owner and
+    the mode of the checkout. Each member here gets mtime = epoch, owner
+    root:root (0:0), mode 644 (755 for a folder or an executable file), and
+    the members keep their order. The gzip header gets mtime = epoch and no
+    file name.
+    """
+    out = io.BytesIO()
+    with tarfile.open(src_path, "r:gz") as src, \
+            tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as dst:
+        for m in src.getmembers():
+            data = src.extractfile(m) if m.isfile() else None
+            m.mtime = epoch
+            m.uid = m.gid = 0
+            m.uname = m.gname = "root"
+            m.mode = 0o755 if (m.isdir() or m.mode & 0o111) else 0o644
+            m.pax_headers = {}
+            dst.addfile(m, data)
+    with open(dst_path, "wb") as f:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=f, mtime=epoch) as gz:
+            gz.write(out.getvalue())
+
+
+def build(out_dir, root=REPO, epoch=None):
+    """Build every package into out_dir; one commit gives the same bytes.
+
+    PyPI refuses a file name that it already has with other bytes, and a
+    re-run of the publish workflow builds again. So the build must not depend
+    on the time or on the checkout. The sdist is built, then normalised
+    (normalise_sdist); the wheel is built from that sdist, and setuptools
+    takes the wheel timestamps from SOURCE_DATE_EPOCH.
+    """
+    epoch = source_date_epoch(root) if epoch is None else epoch
+    env = dict(os.environ, SOURCE_DATE_EPOCH=str(epoch))
+    os.makedirs(out_dir, exist_ok=True)
+    # The wheel records the mode of the files that the build writes
+    # (dist-info), and the umask of the host sets that mode.
+    old_umask = os.umask(0o022)
+    try:
+        _build_all(out_dir, root, epoch, env)
+    finally:
+        os.umask(old_umask)
+    return epoch
+
+
+def _build_all(out_dir, root, epoch, env):
+    for pkg in PACKAGES:
+        src = os.path.join(root, pkg["src"])
+        for path in _scratch(src):  # a stale SOURCES.txt changes the sdist
+            shutil.rmtree(path, ignore_errors=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                subprocess.check_call([sys.executable, "-m", "build", "-q", "--sdist",
+                                       "--outdir", os.path.join(tmp, "raw"), src], env=env)
+            finally:
+                for path in _scratch(src):
+                    shutil.rmtree(path, ignore_errors=True)
+            raw = glob.glob(os.path.join(tmp, "raw", "*.tar.gz"))
+            if len(raw) != 1:
+                raise RuntimeError("%s: %d sdists built, want 1" % (pkg["name"], len(raw)))
+            sdist = os.path.join(out_dir, os.path.basename(raw[0]))
+            normalise_sdist(raw[0], sdist, epoch)
+            with tarfile.open(sdist) as t:
+                top = t.getmembers()[0].name.split("/")[0]
+                if hasattr(tarfile, "data_filter"):
+                    t.extractall(os.path.join(tmp, "x"), filter="data")
+                else:
+                    t.extractall(os.path.join(tmp, "x"))
+            # The umask of the build host must not reach the wheel: the
+            # wheel records the file mode of each member.
+            for dirpath, dirnames, filenames in os.walk(os.path.join(tmp, "x")):
+                for name in dirnames:
+                    os.chmod(os.path.join(dirpath, name), 0o755)
+                for name in filenames:
+                    path = os.path.join(dirpath, name)
+                    os.chmod(path, 0o755 if os.stat(path).st_mode & 0o111 else 0o644)
+            subprocess.check_call([sys.executable, "-m", "build", "-q", "--wheel",
+                                   "--outdir", out_dir, os.path.join(tmp, "x", top)], env=env)
+
+
+def same(dir_a, dir_b):
+    """Differences between two build folders: file names and SHA-256."""
+    def digests(d):
+        out = {}
+        for name in sorted(os.listdir(d)):
+            with open(os.path.join(d, name), "rb") as f:
+                out[name] = hashlib.sha256(f.read()).hexdigest()
+        return out
+    a, b = digests(dir_a), digests(dir_b)
+    bad = ["%s: only in %s" % (n, dir_a) for n in sorted(set(a) - set(b))]
+    bad += ["%s: only in %s" % (n, dir_b) for n in sorted(set(b) - set(a))]
+    bad += ["%s: the bytes differ (%s, %s)" % (n, a[n][:12], b[n][:12])
+            for n in sorted(set(a) & set(b)) if a[n] != b[n]]
+    if not a:
+        bad.append("%s: no files" % dir_a)
+    return bad, len(a)
+
+
 def url_status(dist_dir):
     """[(url, status or error text)] for every URL of the built wheels."""
     import urllib.error
@@ -373,18 +520,28 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("sources")
+    b = sub.add_parser("build")
+    b.add_argument("out_dir")
     c = sub.add_parser("check")
     c.add_argument("dist_dir")
     c.add_argument("--tag")
     c.add_argument("--sdist", action="store_true")
     m = sub.add_parser("match")
     m.add_argument("dist_dir")
+    sm = sub.add_parser("same")
+    sm.add_argument("dir_a")
+    sm.add_argument("dir_b")
     u = sub.add_parser("urls")
     u.add_argument("dist_dir")
     args = ap.parse_args(argv)
     if args.cmd == "sources":
         for pkg in PACKAGES:
             print(pkg["src"])
+        return 0
+    if args.cmd == "build":
+        epoch = build(args.out_dir)
+        print("built %d packages into %s with SOURCE_DATE_EPOCH=%d"
+              % (len(PACKAGES), args.out_dir, epoch))
         return 0
     if args.cmd == "check":
         bad, versions = check(args.dist_dir, args.tag, args.sdist)
@@ -394,6 +551,13 @@ def main(argv=None):
         print("python packages: %s, metadata rules pass%s"
               % (", ".join("%s %s" % kv for kv in sorted(versions.items())),
                  ", tag %s matches" % args.tag if args.tag else ""))
+        return 0
+    if args.cmd == "same":
+        bad, count = same(args.dir_a, args.dir_b)
+        if bad:
+            print("THE TWO BUILDS DIFFER:\n  " + "\n  ".join(bad))
+            return 1
+        print("the two builds are byte-identical (%d files)" % count)
         return 0
     if args.cmd == "urls":
         rows = url_status(args.dist_dir)

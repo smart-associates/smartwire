@@ -222,8 +222,8 @@ pip install wheels/smartwire-0.2.12-py3-none-any.whl         # the wheel in this
 `smartwire-python` on PyPI is an alias: it installs `smartwire` of the same
 version. From 0.2.12 the version is the SmartWire release number; before, it
 was `1.17.6+smart.N` and the wheel was `smartwire_python-1.17.6+smart.N`.
-That old wheel holds the same `smartwire` module: run
-`pip uninstall smartwire-python` before you install `smartwire`.
+That old wheel holds the same `smartwire` module: read "Upgrade from a
+repository wheel" below before you install `smartwire`.
 
 ```python
 import smartwire
@@ -253,6 +253,47 @@ import smartwire        # was: import nzpy
 ```
 
 Nothing else in calling code changes.
+
+### Upgrade from a repository wheel
+
+Before 0.2.12, the SmartWire repository shipped the wheels
+`smartwire_python-1.17.6+smart.N`, `smartwire_sqlalchemy-11.1.1+smart.N` and
+`smartwire_pyida-1.2+smart.N`. The old `smartwire-python` and the new
+`smartwire` hold the same `smartwire` module files.
+
+**Warning:** if you install `smartwire-python` 0.2.12 while the old
+`smartwire-python` is installed, pip removes the `smartwire` module and
+reports success. The same occurs if you install `smartwire` and then remove
+the old `smartwire-python`. After that, `import smartwire` fails with
+`ModuleNotFoundError`.
+
+Do these steps once, in this order:
+
+1. Remove all the old distributions:
+
+   ```
+   pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida
+   ```
+
+2. Install the package with the version pinned. pip sorts 0.2.12 below the
+   old version numbers, so `pip install --upgrade` keeps an old wheel:
+
+   ```
+   pip install "smartwire==0.2.12"
+   ```
+
+3. Make sure that the import works:
+
+   ```
+   python -c "import smartwire; print(smartwire.__version__)"
+   ```
+
+If `import smartwire` fails after an upgrade in another order, install the
+module files again:
+
+```
+pip install --force-reinstall --no-deps smartwire
+```
 
 ## External tables (the reason most people want this build)
 

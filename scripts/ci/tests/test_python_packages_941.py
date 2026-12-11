@@ -17,6 +17,8 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / ".github/workflows/pypi-publish.yml"
+CI = ROOT / ".github/workflows/ci.yml"
+CONSTRAINTS = ROOT / ".github/python-build-constraints.txt"
 
 _spec = importlib.util.spec_from_file_location("python_packages", ROOT / "scripts/ci/python_packages.py")
 pp = importlib.util.module_from_spec(_spec)
@@ -27,6 +29,14 @@ DESCRIPTION = """# pkg
 
 The package for IBM Netezza Performance Server (NPS) and IBM PureData System
 for Analytics, from Smart Associates.
+
+## Upgrade from a repository wheel
+
+```
+pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida
+pip install "{pin}"
+pip install --force-reinstall --no-deps smartwire
+```
 
 ## Links
 
@@ -76,6 +86,7 @@ def _write_wheel(dist, pkg, version=V, body=DESCRIPTION, code=b"x = 1\n", **chan
             lines.append("%s: %s" % (key, v))
     prefix = pp.wheel_prefix(pkg["name"])
     path = dist / ("%s%s-py3-none-any.whl" % (prefix, version))
+    body = body.replace("{pin}", "%s==%s" % (pkg["name"], fields["Version"]))
     with zipfile.ZipFile(path, "w") as z:
         z.writestr(prefix.rstrip("-") + "/__init__.py", code)
         z.writestr("%s%s.dist-info/METADATA" % (prefix, version),
@@ -140,6 +151,14 @@ def test_a_missing_package_is_refused(tmp_path):
     (DESCRIPTION.replace("IBM PureData System\nfor Analytics", "PureData"), "first paragraph"),
     ("[Docs](docs/README.md)\n" + DESCRIPTION, "not an absolute https:// URL"),
     (DESCRIPTION.replace("https://github", "http://github"), "not an absolute https:// URL"),
+    # #941 review: the upgrade steps from a repository wheel must stay on
+    # every page; the pin must be the version of the page.
+    (DESCRIPTION.replace("pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida\n", ""),
+     "lacks the upgrade command 'pip uninstall"),
+    (DESCRIPTION.replace("pip install --force-reinstall --no-deps smartwire\n", ""),
+     "lacks the upgrade command 'pip install --force-reinstall"),
+    (DESCRIPTION.replace('"{pin}"', '"smartwire==0.2.11"'),
+     "lacks the upgrade command 'pip install \"smartwire==0.2.12\"'"),
 ])
 def test_a_broken_long_description_is_refused(tmp_path, body, expect):
     for pkg in pp.PACKAGES:
@@ -293,9 +312,110 @@ def test_every_action_is_pinned_by_full_commit_sha():
 def test_the_build_job_runs_every_check():
     doc, _ = _wf()
     text = "\n".join(s.get("run", "") for s in doc["jobs"]["build"]["steps"])
-    for needed in ("python_packages.py sources", "python_packages.py check dist --sdist --tag",
+    for needed in ("python_packages.py build dist", "python_packages.py check dist --sdist --tag",
                    "python_packages.py match dist", "twine check --strict"):
         assert needed in text, needed
     uploads = [s["with"]["name"] for s in doc["jobs"]["build"]["steps"]
                if s.get("uses", "").startswith("actions/upload-artifact@")]
     assert uploads == ["dist-" + p["name"] for p in pp.PACKAGES]
+
+
+# --- the review of PR #1048 ----------------------------------------------
+
+def _pins():
+    return dict(line.split("==") for line in CONSTRAINTS.read_text().splitlines()
+                if line and not line.startswith("#"))
+
+
+def test_the_build_tools_come_from_the_constraints_file():
+    """NIT 4: one file pins the build tools, also in build isolation."""
+    pins = _pins()
+    assert {"build", "setuptools", "wheel", "twine", "trove-classifiers"} <= set(pins)
+    want = "${{ github.workspace }}/.github/python-build-constraints.txt"
+    doc, _ = _wf()
+    assert doc["jobs"]["build"]["env"]["PIP_CONSTRAINT"] == want
+    ci = yaml.safe_load(CI.read_text())
+    steps = {st.get("name"): st for st in ci["jobs"]["python"]["steps"]}
+    for name in ("rebuild the four Python packages from source",
+                 "python packages build byte-reproducibly (#941)"):
+        assert steps[name]["env"]["PIP_CONSTRAINT"] == want, name
+    for text in (WORKFLOW.read_text(), CI.read_text()):
+        assert "build==" not in text and "twine==" not in text, "a pin outside the file"
+
+
+def test_a_tag_must_be_on_main():
+    """NIT 6: the build job refuses a py-v* tag on a commit off main."""
+    doc, _ = _wf()
+    steps = doc["jobs"]["build"]["steps"]
+    assert steps[0]["uses"].startswith("actions/checkout@")
+    assert steps[0]["with"]["fetch-depth"] == 0
+    assert steps[0]["with"]["persist-credentials"] is False
+    anc = [st for st in steps if "merge-base --is-ancestor" in st.get("run", "")]
+    assert len(anc) == 1
+    assert anc[0]["if"] == "github.event_name == 'push'"
+    assert '"$GITHUB_SHA" origin/main' in anc[0]["run"] and "exit 1" in anc[0]["run"]
+    # The check runs before the build and before any upload.
+    assert steps.index(anc[0]) < min(i for i, st in enumerate(steps) if "python_packages.py" in st.get("run", ""))
+
+
+def test_the_header_says_how_to_recover_a_partial_publish():
+    """SHOULD 3: no skip-existing; a re-run must upload the same bytes."""
+    text = WORKFLOW.read_text()
+    assert "Re-run failed jobs" in text
+    assert "skip-existing" not in text.replace("does not skip existing", "")
+
+
+def test_ci_builds_twice_and_runs_the_alias_upgrade():
+    ci = yaml.safe_load(CI.read_text())
+    runs = "\n".join(st.get("run", "") for st in ci["jobs"]["python"]["steps"])
+    assert "python_packages.py build build-dist" in runs
+    assert "git worktree add --detach" in runs
+    assert 'python_packages.py same build-dist "$RUNNER_TEMP/build2"' in runs
+    assert "test/alias_upgrade_941_test.py build-dist" in runs
+
+
+def _sdist(path, mtime, uid, mode, gz_mtime):
+    import gzip, io, tarfile
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as t:
+        for name, data in (("pkg-1/PKG-INFO", b"Name: pkg\n"), ("pkg-1/run.sh", b"#!/bin/sh\n")):
+            info = tarfile.TarInfo(name)
+            info.size, info.mtime, info.uid, info.gid = len(data), mtime, uid, uid
+            info.mode = mode | (0o111 if name.endswith(".sh") else 0)
+            info.uname = info.gname = "builder%d" % uid
+            t.addfile(info, io.BytesIO(data))
+    with open(path, "wb") as f, gzip.GzipFile(filename="x.tar", mode="wb", fileobj=f, mtime=gz_mtime) as g:
+        g.write(raw.getvalue())
+
+
+def test_normalise_sdist_removes_time_owner_and_umask(tmp_path):
+    import tarfile
+    _sdist(tmp_path / "a.tar.gz", 1000, 1001, 0o664, 5)
+    _sdist(tmp_path / "b.tar.gz", 2000, 0, 0o644, 9)
+    assert (tmp_path / "a.tar.gz").read_bytes() != (tmp_path / "b.tar.gz").read_bytes()
+    (tmp_path / "na").mkdir()
+    (tmp_path / "nb").mkdir()
+    pp.normalise_sdist(str(tmp_path / "a.tar.gz"), str(tmp_path / "na/p.tar.gz"), 777)
+    pp.normalise_sdist(str(tmp_path / "b.tar.gz"), str(tmp_path / "nb/p.tar.gz"), 777)
+    assert pp.same(str(tmp_path / "na"), str(tmp_path / "nb")) == ([], 1)
+    with tarfile.open(tmp_path / "na/p.tar.gz") as t:
+        got = {m.name: (m.mtime, m.uid, m.uname, oct(m.mode)) for m in t.getmembers()}
+        assert t.extractfile("pkg-1/PKG-INFO").read() == b"Name: pkg\n"
+    assert got == {"pkg-1/PKG-INFO": (777, 0, "root", "0o644"),
+                   "pkg-1/run.sh": (777, 0, "root", "0o755")}
+
+
+def test_same_names_every_difference(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    (a / "x.whl").write_bytes(b"1")
+    (b / "x.whl").write_bytes(b"2")
+    (a / "only-a.whl").write_bytes(b"")
+    bad, count = pp.same(str(a), str(b))
+    assert count == 2
+    assert any("x.whl: the bytes differ" in m for m in bad), bad
+    assert any("only-a.whl: only in" in m for m in bad), bad
+    empty = tmp_path / "e"
+    empty.mkdir()
+    assert any("no files" in m for m in pp.same(str(empty), str(empty))[0])

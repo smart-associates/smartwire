@@ -288,14 +288,26 @@ jobs:
       - name: rebuild the four Python packages from source
         # #941: the same build as .github/workflows/pypi-publish.yml: each
         # wheel is built from its sdist, so a file missing from an sdist
-        # fails here and not at release time.
+        # fails here and not at release time. PIP_CONSTRAINT pins the build
+        # tools, also inside the isolated build environment.
+        env:
+          PIP_CONSTRAINT: ${{ github.workspace }}/.github/python-build-constraints.txt
         run: |
-          pip install build==1.4.4 twine==6.2.0 trove-classifiers==2026.9.21.13
+          pip install -c .github/python-build-constraints.txt build twine trove-classifiers
           rm -rf build-dist
-          for src in $(python scripts/ci/python_packages.py sources); do
-            python -m build -q --outdir build-dist "$src"
-          done
+          python scripts/ci/python_packages.py build build-dist
           ls -l build-dist
+      - name: python packages build byte-reproducibly (#941)
+        # PyPI refuses a file name that it already has with other bytes. A
+        # second build of the same commit, from another folder and with
+        # another umask, must give the same bytes.
+        env:
+          PIP_CONSTRAINT: ${{ github.workspace }}/.github/python-build-constraints.txt
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/copy" HEAD
+          (umask 002 && python "$RUNNER_TEMP/copy/scripts/ci/python_packages.py" build "$RUNNER_TEMP/build2")
+          python scripts/ci/python_packages.py same build-dist "$RUNNER_TEMP/build2"
+          git worktree remove --force "$RUNNER_TEMP/copy"
       - name: shipped wheels must match the driver-src rebuild
         # The wheel under wheels/ is the artifact customers install; this is
         # the gate against the stale-wheel failure mode (a fix present in the
@@ -307,6 +319,13 @@ jobs:
         run: |
           python scripts/ci/python_packages.py check build-dist --sdist
           python -m twine check --strict build-dist/*
+      - name: smartwire-python alias over an old wheel, documented recovery (#941)
+        # The PyPI pages tell users how to upgrade from a repository wheel
+        # smartwire-python 1.17.6+smart.N. This runs the hazard, the
+        # recovery and the safe order in new venvs with no package index.
+        run: |
+          pip download -q --only-binary=:all: -d "$RUNNER_TEMP/wheelhouse" scramp looseversion
+          python smartwire-drivers/smartwire-python/test/alias_upgrade_941_test.py build-dist "$RUNNER_TEMP/wheelhouse"
       - name: renamed dialect resolves, old namespace gone
         run: |
           pip install sqlalchemy scramp looseversion alembic

@@ -21,9 +21,49 @@ that installs this package. On a host with no index access, install the
 wheel file with `pip install smartwire-<version>-py3-none-any.whl` and add
 `--no-deps` when `scramp` and `looseversion` are already installed.
 
-If a wheel named `smartwire_python-1.17.6+smart.N` from the SmartWire
-repository is installed, remove it first with `pip uninstall smartwire-python`.
-It holds the same `smartwire` module.
+If an old wheel from the SmartWire repository is installed, read
+"Upgrade from a repository wheel" first.
+
+## Upgrade from a repository wheel
+
+Before 0.2.12, the SmartWire repository shipped the wheels
+`smartwire_python-1.17.6+smart.N`, `smartwire_sqlalchemy-11.1.1+smart.N` and
+`smartwire_pyida-1.2+smart.N`. The old `smartwire-python` and the new
+`smartwire` hold the same `smartwire` module files.
+
+**Warning:** if you install `smartwire-python` 0.2.12 while the old
+`smartwire-python` is installed, pip removes the `smartwire` module and
+reports success. The same occurs if you install `smartwire` and then remove
+the old `smartwire-python`. After that, `import smartwire` fails with
+`ModuleNotFoundError`.
+
+Do these steps once, in this order:
+
+1. Remove all the old distributions:
+
+   ```
+   pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida
+   ```
+
+2. Install the package with the version pinned. pip sorts 0.2.12 below the
+   old version numbers, so `pip install --upgrade` keeps an old wheel:
+
+   ```
+   pip install "smartwire==0.2.12"
+   ```
+
+3. Make sure that the import works:
+
+   ```
+   python -c "import smartwire; print(smartwire.__version__)"
+   ```
+
+If `import smartwire` fails after an upgrade in another order, install the
+module files again:
+
+```
+pip install --force-reinstall --no-deps smartwire
+```
 
 ## First connection
 

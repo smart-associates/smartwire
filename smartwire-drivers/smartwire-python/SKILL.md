@@ -17,7 +17,9 @@ From 0.2.12 (#941) the distribution is `smartwire` (`pip install smartwire`)
 and the version is the SmartWire release number; `smartwire-python` is an
 alias that depends on `smartwire` of the same version. The code of 0.2.12 is
 the code of `1.17.6+smart.69`. Uninstall an old `smartwire-python`
-1.17.6+smart.N before you install `smartwire`: both hold the module.
+1.17.6+smart.N before you install `smartwire`: both hold the module. In the
+wrong order pip removes the module and reports success; repair it with
+`pip install --force-reinstall --no-deps smartwire`.
 
 ## Where to get it
 - **This skill ships it**: `wheels/smartwire-0.2.12-py3-none-any.whl`

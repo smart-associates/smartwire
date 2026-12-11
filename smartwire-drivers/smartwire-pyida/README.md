@@ -36,8 +36,8 @@ pip install wheels/smartwire-0.2.12-py3-none-any.whl \
 
 From 0.2.12 the version is the SmartWire release number (before:
 `1.2+smart.N`), and the driver dependency is `smartwire` (before:
-`smartwire-python`). Uninstall an old `smartwire-python` 1.17.6+smart.N
-first: it holds the same `smartwire` module. The PyPI page of the package is
+`smartwire-python`). Read "Upgrade from a repository wheel" below before you
+install 0.2.12 over an old wheel. The PyPI page of the package is
 [`driver-src/PYPI.md`](driver-src/PYPI.md).
 
 `pip install 'smartwire-pyida[odbc]'` adds pyodbc for an ODBC connection.
@@ -57,6 +57,47 @@ Put the jar on `CLASSPATH`, or in the `smartwire_pyida` package folder. `uid`
 and `pwd` go to the driver as connection properties, not in the URL. The
 smartwire JDBC driver runs in auto-commit mode, so `jdbc:smartwire:` with
 `autocommit=False` raises `IdaDataBaseError`.
+
+### Upgrade from a repository wheel
+
+Before 0.2.12, the SmartWire repository shipped the wheels
+`smartwire_python-1.17.6+smart.N`, `smartwire_sqlalchemy-11.1.1+smart.N` and
+`smartwire_pyida-1.2+smart.N`. The old `smartwire-python` and the new
+`smartwire` hold the same `smartwire` module files.
+
+**Warning:** if you install `smartwire-python` 0.2.12 while the old
+`smartwire-python` is installed, pip removes the `smartwire` module and
+reports success. The same occurs if you install `smartwire` and then remove
+the old `smartwire-python`. After that, `import smartwire` fails with
+`ModuleNotFoundError`.
+
+Do these steps once, in this order:
+
+1. Remove all the old distributions:
+
+   ```
+   pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida
+   ```
+
+2. Install the package with the version pinned. pip sorts 0.2.12 below the
+   old version numbers, so `pip install --upgrade` keeps an old wheel:
+
+   ```
+   pip install "smartwire-pyida==0.2.12"
+   ```
+
+3. Make sure that the import works:
+
+   ```
+   python -c "import smartwire; print(smartwire.__version__)"
+   ```
+
+If `import smartwire` fails after an upgrade in another order, install the
+module files again:
+
+```
+pip install --force-reinstall --no-deps smartwire
+```
 
 ## Coming from IBM nzpyida
 
