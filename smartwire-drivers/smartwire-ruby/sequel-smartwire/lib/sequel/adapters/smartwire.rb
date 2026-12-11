@@ -1,0 +1,201 @@
+# frozen_string_literal: true
+
+# (#983) Sequel adapter for IBM Netezza (NPS) over the SmartWire Ruby driver.
+#
+#   require 'sequel'
+#   DB = Sequel.connect('smartwire://user:password@nps-host:5480/DATABASE')
+#   DB = Sequel.connect(adapter: 'smartwire', host: 'nps-host', database: 'DB', user: 'u', password: 'p')
+#
+# Every other option goes to SmartWire::Client.connect (security_level,
+# ssl_verify, session, char_varchar_encoding, ...). The adapter always
+# connects with typed: true, so values come back as Integer, BigDecimal,
+# Float, true/false, Date and Time (Sequel's timezone rules apply to TIMESTAMP).
+#
+# NPS facts that shape the adapter:
+# - No SAVEPOINT: a nested DB.transaction joins the outer one; savepoint:
+#   true raises.
+# - No RETURNING and no auto-increment: insert returns nil. Give the key.
+# - After an error inside a transaction, NPS ignores every statement; the
+#   driver raises 25P02 until ROLLBACK, and COMMIT raises 40000 (#237).
+# - Unquoted names fold to upper case (Sequel's default input/output case).
+require 'sequel'
+require 'smartwire'
+
+module Sequel
+  module SmartWire
+    # Column OIDs of binary types: their values become Sequel::SQL::Blob.
+    BLOB_OIDS = [17, 2568, 2569].freeze
+
+    class Database < Sequel::Database
+      set_adapter_scheme :smartwire
+
+      # Options that are not SmartWire::Client.connect keywords.
+      SEQUEL_ONLY = %i[adapter adapter_class uri url orig_opts max_connections pool_timeout servers
+                       single_threaded test logger loggers sql_log_level log_warn_duration
+                       after_connect connect_sqls default_string_column_size identifier_input_method
+                       identifier_output_method quote_identifiers preconnect preconnect_concurrently
+                       keep_reference extensions name sharded pool_class connection_handling
+                       connection_validator_timeout default_dataset_class disconnection_proc
+                       before_preconnect connection_expiration_timeout servers_hash provides_accurate_rows_matched
+                       cache_schema].freeze
+      CONNECT_KEYS = ::SmartWire::Client.method(:connect).parameters.map { |_type, name| name }.freeze
+
+      def connect(server)
+        opts = server_opts(server)
+        kw = {}
+        opts.each do |k, v|
+          key = k.to_sym
+          next if SEQUEL_ONLY.include?(key) || !CONNECT_KEYS.include?(key)
+
+          kw[key] = v
+        end
+        kw[:port] = Integer(kw[:port]) if kw[:port].is_a?(String) # a URL gives a String
+        kw[:typed] = true
+        ::SmartWire::Client.connect(**kw)
+      rescue ::SmartWire::Error => e
+        raise_error(e, classes: database_error_classes)
+      end
+
+      def disconnect_connection(conn)
+        conn.close unless conn.closed?
+      end
+
+      def database_type = :netezza
+
+      # Run sql and give the SmartWire::Result (or nil) to the block.
+      def execute(sql, opts = OPTS)
+        synchronize(opts[:server]) do |conn|
+          res = run(conn, sql) { conn.query(sql) }
+          yield res if defined?(yield)
+          nil
+        end
+      end
+
+      # The affected rows of an INSERT, UPDATE or DELETE.
+      def execute_dui(sql, opts = OPTS)
+        synchronize(opts[:server]) { |conn| run(conn, sql) { conn.do(sql) } }
+      end
+
+      # NPS has no RETURNING and no auto-increment key: nil.
+      def execute_insert(sql, opts = OPTS)
+        execute_dui(sql, opts)
+        nil
+      end
+
+      # Stream the rows of sql from the socket in bounded memory (Dataset#stream).
+      def execute_stream(sql, opts = OPTS, &blk)
+        synchronize(opts[:server]) { |conn| run(conn, sql) { conn.each_row(sql, &blk) } }
+      end
+
+      def supports_savepoints? = false
+      def supports_transactional_ddl? = true
+      def supports_create_table_if_not_exists? = false
+      def supports_drop_table_if_exists? = true
+
+      # NPS writes DROP TABLE name IF EXISTS (the words after the name).
+      def drop_table_sql(name, options)
+        "DROP TABLE #{quote_schema_table(name)}#{' IF EXISTS' if options[:if_exists]}"
+      end
+
+      private
+
+      def run(conn, sql, &blk)
+        log_connection_yield(sql, conn, &blk)
+      rescue ::SmartWire::Error => e
+        raise_error(e, disconnect: e.is_a?(::SmartWire::ConnectionLostError) || conn.closed?)
+      end
+
+      # The driver follows the transaction from the server tags and owns the
+      # failed state (#237): use its methods, never bare SQL text.
+      def begin_transaction(conn, opts = OPTS)
+        run(conn, begin_transaction_sql) { conn.begin_transaction }
+      end
+
+      def commit_transaction(conn, opts = OPTS)
+        run(conn, commit_transaction_sql) { conn.commit }
+      end
+
+      def rollback_transaction(conn, opts = OPTS)
+        run(conn, rollback_transaction_sql) { conn.rollback }
+      end
+
+      def connection_execute_method = :query
+      def database_error_classes = [::SmartWire::Error]
+      def database_exception_sqlstate(exception, _opts) = exception.respond_to?(:sqlstate) ? exception.sqlstate : nil
+
+      def disconnect_error?(exception, opts)
+        super || exception.is_a?(::SmartWire::ConnectionLostError)
+      end
+
+      def dataset_class_default = Dataset
+
+      # (Time from the driver is UTC with the wall clock of the TIMESTAMP:
+      # Sequel's database timezone decides what that wall clock means.)
+      def row_value(value, oid)
+        case value
+        when Time then to_application_timestamp([value.year, value.month, value.day, value.hour, value.min, value.sec, value.nsec])
+        when String then BLOB_OIDS.include?(oid) ? Sequel::SQL::Blob.new(value) : value
+        else value
+        end
+      end
+    end
+
+    class Dataset < Sequel::Dataset
+      # Read the rows with the driver's each_row (bounded memory) and not
+      # the whole result. Inside the block, the connection runs no other
+      # statement (the driver raises "busy"): read first, write after.
+      def stream = clone(stream: true)
+
+      def fetch_rows(sql, &blk)
+        return stream_fetch(sql, &blk) if @opts[:stream]
+
+        execute(sql) do |res|
+          cols = res ? res.columns : []
+          keys = cols.map { |c| output_identifier(c.name) }
+          self.columns = keys
+          res&.rows&.each { |r| yield hash_row(keys, cols, r) }
+        end
+        self
+      end
+
+      def supports_timestamp_usecs? = true
+      def supports_window_functions? = true
+
+      private
+
+      def hash_row(keys, cols, row)
+        h = {}
+        keys.each_with_index { |k, i| h[k] = db.send(:row_value, row[i], cols[i].oid) }
+        h
+      end
+
+      def stream_fetch(sql)
+        keys = nil
+        cols = nil
+        conn_cols = nil
+        db.execute_stream(sql, server: @opts[:server]) do |row|
+          unless keys
+            conn_cols = yield_columns
+            cols = conn_cols
+            keys = cols.map { |c| output_identifier(c.name) }
+            self.columns = keys
+          end
+          yield hash_row(keys, cols, row)
+        end
+        self.columns = (yield_columns || []).map { |c| output_identifier(c.name) } unless keys
+        self
+      end
+
+      # The columns of the stream that runs on this thread's connection.
+      def yield_columns = db.synchronize(@opts[:server], &:stream_columns)
+
+      # NPS binary values: the hex literal.
+      def literal_blob_append(sql, v)
+        sql << "X'" << v.unpack1('H*') << "'"
+      end
+
+      def literal_true = 'true'
+      def literal_false = 'false'
+    end
+  end
+end

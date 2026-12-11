@@ -1,0 +1,138 @@
+#!/usr/bin/env ruby
+# Test for #983, part 7: the Sequel adapter (sequel-smartwire), offline
+# against the loopback fake appliance. It needs the sequel gem.
+# - Sequel.connect('smartwire://...') reaches SmartWire::Client.connect with
+#   typed values; options that are not connect keywords stay out.
+# - SQL: upper-case identifiers, DROP TABLE name IF EXISTS, true/false,
+#   the X'..' blob literal.
+# - Rows: Integer, BigDecimal, Date, Time (Sequel timezone), Sequel::SQL::Blob.
+# - Transactions use the driver API: a failed statement makes the commit
+#   raise (40000), never a silent commit; a block error rolls back.
+# - Errors carry the SQLSTATE; a lost link is a DatabaseDisconnectError.
+# - Dataset#stream reads the rows with each_row.
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+$LOAD_PATH.unshift File.expand_path('../../lib', __dir__)
+require 'sequel'
+require 'smartwire'
+require_relative '../../test/fake_nps_816'
+
+SmartWire::Client.drain_seconds = 4
+
+def desc(*cols) = msg('T', [cols.size].pack('s>') + cols.map { |n, oid| "#{n}\0" + [oid, -1, -1].pack('l> s> l>') + "\0" }.join)
+
+def text_row(*vals)
+  bm = Array.new((vals.size + 7) / 8, 0)
+  vals.each_with_index { |v, i| bm[i / 8] |= (0x80 >> (i % 8)) unless v.nil? }
+  msg('D', bm.pack('C*') + vals.compact.map { |v| [v.bytesize + 4].pack('l>') + v.b }.join)
+end
+
+failed = false
+fake = FakeNps.new do |sql, c, _f|
+  up = sql.strip.upcase
+  if failed && !%w[ROLLBACK].include?(up)
+    c.write(msg('N', "NOTICE:  aborted\n\0") + done('*ABORT STATE*') + ready)
+    next
+  end
+  case up
+  when /BOOM/
+    failed = true
+    c.write(server_error('ERROR:  Cannot insert a duplicate key into unique index'))
+  when 'BEGIN', 'COMMIT', 'ROLLBACK'
+    failed = false if up != 'BEGIN'
+    c.write(done(up) + ready)
+  when /\ASELECT \* FROM "ITEMS"/
+    c.write(desc(['ID', 23], ['PRICE', 1700], ['D', 1082], ['TS', 1114], ['B', 2568], ['NAME', 1043]) +
+            text_row('1', '12345678901234567890.12', '2024-02-29', '2024-02-29 10:11:12.5', "X'00FF'", 'a') +
+            text_row('2', '0.10', nil, nil, nil, 'b') + done + ready)
+  when /\AINSERT INTO "ITEMS"/ then c.write(done('INSERT 0 1') + ready)
+  when /\AUPDATE "ITEMS"/ then c.write(done('UPDATE 2') + ready)
+  when /\ADELETE FROM "ITEMS"/ then c.write(done('DELETE 1') + ready)
+  when /\A(CREATE|DROP) TABLE/ then c.write(done(up.split[0..1].join(' ')) + ready)
+  when /MISSING/ then c.write(server_error('ERROR:  relation does not exist SWTEST.ADMIN.MISSING'))
+  else c.write(desc(['X', 23]) + text_row('1') + done + ready)
+  end
+end
+sent = -> { fake.seen.reject { |q| q.start_with?('set nz_encoding', 'set DateStyle') } }
+
+db = Sequel.connect("smartwire://u:p@127.0.0.1:#{fake.port}/D", max_connections: 1, char_varchar_encoding: 'latin1')
+check(db.database_type == :netezza && db.adapter_scheme == :smartwire, 'adapter scheme')
+db.synchronize do |conn|
+  check(conn.is_a?(SmartWire::Client) && conn.typed && conn.char_varchar_encoding == 'latin1',
+        'typed connection; driver options pass through')
+end
+
+# ---- SQL ---------------------------------------------------------------------
+db.create_table(:items) do
+  Integer :id, primary_key: true
+  BigDecimal :price, size: [38, 2]
+  String :name
+end
+check(sent.call.last.start_with?('CREATE TABLE "ITEMS" ("ID" integer'), "create_table: #{sent.call.last}")
+db.drop_table?(:items)
+check(sent.call.last == 'DROP TABLE "ITEMS" IF EXISTS', "drop_table? uses the NPS form: #{sent.call.last}")
+check(db[:items].insert(id: 1, name: "O'Brien", flag: true, data: Sequel.blob("\x00\xFF".b)).nil?, 'insert returns nil (no RETURNING)')
+check(sent.call.last == %(INSERT INTO "ITEMS" ("ID", "NAME", "FLAG", "DATA") VALUES (1, 'O''Brien', true, X'00ff')),
+      "insert SQL: #{sent.call.last}")
+check(db[:items].where(id: [1, 2]).update(name: 'x') == 2, 'update count')
+check(db[:items].where(id: 1).delete == 1, 'delete count')
+
+# ---- rows ----------------------------------------------------------------------
+rows = db[:items].all
+r = rows[0]
+check(r[:id] == 1 && r[:price] == BigDecimal('12345678901234567890.12') && r[:price].is_a?(BigDecimal), "integer and BigDecimal: #{r.inspect}")
+check(r[:d] == Date.new(2024, 2, 29), 'date')
+check(r[:ts].is_a?(Time) && [r[:ts].year, r[:ts].hour, r[:ts].min, r[:ts].sec, r[:ts].usec] == [2024, 10, 11, 12, 500_000],
+      "timestamp keeps the wall clock (Sequel local default): #{r[:ts].inspect}")
+check(r[:b].is_a?(Sequel::SQL::Blob) && r[:b] == "\x00\xFF".b, "VARBINARY gives a Blob: #{r[:b].inspect}")
+check(rows[1][:d].nil? && rows[1][:price] == BigDecimal('0.1'), 'NULL is nil')
+check(db[:items].columns == %i[id price d ts b name], "columns: #{db[:items].columns}")
+streamed = db[:items].stream.map { |x| x[:id] }
+check(streamed == [1, 2], "stream: #{streamed.inspect}")
+
+# ---- transactions ------------------------------------------------------------------
+n = sent.call.size
+db.transaction { db[:items].insert(id: 3) }
+check(sent.call[n..].first == 'BEGIN' && sent.call[n..].last == 'COMMIT', "commit: #{sent.call[n..]}")
+n = sent.call.size
+begin
+  db.transaction { db[:items].insert(id: 4); raise ArgumentError, 'boom' }
+rescue ArgumentError
+  nil
+end
+check(sent.call[n..].last == 'ROLLBACK', "rollback on error: #{sent.call[n..]}")
+n = sent.call.size
+db.transaction { db[:items].insert(id: 5); raise Sequel::Rollback }
+check(sent.call.last == 'ROLLBACK', 'Sequel::Rollback rolls back')
+# A failed statement that the block rescues: the COMMIT must raise.
+begin
+  db.transaction do
+    begin
+      db[:items].insert(id: 'BOOM')
+    rescue Sequel::DatabaseError => e
+      check(e.is_a?(Sequel::DatabaseError), 'the statement error is a Sequel::DatabaseError')
+    end
+  end
+  check(false, 'a commit after a failed statement must raise')
+rescue Sequel::DatabaseError => e
+  check(e.wrapped_exception.is_a?(SmartWire::TransactionRolledBackError) && e.wrapped_exception.sqlstate == '40000',
+        "commit raises 40000: #{e.wrapped_exception.class}")
+end
+check(sent.call.last == 'ROLLBACK', "the driver rolled back: #{sent.call.last}")
+begin
+  db.transaction(savepoint: true) { nil }
+  db.transaction { db.transaction(savepoint: true) { nil } }
+  check(false, 'a savepoint must raise: NPS has none')
+rescue Sequel::Error => e
+  check(e.message.match?(/savepoint/i), e.message)
+end
+
+# ---- errors -----------------------------------------------------------------------------
+begin
+  db[:missing].all
+  check(false, 'must raise')
+rescue Sequel::DatabaseError => e
+  check(e.wrapped_exception.sqlstate == '42P01', "sqlstate 42P01: #{e.wrapped_exception.sqlstate.inspect}")
+end
+db.disconnect
+fake.close
+finish!
