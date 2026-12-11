@@ -24,6 +24,7 @@ DB.drop_table?(:items)                             # DROP TABLE "ITEMS" IF EXIST
 
 - Every option that `SmartWire::Client.connect` knows goes to it (`security_level`, `ssl_verify`, `session`, `char_varchar_encoding`, ...). The adapter always connects with `typed: true`.
 - Values: Integer, BigDecimal (NUMERIC, every digit), Float, true/false, Date, Time (Sequel's timezone settings apply to TIMESTAMP), `Sequel::SQL::Blob` for VARBINARY. TIME, TIMETZ and INTERVAL are Strings.
+- Literals (#1026): a Date, Time or DateTime goes in by its proleptic Gregorian day, as NPS reads it (Ruby's Date is Julian before 1582), and a BC year in the NPS form `0044-03-15 BC`. A String value with a NUL byte raises `Sequel::InvalidValue`: NPS ends a statement at a NUL. Use `Sequel.blob` for binary data.
 - Identifiers: Sequel upcases input and downcases output, as NPS folds unquoted names to upper case.
 - Transactions use the driver API. After a statement fails inside a transaction, every statement raises SQLSTATE 25P02 until the rollback, and the commit raises 40000: a failed transaction never reads as committed. NPS has no SAVEPOINT: `savepoint: true` raises.
 - `insert` returns nil: NPS has no RETURNING and no auto-increment column. Give the key (for example from `NEXT VALUE FOR seq`).

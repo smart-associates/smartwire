@@ -138,7 +138,7 @@ hosts.each_with_index do |host, n|
             'C CHAR(4), V VARCHAR(10), NC NCHAR(4), NV NVARCHAR(10), VB VARBINARY(10))')
     t = SmartWire::Client.connect(**opts, typed: true)
     vals = [-128, -32_768, 2_147_483_647, -9_223_372_036_854_775_808, BigDecimal('-1234567890123456789012345678.0123456789'),
-            BigDecimal('-123.45'), 0.5, 0.1, true, Date.new(-43, 3, 15), '23:59:59.5',
+            BigDecimal('-123.45'), 0.5, 0.1, true, Date.new(-43, 3, 15, Date::GREGORIAN), '23:59:59.5',
             Time.utc(2024, 2, 29, 10, 11, 12, 123_456), '10:00:00+02', '1 day 02:03:04', 'ab', 'xyz',
             'żó', '€uro', SmartWire::Blob.new("\x00\xFF'".b)]
     t.query(t.render_params("INSERT INTO I983_T VALUES (#{(['?'] * vals.size).join(', ')})", vals))
@@ -164,13 +164,15 @@ hosts.each_with_index do |host, n|
 
     # ---- pool ------------------------------------------------------------------------------
     pool = SmartWire::Pool.new(size: 2, **opts)
-    ids = 5.times.map { pool.with { |pc| pc.query('SELECT 1'); pc.object_id } }
+    # (#1026) checkout gives a new Pool::Lease each time: compare the Client behind it.
+    ids = 5.times.map { pool.with { |pc| pc.query('SELECT 1'); pc.instance_variable_get(:@client).object_id } }
     check(ids.uniq.size == 1 && pool.stats[:open] == 1, "pool reuses one connection: #{pool.stats}")
     pc = pool.checkout
     pc.begin_transaction
     pc.do('INSERT INTO I983_TX VALUES (100)')
+    pconn = pc.instance_variable_get(:@client)
     pool.checkin(pc)
-    check(count.call('I983_TX') == 4 && !pc.in_transaction?, 'checkin rolled back the open transaction')
+    check(count.call('I983_TX') == 4 && !pconn.in_transaction?, 'checkin rolled back the open transaction')
     th = 4.times.map { Thread.new { 5.times { pool.with { |x| x.query('SELECT COUNT(*) FROM I983_S') } } } }
     th.each(&:join)
     check(pool.stats[:open] <= 2, "threads share at most 2 connections: #{pool.stats}")
