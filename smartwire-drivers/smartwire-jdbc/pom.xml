@@ -14,8 +14,8 @@
   <version>0.2.11</version>
   <packaging>jar</packaging>
 
-  <name>SmartWire JDBC Driver (Smart Associates)</name>
-  <description>Pure-Java Type 4 JDBC driver for IBM Netezza (NPS) — no ODBC required.</description>
+  <name>SmartWire JDBC driver for IBM Netezza and PureData System for Analytics</name>
+  <description>Pure-Java Type 4 JDBC driver for IBM Netezza Performance Server (NPS) and IBM PureData System for Analytics. No ODBC driver or IBM client is needed. Supports TLS, Kerberos single sign-on and external-table bulk loads. Not affiliated with or endorsed by IBM.</description>
   <url>https://github.com/smart-associates/smartwire</url>
   <inceptionYear>2026</inceptionYear>
 
