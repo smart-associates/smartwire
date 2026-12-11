@@ -210,10 +210,15 @@ IBM Netezza engineering. Part of our native-drivers programme.
   temp directory and removes it at the end, also after a failure. The
   driver can send only the files of that directory (`local_data_dir`).
 - The connector compares the row count of the server with the number of
-  records of the batch. A different count fails the run, and the TRACE error
-  has the first reject lines of the server (`.nzbad` file).
+  records of the batch. A different count fails the run.
 - A bad value (for example `abc` for a BIGINT column) fails the load. The
-  run rolls back, and the TRACE error has the error text of the server.
+  run rolls back.
+- No error text holds a row value, because the platform keeps the error
+  texts in its logs. The TRACE error gives the expected and loaded counts,
+  the number of rejected rows, and the input row, field number and reason
+  of the first reject (from the `.nzlog` file of NPS). The connector never
+  reads the `.nzbad` file. The server text stops before its first quote,
+  because NPS quotes the bad value there.
 - The load file escapes `|`, `\`, LF and CR. A string `NULL` (any case)
   stays a string; JSON null becomes SQL NULL. A string with a NUL character
   fails the run.

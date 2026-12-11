@@ -20,7 +20,16 @@ from _fake_load import load_path, read_rows  # noqa: E402
 from smartwire_airbyte import connector  # noqa: E402
 
 LOG, LOADS, CFGS, PATHS, STALE = [], [], [], [], []
-MODE = {"count_off": 0, "fail": None}
+MODE = {"count_off": 0, "fail": None, "rejects": False}
+SECRET = "SECRET-4711"
+# The .nzlog text of a reject, in the form measured on NPS 11.2. The
+# consumed text and the .nzbad file hold the row: SECRET must not leak.
+NZLOG = ("Load started at:11-Dec-26 18:19:26 CET\n\nFound bad records\n\n"
+         "bad #: input row #(byte offset to last char examined) [field #, declaration]"
+         " diagnostic, \"text consumed\"[last char examined]\n" + "-" * 40 + "\n"
+         "1: 2(22) [2, VARCHAR(20)] text field too long for column, \"" + SECRET + "\"[O]\n\n"
+         "Statistics\n\n  number of records read:      2\n"
+         "  number of bad records:       1\n  number of records loaded:    1\n")
 
 
 class _Res:
@@ -38,6 +47,12 @@ class _Conn:
             # A batch file must be gone before the next load (disk use).
             STALE.extend(q for q in PATHS if os.path.exists(os.path.dirname(q)))
             PATHS.append(load_path(sql))
+            if MODE["rejects"]:
+                d = os.path.dirname(PATHS[-1])
+                with open(os.path.join(d, "SWTEST.nzlog"), "w") as fh:
+                    fh.write(NZLOG)
+                with open(os.path.join(d, "SWTEST.nzbad"), "w") as fh:
+                    fh.write("2|" + SECRET + "\n")
             if MODE["fail"]:
                 raise smartwire_async.SmartWireError(MODE["fail"])
             rows = read_rows(sql)
@@ -135,6 +150,42 @@ rc, msgs = write({"id": I}, [rec({"id": "abc"})])
 MODE["fail"] = None
 check("load error fails with the server text", rc == 1 and "Bad numeric" in trace(msgs)
       and "ROLLBACK" in LOG, msgs)
+
+# 4b. No row value in an error text: the logs of the platform keep it.
+#     The counts, the input row, the field and the reason of the .nzlog
+#     file are given; the .nzbad file and the consumed text are not.
+MODE["rejects"] = True
+MODE["count_off"] = 1
+rc, msgs = write({"id": I, "s": S}, [rec({"id": 1, "s": "x"}), rec({"id": 2, "s": SECRET})])
+MODE["count_off"] = 0
+t = trace(msgs)
+check("count mismatch: no row value in the error", rc == 1 and SECRET not in json.dumps(msgs), t)
+check("count mismatch: counts, input row, field and reason", "1 rows, not 2" in t
+      and "rejected 1 row" in t and "input row 2" in t and "field 2 (VARCHAR(20))" in t
+      and "text field too long for column" in t, t)
+MODE["fail"] = "ERROR:  External Table : count of bad input rows reached maxerrors limit"
+rc, msgs = write({"id": I, "s": S}, [rec({"id": 2, "s": SECRET})])
+t = trace(msgs)
+check("maxerrors abort: reason of the .nzlog, no row value", rc == 1 and "maxerrors" in t
+      and "text field too long for column" in t and SECRET not in json.dumps(msgs), t)
+MODE["rejects"] = False
+MODE["fail"] = 'ERROR:  Bad int8 external representation "%s"' % SECRET
+rc, msgs = write({"id": I}, [rec({"id": SECRET})])
+t = trace(msgs)
+check("server error that quotes the value: value removed", rc == 1
+      and "Bad int8 external representation" in t and SECRET not in json.dumps(msgs), t)
+MODE["fail"] = 'ERROR:  Bad int8 external representation "a"b%s"' % SECRET
+rc, msgs = write({"id": I}, [rec({"id": 1})])
+MODE["fail"] = None
+check("value with a quote in it: nothing after the first quote", rc == 1
+      and SECRET not in json.dumps(msgs), trace(msgs))
+for props, value, what in (({"d": D}, "-" + SECRET, "date"),
+                           ({"n": {"type": ["null", "number"]}}, SECRET, "number"),
+                           ({"n": {"type": ["null", "number"]}}, "1." + "7" * 20, "scale")):
+    key = list(props)[0]
+    rc, msgs = write(props, [rec({key: value})])
+    check("bad %s value: refused with no value in the error" % what, rc == 1
+          and value not in json.dumps(msgs) and "column " + key in trace(msgs), trace(msgs))
 
 # 5. The temp directory: the driver is confined to it; it goes after a
 #    good write and after a failed one.
