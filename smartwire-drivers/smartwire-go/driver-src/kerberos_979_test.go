@@ -423,3 +423,44 @@ func TestGSSWrapRoundTrip979(t *testing.T) {
 		}
 	}
 }
+
+// PR #1034 review N3: the Windows defaults. Windows has no uid and no
+// /etc/krb5.conf; its default caches are not files.
+func TestKerberosWindowsDefaults1034(t *testing.T) {
+	old := krbGOOS
+	defer func() { krbGOOS = old }()
+	krbGOOS = "windows"
+	t.Setenv("KRB5CCNAME", "")
+	if p, err := ccachePath(values{}); err == nil || strings.Contains(p, "krb5cc_-1") || !strings.Contains(err.Error(), "no default ticket cache") {
+		t.Errorf("no cache named: got %q %v", p, err)
+	}
+	t.Setenv("KRB5CCNAME", `FILE:C:\Users\a\krb5cc`)
+	if p, err := ccachePath(values{}); err != nil || p != `C:\Users\a\krb5cc` {
+		t.Errorf("FILE: got %q %v", p, err)
+	}
+	if p, err := ccachePath(values{"krb5ccache": `C:\k\cc`}); err != nil || p != `C:\k\cc` {
+		t.Errorf("drive path: got %q %v", p, err)
+	}
+	t.Setenv("KRB5CCNAME", "MSLSA:")
+	if _, err := ccachePath(values{}); err == nil || !strings.Contains(err.Error(), "FILE cache") {
+		t.Errorf("MSLSA: err=%v", err)
+	}
+	t.Setenv("KRB5_CONFIG", "")
+	t.Setenv("ProgramData", `C:\ProgramData`)
+	if p := krbConfigPath(); p != `C:\ProgramData\MIT\Kerberos5\krb5.ini` {
+		t.Errorf("default config: %q", p)
+	}
+	t.Setenv("KRB5_CONFIG", `C:\a\krb5.ini;C:\b\krb5.ini`)
+	if p := krbConfigPath(); p != `C:\a\krb5.ini` {
+		t.Errorf("config list: %q", p)
+	}
+	krbGOOS = "linux"
+	t.Setenv("KRB5_CONFIG", "")
+	if p := krbConfigPath(); p != "/etc/krb5.conf" {
+		t.Errorf("linux default: %q", p)
+	}
+	t.Setenv("KRB5_CONFIG", "/a/krb5.conf:/b/krb5.conf")
+	if p := krbConfigPath(); p != "/a/krb5.conf" {
+		t.Errorf("linux list: %q", p)
+	}
+}

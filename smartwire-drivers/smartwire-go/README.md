@@ -127,10 +127,10 @@ db, err := sql.Open("smartwire",
 | Key | Purpose |
 |---|---|
 | `kerberos` | `true` asks for Kerberos login. The server must then prove its identity (mutual authentication). The driver refuses a server that asks for a password (it sends no password) or that sends AUTH_OK with no Kerberos exchange. Without `kerberos=true`, a Kerberos request of the server is an error: NPS sends it also for a user name that does not exist. |
-| `krb5ccache` | The ticket cache file. The default is `KRB5CCNAME`, then `/tmp/krb5cc_<uid>`. Only a FILE cache can be read: a `KEYRING:`, `KCM:` or `API:` cache gives an error that says so (run `kinit -c FILE:/path`). |
+| `krb5ccache` | The ticket cache file. The default is `KRB5CCNAME`, then `/tmp/krb5cc_<uid>`. Only a FILE cache can be read: a `KEYRING:`, `KCM:`, `API:` or `MSLSA:` cache gives an error that says so (run `kinit -c FILE:/path`). On Windows there is no default cache file: set `krb5ccache` or `KRB5CCNAME` to a FILE cache, for example `FILE:C:\Users\alice\krb5cc` after `kinit -c FILE:C:\Users\alice\krb5cc`. The driver cannot read the Windows logon (LSA) cache. |
 | `krb5keytab`, `krb5principal` | Log in from a keytab instead of a ticket cache. `krb5principal` is `user@REALM`. This needs a KDC in `krb5.conf`. |
 
-The driver reads `krb5.conf` from `KRB5_CONFIG`, else `/etc/krb5.conf`, to find the KDC and the realms. A service ticket that is already in the cache needs no KDC.
+The driver reads `krb5.conf` from `KRB5_CONFIG`, else `/etc/krb5.conf`, to find the KDC and the realms. On Windows the default is `%ProgramData%\MIT\Kerberos5\krb5.ini` (the MIT Kerberos for Windows file), and a `KRB5_CONFIG` list uses `;` between the files. A service ticket that is already in the cache needs no KDC.
 
 The driver announces the client type ODBC, so NPS offers the KRB5 sendauth exchange (auth code 2). Its AP-REP lets the driver check the server, and the driver refuses an AP-REP that does not decrypt with the session key or does not answer this request. NPS 7.2 and 11.2 end the GSS exchange (auth code 7) with no AP-REP, so there the server does not prove its identity: the driver refuses it. Code 7 is offered only for some client types; check `NZGO_CLIENT_TYPE` if you see that error.
 

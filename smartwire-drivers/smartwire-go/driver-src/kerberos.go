@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -87,15 +88,43 @@ func checkKerberosConfig(o values) error {
 	return nil
 }
 
-// krbConfig loads krb5.conf from KRB5_CONFIG or /etc/krb5.conf. A missing
-// file gives the defaults: a ticket in the cache still works with no KDC.
-func krbConfig() (*krbconfig.Config, error) {
+// krbGOOS is runtime.GOOS; tests replace it to check the Windows defaults.
+var krbGOOS = runtime.GOOS
+
+// krbConfigPath is the krb5.conf file: KRB5_CONFIG (the first file of a
+// list), else the system default. PR #1034 review N3: Windows has no
+// /etc/krb5.conf. There MIT Kerberos for Windows reads
+// %ProgramData%\MIT\Kerberos5\krb5.ini, and a list uses ';' because ':'
+// follows the drive letter.
+func krbConfigPath() string {
 	path := os.Getenv("KRB5_CONFIG")
+	if krbGOOS == "windows" {
+		if i := strings.IndexByte(path, ';'); i >= 0 {
+			path = path[:i]
+		}
+		if path == "" {
+			if base := os.Getenv("ProgramData"); base != "" {
+				path = base + `\MIT\Kerberos5\krb5.ini`
+			}
+		}
+		return path
+	}
 	if path == "" {
 		path = "/etc/krb5.conf"
 	}
 	if i := strings.IndexByte(path, ':'); i > 1 { // a list: use the first file
 		path = path[:i]
+	}
+	return path
+}
+
+// krbConfig loads krb5.conf from krbConfigPath. A missing file gives the
+// defaults: a ticket in the cache still works with no KDC.
+func krbConfig() (*krbconfig.Config, error) {
+	path := krbConfigPath()
+	if path == "" {
+		elog.Debugf(chopPath(funName()), "no Kerberos configuration (KRB5_CONFIG and ProgramData are not set); the defaults apply")
+		return krbconfig.New(), nil
 	}
 	if _, err := os.Stat(path); err != nil {
 		elog.Debugf(chopPath(funName()), "no Kerberos configuration at %s (%v); the defaults apply", path, err)
@@ -123,6 +152,12 @@ func ccachePath(o values) (string, error) {
 		name, from = os.Getenv("KRB5CCNAME"), "KRB5CCNAME"
 	}
 	if name == "" {
+		// PR #1034 review N3: Windows has no uid (os.Getuid gives -1),
+		// and its default caches (the LSA cache, the MIT API: cache) are
+		// not files. Before, the driver looked for /tmp/krb5cc_-1.
+		if krbGOOS == "windows" {
+			return "", fmt.Errorf("on Windows the driver has no default ticket cache: it cannot read the Windows logon (LSA) cache or the MIT API: cache. Run kinit -c FILE:C:\\path\\krb5cc and set krb5ccache or KRB5CCNAME to that file")
+		}
 		return "/tmp/krb5cc_" + strconv.Itoa(os.Getuid()), nil
 	}
 	if i := strings.IndexByte(name, ':'); i > 1 {
