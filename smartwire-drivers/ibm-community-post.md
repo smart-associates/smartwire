@@ -45,7 +45,7 @@ Happy to share test evidence for any of the above.
 Regards,
 Adam Matusewicz
 Smart Associates
-info@smart-associates.biz
+smartwire-support@smart.associates
 
 ---
 
