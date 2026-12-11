@@ -1248,6 +1248,35 @@ static int sw_char_decode(nz_dbos *d, nz_buf *b, const unsigned char *p, size_t 
     }
 }
 
+/* (#1005) The check of a value that the server always sends as UTF-8
+ * (NCHAR, NVARCHAR, JSON, JSONB, JSONPATH, an unknown type, a text-format
+ * row). Returns 0, or DBOS_NUTF8 with d->bad_off and d->bad_byte set. A
+ * separate code from DBOS_ENC, because the error text must not send the
+ * caller to char_varchar_encoding: that option has no effect on these
+ * types. */
+#define DBOS_NUTF8 (-4)
+static int sw_utf8_strict(nz_dbos *d, const unsigned char *p, size_t n)
+{
+    size_t at = sw_utf8_bad_at(p, n);
+    if (at == n) return 0;
+    d->bad_off = at;
+    d->bad_byte = p[at];
+    return DBOS_NUTF8;
+}
+
+/* (#1005) The type phrase for the error text of a DBOS_NUTF8 result. */
+static const char *sw_ntype_phrase(int ftype)
+{
+    switch (ftype) {
+    case T_NCHAR:    return "an NCHAR value";
+    case T_NVARCHAR: return "an NVARCHAR value";
+    case T_JSON:     return "a JSON value";
+    case T_JSONB:    return "a JSONB value";
+    case T_JSONPATH: return "a JSONPATH value";
+    default:         return "a value of an unknown type";
+    }
+}
+
 /* ---- Julian date helpers (PostgreSQL's date2j/j2date) ---------------------- */
 /* C's integer division truncates toward zero — exactly what these need.    */
 
@@ -1471,7 +1500,13 @@ static int dbos_decode_field(nz_dbos *d, const unsigned char *rec,
     case T_NVARCHAR: case T_JSON: case T_JSONB: case T_JSONPATH: {
         uint16_t rawn = le16(rec + pos);         /* UTF-8 on the wire */
         size_t n = rawn >= 2 ? (size_t)rawn - 2 : 0;
-        buf_put(b, rec + pos + 2, n);
+        /* (#1005) The server sends these types as UTF-8 under every
+         * char_varchar_encoding. Bytes that are not valid UTF-8 must fail
+         * the statement: copied as they came, they gave the caller invalid
+         * text with no error. */
+        int uerr = sw_utf8_strict(d, rec + pos + 2, n);
+        if (uerr) return uerr;
+        if (n && buf_put(b, rec + pos + 2, n)) return -1;
         if (d->ftype[i] == T_NCHAR) {
             /* #376: pad to flen CHARACTERS. Measured on NPS 7.2 and 11.2:
              * the server strips the NCHAR blanks on the wire, and the DBOS
@@ -1576,8 +1611,12 @@ static int dbos_decode_field(nz_dbos *d, const unsigned char *rec,
     }
     default: {  /* T_UNKNOWN and anything unhandled: varying text */
         int n = (int)le16(rec + pos) - 2;
-        if (n > 0) buf_put(b, rec + pos + 2, (size_t)n);
-        return 0;
+        if (n <= 0) return 0;
+        /* (#1005) This text reaches the caller as UTF-8, so it must be
+         * UTF-8, as for NVARCHAR. */
+        int uerr = sw_utf8_strict(d, rec + pos + 2, (size_t)n);
+        if (uerr) return uerr;
+        return buf_put(b, rec + pos + 2, (size_t)n);
     }
     }
 }
@@ -3156,6 +3195,29 @@ static void sw_rd_free_res(sw_rd *rd)
     rd->res = NULL;
 }
 
+/* (#948, #1005) Record a client decode error of one value (SQLSTATE 22021),
+ * after its frame was read whole. The caller drops the row; this drops the
+ * result and every later row, and the reader goes on to ReadyForQuery, so
+ * the connection stays in step. The decode error alone never fails an open
+ * transaction: the server ran the statement without an error. A server
+ * error that follows comes first in the text and fails the transaction (see
+ * the 'E' branch). */
+#define SW_NUTF8_HINT "the server sends this type as UTF-8, so the stored data " \
+                      "is not valid UTF-8"
+static void sw_rd_decode_error(smartwire_conn *c, sw_rd *rd, int col, const char *cname,
+                               const char *what, int bad_byte, size_t bad_off,
+                               const char *hint)
+{
+    char msg[512];
+    snprintf(msg, sizeof msg, "invalid character data (SQLSTATE 22021): column %d (%s): "
+             "the bytes of %s are not valid UTF-8 (byte 0x%02x at byte offset %zu); %s",
+             col, cname, what, bad_byte, bad_off, hint);
+    if (!rd->have_err) rd->enc_err = 1;
+    sw_stmt_error(c, &rd->have_err, "%s", msg);
+    sw_rd_free_res(rd);
+    rd->skip_rows = 1;
+}
+
 static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
 {
     const char *sql = rd->sql;
@@ -3361,6 +3423,26 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
                 }
                 off += 4;
                 /* on our UTF-8 session every 'D'-format value is UTF-8 */
+                /* (#1005) ... so a value that is not valid UTF-8 must fail
+                 * the statement, never reach the caller as it came. The
+                 * frame is read whole: record the error, drop this row and
+                 * read on to ReadyForQuery, as for a dbos tuple. VARBINARY
+                 * text is X'<hex>', so it is ASCII, and its own check below
+                 * gives the better error. */
+                if (rd->res->oids[i] != 2568 && rd->res->oids[i] != 2569) {
+                    size_t at = sw_utf8_bad_at(body + off, (size_t)incl - 4);
+                    if (at < (size_t)incl - 4) {
+                        char cn[132];
+                        sw_utf8_cut(cn, sizeof cn, rd->res->names && rd->res->names[i]
+                                                   ? rd->res->names[i] : "?");
+                        int bb = body[off + at];
+                        for (int k = 0; k < i; k++) free(row[k]);
+                        free(row); free(tlens); free(body);
+                        sw_rd_decode_error(c, rd, i + 1, cn, "a text-format value", bb, at,
+                                           SW_NUTF8_HINT);
+                        goto next_msg;
+                    }
+                }
                 row[i] = malloc((size_t)incl - 3);
                 if (!row[i]) {
                     for (int k = 0; k < i; k++) free(row[k]);
@@ -3475,29 +3557,30 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
                 if (isnull) continue;
                 nz_buf vb = {0};
                 int derr = dbos_decode_field(&c->dbos, rec, rlen, i, &vb);
-                if (derr == DBOS_ENC) {
+                if (derr == DBOS_ENC || derr == DBOS_NUTF8) {
                     /* (#948) The bytes are not valid in char_varchar_encoding.
+                     * (#1005) Or an NCHAR, NVARCHAR, JSON or unknown-type
+                     * value is not valid UTF-8.
                      * The frame was read whole, so the stream is in step:
                      * record the error, drop this row and every later row,
                      * and read on to ReadyForQuery. A return here would leave
                      * the rest of the answer in the socket, and a close here
                      * aborts a running query (NPS 7.2 then restarts). */
-                    char msg[512], cn[132];
+                    char cn[132];
                     sw_utf8_cut(cn, sizeof cn,
                                 i < rd->res->ncols && rd->res->names && rd->res->names[i]
                                 ? rd->res->names[i] : "?");
-                    snprintf(msg, sizeof msg, "invalid character data (SQLSTATE 22021): "
-                             "column %d (%s): the bytes of a CHAR or VARCHAR value "
-                             "are not valid UTF-8 (byte 0x%02x at byte offset %zu); set "
-                             "char_varchar_encoding to the encoding of the database",
-                             i + 1, cn, c->dbos.bad_byte, c->dbos.bad_off);
+                    if (derr == DBOS_ENC)
+                        sw_rd_decode_error(c, rd, i + 1, cn, "a CHAR or VARCHAR value",
+                                           c->dbos.bad_byte, c->dbos.bad_off,
+                                           "set char_varchar_encoding to the encoding of "
+                                           "the database");
+                    else
+                        sw_rd_decode_error(c, rd, i + 1, cn, sw_ntype_phrase(c->dbos.ftype[i]),
+                                           c->dbos.bad_byte, c->dbos.bad_off, SW_NUTF8_HINT);
                     free(vb.p);
                     for (int k = 0; k < i; k++) free(row[k]);
                     free(row); free(lens); free(body);
-                    if (!rd->have_err) rd->enc_err = 1;
-                    sw_stmt_error(c, &rd->have_err, "%s", msg);
-                    sw_rd_free_res(rd);
-                    rd->skip_rows = 1;
                     enc_err = 1;
                     break;
                 }
@@ -3681,6 +3764,7 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
             nz_set_err(c, "unexpected message type 0x%02x", r);
             goto fail;
         }
+    next_msg: ;     /* (#1005) a decode error in a 'D' row: read on */
     }
 
 fail:

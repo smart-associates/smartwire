@@ -210,6 +210,12 @@ typedef struct {
      * normally LATIN9. Some sites store LATIN1 text, or the raw UTF-8 bytes
      * of an application, in them; the LATIN9 decode then gives wrong
      * characters with no error. NCHAR, NVARCHAR and JSON are always UTF-8.
+     * (#1005) The library checks them under every setting: an NCHAR,
+     * NVARCHAR, JSON, JSONB, JSONPATH or unknown-type value, or a value of a
+     * text-format row (a query with no FROM), whose bytes are not valid
+     * UTF-8 fails the statement in the same way as below, with
+     * "(SQLSTATE 22021)" and the column. The error alone does not fail an
+     * open transaction; a server error that follows does.
      *
      *   NULL                                  LATIN9 (ISO 8859-15), the default
      *   "latin9", "latin-9", "iso-8859-15"    LATIN9
