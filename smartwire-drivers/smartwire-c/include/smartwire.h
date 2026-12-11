@@ -822,7 +822,9 @@ smartwire_stream *smartwire_stmt_stream(smartwire_conn *c, const smartwire_stmt 
  *   - A transaction open: the sets run in it. A failed set fails the
  *     transaction (a server error), and the caller must roll it back.
  *   - A FAILED transaction: nothing is sent (SQLSTATE 25P02).
- * Returns 0, with counts[i] the row count of set i (counts may be NULL).
+ * Returns 0, with counts[i] the row count of set i (counts may be NULL), and
+ * smartwire_update_count() the total of all sets. The query timeout
+ * (smartwire_set_query_timeout()) applies to each message.
  * Returns -1 with smartwire_error(): the text starts with "batch: parameter
  * set K of N failed" and says what happened to the other sets; then every
  * counts[i] is -1 and *failed_set is K (0 when no set failed, for example a

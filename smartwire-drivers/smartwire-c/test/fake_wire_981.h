@@ -9,6 +9,8 @@
 #include <fcntl.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <pthread.h>
+#include <stdint.h>
 
 static int failures;
 
@@ -20,13 +22,64 @@ static int failures;
 static int g_fd;                 /* server end of the current socketpair */
 static smartwire_conn C;
 
+/* The answers go to a queue, and a writer thread sends them in large
+ * writes while the client reads. Direct small writes would block the test:
+ * an AF_UNIX socket charges a whole buffer unit for each small write, so a
+ * few thousand frames fill the send buffer before the client reads any. */
+static pthread_mutex_t q_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t q_cv = PTHREAD_COND_INITIALIZER;
+static unsigned char *q_buf;
+static size_t q_len, q_cap;
+static int q_stop, q_busy;
+static pthread_t q_thr;
+
+static void *q_writer(void *arg)
+{
+    int fd = (int)(intptr_t)arg;
+    pthread_mutex_lock(&q_mu);
+    for (;;) {
+        while (!q_len && !q_stop) pthread_cond_wait(&q_cv, &q_mu);
+        if (!q_len && q_stop) break;
+        unsigned char *b = q_buf; size_t n = q_len;
+        q_buf = NULL; q_len = q_cap = 0; q_busy = 1;
+        pthread_mutex_unlock(&q_mu);
+        for (size_t o = 0; o < n; ) {
+            ssize_t w = write(fd, b + o, n - o);
+            if (w <= 0) break;                  /* the client closed: drop the rest */
+            o += (size_t)w;
+        }
+        free(b);
+        pthread_mutex_lock(&q_mu);
+        q_busy = 0;
+        pthread_cond_broadcast(&q_cv);
+    }
+    pthread_mutex_unlock(&q_mu);
+    return NULL;
+}
+
+static void q_put(const void *p, size_t n)
+{
+    pthread_mutex_lock(&q_mu);
+    if (q_len + n > q_cap) {
+        size_t cap = q_cap ? q_cap * 2 : 4096;
+        while (cap < q_len + n) cap *= 2;
+        q_buf = realloc(q_buf, cap);
+        assert(q_buf);
+        q_cap = cap;
+    }
+    memcpy(q_buf + q_len, p, n);
+    q_len += n;
+    pthread_cond_broadcast(&q_cv);
+    pthread_mutex_unlock(&q_mu);
+}
+
 static void frame(char type, const void *body, size_t n)
 {
     unsigned char hdr[9] = { (unsigned char)type, 0, 0, 0, 0,
         (unsigned char)(n >> 24), (unsigned char)(n >> 16),
         (unsigned char)(n >> 8), (unsigned char)n };
-    assert(write(g_fd, hdr, 9) == 9);
-    if (n) assert(write(g_fd, body, n) == (ssize_t)n);
+    q_put(hdr, 9);
+    if (n) q_put(body, n);
 }
 
 static void put_be32(unsigned char *p, int32_t v)
@@ -94,10 +147,19 @@ static void begin_conn(void)
     memset(&C, 0, sizeof C);
     C.fd = sv[0];
     g_fd = sv[1];
+    q_stop = 0;
+    assert(pthread_create(&q_thr, NULL, q_writer, (void *)(intptr_t)sv[1]) == 0);
 }
 
 static void end_conn(void)
 {
+    if (C.fd >= 0) shutdown(C.fd, SHUT_RDWR);  /* a writer blocked on a full buffer wakes */
+    pthread_mutex_lock(&q_mu);
+    q_stop = 1;
+    pthread_cond_broadcast(&q_cv);
+    pthread_mutex_unlock(&q_mu);
+    pthread_join(q_thr, NULL);
+    free(q_buf); q_buf = NULL; q_len = q_cap = 0;
     close(g_fd);
     if (C.fd >= 0) close(C.fd);
     C.fd = -1;

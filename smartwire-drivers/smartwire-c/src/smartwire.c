@@ -4461,69 +4461,124 @@ int smartwire_stream_close(smartwire_stream *s)
  * literals ('' escape). A '?' counts as a placeholder only outside all of
  * them. An unterminated literal, identifier or block comment fails the
  * render: guessing the server's view there is how a bound value becomes SQL.
- * On success *out holds the rendered text (caller frees out->p). */
-static int sw_render_params(smartwire_conn *c, const char *sql, int nparams,
-                            const char *const *params, nz_buf *out)
+ *
+ * (#981) The scan is separate from the render, so smartwire_prepare() scans
+ * a template ONCE and each execute only joins the parts. It also records the
+ * ';' statement separators outside literals and comments: a batch must be
+ * one statement. */
+typedef struct {
+    size_t *pos;               /* byte offset of each '?' */
+    int n, cap;
+    int nsemi;                 /* ';' outside literals and comments */
+    size_t last_semi;          /* offset of the last such ';' */
+} sw_scan;
+
+static void sw_scan_free(sw_scan *sc) { free(sc->pos); memset(sc, 0, sizeof *sc); }
+
+/* Returns 0, or -1 with c->err set. */
+static int sw_scan_sql(smartwire_conn *c, const char *sql, sw_scan *sc)
 {
-    int p = 0;
+    memset(sc, 0, sizeof *sc);
     const char *s = sql;
     while (*s) {
         if (*s == '\'' || *s == '"') {
-            char qc = *s;
-            buf_putc(out, *s++);
+            char qc = *s++;
             for (;;) {
                 if (!*s) {
                     nz_set_err(c, "unterminated %s in SQL text",
                                qc == '\'' ? "string literal" : "quoted identifier");
+                    sw_scan_free(sc);
                     return -1;
                 }
                 if (*s == qc) {
-                    buf_putc(out, *s++);
-                    if (*s == qc) { buf_putc(out, *s++); continue; }   /* doubled = escape */
+                    s++;
+                    if (*s == qc) { s++; continue; }   /* doubled = escape */
                     break;
                 }
-                buf_putc(out, *s++);
+                s++;
             }
         } else if (s[0] == '-' && s[1] == '-') {
-            while (*s && *s != '\n') buf_putc(out, *s++);
+            while (*s && *s != '\n') s++;
         } else if (s[0] == '/' && s[1] == '*') {
             int depth = 0;
             do {
-                if (!*s) { nz_set_err(c, "unterminated block comment in SQL text"); return -1; }
+                if (!*s) { nz_set_err(c, "unterminated block comment in SQL text"); sw_scan_free(sc); return -1; }
                 if (s[0] == '/' && s[1] == '*') {
-                    if (depth > 0) { nz_set_err(c, "nested block comment in SQL text (refused: the server's nesting rule is not assumed)"); return -1; }
-                    buf_putc(out, *s++); buf_putc(out, *s++); depth++; }
-                else if (s[0] == '*' && s[1] == '/') { buf_putc(out, *s++); buf_putc(out, *s++); depth--; }
-                else buf_putc(out, *s++);
+                    if (depth > 0) {
+                        nz_set_err(c, "nested block comment in SQL text (refused: the server's nesting rule is not assumed)");
+                        sw_scan_free(sc);
+                        return -1;
+                    }
+                    s += 2; depth++;
+                }
+                else if (s[0] == '*' && s[1] == '/') { s += 2; depth--; }
+                else s++;
             } while (depth > 0);
         } else if (*s == '?') {
+            if (sc->n == sc->cap) {
+                int cap = sc->cap ? sc->cap * 2 : 8;
+                size_t *np = realloc(sc->pos, sizeof *np * (size_t)cap);
+                if (!np) { nz_set_err(c, "out of memory"); sw_scan_free(sc); return -1; }
+                sc->pos = np; sc->cap = cap;
+            }
+            sc->pos[sc->n++] = (size_t)(s - sql);
             s++;
-            if (p >= nparams) {
-                nz_set_err(c, "parameter %d not supplied", p + 1);
-                return -1;
-            }
-            const char *v = params[p++];
-            if (!v) {
-                buf_puts(out, "NULL");
-            } else {
-                /* single-quote with every embedded quote doubled -- the
-                 * complete injection defence on NPS (backslash is literal) */
-                buf_putc(out, '\'');
-                for (const char *q = v; *q; q++) {
-                    if (*q == '\'') buf_putc(out, '\'');
-                    buf_putc(out, *q);
-                }
-                buf_putc(out, '\'');
-            }
         } else {
-            buf_putc(out, *s++);
+            if (*s == ';') { sc->nsemi++; sc->last_semi = (size_t)(s - sql); }
+            s++;
         }
     }
-    if (p != nparams) {
-        nz_set_err(c, "%d parameters supplied but %d placeholders", nparams, p);
+    return 0;
+}
+
+/* Quote one value: single quotes, every embedded quote doubled -- the
+ * complete injection defence on NPS (backslash is literal). NULL is SQL
+ * NULL. Returns 0 or -1 (no memory). */
+static int sw_put_param(nz_buf *out, const char *v)
+{
+    if (!v) return buf_puts(out, "NULL");
+    if (buf_putc(out, '\'')) return -1;
+    for (const char *q = v; *q; q++) {
+        if (*q == '\'' && buf_putc(out, '\'')) return -1;
+        if (buf_putc(out, *q)) return -1;
+    }
+    return buf_putc(out, '\'');
+}
+
+/* Join the first len bytes of the scanned text with the values. Returns 0,
+ * or -1 with c->err set. A failed append never sends a cut statement. */
+static int sw_join_params(smartwire_conn *c, const char *sql, size_t len, const sw_scan *sc,
+                          int nparams, const char *const *params, nz_buf *out)
+{
+    if (sc->n > nparams) {
+        nz_set_err(c, "parameter %d not supplied", nparams + 1);
         return -1;
     }
+    if (sc->n != nparams) {
+        nz_set_err(c, "%d parameters supplied but %d placeholders", nparams, sc->n);
+        return -1;
+    }
+    size_t at = 0;
+    for (int i = 0; i < sc->n && sc->pos[i] < len; i++) {
+        if (buf_put(out, sql + at, sc->pos[i] - at) || sw_put_param(out, params[i])) {
+            nz_set_err(c, "out of memory");
+            return -1;
+        }
+        at = sc->pos[i] + 1;
+    }
+    if (buf_put(out, sql + at, len - at)) { nz_set_err(c, "out of memory"); return -1; }
     return 0;
+}
+
+/* On success *out holds the rendered text (caller frees out->p). */
+static int sw_render_params(smartwire_conn *c, const char *sql, int nparams,
+                            const char *const *params, nz_buf *out)
+{
+    sw_scan sc;
+    if (sw_scan_sql(c, sql, &sc)) return -1;
+    int rc = sw_join_params(c, sql, strlen(sql), &sc, nparams, params, out);
+    sw_scan_free(&sc);
+    return rc;
 }
 
 smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql,
@@ -4544,6 +4599,254 @@ smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql,
     smartwire_result *r = smartwire_query(c, out.p ? out.p : sql);
     free(out.p);
     return r;
+}
+
+/* (#981) smartwire_stream_open() with bound parameters. */
+smartwire_stream *smartwire_stream_open_params(smartwire_conn *c, const char *sql,
+                           int nparams, const char *const *params)
+{
+    nz_buf out = {0};
+    if (!c) return NULL;
+    if (sw_begin_call(c, sql)) return NULL;       /* the state of the last call goes first */
+    if (nparams > 0 && !params) {
+        nz_set_err(c, "parameter array is NULL but %d parameters were declared", nparams);
+        return NULL;
+    }
+    if (sw_render_params(c, sql, nparams, params, &out) != 0) {
+        free(out.p);
+        return NULL;
+    }
+    smartwire_stream *s = smartwire_stream_open(c, out.p ? out.p : sql);
+    free(out.p);
+    return s;
+}
+
+/* ---- prepared statements and batches (#981) -----------------------------------
+ *
+ * NPS has no server-side prepare on the simple-query protocol, so a
+ * statement is the checked template and the offsets of its placeholders.
+ * It holds no connection: the caller passes one to each execute.
+ */
+struct smartwire_stmt {
+    char *sql;                 /* owned copy of the checked text */
+    sw_scan sc;                /* the '?' offsets and the ';' separators */
+    /* 1 = ONE INSERT, UPDATE or DELETE: a batch may join its sets. body_len
+     * is the length of the text without a final ';' and the blanks after
+     * it, so that the sets join with a separator of the library. */
+    int batchable;
+    size_t body_len;
+};
+
+smartwire_stmt *smartwire_prepare(smartwire_conn *c, const char *sql)
+{
+    if (!c) return NULL;
+    if (sw_begin_call(c, sql)) return NULL;       /* NULL sql, a stream is open */
+    if (sw_blank(sql)) {
+        nz_set_err(c, "empty SQL statement: nothing to prepare");
+        return NULL;
+    }
+    smartwire_stmt *st = calloc(1, sizeof *st);
+    if (!st || !(st->sql = strdup(sql))) {
+        free(st);
+        nz_set_err(c, "out of memory");
+        return NULL;
+    }
+    if (sw_scan_sql(c, st->sql, &st->sc)) {
+        free(st->sql); free(st);
+        return NULL;
+    }
+    st->body_len = strlen(st->sql);
+    /* One statement: no ';' outside literals and comments, or one final
+     * ';' with only blanks after it. Text after a ';' is a second
+     * statement, and its result would shift the set numbers of a batch. */
+    int one = st->sc.nsemi == 0 ||
+              (st->sc.nsemi == 1 && sw_blank(st->sql + st->sc.last_semi + 1));
+    if (one && st->sc.nsemi == 1) st->body_len = st->sc.last_semi;
+    st->batchable = one && (sw_first_keyword_is(sql, "INSERT") ||
+                            sw_first_keyword_is(sql, "UPDATE") ||
+                            sw_first_keyword_is(sql, "DELETE"));
+    return st;
+}
+
+int smartwire_stmt_nparams(const smartwire_stmt *st) { return st ? st->sc.n : -1; }
+
+void smartwire_stmt_free(smartwire_stmt *st)
+{
+    if (!st) return;
+    sw_scan_free(&st->sc);
+    free(st->sql);
+    free(st);
+}
+
+/* The checks of every statement call, after sw_begin_call(). */
+static int sw_stmt_args(smartwire_conn *c, const smartwire_stmt *st, int nparams,
+                        const char *const *params)
+{
+    if (!st) { nz_set_err(c, "statement is NULL: nothing was sent"); return -1; }
+    if (nparams > 0 && !params) {
+        nz_set_err(c, "parameter array is NULL but %d parameters were declared", nparams);
+        return -1;
+    }
+    return 0;
+}
+
+smartwire_result *smartwire_stmt_execute(smartwire_conn *c, const smartwire_stmt *st,
+                           int nparams, const char *const *params)
+{
+    if (!c) return NULL;
+    if (sw_begin_call(c, st ? st->sql : "")) return NULL;
+    if (sw_stmt_args(c, st, nparams, params)) return NULL;
+    nz_buf out = {0};
+    if (sw_join_params(c, st->sql, strlen(st->sql), &st->sc, nparams, params, &out)) {
+        free(out.p);
+        return NULL;
+    }
+    smartwire_result *r = smartwire_query(c, out.p);
+    free(out.p);
+    return r;
+}
+
+smartwire_stream *smartwire_stmt_stream(smartwire_conn *c, const smartwire_stmt *st,
+                           int nparams, const char *const *params)
+{
+    if (!c) return NULL;
+    if (sw_begin_call(c, st ? st->sql : "")) return NULL;
+    if (sw_stmt_args(c, st, nparams, params)) return NULL;
+    nz_buf out = {0};
+    if (sw_join_params(c, st->sql, strlen(st->sql), &st->sc, nparams, params, &out)) {
+        free(out.p);
+        return NULL;
+    }
+    smartwire_stream *s = smartwire_stream_open(c, out.p);
+    free(out.p);
+    return s;
+}
+
+/* (#981) The limits of one batch message: one round trip carries at most
+ * this many sets and this much SQL text. A single set that is longer goes
+ * alone. */
+#define SW_BATCH_MAX_SETS  1000
+#define SW_BATCH_MAX_BYTES (64 * 1024)
+
+/* Fail a batch: every count is -1, *failed_set is k, and the error starts
+ * with what happened to the sets. why is the error of the failure. */
+static int sw_batch_fail(smartwire_conn *c, int k, int nsets, const char *state,
+                         const char *why, long long *counts, int *failed_set)
+{
+    char w[512];
+    snprintf(w, sizeof w, "%s", why);
+    if (k > 0)
+        nz_set_err(c, "batch: parameter set %d of %d failed (%s): %s", k, nsets, state, w);
+    else
+        nz_set_err(c, "batch: %s: %s", state, w);
+    if (counts) for (int i = 0; i < nsets; i++) counts[i] = -1;
+    if (failed_set) *failed_set = k;
+    return -1;
+}
+
+int smartwire_execute_batch(smartwire_conn *c, const smartwire_stmt *st, int nsets,
+                           const char *const *params, long long *counts, int *failed_set)
+{
+    if (failed_set) *failed_set = 0;
+    if (!c) return -1;
+    if (sw_begin_call(c, st ? st->sql : "")) return -1;
+    if (nsets < 0) { nz_set_err(c, "batch: %d parameter sets: nothing was sent", nsets); return -1; }
+    int np = st ? st->sc.n : 0;
+    if (sw_stmt_args(c, st, nsets > 0 ? np : 0, params)) return -1;
+    if (!st->batchable) {
+        nz_set_err(c, "batch: the statement must be ONE INSERT, UPDATE or DELETE: "
+                      "nothing was sent");
+        return -1;
+    }
+    if (nsets == 0) return 0;
+    /* (#153) A FAILED transaction refuses every statement but ROLLBACK. */
+    if (c->tx_failed) { nz_set_err(c, "batch: %s; nothing was sent", SW_ABORTED_MSG); return -1; }
+
+    /* No transaction open: run all sets in one, so a failure rolls back
+     * every set (all or nothing, as the Python driver, #835). */
+    int own_tx = !c->in_tx;
+    if (own_tx) {
+        int rc = sw_exec(c, "BEGIN");
+        results_clear(c);
+        if (rc) return sw_batch_fail(c, 0, nsets, "the BEGIN of the batch failed, no set was sent",
+                                     c->err, counts, failed_set);
+    }
+    nz_buf msg = {0};
+    int done = 0;
+    long long total = 0;
+    while (done < nsets) {
+        /* Join the sets of one message. Each set ends with "\n;": the line
+         * break ends a "--" comment of the template, so the ';' always
+         * separates the statements. */
+        msg.len = 0;
+        int k = done;
+        while (k < nsets && k - done < SW_BATCH_MAX_SETS) {
+            size_t before = msg.len;
+            if (sw_join_params(c, st->sql, st->body_len, &st->sc, np,
+                               np ? params + (size_t)k * (size_t)np : NULL, &msg) ||
+                buf_puts(&msg, "\n;")) {
+                if (!c->err[0]) nz_set_err(c, "out of memory");
+                char why[512];
+                snprintf(why, sizeof why, "%s", c->err);
+                free(msg.p);
+                if (own_tx && !c->closed) { (void)sw_exec(c, "ROLLBACK"); results_clear(c); }
+                return sw_batch_fail(c, k + 1, nsets, own_tx ? "it was not sent; the batch "
+                                     "transaction is rolled back, no set is committed"
+                                     : "it was not sent; the sets before it ran in the open "
+                                     "transaction", why, counts, failed_set);
+            }
+            if (msg.len > SW_BATCH_MAX_BYTES && k > done) {   /* the last set goes next time */
+                msg.len = before;
+                msg.p[before] = 0;
+                break;
+            }
+            k++;
+        }
+        int rc = sw_exec(c, msg.p);
+        /* Each set that ran gives one result, in order. A set that failed
+         * gives none, and the server runs nothing after it. */
+        int ran = c->nresults;
+        for (int i = 0; i < ran && done + i < nsets; i++) {
+            long long n = c->results[i]->update_count;
+            if (counts) counts[done + i] = n;
+            if (n > 0) total += n;
+        }
+        results_clear(c);
+        if (rc) {
+            int bad = done + ran + 1;
+            char why[512];
+            snprintf(why, sizeof why, "%s", c->err);
+            free(msg.p);
+            const char *state;
+            if (own_tx && c->closed)
+                state = "the connection is closed; the server rolls back the transaction "
+                        "of a closed session, so no set is committed";
+            else if (own_tx) {
+                int rbrc = sw_exec(c, "ROLLBACK");
+                results_clear(c);
+                state = rbrc ? "the ROLLBACK of the batch transaction failed, so the "
+                               "connection is closed and the server rolls the sets back"
+                             : "all sets are rolled back: the batch ran in one transaction, "
+                               "none is committed";
+            } else if (c->closed)
+                state = "the connection is closed; the server rolls back the open transaction";
+            else if (c->tx_failed)
+                state = "the open transaction is failed: roll it back";
+            else
+                state = "the sets before it ran in the open transaction, which is still open";
+            return sw_batch_fail(c, bad, nsets, state, why, counts, failed_set);
+        }
+        done = k;
+    }
+    free(msg.p);
+    if (own_tx) {
+        int rc = sw_exec(c, "COMMIT");
+        results_clear(c);
+        if (rc) return sw_batch_fail(c, 0, nsets, "the COMMIT of the batch failed", c->err,
+                                     counts, failed_set);
+    }
+    c->update_count = total;            /* the rows of all sets */
+    return 0;
 }
 
 /* ---- Kerberos ------------------------------------------------------------------
