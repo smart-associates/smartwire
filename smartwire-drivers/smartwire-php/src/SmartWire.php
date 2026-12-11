@@ -302,6 +302,20 @@ final class SmartWire
      *        throws before any network I/O. Under 'utf8', a value that is
      *        not valid UTF-8 fails the statement with SQLSTATE 22021 and the
      *        column name, never a silent wrong value.
+     * @param array<string, string|int|float|bool> $session (#985) NPS session
+     *        settings of this connection, name => value, for example
+     *        ['time_zone' => 'Europe/Warsaw', 'priority' => 'LOW',
+     *        'query_timeout' => 600]. The names and the rules are the
+     *        catalog session-settings.json; docs/session-settings.md is the
+     *        contract. libsmartwire checks every name and value before any
+     *        network I/O (an unknown name or a bad value throws, and no
+     *        socket opens) and runs one SET per setting after the login. A
+     *        failed SET fails the connect. These values replace the ones of
+     *        /etc/smartwire/session.conf, ~/.smartwire/session.conf and the
+     *        SMARTWIRE_SESSION_<NAME> variables, setting by setting.
+     *        query_timeout (seconds) is the default of setQueryTimeout().
+     *        false is sent as false and true as true; a float as its exact
+     *        shortest text.
      */
     public static function connect(string $host, string $database, string $user,
                                    string $password, int $port = 5480,
@@ -312,11 +326,12 @@ final class SmartWire
                                    ?string $sslRootCert = null,
                                    bool $requireForwardSecrecy = false,
                                    int $drainTimeoutMs = 60000,
-                                   ?string $charVarcharEncoding = null): self
+                                   ?string $charVarcharEncoding = null,
+                                   array $session = []): self
     {
         return self::connectOpts([
             'host' => $host, 'port' => $port, 'database' => $database,
-            'user' => $user, 'password' => $password,
+            'user' => $user, 'password' => $password, 'session' => $session,
             'security_level' => $securityLevel, 'kerberos' => 0,
             'local_data_dir' => $localDataDir,
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
@@ -386,6 +401,22 @@ final class SmartWire
                 // The instance form: the static FFI::cast() is deprecated from PHP 8.3.
                 $opts->$f = $ffi->cast('char*', $buf);
             }
+            // (#985) The session settings: name, value, ..., NULL. The
+            // array and its strings are owned here and live until the call
+            // returns. CDEF binds only a library of 0.2.12 or later (see
+            // MIN_LIBRARY_VERSION), so the library reads this field.
+            $session = $o['session'] ?? [];
+            if ($session !== []) {
+                $pairs = self::sessionPairs($session);
+                $sess = $ffi->new('char*[' . (count($pairs) + 1) . ']');   // zeroed: the last entry is NULL
+                foreach ($pairs as $i => $text) {
+                    $buf = $ffi->new('char[' . (strlen($text) + 1) . ']', false);
+                    \FFI::memcpy($buf, $text . "\0", strlen($text) + 1);
+                    $owned[] = $buf;
+                    $sess[$i] = $ffi->cast('char*', $buf);
+                }
+                $opts->session = $ffi->cast('const char *const *', \FFI::addr($sess[0]));
+            }
             $opts->port = $o['port'];
             $opts->security_level = $o['security_level'];
             $opts->kerberos = $o['kerberos'];
@@ -441,6 +472,7 @@ final class SmartWire
      * @param bool $requireForwardSecrecy see connect(). With it, no Kerberos
      *        token leaves the client on a non-forward-secret session.
      * @param string|null $charVarcharEncoding (#952) see connect().
+     * @param array<string, string|int|float|bool> $session (#985) see connect().
      */
     public static function connectKerberos(string $host, string $database,
                                    string $user = '', int $port = 5480,
@@ -451,14 +483,15 @@ final class SmartWire
                                    ?string $sslRootCert = null,
                                    bool $requireForwardSecrecy = false,
                                    int $drainTimeoutMs = 60000,
-                                   ?string $charVarcharEncoding = null): self
+                                   ?string $charVarcharEncoding = null,
+                                   array $session = []): self
     {
         // kerberos = 1: smartwire ignores password by contract, so none is set.
         // errbuf (in connectOpts) includes the explicit "run kinit" text when
         // no ticket is present.
         return self::connectOpts([
             'host' => $host, 'port' => $port, 'database' => $database,
-            'user' => $user, 'password' => null,
+            'user' => $user, 'password' => null, 'session' => $session,
             'security_level' => $securityLevel, 'kerberos' => 1,
             'local_data_dir' => $localDataDir,
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
@@ -466,6 +499,48 @@ final class SmartWire
             'drain_timeout_ms' => $drainTimeoutMs,
             'char_varchar_encoding' => $charVarcharEncoding,
         ], $libPath, 'kerberos connect failed');
+    }
+
+    /**
+     * (#985) The session parameter as a flat list: name, value, name, ...
+     * Refuse what C cannot see as given, before any network I/O: a key that
+     * is not a name (a list), a value that is not a scalar, and a NUL byte
+     * (C would read the string only to the NUL). libsmartwire checks the
+     * names and the values against the catalog.
+     * @return list<string>
+     */
+    private static function sessionPairs(array $session): array
+    {
+        $out = [];
+        foreach ($session as $name => $value) {
+            if (!is_string($name)) {
+                throw new SmartWireException('session settings must be name => value pairs (got the key '
+                    . var_export($name, true) . '); no connection was opened');
+            }
+            if (is_bool($value)) {
+                $text = $value ? 'true' : 'false';
+            } elseif (is_float($value)) {
+                try {
+                    $text = self::floatText($value, 0);
+                } catch (SmartWireException $e) {
+                    throw new SmartWireException("session setting '$name': " . $e->getMessage()
+                        . '; no connection was opened');
+                }
+            } elseif (is_int($value) || is_string($value)) {
+                $text = (string) $value;
+            } else {
+                throw new SmartWireException("session setting '$name' must be a string, int, float or bool (got "
+                    . get_debug_type($value) . '); no connection was opened');
+            }
+            foreach ([$name, $text] as $t) {
+                if (strpos($t, "\0") !== false) {
+                    throw new SmartWireException("session setting '$name' contains a NUL byte; no connection was opened");
+                }
+            }
+            $out[] = $name;
+            $out[] = $text;
+        }
+        return $out;
     }
 
     /** (#952) Path of the bound library, for error texts. */

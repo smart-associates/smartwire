@@ -126,6 +126,7 @@ function fake_serve($s, callable $answer, string $log, string $flag): void
         $len = unpack('N', fake_read_n($s, 4))[1];
     }
     fwrite($s, "R\0\0\0\0" . fr('K', pack('N2', FAKE_PID, FAKE_KEY)) . fr_z());
+    file_put_contents($log, "LOGIN\n", FILE_APPEND);
     for (;;) {
         fake_read_n($s, 5);                              // 'P' + 4-byte marker
         $sql = '';
