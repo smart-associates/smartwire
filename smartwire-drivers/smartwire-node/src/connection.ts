@@ -1,0 +1,1179 @@
+// One NPS connection: the handshake, the login, the simple-query protocol,
+// transactions, cancel and drain. The behaviour copies smartwire-python-async.
+
+import * as crypto from "node:crypto";
+import * as net from "node:net";
+import * as tls from "node:tls";
+import { parseCharVarcharEncoding } from "./charenc";
+import { DbosDescriptor, parseDataRow, parseRowDescription } from "./decode";
+import { CommitOutcomeUnknownError, SmartWireError } from "./errors";
+import { resolveSettings, settingStatements } from "./session";
+import {
+  firstKeyword, renderParams, setsDatestyle, statementCount, txEndStatements, usesExternalTable,
+} from "./sql";
+import { checkTlsOptions, forwardSecret, tlsConnectOptions, tlsError, type TlsChoice } from "./tlsopts";
+import type {
+  CharVarcharEncoding, Column, ConnectOptions, Logger, QueryOptions, Result, Row, RowMode, StreamOptions, Value,
+} from "./types";
+import { WireReader } from "./wire";
+import { objectKeys, toObject } from "./rows";
+import { RowStream, type RowSink } from "./stream";
+
+// HSV2 handshake opcodes.
+const HSV2_CLIENT_BEGIN = 1;
+const HSV2_DB = 2;
+const HSV2_USER = 3;
+const HSV2_REMOTE_PID = 6;
+const HSV2_CLIENT_TYPE = 8;
+const HSV2_PROTOCOL = 9;
+const HSV2_SSL_NEGOTIATE = 11;
+const HSV2_SSL_CONNECT = 12;
+const HSV2_64BIT_VARLENA = 17;
+const HSV2_CLIENT_DONE = 1000;
+const CP_VERSION_5 = 5;
+// The driver announces ODBC (2): NPS treats it as a trusted client on every
+// generation, and NPS 7.2 can abort a session of a client type it knows.
+const CLIENT_TYPE_ODBC = 2;
+
+const AUTH_OK = 0;
+const AUTH_KRB5 = 2;
+const AUTH_PASSWORD = 3;
+const AUTH_MD5 = 5;
+const AUTH_SHA256 = 6;
+const AUTH_GSS = 7;
+
+const CANCEL_REQUEST_CODE = 80877102;
+/**
+ * The deadlines of a cancel (seconds). cancel: the connect, the write and
+ * the EOF read of a cancel socket. drain: the cancel and the read of the
+ * answer to its 'Z'. Tests make them short.
+ */
+export const timing = { cancel: 5, drain: 10 };
+const HS_ERROR_SECONDS = 5;
+const HS_ERROR_MAX = 1024;
+const MAX_MESSAGE = 1 << 30;
+const MAX_NOTICES = 100;
+const MAX_NOTICE_CHARS = 1 << 20;
+
+const ABORT_STATE = "*ABORT STATE*";
+const TX_ABORTED = "the transaction is aborted because an earlier statement failed; roll back " +
+  "(rollback() or ROLLBACK) before the next statement";
+const TX_ROLLED_BACK = "the transaction was rolled back, not committed: a statement in it failed";
+const DATESTYLE_REFUSED = "SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text in the ISO style " +
+  "only, and another DateStyle makes it decode dates wrongly; nothing was sent. Format a date in SQL with TO_CHAR.";
+const FS_NEEDS_TLS = "requireForwardSecrecy needs a TLS session, but the server declined TLS (or the security " +
+  "level allows cleartext); the connection was closed before authentication.";
+
+/** The internal result: rows are arrays in column order. */
+interface RawResult {
+  columns: Column[];
+  rows: Value[][];
+  rowCount: number;
+  command: string;
+  notices: string[];
+}
+
+function newRaw(): RawResult {
+  return { columns: [], rows: [], rowCount: -1, command: "", notices: [] };
+}
+
+function addNotices(keep: string[], text: string): void {
+  keep.push(text.length > MAX_NOTICE_CHARS ? text.slice(0, MAX_NOTICE_CHARS - 20) + " [notice truncated]" : text);
+  if (keep.length > MAX_NOTICES) keep.splice(0, keep.length - MAX_NOTICES);
+  let total = keep.reduce((a, t) => a + t.length, 0);
+  while (total > MAX_NOTICE_CHARS) total -= (keep.shift() as string).length;
+}
+
+function noticeText(body: Buffer): string {
+  const z = body.indexOf(0);
+  let text = body.toString("utf8", 0, z < 0 ? body.length : z);
+  if (text.startsWith("NOTICE:")) text = text.slice("NOTICE:".length);
+  return text.trim();
+}
+
+const defaultLogger: Logger = {
+  warn(message: string): void {
+    process.emitWarning(message, "SmartWireWarning");
+  },
+};
+
+/** Why the driver cancels the running statement. */
+type CancelReason = "timeout" | "abort" | "user" | "break" | "close";
+
+/** The state of one statement on the wire (one simple query). */
+interface Run {
+  cancelReason: CancelReason | undefined;
+  cancelling: Promise<void> | undefined;
+  done: boolean;
+  timeoutMs: number;
+  abortReason?: unknown;
+}
+
+/** Errors that mean the link to the server is lost. */
+function linkLost(e: unknown): boolean {
+  return e instanceof SmartWireError && e.sqlstate === "08006";
+}
+
+export class Connection {
+  readonly host: string;
+  readonly port: number;
+  readonly database: string;
+  readonly user: string;
+  /** The notices of the last call, at most 100. */
+  notices: string[] = [];
+  /** Cancel requests that the driver really sent. */
+  cancelsSent = 0;
+
+  private sock: net.Socket;
+  private readonly reader = new WireReader();
+  private log: Logger;
+  private enc: CharVarcharEncoding = "latin9";
+  private rowMode: RowMode = "object";
+  private drainTimeoutMs = 60_000;
+  private defaultTimeoutMs = 0;
+  private varlena64 = false;
+  private tls = false;
+  private cancelTlsWarned = false;
+  private backendKey: [number, number] | undefined;
+  private peer: { address: string; port: number } | undefined;
+  private closed = false;
+  private inStep = true;
+  private busy = false;
+  private ownDatestyle = false;
+  private inTx = false;
+  private txFailed = false;
+  private txEndTags = { COMMIT: 0, ROLLBACK: 0 };
+  private commitIgnored = false;
+  private execSeq = 0;
+  private run: Run | undefined;
+  private sink: RowSink | undefined;
+  /** The background drain of a stream that its caller dropped. */
+  private recovery: Promise<void> | undefined;
+  private pendingCancels = new Set<Promise<void>>();
+
+  /** @internal Use connect(). */
+  constructor(sock: net.Socket, opts: { host: string; port: number; database: string; user: string; log: Logger }) {
+    this.sock = sock;
+    this.host = opts.host;
+    this.port = opts.port;
+    this.database = opts.database;
+    this.user = opts.user;
+    this.log = opts.log;
+    this.reader.attach(sock);
+    if (sock.remoteAddress !== undefined && sock.remotePort !== undefined) {
+      // The cancel dials the CONNECTED peer address, never a new DNS lookup.
+      this.peer = { address: sock.remoteAddress, port: sock.remotePort };
+    }
+  }
+
+  /** True while a transaction is open on the server. */
+  get inTransaction(): boolean {
+    return this.inTx;
+  }
+
+  /** True when a statement of the open transaction failed: only ROLLBACK can run. */
+  get transactionFailed(): boolean {
+    return this.txFailed;
+  }
+
+  /** True after close() or after the driver closed a broken connection. */
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  /** True while a statement or a stream runs. */
+  get isBusy(): boolean {
+    return this.busy;
+  }
+
+  // ---- transport ------------------------------------------------------------------
+
+  private write(b: Buffer): void {
+    if (this.closed) throw new SmartWireError("connection closed", { sqlstate: "08006" });
+    this.sock.write(b);
+  }
+
+  /** A handshake message: int32 length (counts itself) and the payload. */
+  private sendFramed(payload: Buffer): void {
+    const head = Buffer.alloc(4);
+    head.writeInt32BE(payload.length + 4, 0);
+    this.write(Buffer.concat([head, payload]));
+  }
+
+  /**
+   * The stream is out of step (or the session is over). Close the socket,
+   * so that no later call reads the rest of an answer as its own.
+   */
+  private abandon(peerClosed = false): void {
+    if (!this.inStep && !this.closed) {
+      if (peerClosed) {
+        this.log.warn(`smartwire: the server closed the connection to ${this.host} during a query; the connection is closed`);
+      } else {
+        // NPS 7.2 aborts the backend and restarts the system when a client
+        // closes its socket while a query runs. Say so in the log.
+        this.log.warn(`smartwire: closing the connection to ${this.host} while a query still runs (NPS 7.2 restarts in this case)`);
+      }
+    }
+    this.closed = true;
+    this.inTx = this.txFailed = false;
+    this.reader.fail(new SmartWireError("connection closed", { sqlstate: "08006" }));
+    this.sock.destroy();
+  }
+
+  private malformed(msg: string): never {
+    this.abandon();
+    throw new SmartWireError(`malformed server message: ${msg}; the connection is closed`, { sqlstate: "08006" });
+  }
+
+  private async readBody(): Promise<Buffer> {
+    const n = await this.reader.int32();
+    if (n < 0 || n > MAX_MESSAGE) this.malformed(`message length ${n}`);
+    return this.reader.read(n);
+  }
+
+  /**
+   * The text after a handshake or login 'E'. NPS sends it in three forms:
+   * bare text up to a NUL; a 4-byte marker (0 or -1), an int32 length and
+   * the text; or an int32 length and the text. Text never starts with 0x00
+   * or 0xFF, and a length always starts with 0x00, so the first byte
+   * decides. One deadline bounds the whole read.
+   */
+  private async readErrorBody(): Promise<string> {
+    const text: number[] = [];
+    let problem = "";
+    const work = (async () => {
+      const first = await this.reader.byte();
+      if (first !== 0x00 && first !== 0xff) {
+        text.push(first);
+        while (text.length < HS_ERROR_MAX) {
+          const b = await this.reader.byte();
+          if (b === 0) return;
+          text.push(b);
+        }
+        return;
+      }
+      const rest = await this.reader.read(3);
+      let length = Buffer.from([first, ...rest]).readInt32BE(0);
+      if (length === 0 || length === -1) length = await this.reader.int32();
+      if (length < 0 || length > 1 << 20) throw new SmartWireError("the error message length is out of range");
+      const want = Math.min(length, HS_ERROR_MAX);
+      for (const b of await this.reader.read(want)) text.push(b);
+    })();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([work, new Promise<void>((_r, rej) => {
+        timer = setTimeout(() => rej(new SmartWireError(`the server sent no more within ${HS_ERROR_SECONDS} s`)), HS_ERROR_SECONDS * 1000);
+      })]);
+    } catch (e) {
+      // A close inside or after the text keeps what came.
+      if (!linkLost(e)) problem = ` (${(e as Error).message})`;
+    } finally {
+      clearTimeout(timer);
+    }
+    work.catch(() => undefined);
+    const raw = Buffer.from(text);
+    const z = raw.indexOf(0);
+    let why = raw.toString("utf8", 0, z < 0 ? raw.length : z).trim();
+    why = why.split(/\r?\n/)[0]?.trim() ?? "";
+    return (why || "the server gave no reason") + problem;
+  }
+
+  private async expectN(step: string): Promise<void> {
+    const r = await this.reader.byte();
+    if (r === 0x45) throw new SmartWireError(`${step}: authentication failed: ${await this.readErrorBody()} (frame 'E')`);
+    if (r !== 0x4e) throw new SmartWireError(`${step}: expected 'N' got 0x${r.toString(16).padStart(2, "0")}`);
+  }
+
+  // ---- login -----------------------------------------------------------------------
+
+  /** @internal The handshake, the TLS upgrade, the authentication and the bootstrap. */
+  async login(o: { password: string | undefined; securityLevel: number; tls: TlsChoice; requireForwardSecrecy: boolean }): Promise<void> {
+    const i16 = (...v: number[]): Buffer => {
+      const b = Buffer.alloc(2 * v.length);
+      v.forEach((x, k) => b.writeInt16BE(x, 2 * k));
+      return b;
+    };
+    const i16i32 = (a: number, b: number): Buffer => {
+      const buf = Buffer.alloc(6);
+      buf.writeInt16BE(a, 0);
+      buf.writeInt32BE(b, 2);
+      return buf;
+    };
+    const str = (op: number, s: string): Buffer => Buffer.concat([i16(op), Buffer.from(s, "utf8"), Buffer.from([0])]);
+
+    // 1. Version negotiation: propose 6, walk down on 'M' + an ASCII digit.
+    let version = 6;
+    this.sendFramed(i16(HSV2_CLIENT_BEGIN, version));
+    for (;;) {
+      const r = await this.reader.byte();
+      if (r === 0x4e) break;
+      if (r === 0x4d) {
+        version = (await this.reader.byte()) - 0x30;
+        if (version < 2 || version > 6) throw new SmartWireError(`version negotiation: protocol version ${version} offered`);
+        this.sendFramed(i16(HSV2_CLIENT_BEGIN, version));
+      } else if (r === 0x45) {
+        throw new SmartWireError(`version negotiation: authentication failed: ${await this.readErrorBody()} (frame 'E')`);
+      } else {
+        throw new SmartWireError(`version negotiation: byte 0x${r.toString(16).padStart(2, "0")}`);
+      }
+    }
+
+    // 2. The database.
+    this.sendFramed(str(HSV2_DB, this.database));
+    await this.expectN("send_database");
+
+    // 3. The secure session. The answer byte arrives in CLEARTEXT, so an
+    // on-path attacker can change 'S' to 'N': refuse 'N' whenever the
+    // caller demanded TLS.
+    this.sendFramed(i16i32(HSV2_SSL_NEGOTIATE, o.securityLevel));
+    const sec = await this.reader.byte();
+    if (sec === 0x4e) {
+      if (o.securityLevel >= 3) {
+        throw new SmartWireError("server (or an on-path attacker) refused TLS ('N') but securityLevel 3 requires a " +
+          "secured session; refusing to continue in cleartext");
+      }
+      if (o.tls.explicit) {
+        throw new SmartWireError("server (or an on-path attacker) refused TLS ('N') but sslVerify/sslRootCert requires " +
+          "a checked TLS session; refusing to continue in cleartext");
+      }
+      if (o.requireForwardSecrecy) throw new SmartWireError(FS_NEEDS_TLS);
+    } else if (sec === 0x53) {
+      this.sendFramed(i16i32(HSV2_SSL_CONNECT, 0));
+      await this.upgradeTls(o.tls, o.requireForwardSecrecy);
+    } else if (sec === 0x45) {
+      throw new SmartWireError(`secure_session: authentication failed: ${await this.readErrorBody()} ` +
+        `(frame 'E', securityLevel ${o.securityLevel})`);
+    } else {
+      throw new SmartWireError(`secure_session: byte 0x${sec.toString(16).padStart(2, "0")} (securityLevel ${o.securityLevel})`);
+    }
+
+    // 4. The HSV2 handshake.
+    this.sendFramed(str(HSV2_USER, this.user));
+    await this.expectN("USER");
+    this.sendFramed(i16(HSV2_PROTOCOL, 3, 5));
+    await this.expectN("PROTOCOL");
+    this.sendFramed(i16i32(HSV2_REMOTE_PID, process.pid));
+    await this.expectN("REMOTE_PID");
+    this.sendFramed(i16(HSV2_CLIENT_TYPE, CLIENT_TYPE_ODBC));
+    await this.expectN("CLIENT_TYPE");
+    if (version === CP_VERSION_5) {
+      this.sendFramed(i16(HSV2_64BIT_VARLENA, 1));
+      await this.expectN("64BIT_VARLENA");
+      this.varlena64 = true; // the typmod header is 16
+    }
+    this.sendFramed(Buffer.concat([i16(HSV2_CLIENT_DONE), Buffer.from([0])])); // no ack
+
+    // 5. Authentication: 'R' + int32 code.
+    let t = await this.reader.byte();
+    if (t === 0x4e) t = await this.reader.byte();
+    if (t === 0x45) throw new SmartWireError(`auth: authentication failed: ${await this.readErrorBody()} (frame 'E')`);
+    if (t !== 0x52) throw new SmartWireError(`auth: expected 'R' got 0x${t.toString(16).padStart(2, "0")}`);
+    const code = await this.reader.int32();
+    if (code === AUTH_KRB5 || code === AUTH_GSS) {
+      // NPS sends the same code for a user name that does not exist.
+      throw new SmartWireError(`the server asks for Kerberos login for user '${this.user}' (authentication code ${code}). ` +
+        "NPS sends this code also when the user name does not exist: check the user name. This driver version has no " +
+        "Kerberos login");
+    } else if (code === AUTH_PASSWORD || code === AUTH_MD5 || code === AUTH_SHA256) {
+      if (o.password === undefined || o.password === null) {
+        throw new SmartWireError("the server asks for a password but no password was provided");
+      }
+      const pw = Buffer.from(o.password, "utf8");
+      if (code === AUTH_PASSWORD) {
+        this.sendFramed(Buffer.concat([pw, Buffer.from([0])]));
+      } else {
+        const salt = await this.reader.read(2);
+        const digest = crypto.createHash(code === AUTH_MD5 ? "md5" : "sha256").update(Buffer.concat([salt, pw])).digest("base64");
+        this.sendFramed(Buffer.concat([Buffer.from(digest.replace(/=+$/, ""), "ascii"), Buffer.from([0])]));
+      }
+    } else if (code !== AUTH_OK) {
+      throw new SmartWireError(`unsupported authentication code ${code}`);
+    }
+    // The answer up to ReadyForQuery.
+    for (;;) {
+      const r = await this.reader.byte();
+      if (r !== 0x52 && r !== 0x4e && r !== 0x45) await this.reader.read(8);
+      if (r === 0x52) await this.reader.read(4);
+      else if (r === 0x4b) {
+        // BackendKeyData: int32 pid, int32 secret key, for the cancel request.
+        const k = await this.reader.read(8);
+        this.backendKey = [k.readInt32BE(0), k.readInt32BE(4)];
+      } else if (r === 0x5a) break;
+      else if (r === 0x45) throw new SmartWireError("authentication failed: " + (await this.readErrorBody()));
+    }
+  }
+
+  private async upgradeTls(choice: TlsChoice, requireFs: boolean): Promise<void> {
+    if (this.reader.available > 0) this.malformed("bytes after 'S', before the TLS handshake");
+    const raw = this.sock;
+    this.reader.detach();
+    const sock = await new Promise<tls.TLSSocket>((resolve, reject) => {
+      const s = tls.connect(tlsConnectOptions(raw, this.host, choice, this.log));
+      const fail = (e: Error): void => {
+        s.destroy();
+        raw.destroy();
+        reject(tlsError(e as NodeJS.ErrnoException));
+      };
+      s.once("secureConnect", () => {
+        s.off("error", fail);
+        resolve(s);
+      });
+      s.once("error", fail);
+    });
+    this.sock = sock;
+    this.reader.attach(sock);
+    this.tls = true;
+    const proto = sock.getProtocol();
+    const cipher = sock.getCipher()?.name;
+    if (!forwardSecret(proto, cipher)) {
+      if (requireFs) {
+        throw new SmartWireError(`TLS session without forward secrecy (${proto} ${cipher}) refused: requireForwardSecrecy ` +
+          "is set; nothing of the login was sent");
+      }
+      this.log.warn(`smartwire: TLS session without forward secrecy (${proto} ${cipher}) to ${this.host}: a recorded ` +
+        "session can be decrypted later with the server's RSA key; set requireForwardSecrecy to refuse such sessions");
+    }
+  }
+
+  /** @internal The session bootstrap and the session settings. */
+  async bootstrap(settings: ReturnType<typeof resolveSettings>): Promise<void> {
+    await this.runText("set nz_encoding to 'utf8'");
+    this.ownDatestyle = true;
+    try {
+      await this.runText("set DateStyle to 'ISO'");
+    } finally {
+      this.ownDatestyle = false;
+    }
+    for (const { setting, sql } of settingStatements(settings)) {
+      try {
+        await this.runText(sql);
+      } catch (e) {
+        throw new SmartWireError(`session setting '${setting.row.name}' failed: ${(e as Error).message} ` +
+          `(from ${setting.source})`, { cause: e });
+      }
+      this.log.debug?.(`smartwire: session setting ${setting.row.name} = ${String(setting.checked)} (from ${setting.source})`);
+    }
+    const qt = settings.find((s) => s.row.name === "query_timeout");
+    if (qt !== undefined) this.defaultTimeoutMs = Number(qt.checked) * 1000;
+  }
+
+  /** @internal */
+  configure(o: { enc: CharVarcharEncoding; rowMode: RowMode; drainTimeoutMs: number }): void {
+    this.enc = o.enc;
+    this.rowMode = o.rowMode;
+    this.drainTimeoutMs = o.drainTimeoutMs;
+  }
+
+  // ---- public query API -------------------------------------------------------------
+
+  /**
+   * Run ONE statement and return its result. `params` fill the '?'
+   * placeholders as safe literals. SQL text with more than one statement
+   * throws; the server has run all of them (`error.results`). Use
+   * queryAll() for multi-statement SQL.
+   */
+  async query<R extends Row = Row>(sql: string, params?: readonly unknown[], options?: QueryOptions): Promise<Result<R>> {
+    const results = await this.queryAll<R>(sql, params, options);
+    if (results.length > 1) {
+      throw new SmartWireError(`the SQL text has ${results.length} statements and the server ran all of them; ` +
+        "query() returns one result: use queryAll() for multi-statement SQL", { results: results as Result[] });
+    }
+    return results[0] ?? { columns: [], rows: [], rowCount: -1, command: "", notices: [] };
+  }
+
+  /**
+   * Run SQL text with one or more statements. One result per statement, in
+   * order. On a server error in statement k, `error.results` holds the
+   * results before k; the server does not run the rest.
+   */
+  async queryAll<R extends Row = Row>(sql: string, params?: readonly unknown[], options: QueryOptions = {}): Promise<Result<R>[]> {
+    const text = params === undefined ? sql : renderParams(sql, params);
+    const mode = options.rowMode ?? this.rowMode;
+    let raw: RawResult[];
+    try {
+      raw = await this.runCall(text, undefined, options);
+    } catch (e) {
+      // The results before the failed statement get the row mode of the call too.
+      if (e instanceof SmartWireError && e.results.length) {
+        try {
+          e.results = (e.results as unknown as RawResult[]).map((r) => shape(r, mode));
+        } catch {
+          // Duplicate column names: keep the array rows; the error stays the error.
+        }
+      }
+      throw e;
+    }
+    return raw.map((r) => shape<R>(r, mode));
+  }
+
+  /**
+   * Run DDL or DML; return the affected-row count. For SQL text with
+   * several statements it is the TOTAL of the INSERT, UPDATE and DELETE
+   * statements.
+   */
+  async execute(sql: string, params?: readonly unknown[], options?: QueryOptions): Promise<number> {
+    const results = await this.queryAll(sql, params, options);
+    const dml = results.filter((r) => /^(INSERT|UPDATE|DELETE)\b/.test(r.command) && r.rowCount >= 0).map((r) => r.rowCount);
+    if (dml.length) return dml.reduce((a, b) => a + b, 0);
+    return results.length ? Math.max(results[results.length - 1].rowCount, 0) : 0;
+  }
+
+  /**
+   * Run ONE SELECT and give its rows as an async iterator, read from the
+   * socket as the caller reads them. The driver holds at most two batches
+   * of `fetchSize` rows; then it stops reading the socket, and TCP holds the
+   * server back. A `break` out of the loop ends the stream: outside a
+   * transaction the driver sends the cancel request and reads the answer to
+   * its end; inside a transaction it reads the rest with no cancel (a
+   * cancel would abort the transaction). The socket never closes in the
+   * middle of an answer.
+   */
+  stream<R extends Row = Row>(sql: string, params?: readonly unknown[], options: StreamOptions = {}): RowStream<R> {
+    const text = params === undefined ? sql : renderParams(sql, params);
+    return new RowStream<R>(this, text, options, options.rowMode ?? this.rowMode);
+  }
+
+  /** Open a transaction. Throws when one is already open (sqlstate 25001). */
+  async begin(): Promise<void> {
+    if (this.inTx) {
+      throw new SmartWireError("a transaction is already open: commit() or rollback() it first", { sqlstate: "25001" });
+    }
+    await this.queryAll("BEGIN");
+    if (!this.inTx) throw new SmartWireError("BEGIN did not open a transaction");
+  }
+
+  /**
+   * Commit the open transaction. If a statement in it failed, the driver
+   * sends ROLLBACK and throws (sqlstate 40000): nothing reads as committed.
+   * The server answers COMMIT with ROLLBACK: sqlstate 40000. The connection
+   * is lost before the tag: CommitOutcomeUnknownError (08007).
+   */
+  async commit(): Promise<void> {
+    if (this.closed) throw new SmartWireError("connection closed: commit() sent nothing", { sqlstate: "08006" });
+    if (!this.inTx) return;
+    if (this.txFailed) {
+      await this.queryAll("ROLLBACK");
+      throw new SmartWireError(TX_ROLLED_BACK, { sqlstate: "40000" });
+    }
+    const seq = this.execSeq;
+    try {
+      await this.queryAll("COMMIT");
+    } catch (e) {
+      if (e instanceof SmartWireError && (e.sqlstate === "40000" || e.sqlstate === "08007")) throw e;
+      if (this.execSeq === seq) throw e; // COMMIT was not sent
+      if (this.commitIgnored) throw new SmartWireError(TX_ROLLED_BACK + " (the server ignored COMMIT)", { sqlstate: "40000", cause: e });
+      if (this.txEndTags.COMMIT) {
+        this.log.warn(`smartwire: COMMIT was committed, then the answer failed: ${(e as Error).message}`);
+        return;
+      }
+      if (this.closed) throw e;
+      if (this.inTx) await this.queryAll("ROLLBACK");
+      throw new SmartWireError("COMMIT failed, the transaction is rolled back: " + (e as Error).message, { sqlstate: "40000", cause: e });
+    }
+    if (this.inTx) throw new SmartWireError("COMMIT did not end the transaction", { sqlstate: "40000" });
+  }
+
+  /** Roll back the open transaction. With none open, do nothing. */
+  async rollback(): Promise<void> {
+    if (!this.inTx) return;
+    await this.queryAll("ROLLBACK");
+  }
+
+  /**
+   * Run `fn` in a transaction: commit when it returns, roll back when it
+   * throws. A block that swallowed a failed statement does not commit:
+   * commit() rolls back and throws (sqlstate 40000).
+   */
+  async transaction<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {
+    await this.begin();
+    let value: T;
+    try {
+      value = await fn(this);
+    } catch (e) {
+      if (this.inTx && !this.closed) {
+        try {
+          await this.rollback();
+        } catch (re) {
+          this.log.warn(`smartwire: ROLLBACK after a failed transaction block failed: ${(re as Error).message}`);
+        }
+      }
+      throw e;
+    }
+    await this.commit();
+    return value;
+  }
+
+  /**
+   * Cancel the running statement: send the cancel request now. The call
+   * of that statement then fails with sqlstate 57014 after the driver has
+   * read its answer to the end. With nothing running, do nothing.
+   */
+  async cancel(): Promise<void> {
+    const run = this.run;
+    if (run === undefined || run.done) return;
+    this.requestCancel(run, "user");
+    await run.cancelling;
+  }
+
+  /**
+   * Close the connection. If a statement still runs, the driver sends the
+   * cancel request and reads its answer to the end first (at most about
+   * 10 s): NPS 7.2 restarts when a socket closes in the middle of a query.
+   */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    const run = this.run;
+    if (run !== undefined && !run.done) {
+      this.requestCancel(run, "close");
+      this.sink?.release();
+      await this.waitIdle();
+    }
+    if (this.recovery !== undefined) await this.recovery.catch(() => undefined);
+    await this.waitCancels();
+    if (this.closed) return;
+    this.closed = true;
+    this.inTx = this.txFailed = false;
+    const sock = this.sock;
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(() => { sock.destroy(); resolve(); }, 2000);
+      sock.once("close", () => { clearTimeout(t); resolve(); });
+      sock.end();
+    });
+  }
+
+  // ---- the call machinery ---------------------------------------------------------
+
+  private idleWaiters: (() => void)[] = [];
+
+  private waitIdle(): Promise<void> {
+    if (!this.busy) return Promise.resolve();
+    return new Promise((resolve) => this.idleWaiters.push(resolve));
+  }
+
+  private setIdle(): void {
+    this.busy = false;
+    this.run = undefined;
+    this.sink = undefined;
+    const w = this.idleWaiters;
+    this.idleWaiters = [];
+    for (const f of w) f();
+  }
+
+  /** The checks before a statement is sent. */
+  private checkCanRun(sql: string): void {
+    if (this.closed) {
+      this.notices = [];
+      throw new SmartWireError("connection closed", { sqlstate: "08006" });
+    }
+    if (this.busy) {
+      // One answer is in flight. Refuse before the write.
+      if (this.sink !== undefined) {
+        throw new SmartWireError("connection busy: a stream is open on this connection; read it to its end or " +
+          "break out of its loop first");
+      }
+      throw new SmartWireError("connection busy: another call runs a statement on this connection; await it, or " +
+        "use a Pool");
+    }
+    this.notices = [];
+    if (!sql || !sql.trim()) throw new SmartWireError("empty SQL: the statement text is empty or blank; nothing was sent");
+    if (sql.includes("\0")) throw new SmartWireError("the SQL text contains a NUL character, which would cut the query on the wire; nothing was sent");
+    if (!this.ownDatestyle && setsDatestyle(sql)) throw new SmartWireError(DATESTYLE_REFUSED);
+    if (usesExternalTable(sql)) {
+      throw new SmartWireError("external tables are not supported by this version of the Node.js driver; nothing was sent");
+    }
+  }
+
+  /** @internal One call: the checks, the run, the timeout and the cancel. */
+  async runCall(sql: string, sink: RowSink | undefined, options: QueryOptions): Promise<RawResult[]> {
+    if (this.recovery !== undefined) await this.recovery.catch(() => undefined);
+    const timeoutMs = options.timeout ?? this.defaultTimeoutMs;
+    if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw new SmartWireError("timeout must be a number of milliseconds, 0 or more");
+    }
+    this.checkCanRun(sql);
+    if (timeoutMs > 0 && this.backendKey === undefined) {
+      throw new SmartWireError("a query timeout is set but the server sent no cancel key, so the driver cannot enforce it; nothing was sent");
+    }
+    const signal = options.signal;
+    if (signal?.aborted) throw new SmartWireError("the statement was cancelled before it was sent", { sqlstate: "57014", cause: signal.reason });
+    this.busy = true;
+    const run: Run = { cancelReason: undefined, cancelling: undefined, done: false, timeoutMs };
+    this.run = run;
+    this.sink = sink;
+    let timer: NodeJS.Timeout | undefined;
+    const onAbort = (): void => {
+      run.abortReason = signal?.reason;
+      this.requestCancel(run, "abort");
+    };
+    if (timeoutMs > 0 && sink === undefined) timer = setTimeout(() => this.requestCancel(run, "timeout"), timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (sink !== undefined) sink.attach(run, (reason) => this.requestCancel(run, reason), timeoutMs);
+    try {
+      return await this.exec(sql, sink);
+    } catch (e) {
+      throw this.cancelError(run, e);
+    } finally {
+      run.done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      // The end of every call waits until every cancel send has read its
+      // EOF, so a late cancel cannot reach the next statement.
+      await this.waitCancels();
+      this.setIdle();
+    }
+  }
+
+  private cancelError(run: Run, e: unknown): unknown {
+    const reason = run.cancelReason;
+    if (reason === undefined || !(e instanceof SmartWireError)) return e;
+    if (e.sqlstate !== undefined && e.sqlstate !== "08006") return e; // a driver error of its own (25P02, 40000, ...)
+    const closed = this.closed ? "; the connection is closed" : "";
+    if (reason === "timeout") {
+      const t = run.timeoutMs;
+      return new SmartWireError(`query timeout: the statement did not end within ${t} ms; the driver cancelled it${closed}`,
+        { sqlstate: "57014", results: e.results, cause: e });
+    }
+    if (reason === "break") return e;
+    return new SmartWireError(`the statement was cancelled (${reason})${closed}`,
+      { sqlstate: "57014", results: e.results, cause: reason === "abort" ? run.abortReason ?? e : e });
+  }
+
+  /**
+   * Cancel and drain. 1. Send the cancel request. 2. Let the reader read
+   * the answer to its 'Z'. 3. At half the deadline, send the cancel once
+   * more (a cancel can be lost). 4. Close only at the full deadline: a
+   * close in the middle of a query restarts NPS 7.2.
+   */
+  private requestCancel(run: Run, reason: CancelReason): void {
+    if (run.done || run.cancelReason !== undefined) return;
+    run.cancelReason = reason;
+    this.sink?.release();
+    const once = async (): Promise<void> => {
+      if (run.done) return;
+      if (this.backendKey === undefined) {
+        this.log.warn("smartwire: no BackendKeyData from the server, so no cancel request; reading the answer to its end");
+        return;
+      }
+      try {
+        await this.sendCancel();
+      } catch (e) {
+        this.log.warn(`smartwire: the cancel request failed: ${(e as Error).message}`);
+      }
+    };
+    run.cancelling = once();
+    const half = setTimeout(() => {
+      if (!run.done) {
+        this.log.warn("smartwire: no answer at half the drain time; sending the cancel request again");
+        void once();
+      }
+    }, (timing.drain / 2) * 1000);
+    const full = setTimeout(() => {
+      if (!run.done && !this.inStep) {
+        this.log.warn(`smartwire: the answer did not end within ${timing.drain} s after the cancel request; closing the connection`);
+        this.abandon();
+      }
+    }, timing.drain * 1000);
+    half.unref();
+    full.unref();
+    const clear = (): void => { clearTimeout(half); clearTimeout(full); };
+    void this.waitIdle().then(clear);
+  }
+
+  /**
+   * The NPS CancelRequest: a new plaintext TCP connection to the connected
+   * peer, 16 bytes: int32 16, int32 80877102, int32 pid, int32 key. Then
+   * read that socket to EOF: the server closes it after it applied the
+   * cancel. One deadline of 5 s covers the connect, the write and the read.
+   */
+  private sendCancel(): Promise<void> {
+    const [pid, key] = this.backendKey as [number, number];
+    if (this.tls && !this.cancelTlsWarned) {
+      this.cancelTlsWarned = true;
+      this.log.warn("smartwire: the cancel request of a TLS session goes in plaintext (NPS has no TLS on a cancel " +
+        "socket); an observer can learn the cancel key of this session, not its data");
+    }
+    const target = this.peer ?? { address: this.host, port: this.port };
+    const p = new Promise<void>((resolve, reject) => {
+      const s = net.connect({ host: target.address, port: target.port });
+      const timer = setTimeout(() => {
+        s.destroy();
+        reject(new SmartWireError(`the cancel socket did not finish within ${timing.cancel} s`));
+      }, timing.cancel * 1000);
+      let sent = false;
+      s.on("connect", () => {
+        const b = Buffer.alloc(16);
+        b.writeInt32BE(16, 0);
+        b.writeInt32BE(CANCEL_REQUEST_CODE, 4);
+        b.writeInt32BE(pid, 8);
+        b.writeInt32BE(key, 12);
+        s.write(b, () => {
+          sent = true;
+          this.cancelsSent++;
+        });
+      });
+      s.on("data", () => undefined);
+      s.on("error", (e) => {
+        clearTimeout(timer);
+        s.destroy();
+        reject(e);
+      });
+      s.on("close", () => {
+        clearTimeout(timer);
+        if (sent) resolve();
+        else reject(new SmartWireError("the cancel socket closed before the request was sent"));
+      });
+    });
+    this.pendingCancels.add(p);
+    const forget = (): void => { this.pendingCancels.delete(p); };
+    p.then(forget, forget);
+    return p;
+  }
+
+  private async waitCancels(): Promise<void> {
+    while (this.pendingCancels.size) {
+      await Promise.allSettled([...this.pendingCancels]);
+    }
+  }
+
+  /** The transaction gate and one simple query. */
+  private async exec(sql: string, sink?: RowSink): Promise<RawResult[]> {
+    this.txEndTags = { COMMIT: 0, ROLLBACK: 0 };
+    this.commitIgnored = false;
+    this.execSeq++;
+    if (this.txFailed) {
+      // The server would ignore the statement (*ABORT STATE*), and a COMMIT
+      // would roll back. Send nothing that can read as success.
+      const kw = firstKeyword(sql);
+      if (kw === "COMMIT") {
+        await this.runText("ROLLBACK");
+        throw new SmartWireError(TX_ROLLED_BACK + "; the driver sent ROLLBACK", { sqlstate: "40000" });
+      }
+      if (kw !== "ROLLBACK") throw new SmartWireError(TX_ABORTED, { sqlstate: "25P02" });
+    }
+    const [commits, rollbacks] = txEndStatements(sql);
+    if (!commits) return this.runText(sql, sink);
+    let results: RawResult[];
+    try {
+      results = await this.runText(sql, sink);
+    } catch (e) {
+      if (e instanceof SmartWireError && (e.sqlstate === "40000" || e.sqlstate === "08007")) throw e;
+      const done = e instanceof SmartWireError ? e.results : [];
+      const tags = this.txEndTags;
+      const msg = (e as Error).message;
+      if (this.commitIgnored) {
+        throw new SmartWireError(TX_ROLLED_BACK + ` (the server ignored COMMIT), then the answer failed (${msg})`,
+          { sqlstate: "40000", results: done, cause: e });
+      }
+      if (commits === 1 && rollbacks === 0 && tags.COMMIT === 1 && tags.ROLLBACK === 0 && statementCount(sql) === 1) {
+        this.log.warn(`smartwire: COMMIT in the SQL text was committed, then the answer failed: ${msg}`);
+        return done.length ? done as unknown as RawResult[] : [{ ...newRaw(), command: "COMMIT" }];
+      }
+      if (tags.ROLLBACK > rollbacks) {
+        throw new SmartWireError(`COMMIT was answered with ROLLBACK, then the statement failed (${msg}): the transaction ` +
+          "is rolled back, not committed", { sqlstate: "40000", results: done, cause: e });
+      }
+      if ((this.closed || linkLost(e)) && tags.COMMIT + tags.ROLLBACK < commits + rollbacks) {
+        this.log.warn(`smartwire: the connection to ${this.host} was lost during COMMIT (${msg}): the commit outcome is unknown`);
+        throw new CommitOutcomeUnknownError(`the connection was lost during COMMIT (${msg}): the commit outcome is ` +
+          "unknown; the server may have committed the transaction. Read the data again before you retry", { results: done, cause: e });
+      }
+      throw e;
+    }
+    if (this.txEndTags.ROLLBACK > rollbacks) {
+      throw new SmartWireError("COMMIT was answered with ROLLBACK: the transaction is rolled back, not committed",
+        { sqlstate: "40000", results: results as unknown as Result[] });
+    }
+    return results;
+  }
+
+  /**
+   * Send one simple query and read its answer to the 'Z'. Any error before
+   * the 'Z' leaves the rest of the answer in the stream: then the
+   * connection closes. A server error and the transaction errors of the
+   * driver are raised in step, after the 'Z'.
+   */
+  private async runText(sql: string, sink?: RowSink): Promise<RawResult[]> {
+    try {
+      return await this.readAnswer(sql, sink);
+    } catch (e) {
+      if (!this.inStep && !this.closed) this.abandon(linkLost(e));
+      throw e;
+    }
+  }
+
+  private async readAnswer(sql: string, sink?: RowSink): Promise<RawResult[]> {
+    this.inStep = false;
+    // After 'Z' the server sends nothing until the next query. Bytes that
+    // wait here would be read as the start of this answer.
+    if (this.reader.available > 0) this.malformed("bytes after ReadyForQuery, before the next query");
+    const head = Buffer.from([0x50, 0xff, 0xff, 0xff, 0xff]);
+    this.write(Buffer.concat([head, Buffer.from(sql, "utf8"), Buffer.from([0])]));
+
+    const results: RawResult[] = [];
+    let res = newRaw();
+    let dbos: DbosDescriptor | undefined;
+    let abortState = false;
+    let commitIgnored = false;
+    let decodeError: string | undefined;
+    const r = this.reader;
+    for (;;) {
+      const hp = r.need(9);
+      if (hp !== undefined) await hp;
+      const hdr = r.take(9);
+      r.progress++;
+      const t = hdr[0];
+      const len = hdr.readInt32BE(5);
+      if (len < 0 || len > MAX_MESSAGE) this.malformed(`message 0x${t.toString(16)} length ${len}`);
+      const bp = r.need(len);
+      if (bp !== undefined) await bp;
+      const body = r.take(len);
+      switch (t) {
+        case 0x5a: { // 'Z' ReadyForQuery
+          this.inStep = true;
+          if (res.columns.length || res.rows.length) results.push(res);
+          else if (res.notices.length) {
+            if (results.length) for (const n of res.notices) addNotices(results[results.length - 1].notices, n);
+            else results.push(res);
+          }
+          const out = results as unknown as Result[];
+          if (commitIgnored) throw new SmartWireError(TX_ROLLED_BACK + " (the server ignored COMMIT)", { sqlstate: "40000", results: out });
+          if (abortState) throw new SmartWireError("the server ignored the statement: " + TX_ABORTED, { sqlstate: "25P02", results: out });
+          if (decodeError !== undefined) throw new SmartWireError(decodeError, { sqlstate: "22021", results: out });
+          return results;
+        }
+        case 0x49: // 'I' EmptyQueryResponse: NPS sends it with a body, and a 'Z' follows
+          break;
+        case 0x54: // 'T' row descriptor
+          res.columns = this.parse(() => parseRowDescription(body, this.varlena64));
+          if (sink !== undefined && results.length === 0) sink.setColumns(res.columns);
+          break;
+        case 0x44: { // 'D' text row
+          const row = this.parse(() => parseDataRow(body, res.columns));
+          if (sink === undefined) res.rows.push(row);
+          else if (results.length === 0 && decodeError === undefined) {
+            const p = sink.push(row);
+            if (p !== undefined) await p;
+          }
+          break;
+        }
+        case 0x58: // 'X' DBOS tuple descriptor
+          dbos = this.parse(() => new DbosDescriptor(body, this.enc));
+          break;
+        case 0x59: { // 'Y' DBOS tuple
+          if (dbos === undefined) this.malformed("'Y' before 'X'");
+          const d = dbos;
+          const row = this.parse(() => d.decode(body, res.columns.length));
+          decodeError ??= dbos.decodeError;
+          if (decodeError !== undefined) break; // no value of a failed decode reaches the caller
+          if (sink === undefined) res.rows.push(row);
+          else if (results.length === 0) {
+            const p = sink.push(row);
+            if (p !== undefined) await p;
+          }
+          break;
+        }
+        case 0x43: { // 'C' CommandComplete
+          const z = body.indexOf(0);
+          res.command = body.toString("utf8", 0, z < 0 ? body.length : z).trim();
+          const tag = res.command.split(/\s+/);
+          if (tag.length >= 3 && tag[0] === "INSERT") res.rowCount = Number(tag[2]);
+          else if (tag.length >= 2 && (tag[0] === "UPDATE" || tag[0] === "DELETE")) res.rowCount = Number(tag[1]);
+          const head = (tag[0] ?? "").toUpperCase();
+          if (res.command === ABORT_STATE) {
+            abortState = true;
+            this.inTx = this.txFailed = true;
+          } else if (head === "BEGIN") {
+            this.inTx = true;
+            this.txFailed = false;
+          } else if (head === "COMMIT" || head === "ROLLBACK") {
+            this.txEndTags[head]++;
+            if (head === "COMMIT" && res.notices.some((n) => n.includes("COMMIT ignored"))) {
+              commitIgnored = true;
+              this.commitIgnored = true;
+            }
+            this.inTx = this.txFailed = false;
+          }
+          results.push(res);
+          res = newRaw();
+          dbos = undefined;
+          break;
+        }
+        case 0x45: { // 'E' server error: read to 'Z' first, or the stream desyncs
+          const z = body.indexOf(0);
+          const text = body.toString("utf8", 0, z < 0 ? body.length : z).trim();
+          await this.drainToReady(res);
+          if (this.inTx) this.txFailed = true;
+          throw new SmartWireError(text, { results: results as unknown as Result[] });
+        }
+        case 0x4e: { // 'N' notice: EXPLAIN and SHOW answer only with a notice
+          const text = noticeText(body);
+          addNotices(res.notices, text);
+          addNotices(this.notices, text);
+          break;
+        }
+        case 0x50: case 0x4c: // 'P' portal, 'L' log
+          break;
+        default:
+          // The position in the stream is unknown after an unknown message
+          // (also an external-table message: this version has no data
+          // channel). Close: never read the next answer as this one.
+          this.malformed(`unexpected message type 0x${t.toString(16).padStart(2, "0")}`);
+      }
+    }
+  }
+
+  /** A decode error of a server message: the stream position is unknown, so close. */
+  private parse<V>(f: () => V): V {
+    try {
+      return f();
+    } catch (e) {
+      if (e instanceof SmartWireError) this.malformed(e.message);
+      throw e;
+    }
+  }
+
+  /** After a server error: read up to ReadyForQuery, so the connection stays usable. */
+  private async drainToReady(res: RawResult): Promise<void> {
+    for (;;) {
+      const hdr = await this.reader.read(5);
+      this.reader.progress++;
+      const body = await this.readBody();
+      if (hdr[0] === 0x4e) {
+        const text = noticeText(body);
+        addNotices(this.notices, text);
+        addNotices(res.notices, text);
+      }
+      if (hdr[0] === 0x5a) {
+        this.inStep = true;
+        return;
+      }
+    }
+  }
+
+  /** @internal The no-message limit of a drain with no cancel. */
+  get drainTimeout(): number {
+    return this.drainTimeoutMs;
+  }
+
+  /** @internal The drain of a dropped stream runs here; the next call waits for it. */
+  setRecovery(p: Promise<void>): void {
+    const tracked = p.finally(() => {
+      if (this.recovery === tracked) this.recovery = undefined;
+    });
+    this.recovery = tracked;
+  }
+
+  /** @internal Close a connection whose drain failed. */
+  abandonNow(): void {
+    this.abandon();
+  }
+
+  /** @internal Messages read so far (the drain watchdog). */
+  get progress(): number {
+    return this.reader.progress;
+  }
+}
+
+/** Convert an internal result to the row mode of the call. */
+function shape<R extends Row>(r: RawResult, mode: RowMode): Result<R> {
+  if (mode === "array") return r as unknown as Result<R>;
+  const keys = objectKeys(r.columns);
+  return { ...r, rows: r.rows.map((row) => toObject(keys, row)) as R[] };
+}
+
+/** Check a number option. */
+function checkMs(name: string, v: unknown, dflt: number): number {
+  if (v === undefined) return dflt;
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
+    throw new SmartWireError(`${name} must be a number of milliseconds above 0; no connection was opened`);
+  }
+  return v;
+}
+
+/**
+ * Open a connection. Every option is checked before any network I/O. A
+ * failed connect closes its socket before the error reaches the caller.
+ */
+export async function connect(options: ConnectOptions): Promise<Connection> {
+  const o = options;
+  if (typeof o !== "object" || o === null) throw new SmartWireError("connect() needs an options object");
+  for (const k of ["host", "database", "user"] as const) {
+    if (typeof o[k] !== "string" || o[k] === "") throw new SmartWireError(`${k} must be a non-empty string; no connection was opened`);
+  }
+  const port = o.port ?? 5480;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new SmartWireError("port must be an integer from 1 to 65535; no connection was opened");
+  }
+  let level = o.securityLevel ?? 0;
+  if (!Number.isInteger(level) || level < 0 || level > 3) {
+    throw new SmartWireError("securityLevel must be the integer 0, 1, 2 or 3; no connection was opened");
+  }
+  const tlsChoice = checkTlsOptions(o.sslVerify, o.sslRootCert);
+  const requireFs = o.requireForwardSecrecy ?? false;
+  if (typeof requireFs !== "boolean") throw new SmartWireError("requireForwardSecrecy must be true or false; no connection was opened");
+  if (requireFs || tlsChoice.explicit) {
+    // A demand for TLS: level 1 contradicts it, level 0 asks for TLS as level 2 does.
+    if (level === 1) {
+      throw new SmartWireError(`${requireFs ? "requireForwardSecrecy" : "sslVerify/sslRootCert"} needs TLS, but ` +
+        "securityLevel 1 allows only cleartext; use securityLevel 2 or 3. No connection was opened.");
+    }
+    if (level === 0) level = 2;
+  }
+  const enc = parseCharVarcharEncoding(o.charVarcharEncoding);
+  const rowMode = o.rowMode ?? "object";
+  if (rowMode !== "object" && rowMode !== "array") throw new SmartWireError('rowMode must be "object" or "array"; no connection was opened');
+  const connectTimeout = checkMs("connectTimeout", o.connectTimeout, 30_000);
+  const drainTimeout = checkMs("drainTimeout", o.drainTimeout, 60_000);
+  const keepAlive = o.tcpKeepAlive ?? true;
+  if (typeof keepAlive !== "boolean") throw new SmartWireError("tcpKeepAlive must be true or false; no connection was opened");
+  const log = o.logger ?? defaultLogger;
+  // Bad session names or values fail here, before any network I/O.
+  const settings = resolveSettings(o.host, port, o.database, o.session, process.env, (m) => log.debug?.(m));
+
+  const sock = await new Promise<net.Socket>((resolve, reject) => {
+    const s = net.connect({ host: o.host, port });
+    const timer = setTimeout(() => {
+      s.destroy();
+      reject(new SmartWireError(`connection to ${o.host}:${port} timed out after ${connectTimeout} ms`, { sqlstate: "08001" }));
+    }, connectTimeout);
+    s.once("connect", () => {
+      clearTimeout(timer);
+      s.removeAllListeners("error");
+      resolve(s);
+    });
+    s.once("error", (e) => {
+      clearTimeout(timer);
+      s.destroy();
+      reject(new SmartWireError(`connection to ${o.host}:${port} failed: ${e.message}`, { sqlstate: "08001", cause: e }));
+    });
+  });
+  sock.setNoDelay(true);
+  if (keepAlive) sock.setKeepAlive(true, 60_000);
+  const c = new Connection(sock, { host: o.host, port, database: o.database, user: o.user, log });
+  c.configure({ enc, rowMode, drainTimeoutMs: drainTimeout });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    // No statement runs during the login, so a close at the deadline is safe.
+    const login = c.login({ password: o.password, securityLevel: level, tls: tlsChoice, requireForwardSecrecy: requireFs });
+    login.catch(() => undefined); // the race below reports it
+    await Promise.race([
+      login,
+      new Promise<never>((_r, rej) => {
+        timer = setTimeout(() => rej(new SmartWireError(`login to ${o.host}:${port} did not end within ${connectTimeout} ms`,
+          { sqlstate: "08001" })), connectTimeout);
+      }),
+    ]);
+    clearTimeout(timer);
+    await c.bootstrap(settings);
+  } catch (e) {
+    clearTimeout(timer);
+    // A failed login or bootstrap closes the socket before the error
+    // reaches the caller: never a leaked socket and a half-open session.
+    // A failed bootstrap statement has read its answer to the 'Z' (or the
+    // reader closed the out-of-step socket already).
+    if (!c.isClosed) c.abandonNow();
+    throw e;
+  }
+  return c;
+}
+
