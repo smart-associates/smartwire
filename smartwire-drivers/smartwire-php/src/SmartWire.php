@@ -1175,10 +1175,22 @@ final class SmartWire
      * TLS session (NPS has no TLS cancel). A cancel during row delivery on
      * NPS 7.2 is under investigation (#1045).
      *
-     * @return bool true when the request was sent; false when no statement
-     *         runs (nothing is sent)
-     * @throws SmartWireException when the request could not be sent, and
-     *         after close()
+     * (#1065, docs/session-settings.md 9.10.1) A CancelRequest that reaches
+     * NPS after the end of the statement aborts an open transaction. So
+     * libsmartwire sends the request at once only when it waits for the
+     * server. When bytes of the answer are already received, it holds the
+     * cancel and reads on; it sends the held cancel when the server sends
+     * no more for 5 ms, after 8 MiB or 1 s of reading, or after 30 s. When
+     * the end of the answer comes first, nothing is sent, and the stream
+     * gives its last rows and ends with no error.
+     *
+     * @return bool true when the request was sent or is held; false when
+     *         no statement runs or the end of the answer is already read
+     *         (nothing is sent)
+     * @throws SmartWireException when the server sent no cancel key, when
+     *         a request that goes out at once could not be sent, and after
+     *         close(). A held request that cannot be sent later is a
+     *         WARNING of libsmartwire on stderr, and the statement runs on.
      */
     public function cancel(): bool
     {

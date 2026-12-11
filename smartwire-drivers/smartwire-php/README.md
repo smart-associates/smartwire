@@ -395,14 +395,15 @@ foreach ($nz->stream('SELECT id, name FROM big_table') as $row) {
 ```php
 foreach ($nz->stream('SELECT * FROM big_table') as $row) {
     if (found($row)) {
-        $nz->cancel();   // true: the request was sent
+        $nz->cancel();   // true: the request was sent, or libsmartwire holds it
     }
 }
-// the next row read throws SmartWireException, getSqlState() === '57014'
+// a later row read throws SmartWireException, getSqlState() === '57014'
 ```
 
-- `cancel()` returns `false` when no statement runs, and sends nothing.
-- It throws when the request cannot be sent. A failed cancel never reads as "nothing to cancel".
+- `cancel()` returns `false` when no statement runs or the end of the answer is already read, and sends nothing.
+- A cancel request that reaches NPS after the end of the statement aborts an open transaction (#1065). So libsmartwire holds the request while rows of the answer are already received, and reads on. It sends the held request when the server sends no more for 5 ms, after 8 MiB or 1 s of reading, or after 30 s. When the end of the answer comes first, nothing is sent, and the stream gives its last rows and ends with no error.
+- It throws when the server sent no cancel key, or when a request that goes out at once cannot be sent. A failed cancel never reads as "nothing to cancel". When a held request cannot be sent later, libsmartwire writes a WARNING to stderr, and the statement runs on.
 - libsmartwire never closes the socket of the connection. It reads the answer to its end, and the connection stays usable.
 - The cancel key goes in plaintext, also on a TLS session (NPS has no TLS cancel).
 - A cancel during row delivery on NPS 7.2 is under investigation (#1045).

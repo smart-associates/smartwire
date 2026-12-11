@@ -108,7 +108,7 @@ function fake_read_n($s, int $n): string
     return $out;
 }
 
-function fake_serve($s, callable $answer, string $log, string $flag): void
+function fake_serve($s, callable $answer, string $log, string $flag, bool $sendKey = true): void
 {
     $h = fake_read_n($s, 4);
     if (unpack('N', $h)[1] === 16) {                     // CancelRequest
@@ -125,7 +125,7 @@ function fake_serve($s, callable $answer, string $log, string $flag): void
         fwrite($s, 'N');
         $len = unpack('N', fake_read_n($s, 4))[1];
     }
-    fwrite($s, "R\0\0\0\0" . fr('K', pack('N2', FAKE_PID, FAKE_KEY)) . fr_z());
+    fwrite($s, "R\0\0\0\0" . ($sendKey ? fr('K', pack('N2', FAKE_PID, FAKE_KEY)) : '') . fr_z());
     file_put_contents($log, "LOGIN\n", FILE_APPEND);
     for (;;) {
         fake_read_n($s, 5);                              // 'P' + 4-byte marker
@@ -147,9 +147,10 @@ function fake_serve($s, callable $answer, string $log, string $flag): void
 
 /**
  * Start the fake appliance. Returns [port, server pid, log path]. Call
- * fake_stop() at the end.
+ * fake_stop() at the end. With $sendKey false the login sends no cancel key
+ * ('K'), so the client cannot cancel.
  */
-function fake_start(callable $answer): array
+function fake_start(callable $answer, bool $sendKey = true): array
 {
     $dir = sys_get_temp_dir() . '/swp985_' . getmypid() . '_' . mt_rand();
     @mkdir($dir, 0700);
@@ -167,7 +168,7 @@ function fake_start(callable $answer): array
             if (!$s) exit(0);
             if (pcntl_fork() === 0) {
                 fclose($srv);
-                try { fake_serve($s, $answer, $log, $flag); } catch (RuntimeException $e) { }
+                try { fake_serve($s, $answer, $log, $flag, $sendKey); } catch (RuntimeException $e) { }
                 exit(0);
             }
             fclose($s);
