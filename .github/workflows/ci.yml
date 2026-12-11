@@ -792,6 +792,14 @@ jobs:
       # (#986) typed values, cursors, prepare, transaction do-block, notices, Tasks
       - run: julia --project=. test/dbapi_986_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      # (#986) DBInterface.jl and Tables.jl: package extension and include mode.
+      # Only these tests need registry packages; the driver needs none.
+      - run: julia --project=test/interfaces -e 'using Pkg; Pkg.instantiate()'
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=test/interfaces test/interfaces/interfaces_986_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=test/interfaces test/interfaces/include_mode_986_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with: {otp-version: "26", elixir-version: "1.16"}
       - run: elixir test/literal_nul_test.exs

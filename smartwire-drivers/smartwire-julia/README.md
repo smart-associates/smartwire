@@ -10,14 +10,78 @@ Verified live against classic **NPS 7.2** (MD5 auth) and current
 
 ## Install
 
-There is no registry package, and `Pkg.add` and `Pkg.develop` do not work for
-this folder. Load the source file with `include`, and give the full path to it
-when your script is in another folder:
+There is no registry package. The driver needs no registry package either:
+it uses only the standard library. Use one of two forms.
+
+Include mode: load the source file with `include`, and give the full path to
+it when your script is in another folder:
 
 ```julia
 include("/path/to/smartwire-drivers/smartwire-julia/src/SmartWire.jl")
 using .SmartWire
 ```
+
+Package mode: `Pkg.develop(path="/path/to/smartwire-drivers/smartwire-julia")`,
+then `using SmartWire`.
+
+## DBInterface.jl and Tables.jl (#986)
+
+When the packages `DBInterface` and `Tables` are installed, the driver gives
+the standard Julia database interface, and every result is a Tables.jl table,
+so `DataFrame(...)` reads it directly. In package mode the methods load by
+themselves (package extension). In include mode, include one more file:
+
+```julia
+using DBInterface, Tables, DataFrames
+include("/path/to/smartwire-julia/src/SmartWire.jl"); using .SmartWire
+include("/path/to/smartwire-julia/src/SmartWireInterfaces.jl")
+
+conn = DBInterface.connect(SmartWire.Connection, "nps-host", "user", "secret";
+                           database="DEVELOPMENT")
+df = DataFrame(DBInterface.execute(conn, "SELECT id, amount, day FROM t WHERE id > ?", (10,)))
+
+stmt = DBInterface.prepare(conn, "INSERT INTO t VALUES (?, ?)")
+DBInterface.executemany(stmt, ([1, 2, 3], ["a", "b", missing]))   # one transaction
+
+DBInterface.transaction(conn) do           # ROLLBACK on an exception
+    DBInterface.execute(conn, "UPDATE t SET n = n + 1")
+end
+
+DBInterface.execute(conn, "SELECT * FROM big"; stream=true) do cur
+    for row in cur                         # flat memory: rows come from the socket
+        row.id
+    end
+end
+cursors = DBInterface.executemultiple(conn, "SELECT 1 AS a; SELECT 2 AS b")
+DBInterface.close!(conn)
+```
+
+- Typed values: BYTEINT, SMALLINT, INTEGER and BIGINT give `Int8` to `Int64`;
+  REAL and DOUBLE give `Float32` and `Float64`; NUMERIC gives the exact
+  `SmartWire.Decimal` (convert with `Float64`, `BigFloat` or `Rational`);
+  BOOLEAN gives `Bool`; DATE, TIME and TIMESTAMP give `Date`, `Time` and
+  `DateTime`; VARBINARY and ST_GEOMETRY give `Vector{UInt8}`; the text types,
+  JSON, INTERVAL and TIME WITH TIME ZONE give `String`; NULL gives `missing`.
+  A `DateTime` holds milliseconds: a TIMESTAMP with microseconds throws.
+  Pass `typed=false` to get the text of each value.
+- Parameters are positional `?` only, bound on the client with
+  injection-safe literals (NPS has no server-side bind on this channel).
+  `Date`, `DateTime`, `Time` and `SmartWire.Decimal` values bind too.
+- `stream=true` gives a `SmartWire.StreamCursor` with the rules of
+  `SmartWire.stream`: while it is open, other statements throw "busy".
+- NPS has no nested transactions, no savepoints and no last row id:
+  `DBInterface.lastrowid` throws and says so.
+
+Without the two packages, the same parts are in the driver itself:
+`SmartWire.prepare`, `SmartWire.Cursor(result)`,
+`SmartWire.columntable(result)` (a NamedTuple of typed columns),
+`SmartWire.transaction(f, conn)` and `SmartWire.notices(conn)` (the NOTICE
+texts of the server, at most 100).
+
+Several Tasks can share one connection: the driver sends one call at a time,
+and a Task waits for the call before it. A statement that another Task sends
+joins an open transaction of the connection: use one connection per Task for
+separate transactions.
 
 ## Quick start
 
@@ -258,8 +322,8 @@ SmartWire.execute(conn, "CREATE EXTERNAL TABLE '/data/out.dat' " *
     "USING (REMOTESOURCE 'odbc' DELIMITER '|') AS SELECT * FROM t")
 ```
 
-Registry publication coming soon. Until then: `include` the single source
-file, or `Pkg.develop(path=...)` this directory.
+Registry publication coming soon. Until then: `include` the source file, or
+`Pkg.develop(path=...)` this directory.
 
 ---
 Built by [Smart Associates](https://smart-associates.biz) - two decades of
