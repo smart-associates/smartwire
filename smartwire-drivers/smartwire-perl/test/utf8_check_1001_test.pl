@@ -21,7 +21,7 @@ use Socket;
 binmode STDERR, ':encoding(UTF-8)';
 binmode STDOUT, ':encoding(UTF-8)';
 my $f = 0;
-sub check { my ($ok, $msg) = @_; if ($ok) { print "ok - $msg\n"; return } $f++; warn "FAILED: $msg\n" }
+sub check($$) { my ($ok, $msg) = @_; if ($ok) { print "ok - $msg\n"; return } $f++; warn "FAILED: $msg\n" }
 sub is_ {
     my ($got, $want, $msg) = @_;
     check(defined $got && $got eq $want, $msg . (defined $got && $got eq $want ? ''
