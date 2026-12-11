@@ -53,7 +53,7 @@ sw_connect(host, database, user, password,
            port = 5480L, security_level = 0L,
            local_data_dir = NULL, query_timeout = NULL,
            unload_overwrite = FALSE, unload_timestamp = FALSE,
-           drain_seconds = NULL)
+           drain_seconds = NULL, char_varchar_encoding = "latin9")
 ```
 
 Returns the connection, an environment. A bad argument stops with an error
@@ -72,6 +72,7 @@ before any network I/O.
 | `unload_overwrite` | logical | `FALSE` | Replace an existing unload file. Only `TRUE` counts. |
 | `unload_timestamp` | logical | `FALSE` | Write to `NAME.YYYYMMDD-HHMMSS` when the unload name is taken. Only `TRUE` counts. |
 | `drain_seconds` | positive number (s) or `NULL` | `NULL` | Longest wait with no data when the driver drains an answer after an early end of a streamed result. `NULL` uses the R option `smartwire.drain_seconds`, else 60. |
+| `char_varchar_encoding` | character | `"latin9"` | Encoding of the bytes of CHAR, VARCHAR and VARFIXEDCHAR columns: `"latin9"`, `"latin1"` or `"utf8"`. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-955). |
 
 ```r
 con <- sw_connect("nps-host", "DEV", "admin", "secret", query_timeout = 300)
@@ -120,6 +121,36 @@ sw_clear_result(res)
 |---|---|---|
 | `smartwire.cancel_seconds` | `5` | Seconds that the driver waits for the server to close the cancel connection. |
 | `smartwire.drain_seconds` | `10` for the drain after a cancel or at close, `60` for the drain after an early end of a streamed result | Longest wait for the rest of an answer. The `drain_seconds` argument of `sw_connect()` overrides the value for streamed results. |
+
+## CHAR and VARCHAR encoding (#955)
+
+NPS stores CHAR, VARCHAR and VARFIXEDCHAR in one byte for each character.
+The bytes are normally LATIN9. Some databases hold LATIN1 bytes or raw UTF-8
+bytes in these types. The argument `char_varchar_encoding` of `sw_connect()`
+tells the driver how to decode them. The driver returns each string marked
+UTF-8.
+
+| Value | Also accepted | Decode |
+|---|---|---|
+| `"latin9"` (default) | `"latin-9"`, `"iso-8859-15"` | ISO 8859-15. Byte `0xA4` is the euro sign. |
+| `"latin1"` | `"latin"`, `"iso-8859-1"` | ISO 8859-1. Byte `0xA4` is the currency sign. |
+| `"utf8"` | `"utf-8"` | UTF-8. |
+
+- The driver ignores the case of the value.
+- An unknown value stops `sw_connect()` with an error before any network I/O.
+  The driver never uses LATIN9 in its place.
+- NCHAR, NVARCHAR and JSON are always UTF-8. The argument does not change them.
+- A query with no FROM sends its values as text in the session encoding
+  (UTF-8). The argument does not change them.
+- Under `"utf8"`, bytes that are not valid UTF-8 raise a `smartwire_error`
+  with sqlstate `22021`. The text names the column and the first bad byte.
+  The driver reads the answer to its end before it raises, so the connection
+  stays usable and an open transaction stays open. The driver never gives
+  `NA`, an empty string or a replacement character for such bytes.
+
+```r
+con <- sw_connect("nps-host", "DEV", "admin", "secret", char_varchar_encoding = "utf8")
+```
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 

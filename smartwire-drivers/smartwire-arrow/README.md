@@ -95,6 +95,7 @@ connection options.
 | `password` | `str` | required | Password. |
 | `port` | `int` | `5480` | Appliance port. |
 | `security_level` | `int` | `0` | `0` prefer unsecured, `1` only unsecured, `2` prefer TLS, `3` only TLS. Other values raise `SmartWireError`. |
+| `char_varchar_encoding` | `str` | `"latin9"` | The encoding of the stored bytes of `CHAR` and `VARCHAR` columns: `"latin9"`, `"latin1"` or `"utf8"`. See below. |
 | `**connect_opts` | keywords | none | Passed unchanged to `smartwire_async.connect`. |
 
 `**connect_opts` accepts the other options of `smartwire_async.connect`. The
@@ -113,6 +114,20 @@ main ones, with their defaults in `smartwire_async`:
 | `tcp_keepalive_count` | `int` | `4` | Failed probes before the connection drops. |
 | `drain_timeout` | `float` | `60.0` | Seconds to wait when the driver drains a result. |
 
+`char_varchar_encoding` (#958): Netezza stores `CHAR` and `VARCHAR` as
+LATIN9 bytes. Some sites store LATIN1 or UTF-8 bytes in these columns. Set
+this option to the encoding of the stored bytes, and the string columns of
+the table read correctly. `NCHAR` and `NVARCHAR` are always UTF-8. The case
+does not matter, and the spellings `latin-9`, `iso-8859-15`, `latin`,
+`iso-8859-1` and `utf-8` also work. An unknown value raises `SmartWireError`
+before any network I/O. With `"utf8"`, bytes that are not valid UTF-8 raise
+`SmartWireError` with the column name.
+
+```python
+tbl = na.to_arrow(host="nps", database="DEV", user="admin", password="secret",
+                  sql="SELECT name FROM customers", char_varchar_encoding="utf8")
+```
+
 `text_values` is always set to `True` by this package, because the type
 mapping reads the text form of each value. A value that you pass for it is
 replaced. For the full option list, see the `smartwire_async.connect`
@@ -122,9 +137,9 @@ docstring.
 
 | Signature | Returns | Purpose |
 |---|---|---|
-| `fetch_arrow(*, host, database, user, password, sql, params=None, port=5480, security_level=0, **connect_opts)` | `pyarrow.Table` | Open a connection, run `sql`, close the connection, return the typed table. Uses `asyncio.run`. |
+| `fetch_arrow(*, host, database, user, password, sql, params=None, port=5480, security_level=0, char_varchar_encoding="latin9", **connect_opts)` | `pyarrow.Table` | Open a connection, run `sql`, close the connection, return the typed table. Uses `asyncio.run`. |
 | `to_arrow(...)` | `pyarrow.Table` | Same object as `fetch_arrow`. |
-| `async fetch_arrow_async(*, host, database, user, password, sql, params=None, port=5480, security_level=0, **connect_opts)` | `pyarrow.Table` | Same as `fetch_arrow`, for use inside a running event loop. |
+| `async fetch_arrow_async(*, host, database, user, password, sql, params=None, port=5480, security_level=0, char_varchar_encoding="latin9", **connect_opts)` | `pyarrow.Table` | Same as `fetch_arrow`, for use inside a running event loop. |
 
 `sql` is the query text. `params` is a sequence of bound values. When
 `params` is `None` or empty, the driver runs `sql` without binding.
@@ -151,7 +166,7 @@ tbl = na.to_arrow(host="nps", database="DEV", user="admin", password="secret",
 |---|---|---|
 | `to_polars(table)` | `polars.DataFrame` | Calls `polars.from_arrow`. Needs the `polars` package, else `ImportError`. |
 | `register_duckdb(con, name, table)` | `None` | Register `table` in the DuckDB connection `con` under `name`. |
-| `query_duckdb(duck_sql, *, host, database, user, password, source, name="nz", params=None, port=5480, security_level=0, **connect_opts)` | DuckDB relation | Fetch `source` from Netezza, register it as `name` in a new in-memory DuckDB connection, run `duck_sql`, return the result. Needs the `duckdb` package, else `ImportError`. |
+| `query_duckdb(duck_sql, *, host, database, user, password, source, name="nz", params=None, port=5480, security_level=0, char_varchar_encoding="latin9", **connect_opts)` | DuckDB relation | Fetch `source` from Netezza, register it as `name` in a new in-memory DuckDB connection, run `duck_sql`, return the result. Needs the `duckdb` package, else `ImportError`. |
 | `async connect(**kwargs)` | `smartwire_async.Connection` | Pass-through to `smartwire_async.connect`, for the raw async driver. |
 
 ```python
