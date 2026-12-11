@@ -34,6 +34,21 @@ internal sealed class RowStream : IRowSink
     internal readonly ManualResetEventSlim Started = new();
     internal volatile int ProducerThreadId = -1;
 
+    /// <summary>#1016: the stream whose producer runs in the current call
+    /// flow. An async producer has no thread of its own, so the thread id
+    /// cannot tell it.</summary>
+    internal static readonly AsyncLocal<RowStream?> CurrentProducer = new();
+
+    /// <summary>The current code runs in this stream's producer (its thread,
+    /// or its async call flow). Only the producer may run a statement while
+    /// the reader holds the connection.</summary>
+    internal bool IsProducerHere =>
+        ProducerThreadId == Environment.CurrentManagedThreadId || ReferenceEquals(CurrentProducer.Value, this);
+
+    /// <summary>#1016: completes when the producer has ended (as Finished).</summary>
+    private readonly TaskCompletionSource _finishedTask = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Task FinishedTask => _finishedTask.Task;
+
     internal RowStream(WireProtocol? wire, bool unbounded = false)
     {
         _wire = wire;
@@ -75,6 +90,27 @@ internal sealed class RowStream : IRowSink
         finally { Clock?.Resume(); }
     }
 
+    /// <summary>#1016: an async producer waits here, with no thread, until
+    /// the buffer has room for one more event (or the events are dropped).
+    /// The producer is the only writer, so the room stays until its Put.
+    /// The query timeout pauses during the wait, as in Put.</summary>
+    internal async ValueTask RoomAsync()
+    {
+        if (Dropping() || _ch.Reader.Count < Capacity) return;
+        Clock?.Pause();
+        try
+        {
+            while (!Dropping() && _ch.Reader.Count >= Capacity)
+            {
+                // Wake every 100 ms to see a cancel or a close of the reader.
+                using var cts = new CancellationTokenSource(100);
+                try { await _ch.Writer.WaitToWriteAsync(cts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { /* the 100 ms passed */ }
+            }
+        }
+        finally { Clock?.Resume(); }
+    }
+
     /// <summary>The query timeout of the running statement, or null.</summary>
     internal volatile PausableDeadline? Clock;
     /// <summary>PR #821 review: Connection.Close ended the session of this
@@ -101,6 +137,7 @@ internal sealed class RowStream : IRowSink
     internal void Finish()
     {
         Finished.Set();
+        _finishedTask.TrySetResult();
         _ch.Writer.TryComplete();
     }
 }
@@ -217,6 +254,42 @@ public sealed class SmartWireDataReader : DbDataReader
         }
     }
 
+    /// <summary>#1016: Start that waits for the first result set with no thread.</summary>
+    internal async ValueTask StartAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                await TakeAsync(default).ConfigureAwait(false);
+                if (_ended) return;
+                if (_peek is NpsResult set) { _r = set; _peek = null; return; }
+                _peek = null;
+            }
+        }
+        catch
+        {
+            await CloseCoreA(false, true).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>#1016: Take(block: true) that waits with no thread.</summary>
+    private async ValueTask TakeAsync(CancellationToken ct)
+    {
+        if (_peek is not null || _ended) { if (_ended) ThrowEnd(); return; }
+        while (true)
+        {
+            if (_s.Reader.TryRead(out var ev)) { _peek = ev; return; }
+            if (!await _s.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+            {
+                _ended = true;
+                ThrowEnd();
+                return;
+            }
+        }
+    }
+
     /// <summary>Fill the one-event look-ahead. At the end, throw the error
     /// of the statement, if any.</summary>
     private void Take(bool block)
@@ -277,6 +350,17 @@ public sealed class SmartWireDataReader : DbDataReader
     /// the rest that the caller has not seen yet is thrown here.</summary>
     public override void Close() => CloseCore(true);
 
+    /// <summary>#1016: Close that reads the rest of the answer with no thread.</summary>
+    public override Task CloseAsync() => CloseCoreA(true, true).AsTask();
+
+    /// <summary>#1016: Dispose that reads the rest of the answer with no
+    /// thread. It never throws, as Dispose.</summary>
+    public override async ValueTask DisposeAsync()
+    {
+        await CloseCoreA(false, true).ConfigureAwait(false);
+        Dispose(); // the reader is closed now, so this only ends the object
+    }
+
     /// <summary>Dispose never throws: a late server error goes to stderr and
     /// to the debug log. The connection's transaction state has it already.</summary>
     protected override void Dispose(bool disposing)
@@ -289,21 +373,27 @@ public sealed class SmartWireDataReader : DbDataReader
     /// (CommandBehavior.CloseConnection), else null.</summary>
     internal SmartWireConnection? CloseConnectionOnClose;
 
-    private void CloseCore(bool throwError)
+    private void CloseCore(bool throwError) => CloseCoreA(throwError, false).GetAwaiter().GetResult();
+
+    private async ValueTask CloseCoreA(bool throwError, bool async)
     {
         if (_closed) return;
-        try { DrainAndRelease(throwError); }
+        try { await DrainAndReleaseA(throwError, async).ConfigureAwait(false); }
         finally
         {
             // #880: after the reader's own drain (#816/#828: no cancel), so
             // the connection closes in step, also when the rest had an error.
             var conn = CloseConnectionOnClose;
             CloseConnectionOnClose = null;
-            conn?.Close();
+            if (conn is not null)
+            {
+                if (async) await conn.CloseAsync().ConfigureAwait(false);
+                else conn.Close();
+            }
         }
     }
 
-    private void DrainAndRelease(bool throwError)
+    private async ValueTask DrainAndReleaseA(bool throwError, bool async)
     {
         _closed = true;
         _s.Discard = true;
@@ -315,9 +405,8 @@ public sealed class SmartWireDataReader : DbDataReader
         _peek = null;
         _cur = null;
         // Take the rest of the buffer, so a blocked producer sees the discard.
-        while (_s.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
-            while (_s.Reader.TryRead(out _)) { }
-        _s.Finished.Wait();
+        await DrainBufferA(async).ConfigureAwait(false);
+        if (async) await _s.FinishedTask.ConfigureAwait(false); else _s.Finished.Wait();
         _ended = true;
         ReleaseConnection();
         if (_s.EndError is { } e && !_errorSeen && !Unread(e))
@@ -358,7 +447,17 @@ public sealed class SmartWireDataReader : DbDataReader
         return Step();
     }
 
-    private bool Step()
+    /// <summary>Read every event to the end of the buffer and drop it.</summary>
+    private async ValueTask DrainBufferA(bool async)
+    {
+        while (async ? await _s.Reader.WaitToReadAsync().ConfigureAwait(false)
+                     : _s.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+            while (_s.Reader.TryRead(out _)) { }
+    }
+
+    private bool Step() => StepA(false).GetAwaiter().GetResult();
+
+    private async ValueTask<bool> StepA(bool async)
     {
         if (_peek is string?[] row) { _cur = row; _peek = null; _setHadRow = true; return true; }
         _cur = null;
@@ -369,8 +468,7 @@ public sealed class SmartWireDataReader : DbDataReader
             // answer, so read the rest and throw it.
             _peek = null;
             _failedRowReached = true;
-            while (_s.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
-                while (_s.Reader.TryRead(out _)) { }
+            await DrainBufferA(async).ConfigureAwait(false);
             _ended = true;
             ThrowEnd();
             throw new SmartWireException("a value of the result could not be decoded", "22021");
@@ -413,7 +511,7 @@ public sealed class SmartWireDataReader : DbDataReader
             }
         }
         if (_ended && _peek is null) ThrowEnd();
-        return Step();
+        return await StepA(true).ConfigureAwait(false);
     }
 
     private static void Warn(Exception e)
@@ -421,6 +519,32 @@ public sealed class SmartWireDataReader : DbDataReader
         string w = $"smartwire: WARNING - the cancellation token fired but the cancel could not be sent, so the statement runs on: {e.Message}";
         Console.Error.WriteLine(w);
         SessionSettings.Debug?.Invoke(w);
+    }
+
+    /// <summary>#1016: NextResult that waits with no thread. The token sends
+    /// the server cancel for this run, as in ReadAsync; the producer reads
+    /// the answer on to 'Z'.</summary>
+    public override async Task<bool> NextResultAsync(CancellationToken cancellationToken)
+    {
+        Open();
+        _cur = null;
+        if (ReferenceEquals(_r, NoSet)) return false;
+        if (cancellationToken.IsCancellationRequested)
+        {
+            if (!_s.Finished.IsSet) _cancel?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        using (cancellationToken.Register(() => { try { _cancel?.Invoke(); } catch (Exception e) { Warn(e); } }))
+        {
+            while (true)
+            {
+                await TakeAsync(cancellationToken).ConfigureAwait(false);
+                if (_ended && _peek is null) { _r = NoSet; return false; }
+                var ev = _peek!;
+                _peek = null;
+                if (ev is NpsResult set) { _r = set; _setHadRow = false; return true; }
+            }
+        }
     }
 
     /// <summary>Move to the next result set of a multi-statement text. The

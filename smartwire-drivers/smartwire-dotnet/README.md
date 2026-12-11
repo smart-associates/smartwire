@@ -617,6 +617,33 @@ conn.Open();
 
 `OpenAsync` and `CloseAsync` are the `DbConnection` base methods, which call `Open()` and `Close()`.
 
+### Async methods (#1016)
+
+Each async method runs the same code as its sync method, with real async
+socket I/O. No thread waits for the server, and the async producer of a
+data reader is an async call, not a thread.
+
+- `ExecuteNonQueryAsync`, `ExecuteScalarAsync`, `ExecuteReaderAsync`,
+  `ReadAsync`, `NextResultAsync`, the reader's `CloseAsync` and
+  `DisposeAsync`, `BeginTransactionAsync`, the transaction's `CommitAsync`,
+  `RollbackAsync` and `DisposeAsync`, and the batch methods.
+- A cancelled token sends the NPS cancel request for the statement of
+  that call only. The call reads the answer on to its end, as the sync
+  path does (#188), and the Task ends as Canceled. The driver never
+  closes the socket under a running statement. If the server does not
+  end the statement within 10 s, the driver closes the connection.
+- A token that fires after the complete answer sends no cancel, and the
+  call gives its result. The same applies to `Cancel()` and to the query
+  timeout: a cancel request after the answer can reach the idle session
+  and abort its open transaction.
+- `GetFieldValueAsync` and `IsDBNullAsync` complete at once: the row is in
+  memory when `ReadAsync` returns.
+- The external-table data channel (a load or unload with
+  `REMOTESOURCE`) moves data between the socket and the local file with
+  sync I/O, also in an async call.
+- An async call runs on the caller's thread until its first wait for the
+  server.
+
 ### SmartWireCommand
 
 | Member | Type or signature | Purpose |
@@ -630,7 +657,7 @@ conn.Open();
 | `ExecuteNonQuery()` | `int` | The total of the INSERT, UPDATE and DELETE counts of all statements. `-1` when no statement has a count (only SELECT, DDL, BEGIN, COMMIT or ROLLBACK), as the other ADO.NET providers do. `0` means that a statement with a count changed no row. |
 | `ExecuteScalar()` | `object?` | The first column of the first row. `DBNull.Value` for SQL NULL, `null` when no row. |
 | `ExecuteReader()`, `ExecuteReader(CommandBehavior)` | `SmartWireDataReader` via `DbDataReader` | Returns at the first result set and streams the rest. `CommandBehavior.CloseConnection` closes the connection when the reader closes. |
-| `ExecuteNonQueryAsync(CancellationToken)`, `ExecuteScalarAsync(CancellationToken)`, `ExecuteReaderAsync(...)` | `Task` | Each runs the sync path on its own dedicated thread, so the call returns at once. A cancelled token cancels the statement on the server. |
+| `ExecuteNonQueryAsync(CancellationToken)`, `ExecuteScalarAsync(CancellationToken)`, `ExecuteReaderAsync(...)` | `Task` | Real async socket I/O (#1016): no thread waits for the server. The token sends the server cancel; the call reads the answer to its end, so the connection stays usable. See [Async methods](#async-methods-1016). |
 | `Cancel()` | `void` | Sends the server cancel for the running statement. The next read throws with SQLSTATE `57014`. |
 | `Prepare()` | `void` | Does nothing. The driver binds values on the client. |
 
@@ -661,7 +688,8 @@ The reader streams. See [Streaming results](#streaming-results-816) for the buff
 | Member | Purpose |
 |---|---|
 | `Read()`, `ReadAsync(CancellationToken)` | Move to the next row. `ReadAsync` waits for the row without a thread. |
-| `NextResult()` | Move to the next result set of a multi-statement text. It drops the rest of the current set. |
+| `NextResult()`, `NextResultAsync(CancellationToken)` | Move to the next result set of a multi-statement text. It drops the rest of the current set. `NextResultAsync` waits without a thread. |
+| `Close()`, `CloseAsync()`, `DisposeAsync()` | Read the rest of the answer and drop it (no cancel). The async forms wait without a thread. |
 | `FieldCount`, `HasRows`, `IsClosed`, `Depth`, `RecordsAffected` | State. `RecordsAffected` is complete after the last row or `Close()`. |
 | `Notices` | Notices of the statement. Complete after the last row or `Close()`. |
 | `GetName(int)`, `GetOrdinal(string)`, `GetDataTypeName(int)`, `GetFieldType(int)`, `GetSchemaTable()` | Column metadata. |

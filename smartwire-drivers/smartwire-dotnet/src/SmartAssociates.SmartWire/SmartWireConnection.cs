@@ -235,7 +235,9 @@ public sealed class SmartWireConnection : DbConnection
                     // The session changes only under the lock of the old one,
                     // so a statement that holds that lock never sees the change.
                     var unconnected = Wire;
-                    lock (unconnected.IoLock) Wire = idle.Wire;
+                    unconnected.Gate.TryEnter(false, Timeout.InfiniteTimeSpan);
+                    try { Wire = idle.Wire; }
+                    finally { unconnected.Gate.Exit(); }
                     _serverVersion = idle.ServerVersion;
                     SessionQueryTimeout = session.QueryTimeout;
                     SessionQueryTimeoutSource = session.QueryTimeoutSource;
@@ -372,7 +374,7 @@ public sealed class SmartWireConnection : DbConnection
         if (_state != ConnectionState.Open || !w.IsOpen || w.IsClosed || w.ClosePending) return "the session is closed";
         if (w.OpenReader is not null) return "a data reader is open";
         // A statement on another thread holds the I/O lock until its 'Z'.
-        if (!Monitor.TryEnter(w.IoLock)) return "a statement runs";
+        if (!w.Gate.TryEnter()) return "a statement runs";
         try
         {
             if (w.OpenReader is not null) return "a data reader is open";
@@ -402,7 +404,7 @@ public sealed class SmartWireConnection : DbConnection
             ResetSessionState();
             _state = ConnectionState.Closed;
         }
-        finally { Monitor.Exit(w.IoLock); }
+        finally { w.Gate.Exit(); }
         BeforePoolReturnHook?.Invoke();
         lease.Pool.Return(lease, w, _serverVersion);
         return null;
@@ -884,6 +886,12 @@ public sealed class SmartWireConnection : DbConnection
     /// this check those statements read as success.
     /// </summary>
     internal T Tracked<T>(string sql, Func<string, T> send)
+        => TrackedA(sql, s => new ValueTask<T>(send(s)), false).GetAwaiter().GetResult();
+
+    /// <summary>#1016: Tracked for one code path. With async=true the send
+    /// and every statement that Tracked adds (the ROLLBACK of a failed
+    /// transaction or after a cancel) use real async socket I/O.</summary>
+    internal async ValueTask<T> TrackedA<T>(string sql, Func<string, ValueTask<T>> send, bool async)
     {
         // #155 rule F: one statement at a time, refused before any state change.
         // #982: read the session once. Lock and unlock the SAME session, and
@@ -893,7 +901,7 @@ public sealed class SmartWireConnection : DbConnection
         var lockedWire = Wire;
         lockedWire.CheckNoReader(); // #816
         BeforeLockHook?.Invoke();
-        if (!Monitor.TryEnter(lockedWire.IoLock)) throw lockedWire.Busy();
+        if (!lockedWire.Gate.TryEnter(async)) throw lockedWire.Busy();
         try
         {
             if (!ReferenceEquals(lockedWire, Wire)) throw new SmartWireException(ReturnedToPool);
@@ -917,7 +925,7 @@ public sealed class SmartWireConnection : DbConnection
                 {
                     // A COMMIT of a failed transaction rolls back on the server.
                     // Say so: send ROLLBACK and fail, so nothing reads as committed.
-                    Tracked("ROLLBACK", TxSend);
+                    await TrackedA("ROLLBACK", s => TxSendA(s, async), async).ConfigureAwait(false);
                     throw new SmartWireException(
                         "the transaction was rolled back, not committed: a statement in it failed", "40000");
                 }
@@ -927,7 +935,7 @@ public sealed class SmartWireConnection : DbConnection
             Wire.ClearLastSent();
             try
             {
-                r = send(sql);
+                r = await send(sql).ConfigureAwait(false);
             }
             catch (Exception e) when (Wire.LastSent)
             {
@@ -951,7 +959,7 @@ public sealed class SmartWireConnection : DbConnection
                     if (_inTx) _txFailed = true;
                 }
                 PublishNotices();
-                RollbackAfterCancel(sql);
+                await RollbackAfterCancelA(sql, async).ConfigureAwait(false);
                 if (commitLost) throw CommitOutcomeUnknown(e);
                 // #282: "COMMIT ignored; ...; error": the COMMIT also failed.
                 if (!Wire.IsClosed && Wire.LastIgnoredCommits.Count > 0)
@@ -973,7 +981,7 @@ public sealed class SmartWireConnection : DbConnection
                 throw new SmartWireException(RolledBackNotCommitted + ": " + rolledBack, "40000");
             return r;
         }
-        finally { Monitor.Exit(lockedWire.IoLock); }
+        finally { lockedWire.Gate.Exit(); }
     }
 
     /// <summary>
@@ -1150,7 +1158,7 @@ public sealed class SmartWireConnection : DbConnection
     /// cancelled COMMIT leaves the transaction open). Roll back, with a
     /// deadline, so the connection is in autocommit again.
     /// </summary>
-    private void RollbackAfterCancel(string sql)
+    private async ValueTask RollbackAfterCancelA(string sql, bool async)
     {
         // PR #194 review: a pending Close ends the session, and the server
         // rolls back then; a ROLLBACK here would only delay the close.
@@ -1161,7 +1169,7 @@ public sealed class SmartWireConnection : DbConnection
         string w = $"smartwire: WARNING - a cancel landed during {kw}; the driver sends ROLLBACK, so no transaction stays open";
         Console.Error.WriteLine(w);
         SessionSettings.Debug?.Invoke(w);
-        try { Tracked("ROLLBACK", s => Wire.QueryWithDeadline(s, CancelRollbackDeadline)); }
+        try { await TrackedA("ROLLBACK", s => Wire.QueryWithDeadlineA(s, CancelRollbackDeadline, async), async).ConfigureAwait(false); }
         catch (Exception e)
         {
             string w2 = $"smartwire: WARNING - the ROLLBACK after the cancelled {kw} failed: {e.Message}";
@@ -1258,7 +1266,20 @@ public sealed class SmartWireConnection : DbConnection
     /// the transaction reports Serializable (a stricter level than asked for
     /// is allowed). Chaos is refused: NPS cannot give it.
     /// </summary>
-    protected override DbTransaction BeginDbTransaction(IsolationLevel il)
+    protected override DbTransaction BeginDbTransaction(IsolationLevel il) => BeginA(il, false).GetAwaiter().GetResult();
+
+    /// <summary>#1016: BEGIN with real async socket I/O.</summary>
+    protected override async ValueTask<DbTransaction> BeginDbTransactionAsync(IsolationLevel il, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return await BeginA(il, true).ConfigureAwait(false);
+    }
+
+    /// <summary>#1016: the typed async BeginTransaction.</summary>
+    public new async ValueTask<SmartWireTransaction> BeginTransactionAsync(CancellationToken cancellationToken = default)
+        => (SmartWireTransaction)await BeginDbTransactionAsync(IsolationLevel.Unspecified, cancellationToken).ConfigureAwait(false);
+
+    private async ValueTask<DbTransaction> BeginA(IsolationLevel il, bool async)
     {
         if (State != ConnectionState.Open)
             throw new InvalidOperationException("BeginTransaction: the connection is not open");
@@ -1267,7 +1288,7 @@ public sealed class SmartWireConnection : DbConnection
         if (_inTx)
             throw new InvalidOperationException(
                 "BeginTransaction: a transaction is already in progress on this connection, and NPS has no nested transactions; commit or roll it back first");
-        Tracked("BEGIN", TxSend);
+        await TrackedA("BEGIN", s => TxSendA(s, async), async).ConfigureAwait(false);
         if (!_inTx)
             throw new SmartWireException($"BEGIN did not open a transaction (tags: {string.Join(", ", Wire.LastTags)})");
         return _apiTx = new SmartWireTransaction(this);
@@ -1277,25 +1298,27 @@ public sealed class SmartWireConnection : DbConnection
     /// the transaction code sends; a test throws from it.</summary>
     internal Action<string>? TxSendHook;
 
-    private NpsResult? TxSend(string sql)
+    private ValueTask<NpsResult?> TxSendA(string sql, bool async)
     {
         TxSendHook?.Invoke(sql);
-        return Wire.Query(sql);
+        return async ? Wire.QueryAsync(sql) : new ValueTask<NpsResult?>(Wire.Query(sql));
     }
 
-    internal void CommitTransaction()
+    internal void CommitTransaction() => CommitTransactionA(false).GetAwaiter().GetResult();
+
+    internal async ValueTask CommitTransactionA(bool async)
     {
         if (!_inTx)
             throw new SmartWireException("Commit: no transaction is open on the server; nothing was committed", "40000");
         if (_txFailed)
         {
-            Tracked("ROLLBACK", TxSend);
+            await TrackedA("ROLLBACK", s => TxSendA(s, async), async).ConfigureAwait(false);
             throw new SmartWireException(
                 "the transaction was rolled back, not committed: a statement in it failed", "40000");
         }
         try
         {
-            Tracked("COMMIT", TxSend);
+            await TrackedA("COMMIT", s => TxSendA(s, async), async).ConfigureAwait(false);
         }
         catch (SmartWireException e) when (WireProtocol.IsBusy(e) || e.SqlState == "08007"
                                            || (e.SqlState == "40000" && !_inTx))
@@ -1320,7 +1343,7 @@ public sealed class SmartWireConnection : DbConnection
             // the next statement starts clean, and never report a commit.
             if (_inTx && !Wire.IsClosed)
             {
-                try { Tracked("ROLLBACK", TxSend); }
+                try { await TrackedA("ROLLBACK", s => TxSendA(s, async), async).ConfigureAwait(false); }
                 catch (Exception re)
                 {
                     string w = $"smartwire: WARNING - ROLLBACK after a failed COMMIT failed: {re.Message}";
@@ -1335,10 +1358,12 @@ public sealed class SmartWireConnection : DbConnection
                 $"COMMIT did not end the transaction (tags: {string.Join(", ", Wire.LastTags)})", "40000");
     }
 
-    internal void RollbackTransaction()
+    internal void RollbackTransaction() => RollbackTransactionA(false).GetAwaiter().GetResult();
+
+    internal async ValueTask RollbackTransactionA(bool async)
     {
         if (!_inTx) return;
-        Tracked("ROLLBACK", TxSend);
+        await TrackedA("ROLLBACK", s => TxSendA(s, async), async).ConfigureAwait(false);
         if (_inTx)
             throw new SmartWireException($"ROLLBACK did not end the transaction (tags: {string.Join(", ", Wire.LastTags)})");
     }

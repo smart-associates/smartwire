@@ -56,6 +56,8 @@ Enc949.Run();
 Utf995.Run();
 // #1043: -1 with no count; the name-mismatch error names the real cause
 Fix1043.Run();
+// #1016: real async methods
+Async1016.Run();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;
