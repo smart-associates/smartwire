@@ -10,7 +10,10 @@ Checks on each host:
   - latin1 reads the same bytes as '¤uro ¦ ¸ ½ ¾';
   - utf8 raises SmartWireError (sqlstate 22021) for the LATIN9 bytes and
     the connection stays usable;
-  - an unknown value raises before any network I/O.
+  - an unknown value raises before any network I/O;
+  - utf8 reads valid UTF-8 bytes in a VARCHAR ('café ż €', inserted byte
+    by byte with chr(), because NPS keeps any byte in a LATIN9 column) as
+    the exact string; latin1 reads the same bytes one character per byte.
 """
 import asyncio
 import os
@@ -22,6 +25,12 @@ import smartwire_async as sa  # noqa: E402
 TEXT = "€uro Š ž œ Ÿ"        # '€uro Š ž œ Ÿ'
 AS_LATIN1 = "¤uro ¦ ¸ ½ ¾"   # '¤uro ¦ ¸ ½ ¾'
 SELECT = "SELECT v FROM i945_enc"
+UTF8_TEXT = "caf\u00e9 \u017c \u20ac"                   # 'café ż €'
+UTF8_BYTES = UTF8_TEXT.encode("utf-8")
+# The UTF-8 bytes as an NPS expression, one chr() for each byte, so that
+# no client or server conversion changes them.
+UTF8_SQL = " || ".join(f"chr({b})" for b in UTF8_BYTES)
+SELECT_U = "SELECT u FROM i945_enc_u"
 
 
 async def conn(host, **kw):
@@ -39,10 +48,11 @@ async def run(host):
     ok = True
     c = await conn(host)
     try:
-        try:
-            await c.query("DROP TABLE i945_enc")
-        except sa.SmartWireError:
-            pass                                    # not there: a clean start
+        for t in ("i945_enc", "i945_enc_u"):
+            try:
+                await c.query(f"DROP TABLE {t}")
+            except sa.SmartWireError:
+                pass                                # not there: a clean start
         await c.query("CREATE TABLE i945_enc (v VARCHAR(40)) DISTRIBUTE ON RANDOM")
         await c.query(f"INSERT INTO i945_enc VALUES ('{TEXT}')")
         got = (await c.query(SELECT)).rows
@@ -74,6 +84,22 @@ async def run(host):
         finally:
             await c8.close()
 
+        await c.query("CREATE TABLE i945_enc_u (u VARCHAR(40)) DISTRIBUTE ON RANDOM")
+        await c.query(f"INSERT INTO i945_enc_u VALUES ({UTF8_SQL})")
+        c1 = await conn(host, char_varchar_encoding="latin1")
+        try:
+            got = (await c1.query(SELECT_U)).rows
+            want = UTF8_BYTES.decode("iso8859-1")
+            ok &= report(got == [[want]], f"the stored bytes are the UTF-8 bytes (latin1 view) {got!r}")
+        finally:
+            await c1.close()
+        c8 = await conn(host, char_varchar_encoding="utf8")
+        try:
+            got = (await c8.query(SELECT_U)).rows
+            ok &= report(got == [[UTF8_TEXT]], f"utf8 reads valid UTF-8 bytes as {got!r}")
+        finally:
+            await c8.close()
+
         try:
             await conn(host, char_varchar_encoding="cp1252")
             ok &= report(False, "cp1252 must raise")
@@ -81,8 +107,12 @@ async def run(host):
             ok &= report("char_varchar_encoding" in str(e), f"unknown value refused: {e}")
     finally:
         try:
-            await c.query("DROP TABLE i945_enc")
-            print("ok   table dropped")
+            for t in ("i945_enc", "i945_enc_u"):
+                try:
+                    await c.query(f"DROP TABLE {t}")
+                    print(f"ok   table {t} dropped")
+                except sa.SmartWireError as e:
+                    print(f"note DROP TABLE {t}: {e}")
         finally:
             await c.close()
     return ok
