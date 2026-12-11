@@ -33,14 +33,14 @@ static void put_be32(unsigned char *p, int32_t v)
 { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
 
 static void frame_C(const char *tag) { frame('C', tag, strlen(tag) + 1); }
-static void frame_E(const char *text) { frame('E', text, strlen(text) + 1); }
-static void frame_N(const char *text) { frame('N', text, strlen(text) + 1); }
+__attribute__((unused)) static void frame_E(const char *text) { frame('E', text, strlen(text) + 1); }
+__attribute__((unused)) static void frame_N(const char *text) { frame('N', text, strlen(text) + 1); }
 static void frame_Z(void) { static const unsigned char z[1]; frame('Z', z, 0); }
 /* A whole answer of one statement with a tag only. */
-static void answer_tag(const char *tag) { frame_C(tag); frame_Z(); }
+__attribute__((unused)) static void answer_tag(const char *tag) { frame_C(tag); frame_Z(); }
 
 /* 'T' with ncols columns; names[i], oids[i] */
-static void frame_T(int ncols, const char *const *names, const int *oids)
+__attribute__((unused)) static void frame_T(int ncols, const char *const *names, const int *oids)
 {
     unsigned char b[1024];
     size_t o = 2;
@@ -55,7 +55,7 @@ static void frame_T(int ncols, const char *const *names, const int *oids)
 }
 
 /* 'D' with ncols text values; NULL = SQL NULL */
-static void frame_D(int ncols, const char *const *vals)
+__attribute__((unused)) static void frame_D(int ncols, const char *const *vals)
 {
     unsigned char b[4096];
     size_t bml = ((size_t)ncols + 7) / 8, o = bml;
@@ -70,7 +70,7 @@ static void frame_D(int ncols, const char *const *vals)
     frame('D', b, o);
 }
 
-static void answer_select1(void)
+__attribute__((unused)) static void answer_select1(void)
 {
     const char *n[] = {"ONE"}; const int t[] = {23}; const char *v[] = {"1"};
     frame_T(1, n, t); frame_D(1, v); frame_C("SELECT 1"); frame_Z();
@@ -108,7 +108,7 @@ static void end_conn(void)
 /* Every SQL text the client sent since the last call, each followed by
  * '|'. A message is ['P'][4-byte marker][sql][NUL]. */
 static char sent_buf[1 << 18];
-static const char *sent_sql(void)
+__attribute__((unused)) static const char *sent_sql(void)
 {
     static unsigned char raw[1 << 18];
     size_t n = 0;

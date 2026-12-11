@@ -31,6 +31,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <locale.h>
+#include <math.h>     /* HUGE_VAL (a macro: no libm) */
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -1705,6 +1706,239 @@ long long smartwire_value_len(const smartwire_result *r, int row, int col)
         !r->rows[row][col]) return -1;
     return r->lens[row] ? (long long)r->lens[row][col] : (long long)strlen(r->rows[row][col]);
 }
+/* ---- typed accessors (#981) -------------------------------------------------
+ *
+ * The values are already the canonical text of each type (the dbos decoder
+ * and the text-row path write the same text, #663, #493), so the accessors
+ * parse that text strictly. A text that does not convert exactly gives
+ * SMARTWIRE_ECONVERT and leaves *out unchanged: a failed read is never a
+ * zero.
+ */
+
+/* The cell, or NULL with *rc set (EINDEX, or NULL for SQL NULL). */
+static const char *sw_cell(const smartwire_result *r, int row, int col, int *rc)
+{
+    if (!r || row < 0 || row >= r->nrows || col < 0 || col >= r->ncols) {
+        *rc = SMARTWIRE_EINDEX;
+        return NULL;
+    }
+    const char *v = r->rows[row][col];
+    if (!v) *rc = SMARTWIRE_NULL;
+    return v;
+}
+
+static int sw_isdigit(char ch) { return ch >= '0' && ch <= '9'; }
+
+/* "[-]digits[.zeros]" in the range of long long. A fraction of zeros
+ * ("12.00", a NUMERIC with scale) converts exactly; any other fraction does
+ * not. Returns 0 or -1. */
+static int sw_parse_int64(const char *s, long long *out)
+{
+    const char *p = s;
+    int neg = *p == '-';
+    if (neg) p++;
+    if (!sw_isdigit(*p)) return -1;
+    unsigned long long v = 0;
+    const unsigned long long lim = neg ? (unsigned long long)LLONG_MAX + 1u
+                                       : (unsigned long long)LLONG_MAX;
+    for (; sw_isdigit(*p); p++) {
+        unsigned d = (unsigned)(*p - '0');
+        if (v > (lim - d) / 10) return -1;            /* v * 10 + d > lim */
+        v = v * 10 + d;
+    }
+    if (*p == '.') {
+        p++;
+        if (!sw_isdigit(*p)) return -1;
+        while (*p == '0') p++;                        /* a fraction of zeros only */
+    }
+    if (*p) return -1;
+    *out = neg ? (v == (unsigned long long)LLONG_MAX + 1u ? LLONG_MIN : -(long long)v)
+               : (long long)v;
+    return 0;
+}
+
+/* A decimal or exponent number, "nan", "inf" or "-inf", parsed in the C
+ * locale (the host program may set a comma locale). Hex forms and blanks
+ * are refused: the library never writes them. Returns 0 or -1. */
+static int sw_parse_double(const char *s, double *out)
+{
+    if (!*s || isspace((unsigned char)*s) || strpbrk(s, "xX")) return -1;
+    locale_t cl = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (!cl) return -1;                    /* no locale object: never guess */
+    locale_t old = uselocale(cl);
+    errno = 0;
+    char *end;
+    double v = strtod(s, &end);
+    int e = errno;
+    uselocale(old);
+    freelocale(cl);
+    if (end == s || *end) return -1;
+    /* ERANGE with a denormal or a zero is an underflow of a real value
+     * that the server sent; only an overflow is a failed conversion. */
+    if (e == ERANGE && (v == HUGE_VAL || v == -HUGE_VAL)) return -1;
+    *out = v;
+    return 0;
+}
+
+/* n digits (1 <= n <= max) at *pp; returns the value, or -1. */
+static long sw_take_digits(const char **pp, int min, int max)
+{
+    const char *p = *pp;
+    long v = 0;
+    int n = 0;
+    while (sw_isdigit(*p) && n < max) { v = v * 10 + (*p - '0'); p++; n++; }
+    if (n < min || sw_isdigit(*p)) return -1;
+    *pp = p;
+    return v;
+}
+
+/* "HH:MM:SS[.f]" at *pp (f: 1 to 6 digits). Returns 0 or -1. */
+static int sw_parse_time_part(const char **pp, smartwire_datetime *d)
+{
+    const char *p = *pp;
+    long h = sw_take_digits(&p, 2, 2);
+    if (h < 0 || h > 23 || *p++ != ':') return -1;
+    long mi = sw_take_digits(&p, 2, 2);
+    if (mi < 0 || mi > 59 || *p++ != ':') return -1;
+    long s = sw_take_digits(&p, 2, 2);
+    if (s < 0 || s > 59) return -1;
+    long us = 0;
+    if (*p == '.') {
+        p++;
+        const char *f = p;
+        us = sw_take_digits(&p, 1, 6);
+        if (us < 0) return -1;
+        for (long k = p - f; k < 6; k++) us *= 10;
+    }
+    d->hour = (int)h; d->minute = (int)mi; d->second = (int)s; d->microsecond = (int)us;
+    *pp = p;
+    return 0;
+}
+
+/* The text of a DATE ("YYYY-MM-DD[ BC]"), a TIMESTAMP ("YYYY-MM-DD
+ * HH:MM:SS[.f][ BC]"), a TIME ("HH:MM:SS[.f]") or a TIME WITH TIME ZONE
+ * ("HH:MM:SS[.f]+HH[:MM]", the sign east of UTC). Returns 0 or -1. */
+static int sw_parse_datetime(const char *s, smartwire_datetime *out)
+{
+    smartwire_datetime d;
+    memset(&d, 0, sizeof d);
+    const char *p = s;
+    if (sw_isdigit(p[0]) && sw_isdigit(p[1]) && p[2] == ':') {
+        if (sw_parse_time_part(&p, &d)) return -1;
+        if (*p == '+' || *p == '-') {
+            int sign = *p++ == '+' ? 1 : -1;
+            long oh = sw_take_digits(&p, 2, 2), om = 0;
+            if (oh < 0 || oh > 15) return -1;
+            if (*p == ':') {
+                p++;
+                om = sw_take_digits(&p, 2, 2);
+                if (om < 0 || om > 59) return -1;
+            }
+            d.has_offset = 1;
+            d.offset_seconds = sign * (int)(oh * 3600 + om * 60);
+        }
+    } else {
+        long y = sw_take_digits(&p, 4, 9);
+        if (y < 1 || *p++ != '-') return -1;
+        long mo = sw_take_digits(&p, 2, 2);
+        if (mo < 1 || mo > 12 || *p++ != '-') return -1;
+        long da = sw_take_digits(&p, 2, 2);
+        if (da < 1 || da > 31) return -1;
+        if (*p == ' ' && sw_isdigit(p[1])) {
+            p++;
+            if (sw_parse_time_part(&p, &d)) return -1;
+        }
+        if (strncmp(p, " BC", 3) == 0) { p += 3; y = 1 - y; }   /* astronomical year */
+        d.year = (int)y; d.month = (int)mo; d.day = (int)da;
+    }
+    if (*p) return -1;
+    *out = d;
+    return 0;
+}
+
+int smartwire_get_int64(const smartwire_result *r, int row, int col, long long *out)
+{
+    int rc = SMARTWIRE_OK;
+    if (!out) return SMARTWIRE_EINDEX;
+    const char *v = sw_cell(r, row, col, &rc);
+    if (!v) return rc;
+    long long x;
+    if (sw_parse_int64(v, &x)) return SMARTWIRE_ECONVERT;
+    *out = x;
+    return SMARTWIRE_OK;
+}
+
+int smartwire_get_double(const smartwire_result *r, int row, int col, double *out)
+{
+    int rc = SMARTWIRE_OK;
+    if (!out) return SMARTWIRE_EINDEX;
+    const char *v = sw_cell(r, row, col, &rc);
+    if (!v) return rc;
+    double x;
+    if (sw_parse_double(v, &x)) return SMARTWIRE_ECONVERT;
+    *out = x;
+    return SMARTWIRE_OK;
+}
+
+int smartwire_get_bool(const smartwire_result *r, int row, int col, int *out)
+{
+    int rc = SMARTWIRE_OK;
+    if (!out) return SMARTWIRE_EINDEX;
+    const char *v = sw_cell(r, row, col, &rc);
+    if (!v) return rc;
+    /* Both paths write a BOOLEAN as "true" or "false" (#663). */
+    if (strcmp(v, "true") == 0) *out = 1;
+    else if (strcmp(v, "false") == 0) *out = 0;
+    else return SMARTWIRE_ECONVERT;
+    return SMARTWIRE_OK;
+}
+
+int smartwire_get_numeric(const smartwire_result *r, int row, int col, const char **out)
+{
+    int rc = SMARTWIRE_OK;
+    if (!out) return SMARTWIRE_EINDEX;
+    const char *v = sw_cell(r, row, col, &rc);
+    if (!v) return rc;
+    const char *p = v + (*v == '-');
+    if (!sw_isdigit(*p)) return SMARTWIRE_ECONVERT;
+    while (sw_isdigit(*p)) p++;
+    if (*p == '.') {
+        p++;
+        if (!sw_isdigit(*p)) return SMARTWIRE_ECONVERT;
+        while (sw_isdigit(*p)) p++;
+    }
+    if (*p) return SMARTWIRE_ECONVERT;
+    *out = v;
+    return SMARTWIRE_OK;
+}
+
+int smartwire_get_bytes(const smartwire_result *r, int row, int col,
+                        const unsigned char **out, size_t *len)
+{
+    int rc = SMARTWIRE_OK;
+    if (!out || !len) return SMARTWIRE_EINDEX;
+    const char *v = sw_cell(r, row, col, &rc);
+    if (!v) return rc;
+    *out = (const unsigned char *)v;
+    *len = (size_t)smartwire_value_len(r, row, col);
+    return SMARTWIRE_OK;
+}
+
+int smartwire_get_datetime(const smartwire_result *r, int row, int col,
+                           smartwire_datetime *out, size_t out_size)
+{
+    int rc = SMARTWIRE_OK;
+    if (!out || out_size == 0) return SMARTWIRE_EINDEX;
+    const char *v = sw_cell(r, row, col, &rc);
+    if (!v) return rc;
+    smartwire_datetime d;
+    if (sw_parse_datetime(v, &d)) return SMARTWIRE_ECONVERT;
+    /* Never write past the caller's struct: an older header has a smaller
+     * one. */
+    memcpy(out, &d, out_size < sizeof d ? out_size : sizeof d);
+    return SMARTWIRE_OK;
+}
+
 long long smartwire_update_count(const smartwire_conn *c) { return c ? c->update_count : -1; }
 const char *smartwire_error(const smartwire_conn *c)
 {

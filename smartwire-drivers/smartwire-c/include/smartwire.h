@@ -745,11 +745,13 @@ int smartwire_rollback(smartwire_conn *c);
 #define SMARTWIRE_EINDEX   (-1)
 #define SMARTWIRE_ECONVERT (-2)
 
-/* BYTEINT, SMALLINT, INTEGER, BIGINT, and NUMERIC with no fraction digits. */
+/* BYTEINT, SMALLINT, INTEGER, BIGINT, and a NUMERIC whose fraction is zero
+ * ("12.00" gives 12; "12.50" gives SMARTWIRE_ECONVERT). */
 int smartwire_get_int64(const smartwire_result *r, int row, int col, long long *out);
-/* REAL, DOUBLE PRECISION (exact: the text reads back as the same double),
- * an integer type, and NUMERIC (the nearest double). "nan", "inf" and
- * "-inf" give NaN and the infinities. */
+/* DOUBLE PRECISION (exact: its text reads back as the same double), REAL
+ * (the double of its shortest text: "0.1" gives 0.1), an integer type, and
+ * NUMERIC (the nearest double). "nan", "inf" and "-inf" give NaN and the
+ * infinities. A value beyond the double range gives SMARTWIRE_ECONVERT. */
 int smartwire_get_double(const smartwire_result *r, int row, int col, double *out);
 /* BOOLEAN: *out = 1 for true, 0 for false. */
 int smartwire_get_bool(const smartwire_result *r, int row, int col, int *out);
