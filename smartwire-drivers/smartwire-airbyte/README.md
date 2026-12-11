@@ -93,8 +93,20 @@ The `spec` command returns this JSON Schema (draft-07). `host`, `database` and `
 | `ssl_verify` | string: `none`, `ca`, `full` | `none` | TLS certificate verification. |
 | `ssl_root_cert` | string | none | PEM file path with the appliance certificate or its CA. |
 | `local_data_dir` | string | none | Confines the files of external tables to this directory. |
+| `char_varchar_encoding` | string | `latin9` | The encoding of the stored bytes of `CHAR` and `VARCHAR` columns: `latin9`, `latin1` or `utf8`. See below. |
 
 The connector opens the session with `smartwire_async.connect(...)` and passes these fields to it. See the [smartwire_async README](../smartwire-python-async/README.md) for the exact rules of each option.
+
+`char_varchar_encoding` (#960): Netezza stores `CHAR` and `VARCHAR` as LATIN9
+bytes. Some sites store LATIN1 or UTF-8 bytes in these columns. Set this field
+to the encoding of the stored bytes, and the source emits the correct text.
+`NCHAR` and `NVARCHAR` are always UTF-8. The Airbyte form offers `latin9`,
+`latin1` and `utf8`. A config file can also use the spellings `latin-9`,
+`iso-8859-15`, `latin`, `iso-8859-1` and `utf-8`, in any case. An unknown
+value, or `null`, fails before any network I/O: `check` reports `FAILED`
+with the message, and `discover`, `read` and `write` exit with an error
+trace. With `utf8`, bytes that are not valid UTF-8 fail the read with the
+column name.
 
 ### Streams
 

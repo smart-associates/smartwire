@@ -53,7 +53,7 @@ jobs:
           files=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
           echo "$files"
           all=0
-          if echo "$files" | grep -qE '^(\.github/|packaging/|smartwire-drivers/session-settings\.json|testing/)'; then all=1; fi
+          if echo "$files" | grep -qE '^(\.github/|packaging/|smartwire-drivers/session-settings\.json|smartwire-drivers/catalog-queries\.json|testing/)'; then all=1; fi
           list=$(echo "$files" | sed -nE 's#^smartwire-drivers/smartwire-([a-z-]+)/.*#\1#p' | sort -u | tr '\n' ' ')
           echo "all=$all" >> "$GITHUB_OUTPUT"
           echo "list= $list" >> "$GITHUB_OUTPUT"
@@ -131,6 +131,7 @@ jobs:
           python test/sqlstate_817_test.py
           python test/stream_816_test.py
           python test/char_encoding_945_test.py
+          python test/utf8_strict_997_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -259,10 +260,13 @@ jobs:
           python smartwire-singer/test/numeric_ps_577_test.py
           python smartwire-singer/test/inclusive_bookmark_811_test.py
           python smartwire-singer/test/binary_810_test.py
+          python smartwire-singer/test/encoding_959_test.py
           python smartwire-airbyte/test/numeric_ps_577_test.py
           python smartwire-airbyte/test/binary_809_test.py
+          python smartwire-airbyte/test/encoding_960_test.py
           python smartwire-arrow/test/numeric_ps_577_test.py
           python smartwire-arrow/test/binary_byteint_808_test.py
+          python smartwire-arrow/test/encoding_958_test.py
       - name: rebuild the three wheels from driver-src
         run: |
           pip install --upgrade setuptools wheel
@@ -561,6 +565,9 @@ jobs:
       - run: ruby smartwire-ruby/test/sqlstate_817_test.rb
       # (#816) each_row streams; early end drains, never closes mid-answer; timeout counts only the server wait
       - run: ruby smartwire-ruby/test/stream_816_test.rb
+      - run: ruby smartwire-ruby/test/char_encoding_950_test.rb
+      # (#1000) invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows raises 22021
+      - run: ruby smartwire-ruby/test/utf8_check_1000_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
@@ -594,6 +601,7 @@ jobs:
       - run: perl smartwire-perl/test/string_param_484_test.pl
       # (#485) NCHAR padding, BC dates, INTERVAL sign, REAL, Infinity
       - run: perl smartwire-perl/test/decode_485_test.pl
+      - run: perl smartwire-perl/test/char_encoding_951_test.pl
       # (#533) DOUBLE read and bound with all digits
       - run: perl smartwire-perl/test/double_533_test.pl
       - run: perl smartwire-perl/test/float_bind_677_test.pl

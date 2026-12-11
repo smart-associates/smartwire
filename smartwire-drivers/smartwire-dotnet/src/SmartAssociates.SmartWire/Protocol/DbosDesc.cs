@@ -131,7 +131,7 @@ internal sealed class DbosDesc
                 NZ_CHAR => CharVarchar.Decode(_enc, rec.AsSpan(pos, flen), i), // fixed width
                 NZ_VARCHAR or NZ_VARFIXEDCHAR => DecodeVarchar(rec, pos, flen, _type[i], i),
                 NZ_NCHAR or NZ_NVARCHAR or NZ_JSON or NZ_JSONB or NZ_JSONPATH
-                    => DecodeNText(rec, pos, flen, _type[i]),
+                    => DecodeNText(rec, pos, flen, _type[i], i),
                 NZ_BINARY or NZ_VARBINARY or NZ_GEOMETRY => DecodeBinary(rec, pos),
                 NZ_DATE => FormatDate(LeI32(rec, pos)),
                 NZ_TIME => FmtTime(LeI64(rec, pos)),
@@ -139,7 +139,7 @@ internal sealed class DbosDesc
                 NZ_INTERVAL => FormatInterval(LeI64(rec, pos), LeI32(rec, pos + 8)),
                 NZ_TIMETZ => FormatTimeTz(LeI64(rec, pos), LeI32(rec, pos + 8)),
                 NZ_NUMERIC => DecodeNumeric(rec, pos, _size[i]),
-                _ => DecodeUnknown(rec, pos),
+                _ => DecodeUnknown(rec, pos, i),
             };
         }
         return row;
@@ -153,10 +153,12 @@ internal sealed class DbosDesc
             s = s.PadRight(flen);
         return s;
     }
-    private static string DecodeNText(byte[] rec, int pos, int flen, int type)
+    private static string DecodeNText(byte[] rec, int pos, int flen, int type, int column)
     {
         int n = LeU16(rec, pos) - 2;
-        var s = Encoding.UTF8.GetString(rec, pos + 2, n);
+        // #995: strict UTF-8. Invalid bytes are an error, never U+FFFD.
+        var s = CharVarchar.Utf8(rec.AsSpan(pos + 2, n), column,
+            type is NZ_NCHAR or NZ_NVARCHAR ? "an NCHAR or NVARCHAR" : "a JSON");
         // #528: the size of NCHAR is its width in characters (NCHAR(4) has
         // size 4, measured on NPS 7.2 and 11.2). Dividing it by 4 padded
         // 'ab' to 1 character, so the blanks of NCHAR(4) were lost.
@@ -179,10 +181,11 @@ internal sealed class DbosDesc
         for (int i = 0; i < n; i++) sb.Append((char)rec[pos + 2 + i]);
         return sb.ToString();
     }
-    private static string DecodeUnknown(byte[] rec, int pos)
+    private static string DecodeUnknown(byte[] rec, int pos, int column)
     {
         int n = Math.Max(LeU16(rec, pos) - 2, 0);
-        return Encoding.UTF8.GetString(rec, pos + 2, n);
+        // #995: strict UTF-8, as for NCHAR and NVARCHAR.
+        return CharVarchar.Utf8(rec.AsSpan(pos + 2, n), column, "a text");
     }
 
     private static string DecodeNumeric(byte[] rec, int pos, int sizeWord)

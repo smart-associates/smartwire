@@ -47,6 +47,9 @@ internal interface IRowSink
     void Set(NpsResult header);
     void Row(Func<string?[]> decode);
     void Done(long updateCount);
+    /// <summary>#995: the next row could not be decoded (the statement
+    /// fails at its end with SQLSTATE 22021).</summary>
+    void RowFailed();
 }
 
 public sealed class WireProtocol : IDisposable
@@ -1740,7 +1743,9 @@ public sealed class WireProtocol : IDisposable
                             _charDecodeError = null;
                             if (_extRefused is not null) { why += "; the driver also refused: " + _extRefused; _extRefused = null; }
                             LastRefusedInStep = true;
-                            throw new SmartWireException(why, "22021");
+                            // #995: a client-side read error only; the server
+                            // statement did not fail.
+                            throw new SmartWireException(why, "22021") { DecodeOnly = true };
                         }
                         // GH #5: the server is ready again, so the connection is
                         // back in sync and a recorded containment refusal can now
@@ -1802,14 +1807,25 @@ public sealed class WireProtocol : IDisposable
                                 bool present = ((bm[i / 8] >> (7 - i % 8)) & 1) != 0;
                                 if (!present) { row[i] = null; continue; }
                                 int inclLen = p.I32(); // includes its own 4 bytes
-                                // on our UTF-8 session every 'D'-format value is UTF-8
-                                row[i] = Encoding.UTF8.GetString(p.Take(inclLen - 4));
+                                // On our UTF-8 session every 'D'-format value is UTF-8.
+                                // #995: strict, so invalid bytes are an error, never U+FFFD.
+                                row[i] = CharVarchar.Utf8(p.Take(inclLen - 4), i, "a text-format");
                                 if (cur.Columns[i].Oid is 2568 or 2552) row[i] = BinaryText(row[i]!);
                             }
                             return row;
                         });
-                        // #816: a streaming reader takes the row; else keep it.
-                        if (_sink is { } sk) sk.Row(decode); else res.Rows.Add(decode());
+                        // #995: after a decode error, read the rest of the
+                        // answer; a buffered answer keeps no more rows of it
+                        // (as for 'Y'). A streaming reader gets them all: it
+                        // throws at the refused row, and a caller that skips
+                        // that set with NextResult must get the next sets whole.
+                        if (_charDecodeError is not null && _sink is null) break;
+                        try
+                        {
+                            // #816: a streaming reader takes the row; else keep it.
+                            if (_sink is { } sk) sk.Row(decode); else res.Rows.Add(decode());
+                        }
+                        catch (CharDecodeException ce) { DecodeFailed(ce, res); }
                         break;
                     }
                     case 'X': // dbos tuple descriptor (real-table scans)
@@ -1827,18 +1843,14 @@ public sealed class WireProtocol : IDisposable
                         int cols = res.Columns.Count;
                         Func<string?[]> decodeY = () => Malformed("'Y' dbos tuple", () => desc.DecodeTuple(body, cols));
                         // #949: after a decode error, read the rest of the
-                        // answer but keep no more rows of it.
-                        if (_charDecodeError is not null) break;
+                        // answer; a buffered answer keeps no more rows of it.
+                        // #995: a streaming reader gets them all (see 'D').
+                        if (_charDecodeError is not null && _sink is null) break;
                         try
                         {
                             if (_sink is { } sk) sk.Row(decodeY); else res.Rows.Add(decodeY());
                         }
-                        catch (CharDecodeException ce)
-                        {
-                            string col = ce.Column < res.Columns.Count
-                                ? $"{ce.Column + 1} ({res.Columns[ce.Column].Name})" : $"{ce.Column + 1}";
-                            _charDecodeError = $"column {col}: {ce.Message}";
-                        }
+                        catch (CharDecodeException ce) { DecodeFailed(ce, res); }
                         break;
                     }
                     case 'C': // CommandComplete: tag like "INSERT 0 5"
@@ -2084,6 +2096,20 @@ public sealed class WireProtocol : IDisposable
         {
             return $"WARNING: the unload file \"{path}\" was not removed: {x.Message} (GH #862)";
         }
+    }
+
+    /// <summary>#949, #995: record a value that the decoder refused. The
+    /// statement fails at 'Z', after the answer is read to its end. A
+    /// streaming reader gets a mark at the place of the row: the caller
+    /// sees the error only when Read() comes to that row, so a reader that
+    /// is closed before it does not throw for a row that it never read.</summary>
+    private void DecodeFailed(CharDecodeException ce, NpsResult res)
+    {
+        string col = ce.Column < res.Columns.Count
+            ? $"{ce.Column + 1} ({res.Columns[ce.Column].Name})" : $"{ce.Column + 1}";
+        // The first refused value names the error.
+        _charDecodeError ??= $"column {col}: {ce.Message}";
+        _sink?.RowFailed();
     }
 
     /// <summary>#52: run a decoder over a server-supplied body. An offset,
