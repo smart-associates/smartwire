@@ -1,7 +1,8 @@
 #!/usr/bin/env perl
 # Live #951: the connection option char_varchar_encoding on real tables.
 # It creates I951_ENC and I951_UTF8 and drops them at the end.
-#   SMARTWIRE_TEST_HOSTS=.. SMARTWIRE_TEST_USER=.. SMARTWIRE_TEST_PASSWORD=.. perl char_encoding_951_e2e.pl
+#   SMARTWIRE_TEST_HOSTS=.. SMARTWIRE_TEST_DB=.. SMARTWIRE_TEST_USER=.. SMARTWIRE_TEST_PASSWORD=.. \
+#   perl char_encoding_951_e2e.pl
 # Small queries only: NPS 7.2 is fragile.
 use strict;
 use warnings;
@@ -14,9 +15,9 @@ use DBI;
 binmode STDOUT, ':encoding(UTF-8)';
 my @hosts = split /,/, ($ENV{SMARTWIRE_TEST_HOSTS} // '');
 my ($user, $pass) = @ENV{qw(SMARTWIRE_TEST_USER SMARTWIRE_TEST_PASSWORD)};
-my $db = $ENV{SMARTWIRE_TEST_DB} // 'SWTEST';
-die "set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD\n"
-    unless @hosts && defined $user && defined $pass;
+my $db = $ENV{SMARTWIRE_TEST_DB};
+die "set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_DB, SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD\n"
+    unless @hosts && defined $db && defined $user && defined $pass;
 
 my $TEXT  = '€uro Š ž œ Ÿ';
 my $AS_L1 = '¤uro ¦ ¸ ½ ¾';
