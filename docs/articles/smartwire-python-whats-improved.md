@@ -26,6 +26,8 @@ The batch is all or nothing. If set 5 is bad, the error names set 5 and nothing 
 
 Netezza stores CHAR and VARCHAR as LATIN9 (ISO 8859-15). `nzpy` decodes those bytes as LATIN1, so `€`, `Š` and `ž` come back wrong. We decode LATIN9, and we compared fourteen scripts byte for byte on both appliances. BC dates keep their era, `VARBINARY` returns `bytes`, and a negative `INTERVAL` keeps its sign.
 
+A value that cannot be decoded is an error that names the column (SQLSTATE 22021), never a silent wrong character. Inside a transaction the error leaves the transaction open: `rollback()`, `commit()` and the next statement all work.
+
 ## Safer by default
 
 A bound value with a quote, a `?` or a NUL byte cannot change the statement. Certificate checks can include the host name (`ssl_verify=full`), and a server cannot talk the driver out of verification by answering "no TLS". With `local_data_dir` set, an external-table load cannot read or write outside that folder. The log no longer carries password digests or bound values.
@@ -37,6 +39,26 @@ A bound value with a quote, a `?` or a NUL byte cannot change the statement. Cer
 ## Current Python
 
 The driver imports and runs on Python 3.14, and our CI checks the packaged wheels on it. Large results arrive in batches (`fetch_size`, 1000 rows by default) and not as one block in memory.
+
+## What we tested
+
+The tests are in [`smartwire-drivers/smartwire-python/test`](../../smartwire-drivers/smartwire-python/test), and you can read every one. CI runs 74 offline test files on each change. They drive the real driver code against a fake server or in-memory streams, so they need no appliance. A further 51 scripts run against live NPS 7.2 and NPS 11.2 appliances. The scripts that read a million rows run on NPS 11.2 only, and the reason is in the stability paragraph below.
+
+**Security.** Bound values: only numbers and booleans go into the SQL text bare, a text value such as `O'Brien` is quoted and escaped, and a negative number cannot form a `--` comment (`prepare_render_test.py`). The differential test described below also binds a text value with a quote and a semicolon on live appliances. TLS: the TLS 1.2 minimum, the cipher list that NPS 7.2 needs, the warning and the refusal for a session without forward secrecy, and the refusal of a "no TLS" answer when you asked for TLS (`tls_floor_179_test.py`, `tls_ciphers_202_test.py`, `forward_secrecy_134_test.py`, `handshake_security_test.py`). Kerberos: the same file checks that the driver insists on the server's proof of identity, and the live logins are recorded in [`python-kerberos.log`](../../packaging/proof/transcripts/python-kerberos.log) and [`kerberos-nps11.log`](../../packaging/proof/transcripts/kerberos-nps11.log). Credentials: no password digest and no bound value reaches the log, and the connection keeps no copy of the password (`auth_digest_log_test.py`, `param_log_343_test.py`, `password_attr_511_test.py`). A broken or hostile server: malformed frames, impossible lengths and an endless file name all end in an error, not in wrong rows or a hang (`hostile_frames_739_test.py`, `security_72_74_test.py`, `exttab_name_cap_123_test.py`).
+
+**Stability and the NPS 7.2 restart.** NPS 7.2 restarts the whole system when a client closes its socket during a query. So the rule we test hardest is that the driver never does that: on an interrupt, a timeout or an early close it sends the cancel request and reads the answer to its end (`cancel_188_test.py`, `cancel_timeout_448_test.py`, with live runs on both appliances). For the same reason our live tests on NPS 7.2 use small tables. Transactions are checked with a second connection that looks at what the server really committed (`transactions_146_live.py`), and a commit whose answer was lost reports "unknown", not "rolled back" (`commit_outcome_242_test.py`).
+
+**Memory and CPU.** Before streaming, a 5.1 million row result took 1.25 GB and 290 s before the first row arrived. After it, a live read of 1,000,000 rows on NPS 11.2 added 3 MB to the process where it had added 247 MB, and the first row came after 0.32 s where it had taken 14.9 s (`stream_408_live.py`, issue #408). The stock read loop also spun at 100% of one core when the server closed the connection during a statement. `closed_connection_test.py` runs the real loops on a closed socket and requires an error at once.
+
+**Data types.** Our differential test sends one set of edge values through the Python, JDBC and Go drivers and compares each value with the SQL literal that created it. It covers BYTEINT, SMALLINT, INTEGER, BIGINT, four NUMERIC shapes up to 38 digits, REAL, DOUBLE PRECISION, BOOLEAN, CHAR, VARCHAR, NCHAR, NVARCHAR, DATE, TIME, TIME WITH TIME ZONE, TIMESTAMP, INTERVAL and VARBINARY, with the integer limits, NULLs, BC dates and all 256 byte values. Driver tests add ST_GEOMETRY as bytes, NCHAR padding, numpy and pandas time values, and the typed result of a query with no `FROM` (`varbinary_bytes_341_test.py`, `nchar_pad_376_live.py`, `numpy_time_613_test.py`, `text_row_types_490_test.py`).
+
+**Encodings.** CHAR and VARCHAR decode as LATIN9 by default, and `char_varchar_encoding` accepts only a name that the driver knows, checked at connect (`option_checks_615_test.py`). A value that cannot be encoded or decoded fails cleanly (`surrogate_612_test.py`, `decode_tx_972_test.py`).
+
+**Load and unload.** External-table loads and unloads run on both appliances. The tests cover the `local_data_dir` limit, including symbolic links and a directory swapped during the check (`local_data_dir_test.py`, `exttab_parent_swap_98_test.py`), an unload that must not replace an existing file, the cleanup after a failed unload, and the error when a load file is bad (`unload_no_overwrite_656_test.py`, `unload_failed_cleanup_862_test.py`, `extab_error_292_test.py`). The bulk `executemany` path has its own offline and live tests (`executemany_bulk_842_test.py`).
+
+**Catalog.** The DB-API has no catalog calls, so there is nothing to test in this driver. Schema reflection belongs to the SQLAlchemy dialect, and its tests are described in [the Go, SQLAlchemy and pyida post](smartwire-go-sqlalchemy-pyida-whats-improved.md).
+
+The overview for all drivers, with the commands to run the tests yourself, is in [What we tested](../what-we-tested.md).
 
 If you run `nzpy` today, the calls stay the same DB-API calls. Test your rollback paths first, because those change most.
 
