@@ -46,7 +46,11 @@ The Kerberos live tests of #979 (`live_979_test.go`) also read
 `SMARTWIRE_TEST_KRB5CCNAME` (a FILE ticket cache; else `KRB5CCNAME`) and
 `SMARTWIRE_TEST_KRB_USER` (default `adam`). They skip when no ticket cache is
 set. The session settings live tests (`live_session_979_test.go`) use the
-password user and set every active row of the shipped catalog.
+password user and set every active row of the shipped catalog. Their long
+`query_timeout` query runs on NPS 11 and later only: it skips on NPS 7.x.
+The late-cancel tests (`live_late_cancel_1034_test.go`) create and drop
+`I1034_QT` and `I1034_CTX`, and run only small queries, so they also run on
+NPS 7.x.
 
 The JSON/JSONB/JSONPATH tests self-skip against servers older than the release
 that introduced each type, so a full pass on NPS 7.x legitimately shows skips.

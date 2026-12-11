@@ -178,6 +178,12 @@ func TestLive979QueryTimeout(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
+			// The slow query is a heavy load, and NPS 7.2 restarts when a
+			// query ends badly (#188). Run it on NPS 11 and later only.
+			// live_late_cancel_1034_test.go covers 7.2 with small queries.
+			if major := live1034Major(t, db); major < 11 {
+				t.Skipf("NPS %d: no long query on this release", major)
+			}
 			start := time.Now()
 			var n int64
 			err = db.QueryRowContext(context.Background(), slow).Scan(&n)
