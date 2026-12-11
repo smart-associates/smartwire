@@ -24,6 +24,18 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # docs/session-settings.md section 6 asks for. The default build has no
 # dependency and logs nothing at DEBUG.
 log = { version = "0.4", optional = true }
+# (#1014) Optional: the async client (feature "tokio") needs only the
+# channels of tokio (no runtime), so it works under any executor. The
+# Stream trait comes from futures-core. The pool adapters are optional too.
+tokio = { version = "1", optional = true, default-features = false, features = ["sync"] }
+futures-core = { version = "0.3", optional = true }
+r2d2 = { version = "0.8", optional = true }
+bb8 = { version = "0.9", optional = true }
+deadpool = { version = "0.13", optional = true, default-features = false, features = ["managed"] }
+
+[dev-dependencies]
+# (#1014) Only the tests of the async features use a runtime.
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
 
 [features]
 # TLS via the system OpenSSL (see src/tls.rs). Off by default so the
@@ -32,3 +44,10 @@ tls = []
 # (#1054) Log each applied session setting at DEBUG level through the `log`
 # crate facade (the application picks the logger).
 log = ["dep:log"]
+# (#1014) The async client: AsyncConnection and RowStream.
+tokio = ["dep:tokio", "dep:futures-core"]
+# (#1014) Pool adapters, each behind its own feature: r2d2 pools the sync
+# Connection; bb8 and deadpool pool the AsyncConnection.
+r2d2 = ["dep:r2d2"]
+bb8 = ["tokio", "dep:bb8"]
+deadpool = ["tokio", "dep:deadpool"]
