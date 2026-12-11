@@ -101,7 +101,7 @@ export const defaultLogger: Logger = {
 };
 
 /** Why the driver cancels the running statement. */
-type CancelReason = "timeout" | "abort" | "user" | "break" | "close";
+type CancelReason = "timeout" | "abort" | "user" | "close";
 
 /** The state of one statement on the wire (one simple query). */
 interface Run {
@@ -574,11 +574,11 @@ export class Connection {
    * Run ONE SELECT and give its rows as an async iterator, read from the
    * socket as the caller reads them. The driver holds at most two batches
    * of `fetchSize` rows; then it stops reading the socket, and TCP holds the
-   * server back. A `break` out of the loop ends the stream: outside a
-   * transaction the driver sends the cancel request and reads the answer to
-   * its end; inside a transaction it reads the rest with no cancel (a
-   * cancel would abort the transaction). The socket never closes in the
-   * middle of an answer.
+   * server back. A `break` out of the loop ends the stream: the driver
+   * reads the rest of the answer to its end and drops it. It sends no
+   * cancel request (a cancel of a streamed SELECT restarts NPS 7.2, and
+   * inside a transaction it would abort the transaction). The socket never
+   * closes in the middle of an answer while the server sends.
    */
   stream<R = Record<string, Value>>(sql: string, params?: readonly unknown[], options: StreamOptions = {}): RowStream<R> {
     const text = params === undefined ? sql : renderParams(sql, params);
@@ -786,7 +786,6 @@ export class Connection {
       return new SmartWireError(`query timeout: the statement did not end within ${t} ms; the driver cancelled it${closed}`,
         { sqlstate: "57014", results: e.results, cause: e });
     }
-    if (reason === "break") return e;
     return new SmartWireError(`the statement was cancelled (${reason})${closed}`,
       { sqlstate: "57014", results: e.results, cause: reason === "abort" ? run.abortReason ?? e : e });
   }

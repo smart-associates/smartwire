@@ -169,22 +169,40 @@ async function runHost(base: ConnectOptions, label: string, rootCert: string | u
   let seen = 0;
   for await (const _ of c.stream("SELECT A FROM I969_NUMS ORDER BY A", undefined, { fetchSize: 500 })) seen++;
   check(seen === 8192, "a streamed result gives every row", String(seen));
-  const big = major >= 11 ? "SELECT x.A AS A1, y.A AS A2 FROM I969_NUMS x CROSS JOIN I969_NUMS y" : "SELECT A FROM I969_NUMS";
+  // An early break sends NO cancel request on any host (#816, #969: a
+  // cancel that reaches a SELECT while NPS 7.2 sends its rows restarts
+  // 7.2). The driver reads the rest to the 'Z'. The same small table on
+  // both hosts; never a cross join on NPS 7.2.
   const cancelsBefore = c.cancelsSent;
-  t0 = Date.now();
+  const sock = (c as unknown as { sock: { bytesRead: number } }).sock;
   seen = 0;
-  for await (const _ of c.stream(big, undefined, { fetchSize: 1000 })) if (++seen === 2500) break;
-  // NPS 11: the 67M-row answer is still running, so the break needs a cancel.
-  // NPS 7.2: the 8192-row answer can be complete in the socket already; then
-  // the driver reads it to the 'Z' and sends no cancel (nothing runs).
+  let tBreak = 0;
+  let bytesAtBreak = 0;
+  for await (const _ of c.stream("SELECT A FROM I969_NUMS", undefined, { fetchSize: 1000 })) {
+    if (++seen === 2500) {
+      tBreak = Date.now();
+      bytesAtBreak = sock.bytesRead;
+      break;
+    }
+  }
   const cancels = c.cancelsSent - cancelsBefore;
-  check(seen === 2500 && !c.isClosed && (major >= 11 ? cancels === 1 : cancels <= 1), "an early break cancels (when needed) and drains",
-    `${major >= 11 ? "67M-row cross join" : "8192 rows"}, ${Date.now() - t0} ms, cancels ${c.cancelsSent - cancelsBefore}`);
+  check(seen === 2500 && !c.isClosed && cancels === 0, "an early break sends no cancel and drains to the end",
+    `8192 rows, drain ${Date.now() - tBreak} ms, ${sock.bytesRead - bytesAtBreak} bytes after the break, cancels ${cancels}`);
+  if (major >= 11) {
+    // NPS 11 only: a 1M-row answer (about 20 MB) is larger than every
+    // buffer, so the drain must read the socket with no pause to the end.
+    seen = 0;
+    const t1 = Date.now();
+    for await (const _ of c.stream("SELECT x.A AS A1, y.A AS A2 FROM I969_NUMS x CROSS JOIN I969_NUMS y WHERE y.A <= 128",
+      undefined, { fetchSize: 1000 })) if (++seen === 10) break;
+    check(!c.isClosed && c.cancelsSent === cancelsBefore, "an early break of a 1M-row answer drains it with no cancel",
+      `${Date.now() - t1} ms`);
+  }
   check((await c.query("SELECT 44 AS x")).rows[0]?.X === 44, "the connection is in step after the break");
   await c.begin();
   seen = 0;
   for await (const _ of c.stream("SELECT A FROM I969_NUMS", undefined, { fetchSize: 100 })) if (++seen === 10) break;
-  check(c.inTransaction && !c.transactionFailed && c.cancelsSent === cancelsBefore + cancels,
+  check(c.inTransaction && !c.transactionFailed && c.cancelsSent === cancelsBefore,
     "an early break inside a transaction sends no cancel and keeps the transaction");
   await c.rollback();
 

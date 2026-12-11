@@ -39,7 +39,7 @@ await conn.transaction(async (tx) => {
 
 // A large result as an async iterator, with backpressure.
 for await (const row of conn.stream("SELECT * FROM big_table", [], { fetchSize: 1000 })) {
-  if (done(row)) break;   // the driver cancels the query and reads the answer to its end
+  if (done(row)) break;   // the driver reads the rest of the answer and drops it (no cancel)
 }
 
 await conn.close();
@@ -165,10 +165,15 @@ driver never closes in the middle of an answer:
   request on a new socket, then read the answer to its end. If the answer has
   not ended after 5 s, the driver sends the cancel again. Only after 10 s does
   it close the connection.
-- A `break` out of a `stream()` loop outside a transaction does the same.
-  Inside a transaction it sends no cancel (a cancel would abort the
-  transaction): it reads the rest of the answer, and closes the connection
-  only when the server sends nothing for `drainTimeout` milliseconds.
+- A `break` out of a `stream()` loop sends no cancel, inside or outside a
+  transaction. The driver reads the rest of the answer to its end and drops
+  it. It closes the connection only when the server sends nothing for
+  `drainTimeout` milliseconds. The reason: on NPS 7.2 a cancel request that
+  reaches a SELECT while the server sends its rows can restart the system.
+  Inside a transaction, a cancel would also abort the transaction. So a
+  `break` out of a very large SELECT takes as long as the server needs to
+  send the rest: limit the SELECT (`LIMIT`, `WHERE`) when you need only the
+  first rows.
 - The cancel request goes in cleartext also for a TLS session (NPS has no TLS
   on the cancel socket). It carries the cancel key, no data.
 

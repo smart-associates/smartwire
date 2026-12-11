@@ -90,9 +90,9 @@ export interface ConnectOptions {
   /** Limit of the connect and login, in milliseconds. Default 30000. */
   connectTimeout?: number;
   /**
-   * After an early end of a stream in a transaction, the driver reads the
-   * rest of the answer with no cancel. When the server sends nothing for
-   * this many milliseconds, the driver closes the connection. Default 60000.
+   * After an early end of a stream, the driver reads the rest of the
+   * answer with no cancel. When the server sends nothing for this many
+   * milliseconds, the driver closes the connection. Default 60000.
    */
   drainTimeout?: number;
   /** TCP keepalive (default true, first probe after 60 s). */

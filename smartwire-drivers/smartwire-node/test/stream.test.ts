@@ -9,7 +9,10 @@ const quiet = { warn: (): void => undefined };
 const col = [{ name: "N", oid: 23 }];
 const rows = (from: number, n: number): Buffer => Buffer.concat(Array.from({ length: n }, (_, i) => D([String(from + i)])));
 
-interface Ctx { f: FakeNps; c: Connection; waiting: FakeSession[]; closedAtZ: boolean[] }
+interface Ctx {
+  f: FakeNps; c: Connection; waiting: FakeSession[]; closedAtZ: boolean[];
+  flood?: { sent: number; done: boolean; cancelled: boolean };
+}
 
 /** "BIG n": n rows at once. "OPEN n": n rows, then wait for a cancel (or "finish()"). */
 async function server(connOpts: Record<string, unknown> = {}): Promise<Ctx & { finish: () => void }> {
@@ -23,12 +26,41 @@ async function server(connOpts: Record<string, unknown> = {}): Promise<Ctx & { f
         ctx.waiting.push(s);
         return;
       }
+      if (kw === "FLOOD") {
+        // Like the NPS backend: rows go out only as fast as the client
+        // reads (the server waits for 'drain'), the end comes only after
+        // every row left, and a cancel is honoured only once the send
+        // buffer has drained.
+        const total = Number(n);
+        const chunk = rows(0, 1000);
+        const fl = { sent: 0, done: false, cancelled: false };
+        ctx.flood = fl;
+        s.write(T(col));
+        const pump = (): void => {
+          while (fl.sent < total && !fl.cancelled) {
+            const ok = s.sock.write(chunk);
+            fl.sent += 1000;
+            if (!ok) {
+              s.sock.once("drain", pump);
+              return;
+            }
+          }
+          fl.done = true;
+          s.sock.write(fl.cancelled ? Buffer.concat([E("ERROR:  Query was cancelled."), Z()]) : Buffer.concat([C(`SELECT ${total}`), Z()]));
+        };
+        pump();
+        return;
+      }
       if (kw === "TWO") return s.write(Buffer.concat([T(col), rows(0, 2), C("SELECT 2"), T(col), rows(5, 1), C("SELECT 1"), Z()]));
       if (kw === "FAILS") return s.write(Buffer.concat([T(col), rows(0, 3), E("ERROR:  division by zero"), Z()]));
       s.write(Buffer.concat([C(kw === "BEGIN" ? "BEGIN" : kw === "ROLLBACK" ? "ROLLBACK" : "SELECT 0"), Z()]));
     },
   });
   f.onCancel = () => {
+    if (ctx.flood !== undefined && !ctx.flood.done) {
+      ctx.flood.cancelled = true;
+      return;
+    }
     const s = ctx.waiting.shift();
     if (s === undefined) return;
     setTimeout(() => {
@@ -87,17 +119,53 @@ describe("stream()", () => {
     }
   });
 
-  it("a break outside a transaction sends the cancel request and drains; the connection stays usable", async () => {
+  // Issue #969 incident: on NPS 7.2 a cancel request that reaches a backend
+  // while it sends the rows of a SELECT trips an internal assertion of the
+  // server (memRegion.cpp line 800), and the whole system restarts. Owner
+  // rule (#816): an early end of a stream reads the rest and drops it; it
+  // never sends a cancel request, also outside a transaction.
+  it("a break outside a transaction sends no cancel request, drains to the 'Z', and the connection stays usable", async () => {
     const ctx = await server();
     try {
       let n = 0;
-      for await (const _ of ctx.c.stream("OPEN 5")) {
-        if (++n === 2) break;
-      }
-      assert.equal(ctx.f.cancels.length, 1);
+      const loop = (async () => {
+        for await (const _ of ctx.c.stream("OPEN 5")) {
+          if (++n === 2) break;
+        }
+      })();
+      await until(() => ctx.waiting.length === 1);
+      setTimeout(() => ctx.finish(), 100);
+      await loop;
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(ctx.f.cancels.length, 0, "a cancel of a streamed SELECT restarts NPS 7.2");
       assert.deepEqual(ctx.closedAtZ, [false], "the socket must stay open until the 'Z'");
       assert.equal(ctx.c.isClosed, false);
-      await ctx.c.query("SELECT 1");
+      assert.equal(ctx.c.cancelsSent, 0);
+      assert.equal((await ctx.c.query("SELECT 1")).command, "SELECT 0");
+    } finally {
+      await done(ctx);
+    }
+  });
+
+  // The drain must read the socket from the break to the 'Z' with no pause.
+  // This server sends only as fast as the client reads: a drain that stops
+  // reading stalls it, and then drainTimeout closes the socket mid-query.
+  it("the drain after a break reads to the 'Z' with no pause, also for an answer larger than every buffer", async () => {
+    const ctx = await server({ drainTimeout: 2000 });
+    try {
+      let n = 0;
+      for await (const _ of ctx.c.stream("FLOOD 1000000", undefined, { fetchSize: 1000 })) {
+        if (++n === 10) {
+          // Let the server fill the client buffer, both kernel buffers and its own.
+          await new Promise((r) => setTimeout(r, 300));
+          break;
+        }
+      }
+      const fl = ctx.flood as { sent: number; done: boolean; cancelled: boolean };
+      assert.equal(fl.done, true, `the server could not send its answer (${fl.sent} rows sent)`);
+      assert.equal(ctx.c.isClosed, false, "the drain must never close the socket while the server sends");
+      assert.equal(ctx.f.sessions[0].closed, false);
+      assert.equal((await ctx.c.query("SELECT 1")).command, "SELECT 0");
     } finally {
       await done(ctx);
     }
@@ -222,7 +290,10 @@ describe("stream()", () => {
       const s = ctx.c.stream("OPEN 2");
       await s.next();
       await assert.rejects(ctx.c.query("SELECT 1"), /a stream is open/);
+      // return() drains with no cancel: the server ends the answer itself.
+      setTimeout(() => ctx.finish(), 50);
       await s.return();
+      assert.equal(ctx.f.cancels.length, 0);
       await ctx.c.query("SELECT 1");
     } finally {
       await done(ctx);

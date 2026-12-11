@@ -8,7 +8,7 @@ import type { Column, Result, Row, RowMode, StreamOptions, Value } from "./types
 
 /** @internal What the reader of the connection calls. */
 export interface RowSink {
-  attach(run: object, cancel: (reason: "break" | "timeout") => void, timeoutMs: number): void;
+  attach(run: object, cancel: (reason: "timeout") => void, timeoutMs: number): void;
   setColumns(cols: Column[]): void;
   /** undefined, or a promise that resolves when the caller has taken rows. */
   push(row: Value[]): Promise<void> | undefined;
@@ -33,7 +33,7 @@ class StreamCore implements RowSink {
   private ownError: SmartWireError | undefined;
   private wakeConsumer: (() => void) | undefined;
   private wakeProducer: (() => void) | undefined;
-  private cancel: ((reason: "break" | "timeout") => void) | undefined;
+  private cancel: ((reason: "timeout") => void) | undefined;
   private timeoutMs = 0;
   private waitedMs = 0;
   private keys: string[] | undefined;
@@ -44,7 +44,7 @@ class StreamCore implements RowSink {
     private readonly mode: RowMode, private readonly fetchSize: number) {}
 
   // -- the reader side --
-  attach(_run: object, cancel: (reason: "break" | "timeout") => void, timeoutMs: number): void {
+  attach(_run: object, cancel: (reason: "timeout") => void, timeoutMs: number): void {
     this.cancel = cancel;
     this.timeoutMs = timeoutMs;
   }
@@ -55,11 +55,11 @@ class StreamCore implements RowSink {
     try {
       this.keys = objectKeys(cols);
     } catch (e) {
-      // Two columns with one name: no row can be given. End the statement
-      // as an early break does, and raise this error at the end.
+      // Two columns with one name: no row can be given. Read the rest of
+      // the answer and drop it, as an early break does (no cancel request,
+      // see stop()), and raise this error at the end.
       this.ownError = e as SmartWireError;
       this.release();
-      if (!this.conn.inTransaction) this.cancel?.("break");
     }
   }
 
@@ -176,12 +176,15 @@ class StreamCore implements RowSink {
   }
 
   /**
-   * An early end (a break out of the loop, or return()). Outside a
-   * transaction: send the cancel request, then read the answer to its end.
-   * Inside a transaction: read the rest with no cancel (a cancel would
-   * abort the transaction), but close the connection when the server sends
-   * nothing for drainTimeout ms. The socket never closes while the server
-   * still answers within the deadlines.
+   * An early end (a break out of the loop, or return()). Read the rest of
+   * the answer to its 'Z' and drop it. Send NO cancel request, inside or
+   * outside a transaction (owner rule, #816): on NPS 7.2 a cancel request
+   * that reaches a backend while it sends the rows of a SELECT trips an
+   * internal assertion of the server, and the whole system restarts (the
+   * #969 incident). A cancel inside a transaction would also abort it.
+   * The reader reads the socket with no pause from the break to the 'Z'.
+   * Close the connection only when the server sends no message for
+   * drainTimeout ms. The socket never closes while the server answers.
    */
   async stop(): Promise<void> {
     if (!this.started || this.finished) {
@@ -201,22 +204,18 @@ class StreamCore implements RowSink {
     const wasClosed = this.conn.isClosed;
     const inTx = this.conn.inTransaction;
     this.release();
-    let watchdog: NodeJS.Timeout | undefined;
     let drainError: SmartWireError | undefined;
-    if (!inTx && this.ownError === undefined) {
-      this.cancel?.("break");
-    } else {
-      const limit = this.conn.drainTimeout;
-      let seen = this.conn.progress;
-      watchdog = setInterval(() => {
-        if (this.conn.progress === seen) {
-          drainError = new SmartWireError(`the server sent no message for ${limit} ms (drainTimeout) while the ended ` +
-            "stream drained: the connection is closed. The server rolls back the open transaction", { sqlstate: "08006" });
-          this.conn.abandonNow();
-        }
-        seen = this.conn.progress;
-      }, limit);
-    }
+    const limit = this.conn.drainTimeout;
+    let seen = this.conn.progress;
+    const watchdog = setInterval(() => {
+      if (this.conn.progress === seen) {
+        drainError = new SmartWireError(`the server sent no message for ${limit} ms (drainTimeout) while the ended ` +
+          "stream drained: the connection is closed. The server may still run the statement" +
+          (inTx ? ", and it rolls back the open transaction" : ""), { sqlstate: "08006" });
+        this.conn.abandonNow();
+      }
+      seen = this.conn.progress;
+    }, limit);
     try {
       await (this.work as Promise<RawResult[]>).catch(() => undefined);
       while (!this.workDone) await new Promise<void>((r) => setImmediate(r));
