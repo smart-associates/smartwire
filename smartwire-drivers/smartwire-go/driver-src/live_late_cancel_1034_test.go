@@ -6,7 +6,10 @@ package smartwire
 // (query_timeout, or a caller context). The driver must not send a late
 // cancel: on NPS it aborts the idle transaction, and the next statement or
 // COMMIT fails. The test creates I1034_QT and I1034_CTX in the test
-// database and drops them. It runs no long query, so it is safe on NPS 7.2.
+// database and drops them, on a connection with no timeout. It runs no
+// long query, and the deadline (8 s) is far above the time of its small
+// statements also on a loaded host, so no cancel goes out: it is safe on
+// NPS 7.2.
 // TestLive1034CommentEndsAtCR checks the lexer rule of review N1.
 
 import (
@@ -27,7 +30,7 @@ func TestLive1034NoLateCancelInTransaction(t *testing.T) {
 				name, table, dsnExtra string
 				callerDeadline        bool
 			}{
-				{"query_timeout", "I1034_QT", " session.query_timeout=1", false},
+				{"query_timeout", "I1034_QT", fmt.Sprintf(" session.query_timeout=%d", int(live1034Deadline/time.Second)), false},
 				{"caller deadline", "I1034_CTX", "", true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -36,20 +39,26 @@ func TestLive1034NoLateCancelInTransaction(t *testing.T) {
 						t.Fatal(err)
 					}
 					defer db.Close()
-					live1034LateCancel(t, db, host, tc.table, tc.callerDeadline)
+					plain := live152Open(t, host)
+					defer plain.Close()
+					live1034LateCancel(t, db, plain, host, tc.table, tc.callerDeadline)
 				})
 			}
 		})
 	}
 }
 
-func live1034LateCancel(t *testing.T, db *sql.DB, host, table string, callerDeadline bool) {
+// live1034Deadline is the query_timeout and the caller deadline of the
+// late-cancel test. The caller holds the rows 2.5 s longer.
+const live1034Deadline = 8 * time.Second
+
+func live1034LateCancel(t *testing.T, db, plain *sql.DB, host, table string, callerDeadline bool) {
 	ctx := context.Background()
-	if _, err := db.ExecContext(ctx, "CREATE TABLE "+table+" (A INTEGER) DISTRIBUTE ON RANDOM"); err != nil {
+	if _, err := plain.ExecContext(ctx, "CREATE TABLE "+table+" (A INTEGER) DISTRIBUTE ON RANDOM"); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	defer func() {
-		if _, err := db.ExecContext(ctx, "DROP TABLE "+table); err != nil {
+		if _, err := plain.ExecContext(ctx, "DROP TABLE "+table); err != nil {
 			t.Errorf("drop: %v", err)
 		}
 	}()
@@ -70,7 +79,7 @@ func live1034LateCancel(t *testing.T, db *sql.DB, host, table string, callerDead
 	}
 	qctx, stop := ctx, context.CancelFunc(func() {})
 	if callerDeadline {
-		qctx, stop = context.WithTimeout(ctx, time.Second)
+		qctx, stop = context.WithTimeout(ctx, live1034Deadline)
 	}
 	defer stop()
 	rows, err := tx.QueryContext(qctx, "SELECT A FROM "+table+" ORDER BY A")
@@ -87,8 +96,8 @@ func live1034LateCancel(t *testing.T, db *sql.DB, host, table string, callerDead
 	}
 	got = append(got, a)
 	// The whole answer is on the client. The caller works on row 1 past
-	// the deadline of 1 s.
-	time.Sleep(2500 * time.Millisecond)
+	// the deadline.
+	time.Sleep(live1034Deadline + 2500*time.Millisecond)
 	for rows.Next() {
 		if err := rows.Scan(&a); err != nil {
 			t.Fatal(err)
@@ -149,6 +158,70 @@ func TestLive1034CommentEndsAtCR(t *testing.T) {
 			rows.Close()
 			if err != nil || len(cols) != 2 {
 				t.Fatalf("columns %v, err %v: the server did not end the comment at CR", cols, err)
+			}
+		})
+	}
+}
+
+// Review 2 M1: a server that keeps sending rows does not extend
+// query_timeout. The caller reads a long stream (a cross join) without a
+// pause; the cancel must still go out, the error must name the timeout,
+// and the connection must answer the next query. A long query: NPS 11 and
+// later only. It creates I1034_S and drops it.
+func TestLive1034StreamTimeout(t *testing.T) {
+	sessionTestEnv(t, noSessionFiles(t)...)
+	for _, host := range live152Hosts(t) {
+		t.Run(host, func(t *testing.T) {
+			db, err := live979SessionDB(t, live152DSN(host)+" session.query_timeout=1", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if major := live1034Major(t, db); major < 11 {
+				t.Skipf("NPS %d: no long query on this release", major)
+			}
+			ctx := context.Background()
+			if _, err := db.ExecContext(ctx, "CREATE TABLE I1034_S (A INTEGER) DISTRIBUTE ON RANDOM"); err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			defer func() {
+				if _, err := db.ExecContext(ctx, "DROP TABLE I1034_S"); err != nil {
+					t.Errorf("drop: %v", err)
+				}
+			}()
+			if _, err := db.ExecContext(ctx, "INSERT INTO I1034_S VALUES (1)"); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 10; i++ { // 1024 rows
+				if _, err := db.ExecContext(ctx, "INSERT INTO I1034_S SELECT A + 1 FROM I1034_S"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			start := time.Now()
+			rows, err := db.QueryContext(ctx, "SELECT a.A, b.A, c.A FROM I1034_S a, I1034_S b, I1034_S c")
+			if err != nil {
+				t.Fatalf("query: %v", err)
+			}
+			n := 0
+			for rows.Next() {
+				n++
+				if time.Since(start) > 20*time.Second {
+					break // the timeout did not fire; the check below fails
+				}
+			}
+			rerr := rows.Err()
+			rows.Close()
+			took := time.Since(start)
+			t.Logf("read %d rows in %.1f s; error: %v", n, took.Seconds(), rerr)
+			if rerr == nil || !strings.Contains(rerr.Error(), "session setting query_timeout") || !errors.Is(rerr, context.DeadlineExceeded) {
+				t.Fatalf("the stream ended with %v after %d rows: query_timeout did not stop it", rerr, n)
+			}
+			if took > 15*time.Second {
+				t.Fatalf("the timeout took %v", took)
+			}
+			var one int
+			if err := db.QueryRow("SELECT 1").Scan(&one); err != nil || one != 1 {
+				t.Fatalf("SELECT 1 after the timeout: %d, %v", one, err)
 			}
 		})
 	}

@@ -49,8 +49,10 @@ set. The session settings live tests (`live_session_979_test.go`) use the
 password user and set every active row of the shipped catalog. Their long
 `query_timeout` query runs on NPS 11 and later only: it skips on NPS 7.x.
 The late-cancel tests (`live_late_cancel_1034_test.go`) create and drop
-`I1034_QT` and `I1034_CTX`, and run only small queries, so they also run on
-NPS 7.x.
+`I1034_QT` and `I1034_CTX`, and run only small queries with a deadline of
+8 s, so they send no cancel and also run on NPS 7.x. The stream test of the
+same file creates and drops `I1034_S` and runs a long cross join with
+`query_timeout=1`: it runs on NPS 11 and later only.
 
 The JSON/JSONB/JSONPATH tests self-skip against servers older than the release
 that introduced each type, so a full pass on NPS 7.x legitimately shows skips.
