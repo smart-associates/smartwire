@@ -30,3 +30,16 @@ def test_no_old_contact_address_in_shared_files():
 def test_deb_and_rpm_templates_use_support_address():
     assert "Maintainer: Smart Associates Limited <%s>" % NEW in _read(FILES[0])
     assert "<%s>" % NEW in _read(FILES[1])
+
+
+def test_no_old_contact_address_in_four_driver_directories():
+    """Part 2: arrow, singer, airbyte and python-async (blog, mailto, pyproject)."""
+    for name in ("arrow", "singer", "airbyte", "python-async"):
+        top = os.path.join(ROOT, "smartwire-drivers", "smartwire-" + name)
+        for dirpath, dirs, files in os.walk(top):
+            dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "__pycache__")]
+            for f in files:
+                if f.endswith((".md", ".html", ".toml", ".py", ".json", ".txt")):
+                    path = os.path.join(dirpath, f)
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        assert OLD not in fh.read(), path
