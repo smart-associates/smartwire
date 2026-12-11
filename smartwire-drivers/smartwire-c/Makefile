@@ -147,6 +147,11 @@ build/utf8_strict_1005_test: test/utf8_strict_1005_test.c src/smartwire.c includ
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/utf8_strict_1005_test.c -ldl -lpthread
 
+# (#1063) JSON, JSONB and JSONPATH: UTF-8, else LATIN9 (session-settings 9.11).
+build/json_1063_test: test/json_1063_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/json_1063_test.c -ldl -lpthread
+
 # (#981) transaction helpers, typed accessors, prepared statements and batches
 build/tx_981_test: test/tx_981_test.c test/fake_wire_981.h src/smartwire.c include/smartwire.h
 	@mkdir -p build
@@ -343,6 +348,10 @@ build/live_1005_e2e: test/live_1005_e2e.c build/libsmartwire.a
 build/live_1024_json_e2e: test/live_1024_json_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/live_1024_json_e2e.c build/libsmartwire.a $(LDLIBS)
 
+# (#1063) Live: JSON, JSONB and JSONPATH decode (UTF-8, else LATIN9). Opt-in.
+build/live_1063_json_e2e: test/live_1063_json_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/live_1063_json_e2e.c build/libsmartwire.a $(LDLIBS)
+
 # (#1065) Live proof of the late cancel rule on NPS 11.2 (unity build: it
 # shortens the hold bounds). Opt-in: SMARTWIRE_TEST_ALLOW_CANCEL=1.
 build/live_1065_e2e: test/live_1065_e2e.c src/smartwire.c include/smartwire.h
@@ -393,7 +402,7 @@ check: sw-env-check build/error_frame_test build/decoder_bounds_test build/ssl_n
        build/load_log_516_test build/value_len_532_test build/text_row_types_663_test build/sigpipe_746_test build/stream_816_test \
        build/sqlstate_817_test \
        build/unload_overwrite_656_test build/unload_cleanup_862_test build/auth_code2_786_test \
-       build/char_encoding_948_test build/utf8_strict_1005_test \
+       build/char_encoding_948_test build/utf8_strict_1005_test build/json_1063_test \
        build/tx_981_test build/typed_981_test build/stmt_981_test \
        build/session_981_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
@@ -412,7 +421,7 @@ check: sw-env-check build/error_frame_test build/decoder_bounds_test build/ssl_n
 	./build/load_log_516_test && ./build/value_len_532_test && \
 	./build/text_row_types_663_test && ./build/sigpipe_746_test && \
 	./build/stream_816_test && ./build/sqlstate_817_test && ./build/unload_overwrite_656_test && ./build/unload_cleanup_862_test && ./build/auth_code2_786_test && \
-	./build/char_encoding_948_test && ./build/utf8_strict_1005_test && \
+	./build/char_encoding_948_test && ./build/utf8_strict_1005_test && ./build/json_1063_test && \
 	./build/tx_981_test && ./build/typed_981_test && ./build/stmt_981_test && \
 	./build/session_981_test && $(MAKE) --no-print-directory session-ubsan && \
 	python3 tools/gen_session_catalog.py --check && \

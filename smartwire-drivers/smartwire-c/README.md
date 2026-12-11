@@ -100,6 +100,7 @@ Zero the struct with `memset(&o, 0, sizeof o)` and set only what you need. Every
 | `tcp_keepalive_count` | `int` | `0` (4) | Unanswered probes before the OS drops the link. Allowed 1 to 127. |
 | `char_varchar_encoding` | `const char *` | `NULL` (LATIN9) | The decode of CHAR and VARCHAR table columns: `"latin9"`, `"latin1"` or `"utf8"`. Read only by `smartwire_connect_opts2()`. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-948). |
 | `session` | `const char *const *` | `NULL` (none) | Session settings of this connection: name, value pairs that end with a `NULL` name. Read only by `smartwire_connect_opts2()`. See [Session settings](#session-settings-981). |
+| `json_encoding` | `const char *` | `NULL` (auto) | The decode of JSON, JSONB and JSONPATH values: `"auto"`, `"utf8"` or `"latin9"`. Read only by `smartwire_connect_opts2()`. See [JSON, JSONB and JSONPATH encoding](#json-jsonb-and-jsonpath-encoding-1063). |
 
 A value out of range fails the connect. See [TCP keepalive](#tcp-keepalive-257), [TLS floor](#tls-floor-179) and [TLS forward secrecy](#tls-forward-secrecy-134).
 
@@ -340,6 +341,31 @@ o.char_varchar_encoding = "utf8";
 char err[512];
 smartwire_conn *c = smartwire_connect_opts2(&o, sizeof o, 0, err, sizeof err);
 ```
+
+## JSON, JSONB and JSONPATH encoding (#1063)
+
+NPS 11.2 has no fixed wire encoding for JSON, JSONB and JSONPATH values
+(measured). When every character of a value exists in LATIN9, the server
+sends the value in LATIN9. When one character does not, the server sends the
+UTF-8 bytes of the whole value. The wire has no marker. NPS 7.2 has no JSON
+types.
+
+`smartwire_opts.json_encoding` selects the decode:
+
+| Value (case is ignored) | Decode |
+|---|---|
+| `NULL`, `"auto"` | UTF-8 when the bytes are valid UTF-8, else LATIN9. Never an error. The default. |
+| `"utf8"`, `"utf-8"` | UTF-8 only. Other bytes fail the statement with `(SQLSTATE 22021)` and the column. The connection stays open, and the error alone does not fail an open transaction. |
+| `"latin9"`, `"latin-9"`, `"iso-8859-15"` | LATIN9 only. Never an error. |
+
+- Any other value, also `""`, fails the connect before any network I/O.
+- The rule is the same for table rows and for text rows (a cast with no
+  FROM).
+- Limit of the server under `auto`: a LATIN9 value whose bytes are also
+  valid UTF-8 (for example the two characters of the bytes `c3 a9`) reads as
+  the UTF-8 character. The bytes cannot show this case.
+- Only `smartwire_connect_opts2()` reads the field, and only when the stated
+  size covers it. The other entry points use `auto`.
 
 ## Cancel and the complete answer (#1065)
 

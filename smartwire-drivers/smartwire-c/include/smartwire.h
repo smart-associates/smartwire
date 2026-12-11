@@ -211,9 +211,10 @@ typedef struct {
      * 0.2.12 the field type UNKNOWN). An NPS database keeps these types in one byte per character,
      * normally LATIN9. Some sites store LATIN1 text, or the raw UTF-8 bytes
      * of an application, in them; the LATIN9 decode then gives wrong
-     * characters with no error. NCHAR, NVARCHAR and JSON are always UTF-8.
-     * (#1005) The library checks them under every setting: an NCHAR,
-     * NVARCHAR, JSON, JSONB or JSONPATH value, or a value of a
+     * characters with no error. NCHAR and NVARCHAR are always UTF-8.
+     * (#1063) JSON, JSONB and JSONPATH follow json_encoding (below).
+     * (#1005) The library checks them under every setting: an NCHAR or
+     * NVARCHAR value, or a value of a
      * text-format row (a query with no FROM), whose bytes are not valid
      * UTF-8 fails the statement in the same way as below, with
      * "(SQLSTATE 22021)" and the column. The error alone does not fail an
@@ -277,6 +278,35 @@ typedef struct {
      * library that is loaded, not this header) is 0.2.12 or later.
      */
     const char *const *session;
+
+    /*
+     * (#1063, after 0.2.11) The decode of JSON, JSONB and JSONPATH values.
+     * NPS 11.2 has no fixed wire encoding for these types (measured): when
+     * every character of a value exists in LATIN9, the server sends the
+     * value in LATIN9; when one character does not, it sends the UTF-8
+     * bytes of the whole value. The wire has no marker.
+     *
+     *   NULL, "auto"                          UTF-8 when the bytes are valid
+     *                                         UTF-8, else LATIN9. Never an
+     *                                         error. The default.
+     *   "utf8", "utf-8"                       UTF-8 only: other bytes fail the
+     *                                         statement with "(SQLSTATE
+     *                                         22021)" and the column, as for
+     *                                         NVARCHAR
+     *   "latin9", "latin-9", "iso-8859-15"    LATIN9 only (never an error)
+     *
+     * The match ignores case. Any other value (also "") fails the connect
+     * before any network I/O. Limit of the server under auto: a LATIN9
+     * value whose bytes are also valid UTF-8 (for example the two
+     * characters of the bytes c3 a9) reads as the UTF-8 character. The
+     * bytes cannot show this case. NCHAR and NVARCHAR stay strict UTF-8;
+     * CHAR and VARCHAR follow char_varchar_encoding. NPS 7.2 has no JSON
+     * types.
+     *
+     * Only smartwire_connect_opts2() reads this field, and only when
+     * opts_size covers it. The older entry points use auto.
+     */
+    const char *json_encoding;
 } smartwire_opts;
 
 /*
@@ -352,7 +382,8 @@ smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *opts,
  * 0.2.8 fields and always use the keepalive defaults. Pass sizeof(smartwire_opts)
  * here to set keepalive. (#948) The library reads char_varchar_encoding only
  * when opts_size covers it; a smaller struct gets LATIN9. (#981) The same
- * holds for session: a smaller struct gives no connection settings.
+ * holds for session: a smaller struct gives no connection settings. (#1063)
+ * And for json_encoding: a smaller struct gets auto.
  */
 smartwire_conn *smartwire_connect_opts2(const smartwire_opts *opts, size_t opts_size,
                     unsigned int flags, char *errbuf, size_t errlen);

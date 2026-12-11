@@ -137,6 +137,9 @@ typedef struct {
 /* (#948) The decode of CHAR, VARCHAR and VARFIXEDCHAR bytes. 0 is LATIN9,
  * so a zeroed struct keeps the behaviour from before the option. */
 enum { SW_ENC_LATIN9 = 0, SW_ENC_LATIN1 = 1, SW_ENC_UTF8 = 2 };
+/* (#1063, session-settings 9.11) The decode of JSON, JSONB and JSONPATH
+ * values. 0 is auto, so a zeroed struct gets the rule of the contract. */
+enum { SW_JSON_AUTO = 0, SW_JSON_UTF8 = 1, SW_JSON_LATIN9 = 2 };
 
 typedef struct { /* per-statement dbos descriptor from the 'X' message */
     int nulls_allowed, fixed_fields_size, num_fields;
@@ -145,6 +148,7 @@ typedef struct { /* per-statement dbos descriptor from the 'X' message */
      * After a DBOS_ENC result, bad_off and bad_byte name the first byte
      * that is not valid UTF-8, for the error text. */
     int cv_enc;
+    int json_enc;  /* (#1063) SW_JSON_*, copied in at each 'X' */
     size_t bad_off;
     int bad_byte;
 } nz_dbos;
@@ -165,6 +169,7 @@ struct smartwire_conn {
     char state_out[6];
     nz_dbos dbos;  /* valid while dbos.ftype != NULL */
     int cv_enc;    /* (#948) SW_ENC_*: decode of CHAR and VARCHAR columns */
+    int json_enc;  /* (#1063) SW_JSON_*: decode of JSON, JSONB and JSONPATH */
     /* GH #5: owned copy — the caller's opts struct may be stack memory that is
      * gone by the time an external-table statement runs. NULL = unrestricted. */
     char *local_data_dir;
@@ -1500,6 +1505,29 @@ static int sw_utf8_strict(nz_dbos *d, const unsigned char *p, size_t n)
     return DBOS_NUTF8;
 }
 
+/* (#1063, session-settings 9.11) The decode of one JSON, JSONB or JSONPATH
+ * value. NPS 11.2 has no fixed wire encoding for these types: it sends the
+ * value in LATIN9 when every character exists in LATIN9, and else the UTF-8
+ * bytes of the whole value. The wire has no marker. So under auto: valid
+ * UTF-8 is taken as UTF-8, and every other value is LATIN9 (that decode
+ * cannot fail). Auto never gives 22021. utf8 and latin9 force one decode;
+ * under utf8 a bad byte is DBOS_NUTF8. Returns 0, -1 on no memory, or
+ * DBOS_NUTF8 with bad_off and bad_byte set. */
+static int sw_json_decode(int json_enc, nz_buf *b, const unsigned char *p, size_t n,
+                          size_t *bad_off, int *bad_byte)
+{
+    if (json_enc != SW_JSON_LATIN9) {
+        size_t at = sw_utf8_bad_at(p, n);
+        if (at == n) return n ? buf_put(b, p, n) : 0;
+        if (json_enc == SW_JSON_UTF8) {
+            *bad_off = at;
+            *bad_byte = p[at];
+            return DBOS_NUTF8;
+        }
+    }
+    return latin9_utf8(b, p, n);
+}
+
 /* (#1005) The type phrase for the error text of a DBOS_NUTF8 result. */
 static const char *sw_ntype_phrase(int ftype)
 {
@@ -1732,8 +1760,13 @@ static int dbos_decode_field(nz_dbos *d, const unsigned char *rec,
             for (size_t k = n; k < (size_t)flen; k++) buf_putc(b, ' ');
         return 0;
     }
+    case T_JSON: case T_JSONB: case T_JSONPATH: {    /* (#1063) */
+        uint16_t rawn = le16(rec + pos);
+        size_t n = rawn >= 2 ? (size_t)rawn - 2 : 0;
+        return sw_json_decode(d->json_enc, b, rec + pos + 2, n, &d->bad_off, &d->bad_byte);
+    }
     case T_NCHAR:
-    case T_NVARCHAR: case T_JSON: case T_JSONB: case T_JSONPATH: {
+    case T_NVARCHAR: {
         uint16_t rawn = le16(rec + pos);         /* UTF-8 on the wire */
         size_t n = rawn >= 2 ? (size_t)rawn - 2 : 0;
         /* (#1005) The server sends these types as UTF-8 under every
@@ -3890,6 +3923,8 @@ static void sw_rd_free_res(sw_rd *rd)
  * the 'E' branch). */
 #define SW_NUTF8_HINT "the server sends this type as UTF-8, so the stored data " \
                       "is not valid UTF-8"
+#define SW_JSON_HINT "json_encoding is utf8; set it to auto (the default) or latin9 " \
+                     "to read a value that the server keeps in LATIN9"
 static void sw_rd_decode_error(smartwire_conn *c, sw_rd *rd, int col, const char *cname,
                                const char *what, int bad_byte, size_t bad_off,
                                const char *hint)
@@ -4121,6 +4156,36 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
                  * read on to ReadyForQuery, as for a dbos tuple. VARBINARY
                  * text is X'<hex>', so it is ASCII, and its own check below
                  * gives the better error. */
+                /* (#1063, session-settings 9.11) JSON (2652), JSONB (2653)
+                 * and JSONPATH (2654) have no fixed encoding, also in a
+                 * text row (measured on NPS 11.2): decode them by the JSON
+                 * rule, which gives 22021 only when json_encoding is utf8. */
+                int is_json = rd->res->oids[i] >= 2652 && rd->res->oids[i] <= 2654;
+                if (is_json) {
+                    nz_buf jb = {0};
+                    size_t jat = 0; int jbyte = 0;
+                    int jerr = sw_json_decode(c->json_enc, &jb, body + off, (size_t)incl - 4,
+                                              &jat, &jbyte);
+                    if (jerr == DBOS_NUTF8) {
+                        char cn[132];
+                        sw_utf8_cut(cn, sizeof cn, rd->res->names && rd->res->names[i]
+                                                   ? rd->res->names[i] : "?");
+                        free(jb.p);
+                        for (int k = 0; k < i; k++) free(row[k]);
+                        free(row); free(tlens); free(body);
+                        sw_rd_decode_error(c, rd, i + 1, cn, "a JSON, JSONB or JSONPATH value",
+                                           jbyte, jat, SW_JSON_HINT);
+                        goto next_msg;
+                    }
+                    if (jerr || !(row[i] = jb.p ? jb.p : strdup(""))) {
+                        free(jb.p);
+                        for (int k = 0; k < i; k++) free(row[k]);
+                        free(row); free(tlens); free(body); nz_set_err(c, "out of memory"); goto fail;
+                    }
+                    if (tlens) tlens[i] = jb.len;
+                    off += (size_t)incl - 4;
+                    continue;
+                }
                 if (rd->res->oids[i] != 2568 && rd->res->oids[i] != 2569) {
                     size_t at = sw_utf8_bad_at(body + off, (size_t)incl - 4);
                     if (at < (size_t)incl - 4) {
@@ -4202,6 +4267,7 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
             free(body);
             if (perr) { nz_set_err(c, "malformed dbos descriptor 'X' (or out of memory)"); goto fail; }
             c->dbos.cv_enc = c->cv_enc;                 /* (#948) dbos_parse zeroes it */
+            c->dbos.json_enc = c->json_enc;             /* (#1063) */
         } else if (r == 'Y') {                          /* dbos data tuple */
             if (!rd->res) {                                 /* (#153 review), as 'D' */
                 nz_set_err(c, "protocol error: dbos tuple 'Y' before a row descriptor 'T'");
@@ -4272,7 +4338,10 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
                                            "the database");
                     else
                         sw_rd_decode_error(c, rd, i + 1, cn, sw_ntype_phrase(c->dbos.ftype[i]),
-                                           c->dbos.bad_byte, c->dbos.bad_off, SW_NUTF8_HINT);
+                                           c->dbos.bad_byte, c->dbos.bad_off,
+                                           c->dbos.ftype[i] == T_JSON || c->dbos.ftype[i] == T_JSONB ||
+                                           c->dbos.ftype[i] == T_JSONPATH ? SW_JSON_HINT
+                                                                          : SW_NUTF8_HINT);
                     free(vb.p);
                     for (int k = 0; k < i; k++) free(row[k]);
                     free(row); free(lens); free(body);
@@ -8041,6 +8110,29 @@ static int sw_session_apply(smartwire_conn *c, const sw_sres *s, char *err, size
 
 /* (#948) The char_varchar_encoding values, the same spellings as the Python
  * driver. The match ignores case. */
+/* (#1063) json_encoding: NULL and "auto" are the rule of the contract. An
+ * unknown value (also "") fails the connect: it never falls back in
+ * silence. Returns 0, or -1 with errbuf set. */
+static int sw_json_enc_parse(const char *v, int *out, char *errbuf, size_t errlen)
+{
+    static const struct { const char *name; int enc; } names[] = {
+        { "auto", SW_JSON_AUTO }, { "utf8", SW_JSON_UTF8 }, { "utf-8", SW_JSON_UTF8 },
+        { "latin9", SW_JSON_LATIN9 }, { "latin-9", SW_JSON_LATIN9 },
+        { "iso-8859-15", SW_JSON_LATIN9 },
+    };
+    *out = SW_JSON_AUTO;
+    if (!v) return 0;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (sw_ascii_ieq(v, names[i].name)) { *out = names[i].enc; return 0; }
+    if (errbuf && errlen) {
+        char shown[64];
+        sw_utf8_cut(shown, sizeof shown, v);
+        snprintf(errbuf, errlen, "json_encoding: unknown value \"%s\" (use auto, utf8 or "
+                 "latin9); nothing was sent", shown);
+    }
+    return -1;
+}
+
 static const struct { const char *name; int enc; } sw_cv_enc_names[] = {
     { "latin9", SW_ENC_LATIN9 }, { "latin-9", SW_ENC_LATIN9 }, { "iso-8859-15", SW_ENC_LATIN9 },
     { "latin1", SW_ENC_LATIN1 }, { "latin", SW_ENC_LATIN1 }, { "iso-8859-1", SW_ENC_LATIN1 },
@@ -8125,6 +8217,9 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     if (sw_keepalive_resolve(kopts, &ka, errbuf, errlen)) return NULL;
     /* (#948) Check char_varchar_encoding before any network I/O. */
     int cv_enc;
+    int json_enc;                                   /* (#1063) before any network I/O */
+    if (sw_json_enc_parse(kopts ? kopts->json_encoding : NULL, &json_enc, errbuf, errlen))
+        return NULL;
     if (sw_cv_enc_parse(kopts ? kopts->char_varchar_encoding : NULL, &cv_enc,
                         errbuf, errlen)) return NULL;
     /* (#134 amendment) The flag demands TLS: cleartext is worse than a
@@ -8215,6 +8310,7 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     if (!c) { close(fd); sw_sres_free(&sres); snprintf(errbuf, errlen, "out of memory"); return NULL; }
     c->fd = fd;
     c->cv_enc = cv_enc;                /* (#948) */
+    c->json_enc = json_enc;            /* (#1063) */
     c->update_count = -1;
     c->drain_timeout_ms = 60000;       /* (#816) owner default: 60 s */
     c->peer = peer;                    /* (#188) the cancel socket dials this */
@@ -8662,6 +8758,9 @@ _Static_assert(offsetof(smartwire_opts, char_varchar_encoding) >= SW_OPTS_SIZE_K
 /* (#981) A struct that covers session. A 0.2.11 caller states a size below
  * this, so the library never reads a pointer past the end of its struct. */
 #define SW_OPTS_SIZE_SESSION (offsetof(smartwire_opts, session) + sizeof(const char *const *))
+#define SW_OPTS_SIZE_JSON (offsetof(smartwire_opts, json_encoding) + sizeof(const char *))
+_Static_assert(offsetof(smartwire_opts, json_encoding) >= offsetof(smartwire_opts, session) +
+               sizeof(const char *const *), "json_encoding must come after session");
 _Static_assert(offsetof(smartwire_opts, session) >= SW_OPTS_SIZE_ENC,
                "session must start after the 0.2.11 fields");
 
@@ -8706,6 +8805,8 @@ smartwire_conn *smartwire_connect_opts2(const smartwire_opts *o, size_t opts_siz
         n = offsetof(smartwire_opts, char_varchar_encoding);    /* (#948) */
     if (opts_size < SW_OPTS_SIZE_SESSION && n > offsetof(smartwire_opts, session))
         n = offsetof(smartwire_opts, session);                  /* (#981) */
+    if (opts_size < SW_OPTS_SIZE_JSON && n > offsetof(smartwire_opts, json_encoding))
+        n = offsetof(smartwire_opts, json_encoding);            /* (#1063) */
     memcpy(&v, o, n);
     /* kerberos = 1 ignores password by contract, so pass NULL rather than
      * whatever happened to be in the struct. */
