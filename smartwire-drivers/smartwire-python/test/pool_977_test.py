@@ -333,6 +333,27 @@ def test_health_check_and_max_idle():
           "an old one")
 
 
+def test_max_idle_closes_old_end():
+    """Review S3: acquire() takes the newest idle session (LIFO), so a
+    steady load of one caller never reached the old sessions, and
+    max_idle never closed them. Each acquire and release now closes the
+    expired sessions at the old end of the idle list."""
+    pool = _pool(max_size=4, max_idle=0.3)
+    a = pool.acquire()
+    b = pool.acquire()
+    old = _real(a)
+    a.close()                       # idle: [a, b]; b is the newest
+    b.close()
+    for _ in range(8):              # one caller, steady load
+        time.sleep(0.1)
+        with pool.acquire():
+            pass
+    assert old._sock is None, "max_idle did not close the old session"
+    assert pool.idle == 1 and pool.size == 1, (pool.idle, pool.size)
+    pool.close()
+    print("ok   max_idle closes old idle sessions under a steady load")
+
+
 def test_close():
     pool = _pool(min_size=1, max_size=2)
     idle_conn = pool._idle[-1][0]

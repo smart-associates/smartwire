@@ -254,6 +254,9 @@ class Pool(object):
         while True:
             conn = None
             with self._cv:
+                expired = self._take_expired()
+            self._close_expired(expired)
+            with self._cv:
                 while True:
                     self._check_open()
                     if self._idle:
@@ -335,8 +338,33 @@ class Pool(object):
             else:
                 self._idle.append((conn, time.monotonic()))
                 closing = False
+            expired = self._take_expired()
             self._cv.notify()
         if closing:
+            self._close_session(conn)
+        self._close_expired(expired)
+
+    def _take_expired(self):
+        """Review S3, caller holds _cv: take the sessions at the old end of
+        the idle list that passed max_idle. acquire() takes the newest
+        session (LIFO), so under a steady load the old ones were never
+        checked and stayed open for ever. Returns them; the caller closes
+        them outside the lock."""
+        expired = []
+        if self._max_idle is None:
+            return expired
+        now = time.monotonic()
+        while self._idle and now - self._idle[0][1] >= self._max_idle:
+            expired.append(self._idle.popleft()[0])
+        self._size -= len(expired)
+        if expired:
+            self._cv.notify_all()
+        return expired
+
+    def _close_expired(self, expired):
+        for conn in expired:
+            conn.log.info("pool: the session was idle for max_idle (%s s): "
+                          "it is closed", self._max_idle)
             self._close_session(conn)
 
     def _reset(self, conn, lease):
