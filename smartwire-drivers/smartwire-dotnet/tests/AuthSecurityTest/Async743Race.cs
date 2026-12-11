@@ -27,7 +27,10 @@ internal static class Async743Race
         {
             cmd.CommandText = "SLOW"; // the fake answers after 1.5 s
             using var cts = new CancellationTokenSource();
-            var first = cmd.ExecuteScalarAsync(cts.Token);
+            // #1016: an async call runs on the caller's thread until its
+            // first await, so the blocking body hook would block this test
+            // thread. Start the call on a pool thread instead.
+            var first = Task.Run(() => cmd.ExecuteScalarAsync(cts.Token));
             T.Check(entered.Wait(5000), "#743 race: the async call started");
             cts.Cancel(); // no run yet: the callback schedules a retry
             T.Check(reached.Wait(5000), "#743 race: the retry reached the hook");

@@ -702,7 +702,7 @@ internal static class Parity982
             string e = Err(() => { using var k = c.CreateCommand(); k.CommandText = "SELECT 4"; k.ExecuteScalar(); });
             T.Check(e.Contains("went back to the connection pool") && f.Count == before,
                 $"#982 a statement on a returned session is refused: {e}, sent {f.Count - before}");
-            bool free = Task.Run(() => { bool g = Monitor.TryEnter(w.IoLock); if (g) Monitor.Exit(w.IoLock); return g; }).Result;
+            bool free = Task.Run(() => { bool g = w.Gate.TryEnter(); if (g) w.Gate.Exit(); return g; }).Result;
             T.Check(free, "#982 the refused statement released the session lock");
             var c2 = new SmartWireConnection(cs);
             T.Check(OpenWithin(c2, 5000), "#982 the next Open takes the session");
@@ -715,7 +715,7 @@ internal static class Parity982
             string tc = Err(tx.Commit);
             T.Check(tc.Contains("the connection closed") && tc.Contains("nothing was committed"),
                 $"#982 Commit after the return says that the server rolled back: {tc}");
-            free = Task.Run(() => { bool g = Monitor.TryEnter(w2.IoLock); if (g) Monitor.Exit(w2.IoLock); return g; }).Result;
+            free = Task.Run(() => { bool g = w2.Gate.TryEnter(); if (g) w2.Gate.Exit(); return g; }).Result;
             T.Check(free, "#982 the refused Commit released the session lock");
         }
 
@@ -754,7 +754,7 @@ internal static class Parity982
             c1.Close();
             var c = new SmartWireConnection(cs);
             var unconnected = c.Wire;
-            Monitor.Enter(unconnected.IoLock);
+            unconnected.Gate.TryEnter(false, Timeout.InfiniteTimeSpan);
             Task<string> open;
             try
             {
@@ -763,7 +763,7 @@ internal static class Parity982
                 T.Check(waited && ReferenceEquals(c.Wire, unconnected),
                     $"#982 Open waits for the lock of the old session: {(open.IsCompleted ? open.Result : "waits")}");
             }
-            finally { Monitor.Exit(unconnected.IoLock); }
+            finally { unconnected.Gate.Exit(); }
             T.Check(open.Wait(5000) && open.Result == "OK" && c.State == ConnectionState.Open,
                 "#982 Open takes the pooled session after the lock is free");
             T.Check(Scalar(c, "SELECT 2") == "2", "#982 the session works after the wait");

@@ -19,5 +19,9 @@
     <!-- #817: exact copy of smartwire-python/driver-src/smartwire/error-rules.json;
          tests/AuthSecurityTest (SqlState817) fails when the two differ. -->
     <EmbeddedResource Include="error-rules.json" LogicalName="SmartAssociates.SmartWire.error-rules.json" />
+    <!-- #1015: exact copy of smartwire-drivers/catalog-queries.json (#943);
+         packaging/tests/test_catalog_queries_943.py and tests/AuthSecurityTest
+         (Catalog1015) fail when the two differ. -->
+    <EmbeddedResource Include="catalog-queries.json" LogicalName="SmartAssociates.SmartWire.catalog-queries.json" />
   </ItemGroup>
 </Project>
