@@ -115,6 +115,10 @@ func NewConnector(dsn string) (*Connector, error) {
 	if err := checkCharVarcharEncoding(o); err != nil {
 		return nil, err
 	}
+	// #1063: an unknown json_encoding fails here, before any network I/O.
+	if err := checkJSONEncoding(o); err != nil {
+		return nil, err
+	}
 	// #979: a wrong Kerberos key fails here, before any network I/O.
 	if err := checkKerberosConfig(o); err != nil {
 		return nil, err

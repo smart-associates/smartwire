@@ -107,8 +107,12 @@ func textDecode(parameterStatus *parameterStatus, s []byte, typ oid.Oid) (interf
 		// with decodeLatin9 there. #999: bytes that are not valid UTF-8
 		// are an error, never a string that hides them.
 		return utf8String(s, typeNameOf(typ))
-	case oid.T_nvarchar, oid.T_text, oid.T_name, oid.T_json, oid.T_jsonb, oid.T_jsonpath:
+	case oid.T_nvarchar, oid.T_text, oid.T_name:
 		return utf8String(s, typeNameOf(typ)) // #999
+	case oid.T_json, oid.T_jsonb, oid.T_jsonpath:
+		// #1063: readTuples decodes these with json_encoding. A caller
+		// without a connection gets the default rule: UTF-8, else LATIN9.
+		return jsonAuto.decode(s, typeNameOf(typ))
 	case oid.T_oid:
 		return string(s), nil
 	case oid.T_nchar:

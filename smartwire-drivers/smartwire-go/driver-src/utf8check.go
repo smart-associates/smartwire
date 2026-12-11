@@ -6,8 +6,9 @@ import (
 	"unicode/utf8"
 )
 
-// #999: NCHAR, NVARCHAR, JSON, JSONB and JSONPATH values, and every text
-// value of a 'D' row, are UTF-8 on the wire. Before, the driver converted
+// #999: NCHAR and NVARCHAR values, and every text value of a 'D' row, are
+// UTF-8 on the wire (#1063: but not JSON, JSONB and JSONPATH, see
+// jsonenc.go). Before, the driver converted
 // the bytes with string(b) and did no check, so bytes that are not valid
 // UTF-8 reached the caller in silence (a later conversion turns them into
 // U+FFFD). Now such a value fails the statement with SQLSTATE 22021

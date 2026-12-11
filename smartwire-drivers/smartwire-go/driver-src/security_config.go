@@ -40,6 +40,8 @@ var connKeys = map[string]bool{
 	"unloadtimestamp": true,
 	// #946: the decode of CHAR and VARCHAR table columns (see charenc.go).
 	"char_varchar_encoding": true,
+	// #1063: the decode of JSON, JSONB and JSONPATH values (see jsonenc.go).
+	"json_encoding": true,
 	// #979: Kerberos login (see kerberos.go).
 	"kerberos": true, "krb5ccache": true, "krb5keytab": true, "krb5principal": true,
 }

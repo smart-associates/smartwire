@@ -40,6 +40,11 @@ func dbosConn999(typ int, val []byte, tail ...[]byte) (*conn, *rows) {
 
 var i999DbosTypes = map[string]int{
 	"NCHAR": NzTypeNChar, "NVARCHAR": NzTypeNVarChar,
+}
+
+// i1063DbosTypes: the JSON types left the strict rule with #1063 (see
+// jsonenc_1063_test.go).
+var i1063DbosTypes = map[string]int{
 	"JSON": NzTypeJson, "JSONB": NzTypeJsonb, "JSONPATH": NzTypeJsonpath,
 }
 
@@ -121,7 +126,7 @@ func wireRowDescOid999(name string, typ oid.Oid) []byte {
 }
 
 func TestInvalidUTF8InTextRowIs22021_999(t *testing.T) {
-	for _, typ := range []oid.Oid{oid.T_nvarchar, oid.T_nchar, oid.T_varchar, oid.T_bpchar, oid.T_text, oid.T_json, oid.T_jsonb, oid.T_jsonpath} {
+	for _, typ := range []oid.Oid{oid.T_nvarchar, oid.T_nchar, oid.T_varchar, oid.T_bpchar, oid.T_text} {
 		name := oid.TypeName[typ]
 		cn, _ := scriptedConn(
 			wirePortal(), wireRowDescOid999("C999", typ), wireDataRow("ok"), wireDataRow(string(i999Bad)),

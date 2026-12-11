@@ -558,6 +558,7 @@ type conn struct {
 	// #946: the decode of CHAR, VARCHAR and VARFIXEDCHAR table columns.
 	// The zero value is LATIN9.
 	charVarcharEnc          charEncoding
+	jsonEnc                 jsonEncoding // #1063, jsonenc.go
 	protocol1               int
 	protocol2               int
 	commandNumber           int
@@ -819,6 +820,11 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 	// #946: an unknown char_varchar_encoding fails here, before the dial.
 	// A silent fall back to LATIN9 would give wrong characters.
 	if cn.charVarcharEnc, err = charEncodingFromOpts(o); err != nil {
+		elog.Fatalf(chopPath(funName()), err.Error())
+		return nil, err
+	}
+	// #1063: the decode of JSON, JSONB and JSONPATH values (jsonenc.go).
+	if cn.jsonEnc, err = jsonEncodingFromOpts(o); err != nil {
 		elog.Fatalf(chopPath(funName()), err.Error())
 		return nil, err
 	}
@@ -2350,7 +2356,7 @@ func isDriverSetting(key string) bool {
 		return true
 	case "binary_parameters":
 		return true
-	case "char_varchar_encoding":
+	case "char_varchar_encoding", "json_encoding":
 		return true
 	case "kerberos", "krb5ccache", "krb5keytab", "krb5principal": // #979
 		return true
@@ -2729,7 +2735,12 @@ func (rs *rows) readTuples(body readBuf, dest []driver.Value) (err error) {
 			continue
 		}
 		length := body.int32() - 4
-		dest[i], err = decode(&rs.cn.parameterStatus, body.next(length), rs.colTyps[i].OID, rs.colFmts[i])
+		if isJSONOid(rs.colTyps[i].OID) && rs.colFmts[i] == formatText {
+			// #1063: UTF-8, else LATIN9, or what json_encoding forces.
+			dest[i], err = rs.cn.jsonEnc.decode(body.next(length), typeNameOf(rs.colTyps[i].OID))
+		} else {
+			dest[i], err = decode(&rs.cn.parameterStatus, body.next(length), rs.colTyps[i].OID, rs.colFmts[i])
+		}
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			if errors.Is(err, errInvalidUTF8) {
@@ -3413,9 +3424,16 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 		keepDecodeErr(err)
 		return s
 	}
-	// #999: NCHAR, NVARCHAR and the JSON types are UTF-8 on the wire.
+	// #999: NCHAR and NVARCHAR are UTF-8 on the wire.
 	decodeUTF8 := func(b []byte, typeName string) string {
 		s, err := utf8String(b, typeName)
+		keepDecodeErr(err)
+		return s
+	}
+	// #1063: the JSON types have no fixed encoding (jsonenc.go).
+	jsonEnc := res.cn.jsonEnc
+	decodeJSON := func(b []byte, typeName string) string {
+		s, err := jsonEnc.decode(b, typeName)
 		keepDecodeErr(err)
 		return s
 	}
@@ -3635,8 +3653,8 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 
 			switch fldtype {
 			case NzTypeJson, NzTypeJsonb, NzTypeJsonpath:
-				// #999: the JSON types are UTF-8 text.
-				dest[field_lf] = decodeUTF8(byteBuf, dataType[fldtype])
+				// #1063: UTF-8, else LATIN9, or what json_encoding forces.
+				dest[field_lf] = decodeJSON(byteBuf, dataType[fldtype])
 			default:
 				dest[field_lf] = string(byteBuf)
 			}

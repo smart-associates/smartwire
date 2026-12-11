@@ -10,9 +10,10 @@ import (
 // decodes the CHAR, VARCHAR and VARFIXEDCHAR bytes of a DBOS row (a table
 // column). An NPS database stores these types in one byte per character,
 // normally LATIN9. Some sites store LATIN1 or raw UTF-8 bytes in them, and
-// the LATIN9 decode then gave wrong characters with no sign. NCHAR,
-// NVARCHAR and JSON are always UTF-8. A text row ('D') carries the session
-// encoding, UTF-8, so the key does not apply there (see textDecode, #374).
+// the LATIN9 decode then gave wrong characters with no sign. NCHAR and
+// NVARCHAR are always UTF-8. The JSON types have their own rule and key
+// (jsonenc.go, #1063). A text row ('D') carries the session encoding,
+// UTF-8, so the key does not apply there (see textDecode, #374).
 
 // charEncoding is the decode of CHAR and VARCHAR bytes. The zero value is
 // LATIN9, so a connection that does not set the key keeps the behaviour
