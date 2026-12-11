@@ -25,7 +25,7 @@ Long (README "About" section, registry long description):
 
 > SmartWire is built and supported by [Smart Associates](https://smart-associates.biz), the independent IBM® Netezza® specialists. We founded the company in 2003 around Netezza, and we have focused on it for more than twenty years. Our team includes former IBM Netezza support engineers, some of whom supported the platform before IBM acquired it. We provide break/fix support, migration and long-term continuity for Netezza systems, including systems past IBM End of Support, with teams in the United Kingdom, Europe and New Zealand.
 >
-> Need help with Netezza? [Talk to a Netezza expert](https://smart-associates.biz/company/contact-us/) · info@smart-associates.biz
+> Need help with Netezza? [Talk to a Netezza expert](https://smart-associates.biz/company/contact-us/) · smartwire-support@smart.associates
 
 Every claim above is on https://smart-associates.biz (home page and https://smart-associates.biz/company/about-us/). Do not add numbers or claims that the website does not make.
 
@@ -53,7 +53,7 @@ Every claim above is on https://smart-associates.biz (home page and https://smar
 
 ## Checklist for every channel
 
-1. Author, maintainer or organisation: **Smart Associates Limited**; contact info@smart-associates.biz.
+1. Author, maintainer or organisation: **Smart Associates Limited**; contact and account e-mail smartwire-support@smart.associates (the only address for SmartWire: every registry account is registered with it).
 2. Homepage: the driver page above. Repository: the public GitHub repository. Support: https://smart-associates.biz/company/contact-us/.
 3. Short description: the one-line text above, with the language filled in.
 4. Long description or README: the driver banner at the top, then the install command, then the "About" text, then the trademark notice.
