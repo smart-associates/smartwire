@@ -4796,7 +4796,11 @@ func scanSQLOutside(query string, want byte, fn func(i int) error) error {
 				i++
 			}
 		case ch == '-' && i+1 < n && query[i+1] == '-':
-			for i < n && query[i] != '\n' {
+			// PR #1034 review N1: NPS 7.2 and 11.2 end a -- comment at
+			// '\r' too (measured: "SELECT 1 -- c\r, 2" gives 2 columns).
+			// A lexer that ends it only at '\n' missed a ';' after a lone
+			// '\r', and ExecBatch then sent a second statement.
+			for i < n && query[i] != '\n' && query[i] != '\r' {
 				i++
 			}
 		case ch == '/' && i+1 < n && query[i+1] == '*':

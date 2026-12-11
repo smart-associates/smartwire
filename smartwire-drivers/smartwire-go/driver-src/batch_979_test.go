@@ -160,6 +160,9 @@ func TestExecBatchRefusesBeforeSending979(t *testing.T) {
 		want    string
 	}{
 		{"two statements", "INSERT INTO T VALUES (?); DELETE FROM T", [][]any{{1}}, "ONE statement"},
+		// PR #1034 review N1: NPS ends a -- comment at a lone '\r', so
+		// the ';' after it ends the statement.
+		{"comment ends at CR", "INSERT INTO T VALUES (?) -- c\r; DELETE FROM T", [][]any{{1}}, "ONE statement"},
 		{"select", "SELECT ? FROM T", [][]any{{1}}, "INSERT, UPDATE or DELETE"},
 		{"commit", "COMMIT", [][]any{{}}, "INSERT, UPDATE or DELETE"},
 		{"bad value in set 3", "INSERT INTO T VALUES (?)", [][]any{{1}, {2}, {math.NaN()}}, "set 3"},

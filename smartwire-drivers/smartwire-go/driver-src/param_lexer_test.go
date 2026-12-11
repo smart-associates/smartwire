@@ -56,6 +56,15 @@ func TestPrepareCountsOnlyRealPlaceholders(t *testing.T) {
 	if st.NumInput() != 1 {
 		t.Fatalf("NumInput = %d, want 1", st.NumInput())
 	}
+	// PR #1034 review N1: NPS ends a -- comment at a lone '\r' too, so
+	// the '?' after it is a real placeholder, and the server sees it so.
+	st, err = cn.prepareTo("UPDATE t SET a = 1 -- c?\r WHERE b = ?", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.NumInput() != 1 {
+		t.Fatalf("CR comment: NumInput = %d, want 1", st.NumInput())
+	}
 	if _, err := cn.prepareTo("UPDATE t SET a = 'open", ""); err == nil {
 		t.Fatal("unterminated literal must fail prepare")
 	}
