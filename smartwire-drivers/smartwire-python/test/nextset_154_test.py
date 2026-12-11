@@ -498,8 +498,9 @@ def test_decode_error_in_statement_k_leaves_no_partial_set():
     cur = c.cursor()
     try:
         cur.execute("SELECT 1 AS x; SELECT 'BAD' AS p")
-    except UnicodeDecodeError:
-        pass
+    except core.DataError as exc:
+        # #972: a DataError with sqlstate 22021, read to 'Z'.
+        assert exc.sqlstate == "22021", exc
     else:
         raise AssertionError("the bad bytes did not raise")
     assert _names(cur) == ["X"], _names(cur)

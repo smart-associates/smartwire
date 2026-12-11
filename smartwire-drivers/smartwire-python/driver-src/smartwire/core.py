@@ -425,7 +425,9 @@ class DatabaseError(Error):
 
 class DataError(DatabaseError):
     """Generic exception raised for errors that are due to problems with the
-    processed data.  This exception is not currently raised by smartwire.
+    processed data. smartwire raises it (or a subclass) for a server data
+    error (ServerDataError), for a row value that the client cannot read
+    (ClientReadError) and for a failed executemany bulk set.
     This exception is part of the `DBAPI 2.0 specification
     <http://www.python.org/dev/peps/pep-0249/>`_.
     """
@@ -625,6 +627,30 @@ class ClientFileError(OperationalError, ProgrammingError):
         self.os_error = os_error
         self.sqlstate = ("58P01" if isinstance(os_error, FileNotFoundError)
                          else "58030")
+
+
+class ClientReadError(DataError):
+    """#972: the client cannot read a value of a complete row. The server
+    statement ran well, so the driver reads the answer to its end (no
+    cancel) and raises this error there. It does not fail the open
+    transaction: the next statement, commit() and rollback() work.
+    sqlstate_source is "client". Only this class is read on to 'Z'; any
+    other error of a row takes the rule F recovery."""
+    sqlstate_source = "client"
+
+
+class CharacterDecodeError(ClientReadError):
+    """#972: the bytes of a text value in a row cannot be decoded: a CHAR,
+    VARCHAR or JSON value under char_varchar_encoding, or an NCHAR,
+    NVARCHAR or text-format value that is not valid in the client encoding
+    (UTF-8). sqlstate 22021 (character_not_in_repertoire)."""
+    sqlstate = "22021"
+
+
+class DateValueError(ClientReadError):
+    """#972: a BC DATE or TIMESTAMP value that Python datetime cannot hold
+    (#340, #342). sqlstate 22008 (datetime_field_overflow)."""
+    sqlstate = "22008"
 
 
 # Review NOTE1: errno values that come from a socket, not from a file.
@@ -2891,7 +2917,13 @@ NzTypeLastEntry = 34
 #  KEEP THIS ENTRY LAST - used internally to size an array
 
 #  this is version of smartwire driver
-smartwire_client_version = "Release 11.3.1.3"
+# #1024 (owner decision): the CLIENT_VERSION that the driver announces.
+smartwire_client_version = "Release 12.0.5.0"
+
+# #972: the type name in a decode error of the char_varchar_encoding path.
+_CHAR_VALUE_NAMES = {
+    NzTypeJson: "a JSON value", NzTypeJsonb: "a JSONB value",
+    NzTypeJsonpath: "a JSONPATH value", NzTypeVector: "a VECTOR value"}
 
 dataType = {
     NzTypeChar: "NzTypeChar",
@@ -2956,6 +2988,13 @@ class Connection():
     _saw_abort_state = False
     _sent = False
     _client_refused = False
+    # #972: the first row read error (DataError) of the running answer,
+    # and the number of complete result sets before it.
+    _row_read_error = None
+    _row_read_error_sets = None
+    # #972: the command tags that came after the row read error (the tag
+    # of the failed statement, then one for each later statement).
+    _row_read_error_tags = 0
     _probed_before_begin = False
     # Rule F: the last query reached its Z; the stream is at a message
     # boundary.
@@ -5103,6 +5142,12 @@ class Connection():
         self._tx_end_tags = {b"COMMIT": 0, b"ROLLBACK": 0}
         self._commit_ignored = []
         self._commit_ignored_pending = None
+        # #972: a row read error belongs to one answer. Clear it before the
+        # send, so that an error that an earlier answer left (a path that
+        # did not reach the end of its answer) never drops these rows.
+        self._row_read_error = None
+        self._row_read_error_sets = None
+        self._row_read_error_tags = 0
         self._sent = True
         self._at_z = False
         # A partial write leaves the server waiting for the rest: unknown.
@@ -5151,7 +5196,10 @@ class Connection():
                     self._extab_load_error = None
                 # #154 with rule F: the interrupted statement gives no set
                 # (no description, no partial rows); the complete sets
-                # before it stay readable.
+                # before it stay readable. #972: an interrupt during the
+                # read-on after a row read error: the sets from the failed
+                # statement on are dropped too, and the error is cleared.
+                self._drop_sets_after_row_error(cursor)
                 self._finish_result_sets(cursor, failed=True)
                 raise
             server = exc
@@ -5172,7 +5220,23 @@ class Connection():
                     # #188: a cancel() or timer send that started before
                     # this point must finish before the next statement.
                     self._wait_cancels(cv)
-        self._finish_result_sets(cursor, failed=server is not None)
+        # #972: a row read error of this answer. The statement that it hit
+        # gives no set (no partial rows), and the driver drops the sets of
+        # the statements after it too. Unlike a server error, the error
+        # does NOT stop the server: those statements ran, and the error
+        # text says so (_note_statements_after). The complete sets before
+        # it stay readable.
+        tags_after = self._row_read_error_tags
+        row_error = self._drop_sets_after_row_error(cursor)
+        if row_error is not None:
+            if server is not None:
+                # The server failed too: its error (and SQLSTATE) is the
+                # result, and it fails the transaction as usual.
+                self.log.warning("the server sent an error after the row "
+                                 "read error (%s); the server error is "
+                                 "raised", type(row_error).__name__)
+        self._finish_result_sets(
+            cursor, failed=server is not None or row_error is not None)
         # A timeout only when the timer fired AND the server reports the
         # cancel: during a failed cancel the flag is set, and an unrelated
         # error must stay itself (9.9.3; found by a JDBC CI run under load).
@@ -5278,6 +5342,15 @@ class Connection():
             self._client_refused = True
             raise ProgrammingError(refused)
 
+        if row_error is not None:
+            # #972: only the client failed to read a value. The answer is
+            # read to 'Z' and the server statement succeeded, so the open
+            # transaction is NOT failed (owner rule): the next statement,
+            # commit() and rollback() work.
+            self._client_refused = True
+            self._note_statements_after(row_error, tags_after)
+            raise row_error
+
         return response
 
     def _end_result_set(self, cursor):
@@ -5368,6 +5441,8 @@ class Connection():
                 length = i_unpack(self._read(4))[0]
                 data = self._read(length)
                 self._pos_known = True
+                if self._row_read_error is not None:
+                    self._row_read_error_tags += 1
                 self.handle_COMMAND_COMPLETE(data, cursor)
                 self._end_result_set(cursor)
                 if self._extab_refused is None:
@@ -5425,8 +5500,15 @@ class Connection():
                 length = i_unpack(self._read(4))[0]
                 data = self._read(length)
                 self._pos_known = True
-                self.handle_DATA_ROW(data, cursor)
-                if (pause and not cursor._done_sets
+                # #972: the first row read error stays; the rows after it
+                # are read and dropped.
+                if self._row_read_error is None:
+                    try:
+                        self.handle_DATA_ROW(data, cursor)
+                    except ClientReadError as exc:
+                        self._note_row_read_error(cursor, exc)
+                if (pause and self._row_read_error is None
+                        and not cursor._done_sets
                         and len(cursor._cached_rows) >= pause):
                     yield
             if response == b"X":
@@ -5437,7 +5519,16 @@ class Connection():
                 self.Res_get_dbos_column_descriptions(data, self.tupdesc)
                 continue
             if response == b"Y":
-                self.Res_read_dbos_tuple(cursor, self.tupdesc)
+                if self._row_read_error is not None:
+                    self._skip_dbos_tuple()
+                    continue
+                try:
+                    self.Res_read_dbos_tuple(cursor, self.tupdesc)
+                except ClientReadError as exc:
+                    # Res_read_dbos_tuple reads the whole frame before it
+                    # decodes a value, so the stream is at a boundary.
+                    self._note_row_read_error(cursor, exc)
+                    continue
                 if (pause and not cursor._done_sets and self._pos_known
                         and len(cursor._cached_rows) >= pause):
                     yield
@@ -5707,27 +5798,103 @@ class Connection():
             pass
         raise InterfaceError("malformed server message: " + msg)
 
-    def _decode_char(self, cursor, raw, cur_field):
+    def _decode_char(self, cursor, raw, cur_field,
+                     what="a CHAR or VARCHAR value"):
         """#615: decode a CHAR or VARCHAR value with char_varchar_encoding.
 
-        Bytes that the encoding cannot decode raise DataError with the
-        column, not a raw UnicodeDecodeError. The answer reader reads the
-        rest of the answer, so the connection stays usable."""
+        Bytes that the encoding cannot decode raise CharacterDecodeError
+        (a DataError) with the column, not a raw UnicodeDecodeError. The
+        answer reader reads the rest of the answer (#972), so the
+        connection and the open transaction stay usable."""
         try:
             return str(raw, self._char_varchar_encoding)
         except UnicodeDecodeError as e:
-            name = "%d" % (cur_field + 1)
-            try:
-                name = "%d (%s)" % (cur_field + 1, cursor.ps['row_desc']
-                                    [cur_field]['name'].decode('utf8',
-                                                               'replace'))
-            except (AttributeError, IndexError, KeyError, TypeError):
-                pass  # no row description: the column number alone
-            raise DataError(
-                "column %s: the bytes of a CHAR or VARCHAR value are not "
-                "valid %s (%s); set char_varchar_encoding to the encoding "
-                "of the database" % (name, self._char_varchar_encoding,
-                                     e.reason)) from None
+            raise self._decode_error(
+                cursor, cur_field, what,
+                self._char_varchar_encoding, e,
+                "; set char_varchar_encoding to the encoding of the "
+                "database") from None
+
+    def _decode_error(self, cursor, cur_field, what, encoding, err,
+                      hint=""):
+        """#972: the CharacterDecodeError of a value that does not decode.
+        The text names the column and the reason, never the bytes (#495:
+        values can be personal data)."""
+        name = "%d" % (cur_field + 1)
+        try:
+            name = "%d (%s)" % (cur_field + 1, cursor.ps['row_desc']
+                                [cur_field]['name'].decode('utf8',
+                                                           'replace'))
+        except (AttributeError, IndexError, KeyError, TypeError):
+            pass  # no row description: the column number alone
+        return CharacterDecodeError(
+            "column %s: the bytes of %s are not valid %s (%s)%s"
+            % (name, what, encoding, err.reason, hint))
+
+    def _note_row_read_error(self, cursor, exc):
+        """#972: a row value cannot be read on the client (a decode error,
+        or a BC date that Python cannot hold). The row frame is read whole,
+        so the stream is at a message boundary. Keep the first error and
+        read on to 'Z' without the rows. Before, the error went through the
+        rule F recovery: a CancelRequest, then the drain. The answer was
+        often complete already, so the cancel came while the session was
+        idle inside the transaction. NPS then aborted the transaction and
+        sent an 'E' after the 'Z', and the next rollback() closed the
+        connection. A client-side read error must not touch the server
+        state: the statement ran well, and the transaction stays usable."""
+        self._row_read_error = exc
+        self._row_read_error_tags = 0
+        done = getattr(cursor, "_done_sets", None)
+        # The complete sets before this statement stay readable (#154).
+        self._row_read_error_sets = len(done) if done is not None else None
+        # #495: the type only; the text of a BC date carries the value.
+        self.log.warning("a row value cannot be read on the client (%s); "
+                         "the driver reads the rest of the answer without "
+                         "its rows and raises the error at its end",
+                         type(exc).__name__)
+
+    def _drop_sets_after_row_error(self, cursor):
+        """#972: clear the row read error of this answer and return it. The
+        result sets from the failed statement on are dropped."""
+        row_error, self._row_read_error = self._row_read_error, None
+        if row_error is not None:
+            keep = self._row_read_error_sets
+            done = getattr(cursor, "_done_sets", None)
+            if keep is not None and done is not None:
+                del done[keep:]
+        return row_error
+
+    def _note_statements_after(self, exc, tags_after):
+        """#972 review S1: the statements of the SQL text after the failed
+        one ran on the server, but the error hides their results. Say how
+        many ran and where they are, as executemany does (#671). The first
+        tag after the error is the tag of the failed statement itself."""
+        ran = max(tags_after - 1, 0)
+        if ran == 0:
+            return
+        last = self._last_tx_tag
+        if last in (b"COMMIT", b"ROLLBACK"):
+            state = ("the SQL text ended the transaction with %s"
+                     % last.decode())
+        elif self.in_transaction or last == b"BEGIN":
+            state = ("they are not committed: they are in the open "
+                     "transaction, call commit() or rollback()")
+        else:
+            state = "they are committed (autocommit)"
+        note = ("%d later statement(s) of the SQL text ran on the server "
+                "after the failed one; %s" % (ran, state))
+        if exc.args and isinstance(exc.args[0], str):
+            exc.args = ("%s [%s]" % (exc.args[0], note),) + exc.args[1:]
+        else:
+            exc.args = exc.args + (note,)
+
+    def _skip_dbos_tuple(self):
+        """#972: read one 'Y' row frame and drop it (the reads of
+        Res_read_dbos_tuple, with no decode)."""
+        self._read(4)
+        length = i_unpack(self._read(4))[0]
+        self._read(length)
+        self._pos_known = True
 
     def Res_read_dbos_tuple(self, cursor, tupdesc):
 
@@ -5818,7 +5985,15 @@ class Connection():
 
             if fldtype in [NzTypeNChar, NzTypeNVarChar]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
-                value = str(fieldDataP[2:cursize + 2], self._client_encoding)
+                try:
+                    value = str(fieldDataP[2:cursize + 2],
+                                self._client_encoding)
+                except UnicodeDecodeError as e:
+                    # #972: a DataError with the column, as for CHAR and
+                    # VARCHAR; before, a raw UnicodeDecodeError.
+                    raise self._decode_error(
+                        cursor, cur_field, "an NCHAR or NVARCHAR value",
+                        self._client_encoding, e) from None
                 if fldtype == NzTypeNChar:
                     # #342, #376: the server sends NCHAR(n) without the
                     # trailing blanks, but the type is fixed width. Pad to
@@ -5844,8 +6019,9 @@ class Connection():
             if fldtype in [NzTypeVarChar, NzTypeVarFixedChar,
                            NzTypeJson, NzTypeJsonb, NzTypeJsonpath, NzTypeVector]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
-                value = self._decode_char(cursor, fieldDataP[2:cursize + 2],
-                                          cur_field)
+                value = self._decode_char(
+                    cursor, fieldDataP[2:cursize + 2], cur_field,
+                    _CHAR_VALUE_NAMES.get(fldtype, "a CHAR or VARCHAR value"))
                 row.append(value)
                 self.log.debug("field=%d, datatype=%s, "
                                "value_info=%s", cur_field + 1,
@@ -6942,7 +7118,15 @@ class Connection():
                                           "not fit the row (%d bytes left)"
                                           % (i + 1, vlen, end - data_idx))
                 data_idx += 4
-                row.append(func(data, data_idx, vlen - 4))
+                try:
+                    row.append(func(data, data_idx, vlen - 4))
+                except UnicodeDecodeError as e:
+                    # #972: a DataError with the column (sqlstate 22021),
+                    # not a raw UnicodeDecodeError. The frame is read
+                    # whole, so the answer reader can read on to 'Z'.
+                    raise self._decode_error(
+                        cursor, i, "a text value", self._client_encoding,
+                        e) from None
                 data_idx += vlen - 4
         if data_idx != end:
             self._malformed_frame("data row has %d bytes after its last "
@@ -7319,8 +7503,8 @@ def _dbos_timestamp_text(ts):
     """#340: ts is the timestamp2struct tuple (astronomical year)."""
     if not ts:
         # timestamp2struct gives False before Julian day 0. Never index it.
-        raise DataError("TIMESTAMP value is before 4713 BC and cannot be "
-                        "decoded")
+        raise DateValueError("TIMESTAMP value is before 4713 BC and cannot be "
+                             "decoded")
     text = _iso_date_text(ts[0], ts[1], ts[2])
     bc = text.endswith(" BC")
     if bc:
@@ -7333,10 +7517,10 @@ def _typed_date(text):
     """#342: the date of an ISO date text from _iso_date_text. Python date
     cannot hold a BC date: raise DataError, never return the AD date."""
     if text.endswith(" BC"):
-        raise DataError("DATE value %r is BC; Python datetime.date cannot "
-                        "hold a BC date. Select it with to_char(col, "
-                        "'YYYY-MM-DD BC'), or connect with text_values=True"
-                        % text)
+        raise DateValueError("DATE value %r is BC; Python datetime.date cannot "
+                             "hold a BC date. Select it with to_char(col, "
+                             "'YYYY-MM-DD BC'), or connect with text_values=True"
+                             % text)
     return date(int(text[:4]), int(text[5:7]), int(text[8:10]))
 
 
@@ -7357,9 +7541,9 @@ def _typed_timestamp(text):
     if m is None:
         return text
     if m.group(8):
-        raise DataError("TIMESTAMP value %r is BC; Python datetime cannot "
-                        "hold a BC date. Select it with to_char, or connect "
-                        "with text_values=True" % text)
+        raise DateValueError("TIMESTAMP value %r is BC; Python datetime cannot "
+                             "hold a BC date. Select it with to_char, or connect "
+                             "with text_values=True" % text)
     frac = (m.group(7) or "").ljust(6, "0")
     return Datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
                     int(m.group(4) or 0), int(m.group(5) or 0),
@@ -7373,9 +7557,9 @@ def _date_text_in(d):
     as date(44, 3, 15). Raise DataError for a BC value; never return the
     AD date. Text that is not a date stays the text, as before."""
     if d.rstrip().upper().endswith(" BC"):
-        raise DataError("DATE value %r is BC; Python datetime.date cannot "
-                        "hold a BC date. Select it with to_char(col, "
-                        "'YYYY-MM-DD BC') to read it as text" % d)
+        raise DateValueError("DATE value %r is BC; Python datetime.date cannot "
+                             "hold a BC date. Select it with to_char(col, "
+                             "'YYYY-MM-DD BC') to read it as text" % d)
     try:
         return date(int(d[:4]), int(d[5:7]), int(d[8:10]))
     except ValueError:
