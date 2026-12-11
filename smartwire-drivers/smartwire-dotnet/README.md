@@ -33,7 +33,8 @@ full), `SslRootCert`, `RequireForwardSecrecy`, `Kerberos`,
 `KerberosUsername`, `KerberosPassword`, `KerberosDomain`,
 `RemoteSourceRewrite`, `LocalDataDir`, `UnloadOverwrite`, `UnloadTimestamp`, `TcpKeepalive`,
 `TcpKeepaliveIdle`, `TcpKeepaliveInterval`, `TcpKeepaliveCount`, `DrainTimeout`,
-`char_varchar_encoding` and `Session.<name>`. Keys are not
+`char_varchar_encoding`, `Pooling`, `MaxPoolSize`, `ConnectionIdleLifetime`,
+`PoolTimeout` and `Session.<name>`. Keys are not
 case-sensitive. `Open()` refuses an unknown key and a bad value of
 `Port`, `SecurityLevel`, `SslVerify` or `RequireForwardSecrecy` before it
 connects (#227). The error names the key and the allowed values, so a
@@ -111,6 +112,86 @@ var cs = "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret;char
 | `BeginTransaction` / `Commit` / `Rollback`, and BEGIN/COMMIT/ROLLBACK SQL | ✅ |
 | Notices (EXPLAIN plans, SHOW answers): `Notices`, `InfoMessage` | ✅ |
 | Multi-statement text: `NextResult`, `RecordsAffected` | ✅ |
+| `DbProviderFactory` (`SmartWireFactory`), `DbBatch`, `DbDataAdapter`, `Prepare` (#982) | ✅ |
+| Exact NUMERIC(38): `GetSqlDecimal`, `GetFieldValue<SqlDecimal>` / `<BigInteger>` (#982) | ✅ |
+| Connection pool, opt-in (`Pooling=true`) (#982) | ✅ |
+| JSON, JSONB and JSONPATH columns on NPS 11.2 (#1024) | ✅ |
+
+The driver sends `SET CLIENT_VERSION = 'Release 12.0.5.0'` as the first
+statement of each session (#1024). NPS 11.2 sends JSON, JSONB and
+JSONPATH values only to a client of Release 11.2 or later; with no
+client version it fails with "Client does not support JSON datatype".
+NPS 7.2 accepts the statement. The values read as text.
+
+## ADO.NET provider parts (#982)
+
+- **Provider factory.** `SmartWireFactory.Instance` makes connections,
+  commands, parameters, data adapters and batches. .NET has no
+  machine.config: call `SmartWireFactory.Register()` once at start, then
+  `DbProviderFactories.GetFactory("SmartAssociates.SmartWire")` works.
+  `DbProviderFactories.GetFactory(connection)` works with no
+  registration. There is no command builder: the NPS row description
+  names no base table and no key.
+- **Batch.** `connection.CreateBatch()` gives a `SmartWireBatch`. Each
+  `SmartWireBatchCommand` has its own parameters. The driver sends the
+  whole batch as one text in one round trip. The first error stops the
+  batch. Measured on NPS 7.2 and 11.2: outside a transaction, each
+  statement before the error stays committed, and no statement after it
+  runs. `ExecuteNonQuery` returns the sum of the INSERT, UPDATE and
+  DELETE counts, or -1 when no statement of the batch has a count (only
+  SELECT or DDL), as the other ADO.NET providers do. After
+  `ExecuteNonQuery` or `ExecuteScalar`, each
+  `RecordsAffected` holds the count of its own command; it is -1
+  (unknown) after an error and after `ExecuteReader`.
+- **Data adapter.** `SmartWireDataAdapter` fills a `DataTable` and runs
+  your `InsertCommand`, `UpdateCommand` and `DeleteCommand` with
+  `SourceColumn` parameters. An UPDATE or DELETE that changes no row
+  gives `DBConcurrencyException`.
+- **Prepare.** NPS has no server-side prepare on this protocol, because
+  parameters bind as SQL literals on the client. `Prepare()` does the
+  client-side work early. It refuses a closed connection, an empty text,
+  `SET DATESTYLE`, an unterminated literal, identifier or comment, and a
+  parameter value with no SQL literal. Each later run of the same text
+  uses the kept scan.
+- **Exact NUMERIC(38).** `System.Decimal` holds 28-29 digits, and NPS
+  NUMERIC holds 38. `GetDecimal` and `GetValue` never round: a value that
+  does not fit throws `SmartWireException` with SQLSTATE 22003. Read such
+  a value exactly with `GetSqlDecimal` (or `GetFieldValue<SqlDecimal>`),
+  with `GetBigInteger` (or `GetFieldValue<BigInteger>`) when it has no
+  fraction, or with `GetString`. A NULL gives `SqlDecimal.Null` from
+  `GetSqlDecimal` and `GetFieldValue<SqlDecimal>`, as in SqlClient. Server
+  text that is not a number gives SQLSTATE 22P02; a number with more than
+  38 digits gives 22003. A `SqlDecimal` or `BigInteger`
+  parameter binds exactly.
+- **Connection pool.** `Pooling=true` turns the pool on; it is off by
+  default. One pool holds the sessions of one connection string and its
+  session settings. `Close` and `Dispose` give a clean session back.
+  An open or failed transaction is rolled back first. A session is
+  closed, not pooled, when a data reader is open or a statement runs
+  (the driver drains it first, #188), when a cancel request is still in
+  progress (it could reach the next statement on the session), or when a
+  statement can have changed the session. NPS has no `RESET ALL`.
+  The check fails closed: a statement keeps the session in the pool only
+  when its first keyword is `SELECT`, `WITH`, `INSERT`, `UPDATE`,
+  `DELETE`, `TRUNCATE`, `BEGIN`, `START`, `COMMIT`, `END`, `ROLLBACK`,
+  `ABORT`, `SHOW`, `EXPLAIN`, `DROP`, `GRANT`, `REVOKE`, `COMMENT`,
+  `GROOM` or `GENERATE`, or when it is a `CREATE` that is not
+  `CREATE TEMP`, `TEMPORARY`, `GLOBAL` or `LOCAL`, or an `ALTER` that is
+  not `ALTER SESSION`. A `SELECT` or `WITH` with `INTO TEMP` (also
+  `TEMPORARY`, `GLOBAL` or `LOCAL`) makes a temp table, so it closes the
+  session too. Every other statement closes the session at
+  `Close`: `SET`, `RESET`, `CALL`, `EXEC`, `EXECUTE` and any other
+  keyword. Limit: a procedure called in a query (`SELECT my_proc()`) is
+  not seen. After such a call, call `connection.MarkSessionDirty()`, and
+  `Close` then closes the session. The pool key holds the OS identity
+  (the Windows user, or the user and `KRB5CCNAME` on Linux and macOS), so
+  two Kerberos identities never share a session. `Database` and
+  `DataSource` keep their values after `Close`. `MaxPoolSize` (default
+  100) limits the open sessions of one pool; an `Open` waits
+  `PoolTimeout` seconds (default 15) for a free one and then fails.
+  An idle session closes after `ConnectionIdleLifetime` seconds
+  (default 300). `SmartWireConnection.ClearPool(connection)` and
+  `ClearAllPools()` close the idle sessions.
 
 ## TLS, forward secrecy and cancel (#180, #134, #188)
 
@@ -122,12 +203,12 @@ var cs = "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret;char
 - A TLS handshake that fails before the server certificate (no shared
   protocol version or cipher suite) now says so. Only a rejected
   certificate gives "certificate verification failed".
-- On Linux the driver offers TLS 1.2 and TLS 1.3 suites only. An NPS 7
-  rack that speaks only TLS 1.0 or 1.1 fails the handshake on Linux;
-  Windows and macOS follow the OS policy. Enable TLS 1.2 on such a rack:
-  set `enable_tls_v12 = true` in `$NZ_DATA_DIR/postgresql.conf` and
-  restart NPS (see `TLS-CERTIFICATES.md`, section 5). SHA-1 suites wait
-  for the owner decision in #179.
+- TLS 1.2 is the floor on every OS (#179, #982): the driver offers TLS
+  1.2 and TLS 1.3 only, also on Windows and macOS, where the OS policy
+  chose the versions before. An NPS 7 rack that speaks only TLS 1.0 or
+  1.1 fails the handshake. Enable TLS 1.2 on such a rack: set
+  `enable_tls_v12 = true` in `$NZ_DATA_DIR/postgresql.conf` and restart
+  NPS (see `TLS-CERTIFICATES.md`, section 5).
 - A server that closes the TCP connection during the TLS handshake gives
   "the server closed the connection during the TLS handshake". Every
   refused or failed handshake closes the socket at once.
@@ -340,7 +421,7 @@ CLR type that `GetFieldType` gives:
 | INTEGER | `int` |
 | BIGINT | `long` |
 | REAL / DOUBLE PRECISION | `float` / `double` |
-| NUMERIC | `decimal` (a value that `decimal` cannot hold exactly, more than 28-29 significant digits, throws `SmartWireException`; read it with `GetString` and parse it with `System.Numerics.BigInteger` or a big-decimal library) |
+| NUMERIC | `decimal` (a value that `decimal` cannot hold exactly, more than 28-29 significant digits, throws `SmartWireException` with SQLSTATE 22003; read it exactly with `GetSqlDecimal`, `GetFieldValue<SqlDecimal>`, `GetFieldValue<BigInteger>` or `GetString`, #982) |
 | DATE, TIMESTAMP | `DateTime` |
 | TIME | `TimeSpan` (also `GetTimeSpan`) |
 | VARBINARY, ST_GEOMETRY | `byte[]` (also `GetBytes`) |
@@ -489,9 +570,13 @@ The format is `Key=Value;Key=Value`. Keys are not case-sensitive. `Open()` refus
 | `TcpKeepaliveCount` | integer, 1..127 | `4` | Probes with no answer before the OS drops the connection. |
 | `DrainTimeout` | integer seconds, 1..2000000 | `60` | Time without a server message before an early reader end closes the connection. See [Streaming results](#streaming-results-816). |
 | `char_varchar_encoding` | `latin9`, `latin1`, `utf8` | `latin9` | The encoding of CHAR, VARCHAR and VARFIXEDCHAR bytes. See [Text encoding of CHAR and VARCHAR](#text-encoding-of-char-and-varchar-949). |
+| `Pooling` | boolean | `false` | `true` turns on the connection pool. See [ADO.NET provider parts](#adonet-provider-parts-982). |
+| `MaxPoolSize` | integer, 1..10000 | `100` | The most open sessions of one pool. |
+| `ConnectionIdleLifetime` | integer seconds, 1..86400 | `300` | An idle pooled session older than this is closed. |
+| `PoolTimeout` | integer seconds, 0..3600 | `15` | How long `Open` waits for a free pooled session. |
 | `Session.<name>` | per setting | per setting | A session setting of the catalog `session-settings.json`, for example `Session.time_zone=Europe/Warsaw`. |
 
-Boolean keys accept `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off` for `UnloadOverwrite`, `UnloadTimestamp` and `TcpKeepalive`. `Kerberos`, `RemoteSourceRewrite` and `RequireForwardSecrecy` accept `true` and `false` only. The active `Session.<name>` settings are `time_zone`, `client_application_name`, `client_workstation_name`, `client_user_id`, `client_accounting_string`, `priority`, `query_timeout`, `inlist_threshold`, `show_deleted_records`, `serializable`, `max_query_restarts`, `enable_hashjoin`, `enable_mergejoin`, `enable_nestloop`, `enable_seqscan`, `enable_jit_stats`, `enable_jit_join`, `enable_factrel_planner` and `factrel_size_threshold`. The contract is in `docs/session-settings.md`. A value cannot contain `;`.
+Boolean keys accept `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off` for `UnloadOverwrite`, `UnloadTimestamp`, `TcpKeepalive` and `Pooling`. `Kerberos`, `RemoteSourceRewrite` and `RequireForwardSecrecy` accept `true` and `false` only. The active `Session.<name>` settings are `time_zone`, `client_application_name`, `client_workstation_name`, `client_user_id`, `client_accounting_string`, `priority`, `query_timeout`, `inlist_threshold`, `show_deleted_records`, `serializable`, `max_query_restarts`, `enable_hashjoin`, `enable_mergejoin`, `enable_nestloop`, `enable_seqscan`, `enable_jit_stats`, `enable_jit_join`, `enable_factrel_planner` and `factrel_size_threshold`. The contract is in `docs/session-settings.md`. A value cannot contain `;`.
 
 ```csharp
 var cs = "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret;"
