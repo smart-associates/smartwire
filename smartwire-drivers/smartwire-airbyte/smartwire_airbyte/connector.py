@@ -24,8 +24,11 @@ import asyncio
 import decimal as _decimal
 import json
 import math
+import os
 import re as _re
+import shutil
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
@@ -180,7 +183,8 @@ _SPEC = {
                          "default": False, "order": 5},
             "security_level": {"type": "integer", "title": "Security level (0 plain, 2/3 TLS)",
                                "default": 0, "order": 6},
-            # SOURCE-only: streams to extract. Each {name, sql|table}.
+            # SOURCE-only: streams to extract. Each {name, sql|table} and an
+            # optional cursor_field (#992): the default cursor of the stream.
             "streams": {"type": "array", "title": "Streams (source)",
                         "items": {"type": "object"}, "order": 7},
             # GH #55: certificate verification and file containment.
@@ -200,6 +204,9 @@ _SPEC = {
                                "VARCHAR columns. NCHAR and NVARCHAR are always UTF-8.",
                 "enum": ["latin9", "latin1", "utf8"], "default": "latin9",
                 "order": 11},
+            # #992: DESTINATION-only: records for each external-table load.
+            "batch_size": {"type": "integer", "title": "Records for each load (destination)",
+                           "minimum": 1, "default": 1000, "order": 12},
         },
         # draft-07 conditional: password is required UNLESS kerberos=true.
         # "required": ["kerberos"] in the if-schema is load-bearing --
@@ -212,7 +219,8 @@ _SPEC = {
     },
     # This one artifact serves as both source and destination; Airbyte reads
     # supportsIncremental/supported_destination_sync_modes as needed.
-    "supportsIncremental": False,
+    # #992: incremental reads with a cursor_field and per-stream STATE.
+    "supportsIncremental": True,
     "supported_destination_sync_modes": ["overwrite", "append"],
 }
 
@@ -245,12 +253,15 @@ async def _connect(cfg: Dict[str, Any]):
         text_values=True)
 
 
-def _streams(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
+def _streams(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     out = []
     for s in cfg.get("streams", []):
         name = s.get("name") or s.get("stream") or s.get("table")
         sql = s.get("sql") or f'SELECT * FROM {s["table"]}'
-        out.append({"name": name, "sql": sql})
+        cursor = s.get("cursor_field")
+        if isinstance(cursor, str):
+            cursor = [cursor]
+        out.append({"name": name, "sql": sql, "cursor_field": cursor})
     return out
 
 
@@ -299,11 +310,16 @@ def cmd_discover(cfg: Dict[str, Any]) -> int:
             for s in _streams(cfg):
                 res = await c.query(_probe_sql(s["sql"]))
                 props = _schema_props(res)
-                streams.append({
+                entry = {
                     "name": s["name"],
                     "json_schema": {"type": "object", "properties": props},
-                    "supported_sync_modes": ["full_refresh"],
-                })
+                    # #992: incremental with a cursor that the user picks.
+                    "supported_sync_modes": ["full_refresh", "incremental"],
+                    "source_defined_cursor": False,
+                }
+                if s.get("cursor_field"):
+                    entry["default_cursor_field"] = s["cursor_field"]
+                streams.append(entry)
         finally:
             await c.close()
         return streams
@@ -385,7 +401,49 @@ def _coerce(oid: int, v: Optional[str]) -> Any:
     return v
 
 
-def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int) -> int:
+def _stream_state(state: Any, name: str) -> Dict[str, Any]:
+    """#992: the stream_state of one stream from the --state input. Airbyte
+    sends a list of per-stream state messages ({"type": "STREAM", "stream":
+    {"stream_descriptor": {"name"}, "stream_state"}}), alone or inside an
+    AirbyteMessage. The legacy form is {"data": {name: {...}}}."""
+    if isinstance(state, list):
+        for m in state:
+            st = m.get("state", m) if isinstance(m, dict) else {}
+            if st.get("type") == "STREAM":
+                s = st.get("stream") or {}
+                if (s.get("stream_descriptor") or {}).get("name") == name:
+                    return s.get("stream_state") or {}
+        return {}
+    if isinstance(state, dict):
+        data = state.get("data", state)
+        if isinstance(data, dict) and isinstance(data.get(name), dict):
+            return data[name]
+    return {}
+
+
+def _state_message(name: str, stream_state: Dict[str, Any]) -> Dict[str, Any]:
+    return {"type": "STATE", "state": {"type": "STREAM", "stream": {
+        "stream_descriptor": {"name": name}, "stream_state": stream_state}}}
+
+
+async def _cursor_column(c, body: str, name: str, cursor: Any) -> str:
+    """#992: the result column of the cursor_field, with the case that the
+    server gives. A cursor that is not ONE top-level column raises."""
+    if (not isinstance(cursor, list) or len(cursor) != 1
+            or not isinstance(cursor[0], str)):
+        raise ValueError(f"stream {name}: incremental sync needs a cursor_field of one"
+                         f" top-level column (got {cursor!r})")
+    probe = await c.query(f"SELECT * FROM ({body}) _sw_probe LIMIT 0")
+    hits = [col for col, _ in probe.columns if col.upper() == cursor[0].upper()]
+    if len(hits) != 1:
+        raise ValueError(f"stream {name}: cursor_field {cursor[0]!r} is not one column"
+                         f" of the stream")
+    # The name goes into the SQL text: validate it, then quote it.
+    return _safe_ident(hits[0])
+
+
+def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int,
+             state: Any = None) -> int:
     # which streams did the user select in the configured catalog?
     selected = {s["stream"]["name"]: s for s in catalog.get("streams", [])}
     by_name = {s["name"]: s for s in _streams(cfg)}
@@ -400,17 +458,60 @@ def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int) -> i
                 raise ValueError("streams not in source config: "
                                  + ", ".join(sorted(missing)))
             for name in selected:
-                spec = by_name[name]
-                res = await c.query(spec["sql"])
-                cols = [col for col, _ in res.columns]
-                oids = [oid for _, oid in res.columns]
-                for row in res.rows:
-                    data = {cols[i]: _coerce(oids[i], row[i]) for i in range(len(cols))}
-                    _emit({"type": "RECORD",
-                           "record": {"stream": name, "data": data,
-                                      "emitted_at": emitted_at}})
-                _emit({"type": "STATE",
-                       "state": {"data": {name: {"rows": len(res.rows)}}}})
+                spec, entry = by_name[name], selected[name]
+                sql, cursor_col, cursor = spec["sql"], None, None
+                old: Dict[str, Any] = {}
+                if entry.get("sync_mode") == "incremental":
+                    # #992: rows from the saved cursor on, in cursor order,
+                    # so the last row gives the next cursor. ">=" as the
+                    # Singer tap (#811): a row added later with the cursor
+                    # value of the last run is not lost. Those rows come
+                    # again; a destination that dedupes on the primary key
+                    # drops the repeats. NPS sorts NULL first, and a row
+                    # with a NULL cursor matches no ">=": only a run with
+                    # no saved cursor reads it.
+                    body = sql.strip().rstrip(";").strip()
+                    cursor_col = await _cursor_column(
+                        c, body, name, entry.get("cursor_field") or spec["cursor_field"])
+                    sql = f'SELECT * FROM ({body}) _sw_inc'
+                    old = _stream_state(state, name)
+                    saved = old.get("cursor_field")
+                    if (isinstance(saved, list) and [str(x).upper() for x in saved]
+                            == [cursor_col.upper()] and old.get("cursor") is not None):
+                        cursor = old["cursor"]
+                        # The bound value: the rendering of query_params,
+                        # as conn.stream() takes SQL text only.
+                        sql = smartwire_async._render_params(
+                            sql + f' WHERE "{cursor_col}" >= ?', [cursor])
+                    sql += f' ORDER BY "{cursor_col}"'
+                # #992: the rows come as the connector reads them; each
+                # RECORD goes out before the next row is read. An early end
+                # (an error) drains the rest with no cancel (#816 rule).
+                count = 0
+                async with c.stream(sql) as rows:
+                    head = None
+                    async for row in rows:
+                        if head is None:
+                            head = ([col for col, _ in rows.columns],
+                                    [oid for _, oid in rows.columns])
+                            kidx = ([x.upper() for x in head[0]].index(cursor_col.upper())
+                                    if cursor_col else None)
+                        cols, oids = head
+                        data = {cols[i]: _coerce(oids[i], row[i]) for i in range(len(cols))}
+                        _emit({"type": "RECORD",
+                               "record": {"stream": name, "data": data,
+                                          "emitted_at": emitted_at}})
+                        count += 1
+                        if kidx is not None and row[kidx] is not None:
+                            # NPS text of the cursor, which NPS reads back.
+                            cursor = row[kidx]
+                if cursor_col:
+                    st: Dict[str, Any] = {"cursor_field": [cursor_col]}
+                    if cursor is not None:
+                        st["cursor"] = cursor
+                else:
+                    st = {"rows": count}
+                _emit(_state_message(name, st))
         finally:
             await c.close()
     try:
@@ -543,16 +644,122 @@ def _bind_value(col: str, typ: str, v: Any) -> Any:
     return v
 
 
+# #992: the text width of the external-table field of each non-text column
+# type. The server casts the text to the column type, as it cast the INSERT
+# literal before.
+_FIELD_WIDTH = {"bigint": 64, "boolean": 16, "date": 64, "timestamp": 64}
+_NUMERIC_WIDTH = 120
+_NULL_TOKEN = "NULL"
+_DEFAULT_BATCH = 1000
+
+
+def _field_text(col: str, v: Any) -> str:
+    """#992: one value as its field of the load file, in the text that the
+    INSERT literal held before. NPS reads a '\\' before '|', '\\', LF and CR
+    as the character itself, and the NULL token with no regard to case, so
+    a string equal to it gets a '\\' in front (measured on NPS 7.2 and 11.2)."""
+    import datetime as _dt
+    if v is None:
+        return _NULL_TOKEN
+    if isinstance(v, bool):
+        s = "true" if v else "false"
+    elif isinstance(v, int):
+        s = int.__repr__(v)
+    elif isinstance(v, float):
+        if v != v or v in (float("inf"), float("-inf")):
+            raise ValueError(f"column {col}: {v!r} is not a finite number")
+        s = float.__repr__(v)
+    elif isinstance(v, _decimal.Decimal):
+        if not v.is_finite():
+            raise ValueError(f"column {col}: {v} is not a finite number")
+        s = str(v)
+    elif isinstance(v, (dict, list)):
+        s = json.dumps(v, ensure_ascii=False, allow_nan=False)
+    elif isinstance(v, (str, _dt.date, _dt.time)):
+        s = str(v)
+    else:
+        raise ValueError(f"column {col}: unsupported value type {type(v).__name__}")
+    if "\0" in s:
+        # NPS cannot store a NUL character; the INSERT path refused it too.
+        raise ValueError(f"column {col}: value contains a NUL character")
+    if s.upper() == _NULL_TOKEN:
+        return "\\" + s
+    return (s.replace("\\", "\\\\").replace("|", "\\|")
+            .replace("\n", "\\\n").replace("\r", "\\\r"))
+
+
+def _field_type(typ: str) -> str:
+    """#992: the external-table column type that carries a column's text."""
+    if typ.startswith("nvarchar("):
+        return typ
+    if typ.startswith("numeric("):
+        return "varchar(%d)" % _NUMERIC_WIDTH
+    return "varchar(%d)" % _FIELD_WIDTH[typ]
+
+
+def _sql_text(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+async def _load_rows(c, work: str, name: str, cols: List[str], types: Dict[str, str],
+                     rows: List[List[Any]]) -> None:
+    """#992: load the rows with ONE transient external table statement. The
+    row count that the server reports must equal len(rows): a lost row
+    raises, never reads as a good load."""
+    batch_dir = tempfile.mkdtemp(prefix="batch_", dir=work)
+    try:
+        path = os.path.join(batch_dir, "rows.dat")
+        fields = [(f"X{i + 1}", _field_type(types[col])) for i, col in enumerate(cols)]
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            for row in rows:
+                texts = []
+                for (_, ftype), col, v in zip(fields, cols, row):
+                    t = _field_text(col, v)
+                    if ftype.startswith("varchar(") and len(t) > int(ftype[8:-1]):
+                        raise ValueError(f"column {col}: value of {len(t)} characters is "
+                                         f"too long for {types[col]}")
+                    texts.append(t)
+                fh.write("|".join(texts) + "\n")
+        collist = ", ".join(f'"{col}"' for col in cols)
+        sql = (f"INSERT INTO {name} ({collist}) SELECT * FROM EXTERNAL {_sql_text(path)} ("
+               + ", ".join(f"{n} {t}" for n, t in fields)
+               + ") USING (REMOTESOURCE 'odbc' DELIMITER '|' ESCAPECHAR '\\'"
+               f" NULLVALUE '{_NULL_TOKEN}' MAXERRORS 1 LOGDIR {_sql_text(batch_dir)})")
+        res = await c.query(sql)
+        got = getattr(res, "update_count", -1)
+        if got != len(rows):
+            bad = ""
+            for f in sorted(os.listdir(batch_dir)):
+                if f.endswith(".nzbad"):
+                    with open(os.path.join(batch_dir, f), "rb") as fh:
+                        bad = "; first bad row: %r" % fh.read(200)
+                    break
+            raise RuntimeError(f"stream {name}: the load wrote {got} rows, not {len(rows)}{bad}")
+    finally:
+        shutil.rmtree(batch_dir, ignore_errors=True)
+
+
 def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
     """Load RECORDs into tables, one transaction for the whole run.
 
     destination_sync_mode "overwrite" replaces the table; "append" adds rows
     to it. Only these two modes exist; other modes fail before any change.
     A failure rolls back everything, so an overwrite never leaves the
-    table dropped and an append never leaves part of the rows."""
-    async def go():
-        c = await _connect(cfg)
+    table dropped and an append never leaves part of the rows.
+
+    #992: the records of a stream go to the table in loads of batch_size
+    records, each ONE transient external table statement. The load files
+    go to a private temp directory, removed at the end. Without
+    local_data_dir in the config, the driver gets that directory as
+    local_data_dir, so the server can name no other client file."""
+    batch_size = cfg.get("batch_size", _DEFAULT_BATCH)
+
+    async def go(work: str, data_dir: str):
+        if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
+            raise ValueError(f"batch_size must be an integer of 1 or more (got {batch_size!r})")
+        c = await _connect({**cfg, "local_data_dir": data_dir})
         streams: Dict[str, Any] = {}
+        pending: Dict[str, List[List[Any]]] = {}
         states: List[Dict[str, Any]] = []
         try:
             await c.execute("BEGIN")
@@ -580,6 +787,7 @@ def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
                 else:
                     await c.execute(f"CREATE TABLE {name} ({ddl})")
                 streams[name] = (cols, types)
+                pending[name] = []
             for line in stream_in:
                 line = line.strip()
                 if not line:
@@ -593,13 +801,17 @@ def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
                                          f"not in the configured catalog")
                     cols, types = streams[name]
                     data = rec["data"]
-                    collist = ", ".join(f'"{col}"' for col in cols)
-                    ph = ", ".join("?" for _ in cols)
-                    await c.query_params(
-                        f'INSERT INTO {name} ({collist}) VALUES ({ph})',
-                        [_bind_value(col, types[col], data.get(col)) for col in cols])
+                    pending[name].append([_bind_value(col, types[col], data.get(col))
+                                          for col in cols])
+                    if len(pending[name]) >= batch_size:
+                        await _load_rows(c, work, name, cols, types, pending[name])
+                        pending[name] = []
                 elif msg.get("type") == "STATE":
                     states.append(msg)
+            for name, rows in pending.items():
+                if rows:
+                    cols, types = streams[name]
+                    await _load_rows(c, work, name, cols, types, rows)
             await c.execute("COMMIT")
         except BaseException:
             try:
@@ -611,7 +823,12 @@ def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
             await c.close()
         return states
     try:
-        states = asyncio.run(go())
+        base = cfg.get("local_data_dir")
+        work = tempfile.mkdtemp(prefix="smartwire_airbyte_", dir=base)
+        try:
+            states = asyncio.run(go(work, base or work))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
     except Exception as e:
         _trace_error(f"write failed, no row loaded: {e}")
         return 1
@@ -649,6 +866,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     cfg = _load(args.config)
     catalog = _load(args.catalog)
+    # #992: the saved cursors (a per-stream list or the legacy dict).
+    state = _load(args.state) if args.state else None
 
     if command == "spec":
         return cmd_spec()
@@ -658,7 +877,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_discover(cfg)
     if command == "read":
         # emitted_at is passed in by callers/tests for determinism
-        return cmd_read(cfg, catalog, _now_ms())
+        return cmd_read(cfg, catalog, _now_ms(), state)
     if command == "write":
         return cmd_write(cfg, catalog, sys.stdin)
     _log("FATAL", f"unknown command: {command}")

@@ -11,6 +11,7 @@ from contextlib import redirect_stdout
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "smartwire-python-async"))
+sys.path.insert(0, HERE)
 from smartwire_airbyte import connector  # noqa: E402
 
 N38 = "12345678901234567890123456789012345678"
@@ -25,12 +26,21 @@ class _Res:
 
 class _Conn:
     async def query(self, sql):
+        return self._result(sql)
+
+    def _result(self, sql):
         SEEN_SQL.append(sql)
         if "missing_t" in sql:
             raise RuntimeError("Relation 'MISSING_T' does not exist")
         return _Res([("TS", 1184), ("N", 1700), ("M", 1700), ("F", 701)],
                     [["2020-02-29 12:00:00.5", N38, N3810, "NaN"],
                      [None, "-.5", "0", "Infinity"]])
+
+    def stream(self, sql, fetch_size=1000, timeout=None):
+        # #992: the read streams its rows.
+        from _fake_stream import FakeRowStream
+        r = self._result(sql)
+        return FakeRowStream(r.columns, r.rows)
 
     async def close(self):
         pass
