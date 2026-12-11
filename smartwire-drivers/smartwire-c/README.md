@@ -230,6 +230,18 @@ The header `smartwire.h` has the full contract of each function.
 | `smartwire_stmt_execute`, `smartwire_stmt_stream`, `smartwire_stmt_nparams`, `smartwire_stmt_free` | | Run, stream, count or free a prepared statement. |
 | `int smartwire_execute_batch(c, st, nsets, params, counts, failed_set)` | `0` or `-1` | Many parameter sets of ONE INSERT, UPDATE or DELETE. All or none: a failed set rolls back every set. Use an external table for bulk data. |
 
+### Catalog and DDL (#948)
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `smartwire_result *smartwire_catalog_query(c, key, params)` | result, or `NULL` | Run one query of `catalog-queries.json` by its key. `params` is a NULL-ended list of name, value pairs. |
+| `smartwire_catalog_databases(c, pattern)` | result, or `NULL` | The databases. |
+| `smartwire_catalog_schemas(c, database, schema_pattern)` | result, or `NULL` | The schemas. |
+| `smartwire_catalog_tables`, `_views`, `_procedures`, `_synonyms`, `_sequences` `(c, database, schema_pattern, name_pattern)` | result, or `NULL` | The objects of one kind. A pattern `NULL` matches every name. |
+| `smartwire_catalog_columns(c, database, schema, relation)` | result, or `NULL` | The columns of one table or view. |
+| `smartwire_catalog_keys(c, kind, database, schema, relation)` | result, or `NULL` | The key columns of one table. `kind` is `"primary"`, `"unique"`, `"foreign"` or `"referencing"`. |
+| `smartwire_result *smartwire_catalog_ddl(c, object, params)` | result, or `NULL` | The DDL of one table, view, procedure, synonym or sequence: one row for each statement. |
+
 ## Session settings (#981)
 
 The library applies NPS session settings (time zone, client name, priority, optimizer switches, query timeout and more) to every new connection. `smartwire-drivers/session-settings.json` is the list of settings, and `docs/session-settings.md` is the contract that all drivers follow. The library carries a copy of the catalog; `make check` fails when the copy differs (`tools/gen_session_catalog.py` writes it).
@@ -341,6 +353,58 @@ o.char_varchar_encoding = "utf8";
 char err[512];
 smartwire_conn *c = smartwire_connect_opts2(&o, sizeof o, 0, err, sizeof err);
 ```
+
+## Catalog API and DDL reconstruction (#948)
+
+The catalog queries and the DDL rules are data. The library holds a copy of
+the shared file `smartwire-drivers/catalog-queries.json` (`make check` fails
+when the copy is stale) and holds no catalog SQL of its own. For each key,
+the library takes the first active row, in `rule_order`, whose `min_nps` and
+`max_nps` hold the NPS version of the session. The library reads the version
+once for each connection, with the query `nps_version` of the file.
+
+```c
+smartwire_result *t = smartwire_catalog_tables(c, NULL, "ADMIN", "SALES%");
+for (int i = 0; t && i < smartwire_nrows(t); i++)
+    printf("%s.%s\n", smartwire_value(t, i, 1), smartwire_value(t, i, 2));
+smartwire_result_free(t);
+
+const char *p[] = { "schema", "ADMIN", "relation", "SALES_2026", NULL };
+smartwire_result *d = smartwire_catalog_ddl(c, "table", p);
+if (!d) fprintf(stderr, "%s\n", smartwire_error(c));
+for (int i = 0; d && i < smartwire_nrows(d); i++)
+    puts(smartwire_value(d, i, 0));        /* CREATE TABLE ...; COMMENT ON ...; */
+smartwire_result_free(d);
+```
+
+- A name is the name as NPS stores it: an unquoted name is upper case. Do
+  not add quotes. The library quotes an identifier and binds every other
+  value as a literal.
+- A pattern is a LIKE pattern. NPS takes the backslash as the escape
+  character: `I948\_%` matches `I948_T` and not `I948XT`.
+- `database` names another database of the same appliance. `NULL` is the
+  current database.
+- A failure is never an empty result. An unknown key or parameter, a
+  required parameter with no value and an empty identifier return `NULL`,
+  and the library sends nothing. A server error returns `NULL` with the
+  server text. A lookup of one object that finds no row returns `NULL`
+  ("no such object"). A list with no match returns a result with 0 rows.
+- The result columns of each key are the `columns` of its row in the file.
+- The DDL parameters: `table` takes `schema` and `relation`; `view` takes
+  `schema` and `view`; `procedure` takes `schema`, `procedure` and
+  `arguments` (the text of the ARGUMENTS column, for example `(INTEGER)`);
+  `synonym` takes `schema` and `synonym`; `sequence` takes `database`,
+  `schema` and `sequence`.
+- The DDL names the schema and not the database. A rule refuses an object
+  that it cannot rebuild (an EXTERNAL TABLE, a TEMP TABLE). The DDL of a
+  table with a foreign key needs the referred table first.
+- A list reads the view of one database. The file also names an `_xdb` view
+  for some lists; the library does not use it.
+- Live proof on NPS 7.2 and 11.2 (`build/live_948_catalog_e2e`): for a
+  table with keys, defaults, comments, DISTRIBUTE ON and ORGANIZE ON, a
+  view, a synonym, a sequence and a procedure, the library built the DDL,
+  dropped the object, ran the DDL and got the same DDL and the same catalog
+  rows again.
 
 ## JSON, JSONB and JSONPATH encoding (#1063)
 

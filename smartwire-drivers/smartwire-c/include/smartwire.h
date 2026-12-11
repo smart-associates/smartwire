@@ -950,6 +950,88 @@ int smartwire_execute_batch(smartwire_conn *c, const smartwire_stmt *st, int nse
                            const char *const *params, long long *counts, int *failed_set);
 void smartwire_stmt_free(smartwire_stmt *st);
 
+/*
+ * (0.2.12, #948) Catalog API and DDL reconstruction.
+ *
+ * The catalog queries and the DDL rules are data: the library holds a copy
+ * of the shared file catalog-queries.json and reads its rows. The library
+ * picks, for each key, the first active row whose version range holds the
+ * NPS version of the session (read once with version()).
+ *
+ * `params` is a NULL-ended list of name, value pairs, for example
+ *   const char *p[] = { "schema", "ADMIN", "relation", "T1", NULL };
+ * or NULL for no parameter. A value NULL means "not given": the parameter
+ * takes the default of its row (a pattern takes '%'). The parameter names
+ * and kinds of each key are in the file. A name is the name exactly as NPS
+ * stores it: an unquoted name is upper case. Do not add quotes. The library
+ * quotes an identifier parameter and binds every other value as a literal.
+ * A pattern is a LIKE pattern; a backslash before '_' or '%' matches that
+ * character as such.
+ *
+ * `database` (or the parameter "database") names another database of the
+ * same appliance; NULL is the current database.
+ *
+ * Each call returns a result (free it with smartwire_result_free()), or
+ * NULL with smartwire_error(). A failure is never an empty result:
+ *   - an unknown key, an unknown parameter name, a required parameter with
+ *     no value, an empty identifier: NULL, and nothing was sent;
+ *   - a query that fails on the server: NULL with the server error;
+ *   - a lookup of ONE object (keys "table", "view", "columns", "synonym",
+ *     "procedure_definition", "sequence_attributes") that finds no row:
+ *     NULL, "found no row: no such object".
+ * A list query with no row (no table matches, no key on the table) returns
+ * a result with 0 rows.
+ */
+smartwire_result *smartwire_catalog_query(smartwire_conn *c, const char *key,
+                                          const char *const *params);
+/* The lists. A pattern NULL matches every name. */
+smartwire_result *smartwire_catalog_databases(smartwire_conn *c, const char *database_pattern);
+smartwire_result *smartwire_catalog_schemas(smartwire_conn *c, const char *database,
+                                            const char *schema_pattern);
+smartwire_result *smartwire_catalog_tables(smartwire_conn *c, const char *database,
+                                           const char *schema_pattern, const char *table_pattern);
+smartwire_result *smartwire_catalog_views(smartwire_conn *c, const char *database,
+                                          const char *schema_pattern, const char *view_pattern);
+smartwire_result *smartwire_catalog_procedures(smartwire_conn *c, const char *database,
+                                               const char *schema_pattern,
+                                               const char *procedure_pattern);
+smartwire_result *smartwire_catalog_synonyms(smartwire_conn *c, const char *database,
+                                             const char *schema_pattern,
+                                             const char *synonym_pattern);
+smartwire_result *smartwire_catalog_sequences(smartwire_conn *c, const char *database,
+                                              const char *schema_pattern,
+                                              const char *sequence_pattern);
+/* The columns of ONE table or view (schema and relation are exact names).
+ * No such relation is an error. */
+smartwire_result *smartwire_catalog_columns(smartwire_conn *c, const char *database,
+                                            const char *schema, const char *relation);
+/* The keys of ONE table. kind is "primary", "unique", "foreign" or
+ * "referencing" (the foreign keys of other tables that refer to this
+ * table). One row for each key column. A table with no such key gives a
+ * result with 0 rows. */
+smartwire_result *smartwire_catalog_keys(smartwire_conn *c, const char *kind,
+                                         const char *database, const char *schema,
+                                         const char *relation);
+/*
+ * The DDL of one object, built from the catalog rows. object is "table",
+ * "view", "procedure", "synonym" or "sequence". The parameters:
+ *   table      schema, relation            (database optional)
+ *   view       schema, view                (database optional)
+ *   procedure  schema, procedure, arguments (the text of the ARGUMENTS
+ *              column of smartwire_catalog_procedures(); database optional)
+ *   synonym    schema, synonym             (database optional)
+ *   sequence   database, schema, sequence  (all three required)
+ * Returns a result with one column "DDL" and one row for each statement,
+ * in the order in which they must run (CREATE first, then each COMMENT
+ * ON). Each statement ends with ';'. Returns NULL with smartwire_error()
+ * when the object does not exist, when a rule refuses it (for example an
+ * EXTERNAL TABLE), or when a catalog query fails: never part of the DDL.
+ * The DDL names the schema but not the database. The DDL of a table with a
+ * foreign key needs the referred table first.
+ */
+smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
+                                        const char *const *params);
+
 #ifdef __cplusplus
 }
 #endif

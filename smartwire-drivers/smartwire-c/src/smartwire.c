@@ -300,6 +300,10 @@ struct smartwire_conn {
     struct smartwire_stream *stream;
     /* (#816) The drain timeout of an early stream end, in ms; 0 = none. */
     int drain_timeout_ms;
+    /* (#948) The NPS version of the session for the catalog rows, read once
+     * by the first catalog call; nps_nver = 0 means not read yet. */
+    int nps_ver[8];
+    int nps_nver;
 };
 #define SW_MAX_NOTICES 100
 
@@ -8999,6 +9003,2266 @@ int smartwire_cancel_signal(smartwire_conn *c)
     if (!c) return -1;
     atomic_store(&c->cancel_req, 1);
     return 0;
+}
+
+/* ---- catalog API and DDL reconstruction (#948 part 4) -------------------------
+ *
+ * Every catalog query and every DDL rule is DATA: the rows of the shared
+ * file smartwire-drivers/catalog-queries.json, copied below byte for byte
+ * (`make check` fails when the copy is stale). This code holds no catalog
+ * SQL. It is a port of the reference reader packaging/catalog_queries.py:
+ * pick the first active row of a key, in rule_order, whose version range
+ * holds the server version; fill {FROM}, {FROM:_v_x} and {IDENT:name} with
+ * quoted identifiers; bind each :name through the '?' API of the library
+ * (smartwire_query_params), so a value is always a quoted literal. */
+/* BEGIN GENERATED catalog queries (tools/gen_catalog_queries.py) */
+static const char sw_catalog_queries_json[] =
+    "{\012"
+    "  \"_about\": \"Catalog queries and DDL rules that the SmartWire drivers share (#943). Rows are data: add or change a row, not code. A reader picks, for a key, the first row in rule_order with is_active=true whose version range holds the server version; min_nps and max_nps compare on as many numbers as they have, so max_nps '7.2' holds 7.2.1.11 and null means no limit. SQL placeholders: :name is a bound value of the 'params' list (a driver binds it in its own style); {FROM} is the 'view' of the row and {FROM:_v_x} names another view, each as \\\"<database>\\\"..view when the database parameter is set; {IDENT:name} is the parameter as a quoted identifier. Param kinds: 'value' (exact, as NPS stores the name: unquoted names are upper case), 'like' (a LIKE pattern, default '%'), 'int', 'identifier'. 'columns' lists the result columns in order. 'xdb_view' is the cross-database form of 'view' (one query for all databases) when it exists; NPS refuses it to a user without the right ('Permission denied'), so a reader falls back to the view of each database. Each driver ships a byte-equal copy of this file; the gate packaging/tests/test_catalog_queries_943.py fails when a copy differs. packaging/catalog_queries.py is the reference reader and validator.\",\012"
+    "  \"version\": 1,\012"
+    "  \"parameter_contract\": {\012"
+    "    \"_about\": \"How a driver passes parameters. Read it as data; a driver must not guess.\",\012"
+    "    \"identifier_case\": \"stored\",\012"
+    "    \"identifier_case_about\": \"A 'value' or 'identifier' parameter is the name exactly as NPS stores it: an unquoted name is upper case, a quoted name keeps its case, spaces and hyphens. The driver must not fold the case and must not add quotes: the reader quotes an 'identifier' itself and binds a 'value' as text. An empty identifier is an error. NPS refuses a double quote inside a name (\\\"invalid character\\\", live 7.2 and 11.2); the reader still doubles one.\",\012"
+    "    \"null_means_default\": true,\012"
+    "    \"null_means_default_about\": \"A parameter that is absent or NULL takes its 'default' (for a 'like' pattern '%', which matches every name). A required parameter with no value is an error, never a NULL bind.\",\012"
+    "    \"like_escape\": \"\\\\\",\012"
+    "    \"like_escape_about\": \"NPS LIKE takes backslash as the escape character with no ESCAPE clause (live 7.2 and 11.2). To match a name that holds '_' or '%' as such, put a backslash before each '_', '%' and backslash: I943\\\\_T matches I943_T and not I943XT.\",\012"
+    "    \"empty_means\": [\012"
+    "      \"not_found\",\012"
+    "      \"empty\"\012"
+    "    ],\012"
+    "    \"empty_means_about\": \"Per query: 'not_found' means no row is an error (no such object); 'empty' means no row is a valid answer (no keys, RANDOM distribution).\",\012"
+    "    \"xdb_view_about\": \"Only a query with no 'value' parameter may have an xdb_view. An exact lookup reads the view of one database: the _xdb view would give the rows of every database with the same schema and name.\"\012"
+    "  },\012"
+    "  \"queries\": [\012"
+    "    {\012"
+    "      \"key\": \"nps_version\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": null,\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"not_found\",\012"
+    "      \"sql\": \"SELECT version() AS version\",\012"
+    "      \"params\": [],\012"
+    "      \"columns\": [\012"
+    "        \"version\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"sqlalchemy _get_server_version_info\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"Gives 'Release 7.2.1.11-P2 [Build 7]' or 'Release 11.2.1.10 [Build 300]'. A reader takes the numbers after 'Release' and compares them with min_nps and max_nps.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"databases\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": null,\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, owner, objid, defschema, encoding FROM _v_database WHERE database LIKE :database_pattern ORDER BY database\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"owner\",\012"
+    "        \"objid\",\012"
+    "        \"defschema\",\012"
+    "        \"encoding\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"jdbc getCatalogs\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"_v_database is global: it has no per-database or _xdb form.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"schemas\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_schema\",\012"
+    "      \"xdb_view\": \"_v_schema_xdb\",\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, schema, owner, schemaid FROM {FROM} WHERE schema LIKE :schema_pattern AND schemaid > :min_schemaid ORDER BY database, schema\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"min_schemaid\",\012"
+    "          \"kind\": \"int\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": 200000\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"owner\",\012"
+    "        \"schemaid\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"jdbc getSchemas\",\012"
+    "        \"sqlalchemy get_schema_names\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"min_schemaid (default 200000, as SQLAlchemy uses) hides the system schemas such as DEFINITION_SCHEMA and INFORMATION_SCHEMA; min_schemaid=0 lists them. The lab test database had no schema below 200000. The lab users get 'Permission denied' on the _xdb view.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"tables\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_table\",\012"
+    "      \"xdb_view\": \"_v_table_xdb\",\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, schema, tablename, objtype, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND tablename LIKE :table_pattern AND objtype LIKE :objtype_pattern AND objid > :min_objid ORDER BY database, schema, tablename\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"table_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"objtype_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"min_objid\",\012"
+    "          \"kind\": \"int\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": 200000\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"tablename\",\012"
+    "        \"objtype\",\012"
+    "        \"owner\",\012"
+    "        \"description\",\012"
+    "        \"objid\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"jdbc getTables\",\012"
+    "        \"sqlalchemy get_table_names\",\012"
+    "        \"pyida ida_tables (reads _v_objects)\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"OBJTYPE is 'TABLE', 'EXTERNAL TABLE' or 'TEMP TABLE'. In a LIKE pattern '_' matches any one character: use the exact key 'table' for one table.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"table\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_table\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"not_found\",\012"
+    "      \"sql\": \"SELECT database, schema, tablename, objtype, owner, description, objid FROM {FROM} WHERE schema = :schema AND tablename = :relation AND objid > :min_objid\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"relation\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"min_objid\",\012"
+    "          \"kind\": \"int\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": 200000\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"tablename\",\012"
+    "        \"objtype\",\012"
+    "        \"owner\",\012"
+    "        \"description\",\012"
+    "        \"objid\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"sqlalchemy get_table_oid\",\012"
+    "        \"sqlalchemy has_table\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"One table, by the names as NPS stores them (unquoted names are upper case). No row means no such table. OBJTYPE can be 'EXTERNAL TABLE' or 'TEMP TABLE': the table DDL rule refuses both.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"views\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_view\",\012"
+    "      \"xdb_view\": \"_v_view_xdb\",\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, schema, viewname, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND viewname LIKE :view_pattern AND objid > :min_objid ORDER BY database, schema, viewname\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"view_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"min_objid\",\012"
+    "          \"kind\": \"int\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": 200000\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"viewname\",\012"
+    "        \"owner\",\012"
+    "        \"description\",\012"
+    "        \"objid\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"jdbc getTables\",\012"
+    "        \"sqlalchemy get_view_names\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"Every database also shows about 310 built-in system views (objid < 200000; 309 on 7.2, 311 on 11.2). min_objid=0 lists them too.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"view\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_view\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"not_found\",\012"
+    "      \"sql\": \"SELECT database, schema, viewname, owner, description, definition FROM {FROM} WHERE schema = :schema AND viewname = :view\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"view\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"viewname\",\012"
+    "        \"owner\",\012"
+    "        \"description\",\012"
+    "        \"definition\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"sqlalchemy get_view_definition\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"DEFINITION is the text that NPS keeps after it rewrites the view, with a ';' at the end, for example: SELECT T.\\\"ID\\\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC); The same on 7.2 and 11.2.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"columns\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_relation_column\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"not_found\",\012"
+    "      \"sql\": \"SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM {FROM} WHERE schema = :schema AND name = :relation ORDER BY attnum\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"relation\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"relation\",\012"
+    "        \"relation_type\",\012"
+    "        \"attnum\",\012"
+    "        \"attname\",\012"
+    "        \"format_type\",\012"
+    "        \"attnotnull\",\012"
+    "        \"coldefault\",\012"
+    "        \"description\",\012"
+    "        \"atttypid\",\012"
+    "        \"attcolleng\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"jdbc getColumns\",\012"
+    "        \"sqlalchemy get_columns\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"Works for a table, a view and a sequence (RELATION_TYPE TABLE, VIEW, SEQUENCE). FORMAT_TYPE carries the size: CHARACTER VARYING(20), NUMERIC(12,3), NATIONAL CHARACTER VARYING(30). COLDEFAULT is the catalog text: 'x'::\\\"NVARCHAR\\\" for a VARCHAR column with DEFAULT 'x', 0, NOW(). ATTNOTNULL is BOOLEAN.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"distribution_columns\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_table_dist_map\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, schema, tablename, distseqno, attname FROM {FROM} WHERE schema = :schema AND tablename = :relation ORDER BY distseqno\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"relation\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"tablename\",\012"
+    "        \"distseqno\",\012"
+    "        \"attname\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"sqlalchemy get_table_options\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"No row means DISTRIBUTE ON RANDOM. DISTSEQNO keeps the order of DISTRIBUTE ON (CUST, ID).\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"organize_columns\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_table_organize_column\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM {FROM} o JOIN {FROM:_v_table} t ON t.objid = o.objid WHERE o.schema = :schema AND o.tablename = :relation ORDER BY o.orgseqno\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"relation\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"tablename\",\012"
+    "        \"orgseqno\",\012"
+    "        \"attname\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"sqlalchemy get_table_options\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"This view has no DATABASE and no OWNER column (7.2 and 11.2), so the query takes DATABASE from _v_table of the same database. No row means no ORGANIZE ON.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"primary_key\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_relation_keydata\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM {FROM} WHERE contype = 'p' AND schema = :schema AND relation = :relation ORDER BY conseq\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"relation\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"relation\",\012"
+    "        \"constraintname\",\012"
+    "        \"conseq\",\012"
+    "        \"attname\",\012"
+    "        \"deferrable\",\012"
+    "        \"deferred\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"jdbc getPrimaryKeys\",\012"
+    "        \"sqlalchemy get_pk_constraint\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"One row per key column. NPS records the key but does not enforce it. DEFERRABLE is 'NOT DEFERRABLE' and DEFERRED is 'INITIALLY IMMEDIATE' by default.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"unique_keys\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_relation_keydata\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM {FROM} WHERE contype = 'u' AND schema = :schema AND relation = :relation ORDER BY constraintname, conseq\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"relation\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"relation\",\012"
+    "        \"constraintname\",\012"
+    "        \"conseq\",\012"
+    "        \"attname\",\012"
+    "        \"deferrable\",\012"
+    "        \"deferred\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"jdbc getIndexInfo\",\012"
+    "        \"sqlalchemy get_unique_constraints\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"One row per key column, grouped by CONSTRAINTNAME.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"foreign_keys\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_relation_keydata\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM {FROM} WHERE contype = 'f' AND schema = :schema AND relation = :relation ORDER BY constraintname, conseq\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"relation\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"relation\",\012"
+    "        \"constraintname\",\012"
+    "        \"conseq\",\012"
+    "        \"attname\",\012"
+    "        \"pkdatabase\",\012"
+    "        \"pkschema\",\012"
+    "        \"pkrelation\",\012"
+    "        \"pkattname\",\012"
+    "        \"pkconseq\",\012"
+    "        \"updt_type\",\012"
+    "        \"del_type\",\012"
+    "        \"match_type\",\012"
+    "        \"deferrable\",\012"
+    "        \"deferred\",\012"
+    "        \"refconstrname\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"jdbc getImportedKeys\",\012"
+    "        \"sqlalchemy get_foreign_keys\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"The keys of this table that refer to other tables. UPDT_TYPE and DEL_TYPE are 'NO ACTION', 'CASCADE' and so on. MATCH_TYPE is 'UNSPECIFIED'. REFCONSTRNAME is the referred key; it is '' (not NULL) on a primary or unique key row.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"referencing_keys\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_relation_keydata\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM {FROM} WHERE contype = 'f' AND pkschema = :schema AND pkrelation = :relation ORDER BY database, schema, relation, constraintname, conseq\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"relation\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"relation\",\012"
+    "        \"constraintname\",\012"
+    "        \"conseq\",\012"
+    "        \"attname\",\012"
+    "        \"pkdatabase\",\012"
+    "        \"pkschema\",\012"
+    "        \"pkrelation\",\012"
+    "        \"pkattname\",\012"
+    "        \"pkconseq\",\012"
+    "        \"updt_type\",\012"
+    "        \"del_type\",\012"
+    "        \"match_type\",\012"
+    "        \"deferrable\",\012"
+    "        \"deferred\",\012"
+    "        \"refconstrname\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"jdbc getExportedKeys\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"The foreign keys of other tables that refer to this table. NPS keeps a foreign key in the catalog of the database of the referring table.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"procedures\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_procedure\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND procedure LIKE :procedure_pattern ORDER BY database, schema, procedure, proceduresignature\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"procedure_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"procedure\",\012"
+    "        \"proceduresignature\",\012"
+    "        \"arguments\",\012"
+    "        \"numargs\",\012"
+    "        \"returns\",\012"
+    "        \"varargs\",\012"
+    "        \"executedasowner\",\012"
+    "        \"owner\",\012"
+    "        \"description\",\012"
+    "        \"objid\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"jdbc getProcedures\",\012"
+    "        \"jdbc getProcedureColumns\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"_v_procedure has no _xdb form: read it in each database. ARGUMENTS is '(INTEGER, CHARACTER VARYING(20))'; a VARARGS procedure has '()' and VARARGS true. EXECUTEDASOWNER is BOOLEAN: false means EXECUTE AS CALLER.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"procedure_definition\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_procedure\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"not_found\",\012"
+    "      \"sql\": \"SELECT database, schema, procedure, proceduresignature, arguments, returns, varargs, executedasowner, owner, description, proceduresource FROM {FROM} WHERE schema = :schema AND procedure = :procedure AND arguments = :arguments\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"procedure\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"arguments\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"procedure\",\012"
+    "        \"proceduresignature\",\012"
+    "        \"arguments\",\012"
+    "        \"returns\",\012"
+    "        \"varargs\",\012"
+    "        \"executedasowner\",\012"
+    "        \"owner\",\012"
+    "        \"description\",\012"
+    "        \"proceduresource\"\012"
+    "      ],\012"
+    "      \"used_by\": [],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"One overload, by the name and ARGUMENTS as NPS stores them: P and (INTEGER, CHARACTER VARYING(20)). Do not look it up by PROCEDURESIGNATURE: NPS keeps the name there as the CREATE wrote it, so a quoted CREATE gives \\\"P\\\"(INTEGER) and an unquoted one P(INTEGER) (live 7.2). PROCEDURESOURCE is the text between BEGIN_PROC and END_PROC, with its newlines.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"synonyms\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_synonym\",\012"
+    "      \"xdb_view\": \"_v_synonym_xdb\",\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND synonym_name LIKE :synonym_pattern ORDER BY database, schema, synonym_name\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"synonym_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"synonym_name\",\012"
+    "        \"refdatabase\",\012"
+    "        \"refschema\",\012"
+    "        \"refobjname\",\012"
+    "        \"owner\",\012"
+    "        \"description\",\012"
+    "        \"objid\"\012"
+    "      ],\012"
+    "      \"used_by\": [],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"REFDATABASE, REFSCHEMA and REFOBJNAME name the object as the CREATE SYNONYM gave it.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"synonym\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_synonym\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"not_found\",\012"
+    "      \"sql\": \"SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM {FROM} WHERE schema = :schema AND synonym_name = :synonym\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"synonym\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"synonym_name\",\012"
+    "        \"refdatabase\",\012"
+    "        \"refschema\",\012"
+    "        \"refobjname\",\012"
+    "        \"owner\",\012"
+    "        \"description\"\012"
+    "      ],\012"
+    "      \"used_by\": [],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"sequences\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_sequence\",\012"
+    "      \"xdb_view\": \"_v_sequence_xdb\",\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, schema, seqname, owner, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND seqname LIKE :sequence_pattern AND objid > :min_objid ORDER BY database, schema, seqname\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"sequence_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"min_objid\",\012"
+    "          \"kind\": \"int\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": 200000\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"seqname\",\012"
+    "        \"owner\",\012"
+    "        \"objid\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"sqlalchemy has_sequence\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"_v_sequence has no START, INCREMENT or limits: see 'sequence_attributes'.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"sequence_attributes\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": null,\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"not_found\",\012"
+    "      \"sql\": \"SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM {IDENT:database}.{IDENT:schema}.{IDENT:sequence}\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"sequence\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"sequence_name\",\012"
+    "        \"data_type\",\012"
+    "        \"datatype\",\012"
+    "        \"last_value\",\012"
+    "        \"increment_by\",\012"
+    "        \"min_value\",\012"
+    "        \"max_value\",\012"
+    "        \"is_cycled\",\012"
+    "        \"is_called\",\012"
+    "        \"cache_value\",\012"
+    "        \"start_with\"\012"
+    "      ],\012"
+    "      \"used_by\": [],\012"
+    "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "      \"first_seen\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"A sequence reads as a one-row relation. The lab users get 'Permission denied' on _vt_sequence. DATATYPE is the type OID: 20 BIGINT, 23 INTEGER, 21 SMALLINT, 2500 BYTEINT (live, 7.2 and 11.2); another OID gives a NULL DATA_TYPE, and the sequence DDL rule refuses it. START_WITH is LAST_VALUE before the first NEXT VALUE, else the next value; NPS hands out values from a cache, so a new sequence that starts there gives no value twice. Version difference: CACHE_VALUE of a default INTEGER sequence is 10000 on 7.2 and 100000 on 11.2. CREATE SEQUENCE has no CACHE clause, so the DDL omits it.\"\012"
+    "    }\012"
+    "  ],\012"
+    "  \"ddl\": {\012"
+    "    \"_about\": \"DDL reconstruction rules as data (#943). A renderer picks the first active object row for the server version, in rule_order, as for the queries. It runs each query of 'sources' with the object parameters; the first row of 'object_source' is the object row. Each source keeps the 'empty_means' of its query: no row where it is 'not_found' is an error, never empty DDL, and more than one object row is an error too. Each guard of 'guards' must hold on the object row ({field, in: [values]} or {field, set: true}), else the renderer refuses with the guard reason. It then renders the clauses in 'clause_order'. A clause with 'new_statement' starts a new statement; with a 'source', each rendered row or group is a statement of its own. A clause without 'new_statement' adds its text to the current statement. The renderer gives the statements in order and adds 'statement_terminator' to each one that does not already end with it. Clause fields: 'source' (a source name; none means the object row only); 'if' (a field: render only a row where it is true); 'if_set' (a field: render only a row where it is not NULL and not ''); 'group_by' (a field: render once for each group of rows with the same value, in the order of the first row; '*' makes one group of all rows); 'lists' ({name: field}: in a group, the field of each row as a quoted identifier, joined with ', '); 'template'; 'separator' (between rendered rows or groups); 'prefix' and 'suffix' (around the joined text when it is not empty); 'if_empty' (the text when the source has no row); 'parts' ({name: {if or if_set, then, else}}: a template chosen by a field). Placeholders: {field} the raw text, {field:ident} a quoted identifier (\\\" doubled), {field:literal} a string literal (' doubled). A field comes from the current row, then the object row, then the parameters. A field is true when it is boolean true, a number other than 0, or a text other than '', 'f', 'false', '0', 'no' (any case); NULL is false. Use 'if' only for a BOOLEAN column and 'if_set' for a value: with 'if', a DEFAULT 0 reads as false (the live round trip lost one). The live run renders each active object, drops the object, runs the DDL and compares the catalog rows before and after.\",\012"
+    "    \"statement_terminator\": \";\",\012"
+    "    \"objects\": [\012"
+    "      {\012"
+    "        \"object\": \"table\",\012"
+    "        \"rule_order\": 10,\012"
+    "        \"is_active\": true,\012"
+    "        \"status\": \"enabled\",\012"
+    "        \"min_nps\": \"7.2\",\012"
+    "        \"max_nps\": null,\012"
+    "        \"params\": [\012"
+    "          {\012"
+    "            \"name\": \"database\",\012"
+    "            \"kind\": \"identifier\",\012"
+    "            \"required\": false,\012"
+    "            \"default\": null\012"
+    "          },\012"
+    "          {\012"
+    "            \"name\": \"schema\",\012"
+    "            \"kind\": \"value\",\012"
+    "            \"required\": true,\012"
+    "            \"default\": null\012"
+    "          },\012"
+    "          {\012"
+    "            \"name\": \"relation\",\012"
+    "            \"kind\": \"value\",\012"
+    "            \"required\": true,\012"
+    "            \"default\": null\012"
+    "          }\012"
+    "        ],\012"
+    "        \"sources\": {\012"
+    "          \"table\": \"table\",\012"
+    "          \"columns\": \"columns\",\012"
+    "          \"primary_key\": \"primary_key\",\012"
+    "          \"unique_keys\": \"unique_keys\",\012"
+    "          \"foreign_keys\": \"foreign_keys\",\012"
+    "          \"distribution_columns\": \"distribution_columns\",\012"
+    "          \"organize_columns\": \"organize_columns\"\012"
+    "        },\012"
+    "        \"object_source\": \"table\",\012"
+    "        \"guards\": [\012"
+    "          {\012"
+    "            \"field\": \"objtype\",\012"
+    "            \"in\": [\012"
+    "              \"TABLE\"\012"
+    "            ],\012"
+    "            \"reason\": \"only a permanent table: an EXTERNAL TABLE or a TEMP TABLE needs other DDL\"\012"
+    "          }\012"
+    "        ],\012"
+    "        \"clause_order\": [\012"
+    "          \"create\",\012"
+    "          \"columns\",\012"
+    "          \"primary_key\",\012"
+    "          \"unique_keys\",\012"
+    "          \"foreign_keys\",\012"
+    "          \"close\",\012"
+    "          \"distribute\",\012"
+    "          \"organize\",\012"
+    "          \"table_comment\",\012"
+    "          \"column_comments\"\012"
+    "        ],\012"
+    "        \"clauses\": {\012"
+    "          \"create\": {\012"
+    "            \"new_statement\": true,\012"
+    "            \"template\": \"CREATE TABLE {schema:ident}.{tablename:ident}\\n(\\n\"\012"
+    "          },\012"
+    "          \"columns\": {\012"
+    "            \"source\": \"columns\",\012"
+    "            \"template\": \"    {attname:ident} {format_type}{default}{not_null}\",\012"
+    "            \"separator\": \",\\n\",\012"
+    "            \"parts\": {\012"
+    "              \"default\": {\012"
+    "                \"if_set\": \"coldefault\",\012"
+    "                \"then\": \" DEFAULT {coldefault}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"not_null\": {\012"
+    "                \"if\": \"attnotnull\",\012"
+    "                \"then\": \" NOT NULL\",\012"
+    "                \"else\": \"\"\012"
+    "              }\012"
+    "            }\012"
+    "          },\012"
+    "          \"primary_key\": {\012"
+    "            \"source\": \"primary_key\",\012"
+    "            \"group_by\": \"constraintname\",\012"
+    "            \"lists\": {\012"
+    "              \"columns\": \"attname\"\012"
+    "            },\012"
+    "            \"template\": \",\\n    CONSTRAINT {constraintname:ident} PRIMARY KEY ({columns})\"\012"
+    "          },\012"
+    "          \"unique_keys\": {\012"
+    "            \"source\": \"unique_keys\",\012"
+    "            \"group_by\": \"constraintname\",\012"
+    "            \"lists\": {\012"
+    "              \"columns\": \"attname\"\012"
+    "            },\012"
+    "            \"template\": \",\\n    CONSTRAINT {constraintname:ident} UNIQUE ({columns})\"\012"
+    "          },\012"
+    "          \"foreign_keys\": {\012"
+    "            \"source\": \"foreign_keys\",\012"
+    "            \"group_by\": \"constraintname\",\012"
+    "            \"lists\": {\012"
+    "              \"columns\": \"attname\",\012"
+    "              \"pk_columns\": \"pkattname\"\012"
+    "            },\012"
+    "            \"template\": \",\\n    CONSTRAINT {constraintname:ident} FOREIGN KEY ({columns}) REFERENCES {pkschema:ident}.{pkrelation:ident} ({pk_columns}) ON UPDATE {updt_type} ON DELETE {del_type}\"\012"
+    "          },\012"
+    "          \"close\": {\012"
+    "            \"template\": \"\\n)\\n\"\012"
+    "          },\012"
+    "          \"distribute\": {\012"
+    "            \"source\": \"distribution_columns\",\012"
+    "            \"group_by\": \"*\",\012"
+    "            \"lists\": {\012"
+    "              \"columns\": \"attname\"\012"
+    "            },\012"
+    "            \"template\": \"DISTRIBUTE ON ({columns})\",\012"
+    "            \"if_empty\": \"DISTRIBUTE ON RANDOM\"\012"
+    "          },\012"
+    "          \"organize\": {\012"
+    "            \"source\": \"organize_columns\",\012"
+    "            \"group_by\": \"*\",\012"
+    "            \"lists\": {\012"
+    "              \"columns\": \"attname\"\012"
+    "            },\012"
+    "            \"template\": \"\\nORGANIZE ON ({columns})\"\012"
+    "          },\012"
+    "          \"table_comment\": {\012"
+    "            \"if_set\": \"description\",\012"
+    "            \"new_statement\": true,\012"
+    "            \"template\": \"COMMENT ON TABLE {schema:ident}.{tablename:ident} IS {description:literal}\"\012"
+    "          },\012"
+    "          \"column_comments\": {\012"
+    "            \"source\": \"columns\",\012"
+    "            \"if_set\": \"description\",\012"
+    "            \"new_statement\": true,\012"
+    "            \"template\": \"COMMENT ON COLUMN {schema:ident}.{tablename:ident}.{attname:ident} IS {description:literal}\"\012"
+    "          }\012"
+    "        },\012"
+    "        \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "        \"first_seen\": \"2026-12-11\",\012"
+    "        \"last_confirmed\": \"2026-12-11\",\012"
+    "        \"reason_excluded\": null,\012"
+    "        \"notes\": \"Clause order of NPS CREATE TABLE: columns, table constraints, DISTRIBUTE ON, ORGANIZE ON. A table with a foreign key needs the referred table first.\"\012"
+    "      },\012"
+    "      {\012"
+    "        \"object\": \"view\",\012"
+    "        \"rule_order\": 10,\012"
+    "        \"is_active\": true,\012"
+    "        \"status\": \"enabled\",\012"
+    "        \"min_nps\": \"7.2\",\012"
+    "        \"max_nps\": null,\012"
+    "        \"params\": [\012"
+    "          {\012"
+    "            \"name\": \"database\",\012"
+    "            \"kind\": \"identifier\",\012"
+    "            \"required\": false,\012"
+    "            \"default\": null\012"
+    "          },\012"
+    "          {\012"
+    "            \"name\": \"schema\",\012"
+    "            \"kind\": \"value\",\012"
+    "            \"required\": true,\012"
+    "            \"default\": null\012"
+    "          },\012"
+    "          {\012"
+    "            \"name\": \"view\",\012"
+    "            \"kind\": \"value\",\012"
+    "            \"required\": true,\012"
+    "            \"default\": null\012"
+    "          }\012"
+    "        ],\012"
+    "        \"sources\": {\012"
+    "          \"view\": \"view\"\012"
+    "        },\012"
+    "        \"object_source\": \"view\",\012"
+    "        \"guards\": [],\012"
+    "        \"clause_order\": [\012"
+    "          \"create\",\012"
+    "          \"comment\"\012"
+    "        ],\012"
+    "        \"clauses\": {\012"
+    "          \"create\": {\012"
+    "            \"new_statement\": true,\012"
+    "            \"template\": \"CREATE OR REPLACE VIEW {schema:ident}.{viewname:ident} AS\\n{definition}\"\012"
+    "          },\012"
+    "          \"comment\": {\012"
+    "            \"if_set\": \"description\",\012"
+    "            \"new_statement\": true,\012"
+    "            \"template\": \"COMMENT ON VIEW {schema:ident}.{viewname:ident} IS {description:literal}\"\012"
+    "          }\012"
+    "        },\012"
+    "        \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "        \"first_seen\": \"2026-12-11\",\012"
+    "        \"last_confirmed\": \"2026-12-11\",\012"
+    "        \"reason_excluded\": null,\012"
+    "        \"notes\": \"DEFINITION already ends with ';', so the renderer adds no second terminator.\"\012"
+    "      },\012"
+    "      {\012"
+    "        \"object\": \"procedure\",\012"
+    "        \"rule_order\": 10,\012"
+    "        \"is_active\": true,\012"
+    "        \"status\": \"enabled\",\012"
+    "        \"min_nps\": \"7.2\",\012"
+    "        \"max_nps\": null,\012"
+    "        \"params\": [\012"
+    "          {\012"
+    "            \"name\": \"database\",\012"
+    "            \"kind\": \"identifier\",\012"
+    "            \"required\": false,\012"
+    "            \"default\": null\012"
+    "          },\012"
+    "          {\012"
+    "            \"name\": \"schema\",\012"
+    "            \"kind\": \"value\",\012"
+    "            \"required\": true,\012"
+    "            \"default\": null\012"
+    "          },\012"
+    "          {\012"
+    "            \"name\": \"procedure\",\012"
+    "            \"kind\": \"value\",\012"
+    "            \"required\": true,\012"
+    "            \"default\": null\012"
+    "          },\012"
+    "          {\012"
+    "            \"name\": \"arguments\",\012"
+    "            \"kind\": \"value\",\012"
+    "            \"required\": true,\012"
+    "            \"default\": null\012"
+    "          }\012"
+    "        ],\012"
+    "        \"sources\": {\012"
+    "          \"procedure\": \"procedure_definition\"\012"
+    "        },\012"
+    "        \"object_source\": \"procedure\",\012"
+    "        \"guards\": [],\012"
+    "        \"clause_order\": [\012"
+    "          \"create\",\012"
+    "          \"comment\"\012"
+    "        ],\012"
+    "        \"clauses\": {\012"
+    "          \"create\": {\012"
+    "            \"new_statement\": true,\012"
+    "            \"template\": \"CREATE OR REPLACE PROCEDURE {schema:ident}.{procedure:ident}{argument_list}\\nRETURNS {returns}\\n{execute_as}\\nLANGUAGE NZPLSQL AS\\nBEGIN_PROC{proceduresource}END_PROC\",\012"
+    "            \"parts\": {\012"
+    "              \"argument_list\": {\012"
+    "                \"if\": \"varargs\",\012"
+    "                \"then\": \"(VARARGS)\",\012"
+    "                \"else\": \"{arguments}\"\012"
+    "              },\012"
+    "              \"execute_as\": {\012"
+    "                \"if\": \"executedasowner\",\012"
+    "                \"then\": \"EXECUTE AS OWNER\",\012"
+    "                \"else\": \"EXECUTE AS CALLER\"\012"
+    "              }\012"
+    "            }\012"
+    "          },\012"
+    "          \"comment\": {\012"
+    "            \"if_set\": \"description\",\012"
+    "            \"new_statement\": true,\012"
+    "            \"template\": \"COMMENT ON PROCEDURE {schema:ident}.{procedure:ident}{arguments} IS {description:literal}\"\012"
+    "          }\012"
+    "        },\012"
+    "        \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "        \"first_seen\": \"2026-12-11\",\012"
+    "        \"last_confirmed\": \"2026-12-11\",\012"
+    "        \"reason_excluded\": null,\012"
+    "        \"notes\": \"\"\012"
+    "      },\012"
+    "      {\012"
+    "        \"object\": \"synonym\",\012"
+    "        \"rule_order\": 10,\012"
+    "        \"is_active\": true,\012"
+    "        \"status\": \"enabled\",\012"
+    "        \"min_nps\": \"7.2\",\012"
+    "        \"max_nps\": null,\012"
+    "        \"params\": [\012"
+    "          {\012"
+    "            \"name\": \"database\",\012"
+    "            \"kind\": \"identifier\",\012"
+    "            \"required\": false,\012"
+    "            \"default\": null\012"
+    "          },\012"
+    "          {\012"
+    "            \"name\": \"schema\",\012"
+    "            \"kind\": \"value\",\012"
+    "            \"required\": true,\012"
+    "            \"default\": null\012"
+    "          },\012"
+    "          {\012"
+    "            \"name\": \"synonym\",\012"
+    "            \"kind\": \"value\",\012"
+    "            \"required\": true,\012"
+    "            \"default\": null\012"
+    "          }\012"
+    "        ],\012"
+    "        \"sources\": {\012"
+    "          \"synonym\": \"synonym\"\012"
+    "        },\012"
+    "        \"object_source\": \"synonym\",\012"
+    "        \"guards\": [],\012"
+    "        \"clause_order\": [\012"
+    "          \"create\"\012"
+    "        ],\012"
+    "        \"clauses\": {\012"
+    "          \"create\": {\012"
+    "            \"new_statement\": true,\012"
+    "            \"template\": \"CREATE SYNONYM {schema:ident}.{synonym_name:ident} FOR {refdatabase:ident}.{refschema:ident}.{refobjname:ident}\"\012"
+    "          }\012"
+    "        },\012"
+    "        \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "        \"first_seen\": \"2026-12-11\",\012"
+    "        \"last_confirmed\": \"2026-12-11\",\012"
+    "        \"reason_excluded\": null,\012"
+    "        \"notes\": \"A schema-qualified synonym name works on 7.2 and 11.2.\"\012"
+    "      },\012"
+    "      {\012"
+    "        \"object\": \"sequence\",\012"
+    "        \"rule_order\": 10,\012"
+    "        \"is_active\": true,\012"
+    "        \"status\": \"enabled\",\012"
+    "        \"min_nps\": \"7.2\",\012"
+    "        \"max_nps\": null,\012"
+    "        \"params\": [\012"
+    "          {\012"
+    "            \"name\": \"database\",\012"
+    "            \"kind\": \"identifier\",\012"
+    "            \"required\": true,\012"
+    "            \"default\": null\012"
+    "          },\012"
+    "          {\012"
+    "            \"name\": \"schema\",\012"
+    "            \"kind\": \"identifier\",\012"
+    "            \"required\": true,\012"
+    "            \"default\": null\012"
+    "          },\012"
+    "          {\012"
+    "            \"name\": \"sequence\",\012"
+    "            \"kind\": \"identifier\",\012"
+    "            \"required\": true,\012"
+    "            \"default\": null\012"
+    "          }\012"
+    "        ],\012"
+    "        \"sources\": {\012"
+    "          \"sequence\": \"sequence_attributes\"\012"
+    "        },\012"
+    "        \"object_source\": \"sequence\",\012"
+    "        \"guards\": [\012"
+    "          {\012"
+    "            \"field\": \"data_type\",\012"
+    "            \"set\": true,\012"
+    "            \"reason\": \"the sequence has a DATATYPE OID that sequence_attributes does not know\"\012"
+    "          }\012"
+    "        ],\012"
+    "        \"clause_order\": [\012"
+    "          \"create\"\012"
+    "        ],\012"
+    "        \"clauses\": {\012"
+    "          \"create\": {\012"
+    "            \"new_statement\": true,\012"
+    "            \"template\": \"CREATE SEQUENCE {schema:ident}.{sequence:ident} AS {data_type} START WITH {start_with} INCREMENT BY {increment_by} MINVALUE {min_value} MAXVALUE {max_value} {cycle}\",\012"
+    "            \"parts\": {\012"
+    "              \"cycle\": {\012"
+    "                \"if\": \"is_cycled\",\012"
+    "                \"then\": \"CYCLE\",\012"
+    "                \"else\": \"NO CYCLE\"\012"
+    "              }\012"
+    "            }\012"
+    "          }\012"
+    "        },\012"
+    "        \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
+    "        \"first_seen\": \"2026-12-11\",\012"
+    "        \"last_confirmed\": \"2026-12-11\",\012"
+    "        \"reason_excluded\": null,\012"
+    "        \"notes\": \"CREATE SEQUENCE on NPS has no CACHE clause; NPS sets the cache itself, and the default differs by version (see 'sequence_attributes').\"\012"
+    "      }\012"
+    "    ]\012"
+    "  }\012"
+    "}\012";
+/* END GENERATED catalog queries */
+
+static sw_json *sw_cq_doc;
+static const char *sw_cq_doc_err;
+static void sw_cq_init(void)
+{
+    sw_cq_doc = swj_parse(sw_catalog_queries_json, sizeof sw_catalog_queries_json - 1,
+                          &sw_cq_doc_err);
+}
+
+/* The parsed catalog file (one parse per process), or NULL with c->err. */
+static const sw_json *sw_cq(smartwire_conn *c)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, sw_cq_init);
+    if (!sw_cq_doc) nz_set_err(c, "catalog: the built-in catalog-queries.json is not valid: %s",
+                               sw_cq_doc_err ? sw_cq_doc_err : "?");
+    return sw_cq_doc;
+}
+
+static const char *sw_cq_str(const sw_json *o, const char *key)
+{
+    const sw_json *j = swj_get(o, key);
+    return j && j->t == SWJ_STR ? j->s : NULL;
+}
+
+/* 'Release 7.2.1.11-P2 [Build 7]' or '11.2.1.10' gives 11, 2, 1, 10.
+ * Returns the count of numbers (0 = no version in the text). */
+#define SW_VER_MAX 8
+static int sw_ver_parse(const char *text, int *v)
+{
+    const char *p = strstr(text, "Release");
+    p = p ? p + 7 : text;
+    while (*p && !(*p >= '0' && *p <= '9')) p++;
+    int n = 0;
+    while (*p >= '0' && *p <= '9' && n < SW_VER_MAX) {
+        long x = 0;
+        while (*p >= '0' && *p <= '9') { if (x < 100000000) x = x * 10 + (*p - '0'); p++; }
+        v[n++] = (int)x;
+        if (*p != '.' || !(p[1] >= '0' && p[1] <= '9')) break;
+        p++;
+    }
+    return n;
+}
+
+/* A bound compares on as many numbers as it has: max_nps "7.2" holds
+ * 7.2.1.11. Returns <0, 0 or >0 for version against the bound. */
+static int sw_ver_cmp(const int *ver, int nver, const char *bound)
+{
+    int b[SW_VER_MAX];
+    int nb = sw_ver_parse(bound, b);
+    for (int i = 0; i < nb; i++) {
+        if (i >= nver) return -1;               /* the shorter version is the lower one */
+        if (ver[i] != b[i]) return ver[i] < b[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+/* The first active row of rows[] whose field `kf` is `key` and whose version
+ * range holds ver, in rule_order. nver = 0 takes no version range (only for
+ * the version query itself). NULL with c->err when there is none. */
+static const sw_json *sw_cq_pick(smartwire_conn *c, const sw_json *rows, const char *kf,
+                                 const char *key, const int *ver, int nver, const char *what)
+{
+    const sw_json *best = NULL;
+    double best_order = 0;
+    int known = 0;
+    for (int i = 0; rows && rows->t == SWJ_ARR && i < rows->n; i++) {
+        const sw_json *row = rows->items[i];
+        const char *k = sw_cq_str(row, kf);
+        if (!k || strcmp(k, key) != 0) continue;
+        known = 1;
+        const sw_json *act = swj_get(row, "is_active"), *ord = swj_get(row, "rule_order");
+        if (!act || act->t != SWJ_BOOL || !act->b || !ord || ord->t != SWJ_NUM) continue;
+        const char *lo = sw_cq_str(row, "min_nps"), *hi = sw_cq_str(row, "max_nps");
+        if (nver && lo && sw_ver_cmp(ver, nver, lo) < 0) continue;
+        if (nver && hi && sw_ver_cmp(ver, nver, hi) > 0) continue;
+        if (!best || ord->num < best_order) { best = row; best_order = ord->num; }
+    }
+    if (!best) {
+        char shown[64];
+        sw_utf8_cut(shown, sizeof shown, key);
+        if (!known) nz_set_err(c, "catalog: unknown %s \"%s\"; nothing was sent", what, shown);
+        else nz_set_err(c, "catalog: no active row for the %s \"%s\" on this NPS version; "
+                           "nothing was sent", what, shown);
+    }
+    return best;
+}
+
+/* A value of a NULL-ended list of name, value pairs; NULL when the name is
+ * not there (or its value is NULL, which means "not given"). */
+static const char *sw_pair_get(const char *const *pairs, const char *name)
+{
+    for (int i = 0; pairs && pairs[i]; i += 2)
+        if (strcmp(pairs[i], name) == 0) return pairs[i + 1];
+    return NULL;
+}
+
+static int sw_put_ident(nz_buf *out, const char *name)
+{
+    if (buf_putc(out, '"')) return -1;
+    for (const char *q = name; *q; q++) {
+        if (*q == '"' && buf_putc(out, '"')) return -1;
+        if (buf_putc(out, *q)) return -1;
+    }
+    return buf_putc(out, '"');
+}
+
+static int sw_name_char(char ch, int first)
+{
+    return ch == '_' || (ch >= 'a' && ch <= 'z') || (!first && ch >= '0' && ch <= '9');
+}
+
+/* The value of one parameter of a query row: the given value, else the
+ * default of the row. *out is NULL when there is none. Returns 0, or -1
+ * with c->err (a required parameter with no value, an empty identifier, an
+ * int that is not a number). numbuf holds a numeric default. */
+static int sw_cq_param(smartwire_conn *c, const char *key, const sw_json *def,
+                       const char *const *params, char *numbuf, size_t numlen, const char **out)
+{
+    const char *name = sw_cq_str(def, "name"), *kind = sw_cq_str(def, "kind");
+    const sw_json *req = swj_get(def, "required"), *dfl = swj_get(def, "default");
+    if (!name || !kind) { nz_set_err(c, "catalog: query \"%s\" has a bad params row", key); return -1; }
+    const char *v = sw_pair_get(params, name);
+    if (!v && dfl && dfl->t == SWJ_STR) v = dfl->s;
+    if (!v && dfl && dfl->t == SWJ_NUM) { snprintf(numbuf, numlen, "%.0f", dfl->num); v = numbuf; }
+    /* A NULL bind would give "schema LIKE NULL": zero rows, read as "no
+     * tables". A required parameter with no value is an error. */
+    if (!v && req && req->t == SWJ_BOOL && req->b) {
+        nz_set_err(c, "catalog: query \"%s\" needs the parameter \"%s\"; nothing was sent", key, name);
+        return -1;
+    }
+    /* An empty database name must not mean "the current database". */
+    if (v && strcmp(kind, "identifier") == 0 && !*v) {
+        nz_set_err(c, "catalog: query \"%s\": the identifier \"%s\" is empty; nothing was sent",
+                   key, name);
+        return -1;
+    }
+    if (v && strcmp(kind, "int") == 0) {
+        const char *d = v;
+        if (*d == '-') d++;
+        size_t nd = strspn(d, "0123456789");
+        if (!nd || d[nd] || nd > 18) {
+            nz_set_err(c, "catalog: query \"%s\": the parameter \"%s\" must be an integer; "
+                          "nothing was sent", key, name);
+            return -1;
+        }
+    }
+    *out = v;
+    return 0;
+}
+
+static const sw_json *sw_cq_def(const sw_json *row, const char *name, size_t nlen)
+{
+    const sw_json *defs = swj_get(row, "params");
+    for (int i = 0; defs && defs->t == SWJ_ARR && i < defs->n; i++) {
+        const char *dn = sw_cq_str(defs->items[i], "name");
+        if (dn && strlen(dn) == nlen && strncmp(dn, name, nlen) == 0) return defs->items[i];
+    }
+    return NULL;
+}
+
+/* Build the SQL of a query row. Pass 1 fills {FROM}, {FROM:_v_view} and
+ * {IDENT:name} in ONE scan, so a value that one placeholder put in is never
+ * scanned for placeholders again. Pass 2 replaces each :name outside
+ * literals, quoted names and :: casts: an int by its digits, every other
+ * kind by '?' with the value in vals[]. Returns 0, or -1 with c->err. */
+#define SW_CQ_MAX_VALS 16
+static int sw_cq_build(smartwire_conn *c, const sw_json *row, const char *const *params,
+                       nz_buf *sql, const char **vals, int *nvals,
+                       char numbufs[][24], int nnumbufs)
+{
+    const char *key = sw_cq_str(row, "key"), *tpl = sw_cq_str(row, "sql");
+    const sw_json *defs = swj_get(row, "params");
+    if (!key || !tpl || !defs || defs->t != SWJ_ARR) {
+        nz_set_err(c, "catalog: a query row has no key, sql or params");
+        return -1;
+    }
+    for (int i = 0; params && params[i]; i += 2)
+        if (!sw_cq_def(row, params[i], strlen(params[i]))) {
+            char shown[64];
+            sw_utf8_cut(shown, sizeof shown, params[i]);
+            nz_set_err(c, "catalog: query \"%s\" has no parameter \"%s\"; nothing was sent", key, shown);
+            return -1;
+        }
+    /* Check every parameter first, also one that the SQL names later. */
+    int nb = 0;
+    for (int i = 0; i < defs->n; i++) {
+        const char *v;
+        char tmp[24];
+        if (sw_cq_param(c, key, defs->items[i], params, tmp, sizeof tmp, &v)) return -1;
+    }
+    nz_buf one = {0};
+    int rc = -1;
+    for (const char *p = tpl; *p; ) {
+        const char *view = NULL, *ident = NULL;
+        size_t vlen = 0, ilen = 0, skip = 0;
+        if (strncmp(p, "{FROM}", 6) == 0) {
+            view = sw_cq_str(row, "view"); vlen = view ? strlen(view) : 0; skip = 6;
+            if (!view) { nz_set_err(c, "catalog: query \"%s\" uses {FROM} but has no view", key); goto done; }
+        } else if (strncmp(p, "{FROM:_v_", 9) == 0) {
+            const char *e = p + 6;
+            while (sw_name_char(*e, 0)) e++;
+            if (*e == '}') { view = p + 6; vlen = (size_t)(e - view); skip = (size_t)(e - p) + 1; }
+        } else if (strncmp(p, "{IDENT:", 7) == 0 && sw_name_char(p[7], 1)) {
+            const char *e = p + 7;
+            while (sw_name_char(*e, 0)) e++;
+            if (*e == '}') { ident = p + 7; ilen = (size_t)(e - ident); skip = (size_t)(e - p) + 1; }
+        }
+        if (view) {
+            const sw_json *dbdef = sw_cq_def(row, "database", 8);
+            const char *db = NULL;
+            char tmp[24];
+            if (dbdef && sw_cq_param(c, key, dbdef, params, tmp, sizeof tmp, &db)) goto done;
+            if (db && (sw_put_ident(&one, db) || buf_put(&one, "..", 2))) goto oom;
+            if (buf_put(&one, view, vlen)) goto oom;
+        } else if (ident) {
+            const sw_json *def = sw_cq_def(row, ident, ilen);
+            const char *v = NULL;
+            char tmp[24];
+            if (!def || strcmp(sw_cq_str(def, "kind") ? sw_cq_str(def, "kind") : "", "identifier") != 0) {
+                nz_set_err(c, "catalog: query \"%s\": {IDENT:%.*s} needs an identifier parameter",
+                           key, (int)ilen, ident);
+                goto done;
+            }
+            if (sw_cq_param(c, key, def, params, tmp, sizeof tmp, &v)) goto done;
+            if (!v) {
+                nz_set_err(c, "catalog: query \"%s\" needs the identifier \"%.*s\"; nothing was sent",
+                           key, (int)ilen, ident);
+                goto done;
+            }
+            if (sw_put_ident(&one, v)) goto oom;
+        } else {
+            if (buf_putc(&one, *p)) goto oom;
+            skip = 1;
+        }
+        p += skip;
+    }
+    *nvals = 0;
+    for (const char *p = one.p ? one.p : ""; *p; ) {
+        if (*p == '\'' || *p == '"') {              /* a literal or a quoted name */
+            char qc = *p;
+            const char *e = p + 1;
+            while (*e) {
+                if (*e == qc) { if (e[1] == qc) { e += 2; continue; } break; }
+                e++;
+            }
+            if (*e) e++;
+            if (buf_put(sql, p, (size_t)(e - p))) goto oom;
+            p = e;
+            continue;
+        }
+        if (*p == ':' && p[1] == ':') {             /* a cast such as '0'::NUMERIC */
+            if (buf_put(sql, "::", 2)) goto oom;
+            p += 2;
+            continue;
+        }
+        if (*p == ':' && (p[1] == '_' || isalpha((unsigned char)p[1]))) {
+            const char *e = p + 1;
+            while (*e == '_' || isalnum((unsigned char)*e)) e++;
+            const sw_json *def = sw_cq_def(row, p + 1, (size_t)(e - p - 1));
+            if (!def) {
+                nz_set_err(c, "catalog: query \"%s\" uses :%.*s, which is not in its params",
+                           key, (int)(e - p - 1), p + 1);
+                goto done;
+            }
+            const char *v = NULL;
+            if (nb >= nnumbufs || *nvals >= SW_CQ_MAX_VALS) {
+                nz_set_err(c, "catalog: query \"%s\" has too many parameters", key);
+                goto done;
+            }
+            if (sw_cq_param(c, key, def, params, numbufs[nb], 24, &v)) goto done;
+            if (v == numbufs[nb]) nb++;
+            const char *kind = sw_cq_str(def, "kind");
+            if (v && kind && strcmp(kind, "int") == 0) {
+                if (buf_put(sql, v, strlen(v))) goto oom;       /* checked: digits only */
+            } else {
+                if (buf_putc(sql, '?')) goto oom;
+                vals[(*nvals)++] = v;                           /* NULL binds SQL NULL */
+            }
+            p = e;
+            continue;
+        }
+        if (*p == '?') {
+            /* The values go through the '?' API: a '?' of the row itself
+             * would take a value that is not its own. */
+            nz_set_err(c, "catalog: query \"%s\" holds a '?' in its sql", key);
+            goto done;
+        }
+        if (buf_putc(sql, *p)) goto oom;
+        p++;
+    }
+    rc = 0;
+    goto done;
+oom:
+    nz_set_err(c, "out of memory");
+done:
+    free(one.p);
+    return rc;
+}
+
+/* The NPS version of the session, read once with the query 'nps_version'
+ * of the file. Returns 0, or -1 with c->err. */
+static int sw_cq_version(smartwire_conn *c)
+{
+    if (c->nps_nver) return 0;
+    const sw_json *doc = sw_cq(c);
+    if (!doc) return -1;
+    const sw_json *row = sw_cq_pick(c, swj_get(doc, "queries"), "key", "nps_version", NULL, 0, "query");
+    const char *sql = row ? sw_cq_str(row, "sql") : NULL;
+    if (!sql) { if (row) nz_set_err(c, "catalog: the query \"nps_version\" has no sql"); return -1; }
+    smartwire_result *r = smartwire_query(c, sql);
+    if (!r) return -1;
+    int v[SW_VER_MAX], n = 0;
+    if (smartwire_nrows(r) == 1 && smartwire_ncols(r) >= 1 && smartwire_value(r, 0, 0))
+        n = sw_ver_parse(smartwire_value(r, 0, 0), v);
+    if (!n) {
+        char shown[128];
+        sw_utf8_cut(shown, sizeof shown, smartwire_nrows(r) == 1 && smartwire_value(r, 0, 0)
+                                         ? smartwire_value(r, 0, 0) : "(no row)");
+        smartwire_result_free(r);
+        nz_set_err(c, "catalog: no NPS version in the answer of version(): %s", shown);
+        return -1;
+    }
+    smartwire_result_free(r);
+    memcpy(c->nps_ver, v, sizeof(int) * (size_t)n);
+    c->nps_nver = n;
+    return 0;
+}
+
+/* Run one catalog query. The empty_means of the row applies: no row where
+ * it is 'not_found' is an error, never an empty result.
+ * Returns the result, or NULL with c->err. */
+static smartwire_result *sw_cq_run(smartwire_conn *c, const char *key, const char *const *params)
+{
+    const sw_json *doc = sw_cq(c);
+    if (!doc || sw_cq_version(c)) return NULL;
+    const sw_json *row = sw_cq_pick(c, swj_get(doc, "queries"), "key", key, c->nps_ver, c->nps_nver, "query");
+    if (!row) return NULL;
+    nz_buf sql = {0};
+    const char *vals[SW_CQ_MAX_VALS];
+    char numbufs[SW_CQ_MAX_VALS][24];
+    int nvals = 0;
+    if (sw_cq_build(c, row, params, &sql, vals, &nvals, numbufs, SW_CQ_MAX_VALS)) { free(sql.p); return NULL; }
+    smartwire_result *r = smartwire_query_params(c, sql.p ? sql.p : "", nvals, vals);
+    free(sql.p);
+    if (!r) {
+        /* A failed read is an error with the query named, never an empty list. */
+        char was[400];
+        sw_utf8_cut(was, sizeof was, c->err);
+        nz_set_err(c, "catalog query \"%s\" failed: %s", key, was);
+        return NULL;
+    }
+    const sw_json *cols = swj_get(row, "columns");
+    if (cols && cols->t == SWJ_ARR && smartwire_ncols(r) != cols->n) {
+        int got = smartwire_ncols(r);
+        smartwire_result_free(r);
+        nz_set_err(c, "catalog query \"%s\": the server gave %d columns, the catalog file "
+                      "lists %d", key, got, cols->n);
+        return NULL;
+    }
+    const char *em = sw_cq_str(row, "empty_means");
+    if (smartwire_nrows(r) == 0 && em && strcmp(em, "not_found") == 0) {
+        smartwire_result_free(r);
+        nz_set_err(c, "catalog query \"%s\" found no row: no such object", key);
+        return NULL;
+    }
+    return r;
+}
+
+/* The start of a public catalog call: the same refusals as a query call. */
+static int sw_cq_begin(smartwire_conn *c)
+{
+    if (!c) return -1;
+    return sw_begin_call(c, "catalog") ? -1 : 0;
+}
+
+smartwire_result *smartwire_catalog_query(smartwire_conn *c, const char *key,
+                                          const char *const *params)
+{
+    if (sw_cq_begin(c)) return NULL;
+    if (!key) { nz_set_err(c, "catalog: the query key is NULL; nothing was sent"); return NULL; }
+    return sw_cq_run(c, key, params);
+}
+
+smartwire_result *smartwire_catalog_databases(smartwire_conn *c, const char *database_pattern)
+{
+    const char *p[] = { "database_pattern", database_pattern, NULL };
+    return smartwire_catalog_query(c, "databases", p);
+}
+
+static smartwire_result *sw_cq_list(smartwire_conn *c, const char *key, const char *database,
+                                    const char *schema_pattern, const char *name_param,
+                                    const char *name_pattern)
+{
+    /* name_param NULL (schemas) ends the list after the schema pattern */
+    const char *p[] = { "database", database, "schema_pattern", schema_pattern,
+                        name_param, name_pattern, NULL };
+    return smartwire_catalog_query(c, key, p);
+}
+
+smartwire_result *smartwire_catalog_schemas(smartwire_conn *c, const char *database,
+                                            const char *schema_pattern)
+{ return sw_cq_list(c, "schemas", database, schema_pattern, NULL, NULL); }
+smartwire_result *smartwire_catalog_tables(smartwire_conn *c, const char *database,
+                                           const char *schema_pattern, const char *table_pattern)
+{ return sw_cq_list(c, "tables", database, schema_pattern, "table_pattern", table_pattern); }
+smartwire_result *smartwire_catalog_views(smartwire_conn *c, const char *database,
+                                          const char *schema_pattern, const char *view_pattern)
+{ return sw_cq_list(c, "views", database, schema_pattern, "view_pattern", view_pattern); }
+smartwire_result *smartwire_catalog_procedures(smartwire_conn *c, const char *database,
+                                               const char *schema_pattern, const char *procedure_pattern)
+{ return sw_cq_list(c, "procedures", database, schema_pattern, "procedure_pattern", procedure_pattern); }
+smartwire_result *smartwire_catalog_synonyms(smartwire_conn *c, const char *database,
+                                             const char *schema_pattern, const char *synonym_pattern)
+{ return sw_cq_list(c, "synonyms", database, schema_pattern, "synonym_pattern", synonym_pattern); }
+smartwire_result *smartwire_catalog_sequences(smartwire_conn *c, const char *database,
+                                              const char *schema_pattern, const char *sequence_pattern)
+{ return sw_cq_list(c, "sequences", database, schema_pattern, "sequence_pattern", sequence_pattern); }
+
+smartwire_result *smartwire_catalog_columns(smartwire_conn *c, const char *database,
+                                            const char *schema, const char *relation)
+{
+    const char *p[] = { "database", database, "schema", schema, "relation", relation, NULL };
+    return smartwire_catalog_query(c, "columns", p);
+}
+
+smartwire_result *smartwire_catalog_keys(smartwire_conn *c, const char *kind, const char *database,
+                                         const char *schema, const char *relation)
+{
+    static const struct { const char *kind, *key; } kinds[] = {
+        { "primary", "primary_key" }, { "unique", "unique_keys" },
+        { "foreign", "foreign_keys" }, { "referencing", "referencing_keys" },
+    };
+    const char *p[] = { "database", database, "schema", schema, "relation", relation, NULL };
+    for (size_t i = 0; kind && i < sizeof kinds / sizeof kinds[0]; i++)
+        if (strcmp(kind, kinds[i].kind) == 0) return smartwire_catalog_query(c, kinds[i].key, p);
+    if (sw_cq_begin(c)) return NULL;
+    nz_set_err(c, "catalog: the key kind must be primary, unique, foreign or referencing; "
+                  "nothing was sent");
+    return NULL;
+}
+
+/* ---- DDL reconstruction ---- */
+
+/* The column of a result by its name, ASCII case-blind (NPS gives the names
+ * of unquoted columns in upper case; the file writes them in lower case). */
+static int sw_res_col(const smartwire_result *r, const char *name)
+{
+    for (int i = 0; r && i < r->ncols; i++)
+        if (r->names[i] && sw_ascii_ieq(r->names[i], name)) return i;
+    return -1;
+}
+
+/* 'if': a BOOLEAN test. NULL, '', 'f', 'false', '0' and 'no' are false. */
+static int sw_ddl_true(const char *v)
+{
+    if (!v) return 0;
+    while (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r') v++;
+    char t[8];
+    size_t n = strlen(v);
+    while (n && (v[n - 1] == ' ' || v[n - 1] == '\t' || v[n - 1] == '\n' || v[n - 1] == '\r')) n--;
+    if (n >= sizeof t) return 1;
+    memcpy(t, v, n); t[n] = 0;
+    return !(n == 0 || sw_ascii_ieq(t, "f") || sw_ascii_ieq(t, "false") ||
+             sw_ascii_ieq(t, "0") || sw_ascii_ieq(t, "no"));
+}
+/* 'if_set': a value is there. DEFAULT 0 is set although '0' is not true. */
+static int sw_ddl_set(const char *v) { return v && *v; }
+
+typedef struct {
+    smartwire_conn *c;
+    const char *object;                 /* for the error text */
+    const sw_json *clause;              /* its 'parts' */
+    const smartwire_result *row_res;    /* the current row, or NULL */
+    int row;
+    const smartwire_result *obj_res;    /* the object row is row 0 */
+    const char *const *params;
+    const sw_json *lists;               /* names of the list values */
+    char **list_vals;
+    int depth;
+} sw_ddl_ctx;
+
+static int sw_ddl_fmt(sw_ddl_ctx *x, const char *tpl, nz_buf *out);
+
+/* The value of a field: a list of the group, a part of the clause, the
+ * current row, the object row, then the parameters. *val is a new string,
+ * or NULL for SQL NULL. Returns 0, or -1 with c->err (an unknown field is
+ * an error, never an empty text). */
+static int sw_ddl_get(sw_ddl_ctx *x, const char *name, char **val)
+{
+    *val = NULL;
+    for (int i = 0; x->lists && i < x->lists->n; i++)
+        if (strcmp(x->lists->keys[i], name) == 0) {
+            if (!(*val = strdup(x->list_vals[i]))) goto oom;
+            return 0;
+        }
+    const sw_json *part = swj_get(swj_get(x->clause, "parts"), name);
+    if (part) {
+        if (x->depth > 8) { nz_set_err(x->c, "catalog: DDL part \"%s\" refers to itself", name); return -1; }
+        int pass = 1;
+        const char *f;
+        char *fv;
+        if ((f = sw_cq_str(part, "if"))) {
+            if (sw_ddl_get(x, f, &fv)) return -1;
+            pass = pass && sw_ddl_true(fv);
+            free(fv);
+        }
+        if ((f = sw_cq_str(part, "if_set"))) {
+            if (sw_ddl_get(x, f, &fv)) return -1;
+            pass = pass && sw_ddl_set(fv);
+            free(fv);
+        }
+        const char *tpl = sw_cq_str(part, pass ? "then" : "else");
+        nz_buf b = {0};
+        x->depth++;
+        int rc = sw_ddl_fmt(x, tpl ? tpl : "", &b);
+        x->depth--;
+        if (rc) { free(b.p); return -1; }
+        if (!(*val = b.p ? b.p : strdup(""))) goto oom;
+        return 0;
+    }
+    const smartwire_result *src[2] = { x->row_res, x->obj_res };
+    for (int s = 0; s < 2; s++) {
+        int col = sw_res_col(src[s], name);
+        if (col < 0) continue;
+        const char *v = smartwire_value(src[s], s == 0 ? x->row : 0, col);
+        if (v && !(*val = strdup(v))) goto oom;
+        return 0;
+    }
+    for (int i = 0; x->params && x->params[i]; i += 2)
+        if (strcmp(x->params[i], name) == 0) {
+            if (x->params[i + 1] && !(*val = strdup(x->params[i + 1]))) goto oom;
+            return 0;
+        }
+    nz_set_err(x->c, "catalog: DDL field \"%s\" of the %s rule is not in the row, the object "
+                     "row or the parameters", name, x->object);
+    return -1;
+oom:
+    nz_set_err(x->c, "out of memory");
+    return -1;
+}
+
+/* {field} the raw text, {field:ident} a quoted identifier, {field:literal}
+ * a string literal. A NULL field is '' as raw text; as an identifier or a
+ * literal it is an error (a name "None" would be wrong DDL). */
+static int sw_ddl_fmt(sw_ddl_ctx *x, const char *tpl, nz_buf *out)
+{
+    for (const char *p = tpl; *p; ) {
+        if (*p == '{' && sw_name_char(p[1], 1)) {
+            const char *e = p + 1;
+            while (sw_name_char(*e, 0)) e++;
+            int mode = *e == '}' ? 0 : strncmp(e, ":ident}", 7) == 0 ? 1 :
+                       strncmp(e, ":literal}", 9) == 0 ? 2 : -1;
+            if (mode >= 0) {
+                char name[64];
+                size_t nl = (size_t)(e - p - 1);
+                if (nl >= sizeof name) { nz_set_err(x->c, "catalog: a DDL field name is too long"); return -1; }
+                memcpy(name, p + 1, nl); name[nl] = 0;
+                char *v;
+                if (sw_ddl_get(x, name, &v)) return -1;
+                int rc = 0;
+                if (mode && !v) {
+                    nz_set_err(x->c, "catalog: DDL field \"%s\" of the %s rule is NULL, and the "
+                                     "rule needs it as %s", name, x->object,
+                               mode == 1 ? "an identifier" : "a literal");
+                    return -1;
+                }
+                if (mode == 1) rc = sw_put_ident(out, v);
+                else if (mode == 2) rc = sw_put_param(out, v);
+                else if (v) rc = buf_put(out, v, strlen(v));
+                free(v);
+                if (rc) { nz_set_err(x->c, "out of memory"); return -1; }
+                p = e + (mode == 0 ? 1 : mode == 1 ? 7 : 9);
+                continue;
+            }
+        }
+        if (buf_putc(out, *p)) { nz_set_err(x->c, "out of memory"); return -1; }
+        p++;
+    }
+    return 0;
+}
+
+/* The test of a clause on one row: only the row itself counts. */
+static int sw_ddl_row_passes(const sw_json *clause, const smartwire_result *r, int row)
+{
+    const char *f;
+    int col;
+    if ((f = sw_cq_str(clause, "if")) &&
+        !((col = sw_res_col(r, f)) >= 0 && sw_ddl_true(smartwire_value(r, row, col)))) return 0;
+    if ((f = sw_cq_str(clause, "if_set")) &&
+        !((col = sw_res_col(r, f)) >= 0 && sw_ddl_set(smartwire_value(r, row, col)))) return 0;
+    return 1;
+}
+
+#define SW_DDL_MAX_SRC 16
+smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
+                                        const char *const *params)
+{
+    if (sw_cq_begin(c)) return NULL;
+    if (!object) { nz_set_err(c, "catalog: the DDL object kind is NULL; nothing was sent"); return NULL; }
+    const sw_json *doc = sw_cq(c);
+    if (!doc || sw_cq_version(c)) return NULL;
+    const sw_json *ddl = swj_get(doc, "ddl");
+    const sw_json *obj = sw_cq_pick(c, swj_get(ddl, "objects"), "object", object,
+                                    c->nps_ver, c->nps_nver, "DDL object");
+    if (!obj) return NULL;
+    const char *term = sw_cq_str(ddl, "statement_terminator");
+    const sw_json *sources = swj_get(obj, "sources"), *order = swj_get(obj, "clause_order");
+    const sw_json *clauses = swj_get(obj, "clauses");
+    const char *osrc = sw_cq_str(obj, "object_source");
+    if (!term || !*term || !sources || sources->t != SWJ_OBJ || sources->n > SW_DDL_MAX_SRC ||
+        !order || order->t != SWJ_ARR || !clauses || !osrc) {
+        nz_set_err(c, "catalog: the DDL rule of \"%s\" is not complete", object);
+        return NULL;
+    }
+    /* A parameter that the rule does not know is a mistake of the caller
+     * (a wrong name would be dropped in silence and change the lookup). */
+    for (int i = 0; params && params[i]; i += 2)
+        if (!sw_cq_def(obj, params[i], strlen(params[i]))) {
+            char shown[64];
+            sw_utf8_cut(shown, sizeof shown, params[i]);
+            nz_set_err(c, "catalog: the DDL of a %s has no parameter \"%s\"; nothing was sent",
+                       object, shown);
+            return NULL;
+        }
+
+    smartwire_result *res[SW_DDL_MAX_SRC] = {0};
+    smartwire_result *out = NULL;
+    nz_buf *stmts = NULL;
+    int nstmts = 0, current = -1, obj_i = -1, ok = 0;
+    const sw_json *queries = swj_get(doc, "queries");
+
+    for (int s = 0; s < sources->n; s++) {
+        const char *qkey = sources->items[s]->t == SWJ_STR ? sources->items[s]->s : NULL;
+        const sw_json *qrow = qkey ? sw_cq_pick(c, queries, "key", qkey, c->nps_ver, c->nps_nver, "query") : NULL;
+        if (!qrow) { if (!qkey) nz_set_err(c, "catalog: a DDL source has no query"); goto done; }
+        /* each query takes the object parameters that it knows */
+        const char *sub[2 * SW_CQ_MAX_VALS + 1];
+        int ns = 0;
+        for (int i = 0; params && params[i] && ns < 2 * SW_CQ_MAX_VALS; i += 2)
+            if (sw_cq_def(qrow, params[i], strlen(params[i]))) { sub[ns++] = params[i]; sub[ns++] = params[i + 1]; }
+        sub[ns] = NULL;
+        res[s] = sw_cq_run(c, qkey, sub);
+        if (!res[s]) {
+            char was[400];
+            sw_utf8_cut(was, sizeof was, c->err);
+            nz_set_err(c, "no DDL of the %s: %s", object, was);
+            goto done;
+        }
+        if (strcmp(sources->keys[s], osrc) == 0) obj_i = s;
+    }
+    if (obj_i < 0) { nz_set_err(c, "catalog: the DDL rule of \"%s\" has no object source", object); goto done; }
+    /* Two object rows must not give the DDL of one of them. */
+    if (smartwire_nrows(res[obj_i]) != 1) {
+        nz_set_err(c, "no DDL of the %s: %d object rows, not 1", object, smartwire_nrows(res[obj_i]));
+        goto done;
+    }
+    const sw_json *guards = swj_get(obj, "guards");
+    for (int g = 0; guards && guards->t == SWJ_ARR && g < guards->n; g++) {
+        const char *field = sw_cq_str(guards->items[g], "field");
+        const char *reason = sw_cq_str(guards->items[g], "reason");
+        const sw_json *in = swj_get(guards->items[g], "in"), *set = swj_get(guards->items[g], "set");
+        int col = field ? sw_res_col(res[obj_i], field) : -1;
+        const char *v = col >= 0 ? smartwire_value(res[obj_i], 0, col) : NULL;
+        int bad = 0;
+        if (in && in->t == SWJ_ARR) {
+            bad = 1;
+            for (int k = 0; v && k < in->n; k++)
+                if (in->items[k]->t == SWJ_STR && strcmp(in->items[k]->s, v) == 0) bad = 0;
+        }
+        if (set && set->t == SWJ_BOOL && set->b && !sw_ddl_set(v)) bad = 1;
+        if (bad) {
+            char shown[64];
+            sw_utf8_cut(shown, sizeof shown, v ? v : "NULL");
+            nz_set_err(c, "no DDL of the %s: %s is %s: %s", object, field ? field : "?", shown,
+                       reason ? reason : "the rule refuses it");
+            goto done;
+        }
+    }
+
+    for (int ci = 0; ci < order->n; ci++) {
+        const char *cname = order->items[ci]->t == SWJ_STR ? order->items[ci]->s : "";
+        const sw_json *clause = swj_get(clauses, cname);
+        const char *tpl = clause ? sw_cq_str(clause, "template") : NULL;
+        if (!tpl) { nz_set_err(c, "catalog: the DDL clause \"%s\" of \"%s\" has no template", cname, object); goto done; }
+        const char *srcname = sw_cq_str(clause, "source");
+        const smartwire_result *sr = res[obj_i];
+        if (srcname) {
+            sr = NULL;
+            for (int s = 0; s < sources->n; s++) if (strcmp(sources->keys[s], srcname) == 0) sr = res[s];
+            if (!sr) { nz_set_err(c, "catalog: the DDL clause \"%s\" names the unknown source \"%s\"", cname, srcname); goto done; }
+        }
+        const sw_json *ns_j = swj_get(clause, "new_statement");
+        int new_stmt = ns_j && ns_j->t == SWJ_BOOL && ns_j->b;
+        const char *gb = sw_cq_str(clause, "group_by");
+        const sw_json *lists = swj_get(clause, "lists");
+        const char *prefix = sw_cq_str(clause, "prefix"), *suffix = sw_cq_str(clause, "suffix");
+        const char *sep = sw_cq_str(clause, "separator");
+        int nr = smartwire_nrows(sr);
+        /* group[i]: -1 = the row does not pass; else the first row of its group */
+        int *group = malloc(sizeof(int) * (size_t)(nr ? nr : 1));
+        if (!group) { nz_set_err(c, "out of memory"); goto done; }
+        int gcol = gb && strcmp(gb, "*") != 0 ? sw_res_col(sr, gb) : -1;
+        for (int i = 0; i < nr; i++) {
+            group[i] = sw_ddl_row_passes(clause, sr, i) ? i : -1;
+            if (group[i] < 0 || !gb) continue;
+            for (int k = 0; k < i; k++) {
+                if (group[k] != k) continue;
+                const char *a = gcol >= 0 ? smartwire_value(sr, k, gcol) : NULL;
+                const char *b = gcol >= 0 ? smartwire_value(sr, i, gcol) : NULL;
+                if (strcmp(gb, "*") == 0 || (!a && !b) || (a && b && strcmp(a, b) == 0)) { group[i] = k; break; }
+            }
+        }
+        nz_buf text = {0};
+        int nitems = 0, failed = 0;
+        for (int i = 0; i < nr && !failed; i++) {
+            if (group[i] != i) continue;                 /* not the first row of an item */
+            sw_ddl_ctx x = { c, object, clause, sr, i, res[obj_i], params, NULL, NULL, 0 };
+            char *lv[8] = {0};
+            if (gb && lists && lists->t == SWJ_OBJ && lists->n <= 8) {
+                for (int l = 0; l < lists->n && !failed; l++) {
+                    nz_buf lb = {0};
+                    int lcol = lists->items[l]->t == SWJ_STR ? sw_res_col(sr, lists->items[l]->s) : -1;
+                    int first = 1;
+                    for (int k = i; k < nr && !failed; k++) {
+                        if (group[k] != i) continue;
+                        const char *v = lcol >= 0 ? smartwire_value(sr, k, lcol) : NULL;
+                        if (!v) {
+                            nz_set_err(c, "catalog: the list field of the DDL clause \"%s\" is NULL "
+                                          "or not in the row", cname);
+                            failed = 1;
+                        } else if ((!first && buf_put(&lb, ", ", 2)) || sw_put_ident(&lb, v)) {
+                            nz_set_err(c, "out of memory");
+                            failed = 1;
+                        }
+                        first = 0;
+                    }
+                    lv[l] = lb.p ? lb.p : strdup("");
+                    if (!lv[l] && !failed) { nz_set_err(c, "out of memory"); failed = 1; }
+                }
+                x.lists = lists;
+                x.list_vals = lv;
+            }
+            nz_buf item = {0};
+            if (!failed && sw_ddl_fmt(&x, tpl, &item)) failed = 1;
+            for (int l = 0; l < 8; l++) free(lv[l]);
+            if (!failed && srcname && new_stmt) {
+                /* each rendered row or group is a statement of its own */
+                nz_buf *ns = realloc(stmts, sizeof *ns * (size_t)(nstmts + 1));
+                if (!ns) { nz_set_err(c, "out of memory"); failed = 1; }
+                else {
+                    stmts = ns;
+                    memset(&stmts[nstmts], 0, sizeof *stmts);
+                    if ((prefix && buf_put(&stmts[nstmts], prefix, strlen(prefix))) ||
+                        buf_put(&stmts[nstmts], item.p ? item.p : "", item.len) ||
+                        (suffix && buf_put(&stmts[nstmts], suffix, strlen(suffix)))) {
+                        nz_set_err(c, "out of memory"); failed = 1;
+                    }
+                    nstmts++;
+                    current = -1;
+                }
+            } else if (!failed) {
+                if ((nitems && sep && buf_put(&text, sep, strlen(sep))) ||
+                    buf_put(&text, item.p ? item.p : "", item.len)) {
+                    nz_set_err(c, "out of memory"); failed = 1;
+                }
+            }
+            free(item.p);
+            nitems++;
+        }
+        free(group);
+        if (failed) { free(text.p); goto done; }
+        const char *add = NULL;
+        nz_buf whole = {0};
+        if (nitems && !(srcname && new_stmt)) {
+            if ((prefix && buf_put(&whole, prefix, strlen(prefix))) ||
+                buf_put(&whole, text.p ? text.p : "", text.len) ||
+                (suffix && buf_put(&whole, suffix, strlen(suffix)))) {
+                free(text.p); free(whole.p); nz_set_err(c, "out of memory"); goto done;
+            }
+            add = whole.p ? whole.p : "";
+        } else if (!nitems && srcname && swj_get(clause, "if_empty")) {
+            add = sw_cq_str(clause, "if_empty");
+        }
+        if (add) {
+            if (new_stmt || current < 0) {
+                nz_buf *ns = realloc(stmts, sizeof *ns * (size_t)(nstmts + 1));
+                if (!ns) { free(text.p); free(whole.p); nz_set_err(c, "out of memory"); goto done; }
+                stmts = ns;
+                memset(&stmts[nstmts], 0, sizeof *stmts);
+                current = nstmts++;
+            }
+            if (buf_put(&stmts[current], add, strlen(add))) {
+                free(text.p); free(whole.p); nz_set_err(c, "out of memory"); goto done;
+            }
+        }
+        free(text.p); free(whole.p);
+    }
+    if (!nstmts) { nz_set_err(c, "no DDL of the %s: the rule rendered no statement", object); goto done; }
+
+    /* One row for each statement, each with the terminator. */
+    out = result_new();
+    if (out) {
+        out->names = calloc(1, sizeof(char *));
+        out->oids = calloc(1, sizeof(int32_t));
+        if (out->names && out->oids && (out->names[0] = strdup("DDL"))) { out->ncols = 1; out->oids[0] = 1043; }
+    }
+    if (!out || out->ncols != 1) { nz_set_err(c, "out of memory"); goto done; }
+    size_t tl = strlen(term);
+    for (int i = 0; i < nstmts; i++) {
+        nz_buf *b = &stmts[i];
+        size_t n = b->len;
+        while (n && (b->p[n - 1] == ' ' || b->p[n - 1] == '\t' || b->p[n - 1] == '\n' || b->p[n - 1] == '\r')) n--;
+        if (!(n >= tl && memcmp(b->p + n - tl, term, tl) == 0)) {
+            while (b->len && b->p[b->len - 1] == '\n') b->p[--b->len] = 0;
+            if (buf_put(b, term, tl)) { nz_set_err(c, "out of memory"); goto done; }
+        }
+        char **row = calloc(1, sizeof(char *));
+        size_t *lens = calloc(1, sizeof(size_t));
+        if (!row || !lens || result_add_row(out, row, lens)) {
+            free(row); free(lens); nz_set_err(c, "out of memory"); goto done;
+        }
+        row[0] = b->p; lens[0] = b->len;           /* the result owns the text now */
+        b->p = NULL;
+    }
+    c->err[0] = 0;
+    ok = 1;
+done:
+    for (int s = 0; s < SW_DDL_MAX_SRC; s++) smartwire_result_free(res[s]);
+    for (int i = 0; i < nstmts; i++) free(stmts[i].p);
+    free(stmts);
+    if (!ok) { smartwire_result_free(out); out = NULL; }
+    return out;
 }
 
 /* See smartwire.h — deliberately a function, not a macro, so it survives into

@@ -152,6 +152,12 @@ build/json_1063_test: test/json_1063_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/json_1063_test.c -ldl -lpthread
 
+# (#948 part 4) catalog API and DDL reconstruction: the same SQL and DDL as
+# the reference reader packaging/catalog_queries.py (catalog_948_cases.h)
+build/catalog_948_test: test/catalog_948_test.c test/catalog_948_cases.h test/fake_wire_981.h src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/catalog_948_test.c -ldl -lpthread
+
 # (#981) transaction helpers, typed accessors, prepared statements and batches
 build/tx_981_test: test/tx_981_test.c test/fake_wire_981.h src/smartwire.c include/smartwire.h
 	@mkdir -p build
@@ -358,6 +364,10 @@ build/live_1065_e2e: test/live_1065_e2e.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/live_1065_e2e.c $(LDLIBS) -lpthread
 
+# (#948 part 4) Live proof of the catalog API and the DDL round trip. Opt-in.
+build/live_948_catalog_e2e: test/live_948_catalog_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/live_948_catalog_e2e.c build/libsmartwire.a $(LDLIBS)
+
 # (#981) Live proof: transactions, batches, prepared statements, typed accessors. Opt-in.
 build/live_981_e2e: test/live_981_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/live_981_e2e.c build/libsmartwire.a $(LDLIBS)
@@ -403,7 +413,7 @@ check: sw-env-check build/error_frame_test build/decoder_bounds_test build/ssl_n
        build/sqlstate_817_test \
        build/unload_overwrite_656_test build/unload_cleanup_862_test build/auth_code2_786_test \
        build/char_encoding_948_test build/utf8_strict_1005_test build/json_1063_test \
-       build/tx_981_test build/typed_981_test build/stmt_981_test \
+       build/catalog_948_test build/tx_981_test build/typed_981_test build/stmt_981_test \
        build/session_981_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
@@ -422,9 +432,11 @@ check: sw-env-check build/error_frame_test build/decoder_bounds_test build/ssl_n
 	./build/text_row_types_663_test && ./build/sigpipe_746_test && \
 	./build/stream_816_test && ./build/sqlstate_817_test && ./build/unload_overwrite_656_test && ./build/unload_cleanup_862_test && ./build/auth_code2_786_test && \
 	./build/char_encoding_948_test && ./build/utf8_strict_1005_test && ./build/json_1063_test && \
-	./build/tx_981_test && ./build/typed_981_test && ./build/stmt_981_test && \
+	./build/catalog_948_test && ./build/tx_981_test && ./build/typed_981_test && ./build/stmt_981_test && \
 	./build/session_981_test && $(MAKE) --no-print-directory session-ubsan && \
 	python3 tools/gen_session_catalog.py --check && \
+	python3 tools/gen_catalog_queries.py --check && \
+	python3 tools/gen_catalog_test_cases.py --check && \
 	python3 tools/gen_sqlstate_rules.py --check
 
 # (#1033 review) Proof that the recipes of `make check` see no session
