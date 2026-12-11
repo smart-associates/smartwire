@@ -1,6 +1,21 @@
 {
-  "_about": "Catalog queries and DDL rules that the SmartWire drivers share (#943). Rows are data: add or change a row, not code. A reader picks, for a key, the first row in rule_order with is_active=true whose version range holds the server version; min_nps and max_nps compare on as many numbers as they have, so max_nps '7.2' holds 7.2.1.11 and null means no limit. SQL placeholders: :name is a bound value of the 'params' list (a driver binds it in its own style); {FROM} is the 'view' of the row, as \"<database>\"..view when the database parameter is set; {IDENT:name} is the parameter as a quoted identifier. Param kinds: 'value' (exact, as NPS stores the name: unquoted names are upper case), 'like' (a LIKE pattern, default '%'), 'int', 'identifier'. 'columns' lists the result columns in order. 'xdb_view' is the cross-database form of 'view' (one query for all databases) when it exists; NPS refuses it to a user without the right ('Permission denied'), so a reader falls back to the view of each database. Each driver ships a byte-equal copy of this file; the gate packaging/tests/test_catalog_queries_943.py fails when a copy differs. packaging/catalog_queries.py is the reference reader and validator.",
+  "_about": "Catalog queries and DDL rules that the SmartWire drivers share (#943). Rows are data: add or change a row, not code. A reader picks, for a key, the first row in rule_order with is_active=true whose version range holds the server version; min_nps and max_nps compare on as many numbers as they have, so max_nps '7.2' holds 7.2.1.11 and null means no limit. SQL placeholders: :name is a bound value of the 'params' list (a driver binds it in its own style); {FROM} is the 'view' of the row and {FROM:_v_x} names another view, each as \"<database>\"..view when the database parameter is set; {IDENT:name} is the parameter as a quoted identifier. Param kinds: 'value' (exact, as NPS stores the name: unquoted names are upper case), 'like' (a LIKE pattern, default '%'), 'int', 'identifier'. 'columns' lists the result columns in order. 'xdb_view' is the cross-database form of 'view' (one query for all databases) when it exists; NPS refuses it to a user without the right ('Permission denied'), so a reader falls back to the view of each database. Each driver ships a byte-equal copy of this file; the gate packaging/tests/test_catalog_queries_943.py fails when a copy differs. packaging/catalog_queries.py is the reference reader and validator.",
   "version": 1,
+  "parameter_contract": {
+    "_about": "How a driver passes parameters. Read it as data; a driver must not guess.",
+    "identifier_case": "stored",
+    "identifier_case_about": "A 'value' or 'identifier' parameter is the name exactly as NPS stores it: an unquoted name is upper case, a quoted name keeps its case, spaces and hyphens. The driver must not fold the case and must not add quotes: the reader quotes an 'identifier' itself and binds a 'value' as text. An empty identifier is an error. NPS refuses a double quote inside a name (\"invalid character\", live 7.2 and 11.2); the reader still doubles one.",
+    "null_means_default": true,
+    "null_means_default_about": "A parameter that is absent or NULL takes its 'default' (for a 'like' pattern '%', which matches every name). A required parameter with no value is an error, never a NULL bind.",
+    "like_escape": "\\",
+    "like_escape_about": "NPS LIKE takes backslash as the escape character with no ESCAPE clause (live 7.2 and 11.2). To match a name that holds '_' or '%' as such, put a backslash before each '_', '%' and backslash: I943\\_T matches I943_T and not I943XT.",
+    "empty_means": [
+      "not_found",
+      "empty"
+    ],
+    "empty_means_about": "Per query: 'not_found' means no row is an error (no such object); 'empty' means no row is a valid answer (no keys, RANDOM distribution).",
+    "xdb_view_about": "Only a query with no 'value' parameter may have an xdb_view. An exact lookup reads the view of one database: the _xdb view would give the rows of every database with the same schema and name."
+  },
   "queries": [
     {
       "key": "nps_version",
@@ -11,6 +26,7 @@
       "max_nps": null,
       "view": null,
       "xdb_view": null,
+      "empty_means": "not_found",
       "sql": "SELECT version() AS version",
       "params": [],
       "columns": [
@@ -34,6 +50,7 @@
       "max_nps": null,
       "view": null,
       "xdb_view": null,
+      "empty_means": "empty",
       "sql": "SELECT database, owner, objid, defschema, encoding FROM _v_database WHERE database LIKE :database_pattern ORDER BY database",
       "params": [
         {
@@ -68,7 +85,8 @@
       "max_nps": null,
       "view": "_v_schema",
       "xdb_view": "_v_schema_xdb",
-      "sql": "SELECT database, schema, owner, schemaid FROM {FROM} WHERE schema LIKE :schema_pattern ORDER BY database, schema",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, owner, schemaid FROM {FROM} WHERE schema LIKE :schema_pattern AND schemaid > :min_schemaid ORDER BY database, schema",
       "params": [
         {
           "name": "database",
@@ -81,6 +99,12 @@
           "kind": "like",
           "required": false,
           "default": "%"
+        },
+        {
+          "name": "min_schemaid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
         }
       ],
       "columns": [
@@ -97,7 +121,7 @@
       "first_seen": "2026-12-11",
       "last_confirmed": "2026-12-11",
       "reason_excluded": null,
-      "notes": "SQLAlchemy also filters schemaid > 200000. The lab users get 'Permission denied' on the _xdb view."
+      "notes": "min_schemaid (default 200000, as SQLAlchemy uses) hides the system schemas such as DEFINITION_SCHEMA and INFORMATION_SCHEMA; min_schemaid=0 lists them. The lab test database had no schema below 200000. The lab users get 'Permission denied' on the _xdb view."
     },
     {
       "key": "tables",
@@ -108,6 +132,7 @@
       "max_nps": null,
       "view": "_v_table",
       "xdb_view": "_v_table_xdb",
+      "empty_means": "empty",
       "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND tablename LIKE :table_pattern AND objtype LIKE :objtype_pattern AND objid > :min_objid ORDER BY database, schema, tablename",
       "params": [
         {
@@ -169,8 +194,9 @@
       "min_nps": "7.2",
       "max_nps": null,
       "view": "_v_table",
-      "xdb_view": "_v_table_xdb",
-      "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM {FROM} WHERE schema = :schema AND tablename = :relation",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM {FROM} WHERE schema = :schema AND tablename = :relation AND objid > :min_objid",
       "params": [
         {
           "name": "database",
@@ -189,6 +215,12 @@
           "kind": "value",
           "required": true,
           "default": null
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
         }
       ],
       "columns": [
@@ -208,7 +240,7 @@
       "first_seen": "2026-12-11",
       "last_confirmed": "2026-12-11",
       "reason_excluded": null,
-      "notes": "One table, by the names as NPS stores them (unquoted names are upper case). No row means no such table."
+      "notes": "One table, by the names as NPS stores them (unquoted names are upper case). No row means no such table. OBJTYPE can be 'EXTERNAL TABLE' or 'TEMP TABLE': the table DDL rule refuses both."
     },
     {
       "key": "views",
@@ -219,6 +251,7 @@
       "max_nps": null,
       "view": "_v_view",
       "xdb_view": "_v_view_xdb",
+      "empty_means": "empty",
       "sql": "SELECT database, schema, viewname, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND viewname LIKE :view_pattern AND objid > :min_objid ORDER BY database, schema, viewname",
       "params": [
         {
@@ -272,7 +305,8 @@
       "min_nps": "7.2",
       "max_nps": null,
       "view": "_v_view",
-      "xdb_view": "_v_view_xdb",
+      "xdb_view": null,
+      "empty_means": "not_found",
       "sql": "SELECT database, schema, viewname, owner, description, definition FROM {FROM} WHERE schema = :schema AND viewname = :view",
       "params": [
         {
@@ -319,7 +353,8 @@
       "min_nps": "7.2",
       "max_nps": null,
       "view": "_v_relation_column",
-      "xdb_view": "_v_relation_column_xdb",
+      "xdb_view": null,
+      "empty_means": "not_found",
       "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM {FROM} WHERE schema = :schema AND name = :relation ORDER BY attnum",
       "params": [
         {
@@ -374,6 +409,7 @@
       "max_nps": null,
       "view": "_v_table_dist_map",
       "xdb_view": null,
+      "empty_means": "empty",
       "sql": "SELECT database, schema, tablename, distseqno, attname FROM {FROM} WHERE schema = :schema AND tablename = :relation ORDER BY distseqno",
       "params": [
         {
@@ -420,7 +456,8 @@
       "max_nps": null,
       "view": "_v_table_organize_column",
       "xdb_view": null,
-      "sql": "SELECT schema, tablename, orgseqno, attname FROM {FROM} WHERE schema = :schema AND tablename = :relation ORDER BY orgseqno",
+      "empty_means": "empty",
+      "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM {FROM} o JOIN {FROM:_v_table} t ON t.objid = o.objid WHERE o.schema = :schema AND o.tablename = :relation ORDER BY o.orgseqno",
       "params": [
         {
           "name": "database",
@@ -442,6 +479,7 @@
         }
       ],
       "columns": [
+        "database",
         "schema",
         "tablename",
         "orgseqno",
@@ -454,7 +492,7 @@
       "first_seen": "2026-12-11",
       "last_confirmed": "2026-12-11",
       "reason_excluded": null,
-      "notes": "This view has no DATABASE and no OWNER column (7.2 and 11.2). No row means no ORGANIZE ON."
+      "notes": "This view has no DATABASE and no OWNER column (7.2 and 11.2), so the query takes DATABASE from _v_table of the same database. No row means no ORGANIZE ON."
     },
     {
       "key": "primary_key",
@@ -464,7 +502,8 @@
       "min_nps": "7.2",
       "max_nps": null,
       "view": "_v_relation_keydata",
-      "xdb_view": "_v_relation_keydata_xdb",
+      "xdb_view": null,
+      "empty_means": "empty",
       "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM {FROM} WHERE contype = 'p' AND schema = :schema AND relation = :relation ORDER BY conseq",
       "params": [
         {
@@ -514,7 +553,8 @@
       "min_nps": "7.2",
       "max_nps": null,
       "view": "_v_relation_keydata",
-      "xdb_view": "_v_relation_keydata_xdb",
+      "xdb_view": null,
+      "empty_means": "empty",
       "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM {FROM} WHERE contype = 'u' AND schema = :schema AND relation = :relation ORDER BY constraintname, conseq",
       "params": [
         {
@@ -564,7 +604,8 @@
       "min_nps": "7.2",
       "max_nps": null,
       "view": "_v_relation_keydata",
-      "xdb_view": "_v_relation_keydata_xdb",
+      "xdb_view": null,
+      "empty_means": "empty",
       "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM {FROM} WHERE contype = 'f' AND schema = :schema AND relation = :relation ORDER BY constraintname, conseq",
       "params": [
         {
@@ -623,7 +664,8 @@
       "min_nps": "7.2",
       "max_nps": null,
       "view": "_v_relation_keydata",
-      "xdb_view": "_v_relation_keydata_xdb",
+      "xdb_view": null,
+      "empty_means": "empty",
       "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM {FROM} WHERE contype = 'f' AND pkschema = :schema AND pkrelation = :relation ORDER BY database, schema, relation, constraintname, conseq",
       "params": [
         {
@@ -682,6 +724,7 @@
       "max_nps": null,
       "view": "_v_procedure",
       "xdb_view": null,
+      "empty_means": "empty",
       "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND procedure LIKE :procedure_pattern ORDER BY database, schema, procedure, proceduresignature",
       "params": [
         {
@@ -736,6 +779,7 @@
       "max_nps": null,
       "view": "_v_procedure",
       "xdb_view": null,
+      "empty_means": "not_found",
       "sql": "SELECT database, schema, procedure, proceduresignature, arguments, returns, varargs, executedasowner, owner, description, proceduresource FROM {FROM} WHERE schema = :schema AND procedure = :procedure AND arguments = :arguments",
       "params": [
         {
@@ -792,6 +836,7 @@
       "max_nps": null,
       "view": "_v_synonym",
       "xdb_view": "_v_synonym_xdb",
+      "empty_means": "empty",
       "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND synonym_name LIKE :synonym_pattern ORDER BY database, schema, synonym_name",
       "params": [
         {
@@ -829,7 +874,7 @@
       "first_seen": "2026-12-11",
       "last_confirmed": "2026-12-11",
       "reason_excluded": null,
-      "notes": "The live run proved the SQL and the result columns, with zero rows: the lab users have no CREATE SYNONYM right, so no synonym was there to read."
+      "notes": "REFDATABASE, REFSCHEMA and REFOBJNAME name the object as the CREATE SYNONYM gave it."
     },
     {
       "key": "synonym",
@@ -839,7 +884,8 @@
       "min_nps": "7.2",
       "max_nps": null,
       "view": "_v_synonym",
-      "xdb_view": "_v_synonym_xdb",
+      "xdb_view": null,
+      "empty_means": "not_found",
       "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM {FROM} WHERE schema = :schema AND synonym_name = :synonym",
       "params": [
         {
@@ -876,7 +922,7 @@
       "first_seen": "2026-12-11",
       "last_confirmed": "2026-12-11",
       "reason_excluded": null,
-      "notes": "As for 'synonyms': the SQL and the columns are proved, the values are not."
+      "notes": ""
     },
     {
       "key": "sequences",
@@ -887,7 +933,8 @@
       "max_nps": null,
       "view": "_v_sequence",
       "xdb_view": "_v_sequence_xdb",
-      "sql": "SELECT database, schema, seqname, owner, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND seqname LIKE :sequence_pattern ORDER BY database, schema, seqname",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, seqname, owner, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND seqname LIKE :sequence_pattern AND objid > :min_objid ORDER BY database, schema, seqname",
       "params": [
         {
           "name": "database",
@@ -906,6 +953,12 @@
           "kind": "like",
           "required": false,
           "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
         }
       ],
       "columns": [
@@ -933,6 +986,7 @@
       "max_nps": null,
       "view": null,
       "xdb_view": null,
+      "empty_means": "not_found",
       "sql": "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM {IDENT:database}.{IDENT:schema}.{IDENT:sequence}",
       "params": [
         {
@@ -972,11 +1026,11 @@
       "first_seen": "2026-12-11",
       "last_confirmed": "2026-12-11",
       "reason_excluded": null,
-      "notes": "A sequence reads as a one-row relation. The lab users get 'Permission denied' on _vt_sequence. DATATYPE is the type OID: 20 BIGINT, 23 INTEGER, 21 SMALLINT, 2500 BYTEINT (live, 7.2 and 11.2). START_WITH is LAST_VALUE before the first NEXT VALUE, else the next value; NPS hands out values from a cache, so a new sequence that starts there gives no value twice. Version difference: CACHE_VALUE of a default INTEGER sequence is 10000 on 7.2 and 100000 on 11.2. CREATE SEQUENCE has no CACHE clause, so the DDL omits it."
+      "notes": "A sequence reads as a one-row relation. The lab users get 'Permission denied' on _vt_sequence. DATATYPE is the type OID: 20 BIGINT, 23 INTEGER, 21 SMALLINT, 2500 BYTEINT (live, 7.2 and 11.2); another OID gives a NULL DATA_TYPE, and the sequence DDL rule refuses it. START_WITH is LAST_VALUE before the first NEXT VALUE, else the next value; NPS hands out values from a cache, so a new sequence that starts there gives no value twice. Version difference: CACHE_VALUE of a default INTEGER sequence is 10000 on 7.2 and 100000 on 11.2. CREATE SEQUENCE has no CACHE clause, so the DDL omits it."
     }
   ],
   "ddl": {
-    "_about": "DDL reconstruction rules as data (#943). A renderer picks the first active object row for the server version, in rule_order, as for the queries. It runs each query of 'sources' with the object parameters; the first row of 'object_source' is the object row, and no row there means no such object (an error, never empty DDL). It then renders the clauses in 'clause_order'. A clause with 'new_statement' starts a new statement; with a 'source', each rendered row or group is a statement of its own. A clause without 'new_statement' adds its text to the current statement. The renderer gives the statements in order and adds 'statement_terminator' to each one that does not already end with it. Clause fields: 'source' (a source name; none means the object row only); 'if' (a field: render only a row where it is true); 'if_set' (a field: render only a row where it is not NULL and not ''); 'group_by' (a field: render once for each group of rows with the same value, in the order of the first row; '*' makes one group of all rows); 'lists' ({name: field}: in a group, the field of each row as a quoted identifier, joined with ', '); 'template'; 'separator' (between rendered rows or groups); 'prefix' and 'suffix' (around the joined text when it is not empty); 'if_empty' (the text when the source has no row); 'parts' ({name: {if or if_set, then, else}}: a template chosen by a field). Placeholders: {field} the raw text, {field:ident} a quoted identifier (\" doubled), {field:literal} a string literal (' doubled). A field comes from the current row, then the object row, then the parameters. A field is true when it is boolean true, a number other than 0, or a text other than '', 'f', 'false', '0', 'no' (any case); NULL is false. Use 'if' only for a BOOLEAN column and 'if_set' for a value: with 'if', a DEFAULT 0 reads as false (the live round trip lost one). The live run renders each active object, drops the object, runs the DDL and compares the catalog rows before and after.",
+    "_about": "DDL reconstruction rules as data (#943). A renderer picks the first active object row for the server version, in rule_order, as for the queries. It runs each query of 'sources' with the object parameters; the first row of 'object_source' is the object row. Each source keeps the 'empty_means' of its query: no row where it is 'not_found' is an error, never empty DDL, and more than one object row is an error too. Each guard of 'guards' must hold on the object row ({field, in: [values]} or {field, set: true}), else the renderer refuses with the guard reason. It then renders the clauses in 'clause_order'. A clause with 'new_statement' starts a new statement; with a 'source', each rendered row or group is a statement of its own. A clause without 'new_statement' adds its text to the current statement. The renderer gives the statements in order and adds 'statement_terminator' to each one that does not already end with it. Clause fields: 'source' (a source name; none means the object row only); 'if' (a field: render only a row where it is true); 'if_set' (a field: render only a row where it is not NULL and not ''); 'group_by' (a field: render once for each group of rows with the same value, in the order of the first row; '*' makes one group of all rows); 'lists' ({name: field}: in a group, the field of each row as a quoted identifier, joined with ', '); 'template'; 'separator' (between rendered rows or groups); 'prefix' and 'suffix' (around the joined text when it is not empty); 'if_empty' (the text when the source has no row); 'parts' ({name: {if or if_set, then, else}}: a template chosen by a field). Placeholders: {field} the raw text, {field:ident} a quoted identifier (\" doubled), {field:literal} a string literal (' doubled). A field comes from the current row, then the object row, then the parameters. A field is true when it is boolean true, a number other than 0, or a text other than '', 'f', 'false', '0', 'no' (any case); NULL is false. Use 'if' only for a BOOLEAN column and 'if_set' for a value: with 'if', a DEFAULT 0 reads as false (the live round trip lost one). The live run renders each active object, drops the object, runs the DDL and compares the catalog rows before and after.",
     "statement_terminator": ";",
     "objects": [
       {
@@ -1016,6 +1070,15 @@
           "organize_columns": "organize_columns"
         },
         "object_source": "table",
+        "guards": [
+          {
+            "field": "objtype",
+            "in": [
+              "TABLE"
+            ],
+            "reason": "only a permanent table: an EXTERNAL TABLE or a TEMP TABLE needs other DDL"
+          }
+        ],
         "clause_order": [
           "create",
           "columns",
@@ -1144,6 +1207,7 @@
           "view": "view"
         },
         "object_source": "view",
+        "guards": [],
         "clause_order": [
           "create",
           "comment"
@@ -1202,6 +1266,7 @@
           "procedure": "procedure_definition"
         },
         "object_source": "procedure",
+        "guards": [],
         "clause_order": [
           "create",
           "comment"
@@ -1238,8 +1303,8 @@
       {
         "object": "synonym",
         "rule_order": 10,
-        "is_active": false,
-        "status": "needs-live-proof",
+        "is_active": true,
+        "status": "enabled",
         "min_nps": "7.2",
         "max_nps": null,
         "params": [
@@ -1266,6 +1331,7 @@
           "synonym": "synonym"
         },
         "object_source": "synonym",
+        "guards": [],
         "clause_order": [
           "create"
         ],
@@ -1277,9 +1343,9 @@
         },
         "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
         "first_seen": "2026-12-11",
-        "last_confirmed": null,
-        "reason_excluded": "The template has not run: the lab users have no CREATE SYNONYM right (permission denied on 7.2 and 11.2), so the live run could not make a synonym to read back. Switch on after a live round trip.",
-        "notes": ""
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": "A schema-qualified synonym name works on 7.2 and 11.2."
       },
       {
         "object": "sequence",
@@ -1312,6 +1378,13 @@
           "sequence": "sequence_attributes"
         },
         "object_source": "sequence",
+        "guards": [
+          {
+            "field": "data_type",
+            "set": true,
+            "reason": "the sequence has a DATATYPE OID that sequence_attributes does not know"
+          }
+        ],
         "clause_order": [
           "create"
         ],

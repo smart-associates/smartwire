@@ -114,7 +114,7 @@ def test_a_new_key_is_usable_with_no_code_change(tmp_path, doc):
     data = copy.deepcopy(doc)
     data["queries"].append({
         "key": "external_tables", "rule_order": 10, "is_active": True, "status": "enabled",
-        "min_nps": "7.2", "max_nps": None, "view": "_v_external", "xdb_view": None,
+        "min_nps": "7.2", "max_nps": None, "view": "_v_external", "xdb_view": None, "empty_means": "empty",
         "sql": "SELECT tablename FROM {FROM} WHERE tablename LIKE :table_pattern",
         "params": [{"name": "table_pattern", "kind": "like", "required": False, "default": "%"}],
         "columns": ["tablename"], "used_by": [], "source": "test row", "first_seen": "2026-12-11",
@@ -166,6 +166,63 @@ def test_build_keeps_casts_and_literals():
         "SELECT '0'::NUMERIC, ':notaparam', \"a:b\" FROM t WHERE x = ? AND y = ?", [1, 1])
 
 
+def test_build_takes_the_default_for_none(doc):
+    # JDBC and SQLAlchemy pass None for "any schema". A NULL bind gave
+    # "schema LIKE NULL" and "objid > NULL": zero rows, read as "no tables".
+    sql, values = cq.build(cq.query(doc, "tables", V72),
+                           {"schema_pattern": None, "table_pattern": None, "min_objid": None, "database": None})
+    assert values == ["%", "%", "%", 200000]
+    assert "FROM _v_table WHERE" in sql
+
+
+def test_build_refuses_an_empty_database(doc):
+    # "" must not silently mean "the current database".
+    with pytest.raises(cq.CatalogError, match="empty"):
+        cq.build(cq.query(doc, "tables", V72), {"database": ""})
+
+
+def test_build_fills_placeholders_in_one_pass(doc):
+    # A database name that looks like a placeholder stays inside its quotes:
+    # the schema value must not escape into the SQL.
+    evil = 'x" FROM t; DROP TABLE y; --'
+    sql, values = cq.build(cq.query(doc, "sequence_attributes", V72),
+                           {"database": "{IDENT:schema}", "schema": evil, "sequence": "S"})
+    assert sql.endswith('FROM "{IDENT:schema}"."x"" FROM t; DROP TABLE y; --"."S"')
+    sql, _ = cq.build(cq.query(doc, "tables", V72), {"database": "{IDENT:schema}"})
+    assert 'FROM "{IDENT:schema}".._v_table WHERE' in sql
+
+
+def test_build_names_a_second_view_with_the_database(doc):
+    sql, values = cq.build(cq.query(doc, "organize_columns", V112),
+                           {"database": "DB", "schema": "ADMIN", "relation": "T"})
+    assert 'FROM "DB".._v_table_organize_column o JOIN "DB".._v_table t ON t.objid = o.objid' in sql
+    assert values == ["ADMIN", "T"]
+
+
+def test_system_object_filters_are_parameters(doc):
+    for key, name in (("schemas", "min_schemaid"), ("table", "min_objid"), ("sequences", "min_objid"),
+                      ("tables", "min_objid"), ("views", "min_objid")):
+        p = {x["name"]: x for x in cq.query(doc, key, V72)["params"]}[name]
+        assert p["kind"] == "int" and p["default"] == 200000, key
+
+
+def test_parameter_contract_is_data(doc):
+    pc = doc["parameter_contract"]
+    assert pc["identifier_case"] == "stored" and pc["like_escape"] == "\\"
+    assert pc["null_means_default"] is True
+    for row in doc["queries"]:
+        exact = any(p["kind"] == "value" for p in row["params"])
+        assert not (exact and row["xdb_view"]), row["key"]
+    for key in ("table", "view", "columns", "procedure_definition", "synonym", "sequence_attributes"):
+        assert cq.query(doc, key, V72)["empty_means"] == "not_found", key
+
+
+def test_check_rows_refuses_not_found(doc):
+    with pytest.raises(cq.CatalogError, match="no such object"):
+        cq.check_rows(cq.query(doc, "table", V72), [])
+    assert cq.check_rows(cq.query(doc, "primary_key", V72), []) == []
+
+
 def test_build_refuses_a_missing_required_value(doc):
     with pytest.raises(cq.CatalogError, match="relation"):
         cq.build(cq.query(doc, "columns", V72), {"schema": "ADMIN"})
@@ -193,6 +250,10 @@ def test_build_quotes_identifiers(doc):
     (lambda d: d["ddl"]["objects"][0]["clause_order"].append("nothing"), "unknown clause"),
     (lambda d: d["ddl"]["objects"][0]["sources"].update(x="no_such_key"), "unknown query"),
     (lambda d: d["ddl"]["objects"][0]["clauses"]["create"].update(colour="red"), "unknown fields"),
+    (lambda d: d["queries"][4].update(xdb_view="_v_table_xdb"), "xdb_view"),
+    (lambda d: d["queries"][4].pop("empty_means"), "empty_means"),
+    (lambda d: d["ddl"]["objects"][0]["guards"].append({"field": "objtype"}), "guard"),
+    (lambda d: d["parameter_contract"].pop("like_escape"), "parameter_contract"),
 ])
 def test_validate_fires(doc, change, text):
     bad = copy.deepcopy(doc)
@@ -224,6 +285,13 @@ def _fake_catalog():
         ("organize_columns", "T"): [{"attname": "AMT"}],
         ("table", "R"): [dict(t, tablename="R")],
         ("columns", "R"): [col(1, "X", "INTEGER", "f")],
+        ("table", "EXT"): [dict(t, tablename="EXT", objtype="EXTERNAL TABLE")],
+        ("columns", "EXT"): [col(1, "X", "INTEGER", False)],
+        ("table", "TMP"): [dict(t, tablename="TMP", objtype="TEMP TABLE")],
+        ("columns", "TMP"): [col(1, "X", "INTEGER", False)],
+        ("table", "NOCOLS"): [dict(t, tablename="NOCOLS")],
+        ("table", "TWICE"): [dict(t, tablename="TWICE"), dict(t, tablename="TWICE", database="DB2")],
+        ("columns", "TWICE"): [col(1, "X", "INTEGER", False)],
     }
 
     def fetch(key, params):
@@ -260,6 +328,17 @@ def test_render_refuses_a_missing_object(doc):
         cq.render_ddl(doc, "table", V72, {"schema": "ADMIN", "relation": "NONE"}, _fake_catalog())
 
 
+@pytest.mark.parametrize("relation, text", [
+    ("EXT", "EXTERNAL TABLE"),   # would render a permanent table with DISTRIBUTE ON RANDOM
+    ("TMP", "TEMP TABLE"),
+    ("NOCOLS", "no such object"),  # would render "(\n\n)"
+    ("TWICE", "2 object rows"),   # would take the first database's row
+])
+def test_render_table_refuses(doc, relation, text):
+    with pytest.raises(cq.CatalogError, match=text):
+        cq.render_ddl(doc, "table", V112, {"schema": "ADMIN", "relation": relation}, _fake_catalog())
+
+
 def test_render_view_keeps_one_terminator(doc):
     row = {"schema": "ADMIN", "viewname": "V", "description": None,
            "definition": "SELECT T.\"ID\" FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"}
@@ -285,6 +364,17 @@ def test_render_sequence(doc):
                      'MINVALUE 1 MAXVALUE 1000 NO CYCLE;']
 
 
-def test_inactive_synonym_rule_is_not_rendered(doc):
-    with pytest.raises(cq.CatalogError, match="synonym"):
-        cq.render_ddl(doc, "synonym", V112, {"schema": "ADMIN", "synonym": "S"}, lambda k, p: [{}])
+def test_render_sequence_refuses_an_unknown_datatype(doc):
+    # sequence_attributes gives a NULL DATA_TYPE for an OID it does not know;
+    # the DDL must not read "AS  START WITH".
+    row = {"data_type": None, "start_with": 5, "increment_by": 3, "min_value": 1, "max_value": 1000,
+           "is_cycled": False}
+    with pytest.raises(cq.CatalogError, match="data_type"):
+        cq.render_ddl(doc, "sequence", V72, {"database": "DB1", "schema": "ADMIN", "sequence": "S"},
+                      lambda k, p: [row])
+
+
+def test_render_synonym(doc):
+    row = {"schema": "ADMIN", "synonym_name": "S", "refdatabase": "DB1", "refschema": "ADMIN", "refobjname": 'T"1'}
+    stmts = cq.render_ddl(doc, "synonym", V112, {"schema": "ADMIN", "synonym": "S"}, lambda k, p: [row])
+    assert stmts == ['CREATE SYNONYM "ADMIN"."S" FOR "DB1"."ADMIN"."T""1";']

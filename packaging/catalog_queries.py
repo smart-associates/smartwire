@@ -28,6 +28,11 @@ STATUSES = {"enabled", "disabled", "needs-live-proof"}
 KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 VERSION_RE = re.compile(r"^\d+(\.\d+)*$")
 IDENT_RE = re.compile(r"\{IDENT:([a-z_][a-z0-9_]*)\}")
+# {FROM}, {FROM:_v_view} and {IDENT:name}, found in ONE pass: a value put in by
+# one placeholder is never scanned again, so a database named "{IDENT:schema}"
+# stays inside its quotes.
+SQL_PLACEHOLDER_RE = re.compile(r"\{FROM(?::(_v_[a-z0-9_]+))?\}|\{IDENT:([a-z_][a-z0-9_]*)\}")
+EMPTY_MEANS = {"not_found", "empty"}
 PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)(?::(ident|literal))?\}")
 CLAUSE_FIELDS = {"source", "if", "if_set", "group_by", "lists", "new_statement", "prefix", "template",
                  "separator", "suffix", "if_empty", "parts"}
@@ -135,23 +140,29 @@ def build(row, params=None, placeholder="?"):
         raise CatalogError("query %r has no parameter %s" % (row["key"], ", ".join(unknown)))
     values = {}
     for name, p in defs.items():
-        v = params.get(name, p.get("default"))
+        # None means "not given": JDBC and SQLAlchemy pass None for "any schema".
+        # A NULL bind would give "schema LIKE NULL", zero rows, read as "no tables".
+        v = params.get(name)
+        if v is None:
+            v = p.get("default")
         if v is None and p.get("required"):
             raise CatalogError("query %r needs the parameter %r" % (row["key"], name))
+        if p["kind"] == "identifier" and v is not None and str(v) == "":
+            # An empty database name must not silently mean "the current database".
+            raise CatalogError("query %r: the identifier %r is empty" % (row["key"], name))
         if v is not None and p["kind"] == "int":
             v = int(v)
         values[name] = v
-    sql = row["sql"]
-    if "{FROM}" in sql:
-        db = values.get("database")
-        sql = sql.replace("{FROM}", (quote_ident(db) + ".." if db else "") + row["view"])
 
-    def ident(m):
-        v = values.get(m.group(1))
+    def fill(m):
+        if m.group(2) is None:                      # {FROM} or {FROM:_v_view}
+            db = values.get("database")
+            return (quote_ident(db) + ".." if db is not None else "") + (m.group(1) or row["view"])
+        v = values.get(m.group(2))
         if v is None:
-            raise CatalogError("query %r needs the identifier %r" % (row["key"], m.group(1)))
+            raise CatalogError("query %r needs the identifier %r" % (row["key"], m.group(2)))
         return quote_ident(v)
-    sql = IDENT_RE.sub(ident, sql)
+    sql = SQL_PLACEHOLDER_RE.sub(fill, row["sql"])
     out, ordered, last = [], [], 0
     for start, end, name in _named_params(sql):
         if name not in defs:
@@ -217,6 +228,13 @@ def _lookup(clause, row, obj_row, params, extra):
     return get
 
 
+def check_rows(row, rows):
+    """Apply the empty_means of the query: no row where it is 'not_found' is an error."""
+    if not rows and row.get("empty_means") == "not_found":
+        raise CatalogError("query %r found no row: no such object" % row["key"])
+    return rows
+
+
 def render_ddl(doc, name, version, params, fetch):
     """Render the DDL statements of one object.
 
@@ -228,10 +246,19 @@ def render_ddl(doc, name, version, params, fetch):
     for src, key in obj["sources"].items():
         row = query(doc, key, version)
         names = {p["name"] for p in row["params"]}
-        rows[src] = fetch(key, {k: v for k, v in params.items() if k in names})
-    if not rows[obj["object_source"]]:
-        raise CatalogError("no %s %r: the catalog has no row for it" % (name, params))
-    obj_row = rows[obj["object_source"]][0]
+        try:
+            rows[src] = check_rows(row, fetch(key, {k: v for k, v in params.items() if k in names}))
+        except CatalogError as exc:
+            raise CatalogError("no %s %r: %s" % (name, params, exc))
+    found = rows[obj["object_source"]]
+    if len(found) != 1:
+        # Two object rows (for example from an _xdb view) must not give the DDL of one of them.
+        raise CatalogError("%s %r: %d object rows, not 1" % (name, params, len(found)))
+    obj_row = found[0]
+    for g in obj.get("guards") or []:
+        v = obj_row.get(g["field"])
+        if ("in" in g and v not in g["in"]) or (g.get("set") and not is_set(v)):
+            raise CatalogError("%s %r: %s is %r: %s" % (name, params, g["field"], v, g["reason"]))
     statements, current = [], None
     for cname in obj["clause_order"]:
         clause = obj["clauses"][cname]
@@ -318,6 +345,10 @@ def validate(doc):
         errors.append("_about is required")
     if not isinstance(doc.get("version"), int):
         errors.append("version must be an integer")
+    pc = doc.get("parameter_contract")
+    if not isinstance(pc, dict) or pc.get("identifier_case") != "stored" or not pc.get("like_escape") \
+            or set(pc.get("empty_means") or []) != EMPTY_MEANS:
+        errors.append("parameter_contract needs identifier_case 'stored', like_escape and empty_means")
     queries = doc.get("queries")
     if not isinstance(queries, list) or not queries:
         return errors + ["queries must be a non-empty list"]
@@ -340,12 +371,18 @@ def validate(doc):
             continue
         if ("{FROM}" in sql) != bool(row.get("view")):
             errors.append("%s: a row has a view exactly when its sql has {FROM}" % where)
+        if row.get("empty_means") not in EMPTY_MEANS:
+            errors.append("%s: empty_means must be one of %s" % (where, sorted(EMPTY_MEANS)))
+        if row.get("xdb_view") and any(p["kind"] == "value" for p in defs.values()):
+            errors.append("%s: an exact lookup ('value' param) must not have an xdb_view" % where)
+        if "{FROM:" in sql and not re.search(r"\{FROM:_v_[a-z0-9_]+\}", sql):
+            errors.append("%s: {FROM:...} must name a _v_ view" % where)
         if "{FROM}" in sql and "database" in defs and defs["database"]["kind"] != "identifier":
             errors.append("%s: the database param of {FROM} must be an identifier" % where)
         for name in IDENT_RE.findall(sql):
             if defs.get(name, {}).get("kind") != "identifier":
                 errors.append("%s: {IDENT:%s} needs an identifier param" % (where, name))
-        used = {n for _, _, n in _named_params(IDENT_RE.sub("x", sql.replace("{FROM}", "x")))}
+        used = {n for _, _, n in _named_params(SQL_PLACEHOLDER_RE.sub("x", sql))}
         for name in sorted(used - set(defs)):
             errors.append("%s: sql uses :%s, which is not in params" % (where, name))
         for name, p in defs.items():
@@ -375,6 +412,9 @@ def validate(doc):
                 errors.append("%s: source %r names the unknown query %r" % (where, src, key))
         if obj.get("object_source") not in sources:
             errors.append("%s: object_source must be one of its sources" % where)
+        for g in obj.get("guards") or []:
+            if not g.get("field") or not g.get("reason") or not (isinstance(g.get("in"), list) or g.get("set") is True):
+                errors.append("%s: a guard needs field, reason, and 'in' (a list) or 'set': true" % where)
         clauses = obj.get("clauses") or {}
         order = obj.get("clause_order") or []
         if not order:
