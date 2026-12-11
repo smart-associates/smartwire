@@ -38,6 +38,7 @@ import base64
 import codecs as _codecs
 import contextlib
 import hashlib
+import itertools
 import math
 import json as _json
 import uuid as _uuid
@@ -58,6 +59,11 @@ from decimal import Decimal
 from typing import Any, List, Optional, Sequence, Tuple
 
 from smartwire_async import _kerberos
+# #978: the session-settings resolver. _session.py is a byte copy of
+# smartwire-python driver-src/smartwire/session.py, and session-settings.json
+# of smartwire-drivers/session-settings.json (a test checks both), so every
+# driver reads the shared catalog with the same rules.
+from smartwire_async import _session
 
 _log = logging.getLogger("smartwire_async")
 
@@ -70,6 +76,11 @@ _FS_NEEDS_TLS = ("require_forward_secrecy needs a TLS session, but the server de
                  " (or the security level allows cleartext); the connection was closed before"
                  " authentication.")
 _DRAIN_SECONDS = 10.0
+# #1024: the client version that every smartwire driver announces after
+# login (the same value in every driver). NPS 11.2 sends JSON from 11.0.10,
+# JSONB from 11.1.0 and JSONPATH from 11.2 (measured). Review this value
+# when a new NPS release adds a type that the decoders do not know.
+_CLIENT_VERSION = "Release 12.0.5.0"
 # #477: the reason when the server stopped a load ('x') and then went silent.
 _SERVER_ABORT = "cancelled by server (parser abort)"
 _HS_ERROR_SECONDS = 5.0     # #273: one deadline for the whole read of a handshake error text
@@ -82,8 +93,8 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.25"
-__all__ = ["connect", "Connection", "Result", "Column", "SmartWireError"]
+__version__ = "0.3.27"
+__all__ = ["connect", "create_pool", "Pool", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
 
@@ -847,6 +858,13 @@ class _StreamCore:
         c = self._conn
         await c._wait_recovery()
         c._check_can_run(self._sql)
+        if self._timeout is not None and c._backend_key is None:
+            # Review S2 (docs/session-settings.md 9.6.1, as query()): with no
+            # cancel key the driver cannot enforce a timeout. Refuse before
+            # the send; never run the statement unbounded in silence.
+            raise SmartWireError(
+                f"a stream timeout is set ({self._timeout:g} s) but the server sent no cancel"
+                " key, so the driver cannot enforce it; nothing was sent")
         self._started = True
         self._loop = asyncio.get_running_loop()
         c._busy = True
@@ -918,9 +936,25 @@ class _StreamCore:
         except asyncio.TimeoutError:
             # The server sent nothing for the rest of the time limit. Cancel,
             # drain, and raise; the time between rows never counts (#816).
-            await self._stop(cancel=True)
+            c = self._conn
+            try:
+                sent_at = await c._try_cancel(self._work)
+            except asyncio.CancelledError:
+                self._begin_stop(cancel=not c._in_tx)
+                raise
+            if sent_at is None:
+                # Review M1 and S2 (9.9.3, as query()): no cancel went out, so
+                # the statement runs on and the stream reads on with no
+                # limit. A later error of it is never a timeout.
+                if not self._work.done():
+                    _log.warning("smartwire_async: stream timeout (%g s): the cancel request was"
+                                 " not sent, so the statement runs on", self._timeout)
+                self._timeout = None
+                return
+            await asyncio.shield(self._begin_stop(cancel=True, sent_at=sent_at))
             raise SmartWireError(f"query timeout: the server sent no answer within {self._timeout:g} s;"
-                                 " the driver cancelled the statement", sqlstate="57014") from None
+                                 " the driver sent a cancel request and read the answer to its end",
+                                 sqlstate="57014") from None
         except asyncio.CancelledError:
             # The caller's task is cancelled: cancel and drain in the
             # background (outside a transaction), as query() does (#188).
@@ -943,20 +977,20 @@ class _StreamCore:
                 results=results)
         self.result = results[0] if results else Result()
 
-    def _begin_stop(self, cancel: bool) -> asyncio.Future:
+    def _begin_stop(self, cancel: bool, sent_at: Optional[float] = None) -> asyncio.Future:
         c = self._conn
         self._finished = True
         self._release()
         if c._recovery is None or c._recovery.done():
-            c._recovery = asyncio.ensure_future(self._recover(cancel))
+            c._recovery = asyncio.ensure_future(self._recover(cancel, sent_at))
         return c._recovery
 
-    async def _recover(self, cancel: bool) -> None:
+    async def _recover(self, cancel: bool, sent_at: Optional[float] = None) -> None:
         c = self._conn
         work = self._work
         try:
             if cancel:
-                await c._cancel_and_drain(work)    # resets _busy and _work
+                await c._cancel_and_drain(work, sent_at)    # resets _busy and _work
                 return
             # An early close: read the rest and drop it. No cancel (owner
             # decision, #816: a cancel would roll back an open transaction),
@@ -1248,6 +1282,34 @@ class Connection:
     _stream: Optional["_StreamCore"] = None
     # #816: the no-message limit of a drain after an early stream end.
     _drain_timeout = 60.0
+    # #978: the query_timeout (seconds, 0 = no limit) and where it comes
+    # from. connect() sets them from the session setting query_timeout; the
+    # pool puts them back on release.
+    _query_timeout = 0.0
+    _query_timeout_source = "connection.query_timeout"
+    _session_query_timeout: Tuple[float, str] = (0.0, "connection.query_timeout")
+
+    @property
+    def query_timeout(self) -> float:
+        """#978: the limit in seconds of one call of query(), query_all(),
+        execute() and query_params(), of each set of executemany(), and the
+        default timeout of stream(). The limit covers the whole SQL text of
+        the call, also when it has more than one statement. 0 means no
+        limit. The session setting query_timeout (docs/session-settings.md)
+        gives the value at connect; set this attribute to change it. A call
+        that runs longer is cancelled with the NPS CancelRequest, its answer
+        is read to its end, and the call raises SmartWireError (sqlstate
+        57014). The connection stays usable. When the CancelRequest cannot
+        be sent, the statement runs on, and the call gives its own result
+        or error, never 57014. SQL text with BEGIN, COMMIT, ROLLBACK,
+        ABORT, END or START is never timed out: a cancel there would leave
+        the outcome of the transaction unknown."""
+        return self._query_timeout
+
+    @query_timeout.setter
+    def query_timeout(self, value) -> None:
+        self._query_timeout = _check_query_timeout(value, "connection.query_timeout")
+        self._query_timeout_source = "connection.query_timeout"
 
     @property
     def in_transaction(self) -> bool:
@@ -1562,6 +1624,7 @@ class Connection:
         # Wait for it (at most about _DRAIN_SECONDS), then run.
         await self._wait_recovery()
         self._check_can_run(sql)
+        limit = self._statement_timeout(sql)
         self._busy = True
         # #188: the answer is read in its own task. When the caller is
         # cancelled (asyncio.CancelledError, also the timeout of
@@ -1571,18 +1634,88 @@ class Connection:
         self._work = work
         handed_over = False
         try:
-            return await asyncio.shield(work)
+            if not limit:
+                return await asyncio.shield(work)
+            try:
+                return await asyncio.wait_for(asyncio.shield(work), limit)
+            except asyncio.TimeoutError:
+                pass
+            # #978: query_timeout. Cancel and read the answer to its end
+            # (#188: never a close mid-query), then raise. The caller waits
+            # for the drain, so the connection is free when the error comes.
+            sent_at = await self._try_cancel(work)
+            if sent_at is None:
+                # Review M1 (docs/session-settings.md 9.9.3 and 9.10 step 3,
+                # as smartwire-python): no cancel went out, so no drain
+                # deadline starts. A close at a deadline would close the
+                # socket mid-query, and NPS 7.2 restarts. The statement
+                # runs on; its result or its own error is the answer, never
+                # a timeout (57014).
+                if not work.done():
+                    _log.warning("smartwire_async: query_timeout (%g s): the cancel request was"
+                                 " not sent, so the statement runs on", limit)
+                return await asyncio.shield(work)
+            handed_over = True
+            self._recovery = asyncio.ensure_future(self._cancel_and_drain(work, sent_at))
+            await asyncio.shield(self._recovery)
+            return self._timed_out(work, limit)
         except asyncio.CancelledError:
-            if not work.done():
+            if not handed_over and not work.done():
                 handed_over = True
                 self._recovery = asyncio.ensure_future(self._cancel_and_drain(work))
-            elif not work.cancelled():
+            elif work.done() and not work.cancelled():
                 work.exception()   # the answer came in the same step; mark it read
             raise
         finally:
             if not handed_over:
                 self._busy = False
                 self._work = None
+
+    def _statement_timeout(self, sql: str) -> float:
+        """#978: the query_timeout of this SQL text, or 0. Text with
+        transaction control is never timed out (see query_timeout). With no
+        cancel key, a timeout cannot be enforced: refuse before the send
+        (docs/session-settings.md 9.6.1), never run the statement unbounded
+        in silence."""
+        limit = self._query_timeout
+        if not limit or _has_tx_control(sql):
+            return 0
+        if self._backend_key is None:
+            raise SmartWireError(
+                f"query_timeout is set ({limit:g} s, from {self._query_timeout_source}) but the"
+                " server sent no cancel key, so the driver cannot enforce it; nothing was sent")
+        return limit
+
+    def _timed_out(self, work: asyncio.Future, limit: float) -> List[Result]:
+        """#978: the outcome of a statement after its query_timeout, a
+        cancel request that was really sent, and the drain. query_all()
+        calls this only after a sent cancel (review M1 and N1): without one
+        the statement runs on, and its answer is never a timeout. A
+        statement that ended by itself during the cancel returns its
+        results: it ran to its end. A server error that is not the cancel
+        stays that error."""
+        why = (f"query timeout: the statement ran longer than {limit:g} s (query_timeout, from"
+               f" {self._query_timeout_source}); the driver sent a cancel request")
+        if work.cancelled():
+            raise SmartWireError(why + ", and the answer did not end in time, so the connection"
+                                 " is closed", sqlstate="57014")
+        exc = work.exception()
+        if exc is None:
+            return work.result()
+        text = str(exc)
+        # The answer to a cancel (as smartwire-python #572 and .NET #440):
+        # "Query was cancelled" (NPS 7.2), "Current transaction block is
+        # aborted" (NZPLSQL, section 9.10) and "Transaction rolled back by
+        # client" (NPS 11.2, measured live for #978). The last text also
+        # ends a failed external-table load: that is why only a sent cancel
+        # may read these texts as a cancel.
+        if isinstance(exc, SmartWireError) and (
+                "Query was cancelled" in text
+                or "Current transaction block is aborted" in text
+                or "Transaction rolled back by client" in text):
+            raise SmartWireError(why + ", which stopped it; the connection is usable",
+                                 sqlstate="57014", results=exc.results) from exc
+        raise exc
 
     def _check_can_run(self, sql: str) -> None:
         """The checks before a statement is sent (query_all and stream)."""
@@ -1607,11 +1740,24 @@ class Connection:
         if not getattr(self, "_own_datestyle", False) and _sets_datestyle(sql):
             raise SmartWireError(_DATESTYLE_REFUSED)
 
-    def stream(self, sql: str, *, fetch_size: int = 1000,
+    def stream(self, sql: str, params: Optional[Sequence] = None, *, fetch_size: int = 1000,
                timeout: Optional[float] = None) -> "RowStream":
         """#816: run ONE SELECT and give its rows as the caller reads them,
         with flat memory. query() and query_all() keep the whole result.
-        See RowStream for the close, cancel and timeout rules."""
+        See RowStream for the close, cancel and timeout rules. #978: with
+        timeout None, the query_timeout of the connection applies (0: none).
+
+        #978: `params` (a list or tuple) binds the '?' placeholders of `sql`
+        exactly as query_params() does. A bad parameter raises here, and
+        nothing is sent. Before, a caller had to call the private
+        _render_params()."""
+        if params is not None:
+            if isinstance(params, (str, bytes, bytearray)) or not isinstance(params, Sequence):
+                raise SmartWireError("stream(): params must be a sequence (list or tuple) of"
+                                     f" values, not {type(params).__name__}; nothing was sent")
+            sql = _render_params(sql, params)
+        if timeout is None and self._query_timeout:
+            timeout = self._query_timeout
         return RowStream(self, sql, fetch_size, timeout)
 
     async def _exec(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
@@ -1734,45 +1880,74 @@ class Connection:
         finally:
             w.close()
 
-    async def _cancel_and_drain(self, work: asyncio.Future) -> None:
-        """#188: the caller of the running call was cancelled. 1. Send the
-        CancelRequest. 2. Let `work` read the answer to 'Z' for at most
-        _DRAIN_SECONDS. 3. Close only if that fails. The connection stays
-        busy until this ends."""
+    async def _try_cancel(self, work: asyncio.Future) -> Optional[float]:
+        """Send one CancelRequest for `work`. Return the loop time at the
+        start of a send that went out, or None when no cancel went out (the
+        statement has ended, the server sent no cancel key, or the send
+        failed). Review M1: only a sent cancel may start a drain deadline
+        (docs/session-settings.md 9.9.3 and 9.10 step 3)."""
+        if work.done():
+            return None
+        if self._backend_key is None:
+            _log.warning("smartwire_async: no BackendKeyData from the server, so no cancel"
+                         " request; reading the answer to its end instead")
+            return None
+        started = asyncio.get_running_loop().time()
+        try:
+            await self._send_cancel()
+        except Exception as e:
+            _log.warning("smartwire_async: the cancel request was not sent: %r", e)
+            return None
+        return started
+
+    async def _cancel_and_drain(self, work: asyncio.Future,
+                                sent_at: Optional[float] = None) -> None:
+        """#188: stop the running call. 1. Send the CancelRequest (the
+        caller can send it first and give its start time as `sent_at`).
+        2. Let `work` read the answer to 'Z' for at most _DRAIN_SECONDS
+        from the start of the sent cancel. 3. Close only if that fails.
+        Review M1: when no cancel went out, no deadline runs: the driver
+        tries once more at half the drain time, and if that send also
+        fails, it reads the answer to its end, however long the statement
+        runs. A close mid-query restarts NPS 7.2. The connection stays busy
+        until this ends."""
         if self._stream is not None:
             # #816: a stream reader that waits for the caller must read on,
             # or the drain cannot end.
             self._stream._release()
         try:
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + _DRAIN_SECONDS
-
-            async def cancel_once() -> None:
-                if work.done():
-                    return
-                if self._backend_key is None:
-                    _log.warning("smartwire_async: no BackendKeyData from the server, so no"
-                                 " cancel request; reading the answer to its end instead")
-                    return
-                try:
-                    await self._send_cancel()
-                except Exception as e:   # the drain still runs
-                    _log.warning("smartwire_async: the cancel request failed: %r", e)
-
-            await cancel_once()
             try:
-                # #188 (F2 addendum 4): a cancel can be lost (sent before the
-                # backend started the query, or ignored). If 'Z' has not come
-                # at half the deadline, send it once more. Close only at the
-                # full deadline: a close mid-query restarts NPS 7.2.
-                try:
-                    await asyncio.wait_for(asyncio.shield(work),
-                                           max(deadline - _DRAIN_SECONDS / 2 - loop.time(), 0))
-                except asyncio.TimeoutError:
-                    _log.warning("smartwire_async: no answer at half the drain time; sending the"
-                                 " cancel request again")
-                    await cancel_once()
-                    await asyncio.wait_for(asyncio.shield(work), max(deadline - loop.time(), 0.01))
+                if sent_at is None:
+                    sent_at = await self._try_cancel(work)
+                if sent_at is None and not work.done():
+                    # The cancel port can refuse for a moment: try once more.
+                    try:
+                        await asyncio.wait_for(asyncio.shield(work), _DRAIN_SECONDS / 2)
+                    except asyncio.TimeoutError:
+                        sent_at = await self._try_cancel(work)
+                if sent_at is None:
+                    if not work.done():
+                        _log.warning("smartwire_async: no cancel request was sent; the statement"
+                                     " runs on, and the driver reads its answer to the end (a"
+                                     " close mid-query restarts NPS 7.2)")
+                    await asyncio.shield(work)
+                else:
+                    deadline = sent_at + _DRAIN_SECONDS
+                    # #188 (F2 addendum 4): a cancel can be lost (sent before
+                    # the backend started the query, or ignored). If 'Z' has
+                    # not come at half the deadline, send it once more. Close
+                    # only at the full deadline: a close mid-query restarts
+                    # NPS 7.2.
+                    try:
+                        await asyncio.wait_for(asyncio.shield(work),
+                                               max(deadline - _DRAIN_SECONDS / 2 - loop.time(), 0))
+                    except asyncio.TimeoutError:
+                        _log.warning("smartwire_async: no answer at half the drain time; sending"
+                                     " the cancel request again")
+                        await self._try_cancel(work)
+                        await asyncio.wait_for(asyncio.shield(work),
+                                               max(deadline - loop.time(), 0.01))
             except asyncio.TimeoutError:
                 _log.warning("smartwire_async: the answer did not end within %.0f s after the"
                              " cancel request; closing the connection", _DRAIN_SECONDS)
@@ -2389,6 +2564,133 @@ class Connection:
         e.execute_rowcount = rows
         e.args = (f"{e.args[0] if e.args else ''} [statement {ran + 1} failed; {before} ran"
                   f" ({rows} row{'' if rows == 1 else 's'}){fate}]",)
+
+    async def executemany(self, sql: str, param_sets) -> int:
+        """#978: run the '?' statement `sql` once for each set of values in
+        `param_sets` (an iterable of lists or tuples, read lazily). Returns
+        the total affected-row count. Each set goes through the literal
+        boundary of query_params(): strings quoted with every quote doubled,
+        NUL refused, '?' in literals and comments untouched.
+
+        Two or more INSERT, UPDATE or DELETE sets in autocommit run in ONE
+        transaction with one COMMIT, as smartwire-python executemany (#835):
+        a commit per row is slow on NPS. A failure at set k then rolls back
+        every set: none is committed. One set, other statements, SQL text
+        with its own transaction control and a transaction that the caller
+        opened keep the plain path: each set runs as execute() runs it.
+
+        A failure raises SmartWireError. Its text names the failed set and
+        says which sets are committed. `executemany_failed_set` is the
+        1-based number of that set (None when BEGIN or COMMIT failed) and
+        `executemany_rowcount` the rows that stay done (0 when the batch is
+        rolled back, -1 when the outcome is unknown). conn.notices holds
+        the notices of every set."""
+        if isinstance(param_sets, (str, bytes, bytearray)):
+            raise SmartWireError("param_sets must be an iterable of parameter sets (lists or"
+                                 f" tuples), not {type(param_sets).__name__}")
+        _placeholder_positions(sql)    # a bad template fails before any send
+        sets = iter(param_sets)
+        first = list(itertools.islice(sets, 2))
+        if not first:
+            self.notices = []
+            return 0
+        # #835 (smartwire-python): one transaction for a DML batch in
+        # autocommit. Text with its own COMMIT or ROLLBACK would end the
+        # batch transaction in the middle: plain path.
+        batch_tx = (len(first) > 1 and not self._in_tx
+                    and _first_keyword(sql) in ("INSERT", "UPDATE", "DELETE")
+                    and not _has_tx_control(sql))
+        was_in_tx = self._in_tx
+        notices: List[str] = []
+        # Review S3: "begun" and "all_ran" tell a failed BEGIN and a failed
+        # COMMIT apart in the error text.
+        state = {"sets": 0, "rows": 0, "failed": None, "begun": False, "all_ran": False}
+
+        async def run_sets():
+            for params in itertools.chain(first, sets):
+                k = state["sets"] + 1
+                state["failed"] = k
+                if isinstance(params, (str, bytes, bytearray)) or not isinstance(params, Sequence):
+                    raise SmartWireError(f"parameter set {k} must be a sequence (list or tuple) of"
+                                         f" values, not {type(params).__name__}")
+                text = _render_params(sql, params)    # nothing is sent for a bad set
+                try:
+                    n = await self.execute(text)
+                finally:
+                    _add_notices(notices, self.notices)
+                state["sets"], state["rows"], state["failed"] = k, state["rows"] + n, None
+
+        try:
+            if batch_tx:
+                async with self.transaction():
+                    state["begun"] = True
+                    await run_sets()
+                    state["all_ran"] = True
+            else:
+                await run_sets()
+        except SmartWireError as e:
+            self._explain_executemany_failure(e, state, batch_tx, was_in_tx, sql)
+            raise
+        finally:
+            self.notices = notices
+        return state["rows"]
+
+    def _explain_executemany_failure(self, e: "SmartWireError", state: dict, batch_tx: bool,
+                                     was_in_tx: bool, sql: str) -> None:
+        """#978: add to the error which set failed and what is committed.
+        The commit claim follows the rule of #716: "committed" only when it
+        is sure, never as a guess."""
+        k, ran, rows = state["failed"], state["sets"], state["rows"]
+        e.executemany_failed_set = k
+        before = ("no set ran before it" if ran == 0 else
+                  "set 1 ran" if ran == 1 else f"sets 1-{ran} ran")
+        where = f"set {k} failed"
+        if isinstance(e, CommitOutcomeUnknownError):
+            e.executemany_rowcount = -1
+            fate = f"all {ran} sets ran in one transaction; the outcome of its COMMIT is unknown"
+            where = "COMMIT failed"
+        elif batch_tx and not state["begun"]:
+            # Review S3: BEGIN failed (for example on a busy connection).
+            # Before, the text said "COMMIT failed".
+            e.executemany_rowcount = 0
+            fate = "no set ran: nothing is committed"
+            where = "BEGIN failed"
+        elif batch_tx and state["all_ran"]:
+            e.executemany_rowcount = 0
+            fate = f"all {ran} sets ran in one transaction, and COMMIT failed: none is committed"
+            where = "COMMIT failed"
+        elif batch_tx:
+            if self._in_tx and not self._closed:
+                e.executemany_rowcount = -1
+                fate = (f"{before}; the ROLLBACK of the batch transaction was not confirmed:"
+                        " roll back before you go on")
+            else:
+                e.executemany_rowcount = 0
+                fate = (f"{before}; all sets are rolled back: executemany ran them in one"
+                        " transaction, none is committed")
+        elif was_in_tx and self._in_tx and not _has_tx_control(sql):
+            e.executemany_rowcount = rows
+            fate = (f"{before} ({rows} rows) and are NOT committed: "
+                    + ("the transaction is aborted, call rollback()" if self._tx_failed
+                       else "they are in the open transaction"))
+        elif not was_in_tx and not self._in_tx and not _has_tx_control(sql):
+            # Autocommit: each earlier set got its own answer, so it is
+            # committed. The failed set is not claimed.
+            e.executemany_rowcount = rows
+            fate = f"{before} ({rows} rows) and are committed" if ran else before
+        elif ran == 0:
+            e.executemany_rowcount = 0
+            fate = before
+        else:
+            # Review S4 (the #716 rule): SQL text with its own transaction
+            # control, or a transaction state that changed, gives no claim.
+            e.executemany_rowcount = -1
+            fate = (f"{before} ({rows} rows); executemany cannot tell which of them are"
+                    " committed: the SQL text has its own transaction control, or the"
+                    " transaction state changed")
+        if k is None and where.startswith("set"):
+            where = "reading the parameter sets failed"
+        e.args = (f"{e.args[0] if e.args else ''} [executemany: {where}; {fate}]",) + e.args[1:]
 
     async def query_params(self, sql: str, params: Sequence) -> Result:
         """Injection-safe '?' binding by client-side interpolation (NPS's
@@ -3541,6 +3843,43 @@ def _set_tcp_keepalive(sock, idle: int, interval: int, count: int,
     return missing
 
 
+def _check_query_timeout(value, source: str) -> float:
+    """#978: query_timeout must be a finite number of seconds in the range
+    of the query_timeout row of the session catalog (the same limits as the
+    session setting, and as smartwire-python #448). 0 means no limit."""
+    try:
+        row = _session.load_catalog().get("query_timeout") or {}
+    except _session.SettingError as e:
+        raise SmartWireError(str(e)) from None
+    low, high = row.get("min", 0), row.get("max")
+    if (isinstance(value, bool) or not isinstance(value, numbers.Real)
+            or not math.isfinite(value) or value < low
+            or (high is not None and value > high)):
+        raise SmartWireError(f"query_timeout (from {source}) must be a number of seconds from"
+                             f" {low} to {high} (0 means no limit), not {value!r}")
+    return float(value)
+
+
+async def _apply_session_settings(c: "Connection", settings: list) -> None:
+    """#978: run the active 'set' rows in rule_order, one statement each
+    (docs/session-settings.md section 6). A failed statement is never
+    skipped: it fails connect(), which closes the socket. The server has
+    answered the statement, so the close is not mid-query."""
+    for row, sql, checked, source in _session.statements(settings):
+        try:
+            await c.query(sql)
+        except SmartWireError as e:
+            raise SmartWireError(f"session setting '{row['name']}' failed: {e} (from {source})",
+                                 sqlstate=e.sqlstate) from e
+        _log.debug("smartwire_async: session setting %s = %r applied (from %s)",
+                   row["name"], checked, source)
+    for row, checked, _lit, source in settings:
+        if row["apply"] == "client" and _session.normalise(row["name"]) == "query_timeout":
+            c._query_timeout = _check_query_timeout(checked, source)
+            c._query_timeout_source = source
+    c._session_query_timeout = (c._query_timeout, c._query_timeout_source)
+
+
 async def connect(*, host: str, database: str, user: str, password: str = None,
                   port: int = 5480, security_level: int = 0,
                   kerberos: bool = False,
@@ -3556,7 +3895,8 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                   char_varchar_encoding: str = "latin9",
                   drain_timeout: float = 60.0,
                   unload_overwrite: bool = False,
-                  unload_timestamp: bool = False) -> Connection:
+                  unload_timestamp: bool = False,
+                  session: Optional[dict] = None) -> Connection:
     """Open a connection. security_level: 0 prefer unsecured (default),
     1 only unsecured, 2 prefer TLS, 3 only TLS. Any other value raises
     SmartWireError before any network I/O (#233). A failed or cancelled
@@ -3648,7 +3988,17 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     sends no message for drain_timeout seconds, the driver closes the
     connection and raises. The limit starts again at each message. It also
     applies before the first message: a sort longer than drain_timeout
-    then fails. Raise it when you expect long sorts."""
+    then fails. Raise it when you expect long sorts.
+
+    session (#978): NPS session settings, as a dict such as
+    {"time_zone": "Europe/Warsaw", "client_application_name": "etl",
+    "query_timeout": 300}. The names and values are the rows of the shared
+    catalog session-settings.json (docs/session-settings.md), the same as
+    in smartwire-python. The machine file, the user file and the
+    SMARTWIRE_SESSION_* environment variables apply too; this argument wins.
+    A bad name, value or file raises SmartWireError before any network
+    I/O. The driver runs each SET after login; a failed SET fails connect()
+    and closes the socket. query_timeout becomes Connection.query_timeout."""
     # #233: a security option must fail closed, before any network I/O.
     # Unchecked, 9 hung for ever, -1 gave a CLEARTEXT session and "2" a
     # struct.error. Only the integers 0 to 3 pass. bool is an int subclass
@@ -3700,6 +4050,13 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         raise ValueError(f"drain_timeout must be a number of seconds above 0, not {drain_timeout!r}")
     keepalive_tuning = _check_keepalive_options(
         (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
+    # #978: resolved and checked before any network I/O (docs section 4): a
+    # bad name, value or file fails here, and no socket is opened.
+    try:
+        settings = _session.resolve(host, port, database, session,
+                                    log=logging.getLogger("smartwire_async.session"))
+    except _session.SettingError as e:
+        raise SmartWireError(str(e)) from None
     if require_forward_secrecy and security_level == 1:
         # #134 amendment: level 1 never attempts TLS. Refuse before any I/O.
         raise SmartWireError(_FS_NEEDS_TLS)
@@ -3747,6 +4104,7 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                      password=password, security_level=security_level, kerberos=kerberos,
                      ssl_verify=ssl_verify, ssl_root_cert=ssl_root_cert,
                      require_forward_secrecy=require_forward_secrecy)
+        await _apply_session_settings(c, settings)    # #978: after the bootstrap SETs
     except ConnectionError as e:
         # #447: a TCP reset in the login phase escaped as a raw OSError.
         # The caller catches SmartWireError, so wrap it (and still close).
@@ -3991,8 +4349,13 @@ async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.St
             # password the bare form: _read_error_body reads both.
             raise SmartWireError("authentication failed: " + await c._read_error_body())
 
-    # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
-    # keep the stored encoding — see decode paths) + ISO dates.
+    # 6. session bootstrap. #1024 (owner decision 2026-12-11): first the
+    # client version, as the Go driver does. NPS 11.2 refuses JSON, JSONB
+    # and JSONPATH ("Client does not support JSON datatype") to a session
+    # with no or an old CLIENT_VERSION. NPS 7.2 accepts the statement.
+    await c.query(f"SET CLIENT_VERSION = '{_CLIENT_VERSION}'")
+    # Then UTF-8 for frontend-computed text (dbos tuples keep the stored
+    # encoding — see decode paths) + ISO dates.
     await c.query("set nz_encoding to 'utf8'")
     # #488: the one SET DATESTYLE the driver sends itself.
     c._own_datestyle = True
@@ -4000,3 +4363,348 @@ async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.St
         await c.query("set DateStyle to 'ISO'")
     finally:
         c._own_datestyle = False
+
+
+# ---- connection pool (#978) ---------------------------------------------------
+
+def _pool_size(name: str, value, low: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < low:
+        raise SmartWireError(f"{name} must be an integer of {low} or more, not {value!r};"
+                             " no connection was opened")
+    return value
+
+
+def _pool_seconds(name: str, value, zero_ok: bool) -> Optional[float]:
+    if value is None:
+        return None
+    if (isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value)
+            or value < 0 or (value == 0 and not zero_ok)):
+        raise SmartWireError(f"{name} must be a number of seconds {'of 0 or more' if zero_ok else 'above 0'}"
+                             f" or None, not {value!r}; no connection was opened")
+    return float(value)
+
+
+class _PoolAcquire:
+    """The result of Pool.acquire(): `await` it for a connection that you
+    release yourself, or use it with `async with` to release at the end."""
+
+    def __init__(self, pool: "Pool", timeout):
+        self._pool = pool
+        self._timeout = timeout
+        self._conn: Optional[Connection] = None
+
+    def __await__(self):
+        return self._pool._acquire(self._timeout).__await__()
+
+    async def __aenter__(self) -> Connection:
+        self._conn = await self._pool._acquire(self._timeout)
+        return self._conn
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            await self._pool.release(conn)
+
+
+class Pool:
+    """#978: a pool of NPS connections for one asyncio event loop. Make it
+    with create_pool(). One connection runs one statement at a time, so a
+    pool is the way to run statements of several tasks at once.
+
+    acquire() gives an idle connection (the most recently released first)
+    or opens a new one up to max_size. At max_size it waits for a release;
+    after acquire_timeout seconds it raises SmartWireError. A connection
+    that was idle for health_check_after seconds or more gets "SELECT 1"
+    first; when that fails, the pool closes it and takes another one.
+
+    release() makes the connection clean for the next caller: it reads an
+    open stream to its end (no cancel, never a close mid-query: NPS 7.2
+    restarts), waits for a cancel drain, rolls back an open or failed
+    transaction, and puts query_timeout back to the session value. A
+    connection that cannot be made clean (closed, still running a statement
+    of another task, a ROLLBACK that fails) is closed, with a cancel and
+    drain first when a statement still runs.
+
+    The pool does not undo other session state: SET statements and
+    temporary tables stay with the connection. Use connect(session=...)
+    through create_pool() for settings that every connection needs.
+
+    close() closes the idle connections at once. A connection in use
+    closes when its caller releases it. acquire() after close() raises."""
+
+    def __init__(self, *, min_size: int = 1, max_size: int = 10,
+                 acquire_timeout: Optional[float] = 60.0,
+                 health_check_after: Optional[float] = 30.0,
+                 health_check_timeout: float = 10.0,
+                 reset_timeout: float = 10.0,
+                 **connect_kwargs):
+        self._min = _pool_size("min_size", min_size, 0)
+        self._max = _pool_size("max_size", max_size, 1)
+        if self._min > self._max:
+            raise SmartWireError(f"min_size ({min_size}) must not be above max_size ({max_size});"
+                                 " no connection was opened")
+        self._acquire_timeout = _pool_seconds("acquire_timeout", acquire_timeout, False)
+        self._health_after = _pool_seconds("health_check_after", health_check_after, True)
+        self._health_timeout = _pool_seconds("health_check_timeout", health_check_timeout, False) or 10.0
+        self._reset_timeout = _pool_seconds("reset_timeout", reset_timeout, False) or 10.0
+        self._connect_kwargs = connect_kwargs
+        self._idle: "deque" = deque()          # (connection, loop time of the release)
+        self._in_use: set = set()
+        self._size = 0                         # idle + in use + opening + resetting
+        self._waiters: "deque" = deque()       # futures of acquire() calls that wait
+        self._closing: set = set()             # background close tasks
+        self._opened = False
+        self._closed = False
+
+    # -- state, for monitoring --
+    @property
+    def size(self) -> int:
+        """The connections of the pool: idle, in use, and opening."""
+        return self._size
+
+    @property
+    def idle(self) -> int:
+        return len(self._idle)
+
+    @property
+    def in_use(self) -> int:
+        return len(self._in_use)
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    # -- open and close --
+    async def open(self) -> "Pool":
+        """Open min_size connections. A failure closes the ones opened and
+        raises: a pool that cannot log in fails at the start."""
+        if self._opened:
+            return self
+        self._check_open()
+        self._opened = True
+        try:
+            while self._size < self._min:
+                self._size += 1
+                try:
+                    conn = await connect(**self._connect_kwargs)
+                except BaseException:
+                    self._size -= 1
+                    raise
+                self._idle.append((conn, asyncio.get_running_loop().time()))
+        except BaseException:
+            await self.close()
+            raise
+        return self
+
+    def __await__(self):
+        return self.open().__await__()
+
+    async def __aenter__(self) -> "Pool":
+        return await self.open()
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        """Close the idle connections now; a connection in use closes when
+        it is released. Safe to call twice."""
+        self._closed = True
+        while self._waiters:
+            fut = self._waiters.popleft()
+            if not fut.done():
+                fut.set_result(None)       # the waiter sees the closed pool
+        idle, self._idle = list(self._idle), deque()
+        for conn, _since in idle:
+            self._size -= 1
+            await self._close_quietly(conn)
+        if self._closing:
+            await asyncio.gather(*list(self._closing), return_exceptions=True)
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise SmartWireError("the pool is closed")
+
+    # -- acquire and release --
+    def acquire(self, *, timeout: Optional[float] = None) -> _PoolAcquire:
+        """A connection of the pool: `async with pool.acquire() as conn:`,
+        or `conn = await pool.acquire()` and later `await
+        pool.release(conn)`. timeout (seconds) replaces acquire_timeout for
+        this call."""
+        return _PoolAcquire(self, _pool_seconds("timeout", timeout, False)
+                            if timeout is not None else self._acquire_timeout)
+
+    async def _acquire(self, timeout: Optional[float]) -> Connection:
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        while True:
+            self._check_open()
+            if self._idle:
+                conn, since = self._idle.pop()
+                self._in_use.add(conn)          # reserved during the check
+                try:
+                    ok = await self._usable(conn, loop.time() - since)
+                except BaseException:
+                    self._in_use.discard(conn)
+                    self._drop(conn)
+                    raise
+                if ok:
+                    return conn
+                self._in_use.discard(conn)
+                self._drop(conn)
+                continue
+            if self._size < self._max:
+                self._size += 1
+                try:
+                    conn = await connect(**self._connect_kwargs)
+                except BaseException:
+                    self._size -= 1
+                    self._wake()
+                    raise
+                if self._closed:
+                    self._size -= 1
+                    await self._close_quietly(conn)
+                    self._check_open()
+                self._in_use.add(conn)
+                return conn
+            fut = loop.create_future()
+            self._waiters.append(fut)
+            try:
+                if deadline is None:
+                    await fut
+                else:
+                    await asyncio.wait_for(fut, max(deadline - loop.time(), 0))
+            except asyncio.TimeoutError:
+                # Review S1: since Python 3.12, wait_for raises TimeoutError
+                # also when a release woke this waiter in the same loop step.
+                # Give that wake-up to the next waiter, or it waits in vain
+                # while a connection is idle.
+                if fut.done() and not fut.cancelled():
+                    self._wake()
+                raise SmartWireError(
+                    f"the pool has no connection free within {timeout:g} s (max_size {self._max},"
+                    f" {len(self._in_use)} in use); release connections or raise max_size") from None
+            except asyncio.CancelledError:
+                # A wake-up that came with the cancel goes to the next waiter.
+                if fut.done() and not fut.cancelled():
+                    self._wake()
+                raise
+            finally:
+                with contextlib.suppress(ValueError):
+                    self._waiters.remove(fut)
+
+    async def _usable(self, conn: Connection, idle_for: float) -> bool:
+        """False for a closed connection, and for one that fails the health
+        check after health_check_after seconds of idle time."""
+        if conn._closed:
+            return False
+        if self._health_after is None or idle_for < self._health_after:
+            return True
+        try:
+            await asyncio.wait_for(conn.query("SELECT 1"), self._health_timeout)
+            return not conn._closed
+        except (SmartWireError, OSError, asyncio.TimeoutError) as e:
+            _log.warning("smartwire_async pool: the health check of an idle connection failed;"
+                         " closing it and taking another one: %s", e)
+            return False
+
+    async def release(self, conn: Connection) -> None:
+        """Give a connection back. See the class text for the reset."""
+        if conn not in self._in_use:
+            raise SmartWireError("release(): this connection is not in use from this pool"
+                                 " (released twice, or from another pool)")
+        self._in_use.discard(conn)
+        try:
+            ok = await self._reset(conn)
+        except BaseException:
+            self._drop(conn)
+            raise
+        if ok and not self._closed:
+            self._idle.append((conn, asyncio.get_running_loop().time()))
+            self._wake()
+        elif self._closed:
+            # Review N2: the pool is closed, so the caller waits for the
+            # close: after release() returns, the connection is closed.
+            await asyncio.shield(self._drop(conn))
+        else:
+            self._drop(conn)
+
+    async def _reset(self, conn: Connection) -> bool:
+        if conn._closed:
+            return False
+        st = conn._stream
+        if st is not None and not st._finished:
+            try:
+                await st.aclose()        # #816: reads the rest, no cancel
+            except SmartWireError as e:
+                _log.warning("smartwire_async pool: the open stream of a released connection"
+                             " did not drain: %s", e)
+                return False
+        await conn._wait_recovery()
+        if conn._closed:
+            return False
+        if conn._busy:
+            _log.warning("smartwire_async pool: a connection was released while a statement"
+                         " of another task still runs on it; closing it (cancel and drain)")
+            return False
+        if conn._in_tx:
+            try:
+                await asyncio.wait_for(conn.rollback(), self._reset_timeout)
+            except (SmartWireError, OSError, asyncio.TimeoutError) as e:
+                _log.warning("smartwire_async pool: ROLLBACK on release failed; closing the"
+                             " connection: %s", e)
+                return False
+            if conn._in_tx or conn._closed:
+                return False
+            _log.info("smartwire_async pool: rolled back the open transaction of a released"
+                      " connection")
+        conn._query_timeout, conn._query_timeout_source = conn._session_query_timeout
+        conn.notices = []
+        return True
+
+    # -- helpers --
+    def _wake(self) -> None:
+        while self._waiters:
+            fut = self._waiters.popleft()
+            if not fut.done():
+                fut.set_result(None)
+                return
+
+    def _drop(self, conn: Connection) -> asyncio.Future:
+        """Take a connection out of the pool and close it in the
+        background: close() cancels and drains a running statement first.
+        Returns the close task."""
+        self._size -= 1
+        task = asyncio.ensure_future(self._close_quietly(conn))
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+        self._wake()
+        return task
+
+    @staticmethod
+    async def _close_quietly(conn: Connection) -> None:
+        try:
+            await conn.close()
+        except Exception as e:      # close() itself never raises; a log is enough
+            _log.warning("smartwire_async pool: closing a connection failed: %r", e)
+
+
+def create_pool(*, min_size: int = 1, max_size: int = 10,
+                acquire_timeout: Optional[float] = 60.0,
+                health_check_after: Optional[float] = 30.0,
+                health_check_timeout: float = 10.0,
+                reset_timeout: float = 10.0,
+                **connect_kwargs) -> Pool:
+    """#978: a connection pool. The other keyword arguments go to connect()
+    for each new connection (host, database, user, password, session, ...).
+
+        async with smartwire_async.create_pool(host=..., database=..., user=...,
+                                               password=..., max_size=5) as pool:
+            async with pool.acquire() as conn:
+                rows = (await conn.query("SELECT 1")).rows
+
+    `pool = await create_pool(...)` works too; then `await pool.close()`.
+    The size and time options are checked before any network I/O. See Pool."""
+    return Pool(min_size=min_size, max_size=max_size, acquire_timeout=acquire_timeout,
+                health_check_after=health_check_after,
+                health_check_timeout=health_check_timeout, reset_timeout=reset_timeout,
+                **connect_kwargs)

@@ -65,6 +65,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.11"}
+      # The reproducible-jar test (#108) builds the JDBC jar with Maven. This
+      # hosted runner starts with an empty ~/.m2, so without the cache every
+      # run downloads from Maven Central and gets HTTP 429 (#1021).
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: {distribution: temurin, java-version: "17", cache: maven}
       - run: pip install -r packaging/requirements-dev.txt
       - run: python -m pytest tests -q
         working-directory: packaging
@@ -131,7 +136,13 @@ jobs:
           python test/sqlstate_817_test.py
           python test/stream_816_test.py
           python test/char_encoding_945_test.py
+          python test/session_settings_978_test.py
+          python test/executemany_978_test.py
+          python test/pool_978_test.py
+          python test/notices_978_test.py
           python test/utf8_strict_997_test.py
+          python test/stream_params_978_test.py
+          python test/client_version_1024_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -209,6 +220,7 @@ jobs:
           python test/unload_failed_cleanup_862_test.py
           python test/tls_level_868_test.py
           python test/lone_surrogate_882_test.py
+          python test/decode_tx_972_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -261,12 +273,18 @@ jobs:
           python smartwire-singer/test/inclusive_bookmark_811_test.py
           python smartwire-singer/test/binary_810_test.py
           python smartwire-singer/test/encoding_959_test.py
+          python smartwire-singer/test/stream_991_test.py
+          python smartwire-singer/test/target_bulk_991_test.py
           python smartwire-airbyte/test/numeric_ps_577_test.py
           python smartwire-airbyte/test/binary_809_test.py
           python smartwire-airbyte/test/encoding_960_test.py
+          python smartwire-airbyte/test/incremental_992_test.py
+          python smartwire-airbyte/test/destination_bulk_992_test.py
           python smartwire-arrow/test/numeric_ps_577_test.py
           python smartwire-arrow/test/binary_byteint_808_test.py
           python smartwire-arrow/test/encoding_958_test.py
+          python smartwire-arrow/test/unload_990_test.py
+          python smartwire-arrow/test/stream_990_test.py
       - name: rebuild the three wheels from driver-src
         run: |
           pip install --upgrade setuptools wheel
@@ -746,6 +764,8 @@ jobs:
       # (#816) the row stream: flat memory, timeout, early end with no cancel
       - run: julia --project=. test/stream_816_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/char_varchar_encoding_953_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with: {otp-version: "26", elixir-version: "1.16"}
       - run: elixir test/literal_nul_test.exs
@@ -823,6 +843,8 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       # (#862) a failed unload removes the file that it created
       - run: elixir test/unload_cleanup_862_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/char_varchar_encoding_954_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
