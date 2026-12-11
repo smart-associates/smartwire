@@ -11,7 +11,8 @@ package Smart::Wire::Client;
 #
 # Only core modules (+ IO::Socket::SSL for TLS, present on every distro):
 # no CPAN build chain required, which matters in the locked-down enterprise
-# environments Netezza actually lives in.
+# environments Netezza actually lives in. A Kerberos login (#984) also needs
+# the module GSSAPI (a distro package); the driver loads it only then.
 
 use strict;
 use warnings;
