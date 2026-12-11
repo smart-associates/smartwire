@@ -4707,6 +4707,13 @@ func nzInterpolate(query string, arg []driver.Value) (string, error) {
 // (GH #80). An unterminated literal, identifier or block comment is an
 // error: a guess there is how a bound value becomes SQL.
 func scanSQLPlaceholders(query string, fn func(i int) error) error {
+	return scanSQLOutside(query, '?', fn)
+}
+
+// scanSQLOutside calls fn with the byte offset of each byte want that is
+// outside all literals, quoted identifiers and comments. ExecBatch (#979)
+// uses it to find a ';' with the same lexer as the placeholder scan.
+func scanSQLOutside(query string, want byte, fn func(i int) error) error {
 	n := len(query)
 	for i := 0; i < n; {
 		ch := query[i]
@@ -4756,7 +4763,7 @@ func scanSQLPlaceholders(query string, fn func(i int) error) error {
 					i++
 				}
 			}
-		case ch == '?':
+		case ch == want:
 			if err := fn(i); err != nil {
 				return err
 			}

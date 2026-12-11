@@ -246,6 +246,8 @@ The connection implements `driver.Conn`, `driver.ConnBeginTx`, `driver.ExecerCon
 | `BeginTx` with `ReadOnly: true` | Sends `SET TRANSACTION READ ONLY` after `BEGIN`. If the server refuses, the driver rolls back and returns the error. The four ANSI isolation levels and the default are accepted, and NPS runs each as SERIALIZABLE. Any other level returns an error. |
 | `?` markers | The driver replaces each `?` with the quoted argument. `nil`, `bool` and `time.Time` arguments are accepted. |
 | `Exec` of several statements | A failure after one or more statements ran returns a `*BatchError`. |
+| `ExecBatch(ctx, conn *sql.Conn, query string, sets [][]any) (BatchResult, error)` | Runs one `INSERT`, `UPDATE` or `DELETE` statement once for each parameter set, many sets in one round trip (#979). Outside a transaction it opens one transaction for the batch and commits once: a failure rolls back every set. Inside a transaction of the same connection the sets run in that transaction. The driver builds the SQL text of each set with the `?` rules, so a value never ends its literal. A text with a `;` outside literals is refused. A failed set gives a `*BatchError` (`SetsRun` = sets before it). `BatchResult` has `Sets int` and `RowsAffected int64`. |
+| `Rows.Next` | Streams: the driver reads one server message for each row and keeps no rows, so a result of any size reads in bounded memory. |
 | Context cancel or timeout | Sends the NPS cancel request. See "Cancel". |
 
 ### Errors
