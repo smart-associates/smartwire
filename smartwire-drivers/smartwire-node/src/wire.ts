@@ -21,6 +21,8 @@ export class WireReader {
     this.fail(new SmartWireError(`connection lost: ${e.message}`, { sqlstate: "08006", cause: e }));
   /** Called on every read of a message; the drain watchdog uses it. */
   progress = 0;
+  /** Every byte received so far (#1071: the bounds of a held cancel). */
+  received = 0;
   /** Called once, when the socket ends, closes or fails (or fail() runs). */
   onFailure: ((e: SmartWireError) => void) | undefined;
 
@@ -52,6 +54,7 @@ export class WireReader {
   }
 
   private push(chunk: Buffer): void {
+    this.received += chunk.length;
     if (this.off === this.buf.length) {
       this.buf = chunk;
     } else {
@@ -66,6 +69,38 @@ export class WireReader {
       this.paused = true;
       this.sock.pause();
     }
+  }
+
+  /** Every byte that the protocol code has taken so far. */
+  get consumed(): number {
+    return this.received - this.available;
+  }
+
+  /** True while a read waits for bytes from the server. */
+  get waiting(): boolean {
+    return this.waiter !== undefined;
+  }
+
+  /** The next n received bytes, not consumed, or undefined when fewer are here. */
+  peek(n: number): Buffer | undefined {
+    return this.available >= n ? this.buf.subarray(this.off, this.off + n) : undefined;
+  }
+
+  /**
+   * Wait at most ms for one byte. True when a byte is here. A wait that
+   * ends with no byte removes its read, so a later read can start.
+   */
+  async waitBytes(ms: number): Promise<boolean> {
+    const p = this.need(1);
+    if (p === undefined) return true;
+    let timer: NodeJS.Timeout | undefined;
+    const w = this.waiter;
+    const got = await Promise.race([
+      p.then(() => true),
+      new Promise<boolean>((r) => { timer = setTimeout(() => r(false), ms); }),
+    ]).finally(() => clearTimeout(timer));
+    if (!got && this.waiter === w) this.waiter = undefined;
+    return got || this.available > 0;
   }
 
   /** Fail the pending and every later read. */

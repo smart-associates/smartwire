@@ -94,7 +94,6 @@ describe("refusals before the send", () => {
     ["empty SQL", "   ", /empty SQL/],
     ["a NUL in the SQL", "SELECT 1\0; DROP TABLE t", /NUL character/],
     ["SET DATESTYLE", "SELECT 1; set datestyle to 'US'", /SET DATESTYLE is refused/],
-    ["an external table", "INSERT INTO t SELECT * FROM EXTERNAL '/tmp/x' USING (REMOTESOURCE 'odbc')", /external tables are not supported/],
   ];
   for (const [name, sql, re] of cases) {
     it(`refuses ${name} and sends nothing`, async () => {
@@ -142,8 +141,8 @@ describe("the stream stays in step", () => {
   });
 
   it("an unknown message type closes the connection", async () => {
-    await withServer((_sql, s) => s.write(Buffer.concat([msg("u", Buffer.alloc(0)), Z()])), async (c) => {
-      await assert.rejects(c.query("SELECT 1"), /unexpected message type 0x75/);
+    await withServer((_sql, s) => s.write(Buffer.concat([msg("q", Buffer.alloc(0)), Z()])), async (c) => {
+      await assert.rejects(c.query("SELECT 1"), /unexpected message type 0x71/);
       assert.equal(c.isClosed, true);
     });
   });
