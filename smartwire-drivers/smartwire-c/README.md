@@ -254,6 +254,9 @@ smartwire_conn *c = smartwire_connect_opts2(&o, sizeof o, 0, err, sizeof err);
 - After the login the library runs one `SET` statement for each setting, in the `rule_order` of the catalog. A failed `SET` closes the connection, and the error gives the setting name, the server text and the source.
 - No setting means no extra statement.
 - `query_timeout` (seconds) is the default of `smartwire_set_query_timeout()`, which replaces it.
+- The file format is the Python `configparser` format, as the Python driver reads it: `[section]` headers, `key = value`, `#` and `;` comments (also after a header), and an indented line continues the value of the key above it. Text after a header that is not a comment is refused.
+- An older library ignores `smartwire_opts.session`. Check that `smartwire_libversion()` is 0.2.12 or later before you rely on it.
+- (#1024) Before the settings, the library sends `SET CLIENT_VERSION = 'Release 12.0.5.0'` as the first statement of each session. NPS 11.2 refuses JSON, JSONB and JSONPATH columns to an older or missing client version.
 - Limits: the library writes no DEBUG log of the applied settings (it has no logger), and it parses the site catalog on every connect.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
