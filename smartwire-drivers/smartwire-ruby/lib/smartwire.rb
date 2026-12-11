@@ -25,6 +25,7 @@ require 'base64'
 require 'openssl'
 require 'fiber' # (#816) Fiber.current on Ruby before 3.1
 require 'fcntl' # (#656) clear O_NONBLOCK after a FIFO open
+require 'io/wait' # (#983) IO#wait_readable: a wait that a Fiber scheduler sees
 require_relative 'smartwire/kerberos'
 
 module SmartWire
@@ -359,6 +360,17 @@ module SmartWire
     words.any? do |w|
       w[0] == 'SET' && (w[1] == 'DATESTYLE' || (%w[SESSION LOCAL].include?(w[1]) && w[2] == 'DATESTYLE'))
     end
+  end
+
+  # (#983) Wait until io (a socket, or an SSLSocket by its TCP socket) is
+  # ready to read (dir :read) or write, at most timeout seconds. Truthy
+  # when ready, nil at the timeout. IO.select does not call the hook of a
+  # Fiber scheduler on Ruby 3.0 (measured), so one wait blocked every fiber
+  # of the thread; IO#wait_readable and #wait_writable call io_wait. With
+  # no scheduler they wait like IO.select.
+  def self.wait_ready(io, dir, timeout)
+    io = io.to_io
+    dir == :read ? io.wait_readable(timeout) : io.wait_writable(timeout)
   end
 
   # #134: true when a TLS session with this protocol and OpenSSL cipher name
@@ -2034,7 +2046,7 @@ module SmartWire
             return false
           end
           case sock.read_nonblock(512, exception: false)
-          when :wait_readable then IO.select([sock], nil, nil, left)
+          when :wait_readable then SmartWire.wait_ready(sock, :read, left)
           when nil then return true
           end
         end
@@ -2124,8 +2136,8 @@ module SmartWire
         left = 0 if left.negative?
 
         case (chunk = @s.read_nonblock(n - (@rbuf.bytesize - @rpos), exception: false))
-        when :wait_readable then IO.select([@s], nil, nil, left)
-        when :wait_writable then IO.select(nil, [@s], nil, left)
+        when :wait_readable then SmartWire.wait_ready(@s, :read, left)
+        when :wait_writable then SmartWire.wait_ready(@s, :write, left)
         when nil then return nil
         else @rbuf << chunk
         end
@@ -2759,7 +2771,7 @@ module SmartWire
     # (#271) Wait until io is ready, at most until the connect deadline.
     def wait_io(io, dir)
       left = @io_deadline - mono
-      ready = left.positive? && (dir == :read ? IO.select([io], nil, nil, left) : IO.select(nil, [io], nil, left))
+      ready = left.positive? && SmartWire.wait_ready(io, dir, left)
       return if ready
 
       sock = @s
@@ -2852,7 +2864,7 @@ module SmartWire
           if @io_deadline
             # (#271) Handshake: read without a block past the deadline. Try
             # the read first: a TLS socket can hold decrypted bytes that
-            # IO.select does not see.
+            # a wait on the socket does not see.
             case (chunk = @s.read_nonblock(want, exception: false))
             when :wait_readable then wait_io(@s, :read)
             when :wait_writable then wait_io(@s, :write)
@@ -2866,7 +2878,7 @@ module SmartWire
             when :wait_readable, :wait_writable
               t0 = mono
               ready = @wait_budget.positive? &&
-                      (chunk == :wait_readable ? IO.select([@s], nil, nil, @wait_budget) : IO.select(nil, [@s], nil, @wait_budget))
+                      SmartWire.wait_ready(@s, chunk == :wait_readable ? :read : :write, @wait_budget)
               @wait_budget -= mono - t0
               unless ready
                 raise QueryTimeoutError, 'query timeout: the server did not answer within the each_row ' \

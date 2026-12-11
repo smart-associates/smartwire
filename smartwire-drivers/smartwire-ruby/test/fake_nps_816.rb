@@ -29,6 +29,7 @@ def server_error(text) = msg('E', "#{text}\n\0") + ready
 class FakeNps
   attr_reader :port, :cancels, :seen
   attr_accessor :main_eof
+  attr_accessor :login_delay # (#983) seconds before the login answer
 
   def initialize(&on_query)
     @server = TCPServer.new('127.0.0.1', 0)
@@ -83,6 +84,7 @@ class FakeNps
 
       c.write('N')
     end
+    sleep @login_delay if @login_delay
     c.write('R' + [0].pack('N') + msg('K', [4242, 0x5eed].pack('l>l>')) + msg('Z'))
     loop do
       t = c.read(1)

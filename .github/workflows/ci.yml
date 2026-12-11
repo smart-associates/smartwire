@@ -570,6 +570,8 @@ jobs:
       - run: ruby smartwire-ruby/test/batch_prepare_983_test.rb
       # (#983) SmartWire::Pool: limit, timeout, reset at checkin, threads
       - run: ruby smartwire-ruby/test/pool_983_test.rb
+      # (#983) server waits yield to other fibers under a Fiber scheduler
+      - run: ruby smartwire-ruby/test/fiber_io_983_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl

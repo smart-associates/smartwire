@@ -1,0 +1,169 @@
+#!/usr/bin/env ruby
+# Test for #983, part 5: Fiber-scheduler friendly I/O.
+# Under a Fiber scheduler (Ruby 3.0+), a wait for the server must yield to
+# other fibers of the thread. IO.select does not call the scheduler on
+# Ruby 3.0 (measured: no io_wait call), so one wait blocked every fiber of
+# the thread. The driver now waits with IO#wait_readable and
+# IO#wait_writable, which call the scheduler hook io_wait.
+# Each case: one fiber runs a driver call that waits about 0.4 s for the
+# fake server; a second fiber ticks every 20 ms. The ticks DURING the call
+# prove that the wait yielded.
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+require 'smartwire'
+require_relative 'fake_nps_816'
+
+SmartWire::Client.drain_seconds = 4
+
+# A small select-based Fiber scheduler (the hooks of Ruby 3.0).
+class TestScheduler
+  attr_reader :io_waits
+
+  def initialize
+    @readable = {}
+    @writable = {}
+    @waiting = {}
+    @ready = []
+    @blocking = 0
+    @io_waits = 0
+    @urgent = IO.pipe
+    @lock = Mutex.new
+  end
+
+  def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+  def run
+    while @readable.any? || @writable.any? || @waiting.any? || @blocking.positive? || @ready.any?
+      t = @waiting.values.min
+      t = t ? [t - now, 0].max : nil
+      t = 0 if @ready.any?
+      r, w = IO.select(@readable.keys + [@urgent.first], @writable.keys, [], t)
+      fired = {}
+      r&.each do |io|
+        next @urgent.first.read_nonblock(64, exception: false) if io == @urgent.first
+
+        f = @readable.delete(io)
+        fired[f] = IO::READABLE if f
+      end
+      w&.each do |io|
+        f = @writable.delete(io)
+        fired[f] = (fired[f] || 0) | IO::WRITABLE if f
+      end
+      fired.each { |f, ev| f.resume(ev) if f.alive? }
+      t = now
+      @waiting.select { |_f, d| d <= t }.each_key do |f|
+        @waiting.delete(f)
+        f.resume if f.alive?
+      end
+      ready = @lock.synchronize { @ready.slice!(0..) }
+      ready.each { |f| f.resume if f.alive? }
+    end
+  end
+
+  def io_wait(io, events, timeout)
+    @io_waits += 1
+    f = Fiber.current
+    @readable[io] = f if (events & IO::READABLE).nonzero?
+    @writable[io] = f if (events & IO::WRITABLE).nonzero?
+    @waiting[f] = now + timeout if timeout
+    r = Fiber.yield
+    @waiting.delete(f)
+    @readable.delete(io)
+    @writable.delete(io)
+    r || false
+  end
+
+  def kernel_sleep(d = nil)
+    @waiting[Fiber.current] = now + d if d
+    Fiber.yield
+    true
+  end
+
+  def block(_blocker, timeout = nil)
+    @waiting[Fiber.current] = now + timeout if timeout
+    @blocking += 1
+    begin
+      Fiber.yield
+    ensure
+      @blocking -= 1
+      @waiting.delete(Fiber.current)
+    end
+  end
+
+  def unblock(_blocker, fiber)
+    @lock.synchronize { @ready << fiber }
+    @urgent.last.write_nonblock('.', exception: false)
+  end
+
+  def close = run
+  def fiber(&blk) = Fiber.new(blocking: false, &blk).tap(&:resume)
+end
+
+# Run blk in a fiber beside a ticker fiber; return [ticks during blk, blk value or error].
+def beside_ticker
+  ticks = 0
+  during = nil
+  out = nil
+  hooks = 0
+  Thread.new do
+    s = TestScheduler.new
+    Fiber.set_scheduler(s)
+    stop = false
+    Fiber.schedule do
+      start = ticks
+      begin
+        out = yield
+      rescue StandardError => e
+        out = e
+      end
+      during = ticks - start
+      stop = true
+      hooks = s.io_waits
+    end
+    Fiber.schedule do
+      until stop
+        ticks += 1
+        sleep 0.02
+      end
+    end
+  end.join
+  [during, out, hooks]
+end
+
+fake = FakeNps.new do |sql, c, f|
+  case sql
+  when 'SLOW'
+    sleep 0.4
+    c.write(row_desc + data_row(1) + done + ready)
+  when 'NEVER' # answers only after a cancel
+    f.wait_cancel(5)
+    c.write(server_error('ERROR:  Query was cancelled.'))
+  else c.write(row_desc + data_row(1) + done + ready)
+  end
+end
+
+# 1. The handshake (connect_timeout: the deadline reads).
+fake.login_delay = 0.4
+during, out, hooks = beside_ticker { connect(fake, connect_timeout: 5) }
+check(out.is_a?(SmartWire::Client), "connect under the scheduler: #{out.inspect}")
+check(during >= 5, "the handshake wait yielded to the other fiber: #{during} ticks, #{hooks} io_wait calls")
+out.close if out.is_a?(SmartWire::Client)
+fake.login_delay = nil
+
+c = connect(fake)
+# 2. each_row with timeout: (the server-wait budget).
+during, out, = beside_ticker { n = 0; c.each_row('SLOW', timeout: 5) { n += 1 }; n }
+check(out == 1, "each_row under the scheduler: #{out.inspect}")
+check(during >= 5, "the each_row timeout wait yielded: #{during} ticks")
+
+# 3. A timeout: the cancel connection and the drain after it.
+during, out, = beside_ticker { c.each_row('NEVER', timeout: 0.1) { nil } }
+check(out.is_a?(SmartWire::QueryTimeoutError), "timeout raises 57014: #{out.inspect}")
+check(during >= 3, "the cancel and the drain yielded: #{during} ticks")
+check(c.query('SELECT 1').rows == [['1']], 'the connection is in step after the timeout')
+
+# 4. A plain query (readpartial: already fiber friendly; kept as a guard).
+during, out, = beside_ticker { c.query('SLOW').rows }
+check(out == [['1']] && during >= 5, "query wait yielded: #{during} ticks")
+c.close
+fake.close
+finish!
