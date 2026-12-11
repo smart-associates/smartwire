@@ -23,10 +23,10 @@ where an entry says that a proof is still owed.
 
 | Our fork | IBM upstream | Fork point |
 |---|---|---|
-| `smartwire-python` 1.17.6+smart.68 | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
+| `smartwire` 0.2.12 (before: `smartwire-python` 1.17.6+smart.69) | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
 | `smartwire-go` 12.0.12+smart.15 | [IBM/nzgo](https://github.com/IBM/nzgo) | master `8c25d58` (v12.0.12) |
-| `smartwire-sqlalchemy` 11.1.1+smart.23 | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
-| `smartwire-pyida` 1.2+smart.20 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
+| `smartwire-sqlalchemy` 0.2.12 (before: 11.1.1+smart.23) | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
+| `smartwire-pyida` 0.2.12 (before: 1.2+smart.20) | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
 
 We checked the nzgo defects against every IBM release tag from v11.0.0 to
 v12.0.12. Each one is present in all of them, except where an entry says
