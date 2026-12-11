@@ -196,4 +196,63 @@ section('S-B lease objects after checkin') do
   fake.close
 end
 
+# ---- S-C --------------------------------------------------------------------
+section('S-C session change allowlist') do
+  dirty = ["SET TIME ZONE 'UTC'", 'SELECT 1; set catalog OTHER', 'CREATE TEMP TABLE X (A INT)',
+           'CREATE TEMPORARY TABLE X (A INT)', 'CREATE GLOBAL TEMPORARY TABLE X (A INT)', 'CREATE LOCAL TEMP TABLE X (A INT)',
+           'ALTER SESSION SET PRIORITY TO LOW', 'RESET TIME ZONE', 'RESET ALL',
+           'CALL MYPROC()', 'EXEC MYPROC()', 'EXECUTE MYPROC()', 'EXECUTE PROCEDURE MYPROC()', 'exec myproc()',
+           'VACUUM', 'LOCK TABLE T', 'SET/**/SCHEMA OTHER', "/* c */ -- x\n  SET SCHEMA S",
+           "\u00A0SET SCHEMA S", '/* /* nested */ SELECT 1; */ CALL P()', 'SELECT 1; /* c */ CALL P()',
+           'INSERT INTO T VALUES (1); SET X = 1', "SELECT 1;\nCREATE\tTEMP TABLE X (A INT)", 'CREATE', 'ALTER',
+           '(SELECT 1)', 'SELECT 1 AS A INTO TEMP TABLE X', 'select a into temporary x from t',
+           'SELECT 1 INTO /* c */ TEMP X', 'WITH A AS (SELECT 1 AS X) SELECT X INTO TEMP T2 FROM A',
+           'SELECT 1 INTO GLOBAL TEMP X', 'SELECT 1 INTO LOCAL TEMP X', "SET CLIENT_VERSION = 'Release 7.2.1.0'",
+           "SELECT 'unterminated"]
+  clean = ['SELECT 1', 'select 1;', 'WITH A AS (SELECT 1) SELECT * FROM A', 'INSERT INTO T VALUES (1)', 'UPDATE T SET A = 1',
+           'DELETE FROM T', 'TRUNCATE TABLE T', 'BEGIN', 'START TRANSACTION', 'COMMIT', 'END', 'ROLLBACK', 'ABORT',
+           'SHOW TIME ZONE', 'EXPLAIN SELECT 1', 'DROP TABLE T', 'GRANT SELECT ON T TO U', 'REVOKE SELECT ON T FROM U',
+           "COMMENT ON TABLE T IS 'SET x'", 'GROOM TABLE T', 'GENERATE STATISTICS ON T', 'CREATE TABLE T (A INT)',
+           'CREATE OR REPLACE VIEW V AS SELECT 1', "CREATE EXTERNAL TABLE E SAMEAS T USING (DATAOBJECT ('/tmp/x'))",
+           'ALTER TABLE T ADD COLUMN B INT', "-- SET x\nSELECT 1", '/* SET */ SELECT 1', "SELECT 'SET x'; INSERT INTO T VALUES (1)",
+           'SELECT 1; ; ', 'SELECT MYPROC()', '',
+           "SELECT 'INTO TEMP' FROM T", 'SELECT "INTO" FROM T', "SELECT 1 -- into temp x\n FROM T", 'SELECT 1 /* INTO TEMP */ FROM T',
+           'SELECT 1 AS A INTO I1036_T FROM T', 'SELECT INTO_TEMP FROM T', "SELECT 'it''s' INTO X FROM T",
+           "CREATE OR REPLACE PROCEDURE P() RETURNS INT LANGUAGE NZPLSQL AS BEGIN_PROC BEGIN EXECUTE IMMEDIATE 'SET X = 1'; CALL Q(); END; END_PROC"]
+  dirty.each { |q| check(SmartWire.changes_session?(q), "S-C #{q.inspect} is a session change") }
+  clean.each { |q| check(!SmartWire.changes_session?(q), "S-C #{q.inspect} is no session change") }
+
+  fake = FakeNps.new do |sql, c, _f|
+    if sql =~ /\A(BEGIN|COMMIT|ROLLBACK)/ then c.write(msg('C', "#{Regexp.last_match(1)}\0") + ready)
+    elsif sql =~ /\ACREATE/i then c.write(msg('C', "CREATE TABLE\0") + ready)
+    else c.write(row_desc + data_row(1) + done + ready)
+    end
+  end
+  pool = SmartWire::Pool.new(size: 1, host: '127.0.0.1', port: fake.port, database: 'D', user: 'u', password: 'p')
+  logins = -> { fake.seen.count { |q| q.start_with?('set nz_encoding') } }
+  pool.with { |l| l.query('SELECT 1') }
+  before = logins.call
+  pool.with { |l| l.query('CREATE TEMP TABLE t1 (a int)') }
+  pool.with { |l| l.query('SELECT 1') }
+  check(logins.call - before == 1, "S-C after CREATE TEMP TABLE the next caller gets a new session (#{logins.call - before} logins)")
+  before = logins.call
+  pool.with { |l| l.query('SELECT 1') }
+  check(logins.call == before, 'S-C a clean statement keeps the session in the pool')
+  pool.with do |l|
+    l.query('SELECT MYPROC()')
+    l.mark_session_dirty
+  end
+  pool.with { |l| l.query('SELECT 1') }
+  check(logins.call - before == 1, "S-C Lease#mark_session_dirty drops the session (#{logins.call - before} logins)")
+  pool.close
+  c = connect(fake)
+  check(!c.session_changed?, 'S-C a new connection is clean')
+  c.mark_session_dirty
+  check(c.session_changed?, 'S-C Client#mark_session_dirty marks the session')
+  c.close
+  r = (c.mark_session_dirty rescue $!)
+  check(r.is_a?(SmartWire::Error), 'S-C mark_session_dirty on a closed connection raises')
+  fake.close
+end
+
 finish!

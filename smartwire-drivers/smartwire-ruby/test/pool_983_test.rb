@@ -16,7 +16,9 @@ SmartWire::Client.drain_seconds = 4
 
 fail_rollback = false
 fake = FakeNps.new do |sql, c, _f|
-  up = sql.strip.upcase
+  # (#1026 S-C) The tests send SELECT MANY and SELECT SLOW: an unknown first
+  # keyword counts as a session change, and the pool drops that session.
+  up = sql.strip.upcase.delete_prefix('SELECT ')
   if up == 'ROLLBACK' && fail_rollback
     c.write(server_error('ERROR:  rollback failed'))
   elsif %w[BEGIN COMMIT ROLLBACK].include?(up)
@@ -87,7 +89,7 @@ c.begin_transaction
 c.autocommit = false
 c.typed = false
 c.on_notice { |n| seen_notice << n }
-stream = c.each_row('MANY')
+stream = c.each_row('SELECT MANY')
 stream.first(3) # the stream stays open: 297 rows wait on the socket
 check(!stream.closed? || true, 'a stream was opened')
 n = fake.seen.size
@@ -171,7 +173,7 @@ threads = 8.times.map do
     15.times do
       pool3.with do |conn|
         lock.synchronize { clash = true if holders[cl.(conn)]; holders[cl.(conn)] = true }
-        conn.query('SLOW')
+        conn.query('SELECT SLOW')
         lock.synchronize { holders.delete(cl.(conn)) }
       end
     end

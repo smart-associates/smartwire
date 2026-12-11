@@ -405,19 +405,77 @@ module SmartWire
     end
   end
 
-  # (#1026) True when a statement of sql changes the session on the server:
-  # SET (CATALOG, SCHEMA, TIME ZONE, ...), RESET or ALTER SESSION. A
-  # SmartWire::Pool drops such a connection at checkin, because a checkin
-  # cannot undo it and the next user would inherit it. When the split is
-  # not sure, any such word counts: the check can only drop too much.
+  # (#1026 S-C) The first keywords of the statements that cannot change the
+  # session. CREATE and ALTER have extra checks in changes_session?. The
+  # list is the one of the .NET driver (#982).
+  SESSION_SAFE_KEYWORDS = %w[SELECT WITH INSERT UPDATE DELETE TRUNCATE BEGIN START COMMIT END ROLLBACK
+                             ABORT SHOW EXPLAIN DROP GRANT REVOKE COMMENT GROOM GENERATE].freeze
+  TEMP_WORDS = %w[TEMP TEMPORARY GLOBAL LOCAL].freeze
+
+  # (#1026 S-C) True when a statement of sql can change the session on the
+  # server. A SmartWire::Pool drops such a connection at checkin, because a
+  # checkin cannot undo it and the next user would inherit it. This is an
+  # allowlist and it fails closed, as the .NET driver (#982): a statement
+  # is clean only when its first keyword is in SESSION_SAFE_KEYWORDS, or it
+  # is a CREATE that is not CREATE TEMP / TEMPORARY / GLOBAL / LOCAL, or an
+  # ALTER that is not ALTER SESSION. SET, RESET, CALL, EXEC, EXECUTE and an
+  # unknown or new keyword are changes. A SELECT or WITH with INTO TEMP
+  # makes a temp table (measured on NPS 7.2 and 11.2), so it is a change
+  # too. A text that the split is not sure of is a change. Why fail closed:
+  # a false change costs one new session, a false "clean" gives the next
+  # user a changed session and wrong data with no error. Limit: a
+  # procedure called in a SELECT (SELECT my_proc()) is not seen; call
+  # Client#mark_session_dirty after it.
   def self.changes_session?(sql)
+    words = statement_words(sql)
+    return true if words.nil?
+
+    words.any? do |w|
+      case w[0]
+      when 'CREATE' then w[1].nil? || TEMP_WORDS.include?(w[1])
+      when 'ALTER' then w[1].nil? || w[1] == 'SESSION'
+      when 'SELECT', 'WITH' then into_temp?(sql)
+      else !SESSION_SAFE_KEYWORDS.include?(w[0])
+      end
+    end
+  end
+
+  # (#1026 S-C) True when sql has the word INTO, outside quotes and
+  # comments, followed by TEMP, TEMPORARY, GLOBAL or LOCAL (comments between
+  # the two words are skipped). The whole text is scanned: it can only find
+  # too much, never too little.
+  def self.into_temp?(sql)
     s = sql.to_s.b
-    return false unless s.match?(/set|alter/i)
+    n = s.bytesize
+    i = 0
+    after_into = false
+    while i < n
+      c = s.getbyte(i)
+      if (c | 0x20).between?(97, 122) || c == 95 || c >= 128
+        j = i + 1
+        j += 1 while j < n && (w = s.getbyte(j)) && ((w | 0x20).between?(97, 122) || w == 95 || w == 36 ||
+                                                     w.between?(48, 57) || w >= 128)
+        word = s.byteslice(i, j - i).upcase
+        return true if after_into && TEMP_WORDS.include?(word)
 
-    words = statement_words(s)
-    return s.match?(/\b(?:SET|RESET)\b|\bALTER\s+SESSION\b/i) if words.nil?
-
-    words.any? { |w| %w[SET RESET].include?(w[0]) || (w[0] == 'ALTER' && w[1] == 'SESSION') }
+        after_into = word == 'INTO'
+        i = j
+      elsif [39, 34].include?(c) # a literal or a quoted identifier
+        k = i + 1
+        k += (s.getbyte(k) == c ? 2 : 1) while k < n && !(s.getbyte(k) == c && s.getbyte(k + 1) != c)
+        after_into = false
+        i = k + 1
+      elsif c == 45 && s.getbyte(i + 1) == 45 # --
+        k = s.index("\n", i)
+        i = k.nil? ? n : k + 1
+      elsif c == 47 && s.getbyte(i + 1) == 42 # /*
+        i = skip_block_comment(s, i) || n
+      else
+        after_into = false unless [32, 9, 10, 13, 12, 11].include?(c)
+        i += 1
+      end
+    end
+    false
   end
 
   # (#983) Wait until io (a socket, or an SSLSocket by its TCP socket) is
@@ -1050,11 +1108,25 @@ module SmartWire
     # (#983) true after #close, or after the driver closed a broken link.
     def closed? = @s.nil?
 
-    # (#1026) true when a statement after the connect changed the session
-    # on the server (SET, RESET or ALTER SESSION; see SmartWire.changes_session?).
-    # SmartWire::Pool drops such a connection at checkin. A SET inside a
-    # stored procedure is not seen.
+    # (#1026) true when a statement after the connect can have changed the
+    # session on the server (see SmartWire.changes_session?: SET, RESET,
+    # ALTER SESSION, CREATE TEMP, SELECT ... INTO TEMP, CALL, EXEC, an
+    # unknown keyword). SmartWire::Pool drops such a connection at checkin.
+    # A change inside a procedure called in a SELECT is not seen: call
+    # #mark_session_dirty after it.
     def session_changed? = @session_changed == true
+
+    # (#1026 S-C) Mark the session of this connection as changed, so that
+    # SmartWire::Pool closes it at checkin and never gives it to the next
+    # caller. Call it after a statement that changes the session in a way
+    # that the driver cannot see, for example SELECT my_proc() where the
+    # procedure runs SET or CREATE TEMP TABLE. Works through a pool lease.
+    def mark_session_dirty
+      raise Error, 'mark_session_dirty: the connection is closed' unless @s
+
+      @session_changed = true
+      nil
+    end
 
     # (#983) true while a transaction is open (by the server tags).
     def in_transaction? = @in_tx
