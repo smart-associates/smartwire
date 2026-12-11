@@ -269,7 +269,7 @@ dev lab (or, for R2DBC, is a project-sized effort) — build when the runtime
 is available rather than shipping untested code.
 
 ---
-Smart Associates Limited · info@smart-associates.biz · smart-associates.biz
+Smart Associates Limited · smartwire-support@smart.associates · smart-associates.biz
 
 ---
 

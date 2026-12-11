@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "Apache Arrow / Polars / DuckDB integration for IBM Netezza — pull query results straight into columnar memory, no row-by-row tax."
 readme = "README.md"
 license = {text = "MIT"}
-authors = [{name = "Smart Associates Limited", email = "info@smart-associates.biz"}]
+authors = [{name = "Smart Associates Limited", email = "smartwire-support@smart.associates"}]
 requires-python = ">=3.9"
 dependencies = ["pyarrow>=10"]
 

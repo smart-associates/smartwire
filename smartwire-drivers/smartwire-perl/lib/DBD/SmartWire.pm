@@ -68,12 +68,14 @@ our $imp_data_size = 0;
 our %DSN_KEYS = map { $_ => 1 } qw(host port database db dbname
     security_level ssl_verify ssl_root_cert local_data_dir unload_overwrite unload_timestamp
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
-    tcp_keepalive_interval tcp_keepalive_count drain_timeout char_varchar_encoding);
+    tcp_keepalive_interval tcp_keepalive_count drain_timeout char_varchar_encoding
+    kerberos krb_host);
 # Security options that the connect attribute hash can also give, with the
 # driver prefix: { sw_ssl_verify => 'full', ... }. A DSN value wins.
 our @ATTR_KEYS = qw(security_level ssl_verify ssl_root_cert local_data_dir unload_overwrite unload_timestamp
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
-    tcp_keepalive_interval tcp_keepalive_count drain_timeout char_varchar_encoding);
+    tcp_keepalive_interval tcp_keepalive_count drain_timeout char_varchar_encoding
+    kerberos krb_host);
 
 sub connect {
     my ($drh, $dsn, $user, $auth, $attr) = @_;
@@ -114,6 +116,8 @@ sub connect {
             tcp_keepalive_count    => $p{tcp_keepalive_count},
             drain_timeout          => $p{drain_timeout},
             char_varchar_encoding  => $p{char_varchar_encoding},    # #951
+            kerberos               => $p{kerberos},    # #984
+            krb_host               => $p{krb_host},    # #984
         );
     };
     if (!$client) {
@@ -252,7 +256,54 @@ sub STORE {
 sub FETCH {
     my ($dbh, $attr) = @_;
     return $dbh->{sw_autocommit_off} ? 0 : 1 if $attr eq 'AutoCommit';
+    # #984: the NOTICE texts of the last statement of the connection.
+    return $dbh->{sw_client} ? $dbh->{sw_client}->notices : [] if $attr eq 'sw_notices';
     return $dbh->SUPER::FETCH($attr);
+}
+
+# #984: DBI type_info_all, so that $dbh->type_info works. One row per NPS
+# SQL type, with the names and sizes of the JDBC getTypeInfo (#505, #506).
+# Columns: TYPE_NAME, DATA_TYPE, COLUMN_SIZE, CREATE_PARAMS, MAXIMUM_SCALE.
+our @TYPE_INFO = (
+    ['NATIONAL CHARACTER VARYING', DBI::SQL_WVARCHAR(),   16000, 'length', 0],
+    ['NATIONAL CHARACTER',         DBI::SQL_WCHAR(),      16000, 'length', 0],
+    ['BIGINT',                     DBI::SQL_BIGINT(),     19,    undef,    0],
+    ['BYTEINT',                    DBI::SQL_TINYINT(),    3,     undef,    0],
+    ['BINARY VARYING',             DBI::SQL_VARBINARY(),  64000, 'length', 0],
+    ['CHARACTER',                  DBI::SQL_CHAR(),       64000, 'length', 0],
+    ['NUMERIC',                    DBI::SQL_NUMERIC(),    38,    'precision,scale', 38],
+    ['INTEGER',                    DBI::SQL_INTEGER(),    10,    undef,    0],
+    ['SMALLINT',                   DBI::SQL_SMALLINT(),   5,     undef,    0],
+    ['REAL',                       DBI::SQL_REAL(),       7,     undef,    0],
+    ['DOUBLE PRECISION',           DBI::SQL_DOUBLE(),     15,    undef,    0],
+    ['CHARACTER VARYING',          DBI::SQL_VARCHAR(),    64000, 'length', 0],
+    ['INTERVAL',                   DBI::SQL_INTERVAL(),   49,    undef,    6],
+    ['BOOLEAN',                    DBI::SQL_BOOLEAN(),    1,     undef,    0],
+    ['DATE',                       DBI::SQL_TYPE_DATE(),  10,    undef,    0],
+    ['TIME',                       DBI::SQL_TYPE_TIME(),  15,    undef,    6],
+    ['TIMESTAMP',                  DBI::SQL_TYPE_TIMESTAMP(), 26, undef,   6],
+    ['TIME WITH TIME ZONE',        DBI::SQL_TYPE_TIME_WITH_TIMEZONE(), 21, undef, 6],
+);
+sub type_info_all {
+    my %num = map { $_ => 1 } (DBI::SQL_TINYINT(), DBI::SQL_SMALLINT(), DBI::SQL_INTEGER(),
+        DBI::SQL_BIGINT(), DBI::SQL_REAL(), DBI::SQL_DOUBLE(), DBI::SQL_NUMERIC());
+    my %text = map { $_ => 1 } (DBI::SQL_CHAR(), DBI::SQL_VARCHAR(), DBI::SQL_WCHAR(), DBI::SQL_WVARCHAR());
+    my $i = 0;
+    my %idx = map { $_ => $i++ } qw(TYPE_NAME DATA_TYPE COLUMN_SIZE LITERAL_PREFIX LITERAL_SUFFIX
+        CREATE_PARAMS NULLABLE CASE_SENSITIVE SEARCHABLE UNSIGNED_ATTRIBUTE FIXED_PREC_SCALE
+        AUTO_UNIQUE_VALUE LOCAL_TYPE_NAME MINIMUM_SCALE MAXIMUM_SCALE SQL_DATA_TYPE
+        SQL_DATETIME_SUB NUM_PREC_RADIX INTERVAL_PRECISION);
+    # DBI wants the rows ordered by DATA_TYPE.
+    my @rows = map {
+        my ($name, $dt, $size, $params, $maxscale) = @$_;
+        my $quote = $text{$dt} || $dt == DBI::SQL_INTERVAL() || $dt == DBI::SQL_TYPE_DATE()
+                 || $dt == DBI::SQL_TYPE_TIME() || $dt == DBI::SQL_TYPE_TIMESTAMP()
+                 || $dt == DBI::SQL_TYPE_TIME_WITH_TIMEZONE() ? "'" : undef;
+        [ $name, $dt, $size, $quote, $quote, $params, 1, $text{$dt} ? 1 : 0, 3,
+          $num{$dt} ? 0 : undef, 0, $num{$dt} ? 0 : undef, $name, 0, $maxscale,
+          $dt, undef, $num{$dt} ? 10 : undef, undef ]
+    } sort { $a->[1] <=> $b->[1] } @TYPE_INFO;
+    return [ \%idx, @rows ];
 }
 
 sub DESTROY { my $dbh = shift; $dbh->disconnect if $dbh->FETCH('Active') }
@@ -265,6 +316,78 @@ our $imp_data_size = 0;
 # DBI SQL types that bind a number: TINYINT, BIGINT, NUMERIC, DECIMAL,
 # INTEGER, SMALLINT, FLOAT, REAL, DOUBLE.
 our %NUMERIC_SQL_TYPES = map { $_ => 1 } (-6, -5, 2, 3, 4, 5, 6, 7, 8);
+
+# #984: the DBI column attributes TYPE, PRECISION and SCALE of each NPS type
+# OID (the mapping of JDBC #229, #281, #506). Each row: the DBI SQL type, then
+# the precision and the scale of a type with a fixed size, or 'num' (NUMERIC:
+# both from the modifier) or 'len' (a character or binary length from the
+# modifier). undef means not known; DBI defines undef for that.
+our %OID_TYPES = (
+    16   => [DBI::SQL_BOOLEAN(),   1,  0],
+    21   => [DBI::SQL_SMALLINT(),  5,  0],
+    23   => [DBI::SQL_INTEGER(),   10, 0],
+    20   => [DBI::SQL_BIGINT(),    19, 0],
+    2500 => [DBI::SQL_TINYINT(),   3,  0],
+    700  => [DBI::SQL_REAL(),      7,  undef],
+    701  => [DBI::SQL_DOUBLE(),    15, undef],
+    1700 => [DBI::SQL_NUMERIC(),   'num'],
+    1082 => [DBI::SQL_TYPE_DATE(), 10, 0],
+    1083 => [DBI::SQL_TYPE_TIME(), 15, 6],
+    1266 => [DBI::SQL_TYPE_TIME_WITH_TIMEZONE(), 21, 6],
+    1114 => [DBI::SQL_TYPE_TIMESTAMP(), 26, 6],
+    1184 => [DBI::SQL_TYPE_TIMESTAMP(), 26, 6],    # the OID NPS sends for TIMESTAMP
+    1186 => [DBI::SQL_INTERVAL(),  49, undef],
+    18   => [DBI::SQL_CHAR(),      1,  undef],     # the one-byte "char" of the catalogs
+    1042 => [DBI::SQL_CHAR(),      'len'],
+    1043 => [DBI::SQL_VARCHAR(),   'len'],
+    705  => [DBI::SQL_VARCHAR(),   undef, undef],  # unknown: a text value
+    2522 => [DBI::SQL_WCHAR(),     'len'],
+    2530 => [DBI::SQL_WVARCHAR(),  'len'],
+    25   => [DBI::SQL_LONGVARCHAR(), undef, undef],
+    2568 => [DBI::SQL_VARBINARY(), 'len'],
+    2569 => [DBI::SQL_VARBINARY(), undef, undef],  # a hex literal (#666)
+    2552 => [DBI::SQL_VARBINARY(), undef, undef],  # ST_GEOMETRY: raw bytes
+);
+
+# TYPE, PRECISION, SCALE and NULLABLE of the columns. $header is the typmod
+# header of the session (Smart::Wire::Client::typmod_header) or undef.
+sub _column_meta {
+    my ($cols, $header) = @_;
+    my (@type, @prec, @scale);
+    for my $c (@$cols) {
+        my ($t, $p, $s) = @{ $OID_TYPES{ $c->{oid} } // [DBI::SQL_UNKNOWN_TYPE(), undef, undef] };
+        my $m = (defined $header && defined $c->{typmod} && $c->{typmod} >= 0)
+              ? $c->{typmod} - $header : undef;
+        $m = undef if defined $m && $m < 0;
+        if (defined $p && $p eq 'num') {
+            ($p, $s) = defined $m ? (($m >> 16) & 0xffff, $m & 0xffff) : (undef, undef);
+        }
+        elsif (defined $p && $p eq 'len') { ($p, $s) = ($m, undef) }
+        push @type, $t;
+        push @prec, $p;
+        push @scale, $s;
+    }
+    # The row descriptor has no NOT NULL flag: 2 is DBI's "not known".
+    return { TYPE => \@type, PRECISION => \@prec, SCALE => \@scale, NULLABLE => [ (2) x @$cols ] };
+}
+
+# #984: make $res (a result with columns) the current result set of $sth.
+sub _set_result {
+    my ($sth, $res, $header) = @_;
+    $sth->{nz_result} = $res;
+    $sth->{nz_pos} = 0;
+    my $n = scalar @{ $res->{columns} };
+    # DBI keeps the row buffer of NUM_OF_FIELDS; a set with another column
+    # count needs the new value (more_results).
+    $sth->STORE(NUM_OF_FIELDS => $n) unless ($sth->FETCH('NUM_OF_FIELDS') // -1) == $n;
+    # DBI caches NAME_lc, NAME_uc and the three NAME_*hash attributes at
+    # the first read. A new result set must drop them, or the caller reads
+    # the column names of the previous set.
+    delete @{$sth}{qw(NAME_lc NAME_uc NAME_hash NAME_lc_hash NAME_uc_hash)};
+    $sth->{NAME} = [ map { $_->{name} } @{ $res->{columns} } ];
+    $sth->{nz_meta} = _column_meta($res->{columns}, $header);
+    $sth->STORE(Active => 1);
+}
 
 sub bind_param {
     my ($sth, $index, $value, $attr) = @_;
@@ -294,7 +417,7 @@ sub execute {
     my $client = $dbh->{sw_client};
     # #816: a new execute ends the open stream of this handle first.
     $sth->finish if $sth->{nz_stream};
-    my $stream;
+    my ($stream, $more);
     my $res    = eval {
         # #481: AutoCommit off and no open transaction: open one first, unless
         # the statement itself starts or ends a transaction.
@@ -314,12 +437,24 @@ sub execute {
             $stream = $st if $st->columns;
             $st->columns ? { columns => $st->columns, stream => 1 } : undef;
         }
-        else { $client->query($sql) }
+        else {
+            # #984: every result set of the text, for more_results. The
+            # first set with columns is current, as DBI and the Python
+            # nextset() define (before #984 only the last set was given).
+            my @sets = grep { $_->{columns} } @{ $client->_query($sql) };
+            $more = \@sets;
+            $sets[0];
+        }
     };
+    # #984: the notices of this execute (the array of the client grows
+    # while a stream reads).
+    $sth->{nz_notices} = $client->{notices} if $client;
     if (my $raw = $@) {
         (my $e = "$raw") =~ s/ at \S+ line \d+.*//s;
+        $sth->{nz_sets} = undef;
         return DBD::SmartWire::db::_set_err($sth, $e, $raw);
     }
+    $sth->{nz_sets} = $more ? [ @$more[1 .. $#$more] ] : undef;
     $sth->{nz_result} = $res;
     $sth->{nz_pos}    = 0;
     $sth->{nz_stream} = $stream;
@@ -329,10 +464,7 @@ sub execute {
     $sth->{nz_total}  = $client->last_update_count;
     if ($res) {
         # row-returning statement: publish column metadata to DBI
-        $sth->STORE(NUM_OF_FIELDS => scalar @{ $res->{columns} })
-            unless $sth->FETCH('NUM_OF_FIELDS');
-        $sth->{NAME} = [ map { $_->{name} } @{ $res->{columns} } ];
-        $sth->STORE(Active => 1);
+        _set_result($sth, $res, $client->typmod_header);
         # #816: the row count of a streamed result is not known before the
         # last fetch; DBI defines -1 as "not known". rows() counts the rows
         # fetched so far.
@@ -407,6 +539,26 @@ sub execute_for_fetch {
     return wantarray ? ($sets, $total) : $sets;
 }
 
+# #984: DBI more_results. A text of several statements gives one result set
+# for each statement with columns. execute makes the first current; each
+# call moves to the next one and returns 1, or returns '' when none follows
+# (the handle is then no longer active). The unread rows of the current set
+# are dropped. A one-statement text has one set: an open stream is finished
+# by the finish rules (#816), and the call returns ''.
+sub more_results {
+    my $sth = shift;
+    if ($sth->{nz_stream}) { $sth->finish; return '' }
+    my $next = shift @{ $sth->{nz_sets} // [] };
+    unless ($next) {
+        $sth->{nz_result} = undef;
+        $sth->STORE(Active => 0);
+        return '';
+    }
+    my $client = $sth->{Database}{sw_client};
+    _set_result($sth, $next, $client ? $client->typmod_header : undef);
+    return 1;
+}
+
 sub fetchrow_arrayref {
     my $sth = shift;
     if (my $st = $sth->{nz_stream}) {
@@ -469,6 +621,11 @@ sub finish {
 sub FETCH {
     my ($sth, $attr) = @_;
     return $sth->{NAME} if $attr eq 'NAME';
+    # #984: the column types and sizes of the current result set.
+    return $sth->{nz_meta} ? $sth->{nz_meta}{$attr} : undef
+        if $attr =~ /\A(?:TYPE|PRECISION|SCALE|NULLABLE)\z/;
+    # #984: the NOTICE texts of the last execute of this handle.
+    return [ @{ $sth->{nz_notices} // [] } ] if $attr eq 'sw_notices';
     return $sth->SUPER::FETCH($attr);
 }
 
@@ -564,6 +721,13 @@ Seconds with no data from the server after an early end of a streamed result
 driver closes the connection, sends no cancel, and C<finish> fails: the server
 may still run the statement, and it rolls back an open transaction.
 
+=item kerberos, krb_host
+
+C<kerberos=1> logs in with the Kerberos ticket of the caller (#984). It
+needs the Perl module GSSAPI. C<krb_host> is the host part of the service
+principal C<netezza/E<lt>hostE<gt>> when C<host> is an address. Pass undef
+as the password.
+
 =item tcp_keepalive, tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count
 
 TCP keepalive (#257). On by default: the first probe after 60 s idle, then a
@@ -595,6 +759,21 @@ unit of work, and C<commit> or C<rollback> ends it (#481). After an error in
 the transaction, each later statement fails with SQLSTATE 25P02 until
 C<rollback>, and C<commit> fails with SQLSTATE 40000. Statements that NPS
 refuses inside a transaction block must run with AutoCommit on.
+
+=head1 RESULT SETS, NOTICES AND COLUMN TYPES
+
+A SQL text of several statements gives one result set for each statement
+with columns. C<execute> makes the first one current, and
+C<< $sth->more_results >> moves to the next one (#984). It returns false
+when no set follows.
+
+C<< $sth->{sw_notices} >> holds the NOTICE texts of the last execute of the
+handle, and C<< $dbh->{sw_notices} >> those of the last statement of the
+connection (at most 100, at most 1 MiB).
+
+C<< $sth->{TYPE} >>, C<< $sth->{PRECISION} >>, C<< $sth->{SCALE} >> and
+C<< $sth->{NULLABLE} >> describe the columns. An unknown size is undef;
+NULLABLE is 2 (not known). C<< $dbh->type_info >> gives the NPS types.
 
 =head1 AUTHOR
 
