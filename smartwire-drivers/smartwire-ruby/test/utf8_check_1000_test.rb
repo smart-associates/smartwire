@@ -28,8 +28,9 @@ def decode(type, size, bytes, names: nil)
   d.decode_tuple([rec.bytesize].pack('l>') + rec, 1, nil, names)[0]
 end
 
-{ 'NCHAR' => C::SW_NCHAR, 'NVARCHAR' => C::SW_NVARCHAR, 'JSON' => C::SW_JSON,
-  'JSONB' => C::SW_JSONB, 'JSONPATH' => C::SW_JSONPATH, 'UNKNOWN' => C::SW_UNKNOWN }.each do |label, type|
+# (#1063) JSON, JSONB and JSONPATH left this list: they decode as UTF-8, else
+# LATIN9, and never raise (json_decode_1063_test.rb).
+{ 'NCHAR' => C::SW_NCHAR, 'NVARCHAR' => C::SW_NVARCHAR, 'UNKNOWN' => C::SW_UNKNOWN }.each do |label, type|
   s = decode(type, GOOD.length, GOOD.b)
   check(s == GOOD && utf8?(s), "#{label}: valid UTF-8 reads unchanged, got #{s.inspect}")
   begin

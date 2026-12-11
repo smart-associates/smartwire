@@ -1,0 +1,991 @@
+{
+ "_about": "Made by testdata/gen_reference_1012.py with the reference reader packaging/catalog_queries.py. Do not edit: run the script again.",
+ "builds": [
+  {
+   "key": "nps_version",
+   "params": {},
+   "sql": "SELECT version() AS version",
+   "values": [],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "databases",
+   "params": {},
+   "sql": "SELECT database, owner, objid, defschema, encoding FROM _v_database WHERE database LIKE ? ORDER BY database",
+   "values": [
+    "%"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "databases",
+   "params": {
+    "database_pattern": "SW%"
+   },
+   "sql": "SELECT database, owner, objid, defschema, encoding FROM _v_database WHERE database LIKE ? ORDER BY database",
+   "values": [
+    "SW%"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "schemas",
+   "params": {},
+   "sql": "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+   "values": [
+    "%",
+    200000
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "schemas",
+   "params": {
+    "database": "DB1",
+    "min_schemaid": 0,
+    "schema_pattern": "A\\_B%"
+   },
+   "sql": "SELECT database, schema, owner, schemaid FROM \"DB1\".._v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+   "values": [
+    "A\\_B%",
+    0
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "tables",
+   "params": {},
+   "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+   "values": [
+    "%",
+    "%",
+    "%",
+    200000
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "tables",
+   "params": {
+    "database": "We\"ird ?:x {IDENT:schema} {FROM}",
+    "table_pattern": "O'Brien?%"
+   },
+   "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"We\"\"ird ?:x {IDENT:schema} {FROM}\".._v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+   "values": [
+    "%",
+    "O'Brien?%",
+    "%",
+    200000
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "tables",
+   "params": {
+    "min_objid": "5"
+   },
+   "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+   "values": [
+    "%",
+    "%",
+    "%",
+    5
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "table",
+   "params": {
+    "relation": "T",
+    "schema": "ADMIN"
+   },
+   "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema = ? AND tablename = ? AND objid > ?",
+   "values": [
+    "ADMIN",
+    "T",
+    200000
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "table",
+   "params": {
+    "database": "DB1",
+    "relation": "it's :schema ?",
+    "schema": "ADMIN"
+   },
+   "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"DB1\".._v_table WHERE schema = ? AND tablename = ? AND objid > ?",
+   "values": [
+    "ADMIN",
+    "it's :schema ?",
+    200000
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "error": "query 'table' needs the parameter 'relation'",
+   "key": "table",
+   "params": {
+    "schema": "ADMIN"
+   },
+   "version": "7.2.1.11"
+  },
+  {
+   "error": "query 'table' has no parameter nope",
+   "key": "table",
+   "params": {
+    "nope": 1,
+    "relation": "T",
+    "schema": "ADMIN"
+   },
+   "version": "7.2.1.11"
+  },
+  {
+   "error": "query 'table': the identifier 'database' is empty",
+   "key": "table",
+   "params": {
+    "database": "",
+    "relation": "T",
+    "schema": "ADMIN"
+   },
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "views",
+   "params": {
+    "database": "DB1"
+   },
+   "sql": "SELECT database, schema, viewname, owner, description, objid FROM \"DB1\".._v_view WHERE schema LIKE ? AND viewname LIKE ? AND objid > ? ORDER BY database, schema, viewname",
+   "values": [
+    "%",
+    "%",
+    200000
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "view",
+   "params": {
+    "schema": "S",
+    "view": "V"
+   },
+   "sql": "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = ? AND viewname = ?",
+   "values": [
+    "S",
+    "V"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "columns",
+   "params": {
+    "database": "DB1",
+    "relation": "T",
+    "schema": "S"
+   },
+   "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM \"DB1\".._v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+   "values": [
+    "S",
+    "T"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "distribution_columns",
+   "params": {
+    "relation": "T",
+    "schema": "S"
+   },
+   "sql": "SELECT database, schema, tablename, distseqno, attname FROM _v_table_dist_map WHERE schema = ? AND tablename = ? ORDER BY distseqno",
+   "values": [
+    "S",
+    "T"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "organize_columns",
+   "params": {
+    "database": "D B",
+    "relation": "T",
+    "schema": "S"
+   },
+   "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM \"D B\".._v_table_organize_column o JOIN \"D B\".._v_table t ON t.objid = o.objid WHERE o.schema = ? AND o.tablename = ? ORDER BY o.orgseqno",
+   "values": [
+    "S",
+    "T"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "primary_key",
+   "params": {
+    "relation": "T",
+    "schema": "S"
+   },
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = ? AND relation = ? ORDER BY conseq",
+   "values": [
+    "S",
+    "T"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "unique_keys",
+   "params": {
+    "relation": "T",
+    "schema": "S"
+   },
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'u' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+   "values": [
+    "S",
+    "T"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "foreign_keys",
+   "params": {
+    "database": "DB1",
+    "relation": "T",
+    "schema": "S"
+   },
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM \"DB1\".._v_relation_keydata WHERE contype = 'f' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+   "values": [
+    "S",
+    "T"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "referencing_keys",
+   "params": {
+    "relation": "T",
+    "schema": "S"
+   },
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND pkschema = ? AND pkrelation = ? ORDER BY database, schema, relation, constraintname, conseq",
+   "values": [
+    "S",
+    "T"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "procedures",
+   "params": {
+    "procedure_pattern": "P%"
+   },
+   "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM _v_procedure WHERE schema LIKE ? AND procedure LIKE ? ORDER BY database, schema, procedure, proceduresignature",
+   "values": [
+    "%",
+    "P%"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "procedure_definition",
+   "params": {
+    "arguments": "(INTEGER)",
+    "procedure": "P",
+    "schema": "S"
+   },
+   "sql": "SELECT database, schema, procedure, proceduresignature, arguments, returns, varargs, executedasowner, owner, description, proceduresource FROM _v_procedure WHERE schema = ? AND procedure = ? AND arguments = ?",
+   "values": [
+    "S",
+    "P",
+    "(INTEGER)"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "synonyms",
+   "params": {},
+   "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE ? AND synonym_name LIKE ? ORDER BY database, schema, synonym_name",
+   "values": [
+    "%",
+    "%"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "synonym",
+   "params": {
+    "schema": "S",
+    "synonym": "X"
+   },
+   "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM _v_synonym WHERE schema = ? AND synonym_name = ?",
+   "values": [
+    "S",
+    "X"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "sequences",
+   "params": {
+    "database": "DB1",
+    "sequence_pattern": "SEQ%"
+   },
+   "sql": "SELECT database, schema, seqname, owner, objid FROM \"DB1\".._v_sequence WHERE schema LIKE ? AND seqname LIKE ? AND objid > ? ORDER BY database, schema, seqname",
+   "values": [
+    "%",
+    "SEQ%",
+    200000
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "sequence_attributes",
+   "params": {
+    "database": "DB1",
+    "schema": "S",
+    "sequence": "Se\"q"
+   },
+   "sql": "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"DB1\".\"S\".\"Se\"\"q\"",
+   "values": [],
+   "version": "7.2.1.11"
+  },
+  {
+   "error": "query 'sequence_attributes' needs the parameter 'database'",
+   "key": "sequence_attributes",
+   "params": {
+    "schema": "S",
+    "sequence": "SEQ"
+   },
+   "version": "7.2.1.11"
+  },
+  {
+   "key": "nps_version",
+   "params": {},
+   "sql": "SELECT version() AS version",
+   "values": [],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "databases",
+   "params": {},
+   "sql": "SELECT database, owner, objid, defschema, encoding FROM _v_database WHERE database LIKE ? ORDER BY database",
+   "values": [
+    "%"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "databases",
+   "params": {
+    "database_pattern": "SW%"
+   },
+   "sql": "SELECT database, owner, objid, defschema, encoding FROM _v_database WHERE database LIKE ? ORDER BY database",
+   "values": [
+    "SW%"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "schemas",
+   "params": {},
+   "sql": "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+   "values": [
+    "%",
+    200000
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "schemas",
+   "params": {
+    "database": "DB1",
+    "min_schemaid": 0,
+    "schema_pattern": "A\\_B%"
+   },
+   "sql": "SELECT database, schema, owner, schemaid FROM \"DB1\".._v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+   "values": [
+    "A\\_B%",
+    0
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "tables",
+   "params": {},
+   "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+   "values": [
+    "%",
+    "%",
+    "%",
+    200000
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "tables",
+   "params": {
+    "database": "We\"ird ?:x {IDENT:schema} {FROM}",
+    "table_pattern": "O'Brien?%"
+   },
+   "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"We\"\"ird ?:x {IDENT:schema} {FROM}\".._v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+   "values": [
+    "%",
+    "O'Brien?%",
+    "%",
+    200000
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "tables",
+   "params": {
+    "min_objid": "5"
+   },
+   "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+   "values": [
+    "%",
+    "%",
+    "%",
+    5
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "table",
+   "params": {
+    "relation": "T",
+    "schema": "ADMIN"
+   },
+   "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema = ? AND tablename = ? AND objid > ?",
+   "values": [
+    "ADMIN",
+    "T",
+    200000
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "table",
+   "params": {
+    "database": "DB1",
+    "relation": "it's :schema ?",
+    "schema": "ADMIN"
+   },
+   "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"DB1\".._v_table WHERE schema = ? AND tablename = ? AND objid > ?",
+   "values": [
+    "ADMIN",
+    "it's :schema ?",
+    200000
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "error": "query 'table' needs the parameter 'relation'",
+   "key": "table",
+   "params": {
+    "schema": "ADMIN"
+   },
+   "version": "11.2.1.10"
+  },
+  {
+   "error": "query 'table' has no parameter nope",
+   "key": "table",
+   "params": {
+    "nope": 1,
+    "relation": "T",
+    "schema": "ADMIN"
+   },
+   "version": "11.2.1.10"
+  },
+  {
+   "error": "query 'table': the identifier 'database' is empty",
+   "key": "table",
+   "params": {
+    "database": "",
+    "relation": "T",
+    "schema": "ADMIN"
+   },
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "views",
+   "params": {
+    "database": "DB1"
+   },
+   "sql": "SELECT database, schema, viewname, owner, description, objid FROM \"DB1\".._v_view WHERE schema LIKE ? AND viewname LIKE ? AND objid > ? ORDER BY database, schema, viewname",
+   "values": [
+    "%",
+    "%",
+    200000
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "view",
+   "params": {
+    "schema": "S",
+    "view": "V"
+   },
+   "sql": "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = ? AND viewname = ?",
+   "values": [
+    "S",
+    "V"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "columns",
+   "params": {
+    "database": "DB1",
+    "relation": "T",
+    "schema": "S"
+   },
+   "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM \"DB1\".._v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+   "values": [
+    "S",
+    "T"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "distribution_columns",
+   "params": {
+    "relation": "T",
+    "schema": "S"
+   },
+   "sql": "SELECT database, schema, tablename, distseqno, attname FROM _v_table_dist_map WHERE schema = ? AND tablename = ? ORDER BY distseqno",
+   "values": [
+    "S",
+    "T"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "organize_columns",
+   "params": {
+    "database": "D B",
+    "relation": "T",
+    "schema": "S"
+   },
+   "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM \"D B\".._v_table_organize_column o JOIN \"D B\".._v_table t ON t.objid = o.objid WHERE o.schema = ? AND o.tablename = ? ORDER BY o.orgseqno",
+   "values": [
+    "S",
+    "T"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "primary_key",
+   "params": {
+    "relation": "T",
+    "schema": "S"
+   },
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = ? AND relation = ? ORDER BY conseq",
+   "values": [
+    "S",
+    "T"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "unique_keys",
+   "params": {
+    "relation": "T",
+    "schema": "S"
+   },
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'u' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+   "values": [
+    "S",
+    "T"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "foreign_keys",
+   "params": {
+    "database": "DB1",
+    "relation": "T",
+    "schema": "S"
+   },
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM \"DB1\".._v_relation_keydata WHERE contype = 'f' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+   "values": [
+    "S",
+    "T"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "referencing_keys",
+   "params": {
+    "relation": "T",
+    "schema": "S"
+   },
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND pkschema = ? AND pkrelation = ? ORDER BY database, schema, relation, constraintname, conseq",
+   "values": [
+    "S",
+    "T"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "procedures",
+   "params": {
+    "procedure_pattern": "P%"
+   },
+   "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM _v_procedure WHERE schema LIKE ? AND procedure LIKE ? ORDER BY database, schema, procedure, proceduresignature",
+   "values": [
+    "%",
+    "P%"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "procedure_definition",
+   "params": {
+    "arguments": "(INTEGER)",
+    "procedure": "P",
+    "schema": "S"
+   },
+   "sql": "SELECT database, schema, procedure, proceduresignature, arguments, returns, varargs, executedasowner, owner, description, proceduresource FROM _v_procedure WHERE schema = ? AND procedure = ? AND arguments = ?",
+   "values": [
+    "S",
+    "P",
+    "(INTEGER)"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "synonyms",
+   "params": {},
+   "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE ? AND synonym_name LIKE ? ORDER BY database, schema, synonym_name",
+   "values": [
+    "%",
+    "%"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "synonym",
+   "params": {
+    "schema": "S",
+    "synonym": "X"
+   },
+   "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM _v_synonym WHERE schema = ? AND synonym_name = ?",
+   "values": [
+    "S",
+    "X"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "sequences",
+   "params": {
+    "database": "DB1",
+    "sequence_pattern": "SEQ%"
+   },
+   "sql": "SELECT database, schema, seqname, owner, objid FROM \"DB1\".._v_sequence WHERE schema LIKE ? AND seqname LIKE ? AND objid > ? ORDER BY database, schema, seqname",
+   "values": [
+    "%",
+    "SEQ%",
+    200000
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "key": "sequence_attributes",
+   "params": {
+    "database": "DB1",
+    "schema": "S",
+    "sequence": "Se\"q"
+   },
+   "sql": "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"DB1\".\"S\".\"Se\"\"q\"",
+   "values": [],
+   "version": "11.2.1.10"
+  },
+  {
+   "error": "query 'sequence_attributes' needs the parameter 'database'",
+   "key": "sequence_attributes",
+   "params": {
+    "schema": "S",
+    "sequence": "SEQ"
+   },
+   "version": "11.2.1.10"
+  }
+ ],
+ "records": {
+  "record_1012_nps112.json": [
+   {
+    "object": "table",
+    "params": {
+     "database": "I1012DB",
+     "relation": "I1012_PARENT",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I1012_PARENT\"\n(\n    \"ID\" INTEGER NOT NULL,\n    \"CODE\" CHARACTER VARYING(10) NOT NULL,\n    CONSTRAINT \"I1012_PARENT_PK\" PRIMARY KEY (\"ID\"),\n    CONSTRAINT \"I1012_PARENT_UQ\" UNIQUE (\"CODE\")\n)\nDISTRIBUTE ON (\"ID\");"
+    ]
+   },
+   {
+    "object": "table",
+    "params": {
+     "database": "I1012DB",
+     "relation": "I1012_R",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I1012_R\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;"
+    ]
+   },
+   {
+    "object": "table",
+    "params": {
+     "database": "I1012DB",
+     "relation": "I1012_T",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I1012_T\"\n(\n    \"ID\" INTEGER NOT NULL,\n    \"CUST\" CHARACTER VARYING(20) DEFAULT 'x'::\"NVARCHAR\" NOT NULL,\n    \"AMT\" NUMERIC(12,3) DEFAULT 0,\n    \"CREATED\" TIMESTAMP DEFAULT NOW(),\n    \"PID\" INTEGER,\n    \"NOTE\" NATIONAL CHARACTER VARYING(30),\n    CONSTRAINT \"I1012_T_PK\" PRIMARY KEY (\"ID\", \"CUST\"),\n    CONSTRAINT \"I1012_T_UQ\" UNIQUE (\"AMT\", \"CREATED\"),\n    CONSTRAINT \"I1012_T_FK\" FOREIGN KEY (\"PID\") REFERENCES \"ADMIN\".\"I1012_PARENT\" (\"ID\") ON UPDATE NO ACTION ON DELETE CASCADE\n)\nDISTRIBUTE ON (\"CUST\", \"ID\")\nORGANIZE ON (\"CREATED\", \"AMT\");",
+     "COMMENT ON TABLE \"ADMIN\".\"I1012_T\" IS 'issue 1012 table';",
+     "COMMENT ON COLUMN \"ADMIN\".\"I1012_T\".\"CUST\" IS 'customer''s name';"
+    ]
+   },
+   {
+    "object": "table",
+    "params": {
+     "database": "I1012DB",
+     "relation": "I1012_Mixed",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I1012_Mixed\"\n(\n    \"select\" INTEGER NOT NULL,\n    \"Col Q-x\" CHARACTER VARYING(20) NOT NULL,\n    \"lower_c\" INTEGER,\n    CONSTRAINT \"i1012_mixed_fk\" FOREIGN KEY (\"select\", \"Col Q-x\") REFERENCES \"ADMIN\".\"I1012_T\" (\"ID\", \"CUST\") ON UPDATE NO ACTION ON DELETE NO ACTION\n)\nDISTRIBUTE ON (\"Col Q-x\")\nORGANIZE ON (\"lower_c\");"
+    ]
+   },
+   {
+    "object": "table",
+    "params": {
+     "database": "I1012DB",
+     "relation": "I1012 Q-T",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I1012 Q-T\"\n(\n    \"A b\" INTEGER\n)\nDISTRIBUTE ON RANDOM;"
+    ]
+   },
+   {
+    "object": "table",
+    "params": {
+     "database": "I1012DB",
+     "relation": "I1012_D",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I1012_D\"\n(\n    \"ID\" INTEGER,\n    \"V\" CHARACTER VARYING(20) DEFAULT 'it''s \\ ; x'::\"NVARCHAR\"\n)\nDISTRIBUTE ON (\"ID\");"
+    ]
+   },
+   {
+    "object": "view",
+    "params": {
+     "database": "I1012DB",
+     "schema": "ADMIN",
+     "view": "I1012_V"
+    },
+    "statements": [
+     "CREATE OR REPLACE VIEW \"ADMIN\".\"I1012_V\" AS\nSELECT I1012_T.\"ID\", I1012_T.CUST FROM ADMIN.I1012_T WHERE (I1012_T.AMT > '0'::NUMERIC);",
+     "COMMENT ON VIEW \"ADMIN\".\"I1012_V\" IS 'issue 1012 view';"
+    ]
+   },
+   {
+    "object": "view",
+    "params": {
+     "database": "I1012DB",
+     "schema": "ADMIN",
+     "view": "I1012_vMixed"
+    },
+    "statements": [
+     "CREATE OR REPLACE VIEW \"ADMIN\".\"I1012_vMixed\" AS\nSELECT \"I1012_Mixed\".\"select\", \"I1012_Mixed\".\"Col Q-x\" FROM ADMIN.\"I1012_Mixed\";"
+    ]
+   },
+   {
+    "object": "view",
+    "params": {
+     "database": "I1012DB",
+     "schema": "ADMIN",
+     "view": "I1012_VL"
+    },
+    "statements": [
+     "CREATE OR REPLACE VIEW \"ADMIN\".\"I1012_VL\" AS\nSELECT ('it''s \\ ; x'::\"VARCHAR\")::VARCHAR(20) AS C, I1012_R.X FROM ADMIN.I1012_R;"
+    ]
+   },
+   {
+    "object": "procedure",
+    "params": {
+     "arguments": "(INTEGER, CHARACTER VARYING(20))",
+     "database": "I1012DB",
+     "procedure": "I1012_P",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"I1012_P\"(INTEGER, CHARACTER VARYING(20))\nRETURNS INTEGER\nEXECUTE AS CALLER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nDECLARE\n  n ALIAS FOR $1;\nBEGIN\n  RETURN n + 1;\nEND;\nEND_PROC;",
+     "COMMENT ON PROCEDURE \"ADMIN\".\"I1012_P\"(INTEGER, CHARACTER VARYING(20)) IS 'issue 1012 procedure';"
+    ]
+   },
+   {
+    "object": "sequence",
+    "params": {
+     "database": "I1012DB",
+     "schema": "ADMIN",
+     "sequence": "I1012_SEQ"
+    },
+    "statements": [
+     "CREATE SEQUENCE \"ADMIN\".\"I1012_SEQ\" AS BIGINT START WITH 5 INCREMENT BY 3 MINVALUE 1 MAXVALUE 1000 CYCLE;"
+    ]
+   },
+   {
+    "object": "synonym",
+    "params": {
+     "database": "I1012DB",
+     "schema": "ADMIN",
+     "synonym": "I1012_S"
+    },
+    "statements": [
+     "CREATE SYNONYM \"ADMIN\".\"I1012_S\" FOR \"I1012DB\".\"ADMIN\".\"I1012_T\";"
+    ]
+   }
+  ],
+  "record_1012_nps72.json": [
+   {
+    "object": "table",
+    "params": {
+     "database": "I1012DB",
+     "relation": "I1012_PARENT",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I1012_PARENT\"\n(\n    \"ID\" INTEGER NOT NULL,\n    \"CODE\" CHARACTER VARYING(10) NOT NULL,\n    CONSTRAINT \"I1012_PARENT_PK\" PRIMARY KEY (\"ID\"),\n    CONSTRAINT \"I1012_PARENT_UQ\" UNIQUE (\"CODE\")\n)\nDISTRIBUTE ON (\"ID\");"
+    ]
+   },
+   {
+    "object": "table",
+    "params": {
+     "database": "I1012DB",
+     "relation": "I1012_R",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I1012_R\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;"
+    ]
+   },
+   {
+    "object": "table",
+    "params": {
+     "database": "I1012DB",
+     "relation": "I1012_T",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I1012_T\"\n(\n    \"ID\" INTEGER NOT NULL,\n    \"CUST\" CHARACTER VARYING(20) DEFAULT 'x'::\"NVARCHAR\" NOT NULL,\n    \"AMT\" NUMERIC(12,3) DEFAULT 0,\n    \"CREATED\" TIMESTAMP DEFAULT NOW(),\n    \"PID\" INTEGER,\n    \"NOTE\" NATIONAL CHARACTER VARYING(30),\n    CONSTRAINT \"I1012_T_PK\" PRIMARY KEY (\"ID\", \"CUST\"),\n    CONSTRAINT \"I1012_T_UQ\" UNIQUE (\"AMT\", \"CREATED\"),\n    CONSTRAINT \"I1012_T_FK\" FOREIGN KEY (\"PID\") REFERENCES \"ADMIN\".\"I1012_PARENT\" (\"ID\") ON UPDATE NO ACTION ON DELETE CASCADE\n)\nDISTRIBUTE ON (\"CUST\", \"ID\")\nORGANIZE ON (\"CREATED\", \"AMT\");",
+     "COMMENT ON TABLE \"ADMIN\".\"I1012_T\" IS 'issue 1012 table';",
+     "COMMENT ON COLUMN \"ADMIN\".\"I1012_T\".\"CUST\" IS 'customer''s name';"
+    ]
+   },
+   {
+    "object": "table",
+    "params": {
+     "database": "I1012DB",
+     "relation": "I1012_Mixed",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I1012_Mixed\"\n(\n    \"select\" INTEGER NOT NULL,\n    \"Col Q-x\" CHARACTER VARYING(20) NOT NULL,\n    \"lower_c\" INTEGER,\n    CONSTRAINT \"i1012_mixed_fk\" FOREIGN KEY (\"select\", \"Col Q-x\") REFERENCES \"ADMIN\".\"I1012_T\" (\"ID\", \"CUST\") ON UPDATE NO ACTION ON DELETE NO ACTION\n)\nDISTRIBUTE ON (\"Col Q-x\")\nORGANIZE ON (\"lower_c\");"
+    ]
+   },
+   {
+    "object": "table",
+    "params": {
+     "database": "I1012DB",
+     "relation": "I1012 Q-T",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I1012 Q-T\"\n(\n    \"A b\" INTEGER\n)\nDISTRIBUTE ON RANDOM;"
+    ]
+   },
+   {
+    "object": "table",
+    "params": {
+     "database": "I1012DB",
+     "relation": "I1012_D",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I1012_D\"\n(\n    \"ID\" INTEGER,\n    \"V\" CHARACTER VARYING(20) DEFAULT 'it''s \\ ; x'::\"NVARCHAR\"\n)\nDISTRIBUTE ON (\"ID\");"
+    ]
+   },
+   {
+    "object": "view",
+    "params": {
+     "database": "I1012DB",
+     "schema": "ADMIN",
+     "view": "I1012_V"
+    },
+    "statements": [
+     "CREATE OR REPLACE VIEW \"ADMIN\".\"I1012_V\" AS\nSELECT I1012_T.\"ID\", I1012_T.CUST FROM ADMIN.I1012_T WHERE (I1012_T.AMT > '0'::NUMERIC);",
+     "COMMENT ON VIEW \"ADMIN\".\"I1012_V\" IS 'issue 1012 view';"
+    ]
+   },
+   {
+    "object": "view",
+    "params": {
+     "database": "I1012DB",
+     "schema": "ADMIN",
+     "view": "I1012_vMixed"
+    },
+    "statements": [
+     "CREATE OR REPLACE VIEW \"ADMIN\".\"I1012_vMixed\" AS\nSELECT \"I1012_Mixed\".\"select\", \"I1012_Mixed\".\"Col Q-x\" FROM ADMIN.\"I1012_Mixed\";"
+    ]
+   },
+   {
+    "object": "view",
+    "params": {
+     "database": "I1012DB",
+     "schema": "ADMIN",
+     "view": "I1012_VL"
+    },
+    "statements": [
+     "CREATE OR REPLACE VIEW \"ADMIN\".\"I1012_VL\" AS\nSELECT ('it''s \\ ; x'::\"VARCHAR\")::VARCHAR(20) AS C, I1012_R.X FROM ADMIN.I1012_R;"
+    ]
+   },
+   {
+    "object": "procedure",
+    "params": {
+     "arguments": "(INTEGER, CHARACTER VARYING(20))",
+     "database": "I1012DB",
+     "procedure": "I1012_P",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"I1012_P\"(INTEGER, CHARACTER VARYING(20))\nRETURNS INTEGER\nEXECUTE AS CALLER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nDECLARE\n  n ALIAS FOR $1;\nBEGIN\n  RETURN n + 1;\nEND;\nEND_PROC;",
+     "COMMENT ON PROCEDURE \"ADMIN\".\"I1012_P\"(INTEGER, CHARACTER VARYING(20)) IS 'issue 1012 procedure';"
+    ]
+   },
+   {
+    "object": "sequence",
+    "params": {
+     "database": "I1012DB",
+     "schema": "ADMIN",
+     "sequence": "I1012_SEQ"
+    },
+    "statements": [
+     "CREATE SEQUENCE \"ADMIN\".\"I1012_SEQ\" AS BIGINT START WITH 5 INCREMENT BY 3 MINVALUE 1 MAXVALUE 1000 CYCLE;"
+    ]
+   },
+   {
+    "object": "synonym",
+    "params": {
+     "database": "I1012DB",
+     "schema": "ADMIN",
+     "synonym": "I1012_S"
+    },
+    "statements": [
+     "CREATE SYNONYM \"ADMIN\".\"I1012_S\" FOR \"I1012DB\".\"ADMIN\".\"I1012_T\";"
+    ]
+   }
+  ]
+ }
+}

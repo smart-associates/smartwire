@@ -93,7 +93,9 @@ setup(
     # to IBM's package on PyPI and silently bypassed every fix in this fork.
     # #941: the driver distribution is "smartwire" from 0.2.12. The old
     # "smartwire-python>=1.17.6" can never match the new version numbers.
-    install_requires=["SQLAlchemy>=1.4", "smartwire>=0.2.12"],
+    # #1019: the dialect reads the catalog through smartwire.catalog, which
+    # the driver has from 0.2.13.
+    install_requires=["SQLAlchemy>=1.4", "smartwire>=0.2.13"],
     zip_safe=False,
     # Registers `smartwire://` and `smartwire+pyodbc://`. The upstream entry
     # points claimed the bare `netezza`, `netezza.nzpy` and `netezza.pyodbc`

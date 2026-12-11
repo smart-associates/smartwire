@@ -31,7 +31,7 @@ Before 0.2.12, the SmartWire repository shipped the wheels
 `smartwire_pyida-1.2+smart.N`. The old `smartwire-python` and the new
 `smartwire` hold the same `smartwire` module files.
 
-**Warning:** if you install `smartwire-python` 0.2.12 while the old
+**Warning:** if you install `smartwire-python` 0.2.13 while the old
 `smartwire-python` is installed, pip removes the `smartwire` module and
 reports success. The same occurs if you install `smartwire` and then remove
 the old `smartwire-python`. After that, `import smartwire` fails with
@@ -45,11 +45,11 @@ Do these steps once, in this order:
    pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida
    ```
 
-2. Install the package with the version pinned. pip sorts 0.2.12 below the
+2. Install the package with the version pinned. pip sorts 0.2.13 below the
    old version numbers, so `pip install --upgrade` keeps an old wheel:
 
    ```
-   pip install "smartwire==0.2.12"
+   pip install "smartwire==0.2.13"
    ```
 
 3. Make sure that the import works:
@@ -159,6 +159,7 @@ error at connect time. The file format and the rules are in
 | INTERVAL | `str`, for example `-3 mons` |
 | BOOLEAN | `bool` |
 | CHAR, VARCHAR | `str`, decoded with `char_varchar_encoding` (default `'latin9'`) |
+| JSON, JSONB, JSONPATH (NPS 11.2) | `str`: the JSON text, decoded as UTF-8, or as LATIN9 when the bytes are not valid UTF-8 (`json_encoding`) |
 | NCHAR, NVARCHAR | `str` (UTF-8). NCHAR(n) is padded to n characters. |
 | VARBINARY, ST_GEOMETRY | `bytes` |
 | NULL | `None` |

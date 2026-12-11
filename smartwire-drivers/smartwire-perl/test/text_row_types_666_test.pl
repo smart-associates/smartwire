@@ -26,6 +26,9 @@ my %script = (
     'types' => sel([[B => 16], [F => 16], [VB => 2568], [HL => 2569], [E => 2568], [T => 25]],
                    't', 'f', "X'00FF'", "X'0102'", "X''", 't'),
     'bad'   => sel([[VB => 2568]], '00FF'),
+    # ST_GEOMETRY (oid 2552) comes in the same X'..' text form (measured live).
+    'geo'    => sel([[G => 2552], [GE => 2552]], "X'0102FF'", "X''"),
+    'geobad' => sel([[G => 2552]], '0102FF'),
     'odd'   => sel([[VB => 2568]], "X'0'"),
 );
 
@@ -77,6 +80,14 @@ for my $k (qw(bad odd)) {
     my $x = conn();
     my $ok = eval { $x->query($k); 1 };
     check(!$ok && $@ =~ /VARBINARY text is not X'\.\.'/, "malformed VARBINARY text ($k) dies");
+}
+{   # ST_GEOMETRY in a text row gives the bytes, as a table row does.
+    my $g = $c->query('geo')->{rows}[0];
+    check($g->[0] eq "\x01\x02\xff" && !utf8::is_utf8($g->[0]), "ST_GEOMETRY X'0102FF' is the bytes 01 02 ff");
+    check(defined $g->[1] && $g->[1] eq '', "ST_GEOMETRY X'' is the empty string");
+    my $x = conn();
+    my $ok = eval { $x->query('geobad'); 1 };
+    check(!$ok && $@ =~ /ST_GEOMETRY text is not X'\.\.'/, "malformed ST_GEOMETRY text dies (got: $@)");
 }
 kill 'TERM', $pid; waitpid($pid, 0);
 exit($fail ? 1 : 0);
