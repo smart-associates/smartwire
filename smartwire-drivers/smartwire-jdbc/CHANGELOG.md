@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Added: `SmartWireDataSource` and `SmartWireConnectionPoolDataSource`
+  (#989).** They implement `javax.sql.DataSource` and
+  `javax.sql.ConnectionPoolDataSource`, with the JDBC bean properties
+  (`serverName`, `portNumber`, `databaseName`, `user`, `password`), a `url`
+  form and `setProperty` for every connection property. The close of a
+  pooled logical handle closes its statements (an open result set is read
+  to its end), rolls back an open transaction and sets auto-commit on.
+- **Added: batches on `CallableStatement` (#989).** `{call ...}` batches run
+  each call in order; each element counts as `SUCCESS_NO_INFO`. A failed
+  call, a REFTABLE result and the `{? = call ...}` form give
+  `BatchUpdateException` or SQLSTATE 0A000.
 - **Fixed: invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows is an error
   (#996).** Before, the driver put U+FFFD in place of the bytes with no
   error. Now the statement fails with SQLSTATE 22021, and the message names

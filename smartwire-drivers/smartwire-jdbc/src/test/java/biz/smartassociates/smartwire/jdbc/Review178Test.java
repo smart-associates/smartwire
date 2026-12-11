@@ -135,12 +135,13 @@ public class Review178Test {
     static void callableBatch() throws Exception {
         FakeWire f = new FakeWire();
         SmartWireConnection c = f.connection();
-        try (CallableStatement cs = c.prepareCall("{call p(?)}")) {
-            cs.setInt(1, 1);
-            try { cs.addBatch(); fail("L6 addBatch() did not throw"); }
-            catch (SQLFeatureNotSupportedException e) { expect("L6 CallableStatement.addBatch() throws SQLFeatureNotSupportedException", true, ""); }
-            try { cs.executeBatch(); fail("L6 executeBatch() did not throw"); }
-            catch (SQLFeatureNotSupportedException e) { expect("L6 CallableStatement.executeBatch() throws SQLFeatureNotSupportedException", true, ""); }
+        // #989 replaces L6: {call ...} batches work (Callable989Test). The
+        // {? = call ...} form has an OUT parameter, which JDBC refuses in a batch.
+        try (CallableStatement cs = c.prepareCall("{? = call p(?)}")) {
+            cs.setInt(2, 1);
+            try { cs.addBatch(); fail("L6 addBatch() of {? = call} did not throw"); }
+            catch (SQLException e) { expect("L6 {? = call} addBatch() throws 0A000", "0A000".equals(e.getSQLState()), e.getSQLState()); }
+            expect("L6 executeBatch() of the empty batch gives no counts", cs.executeBatch().length == 0, "");
         }
         expect("L6 nothing was sent", f.queries().isEmpty(), f.queries().toString());
     }

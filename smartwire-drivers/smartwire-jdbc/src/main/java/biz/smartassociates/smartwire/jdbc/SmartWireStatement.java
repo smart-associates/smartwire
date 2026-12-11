@@ -744,6 +744,14 @@ class SmartWireStatement implements Statement {
                     java.util.Arrays.copyOf(counts, i), e);
             }
             if (rows) {
+                // #989: a CallableStatement batch: the one-row return value of a
+                // procedure is not a result set of the batch.
+                int c = batchCountOfRows();
+                if (c != REFUSE_ROWS) {
+                    counts[i] = c;
+                    keep(kept, keptChars, notices);
+                    continue;
+                }
                 // Review L7: the statement ran. In manual-commit mode it ran in the
                 // transaction, which stays open and not failed; the caller decides
                 // to commit or roll back.
@@ -766,6 +774,16 @@ class SmartWireStatement implements Statement {
         notices = all;
         return counts;
     }
+
+    /** #989: batchCountOfRows() refuses a batch element that returned rows. */
+    static final int REFUSE_ROWS = Integer.MIN_VALUE;
+
+    /**
+     * #989: the update count of a batch element that returned rows, or
+     * REFUSE_ROWS. JDBC refuses a batch element with a result set, so a
+     * Statement and a PreparedStatement always refuse it.
+     */
+    int batchCountOfRows() throws SQLException { return REFUSE_ROWS; }
 
     /** Add notices to the batch chain with the cap of one chain (count and size); returns the chain. */
     private static java.util.List<String> keep(java.util.ArrayDeque<String> kept, long[] chars, java.util.List<String> add) {

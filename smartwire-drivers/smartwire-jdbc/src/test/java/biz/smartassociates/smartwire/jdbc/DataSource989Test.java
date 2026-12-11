@@ -1,0 +1,236 @@
+package biz.smartassociates.smartwire.jdbc;
+
+import biz.smartassociates.smartwire.jdbc.proto.WireConnection;
+
+import java.sql.*;
+import java.util.ArrayList;
+import java.util.List;
+import javax.sql.ConnectionEvent;
+import javax.sql.ConnectionEventListener;
+import javax.sql.PooledConnection;
+
+/**
+ * #989: SmartWireDataSource, SmartWireConnectionPoolDataSource and
+ * SmartWirePooledConnection. Offline, no appliance (the pooled connection
+ * runs on a scripted wire). Each check fails when its guard is removed:
+ * - the data source refuses a url together with serverName (one host source);
+ * - the data source passes its properties to the driver checks;
+ * - the close of a logical handle drains an open streamed set (#816, #188),
+ *   rolls back an open transaction, and sets auto-commit on again;
+ * - Statement.getConnection gives the handle, never the physical connection;
+ * - a connection-class error and a failed cleanup send connectionErrorOccurred.
+ */
+public class DataSource989Test {
+    static int checks;
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError("FAIL " + what);
+        checks++;
+    }
+
+    public static void main(String[] a) throws Exception {
+        dataSource();
+        pooled();
+        System.out.println("[OK] DataSource989Test: " + checks + " checks passed");
+    }
+
+    static String state(ThrowingRunnable r) {
+        try { r.run(); return "no error"; }
+        catch (SQLException e) { return e.getSQLState(); }
+        catch (Exception e) { return e.toString(); }
+    }
+    interface ThrowingRunnable { void run() throws Exception; }
+
+    static void dataSource() throws Exception {
+        SmartWireDataSource ds = new SmartWireDataSource();
+        check("08001".equals(state(ds::getConnection)), "no serverName and no url: 08001");
+        ds.setServerName("nps.example");
+        check("jdbc:smartwire://nps.example:5480/".equals(ds.target()), "serverName with the default port: " + ds.target());
+        ds.setPortNumber(5481);
+        check("jdbc:smartwire://nps.example:5481/".equals(ds.target()), "portNumber: " + ds.target());
+        ds.setPortNumber(70000);
+        check("HY024".equals(state(ds::target)), "portNumber out of range: HY024");
+        ds.setPortNumber(0);
+        ds.setServerName("::1");
+        check("jdbc:smartwire://[::1]:5480/".equals(ds.target()), "an IPv6 serverName goes in brackets: " + ds.target());
+        // url and serverName together: one of them would win in silence.
+        ds.setUrl("jdbc:smartwire://other:5480/DB");
+        check("08001".equals(state(ds::target)), "url and serverName together: 08001");
+        ds.setServerName(null);
+        check("jdbc:smartwire://other:5480/DB".equals(ds.target()), "url alone is used as written");
+        ds.setUrl("jdbc:postgresql://h/db");
+        check("08001".equals(state(ds::getConnection)), "a url of another driver: 08001, never null");
+
+        // The properties reach the driver checks, before any socket opens.
+        SmartWireDataSource p = new SmartWireDataSource();
+        p.setServerName("127.0.0.1");
+        p.setPortNumber(1);
+        p.setDatabaseName("DB");
+        p.setUser("u");
+        p.setPassword("secret");
+        p.setProperty("char_varchar_encoding", "cp1252");
+        check("HY024".equals(state(p::getConnection)), "a bad property value fails with HY024");
+        p.setProperty("char_varchar_encoding", null);
+        p.setProperty("nosuchKey", "1");
+        check("HY024".equals(state(p::getConnection)), "an unknown property fails with HY024");
+        p.setProperty("nosuchKey", null);
+        // The loginTimeout bean goes to the driver: a URL value that differs is a duplicate.
+        SmartWireDataSource t = new SmartWireDataSource();
+        t.setUrl("jdbc:smartwire://127.0.0.1:1/DB?loginTimeout=5");
+        t.setUser("u");
+        t.setLoginTimeout(7);
+        check("HY024".equals(state(t::getConnection)), "the loginTimeout bean reaches the driver");
+        check("HY024".equals(state(() -> t.setLoginTimeout(-1))), "a negative login timeout: HY024");
+        // The password never comes back out of the bean.
+        check(p.getProperty("password") == null && p.getProperty("PASSWORD") == null, "getProperty never gives the password");
+        check("u".equals(p.getUser()) && "DB".equals(p.getDatabaseName()), "user and databaseName beans");
+        boolean hasGetPassword = false;
+        for (java.lang.reflect.Method m : SmartWireDataSource.class.getMethods()) if (m.getName().equals("getPassword")) hasGetPassword = true;
+        check(!hasGetPassword, "no getPassword method");
+        check(!(p instanceof java.io.Serializable), "the data source is not Serializable (it holds the password)");
+        // A refused connect to a closed port is an error with SQLSTATE class 08, not null.
+        p.setProperty("loginTimeout", "2");
+        String s = state(p::getConnection);
+        check(s != null && s.startsWith("08"), "a refused connect gives class 08, got " + s);
+        check(p.isWrapperFor(javax.sql.DataSource.class) && p.unwrap(SmartWireDataSource.class) == p, "unwrap");
+        check(new SmartWireConnectionPoolDataSource() instanceof javax.sql.ConnectionPoolDataSource, "ConnectionPoolDataSource");
+    }
+
+    static final class Events implements ConnectionEventListener {
+        final List<String> got = new ArrayList<>();
+        @Override public void connectionClosed(ConnectionEvent e) { got.add("closed"); }
+        @Override public void connectionErrorOccurred(ConnectionEvent e) { got.add("error " + e.getSQLException().getSQLState()); }
+    }
+
+    static PooledConnection pool(FakeWire f, Events ev) throws Exception {
+        WireConnection w = f.wire();
+        f.wire = w;
+        PooledConnection pc = new SmartWirePooledConnection(new SmartWireConnection(SmartWireConnection.wireSender(w), w));
+        pc.addConnectionEventListener(ev);
+        return pc;
+    }
+
+    static void pooled() throws Exception {
+        // (1) Close of a handle: the physical connection stays open, the event fires,
+        // and the next handle runs a statement.
+        {
+            FakeWire f = new FakeWire().select("A", "1").Z().select("A", "2").Z();
+            Events ev = new Events();
+            PooledConnection pc = pool(f, ev);
+            Connection h = pc.getConnection();
+            try (Statement st = h.createStatement(); ResultSet rs = st.executeQuery("SELECT 1")) {
+                check(rs.next() && rs.getInt(1) == 1, "handle 1 runs a statement");
+                check(st.getConnection() == h, "Statement.getConnection gives the handle");
+                check(h.getMetaData().getConnection() == h, "DatabaseMetaData.getConnection gives the handle");
+                check(h.unwrap(Connection.class) == h, "unwrap(Connection) gives the handle, not the physical connection");
+                check(h.unwrap(SmartWireConnection.class) != null, "unwrap(SmartWireConnection) still reaches the driver class");
+            }
+            h.close();
+            check(h.isClosed() && !h.isValid(1), "the handle is closed");
+            check("08003".equals(state(h::createStatement)), "a closed handle refuses calls with 08003");
+            check(ev.got.equals(List.of("closed")), "connectionClosed fired: " + ev.got);
+            h.close();
+            check(ev.got.size() == 1, "a second close fires nothing");
+            Connection h2 = pc.getConnection();
+            try (Statement st = h2.createStatement(); ResultSet rs = st.executeQuery("SELECT 2")) {
+                check(rs.next() && rs.getInt(1) == 2, "handle 2 runs on the same physical connection");
+                // A close through Statement.getConnection closes the handle, not the physical connection.
+                st.getConnection().close();
+            }
+            check(f.wire.isOpen(), "the physical connection stays open");
+            pc.close();
+            check(!f.wire.isOpen(), "PooledConnection.close closes the physical connection");
+            check("08003".equals(state(pc::getConnection)), "a closed pooled connection refuses getConnection");
+        }
+        // (2) An open transaction at the handle close is rolled back, and auto-commit is on again.
+        {
+            FakeWire f = new FakeWire().C("BEGIN").Z().C("INSERT 0 1").Z().C("ROLLBACK").Z();
+            f.C("INSERT 0 1").Z();
+            Events ev = new Events();
+            PooledConnection pc = pool(f, ev);
+            Connection h = pc.getConnection();
+            h.setAutoCommit(false);
+            try (Statement st = h.createStatement()) { st.executeUpdate("INSERT INTO T VALUES (1)"); }
+            h.close();
+            check(f.queries().equals(List.of("BEGIN", "INSERT INTO T VALUES (1)", "ROLLBACK")), "the close rolls back: " + f.queries());
+            Connection h2 = pc.getConnection();
+            check(h2.getAutoCommit(), "the next handle has auto-commit on");
+            try (Statement st = h2.createStatement()) { st.executeUpdate("INSERT INTO T VALUES (2)"); }
+            check(f.queries().size() == 4 && "INSERT INTO T VALUES (2)".equals(f.queries().get(3)), "no BEGIN for the next borrower: " + f.queries());
+            check(ev.got.equals(List.of("closed")), "events: " + ev.got);
+        }
+        // (3) An open streamed set at the handle close: the statement reads the
+        // rest and drops it (never a socket close, never a buffer for the next borrower).
+        {
+            FakeWire f = new FakeWire();
+            f.P().T("A").D("1").D("2").D("3").C("SELECT").Z();
+            f.select("B", "9").Z();
+            Events ev = new Events();
+            PooledConnection pc = pool(f, ev);
+            Connection h = pc.getConnection();
+            Statement st = h.createStatement();
+            st.setFetchSize(1);
+            ResultSet rs = st.executeQuery("SELECT A");
+            check(rs.next() && rs.getInt(1) == 1, "streamed: the first row");
+            check(f.wire.hasOpenStream(), "streamed: rows are still on the socket");
+            h.close();
+            check(!f.wire.hasOpenStream() && f.wire.isOpen(), "the handle close drained the set and kept the socket");
+            check(st.isClosed(), "the handle close closed its statement");
+            try (Connection h2 = pc.getConnection(); Statement s2 = h2.createStatement(); ResultSet r2 = s2.executeQuery("SELECT 9")) {
+                check(r2.next() && r2.getInt(1) == 9, "the next borrower reads its own answer");
+            }
+        }
+        // (4) A second getConnection closes the old handle (with its cleanup, no event).
+        {
+            FakeWire f = new FakeWire();
+            Events ev = new Events();
+            PooledConnection pc = pool(f, ev);
+            Connection h1 = pc.getConnection();
+            Connection h2 = pc.getConnection();
+            check(h1.isClosed() && !h2.isClosed(), "the old handle is closed");
+            check(ev.got.isEmpty(), "no event for the replaced handle: " + ev.got);
+        }
+        // (5) A connection-class error sends connectionErrorOccurred: the answer
+        // ends before its 'Z' (the server went away).
+        {
+            FakeWire f = new FakeWire();
+            f.P().T("A");   // no 'Z': the read hits the end of the stream
+            Events ev = new Events();
+            PooledConnection pc = pool(f, ev);
+            Connection h = pc.getConnection();
+            try (Statement st = h.createStatement()) {
+                st.executeQuery("SELECT 1");
+                check(false, "a broken answer must throw");
+            } catch (SQLException e) {
+                check(String.valueOf(e.getSQLState()).startsWith("08"), "broken answer: class 08, got " + e.getSQLState());
+            }
+            check(ev.got.size() >= 1 && ev.got.get(0).startsWith("error 08"), "connectionErrorOccurred fired: " + ev.got);
+            check(!ev.got.contains("closed"), "no connectionClosed for a broken connection: " + ev.got);
+        }
+        // (6) A failed cleanup (the ROLLBACK cannot be read) sends
+        // connectionErrorOccurred instead of connectionClosed.
+        {
+            FakeWire f = new FakeWire().C("BEGIN").Z().C("INSERT 0 1").Z();   // no answer for the ROLLBACK
+            Events ev = new Events();
+            PooledConnection pc = pool(f, ev);
+            Connection h = pc.getConnection();
+            h.setAutoCommit(false);
+            try (Statement st = h.createStatement()) { st.executeUpdate("INSERT INTO T VALUES (1)"); }
+            h.close();
+            check(ev.got.size() == 1 && ev.got.get(0).startsWith("error"), "failed cleanup: connectionErrorOccurred, got " + ev.got);
+        }
+        // (7) The ROLLBACK answer does not end the transaction (no ROLLBACK tag):
+        // auto-commit on would COMMIT it, so the handle close must not switch it
+        // on; the pool must drop the connection.
+        {
+            FakeWire f = new FakeWire().C("BEGIN").Z().C("INSERT 0 1").Z().C("SELECT").Z();
+            Events ev = new Events();
+            PooledConnection pc = pool(f, ev);
+            Connection h = pc.getConnection();
+            h.setAutoCommit(false);
+            try (Statement st = h.createStatement()) { st.executeUpdate("INSERT INTO T VALUES (1)"); }
+            h.close();
+            check(!f.queries().contains("COMMIT"), "a transaction left open is never committed: " + f.queries());
+            check(ev.got.size() == 1 && ev.got.get(0).startsWith("error"), "transaction left open: connectionErrorOccurred, got " + ev.got);
+        }
+    }
+}
