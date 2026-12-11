@@ -309,6 +309,86 @@ check(err.is_a?(Timeout::Error) && cx.cancels.size == c0 + 1 && !c6b.closed? && 
       "M6 retry: the second send went out and the drain ended: #{err.inspect}, cancels #{cx.cancels.size - c0}")
 [c6, c6b].each(&:close)
 
+# S2 (#1025 class). A cancel that reaches NPS after the 'Z' of the
+# statement hits the session while it is idle. Live NPS 7.2 and 11.2
+# (2026-12-11): in a transaction the server then aborts the transaction
+# and sends 'E' "Query was cancelled." and 'Z' (within 10 ms); outside a
+# transaction it sends nothing. This fake does the same.
+late_tx = false
+lx = FakeNps.new do |sql, c, f|
+  case sql
+  when 'BEGIN' then late_tx = true; c.write(done('BEGIN') + ready)
+  when 'ROLLBACK' then late_tx = false; c.write(done('ROLLBACK') + ready)
+  when 'QUICK' then sleep 0.1; c.write(row_desc + data_row(7) + done + ready)
+  when 'ENDS' # completes after the timeout; a cancel that comes after the 'Z' aborts the transaction
+    sleep 0.4
+    c.write(row_desc + data_row(8) + done + ready)
+    c.write(CANCELLED) if late_tx && f.wait_cancel(1)
+  when 'DEAF' # ignores the first cancel; ends at 1.1 s
+    f.wait_cancel(3)
+    sleep 0.2
+    c.write(row_desc + data_row(9) + done + ready)
+  when 'ESPLIT' then c.write(msg('E', "ERROR:  bad\n\0")); c.flush; sleep 1.0; c.write(ready)
+  else c.write(row_desc + data_row(42) + done + ready)
+  end
+end
+# 1. The time runs out while the answer lands: the wait says "not ready",
+# but the 'Z' is on the socket. No cancel, and the statement's result.
+orig_wait = SmartWire.method(:wait_ready)
+stub_wait = lambda do |pred|
+  SmartWire.define_singleton_method(:wait_ready) do |io, dir, t|
+    next orig_wait.call(io, dir, t) unless pred.call(t)
+
+    sleep(t ? [t, 0.4].max : 0.4) # the timer fires late: the data landed meanwhile
+    nil
+  end
+end
+c2a = connect(lx)
+c2a.query_timeout = 0.05
+once = true
+stub_wait.(->(_t) { once && !(once = false) })
+c0 = lx.cancels.size
+r = begin; c2a.query('QUICK'); rescue StandardError => e; e; ensure SmartWire.define_singleton_method(:wait_ready, orig_wait); end
+check(r.is_a?(SmartWire::Result) && r.rows == [['7']], "S2: the answer was in: its result, not 57014: #{r.inspect}")
+check(lx.cancels.size == c0, "S2: no cancel after the 'Z' arrived: #{lx.cancels.size - c0}")
+c2a.close
+# 2. The cancel went out while the statement ran, and the statement still
+# completed. In a transaction the late 'E' and 'Z' follow: the driver reads
+# them and marks the transaction failed. Before, they stayed on the socket
+# and the NEXT statement read them as its own answer.
+c2b = connect(lx)
+c2b.query_timeout = 0.2
+c2b.begin_transaction
+err = begin; c2b.query('ENDS'); nil; rescue StandardError => e; e; end
+check(!err.nil?, "S2: the statement in the transaction raised: #{err.inspect}")
+check(c2b.in_transaction? && c2b.transaction_failed?, 'S2: the late cancel aborted the transaction: the driver says so')
+c2b.query_timeout = 0
+err = begin; c2b.query('SELECT 42'); nil; rescue StandardError => e; e; end
+check(err.is_a?(SmartWire::TransactionAbortedError), "S2: the next statement is refused (25P02), not fed the late 'E': #{err.inspect}")
+c2b.rollback
+check(!c2b.closed? && ok42?(c2b), "S2: after ROLLBACK the connection is in step")
+c2b.close
+# 3. (#1026 note) The second cancel at half the deadline: when the 'Z' is
+# in already, it is not sent.
+SmartWire::Client.drain_seconds = 2 # the second cancel is due 1 s after the first
+c2c = connect(lx)
+stub_wait.(->(t) { t && t > 0.7 && t <= 1.0 }) # the wait that ends at the time of the second cancel
+c0 = lx.cancels.size
+err = begin; Timeout.timeout(0.1) { c2c.query('DEAF') }; nil; rescue Exception => e; e; ensure SmartWire.define_singleton_method(:wait_ready, orig_wait); end # rubocop:disable Lint/RescueException
+check(err.is_a?(Timeout::Error) && !c2c.closed? && ok42?(c2c), "S2 resend: drained: #{err.inspect}")
+check(lx.cancels.size == c0 + 1, "S2 resend: no second cancel after the 'Z' arrived: #{lx.cancels.size - c0}")
+c2c.close
+SmartWire::Client.drain_seconds = 1
+# 4. An interrupt after the server's 'E' (the read of its 'Z'): the
+# statement has ended, so no cancel.
+c2d = connect(lx)
+c0 = lx.cancels.size
+err = begin; Timeout.timeout(0.3) { c2d.query('ESPLIT') }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+check(lx.cancels.size == c0, "S2: no cancel after the server's 'E': #{lx.cancels.size - c0}")
+check(!c2d.closed? && ok42?(c2d), "S2: in step after the 'E': #{err.inspect}")
+c2d.close
+lx.close
+
 SmartWire::Client.drain_seconds = 4
 cx.close
 fake.close

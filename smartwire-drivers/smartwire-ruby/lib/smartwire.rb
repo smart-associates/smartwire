@@ -1593,6 +1593,8 @@ module SmartWire
       @busy = true # until this statement's 'Z' is read (#188)
       @interrupted = false
       @drain_exc = nil # (#1026) an exception that a drain keeps until its end
+      @cancels_sent = 0 # (#1026) the cancels that went out for this statement
+      @last_cancel_at = nil
       # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
       @s.write("P\xFF\xFF\xFF\xFF".b + sql.b + "\0")
       @s.flush
@@ -1993,7 +1995,11 @@ module SmartWire
       # No drain deadline starts, nothing reports a timeout, and the driver
       # reads the answer as normal. Before, it closed the socket after
       # drain_seconds, under a statement that still ran, and said 57014.
-      sent = @backend_pid && @backend_key && @peer && send_cancel_shielded
+      # (#1026 S2) The answer can be complete now: it landed as the time ran
+      # out. Then no cancel (in a transaction NPS would abort it) and no
+      # timeout: read the answer as normal.
+      retry if answer_end_buffered?
+      sent = @backend_pid && @backend_key && @peer && send_cancel_counted
       unless sent || @drain_exc
         warn 'smartwire: WARNING - the query timeout expired, but the cancel request could not be sent; ' \
              'the statement runs on and the driver reads its answer'
@@ -2016,7 +2022,10 @@ module SmartWire
       # can name the COMMIT outcome after the drain.
       @interrupted = ($!.is_a?(Exception) ? $! : true) unless done
       # A second interrupt waits until the drain has ended (F2 addendum 3).
-      Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql) } unless done
+      # (#1026 S2) sql nil: drain_to_ready reads the 'Z' after the server's
+      # 'E'. The statement has ended, so a cancel could only hit the idle
+      # session (and abort its transaction): read the 'Z' with no cancel.
+      Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql, sent: sql.nil? ? :ended : false) } unless done
     end
 
     # #188: the statement has ended. Wait (at most 5 s) until every cancel
@@ -2336,6 +2345,76 @@ module SmartWire
       false
     end
 
+    # (#1026) A cancel send that counts: the late-answer check (S2) needs the
+    # number of cancels and the time of the last one.
+    def send_cancel_counted
+      return false unless send_cancel_shielded
+
+      @cancels_sent = (@cancels_sent || 0) + 1
+      @last_cancel_at = mono
+      true
+    end
+
+    # (#1026 S2) Read the bytes that the server has sent already (at most
+    # 1 MiB, no wait) into the buffer, and say whether the buffer holds the
+    # whole answer up to and including its 'Z'. Every read goes through
+    # this buffer, so a read ahead loses nothing. A message whose framing
+    # is not standard (an external-table exchange) gives false.
+    def answer_end_buffered?
+      return false unless @s
+
+      got = 0
+      while got < (1 << 20)
+        chunk = @s.read_nonblock(65_536, exception: false)
+        break unless chunk.is_a?(String)
+
+        @rbuf << chunk
+        got += chunk.bytesize
+      end
+      pos = @rpos
+      while pos + 9 <= @rbuf.bytesize
+        t = @rbuf.byteslice(pos, 1)
+        return false unless STANDARD_TYPES.include?(t)
+
+        len = @rbuf.byteslice(pos + 5, 4).unpack1('l>')
+        return false unless len.between?(0, MAX_MESSAGE)
+        return false if pos + 9 + len > @rbuf.bytesize
+        return true if t == 'Z'
+
+        pos += 9 + len
+      end
+      false
+    rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+      false # the next read reports the broken link
+    end
+
+    # (#1026 S2) Wait until 1 s after the last cancel for the late 'E' of
+    # a cancel that hit the idle transaction. True when the stream is in
+    # step (no late answer, or the late 'E' and 'Z' were read); false
+    # when that read failed.
+    LATE_CANCEL_WAIT = 1.0
+    def read_late_cancel_error
+      until_t = @last_cancel_at + LATE_CANCEL_WAIT
+      while @rbuf.bytesize == @rpos
+        left = until_t - mono
+        return true unless left.positive?
+
+        case (chunk = @s.read_nonblock(65_536, exception: false))
+        when :wait_readable then drain_wait(:read, left)
+        when :wait_writable then drain_wait(:write, left)
+        when nil then return false
+        else @rbuf << chunk
+        end
+      end
+      return true unless @rbuf.byteslice(@rpos, 1) == 'E'
+
+      @busy = true # the late answer runs to its own 'Z'
+      ok = drain_until(mono + CANCEL_SECONDS) # its 'E' marks the transaction failed (#237)
+      warn 'smartwire: WARNING - the cancel reached the server after the statement had ended; the server ' \
+           'aborted the open transaction (roll back)' if ok
+      ok
+    end
+
     # (#1026) A wait of the drain. An exception that is not a driver or
     # transport error (Fiber#raise) is kept, and the drain reads on: a raise
     # out of the drain left the answer on the socket, and the driver then
@@ -2351,8 +2430,14 @@ module SmartWire
 
     def cancel_and_drain_body(sql, sent)
       @cancel_deadline = @resend_at = nil
+      @drain_e = false
+      @cancels_sent ||= 0
       can = @backend_pid && @backend_key && @peer
-      if sent || (can && send_cancel_shielded)
+      if sent == :ended || (sent != true && answer_end_buffered?)
+        # (#1026 S2) The answer is complete or the statement has ended:
+        # never a cancel now. Read the rest within one deadline.
+        @cancel_deadline = mono + self.class.drain_seconds
+      elsif sent == true || (can && send_cancel_counted)
         cancel_went_out
       elsif can
         warn 'smartwire: WARNING - the cancel request could not be sent; the statement runs on, and the driver ' \
@@ -2364,6 +2449,11 @@ module SmartWire
       end
       ok = drain_until(:cancel)
       @cancel_deadline = @resend_at = nil
+      # (#1026 S2) A cancel that reached the server after the statement's 'Z'.
+      # Live NPS 7.2 and 11.2: in a transaction the server then aborts it
+      # and sends 'E' "Query was cancelled." and 'Z' (within 10 ms). Read
+      # them here, or the NEXT statement reads them as its own answer.
+      ok = read_late_cancel_error if ok && @in_tx && @last_cancel_at && (!@drain_e || @cancels_sent > 1)
       if ok && rollback_needed?(sql)
         @s.write("P\xFF\xFF\xFF\xFFROLLBACK\0".b)
         @s.flush
@@ -2392,8 +2482,12 @@ module SmartWire
     # out. After it: this is the one extra send of step 3.
     def cancel_tick
       @resend_at = nil
+      # (#1026) Read first: when the 'Z' is in, a cancel would only hit the
+      # idle session (S2). The drain then reads the 'Z' from the buffer.
+      return if answer_end_buffered?
+
       first = @cancel_deadline.nil?
-      if send_cancel_shielded
+      if send_cancel_counted
         cancel_went_out if first
       elsif first
         @resend_at = mono + (self.class.drain_seconds / 2.0)
@@ -2433,6 +2527,7 @@ module SmartWire
         # has aborted the transaction. Later statements must raise 25P02 and
         # COMMIT must raise 40000, never read as success.
         @tx_failed = true if r == 'E' && @in_tx
+        @drain_e = true if r == 'E' # (#1026) the drain read the server's error
         if r == 'Z'
           @busy = false
           return true
@@ -2442,7 +2537,10 @@ module SmartWire
 
     def read_n_until(n, deadline)
       while @rbuf.bytesize - @rpos < n
-        cancel_tick if @resend_at && mono >= @resend_at
+        if @resend_at && mono >= @resend_at
+          cancel_tick
+          next # (#1026) cancel_tick can read ahead: test the need again
+        end
         dl = deadline == :cancel ? @cancel_deadline : deadline
         left = dl && dl - mono
         return nil if left && left <= 0
