@@ -718,6 +718,7 @@ sw_send_query <- function(con, sql, timeout = con$query_timeout) {
   res$state <- "open"
   res$cols <- NULL; res$oids <- NULL
   con$update_count <- -1L
+  con$notices <- character(0)            # (#988) the notices of this call only
   con$ext_load_err <- NULL; con$ext_refused <- NULL
   con$busy <- TRUE; con$framing_ok <- FALSE
   con$stream <- res
@@ -1265,6 +1266,7 @@ print.smartwire_result <- function(x, ...) {
   st$n_done <- 0L
   st$commit_ignored <- NULL              # (#282) a "COMMIT ignored" notice of this statement
   con$update_count <- -1L
+  con$notices <- character(0)            # (#988) the notices of this call only
   on.exit(if (!is.null(st$unload_fh)) try(close(st$unload_fh), silent = TRUE), add = TRUE)
   # (#237) Until 'Z' is read, the stream position is unknown. When the send or
   # the read stops early (an I/O error, a protocol error), the next call would
@@ -1733,9 +1735,23 @@ print.smartwire_result <- function(x, ...) {
     # statement.
     text <- trimws(.r_utf8(.sw_cut_nul(body)))
     if (grepl("commit ignored", text, ignore.case = TRUE)) st$commit_ignored <- text
+    # (#988) Keep the notice for sw_notices(): the last 100 of the call
+    # (rule 9.7 of docs/session-settings.md). Before, every other notice was
+    # lost, and a caller could not see a "skipping" or a procedure message.
+    n <- c(con$notices, text)
+    con$notices <- if (length(n) > .SW_MAX_NOTICES) n[(length(n) - .SW_MAX_NOTICES + 1L):length(n)] else n
   }
   # 'P' portal, 'L' log: nothing to keep.
   invisible()
+}
+
+# (#988) The NOTICE texts of the last call (sw_query(), sw_execute(),
+# sw_send_query() ...), oldest first: at most the last 100. character(0)
+# when the server sent none. A DBI connection works too.
+.SW_MAX_NOTICES <- 100L
+sw_notices <- function(con) {
+  if (isS4(con)) con <- con@ptr
+  if (is.null(con$notices)) character(0) else con$notices
 }
 
 # Affected-row count of the last call: the total of its INSERT, UPDATE and

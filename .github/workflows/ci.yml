@@ -872,3 +872,6 @@ jobs:
       # (#1024) SET CLIENT_VERSION is the first session statement
       - run: Rscript test/client_version_1024_test.R
         working-directory: smartwire-drivers/smartwire-r
+      # (#988) NOTICE texts reach the caller (sw_notices)
+      - run: Rscript test/notices_988_test.R
+        working-directory: smartwire-drivers/smartwire-r
