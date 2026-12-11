@@ -420,11 +420,17 @@ jobs:
         # driver calls a vulnerable symbol of a module. Standard library
         # findings belong to the Go toolchain of this job and do not fail
         # it. govulncheck v1.1.4 is the last release that builds with Go 1.22.
+        # The scan runs for linux and for windows (review 2 N3): the files
+        # of each platform call other packages. cve-sweep.yml runs the same
+        # scan each week.
         working-directory: smartwire-drivers/smartwire-go/driver-src
         run: |
           GOBIN="$RUNNER_TEMP/govulncheck-bin" go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
-          "$RUNNER_TEMP/govulncheck-bin/govulncheck" -format json ./... > "$RUNNER_TEMP/govulncheck.json"
-          python3 ../../../scripts/ci/govulncheck_gate.py "$RUNNER_TEMP/govulncheck.json"
+          for os in linux windows; do
+            GOOS=$os "$RUNNER_TEMP/govulncheck-bin/govulncheck" -format json ./... > "$RUNNER_TEMP/govulncheck-$os.json"
+            echo "GOOS=$os:"
+            python3 ../../../scripts/ci/govulncheck_gate.py "$RUNNER_TEMP/govulncheck-$os.json"
+          done
       - name: gofmt must be clean
         run: test -z "$(gofmt -l driver-src driver-src/hstore driver-src/oid)"
       - name: cross-compile linux/darwin/windows

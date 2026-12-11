@@ -19,8 +19,9 @@ Usage:
 
 Exit 0: no symbol-level finding outside the standard library. Exit 1: such
 findings (each is printed). Exit 2: the file is not a complete govulncheck
-JSON stream (no config or SBOM message, or bad JSON): a scan that did not run must
-never read as a clean scan.
+JSON stream of a symbol-level scan (no config or SBOM message, another
+scan_level, or bad JSON): a scan that did not run must never read as a
+clean scan.
 """
 
 import json
@@ -76,6 +77,12 @@ def main(argv):
         if not any(isinstance(m, dict) and key in m for m in messages):
             print("govulncheck gate: %s has no %s message; the scan did not run to the end" % (argv[1], key), file=sys.stderr)
             return 2
+    # Review 2 N4: only a symbol-level scan finds calls. A package or
+    # module scan has no function in its traces, and would read as clean.
+    levels = [m["config"].get("scan_level") for m in messages if isinstance(m, dict) and isinstance(m.get("config"), dict)]
+    if levels != ["symbol"]:
+        print("govulncheck gate: %s has scan_level %s, not symbol" % (argv[1], levels), file=sys.stderr)
+        return 2
     bad = symbol_findings(messages)
     for osv, mod, ver, sym, fixed in bad:
         print("::error::%s: %s@%s, the code calls %s (fixed in %s)" % (osv, mod, ver, sym, fixed))

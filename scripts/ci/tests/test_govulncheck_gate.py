@@ -71,3 +71,14 @@ def test_a_scan_that_did_not_run_fails(tmp_path):
     code, out = run(tmp_path, [], raw=json.dumps(CONFIG))
     assert code == 2 and "SBOM" in out, out
 
+
+
+def test_a_package_level_scan_fails(tmp_path):
+    """Review 2 N4: a scan below the symbol level cannot see calls."""
+    for level in ("package", "module", None):
+        cfg = {"config": {"protocol_version": "v1.0.0", "scanner_name": "govulncheck"}}
+        if level:
+            cfg["config"]["scan_level"] = level
+        raw = "\n".join(json.dumps(m) for m in (cfg, SBOM))
+        code, out = run(tmp_path, [], raw=raw)
+        assert code == 2 and "scan_level" in out, (level, out)
