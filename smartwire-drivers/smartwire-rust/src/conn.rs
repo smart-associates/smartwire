@@ -2832,6 +2832,77 @@ impl Connection {
         self.query(&out)
     }
 
+    /// (#980) [`Connection::execute`] with `?` placeholders; returns the
+    /// affected-row count.
+    pub fn execute_params(&mut self, sql: &str, params: &[Value]) -> Result<i64> {
+        let out = render_params(sql, params)?;
+        self.execute(&out)
+    }
+
+    /// (#980) Run one statement once for each parameter set (executemany)
+    /// and return the affected-row count of each set.
+    ///
+    /// The driver renders every set first: a bad value fails the call
+    /// before any statement is sent. An INSERT, UPDATE or DELETE batch of
+    /// two or more sets, with no transaction open and no `;` in the SQL,
+    /// runs in ONE transaction that the driver opens and commits: NPS
+    /// commits each statement on its own otherwise, which is slow, and a
+    /// failure in the middle would leave half of the sets committed. If a
+    /// set fails, the driver rolls back, so no set is committed, and the
+    /// error names the set. Inside a transaction of the caller, the sets
+    /// run in that transaction; a failed set fails it as usual.
+    ///
+    /// ```no_run
+    /// # use smartwire_rs::{Connection, ConnectOpts, params};
+    /// # let mut conn = Connection::connect(&ConnectOpts::new("h","d","u","p")).unwrap();
+    /// let counts = conn.execute_batch("INSERT INTO t VALUES (?, ?)",
+    ///                                 &[params![1, "a"], params![2, None::<String>]])?;
+    /// # Ok::<(), smartwire_rs::Error>(())
+    /// ```
+    pub fn execute_batch<P: AsRef<[Value]>>(&mut self, sql: &str, param_sets: &[P]) -> Result<Vec<i64>> {
+        let n = param_sets.len();
+        let mut rendered = Vec::with_capacity(n);
+        for (k, p) in param_sets.iter().enumerate() {
+            rendered.push(render_params(sql, p.as_ref()).map_err(|e| Error::with_sqlstate(format!(
+                "execute_batch: parameter set {} of {n}: {}; no statement was sent", k + 1, e.message()), e.sqlstate()))?);
+        }
+        let batch_tx = n > 1 && !self.in_tx && !self.closed
+            && ["INSERT", "UPDATE", "DELETE"].iter().any(|kw| first_keyword_is(sql, kw))
+            && !has_statement_separator(sql);
+        if batch_tx { self.begin()?; }
+        let mut counts = Vec::with_capacity(n);
+        for (k, q) in rendered.iter().enumerate() {
+            match self.execute(q) {
+                Ok(c) => counts.push(c),
+                Err(e) => {
+                    let state = if batch_tx {
+                        // A cancel can have rolled back already (#188).
+                        if !self.in_tx || (!self.closed && self.rollback().is_ok()) {
+                            "all sets are rolled back: execute_batch ran them in one transaction, none is committed".to_string()
+                        } else {
+                            self.close_stream();
+                            "the ROLLBACK was not confirmed, so the driver closed the connection; the server rolls \
+                             back the transaction of a closed session, so no set is committed".to_string()
+                        }
+                    } else if k == 0 {
+                        "no set ran before it".to_string()
+                    } else if self.in_tx {
+                        format!("the {k} sets before it ran in your open transaction")
+                    } else {
+                        format!("the {k} sets before it are committed")
+                    };
+                    return Err(Error::with_sqlstate(format!(
+                        "execute_batch: set {} of {n} failed: {}; {state}", k + 1, e.message()), e.sqlstate()));
+                }
+            }
+        }
+        if batch_tx {
+            self.commit().map_err(|e| Error::with_sqlstate(format!(
+                "execute_batch: the COMMIT of the batch transaction failed: {}", e.message()), e.sqlstate()))?;
+        }
+        Ok(counts)
+    }
+
     // ---- external tables ---------------------------------------------------
     // The appliance streams table data over THIS socket; the client
     // reads/writes the local file named in the SQL's DATAOBJECT clause.
@@ -3427,6 +3498,37 @@ fn j2date(jd: i64) -> (i64, i64, i64) {
     let month = (j + 2) - 12 * l;
     let year = 100 * (n - 49) + i + l;
     (year, month, day)
+}
+
+/// (#980) True when the SQL text holds a `;` outside literals, quoted
+/// identifiers and comments, other than at its end: it is more than one
+/// statement, and its own COMMIT or ROLLBACK could end a batch transaction.
+fn has_statement_separator(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let mut i = 0usize;
+    let mut last_semicolon = None;
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"') => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == q { if b.get(i + 1) == Some(&q) { i += 2; continue; } break; }
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => { while i < b.len() && b[i] != b'\n' { i += 1; } }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) { i += 1; }
+                i += 2;
+            }
+            b';' => { last_semicolon = Some(i); i += 1; }
+            c if !c.is_ascii_whitespace() => { if last_semicolon.is_some() { return true; } i += 1; }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// GH #80: render `?` placeholders with a lexer that agrees with the
@@ -4780,6 +4882,87 @@ mod tests {
         assert_eq!(Value::from(Some(1.5f32)), Value::Float(1.5));
         assert_eq!(Value::from(&b"ab"[..]), Value::Bytes(b"ab".to_vec()));
         assert!(crate::params![].is_empty());
+    }
+
+    /// (#980) A DML batch of two or more sets runs in one transaction:
+    /// BEGIN, each set, COMMIT; the counts are per set.
+    #[test]
+    fn execute_batch_runs_in_one_transaction_980() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["INSERT 0 1"]));
+        input.extend(answer(&["INSERT 0 2"]));
+        input.extend(answer(&["COMMIT"]));
+        let (server, mut c) = scripted(&input);
+        let counts = c.execute_batch("INSERT INTO t VALUES (?, ?)", &[crate::params![1, "a"], crate::params![2, None::<&str>]]).unwrap();
+        assert_eq!(counts, vec![1, 2]);
+        assert!(!c.in_transaction());
+        assert_eq!(sent_queries(server, c), ["BEGIN", "INSERT INTO t VALUES ( 1, 'a')", "INSERT INTO t VALUES ( 2, NULL)", "COMMIT"]);
+    }
+
+    /// (#980) A failed set rolls the batch back; no later set and no COMMIT
+    /// is sent, and the error names the set and the outcome.
+    #[test]
+    fn execute_batch_failure_rolls_back_every_set_980() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["INSERT 0 1"]));
+        input.extend(failed_answer("ERROR:  Relation does not exist X"));
+        input.extend(answer(&["ROLLBACK"]));
+        let (server, mut c) = scripted(&input);
+        let sets = vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]];
+        let e = c.execute_batch("INSERT INTO t VALUES (?)", &sets).unwrap_err();
+        assert!(e.message().starts_with("execute_batch: set 2 of 3 failed: ERROR:  Relation does not exist X; all sets are \
+                                         rolled back"), "{}", e.message());
+        assert_eq!(e.sqlstate(), Some("42P01"));
+        assert!(!c.in_transaction() && !c.transaction_failed() && !c.closed);
+        assert_eq!(sent_queries(server, c), ["BEGIN", "INSERT INTO t VALUES ( 1)", "INSERT INTO t VALUES ( 2)", "ROLLBACK"]);
+    }
+
+    /// (#980) A bad value in any set fails the call before anything is sent.
+    #[test]
+    fn execute_batch_checks_every_set_first_980() {
+        let (server, mut c) = scripted(&[]);
+        let e = c.execute_batch("INSERT INTO t VALUES (?)", &[crate::params![1], crate::params!["a\0b"]]).unwrap_err();
+        assert!(e.message().contains("parameter set 2 of 2") && e.message().contains("no statement was sent"), "{}", e.message());
+        let e = c.execute_batch("INSERT INTO t VALUES (?)", &[crate::params![1, 2]]).unwrap_err();
+        assert!(e.message().contains("parameter set 1 of 1"), "{}", e.message());
+        assert_eq!(c.execute_batch::<Vec<Value>>("INSERT INTO t VALUES (?)", &[]).unwrap(), Vec::<i64>::new());
+        assert!(sent_queries(server, c).is_empty());
+    }
+
+    /// (#980) No batch transaction: one set, a transaction of the caller,
+    /// a statement that is not DML, or SQL with its own `;`.
+    #[test]
+    fn execute_batch_without_its_own_transaction_980() {
+        let mut input = answer(&["INSERT 0 1"]);                         // one set
+        input.extend(answer(&["BEGIN"]));                                // the caller's BEGIN
+        input.extend(answer(&["UPDATE 3"]));
+        input.extend(answer(&["UPDATE 4"]));
+        input.extend(answer(&["COMMIT"]));                               // the caller's COMMIT
+        input.extend(answer(&["SET VARIABLE"]));
+        input.extend(answer(&["SET VARIABLE"]));
+        input.extend(answer(&["INSERT 0 1", "COMMIT"]));
+        input.extend(failed_answer("ERROR:  boom"));
+        let (server, mut c) = scripted(&input);
+        assert_eq!(c.execute_batch("INSERT INTO t VALUES (?)", &[crate::params![1]]).unwrap(), vec![1]);
+        c.begin().unwrap();
+        assert_eq!(c.execute_batch("UPDATE t SET a = ?", &[crate::params![1], crate::params![2]]).unwrap(), vec![3, 4]);
+        assert!(c.in_transaction(), "the caller's transaction stays open");
+        c.commit().unwrap();
+        c.execute_batch("SET x = ?", &[crate::params![1], crate::params![2]]).unwrap();
+        let e = c.execute_batch("INSERT INTO t VALUES (?); COMMIT", &[crate::params![1], crate::params![2]]).unwrap_err();
+        assert!(e.message().contains("set 2 of 2 failed") && e.message().contains("the 1 sets before it are committed"), "{}", e.message());
+        let sent = sent_queries(server, c);
+        assert_eq!(sent.iter().filter(|q| q.as_str() == "BEGIN").count(), 1, "{sent:?}");
+    }
+
+    #[test]
+    fn statement_separator_detection_980() {
+        for (sql, want) in [("INSERT INTO t VALUES (?)", false), ("INSERT INTO t VALUES (?);", false),
+                            ("INSERT INTO t VALUES (?); -- done", false), ("INSERT INTO t VALUES (';x')", false),
+                            ("INSERT INTO \"a;b\" VALUES (?) /* ; */", false), ("INSERT INTO t VALUES (?); COMMIT", true),
+                            ("DELETE FROM t;\nDELETE FROM u", true)] {
+            assert_eq!(has_statement_separator(sql), want, "{sql}");
+        }
     }
 
     /// (#980) A bad name or value fails before any network I/O.

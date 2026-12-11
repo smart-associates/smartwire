@@ -268,6 +268,8 @@ let mut conn = Connection::connect(&opts)?;
 | `last_update_count` (public field) | `i64` | Affected rows of the last call. For a multi-statement text, the total of the INSERT, UPDATE and DELETE counts. |
 | `query(&mut self, sql: &str)` | `Result<Option<Rows>>` | Run SQL. `Some(Rows)` for a statement that returns rows, `None` for DDL and DML. An error when the text gives two or more result sets: use `query_all()`. |
 | `query_params(&mut self, sql: &str, params: &[Value])` | `Result<Option<Rows>>` | Run SQL with `?` placeholders. The driver quotes each value on the client. Placeholders in string literals, double-quoted identifiers and comments are not changed. |
+| `execute_params(&mut self, sql: &str, params: &[Value])` | `Result<i64>` | `execute` with `?` placeholders (#980). |
+| `execute_batch<P: AsRef<[Value]>>(&mut self, sql: &str, param_sets: &[P])` | `Result<Vec<i64>>` | One statement for each parameter set, in one transaction for a DML batch. See [Batch execution](#batch-execution-980). |
 | `execute(&mut self, sql: &str)` | `Result<i64>` | Run DDL or DML. Returns the affected rows, `0` when the tag has none. |
 | `query_all(&mut self, sql: &str)` | `Result<Vec<StatementResult>>` | One result per statement, in order. When a statement fails, the earlier results are in `take_partial_results()`. |
 | `take_partial_results(&mut self)` | `Vec<StatementResult>` | Results of the statements before a failure. Each call takes them out. |
@@ -323,7 +325,7 @@ let all = conn.query_all("SELECT 1; SELECT 2")?;
 | `Value::Interval(Interval)` | `CAST('1 year 2 mons -01:00:00' AS INTERVAL)` |
 | `Value::Bytes(Vec<u8>)` | `hex_to_binary('C3A9')` (BINARY and VARBINARY) |
 
-Every variant has a `From` conversion: `bool`, the integer types up to `i64` and `u32`, `f32`, `f64`, `&str`, `String`, `&[u8]`, `Vec<u8>`, the typed values below, and `Option<T>` (`None` is `NULL`). The `params!` macro builds a list: `conn.query_params("SELECT * FROM t WHERE id = ? AND d > ?", params![42, Date::new(2024, 1, 1).unwrap()])`.
+Every variant has a `From` conversion: `bool`, the integer types up to `i64` and `u32`, `f32`, `f64`, `&str`, `String`, `&[u8]`, `Vec<u8>`, the typed values below, and `Option<T>` (`None` is `NULL`). The `params!` macro builds a list: `conn.query_params("SELECT * FROM t WHERE id = ? AND d > ?", params![42, Date::new(2024, 1, 1).unwrap()])`. `execute_params(sql, params)` returns the affected-row count.
 
 ### Typed values (#980)
 
@@ -350,6 +352,10 @@ for r in rows.iter() {
     let booked: Option<Date> = r.get(2)?;
 }
 ```
+
+### Batch execution (#980)
+
+`execute_batch(sql, &[params![..], params![..]])` runs one statement once for each parameter set and returns the affected-row count of each set. The driver renders every set first, so a bad value fails the call before any statement is sent. A batch of two or more INSERT, UPDATE or DELETE sets, with no transaction open and no `;` in the SQL, runs in one transaction that the driver opens and commits. If a set fails, the driver rolls back, so no set is committed, and the error names the set. In a transaction that you opened, the sets run in your transaction.
 
 ### Result types
 
