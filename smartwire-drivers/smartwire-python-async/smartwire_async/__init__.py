@@ -853,6 +853,13 @@ class _StreamCore:
         c = self._conn
         await c._wait_recovery()
         c._check_can_run(self._sql)
+        if self._timeout is not None and c._backend_key is None:
+            # Review S2 (docs/session-settings.md 9.6.1, as query()): with no
+            # cancel key the driver cannot enforce a timeout. Refuse before
+            # the send; never run the statement unbounded in silence.
+            raise SmartWireError(
+                f"a stream timeout is set ({self._timeout:g} s) but the server sent no cancel"
+                " key, so the driver cannot enforce it; nothing was sent")
         self._started = True
         self._loop = asyncio.get_running_loop()
         c._busy = True
@@ -924,9 +931,25 @@ class _StreamCore:
         except asyncio.TimeoutError:
             # The server sent nothing for the rest of the time limit. Cancel,
             # drain, and raise; the time between rows never counts (#816).
-            await self._stop(cancel=True)
+            c = self._conn
+            try:
+                sent_at = await c._try_cancel(self._work)
+            except asyncio.CancelledError:
+                self._begin_stop(cancel=not c._in_tx)
+                raise
+            if sent_at is None:
+                # Review M1 and S2 (9.9.3, as query()): no cancel went out, so
+                # the statement runs on and the stream reads on with no
+                # limit. A later error of it is never a timeout.
+                if not self._work.done():
+                    _log.warning("smartwire_async: stream timeout (%g s): the cancel request was"
+                                 " not sent, so the statement runs on", self._timeout)
+                self._timeout = None
+                return
+            await asyncio.shield(self._begin_stop(cancel=True, sent_at=sent_at))
             raise SmartWireError(f"query timeout: the server sent no answer within {self._timeout:g} s;"
-                                 " the driver cancelled the statement", sqlstate="57014") from None
+                                 " the driver sent a cancel request and read the answer to its end",
+                                 sqlstate="57014") from None
         except asyncio.CancelledError:
             # The caller's task is cancelled: cancel and drain in the
             # background (outside a transaction), as query() does (#188).
@@ -949,20 +972,20 @@ class _StreamCore:
                 results=results)
         self.result = results[0] if results else Result()
 
-    def _begin_stop(self, cancel: bool) -> asyncio.Future:
+    def _begin_stop(self, cancel: bool, sent_at: Optional[float] = None) -> asyncio.Future:
         c = self._conn
         self._finished = True
         self._release()
         if c._recovery is None or c._recovery.done():
-            c._recovery = asyncio.ensure_future(self._recover(cancel))
+            c._recovery = asyncio.ensure_future(self._recover(cancel, sent_at))
         return c._recovery
 
-    async def _recover(self, cancel: bool) -> None:
+    async def _recover(self, cancel: bool, sent_at: Optional[float] = None) -> None:
         c = self._conn
         work = self._work
         try:
             if cancel:
-                await c._cancel_and_drain(work)    # resets _busy and _work
+                await c._cancel_and_drain(work, sent_at)    # resets _busy and _work
                 return
             # An early close: read the rest and drop it. No cancel (owner
             # decision, #816: a cancel would roll back an open transaction),
@@ -1263,14 +1286,17 @@ class Connection:
 
     @property
     def query_timeout(self) -> float:
-        """#978: the limit in seconds of each statement of query(),
-        query_all(), execute(), query_params() and executemany(), and the
-        default timeout of stream(). 0 means no limit. The session setting
-        query_timeout (docs/session-settings.md) gives the value at
-        connect; set this attribute to change it. A statement that runs
-        longer is cancelled with the NPS CancelRequest, its answer is read
-        to its end, and the call raises SmartWireError (sqlstate 57014). The
-        connection stays usable. SQL text with BEGIN, COMMIT, ROLLBACK,
+        """#978: the limit in seconds of one call of query(), query_all(),
+        execute() and query_params(), of each set of executemany(), and the
+        default timeout of stream(). The limit covers the whole SQL text of
+        the call, also when it has more than one statement. 0 means no
+        limit. The session setting query_timeout (docs/session-settings.md)
+        gives the value at connect; set this attribute to change it. A call
+        that runs longer is cancelled with the NPS CancelRequest, its answer
+        is read to its end, and the call raises SmartWireError (sqlstate
+        57014). The connection stays usable. When the CancelRequest cannot
+        be sent, the statement runs on, and the call gives its own result
+        or error, never 57014. SQL text with BEGIN, COMMIT, ROLLBACK,
         ABORT, END or START is never timed out: a cancel there would leave
         the outcome of the transaction unknown."""
         return self._query_timeout
@@ -1612,15 +1638,22 @@ class Connection:
             # #978: query_timeout. Cancel and read the answer to its end
             # (#188: never a close mid-query), then raise. The caller waits
             # for the drain, so the connection is free when the error comes.
+            sent_at = await self._try_cancel(work)
+            if sent_at is None:
+                # Review M1 (docs/session-settings.md 9.9.3 and 9.10 step 3,
+                # as smartwire-python): no cancel went out, so no drain
+                # deadline starts. A close at a deadline would close the
+                # socket mid-query, and NPS 7.2 restarts. The statement
+                # runs on; its result or its own error is the answer, never
+                # a timeout (57014).
+                if not work.done():
+                    _log.warning("smartwire_async: query_timeout (%g s): the cancel request was"
+                                 " not sent, so the statement runs on", limit)
+                return await asyncio.shield(work)
             handed_over = True
-            sent_before = self.cancels_sent
-            if not work.done():
-                self._recovery = asyncio.ensure_future(self._cancel_and_drain(work))
-                await asyncio.shield(self._recovery)
-            else:
-                self._busy = False
-                self._work = None
-            return self._timed_out(work, limit, self.cancels_sent > sent_before)
+            self._recovery = asyncio.ensure_future(self._cancel_and_drain(work, sent_at))
+            await asyncio.shield(self._recovery)
+            return self._timed_out(work, limit)
         except asyncio.CancelledError:
             if not handed_over and not work.done():
                 handed_over = True
@@ -1648,32 +1681,35 @@ class Connection:
                 " server sent no cancel key, so the driver cannot enforce it; nothing was sent")
         return limit
 
-    def _timed_out(self, work: asyncio.Future, limit: float, sent: bool) -> List[Result]:
-        """#978: the outcome of a statement after its query_timeout and
-        the drain. A statement that ended by itself during the cancel
-        returns its results: it ran to its end. A server error that is not
-        the cancel stays that error."""
+    def _timed_out(self, work: asyncio.Future, limit: float) -> List[Result]:
+        """#978: the outcome of a statement after its query_timeout, a
+        cancel request that was really sent, and the drain. query_all()
+        calls this only after a sent cancel (review M1 and N1): without one
+        the statement runs on, and its answer is never a timeout. A
+        statement that ended by itself during the cancel returns its
+        results: it ran to its end. A server error that is not the cancel
+        stays that error."""
         why = (f"query timeout: the statement ran longer than {limit:g} s (query_timeout, from"
-               f" {self._query_timeout_source}); the driver cancelled it")
+               f" {self._query_timeout_source}); the driver sent a cancel request")
         if work.cancelled():
-            raise SmartWireError(why + " and the answer did not end in time, so the connection"
+            raise SmartWireError(why + ", and the answer did not end in time, so the connection"
                                  " is closed", sqlstate="57014")
         exc = work.exception()
         if exc is None:
             return work.result()
         text = str(exc)
         # The answer to a cancel (as smartwire-python #572 and .NET #440):
-        # "Query was cancelled" (NPS 7.2); only after a cancel that was really
-        # sent, also "Current transaction block is aborted" (NZPLSQL, section
-        # 9.10) and "Transaction rolled back by client" (NPS 11.2, measured
-        # live for #978). The last text also ends a failed external-table
-        # load, so without a sent cancel it stays the plain error.
+        # "Query was cancelled" (NPS 7.2), "Current transaction block is
+        # aborted" (NZPLSQL, section 9.10) and "Transaction rolled back by
+        # client" (NPS 11.2, measured live for #978). The last text also
+        # ends a failed external-table load: that is why only a sent cancel
+        # may read these texts as a cancel.
         if isinstance(exc, SmartWireError) and (
                 "Query was cancelled" in text
-                or (sent and ("Current transaction block is aborted" in text
-                              or "Transaction rolled back by client" in text))):
-            raise SmartWireError(why + "; the connection is usable", sqlstate="57014",
-                                 results=exc.results) from exc
+                or "Current transaction block is aborted" in text
+                or "Transaction rolled back by client" in text):
+            raise SmartWireError(why + ", which stopped it; the connection is usable",
+                                 sqlstate="57014", results=exc.results) from exc
         raise exc
 
     def _check_can_run(self, sql: str) -> None:
@@ -1829,45 +1865,74 @@ class Connection:
         finally:
             w.close()
 
-    async def _cancel_and_drain(self, work: asyncio.Future) -> None:
-        """#188: the caller of the running call was cancelled. 1. Send the
-        CancelRequest. 2. Let `work` read the answer to 'Z' for at most
-        _DRAIN_SECONDS. 3. Close only if that fails. The connection stays
-        busy until this ends."""
+    async def _try_cancel(self, work: asyncio.Future) -> Optional[float]:
+        """Send one CancelRequest for `work`. Return the loop time at the
+        start of a send that went out, or None when no cancel went out (the
+        statement has ended, the server sent no cancel key, or the send
+        failed). Review M1: only a sent cancel may start a drain deadline
+        (docs/session-settings.md 9.9.3 and 9.10 step 3)."""
+        if work.done():
+            return None
+        if self._backend_key is None:
+            _log.warning("smartwire_async: no BackendKeyData from the server, so no cancel"
+                         " request; reading the answer to its end instead")
+            return None
+        started = asyncio.get_running_loop().time()
+        try:
+            await self._send_cancel()
+        except Exception as e:
+            _log.warning("smartwire_async: the cancel request was not sent: %r", e)
+            return None
+        return started
+
+    async def _cancel_and_drain(self, work: asyncio.Future,
+                                sent_at: Optional[float] = None) -> None:
+        """#188: stop the running call. 1. Send the CancelRequest (the
+        caller can send it first and give its start time as `sent_at`).
+        2. Let `work` read the answer to 'Z' for at most _DRAIN_SECONDS
+        from the start of the sent cancel. 3. Close only if that fails.
+        Review M1: when no cancel went out, no deadline runs: the driver
+        tries once more at half the drain time, and if that send also
+        fails, it reads the answer to its end, however long the statement
+        runs. A close mid-query restarts NPS 7.2. The connection stays busy
+        until this ends."""
         if self._stream is not None:
             # #816: a stream reader that waits for the caller must read on,
             # or the drain cannot end.
             self._stream._release()
         try:
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + _DRAIN_SECONDS
-
-            async def cancel_once() -> None:
-                if work.done():
-                    return
-                if self._backend_key is None:
-                    _log.warning("smartwire_async: no BackendKeyData from the server, so no"
-                                 " cancel request; reading the answer to its end instead")
-                    return
-                try:
-                    await self._send_cancel()
-                except Exception as e:   # the drain still runs
-                    _log.warning("smartwire_async: the cancel request failed: %r", e)
-
-            await cancel_once()
             try:
-                # #188 (F2 addendum 4): a cancel can be lost (sent before the
-                # backend started the query, or ignored). If 'Z' has not come
-                # at half the deadline, send it once more. Close only at the
-                # full deadline: a close mid-query restarts NPS 7.2.
-                try:
-                    await asyncio.wait_for(asyncio.shield(work),
-                                           max(deadline - _DRAIN_SECONDS / 2 - loop.time(), 0))
-                except asyncio.TimeoutError:
-                    _log.warning("smartwire_async: no answer at half the drain time; sending the"
-                                 " cancel request again")
-                    await cancel_once()
-                    await asyncio.wait_for(asyncio.shield(work), max(deadline - loop.time(), 0.01))
+                if sent_at is None:
+                    sent_at = await self._try_cancel(work)
+                if sent_at is None and not work.done():
+                    # The cancel port can refuse for a moment: try once more.
+                    try:
+                        await asyncio.wait_for(asyncio.shield(work), _DRAIN_SECONDS / 2)
+                    except asyncio.TimeoutError:
+                        sent_at = await self._try_cancel(work)
+                if sent_at is None:
+                    if not work.done():
+                        _log.warning("smartwire_async: no cancel request was sent; the statement"
+                                     " runs on, and the driver reads its answer to the end (a"
+                                     " close mid-query restarts NPS 7.2)")
+                    await asyncio.shield(work)
+                else:
+                    deadline = sent_at + _DRAIN_SECONDS
+                    # #188 (F2 addendum 4): a cancel can be lost (sent before
+                    # the backend started the query, or ignored). If 'Z' has
+                    # not come at half the deadline, send it once more. Close
+                    # only at the full deadline: a close mid-query restarts
+                    # NPS 7.2.
+                    try:
+                        await asyncio.wait_for(asyncio.shield(work),
+                                               max(deadline - _DRAIN_SECONDS / 2 - loop.time(), 0))
+                    except asyncio.TimeoutError:
+                        _log.warning("smartwire_async: no answer at half the drain time; sending"
+                                     " the cancel request again")
+                        await self._try_cancel(work)
+                        await asyncio.wait_for(asyncio.shield(work),
+                                               max(deadline - loop.time(), 0.01))
             except asyncio.TimeoutError:
                 _log.warning("smartwire_async: the answer did not end within %.0f s after the"
                              " cancel request; closing the connection", _DRAIN_SECONDS)

@@ -131,6 +131,9 @@ print(rows.result.command_tag)
 - `timeout` counts only the time that you wait for the server. Your own
   time between two rows does not count. When it expires, the driver
   cancels the statement and raises `SmartWireError` with sqlstate `57014`.
+  When the cancel request cannot be sent, the stream reads on with no
+  limit. Without a cancel key from the server, a stream with a timeout is
+  refused before the send.
 - A `break` out of a plain `async for` drops the stream: the driver reads
   the rest when Python collects it, and logs a warning. `async with` or
   `aclose()` is the clear way.
@@ -151,8 +154,15 @@ caller at once. The driver then does these steps in a background task:
 1. It sends the NPS cancel request for the running statement (a new
    plaintext connection to the same port, with the session key from the
    login). NPS ends the statement with `Query was cancelled.`
-2. It reads the rest of the answer, for at most 10 s.
+2. It reads the rest of the answer, for at most 10 s from the start of
+   the cancel request. When no answer has come at 5 s, it sends the cancel
+   request once more.
 3. It closes the connection only if step 2 fails.
+
+When no cancel request goes out (the server sent no cancel key, or the
+cancel connection fails at the start and again at 5 s), no time limit
+applies: the driver reads the answer to its end, however long the
+statement runs. It never closes the socket mid-query.
 
 The connection stays busy until these steps end. The next call on it waits
 for them and then runs. If a `transaction()` block was cancelled, the driver
@@ -178,23 +188,28 @@ the user file, the `SMARTWIRE_SESSION_*` environment variables and
 ```python
 conn = await smartwire_async.connect(..., session={
     "time_zone": "Europe/Warsaw", "client_application_name": "etl",
-    "priority": "high", "query_timeout": 300})
+    "priority": "normal", "query_timeout": 300})
 ```
 
 - A bad name, value or file raises `SmartWireError` before any network I/O.
 - After login the driver runs one `SET` for each setting, in catalog order.
   A failed `SET` fails `connect()`, and the driver closes the socket.
 - `query_timeout` (seconds, 0 = no limit) is a client setting. It becomes
-  `conn.query_timeout`, which you can also set. A statement that runs
-  longer is cancelled with the NPS cancel request and drained to its end
-  (as in [Cancel and timeout](#cancel-and-timeout)). Then the call raises
+  `conn.query_timeout`, which you can also set. The limit applies to the
+  SQL text of one call as a whole: for text with more than one statement,
+  all statements together. A call that runs longer is cancelled with the
+  NPS cancel request and drained to its end (as in
+  [Cancel and timeout](#cancel-and-timeout)). Then the call raises
   `SmartWireError` with sqlstate `57014`, and the connection stays usable.
+  When the cancel request cannot be sent, the driver logs a WARNING and the
+  statement runs on: the call gives its result, or raises its own error,
+  never `57014`.
   It applies to `query()`, `query_all()`, `execute()`, `query_params()` and
   each set of `executemany()`. It is the default `timeout` of `stream()`.
   SQL text with BEGIN, COMMIT, ROLLBACK, ABORT, END or START is never timed
   out: a cancel there leaves the outcome of the transaction unknown.
-  Without a cancel key from the server, a statement with a timeout is
-  refused before the send.
+  Without a cancel key from the server, a statement or a `stream()` with a
+  timeout is refused before the send.
 
 ## Batches: executemany() (0.3.27, #978)
 
@@ -439,7 +454,7 @@ All arguments are keyword-only. `connect()` returns a `Connection`. It raises `S
 | `drain_timeout` | `float` | `60.0` | Seconds without a server message before an early stream end closes the connection. See [Large results](#large-results-stream-0324-816). |
 | `unload_overwrite` | `bool` | `False` | `True` replaces an existing client file of an unload. See [Client files](#client-files-of-an-unload-or-a-load-log-656). |
 | `unload_timestamp` | `bool` | `False` | `True` writes an unload whose file exists to `NAME.YYYYMMDD-HHMMSS`. `unload_overwrite` wins. |
-| `session` | `dict` | `None` | NPS session settings from the shared catalog. See [Session settings](#session-settings-and-query_timeout-0326-978). |
+| `session` | `dict` | `None` | NPS session settings from the shared catalog. See [Session settings](#session-settings-and-query_timeout-0327-978). |
 
 ### Connection
 
@@ -457,8 +472,8 @@ A `Connection` runs one statement at a time. A second call from another task rai
 | `await query_all(sql)` | `-> List[Result]` | Runs one or more statements, one `Result` each. Comment-only SQL gives `[]`. |
 | `await query_params(sql, params)` | `-> Result` | Binds `?` placeholders by client-side quoting. Placeholders in literals, quoted identifiers and comments stay unchanged. |
 | `await execute(sql)` | `-> int` | Affected-row count. For several statements: total of INSERT, UPDATE and DELETE. |
-| `await executemany(sql, param_sets)` | `-> int` | Runs a `?` statement once per set; total row count. See [Batches](#batches-executemany-0326-978). |
-| `query_timeout` | property, `float` | Seconds per statement, 0 = no limit. See [Session settings](#session-settings-and-query_timeout-0326-978). |
+| `await executemany(sql, param_sets)` | `-> int` | Runs a `?` statement once per set; total row count. See [Batches](#batches-executemany-0327-978). |
+| `query_timeout` | property, `float` | Seconds per call (the whole SQL text), 0 = no limit. See [Session settings](#session-settings-and-query_timeout-0327-978). |
 | `stream(sql, *, fetch_size=1000, timeout=None)` | `-> RowStream` | Runs ONE SELECT and gives rows as you read them. Not a coroutine: use `async for` or `async with`. |
 | `await begin()` | `-> None` | Opens a transaction. Raises with sqlstate `25001` when one is open. |
 | `await commit()` | `-> None` | Commits. Raises with sqlstate `40000` when the server rolled back, and `CommitOutcomeUnknownError` (`08007`) when the link broke during COMMIT. No open transaction: no-op. |

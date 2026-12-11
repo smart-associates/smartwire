@@ -75,6 +75,15 @@ def select(value):
     return frame("T", t) + frame("D", b"\x80" + struct.pack(">i", len(v) + 4) + v) + tag("SELECT")
 
 
+SLOW = {
+    "SLOW": (1.0, select("101")),
+    "SLOW112": (1.0, frame("E", b"ERROR:  Transaction rolled back by client\n\0")),
+    "SLOWCANCEL": (1.0, frame("E", b"ERROR:  Query was cancelled.\n\0")),
+    "SLOWNZPLSQL": (1.0, frame("E", b"ERROR:  Current transaction block is aborted\n\0")),
+    "QUICK": (0.5, select("102")),
+}
+
+
 class FakeNps:
     """Records each SQL text. HANG ends only after a CancelRequest with the
     session key; COMMIT answers after 0.5 s; a SET with FAILME fails."""
@@ -103,6 +112,14 @@ class FakeNps:
                     text = (b"ERROR:  Transaction rolled back by client\n\0" if sql == "HANG112"
                             else b"ERROR:  Query was cancelled.\n\0")
                     writer.write(frame("E", text) + z())
+                elif sql in SLOW:
+                    # Review M1: a statement that ends by itself after 1 s,
+                    # whatever cancel comes. "answered" is logged before the
+                    # answer goes out, so a client EOF before it is a close
+                    # mid-query.
+                    await asyncio.sleep(SLOW[sql][0])
+                    self.events.append(("answered", sql))
+                    writer.write(SLOW[sql][1] + z())
                 elif sql == "COMMIT":
                     await asyncio.sleep(0.5)
                     writer.write(tag("COMMIT") + z())
@@ -368,6 +385,134 @@ async def t_stream_default_timeout(conn, nps):
     check(r.rows == [[9]], f"the connection is free after the stream: {r.rows}")
 
 
+class FailedCancel:
+    """Review M1: every cancel send fails (a refused cancel port). The
+    drain time is short, so a close at a drain deadline comes well before
+    the 1 s answer of SLOW."""
+
+    def __enter__(self):
+        self.real, self.drain = Connection._send_cancel, sa._DRAIN_SECONDS
+        self.tries = 0
+
+        async def refused(conn):
+            self.tries += 1
+            raise OSError("cancel port refused (test)")
+        Connection._send_cancel = refused
+        sa._DRAIN_SECONDS = 0.4
+        return self
+
+    def __exit__(self, *exc):
+        Connection._send_cancel, sa._DRAIN_SECONDS = self.real, self.drain
+
+
+def no_close_mid_query(nps, sql):
+    ev = nps.events
+    check(("answered", sql) in ev, f"{sql}: the server answered: {ev}")
+    check(("eof",) not in ev[:ev.index(("answered", sql))],
+          f"{sql}: no client EOF before the answer (NPS 7.2 restarts): {ev}")
+
+
+async def t_failed_cancel_runs_on(conn, nps):
+    """Review M1 (9.9.3, 9.10 step 3): a timeout whose cancel send fails
+    never closes the socket mid-query. The statement runs on; its result
+    comes back, and its own error is never a timeout."""
+    conn.query_timeout = 0.2
+    with FailedCancel() as fc:
+        r = await conn.query("SLOW")
+        check(r.rows == [[101]], f"the statement ran on to its result: {r.rows}")
+        no_close_mid_query(nps, "SLOW")
+        check(fc.tries == 1, f"one cancel try, as smartwire-python: {fc.tries}")
+        check(conn.cancels_sent == 0 and not conn._closed and not conn._busy,
+              "no cancel was counted; the connection is open and free")
+        # Review S5: "Transaction rolled back by client" (it also ends a
+        # failed external-table load) and the NZPLSQL abort text are a
+        # cancel only after a sent cancel. N1: "Query was cancelled" too
+        # (the server text keeps its own rule sqlstate, but the driver
+        # never claims a timeout it did not cause).
+        for sql, text in (("SLOW112", "Transaction rolled back by client"),
+                          ("SLOWNZPLSQL", "Current transaction block is aborted"),
+                          ("SLOWCANCEL", "Query was cancelled")):
+            try:
+                await conn.query(sql)
+                check(False, f"{sql} must raise its server error")
+            except SmartWireError as e:
+                check(text in str(e) and "query timeout" not in str(e)
+                      and (e.sqlstate is None or e.sqlstate_source == "rule"),
+                      f"{sql}: the plain server error, not a driver timeout: {e!r} {e.sqlstate}")
+                if sql != "SLOWCANCEL":
+                    check(e.sqlstate != "57014", f"{sql}: not 57014: {e.sqlstate}")
+            no_close_mid_query(nps, sql)
+    r = await conn.query("SELECT 44")
+    check(r.rows == [[44]], f"the connection is usable: {r.rows}")
+
+
+async def t_caller_cancel_failed_send_drains(conn, nps):
+    """Review M1 on the #188 path: a task cancel whose cancel send fails
+    tries once more at half the drain time, then reads the answer to its
+    end. No drain deadline runs, so no close mid-query."""
+    with FailedCancel() as fc:
+        task = asyncio.ensure_future(conn.query("SLOW"))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        try:
+            await task
+            check(False, "the caller gets the cancel")
+        except asyncio.CancelledError:
+            pass
+        r = await conn.query("SELECT 45")      # waits for the drain
+        check(r.rows == [[45]], f"the next statement reads its own answer: {r.rows}")
+        no_close_mid_query(nps, "SLOW")
+        check(fc.tries == 2, f"one send and one retry at half the drain time: {fc.tries}")
+        # close() while a statement runs takes the same path.
+        task = asyncio.ensure_future(conn.query("SLOW"))
+        await asyncio.sleep(0.1)
+        await conn.close()
+        no_close_mid_query(nps, "SLOW")
+        check(conn._closed, "close() waited for the answer, then closed")
+        r = await asyncio.wait_for(task, 1)
+        check(r.rows == [[101]], f"the statement ended by itself: {r.rows}")
+
+
+async def t_stream_failed_cancel_runs_on(conn, nps):
+    """Review M1 and S2: a stream timeout whose cancel send fails reads on
+    with no limit; it never claims a cancel."""
+    conn.query_timeout = 0.2
+    with FailedCancel():
+        async with conn.stream("SLOW") as rows:
+            got = [row async for row in rows]
+    check(got == [[101]], f"the stream read the rows of the statement: {got}")
+    no_close_mid_query(nps, "SLOW")
+    check(not conn._closed and not conn._busy, "the connection is open and free")
+
+
+async def t_timeout_completed_during_cancel(conn, nps):
+    """Review S5: a statement that ends by itself after a sent cancel
+    returns its rows; it ran to its end."""
+    conn.query_timeout = 0.2
+    r = await conn.query("QUICK")
+    check(r.rows == [[102]], f"the rows of the statement: {r.rows}")
+    check(conn.cancels_sent == 1, f"a cancel was sent: {conn.cancels_sent}")
+
+
+async def t_stream_without_key_refused(conn, nps):
+    """Review S2: stream() refuses a timeout before the send when the
+    server sent no cancel key, as query() does."""
+    for timeout, qt in ((None, 0.3), (0.5, 0)):
+        conn.query_timeout = qt
+        try:
+            async with conn.stream("SELECT 1", timeout=timeout) as rows:
+                async for _ in rows:
+                    pass
+            check(False, f"no key and a stream timeout must refuse ({timeout}, {qt})")
+        except SmartWireError as e:
+            check("no cancel key" in str(e) and "nothing was sent" in str(e), str(e))
+        check(nps.sql() == [] and not conn._busy, f"nothing was sent: {nps.sql()}")
+    conn.query_timeout = 0
+    async with conn.stream("SELECT 6") as rows:
+        got = [row async for row in rows]
+    check(got == [[6]], f"with no timeout the stream runs: {got}")
+
+
 def t_setter_validation():
     c = Connection.__new__(Connection)
     for bad in (-1, True, "5", float("nan"), float("inf"), 2147484, None):
@@ -395,6 +540,11 @@ async def amain():
     await with_conn(t_timeout_without_key_refused, key=False)
     await with_conn(t_tx_control_not_timed_out)
     await with_conn(t_stream_default_timeout)
+    await with_conn(t_failed_cancel_runs_on)
+    await with_conn(t_caller_cancel_failed_send_drains)
+    await with_conn(t_stream_failed_cancel_runs_on)
+    await with_conn(t_timeout_completed_during_cancel)
+    await with_conn(t_stream_without_key_refused, key=False)
 
 
 def main():
