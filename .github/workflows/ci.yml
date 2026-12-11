@@ -894,6 +894,9 @@ jobs:
       # (#1069) no cancel after the complete answer; a late 'E' is read first
       - run: Rscript test/late_cancel_1069_test.R
         working-directory: smartwire-drivers/smartwire-r
+      # (#1063) JSON, JSONB, JSONPATH: UTF-8, else LATIN9; json_encoding
+      - run: Rscript test/json_encoding_1063_test.R
+        working-directory: smartwire-drivers/smartwire-r
       # (#988) the package: build, then R CMD check with the testthat tests
       # (the DBI backend offline; the DBItest live suite skips with no lab
       # variables). A WARNING fails the step, as an ERROR does.

@@ -83,7 +83,7 @@ setClass("SmartwireConnection", contains = "DBIConnection",
 #'   case, so plain SQL with the same name finds the object.
 #' @param ... Passed to `sw_connect()` (see [smartwire-package]): `security_level`, `local_data_dir`,
 #'   `query_timeout`, `unload_overwrite`, `unload_timestamp`, `drain_seconds`,
-#'   `char_varchar_encoding`.
+#'   `char_varchar_encoding`, `json_encoding`.
 #' @return A `SmartwireConnection`.
 #' @export
 setMethod("dbConnect", "SmartwireDriver",

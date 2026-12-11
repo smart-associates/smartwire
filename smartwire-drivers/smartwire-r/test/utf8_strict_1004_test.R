@@ -2,8 +2,10 @@
 # JSONB or JSONPATH value, or in a text-format row ('D'), are an error with
 # SQLSTATE 22021 that names the column. Before, the driver marked the bytes
 # as UTF-8 with no check, and invalid bytes reached the caller in silence.
-#   1. dbos NCHAR, NVARCHAR, JSON, JSONB, JSONPATH: an error under every
-#      char_varchar_encoding (these types are always UTF-8 on the wire).
+#   1. dbos NCHAR and NVARCHAR: an error under every char_varchar_encoding
+#      (these types are always UTF-8 on the wire). JSON, JSONB and JSONPATH:
+#      the same error under json_encoding = "utf8" only (#1063, rule 9.11;
+#      see json_encoding_1063_test.R for the default).
 #   2. Valid NVARCHAR text decodes unchanged.
 #   3. The untyped type 18 decodes like VARCHAR, through
 #      char_varchar_encoding (NPS sends untyped literals in the database
@@ -32,10 +34,10 @@ AT <- c(0L, 1L, 0L, 2L, 0L)
 
 varying <- function(bytes)
   c(as.raw(c((length(bytes) + 2L) %% 256L, (length(bytes) + 2L) %/% 256L)), bytes)
-dbos_one <- function(type, size, payload, enc) {
+dbos_one <- function(type, size, payload, enc, json_enc = "utf8") {
   d <- list(nulls_allowed = 0, fixed_fields_size = 0L, num_fields = 1L,
             type = type, size = size, offset = 0L, phys = 0L, fixed = FALSE)
-  .dbos_decode(d, c(.pack_i32(length(payload)), payload), 1L, enc, "C1")[1]
+  .dbos_decode(d, c(.pack_i32(length(payload)), payload), 1L, enc, "C1", json_enc)[1]
 }
 same <- function(a, b) identical(charToRaw(a), charToRaw(b)) && identical(Encoding(a), "UTF-8")
 

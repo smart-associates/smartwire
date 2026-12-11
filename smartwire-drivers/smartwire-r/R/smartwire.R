@@ -85,17 +85,27 @@
 # char_varchar_encoding (#955): the decode of CHAR, VARCHAR and VARFIXEDCHAR
 # table columns: "latin9" (the default, ISO 8859-15), "latin1" (ISO 8859-1)
 # or "utf8". Also accepted, case ignored: latin-9, iso-8859-15, latin,
-# iso-8859-1, utf-8. NCHAR, NVARCHAR and JSON are always UTF-8. Under utf8,
+# iso-8859-1, utf-8. NCHAR and NVARCHAR are always UTF-8. Under utf8,
 # bytes that are not valid UTF-8 raise an error with sqlstate 22021 that
 # names the column.
+# json_encoding (#1063, rule 9.11 of docs/session-settings.md): the decode of
+# JSON, JSONB and JSONPATH values. NPS 11.2 sends such a value in LATIN9 when
+# every character of it exists in LATIN9, else in UTF-8, with no marker.
+# "auto" (the default) decodes UTF-8 and, when the bytes are not valid UTF-8,
+# LATIN9: it never raises 22021. "utf8" and "latin9" force one decode; under
+# "utf8", bytes that are not valid UTF-8 raise 22021. LIMIT of "auto": a
+# LATIN9 value whose bytes are also valid UTF-8 (A with tilde then the
+# copyright sign, bytes c3 a9) reads as the UTF-8 character (e with acute).
 sw_connect <- function(host, database, user, password,
                        port = 5480L, security_level = 0L,
                        local_data_dir = NULL, query_timeout = NULL,
                        unload_overwrite = FALSE, unload_timestamp = FALSE,
-                       drain_seconds = NULL, char_varchar_encoding = "latin9") {
+                       drain_seconds = NULL, char_varchar_encoding = "latin9",
+                       json_encoding = "auto") {
   # (#955) Check the encoding first: an unknown value must stop before any
   # network I/O, and never fall back to LATIN9 in silence.
   char_enc <- .sw_char_encoding(char_varchar_encoding)
+  json_enc <- .sw_json_encoding(json_encoding)   # (#1063) the same rule
   if (!is.null(drain_seconds) &&
       (!is.numeric(drain_seconds) || length(drain_seconds) != 1L ||
        is.na(drain_seconds) || drain_seconds <= 0))
@@ -144,6 +154,7 @@ sw_connect <- function(host, database, user, password,
   con$query_timeout <- 60
   con$drain_seconds <- drain_seconds       # (#816) see .sw_early_drain_seconds()
   con$char_enc <- char_enc                 # (#955) see .sw_char_decode()
+  con$json_enc <- json_enc                 # (#1063) see .sw_json_decode()
 
   ok <- FALSE
   on.exit(if (!ok) try(close(s), silent = TRUE), add = TRUE)
@@ -336,6 +347,15 @@ sw_close <- function(con) {
     con$stream <- NULL
   }
   if (!is.null(con$s) && !isTRUE(con$sock_closed)) {
+    # (#1069) No cancel when the rest of the answer is already received.
+    if (isTRUE(con$busy) &&
+        isTRUE(tryCatch(.sw_cancel_gate(con, function() {
+          m <- .sw_msg(con)
+          if (is.null(m$body)) stop("an external-table message")
+          if (m$type == "Z") con$busy <- FALSE
+          m$type
+        }), interrupt = function(i) FALSE, error = function(e) FALSE)))
+      con$busy <- FALSE
     if (isTRUE(con$busy)) {
       .sw_start_drain(con)
       .sw_cancel_hold(con)
@@ -347,15 +367,6 @@ sw_close <- function(con) {
     .sw_sock_close(con)
   }
   con$closed <- TRUE
-    # (#1069) No cancel when the rest of the answer is already received.
-    if (isTRUE(con$busy) &&
-        isTRUE(tryCatch(.sw_cancel_gate(con, function() {
-          m <- .sw_msg(con)
-          if (is.null(m$body)) stop("an external-table message")
-          if (m$type == "Z") con$busy <- FALSE
-          m$type
-        }), interrupt = function(i) FALSE, error = function(e) FALSE)))
-      con$busy <- FALSE
   con$busy <- FALSE
 })
 
@@ -444,17 +455,6 @@ sw_close <- function(con) {
   isTRUE(ok)
 }
 
-# (#263) Read and discard the answer of a cancelled statement to
-# ReadyForQuery, up to con$deadline; at con$resend_at the cancel request goes
-# once more (a first cancel can arrive before the statement starts). TRUE at
-# 'Z'; FALSE at the deadline, at end of file, or at a message that is not
-# standard (the external-table channel). Stops only for an interrupt.
-.sw_drain <- function(con) {
-  tryCatch({
-    repeat {
-      .sw_wait(con)
-      m <- .sw_msg(con)
-      if (is.null(m$body)) return(FALSE)
 # (#1069, rule 9.10.1 of docs/session-settings.md) A cancel request that
 # reaches NPS after the 'Z' of the statement, while the session is idle in a
 # transaction, aborts that transaction: NPS 11.2 then sends an extra 'E'
@@ -554,6 +554,17 @@ sw_close <- function(con) {
                         txt, "). Nothing was sent; call ROLLBACK"), sqlstate = "57014"))
 }
 
+# (#263) Read and discard the answer of a cancelled statement to
+# ReadyForQuery, up to con$deadline; at con$resend_at the cancel request goes
+# once more (a first cancel can arrive before the statement starts). TRUE at
+# 'Z'; FALSE at the deadline, at end of file, or at a message that is not
+# standard (the external-table channel). Stops only for an interrupt.
+.sw_drain <- function(con) {
+  tryCatch({
+    repeat {
+      .sw_wait(con)
+      m <- .sw_msg(con)
+      if (is.null(m$body)) return(FALSE)
       if (m$type == "Z") { con$busy <- FALSE; return(TRUE) }
     }
   }, error = function(e) FALSE)
@@ -813,6 +824,7 @@ sw_send_query <- function(con, sql, timeout = con$query_timeout) {
   if (length(kws) > 1L)
     stop(.sw_error(paste0("sw_send_query() takes one statement; the text has ",
                           length(kws), " (use sw_query_multi()). Nothing was sent.")))
+  .sw_late_cancel_check(con, sql)        # (#1069) a late 'E' of an earlier cancel
   if (isTRUE(con$tx_failed) && !.sw_first_keyword_is(sql, "ROLLBACK"))
     stop(.sw_error(.SW_ABORTED_MSG, sqlstate = "25P02"))
   st <- new.env(parent = emptyenv())
@@ -824,7 +836,6 @@ sw_send_query <- function(con, sql, timeout = con$query_timeout) {
   res$eof <- FALSE                       # TRUE when 'Z' was read
   res$first_done <- FALSE                # TRUE after the tag of the row set
   res$state <- "open"
-  .sw_late_cancel_check(con, sql)        # (#1069) a late 'E' of an earlier cancel
   res$cols <- NULL; res$oids <- NULL
   con$update_count <- -1L
   con$notices <- character(0)            # (#988) the notices of this call only
@@ -914,6 +925,11 @@ sw_cancel <- function(res) {
   ok <- .sw_stream_drain(res, cancel = TRUE)
   res$state <- "cancelled"
   res$st$rows <- list()
+  # (#1069) The cancel came after the end of the answer: the server rolled
+  # back the open transaction. That must not read as a clean cancel.
+  if (!is.null(res$late_cancel))
+    stop(.sw_error(paste0("the cancel request came after the end of the answer, and the server ",
+                          "rolled back the transaction (", res$late_cancel, ")"), sqlstate = "57014"))
   invisible(ok)
 }
 
@@ -925,11 +941,6 @@ print.smartwire_result <- function(x, ...) {
 }
 
 # (#816) A second statement while a streamed result is open would read the
-  # (#1069) The cancel came after the end of the answer: the server rolled
-  # back the open transaction. That must not read as a clean cancel.
-  if (!is.null(res$late_cancel))
-    stop(.sw_error(paste0("the cancel request came after the end of the answer, and the server ",
-                          "rolled back the transaction (", res$late_cancel, ")"), sqlstate = "57014"))
 # rows of that result as its own answer. Refuse it and send nothing.
 .sw_refuse_busy <- function(con)
   if (!is.null(con$stream) && identical(con$stream$state, "open"))
@@ -963,6 +974,16 @@ print.smartwire_result <- function(x, ...) {
   .sw_wait(con)
 }
 
+# (#1069) One message of a streamed answer for .sw_cancel_gate(). keep =
+# FALSE drops the rows (sw_cancel()); TRUE keeps them (a timeout).
+.sw_stream_step <- function(res, keep) suspendInterrupts({
+  m <- .sw_msg(res$con)
+  if (is.null(m$body))
+    stop(sprintf("unexpected message '%s' in a streamed result", m$type), call. = FALSE)
+  if (keep || !(m$type %in% c("D", "Y"))) .sw_stream_handle(res, m$type, m$body)
+  m$type
+})
+
 # (#816) Read messages until `want` rows are buffered, or the answer ends.
 .sw_stream_fill <- function(res, want, until_cols = FALSE) {
   con <- res$con; st <- res$st
@@ -974,16 +995,6 @@ print.smartwire_result <- function(x, ...) {
       .sw_stream_wait(res)
       suspendInterrupts({
         m <- .sw_msg(con)
-# (#1069) One message of a streamed answer for .sw_cancel_gate(). keep =
-# FALSE drops the rows (sw_cancel()); TRUE keeps them (a timeout).
-.sw_stream_step <- function(res, keep) suspendInterrupts({
-  m <- .sw_msg(res$con)
-  if (is.null(m$body))
-    stop(sprintf("unexpected message '%s' in a streamed result", m$type), call. = FALSE)
-  if (keep || !(m$type %in% c("D", "Y"))) .sw_stream_handle(res, m$type, m$body)
-  m$type
-})
-
         if (is.null(m$body))
           stop(sprintf("unexpected message '%s' in a streamed result", m$type), call. = FALSE)
         .sw_stream_handle(res, m$type, m$body)
@@ -1009,32 +1020,32 @@ print.smartwire_result <- function(x, ...) {
                                 list(message = "interrupted", call = NULL)))
       invokeRestart("abort")
     }
-    # The timeout: cancel, drain, 57014.
-    ok <- .sw_stream_drain(res, cancel = TRUE, gate = FALSE)
-    res$state <- "failed"
-    srv <- res$st$err
-    res$why <- paste0("the statement was cancelled (", why, ")",
-                      if (!is.null(srv)) paste0(": ", srv),
-                      if (!ok) "; the answer did not end in step, the connection is closed")
-    res$why_sqlstate <- "57014"
-    stop(.sw_error(res$why, sqlstate = "57014"))
-  }
-  if (!is.null(st$err)) {
     # (#1069) The timeout, but the rest of the answer is already received:
     # read it, send no cancel; the rows stand.
     g <- tryCatch(.sw_cancel_gate(con, function() .sw_stream_step(res, keep = TRUE)),
                   interrupt = function(i) FALSE, error = function(e) e)
     if (isTRUE(g)) next
     if (inherits(g, "error")) .sw_stream_fail(res, conditionMessage(g))
+    # The timeout: cancel, drain, 57014.
+    ok <- .sw_stream_drain(res, cancel = TRUE, gate = FALSE)
+    res$state <- "failed"
+    srv <- res$st$err
+    res$why <- paste0("the statement was cancelled (", why, ")",
+                      if (!is.null(srv)) paste0(": ", srv),
+                      if (!is.null(res$late_cancel))
+                        paste0("; the cancel came after the end of the answer, and the server ",
+                               "rolled back the transaction (", res$late_cancel, ")"),
+                      if (!ok) "; the answer did not end in step, the connection is closed")
+    res$why_sqlstate <- "57014"
+    stop(.sw_error(res$why, sqlstate = "57014"))
+  }
+  if (!is.null(st$err)) {
     # A server error (or a decode error) ends the stream. Read the rest
     # without a cancel (owner rule), then raise the FIRST error.
     if (!isTRUE(res$eof)) .sw_stream_drain(res, cancel = FALSE)
     res$state <- "failed"; res$why <- st$err; res$why_sqlstate <- st$err_sqlstate
     st$rows <- list()
     if (!is.null(res$drain_err))
-                      if (!is.null(res$late_cancel))
-                        paste0("; the cancel came after the end of the answer, and the server ",
-                               "rolled back the transaction (", res$late_cancel, ")"),
       stop(.sw_error(paste0(st$err, " (then: ", res$drain_err, ")"), sqlstate = "08006"))
     stop(.sw_error(st$err, sqlstate = st$err_sqlstate, rule = st$err_rule))
   }
@@ -1084,6 +1095,14 @@ print.smartwire_result <- function(x, ...) {
   con <- res$con; st <- res$st
   if (isTRUE(res$eof)) return(TRUE)
   if (isTRUE(con$closed) || isTRUE(con$sock_closed)) return(FALSE)
+  res$late_cancel <- NULL
+  if (cancel && gate) {
+    # (#1069) No cancel when the rest of the answer is already received.
+    g <- tryCatch(.sw_cancel_gate(con, function() .sw_stream_step(res, keep = FALSE)),
+                  interrupt = function(i) FALSE, error = function(e) e)
+    if (isTRUE(g)) { st$rows <- list(); return(TRUE) }
+    if (inherits(g, "error")) return(.sw_stream_drain_broken(res, g))
+  }
   if (cancel) {
     if (isTRUE(con$in_tx))
       .sw_warn("the cancel request inside a transaction makes the server roll it back")
@@ -1095,14 +1114,6 @@ print.smartwire_result <- function(x, ...) {
   }
   st$rows <- list()
   res$draining <- TRUE
-  res$late_cancel <- NULL
-  if (cancel && gate) {
-    # (#1069) No cancel when the rest of the answer is already received.
-    g <- tryCatch(.sw_cancel_gate(con, function() .sw_stream_step(res, keep = FALSE)),
-                  interrupt = function(i) FALSE, error = function(e) e)
-    if (isTRUE(g)) { st$rows <- list(); return(TRUE) }
-    if (inherits(g, "error")) return(.sw_stream_drain_broken(res, g))
-  }
   on.exit({ con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE
             res$draining <- FALSE }, add = TRUE)
   repeat {
@@ -1144,17 +1155,6 @@ print.smartwire_result <- function(x, ...) {
   }
 })
 
-# (#488) The driver sets DateStyle ISO at connect and parses ISO date text
-# only. After a SQL SET DATESTYLE the server sends dates in another form, and
-# the reads go wrong. So the user entry points refuse the statement before
-# the send. When the text cannot be split, any SET DATESTYLE text counts: the
-# check can only refuse too much, never too little.
-.SW_DATESTYLE_RE <- "^SET\\s+((SESSION|LOCAL)\\s+)?DATESTYLE\\b"
-.sw_sets_datestyle <- function(sql) {
-  if (!is.character(sql) || length(sql) != 1L || is.na(sql)) return(FALSE)
-  k <- .sw_statement_keywords(sql, starts = TRUE)
-  if (is.null(k))
-    return(grepl("\\bSET\\s+((SESSION|LOCAL)\\s+)?DATESTYLE\\b", sql, ignore.case = TRUE, perl = TRUE))
 # (PR #836 review) A reset or a broken message in the drain is an error for
 # the caller, never a clean clear. The stream position is lost, so the socket
 # closes here (it cannot leak). FALSE.
@@ -1172,6 +1172,17 @@ print.smartwire_result <- function(x, ...) {
   FALSE
 }
 
+# (#488) The driver sets DateStyle ISO at connect and parses ISO date text
+# only. After a SQL SET DATESTYLE the server sends dates in another form, and
+# the reads go wrong. So the user entry points refuse the statement before
+# the send. When the text cannot be split, any SET DATESTYLE text counts: the
+# check can only refuse too much, never too little.
+.SW_DATESTYLE_RE <- "^SET\\s+((SESSION|LOCAL)\\s+)?DATESTYLE\\b"
+.sw_sets_datestyle <- function(sql) {
+  if (!is.character(sql) || length(sql) != 1L || is.na(sql)) return(FALSE)
+  k <- .sw_statement_keywords(sql, starts = TRUE)
+  if (is.null(k))
+    return(grepl("\\bSET\\s+((SESSION|LOCAL)\\s+)?DATESTYLE\\b", sql, ignore.case = TRUE, perl = TRUE))
   any(grepl(.SW_DATESTYLE_RE, k, ignore.case = TRUE, perl = TRUE))
 }
 .sw_refuse_datestyle <- function(sql)
@@ -1387,6 +1398,7 @@ print.smartwire_result <- function(x, ...) {
     stop(.sw_error("sql must be one character string (not NA)"))
   if (.sw_blank(sql))
     stop(.sw_error("empty SQL statement: nothing was sent to the server"))
+  .sw_late_cancel_check(con, sql)        # (#1069) a late 'E' of an earlier cancel
   # (#237) In a failed transaction NPS ignores every statement and still
   # answers with a tag ("*ABORT STATE*"), and it answers COMMIT with "COMMIT"
   # while it rolls back. So refuse the statement here and send nothing, and
@@ -1398,7 +1410,6 @@ print.smartwire_result <- function(x, ...) {
       if (!is.null(rb))
         stop(.sw_error(paste0("COMMIT refused: the transaction failed, and the ",
                               "ROLLBACK sent in its place failed too: ", rb),
-  .sw_late_cancel_check(con, sql)        # (#1069) a late 'E' of an earlier cancel
                        sqlstate = "40000"))
       stop(.sw_error(paste("the transaction was rolled back, not committed: a",
                            "statement in it failed (SQLSTATE 40000)"),
@@ -1460,6 +1471,7 @@ print.smartwire_result <- function(x, ...) {
   # tryCatch() below catches it.
   suspendInterrupts(repeat {
     why <- tryCatch({
+      complete <- FALSE
       if (!is.null(st$cancelled) && !isTRUE(st$cancel_sent)) {
         # (#1069) No cancel for an answer that is already received: read
         # it first. The 'Z' came: the statement ended, its result stands.
@@ -1480,10 +1492,10 @@ print.smartwire_result <- function(x, ...) {
        smartwire_timeout = function(e)
          if (isTRUE(st$cancel_sent)) "the drain deadline passed"
          else if (!is.null(con$ext_load_err)) .SW_EXT_GUARD
-      complete <- FALSE
          else sprintf("the query_timeout of %s s passed", format(con$query_timeout)),
        error = function(e) e)
     if (is.null(why)) break
+    if (identical(why, "complete")) { st$cancelled <- NULL; break }
     # An interrupt after 'Z': the answer is complete, so report it below.
     if (identical(why, "interrupted") && !isTRUE(con$busy)) break
     if (inherits(why, "error")) {
@@ -1495,7 +1507,6 @@ print.smartwire_result <- function(x, ...) {
     # (PR #297 review) After the first stop, a further Ctrl-C does not cut
     # the drain: go on to 'Z' or the deadline.
     if (identical(why, "interrupted") && isTRUE(st$cancel_sent) && isTRUE(con$framing_ok))
-    if (identical(why, "complete")) { st$cancelled <- NULL; break }
       next
     if (identical(why, .SW_EXT_GUARD)) {
       # (#292) The server did not end a failed load within the drain
@@ -1532,6 +1543,9 @@ print.smartwire_result <- function(x, ...) {
     st$cancelled <- why
   })
   con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE
+  # (#1069) A cancel that crossed the end of the answer inside a transaction:
+  # read the late 'E' (at most 0.5 s), so the next statement cannot take it.
+  if (isTRUE(st$cancel_sent)) st$late <- .sw_late_cancel_wait(con, st)
 
   # (#292) A failed local-file load: the local reason first, then the text
   # that the server answered ('E', usually "Transaction rolled back by client").
@@ -1543,9 +1557,6 @@ print.smartwire_result <- function(x, ...) {
     if (isTRUE(con$in_tx)) con$tx_failed <- TRUE
     stop(.sw_error(paste0("external table load failed: ", local_err,
                           if (!is.null(st$err)) paste0(" (server: ", st$err, ")")),
-  # (#1069) A cancel that crossed the end of the answer inside a transaction:
-  # read the late 'E' (at most 0.5 s), so the next statement cannot take it.
-  if (isTRUE(st$cancel_sent)) st$late <- .sw_late_cancel_wait(con, st)
                    st$results, st$err_sqlstate))
   }
   # 'Z' was read: the connection is in step again.
@@ -1555,6 +1566,10 @@ print.smartwire_result <- function(x, ...) {
     con$ext_refused <- NULL
     stop(.sw_error(why, st$results))
   }
+  if (!is.null(st$late))
+    stop(.sw_error(paste0("the statement was cancelled (", st$cancelled, ") after the end ",
+                          "of its answer, and the server rolled back the transaction (",
+                          st$late, ")"), st$results, "57014"))
   err <- st$err
   # (#237) The server failed the COMMIT itself while the transaction is
   # open by our tags. NPS (like PostgreSQL) ends the transaction there;
@@ -1566,10 +1581,6 @@ print.smartwire_result <- function(x, ...) {
     err <- paste0(err, "; the transaction is rolled back",
                   if (!is.null(rb)) paste0(" (the ROLLBACK failed: ", rb, ")"))
     con$in_tx <- FALSE; con$tx_failed <- FALSE
-  if (!is.null(st$late))
-    stop(.sw_error(paste0("the statement was cancelled (", st$cancelled, ") after the end ",
-                          "of its answer, and the server rolled back the transaction (",
-                          st$late, ")"), st$results, "57014"))
   }
   if (!is.null(st$cancelled)) {
     # (#263) The cancelled statement failed: report the cancel. A statement
@@ -1691,6 +1702,13 @@ print.smartwire_result <- function(x, ...) {
 .sw_answer <- function(con, st) {
   repeat {
     .sw_wait(con)
+    if (.sw_answer_step(con, st) == "Z") return(invisible())
+  }
+}
+
+# One message of the answer, the external-table channel included. Gives the
+# message type. (#1069) .sw_cancel_gate() reads with it too.
+.sw_answer_step <- function(con, st) {
     ch <- suspendInterrupts({
       m <- .sw_msg(con)
       if (!is.null(m$body)) .sw_handle(con, st, m$type, m$body)
@@ -1701,13 +1719,6 @@ print.smartwire_result <- function(x, ...) {
         st$unload_fh <- .ext_unload_init(con)
       } else if (ch == "U") {
         if (is.null(st$unload_fh)) stop("'U' before 'u'")
-    if (.sw_answer_step(con, st) == "Z") return(invisible())
-  }
-}
-
-# One message of the answer, the external-table channel included. Gives the
-# message type. (#1069) .sw_cancel_gate() reads with it too.
-.sw_answer_step <- function(con, st) {
         fh <- st$unload_fh
         st$unload_fh <- NULL
         .ext_unload_data(con, fh)
@@ -1820,8 +1831,12 @@ print.smartwire_result <- function(x, ...) {
         p <- p + incl - 4L
         # On our UTF-8 session every 'D'-format value is UTF-8. (#1004) Check
         # it: before, invalid bytes reached the caller in silence.
-        row[i] <- .sw_text_row_value(
-          .sw_utf8_strict(v, i, st$cols[i], "a text-format value"), st$oids[i])
+        # (#1063) Not the JSON types: the server sends their stored bytes,
+        # LATIN9 or UTF-8, in this path too (rule 9.11).
+        what <- .SW_JSON_OID_WHAT[[as.character(st$oids[i])]]
+        row[i] <- if (!is.null(what)) .sw_json_decode(v, con$json_enc, i, st$cols[i], what)
+                  else .sw_text_row_value(
+                    .sw_utf8_strict(v, i, st$cols[i], "a text-format value"), st$oids[i])
       }
     }
     row
@@ -1834,7 +1849,7 @@ print.smartwire_result <- function(x, ...) {
       stop("protocol error: dbos tuple 'Y' before a row descriptor 'T'", call. = FALSE)
     if (is.null(st$dbos)) stop("'Y' before 'X'")
     row <- .sw_decode_guard(st, .dbos_decode(st$dbos, body, length(st$cols),
-                                             con$char_enc, st$cols))
+                                             con$char_enc, st$cols, con$json_enc))
     if (!is.null(row)) .sw_push_row(st, row)
   } else if (ch == "C") {              # CommandComplete: tag like "INSERT 0 5"
     tag <- .raw_str(body)
@@ -2165,6 +2180,8 @@ sw_query_params <- function(con, sql, params) {
          call. = FALSE)
   body <- if (len == 0) raw(0) else .sw_read(con, len)
   con$framing_ok <- TRUE
+  # (#1069) The bytes read, for the 8 MiB bound of .sw_cancel_gate().
+  con$rx <- if (is.null(con$rx)) 9 + len else con$rx + 9 + len
   list(type = rawToChar(b), body = body)
 }
 
@@ -2180,8 +2197,6 @@ sw_query_params <- function(con, sql, params) {
     buf <- c(buf, chunk)
   }
   buf
-  # (#1069) The bytes read, for the 8 MiB bound of .sw_cancel_gate().
-  con$rx <- if (is.null(con$rx)) 9 + len else con$rx + 9 + len
 }
 # (#95) A NUL-terminated server-chosen name, capped at .SW_EXT_MAX_NAME bytes.
 # The buffer doubles, so a long name costs linear time, not one copy per byte.
@@ -2830,7 +2845,7 @@ sw_query_params <- function(con, sql, params) {
 
 # enc (#955) is the decode of CHAR, VARCHAR and VARFIXEDCHAR: "latin9" (also
 # for NULL), "latin1" or "utf8". names are the column names for the error text.
-.dbos_decode <- function(d, body, cols, enc = "latin9", names = NULL) {
+.dbos_decode <- function(d, body, cols, enc = "latin9", names = NULL, json_enc = "auto") {
   rec_len <- .unpack_i32(body[1:4])
   rec <- body[5:(4 + rec_len)]
   row <- rep(NA_character_, cols)
@@ -2873,8 +2888,13 @@ sw_query_params <- function(con, sql, params) {
         if (t == .SW$T_VARFIXEDCHAR && nchar(s) < flen)
           s <- paste0(s, strrep(" ", flen - nchar(s)))
         s
-      } else if (t %in% c(.SW$T_NCHAR, .SW$T_NVARCHAR, .SW$T_JSON,
-                          .SW$T_JSONB, .SW$T_JSONPATH)) {
+      } else if (t %in% c(.SW$T_JSON, .SW$T_JSONB, .SW$T_JSONPATH)) {
+        # (#1063, rule 9.11) No fixed encoding on the wire: UTF-8, else
+        # LATIN9, or the one decode that json_encoding forces.
+        len <- .le16(rec, pos) - 2L
+        if (len > 0L) .sw_json_decode(rec[(pos + 3):(pos + 2 + len)], json_enc, i, names[i],
+                                      .SW_UTF8_TYPE_WHAT[[as.character(t)]]) else ""
+      } else if (t %in% c(.SW$T_NCHAR, .SW$T_NVARCHAR)) {
         len <- .le16(rec, pos) - 2L                  # UTF-8 on the wire
         # (#1004) These types are always UTF-8 on the wire, whatever
         # char_varchar_encoding says. Bytes that are not valid UTF-8 are an
@@ -3079,6 +3099,42 @@ sw_query_params <- function(con, sql, params) {
     stop("smartwire: internal error: unknown CHAR/VARCHAR encoding ", enc, call. = FALSE)
   .sw_utf8_strict(bytes, col, name, "a CHAR or VARCHAR value",
                   "; set char_varchar_encoding to the encoding of the database")
+}
+
+# (#1063) The accepted values of json_encoding; the match ignores case. An
+# unknown value is an error before any network I/O, never a silent "auto".
+.SW_JSON_ENCODINGS <- c("auto" = "auto", "utf8" = "utf8", "utf-8" = "utf8",
+                        "latin9" = "latin9", "latin-9" = "latin9", "iso-8859-15" = "latin9")
+.sw_json_encoding <- function(v) {
+  if (is.character(v) && length(v) == 1L && !is.na(v)) {
+    enc <- .SW_JSON_ENCODINGS[tolower(v)]
+    if (!is.na(enc)) return(unname(enc))
+  }
+  stop("smartwire: invalid json_encoding ", paste(deparse(v), collapse = " "),
+       "; allowed values: auto (default), utf8, latin9; no connection was opened",
+       call. = FALSE)
+}
+
+# (#1063) The type OIDs of JSON, JSONB and JSONPATH in a row descriptor, for
+# the text-row path.
+.SW_JSON_OID_WHAT <- list("2652" = "a JSON value", "2653" = "a JSONB value",
+                          "2654" = "a JSONPATH value")
+
+# (#1063, rule 9.11) Decode the bytes of one JSON, JSONB or JSONPATH value.
+# auto: UTF-8 when the bytes are valid UTF-8, else LATIN9 (every byte has a
+# LATIN9 character, so this never fails). utf8: strict, 22021 for invalid
+# bytes. latin9: always LATIN9.
+.sw_json_decode <- function(bytes, json_enc, col = NA_integer_, name = NULL, what = "a JSON value") {
+  if (identical(json_enc, "latin9")) return(.latin9(bytes))
+  if (identical(json_enc, "utf8"))
+    return(.sw_utf8_strict(bytes, col, name, what,
+                           "; json_encoding is utf8, set it to auto or latin9"))
+  if (!is.null(json_enc) && !identical(json_enc, "auto"))
+    stop("smartwire: internal error: unknown JSON encoding ", json_enc, call. = FALSE)
+  s <- rawToChar(bytes)
+  if (!validUTF8(s)) return(.latin9(bytes))
+  Encoding(s) <- "UTF-8"
+  s
 }
 
 # (#1004) The words for the value in the error text of each UTF-8 type.
