@@ -75,26 +75,25 @@ async function runHost(base: ConnectOptions, label: string, rootCert: string | u
 
   // 2. Every type, through a table (DBOS rows) and with no FROM (text rows).
   await drop(c, "DROP TABLE I969_TYPES");
-  const json = major >= 11 ? ", J JSON" : "";
+  // NPS 11 has JSON, JSONB and JSONPATH. The driver announces a current
+  // client version at connect (#1024), so no compatibility setting is needed.
+  const json = major >= 11 ? ", J JSON, JB JSONB, JP JSONPATH" : "";
   await c.execute(`CREATE TABLE I969_TYPES (I1 BYTEINT, I2 SMALLINT, I4 INTEGER, I8 BIGINT, F4 REAL, F8 DOUBLE PRECISION,
     N38 NUMERIC(38,10), N5 NUMERIC(5,2), B BOOLEAN, D DATE, T TIME, TS TIMESTAMP, IV INTERVAL, TTZ TIME WITH TIME ZONE,
     C CHAR(4), V VARCHAR(20), NC NCHAR(5), NV NVARCHAR(20), VB VARBINARY(10)${json}) DISTRIBUTE ON RANDOM`);
   const vals: unknown[] = [-128, -32768, 2147483647, -9223372036854775808n, 16777216, 0.1,
     "-1234567890123456789012345678.9012345678", "123.45", true, "0044-03-15", "12:34:56.789", "1999-12-31 23:59:59.999999",
     "1 year 2 mons 3 days 04:05:06", "01:02:03+01:30", "ab", "x'y\\z", "żó", "日本 😀", Buffer.from([0, 0xff])];
-  if (major >= 11) vals.push('{"a":1}');
-  const casts = ["", "", "", "", "", "", "", "", "", "::DATE", "::TIME", "::TIMESTAMP", "::INTERVAL", "::TIMETZ", "", "", "", "", "", "::JSON"];
+  if (major >= 11) vals.push('{"a":1}', '{"b": [1, "ż€"]}', "$.a");
+  const casts = ["", "", "", "", "", "", "", "", "", "::DATE", "::TIME", "::TIMESTAMP", "::INTERVAL", "::TIMETZ", "", "", "", "", "",
+    "::JSON", "::JSONB", "::JSONPATH"];
   const ph = vals.map((_, i) => "?" + casts[i]).join(", ");
   await c.execute(`INSERT INTO I969_TYPES VALUES (${ph})`, vals);
   await c.execute("INSERT INTO I969_TYPES (I1) VALUES (NULL)");
   const want: unknown[] = [-128, -32768, 2147483647, -9223372036854775808n, 16777216, 0.1,
     "-1234567890123456789012345678.9012345678", "123.45", true, "0044-03-15", "12:34:56.789", "1999-12-31 23:59:59.999999",
     "1 year 2 mons 3 days 04:05:06", "01:02:03+01:30", "ab  ", "x'y\\z", "żó   ", "日本 😀", Buffer.from([0, 0xff])];
-  if (major >= 11) want.push('{"a":1}');
-  // NPS 11 refuses a JSON column to client type ODBC ("Client does not
-  // support JSON datatype") unless the session asks for the old form: the
-  // value then comes as NVARCHAR text.
-  if (major >= 11) await c.execute("SET DATATYPE_BACKWARD_COMPATIBILITY ON");
+  if (major >= 11) want.push('{"a":1}', '{"b": [1, "ż€"]}', '$."a"');
   const r = await c.query("SELECT * FROM I969_TYPES ORDER BY I1 NULLS LAST", undefined, { rowMode: "array" });
   const got = r.rows[0] as unknown as unknown[];
   const bad = want.map((w, i) => (show(w) === show(got[i]) ? "" : `${r.columns[i].name}: got ${show(got[i])} want ${show(w)}`)).filter(Boolean);
@@ -107,6 +106,11 @@ async function runHost(base: ConnectOptions, label: string, rootCert: string | u
   undefined, { rowMode: "array" });
   check(show(tr2.rows[0]) === show([1, 2, 9223372036854775807n, 1.5, "12345678901234567890.123456789", true, "2026-12-11",
     Buffer.from([0, 0xff]), "é€"]), "every type through a text row (no FROM)", show(tr2.rows[0]));
+  if (major >= 11) {
+    const jr = await c.query(`SELECT '{"a":1}'::JSON AS j, '{"a":1}'::JSONB AS jb, '$.a'::JSONPATH AS jp`, undefined, { rowMode: "array" });
+    check(show(jr.rows[0]) === show(['{"a":1}', '{"a": 1}', '$."a"']),
+      "JSON, JSONB and JSONPATH through a text row, with no compatibility setting", show(jr.rows[0]));
+  }
 
   // 3. Parameters with quotes, backslashes and non-ASCII text.
   const nasty = "O'Brien \\' ; -- /* ż € 日本 😀 */ ?";

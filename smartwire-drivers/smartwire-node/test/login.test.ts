@@ -4,7 +4,7 @@ import { strict as assert } from "node:assert";
 import { after, before, describe, it } from "node:test";
 import * as crypto from "node:crypto";
 import { connect, SmartWireError } from "../src/index";
-import { FakeNps, target } from "./fakenps";
+import { C, E, FakeNps, Z, target, type FakeSession } from "./fakenps";
 
 const quiet = { warn: (): void => undefined };
 
@@ -97,12 +97,57 @@ describe("handshake", () => {
     }
   });
 
-  it("runs the session bootstrap: UTF-8 and the ISO DateStyle", async () => {
+  it("runs the session bootstrap: the client version first, then UTF-8 and the ISO DateStyle", async () => {
     const f = await new FakeNps().start();
     try {
       const c = await connect({ ...target(f), logger: quiet });
-      assert.deepEqual(f.sessions[0].queries.slice(0, 2), ["set nz_encoding to 'utf8'", "set DateStyle to 'ISO'"]);
+      // The client version comes first: with an older one, NPS 11.2 refuses
+      // JSON, JSONB and JSONPATH columns (#1024).
+      assert.deepEqual(f.sessions[0].queries.slice(0, 3),
+        ["SET CLIENT_VERSION = 'Release 12.0.5.0'", "set nz_encoding to 'utf8'", "set DateStyle to 'ISO'"]);
       await c.close();
+    } finally {
+      await f.stop();
+    }
+  });
+
+  // S6: a session statement that hangs must end at connectTimeout, through
+  // the cancel and the drain: a socket close in a running statement
+  // restarts NPS 7.2.
+  it("connectTimeout covers the session statements: cancel, drain, then close", async () => {
+    let stalled: FakeSession | undefined;
+    const closedAtAnswer: boolean[] = [];
+    const f = new FakeNps({
+      onQuery: (sql, s) => {
+        if (sql.startsWith("SET CLIENT_APPLICATION_NAME")) {
+          stalled = s;
+          return;
+        }
+        s.write(Buffer.concat([C("SET VARIABLE"), Z()]));
+      },
+    });
+    f.onCancel = () => {
+      const s = stalled;
+      stalled = undefined;
+      if (s === undefined) return;
+      setTimeout(() => {
+        closedAtAnswer.push(s.closed);
+        s.write(Buffer.concat([E("ERROR:  Query was cancelled."), Z()]));
+      }, 20);
+    };
+    await f.start();
+    try {
+      const t0 = Date.now();
+      const p = connect({ ...target(f), logger: quiet, connectTimeout: 400, session: { client_application_name: "x" } });
+      const guard = new Promise((_r, rej) => setTimeout(() => rej(new Error("connect did not end: no deadline")), 4000));
+      await assert.rejects(Promise.race([p, guard]), (e: SmartWireError) => {
+        assert.match(e.message, /connectTimeout|within 400 ms/);
+        assert.equal(e.sqlstate, "08001");
+        return true;
+      });
+      assert.ok(Date.now() - t0 < 2000);
+      assert.equal(f.cancels.length, 1, "the driver must cancel the session statement");
+      assert.deepEqual(closedAtAnswer, [false], "the socket must be open when the server ends its answer");
     } finally {
       await f.stop();
     }

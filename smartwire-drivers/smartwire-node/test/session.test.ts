@@ -164,7 +164,7 @@ describe("applied at connect", () => {
     try {
       const c = await connect({ ...target(f), logger: { warn: () => undefined },
         session: { priority: "high", time_zone: "Europe/Warsaw", client_application_name: "ETL 'nightly'" } });
-      assert.deepEqual(f.sessions[0].queries.slice(2), ["SET TIME ZONE 'Europe/Warsaw'",
+      assert.deepEqual(f.sessions[0].queries.slice(3), ["SET TIME ZONE 'Europe/Warsaw'",
         "SET CLIENT_APPLICATION_NAME TO 'ETL ''nightly'''", "ALTER SESSION SET PRIORITY TO HIGH"]);
       await c.close();
     } finally {

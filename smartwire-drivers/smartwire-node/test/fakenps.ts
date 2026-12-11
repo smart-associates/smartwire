@@ -300,7 +300,7 @@ export class FakeNps {
       }
       const sql = Buffer.from(bytes).toString("utf8");
       session.queries.push(sql);
-      if (this.opts.onQuery !== undefined && !/^set (nz_encoding|DateStyle)/.test(sql)) await this.opts.onQuery(sql, session);
+      if (this.opts.onQuery !== undefined && !/^(set (nz_encoding|DateStyle)|SET CLIENT_VERSION )/.test(sql)) await this.opts.onQuery(sql, session);
       else sock.write(Buffer.concat([C("SET VARIABLE"), Z()]));
     }
   }

@@ -35,7 +35,7 @@ async function withTx(fn: (c: Connection, f: FakeNps) => Promise<void>, override
   }
 }
 
-const sent = (f: FakeNps): string[] => f.sessions[0].queries.slice(2);
+const sent = (f: FakeNps): string[] => f.sessions[0].queries.slice(3);
 
 describe("transactions", () => {
   it("begin, statements and commit", async () => {

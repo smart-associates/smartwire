@@ -60,7 +60,7 @@ await conn.close();
 | `charVarcharEncoding` | `"latin9"` | The decode of CHAR and VARCHAR bytes: `latin9`, `latin1` or `utf8`. |
 | `session` | | Session settings by name (see below). |
 | `rowMode` | `"object"` | `"object"` (keyed by column name) or `"array"`. |
-| `connectTimeout` | `30000` | Milliseconds for the TCP connect and the login. |
+| `connectTimeout` | `30000` | Milliseconds for the whole connect: the TCP connect, the login and the session statements. A session statement that is still running at the deadline is cancelled and drained, then the connect fails (08001). |
 | `drainTimeout` | `60000` | See "Cancel and close". |
 | `tcpKeepAlive` | `true` | TCP keepalive, first probe after 60 s. |
 | `logger` | `process.emitWarning` | An object with `warn(message)` and an optional `debug(message)`. |
@@ -119,7 +119,7 @@ gets a ROLLBACK first.
 | NUMERIC | `string` with every digit (up to 38). Never a lossy `number`. |
 | BOOLEAN | `boolean` |
 | DATE, TIME, TIMESTAMP, INTERVAL, TIME WITH TIME ZONE | ISO `string` as the server prints it; a BC date ends in ` BC` |
-| CHAR, VARCHAR, NCHAR, NVARCHAR, JSON | `string` |
+| CHAR, VARCHAR, NCHAR, NVARCHAR, JSON, JSONB, JSONPATH | `string` |
 | VARBINARY, ST_GEOMETRY | `Buffer` |
 | NULL | `null` |
 
@@ -173,6 +173,11 @@ driver never closes in the middle of an answer:
   on the cancel socket). It carries the cancel key, no data.
 
 ## Session settings
+
+After the login, the driver first sends
+`SET CLIENT_VERSION = 'Release 12.0.5.0'`. With an older client version,
+NPS 11.2 refuses JSON, JSONB and JSONPATH columns. Then it sets UTF-8 and
+the ISO DateStyle.
 
 The driver applies the settings of the shared catalog `session-settings.json`
 after the login. The sources, from lowest to highest: the machine file

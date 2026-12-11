@@ -91,6 +91,9 @@ function noticeText(body: Buffer): string {
   return text.trim();
 }
 
+/** The client version that the driver announces (owner decision, #1024). */
+const CLIENT_VERSION_SQL = "SET CLIENT_VERSION = 'Release 12.0.5.0'";
+
 export const defaultLogger: Logger = {
   warn(message: string): void {
     process.emitWarning(message, "SmartWireWarning");
@@ -460,21 +463,45 @@ export class Connection {
     }
   }
 
-  /** @internal The session bootstrap and the session settings. */
-  async bootstrap(settings: ReturnType<typeof resolveSettings>): Promise<void> {
-    await this.runText("set nz_encoding to 'utf8'");
+  /**
+   * @internal The session bootstrap and the session settings. Each
+   * statement runs with the rest of the connectTimeout as its timeout, so a
+   * statement that hangs ends through the cancel and the drain. A close in
+   * a running statement restarts NPS 7.2.
+   */
+  async bootstrap(settings: ReturnType<typeof resolveSettings>, deadline: number, connectTimeout: number): Promise<void> {
+    if (this.backendKey === undefined) {
+      this.log.warn("smartwire: no BackendKeyData from the server, so connectTimeout cannot limit the session statements");
+    }
+    const run = async (sql: string): Promise<void> => {
+      const left = deadline - Date.now();
+      const late = (cause?: unknown): SmartWireError => new SmartWireError(`connect to ${this.host}:${this.port}: the session ` +
+        `statements did not end within the connectTimeout of ${connectTimeout} ms`, { sqlstate: "08001", cause });
+      if (left <= 0) throw late();
+      try {
+        await this.runCall(sql, undefined, { timeout: this.backendKey === undefined ? 0 : left });
+      } catch (e) {
+        if (e instanceof SmartWireError && e.sqlstate === "57014") throw late(e);
+        throw e;
+      }
+    };
+    // Owner decision (#1024): announce a current client version first. With
+    // an older one, NPS 11.2 refuses JSON, JSONB and JSONPATH columns
+    // ("Client does not support JSON datatype"). NPS 7.2 accepts the SET.
+    await run(CLIENT_VERSION_SQL);
+    await run("set nz_encoding to 'utf8'");
     this.ownDatestyle = true;
     try {
-      await this.runText("set DateStyle to 'ISO'");
+      await run("set DateStyle to 'ISO'");
     } finally {
       this.ownDatestyle = false;
     }
     for (const { setting, sql } of settingStatements(settings)) {
       try {
-        await this.runText(sql);
+        await run(sql);
       } catch (e) {
         throw new SmartWireError(`session setting '${setting.row.name}' failed: ${(e as Error).message} ` +
-          `(from ${setting.source})`, { cause: e });
+          `(from ${setting.source})`, { sqlstate: (e as SmartWireError).sqlstate === "08001" ? "08001" : undefined, cause: e });
       }
       this.log.debug?.(`smartwire: session setting ${setting.row.name} = ${String(setting.checked)} (from ${setting.source})`);
     }
@@ -1174,6 +1201,8 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   // Bad session names or values fail here, before any network I/O.
   const settings = resolveSettings(o.host, port, o.database, o.session, process.env, (m) => log.debug?.(m));
 
+  // One deadline covers the TCP connect, the login and the session statements.
+  const deadline = Date.now() + connectTimeout;
   const sock = await new Promise<net.Socket>((resolve, reject) => {
     const s = net.connect({ host: o.host, port });
     const timer = setTimeout(() => {
@@ -1203,12 +1232,12 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     await Promise.race([
       login,
       new Promise<never>((_r, rej) => {
-        timer = setTimeout(() => rej(new SmartWireError(`login to ${o.host}:${port} did not end within ${connectTimeout} ms`,
-          { sqlstate: "08001" })), connectTimeout);
+        timer = setTimeout(() => rej(new SmartWireError(`login to ${o.host}:${port} did not end within the connectTimeout ` +
+          `of ${connectTimeout} ms`, { sqlstate: "08001" })), Math.max(0, deadline - Date.now()));
       }),
     ]);
     clearTimeout(timer);
-    await c.bootstrap(settings);
+    await c.bootstrap(settings, deadline, connectTimeout);
   } catch (e) {
     clearTimeout(timer);
     // A failed login or bootstrap closes the socket before the error
