@@ -556,6 +556,23 @@ def test_the_good_nupkg_passes(tmp_path):
     assert rp.main(["nupkg", _nupkg(tmp_path / "q.nupkg"), "0.2.14"]) == 1
 
 
+def test_the_deterministic_core_properties_name_passes(tmp_path):
+    # The SDK of the GitHub runner names the file "nuget.psmdcp". The first tag
+    # run refused the package for this name.
+    fixed = "package/services/metadata/core-properties/nuget.psmdcp"
+    assert rp.check_nupkg(_nupkg(tmp_path / "p.nupkg", drop=(PSMDCP,), add=(fixed,)), "0.2.13") == []
+
+
+@pytest.mark.parametrize("name", [
+    "package/services/metadata/core-properties/other.psmdcp",
+    "package/services/metadata/core-properties/nuget.psmdcp.exe",
+    "package/services/metadata/core-properties/sub/nuget.psmdcp",
+])
+def test_another_core_properties_name_is_refused(tmp_path, name):
+    bad = rp.check_nupkg(_nupkg(tmp_path / "p.nupkg", drop=(PSMDCP,), add=(name,)), "0.2.13")
+    assert any("must not be in the package" in line for line in bad), bad
+
+
 @pytest.mark.parametrize("old, new, expect", [
     ("<id>SmartAssociates.SmartWire</id>", "<id>SmartWire</id>", "the id is not"),
     ("<version>0.2.13</version>", "<version>0.2.11</version>", "differs from 0.2.13"),

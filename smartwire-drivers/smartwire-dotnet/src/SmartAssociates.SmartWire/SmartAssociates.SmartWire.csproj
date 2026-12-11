@@ -21,7 +21,7 @@
        packed values (scripts/ci/registry_packages.py nupkg). -->
   <PropertyGroup>
     <PackageId>SmartAssociates.SmartWire</PackageId>
-    <PackageVersion>0.2.13</PackageVersion>
+    <PackageVersion>0.2.14</PackageVersion>
     <PackageDescription>Smart Associates pure .NET ADO.NET driver for IBM Netezza (NPS): the NPS wire protocol over a TcpClient, with no ODBC and no native libraries. Tested on NPS 7.2 and NPS 11.2.</PackageDescription>
     <PackageProjectUrl>https://smart-associates.biz</PackageProjectUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>

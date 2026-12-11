@@ -45,11 +45,12 @@ CRATE_FILES = ("LICENSE", "README.md")
 NPM_FILES = ("LICENSE", "README.md", "catalog-queries.json", "package.json",
              "session-settings.json")
 NUPKG_ID = "SmartAssociates.SmartWire"
-# NuGet writes these files into each package, and one file with a random name
-# in NUPKG_RANDOM.
+# NuGet writes these files into each package, and one core-properties file in
+# NUPKG_RANDOM. Its name is 32 hex digits, or "nuget" when the SDK makes a
+# deterministic package (the SDK of the GitHub runner does that).
 NUPKG_FILES = ("[Content_Types].xml", "_rels/.rels", NUPKG_ID + ".nuspec", "README.md",
                "lib/net8.0/" + NUPKG_ID + ".dll")
-NUPKG_RANDOM = re.compile(r"package/services/metadata/core-properties/[0-9a-f]{32}\.psmdcp")
+NUPKG_RANDOM = re.compile(r"package/services/metadata/core-properties/(?:[0-9a-f]{32}|nuget)\.psmdcp")
 NUPKG_TAGS = ("netezza", "ibm-netezza", "nps", "netezza-performance-server", "puredata",
               "puredata-system-for-analytics")
 REPOSITORY = "https://github.com/smart-associates/smartwire"
