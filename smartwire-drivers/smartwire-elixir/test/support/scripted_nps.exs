@@ -8,8 +8,12 @@
 #   {:exchange, bytes, fun}    send the bytes (no 'Z'), then call fun.(socket); the
 #                              fun reads the client and sends what it wants (#292)
 # Session "set ..." statements get "SET VARIABLE" and 'Z' without the script.
+# log/1 lists every statement in order, the "set ..." statements too (#1024).
+# The option :fail_set (a text prefix) answers a "set ..." statement that
+# starts with it with an error.
 # The option :auth replaces the answer to the login; the server then waits
-# :hold ms (default 200) and closes. The option :refuse_op (an HSV2 opcode,
+# :hold ms (default 200) and closes. The option :auth_fun runs a function on
+# the socket before the answer to the login (a Kerberos exchange, #1072). The option :refuse_op (an HSV2 opcode,
 # such as 2 for the database) answers that step with :refuse_bytes and
 # closes.
 defmodule ScriptedNps do
@@ -28,18 +32,19 @@ defmodule ScriptedNps do
   def start(script, opts \\ []) do
     {:ok, l} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(l)
-    {:ok, st} = Agent.start(fn -> %{seen: [], script: script, opts: opts} end)
+    {:ok, st} = Agent.start(fn -> %{seen: [], log: [], script: script, opts: opts} end)
     spawn(fn -> accept(l, st) end)
     {port, st}
   end
 
   def seen(st), do: Agent.get(st, &Enum.reverse(&1.seen))
+  def log(st), do: Agent.get(st, &Enum.reverse(&1.log))
   def clear(st), do: Agent.update(st, &%{&1 | seen: []})
   def script(st, fun), do: Agent.update(st, &%{&1 | script: fun})
 
   def connect(port, opts \\ []) do
     SmartWire.connect(
-      [host: "127.0.0.1", port: port, database: "SWTEST", user: "u", password: "p"] ++ opts
+      [host: "127.0.0.1", port: port, database: "TESTDB", user: "u", password: "p"] ++ opts
     )
   end
 
@@ -77,12 +82,24 @@ defmodule ScriptedNps do
   end
 
   defp answer_login(s, st, opts) do
-    case Keyword.get(opts, :auth) do
-      nil ->
-        :ok =
-          :gen_tcp.send(s, "R" <> <<0::32>> <> msg("K", <<1::signed-32, 2::signed-32>>) <> z())
+    # The option :auth_fun (#1072) runs an authentication exchange of its own
+    # on the socket first. :ok goes on with the normal answer; any other
+    # result closes the socket.
+    pre =
+      case Keyword.get(opts, :auth_fun) do
+        nil -> :ok
+        fun -> fun.(s)
+      end
 
-        loop(s, st, "")
+    case if(pre == :ok, do: Keyword.get(opts, :auth), else: :closed) do
+      :closed ->
+        :gen_tcp.close(s)
+
+      nil ->
+        # The option :no_key leaves out the 'K' (BackendKeyData) message.
+        key = if Keyword.get(opts, :no_key), do: "", else: msg("K", <<1::signed-32, 2::signed-32>>)
+        # A client that refused the login has closed the socket already.
+        if :gen_tcp.send(s, "R" <> <<0::32>> <> key <> z()) == :ok, do: loop(s, st, "")
 
       bytes ->
         :gen_tcp.send(s, "R" <> <<0::32>> <> bytes)
@@ -125,8 +142,14 @@ defmodule ScriptedNps do
       {i, 1} when byte_size(buf) > 5 ->
         <<"P", _::binary-size(4), sql::binary-size(i - 5), 0, rest::binary>> = buf
 
+        Agent.update(st, &%{&1 | log: [sql | &1.log]})
+        fail = Keyword.get(Agent.get(st, & &1.opts), :fail_set)
+
         if String.starts_with?(sql, "set ") do
-          :gen_tcp.send(s, ctag("SET VARIABLE") <> z())
+          if fail && String.starts_with?(sql, fail),
+            do: :gen_tcp.send(s, err("not a valid option name") <> z()),
+            else: :gen_tcp.send(s, ctag("SET VARIABLE") <> z())
+
           loop(s, st, rest)
         else
           Agent.update(st, &%{&1 | seen: [sql | &1.seen]})

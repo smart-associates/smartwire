@@ -1,8 +1,11 @@
 # smart_wire - pure-Elixir driver for IBM® Netezza®
 
-Connect Elixir to IBM Netezza (NPS) with **zero hex dependencies**: the NPS
-wire protocol implemented on OTP's standard library (`:gen_tcp`, `:crypto`,
-`:ssl`). No ODBC, no NIFs, nothing to compile natively.
+Connect Elixir to IBM Netezza (NPS) with **zero hex dependencies** in the
+core driver: the NPS wire protocol implemented on OTP's standard library
+(`:gen_tcp`, `:crypto`, `:ssl`). No ODBC, no NIFs. Only the Kerberos login
+needs a small helper program that you compile (see [Kerberos](#kerberos)).
+The optional `DBConnection` layer (pool, transactions, streams,
+typed values) needs the `db_connection` and `decimal` packages (#987).
 
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) from the same code path.
@@ -186,7 +189,7 @@ time. For transactions, timeout, cancel and unload rules, see
 
 `connect(opts)` takes a keyword list and returns `{:ok, %SmartWire{}}` or
 `{:error, message}`. A missing `:host`, `:database`, `:user` or `:password`
-raises `KeyError`. An unknown key returns `{:error, message}` before any
+raises `KeyError` (with `kerberos: true` there is no `:password`). An unknown key returns `{:error, message}` before any
 network I/O, with a "did you mean" hint when a known key is close.
 
 | Option | Type | Default | Purpose |
@@ -194,7 +197,10 @@ network I/O, with a "did you mean" hint when a known key is close.
 | `:host` | string | required | Netezza host name. |
 | `:database` | string | required | Database name. |
 | `:user` | string | required | User name. |
-| `:password` | string | required | Password. |
+| `:password` | string | required | Password. Not with `kerberos: true`. |
+| `:kerberos` | boolean | `false` | Log in with the Kerberos ticket of this user. See [Kerberos](#kerberos). |
+| `:session` | map or keyword list | none | Session settings. See [Session settings](#session-settings-1073). |
+| `:json_encoding` | string or atom | `"auto"` | Decode of JSON, JSONB and JSONPATH: `auto`, `utf8` or `latin9`. See [JSON values](#json-values-1063). |
 | `:port` | integer 1..65535 | `5480` | Appliance port. |
 | `:security_level` | integer 0..3 | `0` | `0` prefer unsecured, `1` only unsecured, `2` prefer TLS, `3` only TLS. |
 | `:ssl_verify` | string | `"none"` | `"none"`, `"ca"` or `"full"`. |
@@ -213,8 +219,7 @@ network I/O, with a "did you mean" hint when a known key is close.
 
 `:unload_overwrite` and `:unload_timestamp` accept only `true` or `false`.
 Another value returns `{:error, message}`. `:ssl_verify` or `:ssl_root_cert`
-with `security_level: 1` returns an error before any network I/O. Kerberos is
-not supported, see [Kerberos](#kerberos).
+with `security_level: 1` returns an error before any network I/O.
 
 ```elixir
 {:ok, conn} = SmartWire.connect(host: "nps-host", database: "DEV",
@@ -361,7 +366,10 @@ end
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
 | TLS (`security_level:` 2/3, incl. NPS 7 legacy TLS + weak certs) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
-| Kerberos authentication | ❌ honestly refused - see "Kerberos" below |
+| DBConnection pool, transactions, streams, typed values (#987) | ✅ |
+| Kerberos authentication with mutual authentication (#1072) | ✅ Linux and macOS, with the helper program |
+| Session settings, query timeout, notices (#1073) | ✅ |
+| Catalog API and DDL reconstruction (#1039) | ✅ |
 
 ## BOOLEAN and VARBINARY with no FROM (#668)
 
@@ -385,10 +393,15 @@ decode them.
 - The value is a string or an atom, case ignored (`"UTF-8"`, `:utf8`).
 - Any other value returns `{:error, message}` before any network I/O. The
   driver never falls back to LATIN9.
-- NCHAR, NVARCHAR and JSON are always UTF-8.
+- An untyped literal (DBOS type 18) decodes as VARCHAR, with this option.
+- NCHAR and NVARCHAR are always UTF-8 (#1003). JSON, JSONB and JSONPATH
+  follow `json_encoding` (see [JSON values](#json-values-1063)).
 - A query with no FROM sends its rows as text in the session encoding
   (UTF-8). The option does not apply to these rows.
-- Under `utf8`, bytes that are not valid UTF-8 make the call return
+- Bytes that are not valid UTF-8 in a value that must be UTF-8 (NCHAR,
+  NVARCHAR, every value of a row with no FROM that is not a JSON type), in
+  a JSON value under `json_encoding: "utf8"`, or in a CHAR or VARCHAR value
+  under `utf8`, make the call return
   `{:error, message}`. The message names the column, and
   `query!/2` raises `SmartWire.Error` with `sqlstate` `"22021"`. The
   driver first reads the rest of the answer and sends no cancel request,
@@ -409,26 +422,267 @@ decode them.
 conn.char_varchar_encoding  # :utf8
 ```
 
+## Session start (#1024)
+
+After the login the driver sends these statements, in this order:
+`set client_version = 'Release 12.0.5.0'` (the same value in every
+SmartWire driver: NPS 11.2 then gives JSON, JSONB and JSONPATH values with
+their real types), `set nz_encoding to 'utf8'` and
+`set DateStyle to 'ISO'`. A refused statement fails the connect.
+
+## DBConnection: pool, transactions, streams, typed values (#987)
+
+Add the two optional packages next to the driver:
+
+```elixir
+defp deps do
+  [{:smart_wire, path: "/path/to/smartwire-drivers/smartwire-elixir"},
+   {:db_connection, "~> 2.7"},
+   {:decimal, ">= 3.2.1 and < 4.0.0"}]
+end
+```
+
+```elixir
+{:ok, pool} = SmartWire.DB.start_link(host: "nps-host", database: "SALES",
+                                      user: "u", password: "p", pool_size: 5)
+{:ok, r} = SmartWire.DB.query(pool, "SELECT id, amount FROM t WHERE id = ?", [7])
+r.rows  # [[7, Decimal.new("12.50")]]
+
+{:ok, n} = SmartWire.DB.transaction(pool, fn conn ->
+  SmartWire.DB.query!(conn, "INSERT INTO t VALUES (?, ?)", [8, Decimal.new("1.50")]).num_rows
+end)
+
+{:ok, ids} = SmartWire.DB.transaction(pool, fn conn ->
+  SmartWire.DB.stream(conn, "SELECT id FROM t", [], max_rows: 500)
+  |> Enum.flat_map(& &1.rows)
+end)
+```
+
+`SmartWire.Protocol` implements the `DBConnection` behaviour and
+`SmartWire.Query` the `DBConnection.Query` protocol, so a library that
+takes a `DBConnection` module can use it directly.
+
+Options: every option of `SmartWire.connect/1` except `:timeout`, every
+`DBConnection` start option, `:statement_timeout` (ms, default 30000: after
+it the driver cancels the statement and drains the answer) and `:types`
+(`:elixir`, the default, or `:text`). An unknown option raises
+`ArgumentError`. `DBConnection`'s own `:timeout` (default 15000 ms) bounds
+the whole call: set it above `:statement_timeout` plus 20 s.
+
+Typed values (`SmartWire.Types`):
+
+| NPS type | Elixir term |
+|---|---|
+| BYTEINT, SMALLINT, INTEGER, BIGINT | integer |
+| REAL, DOUBLE PRECISION | float, or `:NaN`, `:inf`, `:"-inf"` |
+| NUMERIC | `Decimal` |
+| BOOLEAN | `true` / `false` |
+| DATE | `Date` (1 BC is year 0) |
+| TIME | `Time` |
+| TIMESTAMP | `NaiveDateTime` |
+| TIME WITH TIME ZONE | `{Time, offset_seconds}` |
+| INTERVAL | `%SmartWire.Interval{months, microseconds}` |
+| VARBINARY, ST_GEOMETRY | binary |
+| every text type | `String.t()` |
+
+Rules of the pool:
+
+- Use `SmartWire.DB.transaction/3`. A BEGIN, COMMIT, ROLLBACK, START, END or
+  ABORT statement in a query is refused, and nothing is sent. A query that
+  still leaves a transaction open outside `transaction/3` is rolled back
+  and returns an error (SQLSTATE 25000). A failed statement in a
+  transaction makes the transaction return `{:error, :rollback}`: the
+  driver never sends COMMIT for it.
+- A statement that can change the session (SET, RESET, ALTER SESSION, CALL,
+  EXEC, EXECUTE, CREATE TEMP, SELECT ... INTO TEMP, or a keyword that the
+  driver does not know) closes that session after the statement, or at the
+  end of its transaction. The pool opens a new session, so the next borrower
+  never gets a changed one. Put session settings in `:after_connect`: its
+  statements do not close the session. A procedure called inside a SELECT
+  is not seen.
+- Each statement runs in a process of its own. When the caller exits during
+  a statement, that process reads the answer to its end, and the pool
+  cancels the statement and waits for its end before it closes the socket
+  (a close under a running query restarts NPS 7.2, #188).
+- A stream must run inside `transaction/3` or `DBConnection.run/3`. An early
+  end reads the rest of the answer and drops it, with no cancel (#816). A
+  statement that changes the session cannot run as a stream.
+
+## JSON values (#1063)
+
+NPS sends a JSON, JSONB or JSONPATH value as LATIN9 bytes when each
+character of the value fits LATIN9, and as UTF-8 bytes when one does not.
+The connect option `json_encoding` selects the decode:
+
+| Value | Decode |
+|---|---|
+| `auto` (default) | UTF-8 when the bytes are valid UTF-8, else LATIN9. Never an error. |
+| `utf8`, `utf-8` | UTF-8 only. Other bytes are SQLSTATE 22021, with the rules of [CHAR and VARCHAR encoding](#char-and-varchar-encoding-954). |
+| `latin9`, `latin-9`, `iso-8859-15` | LATIN9 only. |
+
+- The value is a string or an atom, case ignored. Any other value returns
+  `{:error, message}` before any network I/O.
+- The limit of `auto`: LATIN9 bytes that are also valid UTF-8 read as
+  UTF-8. The two bytes `C3 A9` read as `é`, not as `Ã©`. Such a value is
+  rare in JSON text. Use `latin9` when your data has it.
+- NPS 7.2 has no JSON types.
+
+## Session settings (#1073)
+
+The driver applies session settings after the login, one statement for
+each setting, in the order of the settings catalog. The catalog is the
+file `priv/session-settings.json`, a copy of the file that all SmartWire
+drivers share. The contract is `docs/session-settings.md` of the
+repository.
+
+Sources, lowest priority first:
+
+1. The machine file `/etc/smartwire/session.conf`
+   (`SMARTWIRE_SESSION_MACHINE_FILE` names another file; an empty value
+   switches the file off).
+2. The user file `~/.smartwire/session.conf`
+   (`SMARTWIRE_SESSION_USER_FILE`, with the same rules).
+3. The environment: `SMARTWIRE_SESSION_<NAME>`, for example
+   `SMARTWIRE_SESSION_TIME_ZONE=Europe/Warsaw`.
+4. The connect option: `session: %{time_zone: "UTC", priority: "LOW"}`.
+
+```elixir
+{:ok, conn} = SmartWire.connect(host: "nps-host", database: "DEV", user: "admin", password: "secret",
+                                session: %{time_zone: "Europe/Warsaw", query_timeout: 600})
+```
+
+- A file has the sections `[default]` and `[host:port/database]`. The
+  driver refuses a file that is a symbolic link, that the group or the
+  world can write, or that another user owns. The machine file must belong
+  to root. On Windows the driver cannot read the owner and the access list
+  of a file, so it refuses a session file that exists there: use the
+  environment or the connect option.
+- A name that the catalog does not have, a value of the wrong type, a
+  value out of range, and a setting given twice in one source are errors
+  before any network I/O. The message names the source.
+- A value never reaches the SQL text as it is: the driver makes a literal
+  by the type of the catalog row. `time_zone` takes only a zone name that
+  this computer knows, never an offset.
+- A setting that the server refuses fails `connect/1`. The message names
+  the setting and its source, and the driver closes the connection.
+- `SMARTWIRE_SESSION_CATALOG` names a site catalog that replaces the
+  shipped one. It has the same trust rules as the machine file.
+
+### Query timeout
+
+`query_timeout` is a client setting, in seconds; 0 means no limit. When a
+statement runs longer, the driver sends the NPS cancel request and the
+call returns `{:error, "timeout: the query timeout expired ..."}`. The
+connection stays open.
+
+```elixir
+SmartWire.query(SmartWire.put_query_timeout(conn, 5), "SELECT ...")   # 5 s for this call
+SmartWire.cancel(conn)                                                # from another process
+```
+
+- `put_query_timeout/2` returns the connection with another value; the
+  session setting gives the default.
+- In `stream/3` the query timeout bounds each wait of the reader.
+- A connection through a proxy that gives no cancel key cannot cancel.
+  There, a statement with a query timeout fails before the driver sends
+  it, and `cancel/1` raises `SmartWire.Error` while a statement runs.
+- The driver sends no cancel request after it has read the complete
+  answer of the statement (#1068): such a request would abort the NEXT
+  statement or an open transaction. `cancel/1` then returns `false`.
+- When a cancel request and the end of the statement cross inside a
+  transaction, the server can abort the transaction after the answer. The
+  driver finds that late error before the next statement, marks the
+  transaction failed, and a COMMIT returns SQLSTATE 40000: it never
+  reports a commit that did not happen.
+
+### Notices
+
+A `%SmartWire.Result{}` has the field `notices`: the NOTICE texts that the
+server sent for the statement, oldest first, at most the last 100. `SHOW`
+answers with a notice.
+
+## Catalog API and DDL (#1039)
+
+`SmartWire.Catalog` lists the objects of a database and gives the DDL of
+an object. Every query and every DDL rule comes from the file
+`priv/catalog-queries.json`, a copy of the file that all SmartWire drivers
+share; the module holds no catalog SQL.
+
+```elixir
+alias SmartWire.Catalog
+Catalog.databases(conn)
+Catalog.schemas(conn)
+Catalog.tables(conn, schema_pattern: "ADMIN", table_pattern: "ORD%")
+Catalog.views(conn, schema_pattern: "ADMIN")
+Catalog.columns(conn, schema: "ADMIN", relation: "ORDERS")
+Catalog.keys(conn, schema: "ADMIN", relation: "ORDERS")      # primary, unique, foreign, referencing
+Catalog.procedures(conn); Catalog.synonyms(conn); Catalog.sequences(conn)
+Catalog.ddl(conn, :table, schema: "ADMIN", relation: "ORDERS")   # a list of statements
+Catalog.ddl_text(conn, :view, schema: "ADMIN", view: "V1")
+Catalog.ddl(conn, :procedure, schema: "ADMIN", procedure: "P1", arguments: "(INTEGER)")
+Catalog.ddl(conn, :sequence, database: "DEV", schema: "ADMIN", sequence: "SEQ1")
+Catalog.ddl(conn, :synonym, schema: "ADMIN", synonym: "S1")
+```
+
+- A row is a map from the column name in lower case to the text of the
+  value; `nil` is SQL NULL.
+- A failed read raises `SmartWire.Error`. It never returns an empty list.
+  A lookup of one object that does not exist raises too.
+- A name is the text that NPS stores: `ORDERS` for an unquoted name, the
+  exact text for a quoted name. The driver does not fold the case.
+- A `*_pattern` parameter is a LIKE pattern. `Catalog.like_escape/1` makes
+  a pattern that matches one name as it is (`_` and `%` are wildcards).
+- `database:` reads the catalog of another database.
+  `Catalog.all_databases(conn, "tables", ...)` reads all databases and
+  names each database that the server refused to this user.
+- The table DDL has the columns, the types, NOT NULL, DEFAULT, the
+  constraints, DISTRIBUTE ON, ORGANIZE ON and the comments. It covers a
+  permanent table; an external table raises.
+
 ## Kerberos
 
-**Not supported, on purpose.** Kerberos authentication requires calling
-into the system GSSAPI C library (`libgssapi_krb5.so`) to do the
-`gss_init_sec_context()` handshake, and the BEAM has no built-in way to
-call an arbitrary C function directly. The two real options are a **NIF**
-(Native Implemented Function - a compiled C shared object loaded into the
-VM) or a **Port** (an external OS process the C code lives in) - both
-require a C compiler and a per-platform build step at install/build time,
-exactly the dependency this driver (OTP stdlib only, zero hex deps, no
-NIFs) is built to avoid. mix.exs's `deps: []` and `application` list
-(`:crypto`, `:ssl` only) reflect that promise deliberately; adding
-Kerberos support would mean breaking it for every user, not just those who
-need Kerberos.
+`kerberos: true` logs in with the Kerberos ticket of the user (#1072):
 
-Two honest workarounds:
-1. **Password authentication** - fully supported today (MD5 and
-   SHA-256, negotiated automatically).
-2. **Use a driver that supports Kerberos** - the C, Python, JDBC, .NET,
-   or Rust smartwire drivers all implement it live against NPS.
+```elixir
+{:ok, conn} = SmartWire.connect(host: "nps-host.example.com", database: "DEV",
+                                user: "adam", kerberos: true, security_level: 3)
+```
+
+- The driver requires mutual authentication: the server must prove its
+  identity with its Kerberos key. A server that does not is refused.
+- With `kerberos: true` the driver never sends a password. A server that
+  asks for a password, or that lets the client in with no Kerberos
+  exchange, is refused. `kerberos: true` together with `:password` is an
+  error before any network I/O.
+- Without `kerberos: true` the driver never starts Kerberos by itself.
+- `:host` must be the name of the server principal
+  (`netezza/<host>@REALM`), as a rule the full host name.
+- The user needs a ticket (`kinit`). The ticket cache is the one of the
+  process (`KRB5CCNAME`).
+
+The BEAM cannot call the system GSSAPI library, so the driver starts a
+small helper program for the login and stops it after the login. The
+helper loads the GSSAPI library of the system (MIT Kerberos or Heimdal,
+`libgssapi_krb5`). Build it once:
+
+```sh
+mix smart_wire.gss_helper      # writes priv/smartwire-gss-helper
+# or, with no mix:
+cc -O2 -o smartwire-gss-helper c_src/smartwire_gss_helper.c -ldl
+```
+
+The driver looks for the helper in this order: the application setting
+`config :smart_wire, gss_helper: "/abs/path/smartwire-gss-helper"`, the
+environment variable `SMARTWIRE_GSS_HELPER`, the `priv` folder of the
+application, `/usr/local/libexec/smartwire/` and `/usr/libexec/smartwire/`.
+No connect option and no session file names the helper, and the driver
+never searches `PATH`: a connection text cannot make the driver run a
+program.
+
+Limits: Linux and macOS only. On Windows there is no helper (it would need
+SSPI). The driver supports the Kerberos 5 login of NPS (authentication
+code 2). It refuses the GSS login (code 7): NPS gives no proof of its
+identity there.
 
 External tables (`REMOTESOURCE 'odbc'`):
 

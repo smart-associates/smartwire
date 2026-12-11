@@ -5,21 +5,35 @@
 # and drops it.
 #
 #   SMARTWIRE_TEST_HOSTS="hostA,hostB" SMARTWIRE_TEST_USER=... \
-#   SMARTWIRE_TEST_PASSWORD=... SMARTWIRE_TEST_DB=SWTEST \
+#   SMARTWIRE_TEST_PASSWORD=... SMARTWIRE_TEST_DB=.. \
 #   [SMARTWIRE_TEST_SPIN=200000] [SMARTWIRE_TEST_SECURITY_LEVEL=3] \
 #     elixir test/cancel_drain_188_e2e.exs
 Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
 
+# (#1074) The test database comes only from SMARTWIRE_TEST_DB: no default.
+defmodule LiveTestDb do
+  def fetch! do
+    case System.get_env("SMARTWIRE_TEST_DB") do
+      v when v in [nil, ""] ->
+        IO.puts("set SMARTWIRE_TEST_DB to the test database: this test has no default database")
+        System.halt(2)
+
+      v ->
+        v
+    end
+  end
+end
+
 env = fn k -> System.get_env(k) || "" end
 hosts = env.("SMARTWIRE_TEST_HOSTS") |> String.split(",", trim: true)
 
 if hosts == [] or env.("SMARTWIRE_TEST_USER") == "" or env.("SMARTWIRE_TEST_PASSWORD") == "" do
-  IO.puts("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD (and SMARTWIRE_TEST_DB)")
+  IO.puts("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD and SMARTWIRE_TEST_DB")
   System.halt(2)
 end
 
-db = case env.("SMARTWIRE_TEST_DB") do "" -> "SWTEST"; d -> d end
+db = LiveTestDb.fetch!()
 spin = case env.("SMARTWIRE_TEST_SPIN") do "" -> 200_000; v -> String.to_integer(v) end
 level = case env.("SMARTWIRE_TEST_SECURITY_LEVEL") do "" -> 0; v -> String.to_integer(v) end
 
