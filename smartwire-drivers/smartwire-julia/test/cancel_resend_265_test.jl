@@ -72,7 +72,7 @@ function main_conn(f::Fake, s, h)
             # the 'Z' bytes are then both ready in the same event-loop turn.
             Libc.systemsleep(0.4)
             continue
-        elseif startswith(sql, "set ")
+        elseif startswith(lowercase(sql), "set ")
             write(s, vcat(tagf("SET VARIABLE"), frame('Z')))
         else
             write(s, vcat(tagf("OK"), frame('Z')))

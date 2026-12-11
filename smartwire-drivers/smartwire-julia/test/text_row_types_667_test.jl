@@ -40,7 +40,7 @@ function answer(f::Fake, sql::String)
                                       ["t", "f", "X'00FF'", "X'0102'", "X''", "t"])
     sql == "bad" && return textsel([("VB", 2568)], ["00FF"])
     sql == "odd" && return textsel([("VB", 2568)], ["X'0'"])
-    startswith(sql, "set ") && return vcat(tagf("SET VARIABLE"), frame('Z'))
+    startswith(lowercase(sql), "set ") && return vcat(tagf("SET VARIABLE"), frame('Z'))
     vcat(tagf("OK"), frame('Z'))
 end
 

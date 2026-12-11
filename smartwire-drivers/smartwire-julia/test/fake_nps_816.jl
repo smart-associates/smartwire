@@ -69,7 +69,7 @@ function fake_main_conn(f::FakeNps, s, head)
         sql = String(buf[6:i-1])
         buf = buf[i+1:end]
         push!(f.seen, sql)
-        if startswith(sql, "set ")
+        if startswith(lowercase(sql), "set ")
             write(s, vcat(tagmsg("SET VARIABLE"), ready())); flush(s)
         else
             f.handler(f, s, sql)

@@ -53,6 +53,12 @@ const CP_VERSION_5       = 5
 # This driver announces ODBC (2); use REMOTESOURCE 'odbc' in SQL.
 const CLIENT_TYPE_ODBC = 0x0002
 
+# (#1024, owner decision) The client version that every SmartWire driver
+# announces, as the first session statement after login. The value is the
+# same in every driver; a shared CI gate compares them.
+const CLIENT_VERSION = "Release 12.0.5.0"
+const CLIENT_VERSION_SQL = "SET CLIENT_VERSION = '$CLIENT_VERSION'"
+
 const AUTH_OK = 0; const AUTH_PASSWORD = 3; const AUTH_MD5 = 5; const AUTH_SHA256 = 6
 # Kerberos: code 2 is the legacy krb5_sendauth exchange (the path THIS
 # driver actually takes — it announces CLIENT_TYPE_ODBC, same as the C
@@ -1078,8 +1084,13 @@ function connect_session!(c::Connection, user, password, security_level, kerbero
         end
     end
 
-    # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
-    # keep the stored encoding — see decode paths) + ISO dates.
+    # 6. session bootstrap. (#1024, owner decision) The client version comes
+    # FIRST: NPS 11.2 decides from it whether the client can read the JSON,
+    # JSONB and JSONPATH types. With no version it refuses a JSON column
+    # ("Client does not support JSON datatype"). NPS 7.2 accepts the statement.
+    query(c, CLIENT_VERSION_SQL)
+    # UTF-8 for frontend-computed text (dbos tuples keep the stored encoding,
+    # see the decode paths) + ISO dates.
     query(c, "set nz_encoding to 'utf8'")
     # #488: the only DateStyle statement the driver itself may send.
     run_call(c, "set DateStyle to 'ISO'"; own_datestyle=true)

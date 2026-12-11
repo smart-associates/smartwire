@@ -68,7 +68,7 @@ function answer(f::Fake, sql::String)
         rec = vcat(i32(2), UInt8[0, 10], Vector{UInt8}("disk full!"), UInt8[0, 3], Vector{UInt8}("obj"))
         return vcat(u, UInt8['U', 0, 0, 0, 0], zeros(UInt8, 4), rec, errz("unload failed"))
     end
-    startswith(sql, "set ") && return vcat(tagf("SET VARIABLE"), frame('Z'))
+    startswith(lowercase(sql), "set ") && return vcat(tagf("SET VARIABLE"), frame('Z'))
     vcat(tagf("OK"), frame('Z'))
 end
 
