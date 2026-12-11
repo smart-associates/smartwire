@@ -84,6 +84,87 @@ describe("Pool", () => {
     }
   });
 
+  // S4: the server or the network can end an idle connection. The pool
+  // must never hand out such a dead connection.
+  it("an idle connection that the server closed is not handed out", async () => {
+    const f = await server();
+    const pool = new Pool({ ...target(f), logger: quiet, max: 1 });
+    try {
+      const c = await pool.acquire();
+      await pool.release(c);
+      f.sessions[0].sock.destroy(); // the server ends the idle session
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(c.isClosed, true, "an idle connection whose socket ended reads as closed");
+      const c2 = await pool.acquire();
+      assert.notEqual(c2, c);
+      assert.equal((await c2.query("SELECT 1")).rows.length, 1);
+      await pool.release(c2);
+    } finally {
+      await pool.end();
+      await f.stop();
+    }
+  });
+
+  // S5: a failed connect for a waiter frees its slot. The next waiter must
+  // get its own try at once, not wait for acquireTimeout.
+  it("a failed connect for a waiter wakes the next waiter", async () => {
+    const f = await server();
+    const pool = new Pool({ ...target(f), logger: quiet, max: 1, acquireTimeout: 2000 });
+    try {
+      const c = await pool.acquire();
+      const p2 = pool.acquire();
+      const p3 = pool.acquire();
+      f.opts.password = "changed"; // every new login now fails
+      await c.close();
+      const t0 = Date.now();
+      await pool.release(c); // a closed connection: the pool opens one for the first waiter
+      await assert.rejects(p2, /password authentication failed/);
+      await assert.rejects(p3, /password authentication failed/);
+      assert.ok(Date.now() - t0 < 1000, "the second waiter waited for acquireTimeout");
+    } finally {
+      await pool.end();
+      await f.stop();
+    }
+  });
+
+  it("a failed direct connect wakes a waiter", async () => {
+    const f = await server();
+    const pool = new Pool({ ...target(f), logger: quiet, max: 2, acquireTimeout: 2000 });
+    try {
+      const c = await pool.acquire();
+      f.opts.password = "changed";
+      const p2 = pool.acquire(); // opens the second slot; its login fails
+      const p3 = pool.acquire(); // waits: the second slot is in the connect phase
+      await assert.rejects(p2, /password authentication failed/);
+      const t0 = Date.now();
+      await assert.rejects(p3, /password authentication failed/);
+      assert.ok(Date.now() - t0 < 1000, "the waiter waited for acquireTimeout");
+      await pool.release(c);
+    } finally {
+      await pool.end();
+      await f.stop();
+    }
+  });
+
+  // N4: a second release() of the same connection must fail and change nothing.
+  it("refuses a second release() of the same connection", async () => {
+    const f = await server();
+    const pool = new Pool({ ...target(f), logger: quiet, max: 1 });
+    try {
+      const c = await pool.acquire();
+      await c.begin();
+      const r1 = pool.release(c); // rolls back first: the release is still running
+      await assert.rejects(pool.release(c), /not in use from this pool|already being released/);
+      await r1;
+      assert.equal(c.isClosed, false, "the second release() must not close the connection");
+      assert.equal(pool.idleCount, 1);
+      await assert.rejects(pool.release(c), /not in use from this pool/);
+    } finally {
+      await pool.end();
+      await f.stop();
+    }
+  });
+
   it("acquire() fails after acquireTimeout when every connection is in use", async () => {
     const f = await server();
     const pool = new Pool({ ...target(f), logger: quiet, max: 1, acquireTimeout: 100 });

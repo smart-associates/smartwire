@@ -91,7 +91,7 @@ function noticeText(body: Buffer): string {
   return text.trim();
 }
 
-const defaultLogger: Logger = {
+export const defaultLogger: Logger = {
   warn(message: string): void {
     process.emitWarning(message, "SmartWireWarning");
   },
@@ -144,6 +144,8 @@ export class Connection {
   private peer: { address: string; port: number } | undefined;
   private closed = false;
   private inStep = true;
+  /** Why an idle connection closed, for the error of the next call. */
+  private lostReason: string | undefined;
   /** True when the SQL of the current call has gone to the socket. */
   private querySent = false;
   private busy = false;
@@ -167,6 +169,7 @@ export class Connection {
     this.database = opts.database;
     this.user = opts.user;
     this.log = opts.log;
+    this.reader.onFailure = (e) => this.lostWhileIdle(e);
     this.reader.attach(sock);
     if (sock.remoteAddress !== undefined && sock.remotePort !== undefined) {
       // The cancel dials the CONNECTED peer address, never a new DNS lookup.
@@ -225,6 +228,20 @@ export class Connection {
     this.closed = true;
     this.inTx = this.txFailed = false;
     this.reader.fail(new SmartWireError("connection closed", { sqlstate: "08006" }));
+    this.sock.destroy();
+  }
+
+  /**
+   * The socket ended, closed or failed. While a statement runs, its reader
+   * gets the error and closes the connection. With nothing running, nobody
+   * reads: mark the connection closed here, so that isClosed is true and a
+   * pool never hands out a dead connection.
+   */
+  private lostWhileIdle(e: SmartWireError): void {
+    if (this.closed || this.busy) return;
+    this.closed = true;
+    this.lostReason = e.message;
+    this.inTx = this.txFailed = false;
     this.sock.destroy();
   }
 
@@ -671,7 +688,8 @@ export class Connection {
   private checkCanRun(sql: string): void {
     if (this.closed) {
       this.notices = [];
-      throw new SmartWireError("connection closed", { sqlstate: "08006" });
+      const why = this.lostReason !== undefined ? ` (${this.lostReason}, while the connection was idle)` : "";
+      throw new SmartWireError("connection closed" + why, { sqlstate: "08006" });
     }
     if (this.busy) {
       // One answer is in flight. Refuse before the write.

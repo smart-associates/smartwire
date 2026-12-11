@@ -1,9 +1,9 @@
 // A connection pool. One NPS connection runs one statement at a time, so
 // concurrency in Node.js comes from several connections.
 
-import { connect, type Connection } from "./connection";
+import { connect, defaultLogger, type Connection } from "./connection";
 import { SmartWireError } from "./errors";
-import type { ConnectOptions, QueryOptions, Result, Value } from "./types";
+import type { ConnectOptions, Logger, QueryOptions, Result, Value } from "./types";
 
 export interface PoolOptions extends ConnectOptions {
   /** The most connections open at one time. Default 10. */
@@ -22,11 +22,13 @@ interface Waiter {
 
 export class Pool {
   private readonly opts: ConnectOptions;
+  private readonly log: Logger;
   private readonly max: number;
   private readonly idleTimeout: number;
   private readonly acquireTimeout: number;
   private readonly idle: { conn: Connection; timer: NodeJS.Timeout | undefined }[] = [];
   private readonly busy = new Set<Connection>();
+  private readonly releasing = new Set<Connection>();
   private readonly waiters: Waiter[] = [];
   private opening = 0;
   private ended = false;
@@ -37,6 +39,7 @@ export class Pool {
     if (typeof idleTimeout !== "number" || !(idleTimeout >= 0)) throw new SmartWireError("idleTimeout must be 0 or more milliseconds");
     if (typeof acquireTimeout !== "number" || !(acquireTimeout > 0)) throw new SmartWireError("acquireTimeout must be above 0 milliseconds");
     this.opts = conn;
+    this.log = conn.logger ?? defaultLogger;
     this.max = max;
     this.idleTimeout = idleTimeout;
     this.acquireTimeout = acquireTimeout;
@@ -64,17 +67,23 @@ export class Pool {
     }
     if (this.size < this.max) {
       this.opening++;
+      let c: Connection;
       try {
-        const c = await connect(this.opts);
-        if (this.ended) {
-          await c.close();
-          throw new SmartWireError("the pool has ended");
-        }
-        this.busy.add(c);
-        return c;
-      } finally {
+        c = await connect(this.opts);
+      } catch (e) {
+        // The slot is free again: a waiter must get its own try now, not
+        // wait for acquireTimeout.
         this.opening--;
+        this.openForWaiter();
+        throw e;
       }
+      this.opening--;
+      if (this.ended) {
+        await c.close();
+        throw new SmartWireError("the pool has ended");
+      }
+      this.busy.add(c);
+      return c;
     }
     return new Promise<Connection>((resolve, reject) => {
       const w: Waiter = {
@@ -96,13 +105,22 @@ export class Pool {
    */
   async release(conn: Connection): Promise<void> {
     if (!this.busy.has(conn)) throw new SmartWireError("release(): the connection is not in use from this pool");
+    // A second release() while the first one rolls back would see a busy
+    // connection and close it under the first one.
+    if (this.releasing.has(conn)) throw new SmartWireError("release(): the connection is already being released");
+    this.releasing.add(conn);
     let usable = !conn.isClosed && !conn.isBusy;
-    if (usable && conn.inTransaction) {
-      try {
-        await conn.rollback();
-      } catch {
-        usable = false;
+    try {
+      if (usable && conn.inTransaction) {
+        try {
+          await conn.rollback();
+        } catch (e) {
+          this.log.warn(`smartwire: the pool could not roll back a released connection, so it closes it: ${(e as Error).message}`);
+          usable = false;
+        }
       }
+    } finally {
+      this.releasing.delete(conn);
     }
     if (usable && this.waiters.length && !this.ended) {
       const w = this.waiters.shift() as Waiter;
@@ -143,6 +161,8 @@ export class Pool {
     }, (e: Error) => {
       this.opening--;
       w.reject(e);
+      // The slot is free again: give the next waiter its own try.
+      this.openForWaiter();
     });
   }
 

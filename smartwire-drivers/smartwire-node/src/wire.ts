@@ -21,6 +21,8 @@ export class WireReader {
     this.fail(new SmartWireError(`connection lost: ${e.message}`, { sqlstate: "08006", cause: e }));
   /** Called on every read of a message; the drain watchdog uses it. */
   progress = 0;
+  /** Called once, when the socket ends, closes or fails (or fail() runs). */
+  onFailure: ((e: SmartWireError) => void) | undefined;
 
   attach(sock: Socket): void {
     this.sock = sock;
@@ -73,6 +75,7 @@ export class WireReader {
     const w = this.waiter;
     this.waiter = undefined;
     w?.reject(e);
+    this.onFailure?.(e);
   }
 
   /** undefined when n bytes are here; else a promise that waits for them. */
