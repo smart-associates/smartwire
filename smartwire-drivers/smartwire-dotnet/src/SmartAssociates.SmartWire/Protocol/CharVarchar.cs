@@ -68,4 +68,19 @@ internal static class CharVarchar
                 return Latin9.Decode(bytes);
         }
     }
+
+    /// <summary>#995: decode a value that is always UTF-8 (NCHAR, NVARCHAR,
+    /// JSON, a text-format row). Encoding.UTF8 put U+FFFD in place of an
+    /// invalid byte with no error, so a wrong value read as data. An invalid
+    /// byte sequence now throws <see cref="CharDecodeException"/>; the
+    /// answer reader then reads the answer to its end and fails the
+    /// statement with SQLSTATE 22021, as for CHAR and VARCHAR (#949).</summary>
+    internal static string Utf8(ReadOnlySpan<byte> bytes, int column, string what)
+    {
+        try { return StrictUtf8.GetString(bytes); }
+        catch (DecoderFallbackException)
+        {
+            throw new CharDecodeException(column, $"the bytes of {what} value are not valid UTF-8");
+        }
+    }
 }
