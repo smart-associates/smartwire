@@ -226,8 +226,34 @@ sub _set_tcp_keepalive {
     return @missing;
 }
 
+# ---- char_varchar_encoding (#951) ---------------------------------------------
+# NPS stores CHAR, VARCHAR and VARFIXEDCHAR in one byte per character, and a
+# table row carries these bytes unchanged. Most databases use LATIN9. Some
+# sites store LATIN1 or raw UTF-8 bytes in them, and a LATIN9 decode then
+# gives wrong characters with no sign. The option selects the decode. The
+# spellings are the ones that the Python driver accepts; case is ignored.
+our %CHAR_VARCHAR_ENCODINGS = (
+    'latin9' => 'latin9', 'latin-9' => 'latin9', 'iso-8859-15' => 'latin9',
+    'latin1' => 'latin1', 'latin'   => 'latin1', 'iso-8859-1'  => 'latin1',
+    'utf8'   => 'utf8',   'utf-8'   => 'utf8',
+);
+
+# The canonical name of a char_varchar_encoding value; undef gives latin9.
+# An unknown or empty value croaks: a silent fall back to LATIN9 would give
+# wrong characters with no sign.
+sub _char_varchar_encoding {
+    my $v = shift;
+    return 'latin9' unless defined $v;
+    (my $k = lc $v) =~ s/^\s+|\s+$//g;
+    return $CHAR_VARCHAR_ENCODINGS{$k} if !ref $v && $CHAR_VARCHAR_ENCODINGS{$k};
+    Carp::croak("invalid char_varchar_encoding '$v'; allowed values: latin9 (default), "
+        . 'latin-9, iso-8859-15, latin1, latin, iso-8859-1, utf8, utf-8; no connection was opened');
+}
+
 sub connect {
     my ($class, %o) = @_;
+    # #951: checked before any I/O, so an unknown value never opens a session.
+    my $cv_enc = _char_varchar_encoding($o{char_varchar_encoding});
     my $keepalive = _keepalive_options(%o);    # #257: checked before any I/O
     my $require_fs = _bool_option('require_forward_secrecy', $o{require_forward_secrecy});
     my $lvl = $o{security_level} // 0;
@@ -279,6 +305,7 @@ sub connect {
     }
     my $self = bless {
         drain_timeout => $drain_timeout,
+        char_varchar_encoding => $cv_enc,    # #951
         host     => $o{host},
         database => $o{database},
         user     => $o{user},
@@ -1035,6 +1062,7 @@ sub _query_start {
     # #292: the connection stays open after a failed load, so a reason or a
     # guard from an earlier statement must never reach this one.
     delete @$self{qw(load_fail load_guard)};
+    delete $self->{char_err};    # #951: a decode error belongs to one text
     $self->{q} = { heads => _statement_heads($sql), aligned => 1, ntags => 0 };
     return $sql;    # the encoded text: the caller sends this one
 }
@@ -1249,6 +1277,12 @@ sub _step {
             $self->{failed_statement} = @{ $rq->{results} } + 1;
             Carp::croak(_load_fail_text($lf, undef));
         }
+        # #951: a CHAR or VARCHAR value that char_varchar_encoding cannot
+        # decode. The answer has ended here, so the connection is in step
+        # and needs no cancel. The error never becomes NULL or empty text.
+        if (defined(my $ce = delete $self->{char_err})) {
+            die Smart::Wire::Client::Error->new($ce);
+        }
         push @{ $rq->{results} }, $rq->{res} if $rq->{res};    # rows but no tag (not seen live)
         Carp::croak('the server ignored the statement: ' . ABORTED_MSG) if $q->{abort_state};
         return $rq->{results};
@@ -1318,8 +1352,31 @@ sub _step {
         my $body = $self->_body;
         Carp::croak("'Y' before 'T'") unless $rq->{res};
         Carp::croak("'Y' before 'X'") unless $self->{dbos};
-        push @{ $rq->{res}{rows} },
-            _dbos_decode($self->{dbos}, $body, scalar @{ $rq->{res}{columns} });
+        # #951: after a CHAR or VARCHAR decode error, read and drop the rest
+        # of the rows. The error goes to the caller at 'Z'. A die here would
+        # end the read mid-answer, and the recovery sends a cancel; a close
+        # mid-answer restarts NPS 7.2 (#188).
+        return '' if defined $self->{char_err};
+        # #951: an early end of a stream drops the rest of the rows unread,
+        # so they are not decoded: a row that the caller never fetches must
+        # never raise a decode error (coordinator rule).
+        return '' if $self->{discard_rows};
+        my $row = eval {
+            _dbos_decode($self->{dbos}, $body, scalar @{ $rq->{res}{columns} },
+                $self->{char_varchar_encoding});
+        };
+        if (!$row) {
+            my $e = $@;
+            die $e unless ref $e eq 'HASH' && defined $e->{col};    # a malformed row
+            my $name = $rq->{res}{columns}[ $e->{col} ]{name} // '';
+            $self->{char_err} = sprintf(
+                'column %d (%s): the bytes of a CHAR or VARCHAR value are not valid UTF-8 '
+                . '(invalid byte 0x%02x at byte offset %d); set char_varchar_encoding to the '
+                . "encoding of the database (SQLSTATE 22021)",
+                $e->{col} + 1, $name, $e->{byte}, $e->{at});
+            return '';
+        }
+        push @{ $rq->{res}{rows} }, $row;
         return 'row';
     }
     elsif ($r eq 'C') {   # CommandComplete: tag like "INSERT 0 5"
@@ -2456,8 +2513,9 @@ sub _ext_receive_log_file {
 # fixed_fields_size, each prefixed with a little-endian u16 that INCLUDES
 # its own two bytes, padded to even length. Null bitmap at record offset 2,
 # bit k = PHYSICAL field k, LSB-first within each byte. CHAR/VARCHAR carry
-# the STORED encoding (LATIN9) regardless of session nz_encoding; N-types
-# and JSON are UTF-8.
+# the STORED bytes regardless of session nz_encoding: the connection option
+# char_varchar_encoding selects their decode (#951; LATIN9 by default).
+# N-types and JSON are UTF-8.
 
 sub _dbos_parse {
     my $body = shift;
@@ -2512,8 +2570,12 @@ sub _dbos_field_pos {
     return $p;
 }
 
+# $enc is the char_varchar_encoding (#951); undef means latin9. Under utf8,
+# CHAR or VARCHAR bytes that are not valid UTF-8 die with the hash
+# { col => index, byte => value, at => offset }; the caller names the column.
 sub _dbos_decode {
-    my ($d, $body, $cols) = @_;
+    my ($d, $body, $cols, $enc) = @_;
+    $enc //= 'latin9';
     my $rec_len = unpack('l>', substr($body, 0, 4));
     my $rec     = substr($body, 4, $rec_len);
     my @row;
@@ -2536,11 +2598,15 @@ sub _dbos_decode {
         elsif ($t == SW_DOUBLE) { $v = _fmt_double(unpack('d<', substr($rec, $pos, 8))) }
         elsif ($t == SW_FLOAT)  { $v = _fmt_real(unpack('f<', substr($rec, $pos, 4))) }
         elsif ($t == SW_BOOL)  { $v = ord(substr($rec, $pos, 1)) ? 'true' : 'false' }
-        elsif ($t == SW_CHAR)  { $v = _latin9(substr($rec, $pos, $flen)) }
+        elsif ($t == SW_CHAR)  { $v = _char_decode($enc, substr($rec, $pos, $flen), $i) }
         elsif ($t == SW_VARCHAR || $t == SW_VARFIXEDCHAR) {
             my $len = unpack('v', substr($rec, $pos, 2)) - 2;    # includes itself
-            $v = _latin9(substr($rec, $pos + 2, $len));
-            $v .= ' ' x ($flen - length($v)) if $t == SW_VARFIXEDCHAR && length($v) < $flen;
+            my $raw = substr($rec, $pos + 2, $len);
+            # #951: the size of a VARFIXEDCHAR is in stored bytes, so pad the
+            # bytes before the decode. A UTF-8 value has fewer characters
+            # than bytes; a pad after the decode would add too many spaces.
+            $raw .= ' ' x ($flen - length($raw)) if $t == SW_VARFIXEDCHAR && length($raw) < $flen;
+            $v = _char_decode($enc, $raw, $i);
         }
         elsif ($t == SW_NCHAR || $t == SW_NVARCHAR
             || $t == SW_JSON || $t == SW_JSONB || $t == SW_JSONPATH) {
@@ -2616,6 +2682,39 @@ sub _dbos_decode {
         push @row, $v;
     }
     return \@row;
+}
+
+# #951: the bytes of one CHAR or VARCHAR value (column index $i) as a Perl
+# character string, in the char_varchar_encoding $enc.
+sub _char_decode {
+    my ($enc, $b, $i) = @_;
+    return _latin9($b) if $enc eq 'latin9';
+    if ($enc eq 'latin1') {
+        # Each LATIN1 byte is the code point of the same value. The upgrade
+        # sets the utf8 flag and does not change the characters.
+        utf8::upgrade($b);
+        return $b;
+    }
+    # utf8: only well-formed UTF-8 (RFC 3629). utf8::decode alone is not
+    # enough: it accepts surrogates and code points above U+10FFFF, and it
+    # leaves invalid bytes as LATIN1 characters with no error. Bytes that are
+    # not valid must raise; they never become NULL, empty text or U+FFFD.
+    # Older Perl stops a quantified group after 32766 repeats, so the loop
+    # matches in steps of at most 30000 characters from the last position.
+    pos($b) = 0;
+    1 while $b =~ /\G(?:[\x00-\x7F]+
+                     | [\xC2-\xDF][\x80-\xBF]
+                     | \xE0[\xA0-\xBF][\x80-\xBF]
+                     | [\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}
+                     | \xED[\x80-\x9F][\x80-\xBF]
+                     | \xF0[\x90-\xBF][\x80-\xBF]{2}
+                     | [\xF1-\xF3][\x80-\xBF]{3}
+                     | \xF4[\x80-\x8F][\x80-\xBF]{2}){1,30000}/gcx;
+    my $at = pos($b) // 0;
+    die { col => $i, byte => ord(substr($b, $at, 1)), at => $at } if $at < length $b;
+    utf8::decode($b);
+    utf8::upgrade($b);    # an ASCII-only value gets the utf8 flag too
+    return $b;
 }
 
 # LATIN9 (ISO 8859-15) → Perl string. LATIN9 == LATIN1 except 8 positions.
@@ -2809,6 +2908,7 @@ sub finish {
     local $c->{wait_idle}    = $c->{drain_timeout};
     local $c->{deadline_hit} = 0;
     local $c->{early_end}    = 1;    # _recover_drain: no cancel (owner rule)
+    local $c->{discard_rows} = 1;    # #951: no decode, so no error, for dropped rows
     local $c->{last_data}    = Time::HiRes::time();    # _fill_until: idle deadline
     my $end;
     my $ok = eval {
