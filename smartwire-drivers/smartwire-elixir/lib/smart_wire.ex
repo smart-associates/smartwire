@@ -233,8 +233,12 @@ defmodule SmartWire do
   `utf8`, bytes that are not valid UTF-8 make the call return
   `{:error, message}` (SQLSTATE 22021) that names the column. The driver
   first reads the rest of the answer and sends no cancel request, so the
-  connection stays open. The server ran the whole SQL text, and an open
-  transaction stays open.
+  connection stays open. The server ran the whole SQL text. The decode error
+  does not fail an open transaction. When the server also sends an error in
+  the rest of the answer, the error has the server text and its SQLSTATE,
+  and the transaction is failed. In `stream/3`, the rows before the bad
+  value come first, and the error comes when the caller asks for the bad
+  row: a caller that stops before it gets no error.
   """
   @fs_needs_tls "require_forward_secrecy needs a TLS session, but the server declined TLS " <>
                   "(or the security level allows cleartext); the connection was closed before authentication."
@@ -804,7 +808,7 @@ defmodule SmartWire do
       String.contains?(msg, "SQLSTATE 40000") or String.contains?(msg, "the connection is closed") -> msg
       # (#954) A decode error of the client: the server ran every statement
       # of the text, so "statement k failed" would hide the later ones.
-      String.contains?(msg, "(SQLSTATE 22021)") -> msg
+      Process.get({__MODULE__, :decode_err}) -> msg
       true ->
         open = tx_open?(conn)
         failed = tx_failed?(conn)
@@ -906,14 +910,14 @@ defmodule SmartWire do
   defp drain_ms, do: Application.get_env(:smart_wire, :cancel_drain_ms, 10_000)
 
   defp begin_statement(%{state: st}) do
-    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err, :unload_created],
+    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err, :unload_created, :decode_err],
         do: Process.delete({__MODULE__, k})
     Process.put({__MODULE__, :in_query}, true)
     if st, do: :atomics.put(st, 1, :atomics.add_get(st, 3, 1))
   end
 
   defp end_statement(%{state: st}) do
-    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err, :in_query, :results, :stmt_err, :server_err, :co],
+    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err, :in_query, :results, :stmt_err, :server_err, :co, :decode_err],
         do: Process.delete({__MODULE__, k})
 
     if st do
@@ -1474,6 +1478,9 @@ defmodule SmartWire do
   defp transfer_socket(%{transport: :ssl, sock: s}, pid), do: :ssl.controlling_process(s, pid)
   defp transfer_socket(%{sock: s}, pid), do: :gen_tcp.controlling_process(s, pid)
 
+  # (#954) The rows before a bad CHAR or VARCHAR value are given; the error
+  # comes when the caller asks for the next element.
+  defp stream_next(%{decode_error: %Error{} = e}), do: raise(e)
   defp stream_next(%{done: true} = s), do: {:halt, s}
 
   defp stream_next(s) do
@@ -1491,7 +1498,14 @@ defmodule SmartWire do
       {:more, items} ->
         # The last rows come with the end of the answer: give them, then halt.
         stream_forget(s)
-        {stream_items(s, items), %{s | done: true}}
+
+        case List.last(items) do
+          {:decode_error, e} ->
+            {stream_items(s, Enum.drop(items, -1)), s |> Map.put(:done, true) |> Map.put(:decode_error, e)}
+
+          _ ->
+            {stream_items(s, items), %{s | done: true}}
+        end
 
       :done ->
         stream_forget(s)
@@ -1718,8 +1732,23 @@ defmodule SmartWire do
         reader_batch(%{rd | dbos: msg_dbos(conn)}, n, acc)
 
       ?Y ->
-        row = msg_dbos_row(conn, rd.cols && %Result{columns: rd.cols}, rd.dbos)
-        reader_batch(rd, n - 1, [row | acc])
+        res = rd.cols && %Result{columns: rd.cols}
+        body = read_body(conn)
+        res || recover_at_boundary(conn, "'Y' before 'T'")
+        rd.dbos || recover_at_boundary(conn, "'Y' before 'X'")
+
+        case dbos_row(conn, res, rd.dbos, body) do
+          {:row, row} ->
+            reader_batch(rd, n - 1, [row | acc])
+
+          {:charset, e} ->
+            # (#954) The answer is read to 'Z' here. The error goes after the
+            # rows before the bad one: the caller gets it only when it asks
+            # for the bad row. A caller that stops before it gets no error.
+            err = charset_failure(conn, res, e)
+            if Process.get({__MODULE__, :server_err}), do: raise(err)
+            reader_ok(rd, Enum.reverse([{:decode_error, err} | acc]))
+        end
 
       ?C ->
         tag = read_body(conn) |> :binary.split(<<0>>) |> hd()
@@ -2766,43 +2795,97 @@ defmodule SmartWire do
     body = read_body(conn)
     res || recover_at_boundary(conn, "'Y' before 'T'")
     dbos || recover_at_boundary(conn, "'Y' before 'X'")
+    case dbos_row(conn, res, dbos, body) do
+      {:row, row} -> row
+      {:charset, e} -> raise charset_failure(conn, res, e)
+    end
+  end
+
+  # (#954) A charset error comes back as a value: a raise inside
+  # whole_frame/3 would go to recover_at_boundary/2, which sends a cancel.
+  defp dbos_row(conn, res, dbos, body) do
     enc = conn.char_varchar_encoding
 
-    # (#954) A charset error comes back as a value: a raise inside
-    # whole_frame/3 would go to recover_at_boundary/2, which sends a cancel.
-    case whole_frame(conn, "Y", fn ->
-           try do
-             {:row, SmartWire.Dbos.decode_tuple(dbos, body, length(res.columns), enc)}
-           rescue
-             e in SmartWire.Dbos.CharsetError -> {:charset, e}
-           end
-         end) do
-      {:row, row} -> row
-      {:charset, e} -> charset_error(conn, res, e)
-    end
+    whole_frame(conn, "Y", fn ->
+      try do
+        {:row, SmartWire.Dbos.decode_tuple(dbos, body, length(res.columns), enc)}
+      rescue
+        e in SmartWire.Dbos.CharsetError -> {:charset, e}
+      end
+    end)
   end
 
   # (#954) Under char_varchar_encoding utf8, CHAR or VARCHAR bytes that are
   # not UTF-8. The statement ended well on the server, so the stream is in
   # step: read the rest of the answer to 'Z' and send NO cancel (a close in
-  # the middle of an answer restarts NPS 7.2, #188). Then fail the call, so
-  # the bad value never becomes a row, nil or U+FFFD. The connection stays
-  # open, and the transaction state does not change.
-  defp charset_error(conn, res, e) do
+  # the middle of an answer restarts NPS 7.2, #188). The caller then gets an
+  # error, so the bad value never becomes a row, nil or U+FFFD. The
+  # connection stays open.
+  #
+  # Coordinator rule (PR #967 review): a decode error is a client read error.
+  # It does not mark the transaction failed. Only when the server also sends
+  # an error in the rest of the answer, the transaction is failed and the
+  # error keeps the server text and its SQLSTATE.
+  defp charset_failure(conn, res, e) do
     name = case Enum.at(res.columns, e.index) do {n, _} -> " (#{n})"; _ -> "" end
 
-    msg =
+    what =
       "column #{e.index + 1}#{name}: the bytes of a CHAR or VARCHAR value are not valid UTF-8 " <>
         "(#{e.message}); set char_varchar_encoding to the encoding of the database; " <>
-        "the server ran the whole SQL text (SQLSTATE 22021)"
+        "the server ran the whole SQL text"
 
-    try do
-      drain_to_ready(conn)
-    rescue
-      e2 in Error -> raise Error, message: "#{msg}; then the read of the rest of the answer failed: #{e2.message}"
+    # batch_note/4 must not say "statement k failed": the server ran them all.
+    Process.put({__MODULE__, :decode_err}, true)
+
+    server =
+      try do
+        charset_drain(conn, nil)
+      rescue
+        e2 in Error ->
+          raise Error, message: "#{what} (SQLSTATE 22021); then the read of the rest of the answer failed: #{e2.message}"
+      end
+
+    case server do
+      nil ->
+        error_struct("#{what} (SQLSTATE 22021)", nil)
+
+      emsg ->
+        se = Error.server(emsg)
+        unless Process.get({__MODULE__, :sqlstate}), do: Process.put({__MODULE__, :sqlstate}, {se.sqlstate, se.rule, emsg})
+        Process.put({__MODULE__, :server_err}, true)
+        %Error{message: "#{emsg}; the driver also could not decode a value: #{what}",
+               sqlstate: se.sqlstate, rule: se.rule}
     end
+  end
 
-    raise Error, message: msg
+  # (#954) Read the rest of the answer to 'Z'. Returns the text of the first
+  # server error in it, or nil. An error inside a transaction fails it.
+  defp charset_drain(conn, server) do
+    r = read_byte(conn)
+    read_n(conn, 4)
+    unless r in [?N, ?C, ?Z], do: on_other_message()
+    body = read_body(conn)
+
+    case r do
+      ?Z ->
+        at_ready()
+        server
+
+      ?C ->
+        on_tag(conn, body |> :binary.split(<<0>>) |> hd())
+        charset_drain(conn, server)
+
+      ?N ->
+        on_notice(body)
+        charset_drain(conn, server)
+
+      ?E ->
+        if tx_open?(conn), do: set_tx(conn, 1, 1)
+        charset_drain(conn, server || body |> :binary.split(<<0>>) |> hd() |> String.trim())
+
+      _ ->
+        charset_drain(conn, server)
+    end
   end
 
   # (#668) The text row path (a query with no FROM) must give the value the

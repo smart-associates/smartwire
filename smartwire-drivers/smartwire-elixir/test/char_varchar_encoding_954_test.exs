@@ -76,6 +76,14 @@ defmodule CharVarcharEncoding954Test do
   def script("INSERT INTO t VALUES (1); bad; INSERT INTO t VALUES (2)"),
     do: {:send, ctag("INSERT 0 1") <> elem(script("bad"), 1) <> ctag("INSERT 0 1")}
 
+  # The bad row, then a server error in the same answer (#954 rule: the
+  # server error wins and fails the transaction).
+  def script("badE"),
+    do: {:send, msg("P", "") <> tdesc() <> xdesc() <> yrow("abcdefghijkl", @bad, @euro) <>
+                  err("Field cannot contain null values")}
+
+  def script("BEGIN"), do: {:send, ctag("BEGIN")}
+  def script("ROLLBACK"), do: {:send, ctag("ROLLBACK")}
   def script("SELECT 1"), do: {:send, select1("1")}
   def script(_), do: {:send, ctag("SELECT")}
 
@@ -190,6 +198,46 @@ defmodule CharVarcharEncoding954Test do
     r = SmartWire.query(c, "SELECT 1")
     check("after the stream, the connection runs SELECT 1", match?({:ok, %{rows: [["1"]]}}, r), inspect(r))
     check("no cancel request after the stream", "CANCEL" not in seen(st), inspect(seen(st)))
+    # (#954 rule) A caller that stops before the bad row gets no error.
+    took = try do {:ok, Enum.take(SmartWire.stream(c, "bad"), 1)} rescue e -> e end
+    check("a stream that stops before the bad row gets no error",
+          match?({:ok, [["abcdefghijkl", "ok", @euro]]}, took), inspect(took))
+    r = SmartWire.query(c, "SELECT 1")
+    check("after the early stop, the connection runs SELECT 1", match?({:ok, %{rows: [["1"]]}}, r), inspect(r))
+    got = Agent.start_link(fn -> [] end) |> elem(1)
+    st_res2 = try do
+      SmartWire.stream(c, "bad") |> Enum.each(fn row -> Agent.update(got, &[row | &1]) end)
+      :no_error
+    rescue
+      e in SmartWire.Error -> e
+    end
+    check("a stream gives the rows before the bad row, then 22021",
+          Agent.get(got, & &1) == [["abcdefghijkl", "ok", @euro]] and
+            match?(%SmartWire.Error{sqlstate: "22021"}, st_res2), inspect({Agent.get(got, & &1), st_res2}))
+
+    # (#954 rule) A decode error does not fail an open transaction.
+    {:ok, _} = SmartWire.query(c, "BEGIN")
+    tb = SmartWire.query(c, "bad")
+    check("in a transaction: the decode error is 22021", match?({:error, _}, tb), inspect(tb))
+    r = SmartWire.query(c, "SELECT 1")
+    check("the transaction is not failed by a decode error", match?({:ok, %{rows: [["1"]]}}, r), inspect(r))
+
+    # (#954 rule) A server error after the bad row: the server text and its
+    # SQLSTATE win, and the transaction is failed.
+    se = try do SmartWire.query!(c, "badE") rescue e in SmartWire.Error -> e end
+    check("a server error in the rest keeps the server SQLSTATE 23502",
+          match?(%SmartWire.Error{sqlstate: "23502"}, se) and String.contains?(se.message, "Field cannot contain null"),
+          inspect(se))
+    r = SmartWire.query(c, "SELECT 1")
+    check("then the transaction is failed (25P02)",
+          match?({:error, m} when is_binary(m), r) and String.contains?(elem(r, 1), "25P02"), inspect(r))
+    {:ok, _} = SmartWire.query(c, "ROLLBACK")
+    sse = try do Enum.to_list(SmartWire.stream(c, "badE")) rescue e in SmartWire.Error -> e end
+    check("a stream with a server error in the rest raises the server SQLSTATE",
+          match?(%SmartWire.Error{sqlstate: "23502"}, sse), inspect(sse))
+    r = SmartWire.query(c, "SELECT 1")
+    check("SELECT 1 after the server error", match?({:ok, %{rows: [["1"]]}}, r), inspect(r))
+    check("no cancel request in the transaction checks", "CANCEL" not in seen(st), inspect(seen(st)))
     SmartWire.close(c)
 
     # The same bytes under latin9 are no error (0xE9 is é).

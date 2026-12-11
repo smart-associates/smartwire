@@ -394,7 +394,13 @@ decode them.
   driver first reads the rest of the answer and sends no cancel request,
   so the connection stays open. The value never becomes `nil`, an empty
   string or a replacement character.
-- The server ran the whole SQL text, and an open transaction stays open.
+- The server ran the whole SQL text. The decode error does not fail an
+  open transaction.
+- When the server also sends an error in the rest of the answer, the error
+  has the server text and its SQLSTATE, and the transaction is failed.
+- In `stream/3`, the rows before the bad value come first. The error comes
+  when the caller asks for the bad row. A caller that stops before the bad
+  row gets no error.
 
 ```elixir
 {:ok, conn} = SmartWire.connect(host: "nps-host", database: "DEV",

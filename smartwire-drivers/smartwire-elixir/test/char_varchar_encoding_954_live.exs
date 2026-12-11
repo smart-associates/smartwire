@@ -55,6 +55,22 @@ defmodule Live954 do
       f = f + check(tag, "a stream raises SmartWire.Error 22021", match?(%SmartWire.Error{sqlstate: "22021"}, sq), inspect(sq))
       s2 = SmartWire.query(cu, "SELECT 1")
       f = f + check(tag, "SELECT 1 after the stream", match?({:ok, %{rows: [["1"]]}}, s2), inspect(s2))
+      # (#954 rule) A decode error does not fail an open transaction.
+      {:ok, _} = SmartWire.execute(cu, "BEGIN")
+      tb = SmartWire.query(cu, sel)
+      t1 = SmartWire.query(cu, "SELECT 1")
+      {:ok, _} = SmartWire.execute(cu, "ROLLBACK")
+      f = f + check(tag, "in a transaction: 22021, then SELECT 1 works (no 25P02)",
+                    match?({:error, _}, tb) and match?({:ok, %{rows: [["1"]]}}, t1), inspect({tb, t1}))
+      # (#954 rule) A stream that stops before the bad row gets no error.
+      two = "SELECT v FROM (SELECT 1 AS k, 'abc'::VARCHAR(20) AS v FROM I954_UTF8 " <>
+              "UNION ALL SELECT 2, v FROM I954_ENC) x ORDER BY k"
+      tk = try do {:ok, Enum.take(SmartWire.stream(cu, two), 1)} rescue e -> e end
+      f = f + check(tag, "a stream that stops before the bad row gets no error", match?({:ok, [["abc"]]}, tk), inspect(tk))
+      tl = try do {:ok, Enum.to_list(SmartWire.stream(cu, two))} rescue e in SmartWire.Error -> e end
+      f = f + check(tag, "the full stream raises 22021", match?(%SmartWire.Error{sqlstate: "22021"}, tl), inspect(tl))
+      s3 = SmartWire.query(cu, "SELECT 1")
+      f = f + check(tag, "SELECT 1 after the streams", match?({:ok, %{rows: [["1"]]}}, s3), inspect(s3))
       rn = SmartWire.query(cu, "SELECT n FROM I954_ENC")
       f = f + check(tag, "utf8: NVARCHAR stays UTF-8", match?({:ok, %{rows: [[@euro]]}}, rn), inspect(rn))
       r8 = SmartWire.query(cu, "SELECT v, length(v) FROM I954_UTF8")
