@@ -29,6 +29,26 @@ Long (README "About" section, registry long description):
 
 Every claim above is on https://smart-associates.biz (home page and https://smart-associates.biz/company/about-us/). Do not add numbers or claims that the website does not make.
 
+## Supported platforms
+
+SmartWire speaks the native Netezza (NPS) protocol, so it works with every system that runs Netezza Performance Server (NPS) software. Use ALL of these names in listings, keywords and READMEs, because customers search with the name of their own system:
+
+| Platform | Also known as | NPS software |
+|---|---|---|
+| IBM Netezza (TwinFin), IBM Netezza 1000 / N1001, IBM Netezza 100 (Skimmer), IBM Netezza High Capacity (C1000) | Netezza, TwinFin | NPS 6.x and 7.x |
+| IBM PureData System for Analytics N1001, N2001, N2002 | PDA, Striper | NPS 7.x |
+| IBM PureData System for Analytics N3001 | PDA, Mako | NPS 7.x |
+| IBM Netezza Performance Server for IBM Cloud Pak for Data System 1.x and 2.x | CP4DS, Hammerhead | NPS 11.x |
+| IBM Netezza Performance Server on IBM Cloud Pak for Data | CP4D, NPS for Cloud Pak for Data | NPS 11.x |
+| IBM N4001 | the Hammerhead successor | NPS 11.x |
+| IBM Netezza Performance Server as a Service on AWS and Azure | NPSaaS, Netezza SaaS | NPS 11.x |
+
+Tested live by us: NPS 7.2 and NPS 11.2. The other platforms run the same NPS software releases; say "works with" for them, and say "tested on" only for NPS 7.2 and NPS 11.2. Do not claim NPS 6.x or the SaaS service as tested until a live run proves it.
+
+Keywords for every registry: `netezza`, `ibm-netezza`, `nps`, `netezza-performance-server`, `puredata`, `puredata-system-for-analytics`, `pda`, `twinfin`, `striper`, `mako`, `hammerhead`, `cloud-pak-for-data`, `cp4d`, `cp4ds`, `n1001`, `n2001`, `n2002`, `n3001`, `n4001`, `npsaas` (as many as the registry allows; the first six first).
+
+Short platform line for descriptions: "Works with IBM Netezza, PureData System for Analytics (N1001, N2001, N2002, N3001), Netezza Performance Server on Cloud Pak for Data and Cloud Pak for Data System, IBM N4001 and NPS as a Service."
+
 ## Driver pages on the website (use as the homepage / documentation link)
 
 | Module | Page |
@@ -58,7 +78,7 @@ Every claim above is on https://smart-associates.biz (home page and https://smar
 3. Short description: the one-line text above, with the language filled in.
 4. Long description or README: the driver banner at the top, then the install command, then the "About" text, then the trademark notice.
 5. Icon or logo: `favicon-512.png` or `mark.png` wherever the registry accepts one (NuGet `PackageIcon`, DBeaver, GitHub organisation avatar, conda-forge and Meltano Hub logos).
-6. Keywords: `netezza`, `ibm-netezza`, `puredata`, `nps`, `database`, `driver`, plus the language and the API (`jdbc`, `dbapi`, `sqlalchemy`, `ado-net`, ...).
+6. Keywords: the platform keywords from "Supported platforms", plus `database`, `driver`, the language and the API (`jdbc`, `dbapi`, `sqlalchemy`, `ado-net`, ...). The description also carries the short platform line.
 7. Images in a README use absolute URLs (`https://raw.githubusercontent.com/...` of the public repository) because registries do not resolve relative paths.
 8. Trademark notice (below) wherever the name IBM or Netezza appears.
 
