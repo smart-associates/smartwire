@@ -62,7 +62,7 @@ def tdesc():
 
 
 class FakeNps:
-    """One session per TCP connection, numbered from 1. MANY sends 200
+    """One session per TCP connection, numbered from 1. SELECT MANY sends 200
     rows. 'bad' fails (and aborts an open transaction). A session whose
     number is in self.kill closes its socket before its next answer."""
 
@@ -105,7 +105,7 @@ class FakeNps:
                 elif "bad" in sql:
                     out = frame("E", b"ERROR:  bad\n\0")
                     aborted = in_tx
-                elif sql == "MANY":
+                elif sql == "SELECT MANY":
                     out = tdesc() + b"".join(row(i) for i in range(200)) + tag("SELECT")
                 elif head == "SELECT":
                     out = tdesc() + row(sql.split()[-1]) + tag("SELECT")
@@ -220,7 +220,7 @@ async def t_reset_transaction(nps, kw):
             check(not c.in_transaction, "the next caller gets no transaction")
             await c.begin()
             try:
-                await c.execute("bad")
+                await c.execute("DELETE FROM bad")
             except SmartWireError:
                 pass
             check(c.transaction_failed, "the transaction failed")
@@ -236,7 +236,7 @@ async def t_reset_stream_and_timeout(nps, kw):
     async with sa.create_pool(**kw, min_size=1, max_size=1) as pool:
         async with pool.acquire() as c:
             c.query_timeout = 5
-            st = c.stream("MANY", fetch_size=10)
+            st = c.stream("SELECT MANY", fetch_size=10)
             async for r in st:
                 break
         async with pool.acquire() as c2:
@@ -513,7 +513,7 @@ async def t_stream_drain_failure_drops(nps, kw):
     drain, the pool closes the connection."""
     async with sa.create_pool(**kw, min_size=0, max_size=1, health_check_after=None) as pool:
         c = await pool.acquire()
-        st = c.stream("MANY", fetch_size=10)
+        st = c.stream("SELECT MANY", fetch_size=10)
         async for _ in st:
             break
         real = c._stream.aclose
