@@ -1,10 +1,10 @@
 module github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12
 
-go 1.21
+go 1.26.0
 
 require (
 	github.com/golang-jwt/jwt/v5 v5.4.0
-	golang.org/x/sys v0.30.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
