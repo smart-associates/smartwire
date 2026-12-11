@@ -715,7 +715,7 @@ Connection c = DriverManager.getConnection("jdbc:smartwire://nps-host:5480/DEVEL
 | `Connection.abort(Executor)` | Returns at once. The close (cancel, drain, close) runs on the executor. |
 | `Connection.isValid(int timeout)` | Runs a probe query. Returns `false` when `timeout` seconds pass with no answer. A negative value throws HY024. |
 | `SmartWireDataSource`, `SmartWireConnectionPoolDataSource`, `SmartWirePooledConnection` | `javax.sql.DataSource`, `ConnectionPoolDataSource` and `PooledConnection`. See [DataSource and connection pools](#datasource-and-connection-pools-989). |
-| `Cli` (public class, `main(String[])`) | `java -jar smartwirejdbc.jar --install-dbeaver`, `--uninstall-dbeaver` (each with optional `--dbeaver-config <path>`), `--version` and `--help`. See [One-click DBeaver setup](#one-click-dbeaver-setup). |
+| `Cli` (public class, `main(String[])`) | `java -jar smartwirejdbc.jar` with no argument or `--help` (also `-h`, `-?`, `/?`, `help`) prints how to use the jar as a JDBC driver and the DBeaver commands. A double-click on the jar (no console) shows the same help in a dialog. `--version` prints the driver, JDBC and Java versions. `--install-dbeaver` and `--uninstall-dbeaver` (each with optional `--dbeaver-config <path>`) set up DBeaver; see [One-click DBeaver setup](#one-click-dbeaver-setup). An unknown argument exits with code 2. |
 
 ### Optional methods that throw SQLFeatureNotSupportedException
 

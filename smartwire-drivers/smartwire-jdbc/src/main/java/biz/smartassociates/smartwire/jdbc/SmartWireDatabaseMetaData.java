@@ -65,8 +65,8 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     }
     @Override public int getDatabaseMajorVersion() throws SQLException { return releasePart(1); }
     @Override public int getDatabaseMinorVersion() throws SQLException { return releasePart(2); }
-    @Override public int getJDBCMajorVersion() { return 4; }
-    @Override public int getJDBCMinorVersion() { return 2; }
+    @Override public int getJDBCMajorVersion() { return DriverVersion.JDBC_MAJOR; }
+    @Override public int getJDBCMinorVersion() { return DriverVersion.JDBC_MINOR; }
     @Override public String getUserName() { return wire.user; }
     @Override public String getURL() { return "jdbc:smartwire://" + wire.host + "/" + wire.database; }
     @Override public Connection getConnection() { return connection; }

@@ -117,6 +117,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.Utf8Strict996Test
   biz.smartassociates.smartwire.jdbc.CallableBatch989Test
   biz.smartassociates.smartwire.jdbc.DataSource989Test
+  biz.smartassociates.smartwire.jdbc.CliHelpTest
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
