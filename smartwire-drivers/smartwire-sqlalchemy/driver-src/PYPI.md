@@ -29,7 +29,7 @@ Before 0.2.12, the SmartWire repository shipped the wheels
 `smartwire_pyida-1.2+smart.N`. The old `smartwire-python` and the new
 `smartwire` hold the same `smartwire` module files.
 
-**Warning:** if you install `smartwire-python` 0.2.12 while the old
+**Warning:** if you install `smartwire-python` 0.2.13 while the old
 `smartwire-python` is installed, pip removes the `smartwire` module and
 reports success. The same occurs if you install `smartwire` and then remove
 the old `smartwire-python`. After that, `import smartwire` fails with
@@ -43,11 +43,11 @@ Do these steps once, in this order:
    pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida
    ```
 
-2. Install the package with the version pinned. pip sorts 0.2.12 below the
+2. Install the package with the version pinned. pip sorts 0.2.13 below the
    old version numbers, so `pip install --upgrade` keeps an old wheel:
 
    ```
-   pip install "smartwire-sqlalchemy==0.2.12"
+   pip install "smartwire-sqlalchemy==0.2.13"
    ```
 
 3. Make sure that the import works:
@@ -140,6 +140,7 @@ The settings, the session files and the environment variables are in the
 | `engine.dialect.text_length` | attribute | `4000` | Length of `Text`, `UnicodeText` and `String()` with no length. NPS refuses `VARCHAR` with no length. |
 | `engine.dialect.binary_length` | attribute | `32000` | Length of `LargeBinary` with no length (`VARBINARY(n)`). |
 | `?char_varchar_encoding=` | URL query | `latin9` | Python codec of CHAR and VARCHAR bytes, for example `utf8` or `cp1252`. |
+| `?json_encoding=` | URL query | `auto` | Decode of JSON, JSONB and JSONPATH values: `auto` (UTF-8, then LATIN9), `utf8` or `latin9`. |
 
 ## Types
 

@@ -18,7 +18,7 @@ Executables (custom Python code that runs inside the database).
 | Source | `driver-src/` |
 | Driver | `smartwire` (PyPI `smartwire`), imported as `import smartwire as nzpy` |
 | Sample data | upstream's `ae/datasets/` (15 MB of CSV files) is not in this fork |
-| Release | `smartwire-pyida` 0.2.12: `wheels/smartwire_pyida-0.2.12-py3-none-any.whl`, built from `driver-src/pyproject.toml`. On PyPI as `smartwire-pyida` from 0.2.12 (#941). The code of 0.2.12 is the code of 1.2+smart.20 |
+| Release | `smartwire-pyida` 0.2.13: `wheels/smartwire_pyida-0.2.13-py3-none-any.whl`, built from `driver-src/pyproject.toml`. On PyPI as `smartwire-pyida` from 0.2.12 (#941). The code of 0.2.12 is the code of 1.2+smart.20 |
 | Python | 3.9 or later |
 
 ## Install
@@ -30,8 +30,8 @@ pip install smartwire-pyida             # from PyPI, from 0.2.12; installs smart
 Or install the two wheels in `wheels/`:
 
 ```bash
-pip install wheels/smartwire-0.2.12-py3-none-any.whl \
-            wheels/smartwire_pyida-0.2.12-py3-none-any.whl
+pip install wheels/smartwire-0.2.13-py3-none-any.whl \
+            wheels/smartwire_pyida-0.2.13-py3-none-any.whl
 ```
 
 From 0.2.12 the version is the SmartWire release number (before:
@@ -65,7 +65,7 @@ Before 0.2.12, the SmartWire repository shipped the wheels
 `smartwire_pyida-1.2+smart.N`. The old `smartwire-python` and the new
 `smartwire` hold the same `smartwire` module files.
 
-**Warning:** if you install `smartwire-python` 0.2.12 while the old
+**Warning:** if you install `smartwire-python` 0.2.13 while the old
 `smartwire-python` is installed, pip removes the `smartwire` module and
 reports success. The same occurs if you install `smartwire` and then remove
 the old `smartwire-python`. After that, `import smartwire` fails with
@@ -79,11 +79,11 @@ Do these steps once, in this order:
    pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida
    ```
 
-2. Install the package with the version pinned. pip sorts 0.2.12 below the
+2. Install the package with the version pinned. pip sorts 0.2.13 below the
    old version numbers, so `pip install --upgrade` keeps an old wheel:
 
    ```
-   pip install "smartwire-pyida==0.2.12"
+   pip install "smartwire-pyida==0.2.13"
    ```
 
 3. Make sure that the import works:
@@ -150,7 +150,7 @@ Compared with IBM nzpyida at fork point `3d889d0`. This table lists API-visible 
 | NEW | Dict `dsn` keys `ssl_verify`, `ssl_root_cert` | None | Merged into the `ssl` dict of the driver |
 | NEW | `utils.quote_identifier()`, `quote_names()`, `quote_string()`, `sql_literal()`, `inza_value()`, `inza_list_item()` | None | Quoting and value checks that every SQL builder uses |
 | NEW | `ae.result_builder.table_sql()`, `ae.shaper.check_package_name()` | None | Quoted table name; package name check |
-| NEW | `smartwire_pyida.__version__` | None | `"0.2.12"`, the SmartWire release number (`"1.2+smart.20"` before #941) |
+| NEW | `smartwire_pyida.__version__` | None | `"0.2.13"`, the SmartWire release number (`"1.2+smart.20"` before #941) |
 | REMOVED | Dependency on `pypyodbc` | Required | Not required |
 | REMOVED | Effect of the `AUTOCOMMIT` environment variable | Decided the commit of every connection | None |
 | REMOVED | Sample data `ae/datasets/` (15 MB of CSV) and upstream test suites in the wheel | Shipped | Not in this fork |
@@ -178,6 +178,7 @@ Compared with IBM nzpyida at fork point `3d889d0`. This table lists API-visible 
 | The three notebooks in `smartwire_pyida/ae/client code examples/` have placeholders for the Watson Studio project id and project access token, and a first cell that says so | Upstream committed a real project id and access token (IBM's, public in the upstream repository). We cannot revoke it; we do not redistribute it. It remains in the history of this repository at the fork-point commit `fe1fae7` |
 | The distribution is `smartwire-pyida` and the import name `smartwire_pyida`; `pyproject.toml` replaces upstream's `setup.py`, `setup.cfg`, `MANIFEST.in` and `VERSION`; the wheel names Smart Associates Limited as author and declares `BSD-3-Clause` | Upstream's metadata named the package `nzpyida` and IBM Corp. (with two IBM engineers' addresses) as author of what is now our modified build. Release name decided by Huw (#13). The wheel leaves out upstream's test suites and example scripts |
 | An uploaded column name goes through `quote_identifier` in `utils.py` | A `"` in a DataFrame column name changed the DDL. NPS refuses a `"` in a name, so the upload now fails with the server's own message |
+| 0.2.13: no code change. The version follows the SmartWire release, as for every SmartWire Python package | The four packages have one version, so a new driver release raises this version too |
 | 0.2.12 (#941): the version is the SmartWire release number, the same for every SmartWire Python package; the driver dependency is `smartwire>=0.2.12`; the wheel names Smart Associates (smartwire-support@smart.associates) as author and maintainer; PYPI.md is the PyPI page | PyPI refuses a local version such as `1.2+smart.20`, and `smartwire-python>=1.17.6` can never match the new driver versions |
 | 1.2+smart.20 (#892): `IdaDataBase.__exit__(self, exc_type, exc, tb)` closes the connection and returns False, so `with IdaDataBase(...)` works and an error inside the block propagates | Upstream nzpyida 3d889d0 has `__exit__(self)` (base.py 1779): every with-block raised TypeError on exit, hid the real error and skipped the close. Offline proof: test/with_block_892_test.py |
 | 1.2+smart.19 (#681): `IdaSeries.min()` and `.max()` read the result with `.iloc[0]`, not `result[0]` | Upstream nzpyida 3d889d0 has `result[0]`: a FutureWarning on pandas 2 and a KeyError on pandas 3, because the result is indexed by the column name. Offline proof: test/series_iloc_681_test.py, on pandas 2 and pandas 3 |

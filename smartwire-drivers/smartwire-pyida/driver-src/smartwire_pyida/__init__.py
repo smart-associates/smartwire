@@ -14,7 +14,7 @@
 # #941: the SmartWire release number, the same for every SmartWire Python
 # package on PyPI (PyPI refuses a "+smart.N" local version). pyproject.toml
 # reads this line. The IBM base (nzpyida 1.2) is in the package description.
-__version__ = "0.2.12"
+__version__ = "0.2.13"
 
 from .base import IdaDataBase
 from .frame import IdaDataFrame
