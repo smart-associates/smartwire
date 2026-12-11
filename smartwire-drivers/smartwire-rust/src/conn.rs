@@ -193,6 +193,8 @@ impl Rows {
 
     /// Column index by case-insensitive name (unquoted identifiers fold to
     /// upper case on NPS, so case-insensitive lookup is what users expect).
+    /// (#1054) When two columns have the name, this gives the first;
+    /// [`Rows::get`] refuses such a name.
     pub fn column_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))
     }
@@ -524,7 +526,13 @@ impl Value {
             // (#980) The typed values print only digits, signs, ':', '.',
             // ' ' and "BC" (see their Display), so no quote can appear.
             // The leading space keeps a '-' away from a '-' of the SQL (#46).
-            Value::Numeric(n) => Ok(format!(" {n}")),
+            // (#1054) A scale-0 value ends with '.', because NPS reads a
+            // bare "5" as INTEGER (so "? / 2" gave 2) and "5." as NUMERIC
+            // (2.500000; measured on NPS 7.2 and 11.2).
+            Value::Numeric(n) => {
+                let t = n.to_string();
+                Ok(if t.contains('.') { format!(" {t}") } else { format!(" {t}.") })
+            }
             Value::Date(d) => Ok(format!(" CAST('{d}' AS DATE)")),
             Value::Time(t) => Ok(format!(" CAST('{t}' AS TIME)")),
             Value::Timestamp(t) => Ok(format!(" CAST('{t}' AS TIMESTAMP)")),
@@ -974,7 +982,13 @@ fn sets_datestyle(sql: &str) -> bool {
             i = skip(i);
             if i >= b.len() { return false; }
             start = false;
-            let (w, j) = word(i);
+            let (w, mut j) = word(i);
+            // (#1054) ALTER SESSION SET DATESTYLE is the same change as SET
+            // DATESTYLE: read past "ALTER SESSION" and check the SET.
+            let w = if w == "ALTER" {
+                let (w2, j2) = word(j);
+                if w2 == "SESSION" { let (w3, j3) = word(j2); j = j3; w3 } else { w }
+            } else { w };
             if w == "SET" {
                 let (mut w, j) = word(j);
                 if w == "SESSION" || w == "LOCAL" { w = word(j).0; }
@@ -4613,13 +4627,16 @@ mod tests {
         for q in ["SET DATESTYLE TO 'GERMAN'", "set datestyle='SQL, DMY'",
                   "  /* c */ Set  DateStyle = ISO", "select 1; SET DATESTYLE TO SQL",
                   "SET SESSION DATESTYLE TO 'SQL'", "-- x\nset datestyle to german",
-                  "select 1 /* a */; set datestyle to sql"] {
+                  "select 1 /* a */; set datestyle to sql",
+                  "ALTER SESSION SET DATESTYLE TO 'SQL'", "alter /* c */ session set datestyle = german",
+                  "select 1; Alter Session Set DateStyle TO ISO"] {
             assert!(sets_datestyle(q), "not detected: {q}");
         }
         for q in ["select 'SET DATESTYLE TO SQL'", "-- SET DATESTYLE TO SQL\nselect 1",
                   "SET TIME ZONE 'UTC'", "select datestyle from t",
                   "select 1 as \"x;set datestyle\"", "SHOW DATESTYLE",
-                  "select ';'; select 'set datestyle'"] {
+                  "select ';'; select 'set datestyle'",
+                  "ALTER SESSION SET PRIORITY TO LOW", "ALTER TABLE t SET datestyle"] {
             assert!(!sets_datestyle(q), "false refusal: {q}");
         }
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -4953,6 +4970,9 @@ mod tests {
                          CAST('2024-02-29 03:04:05.000006' AS TIMESTAMP),  CAST('12:00:00-05:30' AS TIME WITH TIME ZONE),  \
                          CAST('1 year 2 mons -01:00:00' AS INTERVAL),  hex_to_binary('C3A927'), NULL,  7, 'it''s'");
         assert_eq!(Value::from(Some(1.5f32)), Value::Float(1.5));
+        // (#1054) Scale 0 stays NUMERIC on the server: "5." and never "5".
+        let p = crate::params![Numeric::from_str("5").unwrap(), Numeric::from_str("-12345678901234567890123").unwrap()];
+        assert_eq!(render_params("SELECT ? / 2, ?", p).unwrap(), "SELECT  5. / 2,  -12345678901234567890123.");
         assert_eq!(Value::from(&b"ab"[..]), Value::Bytes(b"ab".to_vec()));
         assert!(crate::params![].is_empty());
     }
