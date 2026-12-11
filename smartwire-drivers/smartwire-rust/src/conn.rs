@@ -2562,6 +2562,9 @@ impl Connection {
                 b'Z' => { // ReadyForQuery: length (always 0) + empty body
                     self.read_body()?;
                     self.reached_ready = true;
+                    // (#1014) The answer is complete: a cancel from now on
+                    // would hit an idle session (#1025 class). Stop new ones.
+                    self.run_state.answer_complete();
                     if let Some(t) = st.dml_total { self.last_update_count = t; }
                     // Rows with no 'C' tag still belong to the caller.
                     if let Some(rs) = st.rows.take() {
@@ -7730,6 +7733,41 @@ mod tests {
         impl<T: ?Sized> AmbiguousIfSync<()> for T {}
         impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
         <Connection as AmbiguousIfSync<_>>::check();
+    }
+
+    /// (#1014, #1025 class) A CancelHandle request that starts after the
+    /// driver read 'Z' sends nothing: the session is idle (here in an open
+    /// transaction), and a cancel would abort that transaction.
+    #[test]
+    fn no_cancel_after_ready_for_query_1014() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        l.set_nonblocking(true).unwrap();
+        let (server, mut c) = scripted(&[answer(&["BEGIN"]), answer(&["INSERT 0 1"])].concat());
+        c.cancel_target = Some(CancelTarget { addr, pid: 1, key: 2 });
+        let h = c.cancel_handle().unwrap();
+        c.begin().unwrap();
+        // Accept and close every cancel socket on another thread, so that a
+        // request that the guard lets through returns at once.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop2, seen) = (stop.clone(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let seen2 = seen.clone();
+        let acceptor = std::thread::spawn(move || while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Ok((s, _)) = l.accept() { seen2.fetch_add(1, std::sync::atomic::Ordering::SeqCst); drop(s); }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        });
+        let got = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let got2 = got.clone();
+        crate::cancel::test_hook::AFTER_READY.with(|f| *f.borrow_mut() = Some(Box::new(move || {
+            *got2.lock().unwrap() = Some(h.cancel().map_err(|e| e.message().to_string()));
+        })));
+        assert_eq!(c.execute("INSERT INTO t VALUES (1)").unwrap(), 1);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        acceptor.join().unwrap();
+        assert_eq!(*got.lock().unwrap(), Some(Ok(false)), "the late cancel must send nothing");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "no cancel socket may open");
+        assert!(c.in_transaction() && !c.transaction_failed());
+        drop(server);
     }
 
     /// The pid and key of BackendKeyData 'K' are kept at connect.

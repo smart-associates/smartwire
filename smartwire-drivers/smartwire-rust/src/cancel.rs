@@ -137,6 +137,18 @@ impl RunState {
         g.last
     }
 
+    /// (#1014, #1025 class) The answer of the running call is complete:
+    /// the driver read its ReadyForQuery 'Z'. From here no new
+    /// [`CancelHandle`] request may start. A cancel that reaches the
+    /// server now finds an idle session, and NPS then aborts an open
+    /// transaction and sends an error after the 'Z' (measured on NPS 11.2
+    /// in #1025). A request already in flight is waited for by `end`.
+    pub(crate) fn answer_complete(&self) {
+        self.lock().running = 0;
+        #[cfg(test)]
+        test_hook::fire();
+    }
+
     /// End call `id`: no new request can start, then wait (at most 5 s) for
     /// the requests in flight to finish their EOF read. Returns whether a
     /// CancelHandle request hit this call.
@@ -479,4 +491,13 @@ impl Read for Timed {
 impl Write for Timed {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.inner.write(buf) }
     fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
+}
+
+/// (#1014) A test runs code at the moment the driver read 'Z' and before
+/// the call ended: the window of a late cancel.
+#[cfg(test)]
+pub(crate) mod test_hook {
+    use std::cell::RefCell;
+    thread_local! { pub static AFTER_READY: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None); }
+    pub fn fire() { AFTER_READY.with(|h| if let Some(f) = h.borrow_mut().take() { f() }); }
 }
