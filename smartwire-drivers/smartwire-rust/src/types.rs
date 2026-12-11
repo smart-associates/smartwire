@@ -410,6 +410,11 @@ impl FromSql for f32 {
         if f.is_infinite() && v.is_finite() {
             return Err(Error::new(format!("column {}: the value {v} is out of the range of f32", column.name)));
         }
+        // (#1054) A non-zero value below the smallest f32 would become 0.0:
+        // a silent change of the value, so refuse it as the overflow is refused.
+        if f == 0.0 && v != 0.0 {
+            return Err(Error::new(format!("column {}: the value {v} is too small for f32 (it would read as 0)", column.name)));
+        }
         Ok(f)
     }
 }
@@ -441,9 +446,16 @@ impl FromSql for Vec<u8> {
 
 /// A column position or a column name (case-insensitive: NPS folds an
 /// unquoted name to upper case).
+///
+/// (#1054) A name that two or more columns have (`SELECT 1, 2` gives two
+/// columns `?COLUMN?`) is an error in [`Row::get`] and [`Row::text`]: the
+/// driver cannot know which one you mean. Read such a column by position,
+/// or give the columns distinct names with `AS`.
 pub trait ColumnIndex {
     fn index_in(&self, columns: &[Column]) -> Option<usize>;
     fn describe(&self) -> String;
+    /// True when the index names more than one column. A position never does.
+    fn is_ambiguous(&self, _columns: &[Column]) -> bool { false }
 }
 impl ColumnIndex for usize {
     fn index_in(&self, columns: &[Column]) -> Option<usize> { (*self < columns.len()).then_some(*self) }
@@ -452,6 +464,9 @@ impl ColumnIndex for usize {
 impl ColumnIndex for &str {
     fn index_in(&self, columns: &[Column]) -> Option<usize> { columns.iter().position(|c| c.name.eq_ignore_ascii_case(self)) }
     fn describe(&self) -> String { format!("column {self:?}") }
+    fn is_ambiguous(&self, columns: &[Column]) -> bool {
+        columns.iter().filter(|c| c.name.eq_ignore_ascii_case(self)).nth(1).is_some()
+    }
 }
 
 /// One row with its columns, for typed reads: `row.get::<i64, _>("ID")?`.
@@ -477,6 +492,11 @@ impl<'a> Row<'a> {
         T::from_sql(&self.columns[i], self.values[i].as_deref())
     }
     fn position<I: ColumnIndex>(&self, idx: &I) -> Result<usize> {
+        // (#1054) Never give the first of two equal names in silence.
+        if idx.is_ambiguous(self.columns) {
+            return Err(Error::new(format!("{} is ambiguous: two or more columns have this name; read it by \
+                                           position or give the columns distinct names with AS", idx.describe())));
+        }
         idx.index_in(self.columns).filter(|i| *i < self.values.len())
             .ok_or_else(|| Error::new(format!("no {} in this row ({} columns)", idx.describe(), self.values.len())))
     }
@@ -563,6 +583,11 @@ mod tests {
         assert_eq!(get::<f64>(Some("-Infinity")).unwrap(), f64::NEG_INFINITY);
         assert!(get::<f64>(Some("inf")).is_err());
         assert!(get::<f32>(Some("1e300")).is_err(), "no silent infinity");
+        // (#1054) No silent zero; a subnormal f32 and a real zero still read.
+        assert!(get::<f32>(Some("1e-50")).unwrap_err().message().contains("too small for f32"));
+        assert!(get::<f32>(Some("-1e-50")).is_err());
+        assert_eq!(get::<f32>(Some("1e-40")).unwrap(), 1e-40f32);
+        assert_eq!(get::<f32>(Some("-0")).unwrap(), 0.0f32);
         assert_eq!(get::<f32>(Some("0.1")).unwrap(), 0.1f32);
         assert!(get::<bool>(Some("true")).unwrap() && !get::<bool>(Some("f")).unwrap());
         assert!(get::<bool>(Some("yes")).is_err());
@@ -584,5 +609,12 @@ mod tests {
         assert!(r.get::<i64, _>(2).unwrap_err().message().contains("no column 2"));
         assert!(r.get::<i64, _>("nope").unwrap_err().message().contains("no column \"nope\""));
         assert_eq!(r.text(0).unwrap(), Some("7"));
+        // (#1054) Two columns with one name: by name is an error, by position works.
+        let cols = vec![col("?COLUMN?"), col("?column?"), col("X")];
+        let vals = vec![Some("1".to_string()), Some("2".to_string()), Some("3".to_string())];
+        let r = Row::new(&cols, &vals);
+        assert!(r.get::<i64, _>("?COLUMN?").unwrap_err().message().contains("is ambiguous"));
+        assert!(r.text("?column?").unwrap_err().message().contains("is ambiguous"));
+        assert_eq!((r.get::<i64, _>(1).unwrap(), r.get::<i64, _>("x").unwrap()), (2, 3));
     }
 }
