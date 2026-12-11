@@ -138,4 +138,47 @@ rescue SmartWire::Error => e
 end
 c.close
 fake.close
+
+# ---- (#1026) after a value that does not parse, no later row reaches the caller ------------
+# Both read paths (text rows 'D' and dbos tuples 'Y') skip every row after
+# the first ValueDecodeError and raise it at 'Z'. Without the skip, each_row
+# gave the block the rows AFTER the bad one, so the caller saw rows 1 and 3
+# and could not know that row 2 was missing until the end.
+def vc_dbos
+  head = [0, 1, 0, 0, 0, 0, 4, 0, 1].pack('l>9')
+  msg('X', head + [SmartWire::Client::SW_VARCHAR, 40, 0, 0, 0, 0, 0, 0, 0].pack('l>9'))
+end
+
+def vc_tuple(text)
+  rec = "\0\0\0\0".b + [text.bytesize + 2].pack('v') + text.b
+  rec << "\0" if rec.bytesize.odd?
+  msg('Y', [rec.bytesize].pack('l>') + rec)
+end
+seq = FakeNps.new do |sql, sock, _f|
+  case sql
+  when 'DSEQ' then sock.write(desc(['I', 23]) + text_row('1') + text_row('x') + text_row('3') + done + ready)
+  when 'YSEQ' then sock.write(desc(['I', 23]) + vc_dbos + vc_tuple('1') + vc_tuple('x') + vc_tuple('3') + done + ready)
+  else sock.write(row_desc + data_row(1) + done + ready)
+  end
+end
+cs = connect(seq, typed: true)
+%w[DSEQ YSEQ].each do |q|
+  got = []
+  begin
+    cs.each_row(q) { |r| got << r }
+    check(false, "#{q}: a bad INT4 text must raise")
+  rescue SmartWire::ValueDecodeError => e
+    check(e.message.include?('column 1 (I)'), "#{q}: #{e.message}")
+  end
+  check(got == [[1]], "#{q}: no row after the bad one reaches the block: #{got.inspect}")
+  begin
+    cs.query(q)
+    check(false, "#{q}: query must raise too")
+  rescue SmartWire::ValueDecodeError => e
+    check(e.results.empty?, "#{q}: no partial result: #{e.results.inspect}")
+  end
+  check(cs.query('SELECT 1').rows == [[1]], "#{q}: the connection is in step")
+end
+cs.close
+seq.close
 finish!
