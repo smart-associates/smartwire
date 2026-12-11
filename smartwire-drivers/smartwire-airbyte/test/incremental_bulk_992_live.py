@@ -8,12 +8,13 @@ Exit 0 ok, 1 fail, 2 no host.
 Run (from smartwire-drivers): python smartwire-airbyte/test/incremental_bulk_992_live.py
 
 Checks on each host:
-  - a full_refresh read streams 2011 rows, and write (batch_size 500, four
+  - a full_refresh read streams 2013 rows, and write (batch_size 500, five
     external-table loads) makes a table equal to the source (tricky
-    strings, NULLs, a BC date, NUMERIC, TIMESTAMP);
+    strings with control characters, NULLs, a BC date, NUMERIC, TIMESTAMP);
   - an incremental read emits per-stream STATE with the last cursor; the
     next read with that STATE reads only the rows from the cursor on;
-  - a bad value fails the write: rc 1, TRACE, and the table keeps its rows;
+  - a bad value fails the write: rc 1, TRACE with no row value, and the
+    table keeps its rows;
   - no temp directory of the destination is left.
 """
 import asyncio
@@ -31,7 +32,8 @@ from smartwire_airbyte import connector as C  # noqa: E402
 
 SRC, SEED, DST = "I992_SRC", "I992_SEED", "I992_DST"
 TRICKY = ["NULL", "null", "", "a|b", "a\\b", "x" + chr(10) + "y", "x" + chr(13) + "z",
-          "€ uro", "\\NULL", "tab" + chr(9) + "x"]
+          "€ uro", "\\NULL", "tab" + chr(9) + "x", "bell" + chr(7), chr(1) + chr(31)]
+N = len(TRICKY) + 1 + 2000  # tricky rows, the NULL row, the generated rows
 FAILS = []
 
 
@@ -82,7 +84,7 @@ def setup(host):
     for i, t in enumerate(TRICKY):
         stmts.append("INSERT INTO %s VALUES (%d, %s, %d.125, '2024-01-15', '2024-01-15 10:20:30.5',"
                      " true)" % (SRC, i + 1, lit(t), i))
-    stmts.append("INSERT INTO %s VALUES (11, NULL, NULL, '0044-03-15 BC', NULL, NULL)" % SRC)
+    stmts.append("INSERT INTO %s VALUES (%d, NULL, NULL, '0044-03-15 BC', NULL, NULL)" % (SRC, len(TRICKY) + 1))
     for off in (100, 1100):
         stmts.append("INSERT INTO %s SELECT k, 'r' || k, k * 0.5, '2000-01-01'::date + k,"
                      " '2001-01-01 00:00:00'::timestamp + cast(k || ' minutes' AS interval),"
@@ -123,7 +125,7 @@ def run(label, host):
                              "destination_sync_mode": "overwrite"}]}
         rc, msgs = capture(C.cmd_read, cfg, full, 1)
         recs = [m for m in msgs if m["type"] == "RECORD"]
-        check(label, "full_refresh read streamed 2011 records", rc == 0 and len(recs) == 2011,
+        check(label, "full_refresh read streamed %d records" % N, rc == 0 and len(recs) == N,
               (rc, len(recs), msgs[-1:]))
         lines = "\n".join(json.dumps(m) for m in msgs)
         rc, out = capture(C.cmd_write, cfg, full, io.StringIO(lines))
@@ -134,14 +136,14 @@ def run(label, host):
         dst = asyncio.run(rows_of(host, q % DST))
         diff = [(a, b) for a, b in zip(src, dst) if [a[0], a[1], a[3], a[5]] != [b[0], b[1], b[3], b[5]]]
         check(label, "destination equals source (ID, text, date, boolean)",
-              len(src) == len(dst) == 2011 and not diff, (len(src), len(dst), diff[:3]))
+              len(src) == len(dst) == N and not diff, (len(src), len(dst), diff[:3]))
         num = [(a[0], a[2], b[2]) for a, b in zip(src, dst)
                if (a[2] is None) != (b[2] is None) or (a[2] is not None and float(a[2]) != float(b[2]))]
         check(label, "NUMERIC values equal", not num, num[:3])
         ts = [(a[0], a[4], b[4]) for a, b in zip(src, dst) if a[4] != b[4]]
         check(label, "TIMESTAMP values equal", not ts, ts[:3])
         tricky = [r[1] for r in dst[:len(TRICKY)]]
-        check(label, "tricky strings unchanged ('NULL', '', '|', LF, CR, ...)", tricky == TRICKY,
+        check(label, "tricky strings unchanged ('NULL', '|', LF, control chars)", tricky == TRICKY,
               tricky)
         check(label, "NULL stays NULL, BC date kept", dst[len(TRICKY)][1] is None
               and dst[len(TRICKY)][3] == "0044-03-15 BC", dst[len(TRICKY)])
@@ -164,14 +166,17 @@ def run(label, host):
         lines = "\n".join(json.dumps(m) for m in msgs)
         rc, out = capture(C.cmd_write, cfg, inc, io.StringIO(lines))
         n = asyncio.run(rows_of(host, "SELECT count(*) FROM %s" % DST))[0][0]
-        check(label, "append write of the incremental rows", rc == 0 and n == "2013", (rc, n, out[-1:]))
+        check(label, "append write of the incremental rows", rc == 0 and n == str(N + 2), (rc, n, out[-1:]))
 
         bad = "\n".join(json.dumps({"type": "RECORD", "record": {
             "stream": DST, "data": {"ID": v, "S": "x"}, "emitted_at": 1}}) for v in (1, "abc"))
         rc, out = capture(C.cmd_write, cfg, inc, io.StringIO(bad))
         n2 = asyncio.run(rows_of(host, "SELECT count(*) FROM %s" % DST))[0][0]
-        check(label, "bad value fails the write; rows unchanged", rc == 1 and out[-1]["type"] == "TRACE"
-              and "abc" in out[-1]["trace"]["error"]["message"] and n2 == "2013", (rc, out[-1:], n2))
+        msg = out[-1]["trace"]["error"]["message"] if out and out[-1]["type"] == "TRACE" else ""
+        check(label, "bad value fails the write; rows unchanged", rc == 1 and msg
+              and n2 == str(N + 2), (rc, out[-1:], n2))
+        check(label, "error text names the reason, not the value (#992)",
+              "external representation" in msg and "abc" not in json.dumps(out), msg)
         check(label, "no temp directory left", ours() == before, (before, ours()))
     finally:
         teardown(host)

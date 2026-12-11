@@ -786,7 +786,11 @@ async def _load_rows(c, work: str, name: str, cols: List[str], types: Dict[str, 
         sql = (f"INSERT INTO {name} ({collist}) SELECT * FROM EXTERNAL {_sql_text(path)} ("
                + ", ".join(f"{n} {t}" for n, t in fields)
                + ") USING (REMOTESOURCE 'odbc' DELIMITER '|' ESCAPECHAR '\\'"
-               f" NULLVALUE '{_NULL_TOKEN}' MAXERRORS 1 LOGDIR {_sql_text(batch_dir)})")
+               # CTRLCHARS: without it NPS rejects a string with a control
+               # character (codes 1-31 except TAB, LF, CR), which the INSERT
+               # path stored (measured on NPS 7.2 and 11.2).
+               f" NULLVALUE '{_NULL_TOKEN}' CTRLCHARS 'TRUE' MAXERRORS 1"
+               f" LOGDIR {_sql_text(batch_dir)})")
         try:
             res = await c.query(sql)
         except Exception as e:

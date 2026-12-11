@@ -221,7 +221,7 @@ IBM Netezza engineering. Part of our native-drivers programme.
   because NPS quotes the bad value there.
 - The load file escapes `|`, `\`, LF and CR. A string `NULL` (any case)
   stays a string; JSON null becomes SQL NULL. A string with a NUL character
-  fails the run.
+  fails the run. Other control characters load as they are (`CTRLCHARS`).
 
 - `destination_sync_mode` `overwrite` replaces the table. `append` adds the
   rows to the table. Two runs in `append` mode load the rows two times.

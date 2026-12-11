@@ -112,7 +112,9 @@ S = {"type": ["null", "string"]}
 I = {"type": ["null", "integer"]}
 D = {"type": ["null", "string"], "format": "date"}
 TRICKY = ["NULL", "null", "Null", "\\NULL", "", "a|b", "a\\b", "x\ny", "x\rz", "tab\tx",
-          "€ uro", "|", "\\", "\\\\|", " NULL "]
+          "€ uro", "|", "\\", "\\\\|", " NULL ",
+          # Control characters: NPS rejects them without CTRLCHARS 'TRUE'.
+          "bell\x07", "\x01\x1f", "esc\x1b[0m", "ff\x0cvt\x0b"]
 
 # 1. Every tricky string arrives as itself; None and a missing key as NULL.
 rc, msgs = write({"id": I, "s": S}, [rec({"id": i, "s": v}) for i, v in enumerate(TRICKY)]
