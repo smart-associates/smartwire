@@ -4037,6 +4037,10 @@ fail:
  * form, and the reads fail or give wrong values. The connect bootstrap sends
  * this exact string (pointer compare), every other SET DATESTYLE is refused
  * before the send. */
+/* (#1024) The client version that the session announces. NPS compares the
+ * number: JSON needs 11.0.10, JSONB 11.1.0, JSONPATH 11.2 (measured on NPS
+ * 11.2, 2026-12-11). The Go driver sends the same text. */
+static const char SW_CLIENT_VERSION_SQL[] = "SET CLIENT_VERSION = 'Release 12.0.5.0'";
 static const char SW_ISO_DATESTYLE[] = "set DateStyle to 'ISO'";
 
 static size_t sw_skip_blank(const char *q, size_t i, size_t n)
@@ -8054,8 +8058,15 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         c->nonblocking = 1;
     }
 
-    /* 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
-     * keep the stored encoding) + ISO dates. */
+    /* 6. session bootstrap: the client version, UTF-8 for frontend-computed
+     * text (dbos tuples keep the stored encoding) + ISO dates.
+     * (#1024) CLIENT_VERSION goes first. NPS 11.2 refuses JSON, JSONB and
+     * JSONPATH columns ("Client does not support JSON datatype") to a
+     * session with no client version or one older than 11.2. NPS 7.2
+     * accepts the statement. The Go and Python drivers send it too. */
+    smartwire_result *r0 = smartwire_query(c, SW_CLIENT_VERSION_SQL);
+    if (!r0) FAIL("session bootstrap failed: %s", c->err);
+    smartwire_result_free(r0);
     smartwire_result *r1 = smartwire_query(c, "set nz_encoding to 'utf8'");
     smartwire_result *r2 = smartwire_query(c, SW_ISO_DATESTYLE);
     if (!r1 || !r2) {

@@ -507,7 +507,9 @@ static char *fake_log(fake *f)
     return buf;
 }
 
-#define BOOT "Q set nz_encoding to 'utf8'\nQ set DateStyle to 'ISO'\n"
+/* (#1024) CLIENT_VERSION is the first session statement: NPS 11.2 refuses
+ * the JSON types to an older or missing client version. */
+#define BOOT "Q SET CLIENT_VERSION = 'Release 12.0.5.0'\nQ set nz_encoding to 'utf8'\nQ set DateStyle to 'ISO'\n"
 
 static smartwire_conn *conn(fake *f, const char *const *sess, size_t size)
 {
