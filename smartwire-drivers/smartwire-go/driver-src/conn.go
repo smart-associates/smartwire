@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -588,6 +589,13 @@ type conn struct {
 	// so that a cancel request goes out only while a statement runs.
 	haveCancelKey bool
 	stmtRunning   atomic.Bool
+	// PR #1034 review M1 (late_cancel.go): cancelMu guards sockWaiting and
+	// cancelWake. sockWaiting is true while the statement reader waits in
+	// a socket read. cancelWake is set while an ended context waits for
+	// the reader to need the server before it sends the cancel.
+	cancelMu    sync.Mutex
+	sockWaiting bool
+	cancelWake  chan struct{}
 	// #741: sockDead is true after a read on the socket failed with EOF, a
 	// reset or a closed socket. No answer to 'Z' can arrive then, so Close
 	// must not cancel and drain: the drain only held the pool slot for
@@ -2318,7 +2326,7 @@ func isDriverSetting(key string) bool {
 func (cn *conn) recvSingleByte() (t byte, err error) {
 	for {
 		data := make([]byte, 1)
-		nread, err := cn.c.Read(data[:])
+		nread, err := cn.readSock(data[:])
 		// #526: the error comes first. A read of 0 bytes with io.EOF is a
 		// closed connection; the old order tested nread first and lost it.
 		if nread == 1 {
@@ -2346,7 +2354,7 @@ func (cn *conn) recv_n_bytes(n int) (r readBuf, err error) {
 		var totalRead int = 0
 		data := make([]byte, n)
 		for totalRead < n {
-			nread, err := cn.c.Read(data[totalRead:]) // it reads max 1024bytes in one go. Which also has handhsake data. If large data read is getting processed this is very imp
+			nread, err := cn.readSock(data[totalRead:]) // it reads max 1024bytes in one go. Which also has handhsake data. If large data read is getting processed this is very imp
 			if err != nil {
 				cn.markDeadOnReadError(err)
 				// #526: keep the cause (io.EOF, a reset) for the caller.

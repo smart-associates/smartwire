@@ -22,6 +22,12 @@ var errQueryTimeout = errors.New("query_timeout expired")
 // #182 and #188 stops it on the server. A context with an earlier deadline
 // keeps it. When the server sent no cancel key, the statement fails before
 // it is sent: a timeout is never left unenforced in silence.
+//
+// The timer covers the statement and the fetch of its rows: it runs until
+// rows.Close. When it expires, the driver sends the cancel only while it
+// must wait for the server (late_cancel.go, PR #1034 review M1). When the
+// whole answer up to 'Z' already came, no cancel goes out, and the caller
+// reads the rest of the rows with no error.
 func (cn *conn) withQueryTimeout(ctx context.Context) (context.Context, context.CancelFunc, error) {
 	if cn.queryTimeout <= 0 {
 		return ctx, func() {}, nil
@@ -221,9 +227,26 @@ func (cn *conn) watchCancel(ctx context.Context) func() {
 				// runs. Nothing is sent when no statement runs (a
 				// transaction context that ends between statements), so a
 				// cancel never reaches a later statement on purpose.
-				if !cn.stmtRunning.Load() {
+				run, wake := cn.cancelNowOrWait()
+				if !run {
 					finished <- struct{}{}
 					return
+				}
+				if wake != nil {
+					// PR #1034 review M1 (late_cancel.go): the reader does
+					// not wait for the server now. The whole answer can be
+					// here already, and a late cancel aborts an idle
+					// transaction on NPS. Send the cancel only when the
+					// reader must wait for the server.
+					select {
+					case <-wake:
+					case <-finished:
+						// The answer reached 'Z', or the rows were closed,
+						// with no wait for the server: no cancel, no
+						// deadline, the connection stays in step.
+						cn.dropCancelWake(wake)
+						return
+					}
 				}
 				_ = cn.c.SetDeadline(time.Now().Add(cancelDrainTimeout))
 				cn.sendCancel()

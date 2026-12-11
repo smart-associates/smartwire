@@ -303,7 +303,15 @@ func (cn *conn) setRespOpen(open bool) {
 		cn.extLoadErr, cn.extRefused, cn.respAborted = "", "", false
 	}
 	cn.respOpen = open
+	// PR #1034 review M1: the lock orders this change against the
+	// watchCancel goroutine. When the answer reached 'Z', a cancel that
+	// waits for the next socket read is void: the statement has ended.
+	cn.cancelMu.Lock()
 	cn.stmtRunning.Store(open)
+	if !open {
+		cn.cancelWake = nil
+	}
+	cn.cancelMu.Unlock()
 }
 
 // recvBody reads the int32 length and the body of a framed message.

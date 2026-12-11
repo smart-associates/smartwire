@@ -104,6 +104,11 @@ driver then reads the answer to the end for 10 s at most and keeps the
 connection. It
 closes the connection only when that read fails.
 
+The driver sends the cancel only when it must wait for the server. When a
+context ends after the server sent the whole answer, while your code still
+reads the rows, no cancel goes out. On NPS a cancel that comes after the
+answer aborts an open transaction.
+
 ## Kerberos
 
 The driver supports Kerberos login with no cgo (#979). It builds the Kerberos
@@ -169,9 +174,21 @@ TrustedInstaller). The driver refuses a symbolic link.
 
 `query_timeout` (alias `statement_timeout`, seconds, 0 is no limit) is a
 client setting. The driver cancels a statement that runs longer, with the
-cancel of the "Cancel" section, and the error names `query_timeout`. It
-applies to `Query`, `Exec`, prepared statements and `ExecBatch`. A
+cancel of the "Cancel" section, and the error names `query_timeout`. A
 context with an earlier deadline keeps its deadline.
+
+The scope of `query_timeout`:
+
+- It applies to each call of `Query`, `Exec` and a prepared statement.
+- For `Query`, the timer runs until `rows.Close`, so it also covers the
+  time that your code takes to fetch the rows.
+- When the timer expires, the driver sends the cancel only when it must
+  wait for more of the answer from the server. When the server already
+  sent the whole answer, the driver sends no cancel, and you can read the
+  rest of the rows with no error. A late cancel would abort an open
+  transaction on NPS, and the next statement or `COMMIT` would fail.
+- `ExecBatch` sends the sets in round trips of up to 1000 sets. The
+  timeout applies to each round trip, not to the whole batch.
 
 ## Behaviour changes in 0.2.9
 
