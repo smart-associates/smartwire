@@ -17,7 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	_ "biz.smartassociates/smartwire-go/v12"
+	_ "github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12"
 )
 
 func main() {

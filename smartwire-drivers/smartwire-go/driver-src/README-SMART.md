@@ -79,13 +79,13 @@ unchanged (the server parses it and requires the `Release X.Y` form). The
 fork build is identified by `smartwire.SmartVersion`.
 
 ```go
-import ( "database/sql"; _ "biz.smartassociates/smartwire-go/v12" )
+import ( "database/sql"; _ "github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12" )
 db, _ := sql.Open("smartwire", "host=HOST port=5480 user=U password=P dbname=DB sslmode=disable")
 ```
 
-Consume it via a Go module `replace` directive pointing at this tree, or
-vendor it. The module path is `biz.smartassociates/smartwire-go/v12` — a
-Smart Associates path, never upstream's (which also sidesteps upstream's
+Consume it with `go get` (from the first release tag), a Go module `replace` directive pointing at this tree, or
+vendor it. The module path is `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12` — the
+path of this folder in the GitHub repository, never upstream's (which also sidesteps upstream's
 phantom v13/v14 tags without go.mod that break `go get`, IBM #57).
 
 ## Verified E2E (July 2026)
@@ -165,7 +165,7 @@ release tag; none changes wire behaviour.
 Also in smart.4 — the naming change: everything identity-bearing is now
 Smart Associates', because neither upstream licence grants any right to
 upstream's names. Module path `github.com/IBM/nzgo/v12` →
-`biz.smartassociates/smartwire-go/v12`; registered database/sql driver name
+`github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12`; registered database/sql driver name
 `"nzgo"` → `"smartwire"`; Go package identifier `package nzgo` → `package
 smartwire`; source directory `nzgo-src/` → `driver-src/`; the log file the
 driver writes is now `smartwire_go_<pid>.log` (was `nzgolang_nz<pid>.log`). BREAKING for

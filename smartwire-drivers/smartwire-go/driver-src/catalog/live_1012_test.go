@@ -26,8 +26,8 @@ import (
 	"strings"
 	"testing"
 
-	_ "biz.smartassociates/smartwire-go/v12"
-	"biz.smartassociates/smartwire-go/v12/catalog"
+	_ "github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12"
+	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/catalog"
 )
 
 type liveObjects struct {

@@ -7,7 +7,7 @@ using this package directly. For example:
 	import (
 		"database/sql"
 
-		_ "biz.smartassociates/smartwire-go/v12"
+		_ "github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12"
 	)
 
 	func main() {

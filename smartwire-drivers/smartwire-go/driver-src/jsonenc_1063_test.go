@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"biz.smartassociates/smartwire-go/v12/oid"
+	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/oid"
 )
 
 // The byte forms that NPS 11.2 sends (measured, issue #1063).

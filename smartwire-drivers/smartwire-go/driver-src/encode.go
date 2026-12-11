@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"biz.smartassociates/smartwire-go/v12/oid"
+	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/oid"
 )
 
 func binaryEncode(parameterStatus *parameterStatus, x interface{}) []byte {

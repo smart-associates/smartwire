@@ -80,7 +80,7 @@ their upstream terms.
   directory IS the distributed source (modified, per the change log in
   README-SMART.md), and it carries upstream's LICENSE.md verbatim alongside
   it. Version 12.0.12+smart.15.
-- Distributed as: Go module `biz.smartassociates/smartwire-go/v12`, registering
+- Distributed as: Go module `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12`, registering
   the database/sql driver name `smartwire`. Upstream's module path
   (`github.com/IBM/nzgo/v12`) and driver name (`nzgo`) are NOT used (see
   "Naming" below).
@@ -118,7 +118,7 @@ SQLAlchemy dialect scheme, or a registered driver name:
   |----------------------|----------------------------|-------------------------------------|
   | Python driver        | nzpy / import nzpy         | smartwire-python / import smartwire |
   | SQLAlchemy dialect   | nzalchemy, netezza://      | smartwire-sqlalchemy, smartwire://  |
-  | Go driver            | github.com/IBM/nzgo/v12    | biz.smartassociates/smartwire-go/v12|
+  | Go driver            | github.com/IBM/nzgo/v12    | github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12|
   |                      | sql.Open("nzgo", …)        | sql.Open("smartwire", …)            |
   | Python analytics     | nzpyida / import nzpyida   | smartwire-pyida /                   |
   |                      |                            |   import smartwire_pyida            |

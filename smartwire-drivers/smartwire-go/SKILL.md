@@ -64,13 +64,13 @@ connect, so it never re-enters the connection mid-query.
 
 ## Usage
 ```go
-import ( "database/sql"; _ "biz.smartassociates/smartwire-go/v12" )
+import ( "database/sql"; _ "github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12" )
 db, _ := sql.Open("smartwire", "host=HOST port=5480 user=U password=P dbname=DB sslmode=require")
 ```
 Consume the fork via a Go module `replace` directive to `driver-src/`, vendor
-it, or publish under a Smart Associates module path. NOTE: upstream's
+it, or use the GitHub module path with `go get`. NOTE: upstream's
 phantom v13/v14 tags without go.mod break `go get` (IBM #57) and v12 files
-import `biz.smartassociates/smartwire-go/v12/oid` — a clean SA module path avoids both.
+import `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/oid` — a clean SA module path avoids both.
 
 ## Performance
 No measurable overhead added: the version probe is one cached query per

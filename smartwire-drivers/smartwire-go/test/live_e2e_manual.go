@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	smartwire "biz.smartassociates/smartwire-go/v12"
+	smartwire "github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12"
 )
 
 func open(host string) (*sql.DB, error) {
