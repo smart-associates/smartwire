@@ -35,6 +35,9 @@ $rows = [['1', 'ann', 'true', '1.50', '2026-12-11', '0.5'],
         case 'SELECT * FROM I985_T': return fr_select($rowsCols, $rows);
         case 'SELECT 1/0': return fr_err('Divide by 0');
         case 'INSERT INTO I985_T VALUES (1)': return fr_cmd('INSERT 0 1');
+        case 'UPDATE I985_T SET X = 1': return fr_cmd('UPDATE 7');
+        // Three rows, then a server error in the rest of the answer.
+        case 'SELECT * FROM I985_BAD': return fr_rows($rowsCols, $rows) . fr_err('disk full');
         case 'SELECT 1 AS A, 2 AS A': return fr_select([['A', 23], ['A', 23]], [['1', '2']]);
         case 'SELECT VERSION()': return fr_select([['VERSION', 1043]], [['Release 11.2.1.0 [Build 1]']]);
         case 'SELECT 1 AS X; SELECT 2 AS Y':
@@ -47,6 +50,23 @@ $rows = [['1', 'ann', 'true', '1.50', '2026-12-11', '0.5'],
     }
     return fr_z();
 });
+
+class MyStmt985 extends SmartWirePDOStatement
+{
+    public $tag;
+    public $sqlInCtor;
+    protected function __construct($tag)
+    {
+        $this->tag = $tag;
+        $this->sqlInCtor = $this->getQueryString();
+    }
+}
+class NoCtorStmt985 extends SmartWirePDOStatement
+{
+}
+class PlainStmt985 extends PDOStatement
+{
+}
 
 function thrown(callable $f): ?Throwable
 {
@@ -70,6 +90,7 @@ try {
     check($pdo->getAttribute(PDO::ATTR_ERRMODE) === PDO::ERRMODE_EXCEPTION, 'the default error mode is ERRMODE_EXCEPTION');
     check($pdo->getAttribute(PDO::ATTR_CLIENT_VERSION) === SmartWire::libraryVersion(), 'ATTR_CLIENT_VERSION is the library version');
     check($pdo->getAttribute(PDO::ATTR_SERVER_VERSION) === 'Release 11.2.1.0 [Build 1]', 'ATTR_SERVER_VERSION reads VERSION()');
+    check(array_slice(fake_sql($log), -1) === ['SELECT VERSION()'], 'the connect reads the server version once');
     check($pdo->getSmartWire() instanceof SmartWire, 'getSmartWire() gives the native connection');
     foreach (['mysql:host=x' => 'smartwire:', "smartwire:host=127.0.0.1;port=$port;dbname=DB;colour=red" => 'colour',
               "smartwire:host=127.0.0.1;port=1;dbname=DB" => 'SQLSTATE[08001]',
@@ -219,10 +240,14 @@ try {
     check($st->execute() === false && $st->errorCode() === '22012', 'ERRMODE_SILENT: statement execute() gives false');
     $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_WARNING);
     $warn = null;
-    set_error_handler(function ($no, $str) use (&$warn) { $warn = $str; return true; });
+    $level = null;
+    set_error_handler(function ($no, $str) use (&$warn, &$level) { $warn = $str; $level = $no; return true; });
     $res = $pdo->query('SELECT 1/0');
     restore_error_handler();
     check($res === false && $warn !== null && str_contains($warn, 'SQLSTATE[22012]'), 'ERRMODE_WARNING gives a warning and false');
+    // PHP lets userland code raise only E_USER_*; the README documents
+    // that the level is E_USER_WARNING, not the E_WARNING of PDO.
+    check($level === E_USER_WARNING, 'ERRMODE_WARNING raises E_USER_WARNING, as documented');
     $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     $pdo->query('SELECT * FROM I985_T');
     check($pdo->errorCode() === '00000', 'a successful call resets errorCode() to 00000');
@@ -238,11 +263,29 @@ try {
     check($e instanceof PDOException && count(fake_sql($log)) === $n, 'commit() with no transaction throws and sends nothing');
     check($pdo->beginTransaction() === true && $pdo->inTransaction(), 'beginTransaction()');
     $e = thrown(fn() => $pdo->beginTransaction());
-    check($e instanceof PDOException && $e->getCode() === '25001', 'a nested beginTransaction() throws 25001');
+    check($e instanceof PDOException && $e->getMessage() === 'There is already an active transaction',
+          'a nested beginTransaction() throws, with the text of PDO');
     check($pdo->commit() === true && !$pdo->inTransaction(), 'commit()');
     $pdo->beginTransaction();
     check($pdo->rollBack() === true && !$pdo->inTransaction(), 'rollBack()');
     check(array_slice(fake_sql($log), $n) === ['BEGIN', 'COMMIT', 'BEGIN', 'ROLLBACK'], 'BEGIN, COMMIT, BEGIN, ROLLBACK were sent');
+    // (#1057 review) As PDO: these throw in EVERY error mode. A false in
+    // ERRMODE_SILENT would hide a COMMIT that never happened.
+    foreach ([PDO::ERRMODE_SILENT => 'SILENT', PDO::ERRMODE_WARNING => 'WARNING'] as $mode => $mname) {
+        $pdo->setAttribute(PDO::ATTR_ERRMODE, $mode);
+        $n = count(fake_sql($log));
+        $e1 = thrown(fn() => $pdo->commit());
+        $e2 = thrown(fn() => $pdo->rollBack());
+        $pdo->beginTransaction();
+        $e3 = thrown(fn() => $pdo->beginTransaction());
+        $pdo->rollBack();
+        check($e1 instanceof PDOException && $e1->getMessage() === 'There is no active transaction'
+              && $e2 instanceof PDOException && $e2->getMessage() === 'There is no active transaction'
+              && $e3 instanceof PDOException && $e3->getMessage() === 'There is already an active transaction'
+              && array_slice(fake_sql($log), $n) === ['BEGIN', 'ROLLBACK'],
+              "ERRMODE_$mname: commit() and rollBack() with no transaction and a nested begin throw, nothing extra is sent");
+    }
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     check($pdo->getAttribute(PDO::ATTR_AUTOCOMMIT) === true, 'ATTR_AUTOCOMMIT is true outside a transaction');
     $e = thrown(fn() => $pdo->setAttribute(PDO::ATTR_AUTOCOMMIT, false));
     check($e instanceof PDOException && $e->getCode() === 'IM001', 'ATTR_AUTOCOMMIT false is refused: use beginTransaction()');
@@ -270,9 +313,107 @@ try {
 
     /* ---- connect() of PHP 8.4 and the session option ---- */
     $p2 = SmartWirePDO::connect($dsn, 'u985', 'pw', $opt + [SmartWirePDO::ATTR_SESSION => ['client_user_id' => 'u985']]);
-    check($p2 instanceof SmartWirePDO && last_sql($log) === "SET CLIENT_USER_ID TO 'u985'",
-          'SmartWirePDO::connect() and ATTR_SESSION (' . last_sql($log) . ')');
+    check($p2 instanceof SmartWirePDO && array_slice(fake_sql($log), -2) === ["SET CLIENT_USER_ID TO 'u985'", 'SELECT VERSION()'],
+          'SmartWirePDO::connect() and ATTR_SESSION (' . implode(' | ', array_slice(fake_sql($log), -2)) . ')');
     $p2 = null;
+
+    /* ---- (#1057 review) unbuffered rowCount(), server version, closeCursor() ---- */
+    $pu = new SmartWirePDO($dsn, 'u', 'p', $opt + [SmartWirePDO::ATTR_UNBUFFERED => true]);
+    $a = $pu->prepare('INSERT INTO I985_T VALUES (1)');
+    $a->execute();
+    $b = $pu->prepare('UPDATE I985_T SET X = 1');
+    $b->execute();
+    check($a->rowCount() === 1 && $b->rowCount() === 7,
+          'unbuffered rowCount() keeps the count of its own statement after a later one ran (got '
+          . $a->rowCount() . ' and ' . $b->rowCount() . ')');
+    $n = count(fake_sql($log));
+    $sel = $pu->query('SELECT * FROM I985_T');
+    $sel->fetch();
+    $ver = $pu->getAttribute(PDO::ATTR_SERVER_VERSION);
+    check($ver === 'Release 11.2.1.0 [Build 1]' && count(fake_sql($log)) === $n + 1,
+          'ATTR_SERVER_VERSION while an unbuffered result is open sends nothing');
+    $sel->closeCursor();
+    $pu->beginTransaction();
+    thrown(fn() => $pu->exec('SELECT 1/0'));
+    check($pu->getAttribute(PDO::ATTR_SERVER_VERSION) === $ver && $b->rowCount() === 7,
+          'ATTR_SERVER_VERSION in a failed transaction works and changes no count');
+    $pu->rollBack();
+    // A drain that reads a server error in the rest of the answer.
+    $sel = $pu->query('SELECT * FROM I985_BAD');
+    $sel->fetch();
+    $e = thrown(fn() => $sel->closeCursor());
+    check($e instanceof PDOException && str_contains($e->getMessage(), 'disk full'),
+          'closeCursor() throws when the drain reads a server error (' . ($e ? $e->getMessage() : 'no error') . ')');
+    $pu->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_SILENT);
+    $sel = $pu->query('SELECT * FROM I985_BAD');
+    $sel->fetch();
+    check($sel->closeCursor() === false && $sel->errorInfo()[2] !== null && str_contains($sel->errorInfo()[2], 'disk full'),
+          'ERRMODE_SILENT: closeCursor() gives false and errorInfo() when the drain fails');
+    // The connection is closed under an open unbuffered result.
+    $sel = $pu->query('SELECT * FROM I985_T');
+    $sel->fetch();
+    $pu->getSmartWire()->close();
+    check($sel->closeCursor() === false && $sel->errorCode() === '08003',
+          'closeCursor() gives false (08003) when the connection was closed under the result');
+    $pu = null;
+
+    /* ---- (#1057 review) the PDO value mode does not change the shared connection ---- */
+    check($pdo->query('SELECT * FROM I985_T')->fetch(PDO::FETCH_NUM)[0] === 1, 'PDO gives an int for INT4');
+    $raw = $pdo->getSmartWire()->queryResult('SELECT * FROM I985_T')->getValues()[0];
+    check($raw[0] === '1' && $raw[2] === 'true', 'getSmartWire() still gives strings: the PDO layer keeps its value mode to itself');
+    $pdo->getSmartWire()->setTypedFetch(true);
+    $pdo->setAttribute(PDO::ATTR_STRINGIFY_FETCHES, true);
+    check($pdo->query('SELECT * FROM I985_T')->fetch(PDO::FETCH_NUM)[0] === '1'
+          && $pdo->getSmartWire()->queryResult('SELECT * FROM I985_T')->getValues()[0][0] === 1,
+          'STRINGIFY_FETCHES and setTypedFetch() each keep to their own layer');
+    $pdo->setAttribute(PDO::ATTR_STRINGIFY_FETCHES, false);
+    $pdo->getSmartWire()->setTypedFetch(false);
+
+    /* ---- (#1057 review) fetch() works on PHP 8.0.0 to 8.0.6 ---- */
+    // PDO::FETCH_DEFAULT exists from PHP 8.0.7: a default value or a body
+    // that names it fails with "Undefined constant" on 8.0.0 to 8.0.6.
+    $src = file_get_contents(__DIR__ . '/../src/SmartWire.php');
+    check(!str_contains($src, '\\PDO::FETCH_DEFAULT'), 'the code never uses \\PDO::FETCH_DEFAULT');
+    check((new ReflectionMethod(SmartWirePDOStatement::class, 'fetch'))->getParameters()[0]->getDefaultValue() === 0
+          && (new ReflectionMethod(SmartWirePDOStatement::class, 'fetchAll'))->getParameters()[0]->getDefaultValue() === 0,
+          'fetch() and fetchAll() default to mode 0 (FETCH_DEFAULT)');
+
+    /* ---- (#1057 review) FETCH_COLUMN with GROUP or UNIQUE honours $n, as PDO ---- */
+    $q = fn(int $mode, ...$a) => $pdo->query('SELECT * FROM I985_T')->fetchAll($mode, ...$a);
+    check($q(PDO::FETCH_COLUMN | PDO::FETCH_GROUP) === [1 => ['ann'], 2 => ['bob', 'cid']], 'GROUP|COLUMN');
+    check($q(PDO::FETCH_COLUMN | PDO::FETCH_GROUP, 1) === ['ann' => [1], 'bob' => [2], 'cid' => [2]],
+          'GROUP|COLUMN, 1 keys by column 1 and gives column 0, as PDO');
+    check($q(PDO::FETCH_COLUMN | PDO::FETCH_UNIQUE) === [1 => 'ann', 2 => 'cid'], 'UNIQUE|COLUMN');
+    check($q(PDO::FETCH_COLUMN | PDO::FETCH_UNIQUE, 3) === [1 => '1.50', 2 => '0.00'], 'UNIQUE|COLUMN, 3 gives column 3');
+    $e = thrown(fn() => $q(PDO::FETCH_COLUMN | PDO::FETCH_UNIQUE, 9));
+    check($e instanceof PDOException, 'UNIQUE|COLUMN with a column that does not exist throws');
+
+    /* ---- (#1057 review) prepare() options ---- */
+    $n = count(fake_sql($log));
+    $e = thrown(fn() => $pdo->prepare('SELECT * FROM I985_T', [PDO::ATTR_CURSOR => PDO::CURSOR_SCROLL]));
+    check($e instanceof PDOException && $e->getCode() === 'IM001', 'prepare() refuses ATTR_CURSOR => CURSOR_SCROLL with IM001');
+    $e = thrown(fn() => $pdo->prepare('SELECT * FROM I985_T', [9999 => 1]));
+    check($e instanceof PDOException && $e->getCode() === 'IM001', 'prepare() refuses an unknown option');
+    check($pdo->prepare('SELECT * FROM I985_T', [PDO::ATTR_CURSOR => PDO::CURSOR_FWDONLY,
+                                                 PDO::ATTR_EMULATE_PREPARES => true]) instanceof PDOStatement,
+          'prepare() takes CURSOR_FWDONLY and ATTR_EMULATE_PREPARES');
+    check(count(fake_sql($log)) === $n, 'the refused prepare() calls sent nothing');
+
+    /* ---- (#1057 review) ATTR_STATEMENT_CLASS with the contract of PDO ---- */
+    $p3 = new SmartWirePDO($dsn, 'u', 'p', $opt + [PDO::ATTR_STATEMENT_CLASS => [MyStmt985::class, ['tag-985']]]);
+    $s3 = $p3->prepare('SELECT * FROM I985_T');
+    check($s3 instanceof MyStmt985 && $s3->tag === 'tag-985' && $s3->sqlInCtor === 'SELECT * FROM I985_T',
+          'a subclass with a protected constructor gets its arguments, after the setup, as PDO does');
+    check($s3->execute() && $s3->fetch(PDO::FETCH_NUM)[1] === 'ann', 'the subclass statement runs');
+    $s4 = $pdo->prepare('SELECT * FROM I985_T', [PDO::ATTR_STATEMENT_CLASS => [MyStmt985::class, ['opt']]]);
+    check($s4 instanceof MyStmt985 && $s4->tag === 'opt', 'ATTR_STATEMENT_CLASS as a prepare() option');
+    $e = thrown(fn() => $p3->setAttribute(PDO::ATTR_STATEMENT_CLASS, [PlainStmt985::class]));
+    check($e instanceof PDOException && str_contains($e->getMessage(), 'must extend'),
+          'a class that extends PDOStatement directly is refused with a clear error');
+    $e = thrown(fn() => $p3->setAttribute(PDO::ATTR_STATEMENT_CLASS, [NoCtorStmt985::class, [1]]));
+    check($e instanceof PDOException && str_contains($e->getMessage(), 'no constructor'),
+          'constructor arguments for a class without a constructor are refused');
+    $p3 = null;
 
     /* ---- (#985 review) the password never shows in a stack trace ---- */
     ini_set('zend.exception_ignore_args', '0');

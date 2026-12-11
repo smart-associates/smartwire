@@ -140,6 +140,29 @@ foreach ($hosts as $hi => $host) {
             $u->closeCursor();
             check($L, $first === [1] && $pdo->query('SELECT 1')->fetchColumn() === 1,
                   'PDO unbuffered: first row, closeCursor() drains, the connection takes the next statement');
+            /* (#1057 review) */
+            $ver = $pdo->getAttribute(PDO::ATTR_SERVER_VERSION);
+            check($L, is_string($ver) && str_starts_with($ver, 'Release '), "PDO ATTR_SERVER_VERSION read at connect ($ver)");
+            $pu = new SmartWirePDO("smartwire:host=$host;port=5480;dbname=$db", $user, $pass,
+                                   [SmartWirePDO::ATTR_LIB_PATH => $lib, SmartWirePDO::ATTR_UNBUFFERED => true]);
+            $ins = $pu->prepare('INSERT INTO I985_T SELECT N + 100, S FROM I985_T WHERE N IN (1, 4)');
+            $ins->execute();
+            $upd = $pu->prepare('UPDATE I985_T SET S = S WHERE N >= 1');
+            $upd->execute();
+            $sel = $pu->query('SELECT N FROM I985_T ORDER BY N');
+            $sel->fetch();
+            $verOpen = $pu->getAttribute(PDO::ATTR_SERVER_VERSION);
+            check($L, $ins->rowCount() === 2 && $upd->rowCount() > 2 && $sel->closeCursor() === true && $verOpen === $ver,
+                  'PDO unbuffered rowCount() keeps its own count (' . $ins->rowCount() . ', ' . $upd->rowCount()
+                  . '); server version with an open result; closeCursor() true');
+            $pu->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_SILENT);
+            $e = err(fn() => $pu->commit());
+            check($L, $e instanceof PDOException && $e->getMessage() === 'There is no active transaction',
+                  'PDO commit() with no transaction throws also in ERRMODE_SILENT');
+            check($L, $pu->getSmartWire()->queryResult('SELECT N FROM I985_T ORDER BY N')->getValues()[0][0] === '1',
+                  'getSmartWire() keeps strings beside the PDO layer');
+            $pu->exec('DELETE FROM I985_T WHERE N IN (101, 104)');
+            $pu = null;
             $pdo = null;
         } else {
             check($L, false, 'PDO part: ext-pdo is not loaded');

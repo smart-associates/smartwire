@@ -235,10 +235,13 @@ final class SmartWireStatement
     /**
      * @internal (#985) For SmartWirePDOStatement: a stream whose first value
      * (key 'meta') is [column names, type OIDs], then each row as a list.
+     * $mode is the value mode (SmartWire::VALUES_*) of this stream only.
+     * $onEnd(int $closeRc, int $updateCount, ?string $error, ?string $sqlState)
+     * runs when the stream ends: see SmartWire::streamRows().
      */
-    public function streamValues(array $params): \Generator
+    public function streamValues(array $params, int $mode, ?\Closure $onEnd = null): \Generator
     {
-        return ($this->run)('stmtStream', $this->handle(), $this->sql, $params, false);
+        return ($this->run)('stmtStream', $this->handle(), $this->sql, $params, false, $mode, $onEnd);
     }
 
     /** Free the C handle. Later calls throw. A second close() does nothing. */
@@ -886,8 +889,16 @@ final class SmartWire
     /**
      * (#816, #985) The generator of stream() and SmartWireStatement::stream():
      * $open($cParams, $n) opens the libsmartwire stream.
+     * $valueMode (VALUES_*) applies to this stream only; null = the mode of
+     * the connection. $onEnd, when given, receives the outcome of the
+     * stream close: ($closeRc, $updateCount, $error, $sqlState). $error is
+     * null when the connection is ready again. The PDO layer needs it,
+     * because a generator cannot throw from the close: closeCursor() must
+     * report a failed drain, and rowCount() must keep the count of THIS
+     * statement, not read the count of a later one.
      */
-    private function streamRows(string $sql, array $params, callable $open, bool $byName = true): \Generator
+    private function streamRows(string $sql, array $params, callable $open, bool $byName = true,
+                                ?int $valueMode = null, ?\Closure $onEnd = null): \Generator
     {
         $this->notices = [];
         $this->requireOpen();
@@ -927,7 +938,7 @@ final class SmartWire
                 // (#985) The PDO layer needs the columns before the first row.
                 yield 'meta' => [$names, $oids];
             }
-            $mode = $this->valueMode;
+            $mode = $valueMode ?? $this->valueMode;
             while (($rc = $ffi->smartwire_stream_next($s)) === 1) {
                 $vals = self::rowValues($res, 0, $ncols, $mode, $oids);
                 yield $byName ? array_combine($names, $vals) : $vals;
@@ -950,7 +961,14 @@ final class SmartWire
             }
             unset(self::$openStreams[$key]);
             $crc = $ffi->smartwire_stream_close($s);
-            if ($crc !== 0 && $this->conn === $conn && $conn !== null) {
+            // After close() the handle $conn is freed: never read through it.
+            $gone = $this->conn !== $conn || $conn === null;
+            if ($onEnd !== null) {
+                $onEnd($crc, $crc === 0 && !$gone ? (int) $ffi->smartwire_update_count($conn) : -1,
+                       $gone ? 'the connection was closed before the end of the result'
+                             : ($crc !== 0 ? (string) self::cstr($ffi->smartwire_error($conn)) : null),
+                       $gone ? '08003' : ($crc !== 0 ? ($this->libSqlState() ?: 'HY000') : null));
+            } elseif ($crc !== 0 && !$gone) {
                 error_log('SmartWire WARNING: the close of a stream ' . ($crc < 0
                     ? 'failed, and the connection is closed: ' : 'read an error in the rest of the answer: ')
                     . self::cstr($ffi->smartwire_error($conn)));
@@ -1453,12 +1471,13 @@ final class SmartWire
         }
     }
 
-    /** @internal (#985) SmartWireStatement::stream() */
-    private function stmtStream(\FFI\CData $st, string $sql, array $params, bool $byName = true): \Generator
+    /** @internal (#985) SmartWireStatement::stream() and streamValues() */
+    private function stmtStream(\FFI\CData $st, string $sql, array $params, bool $byName = true,
+                                ?int $valueMode = null, ?\Closure $onEnd = null): \Generator
     {
         $ffi = self::$ffi;
         return $this->streamRows($sql, $params,
-            fn($arr, int $n) => $ffi->smartwire_stmt_stream($this->conn, $st, $n, $arr), $byName);
+            fn($arr, int $n) => $ffi->smartwire_stmt_stream($this->conn, $st, $n, $arr), $byName, $valueMode, $onEnd);
     }
 
     /** @internal (#985) SmartWireStatement::executeBatch() */
@@ -1553,12 +1572,21 @@ final class SmartWire
     }
 
     /**
-     * @internal (#985) The value mode (VALUES_*), for the PDO layer:
-     * SmartWirePDO sets VALUES_SCALAR unless ATTR_STRINGIFY_FETCHES is on.
+     * @internal (#985) Run $fn with the value mode $mode (VALUES_*), then
+     * restore the mode of the connection. The PDO layer reads scalars, but
+     * it must not change what getSmartWire()->query() gives to other code
+     * on the same connection. Only for buffered calls: a stream takes its
+     * mode as an argument, because its rows are read after $fn returns.
      */
-    public function setValueMode(int $mode): void
+    public function withValueMode(int $mode, callable $fn)
     {
+        $saved = $this->valueMode;
         $this->valueMode = $mode;
+        try {
+            return $fn();
+        } finally {
+            $this->valueMode = $saved;
+        }
     }
 
     /** DDL/DML helper: the affected-row count (0 when the tag carries none). For a text with several statements it is the total of the INSERT, UPDATE and DELETE counts (#635). */
@@ -2068,10 +2096,23 @@ class SmartWirePDOStatement extends \PDOStatement
     private array $types = [];
     private int $streamed = 0;
     private bool $executed = false;
+    /**
+     * The end of the current unbuffered result: {count, error, state}. The
+     * stream writes it when it closes. A small object, not a closure on
+     * $this: a cycle statement -> stream -> statement would keep the stream
+     * open (and the connection busy) until the cycle collector runs.
+     */
+    private ?\stdClass $end = null;
 
-    /** @internal SmartWirePDO::prepare() makes the statement. */
-    public function __construct(SmartWirePDO $pdo, SmartWire $nz, string $query, SmartWireStatement $st,
-                                ?array $names, int $count, bool $unbuffered)
+    /** fetch() and fetchAll() default: PDO::FETCH_DEFAULT, which PHP 8.0.0 to 8.0.6 do not define. */
+    private const FETCH_DEFAULT = 0;
+
+    /**
+     * @internal SmartWirePDO::prepare() calls this before the constructor
+     * of a subclass (ATTR_STATEMENT_CLASS), as PDO does.
+     */
+    private function init(SmartWirePDO $pdo, SmartWire $nz, string $query, SmartWireStatement $st,
+                          ?array $names, int $count, bool $unbuffered): void
     {
         $this->pdo = $pdo;
         $this->nz = $nz;
@@ -2239,13 +2280,34 @@ class SmartWirePDOStatement extends \PDOStatement
         return $out;
     }
 
+    /** The value mode of this statement: scalars unless ATTR_STRINGIFY_FETCHES. */
+    private function valueMode(): int
+    {
+        return $this->pdo->attr(\PDO::ATTR_STRINGIFY_FETCHES) ? SmartWire::VALUES_TEXT : SmartWire::VALUES_SCALAR;
+    }
+
     public function execute(?array $params = null): bool
     {
         try {
             $values = $this->paramList($params);
-            $this->closeCursor();
+            // The rest of an earlier unbuffered result must be read first.
+            // A failed drain fails this execute(): the connection is not
+            // ready, and the next statement must not run on it in silence.
+            $drain = $this->endResult();
+            if ($drain !== null) {
+                throw $drain;
+            }
+            $mode = $this->valueMode();
             if ($this->unbuffered) {
-                $this->gen = $this->st->streamValues($values);
+                // The stream writes the end of the result into $end: the
+                // update count of THIS statement, and a failed drain.
+                $end = $this->end = (object) ['count' => null, 'error' => null, 'state' => null];
+                $this->gen = $this->st->streamValues($values, $mode,
+                    static function (int $rc, int $count, ?string $error, ?string $state) use ($end): void {
+                        $end->count = $count;
+                        $end->error = $error;
+                        $end->state = $state;
+                    });
                 // Start the generator: it sends the SQL and reads to the row
                 // descriptor, so a statement error fails execute(), as in PDO.
                 $meta = $this->gen->current();
@@ -2255,9 +2317,9 @@ class SmartWirePDOStatement extends \PDOStatement
                 [$this->cols, $this->types] = $meta;
                 $this->gen->next();
             } else {
-                $this->results = $values === [] && $this->count === 0
+                $this->results = $this->nz->withValueMode($mode, fn() => $values === [] && $this->count === 0
                     ? $this->nz->queryMulti($this->st->getSql())
-                    : [$this->st->execute($values)];
+                    : [$this->st->execute($values)]);
                 $this->setRowset(0);
             }
             $this->executed = true;
@@ -2415,13 +2477,13 @@ class SmartWirePDOStatement extends \PDOStatement
 
     private function mode(int $mode): array
     {
-        if ($mode === \PDO::FETCH_DEFAULT) {
+        if ($mode === self::FETCH_DEFAULT) {
             return $this->fetchMode;
         }
         return [$mode];
     }
 
-    public function fetch(int $mode = \PDO::FETCH_DEFAULT, int $cursorOrientation = \PDO::FETCH_ORI_NEXT,
+    public function fetch(int $mode = self::FETCH_DEFAULT, int $cursorOrientation = \PDO::FETCH_ORI_NEXT,
                           int $cursorOffset = 0): mixed
     {
         try {
@@ -2446,10 +2508,10 @@ class SmartWirePDOStatement extends \PDOStatement
         }
     }
 
-    public function fetchAll(int $mode = \PDO::FETCH_DEFAULT, mixed ...$args): array
+    public function fetchAll(int $mode = self::FETCH_DEFAULT, mixed ...$args): array
     {
         try {
-            $m = $mode === \PDO::FETCH_DEFAULT ? $this->fetchMode : array_merge([$mode], $args);
+            $m = $mode === self::FETCH_DEFAULT ? $this->fetchMode : array_merge([$mode], $args);
             $mode = $m[0];
             $args = array_slice($m, 1);
             $group = ($mode & \PDO::FETCH_GROUP) !== 0;
@@ -2458,7 +2520,7 @@ class SmartWirePDOStatement extends \PDOStatement
             if ($base === \PDO::FETCH_LAZY) {
                 throw new SmartWirePDOException('FETCH_LAZY is not supported', 'IM001');
             }
-            if ($base === \PDO::FETCH_DEFAULT) {
+            if ($base === self::FETCH_DEFAULT) {
                 $base = \PDO::FETCH_BOTH;
             }
             $out = [];
@@ -2480,12 +2542,31 @@ class SmartWirePDOStatement extends \PDOStatement
                     $out[] = $fn(...$row);
                     continue;
                 }
+                if (($group || $unique) && $base === \PDO::FETCH_COLUMN) {
+                    // The rules of PDO (measured with pdo_sqlite on PHP 8.1
+                    // and 8.4): UNIQUE keys by column 0 and gives column $n
+                    // (default 1). GROUP alone gives column 1 by column 0;
+                    // with an explicit $n it keys by column $n and gives
+                    // column 0.
+                    $n = isset($args[0]) ? (int) $args[0] : null;
+                    [$kc, $vc] = $unique ? [0, $n ?? 1] : ($n === null ? [0, 1] : [$n, 0]);
+                    if (!array_key_exists($kc, $row) || !array_key_exists($vc, $row)) {
+                        throw new SmartWirePDOException('FETCH_COLUMN: column ' . max($kc, $vc)
+                            . ' does not exist (the result has ' . count($row) . ')', 'HY000');
+                    }
+                    if ($unique) {
+                        $out[$row[$kc]] = $row[$vc];
+                    } else {
+                        $out[$row[$kc]][] = $row[$vc];
+                    }
+                    continue;
+                }
                 if ($group || $unique) {
                     $key = array_shift($row);
                     $saved = $this->cols;
                     $this->cols = array_slice($this->cols, 1);
                     try {
-                        $v = $this->shape($row, $base, $base === \PDO::FETCH_COLUMN ? [0] : $args);
+                        $v = $this->shape($row, $base, $args);
                     } finally {
                         $this->cols = $saved;
                     }
@@ -2542,8 +2623,10 @@ class SmartWirePDOStatement extends \PDOStatement
     {
         if ($this->gen !== null || ($this->executed && $this->results === [])) {
             // Unbuffered: the rows read so far; a statement with no columns
-            // (INSERT, UPDATE, DELETE) gives its row count.
-            return $this->cols === [] ? max(0, $this->nz->updateCount()) : $this->streamed;
+            // (INSERT, UPDATE, DELETE) gives its row count. The count comes
+            // from the end of THIS result: the count of the connection
+            // belongs to the last statement, which can be a later one.
+            return $this->cols === [] ? max(0, (int) ($this->end->count ?? 0)) : $this->streamed;
         }
         if ($this->results === []) {
             return 0;
@@ -2588,22 +2671,34 @@ class SmartWirePDOStatement extends \PDOStatement
      */
     public function closeCursor(): bool
     {
+        $e = $this->endResult();
+        // A failed drain leaves the connection not ready (or closed): that
+        // must never read as a clean close.
+        return $e === null ? true : $this->fail($e);
+    }
+
+    /** End the current result; the error of a failed drain, else null. */
+    private function endResult(): ?SmartWirePDOException
+    {
         $gen = $this->gen;
+        $end = $this->end;
         $this->gen = null;
         $this->results = [];
         $this->rowset = 0;
         $this->pos = 0;
         $this->streamed = 0;
         $this->executed = false;
-        if ($gen !== null) {
-            try {
-                // Freeing the generator runs its finally block: the drain.
-                unset($gen);
-            } catch (SmartWireException $e) {
-                return $this->fail($e);
-            }
+        if ($gen === null) {
+            return null;
         }
-        return true;
+        // Freeing the generator runs its finally block: the drain, which
+        // writes its outcome into $end.
+        unset($gen);
+        if ($end !== null && $end->error !== null) {
+            return new SmartWirePDOException('the rest of the unbuffered result could not be read: ' . $end->error,
+                                             (string) $end->state);
+        }
+        return null;
     }
 
     public function getIterator(): \Iterator
@@ -2697,7 +2792,7 @@ class SmartWirePDO extends \PDO
         self::ATTR_QUERY_TIMEOUT_MS => 0,
     ];
     private array $errorInfo = ['00000', null, null];
-    private ?string $serverVersion = null;
+    private string $serverVersion;
     private string $where;
 
     /**
@@ -2759,7 +2854,21 @@ class SmartWirePDO extends \PDO
         } catch (SmartWireException $e) {
             throw new SmartWirePDOException($e->getMessage(), '08001', $e);
         }
-        $this->nz->setValueMode(SmartWire::VALUES_SCALAR);
+        // ATTR_SERVER_VERSION: read once here and keep it. A later query
+        // for it would replace the update count and the notices of the
+        // user's statement, and it fails while an unbuffered result is
+        // open or a transaction has failed.
+        try {
+            $v = $this->nz->queryResult('SELECT VERSION()')->getValues();
+            if (!isset($v[0][0]) || !is_string($v[0][0])) {
+                throw new SmartWireException('SELECT VERSION() gave no value');
+            }
+            $this->serverVersion = $v[0][0];
+        } catch (SmartWireException $e) {
+            $this->nz->close();
+            throw new SmartWirePDOException('the server version could not be read after the login: '
+                . $e->getMessage(), '08001', $e);
+        }
         foreach ($options as $attr => $value) {
             // Options go through setAttribute(); a refused one throws here
             // (PDO's constructor throws in every error mode).
@@ -2836,6 +2945,8 @@ class SmartWirePDO extends \PDO
                 : new SmartWirePDOException($info[2], $info[0], $e);
         }
         if ($mode === \PDO::ERRMODE_WARNING) {
+            // PDO raises E_WARNING. PHP lets userland code raise only the
+            // E_USER_* levels, so this is E_USER_WARNING (see the README).
             trigger_error("SmartWirePDO: SQLSTATE[{$info[0]}]: {$info[2]}", E_USER_WARNING);
         }
         return false;
@@ -2876,18 +2987,81 @@ class SmartWirePDO extends \PDO
     public function prepare(string $query, array $options = []): SmartWirePDOStatement|false
     {
         try {
+            $cls = $this->attrs[\PDO::ATTR_STATEMENT_CLASS];
+            $unbuffered = $this->attrs[self::ATTR_UNBUFFERED];
+            // An option that the driver cannot honour must fail here: in
+            // silence, ATTR_CURSOR => CURSOR_SCROLL would give a forward-only
+            // cursor to code that scrolls back.
+            foreach ($options as $k => $v) {
+                switch ($k) {
+                    case self::ATTR_UNBUFFERED:
+                        $unbuffered = (bool) $v;
+                        break;
+                    case \PDO::ATTR_CURSOR:
+                        if ($v !== \PDO::CURSOR_FWDONLY) {
+                            throw new SmartWirePDOException('prepare(): only ATTR_CURSOR => CURSOR_FWDONLY is '
+                                . 'supported: NPS gives forward-only cursors', 'IM001');
+                        }
+                        break;
+                    case \PDO::ATTR_EMULATE_PREPARES:
+                        break;      // values are always bound on the client
+                    case \PDO::ATTR_STATEMENT_CLASS:
+                        $why = self::statementClassError($v);
+                        if ($why !== null) {
+                            throw new SmartWirePDOException("prepare(): $why", 'HY000');
+                        }
+                        $cls = $v;
+                        break;
+                    default:
+                        throw new SmartWirePDOException("prepare(): option $k is not supported", 'IM001');
+                }
+            }
             [$sql, $names, $count] = self::placeholders($query);
             $st = $this->nz->prepare($sql);
-            $cls = $this->attrs[\PDO::ATTR_STATEMENT_CLASS];
-            $class = $cls[0];
-            $stmt = new $class($this, $this->nz, $query, $st, $names, $count,
-                               (bool) ($options[self::ATTR_UNBUFFERED] ?? $this->attrs[self::ATTR_UNBUFFERED]),
-                               ...($cls[1] ?? []));
+            // As PDO: make the object without its constructor, set up the
+            // statement, then run the constructor of the class (it may be
+            // protected) with the ATTR_STATEMENT_CLASS arguments.
+            $ref = new \ReflectionClass($cls[0]);
+            $stmt = $ref->newInstanceWithoutConstructor();
+            \Closure::bind(function (array $a) { $this->init(...$a); }, $stmt, SmartWirePDOStatement::class)(
+                [$this, $this->nz, $query, $st, $names, $count, (bool) $unbuffered]);
+            $ctor = $ref->getConstructor();
+            if ($ctor !== null) {
+                if (PHP_VERSION_ID < 80100) {
+                    $ctor->setAccessible(true);
+                }
+                $ctor->invokeArgs($stmt, $cls[1] ?? []);
+            }
             $this->clearError();
             return $stmt;
         } catch (SmartWireException | SmartWirePDOException $e) {
             return $this->fail($e);
         }
+    }
+
+    /**
+     * Why $v is not a valid ATTR_STATEMENT_CLASS value, or null. The class
+     * must extend SmartWirePDOStatement: the methods of a class that
+     * extends \PDOStatement directly belong to the native PDO drivers and
+     * cannot read a SmartWire result. Its constructor may be protected, as
+     * PDO requires; [class, [args]] passes the arguments to it.
+     */
+    private static function statementClassError($v): ?string
+    {
+        if (!is_array($v) || !isset($v[0]) || !is_string($v[0]) || !class_exists($v[0])) {
+            return 'ATTR_STATEMENT_CLASS must be [class name] or [class name, [constructor arguments]]';
+        }
+        if (!is_a($v[0], SmartWirePDOStatement::class, true)) {
+            return "ATTR_STATEMENT_CLASS: {$v[0]} must extend " . SmartWirePDOStatement::class
+                . ' (a class that extends \PDOStatement directly needs a native PDO driver)';
+        }
+        if (isset($v[1]) && !is_array($v[1])) {
+            return 'ATTR_STATEMENT_CLASS: the constructor arguments must be an array';
+        }
+        if (($v[1] ?? []) !== [] && (new \ReflectionClass($v[0]))->getConstructor() === null) {
+            return "ATTR_STATEMENT_CLASS: {$v[0]} has no constructor, so it takes no constructor arguments";
+        }
+        return null;
     }
 
     public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): SmartWirePDOStatement|false
@@ -2928,16 +3102,24 @@ class SmartWirePDO extends \PDO
         return "'" . str_replace("'", "''", $string) . "'";
     }
 
+    /*
+     * As PDO: a nested beginTransaction(), and commit() or rollBack() with
+     * no transaction, throw a PDOException in EVERY error mode, with the
+     * texts of PDO, and send nothing. These are mistakes in the calling
+     * code; a false return in ERRMODE_SILENT would hide a lost COMMIT.
+     */
     public function beginTransaction(): bool
     {
+        if ($this->nz->inTransaction()) {
+            throw new \PDOException('There is already an active transaction');
+        }
         return $this->tx(fn() => $this->nz->beginTransaction());
     }
 
     public function commit(): bool
     {
-        // As PDO: no active transaction throws, and nothing is sent.
         if (!$this->nz->inTransaction()) {
-            return $this->fail(new SmartWirePDOException('There is no active transaction', '25P01'));
+            throw new \PDOException('There is no active transaction');
         }
         return $this->tx(fn() => $this->nz->commit());
     }
@@ -2945,7 +3127,7 @@ class SmartWirePDO extends \PDO
     public function rollBack(): bool
     {
         if (!$this->nz->inTransaction()) {
-            return $this->fail(new SmartWirePDOException('There is no active transaction', '25P01'));
+            throw new \PDOException('There is no active transaction');
         }
         return $this->tx(fn() => $this->nz->rollBack());
     }
@@ -2981,12 +3163,7 @@ class SmartWirePDO extends \PDO
             case \PDO::ATTR_CLIENT_VERSION:
                 return SmartWire::libraryVersion();
             case \PDO::ATTR_SERVER_VERSION:
-                try {
-                    $this->serverVersion ??= (string) $this->nz->queryResult('SELECT VERSION()')->getValues()[0][0];
-                    return $this->serverVersion;
-                } catch (SmartWireException $e) {
-                    return $this->fail($e);
-                }
+                return $this->serverVersion;     // read at connect
             case \PDO::ATTR_SERVER_INFO:
             case \PDO::ATTR_CONNECTION_STATUS:
                 return 'SmartWire connection to ' . $this->where;
@@ -3035,8 +3212,9 @@ class SmartWirePDO extends \PDO
                 }
                 break;
             case \PDO::ATTR_STRINGIFY_FETCHES:
+                // Each statement reads it at execute(); the value mode of
+                // the shared SmartWire connection does not change.
                 $v = (bool) $v;
-                $this->nz->setValueMode($v ? SmartWire::VALUES_TEXT : SmartWire::VALUES_SCALAR);
                 break;
             case \PDO::ATTR_DEFAULT_FETCH_MODE:
                 if (!is_int($v)) {
@@ -3044,9 +3222,9 @@ class SmartWirePDO extends \PDO
                 }
                 break;
             case \PDO::ATTR_STATEMENT_CLASS:
-                if (!is_array($v) || !isset($v[0]) || !is_string($v[0])
-                    || !is_a($v[0], SmartWirePDOStatement::class, true)) {
-                    return $bad('ATTR_STATEMENT_CLASS must name a subclass of ' . SmartWirePDOStatement::class);
+                $why = self::statementClassError($v);
+                if ($why !== null) {
+                    return $bad($why);
                 }
                 break;
             case \PDO::ATTR_EMULATE_PREPARES:
