@@ -84,12 +84,21 @@ module SmartWire
 
     # Check a connection out, give its Lease to the block, and check it in
     # again, also when the block raises. Returns the value of the block.
+    #
+    # (#1026) An asynchronous exception (Timeout, Interrupt, Thread#raise)
+    # waits while the pool claims or frees a slot. It arrives only inside a
+    # wait (for a free slot, the connect) or inside the block. So it never
+    # falls between the checkout and the ensure that checks the lease in,
+    # where the slot stayed taken for ever. Inside the block it arrives at
+    # once, also when the caller masked it.
     def with(timeout: @checkout_timeout)
-      c = checkout(timeout: timeout)
-      begin
-        yield c
-      ensure
-        checkin(c)
+      Thread.handle_interrupt(Object => :never) do
+        c = checkout(timeout: timeout)
+        begin
+          Thread.handle_interrupt(Object => :immediate) { yield c }
+        ensure
+          checkin(c)
+        end
       end
     end
 
@@ -97,25 +106,9 @@ module SmartWire
     # Waits at most timeout seconds when size connections are in use, then
     # raises PoolTimeoutError. A connect error goes to the caller.
     def checkout(timeout: @checkout_timeout)
-      deadline = mono + timeout
-      @mutex.synchronize do
-        loop do
-          raise Error, 'the pool is closed' if @closed
-
-          if (c = @idle.pop) # the most recently used: its link is the warmest
-            return @out[c] = Lease.new(self, c)
-          end
-          if @out.size + @returning.size + @idle.size + @opening < @size
-            @opening += 1
-            break
-          end
-          left = deadline - mono
-          raise PoolTimeoutError, "no connection came free within #{timeout} s (pool size #{@size})" unless left.positive?
-
-          @cond.wait(@mutex, left)
-        end
-      end
-      open_connection
+      # (#1026) Only the waits take an asynchronous exception: never between
+      # the claim of a slot (@opening, @out) and the code that frees it.
+      Thread.handle_interrupt(Object => :never) { checkout_masked(timeout) }
     end
 
     # Give a connection back. The pool resets it first: it reads an open
@@ -189,11 +182,36 @@ module SmartWire
 
     def mono = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
+    # The body of #checkout, with asynchronous exceptions masked.
+    def checkout_masked(timeout)
+      deadline = mono + timeout
+      @mutex.synchronize do
+        loop do
+          raise Error, 'the pool is closed' if @closed
+
+          if (c = @idle.pop) # the most recently used: its link is the warmest
+            return @out[c] = Lease.new(self, c)
+          end
+          if @out.size + @returning.size + @idle.size + @opening < @size
+            @opening += 1
+            break
+          end
+          left = deadline - mono
+          raise PoolTimeoutError, "no connection came free within #{timeout} s (pool size #{@size})" unless left.positive?
+
+          Thread.handle_interrupt(Object => :immediate) { @cond.wait(@mutex, left) }
+        end
+      end
+      open_connection
+    end
+
+    # Runs masked (#checkout): only the connect takes an asynchronous
+    # exception, and the ensure always frees the slot of a failed connect.
     def open_connection
       c = nil
       lease = nil
       begin
-        c = Client.connect(**@connect_options)
+        c = Thread.handle_interrupt(Object => :immediate) { Client.connect(**@connect_options) }
       ensure
         @mutex.synchronize do
           @opening -= 1

@@ -298,6 +298,44 @@ check(logins.call > before && !l7.session_changed?, 'the next checkout gets a ne
 pool7.checkin(l7)
 pool7.close
 
+# ---- (#1026) an interrupt in the checkout window never loses capacity -----------
+# A Timeout or Interrupt can arrive between the claim of a slot and the
+# begin that frees it: after "@opening += 1" (before the connect), or after
+# checkout returns inside #with (before its ensure). The slot then stayed
+# taken for ever. The test delivers a Thread#raise at exactly that point.
+class PoolStop < Exception; end # rubocop:disable Lint/InheritException
+def interrupt_at(event, meth)
+  main = Thread.current
+  tp = TracePoint.new(event) do |t|
+    next unless t.method_id == meth && t.defined_class == SmartWire::Pool
+
+    tp.disable
+    Thread.new { main.raise(PoolStop) }.join # pending on main from here
+    sleep 0.05 # a blocking call: an unmasked interrupt fires here
+  end
+  tp.enable
+  yield
+ensure
+  tp&.disable
+end
+[[:call, :open_connection], [:return, :checkout]].each do |event, meth|
+  pool8 = SmartWire::Pool.new(size: 1, checkout_timeout: 0.5, **opts)
+  pool8.with { |c| c.query('SELECT 1') } if meth == :checkout # an idle connection to check out
+  begin
+    interrupt_at(event, meth) { pool8.with { |c| c.query('SELECT 1') } }
+  rescue PoolStop
+    nil
+  end
+  check(pool8.instance_variable_get(:@opening).zero? && pool8.stats[:in_use].zero?,
+        "#{event} #{meth}: no slot is lost: opening #{pool8.instance_variable_get(:@opening)} #{pool8.stats}")
+  begin
+    pool8.with { |c| check(c.query('SELECT 1').rows == [['1']], "#{meth}: the pool still serves") }
+  rescue SmartWire::PoolTimeoutError => e
+    check(false, "#{event} #{meth}: capacity lost: #{e.message}")
+  end
+  pool8.close
+end
+
 [pool, pool2].each(&:close)
 fake.close
 finish!
