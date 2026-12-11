@@ -49,7 +49,13 @@ use crate::{CancelHandle, Column, ConnectOpts, Connection, Error, Result, Rows, 
 /// reading the socket, and the server waits: memory stays bounded.
 pub const STREAM_BUFFER_ROWS: usize = 64;
 
-type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+/// A call: it runs on the connection, then gives the reply thunk. The
+/// connection thread updates the shared state BEFORE it runs the thunk, so
+/// a caller that has the reply (and a pool checkin after it) never sees
+/// the state of the call before.
+type Reply = Box<dyn FnOnce() + Send>;
+type Job = Box<dyn FnOnce(&mut Connection) -> Reply + Send>;
+fn no_reply() -> Reply { Box::new(|| {}) }
 
 /// One call on its way to the connection thread.
 struct Call {
@@ -94,13 +100,15 @@ fn serve(mut conn: Connection, rx: smpsc::Receiver<Call>, shared: Arc<Shared>) {
             *r = call.id;
         }
         let job = call.job;
-        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut conn))).is_ok();
+        let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut conn)));
+        let ok = reply.is_ok();
         // Waits for a drop-cancel that is being sent for this call.
         *shared.running() = 0;
         shared.closed.store(conn.is_closed() || !ok, Ordering::SeqCst);
         shared.dirty.store(conn.session_changed(), Ordering::SeqCst);
         shared.in_tx.store(conn.in_transaction(), Ordering::SeqCst);
         shared.busy.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(reply) = reply { reply(); }
         // A panic in a call leaves the state of the connection unknown.
         if !ok { break; }
     }
@@ -198,7 +206,10 @@ impl AsyncConnection {
         let (rtx, rrx) = oneshot::channel();
         let abandoned = Arc::new(AtomicBool::new(false));
         self.shared.busy.fetch_add(1, Ordering::SeqCst);
-        let call = Call { id, abandoned: abandoned.clone(), job: Box::new(move |c| { let _ = rtx.send(f(c)); }) };
+        let call = Call { id, abandoned: abandoned.clone(), job: Box::new(move |c| {
+            let r = f(c);
+            Box::new(move || { let _ = rtx.send(r); }) as Reply
+        }) };
         if tx.send(call).is_err() {
             self.shared.busy.fetch_sub(1, Ordering::SeqCst);
             return Err(thread_gone());
@@ -295,6 +306,7 @@ impl AsyncConnection {
                 // Discard: a closed connection fails the next health check.
                 if !c.is_closed() { c.close_for_pool(); }
             }
+            no_reply()
         });
         let call = Call { id: self.next_id, abandoned: Arc::new(AtomicBool::new(false)), job };
         if tx.send(call).is_err() { self.shared.busy.fetch_sub(1, Ordering::SeqCst); return false; }
@@ -334,7 +346,7 @@ impl AsyncConnection {
         let job: Job = Box::new(move |c| {
             let mut it = match c.query_iter(&sql) {
                 Ok(it) => it,
-                Err(e) => { let _ = head_tx.send(Err(e)); return; }
+                Err(e) => { let _ = head_tx.send(Err(e)); return no_reply(); }
             };
             let _ = head_tx.send(Ok(it.columns().to_vec()));
             for item in it.by_ref() {
@@ -344,6 +356,7 @@ impl AsyncConnection {
                 if row_tx.blocking_send(item).is_err() { break; }
             }
             drop(it);
+            no_reply()
         });
         let call = Call { id: self.next_id, abandoned: Arc::new(AtomicBool::new(false)), job };
         if tx.send(call).is_err() {
