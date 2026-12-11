@@ -8,7 +8,8 @@
 #
 # Config (JSON via --config): host, database, user, password, and either
 # `streams` (a list of {stream, sql} or {stream, table}) or a single
-# `table`/`sql`. Optional: port, security_level.
+# `table`/`sql`. Optional: port, security_level, char_varchar_encoding
+# (latin9 default, latin1 or utf8; #959).
 #
 #   tap-smartwire --config config.json                # full extract
 #   tap-smartwire --config config.json --discover      # emit a catalog
@@ -264,6 +265,11 @@ async def _run(cfg: Dict[str, Any], discover: bool,
         ssl_verify=cfg.get("ssl_verify", "none"),
         ssl_root_cert=cfg.get("ssl_root_cert"),
         local_data_dir=cfg.get("local_data_dir"),
+        # #959: a site that stores LATIN1 or UTF-8 bytes in CHAR and VARCHAR
+        # needs this key, or the tap emits wrong text. The driver refuses an
+        # unknown value (or null) before any network I/O, so a typo never
+        # falls back to LATIN9 in silence.
+        char_varchar_encoding=cfg.get("char_varchar_encoding", "latin9"),
         # #453: smartwire_async gives typed values since 0.3.9. This
         # connector parses the server's text by type OID, and that text
         # keeps BC dates and the exact bookmark text, which typed values
