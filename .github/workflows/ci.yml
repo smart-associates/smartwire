@@ -598,6 +598,8 @@ jobs:
       - run: ruby smartwire-ruby/test/fiber_io_983_test.rb
       # (#983) session settings (#102): catalog copy gate, types, files, trust, query_timeout
       - run: ruby smartwire-ruby/test/session_settings_983_test.rb
+      # (#983) second review of PR #1026: COMMIT outcome after a timeout, claims, leases, session allowlist, drain exits
+      - run: ruby smartwire-ruby/test/review2_1026_test.rb
       # (#983) the Sequel adapter (sequel-smartwire) against the fake appliance
       - run: sudo gem install --no-document --conservative sequel -v 5.86.0
       - run: ruby smartwire-ruby/sequel-smartwire/test/sequel_adapter_983_test.rb
