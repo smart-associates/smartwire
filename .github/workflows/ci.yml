@@ -863,6 +863,9 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: cc -O2 -Wall -Wextra -Werror -o /tmp/smartwire-gss-helper c_src/smartwire_gss_helper.c -ldl
         working-directory: smartwire-drivers/smartwire-elixir
+      # (#1039) the catalog API and the DDL: the SQL and the DDL of the reference reader
+      - run: elixir test/catalog_1039_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r

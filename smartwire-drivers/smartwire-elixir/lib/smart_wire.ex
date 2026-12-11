@@ -4968,3 +4968,9 @@ defmodule SmartWire.RowStream do
     def slice(_), do: {:error, __MODULE__}
   end
 end
+
+# (#1039) The catalog module uses this module, so a script loads it after it.
+case Code.ensure_compiled(SmartWire.Catalog) do
+  {:module, _} -> :ok
+  _ -> Code.require_file("smart_wire/catalog.ex", __DIR__)
+end
