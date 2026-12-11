@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unicode/utf8"
 )
 
 // #946: the connection key char_varchar_encoding selects how the driver
@@ -86,15 +85,7 @@ func (e charEncoding) decode(b []byte) (string, error) {
 	case encLatin1:
 		return decodeLatin1(b), nil
 	case encUTF8:
-		if !utf8.Valid(b) {
-			at := 0
-			for at < len(b) {
-				r, n := utf8.DecodeRune(b[at:])
-				if r == utf8.RuneError && n <= 1 {
-					break
-				}
-				at += n
-			}
+		if at := firstInvalidUTF8(b); at >= 0 {
 			return "", fmt.Errorf("%w: invalid UTF-8 byte 0x%02x at byte offset %d; set char_varchar_encoding to the encoding of the database",
 				errCharDecode, b[at], at)
 		}

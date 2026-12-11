@@ -2658,6 +2658,11 @@ func (rs *rows) readTuples(body readBuf, dest []driver.Value) (err error) {
 		dest[i], err = decode(&rs.cn.parameterStatus, body.next(length), rs.colTyps[i].OID, rs.colFmts[i])
 		if err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
+			if errors.Is(err, errInvalidUTF8) {
+				// #999: SQLSTATE 22021 and the column. The message was
+				// read in full, so the connection is in step.
+				return newDecodeError(i+1, rs.colNames[i], err)
+			}
 			return err
 		}
 		elog.Debugln(chopPath(funName()), rs.rowsHeader.colNames[i], ":", dest[i])
@@ -2704,7 +2709,7 @@ func (res *rows) next1(dest []driver.Value) (err error) {
 		}
 		switch typ {
 		case 'D':
-			return res.readTuples(body, dest)
+			return res.decodeFailure(res.readTuples(body, dest))
 		case 'X': // the DBOS tuple descriptor of a table scan
 			res.Res_get_dbos_column_descriptions(&body)
 			res.dbosTuple = true
@@ -2713,8 +2718,8 @@ func (res *rows) next1(dest []driver.Value) (err error) {
 			// #946: a CHAR or VARCHAR value that char_varchar_encoding
 			// cannot decode is an error of this row. The message is read
 			// in full, so the connection stays usable; rows.Close reads
-			// the rest of the response.
-			return res.Res_read_dbos_tuple(body, dest)
+			// the rest of the response. #999: see decodeFailure.
+			return res.decodeFailure(res.Res_read_dbos_tuple(body, dest))
 		case 'C':
 			r, t, perr := cn.parseComplete(tag)
 			if perr != nil {
@@ -2733,6 +2738,24 @@ func (res *rows) next1(dest []driver.Value) (err error) {
 			return io.EOF
 		}
 	}
+}
+
+// decodeFailure handles the error of a row (#999). A value that the driver
+// cannot decode is a client-side read error: the driver reads the server
+// answer to its 'Z' first, so the connection stays in step, and then
+// returns the decode error (SQLSTATE 22021). When the rest of the answer
+// holds a server error, that error wins. The decode error never changes the
+// transaction state: only a server error fails a transaction, so the next
+// statement and COMMIT still work. Any other error passes through.
+func (res *rows) decodeFailure(err error) error {
+	if err == nil || !isDecodeError(err) {
+		return err
+	}
+	res.done = true
+	if serr := res.cn.drainResponse(); serr != nil {
+		return serr
+	}
+	return err
 }
 
 // endSet reads past the end of a result set to the next row description or
@@ -3284,15 +3307,26 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 	// #946: decode a CHAR or VARCHAR value with char_varchar_encoding.
 	// The first failure is kept, and the rest of the row is still read.
 	enc := res.cn.charVarcharEnc
-	decodeChar := func(b []byte) string {
-		s, err := enc.decode(b)
+	// #999: the first decode failure of the row is an error with SQLSTATE
+	// 22021 that names the column. The rest of the row is still read.
+	keepDecodeErr := func(err error) {
 		if err != nil && decodeErr == nil {
 			name := ""
 			if field_lf < len(res.colNames) {
-				name = fmt.Sprintf(" (%s)", res.colNames[field_lf])
+				name = res.colNames[field_lf]
 			}
-			decodeErr = fmt.Errorf("smartwire: column %d%s: %w", field_lf+1, name, err)
+			decodeErr = newDecodeError(field_lf+1, name, err)
 		}
+	}
+	decodeChar := func(b []byte) string {
+		s, err := enc.decode(b)
+		keepDecodeErr(err)
+		return s
+	}
+	// #999: NCHAR, NVARCHAR and the JSON types are UTF-8 on the wire.
+	decodeUTF8 := func(b []byte, typeName string) string {
+		s, err := utf8String(b, typeName)
+		keepDecodeErr(err)
 		return s
 	}
 	for i := 0; i < numFields; i++ {
@@ -3454,7 +3488,7 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 					cps++
 				}
 			}
-			decoded := string(byteBuf)
+			decoded := decodeUTF8(byteBuf, "NCHAR")
 			// #376: measured on NPS 7.2 and 11.2, the DBOS size of NCHAR(n)
 			// is n CHARACTERS, and the server strips the blanks on the wire.
 			// The old fldlen/4 padded NCHAR(4) to 1 character.
@@ -3481,7 +3515,7 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			// path. It shared the VARBINARY block and came back as []byte.
 			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2
 			fieldDataP.next(2)
-			dest[field_lf] = string(fieldDataP.next(cursize))
+			dest[field_lf] = decodeUTF8(fieldDataP.next(cursize), "NVARCHAR")
 			fldlen = cursize
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NVARCHAR, len=%d ", cur_field+1, fldlen)
 
@@ -3509,7 +3543,13 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			dest[field_lf] = ""
 			byteBuf := append([]byte(nil), fieldDataP.next(cursize)...) //make a copy
 
-			dest[field_lf] = string(byteBuf)
+			switch fldtype {
+			case NzTypeJson, NzTypeJsonb, NzTypeJsonpath:
+				// #999: the JSON types are UTF-8 text.
+				dest[field_lf] = decodeUTF8(byteBuf, dataType[fldtype])
+			default:
+				dest[field_lf] = string(byteBuf)
+			}
 			fldlen = cursize
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=%s, value=%s, len=%d ", cur_field+1, dataType[fldtype], dest[field_lf], fldlen)
 
