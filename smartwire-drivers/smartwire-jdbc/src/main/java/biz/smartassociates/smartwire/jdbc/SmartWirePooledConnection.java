@@ -172,7 +172,14 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
             if ("abort".equals(name)) {
                 // The pool must drop a connection that the application aborts.
                 Object r = call(physical, m, args);   // a null executor throws here, and nothing changes
-                closed = true;
+                // #1031: the physical close runs on the executor and ends a running
+                // query first. Then the pool lock: a getConnection() must not give a
+                // handle on the aborted connection, and current must not keep this handle.
+                synchronized (SmartWirePooledConnection.this) {
+                    closed = true;
+                    broken = true;
+                    if (current == this) current = null;
+                }
                 fireError(new SQLException("the application aborted the connection", "08003"));
                 return r;
             }

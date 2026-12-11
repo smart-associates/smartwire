@@ -219,7 +219,7 @@ try (Connection c = ds.getConnection()) { ... }
 | `serverName`, `portNumber`, `databaseName` | The appliance. `portNumber` 0 means 5480. An IPv6 address needs no brackets. |
 | `url` (also `URL`) | A full `jdbc:smartwire://...` URL, as an alternative to `serverName` and `portNumber`. Give one of the two forms. Both together fail with SQLSTATE 08001. |
 | `user`, `password` | The login. The data source has no `getPassword`. |
-| `loginTimeout` | `DataSource.setLoginTimeout`, in seconds. It sets the `loginTimeout` connection property. |
+| `loginTimeout` | `DataSource.setLoginTimeout`, in seconds. It sets the `loginTimeout` connection property. A login timeout from `setProperty` or the URL with another value fails with HY024. |
 | `description` | Free text. |
 | `setProperty(key, value)` | Any key of [Connection properties](#connection-properties). The driver checks the keys at `getConnection`. An unknown key fails with HY024, as in a URL. |
 

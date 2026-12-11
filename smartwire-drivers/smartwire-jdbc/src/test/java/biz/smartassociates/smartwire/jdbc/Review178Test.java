@@ -135,7 +135,7 @@ public class Review178Test {
     static void callableBatch() throws Exception {
         FakeWire f = new FakeWire();
         SmartWireConnection c = f.connection();
-        // #989 replaces L6: {call ...} batches work (Callable989Test). The
+        // #989 replaces L6: {call ...} batches work (CallableBatch989Test). The
         // {? = call ...} form has an OUT parameter, which JDBC refuses in a batch.
         try (CallableStatement cs = c.prepareCall("{? = call p(?)}")) {
             cs.setInt(2, 1);

@@ -80,6 +80,16 @@ public class DataSource989Test {
         t.setLoginTimeout(7);
         check("HY024".equals(state(t::getConnection)), "the loginTimeout bean reaches the driver");
         check("HY024".equals(state(() -> t.setLoginTimeout(-1))), "a negative login timeout: HY024");
+        // #1031 N2: the exact key loginTimeout from setProperty with another value is a conflict too.
+        SmartWireDataSource k = new SmartWireDataSource();
+        k.setUrl("jdbc:smartwire://127.0.0.1:1/DB");
+        k.setUser("u");
+        k.setProperty("loginTimeout", "5");
+        k.setLoginTimeout(7);
+        check("HY024".equals(state(k::getConnection)), "setProperty(loginTimeout) and setLoginTimeout differ: HY024");
+        k.setLoginTimeout(5);
+        String same = state(k::getConnection);
+        check(same != null && same.startsWith("08"), "the same value in both: no conflict, the connect runs, got " + same);
         // The password never comes back out of the bean.
         check(p.getProperty("password") == null && p.getProperty("PASSWORD") == null, "getProperty never gives the password");
         check("u".equals(p.getUser()) && "DB".equals(p.getDatabaseName()), "user and databaseName beans");
@@ -276,6 +286,21 @@ public class DataSource989Test {
             check(!h2.isClosed(), "the next handle stays open");
         }
         sessionRestore();
+        // (12) #1031 N4: abort() through the handle. The physical close waits on
+        // the executor (here it never runs), and getConnection must already refuse.
+        {
+            FakeWire f = new FakeWire();
+            Events ev = new Events();
+            PooledConnection pc = pool(f, ev);
+            Connection h = pc.getConnection();
+            List<Runnable> queued = new ArrayList<>();
+            h.abort(queued::add);
+            check(queued.size() == 1 && h.isClosed(), "abort queued the physical close and closed the handle");
+            check(ev.got.equals(List.of("error 08003")), "abort: connectionErrorOccurred, got " + ev.got);
+            check("08003".equals(state(pc::getConnection)), "abort: getConnection refused before the physical close ran");
+            queued.get(0).run();
+            check(!f.wire.isOpen(), "the queued close closed the physical connection");
+        }
     }
 
     /**

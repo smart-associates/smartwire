@@ -104,7 +104,16 @@ public class SmartWireDataSource implements javax.sql.DataSource {
             if (user == null) p.remove("user"); else p.setProperty("user", user);
             if (password == null) p.remove("password"); else p.setProperty("password", password);
         }
-        if (loginTimeout > 0) p.setProperty("loginTimeout", Integer.toString(loginTimeout));
+        if (loginTimeout > 0) {
+            // #1031: setProperty("loginTimeout", ...) uses the same key as the bean.
+            // An overwrite would drop one of the two values in silence, so a
+            // different value fails as the other spellings do at the driver.
+            String own = p.getProperty("loginTimeout");
+            if (own != null && !own.trim().equals(Integer.toString(loginTimeout)))
+                throw new SQLException("loginTimeout is set twice with different values: setLoginTimeout(" + loginTimeout
+                    + ") and setProperty(\"loginTimeout\", \"" + own + "\"); give one of them", "HY024");
+            p.setProperty("loginTimeout", Integer.toString(loginTimeout));
+        }
         Connection c = new SmartWireDriver().connect(target(), p);
         // connect() returns null for a URL that is not ours: that is a wrong url bean value here.
         if (c == null) throw new SQLException("the url of the data source is not a jdbc:smartwire: URL (the URL is not shown)", "08001");
@@ -128,8 +137,9 @@ public class SmartWireDataSource implements javax.sql.DataSource {
         return SmartWireDriver.URL_PREFIX + "//" + host + ":" + (portNumber == 0 ? DEFAULT_PORT : portNumber) + "/";
     }
 
-    /** JDBC: seconds; 0 uses the driver default (no limit). Passed as the loginTimeout property;
-     *  a loginTimeout or connectTimeout from setProperty or the URL with another value fails with HY024. */
+    /** JDBC: seconds; 0 uses the driver default (no limit). Passed as the loginTimeout property.
+     *  A login timeout from setProperty (any spelling) or from the URL with another value fails with HY024
+     *  at getConnection (#1031: the exact key loginTimeout too). */
     @Override public int getLoginTimeout() { return loginTimeout; }
     @Override public void setLoginTimeout(int seconds) throws SQLException {
         if (seconds < 0) throw new SQLException("the login timeout must be 0 or more seconds, got " + seconds, "HY024");
