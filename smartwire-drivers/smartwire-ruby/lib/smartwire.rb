@@ -533,6 +533,36 @@ module SmartWire
     end
   end
 
+  # (#983) A SQL template with '?' placeholders, checked once. NPS has no
+  # server-side prepare on the simple-query channel: each call binds the
+  # values on the client with the same literal rules as query_params (#80,
+  # #93, #487), then sends the text. Made by Client#prepare.
+  class Statement
+    attr_reader :sql, :param_count
+
+    def initialize(client, sql)
+      raise Error, "SQL text must be a String, got #{sql.class}: nothing was sent" unless sql.is_a?(String)
+      raise Error, 'empty SQL statement: nothing was sent to the server' if sql.strip.empty?
+
+      @client = client
+      @sql = sql.dup.freeze
+      @positions = SmartWire.placeholder_positions(@sql).freeze # raises for a bad template
+      @param_count = @positions.size
+    end
+
+    def query(*params) = @client.query(render(params))
+    def query_multi(*params) = @client.query_multi(render(params))
+    def do(*params) = @client.do(render(params))
+
+    def each_row(*params, timeout: nil, &blk) = @client.each_row(render(params), timeout: timeout, &blk)
+
+    # One count per set; see Client#execute_batch.
+    def execute_batch(param_sets) = @client.execute_batch(@sql, param_sets)
+
+    # The SQL text with the values bound. It sends nothing.
+    def render(params) = @client.send(:render_at, @sql, @positions, params)
+  end
+
   class Client
     # ---- HSV2 handshake opcodes / auth codes / the master key --------------
     HSV2_CLIENT_BEGIN  = 1
@@ -1872,7 +1902,7 @@ module SmartWire
     def batch_note(emsg, sql, results, was_tx)
       plain = Error.new(emsg)
       n = results.size
-      return plain if n.zero?
+      return plain if n.zero? || @in_batch # (#983) execute_batch names the set itself
 
       heads = SmartWire.statement_heads(sql)
       return plain if heads.nil? || heads.size < n + 1
@@ -2133,10 +2163,158 @@ module SmartWire
 
     # Render '?' placeholders as literals (#80). Public for tests.
     def render_params(sql, params)
+      render_at(sql, SmartWire.placeholder_positions(sql), params)
+    end
+
+    # (#983) Run sql once with each Array of parameters in param_sets, and
+    # return one affected-row count per set (-1 when the tag has none).
+    #
+    #   c.execute_batch('INSERT INTO t VALUES (?, ?)', [[1, 'a'], [2, 'b']])  # => [1, 1]
+    #
+    # Under autocommit, a batch of two or more INSERT, UPDATE or DELETE sets
+    # runs in ONE transaction and commits once, as the Python driver (#835):
+    # a commit per row is slow on NPS. A failed set then rolls back every
+    # set, and the error says "no set is committed". Inside an open
+    # transaction (or with autocommit false) the driver opens none: a failed
+    # set fails that transaction (#237). The error names the failed set.
+    #
+    # The values bind with the literal rules of query_params. The sets go in
+    # chunks (at most BATCH_CHUNK_SETS statements or about BATCH_CHUNK_BYTES
+    # bytes) of statements in one SQL text. The template must be ONE
+    # statement; a trailing ';' and a trailing -- comment are taken off, so
+    # no set can hide the next one. Before each send the driver checks that
+    # the chunk splits into one statement per set.
+    def execute_batch(sql, param_sets)
+      raise Error, 'connection is closed' unless @s
+      raise Error, "SQL text must be a String, got #{sql.class}: nothing was sent" unless sql.is_a?(String)
+      raise Error, 'empty SQL statement: nothing was sent to the server' if sql.strip.empty?
+      raise Error, "param_sets must be an Array of Arrays, got #{param_sets.class}" unless param_sets.respond_to?(:to_a)
+
+      sets = param_sets.to_a
+      bad = sets.index { |p| !p.is_a?(Array) }
+      raise Error, "set #{bad + 1} must be an Array of parameters, got #{sets[bad].class}; nothing was sent" if bad
+
+      tpl = batch_template(sql)
+      positions = SmartWire.placeholder_positions(tpl)
+      return [] if sets.empty?
+
+      settle_open_stream
+      own_tx = sets.size > 1 && @autocommit && !@in_tx &&
+               BATCH_TX_KEYWORDS.include?(SmartWire.statement_heads(tpl)&.first)
+      begin_transaction if own_tx
+      counts = []
+      @in_batch = true
+      begin
+        sets.each_slice(BATCH_CHUNK_SETS).each do |slice|
+          texts = []
+          slice.each do |params|
+            texts << render_at(tpl, positions, params)
+          rescue Error => e
+            raise batch_error(e, counts.size + texts.size + 1, sets.size, own_tx)
+          end
+          batch_chunks(texts) { |part| counts.concat(batch_send(part, counts.size, sets.size, own_tx)) }
+        end
+      ensure
+        @in_batch = false
+      end
+      commit if own_tx
+      counts
+    rescue Exception # rubocop:disable Lint/RescueException
+      rollback_after_block if own_tx
+      raise
+    end
+
+    # (#983) Client#prepare: a Statement for sql. A bad template (an
+    # unterminated literal or comment) raises here, before any send.
+    def prepare(sql) = Statement.new(self, sql)
+
+    private
+
+    BATCH_CHUNK_SETS = 1000
+    BATCH_CHUNK_BYTES = 1 << 20
+    BATCH_TX_KEYWORDS = %w[INSERT UPDATE DELETE].freeze
+
+    # (#983) The template without a trailing ';', blanks or -- comment. A
+    # cut is kept only when the rest still scans (a '--' inside a literal
+    # leaves an unterminated literal there, so that cut is not made). The
+    # template must then be exactly one statement.
+    def batch_template(sql)
+      t = sql
+      loop do
+        u = t.rstrip.sub(/;\z/, '')
+        k = u.rindex('--')
+        if k && !u[k..].include?("\n")
+          cut = u[0...k]
+          u = cut if SmartWire.statement_words(cut)
+        end
+        break if u == t
+
+        t = u
+      end
+      heads = SmartWire.statement_heads(t)
+      return t if heads && heads.size == 1
+
+      raise Error, "execute_batch takes one statement, the template has #{heads ? heads.size : 'an unknown number of'} " \
+                   'statements; nothing was sent'
+    end
+
+    # (#983) Split the rendered texts of a slice by size.
+    def batch_chunks(texts)
+      part = []
+      bytes = 0
+      texts.each do |t|
+        if part.any? && bytes + t.bytesize > BATCH_CHUNK_BYTES
+          yield part
+          part = []
+          bytes = 0
+        end
+        part << t
+        bytes += t.bytesize + 3
+      end
+      yield part if part.any?
+    end
+
+    # (#983) Send one chunk and give its counts. The client-side split check
+    # comes first: when the chunk does not split into one statement per set,
+    # nothing of it is sent.
+    def batch_send(texts, done, total, own_tx)
+      text = texts.join("\n;\n")
+      heads = SmartWire.statement_heads(text)
+      unless heads && heads.size == texts.size
+        raise batch_error(Error.new("the SQL text of #{texts.size} sets splits into #{heads ? heads.size : 'an unknown number of'} " \
+                                    'statements; nothing of this chunk was sent'), done + 1, total, own_tx)
+      end
+      begin
+        res = query_multi(text)
+      rescue Error => e
+        raise batch_error(e, done + (e.results&.size || 0) + 1, total, own_tx)
+      end
+      return res.map(&:update_count) if res.size == texts.size
+
+      raise batch_error(Error.new("the server gave #{res.size} results for #{texts.size} sets"), done + 1, total, own_tx)
+    end
+
+    # (#983) Name the failed set and what became of the others. The class
+    # and the SQLSTATE of the error stay.
+    def batch_error(err, k, total, own_tx)
+      state =
+        if own_tx then 'the batch transaction is rolled back, no set is committed'
+        elsif @in_tx then "sets before it ran in the open transaction#{@tx_failed ? ', which is now failed: roll back' : ''}"
+        elsif k > 1 then "sets 1-#{k - 1} are committed"
+        else 'no set ran'
+        end
+      add_note_to(err, "execute_batch: set #{k} of #{total} failed; #{state}")
+      err
+    end
+
+    # Bind params at the placeholder positions of sql (#80, #983).
+    def render_at(sql, positions, params)
+      raise Error, "parameters must be an Array, got #{params.class}" unless params.is_a?(Array)
+
       out = +''
       prev = 0
       p = 0
-      SmartWire.placeholder_positions(sql).each do |i|
+      positions.each do |i|
         raise Error, "parameter #{p + 1} not supplied" if p >= params.size
         out << sql[prev...i] << literal(params[p])
         p += 1
@@ -2146,6 +2324,8 @@ module SmartWire
       raise Error, "#{params.size} parameters supplied but #{p} placeholders" if p != params.size
       out
     end
+
+    public
 
     # Close the connection. When a statement runs in another thread (#188,
     # F2 addendum 4), close first cancels it and waits until that thread has

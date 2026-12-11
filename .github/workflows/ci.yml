@@ -566,6 +566,8 @@ jobs:
       - run: ruby smartwire-ruby/test/tx_api_983_test.rb
       # (#983) typed: true values; Date, BC and Blob binds
       - run: ruby smartwire-ruby/test/typed_values_983_test.rb
+      # (#983) prepare and execute_batch: one transaction, chunks, split check
+      - run: ruby smartwire-ruby/test/batch_prepare_983_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
