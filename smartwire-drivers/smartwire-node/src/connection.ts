@@ -110,6 +110,12 @@ interface Run {
 }
 
 /** Errors that mean the link to the server is lost. */
+/** The 22021 text of a value that does not decode, with the column number and name. */
+function columnText(columns: Column[], e: { col: number; text: string }): string {
+  const name = columns[e.col]?.name;
+  return `column ${e.col + 1}${name !== undefined ? ` (${name})` : ""}: ${e.text}`;
+}
+
 function linkLost(e: unknown): boolean {
   return e instanceof SmartWireError && e.sqlstate === "08006";
 }
@@ -965,7 +971,10 @@ export class Connection {
           if (sink !== undefined && results.length === 0) sink.setColumns(res.columns);
           break;
         case 0x44: { // 'D' text row
-          const row = this.parse(() => parseDataRow(body, res.columns));
+          let bad: { col: number; text: string } | undefined;
+          const row = this.parse(() => parseDataRow(body, res.columns, (col, text) => { bad ??= { col, text }; }));
+          if (bad !== undefined) decodeError ??= columnText(res.columns, bad);
+          if (decodeError !== undefined) break; // no value of a failed decode reaches the caller
           if (sink === undefined) res.rows.push(row);
           else if (results.length === 0 && decodeError === undefined) {
             const p = sink.push(row);
@@ -980,7 +989,7 @@ export class Connection {
           if (dbos === undefined) this.malformed("'Y' before 'X'");
           const d = dbos;
           const row = this.parse(() => d.decode(body, res.columns.length));
-          decodeError ??= dbos.decodeError;
+          if (dbos.decodeError !== undefined) decodeError ??= columnText(res.columns, dbos.decodeError);
           if (decodeError !== undefined) break; // no value of a failed decode reaches the caller
           if (sink === undefined) res.rows.push(row);
           else if (results.length === 0) {

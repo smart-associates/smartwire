@@ -217,3 +217,66 @@ describe("charVarcharEncoding", () => {
     });
   });
 });
+
+// S3: NCHAR, NVARCHAR, JSON, JSONB, JSONPATH, unknown types and every text
+// ('D') cell are always UTF-8, whatever charVarcharEncoding says. Before,
+// bad bytes became U+FFFD with no error, so damaged data read as good data.
+describe("always-UTF-8 values", () => {
+  const bad = Buffer.from([0x41, 0xff, 0x42]);
+  const kinds: [string, number][] = [["NCHAR", DT.NCHAR], ["NVARCHAR", DT.NVARCHAR], ["JSON", DT.JSON],
+    ["JSONB", DT.JSONB], ["JSONPATH", DT.JSONPATH], ["text", DT.UNKNOWN]];
+  const cols = [{ name: "id", oid: 23 }, { name: "j", oid: 2530 }];
+  const ok = (sql: string): Buffer => Buffer.concat([C(sql.startsWith("BEGIN") ? "BEGIN" : "SET"), Z()]);
+
+  for (const [kind, type] of kinds) {
+    it(`${kind}: bytes that are not UTF-8 give 22021 that names the column, after the answer`, async () => {
+      const types = [{ type: DT.INT, size: 4, fixed: true }, { type, size: 20, fixed: false }];
+      const answer = (sql: string): Buffer => sql === "SELECT * FROM t"
+        ? Buffer.concat([T(cols), dbos(types, [[le(1, 4), Buffer.from("ok", "utf8")], [le(2, 4), bad]]), C("SELECT 2"), Z()])
+        : ok(sql);
+      await withServer(answer, { rowMode: "array" }, async (c) => {
+        await c.begin();
+        await assert.rejects(c.query("SELECT * FROM t"), (e: SmartWireError) => {
+          assert.equal(e.sqlstate, "22021");
+          assert.match(e.message, new RegExp(`column 2 \\(j\\): the bytes of a ${kind} value are not valid UTF-8`));
+          return true;
+        });
+        assert.equal(c.isClosed, false);
+        assert.equal(c.inTransaction, true, "a decode error does not end the transaction");
+        await c.query("SELECT 1"); // no 25P02: the transaction is not failed
+      });
+    });
+  }
+
+  it("a text row ('D') cell with bytes that are not UTF-8 gives 22021 that names the column", async () => {
+    const answer = (sql: string): Buffer => sql.startsWith("SELECT")
+      ? Buffer.concat([T(cols), D(["1", "ok"]), D(["2", bad]), C("SELECT 2"), Z()])
+      : ok(sql);
+    await withServer(answer, { rowMode: "array" }, async (c) => {
+      await assert.rejects(c.query("SELECT 1, 'x'"), (e: SmartWireError) =>
+        e.sqlstate === "22021" && /column 2 \(j\): the bytes of a text value are not valid UTF-8/.test(e.message));
+      assert.equal(c.isClosed, false);
+    });
+  });
+
+  it("valid UTF-8 in these types decodes as before", async () => {
+    const types = [{ type: DT.INT, size: 4, fixed: true }, { type: DT.JSON, size: 20, fixed: false }];
+    const answer = (sql: string): Buffer => sql.startsWith("SELECT")
+      ? Buffer.concat([T(cols), dbos(types, [[le(1, 4), Buffer.from('{"a":"ż€"}', "utf8")]]), C("SELECT 1"), Z()])
+      : ok(sql);
+    await withServer(answer, { rowMode: "array" }, async (c) => {
+      assert.deepEqual((await c.query("SELECT * FROM t")).rows, [[1, '{"a":"ż€"}']]);
+    });
+  });
+
+  it("the CHAR error also names the column", async () => {
+    const types = [{ type: DT.VARCHAR, size: 20, fixed: false }];
+    const answer = (sql: string): Buffer => sql.startsWith("SELECT")
+      ? Buffer.concat([T([{ name: "v", oid: 1043 }]), dbos(types, [[Buffer.from([0xa4])]]), C("SELECT 1"), Z()])
+      : ok(sql);
+    await withServer(answer, { charVarcharEncoding: "utf8" }, async (c) => {
+      await assert.rejects(c.query("SELECT * FROM t"), (e: SmartWireError) =>
+        e.sqlstate === "22021" && /^column 1 \(v\): the bytes of a CHAR or VARCHAR value/.test(e.message));
+    });
+  });
+});

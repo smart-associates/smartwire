@@ -1,7 +1,7 @@
 // Value decoding: DBOS tuples ('X' and 'Y'), text rows ('D') and the row
 // descriptor ('T'). The rules are those of smartwire-python-async.
 
-import { CharDecodeError, decodeChar } from "./charenc";
+import { CharDecodeError, decodeChar, strictUtf8Text } from "./charenc";
 import { SmartWireError } from "./errors";
 import type { CharVarcharEncoding, Column, Value } from "./types";
 
@@ -153,8 +153,11 @@ export class DbosDescriptor {
   readonly foffset: number[] = [];
   readonly fphys: number[] = [];
   readonly ffixed: boolean[] = [];
-  /** The first CHAR or VARCHAR decode error; raised after the 'Z'. */
-  decodeError: string | undefined;
+  /**
+   * The first value that does not decode: its field index and the reason.
+   * The reader raises 22021 after the 'Z', so the stream stays in step.
+   */
+  decodeError: { col: number; text: string } | undefined;
 
   constructor(body: Buffer, private readonly enc: CharVarcharEncoding) {
     if (body.length < 36) throw new SmartWireError("malformed row descriptor: DBOS header too short");
@@ -238,11 +241,11 @@ export class DbosDescriptor {
       // REAL is single precision: the float32 value, widened with no change.
       case T.FLOAT: this.need(rec, p, 4); return rec.readFloatLE(p);
       case T.BOOL: this.need(rec, p, 1); return rec[p] !== 0;
-      case T.CHAR: this.need(rec, p, flen); return this.chars(rec.subarray(p, p + flen));
-      case T.VARCHAR: return this.chars(this.varying(rec, p));
-      case T.VARFIXEDCHAR: return this.chars(this.varying(rec, p)).padEnd(flen);
+      case T.CHAR: this.need(rec, p, flen); return this.chars(rec.subarray(p, p + flen), i);
+      case T.VARCHAR: return this.chars(this.varying(rec, p), i);
+      case T.VARFIXEDCHAR: return this.chars(this.varying(rec, p), i).padEnd(flen);
       case T.NCHAR: case T.NVARCHAR: case T.JSON: case T.JSONB: case T.JSONPATH: {
-        const s = this.varying(rec, p).toString("utf8");
+        const s = this.utf8(this.varying(rec, p), i, UTF8_TYPE_NAMES[t]);
         // NCHAR(n) is fixed width, but the server sends it without the
         // trailing blanks. The field size is n characters, so pad to n
         // code points.
@@ -293,24 +296,44 @@ export class DbosDescriptor {
         return fmtDecimal(acc, scale);
       }
       default:
-        // UNKNOWN and anything not handled: varying text.
-        return this.varying(rec, p).toString("utf8");
+        // UNKNOWN and anything not handled: varying text, always UTF-8.
+        return this.utf8(this.varying(rec, p), i, "text");
     }
   }
 
-  private chars(b: Buffer): string {
+  private chars(b: Buffer, i: number): string {
     try {
       return decodeChar(this.enc, b);
     } catch (e) {
       if (e instanceof CharDecodeError) {
         // Keep the first error; the reader raises it after the 'Z', so the
         // connection stays in step. The value itself never reaches a caller.
-        this.decodeError ??= e.message;
+        this.decodeError ??= { col: i, text: e.message };
         return "";
       }
       throw e;
     }
   }
+
+  /**
+   * NCHAR, NVARCHAR, JSON and unknown types are always UTF-8, whatever
+   * charVarcharEncoding says. Bad bytes once became U+FFFD with no error,
+   * so damaged data read as good data. Now they record a decode error.
+   */
+  private utf8(b: Buffer, i: number, kind: string): string {
+    const s = strictUtf8Text(b);
+    if (s !== undefined) return s;
+    this.decodeError ??= { col: i, text: utf8ErrorText(kind) };
+    return "";
+  }
+}
+
+const UTF8_TYPE_NAMES: Record<number, string> = {
+  [T.NCHAR]: "NCHAR", [T.NVARCHAR]: "NVARCHAR", [T.JSON]: "JSON", [T.JSONB]: "JSONB", [T.JSONPATH]: "JSONPATH",
+};
+
+function utf8ErrorText(kind: string): string {
+  return `the bytes of a ${kind} value are not valid UTF-8`;
 }
 
 // ---- text rows ('D') --------------------------------------------------------
@@ -344,8 +367,11 @@ export function textValue(oid: number, text: string): Value {
   }
 }
 
-/** Parse a 'D' body. Every length comes from the server and is checked. */
-export function parseDataRow(body: Buffer, columns: Column[]): Value[] {
+/**
+ * Parse a 'D' body. Every length comes from the server and is checked.
+ * Text cells are always UTF-8: `bad` gets the index of a cell that is not.
+ */
+export function parseDataRow(body: Buffer, columns: Column[], bad?: (col: number, text: string) => void): Value[] {
   const n = columns.length;
   const bmLen = (n + 7) >> 3;
   if (body.length < bmLen) throw new SmartWireError("data row shorter than its null bitmap");
@@ -359,8 +385,12 @@ export function parseDataRow(body: Buffer, columns: Column[]): Value[] {
     if (incl < 4 || p + incl > end) {
       throw new SmartWireError(`column ${i + 1} value length ${incl} does not fit the row (${end - p} bytes left)`);
     }
-    const text = body.toString("utf8", p + 4, p + incl);
+    const text = strictUtf8Text(body.subarray(p + 4, p + incl));
     p += incl;
+    if (text === undefined) {
+      bad?.(i, utf8ErrorText("text"));
+      continue;
+    }
     row[i] = textValue(columns[i].typeOid, text);
   }
   if (p !== end) throw new SmartWireError(`data row has ${end - p} bytes after its last column`);

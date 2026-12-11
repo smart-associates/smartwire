@@ -63,6 +63,19 @@ const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 export class CharDecodeError extends Error {}
 
 /**
+ * Strict UTF-8 for the types that are always UTF-8 (NCHAR, NVARCHAR, JSON,
+ * unknown types and text-row cells). Returns undefined for bytes that are
+ * not UTF-8: a replacement character in their place would read as data.
+ */
+export function strictUtf8Text(b: Buffer): string | undefined {
+  try {
+    return strictUtf8.decode(b);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The text of the bytes of one CHAR or VARCHAR value. Under utf8, bytes
  * that are not valid UTF-8 throw: a replacement character in their place
  * would read as data.

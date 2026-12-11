@@ -41,13 +41,13 @@ export function T(cols: FakeCol[]): Buffer {
 }
 
 /** A text row: null bitmap (MSB first), then int32 length (counts itself) + bytes. */
-export function D(values: (string | null)[]): Buffer {
+export function D(values: (string | Buffer | null)[]): Buffer {
   const bm = Buffer.alloc((values.length + 7) >> 3);
   const parts: Buffer[] = [bm];
   values.forEach((v, i) => {
     if (v === null) return;
     bm[i >> 3] |= 0x80 >> (i & 7);
-    const b = Buffer.from(v, "utf8");
+    const b = Buffer.isBuffer(v) ? v : Buffer.from(v, "utf8");
     const l = Buffer.alloc(4);
     l.writeInt32BE(b.length + 4);
     parts.push(l, b);

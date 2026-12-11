@@ -134,7 +134,10 @@ CHAR and VARCHAR: a table row sends these bytes in the stored encoding of
 the database, LATIN9 by default. Set `charVarcharEncoding` to `latin1` or
 `utf8` when the database stores that. With `utf8`, bytes that are not valid
 UTF-8 fail the statement (sqlstate 22021); the connection stays usable.
-NCHAR, NVARCHAR and JSON are always UTF-8.
+NCHAR, NVARCHAR, JSON, JSONB, JSONPATH, unknown types and the cells of a
+text row are always UTF-8. Bytes that are not valid UTF-8 in them also
+give 22021, after the answer ends. The error names the column. No value
+of a failed decode reaches the caller, and an open transaction stays open.
 
 ## Errors
 
@@ -149,7 +152,7 @@ no SQLSTATE. The driver sets `sqlstate` for its own errors:
 | `57014` | The statement was cancelled or timed out. |
 | `08006` | The connection is lost or closed. |
 | `08007` | `CommitOutcomeUnknownError`: the link was lost during COMMIT. Read the data again before you retry. |
-| `22021` | CHAR or VARCHAR bytes are not valid in `charVarcharEncoding`. |
+| `22021` | CHAR or VARCHAR bytes are not valid in `charVarcharEncoding`, or the bytes of an always-UTF-8 value are not valid UTF-8. |
 
 `error.results` holds the results of the statements that ran before the error.
 
