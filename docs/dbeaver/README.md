@@ -9,9 +9,10 @@ These files are drafts for owner review. Nothing here goes to DBeaver yet.
 
 ## Icons
 
-The repository holds no SmartWire logo (checked: no SVG or PNG logo file
-outside the IBM image of the pyida docs). The owner must supply a source
-logo. Then export these files:
+The icons are in `icons/`. They are made from the Smart Associates mark
+(`smart-associates-brand/assets/mark/mark.svg` in the team-skills
+repository). The lines of the mark are thicker in the small sizes, so the
+mark stays readable at 16x16:
 
 - `smartwire_icon.png`, 16x16
 - `smartwire_icon@2x.png`, 32x32 (the HiDPI variant of the 16x16 icon)
