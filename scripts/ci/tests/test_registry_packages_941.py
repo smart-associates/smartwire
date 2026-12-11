@@ -315,7 +315,7 @@ MUTATIONS = [
     ("crates-publish.yml", "        run: cargo publish --locked\n", "        run: cargo publish --locked --no-verify\n",
      "last step is not the upload command"),
     ("crates-publish.yml", "secrets.CARGO_REGISTRY_TOKEN", "secrets.OTHER", "exactly the secret"),
-    ("crates-publish.yml", "          cargo publish --locked --dry-run\n", "          cargo publish --locked\n",
+    ("crates-publish.yml", "        run: cargo publish --locked --dry-run\n", "        run: cargo publish --locked\n",
      "more than one upload command"),
     ("crates-publish.yml", "        with: {persist-credentials: false}\n      - name: Publish",
      "        with: {persist-credentials: false, ref: main}\n      - name: Publish", "takes another ref"),
