@@ -232,6 +232,15 @@ final class SmartWireStatement
         return ($this->run)('stmtBatch', $this->handle(), $this->sql, $this->nparams, $sets);
     }
 
+    /**
+     * @internal (#985) For SmartWirePDOStatement: a stream whose first value
+     * (key 'meta') is [column names, type OIDs], then each row as a list.
+     */
+    public function streamValues(array $params): \Generator
+    {
+        return ($this->run)('stmtStream', $this->handle(), $this->sql, $params, false);
+    }
+
     /** Free the C handle. Later calls throw. A second close() does nothing. */
     public function close(): void
     {
@@ -724,6 +733,19 @@ final class SmartWire
         }
     }
 
+    /**
+     * (#985) The version of the bound libsmartwire (smartwire_libversion()),
+     * for example '0.2.12'. Throws before the first connect, when no library
+     * is bound yet.
+     */
+    public static function libraryVersion(): string
+    {
+        if (self::$ffi === null) {
+            throw new SmartWireException('no libsmartwire is bound yet: connect first');
+        }
+        return (string) self::cstr(self::$ffi->smartwire_libversion());
+    }
+
     /** (#952) The version text of the bound library, or '?' when it has none. */
     private static function libVersion(\FFI $ffi): string
     {
@@ -900,6 +922,9 @@ final class SmartWire
             // as getRows() does. The finally block drains the answer.
             if ($byName) {
                 (new SmartWireResult([], $names, null, -1))->getRows();
+            } else {
+                // (#985) The PDO layer needs the columns before the first row.
+                yield 'meta' => [$names, $oids];
             }
             $mode = $this->valueMode;
             while (($rc = $ffi->smartwire_stream_next($s)) === 1) {
@@ -1526,8 +1551,11 @@ final class SmartWire
         return $this->valueMode === self::VALUES_TYPED;
     }
 
-    /** @internal (#985) The value mode, for the PDO layer. */
-    private function setValueMode(int $mode): void
+    /**
+     * @internal (#985) The value mode (VALUES_*), for the PDO layer:
+     * SmartWirePDO sets VALUES_SCALAR unless ATTR_STRINGIFY_FETCHES is on.
+     */
+    public function setValueMode(int $mode): void
     {
         $this->valueMode = $mode;
     }
@@ -1956,4 +1984,1133 @@ final class SmartWire
         if (is_string($v)) return $v;                 // non-null (auto-converted)
         return \FFI::isNull($v) ? null : \FFI::string($v);  // CData pointer
     }
+}
+
+/*
+ * (#985) PDO-compatible classes. A real PDO driver ("new PDO('smartwire:...')")
+ * must be a compiled C extension, built for each PHP minor version, each
+ * thread-safety build and each platform, which the SmartWire packages cannot
+ * ship next to a pure-PHP FFI driver. These userland classes EXTEND \PDO and
+ * \PDOStatement instead, so code that type-hints \PDO or \PDOStatement
+ * accepts them, and they keep the PDO contract: the same methods, fetch
+ * modes, attributes, error modes and PDOException with the SQLSTATE as its
+ * code. They do not call the \PDO constructor: no PDO driver is registered.
+ * They need ext-pdo (in every common PHP build; RHEL: the php-pdo package);
+ * without it, the classes do not exist and the SmartWire API still works.
+ */
+if (\class_exists(\PDO::class)) {
+
+/**
+ * (#985) The PDOException of SmartWirePDO: getCode() is the SQLSTATE
+ * ('HY000' when libsmartwire names none), errorInfo is [SQLSTATE, null,
+ * message], and getPrevious() is the SmartWireException, when there is one.
+ */
+class SmartWirePDOException extends \PDOException
+{
+    public function __construct(string $message, string $sqlState, ?\Throwable $previous = null)
+    {
+        parent::__construct("SQLSTATE[$sqlState]: $message", 0, $previous);
+        // PDOException keeps the SQLSTATE string in $code (PDO does the same).
+        $this->code = $sqlState;
+        $this->errorInfo = [$sqlState, null, $message];
+    }
+}
+
+/**
+ * (#985) The PDOStatement of SmartWirePDO. A buffered statement (the
+ * default) reads the whole result at execute(), as pdo_pgsql does; with
+ * SmartWirePDO::ATTR_UNBUFFERED it reads one row from the socket per
+ * fetch() (flat memory), and the connection takes no other statement until
+ * the last row or closeCursor(). closeCursor() before the end reads the rest
+ * of the answer with no cancel (NPS 7.2 restarts when a client closes its
+ * socket under a running statement); call
+ * $pdo->getSmartWire()->cancel() between two fetch() calls to stop it.
+ * A statement without parameters reads every rowset of a multi-statement
+ * text (nextRowset()); with parameters it gives the result of the last
+ * statement that returns rows, as SmartWire::queryParams().
+ */
+class SmartWirePDOStatement extends \PDOStatement
+{
+    private SmartWirePDO $pdo;
+    private SmartWire $nz;
+    private SmartWireStatement $st;
+    private string $sql;
+    /** @var list<string>|null */
+    private ?array $names;
+    private int $count;
+    private bool $unbuffered;
+    /** @var array<int|string, array{0: mixed, 1: int}> */
+    private array $bound = [];
+    /** @var array<int|string, array{0: mixed, 1: int}> by reference */
+    private array $boundRefs = [];
+    /** @var array<int|string, mixed> bindColumn() references */
+    private array $boundCols = [];
+    private array $fetchMode;
+    private array $errorInfo = ['00000', null, null];
+    private array $attrs = [];
+
+    /** @var list<SmartWireResult> buffered rowsets */
+    private array $results = [];
+    private int $rowset = 0;
+    private int $pos = 0;
+    private ?\Generator $gen = null;
+    private array $cols = [];
+    private array $types = [];
+    private int $streamed = 0;
+    private bool $executed = false;
+
+    /** @internal SmartWirePDO::prepare() makes the statement. */
+    public function __construct(SmartWirePDO $pdo, SmartWire $nz, string $query, SmartWireStatement $st,
+                                ?array $names, int $count, bool $unbuffered)
+    {
+        $this->pdo = $pdo;
+        $this->nz = $nz;
+        $this->sql = $query;
+        $this->st = $st;
+        $this->names = $names;
+        $this->count = $count;
+        $this->unbuffered = $unbuffered;
+        $this->fetchMode = [$pdo->attr(\PDO::ATTR_DEFAULT_FETCH_MODE)];
+        try {
+            $this->queryString = $query;
+        } catch (\Error $e) {
+            // PHP 8.0 makes queryString read-only for a userland subclass;
+            // getQueryString() gives the text on every PHP version.
+        }
+    }
+
+    /** The SQL text as prepared (queryString is read-only on PHP 8.0). */
+    public function getQueryString(): string
+    {
+        return $this->sql;
+    }
+
+    private function fail(\Throwable $e): bool
+    {
+        $this->errorInfo = SmartWirePDO::infoOf($e);
+        return $this->pdo->fail($e);
+    }
+
+    private function ok(): void
+    {
+        $this->errorInfo = ['00000', null, null];
+        $this->pdo->clearError();
+    }
+
+    public function errorCode(): ?string
+    {
+        return $this->errorInfo[0];
+    }
+
+    public function errorInfo(): array
+    {
+        return $this->errorInfo;
+    }
+
+    /** A parameter key: 1-based int for '?', the name without ':' for :name. */
+    private function key($param)
+    {
+        if ($this->names === null) {
+            if (!is_int($param) || $param < 1 || $param > $this->count) {
+                throw new SmartWirePDOException('Invalid parameter number: ' . var_export($param, true)
+                    . " (the statement has {$this->count} '?' placeholders, numbered from 1)", 'HY093');
+            }
+            return $param;
+        }
+        $name = ltrim((string) $param, ':');
+        if (!in_array($name, $this->names, true)) {
+            throw new SmartWirePDOException("Invalid parameter number: parameter :$name was not defined", 'HY093');
+        }
+        return $name;
+    }
+
+    public function bindValue(string|int $param, mixed $value, int $type = \PDO::PARAM_STR): bool
+    {
+        try {
+            $k = $this->key($param);
+            unset($this->boundRefs[$k]);
+            $this->bound[$k] = [$value, $type];
+            return true;
+        } catch (SmartWirePDOException $e) {
+            return $this->fail($e);
+        }
+    }
+
+    public function bindParam(string|int $param, mixed &$var, int $type = \PDO::PARAM_STR, int $maxLength = 0,
+                              mixed $driverOptions = null): bool
+    {
+        try {
+            $k = $this->key($param);
+            unset($this->bound[$k]);
+            $this->boundRefs[$k] = [&$var, $type];
+            return true;
+        } catch (SmartWirePDOException $e) {
+            return $this->fail($e);
+        }
+    }
+
+    public function bindColumn(string|int $column, mixed &$var, int $type = \PDO::PARAM_STR, int $maxLength = 0,
+                               mixed $driverOptions = null): bool
+    {
+        $this->boundCols[$column] = &$var;
+        return true;
+    }
+
+    /** The value of one bound parameter, by its PDO type. */
+    private static function paramValue($value, int $type)
+    {
+        if ($value === null || ($type & ~\PDO::PARAM_INPUT_OUTPUT) === \PDO::PARAM_NULL) {
+            return null;
+        }
+        switch ($type & ~\PDO::PARAM_INPUT_OUTPUT) {
+            case \PDO::PARAM_BOOL:
+                return (bool) $value;
+            case \PDO::PARAM_INT:
+                return is_bool($value) ? (int) $value : $value;
+            case \PDO::PARAM_LOB:
+                if (is_resource($value)) {
+                    $s = stream_get_contents($value);
+                    if ($s === false) {
+                        throw new SmartWirePDOException('PARAM_LOB: the stream could not be read', 'HY000');
+                    }
+                    return $s;
+                }
+                return $value;
+        }
+        return $value;
+    }
+
+    /** The values in placeholder order. */
+    private function paramList(?array $params): array
+    {
+        if ($params !== null) {
+            // execute($params) replaces every binding, as in PDO.
+            $byKey = [];
+            if ($this->names === null) {
+                if (array_values($params) !== $params || count($params) !== $this->count) {
+                    throw new SmartWirePDOException(sprintf('Invalid parameter number: %d values for %d placeholders',
+                        count($params), $this->count), 'HY093');
+                }
+                return array_values($params);
+            }
+            foreach ($params as $k => $v) {
+                $name = ltrim((string) $k, ':');
+                if (!in_array($name, $this->names, true)) {
+                    throw new SmartWirePDOException("Invalid parameter number: parameter :$name was not defined",
+                                                    'HY093');
+                }
+                $byKey[$name] = $v;
+            }
+        } else {
+            $byKey = [];
+            foreach ($this->bound as $k => [$v, $t]) {
+                $byKey[$k] = self::paramValue($v, $t);
+            }
+            foreach ($this->boundRefs as $k => $ref) {
+                $byKey[$k] = self::paramValue($ref[0], $ref[1]);
+            }
+        }
+        $out = [];
+        if ($this->names === null) {
+            for ($i = 1; $i <= $this->count; $i++) {
+                if (!array_key_exists($i, $byKey)) {
+                    throw new SmartWirePDOException("Invalid parameter number: parameter $i was not bound", 'HY093');
+                }
+                $out[] = $byKey[$i];
+            }
+            return $out;
+        }
+        foreach ($this->names as $name) {
+            if (!array_key_exists($name, $byKey)) {
+                throw new SmartWirePDOException("Invalid parameter number: parameter :$name was not bound", 'HY093');
+            }
+            $out[] = $byKey[$name];
+        }
+        return $out;
+    }
+
+    public function execute(?array $params = null): bool
+    {
+        try {
+            $values = $this->paramList($params);
+            $this->closeCursor();
+            if ($this->unbuffered) {
+                $this->gen = $this->st->streamValues($values);
+                // Start the generator: it sends the SQL and reads to the row
+                // descriptor, so a statement error fails execute(), as in PDO.
+                $meta = $this->gen->current();
+                if ($this->gen->key() !== 'meta') {
+                    throw new SmartWirePDOException('internal error: the stream gave no column list', 'HY000');
+                }
+                [$this->cols, $this->types] = $meta;
+                $this->gen->next();
+            } else {
+                $this->results = $values === [] && $this->count === 0
+                    ? $this->nz->queryMulti($this->st->getSql())
+                    : [$this->st->execute($values)];
+                $this->setRowset(0);
+            }
+            $this->executed = true;
+            $this->ok();
+            return true;
+        } catch (SmartWireException | SmartWirePDOException $e) {
+            $this->gen = null;
+            return $this->fail($e);
+        }
+    }
+
+    private function setRowset(int $i): void
+    {
+        $this->rowset = $i;
+        $this->pos = 0;
+        $r = $this->results[$i];
+        $this->cols = $r->getColumns();
+        $this->types = $r->getColumnTypes();
+    }
+
+    /** The next row as a list, or null at the end. */
+    private function nextValues(): ?array
+    {
+        if ($this->gen !== null) {
+            if (!$this->gen->valid()) {
+                $this->gen = null;
+                return null;
+            }
+            $row = $this->gen->current();
+            $this->gen->next();
+            $this->streamed++;
+            return $row;
+        }
+        if ($this->results === []) {
+            return null;
+        }
+        $vals = $this->results[$this->rowset]->getValues();
+        return $vals[$this->pos++] ?? null;
+    }
+
+    /** Column names after ATTR_CASE. */
+    private function names(): array
+    {
+        $case = $this->pdo->attr(\PDO::ATTR_CASE);
+        return array_map(fn($n) => $case === \PDO::CASE_LOWER ? strtolower($n)
+            : ($case === \PDO::CASE_UPPER ? strtoupper($n) : $n), $this->cols);
+    }
+
+    /** Values after ATTR_ORACLE_NULLS. */
+    private function nulls(array $row): array
+    {
+        $on = $this->pdo->attr(\PDO::ATTR_ORACLE_NULLS);
+        if ($on === \PDO::NULL_EMPTY_STRING) {
+            return array_map(fn($v) => $v === '' ? null : $v, $row);
+        }
+        if ($on === \PDO::NULL_TO_STRING) {
+            return array_map(fn($v) => $v ?? '', $row);
+        }
+        return $row;
+    }
+
+    /** One row in a fetch mode; $args are the setFetchMode() arguments. */
+    private function shape(array $row, int $mode, array $args)
+    {
+        $names = $this->names();
+        switch ($mode & ~(\PDO::FETCH_PROPS_LATE)) {
+            case \PDO::FETCH_ASSOC:
+                return array_combine($names, $row);
+            case \PDO::FETCH_NUM:
+                return $row;
+            case \PDO::FETCH_BOTH:
+                $out = [];
+                foreach ($row as $i => $v) {
+                    $out[$names[$i]] = $v;
+                    $out[$i] = $v;
+                }
+                return $out;
+            case \PDO::FETCH_NAMED:
+                // Two columns with one name give a list of both values.
+                $out = [];
+                $multi = [];
+                foreach ($row as $i => $v) {
+                    $n = $names[$i];
+                    if (!array_key_exists($n, $out)) {
+                        $out[$n] = $v;
+                    } elseif (isset($multi[$n])) {
+                        $out[$n][] = $v;
+                    } else {
+                        $out[$n] = [$out[$n], $v];
+                        $multi[$n] = true;
+                    }
+                }
+                return $out;
+            case \PDO::FETCH_OBJ:
+                return (object) array_combine($names, $row);
+            case \PDO::FETCH_COLUMN:
+                $c = (int) ($args[0] ?? 0);
+                if (!array_key_exists($c, $row)) {
+                    throw new SmartWirePDOException("Invalid column index $c", 'HY000');
+                }
+                return $row[$c];
+            case \PDO::FETCH_CLASS:
+                $class = $args[0] ?? \stdClass::class;
+                $ctor = $args[1] ?? [];
+                $ref = new \ReflectionClass($class);
+                $obj = $ref->newInstanceWithoutConstructor();
+                $late = ($mode & \PDO::FETCH_PROPS_LATE) !== 0;
+                $ctorFn = $ref->getConstructor();
+                if ($late && $ctorFn) {
+                    $ctorFn->invokeArgs($obj, $ctor);
+                }
+                self::setProps($obj, $class, array_combine($names, $row));
+                if (!$late && $ctorFn) {
+                    $ctorFn->invokeArgs($obj, $ctor);
+                }
+                return $obj;
+            case \PDO::FETCH_INTO:
+                $obj = $args[0] ?? null;
+                if (!is_object($obj)) {
+                    throw new SmartWirePDOException('FETCH_INTO needs an object (setFetchMode(FETCH_INTO, $obj))', 'HY000');
+                }
+                self::setProps($obj, get_class($obj), array_combine($names, $row));
+                return $obj;
+            case \PDO::FETCH_BOUND:
+                foreach ($this->boundCols as $col => &$var) {
+                    $i = is_int($col) ? $col - 1 : array_search($col, $names, true);
+                    if ($i === false || !array_key_exists($i, $row)) {
+                        throw new SmartWirePDOException("bindColumn(): no column " . var_export($col, true), 'HY000');
+                    }
+                    $var = $row[$i];
+                }
+                unset($var);
+                return true;
+        }
+        throw new SmartWirePDOException("fetch mode $mode is not supported", 'IM001');
+    }
+
+    /** Set properties as PDO does: also private and protected ones of $class. */
+    private static function setProps(object $obj, string $class, array $props): void
+    {
+        if ((new \ReflectionClass($class))->isInternal()) {
+            // stdClass and other internal classes: no private scope to enter.
+            foreach ($props as $k => $v) {
+                $obj->$k = $v;
+            }
+            return;
+        }
+        $set = function (array $props) {
+            foreach ($props as $k => $v) {
+                $this->$k = $v;
+            }
+        };
+        \Closure::bind($set, $obj, $class)($props);
+    }
+
+    private function mode(int $mode): array
+    {
+        if ($mode === \PDO::FETCH_DEFAULT) {
+            return $this->fetchMode;
+        }
+        return [$mode];
+    }
+
+    public function fetch(int $mode = \PDO::FETCH_DEFAULT, int $cursorOrientation = \PDO::FETCH_ORI_NEXT,
+                          int $cursorOffset = 0): mixed
+    {
+        try {
+            if ($cursorOrientation !== \PDO::FETCH_ORI_NEXT) {
+                throw new SmartWirePDOException('scrollable cursors are not supported: only FETCH_ORI_NEXT', 'IM001');
+            }
+            $m = $this->mode($mode);
+            if (in_array($m[0] & 0xFFFF, [\PDO::FETCH_LAZY, \PDO::FETCH_KEY_PAIR, \PDO::FETCH_FUNC], true)) {
+                throw new SmartWirePDOException('fetch(): mode ' . $m[0] . ' is not supported here'
+                    . ($m[0] === \PDO::FETCH_LAZY ? '' : '; use fetchAll()'), 'IM001');
+            }
+            $row = $this->nextValues();
+            if ($row === null) {
+                $this->ok();
+                return false;
+            }
+            $out = $this->shape($this->nulls($row), $m[0], array_slice($m, 1));
+            $this->ok();
+            return $out;
+        } catch (SmartWireException | SmartWirePDOException $e) {
+            return $this->fail($e);
+        }
+    }
+
+    public function fetchAll(int $mode = \PDO::FETCH_DEFAULT, mixed ...$args): array
+    {
+        try {
+            $m = $mode === \PDO::FETCH_DEFAULT ? $this->fetchMode : array_merge([$mode], $args);
+            $mode = $m[0];
+            $args = array_slice($m, 1);
+            $group = ($mode & \PDO::FETCH_GROUP) !== 0;
+            $unique = ($mode & \PDO::FETCH_UNIQUE) === \PDO::FETCH_UNIQUE;
+            $base = $mode & ~(\PDO::FETCH_GROUP | \PDO::FETCH_UNIQUE);
+            if ($base === \PDO::FETCH_LAZY) {
+                throw new SmartWirePDOException('FETCH_LAZY is not supported', 'IM001');
+            }
+            if ($base === \PDO::FETCH_DEFAULT) {
+                $base = \PDO::FETCH_BOTH;
+            }
+            $out = [];
+            while (($row = $this->nextValues()) !== null) {
+                $row = $this->nulls($row);
+                if ($base === \PDO::FETCH_KEY_PAIR) {
+                    if (count($row) !== 2) {
+                        throw new SmartWirePDOException('FETCH_KEY_PAIR needs exactly 2 columns (got '
+                            . count($row) . ')', 'HY000');
+                    }
+                    $out[$row[0]] = $row[1];
+                    continue;
+                }
+                if ($base === \PDO::FETCH_FUNC) {
+                    $fn = $args[0] ?? null;
+                    if (!is_callable($fn)) {
+                        throw new SmartWirePDOException('FETCH_FUNC needs a callable', 'HY000');
+                    }
+                    $out[] = $fn(...$row);
+                    continue;
+                }
+                if ($group || $unique) {
+                    $key = array_shift($row);
+                    $saved = $this->cols;
+                    $this->cols = array_slice($this->cols, 1);
+                    try {
+                        $v = $this->shape($row, $base, $base === \PDO::FETCH_COLUMN ? [0] : $args);
+                    } finally {
+                        $this->cols = $saved;
+                    }
+                    if ($unique) {
+                        $out[$key] = $v;
+                    } else {
+                        $out[$key][] = $v;
+                    }
+                    continue;
+                }
+                $out[] = $this->shape($row, $base, $args);
+            }
+            $this->ok();
+            return $out;
+        } catch (SmartWireException | SmartWirePDOException $e) {
+            $this->fail($e);
+            return [];   // reached only in ERRMODE_SILENT and WARNING, with errorInfo() set
+        }
+    }
+
+    public function fetchColumn(int $column = 0): mixed
+    {
+        $saved = $this->fetchMode;
+        $this->fetchMode = [\PDO::FETCH_COLUMN, $column];
+        try {
+            return $this->fetch();
+        } finally {
+            $this->fetchMode = $saved;
+        }
+    }
+
+    public function fetchObject(?string $class = 'stdClass', array $constructorArgs = []): object|false
+    {
+        $saved = $this->fetchMode;
+        $this->fetchMode = [\PDO::FETCH_CLASS, $class ?? \stdClass::class, $constructorArgs];
+        try {
+            return $this->fetch();
+        } finally {
+            $this->fetchMode = $saved;
+        }
+    }
+
+    #[\ReturnTypeWillChange]
+    public function setFetchMode(int $mode, mixed ...$args): bool
+    {
+        if ($mode === \PDO::FETCH_LAZY) {
+            return $this->fail(new SmartWirePDOException('FETCH_LAZY is not supported', 'IM001'));
+        }
+        $this->fetchMode = array_merge([$mode], $args);
+        return true;
+    }
+
+    public function rowCount(): int
+    {
+        if ($this->gen !== null || ($this->executed && $this->results === [])) {
+            // Unbuffered: the rows read so far; a statement with no columns
+            // (INSERT, UPDATE, DELETE) gives its row count.
+            return $this->cols === [] ? max(0, $this->nz->updateCount()) : $this->streamed;
+        }
+        if ($this->results === []) {
+            return 0;
+        }
+        $r = $this->results[$this->rowset];
+        return $r->getColumns() !== [] ? count($r->getValues()) : max(0, $r->getUpdateCount());
+    }
+
+    public function columnCount(): int
+    {
+        return count($this->cols);
+    }
+
+    public function getColumnMeta(int $column): array|false
+    {
+        if (!isset($this->cols[$column])) {
+            return false;
+        }
+        $oid = $this->types[$column] ?? 0;
+        $native = [16 => 'BOOL', 20 => 'INT8', 21 => 'INT2', 23 => 'INT4', 2500 => 'BYTEINT', 700 => 'FLOAT4',
+                   701 => 'FLOAT8', 1700 => 'NUMERIC', 1082 => 'DATE', 1083 => 'TIME', 1114 => 'TIMESTAMP',
+                   1266 => 'TIMETZ', 1186 => 'INTERVAL', 1042 => 'BPCHAR', 1043 => 'VARCHAR', 2522 => 'NCHAR',
+                   2530 => 'NVARCHAR', 2568 => 'VARBINARY', 2569 => 'VARBINARY', 25 => 'TEXT'][$oid] ?? 'UNKNOWN';
+        $pdoType = in_array($oid, [20, 21, 23, 2500], true) ? \PDO::PARAM_INT
+            : ($oid === 16 ? \PDO::PARAM_BOOL : \PDO::PARAM_STR);
+        return ['name' => $this->names()[$column], 'native_type' => $native, 'pdo_type' => $pdoType,
+                'len' => -1, 'precision' => 0, 'flags' => [], 'table' => '', 'smartwire:oid' => $oid];
+    }
+
+    public function nextRowset(): bool
+    {
+        if ($this->gen !== null || $this->rowset + 1 >= count($this->results)) {
+            return false;
+        }
+        $this->setRowset($this->rowset + 1);
+        return true;
+    }
+
+    /**
+     * End the result. An unbuffered statement reads the rest of the answer
+     * (no cancel), so the connection takes statements again.
+     */
+    public function closeCursor(): bool
+    {
+        $gen = $this->gen;
+        $this->gen = null;
+        $this->results = [];
+        $this->rowset = 0;
+        $this->pos = 0;
+        $this->streamed = 0;
+        $this->executed = false;
+        if ($gen !== null) {
+            try {
+                // Freeing the generator runs its finally block: the drain.
+                unset($gen);
+            } catch (SmartWireException $e) {
+                return $this->fail($e);
+            }
+        }
+        return true;
+    }
+
+    public function getIterator(): \Iterator
+    {
+        return (function () {
+            while (($row = $this->fetch()) !== false) {
+                yield $row;
+            }
+        })();
+    }
+
+    public function getAttribute(int $name): mixed
+    {
+        return $this->attrs[$name] ?? ($name === SmartWirePDO::ATTR_UNBUFFERED ? $this->unbuffered : null);
+    }
+
+    public function setAttribute(int $attribute, mixed $value): bool
+    {
+        if ($attribute === SmartWirePDO::ATTR_UNBUFFERED) {
+            $this->unbuffered = (bool) $value;
+            return true;
+        }
+        return $this->fail(new SmartWirePDOException("statement attribute $attribute is not supported", 'IM001'));
+    }
+
+    public function debugDumpParams(): ?bool
+    {
+        echo 'SQL: [' . strlen($this->sql) . '] ' . $this->sql . "\n";
+        echo 'Params:  ' . (count($this->bound) + count($this->boundRefs)) . "\n";
+        foreach ($this->bound + $this->boundRefs as $k => $b) {
+            echo 'Key: ' . (is_int($k) ? "Position #$k" : "Name: :$k") . "\n";
+            echo 'paramtype=' . $b[1] . "\n";
+        }
+        return true;
+    }
+}
+
+
+/**
+ * (#985) A PDO for NPS over libsmartwire.
+ *
+ *   $pdo = new SmartWirePDO('smartwire:host=nps;port=5480;dbname=SALES', $user, $password);
+ *   $st = $pdo->prepare('SELECT id, name FROM customers WHERE region = :r');
+ *   $st->execute(['r' => 'EU']);
+ *   foreach ($st as $row) { ... }
+ *
+ * DSN keys: host, port (5480), dbname (also database), security_level (0-3,
+ * see SmartWire::connect()), kerberos (1 = Kerberos login, no password),
+ * ssl_verify, ssl_root_cert, local_data_dir, char_varchar_encoding,
+ * require_forward_secrecy (0/1), drain_timeout_ms, lib (the libsmartwire
+ * path). An unknown key throws.
+ *
+ * NPS has no server-side prepare on this protocol: every statement binds
+ * its values on the client, injection-safe (quotes doubled; '?' and :name
+ * found with the lexer rules of libsmartwire: literals, quoted
+ * identifiers and comments are skipped, and '::' is a cast).
+ * ATTR_EMULATE_PREPARES is accepted for compatibility and always reads true.
+ */
+class SmartWirePDO extends \PDO
+{
+    /* Driver attributes start at 1000, PDO_ATTR_DRIVER_SPECIFIC of php-src
+       (PHP has no constant for it). */
+    /** Statement and connection attribute: true = rows stream from the socket (flat memory). */
+    public const ATTR_UNBUFFERED = 1001;
+    /** Constructor option: session settings, name => value (see SmartWire::connect()). */
+    public const ATTR_SESSION = 1002;
+    /** Connection attribute: the query timeout in milliseconds (SmartWire::setQueryTimeout()). */
+    public const ATTR_QUERY_TIMEOUT_MS = 1003;
+
+    private const DSN_KEYS = ['host', 'port', 'dbname', 'database', 'security_level', 'kerberos', 'ssl_verify',
+                              'ssl_root_cert', 'local_data_dir', 'char_varchar_encoding',
+                              'require_forward_secrecy', 'drain_timeout_ms', 'lib'];
+
+    private SmartWire $nz;
+    /** @var array<int, mixed> */
+    private array $attrs = [
+        \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
+        \PDO::ATTR_CASE => \PDO::CASE_NATURAL,
+        \PDO::ATTR_ORACLE_NULLS => \PDO::NULL_NATURAL,
+        \PDO::ATTR_STRINGIFY_FETCHES => false,
+        \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_BOTH,
+        \PDO::ATTR_STATEMENT_CLASS => [SmartWirePDOStatement::class],
+        self::ATTR_UNBUFFERED => false,
+        self::ATTR_QUERY_TIMEOUT_MS => 0,
+    ];
+    private array $errorInfo = ['00000', null, null];
+    private ?string $serverVersion = null;
+    private string $where;
+
+    /**
+     * @param array<int, mixed>|null $options PDO attributes, and ATTR_SESSION
+     * @throws \PDOException always on a failure, whatever ATTR_ERRMODE says (as PDO)
+     */
+    public function __construct(string $dsn, ?string $username = null, ?string $password = null,
+                                ?array $options = null)
+    {
+        // Do NOT call parent::__construct(): no PDO driver named smartwire is
+        // registered, and this class overrides every method of \PDO.
+        $options ??= [];
+        if (!empty($options[\PDO::ATTR_PERSISTENT])) {
+            throw new SmartWirePDOException('ATTR_PERSISTENT is not supported: SmartWire keeps no '
+                . 'connection between requests', 'IM001');
+        }
+        $d = self::parseDsn($dsn);
+        $this->where = ($d['host'] ?? '?') . ':' . ($d['port'] ?? 5480);
+        $session = $options[self::ATTR_SESSION] ?? [];
+        if (!is_array($session)) {
+            throw new SmartWirePDOException('ATTR_SESSION must be an array of name => value', 'HY000');
+        }
+        unset($options[self::ATTR_SESSION], $options[\PDO::ATTR_PERSISTENT]);
+        try {
+            $int = static function (string $k, int $default) use ($d): int {
+                if (!isset($d[$k])) {
+                    return $default;
+                }
+                if (!preg_match('/^-?\d+$/', $d[$k])) {
+                    throw new SmartWirePDOException("DSN key $k must be an integer (got '{$d[$k]}')", 'HY000');
+                }
+                return (int) $d[$k];
+            };
+            if (!isset($d['host']) || $d['host'] === '') {
+                throw new SmartWirePDOException('the DSN has no host', 'HY000');
+            }
+            // Positional arguments: PHP 8.0 cannot unpack string keys.
+            $db = $d['dbname'] ?? $d['database'] ?? '';
+            $port = $int('port', 5480);
+            $level = $int('security_level', 0);
+            $fs = $int('require_forward_secrecy', 0) !== 0;
+            $drain = $int('drain_timeout_ms', 60000);
+            $this->nz = $int('kerberos', 0) !== 0
+                ? SmartWire::connectKerberos($d['host'], $db, (string) $username, $port, $level, $d['lib'] ?? null,
+                      $d['local_data_dir'] ?? null, $d['ssl_verify'] ?? null, $d['ssl_root_cert'] ?? null, $fs,
+                      $drain, $d['char_varchar_encoding'] ?? null, $session)
+                : SmartWire::connect($d['host'], $db, (string) $username, (string) $password, $port, $level,
+                      $d['lib'] ?? null, $d['local_data_dir'] ?? null, $d['ssl_verify'] ?? null,
+                      $d['ssl_root_cert'] ?? null, $fs, $drain, $d['char_varchar_encoding'] ?? null, $session);
+        } catch (SmartWireException $e) {
+            throw new SmartWirePDOException($e->getMessage(), '08001', $e);
+        }
+        $this->nz->setValueMode(SmartWire::VALUES_SCALAR);
+        foreach ($options as $attr => $value) {
+            // Options go through setAttribute(); a refused one throws here
+            // (PDO's constructor throws in every error mode).
+            if (!$this->applyAttribute((int) $attr, $value)) {
+                $this->nz->close();
+                throw new SmartWirePDOException((string) $this->errorInfo[2], (string) $this->errorInfo[0]);
+            }
+        }
+    }
+
+    /** PHP 8.4 PDO::connect(): the same as new SmartWirePDO(...). */
+    public static function connect(string $dsn, ?string $username = null, ?string $password = null,
+                                   ?array $options = null): static
+    {
+        return new static($dsn, $username, $password, $options);
+    }
+
+    /** The native connection: cancel(), executeBatch(), stream(), notices() and more. */
+    public function getSmartWire(): SmartWire
+    {
+        return $this->nz;
+    }
+
+    /** @return array<string, string> */
+    private static function parseDsn(string $dsn): array
+    {
+        if (!str_starts_with($dsn, 'smartwire:')) {
+            throw new SmartWirePDOException("the DSN must start with 'smartwire:' (got '"
+                . substr($dsn, 0, (int) strpos($dsn . ':', ':') + 1) . "')", 'IM002');
+        }
+        $out = [];
+        foreach (explode(';', substr($dsn, strlen('smartwire:'))) as $part) {
+            if (trim($part) === '') {
+                continue;
+            }
+            $eq = strpos($part, '=');
+            if ($eq === false) {
+                throw new SmartWirePDOException("DSN part '$part' is not key=value", 'HY000');
+            }
+            $k = strtolower(trim(substr($part, 0, $eq)));
+            if (!in_array($k, self::DSN_KEYS, true)) {
+                throw new SmartWirePDOException("unknown DSN key '$k' (known: " . implode(', ', self::DSN_KEYS) . ')',
+                                                'HY000');
+            }
+            $out[$k] = trim(substr($part, $eq + 1));
+        }
+        return $out;
+    }
+
+    /**
+     * @internal Record an error and act by ATTR_ERRMODE: throw (EXCEPTION),
+     * warn and return false (WARNING), or return false (SILENT).
+     */
+    public function fail(\Throwable $e): bool
+    {
+        $info = self::infoOf($e);
+        $this->errorInfo = $info;
+        $mode = $this->attrs[\PDO::ATTR_ERRMODE];
+        if ($mode === \PDO::ERRMODE_EXCEPTION) {
+            throw $e instanceof SmartWirePDOException ? $e
+                : new SmartWirePDOException($info[2], $info[0], $e);
+        }
+        if ($mode === \PDO::ERRMODE_WARNING) {
+            trigger_error("SmartWirePDO: SQLSTATE[{$info[0]}]: {$info[2]}", E_USER_WARNING);
+        }
+        return false;
+    }
+
+    /** @internal [SQLSTATE, null, message] of an error. */
+    public static function infoOf(\Throwable $e): array
+    {
+        if ($e instanceof SmartWirePDOException) {
+            return $e->errorInfo;
+        }
+        $state = $e instanceof SmartWireException ? ($e->getSqlState() ?? 'HY000') : 'HY000';
+        return [$state, null, $e->getMessage()];
+    }
+
+    /** @internal A successful call clears the error state. */
+    public function clearError(): void
+    {
+        $this->errorInfo = ['00000', null, null];
+    }
+
+    /** @internal The connection attributes that statements read. */
+    public function attr(int $a)
+    {
+        return $this->attrs[$a] ?? null;
+    }
+
+    public function errorCode(): ?string
+    {
+        return $this->errorInfo[0];
+    }
+
+    public function errorInfo(): array
+    {
+        return $this->errorInfo;
+    }
+
+    public function prepare(string $query, array $options = []): SmartWirePDOStatement|false
+    {
+        try {
+            [$sql, $names, $count] = self::placeholders($query);
+            $st = $this->nz->prepare($sql);
+            $cls = $this->attrs[\PDO::ATTR_STATEMENT_CLASS];
+            $class = $cls[0];
+            $stmt = new $class($this, $this->nz, $query, $st, $names, $count,
+                               (bool) ($options[self::ATTR_UNBUFFERED] ?? $this->attrs[self::ATTR_UNBUFFERED]),
+                               ...($cls[1] ?? []));
+            $this->clearError();
+            return $stmt;
+        } catch (SmartWireException | SmartWirePDOException $e) {
+            return $this->fail($e);
+        }
+    }
+
+    public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): SmartWirePDOStatement|false
+    {
+        $st = $this->prepare($query);
+        if ($st === false) {
+            return false;
+        }
+        if ($fetchMode !== null && !$st->setFetchMode($fetchMode, ...$fetchModeArgs)) {
+            return false;
+        }
+        return $st->execute() ? $st : false;
+    }
+
+    public function exec(string $statement): int|false
+    {
+        try {
+            $n = $this->nz->execute($statement);
+            $this->clearError();
+            return $n;
+        } catch (SmartWireException $e) {
+            return $this->fail($e);
+        }
+    }
+
+    /**
+     * Quote a value as an NPS string literal: single quotes, every embedded
+     * quote doubled. On NPS a backslash is a plain character, so this is the
+     * complete defence. A NUL byte has no literal and is refused.
+     */
+    public function quote(string $string, int $type = \PDO::PARAM_STR): string|false
+    {
+        if (strpos($string, "\0") !== false) {
+            return $this->fail(new SmartWirePDOException('quote(): the value contains a NUL byte, which has '
+                . 'no NPS string literal', 'HY000'));
+        }
+        $this->clearError();
+        return "'" . str_replace("'", "''", $string) . "'";
+    }
+
+    public function beginTransaction(): bool
+    {
+        return $this->tx(fn() => $this->nz->beginTransaction());
+    }
+
+    public function commit(): bool
+    {
+        // As PDO: no active transaction throws, and nothing is sent.
+        if (!$this->nz->inTransaction()) {
+            return $this->fail(new SmartWirePDOException('There is no active transaction', '25P01'));
+        }
+        return $this->tx(fn() => $this->nz->commit());
+    }
+
+    public function rollBack(): bool
+    {
+        if (!$this->nz->inTransaction()) {
+            return $this->fail(new SmartWirePDOException('There is no active transaction', '25P01'));
+        }
+        return $this->tx(fn() => $this->nz->rollBack());
+    }
+
+    public function inTransaction(): bool
+    {
+        return $this->nz->inTransaction();
+    }
+
+    private function tx(callable $call): bool
+    {
+        try {
+            $call();
+            $this->clearError();
+            return true;
+        } catch (SmartWireException $e) {
+            return $this->fail($e);
+        }
+    }
+
+    /** NPS has no last-insert id. Use a sequence: SELECT NEXT VALUE FOR seq. */
+    public function lastInsertId(?string $name = null): string|false
+    {
+        return $this->fail(new SmartWirePDOException('lastInsertId() is not supported: NPS has no '
+            . 'last-insert id; read NEXT VALUE FOR a sequence before the INSERT', 'IM001'));
+    }
+
+    public function getAttribute(int $attribute): mixed
+    {
+        switch ($attribute) {
+            case \PDO::ATTR_DRIVER_NAME:
+                return 'smartwire';
+            case \PDO::ATTR_CLIENT_VERSION:
+                return SmartWire::libraryVersion();
+            case \PDO::ATTR_SERVER_VERSION:
+                try {
+                    $this->serverVersion ??= (string) $this->nz->queryResult('SELECT VERSION()')->getValues()[0][0];
+                    return $this->serverVersion;
+                } catch (SmartWireException $e) {
+                    return $this->fail($e);
+                }
+            case \PDO::ATTR_SERVER_INFO:
+            case \PDO::ATTR_CONNECTION_STATUS:
+                return 'SmartWire connection to ' . $this->where;
+            case \PDO::ATTR_AUTOCOMMIT:
+                return !$this->nz->inTransaction();
+            case \PDO::ATTR_EMULATE_PREPARES:
+                return true;
+            case \PDO::ATTR_PERSISTENT:
+                return false;
+        }
+        if (array_key_exists($attribute, $this->attrs)) {
+            return $this->attrs[$attribute];
+        }
+        return $this->fail(new SmartWirePDOException("attribute $attribute is not supported", 'IM001'));
+    }
+
+    public function setAttribute(int $attribute, mixed $value): bool
+    {
+        if (!$this->applyAttribute($attribute, $value)) {
+            return $this->fail(new SmartWirePDOException((string) $this->errorInfo[2], (string) $this->errorInfo[0]));
+        }
+        return true;
+    }
+
+    /** Set one attribute; false with errorInfo set when it is refused. */
+    private function applyAttribute(int $a, $v): bool
+    {
+        $bad = function (string $why, string $state = 'HY000'): bool {
+            $this->errorInfo = [$state, null, $why];
+            return false;
+        };
+        switch ($a) {
+            case \PDO::ATTR_ERRMODE:
+                if (!in_array($v, [\PDO::ERRMODE_SILENT, \PDO::ERRMODE_WARNING, \PDO::ERRMODE_EXCEPTION], true)) {
+                    return $bad('invalid ATTR_ERRMODE');
+                }
+                break;
+            case \PDO::ATTR_CASE:
+                if (!in_array($v, [\PDO::CASE_NATURAL, \PDO::CASE_LOWER, \PDO::CASE_UPPER], true)) {
+                    return $bad('invalid ATTR_CASE');
+                }
+                break;
+            case \PDO::ATTR_ORACLE_NULLS:
+                if (!in_array($v, [\PDO::NULL_NATURAL, \PDO::NULL_EMPTY_STRING, \PDO::NULL_TO_STRING], true)) {
+                    return $bad('invalid ATTR_ORACLE_NULLS');
+                }
+                break;
+            case \PDO::ATTR_STRINGIFY_FETCHES:
+                $v = (bool) $v;
+                $this->nz->setValueMode($v ? SmartWire::VALUES_TEXT : SmartWire::VALUES_SCALAR);
+                break;
+            case \PDO::ATTR_DEFAULT_FETCH_MODE:
+                if (!is_int($v)) {
+                    return $bad('invalid ATTR_DEFAULT_FETCH_MODE');
+                }
+                break;
+            case \PDO::ATTR_STATEMENT_CLASS:
+                if (!is_array($v) || !isset($v[0]) || !is_string($v[0])
+                    || !is_a($v[0], SmartWirePDOStatement::class, true)) {
+                    return $bad('ATTR_STATEMENT_CLASS must name a subclass of ' . SmartWirePDOStatement::class);
+                }
+                break;
+            case \PDO::ATTR_EMULATE_PREPARES:
+                // NPS has no server-side prepare on this protocol: the values
+                // are always bound on the client (injection-safe). Accept the
+                // attribute so that framework defaults work.
+                return true;
+            case \PDO::ATTR_AUTOCOMMIT:
+                if ($v) {
+                    return true;
+                }
+                return $bad('ATTR_AUTOCOMMIT false is not supported: open a transaction with beginTransaction()',
+                            'IM001');
+            case \PDO::ATTR_TIMEOUT:
+                return $bad('ATTR_TIMEOUT is not supported; use SmartWirePDO::ATTR_QUERY_TIMEOUT_MS', 'IM001');
+            case self::ATTR_UNBUFFERED:
+                $v = (bool) $v;
+                break;
+            case self::ATTR_QUERY_TIMEOUT_MS:
+                try {
+                    $this->nz->setQueryTimeout((int) $v);
+                } catch (SmartWireException $e) {
+                    return $bad($e->getMessage());
+                }
+                $v = (int) $v;
+                break;
+            default:
+                return $bad("attribute $a is not supported", 'IM001');
+        }
+        $this->attrs[$a] = $v;
+        return true;
+    }
+
+    /**
+     * Find the placeholders with the lexer rules of libsmartwire (smartwire.c
+     * sw_scan_sql): skip 'literals' and "identifiers" (a doubled quote is an
+     * escape), -- comments to the end of the line and block comments. A
+     * '?' outside them is a positional placeholder; ':name' (letters,
+     * digits, '_') is a named one, and '::' is a cast. Each :name becomes
+     * '?' in the returned SQL, so libsmartwire binds it. Mixed forms throw
+     * HY093. An unterminated literal or comment is left to libsmartwire,
+     * which refuses it.
+     * @return array{0: string, 1: ?list<string>, 2: int} [sql, names or null, count]
+     */
+    public static function placeholders(string $sql): array
+    {
+        $out = '';
+        $names = [];
+        $positional = 0;
+        $len = strlen($sql);
+        $i = 0;
+        while ($i < $len) {
+            $ch = $sql[$i];
+            if ($ch === "'" || $ch === '"') {
+                $j = $i + 1;
+                while ($j < $len) {
+                    if ($sql[$j] === $ch) {
+                        if ($j + 1 < $len && $sql[$j + 1] === $ch) {
+                            $j += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    $j++;
+                }
+                if ($j >= $len) {                 // unterminated: libsmartwire refuses it
+                    return [$out . substr($sql, $i), $names === [] ? null : $names, $names === [] ? $positional : count($names)];
+                }
+                $out .= substr($sql, $i, $j - $i + 1);
+                $i = $j + 1;
+            } elseif ($ch === '-' && ($sql[$i + 1] ?? '') === '-') {
+                $j = strpos($sql, "\n", $i);
+                $j = $j === false ? $len : $j;
+                $out .= substr($sql, $i, $j - $i);
+                $i = $j;
+            } elseif ($ch === '/' && ($sql[$i + 1] ?? '') === '*') {
+                $j = strpos($sql, '*/', $i + 2);
+                if ($j === false) {
+                    return [$out . substr($sql, $i), $names === [] ? null : $names, $names === [] ? $positional : count($names)];
+                }
+                $out .= substr($sql, $i, $j + 2 - $i);
+                $i = $j + 2;
+            } elseif ($ch === '?') {
+                $positional++;
+                $out .= '?';
+                $i++;
+            } elseif ($ch === ':' && ($sql[$i + 1] ?? '') === ':') {
+                $out .= '::';                     // a cast
+                $i += 2;
+            } elseif ($ch === ':' && preg_match('/\G:([A-Za-z0-9_]+)/', $sql, $m, 0, $i)) {
+                $names[] = $m[1];
+                $out .= '?';
+                $i += strlen($m[0]);
+            } else {
+                $out .= $ch;
+                $i++;
+            }
+        }
+        if ($names !== [] && $positional > 0) {
+            throw new SmartWirePDOException('Invalid parameter number: mixed named and positional parameters', 'HY093');
+        }
+        return [$out, $names === [] ? null : $names, $names === [] ? $positional : count($names)];
+    }
+}
+
 }

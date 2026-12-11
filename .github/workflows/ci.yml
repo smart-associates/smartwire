@@ -653,6 +653,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/session_985_test.php
       # (#985) prepare/execute, executeBatch (set sizes checked), stream with parameters, typed values
       - run: php -d ffi.enable=1 smartwire-php/test/prepared_985_test.php
+      # (#985) SmartWirePDO extends PDO: DSN, :name and ? placeholders, fetch modes, error modes, transactions, unbuffered
+      - run: php -d ffi.enable=1 smartwire-php/test/pdo_985_test.php
       # (#235) closed connection, NUL in SQL, duplicate column names, bool and array params
       - run: php -d ffi.enable=1 smartwire-php/test/issue235_test.php
       # (#280) a bound float round-trips exactly; NAN and INF are refused
