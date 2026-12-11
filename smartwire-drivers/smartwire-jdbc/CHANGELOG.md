@@ -9,6 +9,20 @@
   form and `setProperty` for every connection property. The close of a
   pooled logical handle closes its statements (an open result set is read
   to its end), rolls back an open transaction and sets auto-commit on.
+  The close waits for a statement that runs on another thread, and it
+  never sends COMMIT. It restores read-only, catalog, schema and
+  `ApplicationName` when the handle changed them through the `Connection`
+  API. After a failed cleanup, `close()` throws the error, and
+  `getConnection()` refuses new handles with 08003 (review of PR #1031).
+- **Fixed: NPS 11.2 refused JSON, JSONB and JSONPATH columns (#1024).** The
+  driver now sends `SET CLIENT_VERSION = 'Release 12.0.5.0'` as the first
+  session statement. NPS 11.2 then sends these types as text. NPS 7.2
+  accepts the statement.
+- **Changed: `java -jar smartwirejdbc.jar` prints a useful help.** It says
+  how to use the jar as a JDBC driver (Maven coordinates, driver class,
+  URL, the most-used properties), then the DBeaver commands. `--version`
+  prints the driver, JDBC and Java versions. A double-click on the jar
+  shows the help in a dialog. An unknown argument exits with code 2.
 - **Added: batches on `CallableStatement` (#989).** `{call ...}` batches run
   each call in order; each element counts as `SUCCESS_NO_INFO`. A failed
   call, a REFTABLE result and the `{? = call ...}` form give
