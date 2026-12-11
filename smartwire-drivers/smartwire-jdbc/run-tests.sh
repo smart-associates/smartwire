@@ -113,6 +113,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.ClientInfo691Test
   biz.smartassociates.smartwire.jdbc.RowCountTotal635Test
   biz.smartassociates.smartwire.jdbc.Hostile740Test
+  biz.smartassociates.smartwire.jdbc.CharEncoding956Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -218,6 +219,8 @@ LIVE_TESTS=(
   # #473: OutOfMemoryError mid-result cancels and drains (NPS 11.2 only; needs java -Xmx64m, so run it by hand).
   # #478: SET DATESTYLE GERMAN and RESET DATESTYLE refused; ISO runs; dates still read.
   "biz.smartassociates.smartwire.jdbc.DateStyle478E2E:SMARTWIRE_TEST_HOSTS"
+  # #956: char_varchar_encoding latin9, latin1 and utf8 read LATIN9 and UTF-8 bytes of table I956_ENC; unknown value HY024.
+  "biz.smartassociates.smartwire.jdbc.CharEncoding956E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

@@ -268,6 +268,30 @@ public final class WireConnection {
     }
 
     /**
+     * #956: the connection property char_varchar_encoding. It sets how the
+     * driver turns the bytes of a CHAR or VARCHAR value of a table row (a
+     * dbos tuple) into text. NPS sends these bytes as they are stored, also
+     * on the UTF-8 session (measured live on NPS 7.2 and 11.2: '\u20ac' comes
+     * as the one byte 0xA4). A row with no table (a 'D' text row) is UTF-8
+     * on the UTF-8 session for every value: the server converts it.
+     * LATIN9 (the default) is the NPS storage encoding. LATIN1 gives the
+     * ISO 8859-1 meaning of each byte. UTF8 reads UTF-8 bytes that a loader
+     * stored, and refuses bytes that are not UTF-8.
+     */
+    public enum CharEncoding { LATIN9, LATIN1, UTF8 }
+
+    /**
+     * #956: CHAR or VARCHAR bytes of a table row that are not valid in the
+     * char_varchar_encoding (only UTF8 can refuse a byte). The driver read
+     * the answer to its 'Z', so the connection stays open and in step.
+     */
+    public static final class CharDecodeFailure extends IOException {
+        final int column;
+        public CharDecodeFailure(String text){ super(text); this.column=-1; }
+        CharDecodeFailure(int column){ super("column "+(column+1)); this.column=column; }
+    }
+
+    /**
      * #686: the text of a handshake ERROR frame. NPS sends a rejected login as
      * a bare NUL-terminated string after the 'E' (NPS 7.2 and 11.2); other
      * versions send a 4-byte pad and a length. Decide on ONE byte, then read
@@ -992,14 +1016,14 @@ public final class WireConnection {
             else if(r=='N'){ /* notice */ }
         }
         // Session bootstrap. Setting nz_encoding to 'utf8' makes the server
-        // return EVERY text type (CHAR/VARCHAR and NCHAR/NVARCHAR/TEXT alike)
-        // as UTF-8 on this connection — verified live by raw wire capture on
-        // NPS 7.2 and 11.2. This is the non-invasive, per-session equivalent
-        // of changing the server's system encoding (no nzstop/nzstart, no
-        // effect on other clients). Once it succeeds we decode all text as
-        // UTF-8; if a server ever refused it we would fall back to the LATIN9
-        // rule (CHAR/VARCHAR = LATIN9, everything else UTF-8) that applies
-        // under the default database encoding — see Latin9 and decodeText().
+        // send a row with no table ('D' text rows: a query with no FROM,
+        // catalog views) as UTF-8 for every text type. #956 (measured live
+        // on NPS 7.2 and 11.2): a table row (dbos tuple) still carries the
+        // CHAR/VARCHAR bytes as they are stored (LATIN9 by default), so
+        // decodeDbosTuple0 decodes them with char_varchar_encoding, and
+        // NCHAR/NVARCHAR as UTF-8. The setting is per session (no
+        // nzstop/nzstart, no effect on other clients). If a server ever
+        // refused it, the query below throws and the login fails.
         // #381: the login is over. Clear the read timeout BEFORE the first
         // query: a read timeout mid-query closes the socket, and that can
         // restart NPS 7.2 (#188). Query time limits use cancel and drain.
@@ -1284,6 +1308,26 @@ public final class WireConnection {
     // Governs how text column bytes are turned into Java Strings.
     private boolean utf8Session = false;
 
+    /** #956: the decode of a CHAR or VARCHAR value of a table row (see CharEncoding). */
+    public CharEncoding charVarcharEncoding = CharEncoding.LATIN9;
+    /** #956: REPORT, not REPLACE: a byte that is not UTF-8 must never become U+FFFD in silence. */
+    private final java.nio.charset.CharsetDecoder utf8Strict = StandardCharsets.UTF_8.newDecoder()
+        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT);
+    /** #956: the first CHAR or VARCHAR decode error of this answer, reported at its 'Z'. */
+    private String charFailure;
+
+    /** #956: the text of the stored bytes of a CHAR or VARCHAR field (column index col). */
+    private String decodeChar(byte[] v, int col) throws CharDecodeFailure {
+        switch(charVarcharEncoding){
+        case LATIN1: return new String(v, StandardCharsets.ISO_8859_1);
+        case UTF8:
+            try { return utf8Strict.decode(java.nio.ByteBuffer.wrap(v)).toString(); }
+            catch(java.nio.charset.CharacterCodingException e){ throw new CharDecodeFailure(col); }
+        default: return Latin9.decode(v);
+        }
+    }
+
     private byte[] rbuf; private int rpos;
     private int gI16(){ int v=((rbuf[rpos]&0xFF)<<8)|(rbuf[rpos+1]&0xFF); rpos+=2; return v; }
     private long gI32(){ long v=((rbuf[rpos]&0xFFL)<<24)|((rbuf[rpos+1]&0xFFL)<<16)|((rbuf[rpos+2]&0xFFL)<<8)|(rbuf[rpos+3]&0xFFL); rpos+=4; return v; }
@@ -1480,19 +1524,21 @@ public final class WireConnection {
             case NZ_DOUBLE: row[i]=trimFloat(Double.toString(Double.longBitsToDouble(leI64(rec,p)))); break;
             case NZ_FLOAT:  row[i]=trimFloat(Float.toString(Float.intBitsToFloat(leI32(rec,p)))); break;
             case NZ_BOOL: row[i]= rec[p]!=0 ? "true" : "false"; break;
-            case NZ_CHAR: {              // fixed-width CHAR: LATIN9, exactly size bytes
+            case NZ_CHAR: {              // fixed-width CHAR: stored bytes (#956), exactly size bytes
                 byte[] v=new byte[flen]; System.arraycopy(rec,p,v,0,flen);
-                row[i]=Latin9.decode(v);
+                row[i]=decodeChar(v,i);
                 break;
             }
-            case NZ_VARCHAR: case NZ_VARFIXEDCHAR: {  // LATIN9, uint16 length incl. itself
+            case NZ_VARCHAR: case NZ_VARFIXEDCHAR: {  // stored bytes (#956), uint16 length incl. itself
                 int n=varLen(rec,p);
-                byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
-                String s=Latin9.decode(v);
-                if(d.type[i]==NZ_VARFIXEDCHAR){       // CHAR stored varying: pad to declared width
-                    if(s.length()<flen) s=s+" ".repeat(flen-s.length());
-                }
-                row[i]=s;
+                // CHAR stored varying: pad to the declared width. #956: the
+                // width counts bytes, so pad the bytes before the decode. A
+                // pad of the decoded text added one space too many for each
+                // extra byte of a UTF-8 character.
+                int w=(d.type[i]==NZ_VARFIXEDCHAR && n<flen) ? flen : n;
+                byte[] v=new byte[w]; System.arraycopy(rec,p+2,v,0,n);
+                for(int k=n;k<w;k++) v[k]=' ';
+                row[i]=decodeChar(v,i);
                 break;
             }
             case NZ_NCHAR: case NZ_NVARCHAR: case NZ_JSON: case NZ_JSONB: case NZ_JSONPATH: {
@@ -1743,6 +1789,7 @@ public final class WireConnection {
         // The connection now stays open after a failed load, so a reason
         // that an earlier call left must never fail this healthy call.
         extRefused=null; extStepMark=-1;
+        charFailure=null;          // #956: no decode error of an older call
         unlCreated=null;           // #862: no file of an older call
         loadWatchdog=null;
         lastNotices.clear();
@@ -1793,6 +1840,8 @@ public final class WireConnection {
                 // Do not add the prefix here. LoadOutcome320Test guards this.
                 if(extRefused!=null){ String m=extRefused; extRefused=null;
                     throw new ExtLocalFailure(m, extStepMark>=0 ? extStepMark : p.steps.size()); }
+                // #956: a CHAR or VARCHAR value that the encoding refused.
+                if(charFailure!=null){ String m=charFailure; charFailure=null; throw new CharDecodeFailure(m); }
                 // #184: an abort with no ERROR after it must not read as success.
                 if(extAborted) throw new IOException("external table: the server aborted the load (parser abort) and sent no error text");
                 if(p.streamed!=null) p.streamed.more=false;   // #816
@@ -1913,7 +1962,20 @@ public final class WireConnection {
                 if(cur==null || dbos==null) throw malformed("'Y' tuple before its row descriptor");   // #160: never an NPE
                 if(p.maxRows>0 && stored>=p.maxRows){ cur.droppedRows++; cur.cap=p.maxRows; break; }   // #161: read past, never store
                 if(p.steps.size()>=MAX_STEPS) break;    // #150: a result past the cap is not stored
-                String[] tuple=decodeDbosTuple(cur.cols());
+                // #956: after a decode error no row is stored. The answer is
+                // read on to its 'Z' (tags and transaction state as usual),
+                // and the 'Z' reports the error, so the session stays in step.
+                if(charFailure!=null) break;
+                String[] tuple;
+                try { tuple=decodeDbosTuple(cur.cols()); }
+                catch(CharDecodeFailure e){
+                    int c=e.column;
+                    String name=(c>=0 && c<cur.colNames.length) ? cur.colNames[c] : "?";
+                    charFailure="column "+(c+1)+" ("+name+"): the bytes of a CHAR or VARCHAR value"
+                        +" are not valid UTF-8 (char_varchar_encoding=utf8). Set char_varchar_encoding to the encoding of the stored"
+                        +" data: latin9 is the NPS storage encoding. The server completed the SQL text, and the driver read the rest of the answer; the connection stays open";
+                    break;
+                }
                 if(p.discard && cur==p.streamed) break;   // #816: an early close keeps no row
                 cur.rows.add(tuple); stored++;
                 if(pause(p,cur)){ p.res=res; p.stored=stored; p.unloadFile=unloadFile; return cur; }
