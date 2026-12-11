@@ -193,8 +193,8 @@ pub struct SslStream {
 }
 
 /// Object-safe Read+Write bound so the stream box can be held generically.
-pub trait ReadWriteAny: Read + Write {}
-impl<T: Read + Write> ReadWriteAny for T {}
+pub trait ReadWriteAny: Read + Write + Send {}
+impl<T: Read + Write + Send> ReadWriteAny for T {}
 
 // The raw pointers are used from one thread at a time (the Connection is
 // !Sync by design of the protocol — one in-flight statement per connection).

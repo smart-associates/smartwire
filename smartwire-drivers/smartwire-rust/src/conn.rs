@@ -237,7 +237,7 @@ pub struct TlsInfo {
 struct RunCall {
     was_closed: bool,
     call: u64,
-    timer: Option<std::rc::Rc<std::cell::RefCell<cancel::TimerState>>>,
+    timer: Option<cancel::SharedTimer>,
 }
 
 /// (#816) The read state of one answer, kept between messages so that a
@@ -565,8 +565,8 @@ impl KrbCtx for kerberos::GssContext {
 }
 
 /// The stream the protocol runs over: plain TCP, or TLS when upgraded.
-trait Stream: Read + Write {}
-impl<T: Read + Write> Stream for T {}
+trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
 
 /// Connection options. `security_level`: 0 prefer unsecured (default),
 /// 1 only unsecured, 2 prefer secured (TLS), 3 only secured (TLS). (#234)
@@ -830,7 +830,7 @@ pub struct Connection {
     pub(crate) cancel_target: Option<CancelTarget>,
     /// (#188) The deadline state that the query stream ([`cancel::Timed`])
     /// shares. `None` before the login ends and after the close.
-    pub(crate) timer: Option<std::rc::Rc<std::cell::RefCell<cancel::TimerState>>>,
+    pub(crate) timer: Option<cancel::SharedTimer>,
     /// (#188) The query timeout of every call; `None` = no limit.
     query_timeout: Option<std::time::Duration>,
     /// (#188) The running call, shared with every [`CancelHandle`].
@@ -2490,7 +2490,7 @@ impl Connection {
 
     /// (#188) Put the deadline stream around the query stream.
     pub(crate) fn install_timer(&mut self, ctl: Option<Box<dyn cancel::SockCtl>>) {
-        let st = std::rc::Rc::new(std::cell::RefCell::new(cancel::TimerState::new(self.cancel_target, ctl)));
+        let st = cancel::SharedTimer::new(cancel::TimerState::new(self.cancel_target, ctl));
         let inner = std::mem::replace(&mut self.s, Box::new(ClosedStream));
         self.s = Box::new(cancel::Timed { inner: Box::new(inner), st: st.clone() });
         self.timer = Some(st);
@@ -7715,16 +7715,21 @@ mod tests {
         assert!(!h.join().unwrap(), "no ROLLBACK may be sent for a cancel that was not sent");
     }
 
-    /// (F2 addendum 4) A close or drop of the connection cannot happen while
-    /// a query runs on another thread: a call holds `&mut Connection`, and
-    /// the connection is not `Send`. This fails to compile if `Connection`
-    /// becomes `Send`; that change must add cancel-and-drain on close first.
+    /// (#1014) The connection is `Send`, so a pool (r2d2) can move it to
+    /// another thread between two calls. It is NOT `Sync`: no two threads
+    /// share one `&Connection`. A close or drop still cannot happen while
+    /// a query runs (F2 addendum 4): every call holds `&mut Connection`,
+    /// so the borrow checker refuses a drop until the call returned and
+    /// the answer was read to 'Z'. This fails to compile if `Connection`
+    /// stops being `Send` or becomes `Sync`.
     #[test]
-    fn connection_is_not_send() {
-        trait AmbiguousIfSend<A> { fn check() {} }
-        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
-        impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
-        <Connection as AmbiguousIfSend<_>>::check();
+    fn connection_is_send_and_not_sync_1014() {
+        fn send<T: Send>() {}
+        send::<Connection>();
+        trait AmbiguousIfSync<A> { fn check() {} }
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+        <Connection as AmbiguousIfSync<_>>::check();
     }
 
     /// The pid and key of BackendKeyData 'K' are kept at connect.

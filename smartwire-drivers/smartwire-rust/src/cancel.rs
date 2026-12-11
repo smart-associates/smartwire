@@ -23,9 +23,11 @@
 //! give another server.
 //!
 //! A close or drop cannot happen while a query runs: a call holds
-//! `&mut Connection`, and `Connection` is not `Send` (a test enforces it).
-//! So no close can cut a running query; the only close under a query is
-//! the drain deadline of step 3.
+//! `&mut Connection`, so the borrow checker refuses a drop until the call
+//! returned. (#1014) `Connection` is `Send`, so a pool can move it between
+//! threads between two calls, but not `Sync` (a test enforces both). So no
+//! close can cut a running query; the only close under a query is the
+//! drain deadline of step 3.
 //!
 //! The deadlines work through `SO_RCVTIMEO` slices of at most 250 ms on the
 //! socket. A read that times out returned NO bytes, so the wrapper retries
@@ -37,10 +39,8 @@
 //! [`CancelHandle`]; the blocked call then gets the server error, after the
 //! normal drain to 'Z'.
 
-use std::cell::RefCell;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -195,7 +195,7 @@ impl CancelHandle {
 }
 
 /// Sets the receive timeout of the query socket (a clone of it).
-pub(crate) trait SockCtl {
+pub(crate) trait SockCtl: Send {
     fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()>;
 }
 impl SockCtl for TcpStream {
@@ -434,16 +434,34 @@ impl TimerState {
     }
 }
 
+/// (#1014) The deadline state, shared by the connection and the [`Timed`]
+/// stream of the same connection. A mutex (not a RefCell) so that the
+/// connection is `Send` and a pool can move it between threads. Only the
+/// thread that holds `&mut Connection` locks it, so the lock never waits;
+/// the call sites lock it for one short step and never across a read.
+pub(crate) struct SharedTimer(Arc<Mutex<TimerState>>);
+impl Clone for SharedTimer {
+    fn clone(&self) -> Self { SharedTimer(self.0.clone()) }
+}
+impl SharedTimer {
+    pub(crate) fn new(st: TimerState) -> SharedTimer { SharedTimer(Arc::new(Mutex::new(st))) }
+    pub(crate) fn borrow_mut(&self) -> std::sync::MutexGuard<'_, TimerState> {
+        // A panic in a test thread cannot leave TimerState half-written.
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    pub(crate) fn borrow(&self) -> std::sync::MutexGuard<'_, TimerState> { self.borrow_mut() }
+}
+
 /// The query stream with deadlines: it retries a read that timed out (it
 /// returned no bytes, so nothing is lost) until the deadline of the phase.
 pub(crate) struct Timed {
     pub(crate) inner: Box<dyn ReadWrite>,
-    pub(crate) st: Rc<RefCell<TimerState>>,
+    pub(crate) st: SharedTimer,
 }
 
 /// Read + Write, object safe.
-pub(crate) trait ReadWrite: Read + Write {}
-impl<T: Read + Write> ReadWrite for T {}
+pub(crate) trait ReadWrite: Read + Write + Send {}
+impl<T: Read + Write + Send> ReadWrite for T {}
 
 impl Read for Timed {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
