@@ -161,6 +161,18 @@ end
 check(db[:items].where(name: "O'x").sql.end_with?(%q(("NAME" = 'O''x'))), 'a String without NUL is quoted as before')
 db[:items].insert(id: 9, data: Sequel.blob("a\0b".b))
 check(sent.call.last.end_with?("X'610062')"), "a Blob with a NUL byte goes as hex: #{sent.call.last}")
+# ---- (#1026) dates: the Gregorian day, and the NPS BC form --------------------------------
+# Sequel wrote Date with strftime('%Y-%m-%d'): the Julian fields before 1582
+# (a day that NPS reads as another one) and "-0043-..." for 44 BC (NPS
+# refuses a minus year). The adapter uses the driver's literal rules.
+sql_of = ->(v) { db[:items].where(d: v).sql[/'[^']*'/] }
+check(sql_of.(Date.new(2024, 2, 29)) == "'2024-02-29'", "a modern Date: #{sql_of.(Date.new(2024, 2, 29))}")
+check(sql_of.(Date.new(1000, 1, 1)) == "'1000-01-06'", "a Julian Date goes as its Gregorian day: #{sql_of.(Date.new(1000, 1, 1))}")
+check(sql_of.(Date.new(-43, 3, 15, Date::GREGORIAN)) == "'0044-03-15 BC'", "a BC Date: #{sql_of.(Date.new(-43, 3, 15, Date::GREGORIAN))}")
+check(sql_of.(Time.utc(0, 1, 1, 10, 0, 0)).end_with?(" BC'"), "a BC Time: #{sql_of.(Time.utc(0, 1, 1, 10, 0, 0))}")
+check(sql_of.(DateTime.new(1000, 1, 1, 12)).start_with?("'1000-01-06 12:00:00"), "a Julian DateTime: #{sql_of.(DateTime.new(1000, 1, 1, 12))}")
+check(sql_of.(Time.utc(2024, 1, 2, 3, 4, 5, 6)) == "'2024-01-02 03:04:05.000006'", "a modern Time: #{sql_of.(Time.utc(2024, 1, 2, 3, 4, 5, 6))}")
+
 db.disconnect
 fake.close
 finish!

@@ -205,6 +205,23 @@ module Sequel
         super
       end
 
+      # (#1026) Dates and timestamps with the driver's rules. Sequel's
+      # strftime('%Y-%m-%d') wrote the Julian fields of a Ruby Date before
+      # 1582 (NPS reads the fields as proleptic Gregorian, so another day)
+      # and "-0043-..." for 44 BC (NPS refuses a minus year; it reads
+      # "0044-03-15 BC"). gregorian gives the fields of the same day.
+      def literal_date(v)
+        g = v.gregorian
+        "'#{::SmartWire.bc_text(g.year, g.strftime('-%m-%d'))}'"
+      end
+
+      # Time and DateTime, after Sequel's timezone conversion.
+      def format_timestamp(v)
+        t = db.from_application_timestamp(v)
+        t = t.gregorian if t.is_a?(DateTime)
+        "'#{::SmartWire.bc_text(t.year, t.strftime('-%m-%d %H:%M:%S.%6N'))}'"
+      end
+
       # NPS binary values: the hex literal.
       def literal_blob_append(sql, v)
         sql << "X'" << v.unpack1('H*') << "'"
