@@ -318,6 +318,15 @@ names the column. The connection stays usable, and `e.results` keeps the
 bad value as raw `bytes`. The driver never returns NULL, an empty string
 or a replacement character for such a value.
 
+NCHAR, NVARCHAR, JSON, JSONB and JSONPATH values, and the values of a
+query with no FROM (text rows), are always UTF-8 (#997, 0.3.25). Bytes
+that are not valid UTF-8 there raise `SmartWireError` (sqlstate 22021) in
+the same way: after the end of the answer, with the column in the
+message, the raw `bytes` in `e.results` and the connection usable. Before
+0.3.25 such bytes became U+FFFD with no error. A 22021 is a client-side
+read error: it does not mark an open transaction failed. A stream that you
+close before it reaches the bad value does not raise.
+
 ## Column sizes (0.3.14, #577)
 
 `Result.column_info` holds one `Column` per result column: `name`,
@@ -435,7 +444,7 @@ async with conn.stream("SELECT * FROM big_table", fetch_size=5000, timeout=300) 
 | Attribute | Type | Meaning |
 |---|---|---|
 | `results` | `List[Result]` | Results of the statements that completed before the error. |
-| `sqlstate` | `Optional[str]` | Set for driver transaction errors (`25P02`, `40000`, `25001`), for value errors (`22008` a BC date, `22021` CHAR or VARCHAR bytes that the encoding cannot decode) and for server errors that a row of `error-rules.json` matches. `None` when no rule matches, because NPS sends no SQLSTATE. |
+| `sqlstate` | `Optional[str]` | Set for driver transaction errors (`25P02`, `40000`, `25001`), for value errors (`22008` a BC date, `22021` CHAR or VARCHAR bytes that the encoding cannot decode, or NCHAR, NVARCHAR, JSON or text-row bytes that are not valid UTF-8) and for server errors that a row of `error-rules.json` matches. `None` when no rule matches, because NPS sends no SQLSTATE. |
 | `sqlstate_source` | `Optional[str]` | `"rule"` when a rule gave `sqlstate`. |
 | `rule` | `Optional[int]` | The `rule_order` of that rule. |
 
