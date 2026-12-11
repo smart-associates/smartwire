@@ -1,0 +1,3 @@
+# #941: the PyPI page (setup.py reads it) and the change log go into the
+# sdist. setuptools adds LICENSE, setup.py and the package data itself.
+include PYPI.md README-SMART.md

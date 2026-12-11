@@ -7,6 +7,7 @@ Run (from smartwire-drivers): python3 smartwire-singer/test/inclusive_bookmark_8
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 from contextlib import redirect_stdout
@@ -15,6 +16,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "smartwire-python-async"))
 import smartwire_async  # noqa: E402
+sys.path.insert(0, HERE)
+from _fake_stream import FakeRowStream  # noqa: E402  (#991: the tap streams)
 
 SQL = []
 TABLE = [("1", "2024-05-01 10:00:00"), ("2", "2024-05-01 10:00:00"),
@@ -33,6 +36,9 @@ class _Conn:
         return await self.query_params(sql, [])
 
     async def query_params(self, sql, params):
+        return self._result(sql, params)
+
+    def _result(self, sql, params):
         SQL.append((sql, params))
         rows = list(TABLE)
         if params:
@@ -40,6 +46,15 @@ class _Conn:
             rows = [r for r in rows if r[1] is not None and r[1] >= params[0]]
         rows.sort(key=lambda r: (r[1] is not None, r[1] or ""))
         return _Res([("ID", 23), ("TS", 1184)], [list(r) for r in rows])
+
+    def stream(self, sql, params=None, fetch_size=1000, timeout=None):
+        if params is not None:   # as smartwire_async 0.3.27 stream(sql, params)
+            sql = smartwire_async._render_params(sql, params)
+        # #991: the tap streams; the bookmark arrives as a rendered literal.
+        m = re.search(r" WHERE TS >= '([^']*)'", sql)
+        res = self._result(sql.replace(m.group(0), " WHERE TS >= ?") if m else sql,
+                           [m.group(1)] if m else [])
+        return FakeRowStream(res.columns, res.rows)
 
     async def close(self):
         pass

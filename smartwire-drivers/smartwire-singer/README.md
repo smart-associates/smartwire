@@ -143,13 +143,23 @@ run sends such a row, because it has no bookmark. A `FULL_TABLE` sync sends it
 too. No later incremental run sends it. Use a NOT NULL replication key column,
 or `FULL_TABLE` replication, for a table where the key can be NULL.
 
-NPS sorts NULL keys first in ascending order, so the bookmark moves on every
-run that sends a non-NULL key. Only when every row sent has a NULL key does the
-tap keep the older bookmark; the next run then reads those rows again.
+The bookmark is the last non-NULL key that the run sent, also when a row with
+a NULL key comes last. Only when every row sent has a NULL key does the tap
+keep the older bookmark; the next run then reads those rows again. Before the
+stream starts, the tap checks with a `LIMIT 0` query that the replication key
+is a column of the stream.
 
 In a catalog, the stream metadata `replication-key` sets the key, and
 `replication-method` of `FULL_TABLE` clears it. A `replication_key` that is not
 a column of the result raises `ValueError`.
+
+The tap reads the rows through `smartwire_async` `conn.stream()` (#991). It
+emits each `RECORD` before it reads the next row, so the memory use does not
+grow with the table. The `SCHEMA` message goes out when the first row (or the
+end of an empty result) gives the columns. An error in the middle of a stream
+raises, and no `STATE` goes out after it. On an error the driver reads the
+rest of the answer with no cancel request, then the connection closes.
+`--discover` reads only the columns (`LIMIT 0`), never the rows.
 
 The tap emits `SCHEMA`, `RECORD` and `STATE` messages as JSON lines on stdout.
 With `--discover` it emits one catalog (`tap_stream_id`, `stream`, `schema`,
@@ -173,11 +183,37 @@ Target keys, in addition to the connection keys:
 
 | Key | Type | Default | Purpose |
 |---|---|---|---|
-| `batch_size` | integer | `1000` | Number of records to buffer for each stream before the target writes them. |
+| `batch_size` | integer | `1000` | Number of records to buffer for each stream before the target loads them with one external-table statement. |
 | `schema` | string | `""` | Text put in front of each table name. The code joins it as is, so include the dot: `"STAGE."`. |
 
 Stream and column names must match `[A-Za-z_][A-Za-z0-9_$]*` (up to 128
 characters). Other names raise `ValueError`. This is an SQL-injection guard.
+
+Bulk load (#991): the target writes each batch to a file in a private temp
+directory and loads it with ONE transient external table statement
+(`INSERT ... SELECT * FROM EXTERNAL ... USING (REMOTESOURCE 'odbc')`). The
+server casts the text of each field to the column type, as it cast the
+INSERT literal before.
+
+- The row count that the server reports must equal the batch size, or the
+  run raises and rolls back.
+- A stream with `key_properties` loads into the temp table
+  `SW_SINGER_STAGE`, deletes the target rows with the same key, and inserts
+  the stage rows. In one batch, the last record of a key wins, as before.
+- The temp directory goes below `local_data_dir` when you set it. Without it,
+  the driver gets the temp directory as `local_data_dir`, so the server can
+  name no other client file. The target removes each batch file after its
+  load and the directory at the end.
+- A value with a NUL character, a non-finite number, or a non-text value
+  longer than its field (64 characters, 120 for NUMERIC) raises
+  `ValueError` before the load. Other control characters load as they are
+  (`CTRLCHARS`).
+- No error text holds a row value, because the pipeline keeps the error
+  texts in its logs. A failed load gives the expected and loaded counts,
+  the number of rejected rows, and the input row, field number and reason
+  of the first reject (from the `.nzlog` file of NPS). The target never
+  reads the `.nzbad` file. The server text stops before its first quote,
+  because NPS quotes the bad value there.
 
 ### Example
 
@@ -200,9 +236,17 @@ tap-smartwire --config tap.json --state state.json \
   type on load. Singer's `number` is scale-less, so a NUMERIC round-trips at
   the target's default scale (value preserved). SQL NULL survives as JSON
   null both directions.
-- The target creates the table if absent and loads with injection-safe
-  batched INSERTs (portable to NPS 7). It re-emits STATE downstream per the
-  Singer convention.
+- The target creates the table if absent and loads each batch with one
+  external-table statement (#991). It re-emits STATE downstream per the
+  Singer convention. The text field of a non-text column is tight
+  (NUMERIC(p,s): p+3 characters, BIGINT 20, TIMESTAMP 32, DATE 16, BOOLEAN 5),
+  so a wide stream stays below the 65535-byte row limit of NPS. A value longer
+  than its field is refused before the load.
+- SIGTERM (#991): the tap and the target cancel the running statement, read
+  the rest of its answer, roll back and close; then they exit with code 143.
+  The socket never closes in the middle of an answer (NPS 7.2 restarts when
+  it does). A target that waits for input ends at once. Send SIGTERM, not
+  SIGKILL, and give the run some seconds to end.
 
 Runs standalone or under Meltano. PyPI / Meltano-hub publication coming soon.
 

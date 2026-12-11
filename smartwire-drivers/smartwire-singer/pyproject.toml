@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smartwire-singer"
-version = "0.1.3"
+version = "0.2.0"
 description = "Singer tap and target for IBM Netezza — code-first ELT (Meltano) extract/load with no ODBC."
 readme = "README.md"
 license = {text = "MIT"}
-authors = [{name = "Smart Associates Limited", email = "info@smart-associates.biz"}]
+authors = [{name = "Smart Associates Limited", email = "smartwire-support@smart.associates"}]
 requires-python = ">=3.9"
 dependencies = []
 

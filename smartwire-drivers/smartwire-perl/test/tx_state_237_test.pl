@@ -99,7 +99,7 @@ sub fake {
 }
 sub report { my ($pid, $r) = @_; waitpid($pid, 0); local $/; my $t = <$r> // ''; return [split /\n/, $t] }
 sub conn { Smart::Wire::Client->connect(host => '127.0.0.1', port => $_[0], database => 'D', user => 'u', password => 'p') }
-sub after_set { my $s = shift; return [grep { !/^set / } @$s] }
+sub after_set { my $s = shift; return [grep { !/^set /i } @$s] }
 sub val { my ($c, $sql) = @_; my $r = $c->query($sql); return $r->{rows}[0][0] }
 
 # ---- 1. statements after an error in a transaction, and COMMIT ----------------
