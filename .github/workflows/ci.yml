@@ -967,7 +967,9 @@ jobs:
       # (#1039) the catalog API and the DDL: the SQL and the DDL of the reference reader
       - run: elixir test/catalog_1039_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
+      # (#988) The R driver is a package: DBI, bit64, blob and hms are its
+      # imports, testthat runs its tests in R CMD check.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core r-cran-dbi r-cran-bit64 r-cran-blob r-cran-hms r-cran-testthat
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/logfile_524_test.R
@@ -1008,3 +1010,33 @@ jobs:
       # (#862) a failed unload removes the file that it created
       - run: Rscript test/unload_cleanup_862_test.R
         working-directory: smartwire-drivers/smartwire-r
+      # (#1004) invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows is 22021
+      - run: Rscript test/utf8_strict_1004_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#1024) SET CLIENT_VERSION is the first session statement
+      - run: Rscript test/client_version_1024_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#988) NOTICE texts reach the caller (sw_notices)
+      - run: Rscript test/notices_988_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#1069) no cancel after the complete answer; a late 'E' is read first
+      - run: Rscript test/late_cancel_1069_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#1063) JSON, JSONB, JSONPATH: UTF-8, else LATIN9; json_encoding
+      - run: Rscript test/json_encoding_1063_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#988) session settings from the shared session-settings.json
+      - run: Rscript test/session_settings_988_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#1018) catalog reader and DDL reconstruction
+      - run: Rscript test/catalog_1018_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#988) the package: build, then R CMD check with the testthat tests
+      # (the DBI backend offline; the DBItest live suite skips with no lab
+      # variables). A WARNING fails the step, as an ERROR does.
+      - name: R package build and check
+        working-directory: smartwire-drivers/smartwire-r
+        run: |
+          R CMD build --no-build-vignettes .
+          _R_CHECK_FORCE_SUGGESTS_=false R CMD check --no-manual smartwire_*.tar.gz
+          if grep -E "^Status:.*(ERROR|WARNING)" smartwire.Rcheck/00check.log; then exit 1; fi

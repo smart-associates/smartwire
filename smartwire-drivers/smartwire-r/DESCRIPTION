@@ -1,0 +1,33 @@
+Package: smartwire
+Type: Package
+Title: Pure R Driver and 'DBI' Backend for IBM Netezza (NPS)
+Version: 0.2.11.9000
+Authors@R: person("Smart Associates Limited", role = c("aut", "cre", "cph"),
+    email = "smartwire-support@smart.associates")
+Description: Connects R to IBM Netezza (NPS) appliances over the native wire
+    protocol, with no ODBC or Java layer. Implements the 'DBI' interface:
+    typed result columns, streamed fetch in chunks, parameter binding,
+    transactions, table helpers and quoting. The low-level 'sw_*' functions
+    work with base R alone.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Depends: R (>= 4.0.0)
+Imports:
+    DBI (>= 1.2.0),
+    methods,
+    bit64,
+    blob,
+    hms
+Suggests:
+    testthat (>= 3.0.0),
+    DBItest
+Config/testthat/edition: 3
+Roxygen: list(markdown = TRUE)
+Config/roxygen2/version: 8.1.2
+Collate: 
+    'catalog.R'
+    'smartwire.R'
+    'dbi.R'
+    'reexports.R'
+    'session.R'
+    'smartwire-package.R'

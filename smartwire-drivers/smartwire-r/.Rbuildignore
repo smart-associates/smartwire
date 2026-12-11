@@ -1,0 +1,7 @@
+^test$
+^blog\.html$
+^blog\.md$
+^SKILL\.md$
+^README\.md$
+^.*\.Rcheck$
+^smartwire_.*\.tar\.gz$
