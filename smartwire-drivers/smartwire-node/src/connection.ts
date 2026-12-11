@@ -57,7 +57,21 @@ const CANCEL_REQUEST_CODE = 80877102;
  * the EOF read of a cancel socket. drain: the cancel and the read of the
  * answer to its 'Z'. Tests make them short.
  */
-export const timing = { cancel: 5, drain: 10 };
+export const timing = {
+  cancel: 5,
+  drain: 10,
+  // The bounds of a held cancel (session-settings.md 9.10.1, #1071).
+  /** A probe: no byte from the server within this many ms sends the held cancel. */
+  probeMs: 5,
+  /** The held cancel goes out after this many bytes read with no 'Z'. */
+  holdBytes: 8 << 20,
+  /** The held cancel goes out after this many ms of reading with no 'Z'. */
+  holdReadMs: 1000,
+  /** The held cancel goes out after this many ms of wall-clock time. */
+  holdCapMs: 30_000,
+  /** The wait for the late 'E' of a cancel that crossed a complete answer. */
+  lateErrorMs: 500,
+};
 const HS_ERROR_SECONDS = 5;
 const HS_ERROR_MAX = 1024;
 const MAX_MESSAGE = 1 << 30;
@@ -135,6 +149,14 @@ interface Run {
   cancelReason: CancelReason | undefined;
   cancelling: Promise<void> | undefined;
   done: boolean;
+  /** Cancel requests that really went out for this statement. */
+  sent: number;
+  /** True while a cancel send of this statement runs (one at a time). */
+  sending: boolean;
+  /** True while the cancel waits for the reader (9.10.1). */
+  held: boolean;
+  /** True when a close of the socket sent the held cancel itself. */
+  flushed: boolean;
   timeoutMs: number;
   abortReason?: unknown;
   /** Called once when a cancel starts (a wait on a local file stops then). */
@@ -191,12 +213,19 @@ export class Connection {
   private sink: RowSink | undefined;
   /** The background drain of a stream that its caller dropped. */
   private recovery: Promise<void> | undefined;
-  private pendingCancels = new Set<Promise<void>>();
+  private pendingCancels = new Set<Promise<boolean>>();
   private extOpts: ExtOptions = { localDataDir: undefined, unloadOverwrite: false, unloadTimestamp: false };
   /** The external-table file state of the running statement. */
   private ext: ExtStatement | undefined;
   /** #292: the guard of a failed load. */
   private loadGuard: { timers: NodeJS.Timeout[]; fired: boolean; sent: number } | undefined;
+  /** True while an external-table load sends its file: a cancel goes out at once. */
+  private extLoading = false;
+  /**
+   * #1071: the number of next statements that look for the late answer of
+   * a cancel ('E' and 'Z' after the 'Z' of a complete answer).
+   */
+  private lateWatch = 0;
 
   /** @internal Use connect(). */
   constructor(sock: net.Socket, opts: { host: string; port: number; database: string; user: string; log: Logger }) {
@@ -839,9 +868,12 @@ export class Connection {
   }
 
   /**
-   * Cancel the running statement: send the cancel request now. The call
-   * of that statement then fails with sqlstate 57014 after the driver has
-   * read its answer to the end. With nothing running, do nothing.
+   * Cancel the running statement. The driver sends the cancel request
+   * when the answer is not complete in its buffers (a cancel after the
+   * complete answer would abort an open transaction). The call of that
+   * statement then fails with sqlstate 57014 after the driver has read its
+   * answer to the end; a statement whose answer was complete ends well.
+   * With nothing running, do nothing.
    */
   async cancel(): Promise<void> {
     const run = this.run;
@@ -930,7 +962,9 @@ export class Connection {
     const signal = options.signal;
     if (signal?.aborted) throw new SmartWireError("the statement was cancelled before it was sent", { sqlstate: "57014", cause: signal.reason });
     this.busy = true;
-    const run: Run = { cancelReason: undefined, cancelling: undefined, done: false, timeoutMs };
+    const run: Run = {
+      cancelReason: undefined, cancelling: undefined, done: false, sent: 0, sending: false, held: false, flushed: false, timeoutMs,
+    };
     this.run = run;
     this.sink = sink;
     let timer: NodeJS.Timeout | undefined;
@@ -941,8 +975,11 @@ export class Connection {
     if (timeoutMs > 0 && sink === undefined) timer = setTimeout(() => this.requestCancel(run, "timeout"), timeoutMs);
     signal?.addEventListener("abort", onAbort, { once: true });
     if (sink !== undefined) sink.attach(run, (reason) => this.requestCancel(run, reason), timeoutMs);
+    const watched = this.lateWatch;
     try {
-      return await this.exec(sql, sink);
+      const out = await this.exec(sql, sink);
+      await this.lateCancelError(run);
+      return out;
     } catch (e) {
       throw this.cancelError(run, e);
     } finally {
@@ -952,6 +989,8 @@ export class Connection {
       // The end of every call waits until every cancel send has read its
       // EOF, so a late cancel cannot reach the next statement.
       await this.waitCancels();
+      // A statement that sent no cancel uses up one turn of the late watch.
+      if (this.lateWatch > 0 && this.lateWatch === watched) this.lateWatch--;
       this.setIdle();
     }
   }
@@ -971,47 +1010,123 @@ export class Connection {
   }
 
   /**
-   * Cancel and drain. 1. Send the cancel request. 2. Let the reader read
-   * the answer to its 'Z'. 3. At half the deadline, send the cancel once
-   * more (a cancel can be lost). 4. Close only at the full deadline: a
-   * close in the middle of a query restarts NPS 7.2.
+   * Cancel and drain (session-settings.md 9.10 and 9.10.1).
+   * 1. Hold the cancel while the reader takes bytes that are already here:
+   *    a cancel that reaches NPS after the 'Z', in a transaction, aborts
+   *    that transaction (#1071). The 'Z' makes the held cancel void.
+   * 2. Send the cancel request. Only a request that really went out starts
+   *    the drain deadline.
+   * 3. At half the deadline, send the cancel once more (a cancel can be lost).
+   * 4. Close only at the full deadline: a close in the middle of a query
+   *    restarts NPS 7.2.
    */
   private requestCancel(run: Run, reason: CancelReason): void {
     if (run.done || run.cancelReason !== undefined) return;
     run.cancelReason = reason;
     run.wake?.();
     this.sink?.release();
-    const once = async (): Promise<void> => {
-      if (run.done) return;
-      if (this.backendKey === undefined) {
-        this.log.warn("smartwire: no BackendKeyData from the server, so no cancel request; reading the answer to its end");
+    run.cancelling = this.cancelAndDrain(run);
+  }
+
+  /** True while the statement of `run` is on the wire and its 'Z' has not been read. */
+  private onWire(run: Run): boolean {
+    return !run.done && !this.closed && !this.inStep;
+  }
+
+  private async cancelAndDrain(run: Run): Promise<void> {
+    if (this.backendKey === undefined) {
+      this.log.warn("smartwire: no BackendKeyData from the server, so no cancel request; reading the answer to its end");
+      return;
+    }
+    if (!(await this.holdCancel(run))) return; // the 'Z' came: the cancel is void
+    const drainMs = timing.drain * 1000;
+    const half = setTimeout(() => {
+      if (!this.onWire(run)) return;
+      this.log.warn("smartwire: no answer at half the drain time; sending the cancel request again");
+      void this.trySendCancel(run);
+    }, drainMs / 2);
+    const full = setTimeout(() => {
+      if (!this.onWire(run)) return;
+      if (run.sent === 0 && run.cancelReason !== "close") {
+        // Only a request that went out starts the deadline. The statement runs on.
+        this.log.warn("smartwire: no cancel request could be sent; the statement runs on");
         return;
       }
-      try {
-        // The answer can end while the cancel socket connects (the timer and
-        // the 'Z' can arrive in one event-loop turn). Check again at the write.
-        await this.sendCancel(() => !run.done && !this.inStep);
-      } catch (e) {
-        this.log.warn(`smartwire: the cancel request failed: ${(e as Error).message}`);
-      }
-    };
-    run.cancelling = once();
-    const half = setTimeout(() => {
-      if (!run.done) {
-        this.log.warn("smartwire: no answer at half the drain time; sending the cancel request again");
-        void once();
-      }
-    }, (timing.drain / 2) * 1000);
-    const full = setTimeout(() => {
-      if (!run.done && !this.inStep) {
-        this.log.warn(`smartwire: the answer did not end within ${timing.drain} s after the cancel request; closing the connection`);
-        this.abandon();
-      }
-    }, timing.drain * 1000);
+      this.log.warn(`smartwire: the answer did not end within ${timing.drain} s after the cancel request; closing the connection`);
+      this.abandon();
+    }, drainMs);
     half.unref();
     full.unref();
     const clear = (): void => { clearTimeout(half); clearTimeout(full); };
     void this.waitIdle().then(clear);
+    await this.trySendCancel(run);
+  }
+
+  /** One cancel send for the statement of `run`. Never two at one time. */
+  private async trySendCancel(run: Run): Promise<void> {
+    if (run.sending || !this.onWire(run)) return;
+    run.sending = true;
+    try {
+      // The answer can end while the cancel socket connects. Check again at the write.
+      if (await this.sendCancel(() => this.onWire(run))) run.sent++;
+    } catch (e) {
+      this.log.warn(`smartwire: the cancel request failed: ${(e as Error).message}`);
+    } finally {
+      run.sending = false;
+    }
+  }
+
+  /**
+   * 9.10.1: hold the cancel while the complete answer can be in the
+   * buffers of the client. Returns true when the cancel must go out now,
+   * false when the 'Z' made it void. The cancel goes out when:
+   * - an external-table load sends its file, or a cancel already went out;
+   * - the reader waits on the server and no byte came within one probe;
+   * - the reader has read holdBytes, or has read for holdReadMs, with no 'Z';
+   * - holdCapMs of wall-clock time have passed. A timer drives this loop,
+   *   so the bound also holds when nobody reads.
+   */
+  private async holdCancel(run: Run): Promise<boolean> {
+    if (run.sent > 0) return this.onWire(run);
+    const r = this.reader;
+    const start = Date.now();
+    let from = r.consumed;
+    let lastReceived = r.received;
+    let lastConsumed = from;
+    let lastTick = start;
+    let readMs = 0;
+    let probed = false; // true after one wait in which the socket could deliver
+    run.held = true;
+    try {
+      for (;;) {
+        if (run.done || this.closed || run.flushed) return false;
+        if (this.inStep && this.querySent) return false; // the 'Z' was read
+        if (!this.inStep) {
+          if (this.extLoading) return true;
+          const now = Date.now();
+          const received = r.received;
+          const consumed = r.consumed;
+          if (probed && r.waiting && received === lastReceived) return true; // a probe with no byte
+          if (consumed - from >= timing.holdBytes) return true;
+          if (consumed !== lastConsumed) readMs += now - lastTick;
+          if (readMs >= timing.holdReadMs) return true;
+          lastReceived = received;
+          lastConsumed = consumed;
+          lastTick = now;
+          probed = true;
+        } else {
+          // The statement has not gone out yet: keep the cancel for it.
+          from = lastConsumed = r.consumed;
+          lastReceived = r.received;
+          lastTick = Date.now();
+          probed = false;
+        }
+        if (Date.now() - start >= timing.holdCapMs) return this.onWire(run);
+        await pollTurn(timing.probeMs);
+      }
+    } finally {
+      run.held = false;
+    }
   }
 
   /**
@@ -1019,8 +1134,9 @@ export class Connection {
    * peer, 16 bytes: int32 16, int32 80877102, int32 pid, int32 key. Then
    * read that socket to EOF: the server closes it after it applied the
    * cancel. One deadline of 5 s covers the connect, the write and the read.
+   * Resolves true when the request went out, false when it was not needed.
    */
-  private sendCancel(stillNeeded: () => boolean): Promise<void> {
+  private sendCancel(stillNeeded: () => boolean): Promise<boolean> {
     const [pid, key] = this.backendKey as [number, number];
     if (this.tls && !this.cancelTlsWarned) {
       this.cancelTlsWarned = true;
@@ -1028,7 +1144,7 @@ export class Connection {
         "socket); an observer can learn the cancel key of this session, not its data");
     }
     const target = this.peer ?? { address: this.host, port: this.port };
-    const p = new Promise<void>((resolve, reject) => {
+    const p = new Promise<boolean>((resolve, reject) => {
       const s = net.connect({ host: target.address, port: target.port });
       const timer = setTimeout(() => {
         s.destroy();
@@ -1051,6 +1167,9 @@ export class Connection {
         s.write(b, () => {
           sent = true;
           this.cancelsSent++;
+          // #1071: this cancel can reach the server after the 'Z'. The
+          // next two statements look for its late answer first.
+          this.lateWatch = 2;
         });
       });
       s.on("data", () => undefined);
@@ -1061,7 +1180,7 @@ export class Connection {
       });
       s.on("close", () => {
         clearTimeout(timer);
-        if (sent || skipped) resolve();
+        if (sent || skipped) resolve(sent);
         else reject(new SmartWireError("the cancel socket closed before the request was sent"));
       });
     });
@@ -1077,8 +1196,80 @@ export class Connection {
     }
   }
 
+  /**
+   * #1071: read the late answer of a cancel: 'E', then every message up to
+   * 'Z'. Measured on NPS 11.2: the server sends both when a cancel reaches
+   * a session that is idle in a transaction, and it aborts the transaction.
+   * Mark the transaction failed, so that nothing reads as committed. The
+   * connection stays open. The drain deadline bounds the read.
+   */
+  private async readLate(): Promise<string> {
+    const guard = setTimeout(() => {
+      this.log.warn(`smartwire: the late answer of a cancel did not end within ${timing.drain} s; closing the connection`);
+      this.abandon();
+    }, timing.drain * 1000);
+    try {
+      const head = await this.reader.read(5);
+      if (head[0] !== 0x45) this.malformed("bytes after ReadyForQuery, before the next query");
+      this.inStep = false;
+      const body = await this.readBody();
+      const z = body.indexOf(0);
+      const text = body.toString("utf8", 0, z < 0 ? body.length : z).trim();
+      await this.drainToReady(newRaw());
+      this.log.warn(`smartwire: a cancel request reached the server after its statement had ended; server: ${text}` +
+        (this.inTx ? "; the open transaction is aborted" : ""));
+      if (this.inTx) this.txFailed = true;
+      return text;
+    } catch (e) {
+      if (!this.closed) this.abandon(linkLost(e));
+      throw e;
+    } finally {
+      clearTimeout(guard);
+    }
+  }
+
+  /**
+   * #1071: before a statement goes out, read a late cancel answer that is
+   * already here (at most two: the cancel and its repeat). Without this,
+   * the statement would read the late 'E' as its own answer, and every
+   * later statement the answer of the one before it.
+   */
+  private async absorbLate(): Promise<void> {
+    if (this.lateWatch === 0 || this.closed) return;
+    for (let k = 0; k < 2; k++) {
+      await pollTurn(0); // let the socket deliver what the kernel holds
+      if (this.reader.peek(1)?.[0] !== 0x45) return;
+      await this.readLate();
+    }
+  }
+
+  /**
+   * #1071: a cancel went out for the statement that just ended, and the
+   * statement ended with no error: the cancel crossed the complete answer.
+   * In a transaction NPS then aborts the transaction and sends 'E' and 'Z'.
+   * Wait for them (bounded), and raise: the work of the transaction is lost.
+   */
+  private async lateCancelError(run: Run): Promise<void> {
+    if (run.sent === 0 && !run.sending) return;
+    await this.waitCancels(); // the server closes the cancel socket after it applied the cancel
+    if (run.sent === 0 || !this.inTx || this.closed) return;
+    let here: boolean;
+    try {
+      here = await this.reader.waitBytes(timing.lateErrorMs);
+    } catch {
+      return; // the link is lost; the next call reports it
+    }
+    if (!here) return;
+    const text = await this.readLate();
+    const why = "the statement ended, but its cancel request reached the server after the end: the server aborted the " +
+      `open transaction; roll back before the next statement; server: ${text}`;
+    throw new SmartWireError(run.cancelReason === "timeout" ? `query timeout: ${why}` : `the statement was cancelled (${run.cancelReason}): ${why}`,
+      { sqlstate: "57014", cause: run.cancelReason === "abort" ? run.abortReason : undefined });
+  }
+
   /** The transaction gate and one simple query. */
   private async exec(sql: string, sink?: RowSink): Promise<RawResult[]> {
+    await this.absorbLate();
     this.txEndTags = { COMMIT: 0, ROLLBACK: 0 };
     this.commitIgnored = false;
     this.execSeq++;
@@ -1328,6 +1519,17 @@ export class Connection {
    * end of the file: a pipe gives short reads in the middle of its data.
    */
   private async extLoad(ext: ExtStatement): Promise<void> {
+    // 9.10.1: the server waits for the file, so the answer is not complete:
+    // a cancel during the load goes out at once.
+    this.extLoading = true;
+    try {
+      await this.extLoadFile(ext);
+    } finally {
+      this.extLoading = false;
+    }
+  }
+
+  private async extLoadFile(ext: ExtStatement): Promise<void> {
     await this.reader.read(4); // pad
     const name = await this.readCname();
     await this.reader.read(4); // host version
@@ -1499,6 +1701,8 @@ export class Connection {
     this.ext = ext;
     let unload: Sink | undefined;
     const r = this.reader;
+    // #1071: the late 'E' of an earlier cancel can come first.
+    let lateFirst = this.lateWatch > 0;
     try {
       for (;;) {
         // Every message starts with its type and a 4-byte marker. The
@@ -1508,6 +1712,7 @@ export class Connection {
         if (hp !== undefined) await hp;
         const t = r.take(5)[0];
         r.progress++;
+        if (t !== 0x45) lateFirst = false;
         switch (t) {
           case 0x75: // 'u' unload start
             unload?.close();
@@ -1640,9 +1845,22 @@ export class Connection {
           case 0x45: { // 'E' server error: read to 'Z' first, or the stream desyncs
             const z = body.indexOf(0);
             let text = body.toString("utf8", 0, z < 0 ? body.length : z).trim();
+            const late = lateFirst && (this.run?.sent ?? 0) === 0 && /Query was cancell?ed/i.test(text);
             await this.drainToReady(res);
             this.stopLoadGuard();
             if (this.inTx) this.txFailed = true;
+            if (late && await r.waitBytes(timing.lateErrorMs)) {
+              // #1071: no cancel went out for this statement, so this 'E' is
+              // the late answer of an earlier cancel, and more bytes follow:
+              // the answer of this statement. In the aborted transaction the
+              // server answers at once. Read on; never give this statement
+              // the answer of another one.
+              this.log.warn(`smartwire: a cancel request reached the server after its statement had ended; server: ${text}`);
+              this.inStep = false;
+              lateFirst = false;
+              res = newRaw();
+              continue;
+            }
             // A refusal or a load error of this statement belongs to this error.
             if (ext.refused !== undefined) text = `${text}; also: ${ext.refused}`;
             if (ext.loadError !== undefined) text = `external table load failed: ${ext.loadError}; server: ${text}`;
@@ -1688,6 +1906,16 @@ export class Connection {
         addNotices(this.notices, text);
         addNotices(res.notices, text);
       }
+      if (hdr[0] === 0x43) {
+        // The same verdict rules as the main loop: a COMMIT or ROLLBACK
+        // tag in a drained answer still ends the transaction.
+        const z = body.indexOf(0);
+        const head = body.toString("utf8", 0, z < 0 ? body.length : z).trim().split(/\s+/)[0]?.toUpperCase();
+        if (head === "COMMIT" || head === "ROLLBACK") {
+          this.txEndTags[head]++;
+          this.inTx = this.txFailed = false;
+        }
+      }
       if (hdr[0] === 0x5a) {
         this.inStep = true;
         return;
@@ -1708,8 +1936,19 @@ export class Connection {
     this.recovery = tracked;
   }
 
-  /** @internal Close a connection whose drain failed. */
+  /**
+   * @internal Close a connection whose drain failed. A cancel that is
+   * still held goes out first (9.10.1): the server must not run the
+   * statement on after the socket closes.
+   */
   abandonNow(): void {
+    const run = this.run;
+    if (run !== undefined && run.held && this.onWire(run) && this.backendKey !== undefined) {
+      run.flushed = true;
+      const done = (): void => this.abandon();
+      this.sendCancel(() => !this.closed).then((sent) => { if (sent) run.sent++; }).catch(() => undefined).then(done, done);
+      return;
+    }
     this.abandon();
   }
 
@@ -1717,6 +1956,15 @@ export class Connection {
   get progress(): number {
     return this.reader.progress;
   }
+}
+
+/**
+ * Wait ms, then one more turn of the event loop. The socket delivers the
+ * bytes that the kernel holds in the poll phase, between the timer and the
+ * setImmediate, so a probe after this wait sees every byte that is here.
+ */
+function pollTurn(ms: number): Promise<void> {
+  return new Promise((resolve) => { setTimeout(() => setImmediate(resolve), ms); });
 }
 
 /** Convert an internal result to the row mode of the call. */
