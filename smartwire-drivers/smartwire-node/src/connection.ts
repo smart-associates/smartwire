@@ -932,7 +932,7 @@ export class Connection {
   /**
    * Close the connection. If a statement still runs, the driver sends the
    * cancel request and reads its answer to the end first (at most about
-   * 10 s): NPS 7.2 restarts when a socket closes in the middle of a query.
+   * 10 s): NPS 7.2 restarts when a socket closes in the middle of a query (Issue #188).
    */
   async close(): Promise<void> {
     if (this.closed) return;

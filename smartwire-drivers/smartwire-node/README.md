@@ -61,6 +61,7 @@ await conn.close();
 | `sslRootCert` | | PEM text, a Buffer or a PEM file path: the appliance certificate or its CA. It implies `"ca"`. |
 | `requireForwardSecrecy` | `false` | Refuse a TLS session without forward secrecy, before any login byte. |
 | `charVarcharEncoding` | `"latin9"` | The decode of CHAR and VARCHAR bytes: `latin9`, `latin1` or `utf8`. |
+| `jsonEncoding` | `"auto"` | The decode of JSON, JSONB and JSONPATH bytes: `auto`, `utf8` or `latin9` (see "Values"). |
 | `session` | | Session settings by name (see below). |
 | `rowMode` | `"object"` | `"object"` (keyed by column name) or `"array"`. |
 | `connectTimeout` | `30000` | Milliseconds for the whole connect: the TCP connect, the login and the session statements. A session statement that is still running at the deadline is cancelled and drained, then the connect fails (08001). |
@@ -87,10 +88,12 @@ that is not self-signed needs Node.js 22.9 or later.
 | `queryAll(sql, params?, options?)` | Run SQL text with several statements. One result per statement. |
 | `execute(sql, params?, options?)` | The total affected-row count of the INSERT, UPDATE and DELETE statements. |
 | `stream(sql, params?, options?)` | The rows of ONE SELECT as an async iterator (`fetchSize`, default 1000). |
+| `executeBatch(sql, parameterSets, options?)` | Run ONE statement for each parameter set, in one transaction (see "Batches"). |
 | `begin()`, `commit()`, `rollback()`, `transaction(fn)` | Transactions. |
 | `cancel()` | Cancel the running statement. |
 | `close()` | Close the connection. |
 | `inTransaction`, `transactionFailed`, `isClosed`, `notices` | State. |
+| `sessionDirty`, `markSessionDirty()` | See "Pool". |
 
 Query options: `rowMode`, `timeout` (milliseconds; 0 is no limit) and `signal`
 (an `AbortSignal`).
@@ -109,8 +112,89 @@ await pool.end();
 ```
 
 `max` (default 10), `idleTimeout` (default 30000 ms) and `acquireTimeout`
-(default 30000 ms). A connection that comes back with an open transaction
-gets a ROLLBACK first.
+(default 30000 ms). `pool.executeBatch()` runs a batch on one connection.
+
+The pool never gives the session state of one user to the next user:
+
+- A connection that comes back with an open transaction gets a ROLLBACK
+  first. If the ROLLBACK fails, the pool closes the connection.
+- The pool closes a connection whose session a statement changed, and the
+  next user gets a new session. Only statements that the driver knows to
+  leave the session as it was keep the connection: SELECT without INTO,
+  INSERT, UPDATE, DELETE, TRUNCATE, MERGE, the transaction statements,
+  EXPLAIN, SHOW, and CREATE, ALTER, DROP, COMMENT, GRANT, REVOKE and
+  GENERATE STATISTICS on permanent objects. Each other statement marks the
+  session: SET, CREATE TEMP TABLE, SELECT ... INTO TEMP, ALTER SESSION, a
+  procedure call, and text that the driver cannot split. `conn.sessionDirty`
+  shows the mark. Call `conn.markSessionDirty()` when you change the session
+  in a way that the driver cannot see.
+- The object that `acquire()` and `use()` give is a lease. After
+  `release()`, or after the `use()` callback ends, each call on it fails
+  with "this connection was released to its pool". A stream that started
+  on the lease cannot read on after the release.
+
+### Batches
+
+```js
+const r = await conn.executeBatch("INSERT INTO t (id, name) VALUES (?, ?)", [[1, "a"], [2, "b"]]);
+// r.rowCount: all rows; r.rowCounts: one count per set; r.bulk: sets that went through an external table
+```
+
+`executeBatch` runs the statement one time for each parameter set. All sets
+succeed or none stays: the driver opens a transaction and commits it at the
+end, and after a failure it rolls back. Inside a transaction of the caller,
+it does not commit and does not roll back; after a failure the transaction
+of the caller is in the aborted state.
+
+An `INSERT INTO table [(columns)] VALUES (?, ...)` with only `?` values and
+`bulkRows` or more sets (default 20) loads through ONE transient external
+table: the driver writes the sets to a file with mode 0600 in a new
+directory with mode 0700, inside `localDataDir` when it is set, and deletes
+both at the end. A statement with another form uses statements. So does a
+set with a value that a text file cannot carry exactly as a literal does:
+text that is not ASCII, a `Buffer`, a NUMERIC with more digits after the
+point than the scale of the column. That set and the sets after it run as
+statements, in the same transaction. The stored values are the same on both
+paths.
+
+The error of a failed batch names the set: `error.batchIndex` (the first
+failed set, from 0), `error.batchIndexes` (all sets that the external table
+refused) and `error.batchRowCount`. Options: `timeout` and `signal` for the
+whole batch, and `bulkRows` (0 turns the external-table path off).
+
+### `Catalog`
+
+```js
+const { Catalog } = require("smartwire");
+const cat = new Catalog(conn);
+await cat.tables({ schemaPattern: "ADMIN", tablePattern: "SALES%" });
+await cat.columns({ schema: "ADMIN", relation: "SALES" });
+const statements = await cat.ddl("table", { schema: "ADMIN", relation: "SALES" });
+```
+
+`databases`, `schemas`, `tables`, `views`, `columns`, `procedures`,
+`synonyms`, `sequences`, `distributionColumns`, `organizeColumns` and `keys`
+read the catalog of NPS 7.2 and NPS 11.2. Each row is an object with
+lower-case keys. `ddl(kind, params)` gives the statements that make a
+`table`, `view`, `procedure`, `synonym` or `sequence` again. `run(key,
+params)` runs one query of the file by its key.
+
+- The catalog SQL and the DDL rules are data: the file
+  `catalog-queries.json` in the package. The driver holds no catalog SQL.
+  `new Catalog(conn, doc)` reads another copy of the file.
+- A `...Pattern` parameter is a LIKE pattern (`\_` is a literal `_`). The
+  other names are exact, as the catalog stores them (upper case for a name
+  that was not quoted). `database` reads another database;
+  `{ allDatabases: true }` reads all databases (lists only).
+- A failed read is an error. An object that does not exist is an error for
+  `columns` and `ddl`; it is never an empty list. `ddl` refuses an external
+  table and a temporary table.
+- `ddl` refuses an object when a column default, a type text, a view
+  definition or a procedure body could end its place in the statement (for
+  example a `;` outside a literal). That does not make the DDL safe to run:
+  a default, a view query and a procedure body run with the rights of the
+  user who uses the object. Read the DDL of an object that another user
+  owns before you run it.
 
 ## Values
 
@@ -137,10 +221,18 @@ CHAR and VARCHAR: a table row sends these bytes in the stored encoding of
 the database, LATIN9 by default. Set `charVarcharEncoding` to `latin1` or
 `utf8` when the database stores that. With `utf8`, bytes that are not valid
 UTF-8 fail the statement (sqlstate 22021); the connection stays usable.
-NCHAR, NVARCHAR, JSON, JSONB, JSONPATH, unknown types and the cells of a
-text row are always UTF-8. Bytes that are not valid UTF-8 in them also
-give 22021, after the answer ends. The error names the column. No value
-of a failed decode reaches the caller, and an open transaction stays open.
+NCHAR, NVARCHAR, unknown types and the cells of a text row are always
+UTF-8. Bytes that are not valid UTF-8 in them also give 22021, after the
+answer ends. The error names the column. No value of a failed decode
+reaches the caller, and an open transaction stays open.
+
+JSON, JSONB and JSONPATH: NPS sends the bytes that the client stored, in no
+fixed encoding. With `jsonEncoding: "auto"` the driver decodes a value as
+UTF-8 and, when the bytes are not valid UTF-8, as LATIN9. It never fails. A
+limit that no client can remove: LATIN9 text whose bytes are also valid
+UTF-8 (for example the two bytes C3 A9) reads as UTF-8. Set `"latin9"` when
+all JSON text in the database is LATIN9, or `"utf8"` to get 22021 for bytes
+that are not valid UTF-8.
 
 ## Errors
 
@@ -168,6 +260,21 @@ driver never closes in the middle of an answer:
   request on a new socket, then read the answer to its end. If the answer has
   not ended after 5 s, the driver sends the cancel again. Only after 10 s does
   it close the connection.
+- A cancel request has no statement number: a request that arrives after the
+  statement ended cancels the NEXT statement, or aborts the open transaction.
+  So the driver holds a cancel while the complete answer can be in its
+  buffers: while received bytes wait for the reader, and while the caller
+  does not read a stream. It sends the held cancel when the server sends
+  nothing for 5 ms with all bytes read, after 8 MiB of answer, after 1 s of
+  reading, and at the latest 30 s after the request. A statement whose
+  complete answer arrived gives its result; no cancel goes out.
+- A cancel can still cross the end of the statement on the network. Then the
+  server answers "Query was cancelled" after the statement, and inside a
+  transaction it aborts the transaction. The driver reads that late answer
+  before the next statement and never gives it to that statement. When the
+  late answer aborted the open transaction, the statement or the next call
+  fails with 25P02, and COMMIT fails with 40000: a commit never reads as
+  done when the server rolled back.
 - A `break` out of a `stream()` loop sends no cancel, inside or outside a
   transaction. The driver reads the rest of the answer to its end and drops
   it. It closes the connection only when the server sends nothing for
