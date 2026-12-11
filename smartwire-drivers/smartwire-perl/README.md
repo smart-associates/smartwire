@@ -178,7 +178,20 @@ my $all = $c->query_multi('SELECT 1 AS a; SELECT 2 AS b');
 ```
 
 `query` of a text with several statements gives only the last result that
-has columns (DBI `execute` and `do` do the same). The row count of such a
+has columns. DBI `execute` gives every result set (#984): the first set with
+columns is current, and `$sth->more_results` moves to the next one:
+
+```perl
+my $sth = $dbh->prepare('SELECT 1 AS a; INSERT INTO t VALUES (1); SELECT 2 AS b, 3 AS c');
+$sth->execute;
+do {
+    while (my $row = $sth->fetchrow_arrayref) { print "@$row\n" }
+} while ($sth->more_results);
+```
+
+Before #984, DBI `execute` gave only the last set. `more_results` returns
+false when no set follows, and the handle is then no longer active. A text
+of one statement has one set. The row count of such a
 text (`do`, `last_update_count`, DBI `do` and `rows`) is the TOTAL of its
 INSERT, UPDATE and DELETE statements: `insert 3 rows; update 2 rows; select 1`
 gives 5. A text with none of them keeps the count of the last statement
@@ -187,6 +200,34 @@ that had one. Use `query_multi` to get
 every result. The server stops at the first failed statement, and
 `query_multi` then fails with "statement K of the text failed: ...". The
 statements before it ran, and outside a transaction they are committed.
+
+## Notices (#984)
+
+The server sends a NOTICE for `RAISE NOTICE` in a procedure and for some
+statements. The driver keeps the notices of each SQL text: at most the last
+100, and at most 1 MiB in all (the oldest go first). The text has no
+`NOTICE:` prefix.
+
+```perl
+$sth->execute;               # CALL my_procedure()
+my $n = $sth->{sw_notices};  # the notices of this execute: ['step 1 done', ...]
+my $m = $dbh->{sw_notices};  # the notices of the last statement of the connection
+my $k = $c->notices;         # Smart::Wire::Client: the notices of the last text
+```
+
+## Column types (#984)
+
+After `execute`, `$sth->{TYPE}` has the DBI SQL type of each column (for
+example `SQL_INTEGER`, `SQL_NUMERIC`, `SQL_WVARCHAR`, `SQL_TYPE_TIMESTAMP`),
+and `$sth->{PRECISION}` and `$sth->{SCALE}` have the declared size
+(`NUMERIC(12,3)` gives 12 and 3, `VARCHAR(20)` gives 20). An unknown size is
+`undef`. `$sth->{NULLABLE}` is 2 (not known), because the server does not
+send it. `$dbh->type_info($sql_type)` gives the NPS type for a DBI type.
+
+NPS adds a header to the size in its row descriptor: 12 on NPS 7.2, 16 on
+NPS 11.2. The driver measures it at connect, in the same round trip as `SET
+DateStyle` (a `VARCHAR(1)` probe), and never guesses it. When the probe
+fails, the driver warns and the sizes from the declaration are `undef`.
 
 ## BOOLEAN and VARBINARY with no FROM (#666)
 
@@ -297,6 +338,10 @@ my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT;'
 | `$sth->finish` | `1` | End the statement. An open stream is read to its end and dropped. It sends no cancel. |
 | `$sth->cancel` | `1`, `0` | Ask the server to stop the running statement. Call it from an alarm handler. The statement fails with `Query was cancelled.`. |
 | `$sth->{NAME}` | array reference | Column names after `execute`. |
+| `$sth->{TYPE}`, `{PRECISION}`, `{SCALE}`, `{NULLABLE}` | array reference | DBI SQL type, declared size and scale (`undef` when not known), and 2 (not known) for each column. See [Column types](#column-types-984). |
+| `$sth->more_results` | `1` or `''` | Move to the next result set of a text with several statements. |
+| `$sth->{sw_notices}` / `$dbh->{sw_notices}` | array reference | The NOTICE texts of the last execute of the handle, or of the last statement of the connection. |
+| `$dbh->type_info($sql_type)` | list of hashes | The NPS type for a DBI SQL type (DBI `type_info_all`). |
 
 Errors: `$h->err`, `$h->errstr` and `$h->state`. The state is the SQLSTATE that the driver maps from the server text. DBI gives `S1000` when no rule matches. See the SQLSTATE paragraph of [DBI](#dbi-recommended).
 
@@ -316,13 +361,15 @@ Create the client with `Smart::Wire::Client->connect(%opts)`. It croaks when the
 
 | Method | Returns | Purpose |
 |---|---|---|
-| `query($sql)` | `{ columns => [{name, oid}, ...], rows => [[...], ...], tag, update_count }`, or `undef` | Run SQL. For a text with several statements: the last result that has columns. `undef` when none has. A server error dies with a `Smart::Wire::Client::Error`. |
+| `query($sql)` | `{ columns => [{name, oid, typmod}, ...], rows => [[...], ...], tag, update_count }`, or `undef` | Run SQL. For a text with several statements: the last result that has columns. `undef` when none has. A server error dies with a `Smart::Wire::Client::Error`. |
 | `query_multi($sql)` | array reference, one result per statement | Every result, in order. A row-returning statement gives `{ columns, rows, tag, update_count }`. Any other gives `{ tag, update_count }`. When statement K fails: `statement K of the text failed: ...`. |
 | `query_params($sql, @params)` | as `query()` | Run SQL with `?` placeholders. A `{ value => $v, type => 'text' }` or `type => 'number'` hash forces the binding. `undef` is SQL NULL. Croaks when the count of parameters differs from the count of placeholders. |
 | `query_stream($sql)` | `Smart::Wire::Client::Stream` | Stream the rows of ONE statement with flat memory. Croaks for a text of more than one statement. |
 | `do($sql)` | integer | Run DDL or DML. Returns the affected rows, `0` when the tag has none. |
 | `last_update_count` | integer | Affected rows of the last call, `-1` when none. |
 | `transaction_status` | `'idle'`, `'active'` or `'failed'` | Transaction state, kept from command tags and errors. |
+| `notices` | array reference | The NOTICE texts of the last SQL text, also of an open stream. |
+| `typmod_header` | integer or `undef` | The size header of the row descriptor of this server (12 or 16), measured at connect. |
 | `closed_in_transaction` | `1` or `0` | `1` when the connection closed while a transaction was open. The server rolled it back. |
 | `cancel` | `1` or `0` | Send the cancel request. `1` when the server took it, `0` when no statement runs. Call it from a signal handler. |
 | `unload_overwrite([$on])` | `1` or `0` | Get or set the unload overwrite policy. |

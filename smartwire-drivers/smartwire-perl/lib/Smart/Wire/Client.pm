@@ -575,10 +575,45 @@ sub connect {
     {
         # #488: the only DateStyle statement the driver itself may send.
         local $self->{datestyle_own} = 1;
-        $self->query("set DateStyle to 'ISO'");
+        # #984 (as JDBC #281): the same round trip measures the typmod
+        # header. NPS adds a header to the length of CHAR and VARCHAR and to
+        # the precision and scale of NUMERIC in the row descriptor: 16 on
+        # NPS 11.2, 12 on NPS 7.2. A VARCHAR(1) column gives the header of
+        # THIS server. DBI PRECISION and SCALE need it.
+        my $all = eval {
+            $self->_query("set DateStyle to 'ISO'; SELECT CAST('' AS VARCHAR(1)) AS SW_TYPMOD_PROBE");
+        };
+        if (!$all) {
+            my $e = $@;
+            # The server refused the text but answered: the session is in
+            # step, so the probe must not cost the connection. Send SET
+            # DateStyle alone, as before; a broken link fails here as before.
+            die $e unless $self->{s} && $self->{server_error};
+            warn "smartwire: WARNING - the typmod probe failed; DBI PRECISION and SCALE are "
+               . 'undef (not known) for this session: ' . _strip_at($e) . "\n";
+            $self->query("set DateStyle to 'ISO'");
+        }
+        $self->{typmod_header} = _typmod_header_of($all);
     }
     return $self;
 }
+
+# #984: the typmod header from the probe results (a VARCHAR(1) column):
+# typmod - 1, or undef when the probe gave no usable value. Then DBI
+# PRECISION and SCALE are undef ("not known"), never a guess.
+sub _typmod_header_of {
+    my $all = shift;
+    return undef unless ref $all eq 'ARRAY';
+    my ($res) = grep { $_->{columns} } @$all;
+    return undef unless $res && @{ $res->{columns} } == 1;
+    my $m = $res->{columns}[0]{typmod};
+    return undef unless defined $m;
+    my $h = $m - 1;
+    return $h >= 0 && $h <= 64 ? $h : undef;
+}
+
+# #984: the typmod header of this session, or undef when not known.
+sub typmod_header { $_[0]{typmod_header} }
 
 # disconnect while a statement runs (#188, F2 addendum 4): this driver has no
 # other thread, so this is a call from a signal handler (an alarm). Closing
@@ -1094,6 +1129,9 @@ sub _query_start {
     # guard from an earlier statement must never reach this one.
     delete @$self{qw(load_fail load_guard)};
     delete $self->{char_err};    # #951: a decode error belongs to one text
+    # #984: the notices of this text. A new array, so that a DBI statement
+    # handle keeps the notices of its own execute.
+    $self->{notices} = [];
     $self->{q} = { heads => _statement_heads($sql), aligned => 1, ntags => 0 };
     return $sql;    # the encoded text: the caller sends this one
 }
@@ -1123,6 +1161,8 @@ sub _query_end {
     # Review of PR #295: read these now. The #237 ROLLBACK below runs a
     # nested query that sets them again for its own text.
     my ($lost, $srv_err) = @$self{qw(link_lost server_error)};
+    # #984: the notices of this text; a nested ROLLBACK below must not drop them.
+    my $notices = $self->{notices};
     my $open_at_loss = $self->{in_tx};
     my ($old_alarm, $t0, @noted) = (0, 0);
     # #256: the socket is dead (EOF, reset or a failed write). Nothing more
@@ -1194,6 +1234,7 @@ sub _query_end {
         $err = '';
         @res = ($q->{results});
     }
+    $self->{notices} = $notices;    # #984
     if ($commit_err) {
         $self->{failed_statement} = undef;    # query_multi: the whole text
         $err = $commit_err;
@@ -1335,8 +1376,11 @@ sub _step {
             my $z = index($body, "\0", $pos);
             my $name = substr($body, $pos, $z - $pos); $pos = $z + 1;
             my $oid = unpack('l>', substr($body, $pos, 4)); $pos += 4;
+            # #984: atttypmod gives the declared size for DBI PRECISION and
+            # SCALE (with the session header, see _typmod_header_of).
+            my $typmod = unpack('l>', substr($body, $pos + 2, 4));
             $pos += 2 + 4 + 1;           # typlen, atttypmod, format
-            push @cols, { name => $name, oid => $oid };
+            push @cols, { name => $name, oid => $oid, typmod => $typmod };
         }
         $rq->{res} = { columns => \@cols, rows => [] };
         return 'T';
@@ -1480,6 +1524,7 @@ sub _step {
         # #282: NPS answers the COMMIT of a transaction that the server
         # aborted with this notice and the tag COMMIT, and rolls back.
         (my $n = $self->_body) =~ s/\0.*$//s;
+        $self->_add_notice($n);    # #984
         if ($n =~ /COMMIT ignored/i) {
             $n =~ s/^\s*NOTICE:\s*//;
             $n =~ s/^\s+|\s+$//g;
@@ -1523,6 +1568,28 @@ sub _decode_err_text {
         $e->{col} + 1, $name, $kind, $e->{byte}, $e->{at},
         defined $e->{kind} ? '' : '; set char_varchar_encoding to the encoding of the database');
 }
+
+# #984: keep a NOTICE of the server for the caller (notices()). The rule of
+# docs/session-settings.md 9.7 and of the Python driver: at most the last 100
+# notices of one SQL text, at most MAX_NOTICE_BYTES in all (the oldest go
+# first); the text without "NOTICE:", the NUL and the outer white space.
+use constant { MAX_NOTICES => 100, MAX_NOTICE_BYTES => 1 << 20 };
+sub _add_notice {
+    my ($self, $n) = @_;
+    $n =~ s/\A\s*NOTICE:\s*//;
+    $n =~ s/^\s+|\s+$//g;
+    utf8::decode($n);    # UTF-8 session; a notice that is not UTF-8 stays as bytes
+    my $list = $self->{notices} //= [];
+    push @$list, length $n > MAX_NOTICE_BYTES ? substr($n, -MAX_NOTICE_BYTES) : $n;
+    splice(@$list, 0, @$list - MAX_NOTICES) if @$list > MAX_NOTICES;
+    my $total = 0;
+    $total += length for @$list;
+    $total -= length shift @$list while $total > MAX_NOTICE_BYTES && @$list > 1;
+}
+
+# #984: the NOTICE texts of the last SQL text (also of an open stream), in
+# order, as a new array reference.
+sub notices { return [ @{ $_[0]{notices} // [] } ] }
 
 # After a server error: consume the stream up to ReadyForQuery so the
 # connection stays usable for the next statement.
