@@ -91,6 +91,38 @@ engine = create_engine(
     "smartwire://alice:pw@nps-host:5480/SALES?securityLevel=2&tcp_keepalive_idle=30")
 ```
 
+### Character set of CHAR and VARCHAR: `?char_varchar_encoding=` (#957)
+
+NPS stores CHAR and VARCHAR as bytes in the database character set. The
+driver decodes them with `char_varchar_encoding`. The default is `latin9`
+(ISO 8859-15), the character set of a standard NPS database. NCHAR and
+NVARCHAR use the client encoding of the session (UTF-8). This option does
+not change them.
+
+Set the option in the URL query when the bytes have a different encoding.
+The value is the name of a Python text codec, for example `latin9`,
+`latin1`, `utf8` or `cp1252`. The dialect gives the text to
+`smartwire.connect()` unchanged.
+
+```python
+engine = create_engine(
+    "smartwire://alice:pw@nps-host:5480/SALES?char_varchar_encoding=utf8")
+```
+
+| Stored bytes | URL value | Result |
+|---|---|---|
+| `'€uro Š ž œ Ÿ'` as LATIN9 | none, or `latin9` | `'€uro Š ž œ Ÿ'` |
+| `'€uro Š ž œ Ÿ'` as LATIN9 | `latin1` | `'¤uro ¦ ¸ ½ ¾'` |
+| `'café ż €'` as UTF-8 bytes | `utf8` | `'café ż €'` |
+| `'€uro Š ž œ Ÿ'` as LATIN9 | `utf8` | `DataError` with the column name |
+
+An unknown codec name, or a key that you give twice, makes
+`engine.connect()` raise `sqlalchemy.exc.InterfaceError` before a socket
+opens. The text names `char_varchar_encoding`. A value that the codec
+cannot decode raises `DataError` at the read. It never gives wrong text in
+silence. `connect_args={"char_varchar_encoding": "utf8"}` has the same
+effect as the URL key.
+
 ## Behaviour changes in 0.2.9
 
 - A NULL in a NUMERIC column returns `None`. Before, it raised `TypeError`

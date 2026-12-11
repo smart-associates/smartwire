@@ -93,6 +93,45 @@ module SmartWire
     def sqlstate = '57014'
   end
 
+  # (#950) The bytes of a CHAR, VARCHAR or VARFIXEDCHAR value are not valid
+  # in the char_varchar_encoding of the connection (only utf8 can fail).
+  # The message names the column. The driver read the whole answer before
+  # it raised, so the connection stays usable.
+  class CharDecodeError < Error
+    def sqlstate = '22021'
+  end
+
+  # (#950) One value of the connect option char_varchar_encoding: the
+  # canonical name and the Ruby encoding of the stored bytes.
+  CharVarcharEncoding = Struct.new(:name, :encoding) do
+    def to_s = name
+  end
+
+  # (#950) The accepted spellings: the same as the Python driver accepts. The
+  # match ignores case. NPS stores CHAR and VARCHAR in the database encoding
+  # (LATIN9 by default) and does not convert them for the session, so the
+  # driver must know the encoding to give the right characters.
+  CHAR_VARCHAR_ENCODINGS = begin
+    l9 = CharVarcharEncoding.new('latin9', Encoding::ISO_8859_15).freeze
+    l1 = CharVarcharEncoding.new('latin1', Encoding::ISO_8859_1).freeze
+    u8 = CharVarcharEncoding.new('utf8', Encoding::UTF_8).freeze
+    { 'latin9' => l9, 'latin-9' => l9, 'iso-8859-15' => l9,
+      'latin1' => l1, 'latin' => l1, 'iso-8859-1' => l1,
+      'utf8' => u8, 'utf-8' => u8 }.freeze
+  end
+
+  # (#950) The CharVarcharEncoding of an option value (String or Symbol).
+  # An unknown value raises Error: a silent fall back to LATIN9 would give
+  # wrong characters with no sign.
+  def self.char_varchar_encoding(value)
+    key = value.to_s.downcase if value.is_a?(String) || value.is_a?(Symbol)
+    found = CHAR_VARCHAR_ENCODINGS[key]
+    return found if found
+
+    raise Error, "invalid char_varchar_encoding #{value.inspect}; allowed values: latin9 (default), latin-9, " \
+                 'iso-8859-15, latin1, latin, iso-8859-1, utf8, utf-8; no connection was opened'
+  end
+
   # (#817) The rows of error-rules.json: a copy of the table of the sync
   # Python driver (a drift test keeps the two files the same). NPS sends no
   # SQLSTATE, so these rows map the server text to one. Data, not code: a
@@ -557,7 +596,7 @@ module SmartWire
                      local_data_dir: nil, require_forward_secrecy: false, unload_overwrite: false, unload_timestamp: false,
                      connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
                      tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
-                     drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS)
+                     drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS, char_varchar_encoding: 'latin9')
       # (#748) A port outside 1..65535 reaches the OS wrapped (70000 became
       # 4464) or as a raw SocketError, so the login went to another service.
       # Refuse it here, before any network I/O. A String is refused too.
@@ -588,8 +627,11 @@ module SmartWire
       unless drain_seconds.is_a?(Numeric) && drain_seconds.positive?
         raise Error, "drain_seconds must be a positive number of seconds, got #{drain_seconds.inspect}"
       end
+      # (#950) An unknown value raises here, before any network I/O.
+      char_enc = SmartWire.char_varchar_encoding(char_varchar_encoding)
 
       client = new
+      client.instance_variable_set(:@char_enc, char_enc)
       client.unload_overwrite = unload_overwrite == true
       client.unload_timestamp = unload_timestamp == true
       client.instance_variable_set(:@stream_drain_seconds, drain_seconds)
@@ -610,6 +652,10 @@ module SmartWire
     # sending never hits it. Client.drain_seconds (class setting) is a
     # different limit: the drain after a cancel (#188).
     def drain_seconds = @stream_drain_seconds || DEFAULT_STREAM_DRAIN_SECONDS
+
+    # (#950) The canonical name of the char_varchar_encoding of this
+    # connection: 'latin9', 'latin1' or 'utf8'.
+    def char_varchar_encoding = (@char_enc || CHAR_VARCHAR_ENCODINGS['latin9']).name
     # Ruby 3.0 raises Errno::ETIMEDOUT for a TCP connect_timeout; Ruby 3.2
     # and later raise IO::TimeoutError.
     TCP_TIMEOUT_ERRORS = [Errno::ETIMEDOUT, (IO::TimeoutError if defined?(IO::TimeoutError))].compact.freeze
@@ -1127,7 +1173,18 @@ module SmartWire
           body = read_body
           raise Error, "'Y' before 'T'" unless res
           raise Error, "'Y' before 'X'" unless @dbos
-          row = @dbos.decode_tuple(body, res.columns.size)
+          # (#950) After a CHAR or VARCHAR decode error, read the rest of the
+          # answer and drop it: a close in mid-answer restarts NPS 7.2 (#188),
+          # and a raise here would leave the answer on the socket. The error
+          # goes to the caller at 'Z'.
+          next if pending.is_a?(CharDecodeError)
+
+          begin
+            row = @dbos.decode_tuple(body, res.columns.size, @char_enc, res.columns)
+          rescue CharDecodeError => e
+            pending ||= e
+            next
+          end
           sink ? deliver(sink, row, sql) : res.rows << row
         when 'C' # CommandComplete: tag like "INSERT 0 5"
           ext_unl_drop # (#862) this statement is complete: its file is a result, not a partial file
@@ -3285,12 +3342,10 @@ module SmartWire
   # fixed_fields_size, each prefixed with a little-endian u16 that INCLUDES
   # its own two bytes, padded to even length. Null bitmap at record offset 2,
   # bit k = PHYSICAL field k, LSB-first per byte. CHAR/VARCHAR carry the
-  # STORED encoding (LATIN9) regardless of session nz_encoding; N-types and
+  # STORED encoding regardless of session nz_encoding: the connect option
+  # char_varchar_encoding (#950, default LATIN9) decodes them. N-types and
   # JSON are UTF-8.
   class DbosDesc
-    # LATIN9 == LATIN1 except these EIGHT positions.
-    LATIN9_MAP = { 0xA4 => '€', 0xA6 => 'Š', 0xA8 => 'š', 0xB4 => 'Ž',
-                   0xB8 => 'ž', 0xBC => 'Œ', 0xBD => 'œ', 0xBE => 'Ÿ' }.freeze
 
     def self.parse(body)
       d = allocate
@@ -3335,7 +3390,10 @@ module SmartWire
 
     C = SmartWire::Client # bring the NZ_* type constants into scope
 
-    def decode_tuple(body, cols)
+    # (#950) enc is the CharVarcharEncoding of the connection (nil: LATIN9).
+    # names is the Array of Column of the row set, for the error text.
+    def decode_tuple(body, cols, enc = nil, names = nil)
+      enc ||= CHAR_VARCHAR_ENCODINGS['latin9']
       rec_len = body[0, 4].unpack1('l>')
       rec = body[4, rec_len]
       row = Array.new(cols)
@@ -3355,10 +3413,10 @@ module SmartWire
           when C::SW_DOUBLE then trim_float(rec[pos, 8].unpack1('E'))
           when C::SW_FLOAT then fmt_real(rec[pos, 4].unpack1('e'))
           when C::SW_BOOL then rec.getbyte(pos).zero? ? 'false' : 'true'
-          when C::SW_CHAR then latin9(rec[pos, flen])
+          when C::SW_CHAR then char_text(rec[pos, flen], enc, i, names)
           when C::SW_VARCHAR, C::SW_VARFIXEDCHAR
             len = rec[pos, 2].unpack1('v') - 2 # length includes itself
-            s = latin9(rec[pos + 2, len])
+            s = char_text(rec[pos + 2, len], enc, i, names)
             s = s.ljust(flen) if @type[i] == C::SW_VARFIXEDCHAR
             s
           when C::SW_NCHAR, C::SW_NVARCHAR, C::SW_JSON, C::SW_JSONB, C::SW_JSONPATH
@@ -3411,11 +3469,26 @@ module SmartWire
 
     private
 
-    def latin9(bytes)
-      bytes.each_byte.map { |b| LATIN9_MAP[b] || b.chr(Encoding::UTF_8) }.join
-    rescue RangeError
-      # bytes >= 0x80 need the LATIN1→Unicode identity, not chr(UTF_8)
-      bytes.each_byte.map { |b| LATIN9_MAP[b] || [b].pack('U') }.join
+    # (#950) The bytes of one CHAR or VARCHAR value as a UTF-8 String.
+    # LATIN9 and LATIN1 map every byte to one character: Ruby transcodes
+    # them. Under utf8, bytes that are not valid UTF-8 raise CharDecodeError:
+    # a String with the bad bytes kept, scrubbed to U+FFFD or dropped would
+    # give wrong data with no sign.
+    def char_text(bytes, enc, i, names)
+      s = bytes.dup.force_encoding(enc.encoding)
+      return s.encode(Encoding::UTF_8) unless enc.encoding == Encoding::UTF_8
+      return s if s.valid_encoding?
+
+      at = 0
+      s.each_char do |ch|
+        break unless ch.valid_encoding?
+
+        at += ch.bytesize
+      end
+      name = names && names[i] ? " (#{names[i].name})" : ''
+      raise CharDecodeError, "column #{i + 1}#{name}: the bytes of a CHAR or VARCHAR value are not valid UTF-8 " \
+                             "(byte 0x#{format('%02X', bytes.getbyte(at))} at offset #{at}); " \
+                             'set char_varchar_encoding to the encoding of the database'
     end
 
     def trim_float(f)
