@@ -172,6 +172,13 @@ driver never closes in the middle of an answer:
 - The cancel request goes in cleartext also for a TLS session (NPS has no TLS
   on the cancel socket). It carries the cancel key, no data.
 
+**Warning:** if you stop reading a stream without `break`, `return()` or
+`close()`, the connection stays busy, and its statement keeps its server
+resources. Every later call on the connection fails with "connection busy".
+The driver drains such a stream only when the garbage collector finds it, and
+that can take a long time. Always end a stream: use `for await` with `break`,
+or call `await stream.close()` in a `finally` block.
+
 ## Session settings
 
 After the login, the driver first sends
