@@ -67,7 +67,7 @@ rc, msgs, _ = run(connector.cmd_discover, CFG)
 assert rc == 0, msgs
 props = msgs[0]["catalog"]["streams"][0]["json_schema"]["properties"]
 assert props["TS"].get("format") == "date-time", props["TS"]
-assert SEEN_SQL[-1] == "SELECT * FROM (select * from t order by id limit 2) _sw_probe LIMIT 1", SEEN_SQL[-1]
+assert SEEN_SQL[-1] == "SELECT * FROM (select * from t order by id limit 2\n) _sw_probe LIMIT 1", SEEN_SQL[-1]
 
 # 2 + 5: NUMERIC exact, NaN/Infinity as null, output is strict JSON.
 rc, msgs, text = run(connector.cmd_read, CFG, {"streams": [{"stream": {"name": "s1"}}]}, 1)

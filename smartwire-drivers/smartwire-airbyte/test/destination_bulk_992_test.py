@@ -220,5 +220,57 @@ rc, msgs = write({"id": I}, [rec({"id": 1}), {"type": "STATE", "state": {"data":
 check("STATE echoed after COMMIT", rc == 0 and LOG[-1] == "COMMIT"
       and msgs[-1]["type"] == "STATE", (LOG, msgs))
 
+# 9. Tight field widths (#992 review): a wide stream (4 free strings that
+#    share the 15000-character budget, 50 numbers, and one column of each
+#    other type) keeps its external table below 65535 bytes. NPS counts 4
+#    bytes for an NVARCHAR character and 1 for a VARCHAR byte.
+import re  # noqa: E402
+
+N = {"type": ["null", "number"]}
+B = {"type": ["null", "boolean"]}
+wide = {"s%d" % i: S for i in range(4)}
+wide.update({"n%d" % i: N for i in range(50)})
+wide.update({"i": I, "b": B, "d": D, "t": {"type": ["null", "string"], "format": "date-time"},
+             "p": {"type": ["null", "number"], "x-precision": 12, "x-scale": 3}})
+rc, msgs = write(wide, [rec({"s0": "x" * 3750, "n0": 1, "i": -9223372036854775808, "b": False,
+                             "d": "-0043-03-15", "t": "2024-01-01T10:00:00.123456789Z",
+                             "p": "-123456789.125"})])
+load = [x for x in LOG if isinstance(x, str) and " FROM EXTERNAL " in x]
+decl = re.findall(r"X\d+ (n?varchar)\((\d+)\)", load[0]) if load else []
+size = sum(int(n) * (4 if t == "nvarchar" else 1) for t, n in decl)
+check("wide stream: loads", rc == 0 and len(decl) == len(wide), (rc, trace(msgs)))
+check("wide stream: external row below 65535 bytes", 0 < size + 2 * len(decl) <= 65535, size)
+fields = dict(re.findall(r"(X\d+) (n?varchar\(\d+\))", load[0])) if load else {}
+cols = list(wide)
+want = {"n0": "varchar(41)", "i": "varchar(20)", "b": "varchar(5)", "d": "varchar(16)",
+        "t": "varchar(32)", "p": "varchar(15)"}
+got = {c: fields.get("X%d" % (cols.index(c) + 1)) for c in want}
+check("tight widths: numeric(p,s) p+3, bigint 20, boolean 5, date 16, timestamp 32",
+      got == want, got)
+P52 = {"type": ["null", "number"], "x-precision": 5, "x-scale": 2}
+rc, msgs = write({"p": P52, "n": N},
+                 ['{"type":"RECORD","record":{"stream":"s1","data":{"p":1.50000000000000,"n":1E+5}}}',
+                  '{"type":"RECORD","record":{"stream":"s1","data":{"p":-999.99,"n":-0.0000000001}}}'])
+check("numeric text at the column scale, no exponent", rc == 0 and rows()
+      == [["1.50", "100000.0000000000"], ["-999.99", "-0.0000000001"]], (trace(msgs), rows()))
+rc, msgs = write({"p": P52}, [rec({"p": 123456})])
+check("numeric too large for its field: refused before the load, no value", rc == 1
+      and "123456" not in trace(msgs) and not any(" FROM EXTERNAL " in str(x) for x in LOG),
+      trace(msgs))
+
+# 10. _bind_value: a value that does not fit gives the column, never the
+#     value (the TRACE goes to the platform logs).
+import traceback  # noqa: E402
+for typ, value in (("numeric(5,2)", SECRET), ("numeric(5,2)", "1.4711999"), ("date", "-" + SECRET),
+                   ("timestamp", "2024-13-01T10:00:00+" + "47:11"), ("nvarchar(3)", SECRET)):
+    try:
+        connector._bind_value("C", typ, value)
+        e = None
+    except Exception as x:
+        e = x
+    text = "" if e is None else "".join(traceback.format_exception(type(e), e, e.__traceback__))
+    check("bind %s: refused with no value" % typ, e is not None and "4711" not in text
+          and "column C" in str(e), text[-200:])
+
 print("%d failure(s)" % failures)
 sys.exit(1 if failures else 0)

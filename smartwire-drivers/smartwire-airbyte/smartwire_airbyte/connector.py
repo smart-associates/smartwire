@@ -41,6 +41,13 @@ except ImportError:  # dev-checkout convenience
         "smartwire-python-async"))
     import smartwire_async
 
+try:
+    from . import _sigterm
+except ImportError:  # run as a script from this directory
+    import _sigterm
+
+_PROG = "smartwire-airbyte"
+
 # PG-style OID → JSON-Schema (Airbyte uses JSON-Schema for stream types).
 # #809: BYTEINT is OID 2500 (measured on NPS 7.2 and 11.2). It was typed string.
 _INT = {2500, 21, 23, 20}
@@ -276,7 +283,13 @@ def _probe_sql(sql: str) -> str:
     """Wrap the stream SQL so that it returns at most one row. Appending
     ' LIMIT 1' broke a stream that has its own LIMIT or a trailing ';'."""
     body = sql.strip().rstrip(";").strip()
-    return f"SELECT * FROM ({body}) _sw_probe LIMIT 1"
+    return _wrap(body, "_sw_probe") + " LIMIT 1"
+
+
+def _wrap(body: str, alias: str) -> str:
+    """The stream SQL as a subquery. The ")" goes on a new line: a "--"
+    comment at the end of the stream SQL must not hide it."""
+    return f"SELECT * FROM ({body}\n) {alias}"
 
 
 def cmd_check(cfg: Dict[str, Any]) -> int:
@@ -294,7 +307,9 @@ def cmd_check(cfg: Dict[str, Any]) -> int:
         finally:
             await c.close()
     try:
-        asyncio.run(go())
+        # #992: a SIGTERM cancels the running statement and drains its
+        # answer before the socket closes (NPS 7.2 restarts, #188).
+        _sigterm.run(_PROG, go)
         status = {"status": "SUCCEEDED"}
     except Exception as e:                       # report, don't crash
         status = {"status": "FAILED", "message": str(e)}
@@ -324,7 +339,7 @@ def cmd_discover(cfg: Dict[str, Any]) -> int:
             await c.close()
         return streams
     try:
-        streams = asyncio.run(go())
+        streams = _sigterm.run(_PROG, go)
     except Exception as e:
         _trace_error(f"discover failed: {e}")
         return 1
@@ -429,18 +444,40 @@ def _state_message(name: str, stream_state: Dict[str, Any]) -> Dict[str, Any]:
 
 async def _cursor_column(c, body: str, name: str, cursor: Any) -> str:
     """#992: the result column of the cursor_field, with the case that the
-    server gives. A cursor that is not ONE top-level column raises."""
+    server gives. A cursor that is not ONE top-level column raises. A FLOAT
+    or DOUBLE cursor raises: NPS writes a float as text with 15 or 6
+    significant digits, so the saved cursor is rounded, and a ">=" with a
+    rounded value up can skip the rows between the two values."""
     if (not isinstance(cursor, list) or len(cursor) != 1
             or not isinstance(cursor[0], str)):
         raise ValueError(f"stream {name}: incremental sync needs a cursor_field of one"
                          f" top-level column (got {cursor!r})")
-    probe = await c.query(f"SELECT * FROM ({body}) _sw_probe LIMIT 0")
-    hits = [col for col, _ in probe.columns if col.upper() == cursor[0].upper()]
+    probe = await c.query(_wrap(body, "_sw_probe") + " LIMIT 0")
+    hits = [(col, oid) for col, oid in probe.columns if col.upper() == cursor[0].upper()]
     if len(hits) != 1:
         raise ValueError(f"stream {name}: cursor_field {cursor[0]!r} is not one column"
                          f" of the stream")
+    if hits[0][1] in _FLOAT:
+        raise ValueError(f"stream {name}: cursor_field {cursor[0]!r} is a FLOAT or DOUBLE"
+                         " column. Its text is rounded, so an incremental sync can skip"
+                         " rows. Use an integer, NUMERIC, DATE or TIMESTAMP cursor, or cast"
+                         " the column to NUMERIC in the stream SQL")
     # The name goes into the SQL text: validate it, then quote it.
-    return _safe_ident(hits[0])
+    return _safe_ident(hits[0][0])
+
+
+def _record_data(name: str, cols: List[str], oids: List[int], row) -> Dict[str, Any]:
+    """The data of one RECORD. A value that does not convert raises with
+    the stream, the column and the type, never the value: a value can be
+    personal data, and the TRACE message goes to the platform logs."""
+    data = {}
+    for i, col in enumerate(cols):
+        try:
+            data[col] = _coerce(oids[i], row[i])
+        except (ValueError, ArithmeticError, TypeError) as e:
+            raise ValueError(f"stream {name}: column {col} (type OID {oids[i]}): a value does"
+                             f" not convert ({type(e).__name__})") from None
+    return data
 
 
 def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int,
@@ -474,7 +511,7 @@ def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int,
                     body = sql.strip().rstrip(";").strip()
                     cursor_col = await _cursor_column(
                         c, body, name, entry.get("cursor_field") or spec["cursor_field"])
-                    sql = f'SELECT * FROM ({body}) _sw_inc'
+                    sql = _wrap(body, "_sw_inc")
                     old = _stream_state(state, name)
                     saved = old.get("cursor_field")
                     if (isinstance(saved, list) and [str(x).upper() for x in saved]
@@ -498,7 +535,7 @@ def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int,
                             kidx = ([x.upper() for x in head[0]].index(cursor_col.upper())
                                     if cursor_col else None)
                         cols, oids = head
-                        data = {cols[i]: _coerce(oids[i], row[i]) for i in range(len(cols))}
+                        data = _record_data(name, cols, oids, row)
                         _emit({"type": "RECORD",
                                "record": {"stream": name, "data": data,
                                           "emitted_at": emitted_at}})
@@ -516,7 +553,7 @@ def cmd_read(cfg: Dict[str, Any], catalog: Dict[str, Any], emitted_at: int,
         finally:
             await c.close()
     try:
-        asyncio.run(go())
+        _sigterm.run(_PROG, go)
     except Exception as e:
         _trace_error(f"read failed: {e}")
         return 1
@@ -636,7 +673,10 @@ def _bind_value(col: str, typ: str, v: Any) -> Any:
             # No value in the text: it can be personal data (#992).
             raise ValueError(f"column {col}: a value needs more than "
                              f"{scale} decimal places of {typ}")
-        return d
+        # The value at the scale of the column: its text then fits the
+        # tight field width (precision + 3). "1.50000000000000" for a
+        # numeric(5,2) becomes "1.50"; the value does not change.
+        return d.quantize(_decimal.Decimal(1).scaleb(-scale), context=ctx) if d.is_finite() else d
     # #992: a Python parse error quotes the value ("invalid literal for
     # int() with base 10: 'x'"), so it is replaced with a text with no value.
     try:
@@ -656,9 +696,14 @@ def _bind_value(col: str, typ: str, v: Any) -> Any:
 
 # #992: the text width of the external-table field of each non-text column
 # type. The server casts the text to the column type, as it cast the INSERT
-# literal before.
-_FIELD_WIDTH = {"bigint": 64, "boolean": 16, "date": 64, "timestamp": 64}
-_NUMERIC_WIDTH = 120
+# literal before. The widths are tight: NPS limits the row of the external
+# table to 65535 bytes too, and wide fields (120 for each NUMERIC) made a
+# stream with long strings and many numbers pass that limit. A value that
+# is longer than its field raises before the load, with no value in the
+# text. bigint: "-9223372036854775808"; boolean: "false"; date:
+# "0044-03-15 BC"; timestamp: "0044-03-15 10:00:00.123456789 BC".
+_FIELD_WIDTH = {"bigint": 20, "integer": 11, "smallint": 6, "boolean": 5, "date": 16,
+                "timestamp": 32, "float": 32, "double precision": 32, "real": 32}
 _NULL_TOKEN = "NULL"
 _DEFAULT_BATCH = 1000
 
@@ -683,7 +728,9 @@ def _field_text(col: str, v: Any) -> str:
         if not v.is_finite():
             raise ValueError(f"column {col}: a decimal value is NaN or infinite, not a"
                              " finite number")
-        s = str(v)
+        # "f": never the exponent form ("1E+5"), which is longer than the
+        # field and which the server may refuse.
+        s = format(v, "f")
     elif isinstance(v, (dict, list)):
         s = json.dumps(v, ensure_ascii=False, allow_nan=False)
     elif isinstance(v, (str, _dt.date, _dt.time)):
@@ -703,8 +750,10 @@ def _field_type(typ: str) -> str:
     """#992: the external-table column type that carries a column's text."""
     if typ.startswith("nvarchar("):
         return typ
-    if typ.startswith("numeric("):
-        return "varchar(%d)" % _NUMERIC_WIDTH
+    m = _re.match(r"^numeric\((\d+),(\d+)\)$", typ)
+    if m:
+        # The digits, a sign, a decimal point and a leading "0".
+        return "varchar(%d)" % (int(m.group(1)) + 3)
     return "varchar(%d)" % _FIELD_WIDTH[typ]
 
 
@@ -855,7 +904,9 @@ def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
                     await c.execute(f"CREATE TABLE {name} ({ddl})")
                 streams[name] = (cols, types)
                 pending[name] = []
-            for line in stream_in:
+            # #992: a SIGTERM while the destination waits for input ends
+            # the run at once; no statement is in flight then.
+            for line in _sigterm.blocking_lines(stream_in):
                 line = line.strip()
                 if not line:
                     continue
@@ -893,7 +944,9 @@ def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
         base = cfg.get("local_data_dir")
         work = tempfile.mkdtemp(prefix="smartwire_airbyte_", dir=base)
         try:
-            states = asyncio.run(go(work, base or work))
+            # #992: a SIGTERM cancels the running statement and drains its
+            # answer before the ROLLBACK and the close (NPS 7.2, #188).
+            states = _sigterm.run(_PROG, lambda: go(work, base or work))
         finally:
             shutil.rmtree(work, ignore_errors=True)
     except Exception as e:

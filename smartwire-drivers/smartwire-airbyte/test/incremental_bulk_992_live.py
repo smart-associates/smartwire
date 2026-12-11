@@ -15,6 +15,11 @@ Checks on each host:
     next read with that STATE reads only the rows from the cursor on;
   - a bad value fails the write: rc 1, TRACE with no row value, and the
     table keeps its rows;
+  - a wide stream (4 free strings that share the 15000-character budget,
+    50 numbers and one integer, boolean, date, date-time and NUMERIC(12,3))
+    loads: the tight field widths keep the external table below 65535
+    bytes, and the extreme values of each type fit their fields;
+  - an incremental read with a FLOAT cursor fails with a clear TRACE;
   - no temp directory of the destination is left.
 """
 import asyncio
@@ -30,7 +35,7 @@ sys.path[:0] = [os.path.join(HERE, ".."), os.path.join(HERE, "..", "..", "smartw
 import smartwire_async as sa  # noqa: E402
 from smartwire_airbyte import connector as C  # noqa: E402
 
-SRC, SEED, DST = "I992_SRC", "I992_SEED", "I992_DST"
+SRC, SEED, DST, WIDE = "I992_SRC", "I992_SEED", "I992_DST", "I992_WIDE"
 TRICKY = ["NULL", "null", "", "a|b", "a\\b", "x" + chr(10) + "y", "x" + chr(13) + "z",
           "€ uro", "\\NULL", "tab" + chr(9) + "x", "bell" + chr(7), chr(1) + chr(31)]
 N = len(TRICKY) + 1 + 2000  # tricky rows, the NULL row, the generated rows
@@ -94,7 +99,8 @@ def setup(host):
 
 
 def teardown(host):
-    asyncio.run(sql_all(host, ["DROP TABLE %s" % t for t in (SRC, SEED, DST)], ignore=True))
+    asyncio.run(sql_all(host, ["DROP TABLE %s" % t for t in (SRC, SEED, DST, WIDE)],
+                         ignore=True))
 
 
 def capture(fn, *a):
@@ -177,6 +183,45 @@ def run(label, host):
               and n2 == str(N + 2), (rc, out[-1:], n2))
         check(label, "error text names the reason, not the value (#992)",
               "external representation" in msg and "abc" not in json.dumps(out), msg)
+        # The wide stream (#992 review W-S1).
+        props = {"S%d" % i: {"type": ["null", "string"]} for i in range(4)}
+        props.update({"N%d" % i: {"type": ["null", "number"]} for i in range(50)})
+        props.update({"I": {"type": ["null", "integer"]}, "B": {"type": ["null", "boolean"]},
+                      "D": {"type": ["null", "string"], "format": "date"},
+                      "T": {"type": ["null", "string"], "format": "date-time"},
+                      "P": {"type": ["null", "number"], "x-precision": 12, "x-scale": 3}})
+        wcat = {"streams": [{"stream": {"name": WIDE, "json_schema": {"properties": props}},
+                             "destination_sync_mode": "overwrite"}]}
+        data = {"S0": "x" * 3750, "S1": chr(233) * 3750, "S2": "y", "S3": None,
+                "N0": "NUM0", "N1": "NUM1", "N2": "NUM2", "I": -9223372036854775808,
+                "B": False, "D": "-0043-03-15", "T": "2024-01-01T10:20:30.123456+01:00",
+                "P": "NUMP"}
+        data.update({"N%d" % i: i for i in range(3, 50)})
+        line = json.dumps({"type": "RECORD", "record": {"stream": WIDE, "data": data,
+                                                        "emitted_at": 1}})
+        for k, v in (("NUM0", "-1234567890123456789012345678.1234567890"), ("NUM1", "1E+5"),
+                     ("NUM2", "0.0000000001"), ("NUMP", "-123456789.125")):
+            line = line.replace('"%s"' % k, v)
+        line2 = json.dumps({"type": "RECORD", "record": {"stream": WIDE, "data": {"S2": "only"},
+                                                         "emitted_at": 1}})
+        rc, out = capture(C.cmd_write, {**creds(host)}, wcat, io.StringIO(line + "\n" + line2))
+        got = asyncio.run(rows_of(host, "SELECT length(s0), length(s1), n0, n1, n2, n49, i, b,"
+                                  " d, t, p FROM %s WHERE s3 IS NULL AND s2 = 'y'" % WIDE)) \
+            if rc == 0 else None
+        want = ["3750", "3750", "-1234567890123456789012345678.1234567890", "100000.0000000000",
+                "0.0000000001", "49.0000000000", "-9223372036854775808", "false",
+                "0044-03-15 BC", "2024-01-01 09:20:30.123456", "-123456789.125"]
+        check(label, "wide stream loads; extreme values fit their fields",
+              rc == 0 and got == [want], (rc, out[-1:], got))
+        # A FLOAT cursor is refused before the stream (rounded text).
+        fcfg = {**creds(host), "streams": [{"name": "F", "sql": "SELECT id, CAST(id AS FLOAT8)"
+                                            " AS f FROM %s" % SRC}]}
+        fcat = {"streams": [{"stream": {"name": "F"}, "sync_mode": "incremental",
+                             "cursor_field": ["F"]}]}
+        rc, out = capture(C.cmd_read, fcfg, fcat, 1)
+        msg = out[-1]["trace"]["error"]["message"] if out and out[-1]["type"] == "TRACE" else ""
+        check(label, "FLOAT cursor refused with a clear TRACE", rc == 1 and "FLOAT" in msg
+              and not [m for m in out if m["type"] == "RECORD"], msg)
         check(label, "no temp directory left", ours() == before, (before, ours()))
     finally:
         teardown(host)

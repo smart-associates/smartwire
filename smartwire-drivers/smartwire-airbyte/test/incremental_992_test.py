@@ -108,7 +108,7 @@ def stream_sql():
 #    the cursor of the last row.
 rc, msgs = run(connector.cmd_read, CFG, INC, 1)
 check("first run ok", rc == 0, msgs)
-check("first run SQL", stream_sql() == ['SELECT * FROM (select * from t) _sw_inc ORDER BY "TS"'],
+check("first run SQL", stream_sql() == ['SELECT * FROM (select * from t\n) _sw_inc ORDER BY "TS"'],
       stream_sql())
 check("first run reads every row, NULL cursor first", records(msgs) == [4, 1, 2, 3], records(msgs))
 want = {"type": "STREAM", "stream": {"stream_descriptor": {"name": "s1"},
@@ -127,7 +127,7 @@ saved = [{"type": "STREAM", "stream": {"stream_descriptor": {"name": "s1"},
                                        "stream_state": {"cursor_field": ["TS"],
                                                         "cursor": "2024-05-01 10:00:00"}}}]
 rc, msgs = run(connector.cmd_read, CFG, INC, 1, saved)
-check("resume SQL", stream_sql() == ['SELECT * FROM (select * from t) _sw_inc WHERE "TS" >= '
+check("resume SQL", stream_sql() == ['SELECT * FROM (select * from t\n) _sw_inc WHERE "TS" >= '
                                      "'2024-05-01 10:00:00' ORDER BY \"TS\""], stream_sql())
 check("resume reads from the cursor on (>=)", records(msgs) == [1, 2, 3], records(msgs))
 rc, msgs = run(connector.cmd_read, CFG, INC, 1, [{"type": "STATE", "state": saved[0]}])
@@ -220,6 +220,79 @@ with tempfile.TemporaryDirectory() as d:
     rc, msgs = run(connector.main, ["read", "--config", paths["config"], "--catalog",
                                     paths["catalog"], "--state", paths["state"]])
 check("main read --state resumes", rc == 0 and records(msgs) == [1, 2, 3], msgs)
+
+# 11. The cursor column guards (#992 review W-S3). The name of the column
+#     goes into the SQL text: a server column name that is not a plain
+#     identifier is refused, never quoted as it is. Two columns with the
+#     same name (in another case) are refused, never the first one taken.
+#     A FLOAT or DOUBLE cursor is refused: its text is rounded, so a
+#     ">=" from the saved cursor can skip rows.
+NOSQL = {"streams": [{"name": "s1", "sql": "select * from t"}]}
+
+
+def bad_cursor(cols, cursor):
+    global COLS
+    old, COLS = COLS, cols
+    try:
+        cat = {"streams": [{"stream": {"name": "s1"}, "sync_mode": "incremental",
+                            "cursor_field": [cursor]}]}
+        return run(connector.cmd_read, NOSQL, cat, 1)
+    finally:
+        COLS = old
+
+
+rc, msgs = bad_cursor([("ID", 23), ('A"B', 1184)], 'a"b')
+check("cursor column with a quote in its name: refused, no stream", rc == 1
+      and "unsafe identifier" in msgs[-1]["trace"]["error"]["message"] and not stream_sql(),
+      (msgs, stream_sql()))
+rc, msgs = bad_cursor([("TS", 1184), ("ts", 1184)], "TS")
+check("two columns match the cursor_field: refused, no stream", rc == 1
+      and "is not one column" in msgs[-1]["trace"]["error"]["message"] and not stream_sql(),
+      (msgs, stream_sql()))
+for oid in (700, 701):
+    rc, msgs = bad_cursor([("ID", 23), ("F", oid)], "F")
+    check("FLOAT cursor (OID %d): refused with a clear error, no stream" % oid, rc == 1
+          and "FLOAT" in msgs[-1]["trace"]["error"]["message"] and not stream_sql(),
+          (msgs, stream_sql()))
+
+# 12. Stream SQL that ends with a -- comment: the ")" of each wrap is on a
+#     new line, so the comment does not hide it.
+import re as _re2  # noqa: E402
+CMT = {"streams": [{"name": "s1", "sql": "select * from t -- note", "cursor_field": "TS"}]}
+rc, msgs = run(connector.cmd_read, CMT, INC, 1)
+sent = [e[1] for e in LOG if e[0] in ("query", "stream")]
+rc2, _ = run(connector.cmd_discover, CMT)
+sent += [e[1] for e in LOG if e[0] in ("query", "stream")]
+check("trailing -- comment: every wrap keeps its alias", rc == 0 and rc2 == 0 and len(sent) == 3
+      and all(_re2.search(r"\) _sw_(probe|inc)", _re2.sub(r"--[^\n]*", "", q)) for q in sent),
+      sent)
+
+# 13. A value that does not convert: the TRACE names the stream and the
+#     column, never the value (it goes to the platform logs).
+TABLE.append(["SECRET4711", "2024-06-01 00:00:00"])
+rc, msgs = run(connector.cmd_read, CFG, FULL, 1)
+TABLE.pop()
+check("bad INT value: TRACE names the column, no value", rc == 1
+      and "column ID" in msgs[-1]["trace"]["error"]["message"]
+      and "SECRET4711" not in json.dumps(msgs), msgs[-1:])
+for oid, v in ((23, "SECRET4711"), (701, "SECRET4711"), (1700, "SECRET4711"),
+               (1082, "-SECRET4711-01-01"), (2568, "X'SECRET4711'")):
+    try:
+        connector._record_data("s1", ["C"], [oid], [v])
+        e = None
+    except ValueError as x:
+        e = x
+    check("bad value of OID %d: refused with no value" % oid, e is not None
+          and "4711" not in str(e) and e.__cause__ is None and e.__suppress_context__, repr(e))
+
+# 14. SIGTERM: cancel and drain before the close. The test runs the
+#     connector in child processes against a fake server; it lives in its
+#     own file and runs from here, in the CI step of this file.
+import subprocess  # noqa: E402
+r = subprocess.run([sys.executable, os.path.join(HERE, "sigterm_992_test.py")],
+                   capture_output=True, text=True, timeout=300)
+print(r.stdout, end="")
+check("sigterm_992_test passes", r.returncode == 0, r.stderr[-2000:])
 
 print("%d failure(s)" % failures)
 sys.exit(1 if failures else 0)

@@ -64,6 +64,18 @@ builds it each week, scans it with Grype and runs a smoke test.
   records with one transient external table statement (#992). Numeric lands
   at the destination's default scale (Airbyte's `number` is scale-less) -
   value preserved.
+- The text field of a non-text column in the load file is tight
+  (NUMERIC(p,s): p+3 characters, BIGINT 20, TIMESTAMP 32, DATE 16, BOOLEAN
+  5), so a wide stream stays below the 65535-byte row limit of NPS. A value
+  longer than its field fails the run before the load.
+- SIGTERM (#992): `check`, `discover`, `read` and `write` cancel the running
+  statement, read the rest of its answer, roll back and close. Then they
+  write a TRACE error and exit with code 1. The socket never closes in the
+  middle of an answer (NPS 7.2 restarts when it does). The image runs
+  python as PID 1, which has no default SIGTERM action: this handler is
+  what makes the connector stop at all before the platform kills it.
+- An error text never holds a row value: a value that does not convert
+  names the stream, the column and the type only.
 
 ## API reference
 
@@ -187,6 +199,11 @@ IBM Netezza engineering. Part of our native-drivers programme.
 - Select `incremental` and one top-level column as the cursor. The column
   must be one result column of the stream query. A composite or nested
   cursor fails `read` with a TRACE error.
+- A FLOAT (REAL) or DOUBLE cursor fails `read` with a TRACE error. NPS gives
+  a float as text with 6 or 15 significant digits, so the saved cursor is
+  rounded, and a `>=` from a value that was rounded up skips the rows in
+  between. Use an integer, NUMERIC, DATE or TIMESTAMP cursor, or cast the
+  column to NUMERIC in the stream SQL.
 - `read` runs `SELECT * FROM (<sql>) _sw_inc WHERE "<cursor>" >= <saved
   cursor> ORDER BY "<cursor>"`. The saved cursor is a bound value. The run
   with no saved cursor reads all rows.
