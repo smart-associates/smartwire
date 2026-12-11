@@ -48,16 +48,26 @@ class SmartWireException extends \RuntimeException
     private ?string $sqlState;
     /** @var list<SmartWireResult> */
     private array $results;
+    private ?int $failedSet;
 
     public function __construct(string $message = '', ?string $sqlState = null,
-                                array $results = [], ?\Throwable $previous = null)
+                                array $results = [], ?\Throwable $previous = null,
+                                ?int $failedSet = null)
     {
         parent::__construct($message, 0, $previous);
         $this->sqlState = $sqlState;
         $this->results = $results;
+        $this->failedSet = $failedSet;
     }
 
     public function getSqlState(): ?string { return $this->sqlState; }
+
+    /**
+     * (#985) For a failed executeBatch(): the number of the parameter set
+     * that failed (1 = the first), or null when no set failed (a refused
+     * batch or a failed COMMIT). Every other exception gives null.
+     */
+    public function getFailedSet(): ?int { return $this->failedSet; }
 
     /** @return list<SmartWireResult> */
     public function getResults(): array { return $this->results; }
@@ -75,18 +85,31 @@ final class SmartWireResult
     private array $columns;
     private ?string $tag;
     private int $updateCount;
+    /** @var list<int> */
+    private array $types;
 
     /**
-     * @param list<list<?string>> $values the rows, each a list of values in column order
+     * @param list<list<mixed>> $values the rows, each a list of values in column order
      * @param list<string> $columns the column names in order
+     * @param list<int> $types (#985) the type OID of each column
      */
-    public function __construct(array $values, array $columns, ?string $tag, int $updateCount)
+    public function __construct(array $values, array $columns, ?string $tag, int $updateCount,
+                                array $types = [])
     {
         $this->values = $values;
         $this->columns = $columns;
         $this->tag = $tag;
         $this->updateCount = $updateCount;
+        $this->types = $types;
     }
+
+    /**
+     * (#985) The PG-style type OID of each column, in order (INTEGER 23,
+     * VARCHAR 1043, NUMERIC 1700, DATE 1082, TIMESTAMP 1114, BOOLEAN 16,
+     * BYTEINT 2500, NVARCHAR 2530, ...).
+     * @return list<int>
+     */
+    public function getColumnTypes(): array { return $this->types; }
 
     /**
      * @return list<array<string,?string>> rows keyed by column name, as query() gives them
@@ -118,8 +141,9 @@ final class SmartWireResult
     /**
      * (#235) The rows as lists of values in column order: $values[$row][$col],
      * with the names in getColumns(). This works also when two columns
-     * have the same name. Values are strings; null = SQL NULL.
-     * @return list<list<?string>>
+     * have the same name. Values are strings (typed values after
+     * SmartWire::setTypedFetch(true), #985); null = SQL NULL.
+     * @return list<list<mixed>>
      */
     public function getValues(): array { return $this->values; }
 
@@ -131,6 +155,105 @@ final class SmartWireResult
 
     /** The affected-row count of this statement, or -1 when its tag carries none. */
     public function getUpdateCount(): int { return $this->updateCount; }
+}
+
+/**
+ * (#985) A prepared statement: SmartWire::prepare() makes it. libsmartwire
+ * checked the SQL text and found its '?' placeholders once; each execute
+ * binds the values on the client (NPS has no server-side prepare on this
+ * protocol) and runs on the connection that prepared it. It holds no
+ * server resource. close() (or the end of the object) frees the C handle.
+ */
+final class SmartWireStatement
+{
+    /** @var \FFI\CData|null the smartwire_stmt*; null after close() */
+    private $st;
+    private string $sql;
+    private int $nparams;
+    /** @var \Closure the connection's private call path (SmartWire::prepare()) */
+    private \Closure $run;
+
+    /** @internal SmartWire::prepare() makes the statement. */
+    public function __construct($st, string $sql, int $nparams, \Closure $run)
+    {
+        $this->st = $st;
+        $this->sql = $sql;
+        $this->nparams = $nparams;
+        $this->run = $run;
+    }
+
+    /** The number of '?' placeholders. */
+    public function paramCount(): int { return $this->nparams; }
+
+    /** The SQL text as prepared. */
+    public function getSql(): string { return $this->sql; }
+
+    /**
+     * Run the statement with one value per placeholder (a list; null = SQL
+     * NULL; the rules of SmartWire::queryParams()).
+     * @param list<?scalar> $params
+     */
+    public function execute(array $params = []): SmartWireResult
+    {
+        return ($this->run)('stmtExecute', $this->handle(), $this->sql, $params);
+    }
+
+    /**
+     * Run the statement and give the rows keyed by column name, as
+     * SmartWire::query() does.
+     * @param list<?scalar> $params
+     * @return list<array<string,mixed>>
+     */
+    public function query(array $params = []): array
+    {
+        return $this->execute($params)->getRows();
+    }
+
+    /**
+     * Run the statement and give its rows one at a time, as
+     * SmartWire::stream() does (flat memory; a break drains with no cancel).
+     * @param list<?scalar> $params
+     * @return \Generator<int, array<string,mixed>>
+     */
+    public function stream(array $params = []): \Generator
+    {
+        return ($this->run)('stmtStream', $this->handle(), $this->sql, $params);
+    }
+
+    /**
+     * Run the statement once for each parameter set; see
+     * SmartWire::executeBatch(). The statement must be one INSERT, UPDATE
+     * or DELETE.
+     * @param list<list<?scalar>> $sets
+     * @return list<int> the row count of each set
+     */
+    public function executeBatch(array $sets): array
+    {
+        return ($this->run)('stmtBatch', $this->handle(), $this->sql, $this->nparams, $sets);
+    }
+
+    /** Free the C handle. Later calls throw. A second close() does nothing. */
+    public function close(): void
+    {
+        if ($this->st !== null) {
+            $st = $this->st;
+            $this->st = null;
+            ($this->run)('stmtFree', $st);
+        }
+    }
+
+    public function __destruct()
+    {
+        $this->close();
+    }
+
+    private function handle()
+    {
+        if ($this->st === null) {
+            throw new SmartWireException('the prepared statement is closed');
+        }
+        return $this->st;
+    }
 }
 
 /**
@@ -156,6 +279,14 @@ final class SmartWire
 
     /** @var callable|null (#175) called once per notice after each query call */
     private $noticeHandler = null;
+
+    /** (#985) How rows give values: one of the VALUES_* constants. */
+    private int $valueMode = self::VALUES_TEXT;
+
+    /** @internal (#985) value modes: text; int/float/bool (PDO); also DateTimeImmutable */
+    public const VALUES_TEXT = 0;
+    public const VALUES_SCALAR = 1;
+    public const VALUES_TYPED = 2;
 
     /** Shared FFI binding to smartwire (created once per process). */
     private static ?\FFI $ffi = null;
@@ -707,24 +838,45 @@ final class SmartWire
      *   rest of the answer and drops it. It sends no cancel (owner
      *   decision): the time of the break grows with the rows that are left.
      *   libsmartwire never closes the socket mid-answer (NPS 7.2 restarts
-     *   when a client does, #188).
+     *   when a client does, #188). To stop the statement, call cancel() in
+     *   the foreach body (#985).
      * - While the stream is open, every other query call on this connection
      *   throws "a stream is open on this connection".
-     * - It gives the rows of ONE statement. It takes no parameters: put
-     *   literal values in the SQL text with care, or use queryParams().
+     * - It gives the rows of ONE statement.
+     * - (#985) $params binds '?' placeholders as queryParams() does
+     *   (smartwire_stream_open_params()).
      * - The query timeout counts only the time the driver waits for the
      *   server, not the time the caller holds a row.
-     * @return \Generator<int, array<string,?string>>
+     * @param list<?scalar> $params
+     * @return \Generator<int, array<string,mixed>>
      * @throws SmartWireException as query() does, also in the middle of the
      *         rows: the rows before the error were already given.
      */
-    public function stream(string $sql): \Generator
+    public function stream(string $sql, array $params = []): \Generator
+    {
+        $ffi = self::$ffi;
+        return $this->streamRows($sql, $params,
+            fn($arr, int $n) => $n === 0 ? $ffi->smartwire_stream_open($this->conn, $sql)
+                                         : $ffi->smartwire_stream_open_params($this->conn, $sql, $n, $arr));
+    }
+
+    /**
+     * (#816, #985) The generator of stream() and SmartWireStatement::stream():
+     * $open($cParams, $n) opens the libsmartwire stream.
+     */
+    private function streamRows(string $sql, array $params, callable $open, bool $byName = true): \Generator
     {
         $this->notices = [];
         $this->requireOpen();
         self::refuseNulInSql($sql);
         $ffi = self::$ffi;
-        $s = $ffi->smartwire_stream_open($this->conn, $sql);
+        $owned = [];
+        try {
+            [$arr, $n] = $this->cParams($params, $owned);
+            $s = $open($arr, $n);
+        } finally {
+            foreach ($owned as $buf) \FFI::free($buf);
+        }
         if (self::isNullPtr($s)) {
             try {
                 throw self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, [],
@@ -739,14 +891,20 @@ final class SmartWire
             $res = $ffi->smartwire_stream_result($s);
             $ncols = $ffi->smartwire_ncols($res);
             $names = [];
+            $oids = [];
             for ($c = 0; $c < $ncols; $c++) {
                 $names[$c] = self::cstr($ffi->smartwire_col_name($res, $c));
+                $oids[$c] = (int) $ffi->smartwire_col_oid($res, $c);
             }
             // (#235) Rows keyed by name: two columns with the same name throw,
             // as getRows() does. The finally block drains the answer.
-            (new SmartWireResult([], $names, null, -1))->getRows();
+            if ($byName) {
+                (new SmartWireResult([], $names, null, -1))->getRows();
+            }
+            $mode = $this->valueMode;
             while (($rc = $ffi->smartwire_stream_next($s)) === 1) {
-                yield array_combine($names, self::rowValues($res, 0, $ncols));
+                $vals = self::rowValues($res, 0, $ncols, $mode, $oids);
+                yield $byName ? array_combine($names, $vals) : $vals;
             }
             if ($rc < 0) {
                 // After close() of the connection the stream fails too: the
@@ -1122,13 +1280,33 @@ final class SmartWire
         $this->notices = [];
         $this->requireOpen();
         self::refuseNulInSql($sql);
+        $owned = [];
+        try {
+            // (#235) The try covers the parameter loop: a refused parameter
+            // must also free the unmanaged buffers of the parameters before it.
+            [$arr, $n] = $this->cParams($params, $owned);
+            // Zero parameters means there is nothing to bind (FFI cannot make
+            // a zero-size array): same statement, same result, plain query.
+            return $this->afterCall(fn() => $this->collect($n === 0
+                ? $ffi->smartwire_query($this->conn, $sql)
+                : $ffi->smartwire_query_params($this->conn, $sql, $n, $arr), $sql));
+        } finally {
+            foreach ($owned as $buf) \FFI::free($buf);  // free the manual bufs
+        }
+    }
+
+    /**
+     * Build the C char*[] of the string-rendered parameters; null stays
+     * NULL so smartwire emits SQL NULL. The per-parameter buffers go into
+     * $owned: FFI does not copy them, so the caller frees them after the
+     * call. Returns [array or null, count].
+     * @return array{0: ?\FFI\CData, 1: int}
+     */
+    private function cParams(array $params, array &$owned): array
+    {
         $n = count($params);
-        // FFI cannot instantiate a zero-size CData: new("char*[0]") throws.
-        // Zero parameters means there is nothing to bind — same statement,
-        // same result — so use the plain query path.
         if ($n === 0) {
-            return $this->afterCall(
-                fn() => $this->collect($ffi->smartwire_query($this->conn, $sql), $sql));
+            return [null, 0];
         }
         // (#235) Read $params[0..n-1] only from a list. A key such as 'x' or
         // a list that starts at 1 made $params[$i] a missing value, which
@@ -1137,47 +1315,221 @@ final class SmartWire
             throw new SmartWireException(
                 'the parameters must be a list (keys 0, 1, 2, ...); named or shifted keys are not supported');
         }
-        // Build a C char*[] of the string-rendered params; null stays NULL
-        // so smartwire emits SQL NULL. Keep the per-param buffers alive until
-        // after the call (owned_strings) — FFI does not copy them.
+        return [self::fillParams($params, $owned, 0), $n];
+    }
+
+    /**
+     * (#985) Fill a new C char*[] with the texts of $values (a list), each
+     * in an unmanaged buffer added to $owned. $base numbers the values in
+     * error texts (a batch passes the offset of the set).
+     */
+    private static function fillParams(array $values, array &$owned, int $base): \FFI\CData
+    {
+        $ffi = self::$ffi;
+        $n = count($values);
         $arr = $ffi->new("char*[$n]");
-        $owned = [];
-        // (#235) The try covers the loop: a refused parameter must also
-        // free the unmanaged buffers of the parameters before it.
-        try {
-            for ($i = 0; $i < $n; $i++) {
-                $p = $params[$i];
-                if ($p === null) {
-                    $arr[$i] = null;
-                } else {
-                    $s = self::paramText($p, $i);
-                    // GH #4. PHP strings are length-counted and may contain NUL;
-                    // the C API below takes NUL-TERMINATED char*, so an embedded
-                    // NUL is where the two string models disagree. libsmartwire's
-                    // interpolation loop stops at the first NUL, so the parameter
-                    // would be silently TRUNCATED mid-value and a shortened literal
-                    // sent to the appliance -- no error, wrong query. This layer is
-                    // the only one that still knows the true byte length, so the
-                    // check has to happen here: by the time C sees a char* the
-                    // information is already gone. Refused, not escaped -- a NUL
-                    // has no representation in a Netezza string literal.
-                    if (strpos($s, "\0") !== false) {
-                        throw new SmartWireException(
-                            'parameter value contains a NUL byte, which would truncate the query on the wire'
-                        );
-                    }
-                    $buf = $ffi->new('char[' . (strlen($s) + 1) . ']', false);
-                    \FFI::memcpy($buf, $s, strlen($s));
-                    $buf[strlen($s)] = "\0";
-                    $owned[] = $buf;
-                    $arr[$i] = $ffi->cast('char*', $buf);  // instance form (static is deprecated in PHP 8.3)
-                }
+        foreach ($values as $i => $p) {
+            if ($p === null) {
+                $arr[$i] = null;
+                continue;
             }
-            return $this->afterCall(
-                fn() => $this->collect($ffi->smartwire_query_params($this->conn, $sql, $n, $arr), $sql));
-        } finally {
-            foreach ($owned as $buf) \FFI::free($buf);  // free the manual bufs
+            $s = self::paramText($p, $base + $i);
+            // GH #4. PHP strings are length-counted and may contain NUL;
+            // the C API below takes NUL-TERMINATED char*, so an embedded
+            // NUL is where the two string models disagree. libsmartwire's
+            // interpolation loop stops at the first NUL, so the parameter
+            // would be silently TRUNCATED mid-value and a shortened literal
+            // sent to the appliance -- no error, wrong query. This layer is
+            // the only one that still knows the true byte length, so the
+            // check has to happen here: by the time C sees a char* the
+            // information is already gone. Refused, not escaped -- a NUL
+            // has no representation in a Netezza string literal.
+            if (strpos($s, "\0") !== false) {
+                throw new SmartWireException(
+                    'parameter value contains a NUL byte, which would truncate the query on the wire'
+                );
+            }
+            $buf = $ffi->new('char[' . (strlen($s) + 1) . ']', false);
+            $owned[] = $buf;
+            \FFI::memcpy($buf, $s . "\0", strlen($s) + 1);
+            $arr[$i] = $ffi->cast('char*', $buf);  // instance form (static is deprecated in PHP 8.3)
         }
+        return $arr;
+    }
+
+    /**
+     * (#985) Prepare a statement with '?' placeholders. libsmartwire
+     * (smartwire_prepare()) checks the SQL text and finds the placeholders
+     * ONCE, and sends nothing: NPS has no server-side prepare on this
+     * protocol, so each execute binds the values on the client, as
+     * queryParams() does (quotes doubled, NULL as NULL). Use it for a
+     * statement that runs many times, and for executeBatch().
+     * @throws SmartWireException for empty SQL or an unterminated literal,
+     *         identifier or block comment
+     */
+    public function prepare(string $sql): SmartWireStatement
+    {
+        $this->requireOpen();
+        self::refuseNulInSql($sql);
+        $ffi = self::$ffi;
+        $st = $ffi->smartwire_prepare($this->conn, $sql);
+        if (self::isNullPtr($st)) {
+            throw self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, [],
+                                $this->libSqlState());
+        }
+        // The statement calls back into this connection through $run, a
+        // closure in the scope of this class: the C handles stay private.
+        $run = function (string $op, ...$args) {
+            return $this->$op(...$args);
+        };
+        return new SmartWireStatement($st, $sql, (int) $ffi->smartwire_stmt_nparams($st), $run);
+    }
+
+    /**
+     * (#985) Run one INSERT, UPDATE or DELETE once for each parameter set:
+     * $nz->executeBatch('INSERT INTO t VALUES (?, ?)', [[1, 'a'], [2, 'b']]).
+     * libsmartwire (smartwire_execute_batch()) sends many sets in one
+     * message (at most 1000 sets or 64 KiB of SQL text), so a batch takes
+     * one round trip per message, not per set. NPS still runs each set as
+     * its own statement; for a bulk load use an external table.
+     * - No transaction open: BEGIN first, COMMIT at the end; a failure rolls
+     *   back every set (all or nothing).
+     * - A transaction open: the sets run in it; a failed set fails it, and
+     *   you must roll it back.
+     * - A failed transaction: nothing is sent (25P02).
+     * @param list<list<?scalar>> $sets each set holds one value per placeholder
+     * @return list<int> the row count of each set; updateCount() is the total
+     * @throws SmartWireException on a failure; getFailedSet() names the set
+     */
+    public function executeBatch(string $sql, array $sets): array
+    {
+        $st = $this->prepare($sql);
+        try {
+            return $st->executeBatch($sets);
+        } finally {
+            $st->close();
+        }
+    }
+
+    /** @internal (#985) SmartWireStatement::execute() */
+    private function stmtExecute(\FFI\CData $st, string $sql, array $params): SmartWireResult
+    {
+        $this->notices = [];
+        $this->requireOpen();
+        $ffi = self::$ffi;
+        $owned = [];
+        try {
+            [$arr, $n] = $this->cParams($params, $owned);
+            return $this->afterCall(fn() => $this->collect(
+                $ffi->smartwire_stmt_execute($this->conn, $st, $n, $arr), $sql));
+        } finally {
+            foreach ($owned as $buf) \FFI::free($buf);
+        }
+    }
+
+    /** @internal (#985) SmartWireStatement::stream() */
+    private function stmtStream(\FFI\CData $st, string $sql, array $params, bool $byName = true): \Generator
+    {
+        $ffi = self::$ffi;
+        return $this->streamRows($sql, $params,
+            fn($arr, int $n) => $ffi->smartwire_stmt_stream($this->conn, $st, $n, $arr), $byName);
+    }
+
+    /** @internal (#985) SmartWireStatement::executeBatch() */
+    private function stmtBatch(\FFI\CData $st, string $sql, int $nparams, array $sets): array
+    {
+        $this->notices = [];
+        $this->requireOpen();
+        // C takes one flat array of nsets * nparams values and cannot see
+        // where one set ends: a set with one value too few would shift every
+        // later value into the wrong column and the wrong row. So check each
+        // set here, before anything is sent.
+        if (array_values($sets) !== $sets) {
+            throw new SmartWireException('the parameter sets must be a list (keys 0, 1, 2, ...); nothing was sent');
+        }
+        $flat = [];
+        foreach ($sets as $k => $set) {
+            if (!is_array($set) || array_values($set) !== $set) {
+                throw new SmartWireException(sprintf('parameter set %d is %s, not a list of values; nothing was sent',
+                    $k + 1, is_array($set) ? 'an array with keys' : get_debug_type($set)));
+            }
+            if (count($set) !== $nparams) {
+                throw new SmartWireException(sprintf(
+                    'parameter set %d has %d values, but the statement has %d placeholders; nothing was sent',
+                    $k + 1, count($set), $nparams));
+            }
+            foreach ($set as $v) {
+                $flat[] = $v;
+            }
+        }
+        $nsets = count($sets);
+        if ($nsets === 0) {
+            return [];      // no set, no statement: nothing to send
+        }
+        if ($nsets > 2147483647 || count($flat) > 2147483647) {
+            throw new SmartWireException('too many parameter sets for one batch; nothing was sent');
+        }
+        $ffi = self::$ffi;
+        $owned = [];
+        try {
+            $arr = $flat === [] ? null : self::fillParams($flat, $owned, 0);
+            $counts = $ffi->new("long long[$nsets]");
+            $failed = $ffi->new('int');
+            return $this->afterCall(function () use ($ffi, $st, $sql, $nsets, $arr, $counts, $failed): array {
+                if ((int) $ffi->smartwire_execute_batch($this->conn, $st, $nsets, $arr, $counts,
+                                                         \FFI::addr($failed)) !== 0) {
+                    $e = self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, [],
+                                       $this->libSqlState());
+                    throw new SmartWireException($e->getMessage(), $e->getSqlState(), [], null,
+                                                 $failed->cdata > 0 ? (int) $failed->cdata : null);
+                }
+                $out = [];
+                for ($i = 0; $i < $nsets; $i++) {
+                    $out[] = (int) $counts[$i];
+                }
+                return $out;
+            });
+        } finally {
+            foreach ($owned as $buf) \FFI::free($buf);
+        }
+    }
+
+    /** @internal (#985) SmartWireStatement::close() */
+    private static function stmtFree(\FFI\CData $st): void
+    {
+        self::$ffi->smartwire_stmt_free($st);
+    }
+
+    /**
+     * (#985) Give typed values: with true, query(), queryParams(),
+     * queryResult(), queryMulti(), stream() and prepared statements give
+     *   - int for BYTEINT, SMALLINT, INTEGER and BIGINT,
+     *   - float for REAL and DOUBLE PRECISION,
+     *   - bool for BOOLEAN,
+     *   - \DateTimeImmutable in UTC for DATE (time 00:00:00) and TIMESTAMP
+     *     (with microseconds); the year is astronomical (44 BC is -43).
+     *     UTC, because NPS sends no zone: the wall-clock value is kept as is.
+     * NUMERIC stays exact decimal text (PHP has no decimal type). TIME,
+     * TIME WITH TIME ZONE, INTERVAL, the character types and the binary
+     * types stay strings. null is SQL NULL. libsmartwire converts each value
+     * (smartwire_get_int64() and so on); a value that does not convert
+     * exactly throws, never a zero. Default false: every value is a string.
+     */
+    public function setTypedFetch(bool $on): void
+    {
+        $this->valueMode = $on ? self::VALUES_TYPED : self::VALUES_TEXT;
+    }
+
+    /** (#985) True when setTypedFetch(true) is in effect. */
+    public function typedFetch(): bool
+    {
+        return $this->valueMode === self::VALUES_TYPED;
+    }
+
+    /** @internal (#985) The value mode, for the PDO layer. */
+    private function setValueMode(int $mode): void
+    {
+        $this->valueMode = $mode;
     }
 
     /** DDL/DML helper: the affected-row count (0 when the tag carries none). For a text with several statements it is the total of the INSERT, UPDATE and DELETE counts (#635). */
@@ -1281,8 +1633,13 @@ final class SmartWire
         return $this->conn === null ? null : self::cstr(self::$ffi->smartwire_sqlstate($this->conn));
     }
 
-    /** (#816) The values of row $r of a smartwire_result*, by column position. */
-    private static function rowValues($res, int $r, int $ncols): array
+    /**
+     * (#816) The values of row $r of a smartwire_result*, by column position.
+     * (#985) $mode VALUES_SCALAR or VALUES_TYPED converts by the type OID in
+     * $oids.
+     */
+    private static function rowValues($res, int $r, int $ncols, int $mode = self::VALUES_TEXT,
+                                      array $oids = []): array
     {
         $ffi = self::$ffi;
         $row = [];
@@ -1293,10 +1650,72 @@ final class SmartWire
             // x'00ff00' must not become "". NULL (SQL NULL) is null.
             $v = $ffi->smartwire_value($res, $r, $c);
             $len = $ffi->smartwire_value_len($res, $r, $c);
-            $row[] = ($v === null || \FFI::isNull($v) || $len < 0)
-                ? null : ($len === 0 ? '' : \FFI::string($v, (int) $len));
+            if ($v === null || \FFI::isNull($v) || $len < 0) {
+                $row[] = null;
+                continue;
+            }
+            $text = $len === 0 ? '' : \FFI::string($v, (int) $len);
+            $row[] = $mode === self::VALUES_TEXT ? $text
+                : self::typedValue($res, $r, $c, $oids[$c] ?? 0, $text, $mode === self::VALUES_TYPED);
         }
         return $row;
+    }
+
+    /** @var array<string, \FFI\CData> (#985) out buffers of the typed accessors */
+    private static array $outBufs = [];
+    private static ?\DateTimeImmutable $utcEpoch = null;
+
+    /**
+     * (#985) One non-null value as a PHP type, by its type OID. The C
+     * accessor converts the text form; SMARTWIRE_ECONVERT (-2) throws, so a
+     * value that does not convert is never a zero.
+     */
+    private static function typedValue($res, int $r, int $c, int $oid, string $text, bool $dates)
+    {
+        $ffi = self::$ffi;
+        switch ($oid) {
+            case 20: case 21: case 23: case 2500:   // BIGINT, SMALLINT, INTEGER, BYTEINT
+                $out = self::$outBufs['i64'] ??= $ffi->new('long long');
+                $rc = (int) $ffi->smartwire_get_int64($res, $r, $c, \FFI::addr($out));
+                break;
+            case 700: case 701:                     // REAL, DOUBLE PRECISION
+                $out = self::$outBufs['dbl'] ??= $ffi->new('double');
+                $rc = (int) $ffi->smartwire_get_double($res, $r, $c, \FFI::addr($out));
+                break;
+            case 16:                                // BOOLEAN
+                $out = self::$outBufs['int'] ??= $ffi->new('int');
+                $rc = (int) $ffi->smartwire_get_bool($res, $r, $c, \FFI::addr($out));
+                break;
+            case 1082: case 1114:                   // DATE, TIMESTAMP
+                if (!$dates) {
+                    return $text;
+                }
+                $out = self::$outBufs['dt'] ??= $ffi->new('smartwire_datetime');
+                $rc = (int) $ffi->smartwire_get_datetime($res, $r, $c, \FFI::addr($out), \FFI::sizeof($out));
+                break;
+            default:
+                return $text;
+        }
+        if ($rc !== 0) {
+            throw new SmartWireException(sprintf(
+                'column %d: the value %s does not convert to a PHP value of its type (OID %d, accessor code %d)',
+                $c + 1, var_export($text, true), $oid, $rc));
+        }
+        switch ($oid) {
+            case 16:
+                return $out->cdata !== 0;
+            case 700: case 701:
+                return (float) $out->cdata;
+            case 1082: case 1114:
+                // setDate() takes year 0 and negative years; the zone is UTC
+                // so no daylight-saving gap can move the wall-clock time.
+                self::$utcEpoch ??= new \DateTimeImmutable('1970-01-01 00:00:00', new \DateTimeZone('UTC'));
+                return self::$utcEpoch
+                    ->setDate($out->year, $out->month, $out->day)
+                    ->setTime($out->hour, $out->minute, $out->second, $out->microsecond);
+            default:
+                return (int) $out->cdata;
+        }
     }
 
     /** (#175) Copy one smartwire_result* into a SmartWireResult and free it. */
@@ -1307,17 +1726,19 @@ final class SmartWire
             $ncols = $ffi->smartwire_ncols($res);
             $nrows = $ffi->smartwire_nrows($res);
             $names = [];
+            $oids = [];
             for ($c = 0; $c < $ncols; $c++) {
                 $names[$c] = self::cstr($ffi->smartwire_col_name($res, $c));
+                $oids[$c] = (int) $ffi->smartwire_col_oid($res, $c);
             }
             // (#235) Keep the values by position. A row keyed by name kept
             // only the last of two columns with the same name, in silence.
             $rows = [];
             for ($r = 0; $r < $nrows; $r++) {
-                $rows[] = self::rowValues($res, $r, $ncols);
+                $rows[] = self::rowValues($res, $r, $ncols, $this->valueMode, $oids);
             }
             return new SmartWireResult($rows, $names, self::cstr($ffi->smartwire_result_tag($res)),
-                                       (int) $ffi->smartwire_result_update_count($res));
+                                       (int) $ffi->smartwire_result_update_count($res), $oids);
         } finally {
             $ffi->smartwire_result_free($res);
         }
