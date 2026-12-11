@@ -140,6 +140,26 @@ sub dbh_on {
     check(($v // '') eq '3', 'stream: the connection works after more_results');
 }
 
+# ---- 1b. N3: notice text is decoded with replacement; the limit counts bytes ------------
+{
+    my $c = fake_client(16, notice("bad \xff byte \xc3\xa9") . msg('C', "SET\0") . ready());
+    $c->query('CALL P()');
+    my $n = $c->notices->[0];
+    check($n eq "bad \x{FFFD} byte \x{e9}",
+        'N3: an invalid byte in a notice becomes U+FFFD, no raw byte stays');
+    # 700000 two-byte characters are 1.4 MB: over the byte limit, under it in characters.
+    my $wide = "\xc3\xa9" x 700000;
+    my $c2 = fake_client(16, notice($wide) . msg('C', "SET\0") . ready());
+    $c2->query('CALL P()');
+    my $t = $c2->notices->[0];
+    my $bytes = do { require Encode; length Encode::encode('UTF-8', $t) };
+    check($bytes <= 1 << 20 && $bytes > (1 << 20) - 4 && $t =~ /\A\x{e9}+\z/,
+        "N3: one notice of 1.4 MB is cut to the byte limit at a character boundary ($bytes bytes)");
+    my $c3 = fake_client(16, notice("\xc3\xa9" x 400000) . notice("\xc3\xa9" x 400000) . msg('C', "SET\0") . ready());
+    $c3->query('CALL P()');
+    check(@{ $c3->notices } == 1, 'N3: two notices of 800000 bytes each: the older one goes (limit in bytes)');
+}
+
 # ---- 2b. M1: the name attributes of the first set must not leak into the next -----------
 {
     my $answer = rows_of([['Alpha', 23], ['Beta', 23]], ['1', '2']) . msg('C', "INSERT 0 1\0")

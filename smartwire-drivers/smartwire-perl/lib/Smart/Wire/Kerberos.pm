@@ -170,7 +170,8 @@ my $LOADED;
 sub _load {
     return 1 if $LOADED;
     # GSSAPI.pm does not load GSSAPI::Status, whose message methods _fail
-    # needs (measured with GSSAPI 0.28: "Can't locate object method").
+    # needs (measured with GSSAPI 0.28: "Can't locate object method"). The
+    # same cause makes the status object true for a failure; see _error.
     my $ok = eval { require GSSAPI; require GSSAPI::Status; 1 };
     unless ($ok) {
         (my $why = $@ // '') =~ s/ at .*//s;
@@ -204,10 +205,13 @@ sub step {
     return ($out, $complete, $flags // 0);
 }
 
-# True when a GSS major status holds an error. The boolean value of a
-# GSSAPI::Status object is not enough: it was true for the failure
-# 0x000d0000 (no such service in the KDC), measured with GSSAPI 0.28. So the
-# routine and calling error fields of the major status decide, as in C.
+# True when a GSS major status holds an error. The routine and calling
+# error fields of the major status decide, as in C. Do not rely on the
+# boolean value of the GSSAPI::Status object: its bool overload (!GSS_ERROR
+# of the major status) exists only when GSSAPI::Status is loaded. With only
+# `require GSSAPI`, the object was true for the failure 0x000d0000 (no such
+# service in the KDC), measured with GSSAPI 0.28. The major-status check
+# does not depend on the overload.
 sub _error {
     my $st = shift;
     return 1 unless ref $st && $st->can('major');

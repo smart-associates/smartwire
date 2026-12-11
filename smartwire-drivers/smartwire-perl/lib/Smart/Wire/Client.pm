@@ -1586,13 +1586,30 @@ sub _add_notice {
     my ($self, $n) = @_;
     $n =~ s/\A\s*NOTICE:\s*//;
     $n =~ s/^\s+|\s+$//g;
-    utf8::decode($n);    # UTF-8 session; a notice that is not UTF-8 stays as bytes
+    # Notice text is diagnostic, so invalid UTF-8 never raises 22021. Decode
+    # with replacement: each invalid byte becomes U+FFFD, and no raw byte
+    # reaches the caller.
+    require Encode;
+    $n = Encode::decode('UTF-8', $n, Encode::FB_DEFAULT());
     my $list = $self->{notices} //= [];
-    push @$list, length $n > MAX_NOTICE_BYTES ? substr($n, -MAX_NOTICE_BYTES) : $n;
+    push @$list, _tail_bytes($n, MAX_NOTICE_BYTES);
     splice(@$list, 0, @$list - MAX_NOTICES) if @$list > MAX_NOTICES;
+    # The limit counts bytes of UTF-8, not characters.
     my $total = 0;
-    $total += length for @$list;
-    $total -= length shift @$list while $total > MAX_NOTICE_BYTES && @$list > 1;
+    $total += _utf8_len($_) for @$list;
+    $total -= _utf8_len(shift @$list) while $total > MAX_NOTICE_BYTES && @$list > 1;
+}
+
+sub _utf8_len { my $b = Encode::encode('UTF-8', $_[0]); return length $b }
+
+# The last $max bytes of the UTF-8 form of $s, cut at a character boundary.
+sub _tail_bytes {
+    my ($s, $max) = @_;
+    my $b = Encode::encode('UTF-8', $s);
+    return $s if length $b <= $max;
+    $b = substr($b, -$max);
+    $b =~ s/\A[\x80-\xBF]+//;    # drop the rest of a cut character
+    return Encode::decode('UTF-8', $b);
 }
 
 # #984: the NOTICE texts of the last SQL text (also of an open stream), in
