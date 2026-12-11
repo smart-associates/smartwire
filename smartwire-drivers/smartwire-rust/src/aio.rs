@@ -279,6 +279,28 @@ impl AsyncConnection {
     /// See [`Connection::ping`]: the health check of a pool checkout.
     pub async fn ping(&mut self) -> Result<()> { self.interact(|c| c.ping()).await? }
 
+    /// (#1014) Queue [`Connection::recycle`] on the connection thread and
+    /// return at once (for a pool checkin hook that cannot await). It runs
+    /// before any later call. When it fails, it closes the connection, so
+    /// the next call or health check fails. False when the thread is gone.
+    pub fn recycle_in_order(&mut self) -> bool {
+        let Some(tx) = self.tx.as_ref() else { return false; };
+        self.next_id += 1;
+        self.shared.busy.fetch_add(1, Ordering::SeqCst);
+        let job: Job = Box::new(|c| {
+            if let Err(e) = c.recycle() {
+                if !c.is_closed() && !c.session_changed() {
+                    eprintln!("WARNING: smartwire: the checkin reset failed: {}", e.message());
+                }
+                // Discard: a closed connection fails the next health check.
+                if !c.is_closed() { c.close_for_pool(); }
+            }
+        });
+        let call = Call { id: self.next_id, abandoned: Arc::new(AtomicBool::new(false)), job };
+        if tx.send(call).is_err() { self.shared.busy.fetch_sub(1, Ordering::SeqCst); return false; }
+        true
+    }
+
     /// A handle that cancels the running statement of this connection from
     /// any task or thread. `None` when the server sent no BackendKeyData.
     pub fn cancel_handle(&self) -> Option<CancelHandle> { self.cancel.clone() }

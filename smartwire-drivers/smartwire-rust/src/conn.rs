@@ -2559,6 +2559,12 @@ impl Connection {
         self.idle_check()
     }
 
+    /// (#1014) Close an idle connection that a pool discards. The caller
+    /// runs no statement (it holds `&mut self`), so the close is safe on
+    /// NPS 7.2. Every later call fails with "connection closed".
+    #[cfg(feature = "tokio")]
+    pub(crate) fn close_for_pool(&mut self) { self.close_stream(); }
+
     /// (#1014) The health check of a pool checkout: the connection is
     /// open, its socket is idle, and one `SELECT 1` round trip works.
     pub fn ping(&mut self) -> Result<()> {

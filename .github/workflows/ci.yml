@@ -462,6 +462,10 @@ jobs:
         working-directory: smartwire-drivers/smartwire-rust
       - run: cargo test --features tls
         working-directory: smartwire-drivers/smartwire-rust
+      # (#1014) The async client (tokio), the pool adapters (r2d2, bb8,
+      # deadpool) and the log feature; the default build has no dependency.
+      - run: cargo test --all-features
+        working-directory: smartwire-drivers/smartwire-rust
 
   jvm:
     needs: changes

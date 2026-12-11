@@ -145,3 +145,114 @@ mod tests {
         }
     }
 }
+
+/// (#1014) The checkin of a sync connection: true when the pool must
+/// discard it. A discard for a reason other than a session change is
+/// worth a warning (a lost link, a failed ROLLBACK).
+#[cfg(feature = "r2d2")]
+fn discard_at_checkin(conn: &mut crate::Connection) -> bool {
+    match conn.recycle() {
+        Ok(()) => false,
+        Err(e) => {
+            if !conn.session_changed() {
+                eprintln!("WARNING: smartwire: the pool discards a connection: {}", e.message());
+            }
+            true
+        }
+    }
+}
+
+/// (#1014) The r2d2 adapter for the sync [`crate::Connection`] (feature
+/// `r2d2`). Checkout runs [`crate::Connection::ping`] (when r2d2's
+/// `test_on_check_out` is on, its default); checkin runs
+/// [`crate::Connection::recycle`] in r2d2's `has_broken`, so an open
+/// transaction is rolled back and a changed session is discarded before
+/// the next borrower.
+///
+/// ```no_run
+/// # use smartwire_rs::{ConnectOpts, pool::R2d2Manager};
+/// let pool = r2d2::Pool::builder().max_size(8)
+///     .build(R2d2Manager::new(ConnectOpts::new("nps-host", "DEV", "admin", "pw"))).unwrap();
+/// let mut conn = pool.get().unwrap();
+/// conn.query("SELECT 1").unwrap();
+/// ```
+#[cfg(feature = "r2d2")]
+#[derive(Debug, Clone)]
+pub struct R2d2Manager { opts: crate::ConnectOpts }
+
+#[cfg(feature = "r2d2")]
+impl R2d2Manager {
+    pub fn new(opts: crate::ConnectOpts) -> Self { R2d2Manager { opts } }
+}
+
+#[cfg(feature = "r2d2")]
+impl ::r2d2::ManageConnection for R2d2Manager {
+    type Connection = crate::Connection;
+    type Error = crate::Error;
+    fn connect(&self) -> crate::Result<crate::Connection> { crate::Connection::connect(&self.opts) }
+    fn is_valid(&self, conn: &mut crate::Connection) -> crate::Result<()> { conn.ping() }
+    fn has_broken(&self, conn: &mut crate::Connection) -> bool { discard_at_checkin(conn) }
+}
+
+/// (#1014) The bb8 adapter for [`crate::AsyncConnection`] (feature `bb8`).
+/// Checkout runs [`crate::AsyncConnection::ping`] (bb8's
+/// `test_on_check_out`, on by default). bb8's checkin hook `has_broken`
+/// cannot await, so at checkin the adapter discards a connection that is
+/// closed, has a changed session or still runs a call (a dropped future),
+/// and queues [`crate::Connection::recycle`] on the connection thread for
+/// every other one. The connection thread runs that ROLLBACK and reset
+/// before any call of the next borrower. When it fails, it closes the
+/// connection, and the checkout health check discards it. Keep
+/// `test_on_check_out` on.
+#[cfg(feature = "bb8")]
+#[derive(Debug, Clone)]
+pub struct Bb8Manager { opts: crate::ConnectOpts }
+
+#[cfg(feature = "bb8")]
+impl Bb8Manager {
+    pub fn new(opts: crate::ConnectOpts) -> Self { Bb8Manager { opts } }
+}
+
+#[cfg(feature = "bb8")]
+impl ::bb8::ManageConnection for Bb8Manager {
+    type Connection = crate::AsyncConnection;
+    type Error = crate::Error;
+    async fn connect(&self) -> crate::Result<crate::AsyncConnection> { crate::AsyncConnection::connect(&self.opts).await }
+    async fn is_valid(&self, conn: &mut crate::AsyncConnection) -> crate::Result<()> { conn.ping().await }
+    fn has_broken(&self, conn: &mut crate::AsyncConnection) -> bool {
+        if conn.is_closed() || conn.session_changed() || conn.is_busy() { return true; }
+        !conn.recycle_in_order()
+    }
+}
+
+/// (#1014) The deadpool adapter for [`crate::AsyncConnection`] (feature
+/// `deadpool`). deadpool has no checkin hook: it runs `recycle` when it
+/// lends a connection again. So [`crate::Connection::recycle`] (ROLLBACK
+/// of an open transaction, discard of a changed session, the idle check)
+/// runs at that next checkout, and a transaction that a borrower left open
+/// stays open until then. Commit or roll back before you drop the object.
+#[cfg(feature = "deadpool")]
+#[derive(Debug, Clone)]
+pub struct DeadpoolManager { opts: crate::ConnectOpts }
+
+#[cfg(feature = "deadpool")]
+impl DeadpoolManager {
+    pub fn new(opts: crate::ConnectOpts) -> Self { DeadpoolManager { opts } }
+}
+
+#[cfg(feature = "deadpool")]
+impl ::deadpool::managed::Manager for DeadpoolManager {
+    type Type = crate::AsyncConnection;
+    type Error = crate::Error;
+    async fn create(&self) -> crate::Result<crate::AsyncConnection> { crate::AsyncConnection::connect(&self.opts).await }
+    async fn recycle(&self, conn: &mut crate::AsyncConnection, _: &::deadpool::managed::Metrics)
+        -> ::deadpool::managed::RecycleResult<crate::Error> {
+        if conn.is_busy() {
+            return Err(::deadpool::managed::RecycleError::message("a dropped call still runs on the connection"));
+        }
+        conn.recycle().await.map_err(::deadpool::managed::RecycleError::Backend)
+    }
+}
+
+#[cfg(all(test, any(feature = "r2d2", feature = "bb8", feature = "deadpool")))]
+mod adapter_tests;
