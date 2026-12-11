@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`11.1.1+smart.23`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`0.2.12`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -72,8 +72,10 @@ nzpy driver) via both entry points and `registry.register`, so
 ## Install
 
 ```bash
-pip install smartwire_python-1.17.6+smart.62-py3-none-any.whl   # the driver first
-pip install smartwire_sqlalchemy-11.1.1+smart.22-py3-none-any.whl
+pip install smartwire-sqlalchemy        # from PyPI, from 0.2.12; installs smartwire too
+# or the wheel files: the driver first
+pip install smartwire-0.2.12-py3-none-any.whl
+pip install smartwire_sqlalchemy-0.2.12-py3-none-any.whl
 ```
 
 ```python
@@ -189,6 +191,13 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   indexes. They stay in `CREATE TABLE`. A `UNIQUE` `Index(...)` is skipped
   with a louder WARNING, because it no longer keeps uniqueness. NPS does not
   enforce `UNIQUE` in any case.
+
+## 0.2.12 (December 2026) - on PyPI, the driver dependency is `smartwire` (#941)
+
+- The version is now the SmartWire release number, the same for every SmartWire Python package. PyPI refuses a local version such as `11.1.1+smart.23`. The IBM base (nzalchemy master a844fbe, after 11.1.1) is named in the package description. The code is the code of `11.1.1+smart.23`.
+- The dependency is now `smartwire>=0.2.12`, the new name of the driver distribution. Before, it was `smartwire-python>=1.17.6`, which no new driver version can satisfy.
+- `Requires-Python` is now `>=3.9`, as for the driver. Before, no limit was declared.
+- The PyPI page is `PYPI.md` in this folder.
 
 ## smart.23 (December 2026) - star import works (#891)
 
