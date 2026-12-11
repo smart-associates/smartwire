@@ -380,6 +380,10 @@ sub _set_result {
     # DBI keeps the row buffer of NUM_OF_FIELDS; a set with another column
     # count needs the new value (more_results).
     $sth->STORE(NUM_OF_FIELDS => $n) unless ($sth->FETCH('NUM_OF_FIELDS') // -1) == $n;
+    # DBI caches NAME_lc, NAME_uc and the three NAME_*hash attributes at
+    # the first read. A new result set must drop them, or the caller reads
+    # the column names of the previous set.
+    delete @{$sth}{qw(NAME_lc NAME_uc NAME_hash NAME_lc_hash NAME_uc_hash)};
     $sth->{NAME} = [ map { $_->{name} } @{ $res->{columns} } ];
     $sth->{nz_meta} = _column_meta($res->{columns}, $header);
     $sth->STORE(Active => 1);

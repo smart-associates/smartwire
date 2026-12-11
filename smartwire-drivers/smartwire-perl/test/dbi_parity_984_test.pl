@@ -140,6 +140,27 @@ sub dbh_on {
     check(($v // '') eq '3', 'stream: the connection works after more_results');
 }
 
+# ---- 2b. M1: the name attributes of the first set must not leak into the next -----------
+{
+    my $answer = rows_of([['Alpha', 23], ['Beta', 23]], ['1', '2']) . msg('C', "INSERT 0 1\0")
+               . rows_of([['Gamma', 23]], ['3']) . ready();
+    my $dbh = dbh_on(fake_client(16, $answer));
+    my $sth = $dbh->prepare('SELECT A, B FROM T; SELECT G FROM U');
+    $sth->execute;
+    # Read the cached names of the first set, as a caller does.
+    check(same($sth->{NAME_lc}, ['alpha', 'beta']) && exists $sth->{NAME_hash}{Alpha},
+        'first set: NAME_lc and NAME_hash');
+    my @cached = ($sth->{NAME_uc}, $sth->{NAME_lc_hash}, $sth->{NAME_uc_hash});
+    $sth->fetchall_arrayref;
+    check($sth->more_results, 'M1: a second set follows');
+    check(same($sth->{NAME_lc}, ['gamma']), 'M1: NAME_lc of the second set (' . join(',', @{ $sth->{NAME_lc} }) . ')');
+    check(same($sth->{NAME_uc}, ['GAMMA']), 'M1: NAME_uc of the second set');
+    my $h = $sth->{NAME_hash};
+    check(keys(%$h) == 1 && exists $h->{Gamma} && !exists $h->{Alpha}, 'M1: NAME_hash of the second set');
+    check(keys(%{ $sth->{NAME_lc_hash} }) == 1 && exists $sth->{NAME_lc_hash}{gamma}, 'M1: NAME_lc_hash of the second set');
+    $sth->finish;
+}
+
 # ---- 3. TYPE, PRECISION, SCALE, NULLABLE --------------------------------------------
 {
     my @cols = (['I', 23], ['N', 1700, 16 + ((12 << 16) | 3)], ['V', 1043, 16 + 20], ['W', 2530, 16 + 7],
