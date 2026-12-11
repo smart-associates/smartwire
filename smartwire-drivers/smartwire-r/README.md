@@ -78,6 +78,12 @@ before any network I/O.
 con <- sw_connect("nps-host", "DEV", "admin", "secret", query_timeout = 300)
 ```
 
+After the login, `sw_connect()` sends `SET CLIENT_VERSION = 'Release 12.0.5.0'`
+as the first session statement (#1024). NPS 11.2 then sends JSON, JSONB and
+JSONPATH values as their real types (OIDs 2652, 2653 and 2654). Without it,
+NPS 11.2 refuses them with "Client does not support JSON datatype". NPS 7.2
+accepts the statement. When the server refuses it, the connect fails.
+
 ### Functions
 
 | Function | Returns | Purpose |

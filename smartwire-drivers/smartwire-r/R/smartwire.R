@@ -44,6 +44,13 @@
 # This driver announces ODBC (2); use REMOTESOURCE 'odbc' in SQL.
 .SW$CLIENT_TYPE_ODBC <- 2L
 
+# (#1024, owner decision 2026-12-11) The client version that the driver sets
+# as the first session statement. NPS 11.2 refuses the JSON, JSONB and
+# JSONPATH types to a client with no version or an old one ("Client does not
+# support JSON datatype"); from this version on it sends them as their real
+# types. NPS 7.2 accepts the statement. Every driver sends the same value.
+.SW$CLIENT_VERSION <- "Release 12.0.5.0"
+
 .SW$AUTH_OK <- 0L; .SW$AUTH_PASSWORD <- 3L; .SW$AUTH_MD5 <- 5L; .SW$AUTH_SHA256 <- 6L
 .SW$EXTAB_DATA <- 1L; .SW$EXTAB_ERROR <- 2L; .SW$EXTAB_DONE <- 3L
 .SW$EXT_MAX_BLOCK_SIZE <- 16L * 1024L * 1024L   # largest accepted load block (#44)
@@ -224,8 +231,11 @@ sw_connect <- function(host, database, user, password,
     }
   }
 
-  # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples keep
-  # the stored encoding — see decode paths) + ISO dates.
+  # 6. session bootstrap. (#1024) SET CLIENT_VERSION goes first, so that
+  # every later statement of the session runs with it. Then UTF-8 for
+  # frontend-computed text (dbos tuples keep the stored encoding — see decode
+  # paths) + ISO dates. A refused statement fails the connect.
+  .sw_run(con, paste0("SET CLIENT_VERSION = '", .SW$CLIENT_VERSION, "'"))
   sw_query(con, "set nz_encoding to 'utf8'")
   .sw_run(con, "set DateStyle to 'ISO'")  # (#488) past the user guard
   con$query_timeout <- query_timeout
