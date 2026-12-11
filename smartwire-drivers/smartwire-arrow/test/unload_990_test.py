@@ -346,5 +346,193 @@ e = raises(lambda: smartwire_arrow._to_table([("N", 1700, 5, 2)], [["1" + SECRET
 check("to_arrow: NUMERIC that does not fit: no value", isinstance(e, ValueError)
       and "4711" not in "".join(traceback.format_exception(type(e), e, e.__traceback__)), repr(e))
 
+
+# 17. A cancel during the file read (Ctrl-C, asyncio.wait_for) waits for
+#     the reader thread before the cleanup. Before the fix the task ended
+#     at once: the thread then read a removed temp directory and wrote to
+#     a closed Parquet writer. The reader stops after its current batch.
+import errno  # noqa: E402
+import logging  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+from smartwire_arrow import _unload as U  # noqa: E402
+
+
+class LogCatch(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.texts = []
+
+    def emit(self, record):
+        self.texts.append(record.getMessage())
+
+
+def cancel_mid_read(make_call, out_dir):
+    events = []
+    entered = threading.Event()
+    real_convert, real_writer = U._convert, pq.ParquetWriter
+    conn = FakeConn(COLS, FILE)
+
+    def slow_convert(batch, specs, codec):
+        entered.set()
+        time.sleep(0.5)
+        events.append(("convert-done", os.path.isdir(os.path.dirname(conn.path))))
+        return real_convert(batch, specs, codec)
+
+    class Writer(real_writer):
+        def write_batch(self, *a, **k):
+            events.append(("write_batch",))
+            return super().write_batch(*a, **k)
+
+    async def main():
+        task = asyncio.ensure_future(make_call())
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        try:
+            await task
+            events.append(("no-cancel",))
+        except asyncio.CancelledError:
+            events.append(("cancel-seen",))
+        # Give a thread that still runs the time to show itself.
+        await asyncio.sleep(0.8)
+
+    U._convert, pq.ParquetWriter = slow_convert, Writer
+    try:
+        run_with(conn, lambda: asyncio.run(main()))
+    finally:
+        U._convert, pq.ParquetWriter = real_convert, real_writer
+    return conn, events
+
+
+with tempfile.TemporaryDirectory() as out:
+    for what, make in (
+            ("unload_parquet_async", lambda: smartwire_arrow.unload_parquet_async(
+                os.path.join(out, "c.parquet"), sql="SELECT 1", **CFG)),
+            ("unload_arrow_async", lambda: smartwire_arrow.unload_arrow_async(
+                sql="SELECT 1", **CFG))):
+        conn, events = cancel_mid_read(make, out)
+        names = [e[0] for e in events]
+        check("%s cancel: CancelledError raised" % what, "cancel-seen" in names, events)
+        check("%s cancel: the reader thread ended before the cancel returned" % what,
+              names[:2] == ["convert-done", "cancel-seen"], events)
+        check("%s cancel: the temp directory stayed while the thread read" % what,
+              events and events[0] == ("convert-done", True), events)
+        check("%s cancel: no batch written after the cancel" % what, "write_batch" not in names,
+              events)
+        check("%s cancel: temp directory removed" % what,
+              not os.path.exists(os.path.dirname(conn.path)), conn.path)
+        check("%s cancel: no file left" % what, os.listdir(out) == [], os.listdir(out))
+
+# 18. A file that appears at the target path during the unload is never
+#     replaced: FileExistsError, and the file keeps its bytes.
+
+
+class RacingConn(FakeConn):
+    def __init__(self, target, *a, **k):
+        super().__init__(*a, **k)
+        self.target = target
+
+    async def _answer(self, sql):
+        res = await super()._answer(sql)
+        if sql.startswith("CREATE EXTERNAL"):
+            with open(self.target, "wb") as f:
+                f.write(b"theirs")
+        return res
+
+
+with tempfile.TemporaryDirectory() as out:
+    dest = os.path.join(out, "race.parquet")
+    conn = RacingConn(dest, COLS, FILE)
+    e = raises(lambda: run_with(conn, lambda: smartwire_arrow.unload_parquet(dest, sql="SELECT 1",
+                                                                             **CFG)))
+    check("file that appeared during the unload: FileExistsError", isinstance(e, FileExistsError),
+          repr(e))
+    check("file that appeared during the unload: bytes unchanged",
+          open(dest, "rb").read() == b"theirs")
+    check("file that appeared during the unload: no part file left", os.listdir(out) == ["race.parquet"],
+          os.listdir(out))
+
+# 19. A part file that cannot be removed (Windows: another process holds
+#     it open) logs a WARNING. The primary error stays the error.
+with tempfile.TemporaryDirectory() as out:
+    real_unlink = os.unlink
+
+    def busy_unlink(p, *a, **k):
+        if str(p).endswith(".part"):
+            raise PermissionError(errno.EACCES, "The process cannot access the file", p)
+        return real_unlink(p, *a, **k)
+
+    catch = LogCatch()
+    logging.getLogger("smartwire_arrow").addHandler(catch)
+    os.unlink = busy_unlink
+    try:
+        conn = FakeConn(COLS, FILE, count=9)
+        e = raises(lambda: run_with(conn, lambda: smartwire_arrow.unload_parquet(
+            os.path.join(out, "busy.parquet"), sql="SELECT 1", **CFG)))
+    finally:
+        os.unlink = real_unlink
+        logging.getLogger("smartwire_arrow").removeHandler(catch)
+    check("part file busy: the row count error stays the error",
+          isinstance(e, smartwire_async.SmartWireError) and "9" in str(e), repr(e))
+    check("part file busy: WARNING logged", any(".part" in t for t in catch.texts), catch.texts)
+
+# 20. The Parquet file gets the mode of a new file (umask), as any other
+#     file the application writes; a private temp file is 0600.
+if os.name == "posix":
+    with tempfile.TemporaryDirectory() as out:
+        old = os.umask(0o027)
+        try:
+            conn = FakeConn(COLS, FILE)
+            dest = os.path.join(out, "mode.parquet")
+            run_with(conn, lambda: smartwire_arrow.unload_parquet(dest, sql="SELECT 1", **CFG))
+            mode = os.stat(dest).st_mode & 0o777
+        finally:
+            os.umask(old)
+        check("parquet file mode follows the umask", mode == 0o640, oct(mode))
+
+# 21. A file system with no hard links (exFAT, some network shares): the
+#     file is copied with O_EXCL, so an existing file is still never
+#     replaced.
+with tempfile.TemporaryDirectory() as out:
+    real_link = os.link
+
+    def no_link(src, dst, *a, **k):
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    os.link = no_link
+    try:
+        dest = os.path.join(out, "nolink.parquet")
+        conn = FakeConn(COLS, FILE)
+        n = run_with(conn, lambda: smartwire_arrow.unload_parquet(dest, sql="SELECT 1", **CFG))
+        check("no hard links: the file is written", n == 4 and pq.read_table(dest).num_rows == 4, n)
+        check("no hard links: no part file left", os.listdir(out) == ["nolink.parquet"],
+              os.listdir(out))
+        dest2 = os.path.join(out, "race2.parquet")
+        conn = RacingConn(dest2, COLS, FILE)
+        e = raises(lambda: run_with(conn, lambda: smartwire_arrow.unload_parquet(
+            dest2, sql="SELECT 1", **CFG)))
+        check("no hard links: file that appeared is not replaced", isinstance(e, FileExistsError)
+              and open(dest2, "rb").read() == b"theirs", repr(e))
+        check("no hard links: no part file left after the refusal",
+              sorted(os.listdir(out)) == ["nolink.parquet", "race2.parquet"], os.listdir(out))
+    finally:
+        os.link = real_link
+
+# 22. SQL that ends with a -- comment: the wrap puts the closing
+#     parenthesis on a new line, so the comment does not hide it.
+
+
+def strip_line_comments(sql):
+    return re.sub(r"--[^\n]*", "", sql)
+
+
+conn = FakeConn(COLS, FILE)
+tbl = run_with(conn, lambda: smartwire_arrow.unload_arrow(sql="SELECT * FROM I990 -- the note",
+                                                          **CFG))
+check("trailing -- comment: both statements keep the wrap",
+      len(conn.sql) == 2 and all("SW_UNLOAD_Q" in strip_line_comments(s) for s in conn.sql),
+      conn.sql)
+
 print("%d failure(s)" % failures)
 sys.exit(1 if failures else 0)

@@ -11,7 +11,7 @@ Checks on each host:
     type: the string 'NULL', empty strings, '|', '\\', '"', LF, CR, TAB,
     the latin9 euro sign, NCHAR, CHAR(n) padding, VARBINARY, NULLs;
   - unload_parquet writes the same table;
-  - a bound parameter, a zero-row result;
+  - a bound parameter, a trailing -- comment, a zero-row result;
   - FLOAT refused by default, read with allow_float_rounding=True;
   - a BC date raises; a top-level ORDER BY raises before any statement;
   - a failed unload raises the server error and leaves no file;
@@ -148,6 +148,9 @@ def run(label, host):
         p = na.unload_arrow(sql="SELECT id, v FROM %s WHERE v = ? OR v = ?" % T,
                             params=["NULL", 'a|b\\c"q'], **kw(host)).sort_by("ID")
         check(label, "bound parameters", p.column("ID").to_pylist() == [1, 2], p.to_pydict())
+        c = na.unload_arrow(sql="SELECT id FROM %s WHERE id <= 3 -- a note" % T, **kw(host))
+        check(label, "SQL with a trailing -- comment", sorted(c.column("ID").to_pylist())
+              == [1, 2, 3], c.to_pydict())
         z = na.unload_arrow(sql="SELECT * FROM %s WHERE 1 = 0" % T, **kw(host))
         check(label, "zero rows: empty table, same schema", z.num_rows == 0
               and z.schema == ref.schema, z.schema)

@@ -33,8 +33,10 @@ import asyncio
 import codecs
 import logging
 import os
+import secrets
 import shutil
 import tempfile
+import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import pyarrow as pa
@@ -160,7 +162,7 @@ def _unload_sql(path: str, logdir: str, body: str, specs: List[_Spec]) -> str:
     # temp directory, which the caller removes.
     return ("CREATE EXTERNAL TABLE %s USING (REMOTESOURCE 'odbc' DELIMITER '|'"
             " ESCAPECHAR '\\' NULLVALUE 'NULL' BOOLSTYLE '1_0' LOGDIR %s)"
-            " AS SELECT %s FROM (%s) SW_UNLOAD_Q (%s)"
+            " AS SELECT %s FROM (%s\n) SW_UNLOAD_Q (%s)"
             % (_sql_literal(path), _sql_literal(logdir), ", ".join(select), body,
                ", ".join(names)))
 
@@ -281,10 +283,17 @@ def _schema(specs: List[_Spec]) -> pa.Schema:
     return pa.schema([pa.field(s.name, s.type) for s in specs])
 
 
+class _ReadStopped(Exception):
+    """The caller was cancelled: the reader thread stops."""
+
+
 def _read_file(path: str, specs: List[_Spec], codec: str,
-               sink: Callable[[pa.RecordBatch], None]) -> int:
+               sink: Callable[[pa.RecordBatch], None],
+               stop: Optional[threading.Event] = None) -> int:
     """Parse the unload file batch by batch; give each typed batch to sink.
-    Return the number of rows read."""
+    Return the number of rows read. When stop is set, the read ends after
+    the current batch with _ReadStopped, and that batch does not go to
+    sink: the caller was cancelled and closes the sink."""
     width = len(specs) + sum(1 for s in specs if s.text)
     if os.path.getsize(path) == 0:
         return 0
@@ -302,9 +311,46 @@ def _read_file(path: str, specs: List[_Spec], codec: str,
                                             quoted_strings_can_be_null=False))
     rows = 0
     for batch in reader:
+        if stop is not None and stop.is_set():
+            raise _ReadStopped()
         rows += batch.num_rows
-        sink(_convert(batch, specs, codec))
+        typed = _convert(batch, specs, codec)
+        if stop is not None and stop.is_set():
+            raise _ReadStopped()
+        sink(typed)
     return rows
+
+
+async def _read_in_thread(path: str, specs: List[_Spec], codec: str,
+                          sink: Callable[[pa.RecordBatch], None]) -> int:
+    """Run _read_file in a thread. pyarrow parses in C++ but blocks, so a
+    thread keeps the event loop free.
+
+    A thread cannot be stopped from outside. When the caller is cancelled
+    (Ctrl-C, asyncio.wait_for), the thread must end BEFORE the caller
+    removes the temp directory and closes the Parquet writer: else the
+    thread reads a removed file and writes to a closed writer. So the
+    thread future is shielded, the stop flag ends the read after the
+    current batch, and the cancel is raised again after the thread ends."""
+    stop = threading.Event()
+    fut = asyncio.get_running_loop().run_in_executor(None, _read_file, path, specs, codec,
+                                                     sink, stop)
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        stop.set()
+        while not fut.done():
+            try:
+                await asyncio.wait({fut})
+            except asyncio.CancelledError:
+                # A second cancel does not end the wait: the cleanup must
+                # come after the thread.
+                pass
+        if not fut.cancelled() and fut.exception() is not None and not isinstance(
+                fut.exception(), _ReadStopped):
+            _log.warning("smartwire_arrow: the unload reader ended with %s after the cancel",
+                         type(fut.exception()).__name__)
+        raise
 
 
 async def _unload(host: str, database: str, user: str, password: str, sql: str,
@@ -336,7 +382,9 @@ async def _unload(host: str, database: str, user: str, password: str, sql: str,
             codec = _codec(char_varchar_encoding)
             run = ((lambda q: conn.query_params(q, params)) if params
                    else (lambda q: conn.query(q)))
-            desc = await run("SELECT * FROM (%s) SW_UNLOAD_Q LIMIT 0" % body)
+            # The ")" goes on a new line: a "--" comment at the end of
+            # the caller's SQL must not hide it.
+            desc = await run("SELECT * FROM (%s\n) SW_UNLOAD_Q LIMIT 0" % body)
             info = getattr(desc, "column_info", None)
             if not info or len(info) != len(desc.columns):
                 raise _error("smartwire_arrow: the driver sent no column_info; unload needs"
@@ -359,10 +407,7 @@ async def _unload(host: str, database: str, user: str, password: str, sql: str,
             raise _error("smartwire_arrow: the server sent no row count for the unload"
                          " (tag %r)" % res.command_tag)
         sink = make_sink(_schema(specs))
-        # pyarrow parses in C++ but blocks: run it in a thread so that an
-        # event loop keeps running.
-        rows = await asyncio.get_running_loop().run_in_executor(
-            None, _read_file, path, specs, codec, sink)
+        rows = await _read_in_thread(path, specs, codec, sink)
         if rows != expected:
             raise _error("smartwire_arrow: the server unloaded %d rows, but the file holds %d"
                          % (expected, rows))
@@ -429,9 +474,7 @@ async def unload_parquet_async(path: str, *, host: str, database: str, user: str
     if not overwrite and os.path.lexists(path):
         raise FileExistsError("smartwire_arrow: %s exists; pass overwrite=True to replace it"
                               % path)
-    fd, part = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".",
-                                suffix=".part", dir=os.path.dirname(path))
-    os.close(fd)
+    part = _new_part_file(path)
     writer: List[Any] = []
 
     def make_sink(schema):
@@ -451,10 +494,7 @@ async def unload_parquet_async(path: str, *, host: str, database: str, user: str
         if overwrite:
             os.replace(part, path)
         else:
-            # link() fails when the name exists: a file that appeared
-            # during the unload is never replaced.
-            os.link(part, path)
-            os.unlink(part)
+            _publish_no_replace(part, path)
         done = True
         return rows
     finally:
@@ -468,6 +508,69 @@ async def unload_parquet_async(path: str, *, host: str, database: str, user: str
                 os.unlink(part)
             except FileNotFoundError:
                 pass
+            except OSError as e:
+                # Windows refuses to remove a file that another process
+                # (a virus scanner, an indexer) holds open. The error of
+                # the unload (or the cancel) is the error that counts.
+                _log.warning("smartwire_arrow: could not remove the partial Parquet file %s: %s",
+                             part, e)
+
+
+def _new_part_file(path: str) -> str:
+    """Create an empty part file next to path and return its name.
+
+    The file is created with mode 0666 and the umask applies, as for any
+    file that the application writes. tempfile.mkstemp would give 0600, and
+    the final Parquet file keeps the mode of the part file. O_EXCL and a
+    random name keep the create safe in a shared directory."""
+    head = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    for _ in range(100):
+        part = head + secrets.token_hex(6) + ".part"
+        try:
+            os.close(os.open(part, flags, 0o666))
+            return part
+        except FileExistsError:
+            continue
+    raise FileExistsError("smartwire_arrow: could not create a part file next to %s" % path)
+
+
+def _publish_no_replace(part: str, path: str) -> None:
+    """Give the finished part file the name path. A file that appeared at
+    path during the unload is never replaced: FileExistsError."""
+    try:
+        # link() fails when the name exists.
+        os.link(part, path)
+    except FileExistsError:
+        raise
+    except (OSError, NotImplementedError, AttributeError) as e:
+        # Some file systems have no hard links (exFAT, FAT32, some network
+        # shares). Copy into a file that O_EXCL creates: it also refuses a
+        # name that exists. Other processes can see the file before the
+        # copy ends; a failed copy removes it.
+        _log.info("smartwire_arrow: no hard link for %s (%s); the file is copied", path, e)
+        try:
+            dst = open(path, "xb")
+        except FileExistsError:
+            raise
+        except OSError as e2:
+            raise OSError(e2.errno, "smartwire_arrow: could not create %s: %s (the file system"
+                          " also refused a hard link: %s)" % (path, e2.strerror, e)) from e2
+        try:
+            with dst, open(part, "rb") as src:
+                shutil.copyfileobj(src, dst, 1 << 20)
+        except BaseException:
+            try:
+                os.unlink(path)
+            except OSError as e3:
+                _log.warning("smartwire_arrow: could not remove the partial copy %s: %s",
+                             path, e3)
+            raise
+    try:
+        os.unlink(part)
+    except OSError as e:
+        # The file is in place; only the part name stays behind.
+        _log.warning("smartwire_arrow: could not remove the part file %s: %s", part, e)
 
 
 def unload_parquet(path: str, *, host: str, database: str, user: str, password: str,
@@ -481,7 +584,10 @@ def unload_parquet(path: str, *, host: str, database: str, user: str, password: 
     The batches go to the Parquet writer one by one, so the memory use does
     not grow with the row count. The file appears only after the server row
     count and the file rows agree; a failure leaves no file. An existing file
-    raises FileExistsError unless overwrite=True. parquet_options go to
+    raises FileExistsError unless overwrite=True. The file gets the mode of
+    a new file (0666 less the umask). On a file system with no hard links
+    the finished file is copied into place. A cancel (Ctrl-C) waits for the
+    file reader to stop, then removes the partial file. parquet_options go to
     pyarrow.parquet.ParquetWriter (for example compression="zstd"). The
     limits of unload_arrow apply."""
     return asyncio.run(unload_parquet_async(
