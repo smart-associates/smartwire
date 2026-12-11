@@ -55,7 +55,7 @@ login_fake <- function(fail_first = FALSE) {
           wait = FALSE, stdout = FALSE, stderr = FALSE)
   for (i in 1:200) if (file.exists(file.path(dir, "ready"))) break else Sys.sleep(0.05)
   stopifnot(file.exists(file.path(dir, "ready")))
-  con <- tryCatch(sw_connect("127.0.0.1", "SWTEST", "u", "p", port = port),
+  con <- tryCatch(sw_connect("127.0.0.1", "TESTDB", "u", "p", port = port),
                   error = function(e) e)
   if (!inherits(con, "error")) sw_close(con)
   logf <- file.path(dir, "sql.log")
