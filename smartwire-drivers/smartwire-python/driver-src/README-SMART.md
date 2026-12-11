@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.69`)
+# smartwire — Smart Associates build of IBM/nzpy (`0.2.12`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,8 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.69-py3-none-any.whl
+pip install smartwire                                    # from PyPI, from 0.2.12
+pip install /path/to/smartwire-0.2.12-py3-none-any.whl  # the wheel file
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +62,14 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## 0.2.12 (December 2026) — the distribution is `smartwire`, on PyPI (#941)
+
+- The distribution name is now `smartwire`, the same as the import name: `pip install smartwire`. `smartwire-python` is an alias package that depends on `smartwire` of the same version. The import name does not change.
+- The version is now the SmartWire release number, the same for `smartwire`, `smartwire-python`, `smartwire-sqlalchemy` and `smartwire-pyida`. PyPI refuses a local version such as `1.17.6+smart.69`. The IBM base (nzpy 1.17.6, commit 76434bb) is named in the package description. The code is the code of `1.17.6+smart.69`.
+- The wheel file is `smartwire-0.2.12-py3-none-any.whl` (before: `smartwire_python-1.17.6+smart.69-py3-none-any.whl`). Uninstall an installed `smartwire-python` 1.17.6+smart.N before you install `smartwire`: both hold the `smartwire` module, and pip does not upgrade from 1.17.6 to 0.2.12. In the wrong order pip removes the `smartwire` module and reports success; `pip install --force-reinstall --no-deps smartwire` repairs it. The section "Upgrade from a repository wheel" of the README and of each PyPI page gives the steps, and `test/alias_upgrade_941_test.py` runs them in CI.
+- `Requires-Python` is now `>=3.9`. Before, it said `>=3.5`, but the driver uses f-strings and scramp 1.4.5 needs Python 3.8.
+- The PyPI page is `PYPI.md` in this folder.
 
 ## smart.69 (December 2026) — a row decode error keeps the transaction usable (#972)
 
