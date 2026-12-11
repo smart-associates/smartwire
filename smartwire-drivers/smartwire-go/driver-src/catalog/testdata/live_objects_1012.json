@@ -1,0 +1,119 @@
+{
+ "_about": "The test objects of the live test of #1012 (catalog_live_1012_test.go): the statements that make them, the statements that drop them (dependants first), the tables, and the DDL objects to render. The object names follow the live proof of #943. I1012_D has a column default and I1012_VL a view literal with a single quote, a backslash and a semicolon ('literal' is their text): after the round trip the default and the view must give that text as data.",
+ "setup": [
+  "CREATE TABLE I1012_PARENT (ID INTEGER NOT NULL, CODE VARCHAR(10) NOT NULL, CONSTRAINT I1012_PARENT_PK PRIMARY KEY (ID), CONSTRAINT I1012_PARENT_UQ UNIQUE (CODE)) DISTRIBUTE ON (ID)",
+  "CREATE TABLE I1012_T (ID INTEGER NOT NULL, CUST VARCHAR(20) NOT NULL DEFAULT 'x', AMT NUMERIC(12,3) DEFAULT 0, CREATED TIMESTAMP DEFAULT NOW(), PID INTEGER, NOTE NATIONAL CHARACTER VARYING(30), CONSTRAINT I1012_T_PK PRIMARY KEY (ID, CUST), CONSTRAINT I1012_T_UQ UNIQUE (AMT, CREATED), CONSTRAINT I1012_T_FK FOREIGN KEY (PID) REFERENCES I1012_PARENT (ID) ON DELETE CASCADE) DISTRIBUTE ON (CUST, ID) ORGANIZE ON (CREATED, AMT)",
+  "CREATE TABLE I1012_R (X INTEGER) DISTRIBUTE ON RANDOM",
+  "CREATE TABLE I1012_D (ID INTEGER, V VARCHAR(20) DEFAULT 'it''s \\ ; x') DISTRIBUTE ON (ID)",
+  "CREATE TABLE \"I1012_Mixed\" (\"select\" INTEGER NOT NULL, \"Col Q-x\" VARCHAR(20) NOT NULL, \"lower_c\" INTEGER, CONSTRAINT \"i1012_mixed_fk\" FOREIGN KEY (\"select\", \"Col Q-x\") REFERENCES I1012_T (ID, CUST)) DISTRIBUTE ON (\"Col Q-x\") ORGANIZE ON (\"lower_c\")",
+  "CREATE TABLE \"I1012 Q-T\" (\"A b\" INTEGER) DISTRIBUTE ON RANDOM",
+  "CREATE VIEW \"I1012_vMixed\" AS SELECT \"select\", \"Col Q-x\" FROM \"I1012_Mixed\"",
+  "CREATE SYNONYM I1012_S FOR I1012_T",
+  "COMMENT ON TABLE I1012_T IS 'issue 1012 table'",
+  "COMMENT ON COLUMN I1012_T.CUST IS 'customer''s name'",
+  "CREATE VIEW I1012_V AS SELECT ID, CUST FROM I1012_T WHERE AMT > 0",
+  "COMMENT ON VIEW I1012_V IS 'issue 1012 view'",
+  "CREATE SEQUENCE I1012_SEQ AS BIGINT START WITH 5 INCREMENT BY 3 MINVALUE 1 MAXVALUE 1000 CYCLE",
+  "CREATE OR REPLACE PROCEDURE I1012_P(INTEGER, VARCHAR(20)) RETURNS INTEGER EXECUTE AS CALLER LANGUAGE NZPLSQL AS\nBEGIN_PROC\nDECLARE\n  n ALIAS FOR $1;\nBEGIN\n  RETURN n + 1;\nEND;\nEND_PROC",
+  "COMMENT ON PROCEDURE I1012_P(INTEGER, VARCHAR(20)) IS 'issue 1012 procedure'",
+  "CREATE VIEW I1012_VL AS SELECT 'it''s \\ ; x'::VARCHAR(20) AS C, X FROM I1012_R"
+ ],
+ "drops": [
+  "DROP SYNONYM I1012_S",
+  "DROP VIEW I1012_VL",
+  "DROP VIEW I1012_V",
+  "DROP VIEW \"I1012_vMixed\"",
+  "DROP PROCEDURE I1012_P(INTEGER, VARCHAR(20))",
+  "DROP SEQUENCE I1012_SEQ",
+  "DROP TABLE \"I1012_Mixed\"",
+  "DROP TABLE \"I1012 Q-T\"",
+  "DROP TABLE I1012_T",
+  "DROP TABLE I1012_PARENT",
+  "DROP TABLE I1012_R",
+  "DROP TABLE I1012_D"
+ ],
+ "tables": [
+  "I1012_PARENT",
+  "I1012_R",
+  "I1012_T",
+  "I1012_Mixed",
+  "I1012 Q-T",
+  "I1012_D"
+ ],
+ "plan": [
+  {
+   "object": "table",
+   "params": {
+    "relation": "I1012_PARENT"
+   }
+  },
+  {
+   "object": "table",
+   "params": {
+    "relation": "I1012_R"
+   }
+  },
+  {
+   "object": "table",
+   "params": {
+    "relation": "I1012_T"
+   }
+  },
+  {
+   "object": "table",
+   "params": {
+    "relation": "I1012_Mixed"
+   }
+  },
+  {
+   "object": "table",
+   "params": {
+    "relation": "I1012 Q-T"
+   }
+  },
+  {
+   "object": "table",
+   "params": {
+    "relation": "I1012_D"
+   }
+  },
+  {
+   "object": "view",
+   "params": {
+    "view": "I1012_V"
+   }
+  },
+  {
+   "object": "view",
+   "params": {
+    "view": "I1012_vMixed"
+   }
+  },
+  {
+   "object": "view",
+   "params": {
+    "view": "I1012_VL"
+   }
+  },
+  {
+   "object": "procedure",
+   "params": {
+    "procedure": "I1012_P",
+    "arguments": "(INTEGER, CHARACTER VARYING(20))"
+   }
+  },
+  {
+   "object": "sequence",
+   "params": {
+    "sequence": "I1012_SEQ"
+   }
+  },
+  {
+   "object": "synonym",
+   "params": {
+    "synonym": "I1012_S"
+   }
+  }
+ ],
+ "literal": "it's \\ ; x"
+}

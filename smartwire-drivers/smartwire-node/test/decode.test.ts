@@ -218,13 +218,13 @@ describe("charVarcharEncoding", () => {
   });
 });
 
-// S3: NCHAR, NVARCHAR, JSON, JSONB, JSONPATH, unknown types and every text
-// ('D') cell are always UTF-8, whatever charVarcharEncoding says. Before,
-// bad bytes became U+FFFD with no error, so damaged data read as good data.
+// S3: NCHAR, NVARCHAR and every text ('D') cell are always UTF-8, whatever
+// charVarcharEncoding says. Before, bad bytes became U+FFFD with no error,
+// so damaged data read as good data. JSON, JSONB and JSONPATH follow
+// jsonEncoding (test/json.test.ts).
 describe("always-UTF-8 values", () => {
   const bad = Buffer.from([0x41, 0xff, 0x42]);
-  const kinds: [string, number][] = [["NCHAR", DT.NCHAR], ["NVARCHAR", DT.NVARCHAR], ["JSON", DT.JSON],
-    ["JSONB", DT.JSONB], ["JSONPATH", DT.JSONPATH], ["text", DT.UNKNOWN]];
+  const kinds: [string, number][] = [["NCHAR", DT.NCHAR], ["NVARCHAR", DT.NVARCHAR], ["text", 99]];
   const cols = [{ name: "id", oid: 23 }, { name: "j", oid: 2530 }];
   const ok = (sql: string): Buffer => Buffer.concat([C(sql.startsWith("BEGIN") ? "BEGIN" : "SET"), Z()]);
 

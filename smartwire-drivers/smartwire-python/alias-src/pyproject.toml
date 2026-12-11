@@ -15,7 +15,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smartwire-python"
-version = "0.2.12"
+version = "0.2.13"
 description = "Alias of smartwire, the Python DB-API driver for IBM Netezza Performance Server (NPS) and IBM PureData System for Analytics."
 readme = {file = "PYPI.md", content-type = "text/markdown"}
 # Apache-2.0, the licence of the driver that this alias installs. The alias
@@ -26,7 +26,7 @@ authors = [{name = "Smart Associates", email = "smartwire-support@smart.associat
 maintainers = [{name = "Smart Associates", email = "smartwire-support@smart.associates"}]
 requires-python = ">=3.9"
 # Exactly the same version: the alias never selects another driver release.
-dependencies = ["smartwire==0.2.12"]
+dependencies = ["smartwire==0.2.13"]
 # #941: the search terms of every SmartWire package.
 keywords = ["netezza", "ibm-netezza", "nps", "netezza-performance-server", "puredata",
             "puredata-system-for-analytics", "ibm", "data-warehouse", "database", "driver",

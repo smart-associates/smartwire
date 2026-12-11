@@ -40,12 +40,23 @@ var connKeys = map[string]bool{
 	"unloadtimestamp": true,
 	// #946: the decode of CHAR and VARCHAR table columns (see charenc.go).
 	"char_varchar_encoding": true,
+	// #1063: the decode of JSON, JSONB and JSONPATH values (see jsonenc.go).
+	"json_encoding": true,
+	// #979: Kerberos login (see kerberos.go).
+	"kerberos": true, "krb5ccache": true, "krb5keytab": true, "krb5principal": true,
 }
 
 // sslModes are the valid sslmode values. disable is not in IBM nzgo since
 // Feb 2025, but our documents and tests use it, so it stays valid and means
 // "no TLS request from sslmode".
 var sslModes = []string{"disable", "require", "verify-ca", "verify-full"}
+
+// isConnKey is true for a key that the driver knows. #979: a
+// session.<name> key is a session setting; the catalog checks the name when
+// the connection opens.
+func isConnKey(k string) bool {
+	return connKeys[k] || strings.HasPrefix(k, dsnSessionPrefix)
+}
 
 // checkConnKeys refuses a key that the driver does not know. The error names
 // the key, the nearest known key, and the allowed keys.
@@ -60,7 +71,7 @@ func checkConnKeys(o values) error {
 	}
 	var unknown []string
 	for k := range o {
-		if !connKeys[k] {
+		if !isConnKey(k) {
 			unknown = append(unknown, k)
 		}
 	}

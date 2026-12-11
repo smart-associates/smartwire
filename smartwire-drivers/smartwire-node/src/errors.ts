@@ -17,6 +17,15 @@ import type { Result } from "./types";
 export class SmartWireError extends Error {
   readonly sqlstate: string | undefined;
   results: Result[];
+  /** executeBatch: the index (from 0) of the first parameter set that failed. */
+  batchIndex?: number;
+  /** executeBatch: the indexes of every failed set, when the server names them (external-table path). */
+  batchIndexes?: number[];
+  /**
+   * executeBatch: the rows that are done when the error is raised. 0 after
+   * a rolled-back batch; -1 when the outcome of the COMMIT is not known.
+   */
+  batchRowCount?: number;
 
   constructor(message: string, options: { sqlstate?: string; results?: Result[]; cause?: unknown } = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });

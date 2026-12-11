@@ -84,15 +84,32 @@ run ~4s over the lab WAN on both generations (network-bound, unchanged).
   box AND an NPS 11 box (lab: the NPS 7.2 lab appliance, the NPS 11.2 lab appliance;
   the lab admin login (local config only)).
 
-## Kerberos: deliberately unsupported (2026-07-29 audit)
-Calling `gss_init_sec_context()` needs cgo, and this fork is already
-committed to staying cgo-free (see `conn.go`'s guarded `userCurrent()` and
-its "OpenShift/scratch images without cgo" comment). Enabling cgo just for
-Kerberos would force a C toolchain + `CGO_ENABLED=1` onto every consumer
-and break static cross-compilation — judged NOT worth it for a build whose
-whole value is "one static Go binary, no C toolchain required." See
-README.md's "Kerberos" section for the full reasoning and the two
-workarounds (password auth; a Kerberos-capable driver).
+## Kerberos (#979)
+The driver logs in with Kerberos when the DSN has `kerberos=true`. It uses
+the pure-Go library `github.com/jcmturner/gokrb5/v8` (Apache-2.0), so the
+build stays cgo-free. Code: `driver-src/kerberos.go`. It reads only a FILE
+ticket cache (`krb5ccache`, `KRB5CCNAME`) or a keytab. It verifies the
+AP-REP of auth code 2 and refuses auth code 7, which ends with no AP-REP on
+NPS 7.2 and 11.2. See README.md, section "Kerberos".
+
+## Catalog and DDL (#1012)
+Package `driver-src/catalog`. It embeds `catalog/catalog-queries.json`, a
+byte copy of `smartwire-drivers/catalog-queries.json` (the gate
+`packaging/tests/test_catalog_queries_943.py` fails when they differ). The
+package has no catalog SQL: change a row of the shared file, copy it, and
+run `python3 catalog/testdata/gen_reference_1012.py`. See README.md,
+section "Catalog and DDL".
+
+## JSON decode (#1063)
+`driver-src/jsonenc.go`: JSON, JSONB and JSONPATH decode as UTF-8, else
+LATIN9; the key `json_encoding` forces one decode.
+
+## Session settings (#979)
+The driver embeds `driver-src/session-settings.json`, a byte copy of
+`smartwire-drivers/session-settings.json`; `TestSessionCatalogCopyIsTheSharedFile979`
+fails when they differ, so copy the shared file after each catalog change.
+Code: `driver-src/session.go` and `session_trust_*.go`. See README.md,
+section "Session settings".
 
 ## External-facing write-up
 Commercial blog post: `blog.html` (SA web theme) + `blog.md` (GitHub twin) —

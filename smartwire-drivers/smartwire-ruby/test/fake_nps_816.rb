@@ -29,6 +29,7 @@ def server_error(text) = msg('E', "#{text}\n\0") + ready
 class FakeNps
   attr_reader :port, :cancels, :seen
   attr_accessor :main_eof
+  attr_accessor :login_delay # (#983) seconds before the login answer
 
   def initialize(&on_query)
     @server = TCPServer.new('127.0.0.1', 0)
@@ -46,6 +47,10 @@ class FakeNps
   rescue Timeout::Error
     nil
   end
+
+  # Forget the cancels that no query waited for, so that the next
+  # wait_cancel sees only a new one.
+  def forget_cancels = @cancel_q.clear
 
   def close
     @server.close rescue nil
@@ -73,6 +78,9 @@ class FakeNps
   end
 
   def main_conn(c, head)
+    # No Nagle delay: a second small write must not wait for the ACK of the
+    # first one (up to 40 ms), or the timing tests measure the TCP stack.
+    c.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
     buf = head
     loop do
       buf += c.read(4 - buf.bytesize) if buf.bytesize < 4
@@ -83,6 +91,7 @@ class FakeNps
 
       c.write('N')
     end
+    sleep @login_delay if @login_delay
     c.write('R' + [0].pack('N') + msg('K', [4242, 0x5eed].pack('l>l>')) + msg('Z'))
     loop do
       t = c.read(1)

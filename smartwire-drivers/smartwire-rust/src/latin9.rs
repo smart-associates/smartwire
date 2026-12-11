@@ -4,7 +4,8 @@
 //! disk and serves those bytes unchanged inside dbos tuples, regardless of
 //! the session's `nz_encoding`. The usual set is LATIN9 (ISO 8859-15). The
 //! connection option `char_varchar_encoding` selects the decoder; LATIN9 is
-//! the default. NCHAR, NVARCHAR and JSON are always UTF-8.
+//! the default. NCHAR and NVARCHAR are always UTF-8. (#1063) JSON, JSONB and
+//! JSONPATH have no fixed encoding: see [`JsonEncoding`].
 
 /// The decoder of CHAR, VARCHAR and VARFIXEDCHAR bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +56,64 @@ impl CharEncoding {
             // (#947) Strict: a value that is not UTF-8 must never become a
             // replacement character, NULL or an empty string in silence.
             CharEncoding::Utf8 => String::from_utf8(bytes.to_vec()).map_err(|e| e.utf8_error().to_string()),
+        }
+    }
+}
+
+/// (#1063, contract 9.11) The decoder of JSON, JSONB and JSONPATH values.
+///
+/// Measured on NPS 11.2 in a LATIN9 database: when every character of the
+/// value exists in LATIN9, the server stores and sends LATIN9 bytes; when
+/// one character does not, it keeps the UTF-8 bytes of the whole value.
+/// The wire has no encoding marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum JsonEncoding {
+    /// UTF-8; when the bytes are not valid UTF-8, LATIN9. Never an error.
+    #[default]
+    Auto,
+    /// UTF-8, strict: bytes that are not UTF-8 are an error (22021).
+    Utf8,
+    /// LATIN9 always.
+    Latin9,
+}
+
+impl JsonEncoding {
+    /// Parse the option value, case-insensitive. An unknown value is an
+    /// error: a silent default would change the text of JSON values.
+    pub(crate) fn parse(name: &str) -> Result<JsonEncoding, String> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(JsonEncoding::Auto),
+            "utf8" | "utf-8" => Ok(JsonEncoding::Utf8),
+            "latin9" | "latin-9" | "iso-8859-15" => Ok(JsonEncoding::Latin9),
+            _ => Err(format!(
+                "json_encoding {name:?} is not valid: use auto (default: UTF-8, else LATIN9), utf8 or \
+                 latin9; no connection was opened")),
+        }
+    }
+
+    /// The canonical name of the option value.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            JsonEncoding::Auto => "auto",
+            JsonEncoding::Utf8 => "utf8",
+            JsonEncoding::Latin9 => "latin9",
+        }
+    }
+
+    /// Decode the bytes of one JSON, JSONB or JSONPATH value. Only `Utf8`
+    /// can fail; the error text names the reason.
+    pub(crate) fn decode(self, bytes: &[u8]) -> Result<String, String> {
+        match self {
+            // LATIN9 decodes every byte, so the second step cannot fail.
+            JsonEncoding::Auto => Ok(match std::str::from_utf8(bytes) {
+                Ok(s) => s.to_string(),
+                Err(_) => decode(bytes),
+            }),
+            JsonEncoding::Utf8 => utf8(bytes).map_err(|why| format!(
+                "the bytes of a JSON, JSONB or JSONPATH value are not valid UTF-8 ({why}); json_encoding is \
+                 utf8, and the server sends LATIN9 bytes for a value whose characters all exist in LATIN9: \
+                 use json_encoding auto")),
+            JsonEncoding::Latin9 => Ok(decode(bytes)),
         }
     }
 }
@@ -137,7 +196,48 @@ mod tests {
         assert!(e.contains("invalid utf-8"), "{e}");
     }
 
-    /// (#964) The decoder of NCHAR, NVARCHAR, JSON and text rows is strict:
+    /// (#1063, contract 9.11) auto: UTF-8, else LATIN9, never an error. The
+    /// bytes are those measured on NPS 11.2.
+    #[test]
+    fn json_auto_reads_utf8_else_latin9_1063() {
+        let a = JsonEncoding::Auto;
+        assert_eq!(a.decode(b"{\"a\":\"\xe9\xa4\"}").unwrap(), "{\"a\":\"é€\"}");
+        assert_eq!(a.decode(b"{\"a\":\"\xc3\xa9\xe2\x82\xac\xc5\xbc\"}").unwrap(), "{\"a\":\"é€ż\"}");
+        assert_eq!(a.decode(b"$.\"\xe9\xa4\"").unwrap(), "$.\"é€\"");
+        assert_eq!(a.decode(b"{}").unwrap(), "{}");
+        assert_eq!(a.decode(b"").unwrap(), "");
+        // The documented limit: LATIN9 bytes that are also valid UTF-8.
+        assert_eq!(a.decode(b"\xc3\xa9").unwrap(), "é");
+        // A cut UTF-8 sequence is not valid UTF-8: LATIN9, no error.
+        assert_eq!(a.decode(b"\xc5").unwrap(), "Å");
+        assert_eq!(JsonEncoding::default(), JsonEncoding::Auto);
+    }
+
+    /// (#1063) The forced decoders: utf8 is strict, latin9 never fails.
+    #[test]
+    fn json_forced_encodings_1063() {
+        assert_eq!(JsonEncoding::Utf8.decode("é€ż".as_bytes()).unwrap(), "é€ż");
+        let e = JsonEncoding::Utf8.decode(b"\xe9\xa4").expect_err("LATIN9 bytes");
+        assert!(e.contains("not valid UTF-8") && e.contains("json_encoding"), "{e}");
+        assert_eq!(JsonEncoding::Latin9.decode(b"\xe9\xa4").unwrap(), "é€");
+        assert_eq!(JsonEncoding::Latin9.decode(b"\xc3\xa9").unwrap(), "Ã©");
+    }
+
+    #[test]
+    fn json_encoding_spellings_1063() {
+        for (s, want) in [("auto", JsonEncoding::Auto), ("AUTO", JsonEncoding::Auto), ("utf8", JsonEncoding::Utf8),
+                          ("UTF-8", JsonEncoding::Utf8), ("latin9", JsonEncoding::Latin9),
+                          ("Latin-9", JsonEncoding::Latin9), ("iso-8859-15", JsonEncoding::Latin9)] {
+            assert_eq!(JsonEncoding::parse(s), Ok(want), "{s}");
+            assert_eq!(JsonEncoding::parse(want.name()), Ok(want));
+        }
+        for s in ["", "latin1", "utf16", "none"] {
+            let e = JsonEncoding::parse(s).expect_err(s);
+            assert!(e.contains("json_encoding") && e.contains("not valid"), "{s}: {e}");
+        }
+    }
+
+    /// (#964) The decoder of NCHAR, NVARCHAR and text rows is strict:
     /// bytes that are not UTF-8 are an error, never U+FFFD.
     #[test]
     fn utf8_is_strict_964() {
