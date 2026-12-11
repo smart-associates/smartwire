@@ -98,6 +98,7 @@ Zero the struct with `memset(&o, 0, sizeof o)` and set only what you need. Every
 | `tcp_keepalive_idle` | `int` | `0` (60 s) | Idle seconds before the first probe. Allowed 1 to 32767. |
 | `tcp_keepalive_interval` | `int` | `0` (15 s) | Seconds between probes. Allowed 1 to 32767. |
 | `tcp_keepalive_count` | `int` | `0` (4) | Unanswered probes before the OS drops the link. Allowed 1 to 127. |
+| `char_varchar_encoding` | `const char *` | `NULL` (LATIN9) | The decode of CHAR and VARCHAR table columns: `"latin9"`, `"latin1"` or `"utf8"`. Read only by `smartwire_connect_opts2()`. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-948). |
 
 A value out of range fails the connect. See [TCP keepalive](#tcp-keepalive-257), [TLS floor](#tls-floor-179) and [TLS forward secrecy](#tls-forward-secrecy-134).
 
@@ -222,7 +223,7 @@ smartwire_stream_close(s);
 | Affected-row counts (`smartwire_update_count`) | ✅ |
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
 | TLS (`security_level` 2/3, incl. NPS 7 self-signed certs) | ✅ TLS 1.2 or later, OpenSSL security level 1 (#179) |
-| UTF-8 everywhere (LATIN9 transcoded in-library) | ✅ |
+| UTF-8 everywhere (LATIN9 transcoded in-library; LATIN1 or UTF-8 with `char_varchar_encoding`) | ✅ |
 | Zero-dependency build (`-DSMARTWIRE_NO_TLS`) | ✅ |
 
 ## TCP keepalive (#257)
@@ -244,6 +245,52 @@ the idle time with `TCP_KEEPALIVE`. A platform that lacks an option fails the
 connect for a non-default value of it, and keeps the OS value for a default.
 A statement in flight on a link that keepalive found dead reports a lost
 connection; a COMMIT reports that its outcome is unknown.
+
+## CHAR and VARCHAR encoding (#948)
+
+An NPS database stores CHAR, VARCHAR and VARFIXEDCHAR in one byte per
+character, normally LATIN9 (ISO 8859-15). The library decodes these bytes to
+UTF-8 with the encoding that `smartwire_opts.char_varchar_encoding` names.
+NCHAR, NVARCHAR and JSON are always UTF-8, and this option does not change
+them.
+
+| Value (case is ignored) | Decode |
+|---|---|
+| `NULL` (default), `"latin9"`, `"latin-9"`, `"iso-8859-15"` | LATIN9. Byte 0xA4 is `€`. |
+| `"latin1"`, `"latin"`, `"iso-8859-1"` | LATIN1 (ISO 8859-1). Byte 0xA4 is `¤`. |
+| `"utf8"`, `"utf-8"` | The bytes are UTF-8 text. Use this when an application wrote raw UTF-8 bytes into CHAR or VARCHAR columns. |
+
+- Any other value, also `""`, fails the connect before any network I/O.
+- Under `"utf8"`, a value whose bytes are not valid UTF-8 fails the
+  statement. The error names the column and the first bad byte, and starts
+  with `invalid character data (SQLSTATE 22021)`; `smartwire_sqlstate()`
+  gives `22021`. The value never becomes NULL, an empty string or a
+  replacement character. The library reads the server answer to its end
+  first, so the next statement on the same connection works.
+- When the server also sends an error after the bad value (for example a
+  division by zero in a later row), the server error comes first, with its
+  SQLSTATE, and the decode error follows after `; also: `. In a
+  transaction, the transaction is then failed, as after any server error.
+- In a stream, `smartwire_stream_next()` returns -1 at the bad row, but
+  only after it has read and dropped the rest of the statement. It sends no
+  cancel (the #816 decision: only `smartwire_cancel()` and the query timeout
+  cancel). So a bad byte early in a big stream blocks the call for the whole
+  transfer. Use `smartwire_set_query_timeout()` to limit that time.
+- Only `smartwire_connect_opts2(opts, sizeof *opts, flags, ...)` reads the
+  field, and only when the stated size covers it. The other entry points use
+  LATIN9.
+- Text rows (a SELECT with no FROM) carry the session encoding, UTF-8, so
+  the option does not apply to them.
+
+```c
+smartwire_opts o;
+memset(&o, 0, sizeof o);
+o.host = "nps.example.com"; o.port = 5480; o.database = "DEVELOPMENT";
+o.user = "admin"; o.password = "secret";
+o.char_varchar_encoding = "utf8";
+char err[512];
+smartwire_conn *c = smartwire_connect_opts2(&o, sizeof o, 0, err, sizeof err);
+```
 
 ## Failed local-file load (#292)
 

@@ -119,9 +119,19 @@ typedef struct {
     unsigned start_epoch;
 } sw_qstate;
 
+/* (#948) The decode of CHAR, VARCHAR and VARFIXEDCHAR bytes. 0 is LATIN9,
+ * so a zeroed struct keeps the behaviour from before the option. */
+enum { SW_ENC_LATIN9 = 0, SW_ENC_LATIN1 = 1, SW_ENC_UTF8 = 2 };
+
 typedef struct { /* per-statement dbos descriptor from the 'X' message */
     int nulls_allowed, fixed_fields_size, num_fields;
     int32_t *ftype, *fsize, *foffset, *fphys, *ffixed;
+    /* (#948) The connection's char_varchar_encoding, copied in at each 'X'.
+     * After a DBOS_ENC result, bad_off and bad_byte name the first byte
+     * that is not valid UTF-8, for the error text. */
+    int cv_enc;
+    size_t bad_off;
+    int bad_byte;
 } nz_dbos;
 
 struct smartwire_conn {
@@ -139,6 +149,7 @@ struct smartwire_conn {
     char srv_state[6];
     char state_out[6];
     nz_dbos dbos;  /* valid while dbos.ftype != NULL */
+    int cv_enc;    /* (#948) SW_ENC_*: decode of CHAR and VARCHAR columns */
     /* GH #5: owned copy — the caller's opts struct may be stack memory that is
      * gone by the time an external-table statement runs. NULL = unrestricted. */
     char *local_data_dir;
@@ -271,6 +282,10 @@ typedef struct {
     long long rows_out;        /* rows handed out from sres */
     int skip_rows;             /* a later row-returning statement: drop its rows */
     int discard;               /* smartwire_stream_close(): drop all that comes */
+    /* (#948) The recorded statement error is the client decode error of
+     * char_varchar_encoding. A later server error must still reach the
+     * caller (see the 'E' branch). */
+    int enc_err;
 } sw_rd;
 #define SW_MAX_NOTICE_BYTES (1024 * 1024)
 
@@ -1123,7 +1138,7 @@ static int buf_put_cp(nz_buf *b, uint32_t cp)
  * session nz_encoding. LATIN9 == LATIN1 (code points map 1:1 to Unicode)
  * except EIGHT positions.
  */
-static void latin9_utf8(nz_buf *b, const unsigned char *p, size_t n)
+static int latin9_utf8(nz_buf *b, const unsigned char *p, size_t n)
 {
     for (size_t i = 0; i < n; i++) {
         uint32_t cp;
@@ -1138,7 +1153,98 @@ static void latin9_utf8(nz_buf *b, const unsigned char *p, size_t n)
         case 0xBE: cp = 0x0178; break; /* Ÿ */
         default:   cp = p[i];          /* LATIN1 == first 256 code points */
         }
-        buf_put_cp(b, cp);
+        if (buf_put_cp(b, cp)) return -1;
+    }
+    return 0;
+}
+
+/* (#948) LATIN1 (ISO 8859-1) bytes -> UTF-8: each byte is the code point of
+ * the same value. */
+static int latin1_utf8(nz_buf *b, const unsigned char *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (buf_put_cp(b, p[i])) return -1;
+    return 0;
+}
+
+/* (#948) The offset of the first byte of p[0..n) that does not start a
+ * valid UTF-8 sequence (RFC 3629: no overlong form, no surrogate, nothing
+ * above U+10FFFF), or n when all of p is valid. */
+static size_t sw_utf8_bad_at(const unsigned char *p, size_t n)
+{
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c0 = p[i];
+        size_t k;
+        unsigned char lo = 0x80, hi = 0xBF;   /* range of the second byte */
+        if (c0 < 0x80) { i++; continue; }
+        else if (c0 >= 0xC2 && c0 <= 0xDF) k = 1;
+        else if (c0 == 0xE0) { k = 2; lo = 0xA0; }
+        else if (c0 >= 0xE1 && c0 <= 0xEC) k = 2;
+        else if (c0 == 0xED) { k = 2; hi = 0x9F; }   /* no surrogates */
+        else if (c0 >= 0xEE && c0 <= 0xEF) k = 2;
+        else if (c0 == 0xF0) { k = 3; lo = 0x90; }
+        else if (c0 >= 0xF1 && c0 <= 0xF3) k = 3;
+        else if (c0 == 0xF4) { k = 3; hi = 0x8F; }   /* max U+10FFFF */
+        else return i;                    /* 0x80..0xC1, 0xF5..0xFF */
+        if (n - i <= k) return i;         /* the sequence is cut short */
+        if (p[i + 1] < lo || p[i + 1] > hi) return i;
+        for (size_t j = 2; j <= k; j++)
+            if (p[i + j] < 0x80 || p[i + j] > 0xBF) return i;
+        i += k + 1;
+    }
+    return n;
+}
+
+/* (#948) Copy s into out (cap bytes with the NUL), cut on a UTF-8
+ * character boundary: a cut inside a character would put invalid UTF-8
+ * into an error text that the caller may decode strictly. */
+static void sw_utf8_cut(char *out, size_t cap, const char *s)
+{
+    size_t n = strlen(s);
+    if (n >= cap) {
+        n = cap - 1;
+        while (n && ((unsigned char)s[n] & 0xC0) == 0x80) n--;   /* s[n] starts a char */
+    }
+    memcpy(out, s, n);
+    out[n] = 0;
+}
+
+/* (#948) ASCII case-blind compare of two NUL-ended strings. strcasecmp()
+ * follows the C locale of the host program: in a Turkish locale "I" and
+ * "i" do not match, so "UTF8" could fail there. */
+static int sw_ascii_ieq(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+        unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
+        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y + 32);
+        if (x != y) return 0;
+        if (!x) return 1;
+    }
+}
+
+/* (#948) The decode of the bytes of one CHAR or VARCHAR value with the
+ * descriptor's char_varchar_encoding. Returns 0, -1 on no memory, or
+ * DBOS_ENC with d->bad_off and d->bad_byte set when the bytes are not valid
+ * UTF-8 under utf8. The value must never pass with the bad bytes in it: a
+ * caller would see wrong text, or a later conversion would make a
+ * replacement character of it with no error. */
+#define DBOS_ENC (-3)
+static int sw_char_decode(nz_dbos *d, nz_buf *b, const unsigned char *p, size_t n)
+{
+    switch (d->cv_enc) {
+    case SW_ENC_LATIN1: return latin1_utf8(b, p, n);
+    case SW_ENC_UTF8: {
+        size_t at = sw_utf8_bad_at(p, n);
+        if (at < n) {
+            d->bad_off = at;
+            d->bad_byte = p[at];
+            return DBOS_ENC;
+        }
+        return n ? buf_put(b, p, n) : 0;
+    }
+    default: return latin9_utf8(b, p, n);
     }
 }
 
@@ -1294,10 +1400,11 @@ static void sw_fmt_real(char *t, size_t cap, double v, int maxp)
     if (cl) { uselocale(old); freelocale(cl); }
 }
 
-/* Decode one field into buf; returns 0, -1 on OOM, or DBOS_RANGE when the
- * field does not fit inside the rlen bytes of the record (#36). */
+/* Decode one field into buf; returns 0, -1 on OOM, DBOS_RANGE when the
+ * field does not fit inside the rlen bytes of the record (#36), or DBOS_ENC
+ * when CHAR or VARCHAR bytes are not valid in char_varchar_encoding (#948). */
 #define DBOS_RANGE (-2)
-static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
+static int dbos_decode_field(nz_dbos *d, const unsigned char *rec,
                              size_t rlen, int i, nz_buf *b)
 {
     long fpos = dbos_field_pos(d, rec, rlen, i);
@@ -1347,13 +1454,16 @@ static int dbos_decode_field(const nz_dbos *d, const unsigned char *rec,
         return buf_puts(b, t);
     }
     case T_BOOL: return buf_puts(b, rec[pos] ? "true" : "false");
-    case T_CHAR: latin9_utf8(b, rec + pos, (size_t)flen); return 0;  /* fixed width */
+    case T_CHAR: return sw_char_decode(d, b, rec + pos, (size_t)flen);  /* fixed width */
     case T_VARCHAR:
     case T_VARFIXEDCHAR: {
         uint16_t raw = le16(rec + pos);          /* length includes itself */
         size_t n = raw >= 2 ? (size_t)raw - 2 : 0; /* wire value < 2 would underflow */
-        latin9_utf8(b, rec + pos + 2, n);
-        if (d->ftype[i] == T_VARFIXEDCHAR)       /* CHAR stored varying: pad */
+        int derr = sw_char_decode(d, b, rec + pos + 2, n);
+        if (derr) return derr;
+        /* CHAR stored varying: pad to the declared width. The width counts
+         * stored bytes, and the server stores one byte per character. */
+        if (d->ftype[i] == T_VARFIXEDCHAR)
             for (size_t k = n; k < (size_t)flen; k++) buf_putc(b, ' ');
         return 0;
     }
@@ -3317,6 +3427,7 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
             int perr = dbos_parse(&c->dbos, body, len);
             free(body);
             if (perr) { nz_set_err(c, "malformed dbos descriptor 'X' (or out of memory)"); goto fail; }
+            c->dbos.cv_enc = c->cv_enc;                 /* (#948) dbos_parse zeroes it */
         } else if (r == 'Y') {                          /* dbos data tuple */
             if (!rd->res) {                                 /* (#153 review), as 'D' */
                 nz_set_err(c, "protocol error: dbos tuple 'Y' before a row descriptor 'T'");
@@ -3346,6 +3457,7 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
             size_t *lens = calloc(n ? (size_t)n : 1, sizeof(size_t));
             if (!row || !lens) { free(row); free(lens); free(body); nz_set_err(c, "out of memory"); goto fail; }
             int lim = n < c->dbos.num_fields ? n : c->dbos.num_fields;
+            int enc_err = 0;                            /* (#948) */
             for (int i = 0; i < lim; i++) {
                 int ph = c->dbos.fphys[i];
                 int isnull = 0;
@@ -3363,6 +3475,32 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
                 if (isnull) continue;
                 nz_buf vb = {0};
                 int derr = dbos_decode_field(&c->dbos, rec, rlen, i, &vb);
+                if (derr == DBOS_ENC) {
+                    /* (#948) The bytes are not valid in char_varchar_encoding.
+                     * The frame was read whole, so the stream is in step:
+                     * record the error, drop this row and every later row,
+                     * and read on to ReadyForQuery. A return here would leave
+                     * the rest of the answer in the socket, and a close here
+                     * aborts a running query (NPS 7.2 then restarts). */
+                    char msg[512], cn[132];
+                    sw_utf8_cut(cn, sizeof cn,
+                                i < rd->res->ncols && rd->res->names && rd->res->names[i]
+                                ? rd->res->names[i] : "?");
+                    snprintf(msg, sizeof msg, "invalid character data (SQLSTATE 22021): "
+                             "column %d (%s): the bytes of a CHAR or VARCHAR value "
+                             "are not valid UTF-8 (byte 0x%02x at byte offset %zu); set "
+                             "char_varchar_encoding to the encoding of the database",
+                             i + 1, cn, c->dbos.bad_byte, c->dbos.bad_off);
+                    free(vb.p);
+                    for (int k = 0; k < i; k++) free(row[k]);
+                    free(row); free(lens); free(body);
+                    if (!rd->have_err) rd->enc_err = 1;
+                    sw_stmt_error(c, &rd->have_err, "%s", msg);
+                    sw_rd_free_res(rd);
+                    rd->skip_rows = 1;
+                    enc_err = 1;
+                    break;
+                }
                 if (derr) {
                     free(vb.p);
                     for (int k = 0; k < i; k++) free(row[k]);
@@ -3378,6 +3516,7 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
                 row[i] = vb.p ? vb.p : strdup("");
                 lens[i] = vb.p ? vb.len : 0;
             }
+            if (enc_err) continue;          /* (#948) read on to 'Z' */
             if (rd->res == rd->sres) result_clear_rows(rd->res);     /* (#816) */
             if (result_add_row(rd->res, row, lens)) {
                 for (int k = 0; k < n; k++) free(row[k]);
@@ -3463,13 +3602,25 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
             if (!body) goto fail;
             char *nl = (char *)body;
             nl[strcspn(nl, "\r\n")] = 0;
-            if (!rd->have_err) sw_note_server_error(c, nl);      /* (#817) */
+            /* (#948) A client decode error came first. The server error
+             * is the real state (the server ends the statement, and in a
+             * transaction it fails the transaction), so the server text and
+             * its SQLSTATE come first and the decode error follows. The
+             * caller must never see only a client error here. */
+            int after_enc = rd->enc_err && !c->ext_load_failed;
+            if (!rd->have_err || after_enc) sw_note_server_error(c, nl);      /* (#817) */
             /* (#292) After our load ERROR frame, this is the server's own
              * text. The local reason stays first in the error; the two
              * join at 'Z'. */
             if (c->ext_load_failed) {
                 if (!c->ext_load_srv[0])
                     snprintf(c->ext_load_srv, sizeof c->ext_load_srv, "%s", nl);
+            } else if (after_enc) {
+                char cl[400];                   /* the decode error fits */
+                sw_utf8_cut(cl, sizeof cl, c->err);
+                nz_set_err(c, "%s", nl);
+                sw_err_append(c, "; also: %s", cl);
+                rd->enc_err = 0;
             } else
                 sw_stmt_error(c, &rd->have_err, "%s", nl);
             free(body);
@@ -4771,6 +4922,31 @@ static int sw_keepalive_apply(int fd, const sw_keepalive *k, int idle_set, int i
     return 0;
 }
 
+/* (#948) The char_varchar_encoding values, the same spellings as the Python
+ * driver. The match ignores case. */
+static const struct { const char *name; int enc; } sw_cv_enc_names[] = {
+    { "latin9", SW_ENC_LATIN9 }, { "latin-9", SW_ENC_LATIN9 }, { "iso-8859-15", SW_ENC_LATIN9 },
+    { "latin1", SW_ENC_LATIN1 }, { "latin", SW_ENC_LATIN1 }, { "iso-8859-1", SW_ENC_LATIN1 },
+    { "utf8", SW_ENC_UTF8 }, { "utf-8", SW_ENC_UTF8 },
+};
+
+/* (#948) NULL is the default, LATIN9. An unknown value is an error: a
+ * silent fall back to LATIN9 would give wrong characters with no sign. */
+static int sw_cv_enc_parse(const char *v, int *out, char *errbuf, size_t errlen)
+{
+    *out = SW_ENC_LATIN9;
+    if (!v) return 0;
+    for (size_t i = 0; i < sizeof sw_cv_enc_names / sizeof sw_cv_enc_names[0]; i++)
+        if (sw_ascii_ieq(v, sw_cv_enc_names[i].name)) {
+            *out = sw_cv_enc_names[i].enc;
+            return 0;
+        }
+    snprintf(errbuf, errlen, "invalid char_varchar_encoding \"%.64s\"; allowed values: "
+             "latin9 (default), latin-9, iso-8859-15, latin1, latin, iso-8859-1, utf8, "
+             "utf-8; no connection was opened", v);
+    return -1;
+}
+
 static smartwire_conn *nz_connect(const char *host, int port, const char *database,
                     const char *user, const char *password, int use_krb5,
                     int security_level, const char *ssl_verify,
@@ -4827,6 +5003,10 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
      * NULL for the positional entry points: the defaults. */
     sw_keepalive ka;
     if (sw_keepalive_resolve(kopts, &ka, errbuf, errlen)) return NULL;
+    /* (#948) Check char_varchar_encoding before any network I/O. */
+    int cv_enc;
+    if (sw_cv_enc_parse(kopts ? kopts->char_varchar_encoding : NULL, &cv_enc,
+                        errbuf, errlen)) return NULL;
     /* (#134 amendment) The flag demands TLS: cleartext is worse than a
      * non-forward-secret TLS session. security_level 1 never asks for TLS,
      * so refuse it before any network I/O. */
@@ -4906,6 +5086,7 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     c = calloc(1, sizeof *c);
     if (!c) { close(fd); snprintf(errbuf, errlen, "out of memory"); return NULL; }
     c->fd = fd;
+    c->cv_enc = cv_enc;                /* (#948) */
     c->update_count = -1;
     c->drain_timeout_ms = 60000;       /* (#816) owner default: 60 s */
     c->peer = peer;                    /* (#188) the cancel socket dials this */
@@ -5325,6 +5506,13 @@ smartwire_conn *smartwire_connect(const char *host, int port, const char *databa
  * the size the caller states. */
 #define SW_OPTS_SIZE_028 offsetof(smartwire_opts, tcp_keepalive)
 #define SW_OPTS_SIZE_KA (offsetof(smartwire_opts, tcp_keepalive_count) + sizeof(int))
+/* (#948) A struct that covers char_varchar_encoding. The 0.2.10 struct ends
+ * with tcp_keepalive_count, and the new pointer starts at or after its end:
+ * a 0.2.10 caller states a size below this, so its bytes past the end of
+ * its struct are never read. */
+#define SW_OPTS_SIZE_ENC (offsetof(smartwire_opts, char_varchar_encoding) + sizeof(const char *))
+_Static_assert(offsetof(smartwire_opts, char_varchar_encoding) >= SW_OPTS_SIZE_KA,
+               "char_varchar_encoding must start after the 0.2.10 fields");
 
 smartwire_conn *smartwire_connect_opts(const smartwire_opts *o,
                     char *errbuf, size_t errlen)
@@ -5363,6 +5551,8 @@ smartwire_conn *smartwire_connect_opts2(const smartwire_opts *o, size_t opts_siz
     size_t n = opts_size < sizeof v ? opts_size : sizeof v;
     if (opts_size < SW_OPTS_SIZE_KA && n > offsetof(smartwire_opts, tcp_keepalive))
         n = offsetof(smartwire_opts, tcp_keepalive);
+    if (opts_size < SW_OPTS_SIZE_ENC && n > offsetof(smartwire_opts, char_varchar_encoding))
+        n = offsetof(smartwire_opts, char_varchar_encoding);    /* (#948) */
     memcpy(&v, o, n);
     /* kerberos = 1 ignores password by contract, so pass NULL rather than
      * whatever happened to be in the struct. */

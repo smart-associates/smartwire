@@ -16,8 +16,10 @@
  * byte-level wire specification.
  *
  * Result values are UTF-8 C strings rendered exactly as the appliance's
- * text format (CHAR/VARCHAR arrive as LATIN9 on the wire and are
- * transcoded); a NULL pointer represents SQL NULL.
+ * text format; a NULL pointer represents SQL NULL. CHAR/VARCHAR table
+ * columns arrive in the bytes the database stores, LATIN9 by default, and
+ * are transcoded; smartwire_opts.char_varchar_encoding selects LATIN1 or
+ * UTF-8 instead (#948).
  *
  *   char err[512];
  *   smartwire_conn *c = smartwire_connect("nps-host", 5480, "DEVELOPMENT", "admin",
@@ -201,6 +203,34 @@ typedef struct {
     int tcp_keepalive_idle;
     int tcp_keepalive_interval;
     int tcp_keepalive_count;
+
+    /*
+     * (#948, after 0.2.10) The decode of CHAR, VARCHAR and VARFIXEDCHAR table
+     * columns. An NPS database keeps these types in one byte per character,
+     * normally LATIN9. Some sites store LATIN1 text, or the raw UTF-8 bytes
+     * of an application, in them; the LATIN9 decode then gives wrong
+     * characters with no error. NCHAR, NVARCHAR and JSON are always UTF-8.
+     *
+     *   NULL                                  LATIN9 (ISO 8859-15), the default
+     *   "latin9", "latin-9", "iso-8859-15"    LATIN9
+     *   "latin1", "latin", "iso-8859-1"       LATIN1 (ISO 8859-1)
+     *   "utf8", "utf-8"                       UTF-8
+     *
+     * The match ignores case. Any other value (also "") fails the connect
+     * before any network I/O. Under UTF-8, a value whose bytes are not valid
+     * UTF-8 fails the statement with an error that names the column and
+     * "(SQLSTATE 22021)". The value never becomes NULL, an empty string or a
+     * replacement character. The library reads the server answer to its end
+     * first, so the connection stays usable. A server error that follows
+     * comes first, with its SQLSTATE, and the decode error follows after
+     * "; also: ". In a stream, smartwire_stream_next() returns -1 only after
+     * it has read the rest of the statement (no cancel), so a bad byte early
+     * in a big stream blocks for the whole transfer.
+     *
+     * Only smartwire_connect_opts2() reads this field, and only when
+     * opts_size covers it. The older entry points use LATIN9.
+     */
+    const char *char_varchar_encoding;
 } smartwire_opts;
 
 /*
@@ -274,7 +304,8 @@ smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *opts,
  * opts_size covers all four of them; otherwise they take the defaults.
  * smartwire_connect_opts() and smartwire_connect_opts_flags() read only the
  * 0.2.8 fields and always use the keepalive defaults. Pass sizeof(smartwire_opts)
- * here to set keepalive.
+ * here to set keepalive. (#948) The library reads char_varchar_encoding only
+ * when opts_size covers it; a smaller struct gets LATIN9.
  */
 smartwire_conn *smartwire_connect_opts2(const smartwire_opts *opts, size_t opts_size,
                     unsigned int flags, char *errbuf, size_t errlen);
