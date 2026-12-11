@@ -66,10 +66,11 @@ class TestScheduler
     @writable[io] = f if (events & IO::WRITABLE).nonzero?
     @waiting[f] = now + timeout if timeout
     r = Fiber.yield
+    r || false
+  ensure # also when Fiber#raise ends the wait (#1026)
     @waiting.delete(f)
     @readable.delete(io)
     @writable.delete(io)
-    r || false
   end
 
   def kernel_sleep(d = nil)
@@ -196,6 +197,42 @@ check(inner.is_a?(SmartWire::Error) && inner.message.include?('busy'), "a call f
 check(nf.seen.count { |q| q == 'SELECT 9' }.zero?, 'the inner statement was not sent')
 cn.close
 nf.close
+
+# 6. (#1026 M3) Fiber#raise during the drain after a cancel (Async::Task#stop
+# raises in the task this way). handle_interrupt does not hold it back. The
+# drain must still read the answer to 'Z' (bounded by the cancel deadline),
+# and only then raise. Before, the raise left the drain and the driver
+# closed the socket under the running statement (NPS 7.2 restarts).
+slowcancel = FakeNps.new do |sql, sock, f|
+  if sql == 'LONG'
+    f.wait_cancel(5)
+    sleep 1.0 # the server needs 1 s to end the cancelled statement
+    sock.write(server_error('ERROR:  Query was cancelled.'))
+  else sock.write(row_desc + data_row(1) + done + ready)
+  end
+end
+[:query, :each_row].each do |how|
+  cm = connect(slowcancel)
+  cm.query_timeout = 0.2 if how == :query
+  out = nil
+  Thread.new do
+    Fiber.set_scheduler(TestScheduler.new)
+    q = Fiber.schedule do
+      how == :query ? cm.query('LONG') : cm.each_row('LONG', timeout: 0.2) { nil }
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      out = e
+    end
+    Fiber.schedule do
+      sleep 0.6 # the drain after the cancel runs now
+      q.raise(RuntimeError, 'task stopped') if q.alive?
+    end
+  end.join
+  check(out.is_a?(RuntimeError) && out.message == 'task stopped', "#{how}: the Fiber#raise goes to the caller: #{out.inspect}")
+  check(!cm.closed?, "#{how}: the socket stayed open: the drain read the answer to 'Z'")
+  check(!cm.closed? && cm.query('SELECT 1').rows == [['1']], "#{how}: the connection is in step after the drain")
+  cm.close unless cm.closed?
+end
+slowcancel.close
 c.close
 fake.close
 finish!

@@ -1180,6 +1180,7 @@ module SmartWire
     def end_open_stream(stream)
       return unless @streaming && @open_stream.equal?(stream)
 
+      @drain_exc = nil
       ok = begin
         !(@busy && @s) || drain_until(nil, idle: drain_seconds)
       rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
@@ -1192,6 +1193,8 @@ module SmartWire
       # (#1026) The suspended reader of the stream never resumes, so its
       # claim on the connection ends here.
       @cancel_mutex.synchronize { @owner = nil }
+      close_quietly if !ok && @drain_exc # (#1026) the kept exception goes first
+      raise_drain_exc
       return if ok
 
       stream_lost!
@@ -1582,6 +1585,7 @@ module SmartWire
 
       @busy = true # until this statement's 'Z' is read (#188)
       @interrupted = false
+      @drain_exc = nil # (#1026) an exception that a drain keeps until its end
       # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
       @s.write("P\xFF\xFF\xFF\xFF".b + sql.b + "\0")
       @s.flush
@@ -1967,7 +1971,8 @@ module SmartWire
       # No drain deadline starts, nothing reports a timeout, and the driver
       # reads the answer as normal. Before, it closed the socket after
       # drain_seconds, under a statement that still ran, and said 57014.
-      unless @backend_pid && @backend_key && @peer && send_cancel_request
+      sent = @backend_pid && @backend_key && @peer && send_cancel_shielded
+      unless sent || @drain_exc
         warn 'smartwire: WARNING - the query timeout expired, but the cancel request could not be sent; ' \
              'the statement runs on and the driver reads its answer'
         retry
@@ -1975,7 +1980,7 @@ module SmartWire
       # (#983) Tell run_query that a timeout ended the statement, so that a
       # COMMIT among it gets its outcome (40000 or 08007), as for #298.
       @interrupted = $!
-      Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql, sent: true) }
+      Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql, sent: sent) }
       raise
     rescue *DRIVER_ERRORS
       # Only the driver's own errors (and transport errors) skip the drain.
@@ -2037,12 +2042,15 @@ module SmartWire
       @wait_budget = nil
       return unless @busy && @s
 
+      @drain_exc = nil
       ok = begin
         drain_until(nil, idle: drain_seconds)
       rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
         warn "smartwire: WARNING - the read of the rest of the stream failed (#{e.message})"
         false
       end
+      close_quietly if !ok && @drain_exc # (#1026) the kept exception goes first
+      raise_drain_exc
       stream_lost! unless ok
     end
 
@@ -2283,9 +2291,46 @@ module SmartWire
     # the deadline, and the driver closed the socket under a running query.
     # sent: true when the caller sent the first cancel already.
     def cancel_and_drain(sql, sent: false)
+      cancel_and_drain_body(sql, sent)
+      raise_drain_exc
+    end
+
+    # (#1026) An exception that reached a wait of the drain (Fiber#raise:
+    # handle_interrupt does not hold it back, so Async::Task#stop arrives
+    # here). The drain went on to 'Z' (or its deadline); now it goes on.
+    def raise_drain_exc
+      return unless (e = @drain_exc)
+
+      @drain_exc = nil
+      raise e
+    end
+
+    # (#1026) send_cancel_request inside a drain: an exception other than a
+    # transport error is kept for raise_drain_exc and counts as a failed send.
+    def send_cancel_shielded
+      send_cancel_request
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      @drain_exc ||= e
+      false
+    end
+
+    # (#1026) A wait of the drain. An exception that is not a driver or
+    # transport error (Fiber#raise) is kept, and the drain reads on: a raise
+    # out of the drain left the answer on the socket, and the driver then
+    # closed the socket under the running statement (NPS 7.2 restarts).
+    def drain_wait(dir, left)
+      SmartWire.wait_ready(@s, dir, left)
+    rescue *DRIVER_ERRORS
+      raise
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      @drain_exc ||= e
+      nil
+    end
+
+    def cancel_and_drain_body(sql, sent)
       @cancel_deadline = @resend_at = nil
       can = @backend_pid && @backend_key && @peer
-      if sent || (can && send_cancel_request)
+      if sent || (can && send_cancel_shielded)
         cancel_went_out
       elsif can
         warn 'smartwire: WARNING - the cancel request could not be sent; the statement runs on, and the driver ' \
@@ -2326,7 +2371,7 @@ module SmartWire
     def cancel_tick
       @resend_at = nil
       first = @cancel_deadline.nil?
-      if send_cancel_request
+      if send_cancel_shielded
         cancel_went_out if first
       elsif first
         @resend_at = mono + (self.class.drain_seconds / 2.0)
@@ -2384,8 +2429,8 @@ module SmartWire
         left = 0 if left&.negative?
 
         case (chunk = @s.read_nonblock(n - (@rbuf.bytesize - @rpos), exception: false))
-        when :wait_readable then SmartWire.wait_ready(@s, :read, left)
-        when :wait_writable then SmartWire.wait_ready(@s, :write, left)
+        when :wait_readable then drain_wait(:read, left)
+        when :wait_writable then drain_wait(:write, left)
         when nil then return nil
         else @rbuf << chunk
         end
