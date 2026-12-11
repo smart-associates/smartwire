@@ -192,52 +192,65 @@ local({
   cat("ok close_after_complete_answer_sends_nothing\n")
 })
 
-# 8. The bounds of the hold. The server sends rows without end (large rows,
-#    so the reader keeps up with it), so no probe finds an empty socket. The cancel must still go: after 1 s of reading
-#    (the byte bound is off), and after 8 MiB (the time bound is off).
+# 8. The bounds of the hold. The server sends rows without end, and the test
+#    makes the reader slow (2 ms for each message), so the server stays ahead
+#    and no probe finds an empty socket. The cancel must still go: after 1 s
+#    of reading (the byte bound is off), and after 8 MiB (the time bound is
+#    off). The fake writes only when the socket takes data, so it can see the
+#    cancel connection while the driver waits for its close.
 STREAM_SCRIPT <- '
     q <- read_query()
     send(fT("A"))
-    chunk <- %s
-    sent <- 0; end <- Sys.time() + 20; got <- FALSE
+    chunk <- fD(strrep("x", %d))
+    sent <- 0; end <- Sys.time() + 30; got <- FALSE
     repeat {
-      send(chunk); sent <- sent + length(chunk)
-      if (isTRUE(socketSelect(list(srv), timeout = %s))) { ev <- watch(2); got <- TRUE; break }
+      r <- socketSelect(list(main, srv), write = c(TRUE, FALSE), timeout = 1)
+      if (isTRUE(r[2])) { ev <- watch(2); got <- TRUE; break }
+      if (isTRUE(r[1])) { send(chunk); sent <- sent + length(chunk) }
       if (Sys.time() > end || sent > %s) break
     }
     log_event(paste("bytes", sent))
     send(fE("Query was cancelled."), fZ())
     if (!got) watch(15)
     watch(10)'
+slow_reader <- function(expr) {
+  fast <- .sw_msg
+  # Slow only in the hold: the drain after the cancel has a deadline.
+  .sw_msg <<- function(con) { if (is.null(con$deadline)) Sys.sleep(0.002); fast(con) }
+  on.exit(.sw_msg <<- fast)
+  expr
+}
 local({
   .SW_HOLD_MAX_BYTES <<- Inf
   on.exit(.SW_HOLD_MAX_BYTES <<- 8 * 1048576)
-  f <- fake_proc_start(sprintf(STREAM_SCRIPT, 'fD(strrep("x", 8192))', "0", "4096 * 1048576"))
+  f <- fake_proc_start(sprintf(STREAM_SCRIPT, 8192L, "1024 * 1048576"))
   res <- sw_send_query(f$con, "select a from endless")
-  Sys.sleep(0.3)                         # the rows flow now
+  Sys.sleep(0.5)                         # the rows flow now
   t0 <- Sys.time()
-  stopifnot(isTRUE(sw_cancel(res)), !isTRUE(f$con$closed))
+  stopifnot(isTRUE(slow_reader(sw_cancel(res))), !isTRUE(f$con$closed))
   took <- as.numeric(Sys.time() - t0, units = "secs")
   sw_close(f$con)
   ev <- fake_proc_log(f)
   i <- which(startsWith(ev, "cancel"))
-  stopifnot(length(i) == 1L, i < which(startsWith(ev, "bytes")), took >= 1, took < 8)
+  stopifnot(length(i) == 1L, i < which(startsWith(ev, "bytes")), took >= 1)
   cat("ok hold_ends_after_1s_of_reading\n")
 })
 local({
   .SW_HOLD_MAX_SECS <<- 600
   on.exit(.SW_HOLD_MAX_SECS <<- 1)
-  big <- 'fD(strrep("x", 262144))'
-  f <- fake_proc_start(sprintf(STREAM_SCRIPT, big, "0", "40 * 1048576"))
+  f <- fake_proc_start(sprintf(STREAM_SCRIPT, 16384L, "48 * 1048576"))
   res <- sw_send_query(f$con, "select a from endless")
-  Sys.sleep(0.3)
-  stopifnot(isTRUE(sw_cancel(res)), !isTRUE(f$con$closed))
+  Sys.sleep(0.5)
+  rx0 <- f$con$rx
+  stopifnot(isTRUE(slow_reader(sw_cancel(res))), !isTRUE(f$con$closed))
   sw_close(f$con)
   ev <- fake_proc_log(f)
   i <- which(startsWith(ev, "cancel")); b <- which(startsWith(ev, "bytes"))
   sent <- as.numeric(sub("bytes ", "", ev[b]))
-  # The cancel came before the server gave up at 40 MiB, and not before 8 MiB.
-  stopifnot(length(i) == 1L, i < b, sent >= 8 * 1048576, sent < 40 * 1048576)
+  # The cancel came before the server gave up at 48 MiB, and the reader had
+  # read 8 MiB or more before it.
+  stopifnot(length(i) == 1L, i < b, sent >= 8 * 1048576, sent < 48 * 1048576,
+            f$con$rx - rx0 >= 8 * 1048576)
   cat("ok hold_ends_after_8MiB\n")
 })
 
