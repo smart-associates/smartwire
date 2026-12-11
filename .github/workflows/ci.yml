@@ -610,6 +610,27 @@ jobs:
       - run: ruby smartwire-ruby/test/char_encoding_950_test.rb
       # (#1000) invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows raises 22021
       - run: ruby smartwire-ruby/test/utf8_check_1000_test.rb
+      # (#983) transaction API, autocommit, the failed state, notices
+      - run: ruby smartwire-ruby/test/tx_api_983_test.rb
+      # (#983) typed: true values; Date, BC and Blob binds
+      - run: ruby smartwire-ruby/test/typed_values_983_test.rb
+      # (#983) prepare and execute_batch: one transaction, chunks, split check
+      - run: ruby smartwire-ruby/test/batch_prepare_983_test.rb
+      # (#983) SmartWire::Pool: limit, timeout, reset at checkin, threads
+      - run: ruby smartwire-ruby/test/pool_983_test.rb
+      # (#983) server waits yield to other fibers under a Fiber scheduler
+      - run: ruby smartwire-ruby/test/fiber_io_983_test.rb
+      # (#983) session settings (#102): catalog copy gate, types, files, trust, query_timeout
+      - run: ruby smartwire-ruby/test/session_settings_983_test.rb
+      # (#983) second review of PR #1026: COMMIT outcome after a timeout, claims, leases, session allowlist, drain exits
+      - run: ruby smartwire-ruby/test/review2_1026_test.rb
+      - run: ruby smartwire-ruby/test/cancel_hold_983_test.rb
+      - run: ruby smartwire-ruby/test/json_decode_1063_test.rb
+      - run: ruby smartwire-ruby/test/catalog_1017_test.rb
+      # (#983) the Sequel adapter (sequel-smartwire) against the fake appliance
+      - run: sudo gem install --no-document --conservative sequel -v 5.86.0
+      - run: ruby smartwire-ruby/sequel-smartwire/test/sequel_adapter_983_test.rb
+      - run: ruby smartwire-ruby/sequel-smartwire/test/sequel_schema_1017_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
