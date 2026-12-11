@@ -75,8 +75,17 @@ impl Env {
         for (k, v) in std::env::vars_os() {
             let Some(k) = k.to_str().map(str::to_string) else { continue };
             if !k.starts_with(ENV_PREFIX) && !["HOME", "TZDIR", "ProgramData", "APPDATA"].contains(&k.as_str()) { continue; }
+            // (#1054) The unit tests of the crate never read the session
+            // files of the machine or the SMARTWIRE_SESSION_* variables of
+            // the shell that runs them: a developer setting must not change
+            // a test result. A test that needs a source builds its own Env.
+            if cfg!(test) && k.starts_with(ENV_PREFIX) { continue; }
             let v = v.into_string().map_err(|_| format!("the environment variable {k} is not valid UTF-8"))?;
             vars.push((k, v));
+        }
+        if cfg!(test) {
+            vars.push((ENV_MACHINE_FILE.into(), String::new()));
+            vars.push((ENV_USER_FILE.into(), String::new()));
         }
         Ok(Env { vars, machine_uid: 0, user_uid: current_uid() })
     }
@@ -212,6 +221,12 @@ fn build_index(shipped: &[Row], site: &[Row]) -> Result<HashMap<String, Row>, St
 fn read_checked(path: &str, kind: &str, trust: &str, env: &Env) -> Result<Option<String>, String> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // (#1054) Remove '.' and '..' first, and check and read the SAME
+    // normalised path. Without it, "dir/link/../f.conf" passed the folder
+    // check (the folder "dir/link/.." is no link), and the open then went
+    // through the link.
+    let norm = lexical_normal(path);
+    let path = norm.as_str();
     let lst = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -252,6 +267,23 @@ fn read_checked(path: &str, kind: &str, trust: &str, env: &Env) -> Result<Option
     let mut text = String::new();
     f.read_to_string(&mut text).map_err(|e| format!("cannot read the {kind} session file {path}: {e}"))?;
     Ok(Some(text))
+}
+
+/// (#1054) An absolute path with no '.' and no '..' component, made from
+/// the text alone (as Python's os.path.abspath does): '..' removes the
+/// component before it. Root stays root. A relative path is refused by
+/// the caller before this runs.
+fn lexical_normal(path: &str) -> String {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for c in std::path::Path::new(path).components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => { if out.parent().is_some() { out.pop(); } }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out.to_string_lossy().into_owned()
 }
 
 /// This driver cannot read Windows file security without a dependency, so
@@ -616,6 +648,14 @@ mod tests {
     #[test]
     fn catalog_copy_equals_the_source_980() {
         let src = concat!(env!("CARGO_MANIFEST_DIR"), "/../session-settings.json");
+        // (#1054) Outside the repository (a crate from a registry) the
+        // shared catalog does not exist: skip with a clear message. In the
+        // repository a missing catalog is still a failure.
+        let in_repo = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.git")).exists();
+        if !in_repo {
+            eprintln!("SKIPPED catalog_copy_equals_the_source_980: not in the smartwire repository, so {src} cannot be compared");
+            return;
+        }
         let other = std::fs::read_to_string(src).expect("the shared catalog must be readable from the repo");
         assert_eq!(other, SHIPPED_JSON, "src/session-settings.json differs from {src}");
         assert!(shipped().len() > 10);
@@ -786,6 +826,19 @@ mod tests {
         let two = t.file("two.conf", "[nps1:5480/SALES]\npriority = LOW\n[NPS1:5480/sales]\npriority = HIGH\n", 0o644);
         let err = res(&env(&[(ENV_USER_FILE, &two)]), &[]).unwrap_err();
         assert!(err.contains("(line 1)") && err.contains("(line 3)") && err.contains("both match"), "{err}");
+        // (#1054) A '..' after a folder link cannot get past the folder
+        // check: the driver checks and reads the normalised path.
+        std::fs::create_dir_all(t.0.join("real/sub")).unwrap();
+        let inner = t.0.join("real/up.conf");
+        std::fs::write(&inner, "[default]\npriority = LOW\n").unwrap();
+        std::os::unix::fs::symlink(t.0.join("real/sub"), t.0.join("dirlink")).unwrap();
+        let via_link = format!("{}/dirlink/../up.conf", t.0.display());
+        assert!(res(&env(&[(ENV_USER_FILE, &via_link)]), &[]).unwrap().is_empty(),
+                "the file behind the folder link must not be read");
+        let direct = format!("{}/real/./sub/../up.conf", t.0.display());
+        assert_eq!(sqls(&res(&env(&[(ENV_USER_FILE, &direct)]), &[]).unwrap()), vec!["ALTER SESSION SET PRIORITY TO LOW"]);
+        assert_eq!(lexical_normal("/a/./b/../c"), "/a/c");
+        assert_eq!(lexical_normal("/../x"), "/x");
         // A missing file is not an error; a relative path is.
         assert!(res(&env(&[(ENV_USER_FILE, "/nonexistent/sw980.conf")]), &[]).unwrap().is_empty());
         assert!(res(&env(&[(ENV_USER_FILE, "rel/session.conf")]), &[]).unwrap_err().contains("not absolute"));
@@ -793,6 +846,18 @@ mod tests {
         // in the target section is not "given twice"; the target wins.
         let sec = t.file("sec.conf", "[default]\ntimezone = UTC\n[nps1:5480/sales]\ntime_zone = Etc/UTC\n", 0o644);
         assert_eq!(sqls(&res(&env(&[(ENV_USER_FILE, &sec)]), &[]).unwrap()), vec!["SET TIME ZONE 'Etc/UTC'"]);
+    }
+
+    /// (#1054) A unit test never reads a SMARTWIRE_SESSION_* variable of
+    /// the shell, or the session files of the machine and the user.
+    #[test]
+    fn unit_tests_ignore_the_real_sources_1054() {
+        std::env::set_var("SMARTWIRE_SESSION_PRIORITY", "LOW");
+        let e = Env::process().unwrap();
+        std::env::remove_var("SMARTWIRE_SESSION_PRIORITY");
+        assert!(e.get("SMARTWIRE_SESSION_PRIORITY").is_none());
+        assert_eq!((e.get(ENV_MACHINE_FILE), e.get(ENV_USER_FILE)), (Some(""), Some("")));
+        assert!(resolve("nps1", 5480, "SALES", &[], &e).unwrap().is_empty());
     }
 
     #[test]
