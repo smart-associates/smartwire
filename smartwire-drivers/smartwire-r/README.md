@@ -10,13 +10,91 @@ Verified live against classic **NPS 7.2** (MD5 auth) and current
 
 ## Install
 
-There is no CRAN package. Copy or reference the file `R/smartwire.R` of this
-driver, and `source()` it with the full path when your script is in another
-folder:
+The driver is an R package (#988): the DBI backend plus the low-level
+`sw_*` functions. Install it from this folder:
+
+```sh
+R CMD INSTALL smartwire-drivers/smartwire-r
+```
+
+or, from R, `install.packages("smartwire-drivers/smartwire-r", repos = NULL,
+type = "source")`. The package needs the CRAN packages DBI, bit64, blob and
+hms. It has no compiled code.
+
+Where no package can be installed, the file `R/smartwire.R` still works
+alone with base R. It gives the `sw_*` functions only (no DBI):
 
 ```r
 source("/path/to/smartwire-drivers/smartwire-r/R/smartwire.R")
 ```
+
+## DBI (#988)
+
+```r
+library(DBI)
+con <- dbConnect(smartwire::Smartwire(), host = "nps-host", dbname = "DEV",
+                 user = "admin", password = "secret")
+
+dbGetQuery(con, "SELECT id, name, created FROM customers WHERE id = ?",
+           params = list(42L))
+
+res <- dbSendQuery(con, "SELECT * FROM big_table")
+while (!dbHasCompleted(res)) {
+  chunk <- dbFetch(res, n = 10000)     # at most 10000 rows in memory
+}
+dbClearResult(res)
+
+dbWithTransaction(con, {
+  dbExecute(con, "UPDATE t SET active = false WHERE id = ?", params = list(7L))
+  dbWriteTable(con, "T_COPY", mtcars, overwrite = TRUE)
+})
+dbDisconnect(con)
+```
+
+- `dbConnect()` takes `host`, `dbname` (or `database`), `user`, `password`,
+  `port` and every argument of `sw_connect()` (`query_timeout`,
+  `char_varchar_encoding`, ...). `bigint` sets the R type of BIGINT:
+  `"integer64"` (default, exact), `"numeric"`, `"integer"` (`NA` with a
+  warning outside the 32-bit range) or `"character"`.
+- NPS folds an unquoted name to upper case: `SELECT 1 AS a` gives the column
+  `A`. `fold_names = TRUE` in `dbConnect()` gives such names in lower case,
+  and quotes a lower-case name in upper case (`dbWriteTable(con, "sales", df)`
+  makes `SALES`, which plain SQL finds). The default `FALSE` keeps the names
+  of the server.
+- Columns are typed from the type OID of each column: BOOLEAN is logical;
+  BYTEINT, SMALLINT and INTEGER are integer; BIGINT follows `bigint`; REAL,
+  DOUBLE and NUMERIC are numeric (NUMERIC above 15 digits loses precision:
+  use the `sw_*` functions for the exact text); DATE is `Date`; TIMESTAMP is
+  `POSIXct` in UTC; TIME is `hms`; VARBINARY is `blob`; INTERVAL, TIMETZ,
+  JSON and the text types are character. A value that does not convert is an
+  error, never a silent `NA`.
+- `dbSendQuery()` streams one statement: `dbFetch(res, n)` reads at most `n`
+  rows from the socket. A text of several statements is read whole, and the
+  result holds the rows of the last row set. One result is open on a
+  connection at a time: a new statement closes the open result with a
+  warning. `dbClearResult()` before the end reads the rest and drops it, with
+  no cancel. `sw_cancel(res)` cancels it on the server.
+- Parameters use `?`. NPS has no server-side bind on this channel, so the
+  driver writes each value as a SQL literal: strings with each quote
+  doubled, numbers as the shortest text that reads back as the same double,
+  `Date`, `POSIXct` and `hms` with a cast. `NaN` and `Inf` are errors. A
+  parameter vector of length n runs the statement n times (500 statements in
+  one round trip); `dbGetRowsAffected()` gives the total from the server
+  tags.
+- `dbBegin()`, `dbCommit()`, `dbRollback()` and `dbWithTransaction()` use the
+  transaction rules below: a `dbCommit()` of a failed transaction rolls back
+  and fails with SQLSTATE 40000.
+- `dbWriteTable()` runs in one transaction (or in the open one of the
+  caller): CREATE TABLE (or TEMP TABLE), then INSERT statements, 500 for each
+  round trip. It checks the inserted count from the server. A character
+  column becomes `NVARCHAR(n)` with n from the data (at least 255, at most
+  16000), so every Unicode character fits.
+- `dbListTables()` and `dbExistsTable()` read the catalog queries of
+  `catalog-queries.json` (tables and views of the current schema). A string
+  name is one identifier with its exact case; use `DBI::Id(schema = , table = )`
+  for another schema.
+- `sw_notices(con)` gives the NOTICE texts of the last statement (at most
+  100), for a DBI connection too.
 
 ## Quick start
 
@@ -100,7 +178,8 @@ accepts the statement. When the server refuses it, the connect fails.
 | `sw_fetch(res, n = 1000L)` | `data.frame` | Next rows, at most `n`. `n = -1` or `Inf` reads all the rest. After the end, a data.frame with 0 rows. |
 | `sw_has_completed(res)` | logical | `TRUE` when the answer has ended and every row was fetched. |
 | `sw_clear_result(res)` | logical, invisibly | End a streamed result. It reads the rest of the answer and drops it, with no cancel. `TRUE` when the connection is usable. |
-| `sw_cancel(res)` | logical, invisibly | Cancel a streamed result on the server, then drop the rest. `TRUE` when the connection is usable. |
+| `sw_cancel(res)` | logical, invisibly | Cancel a streamed result on the server, then drop the rest. `TRUE` when the connection is usable. A DBI result of `dbSendQuery()` works too. |
+| `sw_notices(con)` | character | NOTICE texts of the last call, oldest first, at most 100 (#988). A DBI connection works too. |
 
 Errors: every error of a query call has the class `smartwire_error`, with the
 fields `message`, `results`, `sqlstate` and `rule`. `results` holds the results
@@ -385,8 +464,6 @@ sw_execute(con, paste0(
 Values arrive as character columns rendered exactly like the appliance's
 text output - coerce with `as.integer`/`as.numeric`/`as.Date` per
 `attr(df, "oids")` as your analysis needs.
-
-Packaged publication coming soon. Until then: `source()` the single file.
 
 ---
 Built by [Smart Associates](https://smart-associates.biz) - two decades of

@@ -793,6 +793,11 @@ sw_clear_result <- function(res) {
 # (#816) Stop a streamed result on the server: the NPS cancel request, then the
 # rest of the answer is read and dropped. TRUE when the connection is usable.
 sw_cancel <- function(res) {
+  # (#988) A DBI result (dbSendQuery()) works too: its stream, if it has one.
+  if (isS4(res)) {
+    res <- res@ptr$stream
+    if (is.null(res)) return(invisible(TRUE))
+  }
   if (!identical(res$state, "open") || isTRUE(res$eof)) {
     if (identical(res$state, "open")) { res$state <- "cleared"; res$st$rows <- list() }
     return(invisible(!isTRUE(res$con$closed)))
@@ -803,6 +808,7 @@ sw_cancel <- function(res) {
   invisible(ok)
 }
 
+#' @export
 print.smartwire_result <- function(x, ...) {
   cat("<smartwire_result ", x$state, if (isTRUE(x$eof)) ", answer read" else "",
       ", ", length(x$st$rows), " row(s) buffered>\n", sep = "")
@@ -2296,7 +2302,8 @@ sw_query_params <- function(con, sql, params) {
     stop("external-table path refused: '", path, "' is a FIFO with no reader; ",
          "start the reader before the statement", call. = FALSE)
   on.exit(try(close(probe), silent = TRUE), add = TRUE)
-  if (is.function(.sw_test_hook)) .sw_test_hook("after_probe", path)
+  hook <- .sw_test_hook
+  if (is.function(hook)) hook("after_probe", path)
   # (#656 re-review) The reader can leave between the probe and the open, and
   # then the blocking "ab" open would wait for ever. A read end of our own,
   # opened non-blocking (that never waits), keeps the open from blocking. It

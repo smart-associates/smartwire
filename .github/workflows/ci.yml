@@ -825,7 +825,9 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/char_varchar_encoding_954_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
+      # (#988) The R driver is a package: DBI, bit64, blob and hms are its
+      # imports, testthat runs its tests in R CMD check.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core r-cran-dbi r-cran-bit64 r-cran-blob r-cran-hms r-cran-testthat
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/logfile_524_test.R
@@ -875,3 +877,12 @@ jobs:
       # (#988) NOTICE texts reach the caller (sw_notices)
       - run: Rscript test/notices_988_test.R
         working-directory: smartwire-drivers/smartwire-r
+      # (#988) the package: build, then R CMD check with the testthat tests
+      # (the DBI backend offline; the DBItest live suite skips with no lab
+      # variables). A WARNING fails the step, as an ERROR does.
+      - name: R package build and check
+        working-directory: smartwire-drivers/smartwire-r
+        run: |
+          R CMD build --no-build-vignettes .
+          _R_CHECK_FORCE_SUGGESTS_=false R CMD check --no-manual smartwire_*.tar.gz
+          if grep -E "^Status:.*(ERROR|WARNING)" smartwire.Rcheck/00check.log; then exit 1; fi
