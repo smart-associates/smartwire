@@ -261,6 +261,48 @@ try:
     use(conn)
     tbl = smartwire_arrow.stream_arrow(sql="SELECT 1", **CFG).read_all()
     check("NUMERIC exact", tbl.column("N").to_pylist() == [decimal.Decimal("12345678.99")], tbl)
+
+    # 12. A reader dropped inside a running event loop (a notebook cell, an
+    #     async web handler) cannot run its private loop in that thread.
+    #     The drain must still run (the socket never closes in the middle
+    #     of an answer, #188), and a WARNING says why it runs elsewhere.
+    import logging
+    import time
+
+    class LogCatch(logging.Handler):
+        def __init__(self):
+            super().__init__(logging.WARNING)
+            self.texts = []
+
+        def emit(self, record):
+            self.texts.append(record.getMessage())
+
+    unraisable = []
+    old_hook = sys.unraisablehook
+    sys.unraisablehook = lambda u: unraisable.append(repr(u.exc_value))
+    catch = LogCatch()
+    logging.getLogger("smartwire_arrow").addHandler(catch)
+    try:
+        conn = FakeConn(rows(100))
+        use(conn)
+        holder = [smartwire_arrow.stream_arrow(sql="SELECT 1", batch_rows=10, **CFG)]
+        holder[0].read_next_batch()
+
+        async def drop_inside_loop():
+            holder.clear()
+
+        asyncio.run(drop_inside_loop())
+        end = time.monotonic() + 5
+        while len(conn.events) < 2 and time.monotonic() < end:
+            time.sleep(0.02)
+    finally:
+        sys.unraisablehook = old_hook
+        logging.getLogger("smartwire_arrow").removeHandler(catch)
+    check("dropped inside a running loop: drained, then closed",
+          [e[0] for e in conn.events] == ["aclose", "close"], conn.events)
+    check("dropped inside a running loop: no ignored exception", unraisable == [], unraisable)
+    check("dropped inside a running loop: WARNING logged",
+          any("running event loop" in t for t in catch.texts), catch.texts)
 finally:
     restore()
 

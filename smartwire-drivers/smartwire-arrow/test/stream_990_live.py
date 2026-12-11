@@ -12,7 +12,8 @@ Checks on each host:
   - stream_arrow_async gives the same batches;
   - a bound parameter;
   - a reader dropped after its first batch drains (no cancel) and closes,
-    and the appliance answers the next query;
+    and the appliance answers the next query, also when the reader is
+    dropped inside a running event loop;
   - a server error in the statement raises SmartWireError.
 """
 import asyncio
@@ -112,6 +113,21 @@ def run(label, host):
         first = reader.read_next_batch()
         del reader          # drains the rest with no cancel, then closes
         check(label, "dropped reader: first batch was 100 rows", first.num_rows == 100)
+        alive(label, host)
+        # A reader dropped inside a running event loop: the drain runs in a
+        # helper thread (the private loop cannot run in this thread).
+        import threading
+        holder = [na.stream_arrow(sql=sql, batch_rows=100, fetch_size=100, **kw(host))]
+        holder[0].read_next_batch()
+
+        async def drop():
+            holder.clear()
+        asyncio.run(drop())
+        for t in threading.enumerate():
+            if t.name == "smartwire_arrow-drain":
+                t.join(60)
+        check(label, "reader dropped inside a running loop: drain thread ended",
+              not any(t.name == "smartwire_arrow-drain" for t in threading.enumerate()))
         alive(label, host)
         try:
             na.stream_arrow(sql="SELECT id / (id - id) FROM %s" % T, **kw(host)).read_all()

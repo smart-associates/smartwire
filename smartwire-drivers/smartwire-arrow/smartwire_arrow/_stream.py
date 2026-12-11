@@ -14,10 +14,13 @@ connection closes only after the stream has ended or drained.
 
 import asyncio
 import itertools
+import logging
+import threading
 from typing import Any, Dict, List, Optional, Sequence
 
 import pyarrow as pa
 
+_log = logging.getLogger("smartwire_arrow")
 
 def _schema(column_info) -> pa.Schema:
     """The Arrow schema of to_arrow, from the declared column types."""
@@ -166,6 +169,41 @@ def stream_arrow_async(*, host: str, database: str, user: str, password: str, sq
         sql, params, batch_rows, fetch_size, timeout)
 
 
+def _drain_and_close(loop: asyncio.AbstractEventLoop, s: ArrowBatchStream) -> None:
+    try:
+        loop.run_until_complete(s.aclose())
+    finally:
+        loop.close()
+
+
+def _finish(loop: asyncio.AbstractEventLoop, s: ArrowBatchStream) -> None:
+    """Drain the stream and close the connection on the private loop.
+
+    The reader can be dropped in a thread where another event loop runs
+    (a notebook cell, an async handler). That thread cannot run the
+    private loop: run_until_complete raises there, and the socket would
+    close in the middle of the answer when the objects go (NPS 7.2
+    restarts, #188). So the drain then runs in a helper thread. The
+    thread is not a daemon: the process waits for the drain at exit."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        _drain_and_close(loop, s)
+        return
+    _log.warning("smartwire_arrow: a stream_arrow reader was closed inside a running event"
+                 " loop; the stream drains in a helper thread. Use stream_arrow_async in"
+                 " async code")
+
+    def run() -> None:
+        try:
+            _drain_and_close(loop, s)
+        except BaseException as e:  # a thread has no caller to raise to
+            _log.warning("smartwire_arrow: the drain of a dropped stream failed: %s: %s",
+                         type(e).__name__, e)
+
+    threading.Thread(target=run, name="smartwire_arrow-drain", daemon=False).start()
+
+
 def stream_arrow(*, host: str, database: str, user: str, password: str, sql: str,
                  params: Optional[Sequence] = None, port: int = 5480, security_level: int = 0,
                  char_varchar_encoding: str = "latin9", batch_rows: int = 10000,
@@ -215,10 +253,7 @@ def stream_arrow(*, host: str, database: str, user: str, password: str, sql: str
             # Runs at the end, on an error, and when the reader is closed or
             # dropped: the stream drains (no cancel), then the connection
             # and the private loop close.
-            try:
-                loop.run_until_complete(s.aclose())
-            finally:
-                loop.close()
+            _finish(loop, s)
 
     it = batches()
     # Start the generator now, so that its cleanup runs even when the
