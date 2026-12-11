@@ -97,6 +97,55 @@ for my $i (0 .. $#hosts) {
         my ($v) = $dbh->selectrow_array('SELECT V FROM I951_UTF8');
         check(($v // '') eq $U8, "DBI utf8 I951_UTF8 [" . ($v // 'undef') . ']');
         $dbh->disconnect;
+
+        # Transaction rule: a decode error (22021) does not fail the
+        # transaction; the next statement runs and COMMIT commits.
+        my $ct = conn('utf8', $h);
+        $ct->query('BEGIN');
+        my $tx_got = eval { $ct->query('SELECT V FROM I951_ENC'); 1 };
+        my $te = $@;
+        check(!$tx_got && ref $te && ($te->sqlstate // '') eq '22021', 'tx: the SELECT raises 22021');
+        check($ct->transaction_status eq 'active', 'tx: still active after 22021 (got '
+            . $ct->transaction_status . ')');
+        # The LATIN9 bytes of '€uro', not valid UTF-8: the stream test below needs them.
+        $ct->query("INSERT INTO I951_UTF8 VALUES (2, 'plain')");
+        $ct->query("INSERT INTO I951_UTF8 VALUES (3, '€uro')");
+        $ct->query("INSERT INTO I951_UTF8 VALUES (4, '€')");
+        $ct->query('COMMIT');
+        check($ct->transaction_status eq 'idle', 'tx: COMMIT ends the transaction');
+        $ct->disconnect;
+        my $n = $c9->query('SELECT COUNT(*) FROM I951_UTF8 WHERE K IN (2, 3, 4)')->{rows}[0][0];
+        check($n == 3, "tx: the insert after 22021 is committed ($n rows seen from another session)");
+
+        # Early end: unread bad rows never raise, and the connection works.
+        my $cs = conn('utf8', $h);
+        my $st = $cs->query_stream('SELECT K, V FROM I951_UTF8 ORDER BY K');
+        my $first = $st->next_row;
+        my $fin = eval { $st->finish; 1 };
+        check($fin && $first && $first->[1] eq $U8, 'stream: finish after row 1 gives no error'
+            . ($fin ? '' : ": $@"));
+        check($cs->query('SELECT 1')->{rows}[0][0] eq '1', 'stream: SELECT 1 works after the finish');
+        # A full fetch reaches the bad row K=3 and raises 22021 with the column.
+        $st = $cs->query_stream('SELECT K, V FROM I951_UTF8 ORDER BY K');
+        my @ks;
+        my $full = eval { while (my $row = $st->next_row) { push @ks, $row->[0] } 1 };
+        my $se = $@;
+        check(!$full && "@ks" eq '1 2' && ref $se && ($se->sqlstate // '') eq '22021'
+              && "$se" =~ /column 2 \(V\)/, "stream: rows 1 2, then 22021 at K=3: $se");
+        check($cs->query('SELECT 1')->{rows}[0][0] eq '1', 'stream: SELECT 1 works after the error');
+        $cs->disconnect;
+
+        # DBI: finish after one row gives no error.
+        $dbh = DBI->connect("dbi:SmartWire:host=$h;database=$db;char_varchar_encoding=utf8",
+            $user, $pass, { RaiseError => 1, PrintError => 0 });
+        my $sth = $dbh->prepare('SELECT K, V FROM I951_UTF8 ORDER BY K');
+        $sth->execute;
+        $sth->fetchrow_arrayref;
+        my $dfin = eval { $sth->finish; 1 };
+        check($dfin && !$sth->err, 'DBI: finish after one row gives no error');
+        my ($one) = $dbh->selectrow_array('SELECT 1');
+        check(($one // '') eq '1', 'DBI: SELECT 1 works after the finish');
+        $dbh->disconnect;
         1;
     };
     check($ok, 'no unexpected error' . ($ok ? '' : ": $@"));

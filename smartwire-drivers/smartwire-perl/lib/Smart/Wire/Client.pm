@@ -1357,6 +1357,10 @@ sub _step {
         # end the read mid-answer, and the recovery sends a cancel; a close
         # mid-answer restarts NPS 7.2 (#188).
         return '' if defined $self->{char_err};
+        # #951: an early end of a stream drops the rest of the rows unread,
+        # so they are not decoded: a row that the caller never fetches must
+        # never raise a decode error (coordinator rule).
+        return '' if $self->{discard_rows};
         my $row = eval {
             _dbos_decode($self->{dbos}, $body, scalar @{ $rq->{res}{columns} },
                 $self->{char_varchar_encoding});
@@ -2904,6 +2908,7 @@ sub finish {
     local $c->{wait_idle}    = $c->{drain_timeout};
     local $c->{deadline_hit} = 0;
     local $c->{early_end}    = 1;    # _recover_drain: no cancel (owner rule)
+    local $c->{discard_rows} = 1;    # #951: no decode, so no error, for dropped rows
     local $c->{last_data}    = Time::HiRes::time();    # _fill_until: idle deadline
     my $end;
     my $ok = eval {

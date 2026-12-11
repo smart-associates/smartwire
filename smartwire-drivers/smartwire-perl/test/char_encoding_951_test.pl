@@ -255,5 +255,130 @@ my $bad_answer = answer_rows($cols, ['1', 'ok'], ['2', "caf\xE9"], ['3', 'ok too
     check(($one_v // '') eq '1', 'DBI: the next statement works');
 }
 
+# ---- 6. the transaction rule (coordinator decision for #951) -----------------
+# A client-side decode error (22021) never marks the transaction failed. Only
+# a server error does; then the server error and its state win.
+sub tag { msg('C', "$_[0]\0") . ready() }
+# The SQL texts that the client sent, read from the server end.
+sub sent_sql {
+    my $peer = shift;
+    my $buf = '';
+    $peer->blocking(0);
+    while (defined(my $n = sysread($peer, $buf, 65536, length $buf))) { last unless $n }
+    $peer->blocking(1);
+    return [ $buf =~ /P\xff\xff\xff\xff(.*?)\0/gs ];
+}
+{   # (a) BEGIN; a SELECT that raises 22021; the transaction stays active,
+    # the next statement runs, and COMMIT commits.
+    no warnings 'redefine';
+    my $cancels = 0;
+    local *Smart::Wire::Client::_send_cancel = sub { $cancels++; 1 };
+    my ($c, $peer) = fake_client('utf8', tag('BEGIN'), $bad_answer, tag('INSERT 0 1'), tag('COMMIT'));
+    $c->query('BEGIN');
+    check($c->transaction_status eq 'active', 'tx: active after BEGIN');
+    my $ok = eval { $c->query('SELECT * FROM T951'); 1 };
+    my $e = $@;
+    check(!$ok && ref $e && ($e->sqlstate // '') eq '22021', 'tx: the SELECT raises 22021');
+    check($c->transaction_status eq 'active', 'tx: still active after the decode error (got '
+        . $c->transaction_status . ')');
+    my $ins = eval { $c->query('INSERT INTO T951 VALUES (4)'); 1 };
+    check($ins, 'tx: the next statement runs' . ($ins ? '' : ": $@"));
+    my $com = eval { $c->query('COMMIT'); 1 };
+    check($com && $c->transaction_status eq 'idle', 'tx: COMMIT commits' . ($com ? '' : ": $@"));
+    my $sql = sent_sql($peer);
+    check("@$sql" eq 'BEGIN SELECT * FROM T951 INSERT INTO T951 VALUES (4) COMMIT',
+        "tx: the client sent COMMIT, not ROLLBACK (sent: @$sql)");
+    check($cancels == 0, 'tx: no cancel was sent');
+}
+{   # (b) a decode error, then a server error in the same answer: the server
+    # error wins and the transaction is failed.
+    my $div = msg('E', "ERROR:  Division by zero\n\0") . ready();
+    my $answer = answer_rows($cols, ['1', 'ok'], ['2', "caf\xE9"]);
+    $answer =~ s/C\xff\xff\xff\xff.*\z//s;    # the rows, then the error in place of the tag
+    my ($c, $peer) = fake_client('utf8', tag('BEGIN'), $answer . $div, tag('ROLLBACK'), $one);
+    $c->query('BEGIN');
+    my $ok = eval { $c->query('SELECT * FROM T951'); 1 };
+    my $e = $@;
+    check(!$ok && "$e" =~ /Division by zero/ && "$e" !~ /char_varchar_encoding/
+          && (!ref $e || ($e->sqlstate // '') ne '22021'),
+        "tx + server error: the server error wins: $e");
+    check($c->transaction_status eq 'failed', 'tx + server error: the transaction is failed (got '
+        . $c->transaction_status . ')');
+    my $next = eval { $c->query('SELECT 1'); 1 };
+    check(!$next && $@ =~ /abort|roll back|rolled back/i, 'tx + server error: a statement is refused until ROLLBACK');
+    $c->query('ROLLBACK');
+    my $r = eval { $c->query('SELECT 1') };
+    check($r && $r->{rows}[0][0] eq '1' && $c->transaction_status eq 'idle',
+        'tx + server error: after ROLLBACK the connection works');
+}
+{   # Outside a transaction a decode error leaves the state idle.
+    my ($c) = fake_client('utf8', $bad_answer, $one);
+    eval { $c->query('SELECT * FROM T951') };
+    check($c->transaction_status eq 'idle', 'no tx: the state stays idle after 22021');
+}
+
+# ---- 7. an early end never raises for rows the caller did not fetch ---------
+my $tail_bad = answer_rows($cols, ['1', 'ok'], ['2', 'ok'], ['3', "caf\xE9"], ['4', "\xFF"]);
+{   # finish after the first row: the unread bad rows are dropped, no error.
+    no warnings 'redefine';
+    my $cancels = 0;
+    local *Smart::Wire::Client::_send_cancel = sub { $cancels++; 1 };
+    my ($c) = fake_client('utf8', $tail_bad, $one);
+    my $st = $c->query_stream('SELECT * FROM T951');
+    my $r1 = $st->next_row;
+    my $ok = eval { $st->finish; 1 };
+    check($ok, 'stream finish: no error for unread bad rows' . ($ok ? '' : ": $@"));
+    check($cancels == 0, 'stream finish: no cancel');
+    my $r = eval { $c->query('SELECT 1') };
+    check($r && $r->{rows}[0][0] eq '1', 'stream finish: the connection is usable');
+}
+{   # The stream goes out of scope: no error, no warning.
+    my @w;
+    my ($c) = fake_client('utf8', $tail_bad, $one);
+    {
+        local $SIG{__WARN__} = sub { push @w, @_ };
+        my $st = $c->query_stream('SELECT * FROM T951');
+        $st->next_row;
+    }
+    check(!@w, 'stream out of scope: no warning' . (@w ? ": @w" : ''));
+    my $r = eval { $c->query('SELECT 1') };
+    check($r && $r->{rows}[0][0] eq '1', 'stream out of scope: the connection is usable');
+}
+{   # A fetched bad row raises 22021 with the column name.
+    my ($c) = fake_client('utf8', $tail_bad, $one);
+    my $st = $c->query_stream('SELECT * FROM T951');
+    my @got;
+    my $ok = eval { while (my $row = $st->next_row) { push @got, $row->[0] } 1 };
+    my $e = $@;
+    check(!$ok && "@got" eq '1 2' && ref $e && ($e->sqlstate // '') eq '22021'
+          && "$e" =~ /column 2 \(NAME\)/, "stream fetch to the bad row: rows 1 2, then 22021: $e");
+    my $r = eval { $c->query('SELECT 1') };
+    check($r && $r->{rows}[0][0] eq '1', 'stream fetch to the bad row: the connection is usable');
+}
+{   # DBI: finish after one row gives no error; a full fetch gives 22021.
+    no warnings 'redefine';
+    my ($c) = fake_client('utf8', $tail_bad, $one, $tail_bad, $one);
+    local *Smart::Wire::Client::connect = sub { $c };
+    local *Smart::Wire::Client::disconnect = sub { 1 };
+    my $dbh = DBI->connect('dbi:SmartWire:host=h;database=D;char_varchar_encoding=utf8', 'u', 'p',
+        { RaiseError => 1, PrintError => 0 });
+    my $sth = $dbh->prepare('SELECT * FROM T951');
+    $sth->execute;
+    my $row = $sth->fetchrow_arrayref;
+    my $fin = eval { $sth->finish; 1 };
+    check($fin && $row && $row->[0] eq '1' && !$sth->err, 'DBI finish after one row: no error'
+        . ($fin ? '' : ": $@"));
+    my ($v) = $dbh->selectrow_array('SELECT 1');
+    check(($v // '') eq '1', 'DBI finish: the next statement works');
+    $sth = $dbh->prepare('SELECT * FROM T951');
+    $sth->execute;
+    my @ids;
+    my $ok = eval { while (my $r = $sth->fetchrow_arrayref) { push @ids, $r->[0] } 1 };
+    check(!$ok && "@ids" eq '1 2' && ($dbh->state // '') eq '22021'
+          && ($dbh->errstr // '') =~ /column 2 \(NAME\)/, 'DBI fetch to the bad row: 22021 with the column');
+    ($v) = $dbh->selectrow_array('SELECT 1');
+    check(($v // '') eq '1', 'DBI fetch to the bad row: the next statement works');
+}
+
 print $f ? "$f FAILED\n" : "all passed\n";
 exit($f ? 1 : 0);
