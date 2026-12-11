@@ -286,10 +286,66 @@ fn lexical_normal(path: &str) -> String {
     out.to_string_lossy().into_owned()
 }
 
-/// This driver cannot read Windows file security without a dependency, so
-/// it refuses a file that exists (fail closed) instead of a use without the
-/// trust check. A missing file is not an error.
-#[cfg(not(unix))]
+/// (#1054, contract 4.1 and 9.5) Windows: refuse a reparse point (the
+/// file or its folder), open the file, then check the owner and the DACL
+/// of the OPEN file, and for a machine file also of its folder, through
+/// advapi32 (see `winsec`). The check and the read use the same open
+/// file. Before, the driver refused every session file on Windows.
+#[cfg(windows)]
+fn read_checked(path: &str, kind: &str, trust: &str, _env: &Env) -> Result<Option<String>, String> {
+    use std::io::Read;
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let is_link = |m: &std::fs::Metadata| m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let lst = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read the {kind} session file {path}: {e}")),
+    };
+    if is_link(&lst) {
+        return Err(format!("the {kind} session file {path} is refused: it is a symbolic link, junction or reparse point"));
+    }
+    let folder = std::path::Path::new(path).parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    match std::fs::symlink_metadata(&folder) {
+        Ok(m) if is_link(&m) => return Err(format!(
+            "the {kind} session file {path} is refused: its folder {} is a symbolic link, junction or reparse point",
+            folder.display())),
+        Ok(_) => {}
+        Err(e) => return Err(format!("cannot read the folder of the {kind} session file {path}: {e}")),
+    }
+    let mut f = std::fs::File::open(path).map_err(|e| format!("cannot read the {kind} session file {path}: {e}"))?;
+    let st = f.metadata().map_err(|e| format!("cannot read the {kind} session file {path}: {e}"))?;
+    if is_link(&st) {
+        return Err(format!("the {kind} session file {path} is refused: the open file is a reparse point"));
+    }
+    if !st.file_type().is_file() {
+        return Err(format!("the {kind} session file {path} is refused: it is not a regular file"));
+    }
+    let user_sid = if trust == "user" {
+        Some(crate::winsec::sys::user_sid().map_err(|e| format!(
+            "the {kind} session file {path} is refused: cannot read the current user: {e}"))?)
+    } else { None };
+    let mut targets = vec![(None, crate::winsec::sys::Target::Handle(f.as_raw_handle() as *mut _))];
+    if trust == "machine" { targets.push((Some(folder.display().to_string()), crate::winsec::sys::Target::Path(&folder))); }
+    for (label, target) in &targets {
+        let (owner, aces) = crate::winsec::sys::security(target).map_err(|e| format!(
+            "the {kind} session file {path} is refused: cannot read the security of {}: {e}",
+            label.as_deref().unwrap_or(path)))?;
+        if let Some(why) = crate::winsec::acl_verdict(trust, &owner, aces.as_deref(), user_sid.as_deref()) {
+            return Err(format!("the {kind} session file {path} is refused: {}{why}",
+                               label.as_ref().map(|l| format!("its folder {l}: ")).unwrap_or_default()));
+        }
+    }
+    let mut text = String::new();
+    f.read_to_string(&mut text).map_err(|e| format!("cannot read the {kind} session file {path}: {e}"))?;
+    Ok(Some(text))
+}
+
+/// Another system (not Unix, not Windows): the driver cannot check the
+/// file security, so it refuses a file that exists (fail closed) instead
+/// of a use without the trust check. A missing file is not an error.
+#[cfg(not(any(unix, windows)))]
 fn read_checked(path: &str, kind: &str, _trust: &str, _env: &Env) -> Result<Option<String>, String> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

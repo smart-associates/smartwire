@@ -66,6 +66,9 @@ pub mod pool;
 #[cfg(feature = "tokio")]
 pub mod aio;
 mod session;
+// (#1054) The verdict is tested on every system; only Windows calls it.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod winsec;
 mod types;
 mod sqlstate;
 #[cfg(feature = "tls")]
