@@ -124,7 +124,7 @@ function main_conn(f::Fake, s, h)
                 else
                     write(s, after_error())
                 end
-            elseif startswith(sql, "set ")
+            elseif startswith(lowercase(sql), "set ")
                 write(s, vcat(tagf("SET VARIABLE"), frame('Z')))
             else
                 write(s, vcat(tagf("OK"), frame('Z')))

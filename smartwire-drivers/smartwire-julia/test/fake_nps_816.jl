@@ -4,6 +4,11 @@
 # Include it after `include("../src/SmartWire.jl"); using .SmartWire`.
 using Sockets
 
+# (#986) No test reads the session files of the real machine: an empty value
+# switches the machine file and the user file off (contract section 4).
+ENV["SMARTWIRE_SESSION_MACHINE_FILE"] = ""
+ENV["SMARTWIRE_SESSION_USER_FILE"] = ""
+
 const FAKE_PID = Int32(816)
 const FAKE_KEY = Int32(0x0816BEEF)
 
@@ -69,7 +74,7 @@ function fake_main_conn(f::FakeNps, s, head)
         sql = String(buf[6:i-1])
         buf = buf[i+1:end]
         push!(f.seen, sql)
-        if startswith(sql, "set ")
+        if startswith(lowercase(sql), "set ")
             write(s, vcat(tagmsg("SET VARIABLE"), ready())); flush(s)
         else
             f.handler(f, s, sql)
