@@ -13,7 +13,11 @@ namespace SmartAssociates.SmartWire.Protocol;
 ///
 /// Rule: a timer or task that starts inside an ASYNC owner's flow inherits
 /// the mark, so it must never enter the lock. The drain, resend, idle and
-/// timeout timers only send a cancel request or close the socket.
+/// timeout timers only send a cancel request or close the socket. User code
+/// that runs under the lock (the InfoMessage handler) runs with the flow
+/// suppressed, so a task that it starts has no mark (PR #1055 review).
+/// Each outermost entry makes a new mark, so a mark that a task kept from
+/// an earlier entry never matches the owner of a later one.
 /// </summary>
 internal sealed class IoGate
 {
@@ -21,7 +25,7 @@ internal sealed class IoGate
     private readonly AsyncLocal<object?> _flow = new();
     private volatile int _ownerThread = -1;   // a sync owner
     private volatile object? _ownerFlow;      // an async owner
-    private int _count;                       // changed only by the owner
+    private int _count;                       // changed only by the owner, atomically
 
     /// <summary>The current caller owns the lock.</summary>
     internal bool HeldHere =>
@@ -51,8 +55,8 @@ internal sealed class IoGate
     /// the caller holds the semaphore now and becomes the owner.</summary>
     internal void Entered(bool async)
     {
-        if (HeldHere) { _count++; return; }
-        _count = 1;
+        if (HeldHere) { Interlocked.Increment(ref _count); return; }
+        Volatile.Write(ref _count, 1);
         if (async)
         {
             var mark = new object();
@@ -65,7 +69,7 @@ internal sealed class IoGate
     internal void Exit()
     {
         if (!HeldHere) throw new SynchronizationLockException("the session lock is not held by this caller");
-        if (--_count > 0) return;
+        if (Interlocked.Decrement(ref _count) > 0) return;
         if (_ownerFlow is not null) { _ownerFlow = null; _flow.Value = null; }
         _ownerThread = -1;
         _sem.Release();

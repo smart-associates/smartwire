@@ -235,7 +235,8 @@ public sealed class SmartWireCommand : DbCommand
                 // reader dropped rows, the reader still says "timeout".
                 if (sink is RowStream ts)
                     ts.DropReason = $"query timeout expired: the statement ran longer than {timeout} s and the driver cancelled it; the rest of the rows was dropped";
-                try { if (!wire.CancelRunning(runId)) Volatile.Write(ref fired, 0); }
+                // 9.9.3: a held cancel whose later send fails clears the flag too.
+                try { if (!wire.CancelRunning(runId, () => Volatile.Write(ref fired, 0))) Volatile.Write(ref fired, 0); }
                 catch (Exception e)
                 {
                     Volatile.Write(ref fired, 0);
@@ -281,8 +282,10 @@ public sealed class SmartWireCommand : DbCommand
         // the caller saw only "Transaction rolled back by client".
         catch (SmartWireException e) when (Interlocked.Read(ref _cancelledRun) == runId && IsCancelAnswer(e, wire))
         {
+            // PR #1055 review: say which request cancelled the statement.
+            string by = Volatile.Read(ref _cancelledByToken) ? "the cancellation token fired" : "Cancel() was called";
             throw new SmartWireException(
-                $"statement cancelled: Cancel() was called and the server ended the statement; server: {e.Message}", "57014", e);
+                $"statement cancelled: {by} and the server ended the statement; server: {e.Message}", "57014", e);
         }
         finally { Interlocked.CompareExchange(ref _currentRun, 0, runId); }
     }
@@ -292,6 +295,8 @@ public sealed class SmartWireCommand : DbCommand
 
     /// <summary>The run id that Cancel() sent a cancel request for (#440).</summary>
     private long _cancelledRun;
+    /// <summary>The cancel of _cancelledRun came from a cancellation token.</summary>
+    private bool _cancelledByToken;
 
     /// <summary>True when the error is the server's answer to a cancel
     /// request: "Query was cancelled" (NPS 7.2), or, only when a cancel was
@@ -316,14 +321,16 @@ public sealed class SmartWireCommand : DbCommand
     /// <summary>Cancel only the given run, and only while it is this
     /// command's current run (#743 review: a late token retry must never
     /// cancel the next statement).</summary>
-    private bool TryCancel(long run)
+    private bool TryCancel(long run, bool byToken = false)
     {
         if (_conn is null || run == 0 || Interlocked.Read(ref _currentRun) != run) return false;
         // The mark is set before the send: the server error can arrive
         // before CancelRunning returns (as for the timeout timer).
+        Volatile.Write(ref _cancelledByToken, byToken);
         Interlocked.Exchange(ref _cancelledRun, run);
         bool sent = false;
-        try { sent = _conn.Wire.CancelRunning(run); }
+        // 9.9.3: a held cancel whose later send fails clears the mark too.
+        try { sent = _conn.Wire.CancelRunning(run, () => Interlocked.CompareExchange(ref _cancelledRun, 0, run)); }
         finally { if (!sent) Interlocked.CompareExchange(ref _cancelledRun, 0, run); }
         return sent;
     }
@@ -434,7 +441,7 @@ public sealed class SmartWireCommand : DbCommand
                 if (done == 1) return;
                 AsyncCancelHook?.Invoke(isRetry);
                 bool sent;
-                try { sent = TryCancel(Interlocked.Read(ref myRun.Value)); }
+                try { sent = TryCancel(Interlocked.Read(ref myRun.Value), byToken: true); }
                 catch (Exception e)
                 {
                     string w = $"smartwire: WARNING - the cancellation token fired but the cancel could not be sent, so the statement runs on: {e.Message}";
@@ -446,9 +453,13 @@ public sealed class SmartWireCommand : DbCommand
                 if (!sent) (retry ??= new Timer(_ => Fire(true))).Change(50, Timeout.Infinite);
             }
         }
-        // #1016: the callback runs on a pool thread, never inside this
-        // call's flow, so a cancel send never runs under the session lock.
-        using var reg = ct.UnsafeRegister(_ => Fire(false), null);
+        // PR #1055 review: the token callback runs on the thread that
+        // cancels the token (a UI thread, for example). The cancel send dials
+        // a new socket and reads it to EOF (up to 5 s), so the callback only
+        // queues it on a pool thread. UnsafeRegister and the unsafe queue
+        // carry no execution context, so the send never runs with this
+        // call's session-lock mark.
+        using var reg = ct.UnsafeRegister(_ => ThreadPool.UnsafeQueueUserWorkItem(_ => Fire(false), null), null);
         try
         {
             s_asyncRun.Value = myRun;

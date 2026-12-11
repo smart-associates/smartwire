@@ -133,6 +133,8 @@ public sealed class WireProtocol : IDisposable
     internal bool IdleAlive()
     {
         if (_tcp is not { Connected: true } tcp) return false;
+        // 9.10.1: bytes that the driver already took from the socket.
+        if (_rpos < _rlen || _pendingRead is { IsCompleted: true } || _lateEPossible) return false;
         try { return !tcp.Client.Poll(0, System.Net.Sockets.SelectMode.SelectRead); }
         catch (Exception) { return false; }
     }
@@ -161,9 +163,15 @@ public sealed class WireProtocol : IDisposable
     }
     private byte ReadByte()
     {
-        int b = _s.ReadByte();
-        if (b < 0) throw new SmartWireException("connection closed by server");
-        return (byte)b;
+        if (!_buffered)
+        {
+            int b = _s.ReadByte();
+            if (b < 0) throw new SmartWireException("connection closed by server");
+            return (byte)b;
+        }
+        if (_rpos == _rlen && !FillA(false).GetAwaiter().GetResult())
+            throw new SmartWireException("connection closed by server");
+        return _rb[_rpos++];
     }
     /// <summary>Upper bound for one server-supplied length (#52). A real
     /// message body is far smaller; 1 GiB is the 64-bit varlena ceiling.</summary>
@@ -174,22 +182,7 @@ public sealed class WireProtocol : IDisposable
     /// negative or absurd length is a protocol error, never an
     /// OverflowException, and the buffer grows only as bytes arrive, so a
     /// lying length followed by EOF cannot force a huge allocation.</summary>
-    private byte[] ReadN(int n)
-    {
-        if (n < 0 || n > MaxMessageBytes)
-            throw new SmartWireException($"malformed server message: length {n} is out of range");
-        var buf = new byte[Math.Min(n, ReadChunk)];
-        int off = 0;
-        while (off < n)
-        {
-            if (off == buf.Length)
-                Array.Resize(ref buf, (int)Math.Min((long)n, (long)buf.Length * 2));
-            int r = _s.Read(buf, off, buf.Length - off);
-            if (r <= 0) throw new SmartWireException("connection closed mid-message");
-            off += r;
-        }
-        return buf;
-    }
+    private byte[] ReadN(int n) => ReadNA(n, false).GetAwaiter().GetResult();
     private int ReadI32()
     {
         var b = ReadN(4);
@@ -203,13 +196,18 @@ public sealed class WireProtocol : IDisposable
     private async ValueTask<byte> ReadByteA(bool async)
     {
         if (!async) return ReadByte();
-        int r = await _s.ReadAsync(_oneByte.AsMemory(0, 1)).ConfigureAwait(false);
-        if (r <= 0) throw new SmartWireException("connection closed by server");
-        return _oneByte[0];
+        if (!_buffered)
+        {
+            int r = await _s.ReadAsync(_oneByte.AsMemory(0, 1)).ConfigureAwait(false);
+            if (r <= 0) throw new SmartWireException("connection closed by server");
+            return _oneByte[0];
+        }
+        if (_rpos == _rlen && !await FillA(true).ConfigureAwait(false))
+            throw new SmartWireException("connection closed by server");
+        return _rb[_rpos++];
     }
     private async ValueTask<byte[]> ReadNA(int n, bool async)
     {
-        if (!async) return ReadN(n);
         if (n < 0 || n > MaxMessageBytes)
             throw new SmartWireException($"malformed server message: length {n} is out of range");
         var buf = new byte[Math.Min(n, ReadChunk)];
@@ -218,12 +216,150 @@ public sealed class WireProtocol : IDisposable
         {
             if (off == buf.Length)
                 Array.Resize(ref buf, (int)Math.Min((long)n, (long)buf.Length * 2));
-            int r = await _s.ReadAsync(buf.AsMemory(off, buf.Length - off)).ConfigureAwait(false);
+            int r;
+            if (_buffered)
+            {
+                if (_rpos == _rlen && !await FillA(async).ConfigureAwait(false)) r = 0;
+                else
+                {
+                    r = Math.Min(_rlen - _rpos, buf.Length - off);
+                    Buffer.BlockCopy(_rb, _rpos, buf, off, r);
+                    _rpos += r;
+                }
+            }
+            else r = async
+                ? await _s.ReadAsync(buf.AsMemory(off, buf.Length - off)).ConfigureAwait(false)
+                : _s.Read(buf, off, buf.Length - off);
             if (r <= 0) throw new SmartWireException("connection closed mid-message");
             off += r;
         }
         return buf;
     }
+
+    // ---- 9.10.1: the read buffer of the query channel ----------------------
+    // The reader takes the bytes of the session from this buffer. The driver
+    // must know whether bytes of the answer are already received (here, in
+    // the kernel or in the SslStream buffer) before it sends a cancel: a
+    // cancel after the complete answer aborts an open transaction (#1025).
+    // Only the reader fills the buffer, and only when it is empty. A probe is
+    // a normal read whose wait is limited: when it gets no byte in time, the
+    // read stays pending and the next fill takes its bytes, so a probe never
+    // loses or reorders a byte and never changes the read deadline.
+
+    /// <summary>On after the login: the handshake reads exactly what it needs
+    /// (the TLS upgrade takes the stream after a plaintext reply).</summary>
+    private bool _buffered;
+    private readonly byte[] _rb = new byte[ReadBufferSize];
+    /// <summary>Test seam: the size of the read buffer of a new session.</summary>
+    internal static int ReadBufferSize = 64 * 1024;
+    private int _rpos, _rlen;
+    /// <summary>A read into _rb[0..] that a probe started and that has not
+    /// been taken yet. Only the reader touches it, under the session lock.</summary>
+    private Task<int>? _pendingRead;
+    /// <summary>The reader is inside a read of the stream (seq counts reads).</summary>
+    private volatile bool _readerInRead;
+    private long _readSeq;
+    /// <summary>The task of the read that the reader waits for, when that
+    /// read is a task (an async read or a probe read). A completed task means
+    /// that bytes are received, also when the reader has not run again yet.</summary>
+    private volatile Task<int>? _curRead;
+    /// <summary>Test seam: runs before each read of the stream (a slow reader).</summary>
+    internal Action? BeforeFillHook;
+
+    /// <summary>Fill the empty buffer. False at the end of the stream.</summary>
+    private async ValueTask<bool> FillA(bool async)
+    {
+        _rpos = _rlen = 0;
+        BeforeFillHook?.Invoke();
+        long run = 0;
+        bool sendNow = false; string why = "";
+        lock (_runLock)
+        {
+            if (_heldRun != 0 && _heldRun == _runId && _running && !_inStep)
+            {
+                run = _heldRun;
+                if (_heldBytes >= HeldMaxBytes) { sendNow = true; why = $"the reader read {HeldMaxBytes} bytes after the cancel request and found no end"; }
+                else if (_heldReading is { } sw && sw.Elapsed >= HeldMaxReading) { sendNow = true; why = $"the reader read for {HeldMaxReading.TotalMilliseconds:0} ms after the cancel request and found no end"; }
+            }
+        }
+        if (sendNow) SendHeld(run, why);
+        Task<int>? t = _pendingRead;
+        _pendingRead = null;
+        int n;
+        bool rearm = false;
+        if (run != 0 && !sendNow)
+        {
+            // A held cancel: probe. Bytes that come within the probe time are
+            // received bytes of this answer; no byte means that the reader
+            // waits on the server, so the held cancel goes out now. The probe
+            // is a normal read with a limited wait: a read that gets no byte
+            // in time stays the read of this fill, so no byte is lost.
+            // Bytes in the socket are received bytes: no wait is needed.
+            if (t is null && SocketHasBytes()) run = 0;
+        }
+        if (run != 0 && !sendNow)
+        {
+            t ??= StartRead();
+            if (async) await Task.WhenAny(t, Task.Delay(HeldProbe)).ConfigureAwait(false);
+            else WaitQuiet(t, HeldProbe);
+            if (!t.IsCompleted)
+            {
+                // The task of the read can end late on a busy thread pool.
+                // Bytes in the socket are received bytes: do not send, and
+                // look again while this read waits.
+                if (SocketHasBytes()) rearm = true;
+                else SendHeld(run, $"no byte came within {HeldProbe.TotalMilliseconds:0} ms");
+            }
+        }
+        // An async read is always a task, so a cancel that comes during the
+        // read can see that the read has ended before the reader runs again.
+        if (t is null && async) t = StartRead();
+        _curRead = t;
+        Interlocked.Increment(ref _readSeq);
+        _readerInRead = true;
+        if (rearm) lock (_runLock) if (_heldRun == run) ArmWaitProbe(run);
+        try
+        {
+            if (t is not null) n = async ? await t.ConfigureAwait(false) : t.GetAwaiter().GetResult();
+            else n = _s.Read(_rb, 0, _rb.Length);
+        }
+        catch (Exception e) when (e is IOException or ObjectDisposedException or SocketException)
+        {
+            throw new SmartWireException("connection closed by server: " + e.Message, e);
+        }
+        finally { _readerInRead = false; _curRead = null; }
+        if (n <= 0) return false;
+        _rlen = n;
+        lock (_runLock) if (_heldRun != 0) _heldBytes += n;
+        return true;
+    }
+
+    private Task<int> StartRead()
+    {
+        var t = _s.ReadAsync(_rb, 0, _rb.Length);
+        // A read that a closed session ends must not raise an unobserved fault.
+        t.ContinueWith(static x => _ = x.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+        return t;
+    }
+
+    private static bool WaitQuiet(Task t, TimeSpan wait)
+    {
+        try { return t.Wait(wait); }
+        catch (AggregateException) { return true; } // the fault comes out at the read
+    }
+
+    /// <summary>9.10.1 late 'E': true when a byte of the session arrives
+    /// within <paramref name="wait"/>. A read that gets no byte in time stays
+    /// pending for the next fill.</summary>
+    private async ValueTask<bool> PeekA(TimeSpan wait, bool async)
+    {
+        if (_rpos < _rlen) return true;
+        if (!_buffered) return false;
+        if (_pendingRead is null) { _rpos = _rlen = 0; _pendingRead = StartRead(); }
+        var t = _pendingRead;
+        return async ? await Task.WhenAny(t, Task.Delay(wait)).ConfigureAwait(false) == t : WaitQuiet(t, wait);
+    }
+
     private async ValueTask<int> ReadI32A(bool async)
     {
         var b = await ReadNA(4, async).ConfigureAwait(false);
@@ -1075,7 +1211,7 @@ public sealed class WireProtocol : IDisposable
                 BackendKey = (k[4] << 24) | (k[5] << 16) | (k[6] << 8) | k[7];
                 HasBackendKey = true;
             }
-            else if (r == 'Z') break;
+            else if (r == 'Z') { _buffered = true; break; } // 9.10.1: the query channel reads through _rb
             else if (r == 'E')
             {
                 // #273: a wrong database name comes here in the framed form, a
@@ -1198,7 +1334,7 @@ public sealed class WireProtocol : IDisposable
 
     /// <summary>Test seam: replace the transport stream. Query() then runs
     /// against it without a TcpClient.</summary>
-    internal void UseStream(Stream s) { _s = s; _streamOnly = true; }
+    internal void UseStream(Stream s) { _s = s; _streamOnly = true; _buffered = true; _rpos = _rlen = 0; _pendingRead = null; }
     private bool _streamOnly;
 
     /// <summary>The GSS continuation loop, split from the context build so a
@@ -1310,11 +1446,25 @@ public sealed class WireProtocol : IDisposable
             // replays the tags of the statement before it.
             LastSent = false;
             LastRefusedInStep = false;
+            LateCancelAbort = false;
             // (#29) a load error ends the session and closes the connection
             if (_tcp is null && !_streamOnly) throw new SmartWireException("connection is closed");
             // #1016: an async call waits for an earlier cancel without a thread.
             if (async) await WaitForCancelsAsync().ConfigureAwait(false);
-            lock (_runLock) { WaitForCancels(); _runId++; _running = true; _inStep = false; _drainTimedOut = false; _idleTimedOut = false; _loadGuardFired = false; _cancelSent = false; }
+            // 9.10.1: a late 'E' of the statement before is never the answer
+            // of this one. The connection reads it first (Tracked); this
+            // covers a statement that the driver sends by itself.
+            bool txHint = TxOpenBefore;
+            TxOpenBefore = false;
+            if (await ConsumeLateA(async).ConfigureAwait(false) is { } early)
+            {
+                string w = "smartwire: WARNING - a cancel request reached the session after the statement before had ended; the server answered: " + early;
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }
+            // PR #1055 review: an async call waited above; it must not block
+            // here a second time when that wait ended at its bound.
+            lock (_runLock) { if (!async) WaitForCancels(); _runId++; _running = true; _inStep = false; _drainTimedOut = false; _idleTimedOut = false; _loadGuardFired = false; _cancelSent = false; ClearHeld(); _readerPaused = false; }
             NpsResult? result;
             bool late;
             try
@@ -1330,8 +1480,12 @@ public sealed class WireProtocol : IDisposable
             {
                 // #155 rule F: the reply was not read to its 'Z', so the next
                 // statement would read the rest of this one. Close.
-                bool drainTimedOut, idleTimedOut;
-                lock (_runLock) { drainTimedOut = _drainTimedOut; idleTimedOut = _idleTimedOut; }
+                bool drainTimedOut, idleTimedOut; long heldRun;
+                lock (_runLock) { drainTimedOut = _drainTimedOut; idleTimedOut = _idleTimedOut; heldRun = _heldRun; }
+                // 9.10.1: this close ends the read before the 'Z'. A held
+                // cancel goes out first, so the server ends the statement
+                // before it sees the closed socket (#188).
+                if (heldRun != 0 && !drainTimedOut && !idleTimedOut) SendHeldNow(heldRun);
                 Dispose();
                 if (idleTimedOut) throw new SmartWireException(IdleDrainError(DrainTimeout), e);
                 if (drainTimedOut && _loadGuardFired)
@@ -1356,6 +1510,7 @@ public sealed class WireProtocol : IDisposable
                 lock (_runLock)
                 {
                     _running = false;
+                    ClearHeld();
                     _drainTimer?.Dispose();
                     _drainTimer = null;
                     _idleTimer?.Dispose();
@@ -1374,9 +1529,104 @@ public sealed class WireProtocol : IDisposable
                 Dispose();
                 throw new SmartWireException(LateDrainClose);
             }
+            // 9.10.1: a cancel went out, and the answer came with no error:
+            // the cancel crossed the complete answer. Outside a transaction
+            // NPS sends nothing more. In a transaction it aborts the
+            // transaction and sends a late 'E' and 'Z' (#1025): read them
+            // now, so they never read as the answer of the next statement.
+            bool crossed;
+            lock (_runLock) crossed = _cancelSent;
+            if (crossed)
+            {
+                _lateEPossible = true;
+                if (TxOpenAfter(txHint) && await ReadLateA(LateWait, async).ConfigureAwait(false) is { } lateErr)
+                {
+                    LateCancelAbort = true;
+                    LateCancelText = lateErr;
+                    throw new SmartWireException(lateErr, ErrorRules.SqlStateFor(lateErr) ?? "57014");
+                }
+            }
             return result;
         }
         finally { _sink = null; StreamOpen = false; _gate.Exit(); }
+    }
+
+    // ---- 9.10.1: the late 'E' of a cancel that crossed the answer --------
+
+    /// <summary>The connection sets it before each statement: a transaction
+    /// is open on the server. The wire follows the tags of the statement
+    /// from there. Read once and cleared by Query.</summary>
+    internal bool TxOpenBefore;
+
+    /// <summary>A cancel went out after a complete answer, and its late
+    /// 'E' has not been read yet.</summary>
+    private bool _lateEPossible;
+    internal bool LateEPossible => _lateEPossible;
+
+    /// <summary>The last Query() failed with the late 'E' of its own cancel
+    /// (the answer itself was complete).</summary>
+    internal bool LateCancelAbort { get; private set; }
+    /// <summary>The server text of that late 'E'.</summary>
+    internal string? LateCancelText { get; private set; }
+
+    private bool TxOpenAfter(bool open)
+    {
+        foreach (var tag in LastTags)
+        {
+            if (tag == "BEGIN") open = true;
+            else if (tag is "COMMIT" or "ROLLBACK") open = false;
+        }
+        return open;
+    }
+
+    /// <summary>The server texts that answer a cancel (#188, #440).</summary>
+    internal static bool IsCancelText(string m) =>
+        m.Contains("Query was cancelled", StringComparison.Ordinal)
+        || m.Contains("Transaction rolled back by client", StringComparison.Ordinal)
+        || m.Contains("Current transaction block is aborted", StringComparison.Ordinal);
+
+    /// <summary>9.10.1 rule 2: before a statement, read a pending late 'E'
+    /// and its 'Z'. Returns the server text, or null. Call it under the
+    /// session lock.</summary>
+    internal async ValueTask<string?> ConsumeLateA(bool async)
+    {
+        if (!_lateEPossible || IsClosed) return null;
+        var err = await ReadLateA(HeldProbe, async).ConfigureAwait(false);
+        // The cancel was applied before the call before ended (its EOF read),
+        // so NPS has sent its late 'E' by now if it sends one.
+        _lateEPossible = false;
+        return err;
+    }
+
+    /// <summary>Wait at most <paramref name="wait"/> for a late answer and
+    /// read it to its 'Z'. Returns the 'E' text, or null when no byte came.
+    /// Any other message means that the stream is out of step: close.</summary>
+    private async ValueTask<string?> ReadLateA(TimeSpan wait, bool async)
+    {
+        if (!await PeekA(wait, async).ConfigureAwait(false)) return null;
+        _lateEPossible = false;
+        string? err = null;
+        try
+        {
+            while (true)
+            {
+                byte r = await ReadByteA(async).ConfigureAwait(false);
+                if (r is not ((byte)'E' or (byte)'N' or (byte)'Z'))
+                    throw new SmartWireException($"unexpected message type 0x{r:x2} after the end of the answer");
+                await ReadNA(4, async).ConfigureAwait(false);
+                var body = await ReadNA(await ReadI32A(async).ConfigureAwait(false), async).ConfigureAwait(false);
+                if (r == 'E') err ??= Encoding.UTF8.GetString(body).TrimEnd('\0').Trim();
+                else if (r == 'N') AddNotice(body);
+                else break;
+            }
+        }
+        catch (Exception e)
+        {
+            Dispose();
+            throw new SmartWireException(
+                $"the session sent data after the end of the answer, so the driver closed the connection: {e.Message}", e);
+        }
+        return err;
     }
 
     /// <summary>#816: the sink of the running query, or null.</summary>
@@ -1472,32 +1722,204 @@ public sealed class WireProtocol : IDisposable
     /// runs. The run id, pid and key are read under the lock; the socket is
     /// opened and written outside it, so a slow host never blocks the end of
     /// the statement or the next execute.</summary>
-    internal bool CancelRunning(long runId)
+    internal bool CancelRunning(long runId) => CancelRunning(runId, false);
+
+    /// <summary>9.9.3: <paramref name="onHeldFail"/> runs when the driver
+    /// held the cancel and its later send failed. The caller clears its
+    /// "timeout fired" or "cancelled" mark there, so a later error of the
+    /// statement is not reported as a timeout or a cancel.</summary>
+    internal bool CancelRunning(long runId, Action onHeldFail) => CancelRunning(runId, false, onHeldFail);
+
+    /// <summary>9.10.1: <paramref name="now"/> sends at once (a drain that
+    /// must end before its 'Z'). Else the cancel goes out at once only when
+    /// a cancel of this run already went out or an external-table load sends
+    /// its file; otherwise the driver holds it (see Hold) and returns true.
+    /// A held cancel is void when the reader reads the 'Z'.</summary>
+    internal bool CancelRunning(long runId, bool now, Action? onHeldFail = null)
     {
-        string host; int port; byte[] packet; bool warn = false;
+        string host; int port; byte[] packet; bool warn;
         lock (_runLock)
         {
             // #1016: never after the complete answer ('Z' read, see QueryCoreA).
             if (!_running || runId != _runId || _inStep) return false;
             if (!HasBackendKey) throw new SmartWireException(NoKeyError);
-            // F2 addendum 4: the connected peer address (no DNS lookup;
-            // round-robin DNS could reach another server).
-            if (_peer is { } peer)
+            // 9.10.1 rule 5: only one cancel send runs for one statement.
+            if (_sendInFlightRun == runId) return true;
+            // 9.10.1 rule 1: a reader that waits on the server (in a read,
+            // no received byte) gets the cancel at once, on this thread. A
+            // send failure then reaches the caller as an error (9.9.3).
+            if (!now && !_cancelSent && !_extSending && HoldCancels && !ReaderWaitsOnServer())
             {
-                var ip = peer.Address.IsIPv4MappedToIPv6 ? peer.Address.MapToIPv4() : peer.Address;
-                host = ip.ToString(); port = peer.Port;
+                if (_heldRun != runId) Hold(runId, onHeldFail);
+                return true;
             }
-            else { host = Host; port = Port; }
-            packet = CancelPacket(BackendPid, BackendKey);
-            if (IsTlsSession && !_cancelTlsWarned) { _cancelTlsWarned = true; warn = true; }
-            // F2 addendum 2: Query() does not return until this cancel is
-            // applied, so a late cancel cannot hit the next statement.
-            _cancelsInFlight++;
-            // Set before the send: the server error can arrive, and an
-            // exception filter (first pass, before Query's finally) can read
-            // the flag, before the send returns.
-            _cancelSent = true;
+            ClearHeld();
+            (host, port, packet, warn) = PrepareSend(runId);
         }
+        DoSend(runId, host, port, packet, warn, throwOnError: true);
+        return true;
+    }
+
+    /// <summary>Test seam: false sends every cancel at once (the old rule),
+    /// so a test can show what the hold prevents.</summary>
+    internal bool HoldCancels = true;
+
+    // 9.10.1 bounds of a held cancel. Settable for tests.
+    internal static TimeSpan HeldProbe = TimeSpan.FromMilliseconds(5);
+    internal static long HeldMaxBytes = 8L << 20;
+    internal static TimeSpan HeldMaxReading = TimeSpan.FromSeconds(1);
+    internal static TimeSpan HeldCap = TimeSpan.FromSeconds(30);
+    /// <summary>9.10.1: the wait for a late 'E' and its 'Z' in a transaction.</summary>
+    internal static TimeSpan LateWait = TimeSpan.FromMilliseconds(500);
+
+    // The held cancel (guarded by _runLock). 0 = none.
+    private long _heldRun;
+    private long _heldBytes;
+    private System.Diagnostics.Stopwatch? _heldReading;
+    private Timer? _heldCapTimer, _heldProbeTimer;
+    private bool _readerPaused;
+    private long _sendInFlightRun;
+    /// <summary>9.10.1: an external-table load sends its file now.</summary>
+    private volatile bool _extSending;
+
+    /// <summary>Hold the cancel of run <paramref name="runId"/> (under _runLock).</summary>
+    private void Hold(long runId, Action? onFail)
+    {
+        ClearHeld();
+        _heldRun = runId;
+        _heldFail = onFail;
+        _heldBytes = 0;
+        // Only the time that the reader spends reading counts for the 1 s
+        // bound; a reader that waits for the caller (a full data reader
+        // buffer) is covered by the 30 s timer.
+        _heldReading = new System.Diagnostics.Stopwatch();
+        if (!_readerPaused) _heldReading.Start();
+        _heldCapTimer = new Timer(_ => SendHeld(runId, $"{HeldCap.TotalSeconds:0.###} s passed after the cancel request"),
+            null, HeldCap, Timeout.InfiniteTimeSpan);
+        if (_readerInRead) ArmWaitProbe(runId);
+    }
+
+    /// <summary>The reader is in a read now (under _runLock). If the same
+    /// read still waits after the probe time and the socket holds no byte,
+    /// the reader waits on the server: send the held cancel. If bytes came,
+    /// the reader takes them, and its next fill probes.</summary>
+    private void ArmWaitProbe(long runId)
+    {
+        long seq = Interlocked.Read(ref _readSeq);
+        _heldProbeTimer?.Dispose();
+        _heldProbeTimer = new Timer(_ =>
+        {
+            // A read task that has ended holds received bytes.
+            if (!_readerInRead || Interlocked.Read(ref _readSeq) != seq || _curRead is { IsCompleted: true }) return;
+            if (SocketHasBytes())
+            {
+                // Received, but the read has not taken them yet: look again.
+                lock (_runLock)
+                    if (_heldRun == runId)
+                        try { _heldProbeTimer?.Change(HeldProbe, Timeout.InfiniteTimeSpan); } catch (ObjectDisposedException) { /* the hold ended */ }
+                return;
+            }
+            SendHeld(runId, $"the reader waited on the server for {HeldProbe.TotalMilliseconds:0} ms");
+        }, null, HeldProbe, Timeout.InfiniteTimeSpan);
+    }
+
+    /// <summary>The reader is in a read that has not ended, and the socket
+    /// holds no received byte: the reader waits on the server.</summary>
+    private bool ReaderWaitsOnServer()
+        => _readerInRead && _curRead is not { IsCompleted: true } && !SocketHasBytes();
+
+    /// <summary>Runs when the send of the held cancel fails (9.9.3).</summary>
+    private Action? _heldFail;
+
+    /// <summary>The socket of the session holds bytes that no read has taken.</summary>
+    private bool SocketHasBytes()
+    {
+        try { return _tcp is { } tcp && tcp.Client.Poll(0, System.Net.Sockets.SelectMode.SelectRead); }
+        catch (Exception) { return false; } // a closed socket: the read fails by itself
+    }
+
+    /// <summary>Void the held cancel (under _runLock).</summary>
+    private void ClearHeld()
+    {
+        _heldRun = 0;
+        _heldFail = null;
+        _heldReading = null;
+        _heldCapTimer?.Dispose(); _heldCapTimer = null;
+        _heldProbeTimer?.Dispose(); _heldProbeTimer = null;
+    }
+
+    /// <summary>#816 data reader: the producer waits for the caller (true)
+    /// or reads again (false). The 1 s bound of a held cancel stops then.</summary>
+    internal void ReaderPaused(bool paused)
+    {
+        lock (_runLock)
+        {
+            _readerPaused = paused;
+            if (_heldReading is { } sw) { if (paused) sw.Stop(); else sw.Start(); }
+        }
+    }
+
+    /// <summary>Send the held cancel of <paramref name="runId"/> now, if it
+    /// is still held. The send runs on a pool thread, so the reader goes on
+    /// reading; a failure is a WARNING (9.9.3).</summary>
+    private void SendHeld(long runId, string why)
+    {
+        string host; int port; byte[] packet; bool warn; Action? onFail;
+        lock (_runLock)
+        {
+            if (_heldRun != runId || !_running || runId != _runId || _inStep) return;
+            onFail = _heldFail;
+            ClearHeld();
+            (host, port, packet, warn) = PrepareSend(runId);
+        }
+        SessionSettings.Debug?.Invoke($"smartwire: the held cancel request goes out: {why}");
+        ThreadPool.UnsafeQueueUserWorkItem(_ => DoSend(runId, host, port, packet, warn, throwOnError: false, onFail), null);
+    }
+
+    /// <summary>9.10 step 4: a drain that must end before its 'Z' sends a
+    /// held cancel first, on this thread.</summary>
+    private void SendHeldNow(long runId)
+    {
+        bool held;
+        lock (_runLock) held = _heldRun == runId && runId != 0;
+        if (!held) return;
+        try { CancelRunning(runId, true); }
+        catch (Exception e)
+        {
+            string w = $"smartwire: WARNING - the held cancel request failed before the close: {e.Message}";
+            Console.Error.WriteLine(w);
+            SessionSettings.Debug?.Invoke(w);
+        }
+    }
+
+    /// <summary>Take the address and packet of a cancel send and count it
+    /// in flight (under _runLock).</summary>
+    private (string, int, byte[], bool) PrepareSend(long runId)
+    {
+        string host; int port; bool warn = false;
+        // F2 addendum 4: the connected peer address (no DNS lookup;
+        // round-robin DNS could reach another server).
+        if (_peer is { } peer)
+        {
+            var ip = peer.Address.IsIPv4MappedToIPv6 ? peer.Address.MapToIPv4() : peer.Address;
+            host = ip.ToString(); port = peer.Port;
+        }
+        else { host = Host; port = Port; }
+        var packet = CancelPacket(BackendPid, BackendKey);
+        if (IsTlsSession && !_cancelTlsWarned) { _cancelTlsWarned = true; warn = true; }
+        // F2 addendum 2: Query() does not return until this cancel is
+        // applied, so a late cancel cannot hit the next statement.
+        _cancelsInFlight++;
+        _sendInFlightRun = runId;
+        // Set before the send: the server error can arrive, and an
+        // exception filter (first pass, before Query's finally) can read
+        // the flag, before the send returns.
+        _cancelSent = true;
+        return (host, port, packet, warn);
+    }
+
+    private void DoSend(long runId, string host, int port, byte[] packet, bool warn, bool throwOnError, Action? onFail = null)
+    {
         try
         {
             if (warn)
@@ -1515,17 +1937,25 @@ public sealed class WireProtocol : IDisposable
             catch (Exception e)
             {
                 lock (_runLock) if (runId == _runId) _cancelSent = false;
-                if (e is SmartWireException) throw;
-                throw new SmartWireException($"cancel: cannot send the cancel request to {host}:{port}: {e.Message}", e);
+                var err = e is SmartWireException ? e
+                    : new SmartWireException($"cancel: cannot send the cancel request to {host}:{port}: {e.Message}", e);
+                if (throwOnError) throw err;
+                // The caller forgets its timeout or cancel mark first.
+                try { onFail?.Invoke(); } catch (Exception) { /* a mark only */ }
+                // 9.9.3: a held cancel that fails is a WARNING; the statement runs on.
+                string w = $"smartwire: WARNING - the held cancel request could not be sent, so the statement runs on: {err.Message}";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+                return;
             }
             StartDrainWatchdog(runId);
-            return true;
         }
         finally
         {
             lock (_runLock)
             {
                 _cancelsInFlight--;
+                if (_sendInFlightRun == runId) _sendInFlightRun = 0;
                 Monitor.PulseAll(_runLock);
                 // #1016: wake an async call that waits for the cancels.
                 if (_cancelsInFlight == 0) { _cancelsIdle?.TrySetResult(); _cancelsIdle = null; }
@@ -1566,6 +1996,7 @@ public sealed class WireProtocol : IDisposable
             if (held) _gate.Entered(async);
             if (!held)
             {
+                SendHeldNow(runId); // 9.10.1: a held cancel goes out before the close
                 string w = $"smartwire: WARNING - close: the drain of the open data reader did not end within {DrainTimeout.TotalSeconds:0.###} s + 5 s; closing under it";
                 Console.Error.WriteLine(w);
                 SessionSettings.Debug?.Invoke(w);
@@ -1601,6 +2032,7 @@ public sealed class WireProtocol : IDisposable
         if (got) _gate.Entered(async);
         if (!got)
         {
+            SendHeldNow(runId); // 9.10.1: a held cancel goes out before the close
             string w = "smartwire: WARNING - close: the running statement did not end after the cancel and the drain deadline; closing under it";
             Console.Error.WriteLine(w);
             SessionSettings.Debug?.Invoke(w);
@@ -1739,6 +2171,8 @@ public sealed class WireProtocol : IDisposable
             _idleArmed = true;
             _idleTimer = new Timer(_ =>
             {
+                // 9.10.1: a held cancel goes out before the close.
+                SendHeldNow(runId);
                 lock (_runLock)
                 {
                     if (!_running || runId != _runId || _inStep) return;
@@ -1980,8 +2414,8 @@ public sealed class WireProtocol : IDisposable
                         // complete. Set the mark under _runLock, so that
                         // CancelRunning sends no cancel from now on: a cancel
                         // after 'Z' reaches an idle session and can abort its
-                        // open transaction.
-                        lock (_runLock) _inStep = true;
+                        // open transaction. 9.10.1 rule 3: a held cancel is void.
+                        lock (_runLock) { _inStep = true; ClearHeld(); }
                         AfterInStepHook?.Invoke();
                         // #949: a CHAR or VARCHAR value that the selected
                         // encoding cannot decode. The stream is in step and
@@ -2160,6 +2594,9 @@ public sealed class WireProtocol : IDisposable
                             emsg += "; the driver also refused: " + _extRefused;
                             _extRefused = null;
                         }
+                        // 9.10.1: a cancel went out and this error is not its
+                        // answer: the cancel can still come as a late 'E'.
+                        lock (_runLock) if (_cancelSent && !IsCancelText(emsg)) _lateEPossible = true;
                         // #817: NPS sends no SQLSTATE; map the server text.
                         throw new SmartWireException(emsg, ErrorRules.SqlStateFor(emsg));
                     }
@@ -2394,7 +2831,7 @@ public sealed class WireProtocol : IDisposable
             // Every message here has a length, 'I' too (#155, measured).
             var body = await ReadNA(await ReadI32A(async).ConfigureAwait(false), async).ConfigureAwait(false);
             if (r == 'N') AddNotice(body); // #155: keep a notice after the error
-            if (r == 'Z') { lock (_runLock) _inStep = true; return; } // #1016: no cancel after 'Z'
+            if (r == 'Z') { lock (_runLock) { _inStep = true; ClearHeld(); } return; } // #1016, 9.10.1: no cancel after 'Z'
         }
     }
 
@@ -3261,37 +3698,44 @@ public sealed class WireProtocol : IDisposable
             ExtLoadFailed(path, e);
             return;
         }
-        using (file)
+        // 9.10.1 rule 1: the reader does not read while the file goes out,
+        // so a cancel now goes out at once.
+        _extSending = true;
+        try
         {
-            var buf = new byte[blockSize];
-            while (true)
+            using (file)
             {
-                int off = 0;
-                try
+                var buf = new byte[blockSize];
+                while (true)
                 {
-                    while (off < blockSize)
+                    int off = 0;
+                    try
                     {
-                        int n = file.Read(buf, off, blockSize - off);
-                        if (n == 0) break;
-                        off += n;
+                        while (off < blockSize)
+                        {
+                            int n = file.Read(buf, off, blockSize - off);
+                            if (n == 0) break;
+                            off += n;
+                        }
                     }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                        ExtLoadFailed(path, e);
+                        return;
+                    }
+                    if (off > 0)
+                    {
+                        _s.Write(I32(EXTAB_SOCK_DATA));
+                        _s.Write(I32(off));
+                        _s.Write(buf, 0, off);
+                    }
+                    if (off < blockSize) break; // short block = EOF
                 }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-                {
-                    ExtLoadFailed(path, e);
-                    return;
-                }
-                if (off > 0)
-                {
-                    _s.Write(I32(EXTAB_SOCK_DATA));
-                    _s.Write(I32(off));
-                    _s.Write(buf, 0, off);
-                }
-                if (off < blockSize) break; // short block = EOF
             }
+            _s.Write(I32(EXTAB_SOCK_DONE));
+            _s.Flush();
         }
-        _s.Write(I32(EXTAB_SOCK_DONE));
-        _s.Flush();
+        finally { _extSending = false; }
     }
 
     /// <summary>(#51) A load refused by LocalDataDir. The server gets the
@@ -3382,7 +3826,8 @@ public sealed class WireProtocol : IDisposable
         string w = $"smartwire: WARNING - the server has not answered the failed external-table load after {at.TotalSeconds:0.#} s; sending a cancel request";
         Console.Error.WriteLine(w);
         SessionSettings.Debug?.Invoke(w);
-        try { CancelRunning(runId); }
+        // 9.10.1: the guard closes after this send, so it never holds.
+        try { CancelRunning(runId, true); }
         catch (Exception e)
         {
             string w2 = $"smartwire: WARNING - the cancel request failed: {e.Message}";
@@ -3493,6 +3938,7 @@ public sealed class WireProtocol : IDisposable
         try { _s.Dispose(); } catch { /* closing */ }
         _tcp?.Dispose();
         _tcp = null;
+        _lateEPossible = false;
         _streamOnly = false; // a test stream is closed too
     }
 

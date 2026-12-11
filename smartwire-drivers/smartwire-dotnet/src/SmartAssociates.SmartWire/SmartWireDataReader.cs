@@ -76,6 +76,7 @@ internal sealed class RowStream : IRowSink
         // waiting for the server, never the time the producer waits for the
         // caller (as SqlClient). Pause the timeout while the buffer is full.
         Clock?.Pause();
+        _wire?.ReaderPaused(true); // 9.10.1: the 1 s read bound of a held cancel stops too
         try
         {
             while (!_ch.Writer.TryWrite(ev))
@@ -87,7 +88,7 @@ internal sealed class RowStream : IRowSink
                 catch (AggregateException) { /* the 100 ms passed */ }
             }
         }
-        finally { Clock?.Resume(); }
+        finally { Clock?.Resume(); _wire?.ReaderPaused(false); }
     }
 
     /// <summary>#1016: an async producer waits here, with no thread, until
@@ -98,6 +99,7 @@ internal sealed class RowStream : IRowSink
     {
         if (Dropping() || _ch.Reader.Count < Capacity) return;
         Clock?.Pause();
+        _wire?.ReaderPaused(true); // 9.10.1: the 1 s read bound of a held cancel stops too
         try
         {
             while (!Dropping() && _ch.Reader.Count >= Capacity)
@@ -108,7 +110,7 @@ internal sealed class RowStream : IRowSink
                 catch (OperationCanceledException) { /* the 100 ms passed */ }
             }
         }
-        finally { Clock?.Resume(); }
+        finally { Clock?.Resume(); _wire?.ReaderPaused(false); }
     }
 
     /// <summary>The query timeout of the running statement, or null.</summary>

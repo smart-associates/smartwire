@@ -362,6 +362,7 @@ public sealed class SmartWireConnection : DbConnection
     {
         _sessionDirty = false;
         _inTx = _txFailed = false;
+        _lateAbort = null;
         _apiTx = null;
         _notices = Array.Empty<string>();
     }
@@ -681,6 +682,7 @@ public sealed class SmartWireConnection : DbConnection
     /// <see cref="SmartWireCommand.Notices"/> is in reach (#155).</summary>
     public new SmartWireCommand CreateCommand() => new SmartWireCommand(this);
 
+
     /// <summary>#656: UnloadOverwrite. Unset is false: an unload never
     /// replaces a client file that exists.</summary>
     internal static bool ParseUnloadOverwrite(string? v, string key = "UnloadOverwrite") => v?.Trim().ToLowerInvariant() switch
@@ -891,6 +893,16 @@ public sealed class SmartWireConnection : DbConnection
     /// <summary>A statement of the open transaction failed: the server
     /// ignores every statement until ROLLBACK.</summary>
     private bool _txFailed;
+    /// <summary>9.10.1: the server text of a late cancel that aborted the
+    /// open transaction after its statement had ended, else null.</summary>
+    private string? _lateAbort;
+
+    private string FailedTxText() => _lateAbort is { } t
+        ? $"the transaction was rolled back, not committed: a cancel request reached the server after a statement had ended and aborted the transaction (server: {t})"
+        : "the transaction was rolled back, not committed: a statement in it failed";
+
+    private string LateAbortSuffix() => _lateAbort is { } t
+        ? $" (a cancel request reached the server after a statement had ended; server: {t})" : "";
     /// <summary>The transaction that BeginTransaction opened, while open.</summary>
     private SmartWireTransaction? _apiTx;
 
@@ -951,20 +963,41 @@ public sealed class SmartWireConnection : DbConnection
             // not given back to the pool. Marked before the send: a failed
             // statement can have changed it too.
             if (_lease is not null && !_sessionDirty && ChangesSession(sql)) _sessionDirty = true;
+            // 9.10.1 rule 2: a cancel of the statement before reached the
+            // session after its answer and aborted the transaction. Read
+            // that late 'E' first; it is never the answer of this statement.
+            string? lateErr;
+            try { lateErr = await Wire.ConsumeLateA(async).ConfigureAwait(false); }
+            catch (Exception) when (Wire.IsClosed)
+            {
+                // The session sent other data after the answer: the wire
+                // closed it. The connection must say so too.
+                WireClosed();
+                throw;
+            }
+            if (lateErr is not null)
+            {
+                string w = "smartwire: WARNING - a cancel request reached the session after the statement before had ended; the server answered: " + lateErr;
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+                if (_inTx) { _txFailed = true; _lateAbort = lateErr; }
+            }
             if (_txFailed)
             {
                 if (commitText)
                 {
                     // A COMMIT of a failed transaction rolls back on the server.
                     // Say so: send ROLLBACK and fail, so nothing reads as committed.
+                    // The text first: the ROLLBACK clears the late-cancel record.
+                    string failedText = FailedTxText();
                     await TrackedA("ROLLBACK", s => TxSendA(s, async), async).ConfigureAwait(false);
-                    throw new SmartWireException(
-                        "the transaction was rolled back, not committed: a statement in it failed", "40000");
+                    throw new SmartWireException(failedText, "40000");
                 }
-                if (kw != "ROLLBACK") throw new SmartWireException(AbortedText, "25P02");
+                if (kw != "ROLLBACK") throw new SmartWireException(AbortedText + LateAbortSuffix(), "25P02");
             }
             T r;
             Wire.ClearLastSent();
+            Wire.TxOpenBefore = _inTx; // 9.10.1: the wire waits for a late 'E' only in a transaction
             try
             {
                 r = await send(sql).ConfigureAwait(false);
@@ -989,6 +1022,8 @@ public sealed class SmartWireConnection : DbConnection
                     MarkRolledBackCommits(kws);
                     Track();
                     if (_inTx) _txFailed = true;
+                    // 9.10.1: the answer was complete, and a late cancel aborted the transaction.
+                    if (_inTx && Wire.LateCancelAbort) _lateAbort = Wire.LateCancelText ?? e.Message;
                 }
                 PublishNotices();
                 await RollbackAfterCancelA(sql, async).ConfigureAwait(false);
@@ -1217,6 +1252,7 @@ public sealed class SmartWireConnection : DbConnection
         _apiTx?.Ended("CLOSED");
         _apiTx = null;
         _inTx = _txFailed = false;
+        _lateAbort = null;
         _state = ConnectionState.Closed;
     }
 
@@ -1231,12 +1267,14 @@ public sealed class SmartWireConnection : DbConnection
                 // A nested BEGIN only gets a NOTICE: the transaction stays.
                 _inTx = true;
                 _txFailed = false;
+                _lateAbort = null;
             }
             else if (tag == "COMMIT" || tag == "ROLLBACK")
             {
                 if (_inTx) { _apiTx?.Ended(tag); _apiTx = null; }
                 _inTx = false;
                 _txFailed = false;
+                _lateAbort = null;
             }
         }
         return Wire.SawAbortState;
@@ -1249,6 +1287,13 @@ public sealed class SmartWireConnection : DbConnection
     {
         _notices = Wire.LastNotices.ToArray();
         if (_notices.Count == 0 || InfoMessage is null) return;
+        // PR #1055 review: the handler runs inside the session lock. An async
+        // owner holds the lock by its call flow (IoGate), and a task that the
+        // handler starts would inherit that flow and pass the lock while the
+        // owner holds it. With the flow suppressed, such a task starts with
+        // no owner mark and gets "connection busy", as for a sync owner.
+        bool suppress = !ExecutionContext.IsFlowSuppressed();
+        AsyncFlowControl flow = suppress ? ExecutionContext.SuppressFlow() : default;
         try { InfoMessage(this, new SmartWireNoticeEventArgs(_notices)); }
         catch (Exception e)
         {
@@ -1256,6 +1301,7 @@ public sealed class SmartWireConnection : DbConnection
             Console.Error.WriteLine(w);
             SessionSettings.Debug?.Invoke(w);
         }
+        finally { if (suppress) flow.Undo(); }
     }
 
     /// <summary>The first keyword after blanks and comments, upper case.</summary>
@@ -1344,9 +1390,10 @@ public sealed class SmartWireConnection : DbConnection
             throw new SmartWireException("Commit: no transaction is open on the server; nothing was committed", "40000");
         if (_txFailed)
         {
+            // The text first: the ROLLBACK clears the late-cancel record.
+            string failedText = FailedTxText();
             await TrackedA("ROLLBACK", s => TxSendA(s, async), async).ConfigureAwait(false);
-            throw new SmartWireException(
-                "the transaction was rolled back, not committed: a statement in it failed", "40000");
+            throw new SmartWireException(failedText, "40000");
         }
         try
         {

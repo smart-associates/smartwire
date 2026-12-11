@@ -58,6 +58,8 @@ Utf995.Run();
 Fix1043.Run();
 // #1016: real async methods
 Async1016.Run();
+// 9.10.1 (no cancel after the complete answer) and the PR #1055 review
+Late1055.Run();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;

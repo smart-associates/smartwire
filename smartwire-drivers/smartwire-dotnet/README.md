@@ -246,6 +246,26 @@ NPS 7.2 accepts the statement. The values read as text.
   timeout and to `Cancel()` from another thread. `Cancel()` with no
   statement running sends nothing. A timeout can therefore take up to
   5 s longer when the server is slow to apply the cancel.
+- No cancel after the complete answer (#1025). A cancel request that
+  reaches NPS after the end of the statement aborts an open transaction.
+  When the query timeout expires or `Cancel()` is called, the driver
+  sends the cancel request at once only when the reader waits on the
+  server or an external-table load sends its file. Else it holds the
+  request while the reader takes bytes that are already received. The
+  held request goes out when a read gets no byte within 5 ms, when the
+  reader has read 8 MiB or for 1 s with no end of the answer, or after
+  30 s (a timer, so it also applies when the application has stopped
+  reading). When the reader finds the end of the answer first, the driver
+  sends nothing, and the statement gives its result.
+- A held request can still cross a complete answer. In a transaction,
+  the driver then waits at most 0.5 s for the extra error of the server,
+  marks the transaction failed and throws the timeout or cancel error
+  (57014). The connection stays open. An extra error that comes later is
+  read before the next statement, never as its answer. A `COMMIT` after
+  such an abort fails with SQLSTATE 40000 (rolled back), and the text
+  names the cancel request.
+- A close that must end a read before the end of the answer sends a held
+  cancel request first.
 - A cancel can be lost (sent before the statement starts, or ignored).
   If the server has not ended the statement at half the drain deadline
   (5 s), the driver sends the cancel request once more. It closes only at
@@ -640,10 +660,19 @@ data reader is an async call, not a thread.
   path does (#188), and the Task ends as Canceled. The driver never
   closes the socket under a running statement. If the server does not
   end the statement within 10 s, the driver closes the connection.
-- A token that fires after the complete answer sends no cancel, and the
-  call gives its result. The same applies to `Cancel()` and to the query
-  timeout: a cancel request after the answer can reach the idle session
-  and abort its open transaction.
+- A token that fires when the complete answer is already received sends
+  no cancel, and the call gives its result. The same applies to
+  `Cancel()` and to the query timeout: a cancel request after the answer
+  can reach the idle session and abort its open transaction (see
+  "No cancel after the complete answer" above).
+- The token callback does not send the cancel request on the thread that
+  cancels the token: the send dials a socket and can take up to 5 s, so
+  it runs on a pool thread. The error text of a token cancel says "the
+  cancellation token fired"; the text of `Cancel()` says "Cancel() was
+  called".
+- An `InfoMessage` handler runs while the statement holds the connection.
+  A statement that a task or thread from the handler runs on the same
+  connection fails with "connection busy".
 - `GetFieldValueAsync` and `IsDBNullAsync` complete at once: the row is in
   memory when `ReadAsync` returns.
 - The external-table data channel (a load or unload with
