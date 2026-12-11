@@ -29,6 +29,7 @@ using Sockets
 using FileWatching: poll_fd
 using SHA: sha256
 using Base64: base64encode
+import Dates
 
 include("Kerberos.jl")
 using .Kerberos: KerberosError, KerberosUnavailable
@@ -346,13 +347,19 @@ mutable struct Connection
     # (the default), :latin1 or :utf8. The connect option
     # char_varchar_encoding sets it. NCHAR, NVARCHAR and JSON stay UTF-8.
     char_enc::Symbol
+    # (#986) The NOTICE texts of the server, oldest first (SmartWire.notices).
+    notices::Vector{String}
+    # (#986) One call at a time on the wire: run_call holds this lock, so
+    # statements from several Tasks wait for each other and never mix their
+    # bytes. cancel and close do not take it: they must reach a running call.
+    call_lock::ReentrantLock
 
     Connection(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed) =
         new(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed,
             nothing, false, Int32(0), Int32(0), ReentrantLock(), 0, 0, 0, nothing,
             false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1, false, false,
             nothing, nothing, 0, Inf, false, nothing, nothing, 0, 60.0, 0.0, false, false, nothing,
-            :latin9)
+            :latin9, String[], ReentrantLock())
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -1837,6 +1844,17 @@ function run_call(c::Connection, sql::String; own_datestyle::Bool=false, sink=no
     st !== nothing && st.task !== current_task() && throw(SmartWireError(BUSY_MSG))
     sql_blank(sql) && throw(SmartWireError("empty SQL statement: nothing was sent to the server"))
     !own_datestyle && sets_datestyle(sql) && throw(SmartWireError(DATESTYLE_REFUSED))
+    # (#986) Several Tasks may share the connection: one call at a time.
+    lock(c.call_lock) do
+        locked_call(c, sql; sink=sink)
+    end
+end
+
+function locked_call(c::Connection, sql::String; sink=nothing)::Vector{Result}
+    # The state can change while the call waited for the lock.
+    c.closed && throw(SmartWireError("connection is closed"))
+    st = c.stream
+    st !== nothing && st.task !== current_task() && throw(SmartWireError(BUSY_MSG))
     # In a failed transaction the server ignores every statement and still
     # answers with a tag, and it answers COMMIT with "COMMIT" while it rolls
     # back. So refuse the statement here, and make COMMIT a ROLLBACK that
@@ -2197,6 +2215,7 @@ function run_query(c::Connection, sql::String; sink=nothing)
                 # next tag, with its text for the error.
                 t = strip(split(String(body), '\0')[1])
                 occursin("commit ignored", lowercase(t)) && (ignored = String(t))
+                note_notice!(c, t)     # (#986) SmartWire.notices(c)
             elseif r in ('P', 'L')         # portal / log: body read above
             # ---- external-table data channel (REMOTESOURCE 'odbc') ---------
             elseif r == 'u'
@@ -3808,5 +3827,7 @@ function md5(data::Vector{UInt8})::Vector{UInt8}
     end
     collect(reinterpret(UInt8, [htol(a0), htol(b0), htol(c0), htol(d0)]))
 end
+
+include("dbapi.jl")
 
 end # module
