@@ -92,8 +92,32 @@ class _HsErrorLength(Exception):
     """#273: the length of a handshake error text is out of range."""
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
+# #1051: the bounds of a held cancel (the values of smartwire-python #1025
+# and Go PR #1034). A cancel request that reaches a session after its 'Z'
+# finds the session idle, and NPS 11.2 then aborts an open transaction
+# (measured). So when a timeout or a task cancel comes while the complete
+# answer can already be on the socket, the driver holds the cancel and lets
+# the reader take the bytes that are already here. The cancel goes out at
+# the first of: a probe window of _LATE_CANCEL_PROBE seconds brings no new
+# byte (the server still works); _LATE_CANCEL_MAX_BYTES arrive during the
+# hold and no 'Z' (more than the socket buffers hold, so the server still
+# sends); _LATE_CANCEL_MAX_READ seconds of hold and no 'Z' (a server that
+# keeps sending does not extend the timeout). See Connection._hold_cancel.
+_LATE_CANCEL_PROBE = 0.005
+_LATE_CANCEL_MAX_BYTES = 8 << 20
+_LATE_CANCEL_MAX_READ = 1.0
+# #1051: the longest wait for the late 'E' of a cancel that went out while
+# the statement ended by itself in a transaction (measured on NPS 11.2: the
+# 'E' is on the socket when the server closes the cancel socket).
+_LATE_CANCEL_ERROR_WAIT = 0.5
+# #1051 (the Go review): the hard wall-clock cap of a held cancel, from the
+# first hold of the statement (the timeout or cancel moment). The hold
+# bounds above count only the time and bytes of a hold, so a stream caller
+# that works slowly on each row of a still-running answer, or that stops
+# reading, held the cancel for ever. A timer sends it at the cap.
+_LATE_CANCEL_CAP = 30.0
 
-__version__ = "0.3.27"
+__version__ = "0.3.28"
 __all__ = ["connect", "create_pool", "Pool", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -921,6 +945,7 @@ class _StreamCore:
                 self._space.set()
                 continue
             if self._work.done():
+                await self._check_cap_cancel()
                 self._end()             # raises the error of the statement
                 raise StopAsyncIteration
             await self._wait_server()
@@ -938,7 +963,14 @@ class _StreamCore:
             # drain, and raise; the time between rows never counts (#816).
             c = self._conn
             try:
-                sent_at = await c._try_cancel(self._work)
+                # #1051: the reader can still take bytes that are already
+                # here. A batch or the end of the answer in that time means
+                # that the server answered: no cancel, no timeout. The time
+                # and the bytes of each hold add up for the statement, and
+                # the cap timer bounds the wall-clock time.
+                if not await c._hold_cancel(self._work, self._ready):
+                    return
+                sent_at = await c._try_cancel(self._work, held=True)
             except asyncio.CancelledError:
                 self._begin_stop(cancel=not c._in_tx)
                 raise
@@ -952,9 +984,15 @@ class _StreamCore:
                 self._timeout = None
                 return
             await asyncio.shield(self._begin_stop(cancel=True, sent_at=sent_at))
+            # #1051: the cancel crossed the 'Z' and aborted the open
+            # transaction (the drain read the late 'E'). Say so.
+            late, c._late_cancel_text = c._late_cancel_text, None
+            aborted = ("; the cancel request reached the server after the end of the answer: the"
+                       f" server aborted the open transaction (server: {late}); call rollback()"
+                       if late is not None else "")
             raise SmartWireError(f"query timeout: the server sent no answer within {self._timeout:g} s;"
-                                 " the driver sent a cancel request and read the answer to its end",
-                                 sqlstate="57014") from None
+                                 " the driver sent a cancel request and read the answer to its end"
+                                 + aborted, sqlstate="57014") from None
         except asyncio.CancelledError:
             # The caller's task is cancelled: cancel and drain in the
             # background (outside a transaction), as query() does (#188).
@@ -962,6 +1000,42 @@ class _StreamCore:
             raise
         finally:
             self._waited += loop.time() - t0
+
+    async def _check_cap_cancel(self) -> None:
+        """#1051: the cap timer sent the cancel of this stream. The answer
+        ended: when it ended by itself in a transaction, the cancel can
+        have reached the idle session. Read the late 'E' (the transaction
+        is then failed) while the connection is still busy, and raise the
+        timeout. A cancel answer of the statement is the timeout too."""
+        c = self._conn
+        if not c._cap_fired:
+            return
+        await c._wait_cap_send()
+        why = (f"query timeout: the stream waited for the server longer than {self._timeout or 0:g} s,"
+               f" and the held cancel request went out at the cap of {_LATE_CANCEL_CAP:g} s")
+        exc = self._work.exception()
+        if exc is None:
+            late = await c._read_late_cancel()
+            if late is None:
+                return       # the cancel came after the end and changed nothing
+            self._finished = True
+            c._busy = False
+            c._work = None
+            c._stream = None
+            raise SmartWireError(why + "; it reached the server after the end of the answer: the"
+                                 f" server aborted the open transaction (server: {late}); call"
+                                 " rollback(). The connection is usable", sqlstate="57014",
+                                 results=self._work.result())
+        text = str(exc)
+        if isinstance(exc, SmartWireError) and (
+                "Query was cancelled" in text or "Transaction rolled back by client" in text
+                or "Current transaction block is aborted" in text):
+            self._finished = True
+            c._busy = False
+            c._work = None
+            c._stream = None
+            raise SmartWireError(why + ", which stopped the statement; the connection is usable",
+                                 sqlstate="57014", results=exc.results) from exc
 
     def _end(self) -> None:
         c = self._conn
@@ -979,6 +1053,11 @@ class _StreamCore:
 
     def _begin_stop(self, cancel: bool, sent_at: Optional[float] = None) -> asyncio.Future:
         c = self._conn
+        if not cancel:
+            # #1051: an early close reads the rest with no cancel (owner
+            # decision, #816). A held cancel of an earlier timeout must not
+            # go out at the cap during that drain.
+            c._stop_cancel_cap()
         self._finished = True
         self._release()
         if c._recovery is None or c._recovery.done():
@@ -1288,6 +1367,31 @@ class Connection:
     _query_timeout = 0.0
     _query_timeout_source = "connection.query_timeout"
     _session_query_timeout: Tuple[float, str] = (0.0, "connection.query_timeout")
+    # #1051: the state of a held cancel (see _hold_cancel). Class defaults,
+    # so that a Connection built without __init__ (a test) works.
+    # _rx_bytes: the bytes that the reader took from the stream reader.
+    # _stmt_sent: the SQL text of the current statement went out.
+    # _stmt_cancel_sent: a cancel request went out during the current (or
+    #   the last) statement; a late answer of it can follow the 'Z'.
+    # _hold_spent, _hold_bytes: the time and the bytes of the holds of the
+    #   current statement (one statement can hold more than once: a stream).
+    # _ext_sending: an external-table load sends a file; the reader does
+    #   not read then.
+    # _late_cancel_text: the server text of a late cancel answer that the
+    #   drain of the current statement read.
+    _rx_bytes = 0
+    _stmt_sent = False
+    _stmt_cancel_sent = False
+    _hold_spent = 0.0
+    _hold_bytes = 0
+    _ext_sending = False
+    _late_cancel_text: Optional[str] = None
+    # _cap_timer: the timer of the wall-clock cap; _cap_send: the task of
+    # the cancel that the cap sent; _cap_fired: the cap sent the cancel of
+    # the current statement (a stream then raises 57014).
+    _cap_timer: Optional[asyncio.TimerHandle] = None
+    _cap_send: Optional[asyncio.Future] = None
+    _cap_fired = False
 
     @property
     def query_timeout(self) -> float:
@@ -1343,7 +1447,9 @@ class Connection:
 
     async def _read_n(self, n: int) -> bytes:
         try:
-            return await self._r.readexactly(n)
+            data = await self._r.readexactly(n)
+            self._rx_bytes += n    # #1051: a held cancel measures the progress of the reader
+            return data
         except asyncio.IncompleteReadError as e:
             # #288: the server or the network closed the link. Pass that
             # cause, so the log does not blame the client for the close.
@@ -1645,6 +1751,9 @@ class Connection:
             # for the drain, so the connection is free when the error comes.
             sent_at = await self._try_cancel(work)
             if sent_at is None:
+                # #1051: the reader read the 'Z' while the cancel was held.
+                # The answer is complete and the session is idle: a cancel
+                # now would abort an open transaction. Give the answer.
                 # Review M1 (docs/session-settings.md 9.9.3 and 9.10 step 3,
                 # as smartwire-python): no cancel went out, so no drain
                 # deadline starts. A close at a deadline would close the
@@ -1701,6 +1810,17 @@ class Connection:
                                  " is closed", sqlstate="57014")
         exc = work.exception()
         if exc is None:
+            late, self._late_cancel_text = self._late_cancel_text, None
+            if late is not None:
+                # #1051: the statement ended by itself, but the cancel went
+                # out at the same time and reached the idle session: NPS
+                # aborted the open transaction. Its work is lost, so the
+                # call must fail; the rows must never read as a success.
+                raise SmartWireError(
+                    why + "; the statement ended at the same time, and the cancel request reached"
+                    f" the server after the end: the server aborted the open transaction"
+                    f" (server: {late}); call rollback(). The connection is usable",
+                    sqlstate="57014", results=work.result())
             return work.result()
         text = str(exc)
         # The answer to a cancel (as smartwire-python #572 and .NET #440):
@@ -1762,6 +1882,14 @@ class Connection:
 
     async def _exec(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
         """The transaction gate and one simple query. The caller holds _busy."""
+        # #1051: a cancel of the last statement can have reached the idle
+        # session after its 'Z'. Read that late answer first: it aborted an
+        # open transaction, so the gate below must see the failed state
+        # (commit() then rolls back and raises; it never reports a commit).
+        await self._absorb_late_cancel()
+        self._stmt_cancel_sent = self._stmt_sent = self._cap_fired = False
+        self._hold_spent, self._hold_bytes = 0.0, 0
+        self._late_cancel_text = None
         self._tx_end_tags = {"COMMIT": 0, "ROLLBACK": 0}
         self._commit_ignored = False
         self._exec_seq += 1
@@ -1866,6 +1994,9 @@ class Connection:
         r, w = await asyncio.wait_for(asyncio.open_connection(addr, port),
                                       _CANCEL_CONNECT_SECONDS)
         try:
+            # #1051: from this write on, the server can apply the cancel.
+            # A late answer of it can follow the 'Z' of the statement.
+            self._stmt_cancel_sent = True
             w.write(struct.pack(">iiii", 16, _CANCEL_REQUEST_CODE, pid, key))
             await w.drain()
             self.cancels_sent += 1
@@ -1880,17 +2011,34 @@ class Connection:
         finally:
             w.close()
 
-    async def _try_cancel(self, work: asyncio.Future) -> Optional[float]:
+    async def _try_cancel(self, work: asyncio.Future, held: bool = False) -> Optional[float]:
         """Send one CancelRequest for `work`. Return the loop time at the
         start of a send that went out, or None when no cancel went out (the
         statement has ended, the server sent no cancel key, or the send
         failed). Review M1: only a sent cancel may start a drain deadline
-        (docs/session-settings.md 9.9.3 and 9.10 step 3)."""
+        (docs/session-settings.md 9.9.3 and 9.10 step 3).
+
+        #1051: the cancel waits in _hold_cancel first (held=True: the
+        caller did the hold). When the reader reads the 'Z' in that time,
+        no cancel goes out."""
         if work.done():
             return None
         if self._backend_key is None:
             _log.warning("smartwire_async: no BackendKeyData from the server, so no cancel"
                          " request; reading the answer to its end instead")
+            return None
+        cap = self._cap_send
+        if cap is not None and cap is not asyncio.current_task():
+            # #1051: the cap timer sent (or sends now) a cancel for this
+            # statement. Use that send once; a second send could arrive
+            # after the 'Z'.
+            self._cap_send = None
+            sent = await asyncio.shield(cap)
+            if sent is not None:
+                return sent
+        if not held and not await self._hold_cancel(work):
+            return None
+        if work.done() or self._answer_read():
             return None
         started = asyncio.get_running_loop().time()
         try:
@@ -1899,6 +2047,202 @@ class Connection:
             _log.warning("smartwire_async: the cancel request was not sent: %r", e)
             return None
         return started
+
+    # ---- the held cancel (#1051) ---------------------------------------------
+    # A timeout or a task cancel can come while the complete answer, 'Z'
+    # included, is already on the socket or in the stream reader buffer, and
+    # the reader has not read it yet (a large answer: the reader decodes
+    # slower than the network delivers). The server session is then idle. A
+    # cancel request that reaches an idle session in a transaction makes NPS
+    # 11.2 abort the transaction and send 'E' and 'Z' after the 'Z' of the
+    # answer (measured). The caller saw success, and the next statement or
+    # COMMIT failed, or the #739 check closed the connection.
+    #
+    # In asyncio the reader is the task that awaits the stream reader. It
+    # waits on the server when it awaits a read and the event loop has no
+    # more bytes for it. So: the cancel goes out at once when the reader
+    # waits on the server, when a cancel already went out for the statement,
+    # or while an external-table load sends a file. Else the cancel waits
+    # while the reader takes the bytes that are already here, and goes out at
+    # the first of: a probe window brings no new byte; the hold bounds
+    # (_LATE_CANCEL_MAX_BYTES, _LATE_CANCEL_MAX_READ); the wall-clock cap
+    # (_LATE_CANCEL_CAP, a timer, so that an idle caller of a stream is
+    # covered too). The 'Z' voids the held cancel. A small race stays, as in
+    # every PostgreSQL client: the 'Z' and the cancel can cross. Then the
+    # driver reads the late 'E' (see _read_late_cancel).
+
+    def _rx_total(self) -> int:
+        """#1051: the bytes that the transport gave to the stream reader so
+        far: the bytes that the reader took plus the bytes that wait."""
+        return self._rx_bytes + len(getattr(self._r, "_buffer", b"") or b"")
+
+    def _reader_waits(self) -> bool:
+        """#1051: the reader awaits a read and the buffer has too few bytes."""
+        waiter = getattr(self._r, "_waiter", None)
+        return waiter is not None and not waiter.done()
+
+    def _answer_read(self) -> bool:
+        """#1051: the reader read the 'Z' of the current statement."""
+        return self._stmt_sent and self._in_step
+
+    async def _hold_cancel(self, work: asyncio.Future,
+                           until: Optional[asyncio.Event] = None) -> bool:
+        """#1051: hold the cancel of `work` while the reader takes the bytes
+        that are already here. Returns True when the cancel must go out now,
+        False when the reader read the 'Z' (or `until` is set: a stream got
+        a batch, so the server answered). See the rule above."""
+        if work.done() or self._answer_read():
+            return False
+        if self._stmt_cancel_sent or self._ext_sending:
+            return True
+        loop = asyncio.get_running_loop()
+        self._start_cancel_cap(work)
+
+        def ended() -> bool:
+            return (work.done() or self._answer_read()
+                    or (until is not None and until.is_set()))
+
+        seen = self._rx_total()
+        if self._reader_waits():
+            # The event loop can have bytes for the reader that it has not
+            # given yet. Two loop steps poll the socket and feed them.
+            for _ in range(2):
+                await asyncio.sleep(0)
+            if ended():
+                return False
+            if self._rx_total() == seen and self._reader_waits():
+                return True    # the reader waits on the server: the statement runs
+        _log.info("smartwire_async: the cancel request waits while the driver reads the bytes"
+                  " that are already here (#1051)")
+        while True:
+            if self._stmt_cancel_sent or self._cap_send is not None:
+                return True    # the cap timer sent the cancel during this hold
+            if self._hold_bytes >= _LATE_CANCEL_MAX_BYTES or self._hold_spent >= _LATE_CANCEL_MAX_READ:
+                _log.info("smartwire_async: the answer did not reach 'Z' within the read bounds"
+                          " (%d bytes, %.2f s): sending the cancel request",
+                          self._hold_bytes, self._hold_spent)
+                return True
+            t0 = loop.time()
+            await asyncio.wait({work}, timeout=_LATE_CANCEL_PROBE)
+            self._hold_spent += loop.time() - t0
+            now = self._rx_total()
+            self._hold_bytes += now - seen
+            if ended():
+                return False
+            if now == seen:
+                return True    # no byte in the probe window: the server still works
+            seen = now
+
+    def _start_cancel_cap(self, work: asyncio.Future) -> None:
+        """#1051: the wall-clock cap of a held cancel. The hold bounds count
+        only the time and the bytes inside a hold. A stream caller that
+        works slowly on each row, or that stops reading, holds the cancel
+        for ever without this cap. The timer starts at the first hold of
+        the statement and sends the cancel at _LATE_CANCEL_CAP seconds when
+        the statement still runs."""
+        if self._cap_timer is not None or self._cap_send is not None:
+            return
+        loop = asyncio.get_running_loop()
+        self._cap_timer = loop.call_later(_LATE_CANCEL_CAP, self._cap_fire, work)
+        work.add_done_callback(lambda _f: self._stop_cancel_cap())
+
+    def _stop_cancel_cap(self) -> None:
+        """#1051: stop the cap timer. A send that started runs to its end: a
+        cancel that is cut off could stop the NEXT statement."""
+        timer, self._cap_timer = self._cap_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def _cap_fire(self, work: asyncio.Future) -> None:
+        self._cap_timer = None
+        if work.done() or self._answer_read() or self._stmt_cancel_sent or self._closed:
+            return
+        _log.warning("smartwire_async: the held cancel request reached the cap of %g s after the"
+                     " timeout or cancel; sending it now (#1051)", _LATE_CANCEL_CAP)
+        self._cap_send = asyncio.ensure_future(self._cap_cancel(work))
+
+    async def _cap_cancel(self, work: asyncio.Future) -> Optional[float]:
+        sent = await self._try_cancel(work, held=True)
+        if sent is not None:
+            self._cap_fired = True     # only a cancel that went out
+        return sent
+
+    async def _wait_cap_send(self) -> None:
+        """#1051: a cap send of the last statement must end before the next
+        statement goes out (see _send_cancel: a late cancel can stop it)."""
+        cap, self._cap_send = self._cap_send, None
+        if cap is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(cap)
+
+    async def _read_late_frames(self, first: Optional[bytes] = None) -> str:
+        """#1051: read the late answer of a cancel: 'E', then 'Z' (measured
+        on NPS 11.2 when a cancel reaches a session that is idle in a
+        transaction). Mark the transaction failed: the server aborted it.
+        Returns the server text. Any other byte is a malformed stream."""
+        self._in_step = False      # an error inside the frames closes the connection
+        tag = first if first is not None else await self._read_n(1)
+        if tag != b"E":
+            await self._malformed(f"{tag!r} after ReadyForQuery, before the next query")
+        await self._read_n(4)
+        text = (await self._read_body()).split(b"\0")[0].decode("utf-8", "replace").strip()
+        if await self._read_n(1) != b"Z":
+            await self._malformed("late cancel error without ReadyForQuery")
+        await self._read_n(4)
+        await self._read_body()
+        self._in_step = True
+        _log.warning("smartwire_async: a cancel request reached the server after the statement had"
+                     " ended; server: %s%s", text,
+                     "; the open transaction is aborted" if self._in_tx else "")
+        if self._in_tx:
+            self._tx_failed = True
+        return text
+
+    async def _read_late_cancel(self) -> Optional[str]:
+        """#1051: a cancel went out, and the statement still ended without
+        an error in a transaction. When the cancel came too late, NPS
+        aborted the transaction and sends 'E' and 'Z' after the 'Z' of the
+        answer. Wait for it at most _LATE_CANCEL_ERROR_WAIT seconds and read
+        it. Returns the server text, or None when no late answer came.
+        Never a close for a late 'E': the session is in step after its 'Z'."""
+        if not (self._stmt_cancel_sent and self._in_tx and self._answer_read()
+                and not self._closed):
+            return None
+        try:
+            first = await asyncio.wait_for(self._read_n(1), _LATE_CANCEL_ERROR_WAIT)
+        except asyncio.TimeoutError:
+            return None     # readexactly took no byte: the stream is unchanged
+        self._in_step = False
+        try:
+            return await asyncio.wait_for(self._read_late_frames(first), _DRAIN_SECONDS)
+        except asyncio.TimeoutError:
+            self._abandon()
+            raise SmartWireError("the late answer of a cancel request did not end within"
+                                 f" {_DRAIN_SECONDS:g} s; the connection is closed") from None
+
+    async def _absorb_late_cancel(self) -> None:
+        """#1051: before the next statement, read a late cancel answer of
+        the last statement (see _read_late_cancel). Without this, the #739
+        check closed the connection at the next statement, and COMMIT
+        reported an unknown outcome."""
+        self._stop_cancel_cap()
+        await self._wait_cap_send()
+        if not self._stmt_cancel_sent or self._closed or not self._in_step:
+            return
+        # The event loop can have bytes that it has not given to the
+        # stream reader yet. Two loop steps poll the socket and feed them.
+        for _ in range(2):
+            await asyncio.sleep(0)
+        for _ in range(2):       # at most one late answer per cancel sent
+            buf = getattr(self._r, "_buffer", None)
+            if not buf or buf[:1] != b"E":
+                return
+            try:
+                await asyncio.wait_for(self._read_late_frames(), _DRAIN_SECONDS)
+            except asyncio.TimeoutError:
+                self._abandon()
+                raise SmartWireError("the late answer of a cancel request did not end within"
+                                     f" {_DRAIN_SECONDS:g} s; the connection is closed") from None
 
     async def _cancel_and_drain(self, work: asyncio.Future,
                                 sent_at: Optional[float] = None) -> None:
@@ -1960,6 +2304,13 @@ class Connection:
                 # Normal: "Query was cancelled." arrives in step. A protocol or
                 # decode error has already closed the connection in _run.
                 _log.info("smartwire_async: the cancelled statement ended with: %s", e)
+            if (work.done() and not work.cancelled() and work.exception() is None
+                    and not self._close_after_recovery):
+                # #1051: a cancel went out, and the statement still ended by
+                # itself. In a transaction the cancel can have reached the
+                # idle session: read the late 'E' now, mark the transaction
+                # failed and keep the connection. query_all() raises 57014.
+                self._late_cancel_text = await self._read_late_cancel()
             if not self._closed and not self._in_step:
                 self._abandon()
             if self._rollback_after_recovery and self._in_tx and not self._closed:
@@ -2092,6 +2443,7 @@ class Connection:
             await self._malformed(f"{bytes(self._r._buffer[:1])!r} after "
                                   "ReadyForQuery, before the next query")
         self._w.write(b"P\xff\xff\xff\xff" + sql.encode() + b"\0")
+        self._stmt_sent = True    # #1051: from now on, a 'Z' read is the end of this answer
         await self._drain()
 
         # #156: multi-statement SQL sends T/D/C for each statement before one
@@ -3178,6 +3530,15 @@ class Connection:
             f.close()
 
     async def _ext_load_file(self) -> None:
+        # #1051: the reader does not read while the driver sends the file. A
+        # held cancel would wait for the whole file, so it goes out at once.
+        self._ext_sending = True
+        try:
+            await self._ext_load_file_send()
+        finally:
+            self._ext_sending = False
+
+    async def _ext_load_file_send(self) -> None:
         await self._read_n(4)                     # fixed pad
         name = await self._read_ext_cname()
         await self._read_n(4)                     # host version
