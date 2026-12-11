@@ -14,7 +14,9 @@ On each host, through smartwire.catalog only:
    error, never an empty list; inside a transaction the connection stays
    usable after a not-found.
 4. Round trip: reconstruct the DDL of every object, drop the objects, run
-   the DDL, and compare the catalog rows before and after.
+   the DDL, and compare the catalog rows before and after. A column
+   default and a view literal with a quote, a backslash and a semicolon
+   come back as the same data.
 5. Drop every test object.
 
 Small catalog reads only; no cancel and no timeout is used.
@@ -48,6 +50,12 @@ SETUP = [
     " CONSTRAINT I944_T_FK FOREIGN KEY (PID) REFERENCES I944_PARENT (ID)"
     " ON DELETE CASCADE) DISTRIBUTE ON (CUST, ID) ORGANIZE ON (CREATED, AMT)",
     "CREATE TABLE I944_R (X INTEGER) DISTRIBUTE ON RANDOM",
+    # Untrusted catalog text: a default and a view literal with a quote, a
+    # backslash and a semicolon must stay data.
+    "CREATE TABLE I944_Q (ID INTEGER, D VARCHAR(30) DEFAULT 'it''s \\ ; x',"
+    " N NVARCHAR(30) DEFAULT 'a;b''c\\') DISTRIBUTE ON (ID)",
+    "CREATE VIEW I944_VQ AS SELECT ID, D FROM I944_Q"
+    " WHERE D <> 'q''r\\ ;s' AND N <> '--;'",
     'CREATE TABLE "I944_Mixed" ("select" INTEGER NOT NULL,'
     ' "Col Q-x" VARCHAR(20) NOT NULL, "lower_c" INTEGER,'
     ' CONSTRAINT "i944_mixed_fk" FOREIGN KEY ("select", "Col Q-x")'
@@ -70,11 +78,14 @@ SETUP = [
 ]
 # Dependants first.
 DROPS = ["DROP SYNONYM I944_S", "DROP VIEW I944_V", 'DROP VIEW "I944_vMixed"',
+         "DROP VIEW I944_VQ", "DROP TABLE I944_Q",
          "DROP PROCEDURE I944_P(INTEGER, VARCHAR(20))",
          "DROP SEQUENCE I944_SEQ", 'DROP TABLE "I944_Mixed"',
          'DROP TABLE "I944 Q-T"', "DROP TABLE I944_T",
          "DROP TABLE I944_PARENT", "DROP TABLE I944_R"]
-TABLES = ["I944_PARENT", "I944_R", "I944_T", "I944_Mixed", "I944 Q-T"]
+TABLES = ["I944_PARENT", "I944_R", "I944_T", "I944_Mixed", "I944 Q-T",
+          "I944_Q"]
+QUOTED_DEFAULTS = ("it's \\ ; x", "a;b'c\\")
 # A re-create changes the object ids. PROCEDURESIGNATURE keeps the name as
 # the CREATE wrote it, and the rendered DDL quotes it.
 VOLATILE = {"objid", "createdate", "schemaid", "proceduresignature"}
@@ -120,7 +131,7 @@ def snapshot(conn, db, schema):
         for key in ("distribution_columns", "organize_columns"):
             out[(key, name)] = stable(catalog.query(
                 conn, key, schema=schema, relation=name))
-    for name in ("I944_V", "I944_vMixed"):
+    for name in ("I944_V", "I944_vMixed", "I944_VQ"):
         out[("columns", name)] = stable(catalog.columns(conn, name, schema))
         out[("view", name)] = stable(catalog.query(
             conn, "view", schema=schema, view=name))
@@ -132,7 +143,23 @@ def snapshot(conn, db, schema):
     out[("sequence", "I944_SEQ")] = catalog.query(
         conn, "sequence_attributes", database=db, schema=schema,
         sequence="I944_SEQ")
+    out[("data", "I944_Q")] = quoted_data(conn)
     return out
+
+
+def quoted_data(conn):
+    """The defaults of I944_Q as the server applies them, and the rows
+    that the view I944_VQ lets through: the text with ', \\ and ; as
+    data."""
+    cur = conn.cursor()
+    cur.execute("DELETE FROM I944_Q")
+    cur.execute("INSERT INTO I944_Q (ID) VALUES (1)")
+    cur.execute("INSERT INTO I944_Q VALUES (2, 'q''r\\ ;s', 'n')")
+    cur.execute("INSERT INTO I944_Q VALUES (3, 'd', '--;')")
+    cur.execute("SELECT ID, D, N FROM I944_Q ORDER BY ID")
+    rows = [tuple(r) for r in cur.fetchall()]
+    cur.execute("SELECT ID FROM I944_VQ ORDER BY ID")
+    return rows, [r[0] for r in cur.fetchall()]
 
 
 def read_checks(label, conn, db, schema):
@@ -160,7 +187,8 @@ def read_checks(label, conn, db, schema):
           str(exact))
     rows = catalog.views(conn, "I944%", schema_pattern=like(schema))
     check(label, "views()",
-          sorted(col(rows, "viewname")) == ["I944_V", "I944_vMixed"]
+          sorted(col(rows, "viewname")) == ["I944_V", "I944_VQ",
+                                             "I944_vMixed"]
           and [r["description"] for r in rows if r["viewname"] == "I944_V"]
           == ["issue 944 view"])
     n_user = len(catalog.views(conn, schema_pattern=like(schema)))
@@ -256,10 +284,15 @@ def error_checks(label, conn, db, schema):
 def round_trip(label, conn, db, schema):
     plan = [("table", n, {}) for n in TABLES]
     plan += [("view", "I944_V", {}), ("view", "I944_vMixed", {}),
+             ("view", "I944_VQ", {}),
              ("procedure", "I944_P", {"arguments": ARGS}),
              ("sequence", "I944_SEQ", {"database": db}),
              ("synonym", "I944_S", {})]
     before = snapshot(conn, db, schema)
+    check(label, "defaults with ' \\ ; are data; the view filters by them",
+          before[("data", "I944_Q")] == (
+              [(1,) + QUOTED_DEFAULTS, (2, "q'r\\ ;s", "n"),
+               (3, "d", "--;")], [1]), str(before[("data", "I944_Q")]))
     scripts = [(kind, name, catalog.ddl_statements(conn, kind, name, schema,
                                                    **more))
                for kind, name, more in plan]
@@ -281,6 +314,9 @@ def round_trip(label, conn, db, schema):
             check(label, "DDL of %s %s runs" % (kind, name), False,
                   str(exc).splitlines()[0][:120])
     after = snapshot(conn, db, schema)
+    check(label, "after the round trip the same data comes back",
+          after[("data", "I944_Q")] == before[("data", "I944_Q")],
+          str(after[("data", "I944_Q")]))
     bad = [k for k in before if before[k] != after[k]]
     check(label, "round trip: %d catalog row sets are equal" % len(before),
           not bad, "; ".join("%s %s: before %s after %s" % (

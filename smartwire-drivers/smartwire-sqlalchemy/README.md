@@ -223,6 +223,13 @@ Rules:
 - To run reconstructed DDL, execute each statement of
   `get_ddl_statements()` on its own. The body of a procedure holds `;`
   characters.
+- **Warning:** review the DDL of an object that another user owns before
+  you run it. A column default, a view definition and a procedure body
+  are text of the owner, and the DDL runs with your rights. The driver
+  refuses such text when it holds a `;` outside a literal, when it does
+  not end, or when a procedure body holds `END_PROC`
+  (`smartwire.catalog.CatalogError`). See "Catalog API and DDL
+  reconstruction" in the smartwire-python README.
 - A name with no quotes follows the SQLAlchemy rule: lower case means the
   upper-case name of NPS.
 

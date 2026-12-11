@@ -518,6 +518,112 @@ def test_ddl_quotes_hostile_names_and_comments():
     print("ok   #944 a quote in a name or in a comment is doubled in the DDL")
 
 
+def _with(key, field, value, **params):
+    """A replay in which one catalog field of one recorded row is other
+    text, as when another user owns the object."""
+    c = ReplayConnection()
+    rows = c.rows(key, **params)
+    for row in rows:
+        if field in row and (row[field] is not None or len(rows) == 1):
+            row[field] = value
+            break
+    else:
+        raise AssertionError("no row to change")
+    return c
+
+
+def test_untrusted_catalog_text_is_data_or_is_refused():
+    """A column default, a view definition and a procedure body are raw
+    catalog text of an object that another user can own. The text must
+    stay inside its statement, or the DDL is refused."""
+    E = catalog.CatalogError
+    T = dict(schema=S, relation="I944_T")
+
+    def table(default):
+        return catalog.ddl_statements(_with("columns", "coldefault", default,
+                                            **T), "table", "I944_T", S)
+
+    def view(definition):
+        return catalog.ddl_statements(
+            _with("view", "definition", definition, schema=S, view="I944_V"),
+            "view", "I944_V", S)
+
+    def proc(body):
+        return catalog.ddl_statements(
+            _with("procedure_definition", "proceduresource", body, schema=S,
+                  procedure="I944_P", arguments=ARGS),
+            "procedure", "I944_P", S, arguments=ARGS)
+
+    # Data stays data: ', \ and ; inside a literal, a quoted name or a
+    # comment that ends.
+    quoted = "'it''s \\ ; x'::\"NVARCHAR\""
+    assert (' DEFAULT ' + quoted + ' NOT NULL') in table(quoted)[0]
+    assert 'DEFAULT "a;b"(1)' in table('"a;b"(1)')[0]
+    assert "DEFAULT 1 /* ; */ + 2" in table("1 /* ; */ + 2")[0]
+    assert "DEFAULT 1 -- ;\n + 2" in table("1 -- ;\n + 2")[0]
+    text = "SELECT ID FROM ADMIN.I944_T WHERE (CUST <> 'a''b\\ ;c');"
+    got = view(text)
+    assert got[0].endswith("AS\n" + text) and len(got) == 2, got
+    assert view(text[:-1])[0].endswith("c');"), "the terminator is added"
+    body = "\nBEGIN\n  RETURN 'x;y';  -- end; proc\nEND;\n"
+    assert ("BEGIN_PROC" + body + "END_PROC;") in proc(body)[0]
+
+    # A ';' outside a literal would start a second statement.
+    expect(E, lambda: table("0; DROP TABLE X"), "';'")
+    expect(E, lambda: table("0;"), "';'")
+    expect(E, lambda: view("SELECT 1; DROP TABLE X;"), "';'")
+    expect(E, lambda: view("SELECT 1;;"), "';'")
+    # A literal, a quoted name or a comment that does not end would take
+    # the rest of the DDL with it.
+    expect(E, lambda: table("'abc"), "not complete")
+    expect(E, lambda: table('"abc'), "not complete")
+    expect(E, lambda: table("0 /* x"), "not complete")
+    expect(E, lambda: table("0 -- x"), "comment")
+    expect(E, lambda: view("SELECT 1 -- x"), "comment")
+    expect(E, lambda: view("SELECT 'a"), "not complete")
+    expect(E, lambda: table("0\x00"), "NUL")
+    # The closing word ends a procedure body early, in any case and place.
+    for bad in ("\nBEGIN RETURN 1; END;\nEND_PROC; DROP TABLE X; "
+                "BEGIN_PROC\n", "\n-- end_proc\n", "\nx := 'End_Proc';\n"):
+        expect(E, lambda: proc(bad), "END_PROC")
+    expect(E, lambda: proc("\nBEGIN\x00END;"), "NUL")
+    # A rule that adds text after a definition with a final ';' would
+    # make a second statement: refused.
+    doc = copy.deepcopy(catalog.document())
+    rule = [o for o in doc["ddl"]["objects"] if o["object"] == "view"][0]
+    rule["clauses"]["tail"] = {"template": " WITH NO DATA"}
+    rule["clause_order"].insert(1, "tail")
+    c = ReplayConnection(doc=doc)
+    expect(E, lambda: catalog._render(
+        doc, "view", VERSION, dict(schema=S, view="I944_V"),
+        lambda key, p: catalog._fetch(c, doc, key, VERSION, p)),
+        "after the end")
+    # Only a fragment that ends its statement may end with ';'.
+    expect(E, lambda: catalog.ddl_statements(
+        _with("procedure_definition", "returns", "INTEGER;", schema=S,
+              procedure="I944_P", arguments=ARGS),
+        "procedure", "I944_P", S, arguments=ARGS), "';'")
+    doc = copy.deepcopy(catalog.document())
+    rule = [o for o in doc["ddl"]["objects"] if o["object"] == "table"][0]
+    rule["clauses"]["close"]["template"] = "\n)\n{description}"
+    c = ReplayConnection(doc=doc)
+    c.rows("table", schema=S, relation="I944_T")[0]["description"] = "x;"
+    expect(E, lambda: catalog._render(
+        doc, "table", VERSION, dict(schema=S, relation="I944_T"),
+        lambda key, p: catalog._fetch(c, doc, key, VERSION, p)), "';'")
+    # The other raw fields have the same rule (a type text, RETURNS).
+    expect(E, lambda: catalog.ddl_statements(
+        _with("columns", "format_type", "INTEGER); DROP TABLE X; --", **T),
+        "table", "I944_T", S))
+    expect(E, lambda: catalog.ddl_statements(
+        _with("procedure_definition", "returns", "INTEGER; DROP TABLE X",
+              schema=S, procedure="I944_P", arguments=ARGS),
+        "procedure", "I944_P", S, arguments=ARGS), "';'")
+    print("ok   #944 untrusted catalog text: ', \\ and ; in a literal stay "
+          "data; a top-level ';', text that does not end, and END_PROC in "
+          "a body are refused")
+
+
 def test_a_rule_row_changes_the_ddl_with_no_code_change():
     """The rules are data: a new row of a higher priority changes the
     text."""
