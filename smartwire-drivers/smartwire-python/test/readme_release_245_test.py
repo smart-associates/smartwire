@@ -25,7 +25,10 @@ def test_no_unreleased_heading():
     assert not bad, "README-SMART.md has unreleased headings: %r" % bad
     with open(os.path.join(SRC, "smartwire", "_version.py")) as f:
         version = re.search(r'version = "([^"]+)"', f.read()).group(1)
-    smart = version.split("+")[1]  # for example smart.22
+    # #941: since 0.2.12 the version is the SmartWire release number (for
+    # example 0.2.12). Before, it was "1.17.6+smart.N" and the section
+    # heading named "smart.N". Both forms are accepted here.
+    smart = version.split("+")[1] if "+" in version else version
     assert re.search(r"^## %s \(" % re.escape(smart), text, re.M), \
         "README-SMART.md has no section for %s" % smart
     assert text.splitlines()[0].endswith("(`%s`)" % version), \
