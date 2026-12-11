@@ -211,7 +211,7 @@ On Windows the driver cannot check the file security without a dependency, so it
 
 ## API reference
 
-The package is `smartwire`. The library you import is `smartwire_rs`. Everything below is exported from the crate root: `Connection`, `ConnectOpts`, `Value`, `Rows`, `Column`, `StatementResult`, `QueryIter`, `Transaction`, `TlsInfo`, `CancelHandle`, `Error`, `Result`, `MAX_NOTICES`, `MAX_NOTICE_BYTES` and `DEFAULT_DRAIN_TIMEOUT`. The source is `src/conn.rs` and `src/cancel.rs`. For the behaviour of each area, see the linked sections of this README.
+The package is `smartwire`. The library you import is `smartwire_rs`. Everything below is exported from the crate root: `Connection`, `ConnectOpts`, `Value`, `Rows`, `Row`, `FromSql`, `ColumnIndex`, `Numeric`, `Date`, `Time`, `Timestamp`, `TimeTz`, `Interval`, the `params!` macro, `CLIENT_VERSION`, `Column`, `StatementResult`, `QueryIter`, `Transaction`, `TlsInfo`, `CancelHandle`, `Error`, `Result`, `MAX_NOTICES`, `MAX_NOTICE_BYTES` and `DEFAULT_DRAIN_TIMEOUT`. The source is `src/conn.rs` and `src/cancel.rs`. For the behaviour of each area, see the linked sections of this README.
 
 The crate has one cargo feature, `tls`. It is off by default and links the system OpenSSL. Without it, `security_level` 2 or 3 fails with an error and does not downgrade.
 
@@ -315,6 +315,41 @@ let all = conn.query_all("SELECT 1; SELECT 2")?;
 | `Value::Int(i64)` | the number |
 | `Value::Float(f64)` | a `DOUBLE PRECISION` cast of the shortest text that reads back equal. NaN and infinity are an error. |
 | `Value::Text(String)` | a single-quoted string with each quote doubled. A NUL byte is an error. |
+| `Value::Numeric(Numeric)` | the exact decimal, for example ` -12.50` (#980) |
+| `Value::Date(Date)` | `CAST('2024-02-29' AS DATE)`; a BC date keeps ` BC` |
+| `Value::Time(Time)` | `CAST('12:34:56.5' AS TIME)` |
+| `Value::Timestamp(Timestamp)` | `CAST('2024-01-02 03:04:05.000006' AS TIMESTAMP)` |
+| `Value::TimeTz(TimeTz)` | `CAST('12:00:00-05:30' AS TIME WITH TIME ZONE)` |
+| `Value::Interval(Interval)` | `CAST('1 year 2 mons -01:00:00' AS INTERVAL)` |
+| `Value::Bytes(Vec<u8>)` | `hex_to_binary('C3A9')` (BINARY and VARBINARY) |
+
+Every variant has a `From` conversion: `bool`, the integer types up to `i64` and `u32`, `f32`, `f64`, `&str`, `String`, `&[u8]`, `Vec<u8>`, the typed values below, and `Option<T>` (`None` is `NULL`). The `params!` macro builds a list: `conn.query_params("SELECT * FROM t WHERE id = ? AND d > ?", params![42, Date::new(2024, 1, 1).unwrap()])`.
+
+### Typed values (#980)
+
+`Rows::get::<T, _>(row, column)` reads one value as `T`, by position or by name. `Rows::iter()` gives each row as a `Row`, and `Row::get::<T, _>(column)` reads from it. Wrap a `QueryIter` item with `Row::new(iter.columns(), &values)`. SQL NULL needs `Option<T>`; a NULL read as `T`, a value that does not fit `T` (for example `128` as `i8`, `1.5` as `i64`) and an unknown column are errors.
+
+| Rust type | NPS types |
+|---|---|
+| `i8` to `i128`, `u8` to `u64` | BYTEINT, SMALLINT, INTEGER, BIGINT, NUMERIC with scale 0 |
+| `f32`, `f64` | REAL, DOUBLE PRECISION (`NaN`, `Infinity`, `-Infinity` included) |
+| `Numeric` | NUMERIC, exact: `unscaled()`, `scale()`, `to_string()`, `to_f64()` |
+| `bool` | BOOLEAN |
+| `String` | every type, as its text |
+| `Vec<u8>` | BINARY, VARBINARY |
+| `Date`, `Time`, `Timestamp`, `TimeTz`, `Interval` | DATE, TIME, TIMESTAMP, TIME WITH TIME ZONE, INTERVAL |
+
+`Date` uses the astronomical year (year 0 is 1 BC). `TimeTz::offset_seconds()` is east of UTC. `Interval` holds months and microseconds, as NPS stores it. Each type converts to and from the text that the server prints. Implement `FromSql` for your own type to read a column into it.
+
+```rust
+use smartwire_rs::{Date, Numeric};
+let rows = conn.query("SELECT id, amount, booked FROM payments")?.unwrap();
+for r in rows.iter() {
+    let id: i64 = r.get("ID")?;
+    let amount: Numeric = r.get("AMOUNT")?;
+    let booked: Option<Date> = r.get(2)?;
+}
+```
 
 ### Result types
 
@@ -322,6 +357,8 @@ let all = conn.query_all("SELECT 1; SELECT 2")?;
 |---|---|---|
 | `Rows` | `columns: Vec<Column>`, `rows: Vec<Vec<Option<String>>>` | A fully fetched result. `None` is SQL NULL. |
 | `Rows` | `column_index(&self, name: &str) -> Option<usize>` | Index of a column, case-insensitive. |
+| `Rows` | `get<T: FromSql, I: ColumnIndex>(&self, row: usize, col: I) -> Result<T>` | A typed value (#980). See [Typed values](#typed-values-980). |
+| `Rows` | `row(&self, row: usize) -> Option<Row<'_>>`, `iter(&self)` | The rows as `Row`, for typed reads. |
 | `Rows` | `get_bytes(&self, row: usize, col: usize) -> Result<Option<Vec<u8>>>` | Bytes of a BINARY or VARBINARY value. `Ok(None)` is SQL NULL. An error for a bad index or a value that is not in the `X'...'` form. |
 | `Column` | `name: String`, `oid: i32` | Column name and PG-style type OID. |
 | `StatementResult` | `rows: Option<Rows>` | The result set, for a statement that returns rows. |

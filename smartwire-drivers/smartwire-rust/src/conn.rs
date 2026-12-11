@@ -17,6 +17,7 @@ use crate::kerberos;
 use crate::keepalive;
 use crate::latin9;
 use crate::session;
+use crate::types::{ColumnIndex, Date, FromSql, Interval, Numeric, Row, Time, TimeTz, Timestamp};
 
 // ---- wire constants (HSV2 handshake opcodes, auth codes, client types) ----
 
@@ -194,6 +195,25 @@ impl Rows {
     /// upper case on NPS, so case-insensitive lookup is what users expect).
     pub fn column_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
+    /// (#980) The value at `row` and `col` (a position or a name) as `T`,
+    /// for example `rows.get::<i64, _>(0, "ID")`. SQL NULL needs
+    /// `Option<T>`. A value that does not fit `T` is an error, never a
+    /// default.
+    pub fn get<T: FromSql, I: ColumnIndex>(&self, row: usize, col: I) -> Result<T> {
+        self.row(row).ok_or_else(|| Error::new(format!("no row {row} ({} rows)", self.rows.len())))?.get(col)
+    }
+
+    /// (#980) One row, for typed reads; `None` past the last row.
+    pub fn row(&self, row: usize) -> Option<Row<'_>> {
+        self.rows.get(row).map(|v| Row::new(&self.columns, v))
+    }
+
+    /// (#980) The rows, for typed reads:
+    /// `for r in rows.iter() { let id: i64 = r.get("ID")?; }`.
+    pub fn iter(&self) -> impl Iterator<Item = Row<'_>> + '_ {
+        self.rows.iter().map(move |v| Row::new(&self.columns, v))
     }
 }
 
@@ -402,13 +422,48 @@ impl Drop for Transaction<'_> {
 
 /// A parameter value for [`Connection::query_params`]. Rendering to a SQL
 /// literal is the injection-safety boundary — see `Value::literal`.
-#[derive(Debug, Clone)]
+///
+/// (#980) Every variant has a `From` conversion, so `5.into()`,
+/// `"x".into()`, `None::<i64>.into()` or the [`crate::params!`] macro build
+/// the list. The typed variants render only from checked values: digits,
+/// `-`, `:`, `.`, `+`, a space and `BC`, so no text of the caller reaches
+/// the SQL.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
     Bool(bool),
     Int(i64),
     Float(f64),
     Text(String),
+    /// An exact NUMERIC, sent as a bare decimal (the server reads it as
+    /// NUMERIC with all its digits; trailing zeros of the scale may go).
+    Numeric(Numeric),
+    /// `CAST('2024-02-29' AS DATE)`; a BC date keeps its " BC".
+    Date(Date),
+    /// `CAST('12:34:56.5' AS TIME)`.
+    Time(Time),
+    /// `CAST('2024-01-02 03:04:05.123456' AS TIMESTAMP)`.
+    Timestamp(Timestamp),
+    /// `CAST('12:00:00-05:30' AS TIME WITH TIME ZONE)`.
+    TimeTz(TimeTz),
+    /// `CAST('1 year 2 mons 3 days 04:05:06' AS INTERVAL)`.
+    Interval(Interval),
+    /// BINARY or VARBINARY: `hex_to_binary('C3A9')`, which works on NPS
+    /// 7.2 and 11.2.
+    Bytes(Vec<u8>),
+}
+
+macro_rules! value_from {
+    ($($t:ty => $v:ident $(as $cast:ty)?),* $(,)?) => {$(
+        impl From<$t> for Value { fn from(x: $t) -> Value { Value::$v((x $(as $cast)?).into()) } }
+    )*};
+}
+value_from!(bool => Bool, i8 => Int as i64, i16 => Int as i64, i32 => Int as i64, i64 => Int, u8 => Int as i64,
+            u16 => Int as i64, u32 => Int as i64, f32 => Float as f64, f64 => Float, String => Text, &str => Text,
+            Numeric => Numeric, Date => Date, Time => Time, Timestamp => Timestamp, TimeTz => TimeTz,
+            Interval => Interval, Vec<u8> => Bytes, &[u8] => Bytes);
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(x: Option<T>) -> Value { x.map_or(Value::Null, Into::into) }
 }
 
 impl Value {
@@ -449,6 +504,22 @@ impl Value {
                     return Err(Error::new("parameter value contains a NUL byte, which would truncate the query on the wire"));
                 }
                 Ok(format!("'{}'", s.replace('\'', "''")))
+            }
+            // (#980) The typed values print only digits, signs, ':', '.',
+            // ' ' and "BC" (see their Display), so no quote can appear.
+            // The leading space keeps a '-' away from a '-' of the SQL (#46).
+            Value::Numeric(n) => Ok(format!(" {n}")),
+            Value::Date(d) => Ok(format!(" CAST('{d}' AS DATE)")),
+            Value::Time(t) => Ok(format!(" CAST('{t}' AS TIME)")),
+            Value::Timestamp(t) => Ok(format!(" CAST('{t}' AS TIMESTAMP)")),
+            Value::TimeTz(t) => Ok(format!(" CAST('{t}' AS TIME WITH TIME ZONE)")),
+            Value::Interval(i) => Ok(format!(" CAST('{i}' AS INTERVAL)")),
+            Value::Bytes(b) => {
+                let mut h = String::with_capacity(b.len() * 2 + 18);
+                h.push_str(" hex_to_binary('");
+                for x in b { h.push_str(&format!("{x:02X}")); }
+                h.push_str("')");
+                Ok(h)
             }
         }
     }
@@ -3188,20 +3259,12 @@ impl DbosDesc {
                     format!("{ys:04}-{m:02}-{d:02} {}{bc}", fmt_time(rem))
                 }
                 NZ_INTERVAL => { // int64 µs + int32 months
-                    let us = le_i64(rec, pos)?;
-                    let months = le_i32(rec, pos + 8)?;
-                    let mut s = String::new();
-                    if months != 0 {
-                        s.push_str(&format!("{} years {} mons ", months / 12, months % 12));
-                    }
-                    let days = us / 86_400_000_000;
-                    let rem = us % 86_400_000_000;
-                    if days != 0 { s.push_str(&format!("{days} days ")); }
-                    // (#482) The time part carries its own sign ("-01:00:00"). Only
-                    // the absolute value was printed, so -1 hour read as 01:00:00.
-                    if rem < 0 { s.push('-'); }
-                    s.push_str(&fmt_time(rem.abs()));
-                    s
+                    // (#482) The time part carries its own sign ("-01:00:00").
+                    // (#980) The rest follows the server text too: "1 year
+                    // 2 mons", "1 day", no "0 years", and no "00:00:00" after
+                    // a part that is not zero. The old text "0 years 1 mons
+                    // 1 days 00:00:00" differed from the server's "1 mon 1 day".
+                    crate::types::fmt_interval(le_i32(rec, pos + 8)?, le_i64(rec, pos)?)
                 }
                 NZ_TIMETZ => { // int64 µs + int32 zone seconds (west positive)
                     let us = le_i64(rec, pos)?;
@@ -3268,7 +3331,7 @@ fn year_bc(y: i64) -> (i64, &'static str) {
 }
 
 /// (#482) Parse `X'C3A9FF00'` back into bytes.
-fn parse_binary(t: &str) -> Result<Vec<u8>> {
+pub(crate) fn parse_binary(t: &str) -> Result<Vec<u8>> {
     let h = t.strip_prefix("X'").and_then(|r| r.strip_suffix('\''))
         .filter(|h| h.len() % 2 == 0 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| Error::new(format!("not a binary value: {t:?}")))?;
@@ -4666,6 +4729,57 @@ mod tests {
         assert!(e.message().starts_with("session setting 'ds' failed: ") && e.message().contains("DateStyle"), "{}", e.message());
         assert!(c.closed);
         assert!(sent_queries(server, c).is_empty(), "nothing may be sent");
+    }
+
+    /// (#980) An interval read from a table has the server's text: "1 year
+    /// 2 mons 2 days", "1 mon", "-1 day", "00:00:00" (measured on NPS 7.2
+    /// and 11.2). The old text was "1 years 2 mons 2 days 00:00:00".
+    #[test]
+    fn interval_from_a_table_has_the_server_text_980() {
+        let day = 86_400_000_000i64;
+        for (months, us, want) in [(14, 2 * day, "1 year 2 mons 2 days"), (1, 0, "1 mon"), (0, -day, "-1 day"),
+                                   (0, 0, "00:00:00"), (-14, 0, "-1 year -2 mons"), (0, -3_600_000_000, "-01:00:00"),
+                                   (24, day + 1_500_000, "2 years 1 day 00:00:01.5")] {
+            let mut t = 1i16.to_be_bytes().to_vec();
+            t.extend_from_slice(b"IV\0");
+            t.extend_from_slice(&1186i32.to_be_bytes());
+            t.extend_from_slice(&12i16.to_be_bytes());
+            t.extend_from_slice(&(-1i32).to_be_bytes());
+            t.push(0);
+            let mut f = frame(b'T', &t);
+            f.extend(dbos_desc(1, &[[NZ_INTERVAL, 12, 12, 0, 0, 0, 0, 1, 0]]));
+            let mut rec = us.to_le_bytes().to_vec();
+            rec.extend_from_slice(&(months as i32).to_le_bytes());
+            let mut body = (rec.len() as i32).to_be_bytes().to_vec();
+            body.extend(rec);
+            f.extend(frame(b'Y', &body));
+            f.extend(tag("SELECT"));
+            f.extend(ready());
+            let (_s, mut c) = scripted(&f);
+            let rows = c.query("SELECT IV FROM T").unwrap().unwrap();
+            assert_eq!(rows.rows[0][0].as_deref(), Some(want));
+            let iv: Interval = rows.get(0, "iv").unwrap();
+            assert_eq!((iv.months(), iv.micros()), (months, us), "typed read of {want}");
+        }
+    }
+
+    /// (#980) Each typed parameter renders one literal from its checked
+    /// value; the SQL around it stays as it was.
+    #[test]
+    fn typed_parameters_render_checked_literals_980() {
+        use std::str::FromStr;
+        let p = crate::params![Numeric::from_str("-12.50").unwrap(), Date::new(-43, 3, 15).unwrap(),
+                               Time::new(12, 34, 56, 500_000).unwrap(),
+                               Timestamp::new(Date::new(2024, 2, 29).unwrap(), Time::new(3, 4, 5, 6).unwrap()),
+                               TimeTz::new(Time::new(12, 0, 0, 0).unwrap(), -19_800).unwrap(),
+                               Interval::new(14, -3_600_000_000), vec![0xC3u8, 0xA9, 0x27], None::<i64>, 7u8, "it's"];
+        let sql = render_params("SELECT 1-?, ?, ?, ?, ?, ?, ?, ?, ?, ?", p).unwrap();
+        assert_eq!(sql, "SELECT 1- -12.50,  CAST('0044-03-15 BC' AS DATE),  CAST('12:34:56.5' AS TIME),  \
+                         CAST('2024-02-29 03:04:05.000006' AS TIMESTAMP),  CAST('12:00:00-05:30' AS TIME WITH TIME ZONE),  \
+                         CAST('1 year 2 mons -01:00:00' AS INTERVAL),  hex_to_binary('C3A927'), NULL,  7, 'it''s'");
+        assert_eq!(Value::from(Some(1.5f32)), Value::Float(1.5));
+        assert_eq!(Value::from(&b"ab"[..]), Value::Bytes(b"ab".to_vec()));
+        assert!(crate::params![].is_empty());
     }
 
     /// (#980) A bad name or value fails before any network I/O.
