@@ -27,6 +27,10 @@ package DBD::SmartWire;
 # with state 22021:
 #   DBI->connect('dbi:SmartWire:host=nps;database=DEV;char_varchar_encoding=utf8', $u, $p);
 #
+# json_encoding (#1063) selects the decode of JSON, JSONB and JSONPATH
+# values: auto (default: UTF-8, and LATIN9 when the bytes are not valid
+# UTF-8), utf8 or latin9. An unknown value fails the connect.
+#
 #   DBI->connect('dbi:SmartWire:host=nps;database=DEV;security_level=3;'
 #              . 'ssl_verify=full;ssl_root_cert=/etc/nz/ca.pem', $u, $p);
 #
@@ -69,13 +73,13 @@ our %DSN_KEYS = map { $_ => 1 } qw(host port database db dbname
     security_level ssl_verify ssl_root_cert local_data_dir unload_overwrite unload_timestamp
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
     tcp_keepalive_interval tcp_keepalive_count drain_timeout char_varchar_encoding
-    kerberos krb_host);
+    json_encoding kerberos krb_host);
 # Security options that the connect attribute hash can also give, with the
 # driver prefix: { sw_ssl_verify => 'full', ... }. A DSN value wins.
 our @ATTR_KEYS = qw(security_level ssl_verify ssl_root_cert local_data_dir unload_overwrite unload_timestamp
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
     tcp_keepalive_interval tcp_keepalive_count drain_timeout char_varchar_encoding
-    kerberos krb_host);
+    json_encoding kerberos krb_host);
 
 sub connect {
     my ($drh, $dsn, $user, $auth, $attr) = @_;
@@ -116,6 +120,7 @@ sub connect {
             tcp_keepalive_count    => $p{tcp_keepalive_count},
             drain_timeout          => $p{drain_timeout},
             char_varchar_encoding  => $p{char_varchar_encoding},    # #951
+            json_encoding          => $p{json_encoding},            # #1063
             kerberos               => $p{kerberos},    # #984
             krb_host               => $p{krb_host},    # #984
         );
@@ -217,7 +222,10 @@ sub ping {
     # #816: an open stream makes every other statement fail with "busy". The
     # server sends that stream now, so the session is alive: a ping of 0
     # here would make a pool drop a good connection.
-    return $client->{s} ? 1 : 0 if $client->{stream};
+    if ($client->{stream}) {
+        $client->check_held_cancel;    # #1066: the 30 s bound of a held cancel
+        return $client->{s} ? 1 : 0;
+    }
     my $res = eval { $client->query('SELECT 1') };
     return $res ? 1 : 0;
 }
@@ -304,6 +312,259 @@ sub type_info_all {
           $dt, undef, $num{$dt} ? 10 : undef, undef ]
     } sort { $a->[1] <=> $b->[1] } @TYPE_INFO;
     return [ \%idx, @rows ];
+}
+
+# ---- catalog (#1020) ------------------------------------------------------------
+# The DBI catalog methods and the driver methods read every catalog query
+# and DDL rule from catalog-queries.json through Smart::Wire::Catalog. No
+# catalog SQL is in this file.
+#
+# A real failure (a server error, a lost link, a wrong argument) sets the
+# DBI error and returns undef. It never gives an empty result. The four DBI
+# standard methods give a result with no rows for an object that does not
+# exist, as DBI callers expect. The driver methods (sw_columns, sw_keys,
+# sw_ddl, ...) fail for such an object, with state 42704.
+
+# Run a function of Smart::Wire::Catalog on the client of this handle.
+sub _catalog {
+    my ($dbh, $fn, @args) = @_;
+    require Smart::Wire::Catalog;
+    my $client = $dbh->{sw_client} or return $dbh->set_err($DBI::stderr, 'connection is closed');
+    my $r = eval { Smart::Wire::Catalog->can($fn)->($client, @args) };
+    return $r if defined $r;
+    my $raw = $@;
+    (my $e = "$raw") =~ s/ at \S+ line \d+.*//s;
+    return _set_err($dbh, $e, $raw);
+}
+
+# Driver methods, called through DBI func:
+#   my $rows = $dbh->func(schema_pattern => 'ADMIN', 'sw_procedures');
+#   my $text = $dbh->func('table', 'ORDERS', schema => 'ADMIN', 'sw_ddl');
+# Each takes the arguments of the function of the same name in
+# Smart::Wire::Catalog (after the connection) and returns its result, or
+# undef with the DBI error set.
+for my $fn (qw(databases schemas tables views columns procedures synonyms sequences keys
+               ddl ddl_statements)) {
+    no strict 'refs';
+    *{"sw_$fn"} = sub { my $dbh = shift; return _catalog($dbh, $fn, @_) };
+}
+sub sw_catalog_query { my $dbh = shift; return _catalog($dbh, 'query', @_) }
+
+# As _catalog, but an object that does not exist gives an empty list.
+sub _catalog_or_empty {
+    my ($dbh, $fn, @args) = @_;
+    require Smart::Wire::Catalog;
+    my $client = $dbh->{sw_client} or die "connection is closed\n";
+    my $r = eval { Smart::Wire::Catalog->can($fn)->($client, @args) };
+    return $r if defined $r;
+    my $e = $@;
+    return undef if Scalar::Util::blessed($e) && $e->isa('Smart::Wire::Catalog::Error') && $e->not_found;
+    die $e;
+}
+
+# A result of a catalog method as a statement handle (DBD::Sponge, a part of DBI).
+sub _catalog_sth {
+    my ($dbh, $what, $names, $rows) = @_;
+    my $sponge = DBI->connect('dbi:Sponge:', '', '', { RaiseError => 1, PrintError => 0 });
+    return $sponge->prepare($what, { rows => $rows, NAME => $names, NUM_OF_FIELDS => scalar @$names });
+}
+
+# Run $code and give its rows as a statement handle; a die sets the DBI error.
+sub _catalog_result {
+    my ($dbh, $what, $names, $code) = @_;
+    my $rows = eval { $code->() };
+    if (!$rows) {
+        my $raw = $@;
+        (my $e = "$raw") =~ s/ at \S+ line \d+.*//s;
+        return _set_err($dbh, "$what failed: $e", $raw);
+    }
+    return _catalog_sth($dbh, $what, $names, $rows);
+}
+
+sub _blank { !defined $_[0] || $_[0] eq '' }
+
+# The exact name that a LIKE pattern stands for, or undef when the pattern
+# has a wildcard (an '_' or '%' with no backslash before it).
+sub _like_exact {
+    my ($pattern) = @_;
+    return undef if _blank($pattern);
+    my ($name, $i, $n) = ('', 0, length $pattern);
+    while ($i < $n) {
+        my $ch = substr($pattern, $i++, 1);
+        if ($ch eq '\\' && $i < $n) { $name .= substr($pattern, $i++, 1); next }
+        return undef if $ch eq '%' || $ch eq '_';
+        $name .= $ch;
+    }
+    return $name;
+}
+
+# A LIKE pattern as a regex, with the NPS escape character (a backslash).
+sub _like_regex {
+    my ($pattern) = @_;
+    my ($re, $i, $n) = ('', 0, length $pattern);
+    while ($i < $n) {
+        my $ch = substr($pattern, $i++, 1);
+        if ($ch eq '\\' && $i < $n) { $re .= quotemeta substr($pattern, $i++, 1) }
+        elsif ($ch eq '%') { $re .= '.*' }
+        elsif ($ch eq '_') { $re .= '.' }
+        else { $re .= quotemeta $ch }
+    }
+    return qr/\A$re\z/s;
+}
+
+our @TABLE_INFO_NAMES = qw(TABLE_CAT TABLE_SCHEM TABLE_NAME TABLE_TYPE REMARKS);
+# The table types of table_info and the catalog function that lists each.
+our @TABLE_TYPES = (['TABLE', 'tables'], ['EXTERNAL TABLE', 'tables'], ['TEMP TABLE', 'tables'],
+                    ['VIEW', 'views'], ['SYNONYM', 'synonyms'], ['SEQUENCE', 'sequences']);
+our %TABLE_NAME_FIELD = (tables => 'tablename', views => 'viewname', synonyms => 'synonym_name',
+                         sequences => 'seqname');
+
+# DBI table_info. $catalog is a database name (undef or '': the current
+# database). $schema and $table are LIKE patterns (a backslash escapes '_'
+# and '%'). $type is a list such as "TABLE,VIEW"; with none, every type of
+# @TABLE_TYPES. The three DBI special cases list the databases ('%', '',
+# ''), the schemas ('', '%', '') and the table types ('', '', '', '%').
+sub table_info {
+    my ($dbh, $catalog, $schema, $table, $type) = @_;
+    return _catalog_result($dbh, 'table_info', \@TABLE_INFO_NAMES, sub {
+        if (defined $catalog && $catalog eq '%' && _blank($schema) && _blank($table)) {
+            return [ map { [$_->{database}, undef, undef, undef, undef] }
+                     @{ _catalog_or_empty($dbh, 'databases') } ];
+        }
+        if (_blank($catalog) && defined $schema && $schema eq '%' && _blank($table)) {
+            return [ map { [$_->{database}, $_->{schema}, undef, undef, undef] }
+                     @{ _catalog_or_empty($dbh, 'schemas') } ];
+        }
+        if (_blank($catalog) && _blank($schema) && _blank($table) && defined $type && $type eq '%') {
+            return [ map { [undef, undef, undef, $_->[0], undef] } @TABLE_TYPES ];
+        }
+        my %want;
+        for my $t (split /,/, $type // '') {
+            $t =~ s/^\s*'?|'?\s*$//g;
+            $want{ uc $t } = 1 if length $t;
+        }
+        my %o = (database => _blank($catalog) ? undef : $catalog,
+                 schema_pattern => _blank($schema) ? undef : $schema,
+                 pattern => _blank($table) ? undef : $table);
+        my (%done, @rows);
+        for my $tt (@TABLE_TYPES) {
+            my ($name, $fn) = @$tt;
+            next if (%want && !$want{$name}) || $done{$fn}++;
+            for my $r (@{ _catalog_or_empty($dbh, $fn, %o) }) {
+                my $rtype = $fn eq 'tables' ? $r->{objtype} : $name;
+                next if %want && !$want{ uc($rtype // '') };
+                push @rows, [$r->{database}, $r->{schema}, $r->{ $TABLE_NAME_FIELD{$fn} }, $rtype, $r->{description}];
+            }
+        }
+        return [ sort { ($a->[3] // '') cmp ($b->[3] // '') || ($a->[1] // '') cmp ($b->[1] // '')
+                        || ($a->[2] // '') cmp ($b->[2] // '') } @rows ];
+    });
+}
+
+our @COLUMN_INFO_NAMES = qw(TABLE_CAT TABLE_SCHEM TABLE_NAME COLUMN_NAME DATA_TYPE TYPE_NAME
+    COLUMN_SIZE BUFFER_LENGTH DECIMAL_DIGITS NUM_PREC_RADIX NULLABLE REMARKS COLUMN_DEF
+    SQL_DATA_TYPE SQL_DATETIME_SUB CHAR_OCTET_LENGTH ORDINAL_POSITION IS_NULLABLE);
+
+# The relations (schema, name) that the patterns of a DBI call name. Exact
+# names need no list query.
+sub _relations {
+    my ($dbh, $catalog, $schema, $table, @fns) = @_;
+    my ($s, $t) = (_like_exact($schema), _like_exact($table));
+    return ([$s, $t]) if defined $s && defined $t;
+    my %o = (database => _blank($catalog) ? undef : $catalog,
+             schema_pattern => _blank($schema) ? undef : $schema,
+             pattern => _blank($table) ? undef : $table);
+    my @found;
+    for my $fn (@fns) {
+        push @found, map { [$_->{schema}, $_->{ $TABLE_NAME_FIELD{$fn} }] } @{ _catalog_or_empty($dbh, $fn, %o) };
+    }
+    return sort { $a->[0] cmp $b->[0] || $a->[1] cmp $b->[1] } @found;
+}
+
+sub _true_text { defined $_[0] && $_[0] =~ /\A(?:t|true|1)\z/i }
+
+# DBI column_info. $schema, $table and $column are LIKE patterns.
+sub column_info {
+    my ($dbh, $catalog, $schema, $table, $column) = @_;
+    return _catalog_result($dbh, 'column_info', \@COLUMN_INFO_NAMES, sub {
+        my $db = _blank($catalog) ? undef : $catalog;
+        my $col_re = _blank($column) ? undef : _like_regex($column);
+        my @rows;
+        for my $rel (_relations($dbh, $catalog, $schema, $table, 'tables', 'views')) {
+            my $cols = _catalog_or_empty($dbh, 'columns', $rel->[1], schema => $rel->[0], database => $db)
+                or next;    # no such relation: no rows
+            for my $c (@$cols) {
+                next if $col_re && $c->{attname} !~ $col_re;
+                my ($t, $p, $s) = @{ $DBD::SmartWire::st::OID_TYPES{ $c->{atttypid} // '' }
+                                     // [DBI::SQL_UNKNOWN_TYPE(), undef, undef] };
+                # The declared size is in the type text: NUMERIC(10,2), CHARACTER VARYING(20).
+                my ($size, $digits) = ($c->{format_type} // '') =~ /\(([0-9]+)(?:,([0-9]+))?\)/;
+                $size   //= (defined $p && $p =~ /\A[0-9]+\z/) ? $p : undef;
+                $digits //= (defined $s && $s =~ /\A[0-9]+\z/) ? $s : undef;
+                my $notnull = _true_text($c->{attnotnull});
+                my $numeric = $DBD::SmartWire::st::NUMERIC_SQL_TYPES{$t} ? 10 : undef;
+                my $char = grep { $t == $_ } DBI::SQL_CHAR(), DBI::SQL_VARCHAR(), DBI::SQL_WCHAR(), DBI::SQL_WVARCHAR();
+                push @rows, [$c->{database}, $c->{schema}, $c->{relation}, $c->{attname}, $t,
+                    $c->{format_type}, $size, $c->{attcolleng}, $digits, $numeric, $notnull ? 0 : 1,
+                    $c->{description}, $c->{coldefault}, $t, undef, $char ? $c->{attcolleng} : undef,
+                    $c->{attnum}, $notnull ? 'NO' : 'YES'];
+            }
+        }
+        return \@rows;
+    });
+}
+
+# The keys of the tables that the names of a DBI call give.
+sub _keys_of {
+    my ($dbh, $catalog, $schema, $table) = @_;
+    die "a table name is needed\n" if _blank($table);
+    my $db = _blank($catalog) ? undef : $catalog;
+    # The DBI key methods take names, not patterns: match each one exactly.
+    my @rels = _blank($schema)
+        ? _relations($dbh, $catalog, undef, Smart::Wire::Catalog::escape_like($table), 'tables')
+        : ([$schema, $table]);
+    return grep { defined } map { _catalog_or_empty($dbh, 'keys', $_->[1], schema => $_->[0], database => $db) } @rels;
+}
+
+# DBI primary_key_info. The names are exact, as NPS stores them. With no
+# schema: the table of that name in every schema.
+sub primary_key_info {
+    my ($dbh, $catalog, $schema, $table) = @_;
+    return _catalog_result($dbh, 'primary_key_info',
+        [qw(TABLE_CAT TABLE_SCHEM TABLE_NAME COLUMN_NAME KEY_SEQ PK_NAME)], sub {
+            require Smart::Wire::Catalog;
+            return [ map { [@$_{qw(database schema relation attname conseq constraintname)}] }
+                     map { @{ $_->{primary_key} } } _keys_of($dbh, $catalog, $schema, $table) ];
+        });
+}
+
+our %KEY_RULES = ('CASCADE' => 0, 'RESTRICT' => 1, 'SET NULL' => 2, 'NO ACTION' => 3, 'SET DEFAULT' => 4);
+
+# DBI foreign_key_info. With a foreign-key table: the keys of that table
+# (for one primary-key table, when it is given too). With only a
+# primary-key table: the keys of other tables that refer to it.
+sub foreign_key_info {
+    my ($dbh, $pk_cat, $pk_schema, $pk_table, $fk_cat, $fk_schema, $fk_table) = @_;
+    return _catalog_result($dbh, 'foreign_key_info',
+        [qw(PKTABLE_CAT PKTABLE_SCHEM PKTABLE_NAME PKCOLUMN_NAME FKTABLE_CAT FKTABLE_SCHEM FKTABLE_NAME
+            FKCOLUMN_NAME KEY_SEQ UPDATE_RULE DELETE_RULE FK_NAME PK_NAME DEFERRABILITY UNIQUE_OR_PRIMARY)], sub {
+            require Smart::Wire::Catalog;
+            my @keys = !_blank($fk_table)
+                ? map { @{ $_->{foreign_keys} } } _keys_of($dbh, $fk_cat, $fk_schema, $fk_table)
+                : map { @{ $_->{referencing_keys} } } _keys_of($dbh, $pk_cat, $pk_schema, $pk_table);
+            if (!_blank($fk_table)) {
+                @keys = grep { $_->{pkrelation} eq $pk_table } @keys if !_blank($pk_table);
+                @keys = grep { $_->{pkschema} eq $pk_schema } @keys if !_blank($pk_schema);
+            }
+            return [ map {
+                my $k = $_;
+                my $defer = ($k->{deferrable} // '') =~ /\ANOT /i ? 7
+                          : ($k->{deferred} // '') =~ /DEFERRED/i ? 5 : 6;
+                [@$k{qw(pkdatabase pkschema pkrelation pkattname database schema relation attname conseq)},
+                 $KEY_RULES{ uc($k->{updt_type} // '') }, $KEY_RULES{ uc($k->{del_type} // '') },
+                 $k->{constraintname}, $k->{refconstrname}, $defer, undef]
+            } @keys ];
+        });
 }
 
 sub DESTROY { my $dbh = shift; $dbh->disconnect if $dbh->FETCH('Active') }
@@ -404,9 +665,16 @@ sub bind_param {
 
 # DBI $sth->cancel (#188): ask the server to stop the running statement, for
 # example from an alarm handler. See Smart::Wire::Client::cancel.
+# #1066 (docs/session-settings.md 9.6.4): cancel acts on the statement of
+# THIS handle. While another handle of the connection streams its result,
+# this handle runs nothing, so cancel does nothing and returns 0. Before, it
+# cancelled the stream of the other handle.
 sub cancel {
     my $sth = shift;
     my $client = $sth->{Database}{sw_client} or return 0;
+    my $stream = $client->{stream};
+    return 0 if $stream && !$sth->{nz_executing}
+             && !($sth->{nz_stream} && $sth->{nz_stream} == $stream);
     return $client->cancel;
 }
 
@@ -418,6 +686,7 @@ sub execute {
     # #816: a new execute ends the open stream of this handle first.
     $sth->finish if $sth->{nz_stream};
     my ($stream, $more);
+    local $sth->{nz_executing} = 1;    # #1066: cancel from a signal handler acts on this handle
     my $res    = eval {
         # #481: AutoCommit off and no open transaction: open one first, unless
         # the statement itself starts or ends a transaction.
@@ -777,6 +1046,6 @@ NULLABLE is 2 (not known). C<< $dbh->type_info >> gives the NPS types.
 
 =head1 AUTHOR
 
-Smart Associates Limited, E<lt>info@smart-associates.bizE<gt>
+Smart Associates Limited, E<lt>smartwire-support@smart.associatesE<gt>
 
 =cut

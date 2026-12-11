@@ -43,6 +43,9 @@ export interface Result<R = Row> {
 /** The encoding of CHAR, VARCHAR and VARFIXEDCHAR bytes of a table row. */
 export type CharVarcharEncoding = "latin9" | "latin1" | "utf8";
 
+/** The decode of JSON, JSONB and JSONPATH bytes. */
+export type JsonEncoding = "auto" | "utf8" | "latin9";
+
 /** Certificate check of a TLS session. */
 export type SslVerify = "full" | "ca" | "none";
 
@@ -58,7 +61,31 @@ export interface ConnectOptions {
   port?: number;
   database: string;
   user: string;
+  /** The password. Not used (never sent) with `kerberos: true`. */
   password?: string;
+  /**
+   * Log in with the Kerberos ticket of the caller (kinit) instead of a
+   * password. Needs the optional npm package "kerberos". The driver checks
+   * the reply of the server (mutual authentication) and never falls back
+   * to a password login. `host` must be the host name of the appliance
+   * principal netezza/<host>, never an IP address. Default false.
+   */
+  kerberos?: boolean;
+  /**
+   * External tables with REMOTESOURCE 'odbc': the only directory where the
+   * driver reads and writes the files that the server names. A path outside
+   * it, a symlink at the last component and a file with more than one hard
+   * link are refused. A relative name is below this directory. Default: no
+   * confinement (the files are still created with O_EXCL and O_NOFOLLOW).
+   */
+  localDataDir?: string;
+  /** An unload replaces a regular file that exists (never through a link). Default false. */
+  unloadOverwrite?: boolean;
+  /**
+   * When the unload file exists, write to NAME.YYYYMMDD-HHMMSS (local time),
+   * then NAME.YYYYMMDD-HHMMSS.2, and so on. Default false: the statement fails.
+   */
+  unloadTimestamp?: boolean;
   /**
    * 0 prefer cleartext (the default), 1 only cleartext, 2 prefer TLS,
    * 3 only TLS. Any other value fails before any network I/O.
@@ -80,6 +107,13 @@ export interface ConnectOptions {
   requireForwardSecrecy?: boolean;
   /** The decode of CHAR and VARCHAR bytes. Default "latin9". */
   charVarcharEncoding?: string;
+  /**
+   * The decode of JSON, JSONB and JSONPATH values. NPS sends them in UTF-8
+   * or in LATIN9, with no marker. "auto" (the default): UTF-8, and LATIN9
+   * when the bytes are not valid UTF-8. "utf8" or "latin9" forces one
+   * decode; with "utf8", other bytes raise sqlstate 22021.
+   */
+  jsonEncoding?: string;
   /**
    * Session settings from session-settings.json, by name, for this
    * connection. They replace the values of the files and the environment.
@@ -111,6 +145,25 @@ export interface QueryOptions {
   timeout?: number;
   /** An AbortSignal that cancels the statement. */
   signal?: AbortSignal;
+}
+
+export interface BatchOptions extends Omit<QueryOptions, "rowMode"> {
+  /**
+   * The number of parameter sets from which a plain INSERT batch loads its
+   * rows through an external table. Default 20. 0 turns that path off.
+   * The timeout of the call applies to each statement of the batch.
+   */
+  bulkRows?: number;
+}
+
+/** The result of executeBatch. */
+export interface BatchResult {
+  /** The total of the affected rows. */
+  rowCount: number;
+  /** The affected rows of each parameter set, in order. */
+  rowCounts: number[];
+  /** The number of sets that the driver loaded through an external table. */
+  bulk: number;
 }
 
 export interface StreamOptions extends QueryOptions {

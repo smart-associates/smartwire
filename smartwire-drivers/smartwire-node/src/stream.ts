@@ -39,9 +39,13 @@ class StreamCore implements RowSink {
   private keys: string[] | undefined;
   columns: Column[] = [];
   result: Result | undefined;
+  /** The lease of the pool connection at the creation of the stream. */
+  private readonly epoch: number;
 
   constructor(private readonly conn: Connection, private readonly sql: string, private readonly opts: StreamOptions,
-    private readonly mode: RowMode, private readonly fetchSize: number) {}
+    private readonly mode: RowMode, private readonly fetchSize: number) {
+    this.epoch = conn.leaseEpoch;
+  }
 
   // -- the reader side --
   attach(_run: object, cancel: (reason: "timeout") => void, timeoutMs: number): void {
@@ -94,6 +98,10 @@ class StreamCore implements RowSink {
   // -- the caller side --
   private start(): void {
     if (this.started) return;
+    if (this.conn.leaseEpoch !== this.epoch) {
+      // The connection went back to its pool. It can serve another user now.
+      throw new SmartWireError("the connection of this stream was released to its pool; the stream did not start");
+    }
     this.started = true;
     const w = this.conn.runCall(this.sql, this, { timeout: this.opts.timeout, signal: this.opts.signal });
     this.work = w;

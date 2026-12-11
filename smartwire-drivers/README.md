@@ -178,6 +178,14 @@ platform has none, the driver refuses that write; a file directly in
 | Elixir | refused on every platform (Erlang has no `openat`) |
 | R | not contained against a swapped directory; accepted limit ([#51](https://github.com/smart-associates/smartwire/issues/51)) |
 
+## What we tested
+
+[`../docs/what-we-tested.md`](../docs/what-we-tested.md) is the overview of what
+we checked across the drivers, area by area, with the test files and the live
+transcripts that back each statement, and the commands to run the tests
+yourself. The posts in [`../docs/articles/`](../docs/articles/) go into detail
+for the Python, JDBC, Go, SQLAlchemy and pyida drivers.
+
 ## Release 0.2.8
 
 Release 0.2.8 changes these things for customers.

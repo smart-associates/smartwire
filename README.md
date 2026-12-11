@@ -4,7 +4,7 @@ A family of database drivers that speak the NPS wire protocol directly — no
 ODBC layer, no vendor client install. One protocol, implemented natively in
 each language, verified live against real appliances.
 
-Fourteen of the eighteen are clean-room implementations written from the
+Fifteen of the nineteen are clean-room implementations written from the
 protocol. The remaining four — the Python driver, the SQLAlchemy dialect, the
 Go driver and the in-database analytics library — are **derivative works of
 IBM code**, not clean-room: they are maintained forks under their own upstream
@@ -49,6 +49,16 @@ See [`smartwire-drivers/TLS-CERTIFICATES.md`](smartwire-drivers/TLS-CERTIFICATES
 **opt-in and off by default** — a broken default must never stop you connecting.
 When you want the stronger guarantee, see
 [`smartwire-drivers/TLS-CERTIFICATES.md`](smartwire-drivers/TLS-CERTIFICATES.md).
+
+## What we tested
+
+Each driver has offline tests that CI runs on each change, and live tests that
+we run on NPS 7.2 and NPS 11.2. [`docs/what-we-tested.md`](docs/what-we-tested.md)
+says what we checked and where the evidence is: login and Kerberos, TLS, values
+bound into SQL, the cancel rule that keeps NPS 7.2 from restarting, memory
+during large reads, the data types in our differential test, encodings,
+external-table load and unload, catalog and metadata calls, the installers and
+reproducible builds. It also shows how to run the tests yourself.
 
 ## Licence
 
