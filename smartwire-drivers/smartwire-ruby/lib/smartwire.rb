@@ -1332,13 +1332,33 @@ module SmartWire
         @cancel_mutex.synchronize do
           @running = (@stmt_seq += 1)
           @query_thread = Thread.current
+          @public_cancel_at = nil # (#1026) only a cancel of THIS statement counts
         end
         implicit_begin(sql) if !@autocommit && !@in_tx && !tx_control?(sql)
         run_query(sql, sink)
       ensure
         @wait_budget = nil unless sink
         finish_statement
+        Thread.handle_interrupt(Object => :never) { late_public_cancel }
       end
+    end
+
+    # (#1026 S2) Client#cancel from another thread can reach the server just
+    # after the 'Z' of the statement. Live NPS 7.2 and 11.2: in a
+    # transaction the server then aborts it and sends 'E' and 'Z'. Read
+    # them now (finish_statement has waited for every cancel send), or the
+    # NEXT statement reads them as its own answer.
+    def late_public_cancel
+      at = @cancel_mutex.synchronize { @public_cancel_at.tap { @public_cancel_at = nil } }
+      return unless at && @s && !@busy && @in_tx
+
+      @last_cancel_at = at
+      @drain_exc = nil
+      close_quietly unless read_late_cancel_error
+      raise_drain_exc
+    rescue *DRIVER_ERRORS => e
+      warn "smartwire: WARNING - the read after a late cancel failed (#{e.message}); closing the connection"
+      close_quietly
     end
 
     # (#983) Run the SET statements of the resolved session settings, and
@@ -1444,14 +1464,19 @@ module SmartWire
 
         @cancel_inflight += 1
       end
+      sent = false
       begin
-        send_cancel_request
+        sent = send_cancel_request
       ensure
         @cancel_mutex.synchronize do
+          # (#1026 S2) The statement reads a late answer to this cancel
+          # before its call returns (late_public_cancel).
+          @public_cancel_at = mono if sent
           @cancel_inflight -= 1
           @cancel_cv.broadcast
         end
       end
+      sent
     end
 
     private

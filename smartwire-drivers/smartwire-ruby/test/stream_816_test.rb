@@ -380,6 +380,20 @@ check(err.is_a?(Timeout::Error) && !c2c.closed? && ok42?(c2c), "S2 resend: drain
 check(lx.cancels.size == c0 + 1, "S2 resend: no second cancel after the 'Z' arrived: #{lx.cancels.size - c0}")
 c2c.close
 SmartWire::Client.drain_seconds = 1
+# 5. Client#cancel from another thread, just as the statement ends inside a
+# transaction: the cancel reaches the server after the 'Z'. The driver
+# reads the late 'E' and 'Z' before the call returns.
+c2e = connect(lx)
+c2e.begin_transaction
+Thread.new { sleep 0.25; c2e.cancel } # 'ENDS' answers at 0.4 s; the server applies the cancel after it
+r = begin; c2e.query('ENDS'); rescue StandardError => e; e; end
+check(r.is_a?(SmartWire::Result) && r.rows == [['8']], "S2 cancel(): the statement completed: #{r.inspect}")
+check(c2e.transaction_failed?, 'S2 cancel(): the late cancel aborted the transaction, and the driver says so')
+err = begin; c2e.query('SELECT 42'); nil; rescue StandardError => e; e; end
+check(err.is_a?(SmartWire::TransactionAbortedError), "S2 cancel(): the next statement is not fed the late 'E': #{err.inspect}")
+c2e.rollback
+check(!c2e.closed? && ok42?(c2e), 'S2 cancel(): in step after ROLLBACK')
+c2e.close
 # 4. An interrupt after the server's 'E' (the read of its 'Z'): the
 # statement has ended, so no cancel.
 c2d = connect(lx)
