@@ -1367,6 +1367,16 @@ final class SmartWireConnection implements Connection {
             throw SqlStates.exception("getSchema failed: " + e.getMessage(), e.getMessage(), e);
         }
     }
+    /** #1031: the database of the session as the server names it (a pooled handle close restores it with SET CATALOG). */
+    String serverCatalog() throws SQLException {
+        checkOpen();
+        try {
+            WireConnection.Result r = metaQuery("SELECT CURRENT_CATALOG");
+            return r.rows.isEmpty() ? null : r.rows.get(0)[0];
+        } catch (IOException e) {
+            throw SqlStates.exception("SELECT CURRENT_CATALOG failed: " + e.getMessage(), e.getMessage(), e);
+        }
+    }
     @Override public void setSchema(String schema) throws SQLException {
         checkOpen();
         if (schema == null || schema.isEmpty()) throw new SQLException("setSchema: the schema name is empty", "HY024");

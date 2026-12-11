@@ -275,6 +275,61 @@ public class DataSource989Test {
             check(f.queries().equals(List.of("SELECT 1")), "the metadata of the closed handle sent nothing: " + f.queries());
             check(!h2.isClosed(), "the next handle stays open");
         }
+        sessionRestore();
+    }
+
+    /**
+     * (10) #1031 S2: read-only, catalog, schema and ApplicationName that a
+     * borrower set through the Connection API are restored at the handle
+     * close. Before, the next borrower was read-only and queried another
+     * database, with no error. (11) A failed restore makes the connection broken.
+     */
+    static void sessionRestore() throws Exception {
+        {
+            FakeWire f = new FakeWire();
+            f.C("SET VARIABLE").Z();                                        // SET SESSION READ ONLY
+            f.select("CURRENT_CATALOG", "TESTDB").Z().C("SET VARIABLE").Z(); // SELECT CURRENT_CATALOG, SET CATALOG
+            f.select("CURRENT_SCHEMA", "ADMIN").Z().C("SET VARIABLE").Z();   // SELECT CURRENT_SCHEMA, SET SCHEMA
+            f.C("SET VARIABLE").Z();                                        // SET CLIENT_APPLICATION_NAME
+            for (int i = 0; i < 4; i++) f.C("SET VARIABLE").Z();            // the four restores
+            f.C("SET VARIABLE").Z().C("SET VARIABLE").Z();                  // handle 2: SET SCHEMA, its restore
+            Events ev = new Events();
+            PooledConnection pc = pool(f, ev);
+            Connection h = pc.getConnection();
+            h.setReadOnly(true);
+            h.setCatalog("OTHERDB");
+            h.setSchema("S2");
+            h.setClientInfo("ApplicationName", "app1");
+            int before = f.queries().size();
+            h.close();
+            List<String> restore = f.queries().subList(before, f.queries().size());
+            check(restore.size() == 4 && restore.get(0).equals("SET SESSION READ WRITE") && restore.get(1).equals("SET CATALOG TESTDB")
+                && restore.get(2).equals("SET SCHEMA ADMIN") && restore.get(3).startsWith("SET CLIENT_APPLICATION_NAME"),
+                "the handle close restores the session: " + restore);
+            Connection h2 = pc.getConnection();
+            check(!h2.isReadOnly(), "the next borrower is not read-only");
+            check("TESTDB".equals(h2.getCatalog()), "the next borrower is in the first database: " + h2.getCatalog());
+            check(h2.getClientInfo("ApplicationName") == null, "the next borrower has no ApplicationName: " + h2.getClientInfo("ApplicationName"));
+            h2.setSchema("S3");   // the first value is known: no second SELECT CURRENT_SCHEMA
+            h2.close();
+            List<String> q = f.queries();
+            check(q.subList(q.size() - 2, q.size()).equals(List.of("SET SCHEMA S3", "SET SCHEMA ADMIN")),
+                "handle 2: the schema is restored again, with no new read: " + q);
+            check(ev.got.equals(List.of("closed", "closed")), "events: " + ev.got);
+        }
+        {
+            FakeWire f = new FakeWire();
+            f.C("SET VARIABLE").Z();                       // SET SESSION READ ONLY
+            f.E("restore refused").Z();                    // SET SESSION READ WRITE fails
+            Events ev = new Events();
+            PooledConnection pc = pool(f, ev);
+            Connection h = pc.getConnection();
+            h.setReadOnly(true);
+            String st = state(h::close);
+            check(!"no error".equals(st), "a failed restore: close() throws, got " + st);
+            check(ev.got.size() == 1 && ev.got.get(0).startsWith("error"), "a failed restore: connectionErrorOccurred, got " + ev.got);
+            check("08003".equals(state(pc::getConnection)), "a failed restore: getConnection refused with 08003");
+        }
     }
 
     /**

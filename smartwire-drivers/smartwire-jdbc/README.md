@@ -237,21 +237,35 @@ the driver makes the physical connection clean for the next borrower:
 1. It closes each statement of the handle. An open result set reads the
    rest of its rows and drops them, so the socket never closes in the
    middle of an answer (#188).
-2. It rolls back an open transaction.
-3. It sets auto-commit on and clears the warnings.
-4. It sends `connectionClosed` to the listeners.
+2. It rolls back an open transaction. Another thread that still runs a
+   statement of the handle finishes first: the close waits for it.
+3. It restores the session values that the handle changed through the
+   `Connection` API: `setReadOnly`, `setCatalog`, `setSchema` and the
+   client info `ApplicationName` get the values of the first handle.
+4. It sets auto-commit on (it never sends COMMIT) and clears the warnings.
+5. It sends `connectionClosed` to the listeners.
+
+The first `setCatalog` or `setSchema` through a pooled handle asks the
+server for the current value first (one extra query), so that the close
+can restore it.
 
 When a step fails, or a call through the handle fails with an SQLSTATE of
 class 08, the listeners get `connectionErrorOccurred`, and the pool must
-drop the connection. `Statement.getConnection()`,
+drop the connection. After a failed step, `Connection.close()` throws the
+error, and `getConnection()` of the pooled connection refuses every new
+handle with SQLSTATE 08003: the session can still hold the work of the
+previous borrower. `Statement.getConnection()`,
 `DatabaseMetaData.getConnection()` and
 `ResultSet.getStatement().getConnection()` give the logical handle, and
 `unwrap(Statement.class)` or `unwrap(DatabaseMetaData.class)` gives the
 object of the handle. Only `unwrap(SmartWireConnection.class)` reaches the
 physical connection: do not close it. After the handle closes, its
 `DatabaseMetaData` refuses every call with SQLSTATE 08003, as the handle
-does. Session settings (`SET` commands) stay on the physical
-connection. The driver has no statement pooling, so it never calls a
+does. The close does not reset what SQL text changed: a `SET` command
+(for example `SET CATALOG`, `SET SCHEMA`, `SET TIME ZONE` or a
+`SET ... TO` session setting) and a temporary table stay on the physical
+connection for the next borrower. Use the `Connection` methods, or set the
+value back before the close. The driver has no statement pooling, so it never calls a
 `StatementEventListener`. NPS has no two-phase commit, so the driver has no
 `XADataSource`.
 

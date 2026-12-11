@@ -61,6 +61,15 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
      */
     private boolean broken;
 
+    // #1031: the session state that a borrower can change through the
+    // Connection API. The first getConnection records read-only and
+    // ApplicationName (the driver knows them, no round trip). The first
+    // setCatalog or setSchema through a handle asks the server for the
+    // value before the change. Each handle close restores what changed.
+    private boolean sessionRecorded, initialReadOnly;
+    private String initialApp, initialCatalog, initialSchema;
+    private boolean catalogSet, schemaSet;
+
     SmartWirePooledConnection(SmartWireConnection physical) {
         this.physical = physical;
     }
@@ -80,6 +89,11 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
             if (err != null)
                 throw new SQLException("the pooled connection is not usable: the cleanup of the previous handle failed: "
                     + err.getMessage(), "08003", err);
+        }
+        if (!sessionRecorded) {
+            initialReadOnly = physical.isReadOnly();
+            initialApp = physical.getClientInfo(SmartWireConnection.APP_INFO);
+            sessionRecorded = true;
         }
         Handle h = new Handle();
         h.proxy = (Connection) Proxy.newProxyInstance(SmartWirePooledConnection.class.getClassLoader(),
@@ -165,6 +179,8 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
             // unwrap(Connection.class) gives the handle: the physical connection
             // must not reach the application, or its close would end the pooled connection.
             if ("unwrap".equals(name) && args != null && args.length == 1 && ((Class<?>) args[0]).isInstance(proxy)) return proxy;
+            if (("setCatalog".equals(name) || "setSchema".equals(name)) && m.getParameterCount() == 1)
+                return setPlace(name, m, args);
             Object r = call(physical, m, args);
             if (r instanceof Statement) return statementProxy((Statement) r, m.getReturnType());
             if (r instanceof DatabaseMetaData) return metaProxy((DatabaseMetaData) r);
@@ -232,6 +248,56 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
                 });
         }
 
+        /**
+         * #1031: setCatalog or setSchema. The first one of the pooled
+         * connection reads the value of the server first, so that the
+         * handle close can restore it for the next borrower. SET CATALOG
+         * also sets the default schema of that database, so a change of the
+         * catalog alone needs no schema restore.
+         */
+        private Object setPlace(String name, Method m, Object[] args) throws Throwable {
+            synchronized (SmartWirePooledConnection.this) {
+                if (closed) throw new SQLException("the connection handle is closed", "08003");
+                try {
+                    if ("setCatalog".equals(name) && initialCatalog == null) initialCatalog = physical.serverCatalog();
+                    if ("setSchema".equals(name) && initialSchema == null) initialSchema = physical.getSchema();
+                } catch (SQLException e) {
+                    if (fatal(e)) fireError(e);
+                    throw e;
+                }
+                if ("setCatalog".equals(name) ? initialCatalog == null : initialSchema == null)
+                    throw new SQLException(name + " through a pooled handle: the server did not report the current value,"
+                        + " so the handle close could not restore it; nothing was changed", "HY000");
+            }
+            Object r = call(physical, m, args);
+            synchronized (SmartWirePooledConnection.this) {
+                if ("setCatalog".equals(name)) catalogSet = true; else schemaSet = true;
+            }
+            return r;
+        }
+
+        /**
+         * #1031: give the next borrower the session of the first handle:
+         * read-only, catalog, schema and ApplicationName, where a handle
+         * changed them through the Connection API. SET commands in SQL text
+         * are not reset (README). Caller holds the pool lock and queryLock,
+         * outside any transaction.
+         */
+        private void restoreSession() throws SQLException {
+            if (!sessionRecorded) return;
+            if (physical.isReadOnly() != initialReadOnly) physical.setReadOnly(initialReadOnly);
+            if (catalogSet) {
+                physical.setCatalog(initialCatalog);
+                catalogSet = false;
+            }
+            if (schemaSet) {
+                physical.setSchema(initialSchema);
+                schemaSet = false;
+            }
+            if (!java.util.Objects.equals(physical.getClientInfo(SmartWireConnection.APP_INFO), initialApp))
+                physical.setClientInfo(SmartWireConnection.APP_INFO, initialApp);
+        }
+
         /** unwrap(iface) for an interface that the proxy p implements: give p, never the object of the driver. */
         private boolean unwrapsToProxy(Object p, Method m, Object[] a) {
             return "unwrap".equals(m.getName()) && a != null && a.length == 1 && a[0] instanceof Class && ((Class<?>) a[0]).isInstance(p);
@@ -264,6 +330,7 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
                     // the ROLLBACK none may be open; if one is, the pool must drop it.
                     if (physical.inTransaction())
                         throw new SQLException("a transaction is still open after the ROLLBACK of the handle close", "25000");
+                    restoreSession();   // #1031: a failure here makes the connection broken, as any cleanup step
                     physical.autoCommitOnForPool();   // refuses (never commits) when a transaction is open
                     physical.clearWarnings();
                 }
