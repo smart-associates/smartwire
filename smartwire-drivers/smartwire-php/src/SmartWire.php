@@ -183,6 +183,7 @@ final class SmartWire
             int         tcp_keepalive_idle;
             int         tcp_keepalive_interval;
             int         tcp_keepalive_count;
+            const char *char_varchar_encoding;
         } smartwire_opts;
         smartwire_conn *smartwire_connect_opts(const smartwire_opts *opts,
                             char *errbuf, size_t errlen);
@@ -263,6 +264,15 @@ final class SmartWire
      *        (default), smartwire
      *        connects and writes one WARNING per connection to stderr;
      *        tlsInfo() gives the same fact.
+     * @param string|null $charVarcharEncoding (#952) the decode of CHAR,
+     *        VARCHAR and VARFIXEDCHAR bytes. null or 'latin9' (also
+     *        'latin-9', 'iso-8859-15') = LATIN9, the NPS default; 'latin1'
+     *        (also 'latin', 'iso-8859-1') = LATIN1; 'utf8' (also 'utf-8') =
+     *        UTF-8. Case is ignored. The returned PHP strings are UTF-8.
+     *        NCHAR, NVARCHAR and JSON are always UTF-8. An unknown value
+     *        throws before any network I/O. Under 'utf8', a value that is
+     *        not valid UTF-8 fails the statement with SQLSTATE 22021 and the
+     *        column name, never a silent wrong value.
      */
     public static function connect(string $host, string $database, string $user,
                                    string $password, int $port = 5480,
@@ -272,7 +282,8 @@ final class SmartWire
                                    ?string $sslVerify = null,
                                    ?string $sslRootCert = null,
                                    bool $requireForwardSecrecy = false,
-                                   int $drainTimeoutMs = 60000): self
+                                   int $drainTimeoutMs = 60000,
+                                   ?string $charVarcharEncoding = null): self
     {
         return self::connectOpts([
             'host' => $host, 'port' => $port, 'database' => $database,
@@ -282,6 +293,7 @@ final class SmartWire
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
             'require_forward_secrecy' => $requireForwardSecrecy,
             'drain_timeout_ms' => $drainTimeoutMs,
+            'char_varchar_encoding' => $charVarcharEncoding,
         ], $libPath, 'connect failed');
     }
 
@@ -306,14 +318,25 @@ final class SmartWire
             throw new SmartWireException('the drain timeout must be 0 (none) to 2147483647 milliseconds; nothing was sent');
         }
         if (self::$ffi === null) {
-            self::$ffi = self::load($libPath ?? self::libraryPath());
+            self::$libLoaded = $libPath ?? self::libraryPath();
+            self::$ffi = self::load(self::$libLoaded);
         }
         $ffi = self::$ffi;
+        // (#952) An older libsmartwire ignores char_varchar_encoding and
+        // decodes CHAR and VARCHAR as LATIN9. Then 'utf8' would give wrong
+        // characters with no error. Refuse the connect, before any I/O.
+        if (($o['char_varchar_encoding'] ?? null) !== null && !self::libraryReadsEncoding($ffi)) {
+            throw new SmartWireException(sprintf(
+                'libsmartwire at %s (version %s) does not read char_varchar_encoding, so it would '
+                . 'decode CHAR and VARCHAR as LATIN9 in silence; install a newer libnz package, or '
+                . 'set SMARTWIRE_LIB or $libPath to a newer library; no connection was opened',
+                self::$libLoaded, self::libVersion($ffi)));
+        }
         $opts = $ffi->new('smartwire_opts');     // zeroed: every unset field = old behaviour
         $owned = [];
         try {
             foreach (['host', 'database', 'user', 'password', 'local_data_dir',
-                      'ssl_verify', 'ssl_root_cert'] as $f) {
+                      'ssl_verify', 'ssl_root_cert', 'char_varchar_encoding'] as $f) {
                 $v = $o[$f] ?? null;
                 if ($v === null) {
                     continue;
@@ -388,6 +411,7 @@ final class SmartWire
      * @param string|null $sslRootCert see connect().
      * @param bool $requireForwardSecrecy see connect(). With it, no Kerberos
      *        token leaves the client on a non-forward-secret session.
+     * @param string|null $charVarcharEncoding (#952) see connect().
      */
     public static function connectKerberos(string $host, string $database,
                                    string $user = '', int $port = 5480,
@@ -397,7 +421,8 @@ final class SmartWire
                                    ?string $sslVerify = null,
                                    ?string $sslRootCert = null,
                                    bool $requireForwardSecrecy = false,
-                                   int $drainTimeoutMs = 60000): self
+                                   int $drainTimeoutMs = 60000,
+                                   ?string $charVarcharEncoding = null): self
     {
         // kerberos = 1: smartwire ignores password by contract, so none is set.
         // errbuf (in connectOpts) includes the explicit "run kinit" text when
@@ -410,7 +435,69 @@ final class SmartWire
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
             'require_forward_secrecy' => $requireForwardSecrecy,
             'drain_timeout_ms' => $drainTimeoutMs,
+            'char_varchar_encoding' => $charVarcharEncoding,
         ], $libPath, 'kerberos connect failed');
+    }
+
+    /** (#952) Path of the bound library, for error texts. */
+    private static ?string $libLoaded = null;
+
+    /** (#952) Cached result of libraryReadsEncoding() for the bound library. */
+    private static ?bool $encodingRead = null;
+
+    /**
+     * (#952) True when the bound libsmartwire reads
+     * smartwire_opts.char_varchar_encoding. The library version does not
+     * tell: the field came without a new function or version. So ask the
+     * library: connect with an unknown encoding and with forward secrecy at
+     * security_level 1. A library that reads the field refuses the encoding
+     * first. An older library refuses the forward-secrecy combination. Both
+     * checks run before any network I/O. Any other answer counts as "does
+     * not read", so the caller gets an error and never a silent LATIN9.
+     */
+    private static function libraryReadsEncoding(\FFI $ffi): bool
+    {
+        if (self::$encodingRead !== null) {
+            return self::$encodingRead;
+        }
+        $owned = [];
+        $cstr = function (string $v) use ($ffi, &$owned) {
+            $buf = $ffi->new('char[' . (strlen($v) + 1) . ']', false);
+            \FFI::memcpy($buf, $v . "\0", strlen($v) + 1);
+            $owned[] = $buf;
+            return $ffi->cast('char*', $buf);
+        };
+        try {
+            $opts = $ffi->new('smartwire_opts');
+            $opts->host = $cstr('127.0.0.1');
+            $opts->database = $cstr('probe');
+            $opts->user = $cstr('probe');
+            $opts->port = 1;
+            $opts->security_level = 1;
+            $opts->char_varchar_encoding = $cstr('?probe');
+            $errbuf = $ffi->new('char[512]');
+            $conn = $ffi->smartwire_connect_opts2(\FFI::addr($opts), \FFI::sizeof($opts),
+                                                  self::FLAG_REQUIRE_FORWARD_SECRECY, $errbuf, 512);
+            if (!self::isNullPtr($conn)) {
+                $ffi->smartwire_close($conn);
+                return self::$encodingRead = false;
+            }
+            return self::$encodingRead =
+                str_starts_with(\FFI::string($errbuf), 'invalid char_varchar_encoding');
+        } finally {
+            foreach ($owned as $buf) \FFI::free($buf);
+        }
+    }
+
+    /** (#952) The version text of the bound library, or '?' when it has none. */
+    private static function libVersion(\FFI $ffi): string
+    {
+        try {
+            return (string) (self::cstr(\FFI::cdef('const char *smartwire_libversion(void);',
+                                                   (string) self::$libLoaded)->smartwire_libversion()) ?? '?');
+        } catch (\FFI\Exception $e) {
+            return '?';
+        }
     }
 
     /** Oldest libsmartwire that has every function in CDEF. */
