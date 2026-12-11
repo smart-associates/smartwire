@@ -196,11 +196,17 @@ def _parse(oid: int, v: Optional[str]) -> Any:
 
 async def _fetch(host: str, database: str, user: str, password: str,
                  sql: str, params: Optional[Sequence] = None,
-                 port: int = 5480, security_level: int = 0, **connect_opts):
+                 port: int = 5480, security_level: int = 0,
+                 char_varchar_encoding: str = "latin9", **connect_opts):
     """Open a connection, run the query, return (columns, rows).
 
     connect_opts (GH #55) go to smartwire_async.connect unchanged:
-    ssl_verify, ssl_root_cert, local_data_dir, kerberos."""
+    ssl_verify, ssl_root_cert, local_data_dir, kerberos.
+
+    char_varchar_encoding (#958): the encoding of the stored bytes of
+    CHAR and VARCHAR columns: "latin9" (default), "latin1" or "utf8".
+    smartwire_async.connect checks the value: an unknown value raises
+    SmartWireError before any network I/O."""
     # #453: smartwire_async gives typed values since 0.3.9. _parse reads
     # the server's text by type OID, and that text keeps BC dates, which
     # Python dates cannot hold. So _fetch always asks for the text form.
@@ -208,6 +214,10 @@ async def _fetch(host: str, database: str, user: str, password: str,
     conn = await smartwire_async.connect(host=host, database=database, user=user,
                                     password=password, port=port,
                                     security_level=security_level,
+                                    # #958: a site that stores LATIN1 or
+                                    # UTF-8 bytes in VARCHAR needs this
+                                    # value, or its text reads wrong.
+                                    char_varchar_encoding=char_varchar_encoding,
                                     **connect_opts)
     try:
         res = (await conn.query_params(sql, params) if params
@@ -265,12 +275,14 @@ def _to_table(columns, rows) -> pa.Table:
 def fetch_arrow(*, host: str, database: str, user: str, password: str,
                 sql: str, params: Optional[Sequence] = None,
                 port: int = 5480, security_level: int = 0,
+                char_varchar_encoding: str = "latin9",
                 **connect_opts) -> pa.Table:
     """Async-safe fetch: use this from inside an existing event loop by
-    awaiting fetch_arrow_async instead. connect_opts: see _fetch."""
+    awaiting fetch_arrow_async instead. char_varchar_encoding and
+    connect_opts: see _fetch."""
     columns, rows = asyncio.run(
         _fetch(host, database, user, password, sql, params, port, security_level,
-               **connect_opts))
+               char_varchar_encoding, **connect_opts))
     return _to_table(columns, rows)
 
 
@@ -279,10 +291,13 @@ async def fetch_arrow_async(*, host: str, database: str, user: str,
                             params: Optional[Sequence] = None,
                             port: int = 5480,
                             security_level: int = 0,
+                            char_varchar_encoding: str = "latin9",
                             **connect_opts) -> pa.Table:
-    """Await this from within an async application (FastAPI etc.)."""
+    """Await this from within an async application (FastAPI etc.).
+    char_varchar_encoding and connect_opts: see _fetch."""
     columns, rows = await _fetch(host, database, user, password, sql, params,
-                                 port, security_level, **connect_opts)
+                                 port, security_level, char_varchar_encoding,
+                                 **connect_opts)
     return _to_table(columns, rows)
 
 
@@ -306,7 +321,8 @@ def register_duckdb(con, name: str, table: pa.Table) -> None:
 def query_duckdb(duck_sql: str, *, host: str, database: str, user: str,
                  password: str, source: str, name: str = "nz",
                  params: Optional[Sequence] = None, port: int = 5480,
-                 security_level: int = 0, **connect_opts):
+                 security_level: int = 0, char_varchar_encoding: str = "latin9",
+                 **connect_opts):
     """One-shot convenience: pull `source` from Netezza into Arrow, register
     it in a fresh in-memory DuckDB connection as `name`, run `duck_sql`
     against it, and return the DuckDB result relation. Lets a data engineer
@@ -315,7 +331,8 @@ def query_duckdb(duck_sql: str, *, host: str, database: str, user: str,
     import duckdb
     table = to_arrow(host=host, database=database, user=user, password=password,
                      sql=source, params=params, port=port,
-                     security_level=security_level, **connect_opts)
+                     security_level=security_level,
+                     char_varchar_encoding=char_varchar_encoding, **connect_opts)
     con = duckdb.connect()
     register_duckdb(con, name, table)
     return con.execute(duck_sql)
