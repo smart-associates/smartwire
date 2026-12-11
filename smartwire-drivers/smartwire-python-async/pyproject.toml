@@ -8,7 +8,7 @@ version = "0.3.27"
 description = "Async-native (asyncio) driver for IBM Netezza — pure stdlib, no ODBC, no threads. What asyncpg is to PostgreSQL."
 readme = "README.md"
 license = {text = "MIT"}
-authors = [{name = "Smart Associates Limited", email = "info@smart-associates.biz"}]
+authors = [{name = "Smart Associates Limited", email = "smartwire-support@smart.associates"}]
 requires-python = ">=3.9"
 # Zero dependencies by design: asyncio/hashlib/base64/ssl/ctypes are
 # stdlib. Kerberos (optional, kerberos=True) calls the system

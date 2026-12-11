@@ -1,0 +1,230 @@
+// SQL text helpers: the literal function (the injection boundary), the '?'
+// placeholder scan and the statement checks. NPS has no bind step on the
+// simple-query channel, so parameters become literals on the client.
+
+import { SmartWireError } from "./errors";
+
+/**
+ * The SQL literal of one parameter value. THIS FUNCTION IS THE INJECTION
+ * BOUNDARY: every value that reaches SQL text goes through it.
+ *
+ * - A string is single-quoted with every quote doubled. On NPS a backslash
+ *   is a literal character (verified on 7.2 and 11.2), so quote doubling is
+ *   the complete defence. A NUL is refused: the query message ends at the
+ *   first NUL, so a NUL in a value would cut the rest of the SQL away.
+ * - A number gets a leading blank, so '100-?' with -1 gives '100- -1' and
+ *   never the comment '--'. A non-integer number goes through a cast from
+ *   its shortest round-trip text: NPS reads a bare number as NUMERIC first,
+ *   and a large exponent fails there. NaN and Infinity are refused.
+ * - A bigint is its exact digits. A Buffer is a hex literal.
+ * - A plain object or array is JSON text (NaN and Infinity refused).
+ * - null is NULL. undefined, a Date and any other type are refused: a Date
+ *   is an instant, and NPS TIMESTAMP has no time zone, so the driver must
+ *   not pick a zone in silence. Pass the timestamp text instead.
+ */
+export function literal(v: unknown): string {
+  if (v === null) return "NULL";
+  if (v === undefined) {
+    throw new SmartWireError("parameter is undefined; use null for SQL NULL");
+  }
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "bigint") return " " + v.toString();
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) throw new SmartWireError(`parameter ${String(v)} is not a finite number`);
+    if (Number.isSafeInteger(v)) return " " + String(v);
+    // String() of a double is its shortest round-trip text, which the
+    // float8 input reads back bit for bit. The text has no quote.
+    return " CAST('" + String(v) + "' AS DOUBLE PRECISION)";
+  }
+  let s: string;
+  if (typeof v === "string") {
+    s = v;
+  } else if (Buffer.isBuffer(v) || v instanceof Uint8Array) {
+    return "x'" + Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("hex") + "'";
+  } else if (v instanceof Date) {
+    throw new SmartWireError(
+      "parameter is a Date; NPS TIMESTAMP has no time zone, so the driver does not choose one. " +
+      "Pass the timestamp as text, for example '2026-12-11 10:30:00'");
+  } else if (Array.isArray(v) || Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null) {
+    try {
+      s = JSON.stringify(v, (_k, x: unknown) => {
+        if (typeof x === "number" && !Number.isFinite(x)) throw new Error(`${String(x)} has no JSON form`);
+        return x;
+      });
+    } catch (e) {
+      throw new SmartWireError(`parameter has no JSON form: ${(e as Error).message}`);
+    }
+  } else {
+    throw new SmartWireError(`unsupported parameter type ${typeof v === "object" ? (v as object).constructor?.name ?? "object" : typeof v}`);
+  }
+  if (s.includes("\0")) {
+    throw new SmartWireError("parameter value contains a NUL character, which would cut the query on the wire");
+  }
+  return "'" + s.replace(/'/g, "''") + "'";
+}
+
+/**
+ * The indexes of each character of `chars` outside '...' literals, "..."
+ * identifiers (both with doubled-quote escapes), -- comments and block
+ * comments. An unterminated literal, identifier or block comment, or a
+ * nested block comment, throws: the server lexer decides, never a guess.
+ */
+export function codePositions(sql: string, chars: string): number[] {
+  return scanCode(sql, (c) => chars.includes(c));
+}
+
+function scanCode(sql: string, want: (c: string) => boolean): number[] {
+  const pos: number[] = [];
+  const n = sql.length;
+  let i = 0;
+  while (i < n) {
+    const c = sql[i];
+    if (c === "'" || c === '"') {
+      let j = i + 1;
+      for (;;) {
+        const k = sql.indexOf(c, j);
+        if (k < 0) {
+          throw new SmartWireError(`unterminated ${c === "'" ? "string literal" : "quoted identifier"} at offset ${i}`);
+        }
+        if (k + 1 < n && sql[k + 1] === c) { j = k + 2; continue; }
+        i = k + 1;
+        break;
+      }
+    } else if (sql.startsWith("--", i)) {
+      const k = sql.indexOf("\n", i);
+      i = k < 0 ? n : k + 1;
+    } else if (sql.startsWith("/*", i)) {
+      const k = sql.indexOf("*/", i + 2);
+      if (k < 0) throw new SmartWireError(`unterminated /* comment at offset ${i}`);
+      const nested = sql.indexOf("/*", i + 2);
+      if (nested >= 0 && nested < k) throw new SmartWireError(`nested /* comment at offset ${i}`);
+      i = k + 2;
+    } else {
+      if (want(c)) pos.push(i);
+      i++;
+    }
+  }
+  return pos;
+}
+
+/** Replace each '?' placeholder with the literal of its parameter. */
+export function renderParams(sql: string, params: readonly unknown[]): string {
+  const out: string[] = [];
+  let prev = 0;
+  let p = 0;
+  for (const i of codePositions(sql, "?")) {
+    if (p >= params.length) throw new SmartWireError(`parameter ${p + 1} not supplied`);
+    out.push(sql.slice(prev, i));
+    try {
+      out.push(literal(params[p]));
+    } catch (e) {
+      if (e instanceof SmartWireError) throw new SmartWireError(`parameter ${p + 1}: ${e.message}`);
+      throw e;
+    }
+    p++;
+    prev = i + 1;
+  }
+  out.push(sql.slice(prev));
+  if (p !== params.length) throw new SmartWireError(`${params.length} parameters supplied but ${p} placeholders`);
+  return out.join("");
+}
+
+/** The first SQL word, upper case, after blanks and comments. */
+export function firstKeyword(sql: string): string {
+  const n = sql.length;
+  let i = 0;
+  while (i < n) {
+    if (/\s/.test(sql[i])) i++;
+    else if (sql.startsWith("--", i)) {
+      const e = sql.indexOf("\n", i);
+      i = e < 0 ? n : e + 1;
+    } else if (sql.startsWith("/*", i)) {
+      const e = sql.indexOf("*/", i + 2);
+      if (e < 0) return "";
+      i = e + 2;
+    } else break;
+  }
+  let j = i;
+  while (j < n && /[\p{L}\p{N}_]/u.test(sql[j])) j++;
+  return sql.slice(i, j).toUpperCase();
+}
+
+function statementStarts(sql: string): number[] {
+  return [0, ...codePositions(sql, ";").map((k) => k + 1)];
+}
+
+/** The number of statements; 0 when the text cannot be split. */
+export function statementCount(sql: string): number {
+  try {
+    return statementStarts(sql).filter((k) => firstKeyword(sql.slice(k)) !== "").length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * (COMMIT statements, ROLLBACK statements) of the SQL text. COMMIT, COMMIT
+ * WORK and END count as COMMIT; ROLLBACK and ABORT as ROLLBACK. When the
+ * text cannot be split, only the first keyword counts as COMMIT, and every
+ * ROLLBACK or ABORT word counts: the count may miss a case, never invent a
+ * rolled-back error.
+ */
+export function txEndStatements(sql: string): [number, number] {
+  if (!/\b(commit|end)\b/i.test(sql)) return [0, 0];
+  let starts: number[];
+  try {
+    starts = statementStarts(sql);
+  } catch {
+    const commits = ["COMMIT", "END"].includes(firstKeyword(sql)) ? 1 : 0;
+    return [commits, (sql.match(/\b(rollback|abort)\b/gi) ?? []).length];
+  }
+  const kws = starts.map((k) => firstKeyword(sql.slice(k)));
+  return [kws.filter((k) => k === "COMMIT" || k === "END").length,
+    kws.filter((k) => k === "ROLLBACK" || k === "ABORT").length];
+}
+
+const SET_DATESTYLE = /(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b/iy;
+
+/**
+ * True when a statement of the text is SET DATESTYLE. The driver reads
+ * DATE and TIMESTAMP text in the ISO style only. Text that cannot be split
+ * counts as SET DATESTYLE when the words occur anywhere: the check may
+ * refuse too much, never too little.
+ */
+export function setsDatestyle(sql: string): boolean {
+  if (!/SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b/i.test(sql)) return false;
+  let starts: number[];
+  try {
+    starts = statementStarts(sql);
+  } catch {
+    return true;
+  }
+  return starts.some((i) => {
+    SET_DATESTYLE.lastIndex = i;
+    return SET_DATESTYLE.test(sql);
+  });
+}
+
+/**
+ * True when the text names an external table outside literals and
+ * comments. This driver version has no external-table data channel (a
+ * later issue adds it): the driver refuses such SQL before the send,
+ * because the server would wait for a client file transfer.
+ */
+export function usesExternalTable(sql: string): boolean {
+  if (!/external/i.test(sql)) return false;
+  let code: string;
+  try {
+    code = codeOnly(sql);
+  } catch {
+    return true;
+  }
+  return /\bEXTERNAL\b/i.test(code);
+}
+
+/** The SQL text with literals, quoted identifiers and comments blanked. */
+function codeOnly(sql: string): string {
+  const out = new Array<string>(sql.length).fill(" ");
+  for (const i of scanCode(sql, () => true)) out[i] = sql[i];
+  return out.join("");
+}
