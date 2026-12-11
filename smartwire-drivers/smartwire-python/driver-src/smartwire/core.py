@@ -4025,6 +4025,9 @@ class Connection():
     _late_cancel_sent = False
     _ext_loading = False
     _drain_saw_error = False
+    # Review M2: a Ctrl-C that came just after a probe read got data. The
+    # reader raises it at the next message boundary.
+    _read_interrupt = None
 
     # #977: set by smartwire.pool. With _track_session, every SQL text is
     # checked, and a text that can change the session (SET, a temporary
@@ -4122,6 +4125,7 @@ class Connection():
         except OSError:
             return None
         n = None
+        ki = None
         try:
             sock.settimeout(self.LATE_CANCEL_PROBE_WAIT)
             try:
@@ -4130,15 +4134,48 @@ class Connection():
                     ssl.SSLWantReadError):
                 n = None
         finally:
+            # Review M2: once recv_into returned data, the bytes are only
+            # in b. Python raises a pending Ctrl-C at the next call here;
+            # an exception now would lose the bytes (the buffered file
+            # never learns their count), and the stream would be out of
+            # step. So the clean-up catches the interrupt, always puts the
+            # old timeout back, and the read returns the bytes.
+            for _try in range(3):
+                try:
+                    try:
+                        sock.settimeout(old)
+                    except OSError:
+                        pass
+                    break
+                except KeyboardInterrupt as exc:
+                    ki = ki or exc
             try:
-                sock.settimeout(old)
-            except OSError:
-                pass
-            took = _monotonic() - start
-            with self._cancel_cv():
-                self._late_bytes += n or 0
-                self._late_read += took
+                took = _monotonic() - start
+                with self._cancel_cv():
+                    self._late_bytes += n or 0
+                    self._late_read += took
+            except KeyboardInterrupt as exc:
+                ki = ki or exc
+        if ki is not None:
+            if not n:
+                raise ki        # no byte was read: nothing is lost
+            # The reader raises it at the next message boundary
+            # (_raise_read_interrupt). No call here: a call is a point
+            # where Python raises a second pending interrupt.
+            if self._read_interrupt is None:
+                self._read_interrupt = ki
         return n
+
+    def _raise_read_interrupt(self):
+        """Review M2: raise the Ctrl-C that a probe read kept back, at a
+        point where the stream position is known."""
+        ki = self._read_interrupt
+        if ki is not None:
+            self._read_interrupt = None
+            self.log.warning("an interrupt came during a socket read: the "
+                             "driver raises it after the bytes of that "
+                             "read")
+            raise ki
 
     def _answer_at_z(self):
         """#1025: the answer reached 'Z'. A cancel that still waits for the
@@ -5065,6 +5102,9 @@ class Connection():
                 "aborted because an earlier statement in it failed; call "
                 "rollback()")
         self._late_cancel_error()
+        # Review M2: a Ctrl-C kept back by the last probe read of the
+        # answer. The statement completed, so it is raised after it.
+        self._raise_read_interrupt()
         return response
 
     def _recover_stream(self, exc, query=None):
@@ -5118,6 +5158,12 @@ class Connection():
                 why = "the drain to ReadyForQuery did not finish"
             except BaseException as drain_exc:
                 why = "the drain to ReadyForQuery failed (%r)" % (drain_exc,)
+            ki = self._read_interrupt
+            if ki is not None:
+                # Review M2: a Ctrl-C that a probe read of the drain kept
+                # back. The recovery raises it at its end.
+                self._read_interrupt = None
+                self._note_interrupt(ki, "during a socket read")
             # #1025: a drain that read 'Z' from the bytes that were already
             # here sent no cancel, and needs none. Review M1: a drain that
             # ended early (or that an interrupt broke) still holds its
@@ -5595,6 +5641,7 @@ class Connection():
                 # #1025: no cancel went out for this statement yet.
                 self._late_cancel_sent = False
                 self._late_wake = self._late_inline = None
+                self._read_interrupt = None
             if timeout:
                 timer = threading.Timer(timeout, self._cancel_if_running,
                                         (seq,))
@@ -5851,6 +5898,8 @@ class Connection():
             # Rule F: _pos_known is True only at a message boundary, or
             # after the whole body of the message was read.
             self._pos_known = True
+            if self._read_interrupt is not None:
+                self._raise_read_interrupt()    # review M2
             response = self._read(1)
             self._pos_known = False
             self.log.debug("Backend response: %s", response)

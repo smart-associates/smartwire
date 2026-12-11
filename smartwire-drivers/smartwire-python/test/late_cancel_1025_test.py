@@ -624,6 +624,103 @@ def test_interrupted_drain_sends_held_cancel_before_close():
           "before the close")
 
 
+class _SigintAfterRecv(object):
+    """The real socket, but a Ctrl-C becomes pending when a probe recv
+    returns data, and Python raises it at the next call (as the signal
+    check of the interpreter does)."""
+
+    def __init__(self, sock, conn):
+        self.s, self.conn = sock, conn
+        self.pending, self.fired, self.lost = False, 0, 0
+
+    def gettimeout(self):
+        return self.s.gettimeout()
+
+    def settimeout(self, t):
+        self.s.settimeout(t)
+        if self.pending:
+            self.pending = False
+            self.fired += 1
+            raise KeyboardInterrupt()
+
+    def recv_into(self, b):
+        n = self.s.recv_into(b)
+        if n and self.fired == 0 and self.conn._pos_known:
+            self.pending = True
+            self.lost = n
+        return n
+
+
+def test_probe_keeps_bytes_on_interrupt():
+    """Review M2: a Ctrl-C that comes just after the 5 ms probe read got
+    data was raised in the probe's clean-up, so the bytes in the buffer
+    were lost (8192 in the review), the drain read garbage and the
+    connection closed. Now the probe returns the bytes and the interrupt
+    comes at the next message boundary: the recovery drains to 'Z', and
+    the connection stays usable."""
+    srv = Server()
+    c = _conn(srv, autocommit=True)
+    cur = c.cursor()
+    cur.fetch_size = 10
+    cur.query_timeout = 0.2
+    cur.execute("SELECT FLOOD")
+    cur.fetchone()
+    time.sleep(0.4)                 # the timer fires: the cancel is held
+    raw = c._sock._watch
+    px = _SigintAfterRecv(raw._sockobj, c)
+    raw._sockobj = px
+    try:
+        while cur.fetchmany(1000):
+            pass
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("no KeyboardInterrupt")
+    raw._sockobj = px.s
+    assert px.fired == 1, px.fired
+    assert c._sock is not None, (
+        "the interrupt after a probe read lost %d bytes and closed the "
+        "connection" % px.lost)
+    assert c._usock.gettimeout() != c.LATE_CANCEL_PROBE_WAIT, \
+        "the probe left its short timeout on the socket"
+    cur.query_timeout = None
+    cur.execute("SELECT ROWS 2")
+    assert _rows(cur) == [0, 1]
+    srv.close()
+    print("ok   a Ctrl-C after a probe read keeps the bytes; the drain "
+          "ends at 'Z'")
+
+
+def test_kept_interrupt_at_statement_end_is_raised():
+    """Review M2: the probe read that kept a Ctrl-C back can be the last
+    read of the answer. The interrupt is then raised after the complete
+    statement, never dropped; the transaction stays usable."""
+    srv = Server()
+    c = _conn(srv)
+    cur = c.cursor()
+    orig = c._answer_at_z
+
+    def at_z():
+        orig()
+        c._read_interrupt = KeyboardInterrupt()   # kept by the last read
+    c._answer_at_z = at_z
+    try:
+        cur.execute("SELECT ROWS 3")
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("the kept-back interrupt was dropped")
+    c._answer_at_z = orig
+    assert c._sock is not None and not c._tx_failed
+    assert srv.cancels == []
+    cur.execute("SELECT ROWS 2")
+    assert _rows(cur) == [0, 1]
+    c.commit()
+    srv.close()
+    print("ok   a Ctrl-C kept back by the last read is raised after the "
+          "statement")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
