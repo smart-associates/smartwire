@@ -530,6 +530,77 @@ it. A timezone-aware `datetime` parameter raises `InterfaceError`, so the
 offset is never lost without notice.
 
 
+## Catalog API and DDL reconstruction (#944)
+
+`smartwire.catalog` reads the NPS catalog and reconstructs DDL on an open
+connection. It works on NPS 7.2 and NPS 11.2.
+
+```python
+import smartwire
+from smartwire import catalog
+
+conn = smartwire.connect(...)
+catalog.tables(conn, "ORD%", schema_pattern="ADMIN")   # a list of dict rows
+catalog.columns(conn, "ORDERS", schema="ADMIN")
+catalog.keys(conn, "ORDERS", schema="ADMIN")["primary_key"]
+print(catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
+```
+
+| Function | Result |
+|---|---|
+| `databases(conn, pattern=None)` | The databases. |
+| `schemas(conn, pattern=None, database=None, include_system=False)` | The schemas of a database. |
+| `tables(conn, pattern=None, schema_pattern=None, database=None, objtype_pattern=None, include_system=False)` | The tables. `objtype` is `TABLE`, `EXTERNAL TABLE` or `TEMP TABLE`. |
+| `views(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The views. |
+| `columns(conn, relation, schema, database=None)` | The columns of one table, view or sequence, in column order. |
+| `keys(conn, relation, schema, database=None)` | A dict with the lists `primary_key`, `unique_keys`, `foreign_keys` and `referencing_keys`. One row for each key column. |
+| `procedures(conn, pattern=None, schema_pattern=None, database=None)` | The stored procedures, one row for each overload. |
+| `synonyms(conn, pattern=None, schema_pattern=None, database=None)` | The synonyms. |
+| `sequences(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The sequences. |
+| `ddl(conn, kind, name, schema, database=None, **more)` | The DDL as one text. `kind` is `table`, `view`, `procedure`, `synonym` or `sequence`. |
+| `ddl_statements(conn, kind, name, schema, database=None, **more)` | The same DDL as a list of statements, in the order to run them. |
+| `query(conn, key, **params)` | Any query row of the file by its key, for example `query(conn, "distribution_columns", schema="ADMIN", relation="ORDERS")`. |
+| `server_version(conn)` | The NPS version as a tuple, for example `(11, 2, 1, 10)`. |
+| `escape_like(name)` | A LIKE pattern that matches the name exactly. |
+
+Rules:
+
+- Each row is a dict. The keys are the lower-case column names of the query.
+- A name is the name as NPS stores it. An unquoted name is upper case. A
+  quoted name keeps its case. The module does not fold the case.
+- A pattern is a LIKE pattern: `_` matches one character and `%` matches
+  any text. `None` matches every name. Use `escape_like()` for an exact
+  name: `catalog.tables(conn, catalog.escape_like("MY_TABLE"))`.
+- `database=None` reads the catalog of the current database.
+- `include_system=True` also lists the system objects (object id below
+  200000).
+- A failed read raises the driver error (for example
+  `ServerProgrammingError`). It never returns an empty list.
+- `columns()`, `keys()`, `ddl()` and `ddl_statements()` raise
+  `catalog.ObjectNotFoundError` when the object is not there. A table with
+  no key gives four empty lists.
+- Values go to the server as bound parameters. The module checks and
+  quotes each identifier.
+
+DDL:
+
+- A procedure needs `arguments=`, the `arguments` text of `procedures()`,
+  for example `arguments="(INTEGER, CHARACTER VARYING(20))"`.
+- A sequence needs `database=`.
+- To run the DDL, execute each statement of `ddl_statements()` on its own.
+  The body of a procedure holds `;` characters, so do not split the text
+  of `ddl()`.
+- The table rule renders a permanent table only. For an external table or
+  a temporary table the call raises `catalog.CatalogError` with the reason.
+- The sequence DDL starts at the next value of the sequence. NPS has no
+  CACHE clause.
+- A table with a foreign key needs the referred table first.
+
+Every query and every DDL rule is data: the file `catalog-queries.json` in
+the package, a copy of `smartwire-drivers/catalog-queries.json`. The file
+holds one row for each query, with the NPS versions that it applies to.
+The first active row in `rule_order` for the server version wins.
+
 ## JSON values (#1063)
 
 NPS 11.2 sends a JSON, JSONB or JSONPATH value with no fixed encoding.

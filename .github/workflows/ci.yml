@@ -226,6 +226,7 @@ jobs:
           python test/stream_memory_977_test.py
           python test/client_version_1024_test.py
           python test/json_encoding_1063_test.py
+          python test/catalog_944_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
