@@ -67,6 +67,8 @@ use constant {
     CLIENT_TYPE_ODBC   => 2,
 
     AUTH_REQ_OK        => 0,
+    AUTH_REQ_KRB5      => 2,    # legacy krb5_sendauth (#984)
+    AUTH_REQ_GSS       => 7,    # GSS token exchange (#984)
     AUTH_REQ_PASSWORD  => 3,
     AUTH_REQ_MD5       => 5,
     AUTH_REQ_SHA256    => 6,
@@ -256,6 +258,10 @@ sub connect {
     my $cv_enc = _char_varchar_encoding($o{char_varchar_encoding});
     my $keepalive = _keepalive_options(%o);    # #257: checked before any I/O
     my $require_fs = _bool_option('require_forward_secrecy', $o{require_forward_secrecy});
+    # #984: Kerberos login from the ticket cache of the caller (KRB5CCNAME).
+    # It is an explicit choice: without it a server that asks for Kerberos
+    # gets an error, never a silent ticket login in place of the password.
+    my $kerberos = _bool_option('kerberos', $o{kerberos});
     my $lvl = $o{security_level} // 0;
     # #238: the level goes on the wire as an unsigned 32-bit number, so -1
     # went out as 4294967295 and 4 reached the server, which answered with an
@@ -500,7 +506,34 @@ sub connect {
     Carp::croak('authentication failed: ' . $self->_handshake_error_text) if $t eq 'E';
     Carp::croak("auth: expected 'R' got '$t'") unless $t eq 'R';
     my $code = unpack('N', $self->_read(4));
-    if ($code == AUTH_REQ_PASSWORD) {
+    if ($kerberos) {
+        # #984 (#42): with kerberos the server must prove its identity in a
+        # Kerberos exchange. A bare AUTH_OK or a password request proves
+        # nothing, and the driver has no password to fall back to.
+        Carp::croak('kerberos was requested but the server sent AUTH_OK with no Kerberos '
+            . 'exchange; the server is not authenticated, so the driver refuses to continue')
+            if $code == AUTH_REQ_OK;
+        Carp::croak("kerberos was requested but the server offered authentication code $code "
+            . "(not Kerberos 5); the user '$o{user}' is not Kerberos-mapped on this appliance")
+            unless $code == AUTH_REQ_KRB5 || $code == AUTH_REQ_GSS;
+        require Smart::Wire::Kerberos;
+        my $s = $self->{s};
+        my %io = (
+            write => sub {
+                local $SIG{PIPE} = 'IGNORE';
+                (print {$s} $_[0]) && $s->flush or Carp::croak("Kerberos: write: $!");
+            },
+            read        => sub { $self->_read($_[0]) },
+            read_i32    => sub { $self->_i32 },
+            send_framed => sub { $self->_send($_[0]) },
+        );
+        # The SPN host is krb_host when given, else host: the name in the
+        # appliance keytab, never an IP address.
+        my $spn_host = $o{krb_host} // $o{host};
+        if ($code == AUTH_REQ_KRB5) { Smart::Wire::Kerberos::sendauth(\%io, $spn_host) }
+        else                        { Smart::Wire::Kerberos::gss(\%io, $spn_host) }
+    }
+    elsif ($code == AUTH_REQ_PASSWORD) {
         $self->_send($o{password} . "\0");
     }
     elsif ($code == AUTH_REQ_MD5 || $code == AUTH_REQ_SHA256) {
@@ -511,15 +544,13 @@ sub connect {
         (my $b64 = MIME::Base64::encode_base64($digest, '')) =~ s/=+$//;
         $self->_send($b64 . "\0");
     }
-    elsif ($code == 1 || $code == 2) {
-        # #753: NPS asks for Kerberos (code 1 Kerberos 4, code 2 Kerberos 5)
-        # for a Kerberos-mapped user, and also for a user that does not exist.
-        # The text "unsupported auth code 2" named neither cause. Say what the
-        # server asks for, that this driver lacks it, and who supports it.
-        Carp::croak("the server asks for Kerberos (GSS) login (authentication code $code), "
-            . "which this driver does not support (see the Kerberos section of the Perl README); "
-            . "use the C, Python, Python-async, JDBC, .NET, Rust, Ruby, Julia or PHP driver for "
-            . "Kerberos. NPS also asks for it when the user does not exist on the server");
+    elsif ($code == 1 || $code == AUTH_REQ_KRB5 || $code == AUTH_REQ_GSS) {
+        # #753, #984: NPS asks for Kerberos for a Kerberos-mapped user, and
+        # also for a user that does not exist. Name both causes, so that a
+        # mistyped user name does not send the caller to Kerberos only.
+        Carp::croak("the server asks for Kerberos login for this user (authentication code "
+            . "$code). NPS sends this code also when the user name does not exist: check the "
+            . 'user name, or connect with kerberos => 1 (DSN key kerberos=1) to use Kerberos');
     }
     elsif ($code != AUTH_REQ_OK) {
         Carp::croak("unsupported auth code $code");

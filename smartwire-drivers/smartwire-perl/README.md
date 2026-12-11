@@ -240,7 +240,7 @@ this. Use a `local_data_dir` that only the driver user can write.
 
 ## API reference
 
-There are two layers. `DBD::SmartWire` is the DBI driver (`lib/DBD/SmartWire.pm`). `Smart::Wire::Client` is the native client (`lib/Smart/Wire/Client.pm`) that the DBI driver uses. The behaviour of each area is in the [DBI](#dbi-recommended) and [Direct client](#direct-client) sections of this README. Kerberos is not supported (see [Kerberos](#kerberos)).
+There are two layers. `DBD::SmartWire` is the DBI driver (`lib/DBD/SmartWire.pm`). `Smart::Wire::Client` is the native client (`lib/Smart/Wire/Client.pm`) that the DBI driver uses. The behaviour of each area is in the [DBI](#dbi-recommended) and [Direct client](#direct-client) sections of this README. For Kerberos, see [Kerberos](#kerberos).
 
 ### Connection options
 
@@ -266,6 +266,8 @@ Each key marked "attribute" can also be given in the DBI connect attribute hash 
 | `tcp_keepalive_count` | `sw_tcp_keepalive_count` | integer | `4` | Unanswered probes before the OS drops the link. 1 to 127. |
 | `drain_timeout` | `sw_drain_timeout` | seconds, above 0 | `60` | No-data limit while a stream ends early. |
 | `char_varchar_encoding` | `sw_char_varchar_encoding` | `latin9`, `latin1`, `utf8` | `latin9` | Decode of CHAR, VARCHAR and VARFIXEDCHAR table columns. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-951). |
+| `kerberos` | `sw_kerberos` | boolean | off | Log in with the Kerberos ticket of the caller. Needs the Perl module GSSAPI. See [Kerberos](#kerberos). |
+| `krb_host` | `sw_krb_host` | string | the `host` value | The host part of the service principal `netezza/<host>`, when `host` is an address. |
 
 `Smart::Wire::Client->connect` takes every key above as a hash key, and also `user` and `password`. `DBD::SmartWire` passes the DBI user name and password to them.
 
@@ -373,27 +375,26 @@ eval { $c->query('SELECT * FROM no_such_table'); 1 }
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
 | TLS (`security_level` 2/3, incl. NPS 7 self-signed certs) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
-| Kerberos authentication | ❌ honestly refused - see "Kerberos" below |
+| Kerberos authentication (`kerberos=1`, needs the Perl module GSSAPI) | ✅ see "Kerberos" below |
 
 ## Kerberos
 
-**Not supported, on purpose.** Kerberos authentication requires calling
-into the system GSSAPI C library (`libgssapi_krb5.so`) to do the
-`gss_init_sec_context()` handshake. Core Perl has no FFI mechanism at all
-(no `dl`-style arbitrary-C-call in a modern, non-deprecated form) — the
-only way to call a C function from Perl without writing and compiling an
-XS/C extension is the CPAN module **`FFI::Platypus`**, which is not part
-of the core Perl distribution and would need to be installed (plus its own
-C compiler dependency to build, on most platforms). Adding it would break
-this driver's whole point: a locked-down box with a stock `perl` and
-nothing from CPAN can still `use lib '.../lib'` and connect today. That
-stops being true the moment Kerberos needs `FFI::Platypus`.
+The driver logs in with the Kerberos ticket of the caller (#984). Get a ticket with `kinit` first; the driver uses the ticket cache that `KRB5CCNAME` names, or the default cache.
 
-Two honest workarounds:
-1. **Password authentication** - fully supported today (MD5 and
-   SHA-256, negotiated automatically).
-2. **Use a driver that supports Kerberos** - the C, Python, JDBC, .NET,
-   or Rust smartwire drivers all implement it live against NPS.
+```perl
+my $dbh = DBI->connect('dbi:SmartWire:host=nps-host.example.com;database=DEVELOPMENT;kerberos=1',
+    'adam', undef, { RaiseError => 1 });
+my $c = Smart::Wire::Client->connect(host => 'nps-host.example.com',
+    database => 'DEVELOPMENT', user => 'adam', kerberos => 1);
+```
+
+- The driver needs the Perl module `GSSAPI` for Kerberos only (RHEL: `dnf install perl-GSSAPI`; Debian and Ubuntu: `apt install libgssapi-perl`; or `GSSAPI` from CPAN). A password login still needs only core Perl. Without the module, a Kerberos connect fails with the install hint.
+- The service principal is `netezza/<host>`. The host must be the appliance name in its keytab, not an IP address. When you connect to an address, give the name in `krb_host`.
+- NPS asks this driver (client type ODBC) for the legacy `krb5_sendauth` exchange (authentication code 2). The server must prove its identity with its AP-REP: the GSS context must complete with mutual authentication, or the connect fails. The driver also has the GSS token exchange (code 7). NPS 7.2 and 11.2 end that exchange with no server token, so the driver refuses it there.
+- With `kerberos`, the connect fails when the server answers with no Kerberos exchange or asks for a password. The driver never falls back to a password.
+- Without `kerberos`, a server that asks for Kerberos gives the error "the server asks for Kerberos login for this user". NPS sends the same request for a user name that does not exist.
+- The driver writes no ticket, token or key to a log or an error text.
+- TLS (`security_level`) works with Kerberos in the same way as with a password.
 
 External tables example (`REMOTESOURCE 'odbc'`):
 

@@ -68,12 +68,14 @@ our $imp_data_size = 0;
 our %DSN_KEYS = map { $_ => 1 } qw(host port database db dbname
     security_level ssl_verify ssl_root_cert local_data_dir unload_overwrite unload_timestamp
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
-    tcp_keepalive_interval tcp_keepalive_count drain_timeout char_varchar_encoding);
+    tcp_keepalive_interval tcp_keepalive_count drain_timeout char_varchar_encoding
+    kerberos krb_host);
 # Security options that the connect attribute hash can also give, with the
 # driver prefix: { sw_ssl_verify => 'full', ... }. A DSN value wins.
 our @ATTR_KEYS = qw(security_level ssl_verify ssl_root_cert local_data_dir unload_overwrite unload_timestamp
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
-    tcp_keepalive_interval tcp_keepalive_count drain_timeout char_varchar_encoding);
+    tcp_keepalive_interval tcp_keepalive_count drain_timeout char_varchar_encoding
+    kerberos krb_host);
 
 sub connect {
     my ($drh, $dsn, $user, $auth, $attr) = @_;
@@ -114,6 +116,8 @@ sub connect {
             tcp_keepalive_count    => $p{tcp_keepalive_count},
             drain_timeout          => $p{drain_timeout},
             char_varchar_encoding  => $p{char_varchar_encoding},    # #951
+            kerberos               => $p{kerberos},    # #984
+            krb_host               => $p{krb_host},    # #984
         );
     };
     if (!$client) {
@@ -563,6 +567,13 @@ Seconds with no data from the server after an early end of a streamed result
 (#816). Default 60. The limit restarts at each message. When it passes, the
 driver closes the connection, sends no cancel, and C<finish> fails: the server
 may still run the statement, and it rolls back an open transaction.
+
+=item kerberos, krb_host
+
+C<kerberos=1> logs in with the Kerberos ticket of the caller (#984). It
+needs the Perl module GSSAPI. C<krb_host> is the host part of the service
+principal C<netezza/E<lt>hostE<gt>> when C<host> is an address. Pass undef
+as the password.
 
 =item tcp_keepalive, tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count
 
