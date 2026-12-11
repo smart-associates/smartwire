@@ -622,6 +622,11 @@ jobs:
       # (#816) DBI fetch reads rows from the socket as the caller asks
       - run: perl smartwire-perl/test/stream_816_test.pl
       - run: make -C smartwire-c all
+      # (#1033) every PHP connect reads the session files: the PHP steps
+      # below run with both files switched off (an empty path)
+      - run: |
+          echo "SMARTWIRE_SESSION_MACHINE_FILE=" >> "$GITHUB_ENV"
+          echo "SMARTWIRE_SESSION_USER_FILE=" >> "$GITHUB_ENV"
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#656) an unload never replaces a file without setUnloadOverwrite(true)
       - run: php -d ffi.enable=1 smartwire-php/test/unload_overwrite_656_test.php
@@ -631,6 +636,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/auth_code2_786_test.php
       # (#664) no-FROM BOOLEAN and VARBINARY match the table path
       - run: php -d ffi.enable=1 smartwire-php/test/text_row_types_664_test.php
+      # (#1005) invalid UTF-8 in NVARCHAR and text rows reaches PHP as SQLSTATE 22021
+      - run: php -d ffi.enable=1 smartwire-php/test/utf8_strict_1005_test.php
       # (#175) multi-statement results, notices, transaction status, SQLSTATE
       - run: php -d ffi.enable=1 smartwire-php/test/multi_result_test.php
       - run: php -d ffi.enable=1 smartwire-php/test/rowcount_total_635_test.php

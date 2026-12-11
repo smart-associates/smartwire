@@ -114,9 +114,18 @@ $nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret',
                          charVarcharEncoding: 'utf8');
 ```
 
-- NCHAR, NVARCHAR and JSON are always UTF-8. The option does not change them.
-- Text rows of a statement with no FROM come in the session encoding. The
-  option does not change them.
+- NCHAR, NVARCHAR, JSON, JSONB and JSONPATH are always UTF-8. The option
+  does not change them. (#1005) Since 0.2.12, a value of these types whose
+  bytes are not valid UTF-8 fails the statement under every option value.
+  The message names the column, and `getSqlState()` gives `'22021'`.
+  Before, the driver returned the bytes as they came, with no error.
+- Text rows of a statement with no FROM come in the session encoding,
+  UTF-8. The option does not change them. (#1005) A text-row value that is
+  not valid UTF-8 fails in the same way, with `'22021'`.
+- An untyped literal with FROM (`SELECT 'abc' AS x FROM t`) comes in the
+  database encoding, as VARCHAR does. The option decodes it.
+- The decode error alone does not fail an open transaction. A server error
+  that follows does.
 - An unknown value throws at connect, before any network I/O.
 - With `'utf8'`, a CHAR or VARCHAR value that is not valid UTF-8 fails the
   statement. The message names the column. `getSqlState()` gives `'22021'`.
@@ -128,6 +137,50 @@ $nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret',
   that names the library.
 
 Offline test: `php -d ffi.enable=1 test/char_varchar_encoding_952_test.php`.
+
+## Session settings from files and the environment (#981)
+
+Since 0.2.12, libsmartwire applies NPS session settings (time zone, client
+name, priority, query timeout and more) to EVERY PHP connect. The PHP API
+has no parameter for them yet. Three sources give settings, lowest first:
+
+1. The machine file `/etc/smartwire/session.conf`.
+2. The user file `~/.smartwire/session.conf` (of the user that runs PHP,
+   for example the web server user).
+3. The environment variables `SMARTWIRE_SESSION_<NAME>`, for example
+   `SMARTWIRE_SESSION_TIME_ZONE=Europe/Warsaw`.
+
+`SMARTWIRE_SESSION_MACHINE_FILE` and `SMARTWIRE_SESSION_USER_FILE` replace
+the file paths. An empty value switches the file off.
+`smartwire-drivers/session-settings.json` lists the settings, and
+`docs/session-settings.md` is the contract.
+
+```ini
+# /etc/smartwire/session.conf
+[default]
+time_zone = Europe/Warsaw
+
+[nps-host:5480/DEVELOPMENT]
+client_application_name = Finance ETL
+```
+
+- A bad source fails EVERY connect, before any network I/O, with a
+  `SmartWireException` that names the file or the variable. This applies to
+  an unknown name, a bad value, or a file that is not safe.
+- A file is not safe when it or its folder is a symbolic link, when it is
+  group-writable or world-writable, or when its owner is wrong. The machine
+  file must be owned by root. Thus a group-writable
+  `/etc/smartwire/session.conf` stops every PHP connect on the machine.
+- After the login, the library runs one `SET` statement for each setting.
+  A failed `SET` fails the connect, and the message gives the setting name
+  and the server text.
+- The file format is the Python `configparser` format: `[section]`
+  headers, `key = value`, `#` and `;` comments. An indented line continues
+  the value of the key above it.
+
+The library also sends `SET CLIENT_VERSION = 'Release 12.0.5.0'` first at
+each login (#1024). Without it, NPS 11.2 refuses JSON, JSONB and JSONPATH
+columns ("Client does not support JSON datatype").
 
 ## TLS forward secrecy (#134) and the TLS floor (#179)
 

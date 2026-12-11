@@ -206,10 +206,18 @@ typedef struct {
 
     /*
      * (#948, after 0.2.10) The decode of CHAR, VARCHAR and VARFIXEDCHAR table
-     * columns. An NPS database keeps these types in one byte per character,
+     * columns (also an untyped literal in a query with FROM, OID 705,
+     * which NPS sends as VARCHAR in the database encoding, and since
+     * 0.2.12 the field type UNKNOWN). An NPS database keeps these types in one byte per character,
      * normally LATIN9. Some sites store LATIN1 text, or the raw UTF-8 bytes
      * of an application, in them; the LATIN9 decode then gives wrong
      * characters with no error. NCHAR, NVARCHAR and JSON are always UTF-8.
+     * (#1005) The library checks them under every setting: an NCHAR,
+     * NVARCHAR, JSON, JSONB or JSONPATH value, or a value of a
+     * text-format row (a query with no FROM), whose bytes are not valid
+     * UTF-8 fails the statement in the same way as below, with
+     * "(SQLSTATE 22021)" and the column. The error alone does not fail an
+     * open transaction; a server error that follows does.
      *
      *   NULL                                  LATIN9 (ISO 8859-15), the default
      *   "latin9", "latin-9", "iso-8859-15"    LATIN9
@@ -231,6 +239,44 @@ typedef struct {
      * opts_size covers it. The older entry points use LATIN9.
      */
     const char *char_varchar_encoding;
+
+    /*
+     * (#981, after 0.2.11) Session settings of this connection: a list of
+     * name, value pairs that ends with a NULL name, for example
+     *
+     *     const char *const sess[] = { "time_zone", "Europe/Warsaw",
+     *                                  "priority", "low", NULL };
+     *     opts.session = sess;
+     *
+     * The names and the rules are the catalog session-settings.json (the
+     * library carries a copy); docs/session-settings.md is the contract.
+     * Four sources give settings, lowest first: the machine file
+     * /etc/smartwire/session.conf, the user file ~/.smartwire/session.conf,
+     * the environment variables SMARTWIRE_SESSION_<NAME>, and this field.
+     * A higher source replaces the value of a lower one, setting by
+     * setting. The files and the environment apply to EVERY connect entry
+     * point; only smartwire_connect_opts2() reads this field, and only when
+     * opts_size covers it. SMARTWIRE_SESSION_MACHINE_FILE and
+     * SMARTWIRE_SESSION_USER_FILE replace the file paths (an empty value
+     * switches the file off). SMARTWIRE_SESSION_CATALOG names a site
+     * catalog that replaces or adds rows.
+     *
+     * The library checks every name, value and file before any network
+     * I/O. An unknown name, an inactive row, a bad value, a name given
+     * twice in one source, or a file that is not safe (a symbolic link,
+     * group-writable or world-writable, or the wrong owner) fails the
+     * connect, and no socket opens. After the login the library runs one
+     * SET statement for each setting, in the rule_order of the catalog. A
+     * failed SET closes the connection and fails the connect with the
+     * setting name, the server text and the source. No setting given means
+     * no extra statement. query_timeout (seconds) is the default of
+     * smartwire_set_query_timeout(), which replaces it.
+     *
+     * An older library ignores this field and connects with no setting.
+     * Before you rely on it, check that smartwire_libversion() (the
+     * library that is loaded, not this header) is 0.2.12 or later.
+     */
+    const char *const *session;
 } smartwire_opts;
 
 /*
@@ -305,7 +351,8 @@ smartwire_conn *smartwire_connect_opts_flags(const smartwire_opts *opts,
  * smartwire_connect_opts() and smartwire_connect_opts_flags() read only the
  * 0.2.8 fields and always use the keepalive defaults. Pass sizeof(smartwire_opts)
  * here to set keepalive. (#948) The library reads char_varchar_encoding only
- * when opts_size covers it; a smaller struct gets LATIN9.
+ * when opts_size covers it; a smaller struct gets LATIN9. (#981) The same
+ * holds for session: a smaller struct gives no connection settings.
  */
 smartwire_conn *smartwire_connect_opts2(const smartwire_opts *opts, size_t opts_size,
                     unsigned int flags, char *errbuf, size_t errlen);
@@ -684,6 +731,157 @@ int smartwire_stream_next(smartwire_stream *s);
 const smartwire_result *smartwire_stream_result(const smartwire_stream *s);
 int smartwire_stream_close(smartwire_stream *s);
 const char *smartwire_stream_error(const smartwire_stream *s);
+
+/* (0.2.12, #981) smartwire_stream_open() with '?' placeholders, bound as
+ * smartwire_query_params() binds them. A render error returns NULL with
+ * smartwire_error(), and nothing is sent. */
+smartwire_stream *smartwire_stream_open_params(smartwire_conn *c, const char *sql,
+                           int nparams, const char *const *params);
+
+/* ---- transactions (0.2.12, #981) --------------------------------------------
+ *
+ * Each call returns 0, or -1 with smartwire_error() and smartwire_sqlstate().
+ * They follow the rules of smartwire_query() and the state of
+ * smartwire_transaction_status():
+ *   smartwire_begin()    sends BEGIN. With a transaction open (ACTIVE or
+ *                        FAILED) it sends nothing and fails with
+ *                        "(SQLSTATE 25001)": NPS answers a second BEGIN
+ *                        with a notice only, so a nested BEGIN would read
+ *                        as a new transaction.
+ *   smartwire_commit()   sends COMMIT. With no transaction open it sends
+ *                        nothing and fails with "(SQLSTATE 25P01)": NPS
+ *                        answers such a COMMIT with a success tag.
+ *                        In a FAILED transaction the library sends
+ *                        ROLLBACK and fails with "(SQLSTATE 40000)". A
+ *                        COMMIT that the server rolls back fails with
+ *                        40000; a COMMIT whose answer breaks off fails
+ *                        with 08007 (outcome unknown).
+ *   smartwire_rollback() sends ROLLBACK, also with no transaction open (the
+ *                        server then sends a notice), so it is safe in a
+ *                        clean-up path. After it returns 0 no transaction
+ *                        is open.
+ * A client decode error (SQLSTATE 22021) does not fail a transaction: the
+ * server ran the statement. A server error does.
+ */
+int smartwire_begin(smartwire_conn *c);
+int smartwire_commit(smartwire_conn *c);
+int smartwire_rollback(smartwire_conn *c);
+
+/* ---- typed accessors (0.2.12, #981) -------------------------------------------
+ *
+ * Read a value of a result (also the current row of a stream, row 0) as a
+ * C type. The library converts the text form of the value, so the
+ * accessors work on table rows and on text rows alike. Every accessor
+ * returns:
+ *   SMARTWIRE_OK        the value is in *out
+ *   SMARTWIRE_NULL      the value is SQL NULL; *out is not changed
+ *   SMARTWIRE_EINDEX    r is NULL, or row or col is out of range
+ *   SMARTWIRE_ECONVERT  the value does not convert exactly (for example
+ *                       "1.5" or a value outside the range of long long
+ *                       for smartwire_get_int64()); *out is not changed
+ * A failed conversion is never a zero.
+ */
+#define SMARTWIRE_OK        0
+#define SMARTWIRE_NULL      1
+#define SMARTWIRE_EINDEX   (-1)
+#define SMARTWIRE_ECONVERT (-2)
+
+/* BYTEINT, SMALLINT, INTEGER, BIGINT, and a NUMERIC whose fraction is zero
+ * ("12.00" gives 12; "12.50" gives SMARTWIRE_ECONVERT). */
+int smartwire_get_int64(const smartwire_result *r, int row, int col, long long *out);
+/* DOUBLE PRECISION (exact: its text reads back as the same double), REAL
+ * (the double of its shortest text: "0.1" gives 0.1), an integer type, and
+ * NUMERIC (the nearest double). "nan", "inf" and "-inf" give NaN and the
+ * infinities. A value beyond the double range gives SMARTWIRE_ECONVERT. */
+int smartwire_get_double(const smartwire_result *r, int row, int col, double *out);
+/* BOOLEAN: *out = 1 for true, 0 for false. */
+int smartwire_get_bool(const smartwire_result *r, int row, int col, int *out);
+/* NUMERIC and the integer types as exact decimal text ("-12.50"): *out
+ * points into the result, valid until smartwire_result_free(). Any other
+ * text gives SMARTWIRE_ECONVERT. */
+int smartwire_get_numeric(const smartwire_result *r, int row, int col, const char **out);
+/* The bytes of any value and their count (BINARY and VARBINARY can hold
+ * NUL bytes). *out points into the result. */
+int smartwire_get_bytes(const smartwire_result *r, int row, int col,
+                        const unsigned char **out, size_t *len);
+
+/* DATE, TIME, TIME WITH TIME ZONE and TIMESTAMP. The year is astronomical:
+ * 1 BC is 0, 44 BC is -43. A DATE sets the hour, minute, second and
+ * microsecond to 0; a TIME sets the year, month and day to 0. has_offset is
+ * 1 only for TIME WITH TIME ZONE, with offset_seconds east of UTC. */
+typedef struct {
+    int year, month, day;
+    int hour, minute, second, microsecond;
+    int has_offset;
+    int offset_seconds;
+} smartwire_datetime;
+/* out_size is sizeof(smartwire_datetime) in the caller's header: the
+ * library never writes more than out_size bytes, so a later, bigger struct
+ * cannot break an old caller. An INTERVAL has no typed form: read its text. */
+int smartwire_get_datetime(const smartwire_result *r, int row, int col,
+                           smartwire_datetime *out, size_t out_size);
+
+/* ---- prepared statements and batches (0.2.12, #981) ----------------------------
+ *
+ * NPS has no server-side prepare on this protocol: every driver binds on the
+ * client. smartwire_prepare() checks the SQL text and finds its '?'
+ * placeholders ONCE (the same rules as smartwire_query_params()). Each
+ * execute then only joins the parts and the quoted values. A statement holds
+ * no server resource and no connection: use it with any connection, from one
+ * thread at a time, and free it with smartwire_stmt_free().
+ *
+ *   smartwire_stmt *st = smartwire_prepare(c, "INSERT INTO t VALUES (?, ?)");
+ *   const char *v[] = {"1", "a", "2", "b", "3", NULL};    -- 3 sets of 2
+ *   long long counts[3];
+ *   int bad;
+ *   if (smartwire_execute_batch(c, st, 3, v, counts, &bad))
+ *       fprintf(stderr, "%s\n", smartwire_error(c));
+ *   smartwire_stmt_free(st);
+ *
+ * smartwire_prepare() returns NULL with smartwire_error(c) for NULL, empty
+ * or unterminated SQL text, and sends nothing. It keeps the state of the
+ * last call: unread results of smartwire_query_multi(), the notices and
+ * smartwire_update_count() stay as they were.
+ */
+typedef struct smartwire_stmt smartwire_stmt;
+smartwire_stmt *smartwire_prepare(smartwire_conn *c, const char *sql);
+/* The number of '?' placeholders; -1 for a NULL statement. */
+int smartwire_stmt_nparams(const smartwire_stmt *st);
+/* smartwire_query_params() of the prepared text. nparams must equal
+ * smartwire_stmt_nparams(). */
+smartwire_result *smartwire_stmt_execute(smartwire_conn *c, const smartwire_stmt *st,
+                           int nparams, const char *const *params);
+/* smartwire_stream_open_params() of the prepared text. */
+smartwire_stream *smartwire_stmt_stream(smartwire_conn *c, const smartwire_stmt *st,
+                           int nparams, const char *const *params);
+/*
+ * Run the statement once for each of nsets parameter sets. params holds
+ * nsets * smartwire_stmt_nparams(st) values, set after set. The statement
+ * must be ONE INSERT, UPDATE or DELETE (a final ';' is allowed).
+ * The library sends many sets in one message (at most 1000 sets or 64 KiB
+ * of SQL text), so a batch takes one round trip per message, not per set.
+ * NPS still runs each set as its own statement: 1200 one-row INSERT sets
+ * took 15 s on NPS 11.2 and 57 s on NPS 7.2 (measured 2026-12-11). For a
+ * bulk load, use an external table.
+ *   - No transaction open: the library sends BEGIN first and COMMIT at the
+ *     end. A failure rolls back every set (all or nothing).
+ *   - A transaction open: the sets run in it. A failed set fails the
+ *     transaction (a server error), and the caller must roll it back.
+ *   - A FAILED transaction: nothing is sent (SQLSTATE 25P02).
+ * Returns 0, with counts[i] the row count of set i (counts may be NULL), and
+ * smartwire_update_count() the total of all sets. The query timeout
+ * (smartwire_set_query_timeout()) applies to each message.
+ * Returns -1 with smartwire_error(): the text starts with "batch: parameter
+ * set K of N failed" and says what happened to the other sets; then every
+ * counts[i] is -1 and *failed_set is K (0 when no set failed, for example a
+ * failed COMMIT or a refusal). failed_set may be NULL. smartwire_sqlstate()
+ * gives the SQLSTATE of the error. A message that the server answers with
+ * fewer results than sets and no error is a protocol error (08P01): the
+ * batch rolls back its own transaction and returns -1.
+ */
+int smartwire_execute_batch(smartwire_conn *c, const smartwire_stmt *st, int nsets,
+                           const char *const *params, long long *counts, int *failed_set);
+void smartwire_stmt_free(smartwire_stmt *st);
 
 #ifdef __cplusplus
 }

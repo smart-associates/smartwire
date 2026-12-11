@@ -26,11 +26,13 @@
 #include "smartwire.h"
 
 #include <ctype.h>
+#include <dirent.h>   /* the time zone list of the session settings */
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <limits.h>
 #include <locale.h>
+#include <math.h>     /* HUGE_VAL (a macro: no libm) */
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -1248,6 +1250,36 @@ static int sw_char_decode(nz_dbos *d, nz_buf *b, const unsigned char *p, size_t 
     }
 }
 
+/* (#1005) The check of a value that the server always sends as UTF-8
+ * (NCHAR, NVARCHAR, JSON, JSONB, JSONPATH, a type this library does not
+ * know, a text-format
+ * row). Returns 0, or DBOS_NUTF8 with d->bad_off and d->bad_byte set. A
+ * separate code from DBOS_ENC, because the error text must not send the
+ * caller to char_varchar_encoding: that option has no effect on these
+ * types. */
+#define DBOS_NUTF8 (-4)
+static int sw_utf8_strict(nz_dbos *d, const unsigned char *p, size_t n)
+{
+    size_t at = sw_utf8_bad_at(p, n);
+    if (at == n) return 0;
+    d->bad_off = at;
+    d->bad_byte = p[at];
+    return DBOS_NUTF8;
+}
+
+/* (#1005) The type phrase for the error text of a DBOS_NUTF8 result. */
+static const char *sw_ntype_phrase(int ftype)
+{
+    switch (ftype) {
+    case T_NCHAR:    return "an NCHAR value";
+    case T_NVARCHAR: return "an NVARCHAR value";
+    case T_JSON:     return "a JSON value";
+    case T_JSONB:    return "a JSONB value";
+    case T_JSONPATH: return "a JSONPATH value";
+    default:         return "a value of an unknown type";
+    }
+}
+
 /* ---- Julian date helpers (PostgreSQL's date2j/j2date) ---------------------- */
 /* C's integer division truncates toward zero — exactly what these need.    */
 
@@ -1471,7 +1503,13 @@ static int dbos_decode_field(nz_dbos *d, const unsigned char *rec,
     case T_NVARCHAR: case T_JSON: case T_JSONB: case T_JSONPATH: {
         uint16_t rawn = le16(rec + pos);         /* UTF-8 on the wire */
         size_t n = rawn >= 2 ? (size_t)rawn - 2 : 0;
-        buf_put(b, rec + pos + 2, n);
+        /* (#1005) The server sends these types as UTF-8 under every
+         * char_varchar_encoding. Bytes that are not valid UTF-8 must fail
+         * the statement: copied as they came, they gave the caller invalid
+         * text with no error. */
+        int uerr = sw_utf8_strict(d, rec + pos + 2, n);
+        if (uerr) return uerr;
+        if (n && buf_put(b, rec + pos + 2, n)) return -1;
         if (d->ftype[i] == T_NCHAR) {
             /* #376: pad to flen CHARACTERS. Measured on NPS 7.2 and 11.2:
              * the server strips the NCHAR blanks on the wire, and the DBOS
@@ -1574,10 +1612,29 @@ static int dbos_decode_field(nz_dbos *d, const unsigned char *rec,
         }
         return 0;
     }
-    default: {  /* T_UNKNOWN and anything unhandled: varying text */
+    case T_UNKNOWN: {
+        /* (#1033 review) The field type UNKNOWN (18). Measured 2026-12-11
+         * on NPS 7.2 and NPS 11.2 in a LATIN9 database: an untyped literal
+         * (SELECT 'caf\u00e9' AS X FROM T, also in a subquery or as
+         * ''::UNKNOWN) has the type OID 705 (unknown), but its field type
+         * is 16 (VARCHAR), and its bytes are in the database encoding (E9
+         * for e acute, A4 for the euro sign). A literal with a character
+         * outside LATIN9 comes back as NVARCHAR. No query gave field type
+         * 18. So the only evidence for the unknown type is the database
+         * encoding, and field type 18 decodes like VARCHAR, through
+         * char_varchar_encoding, as in the Python driver. */
+        uint16_t rawu = le16(rec + pos);
+        size_t n = rawu >= 2 ? (size_t)rawu - 2 : 0;
+        return sw_char_decode(d, b, rec + pos + 2, n);
+    }
+    default: {  /* anything unhandled: varying text */
         int n = (int)le16(rec + pos) - 2;
-        if (n > 0) buf_put(b, rec + pos + 2, (size_t)n);
-        return 0;
+        if (n <= 0) return 0;
+        /* (#1005) This text reaches the caller as UTF-8, so it must be
+         * UTF-8, as for NVARCHAR. */
+        int uerr = sw_utf8_strict(d, rec + pos + 2, (size_t)n);
+        if (uerr) return uerr;
+        return buf_put(b, rec + pos + 2, (size_t)n);
     }
     }
 }
@@ -1666,6 +1723,239 @@ long long smartwire_value_len(const smartwire_result *r, int row, int col)
         !r->rows[row][col]) return -1;
     return r->lens[row] ? (long long)r->lens[row][col] : (long long)strlen(r->rows[row][col]);
 }
+/* ---- typed accessors (#981) -------------------------------------------------
+ *
+ * The values are already the canonical text of each type (the dbos decoder
+ * and the text-row path write the same text, #663, #493), so the accessors
+ * parse that text strictly. A text that does not convert exactly gives
+ * SMARTWIRE_ECONVERT and leaves *out unchanged: a failed read is never a
+ * zero.
+ */
+
+/* The cell, or NULL with *rc set (EINDEX, or NULL for SQL NULL). */
+static const char *sw_cell(const smartwire_result *r, int row, int col, int *rc)
+{
+    if (!r || row < 0 || row >= r->nrows || col < 0 || col >= r->ncols) {
+        *rc = SMARTWIRE_EINDEX;
+        return NULL;
+    }
+    const char *v = r->rows[row][col];
+    if (!v) *rc = SMARTWIRE_NULL;
+    return v;
+}
+
+static int sw_isdigit(char ch) { return ch >= '0' && ch <= '9'; }
+
+/* "[-]digits[.zeros]" in the range of long long. A fraction of zeros
+ * ("12.00", a NUMERIC with scale) converts exactly; any other fraction does
+ * not. Returns 0 or -1. */
+static int sw_parse_int64(const char *s, long long *out)
+{
+    const char *p = s;
+    int neg = *p == '-';
+    if (neg) p++;
+    if (!sw_isdigit(*p)) return -1;
+    unsigned long long v = 0;
+    const unsigned long long lim = neg ? (unsigned long long)LLONG_MAX + 1u
+                                       : (unsigned long long)LLONG_MAX;
+    for (; sw_isdigit(*p); p++) {
+        unsigned d = (unsigned)(*p - '0');
+        if (v > (lim - d) / 10) return -1;            /* v * 10 + d > lim */
+        v = v * 10 + d;
+    }
+    if (*p == '.') {
+        p++;
+        if (!sw_isdigit(*p)) return -1;
+        while (*p == '0') p++;                        /* a fraction of zeros only */
+    }
+    if (*p) return -1;
+    *out = neg ? (v == (unsigned long long)LLONG_MAX + 1u ? LLONG_MIN : -(long long)v)
+               : (long long)v;
+    return 0;
+}
+
+/* A decimal or exponent number, "nan", "inf" or "-inf", parsed in the C
+ * locale (the host program may set a comma locale). Hex forms and blanks
+ * are refused: the library never writes them. Returns 0 or -1. */
+static int sw_parse_double(const char *s, double *out)
+{
+    if (!*s || isspace((unsigned char)*s) || strpbrk(s, "xX")) return -1;
+    locale_t cl = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (!cl) return -1;                    /* no locale object: never guess */
+    locale_t old = uselocale(cl);
+    errno = 0;
+    char *end;
+    double v = strtod(s, &end);
+    int e = errno;
+    uselocale(old);
+    freelocale(cl);
+    if (end == s || *end) return -1;
+    /* ERANGE with a denormal or a zero is an underflow of a real value
+     * that the server sent; only an overflow is a failed conversion. */
+    if (e == ERANGE && (v == HUGE_VAL || v == -HUGE_VAL)) return -1;
+    *out = v;
+    return 0;
+}
+
+/* n digits (1 <= n <= max) at *pp; returns the value, or -1. */
+static long sw_take_digits(const char **pp, int min, int max)
+{
+    const char *p = *pp;
+    long v = 0;
+    int n = 0;
+    while (sw_isdigit(*p) && n < max) { v = v * 10 + (*p - '0'); p++; n++; }
+    if (n < min || sw_isdigit(*p)) return -1;
+    *pp = p;
+    return v;
+}
+
+/* "HH:MM:SS[.f]" at *pp (f: 1 to 6 digits). Returns 0 or -1. */
+static int sw_parse_time_part(const char **pp, smartwire_datetime *d)
+{
+    const char *p = *pp;
+    long h = sw_take_digits(&p, 2, 2);
+    if (h < 0 || h > 23 || *p++ != ':') return -1;
+    long mi = sw_take_digits(&p, 2, 2);
+    if (mi < 0 || mi > 59 || *p++ != ':') return -1;
+    long s = sw_take_digits(&p, 2, 2);
+    if (s < 0 || s > 59) return -1;
+    long us = 0;
+    if (*p == '.') {
+        p++;
+        const char *f = p;
+        us = sw_take_digits(&p, 1, 6);
+        if (us < 0) return -1;
+        for (long k = p - f; k < 6; k++) us *= 10;
+    }
+    d->hour = (int)h; d->minute = (int)mi; d->second = (int)s; d->microsecond = (int)us;
+    *pp = p;
+    return 0;
+}
+
+/* The text of a DATE ("YYYY-MM-DD[ BC]"), a TIMESTAMP ("YYYY-MM-DD
+ * HH:MM:SS[.f][ BC]"), a TIME ("HH:MM:SS[.f]") or a TIME WITH TIME ZONE
+ * ("HH:MM:SS[.f]+HH[:MM]", the sign east of UTC). Returns 0 or -1. */
+static int sw_parse_datetime(const char *s, smartwire_datetime *out)
+{
+    smartwire_datetime d;
+    memset(&d, 0, sizeof d);
+    const char *p = s;
+    if (sw_isdigit(p[0]) && sw_isdigit(p[1]) && p[2] == ':') {
+        if (sw_parse_time_part(&p, &d)) return -1;
+        if (*p == '+' || *p == '-') {
+            int sign = *p++ == '+' ? 1 : -1;
+            long oh = sw_take_digits(&p, 2, 2), om = 0;
+            if (oh < 0 || oh > 15) return -1;
+            if (*p == ':') {
+                p++;
+                om = sw_take_digits(&p, 2, 2);
+                if (om < 0 || om > 59) return -1;
+            }
+            d.has_offset = 1;
+            d.offset_seconds = sign * (int)(oh * 3600 + om * 60);
+        }
+    } else {
+        long y = sw_take_digits(&p, 4, 9);
+        if (y < 1 || *p++ != '-') return -1;
+        long mo = sw_take_digits(&p, 2, 2);
+        if (mo < 1 || mo > 12 || *p++ != '-') return -1;
+        long da = sw_take_digits(&p, 2, 2);
+        if (da < 1 || da > 31) return -1;
+        if (*p == ' ' && sw_isdigit(p[1])) {
+            p++;
+            if (sw_parse_time_part(&p, &d)) return -1;
+        }
+        if (strncmp(p, " BC", 3) == 0) { p += 3; y = 1 - y; }   /* astronomical year */
+        d.year = (int)y; d.month = (int)mo; d.day = (int)da;
+    }
+    if (*p) return -1;
+    *out = d;
+    return 0;
+}
+
+int smartwire_get_int64(const smartwire_result *r, int row, int col, long long *out)
+{
+    int rc = SMARTWIRE_OK;
+    if (!out) return SMARTWIRE_EINDEX;
+    const char *v = sw_cell(r, row, col, &rc);
+    if (!v) return rc;
+    long long x;
+    if (sw_parse_int64(v, &x)) return SMARTWIRE_ECONVERT;
+    *out = x;
+    return SMARTWIRE_OK;
+}
+
+int smartwire_get_double(const smartwire_result *r, int row, int col, double *out)
+{
+    int rc = SMARTWIRE_OK;
+    if (!out) return SMARTWIRE_EINDEX;
+    const char *v = sw_cell(r, row, col, &rc);
+    if (!v) return rc;
+    double x;
+    if (sw_parse_double(v, &x)) return SMARTWIRE_ECONVERT;
+    *out = x;
+    return SMARTWIRE_OK;
+}
+
+int smartwire_get_bool(const smartwire_result *r, int row, int col, int *out)
+{
+    int rc = SMARTWIRE_OK;
+    if (!out) return SMARTWIRE_EINDEX;
+    const char *v = sw_cell(r, row, col, &rc);
+    if (!v) return rc;
+    /* Both paths write a BOOLEAN as "true" or "false" (#663). */
+    if (strcmp(v, "true") == 0) *out = 1;
+    else if (strcmp(v, "false") == 0) *out = 0;
+    else return SMARTWIRE_ECONVERT;
+    return SMARTWIRE_OK;
+}
+
+int smartwire_get_numeric(const smartwire_result *r, int row, int col, const char **out)
+{
+    int rc = SMARTWIRE_OK;
+    if (!out) return SMARTWIRE_EINDEX;
+    const char *v = sw_cell(r, row, col, &rc);
+    if (!v) return rc;
+    const char *p = v + (*v == '-');
+    if (!sw_isdigit(*p)) return SMARTWIRE_ECONVERT;
+    while (sw_isdigit(*p)) p++;
+    if (*p == '.') {
+        p++;
+        if (!sw_isdigit(*p)) return SMARTWIRE_ECONVERT;
+        while (sw_isdigit(*p)) p++;
+    }
+    if (*p) return SMARTWIRE_ECONVERT;
+    *out = v;
+    return SMARTWIRE_OK;
+}
+
+int smartwire_get_bytes(const smartwire_result *r, int row, int col,
+                        const unsigned char **out, size_t *len)
+{
+    int rc = SMARTWIRE_OK;
+    if (!out || !len) return SMARTWIRE_EINDEX;
+    const char *v = sw_cell(r, row, col, &rc);
+    if (!v) return rc;
+    *out = (const unsigned char *)v;
+    *len = (size_t)smartwire_value_len(r, row, col);
+    return SMARTWIRE_OK;
+}
+
+int smartwire_get_datetime(const smartwire_result *r, int row, int col,
+                           smartwire_datetime *out, size_t out_size)
+{
+    int rc = SMARTWIRE_OK;
+    if (!out || out_size == 0) return SMARTWIRE_EINDEX;
+    const char *v = sw_cell(r, row, col, &rc);
+    if (!v) return rc;
+    smartwire_datetime d;
+    if (sw_parse_datetime(v, &d)) return SMARTWIRE_ECONVERT;
+    /* Never write past the caller's struct: an older header has a smaller
+     * one. */
+    memcpy(out, &d, out_size < sizeof d ? out_size : sizeof d);
+    return SMARTWIRE_OK;
+}
+
 long long smartwire_update_count(const smartwire_conn *c) { return c ? c->update_count : -1; }
 const char *smartwire_error(const smartwire_conn *c)
 {
@@ -3156,6 +3446,29 @@ static void sw_rd_free_res(sw_rd *rd)
     rd->res = NULL;
 }
 
+/* (#948, #1005) Record a client decode error of one value (SQLSTATE 22021),
+ * after its frame was read whole. The caller drops the row; this drops the
+ * result and every later row, and the reader goes on to ReadyForQuery, so
+ * the connection stays in step. The decode error alone never fails an open
+ * transaction: the server ran the statement without an error. A server
+ * error that follows comes first in the text and fails the transaction (see
+ * the 'E' branch). */
+#define SW_NUTF8_HINT "the server sends this type as UTF-8, so the stored data " \
+                      "is not valid UTF-8"
+static void sw_rd_decode_error(smartwire_conn *c, sw_rd *rd, int col, const char *cname,
+                               const char *what, int bad_byte, size_t bad_off,
+                               const char *hint)
+{
+    char msg[512];
+    snprintf(msg, sizeof msg, "invalid character data (SQLSTATE 22021): column %d (%s): "
+             "the bytes of %s are not valid UTF-8 (byte 0x%02x at byte offset %zu); %s",
+             col, cname, what, bad_byte, bad_off, hint);
+    if (!rd->have_err) rd->enc_err = 1;
+    sw_stmt_error(c, &rd->have_err, "%s", msg);
+    sw_rd_free_res(rd);
+    rd->skip_rows = 1;
+}
+
 static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
 {
     const char *sql = rd->sql;
@@ -3361,6 +3674,26 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
                 }
                 off += 4;
                 /* on our UTF-8 session every 'D'-format value is UTF-8 */
+                /* (#1005) ... so a value that is not valid UTF-8 must fail
+                 * the statement, never reach the caller as it came. The
+                 * frame is read whole: record the error, drop this row and
+                 * read on to ReadyForQuery, as for a dbos tuple. VARBINARY
+                 * text is X'<hex>', so it is ASCII, and its own check below
+                 * gives the better error. */
+                if (rd->res->oids[i] != 2568 && rd->res->oids[i] != 2569) {
+                    size_t at = sw_utf8_bad_at(body + off, (size_t)incl - 4);
+                    if (at < (size_t)incl - 4) {
+                        char cn[132];
+                        sw_utf8_cut(cn, sizeof cn, rd->res->names && rd->res->names[i]
+                                                   ? rd->res->names[i] : "?");
+                        int bb = body[off + at];
+                        for (int k = 0; k < i; k++) free(row[k]);
+                        free(row); free(tlens); free(body);
+                        sw_rd_decode_error(c, rd, i + 1, cn, "a text-format value", bb, at,
+                                           SW_NUTF8_HINT);
+                        goto next_msg;
+                    }
+                }
                 row[i] = malloc((size_t)incl - 3);
                 if (!row[i]) {
                     for (int k = 0; k < i; k++) free(row[k]);
@@ -3475,29 +3808,33 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
                 if (isnull) continue;
                 nz_buf vb = {0};
                 int derr = dbos_decode_field(&c->dbos, rec, rlen, i, &vb);
-                if (derr == DBOS_ENC) {
+                if (derr == DBOS_ENC || derr == DBOS_NUTF8) {
                     /* (#948) The bytes are not valid in char_varchar_encoding.
+                     * (#1005) Or an NCHAR, NVARCHAR, JSON or other-type
+                     * value is not valid UTF-8.
                      * The frame was read whole, so the stream is in step:
                      * record the error, drop this row and every later row,
                      * and read on to ReadyForQuery. A return here would leave
                      * the rest of the answer in the socket, and a close here
                      * aborts a running query (NPS 7.2 then restarts). */
-                    char msg[512], cn[132];
+                    char cn[132];
                     sw_utf8_cut(cn, sizeof cn,
                                 i < rd->res->ncols && rd->res->names && rd->res->names[i]
                                 ? rd->res->names[i] : "?");
-                    snprintf(msg, sizeof msg, "invalid character data (SQLSTATE 22021): "
-                             "column %d (%s): the bytes of a CHAR or VARCHAR value "
-                             "are not valid UTF-8 (byte 0x%02x at byte offset %zu); set "
-                             "char_varchar_encoding to the encoding of the database",
-                             i + 1, cn, c->dbos.bad_byte, c->dbos.bad_off);
+                    if (derr == DBOS_ENC)
+                        sw_rd_decode_error(c, rd, i + 1, cn,
+                                           c->dbos.ftype[i] == T_UNKNOWN
+                                           ? "an untyped text value (type 18)"
+                                           : "a CHAR or VARCHAR value",
+                                           c->dbos.bad_byte, c->dbos.bad_off,
+                                           "set char_varchar_encoding to the encoding of "
+                                           "the database");
+                    else
+                        sw_rd_decode_error(c, rd, i + 1, cn, sw_ntype_phrase(c->dbos.ftype[i]),
+                                           c->dbos.bad_byte, c->dbos.bad_off, SW_NUTF8_HINT);
                     free(vb.p);
                     for (int k = 0; k < i; k++) free(row[k]);
                     free(row); free(lens); free(body);
-                    if (!rd->have_err) rd->enc_err = 1;
-                    sw_stmt_error(c, &rd->have_err, "%s", msg);
-                    sw_rd_free_res(rd);
-                    rd->skip_rows = 1;
                     enc_err = 1;
                     break;
                 }
@@ -3681,6 +4018,7 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
             nz_set_err(c, "unexpected message type 0x%02x", r);
             goto fail;
         }
+    next_msg: ;     /* (#1005) a decode error in a 'D' row: read on */
     }
 
 fail:
@@ -3718,6 +4056,10 @@ fail:
  * form, and the reads fail or give wrong values. The connect bootstrap sends
  * this exact string (pointer compare), every other SET DATESTYLE is refused
  * before the send. */
+/* (#1024) The client version that the session announces. NPS compares the
+ * number: JSON needs 11.0.10, JSONB 11.1.0, JSONPATH 11.2 (measured on NPS
+ * 11.2, 2026-12-11). The Go driver sends the same text. */
+static const char SW_CLIENT_VERSION_SQL[] = "SET CLIENT_VERSION = 'Release 12.0.5.0'";
 static const char SW_ISO_DATESTYLE[] = "set DateStyle to 'ISO'";
 
 static size_t sw_skip_blank(const char *q, size_t i, size_t n)
@@ -3935,6 +4277,39 @@ smartwire_result *smartwire_next_result(smartwire_conn *c)
     return NULL;
 }
 
+/* ---- transactions (#981) ----------------------------------------------------
+ *
+ * The helpers run BEGIN, COMMIT and ROLLBACK through the same path as
+ * smartwire_query(), so the rules of #153, #251 and #282 apply unchanged:
+ * COMMIT of a FAILED transaction becomes ROLLBACK plus 40000, a COMMIT that
+ * the server rolls back is 40000, and a broken answer is 08007.
+ */
+static int sw_tx_call(smartwire_conn *c, const char *sql)
+{
+    if (!c) return -1;
+    int brc = sw_begin_call(c, sql);
+    if (brc) return -1;                 /* re-entrant (-2) or a stream is open */
+    /* NPS answers a second BEGIN with a notice only, and a COMMIT with no
+     * transaction with a success tag. Neither may read as what the caller
+     * asked for, so refuse them here and send nothing. */
+    if (strcmp(sql, "BEGIN") == 0 && (c->in_tx || c->tx_failed)) {
+        nz_set_err(c, "a transaction is already open (status %s): BEGIN was not sent "
+                      "(SQLSTATE 25001)", c->tx_failed ? "FAILED" : "ACTIVE");
+        return -1;
+    }
+    if (strcmp(sql, "COMMIT") == 0 && !c->in_tx && !c->tx_failed) {
+        nz_set_err(c, "no transaction is open: COMMIT was not sent (SQLSTATE 25P01)");
+        return -1;
+    }
+    int rc = sw_exec(c, sql);
+    results_clear(c);
+    return rc ? -1 : 0;
+}
+
+int smartwire_begin(smartwire_conn *c) { return sw_tx_call(c, "BEGIN"); }
+int smartwire_commit(smartwire_conn *c) { return sw_tx_call(c, "COMMIT"); }
+int smartwire_rollback(smartwire_conn *c) { return sw_tx_call(c, "ROLLBACK"); }
+
 /* ---- streams (#816) -------------------------------------------------------
  *
  * smartwire_query() reads the whole answer before it returns, so the memory
@@ -4110,69 +4485,124 @@ int smartwire_stream_close(smartwire_stream *s)
  * literals ('' escape). A '?' counts as a placeholder only outside all of
  * them. An unterminated literal, identifier or block comment fails the
  * render: guessing the server's view there is how a bound value becomes SQL.
- * On success *out holds the rendered text (caller frees out->p). */
-static int sw_render_params(smartwire_conn *c, const char *sql, int nparams,
-                            const char *const *params, nz_buf *out)
+ *
+ * (#981) The scan is separate from the render, so smartwire_prepare() scans
+ * a template ONCE and each execute only joins the parts. It also records the
+ * ';' statement separators outside literals and comments: a batch must be
+ * one statement. */
+typedef struct {
+    size_t *pos;               /* byte offset of each '?' */
+    int n, cap;
+    int nsemi;                 /* ';' outside literals and comments */
+    size_t last_semi;          /* offset of the last such ';' */
+} sw_scan;
+
+static void sw_scan_free(sw_scan *sc) { free(sc->pos); memset(sc, 0, sizeof *sc); }
+
+/* Returns 0, or -1 with c->err set. */
+static int sw_scan_sql(smartwire_conn *c, const char *sql, sw_scan *sc)
 {
-    int p = 0;
+    memset(sc, 0, sizeof *sc);
     const char *s = sql;
     while (*s) {
         if (*s == '\'' || *s == '"') {
-            char qc = *s;
-            buf_putc(out, *s++);
+            char qc = *s++;
             for (;;) {
                 if (!*s) {
                     nz_set_err(c, "unterminated %s in SQL text",
                                qc == '\'' ? "string literal" : "quoted identifier");
+                    sw_scan_free(sc);
                     return -1;
                 }
                 if (*s == qc) {
-                    buf_putc(out, *s++);
-                    if (*s == qc) { buf_putc(out, *s++); continue; }   /* doubled = escape */
+                    s++;
+                    if (*s == qc) { s++; continue; }   /* doubled = escape */
                     break;
                 }
-                buf_putc(out, *s++);
+                s++;
             }
         } else if (s[0] == '-' && s[1] == '-') {
-            while (*s && *s != '\n') buf_putc(out, *s++);
+            while (*s && *s != '\n') s++;
         } else if (s[0] == '/' && s[1] == '*') {
             int depth = 0;
             do {
-                if (!*s) { nz_set_err(c, "unterminated block comment in SQL text"); return -1; }
+                if (!*s) { nz_set_err(c, "unterminated block comment in SQL text"); sw_scan_free(sc); return -1; }
                 if (s[0] == '/' && s[1] == '*') {
-                    if (depth > 0) { nz_set_err(c, "nested block comment in SQL text (refused: the server's nesting rule is not assumed)"); return -1; }
-                    buf_putc(out, *s++); buf_putc(out, *s++); depth++; }
-                else if (s[0] == '*' && s[1] == '/') { buf_putc(out, *s++); buf_putc(out, *s++); depth--; }
-                else buf_putc(out, *s++);
+                    if (depth > 0) {
+                        nz_set_err(c, "nested block comment in SQL text (refused: the server's nesting rule is not assumed)");
+                        sw_scan_free(sc);
+                        return -1;
+                    }
+                    s += 2; depth++;
+                }
+                else if (s[0] == '*' && s[1] == '/') { s += 2; depth--; }
+                else s++;
             } while (depth > 0);
         } else if (*s == '?') {
+            if (sc->n == sc->cap) {
+                int cap = sc->cap ? sc->cap * 2 : 8;
+                size_t *np = realloc(sc->pos, sizeof *np * (size_t)cap);
+                if (!np) { nz_set_err(c, "out of memory"); sw_scan_free(sc); return -1; }
+                sc->pos = np; sc->cap = cap;
+            }
+            sc->pos[sc->n++] = (size_t)(s - sql);
             s++;
-            if (p >= nparams) {
-                nz_set_err(c, "parameter %d not supplied", p + 1);
-                return -1;
-            }
-            const char *v = params[p++];
-            if (!v) {
-                buf_puts(out, "NULL");
-            } else {
-                /* single-quote with every embedded quote doubled -- the
-                 * complete injection defence on NPS (backslash is literal) */
-                buf_putc(out, '\'');
-                for (const char *q = v; *q; q++) {
-                    if (*q == '\'') buf_putc(out, '\'');
-                    buf_putc(out, *q);
-                }
-                buf_putc(out, '\'');
-            }
         } else {
-            buf_putc(out, *s++);
+            if (*s == ';') { sc->nsemi++; sc->last_semi = (size_t)(s - sql); }
+            s++;
         }
     }
-    if (p != nparams) {
-        nz_set_err(c, "%d parameters supplied but %d placeholders", nparams, p);
+    return 0;
+}
+
+/* Quote one value: single quotes, every embedded quote doubled -- the
+ * complete injection defence on NPS (backslash is literal). NULL is SQL
+ * NULL. Returns 0 or -1 (no memory). */
+static int sw_put_param(nz_buf *out, const char *v)
+{
+    if (!v) return buf_puts(out, "NULL");
+    if (buf_putc(out, '\'')) return -1;
+    for (const char *q = v; *q; q++) {
+        if (*q == '\'' && buf_putc(out, '\'')) return -1;
+        if (buf_putc(out, *q)) return -1;
+    }
+    return buf_putc(out, '\'');
+}
+
+/* Join the first len bytes of the scanned text with the values. Returns 0,
+ * or -1 with c->err set. A failed append never sends a cut statement. */
+static int sw_join_params(smartwire_conn *c, const char *sql, size_t len, const sw_scan *sc,
+                          int nparams, const char *const *params, nz_buf *out)
+{
+    if (sc->n > nparams) {
+        nz_set_err(c, "parameter %d not supplied", nparams + 1);
         return -1;
     }
+    if (sc->n != nparams) {
+        nz_set_err(c, "%d parameters supplied but %d placeholders", nparams, sc->n);
+        return -1;
+    }
+    size_t at = 0;
+    for (int i = 0; i < sc->n && sc->pos[i] < len; i++) {
+        if (buf_put(out, sql + at, sc->pos[i] - at) || sw_put_param(out, params[i])) {
+            nz_set_err(c, "out of memory");
+            return -1;
+        }
+        at = sc->pos[i] + 1;
+    }
+    if (buf_put(out, sql + at, len - at)) { nz_set_err(c, "out of memory"); return -1; }
     return 0;
+}
+
+/* On success *out holds the rendered text (caller frees out->p). */
+static int sw_render_params(smartwire_conn *c, const char *sql, int nparams,
+                            const char *const *params, nz_buf *out)
+{
+    sw_scan sc;
+    if (sw_scan_sql(c, sql, &sc)) return -1;
+    int rc = sw_join_params(c, sql, strlen(sql), &sc, nparams, params, out);
+    sw_scan_free(&sc);
+    return rc;
 }
 
 smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql,
@@ -4193,6 +4623,295 @@ smartwire_result *smartwire_query_params(smartwire_conn *c, const char *sql,
     smartwire_result *r = smartwire_query(c, out.p ? out.p : sql);
     free(out.p);
     return r;
+}
+
+/* (#981) smartwire_stream_open() with bound parameters. */
+smartwire_stream *smartwire_stream_open_params(smartwire_conn *c, const char *sql,
+                           int nparams, const char *const *params)
+{
+    nz_buf out = {0};
+    if (!c) return NULL;
+    if (sw_begin_call(c, sql)) return NULL;       /* the state of the last call goes first */
+    if (nparams > 0 && !params) {
+        nz_set_err(c, "parameter array is NULL but %d parameters were declared", nparams);
+        return NULL;
+    }
+    if (sw_render_params(c, sql, nparams, params, &out) != 0) {
+        free(out.p);
+        return NULL;
+    }
+    smartwire_stream *s = smartwire_stream_open(c, out.p ? out.p : sql);
+    free(out.p);
+    return s;
+}
+
+/* ---- prepared statements and batches (#981) -----------------------------------
+ *
+ * NPS has no server-side prepare on the simple-query protocol, so a
+ * statement is the checked template and the offsets of its placeholders.
+ * It holds no connection: the caller passes one to each execute.
+ */
+struct smartwire_stmt {
+    char *sql;                 /* owned copy of the checked text */
+    sw_scan sc;                /* the '?' offsets and the ';' separators */
+    /* 1 = ONE INSERT, UPDATE or DELETE: a batch may join its sets. body_len
+     * is the length of the text without a final ';' and the blanks after
+     * it, so that the sets join with a separator of the library. */
+    int batchable;
+    size_t body_len;
+};
+
+smartwire_stmt *smartwire_prepare(smartwire_conn *c, const char *sql)
+{
+    if (!c) return NULL;
+    /* (#1033 review) prepare sends nothing, so it must not clear the state
+     * of the last call: sw_begin_call() would drop the unread results of a
+     * smartwire_query_multi(), its notices and its update count. Check only
+     * what makes the connection unusable now. */
+    if (c->busy) return NULL;
+    if (c->stream) { nz_set_err(c, "%s", SW_STREAM_BUSY); return NULL; }
+    if (!sql) { nz_set_err(c, "SQL text is NULL: nothing to prepare"); return NULL; }
+    if (sw_blank(sql)) {
+        nz_set_err(c, "empty SQL statement: nothing to prepare");
+        return NULL;
+    }
+    smartwire_stmt *st = calloc(1, sizeof *st);
+    if (!st || !(st->sql = strdup(sql))) {
+        free(st);
+        nz_set_err(c, "out of memory");
+        return NULL;
+    }
+    if (sw_scan_sql(c, st->sql, &st->sc)) {
+        free(st->sql); free(st);
+        return NULL;
+    }
+    st->body_len = strlen(st->sql);
+    /* One statement: no ';' outside literals and comments, or one final
+     * ';' with only blanks after it. Text after a ';' is a second
+     * statement, and its result would shift the set numbers of a batch. */
+    int one = st->sc.nsemi == 0 ||
+              (st->sc.nsemi == 1 && sw_blank(st->sql + st->sc.last_semi + 1));
+    if (one && st->sc.nsemi == 1) st->body_len = st->sc.last_semi;
+    st->batchable = one && (sw_first_keyword_is(sql, "INSERT") ||
+                            sw_first_keyword_is(sql, "UPDATE") ||
+                            sw_first_keyword_is(sql, "DELETE"));
+    return st;
+}
+
+int smartwire_stmt_nparams(const smartwire_stmt *st) { return st ? st->sc.n : -1; }
+
+void smartwire_stmt_free(smartwire_stmt *st)
+{
+    if (!st) return;
+    sw_scan_free(&st->sc);
+    free(st->sql);
+    free(st);
+}
+
+/* The checks of every statement call, after sw_begin_call(). */
+static int sw_stmt_args(smartwire_conn *c, const smartwire_stmt *st, int nparams,
+                        const char *const *params)
+{
+    if (!st) { nz_set_err(c, "statement is NULL: nothing was sent"); return -1; }
+    if (nparams > 0 && !params) {
+        nz_set_err(c, "parameter array is NULL but %d parameters were declared", nparams);
+        return -1;
+    }
+    return 0;
+}
+
+smartwire_result *smartwire_stmt_execute(smartwire_conn *c, const smartwire_stmt *st,
+                           int nparams, const char *const *params)
+{
+    if (!c) return NULL;
+    if (sw_begin_call(c, st ? st->sql : "")) return NULL;
+    if (sw_stmt_args(c, st, nparams, params)) return NULL;
+    nz_buf out = {0};
+    if (sw_join_params(c, st->sql, strlen(st->sql), &st->sc, nparams, params, &out)) {
+        free(out.p);
+        return NULL;
+    }
+    smartwire_result *r = smartwire_query(c, out.p);
+    free(out.p);
+    return r;
+}
+
+smartwire_stream *smartwire_stmt_stream(smartwire_conn *c, const smartwire_stmt *st,
+                           int nparams, const char *const *params)
+{
+    if (!c) return NULL;
+    if (sw_begin_call(c, st ? st->sql : "")) return NULL;
+    if (sw_stmt_args(c, st, nparams, params)) return NULL;
+    nz_buf out = {0};
+    if (sw_join_params(c, st->sql, strlen(st->sql), &st->sc, nparams, params, &out)) {
+        free(out.p);
+        return NULL;
+    }
+    smartwire_stream *s = smartwire_stream_open(c, out.p);
+    free(out.p);
+    return s;
+}
+
+/* (#981) The limits of one batch message: one round trip carries at most
+ * this many sets and this much SQL text. A single set that is longer goes
+ * alone. */
+#define SW_BATCH_MAX_SETS  1000
+#define SW_BATCH_MAX_BYTES (64 * 1024)
+
+/* Fail a batch: every count is -1, *failed_set is k, and the error starts
+ * with what happened to the sets. why is the error of the failure. */
+static int sw_batch_fail(smartwire_conn *c, int k, int nsets, const char *state,
+                         const char *why, long long *counts, int *failed_set)
+{
+    char w[512];
+    snprintf(w, sizeof w, "%s", why);
+    if (k > 0)
+        nz_set_err(c, "batch: parameter set %d of %d failed (%s): %s", k, nsets, state, w);
+    else
+        nz_set_err(c, "batch: %s: %s", state, w);
+    if (counts) for (int i = 0; i < nsets; i++) counts[i] = -1;
+    if (failed_set) *failed_set = k;
+    return -1;
+}
+
+/* (#1033 review) A refusal before the send: the header promises that
+ * every counts[i] is -1 after a -1 return. Without this, a caller that
+ * reads counts[] after a refusal saw the counts of an older batch. */
+static int sw_batch_refuse(int nsets, long long *counts)
+{
+    if (counts) for (int i = 0; i < nsets; i++) counts[i] = -1;
+    return -1;
+}
+
+int smartwire_execute_batch(smartwire_conn *c, const smartwire_stmt *st, int nsets,
+                           const char *const *params, long long *counts, int *failed_set)
+{
+    if (failed_set) *failed_set = 0;
+    if (!c) return sw_batch_refuse(nsets, counts);
+    if (sw_begin_call(c, st ? st->sql : "")) return sw_batch_refuse(nsets, counts);
+    if (nsets < 0) { nz_set_err(c, "batch: %d parameter sets: nothing was sent", nsets); return -1; }
+    int np = st ? st->sc.n : 0;
+    if (sw_stmt_args(c, st, nsets > 0 ? np : 0, params)) return sw_batch_refuse(nsets, counts);
+    if (!st->batchable) {
+        nz_set_err(c, "batch: the statement must be ONE INSERT, UPDATE or DELETE: "
+                      "nothing was sent");
+        return sw_batch_refuse(nsets, counts);
+    }
+    if (nsets == 0) return 0;
+    /* (#153) A FAILED transaction refuses every statement but ROLLBACK. */
+    if (c->tx_failed) {
+        nz_set_err(c, "batch: %s; nothing was sent", SW_ABORTED_MSG);
+        return sw_batch_refuse(nsets, counts);
+    }
+
+    /* No transaction open: run all sets in one, so a failure rolls back
+     * every set (all or nothing, as the Python driver, #835). */
+    int own_tx = !c->in_tx;
+    if (own_tx) {
+        int rc = sw_exec(c, "BEGIN");
+        results_clear(c);
+        if (rc) return sw_batch_fail(c, 0, nsets, "the BEGIN of the batch failed, no set was sent",
+                                     c->err, counts, failed_set);
+    }
+    nz_buf msg = {0};
+    int done = 0;
+    long long total = 0;
+    while (done < nsets) {
+        /* Join the sets of one message. Each set ends with "\n;": the line
+         * break ends a "--" comment of the template, so the ';' always
+         * separates the statements. */
+        msg.len = 0;
+        int k = done;
+        while (k < nsets && k - done < SW_BATCH_MAX_SETS) {
+            size_t before = msg.len;
+            if (sw_join_params(c, st->sql, st->body_len, &st->sc, np,
+                               np ? params + (size_t)k * (size_t)np : NULL, &msg) ||
+                buf_puts(&msg, "\n;")) {
+                if (!c->err[0]) nz_set_err(c, "out of memory");
+                char why[512];
+                snprintf(why, sizeof why, "%s", c->err);
+                free(msg.p);
+                if (own_tx && !c->closed) { (void)sw_exec(c, "ROLLBACK"); results_clear(c); }
+                return sw_batch_fail(c, k + 1, nsets, own_tx ? "it was not sent; the batch "
+                                     "transaction is rolled back, no set is committed"
+                                     : "it was not sent; the sets before it ran in the open "
+                                     "transaction", why, counts, failed_set);
+            }
+            if (msg.len > SW_BATCH_MAX_BYTES && k > done) {   /* the last set goes next time */
+                msg.len = before;
+                msg.p[before] = 0;
+                break;
+            }
+            k++;
+        }
+        int rc = sw_exec(c, msg.p);
+        /* Each set that ran gives one result, in order. A set that failed
+         * gives none, and the server runs nothing after it. */
+        int ran = c->nresults;
+        for (int i = 0; i < ran && done + i < nsets; i++) {
+            long long n = c->results[i]->update_count;
+            if (counts) counts[done + i] = n;
+            if (n > 0) total += n;
+        }
+        results_clear(c);
+        if (rc) {
+            int bad = done + ran + 1;
+            char why[512];
+            snprintf(why, sizeof why, "%s", c->err);
+            free(msg.p);
+            const char *state;
+            if (own_tx && c->closed)
+                state = "the connection is closed; the server rolls back the transaction "
+                        "of a closed session, so no set is committed";
+            else if (own_tx) {
+                int rbrc = sw_exec(c, "ROLLBACK");
+                results_clear(c);
+                state = rbrc ? "the ROLLBACK of the batch transaction failed, so the "
+                               "connection is closed and the server rolls the sets back"
+                             : "all sets are rolled back: the batch ran in one transaction, "
+                               "none is committed";
+            } else if (c->closed)
+                state = "the connection is closed; the server rolls back the open transaction";
+            else if (c->tx_failed)
+                state = "the open transaction is failed: roll it back";
+            else
+                state = "the sets before it ran in the open transaction, which is still open";
+            return sw_batch_fail(c, bad, nsets, state, why, counts, failed_set);
+        }
+        if (ran != k - done) {
+            /* (#1033 review) No error, but not one result per set: the
+             * server ran an unknown part of the message. The counts would
+             * be stale and the total wrong, so this is a protocol error,
+             * never a success. Only the transaction of the batch itself is
+             * rolled back; the caller owns an open transaction. */
+            char why[512];
+            snprintf(why, sizeof why, "the server answered %d of %d parameter sets of a "
+                     "message with no error (SQLSTATE 08P01)", ran, k - done);
+            free(msg.p);
+            const char *state;
+            if (own_tx && !c->closed) {
+                int rbrc = sw_exec(c, "ROLLBACK");
+                results_clear(c);
+                state = rbrc ? "protocol error; the ROLLBACK of the batch transaction failed"
+                             : "protocol error; all sets are rolled back, none is committed";
+            } else if (own_tx)
+                state = "protocol error; the connection is closed, no set is committed";
+            else
+                state = "protocol error; the open transaction holds an unknown part of the "
+                        "batch: roll it back";
+            return sw_batch_fail(c, 0, nsets, state, why, counts, failed_set);
+        }
+        done = k;
+    }
+    free(msg.p);
+    if (own_tx) {
+        int rc = sw_exec(c, "COMMIT");
+        results_clear(c);
+        if (rc) return sw_batch_fail(c, 0, nsets, "the COMMIT of the batch failed", c->err,
+                                     counts, failed_set);
+    }
+    c->update_count = total;            /* the rows of all sets */
+    return 0;
 }
 
 /* ---- Kerberos ------------------------------------------------------------------
@@ -4922,6 +5641,1936 @@ static int sw_keepalive_apply(int fd, const sw_keepalive *k, int idle_set, int i
     return 0;
 }
 
+/* ---- session settings (#981; the contract is docs/session-settings.md) ------
+ *
+ * The catalog smartwire-drivers/session-settings.json is the only list of
+ * settings. The library carries a byte copy of it (generated below; `make
+ * check` fails when the copy differs). A site file named by
+ * SMARTWIRE_SESSION_CATALOG replaces or adds rows. The settings of one
+ * connection come from four sources, lowest first: the machine file, the
+ * user file, the SMARTWIRE_SESSION_<NAME> environment variables and the
+ * connection (smartwire_opts.session). Every name, value and file is
+ * checked BEFORE any network I/O. After the login the library runs the SET
+ * rows in rule_order. A failed SET closes the connection and fails the
+ * connect, so no statement runs with a setting that is missing.
+ */
+
+/* BEGIN GENERATED session catalog (tools/gen_session_catalog.py) */
+static const char sw_session_catalog_json[] =
+    "{\012"
+    "  \"_about\": \"Catalog of the session settings the SmartWire drivers may apply (#102). Rows are data: add or change a row, not code. A driver applies the active rows in rule_order. A name that is not here, or a row with is_active=false, is refused with its reason. A site can add rows with the file that SMARTWIRE_SESSION_CATALOG names. See docs/session-settings.md.\",\012"
+    "  \"version\": 1,\012"
+    "  \"settings\": [\012"
+    "    {\012"
+    "      \"rule_order\": 10,\012"
+    "      \"name\": \"time_zone\",\012"
+    "      \"aliases\": [\012"
+    "        \"timezone\"\012"
+    "      ],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET TIME ZONE {value}\",\012"
+    "      \"show\": \"TIME ZONE\",\012"
+    "      \"type\": \"timezone\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"NPS accepts ANY string and silently falls back to UTC for an unknown name or an offset such as +05:30 (measured). The driver accepts only an IANA zone name known to the client and refuses anything else.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 20,\012"
+    "      \"name\": \"client_application_name\",\012"
+    "      \"aliases\": [\012"
+    "        \"application_name\",\012"
+    "        \"client_name\"\012"
+    "      ],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET CLIENT_APPLICATION_NAME TO {value}\",\012"
+    "      \"show\": \"CLIENT_APPLICATION_NAME\",\012"
+    "      \"type\": \"string\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": 512,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"Printable ASCII only: the server stores the value in the session encoding (LATIN9 on the lab) and mangles non-ASCII text (measured). Longer than 512 is refused by the server.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 30,\012"
+    "      \"name\": \"client_workstation_name\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET CLIENT_WORKSTATION_NAME TO {value}\",\012"
+    "      \"show\": \"CLIENT_WORKSTATION_NAME\",\012"
+    "      \"type\": \"string\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": 512,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 40,\012"
+    "      \"name\": \"client_user_id\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET CLIENT_USER_ID TO {value}\",\012"
+    "      \"show\": \"CLIENT_USER_ID\",\012"
+    "      \"type\": \"string\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": 512,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 50,\012"
+    "      \"name\": \"client_accounting_string\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET CLIENT_ACCOUNTING_STRING TO {value}\",\012"
+    "      \"show\": \"CLIENT_ACCOUNTING_STRING\",\012"
+    "      \"type\": \"string\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": 512,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 60,\012"
+    "      \"name\": \"priority\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"ALTER SESSION SET PRIORITY TO {value}\",\012"
+    "      \"show\": null,\012"
+    "      \"type\": \"enum\",\012"
+    "      \"allowed\": [\012"
+    "        \"LOW\",\012"
+    "        \"NORMAL\",\012"
+    "        \"HIGH\",\012"
+    "        \"CRITICAL\"\012"
+    "      ],\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"A value above the user's maximum priority fails with 'request exceeds maximum priority limit' (measured for HIGH and CRITICAL as a standard user); the connection then fails.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 70,\012"
+    "      \"name\": \"query_timeout\",\012"
+    "      \"aliases\": [\012"
+    "        \"statement_timeout\"\012"
+    "      ],\012"
+    "      \"apply\": \"client\",\012"
+    "      \"sql_template\": null,\012"
+    "      \"show\": null,\012"
+    "      \"type\": \"int\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": 0,\012"
+    "      \"max\": 2147483,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"Seconds; 0 means no limit. NPS has no QUERY_TIMEOUT or STATEMENT_TIMEOUT option (measured), so the driver cancels the statement with a CancelRequest (len 16, code 80877102, pid, key from the 'K' message) on a new connection to the same host and port. Measured: the query ends with 'Query was cancelled.' and the connection stays usable.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 80,\012"
+    "      \"name\": \"inlist_threshold\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET INLIST_THRESHOLD TO {value}\",\012"
+    "      \"show\": \"INLIST_THRESHOLD\",\012"
+    "      \"type\": \"int\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": 2,\012"
+    "      \"max\": 2147483647,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"Server range [2 .. 2147483647] (measured); server default 5.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 90,\012"
+    "      \"name\": \"show_deleted_records\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET SHOW_DELETED_RECORDS TO {value}\",\012"
+    "      \"show\": \"SHOW_DELETED_RECORDS\",\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 100,\012"
+    "      \"name\": \"serializable\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET SERIALIZABLE TO {value}\",\012"
+    "      \"show\": \"SERIALIZABLE\",\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 110,\012"
+    "      \"name\": \"max_query_restarts\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET MAX_QUERY_RESTARTS TO {value}\",\012"
+    "      \"show\": \"MAX_QUERY_RESTARTS\",\012"
+    "      \"type\": \"int\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": 0,\012"
+    "      \"max\": 2147483647,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"Server default 2; negative refused (measured).\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 200,\012"
+    "      \"name\": \"enable_hashjoin\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET ENABLE_HASHJOIN TO {value}\",\012"
+    "      \"show\": \"ENABLE_HASHJOIN\",\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 210,\012"
+    "      \"name\": \"enable_mergejoin\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET ENABLE_MERGEJOIN TO {value}\",\012"
+    "      \"show\": \"ENABLE_MERGEJOIN\",\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 220,\012"
+    "      \"name\": \"enable_nestloop\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET ENABLE_NESTLOOP TO {value}\",\012"
+    "      \"show\": \"ENABLE_NESTLOOP\",\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 230,\012"
+    "      \"name\": \"enable_seqscan\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET ENABLE_SEQSCAN TO {value}\",\012"
+    "      \"show\": \"ENABLE_SEQSCAN\",\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 240,\012"
+    "      \"name\": \"enable_jit_stats\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET ENABLE_JIT_STATS TO {value}\",\012"
+    "      \"show\": \"ENABLE_JIT_STATS\",\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 250,\012"
+    "      \"name\": \"enable_jit_join\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET ENABLE_JIT_JOIN TO {value}\",\012"
+    "      \"show\": \"ENABLE_JIT_JOIN\",\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 260,\012"
+    "      \"name\": \"enable_factrel_planner\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET ENABLE_FACTREL_PLANNER TO {value}\",\012"
+    "      \"show\": \"ENABLE_FACTREL_PLANNER\",\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 270,\012"
+    "      \"name\": \"factrel_size_threshold\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET FACTREL_SIZE_THRESHOLD TO {value}\",\012"
+    "      \"show\": \"FACTREL_SIZE_THRESHOLD\",\012"
+    "      \"type\": \"number\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": 1000,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": \"2026-11-10\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"Server range [1000 .. 1.79769e+308] (measured); server default 1e+08.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 900,\012"
+    "      \"name\": \"datestyle\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET DATESTYLE TO {value}\",\012"
+    "      \"show\": \"DATESTYLE\",\012"
+    "      \"type\": \"enum\",\012"
+    "      \"allowed\": [\012"
+    "        \"ISO\"\012"
+    "      ],\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": false,\012"
+    "      \"status\": \"needs-implementation\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": null,\012"
+    "      \"reason_excluded\": \"The drivers parse date and time text in the ISO style the server sends by default; another style would make them decode dates wrongly. Needs driver support for each style before it can be enabled.\",\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 910,\012"
+    "      \"name\": \"client_encoding\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": \"SET CLIENT_ENCODING TO {value}\",\012"
+    "      \"show\": \"CLIENT_ENCODING\",\012"
+    "      \"type\": \"string\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [\012"
+    "        \"7.2\",\012"
+    "        \"11.2\"\012"
+    "      ],\012"
+    "      \"is_active\": false,\012"
+    "      \"status\": \"needs-implementation\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": null,\012"
+    "      \"reason_excluded\": \"The drivers decode text with a fixed encoding; changing it would corrupt strings. UTF8 is refused by NPS 7.2 and 11.2 (measured: 'Client encoding UTF8 is not supported'; current LATIN9).\",\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 950,\012"
+    "      \"name\": \"enable_hashagg\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": null,\012"
+    "      \"show\": null,\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [],\012"
+    "      \"is_active\": false,\012"
+    "      \"status\": \"rejected\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": null,\012"
+    "      \"reason_excluded\": \"Not recognized by NPS 7.2.1.11-P2 or 11.2.1.10 (measured: \\\"Option 'ENABLE_HASHAGG' is not recognized\\\").\",\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 951,\012"
+    "      \"name\": \"enable_zmap_join\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": null,\012"
+    "      \"show\": null,\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [],\012"
+    "      \"is_active\": false,\012"
+    "      \"status\": \"rejected\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": null,\012"
+    "      \"reason_excluded\": \"Not recognized by NPS 7.2.1.11-P2 or 11.2.1.10 (measured: \\\"Option 'ENABLE_ZMAP_JOIN' is not recognized\\\").\",\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 952,\012"
+    "      \"name\": \"enable_subquery_cleanup\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": null,\012"
+    "      \"show\": null,\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [],\012"
+    "      \"is_active\": false,\012"
+    "      \"status\": \"rejected\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": null,\012"
+    "      \"reason_excluded\": \"Not recognized by NPS 7.2.1.11-P2 or 11.2.1.10 (measured: \\\"Option 'ENABLE_SUBQUERY_CLEANUP' is not recognized\\\").\",\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 953,\012"
+    "      \"name\": \"num_stages\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": null,\012"
+    "      \"show\": null,\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [],\012"
+    "      \"is_active\": false,\012"
+    "      \"status\": \"rejected\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": null,\012"
+    "      \"reason_excluded\": \"Not recognized by NPS 7.2.1.11-P2 or 11.2.1.10 (measured: \\\"Option 'NUM_STAGES' is not recognized\\\").\",\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 954,\012"
+    "      \"name\": \"enable_limit_pushdown\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": null,\012"
+    "      \"show\": null,\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [],\012"
+    "      \"is_active\": false,\012"
+    "      \"status\": \"rejected\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": null,\012"
+    "      \"reason_excluded\": \"Not recognized by NPS 7.2.1.11-P2 or 11.2.1.10 (measured: \\\"Option 'ENABLE_LIMIT_PUSHDOWN' is not recognized\\\").\",\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 955,\012"
+    "      \"name\": \"enable_predicate_propagation\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": null,\012"
+    "      \"show\": null,\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [],\012"
+    "      \"is_active\": false,\012"
+    "      \"status\": \"rejected\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": null,\012"
+    "      \"reason_excluded\": \"Not recognized by NPS 7.2.1.11-P2 or 11.2.1.10 (measured: \\\"Option 'ENABLE_PREDICATE_PROPAGATION' is not recognized\\\").\",\012"
+    "      \"notes\": null\012"
+    "    },\012"
+    "    {\012"
+    "      \"rule_order\": 956,\012"
+    "      \"name\": \"client_min_messages\",\012"
+    "      \"aliases\": [],\012"
+    "      \"apply\": \"set\",\012"
+    "      \"sql_template\": null,\012"
+    "      \"show\": null,\012"
+    "      \"type\": \"bool\",\012"
+    "      \"allowed\": null,\012"
+    "      \"min\": null,\012"
+    "      \"max\": null,\012"
+    "      \"max_length\": null,\012"
+    "      \"nps_versions\": [],\012"
+    "      \"is_active\": false,\012"
+    "      \"status\": \"rejected\",\012"
+    "      \"source\": \"probe 2026-11-10 on NPS 7.2.1.11-P2 and 11.2.1.10: SET, SHOW, bad value\",\012"
+    "      \"first_seen\": \"2026-11-10\",\012"
+    "      \"last_confirmed\": null,\012"
+    "      \"reason_excluded\": \"Not recognized by NPS 7.2.1.11-P2 or 11.2.1.10 (measured: \\\"Option 'CLIENT_MIN_MESSAGES' is not recognized\\\").\",\012"
+    "      \"notes\": null\012"
+    "    }\012"
+    "  ]\012"
+    "}\012";
+/* END GENERATED session catalog */
+
+/* ASCII case-blind "s starts with pre": strncasecmp() follows the locale. */
+static int sw_ascii_istarts(const char *s, const char *pre)
+{
+    for (; *pre; s++, pre++) {
+        unsigned char x = (unsigned char)*s, y = (unsigned char)*pre;
+        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y + 32);
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+static int sw_is_blank(char ch)
+{
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' || ch == '\v';
+}
+
+/* ---- a small JSON reader (RFC 8259), for the catalog files only ---- */
+
+enum { SWJ_NULL, SWJ_BOOL, SWJ_NUM, SWJ_STR, SWJ_ARR, SWJ_OBJ };
+typedef struct sw_json {
+    int t;
+    int b;                     /* SWJ_BOOL */
+    double num;                /* SWJ_NUM */
+    int is_int;                /* SWJ_NUM written with no '.', 'e' or 'E' */
+    char *s;                   /* SWJ_STR, NUL-ended (a \u0000 is refused) */
+    struct sw_json **items;    /* the values of SWJ_ARR and SWJ_OBJ */
+    char **keys;               /* the keys of SWJ_OBJ */
+    int n;
+} sw_json;
+
+static void swj_free(sw_json *j)
+{
+    if (!j) return;
+    for (int i = 0; i < j->n; i++) {
+        swj_free(j->items[i]);
+        if (j->keys) free(j->keys[i]);
+    }
+    free(j->items); free(j->keys); free(j->s);
+    free(j);
+}
+
+typedef struct { const char *p, *end; const char *err; int depth; } swj_in;
+
+static void swj_ws(swj_in *in)
+{
+    while (in->p < in->end && (*in->p == ' ' || *in->p == '\t' || *in->p == '\n' || *in->p == '\r'))
+        in->p++;
+}
+
+static int swj_hex4(const char *p, unsigned *out)
+{
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        char ch = p[i];
+        v <<= 4;
+        if (ch >= '0' && ch <= '9') v |= (unsigned)(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') v |= (unsigned)(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F') v |= (unsigned)(ch - 'A' + 10);
+        else return -1;
+    }
+    *out = v;
+    return 0;
+}
+
+static char *swj_string(swj_in *in)
+{
+    static const char esc_in[] = "\"\\/bfnrt", esc_out[] = "\"\\/\b\f\n\r\t";
+    nz_buf b = {0};
+    in->p++;                                        /* the opening quote */
+    while (in->p < in->end && *in->p != '"') {
+        unsigned char ch = (unsigned char)*in->p++;
+        if (ch < 0x20) { in->err = "a control character in a string"; goto bad; }
+        if (ch != '\\') { if (buf_putc(&b, (char)ch)) goto oom; continue; }
+        if (in->p >= in->end) break;
+        char e = *in->p++;
+        const char *simple = e ? strchr(esc_in, e) : NULL;
+        if (simple) {
+            if (buf_putc(&b, esc_out[simple - esc_in])) goto oom;
+            continue;
+        }
+        unsigned cp;
+        if (e != 'u' || in->end - in->p < 4 || swj_hex4(in->p, &cp)) {
+            in->err = "a bad escape in a string"; goto bad;
+        }
+        in->p += 4;
+        if (cp >= 0xD800 && cp <= 0xDBFF) {         /* a surrogate pair */
+            unsigned lo;
+            if (in->end - in->p < 6 || in->p[0] != '\\' || in->p[1] != 'u' ||
+                swj_hex4(in->p + 2, &lo) || lo < 0xDC00 || lo > 0xDFFF) {
+                in->err = "a lone surrogate in a string"; goto bad;
+            }
+            in->p += 6;
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+            char t[4] = { (char)(0xF0 | (cp >> 18)), (char)(0x80 | ((cp >> 12) & 0x3F)),
+                          (char)(0x80 | ((cp >> 6) & 0x3F)), (char)(0x80 | (cp & 0x3F)) };
+            if (buf_put(&b, t, 4)) goto oom;
+            continue;
+        }
+        if (cp >= 0xDC00 && cp <= 0xDFFF) { in->err = "a lone surrogate in a string"; goto bad; }
+        if (cp == 0) { in->err = "a NUL character in a string"; goto bad; }
+        if (buf_put_cp(&b, cp)) goto oom;
+    }
+    if (in->p >= in->end) { in->err = "a string with no end"; goto bad; }
+    in->p++;                                        /* the closing quote */
+    if (!b.p && buf_put(&b, "", 0)) goto oom;
+    if (sw_utf8_bad_at((const unsigned char *)b.p, b.len) != b.len) {
+        in->err = "a string that is not valid UTF-8"; goto bad;
+    }
+    return b.p;
+oom:
+    in->err = "out of memory";
+bad:
+    free(b.p);
+    return NULL;
+}
+
+static int swj_push(sw_json *j, sw_json *v, char *key)
+{
+    sw_json **ni = realloc(j->items, sizeof *ni * (size_t)(j->n + 1));
+    if (!ni) return -1;
+    j->items = ni;
+    if (j->t == SWJ_OBJ) {
+        char **nk = realloc(j->keys, sizeof *nk * (size_t)(j->n + 1));
+        if (!nk) return -1;
+        j->keys = nk;
+        j->keys[j->n] = key;
+    }
+    j->items[j->n++] = v;
+    return 0;
+}
+
+static sw_json *swj_value(swj_in *in)
+{
+    swj_ws(in);
+    if (in->p >= in->end) { in->err = "the text ends early"; return NULL; }
+    if (in->depth >= 64) { in->err = "the values are nested too deep"; return NULL; }
+    sw_json *j = calloc(1, sizeof *j);
+    if (!j) { in->err = "out of memory"; return NULL; }
+    in->depth++;
+    char ch = *in->p;
+    if (ch == '{' || ch == '[') {
+        j->t = ch == '{' ? SWJ_OBJ : SWJ_ARR;
+        char close = ch == '{' ? '}' : ']';
+        in->p++;
+        swj_ws(in);
+        if (in->p < in->end && *in->p == close) { in->p++; goto done; }
+        for (;;) {
+            char *key = NULL;
+            swj_ws(in);
+            if (j->t == SWJ_OBJ) {
+                if (in->p >= in->end || *in->p != '"') { in->err = "an object key must be a string"; goto bad; }
+                if (!(key = swj_string(in))) goto bad;
+                for (int i = 0; i < j->n; i++)
+                    if (strcmp(j->keys[i], key) == 0) { free(key); in->err = "a key is given twice"; goto bad; }
+                swj_ws(in);
+                if (in->p >= in->end || *in->p != ':') { free(key); in->err = "':' is missing"; goto bad; }
+                in->p++;
+            }
+            sw_json *v = swj_value(in);
+            if (!v) { free(key); goto bad; }
+            if (swj_push(j, v, key)) { swj_free(v); free(key); in->err = "out of memory"; goto bad; }
+            swj_ws(in);
+            if (in->p < in->end && *in->p == ',') { in->p++; continue; }
+            if (in->p < in->end && *in->p == close) { in->p++; break; }
+            in->err = "',' or the end of the list is missing";
+            goto bad;
+        }
+    } else if (ch == '"') {
+        j->t = SWJ_STR;
+        if (!(j->s = swj_string(in))) goto bad;
+    } else if (in->end - in->p >= 4 && memcmp(in->p, "true", 4) == 0) {
+        j->t = SWJ_BOOL; j->b = 1; in->p += 4;
+    } else if (in->end - in->p >= 5 && memcmp(in->p, "false", 5) == 0) {
+        j->t = SWJ_BOOL; in->p += 5;
+    } else if (in->end - in->p >= 4 && memcmp(in->p, "null", 4) == 0) {
+        j->t = SWJ_NULL; in->p += 4;
+    } else if (ch == '-' || sw_isdigit(ch)) {
+        /* -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)? */
+        const char *s = in->p, *q = in->p;
+        if (*q == '-') q++;
+        if (q < in->end && *q == '0') q++;
+        else if (q < in->end && *q >= '1' && *q <= '9') while (q < in->end && sw_isdigit(*q)) q++;
+        else { in->err = "a bad number"; goto bad; }
+        j->is_int = 1;
+        if (q < in->end && *q == '.') {
+            q++; j->is_int = 0;
+            if (q >= in->end || !sw_isdigit(*q)) { in->err = "a bad number"; goto bad; }
+            while (q < in->end && sw_isdigit(*q)) q++;
+        }
+        if (q < in->end && (*q == 'e' || *q == 'E')) {
+            q++; j->is_int = 0;
+            if (q < in->end && (*q == '+' || *q == '-')) q++;
+            if (q >= in->end || !sw_isdigit(*q)) { in->err = "a bad number"; goto bad; }
+            while (q < in->end && sw_isdigit(*q)) q++;
+        }
+        char t[64];
+        if ((size_t)(q - s) >= sizeof t) { in->err = "a number that is too long"; goto bad; }
+        memcpy(t, s, (size_t)(q - s)); t[q - s] = 0;
+        if (sw_parse_double(t, &j->num) || !isfinite(j->num)) { in->err = "a bad number"; goto bad; }
+        j->t = SWJ_NUM;
+        in->p = q;
+    } else {
+        in->err = "an unexpected character";
+        goto bad;
+    }
+done:
+    in->depth--;
+    return j;
+bad:
+    in->depth--;
+    swj_free(j);
+    return NULL;
+}
+
+/* Parse the whole text. NULL with *err set on a failure. */
+static sw_json *swj_parse(const char *text, size_t len, const char **err)
+{
+    swj_in in = { text, text + len, NULL, 0 };
+    sw_json *j = swj_value(&in);
+    if (j) {
+        swj_ws(&in);
+        if (in.p != in.end) { swj_free(j); j = NULL; in.err = "text after the end of the value"; }
+    }
+    *err = in.err ? in.err : "a bad value";
+    return j;
+}
+
+static const sw_json *swj_get(const sw_json *o, const char *key)
+{
+    if (!o || o->t != SWJ_OBJ) return NULL;
+    for (int i = 0; i < o->n; i++) if (strcmp(o->keys[i], key) == 0) return o->items[i];
+    return NULL;
+}
+
+/* ---- catalog rows ---- */
+
+typedef struct {
+    int rule_order;
+    char *name;
+    char **aliases; int naliases;
+    int client;                /* apply = "client" */
+    char *sql_template;        /* apply = "set" */
+    char *type;
+    char **allowed; int nallowed;
+    int has_min, has_max; double min, max;
+    int has_maxlen; double max_length;
+    int is_active;
+    char *reason;              /* reason_excluded */
+} sw_srow;
+
+typedef struct { sw_srow *rows; int n; } sw_scat;
+
+static void sw_scat_free(sw_scat *k)
+{
+    for (int i = 0; i < k->n; i++) {
+        sw_srow *r = &k->rows[i];
+        free(r->name); free(r->sql_template); free(r->type); free(r->reason);
+        for (int a = 0; a < r->naliases; a++) free(r->aliases[a]);
+        for (int a = 0; a < r->nallowed; a++) free(r->allowed[a]);
+        free(r->aliases); free(r->allowed);
+    }
+    free(k->rows);
+    memset(k, 0, sizeof *k);
+}
+
+/* The one name function (section 3): trim, lower case, and '-', '.' and
+ * spaces become '_'. Every lookup uses it on both sides. It changes ASCII
+ * only, so the locale of the host program cannot change a match. */
+static void sw_norm_name(const char *in, char *out, size_t cap)
+{
+    while (sw_is_blank(*in)) in++;
+    size_t n = strlen(in);
+    while (n && sw_is_blank(in[n - 1])) n--;
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 1 < cap; i++) {
+        char ch = in[i];
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+        if (ch == '-' || ch == '.' || ch == ' ') ch = '_';
+        out[o++] = ch;
+    }
+    out[o] = 0;
+}
+
+static int sw_name_eq(const char *a, const char *b)
+{
+    char x[256], y[256];
+    sw_norm_name(a, x, sizeof x);
+    sw_norm_name(b, y, sizeof y);
+    return strcmp(x, y) == 0;
+}
+
+static char *sw_jstrdup(const sw_json *j, int *oom)
+{
+    if (!j || j->t != SWJ_STR) return NULL;
+    char *s = strdup(j->s);
+    if (!s) *oom = 1;
+    return s;
+}
+
+/* The load-time rules of sections 2 and 9.1.2 to 9.1.4. */
+static int sw_scat_load(const char *text, size_t len, const char *label, const char *path,
+                        sw_scat *out, char *err, size_t errlen)
+{
+    memset(out, 0, sizeof *out);
+    const char *jerr;
+    sw_json *root = swj_parse(text, len, &jerr);
+    if (!root) {
+        snprintf(err, errlen, "cannot read the session catalog %s %s: %s", label, path, jerr);
+        return -1;
+    }
+    const sw_json *list = swj_get(root, "settings");
+    if (!list || list->t != SWJ_ARR) {
+        snprintf(err, errlen, "the session catalog %s %s has no 'settings' list", label, path);
+        swj_free(root);
+        return -1;
+    }
+    out->rows = calloc(list->n ? (size_t)list->n : 1, sizeof *out->rows);
+    if (!out->rows) goto oom;
+    for (int i = 0; i < list->n; i++) {
+        const sw_json *row = list->items[i];
+        const sw_json *name = swj_get(row, "name"), *apply = swj_get(row, "apply"),
+                      *order = swj_get(row, "rule_order"), *act = swj_get(row, "is_active"),
+                      *al = swj_get(row, "aliases");
+        if (row->t != SWJ_OBJ || !name || name->t != SWJ_STR || !apply || apply->t != SWJ_STR ||
+            (strcmp(apply->s, "set") && strcmp(apply->s, "client")) ||
+            !order || order->t != SWJ_NUM || !order->is_int || fabs(order->num) > 1e9 ||
+            !act || act->t != SWJ_BOOL || (al && al->t != SWJ_ARR && al->t != SWJ_NULL)) {
+            snprintf(err, errlen, "the session catalog %s %s: row %d needs name, rule_order, "
+                     "apply ('set' or 'client') and is_active", label, path, i);
+            goto bad;
+        }
+        int oom = 0;
+        sw_srow *r = &out->rows[out->n++];
+        r->rule_order = (int)order->num;
+        r->name = sw_jstrdup(name, &oom);
+        r->client = strcmp(apply->s, "client") == 0;
+        r->is_active = act->b;
+        r->sql_template = sw_jstrdup(swj_get(row, "sql_template"), &oom);
+        r->type = sw_jstrdup(swj_get(row, "type"), &oom);
+        r->reason = sw_jstrdup(swj_get(row, "reason_excluded"), &oom);
+        if (oom) goto oom;
+        if (al && al->t == SWJ_ARR) {
+            r->aliases = calloc(al->n ? (size_t)al->n : 1, sizeof(char *));
+            if (!r->aliases) goto oom;
+            for (int a = 0; a < al->n; a++) {
+                if (al->items[a]->t != SWJ_STR) {
+                    snprintf(err, errlen, "the session catalog %s %s: row '%s': an alias is not "
+                             "a string", label, path, r->name);
+                    goto bad;
+                }
+                if (!(r->aliases[r->naliases] = strdup(al->items[a]->s))) goto oom;
+                r->naliases++;
+            }
+        }
+        const sw_json *mn = swj_get(row, "min"), *mx = swj_get(row, "max"), *ml = swj_get(row, "max_length");
+        if (mn && mn->t == SWJ_NUM) { r->has_min = 1; r->min = mn->num; }
+        if (mx && mx->t == SWJ_NUM) { r->has_max = 1; r->max = mx->num; }
+        if (ml && ml->t == SWJ_NUM) { r->has_maxlen = 1; r->max_length = ml->num; }
+        /* (9.1.2) This library implements one client setting. Any other
+         * client row would be accepted and then do nothing. */
+        if (r->client && !sw_name_eq(r->name, "query_timeout")) {
+            snprintf(err, errlen, "session setting '%s': apply=client is not implemented by this "
+                     "driver (the session catalog %s %s)", r->name, label, path);
+            goto bad;
+        }
+        /* (9.1.3) A template is SET or ALTER SESSION SET with {value} once,
+         * and holds nothing that could end the statement or open a quote:
+         * the literal is the only text that changes. */
+        if (!r->client && (r->sql_template || r->is_active)) {
+            const char *t = r->sql_template;
+            const char *v1 = t ? strstr(t, "{value}") : NULL;
+            const char *why = NULL;
+            if (!v1 || strstr(v1 + 1, "{value}")) why = "sql_template must contain {value} exactly once";
+            else if (!sw_ascii_istarts(t, "SET ") && !sw_ascii_istarts(t, "ALTER SESSION SET "))
+                why = "sql_template must start with SET or ALTER SESSION SET";
+            else if (strchr(t, ';')) why = "sql_template must not contain ';'";
+            else if (strchr(t, '\'')) why = "sql_template must not contain \"'\"";
+            else if (strchr(t, '"')) why = "sql_template must not contain '\"'";
+            else if (strstr(t, "--")) why = "sql_template must not contain '--'";
+            else if (strstr(t, "/*")) why = "sql_template must not contain '/*'";
+            if (why) {
+                snprintf(err, errlen, "the session catalog %s %s: row '%s': %s", label, path, r->name, why);
+                goto bad;
+            }
+        }
+        const sw_json *alw = swj_get(row, "allowed");
+        int is_enum = r->type && strcmp(r->type, "enum") == 0;
+        if (alw && alw->t == SWJ_ARR) {
+            r->allowed = calloc(alw->n ? (size_t)alw->n : 1, sizeof(char *));
+            if (!r->allowed) goto oom;
+            for (int a = 0; a < alw->n; a++) {
+                const sw_json *v = alw->items[a];
+                int word = v->t == SWJ_STR && v->s[0];
+                for (const char *p = word ? v->s : ""; *p; p++)
+                    if (!(sw_isdigit(*p) || *p == '_' || (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')))
+                        word = 0;
+                /* (9.1.4) An enum value goes into SQL bare: a plain word only. */
+                if (is_enum && !word) {
+                    snprintf(err, errlen, "the session catalog %s %s: row '%s': an allowed value is "
+                             "not a plain word ([A-Za-z0-9_]+)", label, path, r->name);
+                    goto bad;
+                }
+                if (v->t != SWJ_STR) continue;
+                if (!(r->allowed[r->nallowed] = strdup(v->s))) goto oom;
+                r->nallowed++;
+            }
+        }
+    }
+    swj_free(root);
+    return 0;
+oom:
+    snprintf(err, errlen, "session catalog: out of memory");
+bad:
+    swj_free(root);
+    sw_scat_free(out);
+    return -1;
+}
+
+/* The shipped catalog: parsed and checked once per process (9.8). */
+static pthread_once_t sw_ship_once = PTHREAD_ONCE_INIT;
+static sw_scat sw_ship;
+static int sw_ship_bad;
+static char sw_ship_err[256];
+static void sw_ship_load(void)
+{
+    if (sw_scat_load(sw_session_catalog_json, sizeof sw_session_catalog_json - 1, "shipped",
+                     "(session-settings.json)", &sw_ship, sw_ship_err, sizeof sw_ship_err))
+        sw_ship_bad = 1;
+}
+
+/* ---- file trust (sections 4.1 and 9.5, POSIX) ---- */
+
+/* The uid that must own the machine file and the site catalog. A test
+ * changes it, as the Python driver's MACHINE_FILE_OWNER_UID. */
+static uid_t sw_machine_owner_uid = 0;
+
+/* Check and open a session file or a site catalog. Neither the file nor
+ * its folder may be a symbolic link. The checks run on the open file (the
+ * file that is read), so nobody can exchange it between check and read: a
+ * regular file, not group-writable or world-writable, owned by root
+ * (machine trust) or by root or this user (user trust), by numeric uid.
+ * Returns an open fd, -2 when the file does not exist, or -1 with err set. */
+static int sw_open_trusted(const char *path, const char *kind, int machine_trust,
+                           char *err, size_t errlen)
+{
+    struct stat lst, st, dst;
+    if (lstat(path, &lst) != 0) {
+        if (errno == ENOENT) return -2;
+        snprintf(err, errlen, "cannot read the %s session file %s: %s", kind, path, strerror(errno));
+        return -1;
+    }
+    if (S_ISLNK(lst.st_mode)) {
+        snprintf(err, errlen, "the %s session file %s is refused: it is a symbolic link", kind, path);
+        return -1;
+    }
+    char dir[4096];
+    snprintf(dir, sizeof dir, "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash == dir) dir[1] = 0;
+    else if (slash) *slash = 0;
+    else snprintf(dir, sizeof dir, ".");
+    if (lstat(dir, &dst) != 0) {
+        snprintf(err, errlen, "cannot read the folder of the %s session file %s: %s", kind, path,
+                 strerror(errno));
+        return -1;
+    }
+    if (S_ISLNK(dst.st_mode)) {
+        snprintf(err, errlen, "the %s session file %s is refused: its folder %s is a symbolic link",
+                 kind, path, dir);
+        return -1;
+    }
+    /* O_NONBLOCK: a FIFO in place of the file must not block the open. */
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        snprintf(err, errlen, "cannot read the %s session file %s: %s", kind, path, strerror(errno));
+        return -1;
+    }
+    char why[160] = "";
+    if (fstat(fd, &st) != 0)
+        snprintf(why, sizeof why, "fstat: %s", strerror(errno));
+    else if (!S_ISREG(st.st_mode))
+        snprintf(why, sizeof why, "it is not a regular file");
+    else if (st.st_mode & (S_IWGRP | S_IWOTH))
+        snprintf(why, sizeof why, "it is group-writable or world-writable");
+    else if (st.st_uid != sw_machine_owner_uid && (machine_trust || st.st_uid != geteuid()))
+        snprintf(why, sizeof why, "it is owned by uid %ld, not %s", (long)st.st_uid,
+                 machine_trust ? "root" : "the current user");
+    if (why[0]) {
+        snprintf(err, errlen, "the %s session file %s is refused: %s", kind, path, why);
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Read the whole open file (at most 1 MiB), which must be UTF-8 with no
+ * NUL byte. Returns a NUL-ended malloc'd text, or NULL with err set. */
+static char *sw_read_text(int fd, const char *kind, const char *path, size_t *len_out,
+                          char *err, size_t errlen)
+{
+    nz_buf b = {0};
+    char t[4096];
+    for (;;) {
+        ssize_t n = read(fd, t, sizeof t);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            snprintf(err, errlen, "cannot read the %s session file %s: %s", kind, path, strerror(errno));
+            free(b.p);
+            return NULL;
+        }
+        if (n == 0) break;
+        if (b.len + (size_t)n > 1024 * 1024 || buf_put(&b, t, (size_t)n)) {
+            snprintf(err, errlen, "cannot read the %s session file %s: it is larger than 1 MiB "
+                     "or the memory is full", kind, path);
+            free(b.p);
+            return NULL;
+        }
+    }
+    if (!b.p && buf_put(&b, "", 0)) { snprintf(err, errlen, "session settings: out of memory"); return NULL; }
+    size_t bad = sw_utf8_bad_at((const unsigned char *)b.p, b.len);
+    if (bad != b.len || strlen(b.p) != b.len) {
+        snprintf(err, errlen, "cannot read the %s session file %s: %s at byte offset %zu", kind, path,
+                 bad != b.len ? "the text is not valid UTF-8" : "a NUL byte",
+                 bad != b.len ? bad : strlen(b.p));
+        free(b.p);
+        return NULL;
+    }
+    *len_out = b.len;
+    return b.p;
+}
+
+/* ---- values (sections 5 and 9.3) ---- */
+
+/* The IANA zone names that the client's time zone database knows, once per
+ * process (9.8): every TZif file under TZDIR or /usr/share/zoneinfo. */
+static pthread_once_t sw_tz_once = PTHREAD_ONCE_INIT;
+static char **sw_tz_names;
+static int sw_tz_n, sw_tz_cap;
+
+static void sw_tz_walk(const char *root, const char *rel, int depth)
+{
+    if (depth > 4) return;
+    char dirp[4096];
+    snprintf(dirp, sizeof dirp, "%s%s%s", root, *rel ? "/" : "", rel);
+    DIR *d = opendir(dirp);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        /* posix/ and right/ repeat every zone, and posixrules is no zone:
+         * the Python zoneinfo list leaves them out too. */
+        if (!*rel && (strcmp(e->d_name, "posix") == 0 || strcmp(e->d_name, "right") == 0 ||
+                      strcmp(e->d_name, "posixrules") == 0))
+            continue;
+        char relp[1024], full[4096];
+        snprintf(relp, sizeof relp, "%s%s%s", rel, *rel ? "/" : "", e->d_name);
+        snprintf(full, sizeof full, "%s/%s", root, relp);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) { sw_tz_walk(root, relp, depth + 1); continue; }
+        if (!S_ISREG(st.st_mode)) continue;
+        int fd = open(full, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char magic[4];
+        ssize_t n = read(fd, magic, 4);
+        close(fd);
+        if (n != 4 || memcmp(magic, "TZif", 4) != 0) continue;
+        if (sw_tz_n == sw_tz_cap) {
+            int cap = sw_tz_cap ? sw_tz_cap * 2 : 512;
+            char **np = realloc(sw_tz_names, sizeof *np * (size_t)cap);
+            if (!np) break;
+            sw_tz_names = np; sw_tz_cap = cap;
+        }
+        if ((sw_tz_names[sw_tz_n] = strdup(relp))) sw_tz_n++;
+    }
+    closedir(d);
+}
+
+static void sw_tz_load(void)
+{
+    const char *dir = getenv("TZDIR");
+    sw_tz_walk(dir && *dir == '/' ? dir : "/usr/share/zoneinfo", "", 0);
+}
+
+/* (9.3) NPS falls back to UTC in silence for an offset, so the library
+ * refuses every name that matches
+ * (?i)(^[+\-0-9])|((^|/)(gmt|utc|ut|uct)[+\-]?[0-9])|[+] */
+static int sw_tz_is_offset(const char *t)
+{
+    if (*t == '+' || *t == '-' || sw_isdigit(*t) || strchr(t, '+')) return 1;
+    static const char *const pre[] = {"gmt", "utc", "uct", "ut"};
+    for (const char *p = t; *p; p++) {
+        if (p != t && p[-1] != '/') continue;
+        for (int k = 0; k < 4; k++) {
+            if (!sw_ascii_istarts(p, pre[k])) continue;
+            const char *q = p + strlen(pre[k]);
+            if (*q == '+' || *q == '-') q++;
+            if (sw_isdigit(*q)) return 1;
+        }
+    }
+    return 0;
+}
+
+/* (9.9.5) The number literal: the integer digits when the value is
+ * integral and below 1e15, else the shortest round-trip digits in
+ * scientific form (1e15, 1.5e20, 1e-7). Every driver sends the same text. */
+static void sw_number_literal(double v, char *out, size_t cap)
+{
+    if (fabs(v) < 1e15 && v == (double)(long long)v) {
+        snprintf(out, cap, "%lld", (long long)v);
+        return;
+    }
+    char t[64] = "";
+    locale_t cl = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    locale_t old = cl ? uselocale(cl) : (locale_t)0;
+    for (int p = 0; p <= 16; p++) {
+        snprintf(t, sizeof t, "%.*e", p, v);
+        if (strtod(t, NULL) == v) break;
+    }
+    if (cl) { uselocale(old); freelocale(cl); }
+    /* t is "[-]d[.ddd]e[+-]xx": drop the trailing zeros of the digits, the
+     * '+' and the leading zeros of the exponent. */
+    char *e = strchr(t, 'e');
+    if (!e) { snprintf(out, cap, "%s", t); return; }
+    *e = 0;
+    char *exp = e + 1;
+    if (strchr(t, '.')) {
+        size_t n = strlen(t);
+        while (n && t[n - 1] == '0') t[--n] = 0;
+        if (n && t[n - 1] == '.') t[--n] = 0;
+    }
+    int neg = *exp == '-';
+    if (*exp == '+' || *exp == '-') exp++;
+    while (*exp == '0' && exp[1]) exp++;
+    snprintf(out, cap, "%se%s%s", t, neg ? "-" : "", exp);
+}
+
+/* Check value against its row and build the SQL literal from the checked
+ * value only (section 5). Returns a malloc'd literal, or NULL with err set.
+ * *ival gets the value of an int row (query_timeout uses it). */
+static char *sw_session_literal(const sw_srow *r, const char *value, const char *source,
+                                long long *ival, char *err, size_t errlen)
+{
+#define SBAD(...) do { char w_[384]; snprintf(w_, sizeof w_, __VA_ARGS__); \
+        snprintf(err, errlen, "session setting '%s': %s (from %s)", r->name, w_, source); \
+        free(text); free(lit); return NULL; } while (0)
+    const char *kind = r->type ? r->type : "";
+    char *lit = NULL;
+    /* A string value stays as given; every other value is trimmed. */
+    const char *s = value;
+    size_t n = strlen(s);
+    if (strcmp(kind, "string") != 0) {
+        while (sw_is_blank(*s)) { s++; n--; }
+        while (n && sw_is_blank(s[n - 1])) n--;
+    }
+    char *text = malloc(n + 1);
+    if (!text) { snprintf(err, errlen, "session settings: out of memory"); return NULL; }
+    memcpy(text, s, n);
+    text[n] = 0;
+    size_t litcap = 2 * n + 64;
+    lit = malloc(litcap);
+    if (!lit) SBAD("out of memory");
+
+    if (strcmp(kind, "bool") == 0) {
+        static const char *const yes[] = {"true", "on", "1", "yes"}, *const no[] = {"false", "off", "0", "no"};
+        for (int i = 0; i < 4; i++) {
+            if (sw_ascii_ieq(text, yes[i])) { snprintf(lit, litcap, "TRUE"); free(text); return lit; }
+            if (sw_ascii_ieq(text, no[i])) { snprintf(lit, litcap, "FALSE"); free(text); return lit; }
+        }
+        SBAD("'%.64s' is not true/false/on/off/1/0/yes/no", text);
+    }
+    /* (9.9.2) A long number is refused before any parse. */
+    if ((strcmp(kind, "int") == 0 || strcmp(kind, "number") == 0) && n > 64)
+        SBAD("%zu characters is too long for a number", n);
+    if (strcmp(kind, "int") == 0) {
+        const char *p = text + (text[0] == '+' || text[0] == '-');
+        int ok = sw_isdigit(*p);
+        for (const char *q = p; *q; q++) if (!sw_isdigit(*q)) ok = 0;
+        if (!ok) SBAD("'%s' is not a decimal integer", text);
+        errno = 0;
+        long long v = strtoll(text, NULL, 10);
+        if (errno == ERANGE) SBAD("'%s' does not fit in a 64-bit integer", text);
+        if (r->has_min && (double)v < r->min) SBAD("%lld is less than the minimum %.17g", v, r->min);
+        if (r->has_max && (double)v > r->max) SBAD("%lld is more than the maximum %.17g", v, r->max);
+        snprintf(lit, litcap, "%lld", v);
+        if (ival) *ival = v;
+        free(text);
+        return lit;
+    }
+    if (strcmp(kind, "number") == 0) {
+        /* ^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$ */
+        const char *p = text + (text[0] == '+' || text[0] == '-');
+        int digits = 0;
+        while (sw_isdigit(*p)) { p++; digits++; }
+        if (*p == '.') { p++; while (sw_isdigit(*p)) { p++; digits++; } }
+        if (digits && (*p == 'e' || *p == 'E')) {
+            p++;
+            if (*p == '+' || *p == '-') p++;
+            if (!sw_isdigit(*p)) digits = 0;
+            while (sw_isdigit(*p)) p++;
+        }
+        if (!digits || *p) SBAD("'%s' is not a decimal number", text);
+        double v;
+        if (sw_parse_double(text[0] == '+' ? text + 1 : text, &v) || !isfinite(v))
+            SBAD("'%s' is not a finite number", text);
+        if (r->has_min && v < r->min) SBAD("%s is less than the minimum %.17g", text, r->min);
+        if (r->has_max && v > r->max) SBAD("%s is more than the maximum %.17g", text, r->max);
+        sw_number_literal(v, lit, litcap);
+        free(text);
+        return lit;
+    }
+    if (strcmp(kind, "enum") == 0) {
+        for (int i = 0; i < r->nallowed; i++)
+            if (sw_ascii_ieq(text, r->allowed[i])) {
+                size_t k = 0;
+                for (const char *q = r->allowed[i]; *q && k + 1 < litcap; q++)
+                    lit[k++] = (char)(*q >= 'a' && *q <= 'z' ? *q - 32 : *q);
+                lit[k] = 0;
+                free(text);
+                return lit;
+            }
+        char list[256] = "";
+        for (int i = 0; i < r->nallowed; i++) {
+            size_t used = strlen(list);
+            snprintf(list + used, sizeof list - used, "%s%s", i ? ", " : "", r->allowed[i]);
+        }
+        SBAD("'%.64s' is not one of %s", text, list);
+    }
+    if (strcmp(kind, "string") == 0) {
+        for (const unsigned char *q = (const unsigned char *)text; *q; q++)
+            if (*q < 0x20 || *q > 0x7E)
+                SBAD("only printable ASCII (0x20..0x7E) is accepted, not byte 0x%02x", *q);
+        if (r->has_maxlen && (double)n > r->max_length)
+            SBAD("%zu characters is more than the maximum %.0f", n, r->max_length);
+        /* The quote is doubled, so the value can never end the literal. */
+        size_t k = 0;
+        lit[k++] = '\'';
+        for (const char *q = text; *q; q++) {
+            if (*q == '\'') lit[k++] = '\'';
+            lit[k++] = *q;
+        }
+        lit[k++] = '\'';
+        lit[k] = 0;
+        free(text);
+        return lit;
+    }
+    if (strcmp(kind, "timezone") == 0) {
+        if (sw_tz_is_offset(text))
+            SBAD("'%.64s' is an offset; give an IANA zone name such as Europe/Warsaw", text);
+        const char *canon = NULL;
+        if (sw_ascii_ieq(text, "utc")) canon = "UTC";
+        else if (sw_ascii_ieq(text, "etc/utc")) canon = "Etc/UTC";
+        else {
+            pthread_once(&sw_tz_once, sw_tz_load);
+            for (int i = 0; i < sw_tz_n && !canon; i++)
+                if (sw_ascii_ieq(text, sw_tz_names[i])) canon = sw_tz_names[i];
+            if (!canon)
+                SBAD("'%.64s' is not a time zone name that this client knows%s", text,
+                     sw_tz_n ? "" : " (the client has no time zone database: install the tzdata package)");
+        }
+        /* The literal is the canonical spelling from the zone list, never
+         * the input; a name with a quote is refused. */
+        if (strlen(canon) + 3 > litcap || strchr(canon, '\'')) SBAD("the zone name cannot be quoted");
+        snprintf(lit, litcap, "'%s'", canon);
+        free(text);
+        return lit;
+    }
+    SBAD("the catalog type '%s' is not supported by this driver", kind);
+#undef SBAD
+}
+
+/* ---- sources and the resolve step (sections 4 and 9.2) ---- */
+
+typedef struct {
+    const sw_srow *row;
+    char *value;               /* the given text */
+    char *source;              /* where it came from, for every error */
+    char *lit;                 /* the checked SQL literal */
+    long long ival;            /* the value of an int row */
+} sw_spick;
+
+typedef struct {
+    sw_scat site;              /* the site rows, when a site catalog is set */
+    const sw_srow **index;     /* the rows of the merged catalog */
+    int nindex;
+    sw_spick *picks;           /* the chosen value of each setting */
+    int npicks;
+} sw_sres;
+
+static void sw_sres_free(sw_sres *s)
+{
+    sw_scat_free(&s->site);
+    free(s->index);
+    for (int i = 0; i < s->npicks; i++) {
+        free(s->picks[i].value); free(s->picks[i].source); free(s->picks[i].lit);
+    }
+    free(s->picks);
+    memset(s, 0, sizeof *s);
+}
+
+/* The row of a name or an alias, or NULL. */
+static const sw_srow *sw_slookup(const sw_sres *s, const char *name)
+{
+    for (int i = 0; i < s->nindex; i++) {
+        const sw_srow *r = s->index[i];
+        if (sw_name_eq(r->name, name)) return r;
+        for (int a = 0; a < r->naliases; a++)
+            if (sw_name_eq(r->aliases[a], name)) return r;
+    }
+    return NULL;
+}
+
+/* Merge (9.1.5, 9.9.6): a site row replaces the shipped row with the same
+ * normalised name, or adds a row. After the merge no two rows may share a
+ * normalised name or alias. */
+static int sw_sindex(sw_sres *s, char *err, size_t errlen)
+{
+    int cap = sw_ship.n + s->site.n;
+    s->index = calloc(cap ? (size_t)cap : 1, sizeof *s->index);
+    if (!s->index) { snprintf(err, errlen, "session settings: out of memory"); return -1; }
+    for (int i = 0; i < sw_ship.n; i++) {
+        int replaced = 0;
+        for (int j = 0; j < s->site.n && !replaced; j++)
+            replaced = sw_name_eq(sw_ship.rows[i].name, s->site.rows[j].name);
+        if (!replaced) s->index[s->nindex++] = &sw_ship.rows[i];
+    }
+    for (int j = 0; j < s->site.n; j++) s->index[s->nindex++] = &s->site.rows[j];
+    for (int i = 0; i < s->nindex; i++)
+        for (int x = -1; x < s->index[i]->naliases; x++) {
+            const char *a = x < 0 ? s->index[i]->name : s->index[i]->aliases[x];
+            for (int j = i + 1; j < s->nindex; j++)
+                for (int y = -1; y < s->index[j]->naliases; y++) {
+                    const char *b = y < 0 ? s->index[j]->name : s->index[j]->aliases[y];
+                    if (sw_name_eq(a, b)) {
+                        char k[256];
+                        sw_norm_name(a, k, sizeof k);
+                        snprintf(err, errlen, "the session catalog: the name '%s' is used by both "
+                                 "'%s' and '%s'", k, s->index[i]->name, s->index[j]->name);
+                        return -1;
+                    }
+                }
+        }
+    return 0;
+}
+
+/* One source: the name of setting i is names[i * stride], its value
+ * values[i * stride]. Refuses an unknown name, an inactive row and a
+ * setting given twice in this source (by name or alias). A value replaces
+ * the value of a lower source. */
+static int sw_ssource(sw_sres *s, const char *source, int n, const char *const *names,
+                      const char *const *values, int stride, char *err, size_t errlen)
+{
+    for (int i = 0; i < n; i++) {
+        const char *name = names[i * stride], *value = values[i * stride];
+        const sw_srow *r = sw_slookup(s, name);
+        if (!r) {
+            snprintf(err, errlen, "unknown session setting '%s' (from %s)", name, source);
+            return -1;
+        }
+        if (!r->is_active) {
+            snprintf(err, errlen, "session setting '%s' is not enabled: %s (from %s)", name,
+                     r->reason ? r->reason : "None", source);
+            return -1;
+        }
+        for (int j = 0; j < i; j++)
+            if (sw_slookup(s, names[j * stride]) == r) {
+                snprintf(err, errlen, "session setting '%s' is given twice in %s (as '%s' and '%s')",
+                         r->name, source, names[j * stride], name);
+                return -1;
+            }
+        sw_spick *p = NULL;
+        for (int k = 0; k < s->npicks; k++) if (s->picks[k].row == r) p = &s->picks[k];
+        if (!p) {
+            sw_spick *np = realloc(s->picks, sizeof *np * (size_t)(s->npicks + 1));
+            if (!np) { snprintf(err, errlen, "session settings: out of memory"); return -1; }
+            s->picks = np;
+            p = &s->picks[s->npicks++];
+            memset(p, 0, sizeof *p);
+            p->row = r;
+        }
+        free(p->value); free(p->source);
+        p->value = strdup(value);
+        p->source = strdup(source);
+        if (!p->value || !p->source) { snprintf(err, errlen, "session settings: out of memory"); return -1; }
+    }
+    return 0;
+}
+
+typedef struct { char *name; int line; int nk, capk; const char **kv; } sw_ini_sec;
+
+/* [host:port/database], as the Python driver: (.+):([0-9]+)/(.+) on the
+ * trimmed name, with the last such ':' (a greedy host), case-insensitive. */
+static int sw_ini_matches(const char *sec, const char *host, int port, const char *database)
+{
+    char t[512];
+    while (sw_is_blank(*sec)) sec++;
+    snprintf(t, sizeof t, "%s", sec);
+    size_t n = strlen(t);
+    while (n && sw_is_blank(t[n - 1])) t[--n] = 0;
+    for (char *colon = strrchr(t, ':'); colon; ) {
+        char *q = colon + 1;
+        long pv = 0;
+        int nd = 0;
+        while (sw_isdigit(*q) && nd < 7) { pv = pv * 10 + (*q - '0'); q++; nd++; }
+        if (colon > t && nd && !sw_isdigit(*q) && *q == '/' && q[1]) {
+            *colon = 0;
+            int ok = sw_ascii_ieq(t, host) && pv == port && sw_ascii_ieq(q + 1, database);
+            *colon = ':';
+            return ok;
+        }
+        *colon = 0;                       /* try the ':' before this one */
+        char *prev = strrchr(t, ':');
+        *colon = ':';
+        colon = prev;
+    }
+    return 0;
+}
+
+/* One INI file (section 4.1): every [default] section, then the one
+ * section [host:port/database] that matches this target. Each section is
+ * its own source (9.2). A missing file is no error. */
+static int sw_sfile(sw_sres *s, const char *path, const char *kind, int machine_trust,
+                    const char *host, int port, const char *database, char *err, size_t errlen)
+{
+    int fd = sw_open_trusted(path, kind, machine_trust, err, errlen);
+    if (fd == -2) return 0;
+    if (fd < 0) return -1;
+    size_t len;
+    char *text = sw_read_text(fd, kind, path, &len, err, errlen);
+    close(fd);
+    if (!text) return -1;
+    sw_ini_sec *sec = NULL;
+    int nsec = 0, rc = -1, lineno = 0;
+    /* (#1033 review) The Python driver reads these files with configparser,
+     * so this parser follows its rules: an indented line continues the
+     * value of the key above it (indent_level is the indent of the last
+     * key or header line; cur is the slot of that key's value, or NULL),
+     * and blank lines inside a value stay as line breaks. A continued
+     * value is a new string; owned keeps them for the free. */
+    size_t indent_level = (size_t)-1;
+    const char **cur = NULL;
+    int pend_blank = 0;
+    char **owned = NULL;
+    int nowned = 0;
+    for (char *line = text; line; ) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        char *next = nl ? nl + 1 : NULL;
+        lineno++;
+        char *start = line, *p = line;
+        line = next;
+        while (sw_is_blank(*p)) p++;
+        size_t indent = (size_t)(p - start);           /* configparser counts characters */
+        size_t n = strlen(p);
+        while (n && sw_is_blank(p[n - 1])) p[--n] = 0;
+        if (*p == '#' || *p == ';') continue;          /* a comment changes nothing */
+        if (!*p) { if (cur) pend_blank++; continue; }  /* a line break, if a value goes on */
+        if (cur && indent > indent_level) {
+            /* configparser joins the lines of a value with '\n'. */
+            size_t ol = strlen(*cur);
+            char *jv = malloc(ol + (size_t)pend_blank + 1 + n + 1);
+            char **no = realloc(owned, sizeof *no * (size_t)(nowned + 1));
+            if (!jv || !no) { free(jv); if (no) owned = no; goto oom; }
+            owned = no;
+            memcpy(jv, *cur, ol);
+            memset(jv + ol, '\n', (size_t)pend_blank + 1);
+            memcpy(jv + ol + pend_blank + 1, p, n + 1);
+            owned[nowned++] = jv;
+            *cur = jv;
+            pend_blank = 0;
+            continue;
+        }
+        indent_level = indent;
+        cur = NULL;
+        pend_blank = 0;
+        if (*p == '[') {
+            /* configparser: the name ends at the first ']'. It ignores the
+             * text after it; this parser accepts only a comment there, so
+             * that "[default] priority = low" cannot lose its key. */
+            char *close_b = strchr(p, ']');
+            if (!close_b || close_b == p + 1) {
+                snprintf(err, errlen, "cannot parse the %s session file %s: line %d: a bad "
+                         "[section] header", kind, path, lineno);
+                goto out;
+            }
+            char *tail = close_b + 1;
+            while (sw_is_blank(*tail)) tail++;
+            if (*tail && *tail != '#' && *tail != ';') {
+                snprintf(err, errlen, "cannot parse the %s session file %s: line %d: text after "
+                         "the [section] header (only a '#' or ';' comment may follow it)",
+                         kind, path, lineno);
+                goto out;
+            }
+            *close_b = 0;
+            for (int k = 0; k < nsec; k++)
+                if (strcmp(sec[k].name, p + 1) == 0) {
+                    snprintf(err, errlen, "cannot parse the %s session file %s: line %d: section "
+                             "[%s] is given twice", kind, path, lineno, p + 1);
+                    goto out;
+                }
+            sw_ini_sec *ns = realloc(sec, sizeof *ns * (size_t)(nsec + 1));
+            if (!ns) goto oom;
+            sec = ns;
+            memset(&sec[nsec], 0, sizeof *sec);
+            sec[nsec].name = p + 1;
+            sec[nsec++].line = lineno;
+            continue;
+        }
+        if (!nsec) {
+            snprintf(err, errlen, "cannot parse the %s session file %s: line %d: no [section] "
+                     "header before it", kind, path, lineno);
+            goto out;
+        }
+        char *eq = strchr(p, '=');
+        if (!eq || eq == p) {
+            snprintf(err, errlen, "cannot parse the %s session file %s: line %d: not 'key = value'",
+                     kind, path, lineno);
+            goto out;
+        }
+        char *kend = eq;
+        while (kend > p && sw_is_blank(kend[-1])) kend--;
+        *kend = 0;
+        char *v = eq + 1;
+        while (sw_is_blank(*v)) v++;
+        sw_ini_sec *cs = &sec[nsec - 1];
+        for (int k = 0; k < cs->nk; k++)
+            if (sw_ascii_ieq(cs->kv[2 * k], p)) {
+                snprintf(err, errlen, "cannot parse the %s session file %s: line %d: the key '%s' "
+                         "is given twice in section [%s]", kind, path, lineno, p, cs->name);
+                goto out;
+            }
+        if (cs->nk == cs->capk) {
+            int cap = cs->capk ? cs->capk * 2 : 8;
+            const char **nk = realloc(cs->kv, sizeof *nk * (size_t)(2 * cap));
+            if (!nk) goto oom;
+            cs->kv = nk; cs->capk = cap;
+        }
+        cs->kv[2 * cs->nk] = p;
+        cs->kv[2 * cs->nk + 1] = v;
+        cur = &cs->kv[2 * cs->nk + 1];
+        cs->nk++;
+    }
+    int target = -1;
+    for (int k = 0; k < nsec; k++) {
+        if (!sw_ini_matches(sec[k].name, host, port, database)) continue;
+        if (target >= 0) {
+            snprintf(err, errlen, "the %s session file %s: sections [%s] (line %d) and [%s] (line %d) "
+                     "both match this connection", kind, path, sec[target].name, sec[target].line,
+                     sec[k].name, sec[k].line);
+            goto out;
+        }
+        target = k;
+    }
+    for (int pass = 0; pass < 2; pass++)
+        for (int k = 0; k < nsec; k++) {
+            char nm[256];
+            sw_norm_name(sec[k].name, nm, sizeof nm);
+            int is_default = strcmp(nm, "default") == 0;
+            if (pass == 0 ? !is_default : k != target) continue;
+            /* (#1033 review) An empty section has no key array (NULL):
+             * skip it, so that no offset is applied to a NULL pointer. */
+            if (!sec[k].nk) continue;
+            size_t sl = strlen(kind) + strlen(path) + strlen(sec[k].name) + 16;
+            char *source = malloc(sl);
+            if (!source) goto oom;
+            snprintf(source, sl, "%s file %s [%s]", kind, path, sec[k].name);
+            int src = sw_ssource(s, source, sec[k].nk, sec[k].kv, sec[k].kv + 1, 2, err, errlen);
+            free(source);
+            if (src) goto out;
+        }
+    rc = 0;
+    goto out;
+oom:
+    snprintf(err, errlen, "session settings: out of memory");
+out:
+    for (int k = 0; k < nsec; k++) free(sec[k].kv);
+    free(sec);
+    for (int k = 0; k < nowned; k++) free(owned[k]);
+    free(owned);
+    free(text);
+    return rc;
+}
+
+/* A macOS dynamic library has no direct access to environ (Apple's
+ * environ(7)): it must ask _NSGetEnviron(). */
+#ifdef __APPLE__
+#include <crt_externs.h>
+#define sw_environ (*_NSGetEnviron())
+#else
+extern char **environ;
+#define sw_environ environ
+#endif
+
+/* Resolve and check the settings of one connection: pairs is the
+ * NULL-ended name, value list of smartwire_opts.session, or NULL. Returns
+ * 0, or -1 with err set. No network I/O. */
+static int sw_session_resolve(const char *host, int port, const char *database,
+                              const char *const *pairs, sw_sres *s, char *err, size_t errlen)
+{
+    memset(s, 0, sizeof *s);
+    pthread_once(&sw_ship_once, sw_ship_load);
+    if (sw_ship_bad) { snprintf(err, errlen, "%s", sw_ship_err); return -1; }
+    /* (9.9.1) The trust check of each file runs on every connect. The site
+     * catalog is also parsed on every connect: it is small, and a parse
+     * cache would need its own invalidation. */
+    const char *site = getenv("SMARTWIRE_SESSION_CATALOG");
+    if (site && *site) {
+        int fd = sw_open_trusted(site, "site catalog", 1, err, errlen);
+        if (fd == -2)
+            snprintf(err, errlen, "cannot read the session catalog named by "
+                     "SMARTWIRE_SESSION_CATALOG %s: the file does not exist", site);
+        if (fd < 0) return -1;
+        size_t len;
+        char *text = sw_read_text(fd, "site catalog", site, &len, err, errlen);
+        close(fd);
+        if (!text) return -1;
+        int rc = sw_scat_load(text, len, "named by SMARTWIRE_SESSION_CATALOG", site, &s->site, err, errlen);
+        free(text);
+        if (rc) return -1;
+    }
+    if (sw_sindex(s, err, errlen)) goto bad;
+
+    /* 1 and 2: the machine file and the user file. With no HOME there is
+     * no user file (9.4); an empty override switches a file off. */
+    char uf[4096] = "";
+    const char *mf = "/etc/smartwire/session.conf", *e;
+    const char *home = getenv("HOME");
+    if (home && *home) snprintf(uf, sizeof uf, "%s/.smartwire/session.conf", home);
+    if ((e = getenv("SMARTWIRE_SESSION_MACHINE_FILE"))) mf = e;
+    if ((e = getenv("SMARTWIRE_SESSION_USER_FILE"))) snprintf(uf, sizeof uf, "%s", e);
+    for (int f = 0; f < 2; f++) {
+        const char *path = f ? uf : mf;
+        if (!*path) continue;
+        if (path[0] != '/') {
+            snprintf(err, errlen, "the session file path '%s' is not absolute", path);
+            goto bad;
+        }
+        if (sw_sfile(s, path, f ? "user" : "machine", !f, host, port, database, err, errlen))
+            goto bad;
+    }
+
+    /* 3: SMARTWIRE_SESSION_<NAME>, except the three path variables */
+    {
+        int n = 0, cap = 0, rc = 0;
+        const char **kv = NULL;
+        char **keys = NULL;
+        for (char **ep = sw_environ; ep && *ep; ep++) {
+            if (strncmp(*ep, "SMARTWIRE_SESSION_", 18) != 0) continue;
+            const char *eqp = strchr(*ep, '=');
+            if (!eqp) continue;
+            size_t kl = (size_t)(eqp - *ep);
+            if ((kl == 25 && memcmp(*ep, "SMARTWIRE_SESSION_CATALOG", 25) == 0) ||
+                (kl == 30 && memcmp(*ep, "SMARTWIRE_SESSION_MACHINE_FILE", 30) == 0) ||
+                (kl == 27 && memcmp(*ep, "SMARTWIRE_SESSION_USER_FILE", 27) == 0)) continue;
+            if (n == cap) {
+                cap = cap ? cap * 2 : 8;
+                const char **nkv = realloc(kv, sizeof *nkv * (size_t)(2 * cap));
+                if (nkv) kv = nkv;
+                char **nkeys = nkv ? realloc(keys, sizeof *nkeys * (size_t)cap) : NULL;
+                if (nkeys) keys = nkeys;
+                if (!nkv || !nkeys) { rc = -1; break; }
+            }
+            if (!(keys[n] = strndup(*ep + 18, kl - 18))) { rc = -1; break; }
+            kv[2 * n] = keys[n];
+            kv[2 * n + 1] = eqp + 1;
+            n++;
+        }
+        if (rc) snprintf(err, errlen, "session settings: out of memory");
+        else if (n) rc = sw_ssource(s, "environment SMARTWIRE_SESSION_*", n, kv, kv + 1, 2, err, errlen);
+        for (int i = 0; i < n; i++) free(keys[i]);
+        free(keys);
+        free(kv);
+        if (rc) goto bad;
+    }
+
+    /* 4: the connection */
+    if (pairs) {
+        int n = 0;
+        for (; pairs[2 * n]; n++)
+            if (!pairs[2 * n + 1]) {
+                snprintf(err, errlen, "session setting '%s': the value is NULL (from "
+                         "smartwire_opts.session)", pairs[2 * n]);
+                goto bad;
+            }
+        if (sw_ssource(s, "smartwire_opts.session", n, pairs, pairs + 1, 2, err, errlen)) goto bad;
+    }
+
+    /* Check every value, then order the picks by rule_order (stable). */
+    for (int i = 0; i < s->npicks; i++) {
+        sw_spick *p = &s->picks[i];
+        if (!(p->lit = sw_session_literal(p->row, p->value, p->source, &p->ival, err, errlen)))
+            goto bad;
+        /* (#1033 review) The connection holds query_timeout in milliseconds
+         * in an int. A site catalog can raise the max of the row, and
+         * ival * 1000 would then overflow the int. */
+        if (p->row->client && (p->ival < 0 || p->ival > INT_MAX / 1000)) {
+            snprintf(err, errlen, "session setting '%s': %lld seconds is outside 0 to %d, the "
+                     "range that this library can hold (from %s)", p->row->name, p->ival,
+                     INT_MAX / 1000, p->source);
+            goto bad;
+        }
+    }
+    for (int i = 1; i < s->npicks; i++) {
+        sw_spick t = s->picks[i];
+        int j = i;
+        for (; j > 0 && s->picks[j - 1].row->rule_order > t.row->rule_order; j--)
+            s->picks[j] = s->picks[j - 1];
+        s->picks[j] = t;
+    }
+    return 0;
+bad:
+    sw_sres_free(s);
+    return -1;
+}
+
+/* After the login: run each SET row in rule_order, one statement each. A
+ * failed SET is never skipped: the caller closes the connection. Returns
+ * 0, or -1 with err set. */
+static int sw_session_apply(smartwire_conn *c, const sw_sres *s, char *err, size_t errlen)
+{
+    for (int i = 0; i < s->npicks; i++) {
+        const sw_spick *p = &s->picks[i];
+        if (p->row->client) continue;
+        const char *t = p->row->sql_template, *v = strstr(t, "{value}");
+        size_t sl = strlen(t) + strlen(p->lit) + 1;
+        char *sql = malloc(sl);
+        if (!sql) { snprintf(err, errlen, "session settings: out of memory"); return -1; }
+        snprintf(sql, sl, "%.*s%s%s", (int)(v - t), t, p->lit, v + 7);
+        smartwire_result *r = smartwire_query(c, sql);
+        free(sql);
+        if (!r) {
+            snprintf(err, errlen, "session setting '%s' failed: %s (from %s)", p->row->name,
+                     c->err, p->source);
+            return -1;
+        }
+        smartwire_result_free(r);
+    }
+    return 0;
+}
+
 /* (#948) The char_varchar_encoding values, the same spellings as the Python
  * driver. The match ignores case. */
 static const struct { const char *name; int enc; } sw_cv_enc_names[] = {
@@ -4956,11 +7605,14 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
 {
 #define FAIL(...) do { \
         snprintf(errbuf, errlen, __VA_ARGS__); \
+        sw_sres_free(&sres); \
         if (c) { smartwire_close(c); } else if (fd >= 0) close(fd); \
         return NULL; } while (0)
 
     smartwire_conn *c = NULL;
     int fd = -1;
+    sw_sres sres;                      /* (#981) the session settings */
+    memset(&sres, 0, sizeof sres);
     /* (#275) NULL arguments fail with an error, never a crash. */
     char nobuf[8];
     if (!errbuf || !errlen) { errbuf = nobuf; errlen = sizeof nobuf; }
@@ -5052,6 +7704,14 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     (void)flags;   /* the cleartext checks of the flag below apply in both builds */
 #endif
 
+    /* (#981) Resolve and check the session settings before any network
+     * I/O: a bad name, value or file fails here, and no socket opens. Only
+     * smartwire_connect_opts2() passes connection settings; the files and
+     * the environment apply to every entry point. */
+    if (sw_session_resolve(host, port, database, kopts ? kopts->session : NULL, &sres,
+                           errbuf, errlen))
+        return NULL;
+
     /* resolve + connect */
     struct addrinfo hints = {0}, *ai = NULL;
     hints.ai_socktype = SOCK_STREAM;
@@ -5084,7 +7744,7 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     }
 
     c = calloc(1, sizeof *c);
-    if (!c) { close(fd); snprintf(errbuf, errlen, "out of memory"); return NULL; }
+    if (!c) { close(fd); sw_sres_free(&sres); snprintf(errbuf, errlen, "out of memory"); return NULL; }
     c->fd = fd;
     c->cv_enc = cv_enc;                /* (#948) */
     c->update_count = -1;
@@ -5475,8 +8135,15 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
         c->nonblocking = 1;
     }
 
-    /* 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
-     * keep the stored encoding) + ISO dates. */
+    /* 6. session bootstrap: the client version, UTF-8 for frontend-computed
+     * text (dbos tuples keep the stored encoding) + ISO dates.
+     * (#1024) CLIENT_VERSION goes first. NPS 11.2 refuses JSON, JSONB and
+     * JSONPATH columns ("Client does not support JSON datatype") to a
+     * session with no client version or one older than 11.2. NPS 7.2
+     * accepts the statement. The Go and Python drivers send it too. */
+    smartwire_result *r0 = smartwire_query(c, SW_CLIENT_VERSION_SQL);
+    if (!r0) FAIL("session bootstrap failed: %s", c->err);
+    smartwire_result_free(r0);
     smartwire_result *r1 = smartwire_query(c, "set nz_encoding to 'utf8'");
     smartwire_result *r2 = smartwire_query(c, SW_ISO_DATESTYLE);
     if (!r1 || !r2) {
@@ -5486,6 +8153,17 @@ static smartwire_conn *nz_connect(const char *host, int port, const char *databa
     }
     smartwire_result_free(r1);
     smartwire_result_free(r2);
+    /* (#981) The session settings, after the bootstrap. The query_timeout
+     * of the settings applies from the first SET on, as in the Python
+     * driver; smartwire_set_query_timeout() replaces it later. */
+    for (int i = 0; i < sres.npicks; i++)
+        if (sres.picks[i].row->client)                   /* query_timeout, in seconds */
+            c->query_timeout_ms = (int)(sres.picks[i].ival * 1000);
+    {
+        char serr[1024];
+        if (sw_session_apply(c, &sres, serr, sizeof serr)) FAIL("%s", serr);
+    }
+    sw_sres_free(&sres);
     return c;
 #undef FAIL
 }
@@ -5513,6 +8191,11 @@ smartwire_conn *smartwire_connect(const char *host, int port, const char *databa
 #define SW_OPTS_SIZE_ENC (offsetof(smartwire_opts, char_varchar_encoding) + sizeof(const char *))
 _Static_assert(offsetof(smartwire_opts, char_varchar_encoding) >= SW_OPTS_SIZE_KA,
                "char_varchar_encoding must start after the 0.2.10 fields");
+/* (#981) A struct that covers session. A 0.2.11 caller states a size below
+ * this, so the library never reads a pointer past the end of its struct. */
+#define SW_OPTS_SIZE_SESSION (offsetof(smartwire_opts, session) + sizeof(const char *const *))
+_Static_assert(offsetof(smartwire_opts, session) >= SW_OPTS_SIZE_ENC,
+               "session must start after the 0.2.11 fields");
 
 smartwire_conn *smartwire_connect_opts(const smartwire_opts *o,
                     char *errbuf, size_t errlen)
@@ -5553,6 +8236,8 @@ smartwire_conn *smartwire_connect_opts2(const smartwire_opts *o, size_t opts_siz
         n = offsetof(smartwire_opts, tcp_keepalive);
     if (opts_size < SW_OPTS_SIZE_ENC && n > offsetof(smartwire_opts, char_varchar_encoding))
         n = offsetof(smartwire_opts, char_varchar_encoding);    /* (#948) */
+    if (opts_size < SW_OPTS_SIZE_SESSION && n > offsetof(smartwire_opts, session))
+        n = offsetof(smartwire_opts, session);                  /* (#981) */
     memcpy(&v, o, n);
     /* kerberos = 1 ignores password by contract, so pass NULL rather than
      * whatever happened to be in the struct. */

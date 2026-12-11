@@ -99,6 +99,7 @@ Zero the struct with `memset(&o, 0, sizeof o)` and set only what you need. Every
 | `tcp_keepalive_interval` | `int` | `0` (15 s) | Seconds between probes. Allowed 1 to 32767. |
 | `tcp_keepalive_count` | `int` | `0` (4) | Unanswered probes before the OS drops the link. Allowed 1 to 127. |
 | `char_varchar_encoding` | `const char *` | `NULL` (LATIN9) | The decode of CHAR and VARCHAR table columns: `"latin9"`, `"latin1"` or `"utf8"`. Read only by `smartwire_connect_opts2()`. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-948). |
+| `session` | `const char *const *` | `NULL` (none) | Session settings of this connection: name, value pairs that end with a `NULL` name. Read only by `smartwire_connect_opts2()`. See [Session settings](#session-settings-981). |
 
 A value out of range fails the connect. See [TCP keepalive](#tcp-keepalive-257), [TLS floor](#tls-floor-179) and [TLS forward secrecy](#tls-forward-secrecy-134).
 
@@ -211,6 +212,52 @@ while ((rc = smartwire_stream_next(s)) == 1)
 if (rc < 0) fprintf(stderr, "%s\n", smartwire_stream_error(s));
 smartwire_stream_close(s);
 ```
+
+### Transactions, typed values, prepared statements and batches (#981)
+
+The header `smartwire.h` has the full contract of each function.
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `int smartwire_begin(smartwire_conn *c)` | `0` or `-1` | Send BEGIN. With a transaction open, nothing is sent (SQLSTATE `25001`). |
+| `int smartwire_commit(smartwire_conn *c)` | `0` or `-1` | Send COMMIT. With no transaction, nothing is sent (`25P01`). A FAILED transaction is rolled back and the call fails (`40000`). |
+| `int smartwire_rollback(smartwire_conn *c)` | `0` or `-1` | Send ROLLBACK, also with no transaction open. |
+| `int smartwire_get_int64`, `_get_double`, `_get_bool`, `_get_numeric`, `_get_bytes`, `_get_datetime` | `SMARTWIRE_OK`, `SMARTWIRE_NULL`, `SMARTWIRE_EINDEX` or `SMARTWIRE_ECONVERT` | Typed value of a cell. A value that does not convert exactly is an error, never a zero. |
+| `smartwire_stream *smartwire_stream_open_params(...)` | stream, or `NULL` | A stream with `?` parameters. |
+| `smartwire_stmt *smartwire_prepare(smartwire_conn *c, const char *sql)` | statement, or `NULL` | Scan the SQL once for reuse. |
+| `smartwire_stmt_execute`, `smartwire_stmt_stream`, `smartwire_stmt_nparams`, `smartwire_stmt_free` | | Run, stream, count or free a prepared statement. |
+| `int smartwire_execute_batch(c, st, nsets, params, counts, failed_set)` | `0` or `-1` | Many parameter sets of ONE INSERT, UPDATE or DELETE. All or none: a failed set rolls back every set. Use an external table for bulk data. |
+
+## Session settings (#981)
+
+The library applies NPS session settings (time zone, client name, priority, optimizer switches, query timeout and more) to every new connection. `smartwire-drivers/session-settings.json` is the list of settings, and `docs/session-settings.md` is the contract that all drivers follow. The library carries a copy of the catalog; `make check` fails when the copy differs (`tools/gen_session_catalog.py` writes it).
+
+Four sources give settings, lowest first. A higher source replaces the value of a lower one, setting by setting.
+
+1. The machine file `/etc/smartwire/session.conf`.
+2. The user file `~/.smartwire/session.conf`.
+3. The environment variables `SMARTWIRE_SESSION_<NAME>`, for example `SMARTWIRE_SESSION_TIME_ZONE=Europe/Warsaw`.
+4. The connection: `smartwire_opts.session` with `smartwire_connect_opts2()`.
+
+The files and the environment apply to every connect entry point. `SMARTWIRE_SESSION_MACHINE_FILE` and `SMARTWIRE_SESSION_USER_FILE` replace the file paths, and an empty value switches the file off. `SMARTWIRE_SESSION_CATALOG` names a site catalog that switches rows on or off or adds `SET` rows.
+
+```c
+const char *const sess[] = { "time_zone", "Europe/Warsaw",
+                             "client_application_name", "Finance ETL",
+                             "query_timeout", "600", NULL };
+o.session = sess;
+smartwire_conn *c = smartwire_connect_opts2(&o, sizeof o, 0, err, sizeof err);
+```
+
+- The library checks every name, value and file before any network I/O. An unknown name, an inactive row, a bad value, a name given twice in one source, or an unsafe file fails the connect, and no socket opens.
+- A file is unsafe when it or its folder is a symbolic link, when it is group-writable or world-writable, or when its owner is wrong. The machine file and the site catalog must be owned by root. The user file must be owned by the current user or root.
+- After the login the library runs one `SET` statement for each setting, in the `rule_order` of the catalog. A failed `SET` closes the connection, and the error gives the setting name, the server text and the source.
+- No setting means no extra statement.
+- `query_timeout` (seconds) is the default of `smartwire_set_query_timeout()`, which replaces it.
+- The file format is the Python `configparser` format, as the Python driver reads it: `[section]` headers, `key = value`, `#` and `;` comments (also after a header), and an indented line continues the value of the key above it. Text after a header that is not a comment is refused.
+- An older library ignores `smartwire_opts.session`. Check that `smartwire_libversion()` is 0.2.12 or later before you rely on it.
+- (#1024) Before the settings, the library sends `SET CLIENT_VERSION = 'Release 12.0.5.0'` as the first statement of each session. NPS 11.2 refuses JSON, JSONB and JSONPATH columns to an older or missing client version.
+- Limits: the library writes no DEBUG log of the applied settings (it has no logger), and it parses the site catalog on every connect.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
