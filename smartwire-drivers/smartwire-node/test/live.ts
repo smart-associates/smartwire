@@ -2,8 +2,8 @@
 // suite: it needs lab systems. The hosts and the login come from the
 // environment, so no lab name is in the repository:
 //
-//   SMARTWIRE_TEST_HOSTS="hostA,hostB" SMARTWIRE_TEST_USER=... \
-//   SMARTWIRE_TEST_PASSWORD=... [SMARTWIRE_TEST_DB=SWTEST] npm run live
+//   SMARTWIRE_TEST_HOSTS="hostA,hostB" SMARTWIRE_TEST_DB=... \
+//   SMARTWIRE_TEST_USER=... SMARTWIRE_TEST_PASSWORD=... npm run live
 //
 // Optional: SMARTWIRE_TEST_ROOT_CERTS="a.pem,b.pem" (one PEM per host, in
 // the same order) adds a pinned-certificate TLS login.
@@ -221,15 +221,18 @@ async function assertRejects(f: () => Promise<unknown>, re: RegExp, what: string
 
 async function main(): Promise<void> {
   const hosts = (process.env.SMARTWIRE_TEST_HOSTS ?? "").split(",").filter(Boolean);
-  if (!hosts.length || !process.env.SMARTWIRE_TEST_USER || process.env.SMARTWIRE_TEST_PASSWORD === undefined) {
-    console.log("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD");
+  // The test database has no default: its name is a lab detail and stays
+  // out of the repository.
+  const database = process.env.SMARTWIRE_TEST_DB;
+  if (!hosts.length || !database || !process.env.SMARTWIRE_TEST_USER || process.env.SMARTWIRE_TEST_PASSWORD === undefined) {
+    console.log("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_DB, SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD");
     process.exit(2);
   }
   const certs = (process.env.SMARTWIRE_TEST_ROOT_CERTS ?? "").split(",");
   for (const [i, host] of hosts.entries()) {
     const label = `host ${i + 1}`;
     try {
-      await runHost({ host, database: process.env.SMARTWIRE_TEST_DB ?? "SWTEST", user: process.env.SMARTWIRE_TEST_USER,
+      await runHost({ host, database, user: process.env.SMARTWIRE_TEST_USER,
         password: process.env.SMARTWIRE_TEST_PASSWORD }, label, certs[i] || undefined);
     } catch (e) {
       check(false, `${label}: the run stopped`, (e as Error).stack ?? String(e));
