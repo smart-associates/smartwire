@@ -96,6 +96,13 @@ public sealed class WireProtocol : IDisposable
     public long LastUpdateCount = -1;
 
     private DbosDesc? _dbos;
+    /// <summary>#949: the decoder of CHAR, VARCHAR and VARFIXEDCHAR in a
+    /// table scan (connection string key char_varchar_encoding).</summary>
+    internal CharVarcharEncoding CharVarcharEncoding { get; set; } = CharVarcharEncoding.Latin9;
+    /// <summary>#949: the first CHAR or VARCHAR decode error of this answer.
+    /// The reader keeps no row after it, reads on to 'Z' and then fails the
+    /// statement, so the connection stays in step.</summary>
+    private string? _charDecodeError;
     private KerberosAuth.Options _krb5Opts = new();
 
     /// <summary>Set by DoGssApiAuth/(unsupported DoKrb5Auth) so callers/tests can
@@ -1705,6 +1712,7 @@ public sealed class WireProtocol : IDisposable
         _extRefused = null; // a refusal belongs to one statement only
         _extLoadFailed = false;
         _dbos = null; // descriptor is per-statement
+        _charDecodeError = null; // #949: one answer only
         _createdUnload = null;   // #862: one statement only
         Stream? unloadFile = null;
         try
@@ -1722,6 +1730,18 @@ public sealed class WireProtocol : IDisposable
                         if (res is not null) LastResults.Add(new NpsStatementResult(res, -1, ""));
                         AfterZHook?.Invoke();
                         _inStep = true;
+                        // #949: a CHAR or VARCHAR value that the selected
+                        // encoding cannot decode. The stream is in step and
+                        // the server statement did not fail, so the
+                        // connection and the transaction go on.
+                        if (_charDecodeError is not null)
+                        {
+                            string why = _charDecodeError;
+                            _charDecodeError = null;
+                            if (_extRefused is not null) { why += "; the driver also refused: " + _extRefused; _extRefused = null; }
+                            LastRefusedInStep = true;
+                            throw new SmartWireException(why, "22021");
+                        }
                         // GH #5: the server is ready again, so the connection is
                         // back in sync and a recorded containment refusal can now
                         // be surfaced as this statement's failure.
@@ -1795,7 +1815,7 @@ public sealed class WireProtocol : IDisposable
                     case 'X': // dbos tuple descriptor (real-table scans)
                     {
                         var body = ReadN(ReadI32());
-                        _dbos = Malformed("'X' dbos descriptor", () => DbosDesc.Parse(body));
+                        _dbos = Malformed("'X' dbos descriptor", () => DbosDesc.Parse(body, CharVarcharEncoding));
                         break;
                     }
                     case 'Y': // dbos data tuple
@@ -1806,7 +1826,19 @@ public sealed class WireProtocol : IDisposable
                         var desc = _dbos;
                         int cols = res.Columns.Count;
                         Func<string?[]> decodeY = () => Malformed("'Y' dbos tuple", () => desc.DecodeTuple(body, cols));
-                        if (_sink is { } sk) sk.Row(decodeY); else res.Rows.Add(decodeY());
+                        // #949: after a decode error, read the rest of the
+                        // answer but keep no more rows of it.
+                        if (_charDecodeError is not null) break;
+                        try
+                        {
+                            if (_sink is { } sk) sk.Row(decodeY); else res.Rows.Add(decodeY());
+                        }
+                        catch (CharDecodeException ce)
+                        {
+                            string col = ce.Column < res.Columns.Count
+                                ? $"{ce.Column + 1} ({res.Columns[ce.Column].Name})" : $"{ce.Column + 1}";
+                            _charDecodeError = $"column {col}: {ce.Message}";
+                        }
                         break;
                     }
                     case 'C': // CommandComplete: tag like "INSERT 0 5"
@@ -1847,6 +1879,13 @@ public sealed class WireProtocol : IDisposable
                             _extRefused = null;
                             _extLoadFailed = false;
                             throw new SmartWireException($"{local}; server: {emsg}", ErrorRules.SqlStateFor(emsg));
+                        }
+                        // #949: a decode error of this answer goes into this
+                        // error; it must not fail the next statement.
+                        if (_charDecodeError is not null)
+                        {
+                            emsg += "; the driver also refused: " + _charDecodeError;
+                            _charDecodeError = null;
                         }
                         // #155: a containment refusal of this statement goes
                         // into this error; it must not fail the next statement.

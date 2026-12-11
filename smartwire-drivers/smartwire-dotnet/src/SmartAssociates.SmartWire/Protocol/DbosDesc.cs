@@ -9,7 +9,8 @@
 // little-endian ushort that INCLUDES its own two bytes, padded to even
 // length. The null bitmap starts at record offset 2, bit k = PHYSICAL field
 // k, LSB-first within each byte. CHAR/VARCHAR carry the STORED encoding
-// (LATIN9) regardless of the session nz_encoding; N-types and JSON are UTF-8.
+// (LATIN9 by default) regardless of the session nz_encoding; the connection
+// string key char_varchar_encoding selects it (#949). N-types and JSON are UTF-8.
 //
 // Verified live against NPS 7.2 and 11.2 (full type matrix E2E).
 
@@ -29,10 +30,12 @@ internal sealed class DbosDesc
     private int _numFields;
     private int[] _type = [], _size = [], _offset = [], _phys = [];
     private bool[] _fixed = [];
+    // #949: the decoder of CHAR, VARCHAR and VARFIXEDCHAR (char_varchar_encoding).
+    private CharVarcharEncoding _enc;
 
-    public static DbosDesc Parse(byte[] body)
+    public static DbosDesc Parse(byte[] body, CharVarcharEncoding enc = CharVarcharEncoding.Latin9)
     {
-        var d = new DbosDesc();
+        var d = new DbosDesc { _enc = enc };
         int p = 0;
         int I32() { int v = (body[p] << 24) | (body[p + 1] << 16) | (body[p + 2] << 8) | body[p + 3]; p += 4; return v; }
         I32();                        // version
@@ -125,8 +128,8 @@ internal sealed class DbosDesc
                 NZ_FLOAT => TrimFloat(BitConverter.Int32BitsToSingle(LeI32(rec, pos))
                     .ToString("R", System.Globalization.CultureInfo.InvariantCulture)),
                 NZ_BOOL => rec[pos] != 0 ? "true" : "false",
-                NZ_CHAR => Latin9.Decode(rec.AsSpan(pos, flen)), // fixed width, LATIN9
-                NZ_VARCHAR or NZ_VARFIXEDCHAR => DecodeVarchar(rec, pos, flen, _type[i]),
+                NZ_CHAR => CharVarchar.Decode(_enc, rec.AsSpan(pos, flen), i), // fixed width
+                NZ_VARCHAR or NZ_VARFIXEDCHAR => DecodeVarchar(rec, pos, flen, _type[i], i),
                 NZ_NCHAR or NZ_NVARCHAR or NZ_JSON or NZ_JSONB or NZ_JSONPATH
                     => DecodeNText(rec, pos, flen, _type[i]),
                 NZ_BINARY or NZ_VARBINARY or NZ_GEOMETRY => DecodeBinary(rec, pos),
@@ -142,10 +145,10 @@ internal sealed class DbosDesc
         return row;
     }
 
-    private static string DecodeVarchar(byte[] rec, int pos, int flen, int type)
+    private string DecodeVarchar(byte[] rec, int pos, int flen, int type, int column)
     {
         int n = LeU16(rec, pos) - 2; // length includes itself
-        var s = Latin9.Decode(rec.AsSpan(pos + 2, n));
+        var s = CharVarchar.Decode(_enc, rec.AsSpan(pos + 2, n), column);
         if (type == NZ_VARFIXEDCHAR)  // CHAR stored varying: pad to declared width
             s = s.PadRight(flen);
         return s;

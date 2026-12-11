@@ -34,6 +34,9 @@ internal static class Wire155
         private bool _inTx, _failed;
         public int Port => ((IPEndPoint)_l.LocalEndpoint).Port;
         public bool VersionError, UnloadThenError;
+        /// <summary>#949: a test answer for one statement (the frames before
+        /// 'Z'), or null for the default answer.</summary>
+        public Func<string, byte[]?>? Extra;
         /// <summary>#134: the handshake opcodes the fake received, in order
         /// (1 begin, 2 database, 11 TLS negotiation, 3 USER, ...).</summary>
         public readonly List<int> HsOps = new();
@@ -237,6 +240,7 @@ internal static class Wire155
                 string st = raw.Trim();
                 if (st.Length == 0 || st.StartsWith("--")) continue;
                 string u = st.ToUpperInvariant();
+                if (Extra?.Invoke(st) is { } extra) { o.Add(extra); continue; }
                 if (u == "EMPTYQ") { o.Add(EmptyQuery); continue; }
                 if (u == "SELECT VERSION()" && VersionError) { o.Add(Frame('E', Encoding.UTF8.GetBytes("ERROR:  version refused\n\0"))); break; }
                 if (u.StartsWith("UNLOAD ")) { o.Add(UnloadFrames(st[7..], "x")); if (UnloadThenError) { o.Add(Frame('E', Encoding.UTF8.GetBytes("ERROR:  unload failed on the server\n\0"))); break; } o.Add(Tag("UNLOAD")); continue; }
