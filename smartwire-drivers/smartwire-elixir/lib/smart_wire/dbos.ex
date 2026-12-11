@@ -1,3 +1,12 @@
+defmodule SmartWire.Dbos.CharsetError do
+  @moduledoc false
+  # (#954) CHAR or VARCHAR bytes that are not valid UTF-8 under
+  # char_varchar_encoding utf8. `index` is the 0-based column, `offset` the
+  # byte offset of the first bad byte in the value. SmartWire turns it into
+  # SmartWire.Error (SQLSTATE 22021) after it has read the whole answer.
+  defexception [:index, :byte, :offset, :message]
+end
+
 defmodule SmartWire.Dbos do
   @moduledoc """
   dbos tuple decoding.
@@ -10,8 +19,10 @@ defmodule SmartWire.Dbos do
   fields are appended after `fixed_fields_size`, each prefixed with a
   little-endian u16 that INCLUDES its own two bytes, padded to even length.
   The null bitmap starts at record offset 2, bit k = PHYSICAL field k,
-  LSB-first within each byte. CHAR/VARCHAR carry the STORED encoding
-  (LATIN9) regardless of the session nz_encoding; N-types and JSON are UTF-8.
+  LSB-first within each byte. CHAR/VARCHAR carry the STORED bytes,
+  regardless of the session nz_encoding; N-types and JSON are UTF-8. The
+  connect option `:char_varchar_encoding` (#954) selects the decode of
+  CHAR, VARCHAR and VARFIXEDCHAR: `:latin9` (default), `:latin1` or `:utf8`.
 
   Verified live against NPS 7.2 and 11.2 (full type matrix E2E).
   """
@@ -68,17 +79,24 @@ defmodule SmartWire.Dbos do
                 fields: Enum.reverse(fields)}
   end
 
-  @doc "Decode one 'Y' message body into a row (nil = SQL NULL)."
-  def decode_tuple(%__MODULE__{} = d, body, cols) do
+  @doc """
+  Decode one 'Y' message body into a row (nil = SQL NULL). `enc` is the
+  decode of CHAR, VARCHAR and VARFIXEDCHAR: `:latin9`, `:latin1` or `:utf8`
+  (#954). Under `:utf8`, bytes that are not UTF-8 raise
+  `SmartWire.Dbos.CharsetError`.
+  """
+  def decode_tuple(%__MODULE__{} = d, body, cols, enc \\ :latin9)
+      when enc in [:latin9, :latin1, :utf8] do
     <<rec_len::signed-32, rec::binary-size(rec_len), _::binary>> = body
 
     d.fields
     |> Enum.take(min(cols, d.num_fields))
-    |> Enum.map(fn f ->
+    |> Enum.with_index()
+    |> Enum.map(fn {f, i} ->
       null? =
         d.nulls_allowed != 0 and
           band(bsr(:binary.at(rec, 2 + div(f.phys, 8)), rem(f.phys, 8)), 1) == 1
-      if null?, do: nil, else: decode_field(d, rec, f)
+      if null?, do: nil, else: decode_field(d, rec, f, enc, i)
     end)
   end
 
@@ -106,7 +124,7 @@ defmodule SmartWire.Dbos do
     walk_varying(rec, p + len, n - 1)
   end
 
-  defp decode_field(d, rec, f) do
+  defp decode_field(d, rec, f, enc, i) do
     pos = field_pos(d, rec, f)
     flen = f.size
 
@@ -132,9 +150,9 @@ defmodule SmartWire.Dbos do
       @sw_bool ->
         if :binary.at(rec, pos) == 0, do: "false", else: "true"
       @sw_char ->
-        latin9(:binary.part(rec, pos, flen)) # fixed width, LATIN9
+        char_text(:binary.part(rec, pos, flen), enc, i) # fixed width
       t when t in [@sw_varchar, @sw_varfixedchar] ->
-        s = latin9(varying(rec, pos))
+        s = char_text(varying(rec, pos), enc, i)
         if t == @sw_varfixedchar, do: String.pad_trailing(s, flen), else: s
       t when t in [@sw_nchar, @sw_nvarchar, @sw_json, @sw_jsonb, @sw_jsonpath] ->
         s = varying(rec, pos) # UTF-8 on the wire
@@ -193,6 +211,30 @@ defmodule SmartWire.Dbos do
   defp varying(rec, pos) do
     <<_::binary-size(pos), len::little-16, _::binary>> = rec
     :binary.part(rec, pos + 2, len - 2)
+  end
+
+  # (#954) The decode of CHAR and VARCHAR bytes. A database can store LATIN1
+  # or raw UTF-8 bytes in these types; the LATIN9 decode then gave wrong
+  # characters with no sign. Under utf8, bytes that are not UTF-8 raise: an
+  # Elixir binary would keep them as is, and a later consumer would fail or
+  # put U+FFFD in their place, far from the cause.
+  defp char_text(bytes, :latin9, _i), do: latin9(bytes)
+  defp char_text(bytes, :latin1, _i), do: :unicode.characters_to_binary(bytes, :latin1, :utf8)
+
+  defp char_text(bytes, :utf8, i) do
+    case :unicode.characters_to_binary(bytes, :utf8, :utf8) do
+      ok when is_binary(ok) ->
+        ok
+
+      {_, good, rest} ->
+        at = byte_size(good)
+        b = :binary.at(IO.iodata_to_binary(rest), 0)
+
+        raise SmartWire.Dbos.CharsetError,
+          index: i, byte: b, offset: at,
+          message: "invalid UTF-8 byte 0x#{Integer.to_string(b, 16) |> String.pad_leading(2, "0")} " <>
+                     "at byte offset #{at}"
+    end
   end
 
   # LATIN9 (ISO 8859-15) → String. LATIN9 == LATIN1 except EIGHT positions.
