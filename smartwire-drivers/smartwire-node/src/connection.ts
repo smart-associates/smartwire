@@ -138,6 +138,8 @@ export class Connection {
   private peer: { address: string; port: number } | undefined;
   private closed = false;
   private inStep = true;
+  /** True when the SQL of the current call has gone to the socket. */
+  private querySent = false;
   private busy = false;
   private ownDatestyle = false;
   private inTx = false;
@@ -755,7 +757,9 @@ export class Connection {
         return;
       }
       try {
-        await this.sendCancel();
+        // The answer can end while the cancel socket connects (the timer and
+        // the 'Z' can arrive in one event-loop turn). Check again at the write.
+        await this.sendCancel(() => !run.done && !this.inStep);
       } catch (e) {
         this.log.warn(`smartwire: the cancel request failed: ${(e as Error).message}`);
       }
@@ -785,7 +789,7 @@ export class Connection {
    * read that socket to EOF: the server closes it after it applied the
    * cancel. One deadline of 5 s covers the connect, the write and the read.
    */
-  private sendCancel(): Promise<void> {
+  private sendCancel(stillNeeded: () => boolean): Promise<void> {
     const [pid, key] = this.backendKey as [number, number];
     if (this.tls && !this.cancelTlsWarned) {
       this.cancelTlsWarned = true;
@@ -800,7 +804,14 @@ export class Connection {
         reject(new SmartWireError(`the cancel socket did not finish within ${timing.cancel} s`));
       }, timing.cancel * 1000);
       let sent = false;
+      let skipped = false;
       s.on("connect", () => {
+        if (!stillNeeded()) {
+          // The statement ended after the cancel started: send nothing.
+          skipped = true;
+          s.destroy();
+          return;
+        }
         const b = Buffer.alloc(16);
         b.writeInt32BE(16, 0);
         b.writeInt32BE(CANCEL_REQUEST_CODE, 4);
@@ -819,7 +830,7 @@ export class Connection {
       });
       s.on("close", () => {
         clearTimeout(timer);
-        if (sent) resolve();
+        if (sent || skipped) resolve();
         else reject(new SmartWireError("the cancel socket closed before the request was sent"));
       });
     });
@@ -872,7 +883,9 @@ export class Connection {
         throw new SmartWireError(`COMMIT was answered with ROLLBACK, then the statement failed (${msg}): the transaction ` +
           "is rolled back, not committed", { sqlstate: "40000", results: done, cause: e });
       }
-      if ((this.closed || linkLost(e)) && tags.COMMIT + tags.ROLLBACK < commits + rollbacks) {
+      // 08007 only when COMMIT left the client: a refusal before the send
+      // (closed socket, stray bytes) means the server never saw it.
+      if (this.querySent && (this.closed || linkLost(e)) && tags.COMMIT + tags.ROLLBACK < commits + rollbacks) {
         this.log.warn(`smartwire: the connection to ${this.host} was lost during COMMIT (${msg}): the commit outcome is unknown`);
         throw new CommitOutcomeUnknownError(`the connection was lost during COMMIT (${msg}): the commit outcome is ` +
           "unknown; the server may have committed the transaction. Read the data again before you retry", { results: done, cause: e });
@@ -902,12 +915,16 @@ export class Connection {
   }
 
   private async readAnswer(sql: string, sink?: RowSink): Promise<RawResult[]> {
-    this.inStep = false;
     // After 'Z' the server sends nothing until the next query. Bytes that
-    // wait here would be read as the start of this answer.
+    // wait here would be read as the start of this answer. The stream is
+    // still in step at this check: no statement has gone out, so the refusal
+    // must not log "while a query still runs".
+    this.querySent = false;
     if (this.reader.available > 0) this.malformed("bytes after ReadyForQuery, before the next query");
+    this.inStep = false;
     const head = Buffer.from([0x50, 0xff, 0xff, 0xff, 0xff]);
     this.write(Buffer.concat([head, Buffer.from(sql, "utf8"), Buffer.from([0])]));
+    this.querySent = true;
 
     const results: RawResult[] = [];
     let res = newRaw();

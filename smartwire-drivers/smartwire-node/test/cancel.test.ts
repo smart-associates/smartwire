@@ -117,6 +117,52 @@ describe("query timeout", () => {
   });
 });
 
+describe("the cancel and the end of the answer", () => {
+  // S1: the timer can fire in the same event-loop turn in which the 'Z' is
+  // already in the socket. The cancel socket then connects after the
+  // statement ended; a cancel request at that point has nothing to stop.
+  it("a timeout that fires when the 'Z' is already in the socket sends no cancel request", async () => {
+    const f = await new FakeNps({
+      onQuery: (sql, s) => {
+        s.write(Buffer.concat([C("SELECT 0"), Z()]));
+        if (sql === "RACE") {
+          const end = Date.now() + 150; // the client timer (50 ms) expires while the answer waits
+          while (Date.now() < end) { /* hold the event loop */ }
+        }
+      },
+    }).start();
+    const c = await connect({ ...target(f), logger: quiet });
+    try {
+      await c.query("RACE", undefined, { timeout: 50 });
+      await new Promise((r) => setTimeout(r, 200)); // time for a late cancel to arrive
+      assert.equal(f.cancels.length, 0, "no cancel request after the statement ended");
+      assert.equal(c.cancelsSent, 0);
+      await c.query("SELECT 1");
+    } finally {
+      await c.close();
+      await f.stop();
+    }
+  });
+
+  // S2: the call ends only after each cancel socket has read its EOF, so a
+  // late cancel can never reach the next statement of the session.
+  it("the call ends only after the cancel socket has closed", async () => {
+    const { f, c } = await slowServer({}, {});
+    f.opts.cancelHoldMs = 400;
+    try {
+      const ac = new AbortController();
+      const p = c.query("SLOW", undefined, { signal: ac.signal });
+      await new Promise((r) => setTimeout(r, 30));
+      ac.abort();
+      await assert.rejects(p, (e: SmartWireError) => e.sqlstate === "57014");
+      assert.equal(f.cancelsEnded, 1, "the call ended while the cancel socket was still open");
+    } finally {
+      await c.close();
+      await f.stop();
+    }
+  });
+});
+
 describe("cancel() and AbortSignal", () => {
   it("cancel() stops the running statement; the connection stays usable", async () => {
     const { f, c, closedAtZ } = await slowServer();

@@ -129,12 +129,16 @@ describe("refusals before the send", () => {
 describe("the stream stays in step", () => {
   it("bytes after 'Z' close the connection: no later call reads them as its answer", async () => {
     let n = 0;
-    await withServer((_sql, s) => s.write(n++ === 0 ? Buffer.concat([C("SELECT 0"), Z(), Z()]) : Buffer.concat([C("SELECT 0"), Z()])), async (c) => {
+    const warnings: string[] = [];
+    await withServer((_sql, s) => s.write(n++ === 0 ? Buffer.concat([C("SELECT 0"), Z(), Z()]) : Buffer.concat([C("SELECT 0"), Z()])), async (c, f) => {
       await c.query("SELECT 1");
       await new Promise((r) => setTimeout(r, 50));
       await assert.rejects(c.query("SELECT 2"), /bytes after ReadyForQuery/);
       assert.equal(c.isClosed, true);
-    });
+      assert.equal(f.sessions[0].queries.includes("SELECT 2"), false, "the driver must not send the statement");
+      // N1: no statement ran, so the log must not say that one still runs.
+      assert.deepEqual(warnings.filter((w) => /while a query still runs/.test(w)), []);
+    }, { logger: { warn: (m: string) => warnings.push(m) } });
   });
 
   it("an unknown message type closes the connection", async () => {

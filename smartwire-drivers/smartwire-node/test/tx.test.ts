@@ -117,6 +117,19 @@ describe("transactions", () => {
     }, { COMMIT: (s: FakeSession) => s.sock.destroy() });
   });
 
+  // S1: a refusal before the send (here: stray bytes after 'Z') means the
+  // server never got COMMIT. The outcome is known: nothing was committed.
+  it("a COMMIT that the driver refuses before the send is no 08007", async () => {
+    await withTx(async (c, f) => {
+      await c.begin();
+      await new Promise((r) => setTimeout(r, 50));
+      await assert.rejects(c.commit(), (e: SmartWireError) =>
+        !(e instanceof CommitOutcomeUnknownError) && e.sqlstate === "08006" && /bytes after ReadyForQuery/.test(e.message));
+      assert.equal(sent(f).includes("COMMIT"), false, "the driver must not send COMMIT");
+      assert.equal(c.isClosed, true);
+    }, { BEGIN: (s: FakeSession) => s.write(Buffer.concat([C("BEGIN"), Z(), Z()])) });
+  });
+
   it("transaction(fn) commits, and rolls back when fn throws", async () => {
     await withTx(async (c, f) => {
       const v = await c.transaction(async (t) => {

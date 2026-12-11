@@ -132,6 +132,8 @@ export interface FakeOptions {
   password?: string;
   /** Send BackendKeyData. Default true. */
   backendKey?: boolean;
+  /** Keep each cancel socket open this long after the request (ms). */
+  cancelHoldMs?: number;
   /** Answer one query. Default: the bootstrap SETs and anything else get "SET VARIABLE". */
   onQuery?: (sql: string, s: FakeSession) => void | Promise<void>;
 }
@@ -156,6 +158,8 @@ export class FakeNps {
   /** Each cancel request: [pid, key]. */
   readonly cancels: [number, number][] = [];
   onCancel: (() => void) | undefined;
+  /** The number of cancel sockets that the server has ended. */
+  cancelsEnded = 0;
   readonly salt = Buffer.from([0x12, 0x34]);
   readonly pid = 4242;
   readonly key = 777;
@@ -187,6 +191,8 @@ export class FakeNps {
       const k = await r.read(8);
       this.cancels.push([k.readInt32BE(0), k.readInt32BE(4)]);
       this.onCancel?.();
+      if (this.opts.cancelHoldMs) await new Promise((r) => setTimeout(r, this.opts.cancelHoldMs));
+      this.cancelsEnded++;
       sock.end();
       return;
     }
