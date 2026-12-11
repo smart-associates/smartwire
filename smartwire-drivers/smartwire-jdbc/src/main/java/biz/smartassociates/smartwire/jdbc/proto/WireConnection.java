@@ -1031,6 +1031,13 @@ public final class WireConnection {
         // query: a read timeout mid-query closes the socket, and that can
         // restart NPS 7.2 (#188). Query time limits use cancel and drain.
         if(loginTimeoutMs>0) sock.setSoTimeout(0);
+        // #1024 (owner decision): the first session statement names the client
+        // release. NPS 11.2 compares it and sends JSON (from 11.0.10), JSONB
+        // (from 11.1) and JSONPATH (from 11.2) only to a client of that
+        // release or later. With no CLIENT_VERSION, a read of such a column
+        // failed with "Client does not support JSON datatype". NPS 7.2 accepts
+        // the statement too (live, #1024). A refusal fails the login.
+        query("SET CLIENT_VERSION = '" + Wire.CLIENT_VERSION + "'");
         query("set nz_encoding to 'utf8'");
         utf8Session = true;
         setDateStyleAndProbeTypmod();
