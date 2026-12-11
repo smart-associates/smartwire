@@ -149,7 +149,11 @@ func (cn *conn) execBatch(ctx context.Context, query string, sets [][]any) (res 
 		res = BatchResult{}
 		var be *BatchError
 		if errors.As(err, &be) {
-			be.Note += "; " + outcome
+			// The state part of batchFailure ("the transaction is aborted,
+			// roll it back") is for a caller's transaction. Here the batch
+			// owns the transaction and has ended it: say what happened.
+			be.Note = fmt.Sprintf("statement %d failed; statements 1 to %d ran (%d rows changed); %s",
+				be.SetsRun+1, be.SetsRun, be.RowsRun, outcome)
 			return res, be
 		}
 		return res, fmt.Errorf("%w [%s]", err, outcome)

@@ -95,6 +95,11 @@ func TestExecBatchFailureRollsBackEverySet979(t *testing.T) {
 			t.Errorf("error %q lacks %q", err, w)
 		}
 	}
+	// The batch ended its own transaction: the text must not tell the
+	// caller to roll it back.
+	if strings.Contains(err.Error(), "roll it back") {
+		t.Errorf("error %q contradicts the rollback that the batch did", err)
+	}
 	if res != (BatchResult{}) {
 		t.Errorf("res = %+v after a rolled-back batch, want zero", res)
 	}
@@ -186,7 +191,7 @@ func TestExecBatchTrailingCommentKeepsSeparator979(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := fc.written.String()
-	text = text[strings.Index(text, "INSERT"):strings.LastIndex(text, "\n;\n")+3]
+	text = text[strings.Index(text, "INSERT") : strings.LastIndex(text, "\n;\n")+3]
 	semis := 0
 	_ = scanSQLOutside(text, ';', func(int) error { semis++; return nil })
 	if semis != 2 {
