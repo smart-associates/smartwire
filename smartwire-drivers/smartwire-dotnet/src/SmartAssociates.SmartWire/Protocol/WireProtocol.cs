@@ -95,6 +95,10 @@ public sealed class WireProtocol : IDisposable
     private Stream _s = Stream.Null;
     public string Host = "", Database = "", User = "";
 
+    /// <summary>#1024: the first statement of every session. The text must
+    /// start with "Release"; NPS compares the version number.</summary>
+    internal const string ClientVersionSql = "SET CLIENT_VERSION = 'Release 12.0.5.0'";
+
     /// <summary>Affected-row count from the last command tag ("INSERT 0 5"); -1 if none.</summary>
     public long LastUpdateCount = -1;
 
@@ -942,8 +946,14 @@ public sealed class WireProtocol : IDisposable
             }
         }
 
-        // 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
-        // keep the stored encoding — see the decode paths) + ISO dates.
+        // 6. session bootstrap. #1024 (owner decision): the client version
+        // comes first. NPS 11.2 sends JSON, JSONB and JSONPATH only to a
+        // client that says it is Release 11.2 or later; with no version it
+        // fails "Client does not support JSON datatype". NPS 7.2 accepts
+        // the statement. The same text as the Go and JDBC drivers.
+        Query(ClientVersionSql);
+        // UTF-8 for frontend-computed text (dbos tuples keep the stored
+        // encoding — see the decode paths) + ISO dates.
         Query("set nz_encoding to 'utf8'");
         Query("set DateStyle to 'ISO'");
     }

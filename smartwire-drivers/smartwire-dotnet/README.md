@@ -115,6 +115,13 @@ var cs = "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret;char
 | `DbProviderFactory` (`SmartWireFactory`), `DbBatch`, `DbDataAdapter`, `Prepare` (#982) | ✅ |
 | Exact NUMERIC(38): `GetSqlDecimal`, `GetFieldValue<SqlDecimal>` / `<BigInteger>` (#982) | ✅ |
 | Connection pool, opt-in (`Pooling=true`) (#982) | ✅ |
+| JSON, JSONB and JSONPATH columns on NPS 11.2 (#1024) | ✅ |
+
+The driver sends `SET CLIENT_VERSION = 'Release 12.0.5.0'` as the first
+statement of each session (#1024). NPS 11.2 sends JSON, JSONB and
+JSONPATH values only to a client of Release 11.2 or later; with no
+client version it fails with "Client does not support JSON datatype".
+NPS 7.2 accepts the statement. The values read as text.
 
 ## ADO.NET provider parts (#982)
 
@@ -130,7 +137,10 @@ var cs = "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret;char
   whole batch as one text in one round trip. The first error stops the
   batch. Measured on NPS 7.2 and 11.2: outside a transaction, each
   statement before the error stays committed, and no statement after it
-  runs. After `ExecuteNonQuery` or `ExecuteScalar`, each
+  runs. `ExecuteNonQuery` returns the sum of the INSERT, UPDATE and
+  DELETE counts, or -1 when no statement of the batch has a count (only
+  SELECT or DDL), as the other ADO.NET providers do. After
+  `ExecuteNonQuery` or `ExecuteScalar`, each
   `RecordsAffected` holds the count of its own command; it is -1
   (unknown) after an error and after `ExecuteReader`.
 - **Data adapter.** `SmartWireDataAdapter` fills a `DataTable` and runs
@@ -148,7 +158,10 @@ var cs = "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret;char
   does not fit throws `SmartWireException` with SQLSTATE 22003. Read such
   a value exactly with `GetSqlDecimal` (or `GetFieldValue<SqlDecimal>`),
   with `GetBigInteger` (or `GetFieldValue<BigInteger>`) when it has no
-  fraction, or with `GetString`. A `SqlDecimal` or `BigInteger`
+  fraction, or with `GetString`. A NULL gives `SqlDecimal.Null` from
+  `GetSqlDecimal` and `GetFieldValue<SqlDecimal>`, as in SqlClient. Server
+  text that is not a number gives SQLSTATE 22P02; a number with more than
+  38 digits gives 22003. A `SqlDecimal` or `BigInteger`
   parameter binds exactly.
 - **Connection pool.** `Pooling=true` turns the pool on; it is off by
   default. One pool holds the sessions of one connection string and its
@@ -157,10 +170,23 @@ var cs = "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret;char
   closed, not pooled, when a data reader is open or a statement runs
   (the driver drains it first, #188), when a cancel request is still in
   progress (it could reach the next statement on the session), or when a
-  statement changed the
-  session (`SET`, `RESET`, `ALTER SESSION`, `CREATE TEMP TABLE`). NPS
-  has no `RESET ALL`. A change that a stored procedure makes inside its
-  body is not seen: do not pool such sessions. `MaxPoolSize` (default
+  statement can have changed the session. NPS has no `RESET ALL`.
+  The check fails closed: a statement keeps the session in the pool only
+  when its first keyword is `SELECT`, `WITH`, `INSERT`, `UPDATE`,
+  `DELETE`, `TRUNCATE`, `BEGIN`, `START`, `COMMIT`, `END`, `ROLLBACK`,
+  `ABORT`, `SHOW`, `EXPLAIN`, `DROP`, `GRANT`, `REVOKE`, `COMMENT`,
+  `GROOM` or `GENERATE`, or when it is a `CREATE` that is not
+  `CREATE TEMP`, `TEMPORARY`, `GLOBAL` or `LOCAL`, or an `ALTER` that is
+  not `ALTER SESSION`. A `SELECT` or `WITH` with `INTO TEMP` (also
+  `TEMPORARY`, `GLOBAL` or `LOCAL`) makes a temp table, so it closes the
+  session too. Every other statement closes the session at
+  `Close`: `SET`, `RESET`, `CALL`, `EXEC`, `EXECUTE` and any other
+  keyword. Limit: a procedure called in a query (`SELECT my_proc()`) is
+  not seen. After such a call, call `connection.MarkSessionDirty()`, and
+  `Close` then closes the session. The pool key holds the OS identity
+  (the Windows user, or the user and `KRB5CCNAME` on Linux and macOS), so
+  two Kerberos identities never share a session. `Database` and
+  `DataSource` keep their values after `Close`. `MaxPoolSize` (default
   100) limits the open sessions of one pool; an `Open` waits
   `PoolTimeout` seconds (default 15) for a free one and then fails.
   An idle session closes after `ConnectionIdleLifetime` seconds

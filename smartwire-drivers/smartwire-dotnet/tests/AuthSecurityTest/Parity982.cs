@@ -21,6 +21,7 @@ internal static class Parity982
         Numeric();
         Pool();
         PoolRisk();
+        PoolKeyIdentity();
     }
 
     private static string Cs(Nps f, string extra = "") =>
@@ -120,6 +121,17 @@ internal static class Parity982
             string e = Err(() => b.ExecuteNonQuery());
             T.Check(e.Contains("bad statement"), $"#982 a failed batch throws the server error: {e}");
             T.Check(a.RecordsAffected == -1 && after.RecordsAffected == -1, "#982 after an error each count is -1 (unknown)");
+        }
+        // Review N4: no statement with a count gives -1, as in the other
+        // providers; never 0, which says "no row changed".
+        using (var b = c.CreateBatch())
+        {
+            b.BatchCommands.Add(new SmartWireBatchCommand("SELECT 7"));
+            b.BatchCommands.Add(new SmartWireBatchCommand("SELECT 8"));
+            int n = b.ExecuteNonQuery();
+            T.Check(n == -1, $"#982 N4 a batch with no count gives -1: {n}");
+            n = b.ExecuteNonQueryAsync().GetAwaiter().GetResult();
+            T.Check(n == -1, $"#982 N4 an async batch with no count gives -1: {n}");
         }
         // The reader of a batch gives each result set.
         using (var b = c.CreateBatch())
@@ -268,9 +280,13 @@ internal static class Parity982
     private static void Numeric()
     {
         using var f = new Nps();
-        f.Extra = st => st == "NUMS"
-            ? Cat(RowDesc("N", 1700), Row(Big0), Row(Big10), Row(NegBig10), Row("-0.5000"), Tag("SELECT"))
-            : null;
+        f.Extra = st => st switch
+        {
+            "NUMS" => Cat(RowDesc("N", 1700), Row(Big0), Row(Big10), Row(NegBig10), Row("-0.5000"), Tag("SELECT")),
+            "NUMNULL" => Cat(RowDesc("N", 1700), Frame('D', new byte[] { 0x00 }), Tag("SELECT")),
+            "NUMBAD" => Cat(RowDesc("N", 1700), Row("abc"), Row("1" + Big0), Tag("SELECT")),
+            _ => null,
+        };
         using var c = Open(f);
         var old = CultureInfo.CurrentCulture;
         CultureInfo.CurrentCulture = new CultureInfo("de-DE");
@@ -306,6 +322,32 @@ internal static class Parity982
                     T.Check(bi.Contains("has a fraction"), $"#982 BigInteger refuses a fraction of {w}: {bi}");
             }
             T.Check(i == 4, $"#982 four NUMERIC rows: {i}");
+            r.Close();
+            // Review N2: a NULL gives SqlDecimal.Null, as in SqlClient.
+            cmd.CommandText = "NUMNULL";
+            using (var rn = cmd.ExecuteReader())
+            {
+                rn.Read();
+                string n1 = Err(() => { if (!rn.GetSqlDecimal(0).IsNull) throw new Exception("not Null"); });
+                string n2 = Err(() => { if (!rn.GetFieldValue<SqlDecimal>(0).IsNull) throw new Exception("not Null"); });
+                T.Check(n1 == "OK" && n2 == "OK", $"#982 N2 a NULL NUMERIC gives SqlDecimal.Null: {n1}, {n2}");
+                T.Check(Err(() => rn.GetFieldValue<SqlDecimal?>(0)) == "OK" && rn.GetFieldValue<SqlDecimal?>(0) is null,
+                    "#982 N2 a NULL NUMERIC gives null for SqlDecimal?");
+            }
+            // Review N1: text that is not a number is 22P02; a number with
+            // too many digits is 22003.
+            cmd.CommandText = "NUMBAD";
+            using (var rb = cmd.ExecuteReader())
+            {
+                rb.Read();
+                string bad = Err(() => rb.GetSqlDecimal(0));
+                T.Check(bad.StartsWith("[22P02]"), $"#982 N1 GetSqlDecimal of 'abc' is 22P02: {bad}");
+                string badB = Err(() => rb.GetBigInteger(0));
+                T.Check(badB.StartsWith("[22P02]"), $"#982 N1 GetBigInteger of 'abc' is 22P02: {badB}");
+                rb.Read();
+                string big = Err(() => rb.GetSqlDecimal(0));
+                T.Check(big.StartsWith("[22003]"), $"#982 N1 GetSqlDecimal of 39 digits is 22003: {big}");
+            }
             // Binding: SqlDecimal and BigInteger have exact literals in any culture.
             string lit = SmartWireCommand.Literal(SqlDecimal.Parse(Big10));
             T.Check(lit == " " + Big10, $"#982 a SqlDecimal binds exactly under de-DE: [{lit}]");
@@ -354,6 +396,8 @@ internal static class Parity982
             oldCmd.CommandText = "SELECT 1";
             c1.Close();
             T.Check(c1.LastPoolOutcome == "returned", $"#982 a clean session goes back to the pool: {c1.LastPoolOutcome}");
+            T.Check(c1.Database == "FAKEDB" && c1.DataSource == "127.0.0.1",
+                $"#982 N3 Database and DataSource keep their values after a pooled Close: [{c1.Database}] [{c1.DataSource}]");
             var c2 = new SmartWireConnection(cs);
             T.Check(OpenWithin(c2, 5000) && c2.State == ConnectionState.Open, "#982 the next Open takes the pooled session");
             T.Check(Scalar(c2, "SELECT 5") == "5", "#982 the pooled session works");
@@ -394,18 +438,64 @@ internal static class Parity982
             rdr.Dispose();
         }
         // A statement that changes the session: the session is closed.
-        foreach (var sql in new[] { "SET TIME ZONE 'UTC'", "SELECT 1; set catalog OTHER", "CREATE TEMP TABLE X (A INT)", "ALTER SESSION SET PRIORITY TO LOW", "RESET TIME ZONE" })
+        // Review S2: the check is an allowlist that fails closed, so CALL,
+        // EXEC, EXECUTE and an unknown keyword are changes too.
+        foreach (var sql in DirtyTexts)
         {
             using var f = new Nps();
             var c = new SmartWireConnection(Cs(f, ";Pooling=true"));
             c.Open();
-            NonQuery(c, sql);
+            Err(() => NonQuery(c, sql));
             c.Close();
-            T.Check(c.LastPoolOutcome == "closed: a statement changed the session", $"#982 '{sql}' is not pooled: {c.LastPoolOutcome}");
+            T.Check(c.LastPoolOutcome == "closed: a statement changed the session", $"#982 '{Show(sql)}' is not pooled: {c.LastPoolOutcome}");
             Thread.Sleep(200);
-            T.Check(f.EventList().Contains("eof"), $"#982 '{sql}': the changed session is closed");
+            T.Check(f.EventList().Contains("eof"), $"#982 '{Show(sql)}': the changed session is closed");
         }
-        T.Check(!SmartWireConnection.ChangesSession("SELECT 'SET x'; INSERT INTO T VALUES (1)"), "#982 a SET inside a literal is no session change");
+        foreach (var sql in DirtyTexts)
+            T.Check(SmartWireConnection.ChangesSession(sql), $"#982 S2 '{Show(sql)}' is a session change");
+        foreach (var sql in CleanTexts)
+            T.Check(!SmartWireConnection.ChangesSession(sql), $"#982 S2 '{Show(sql)}' is no session change");
+        // A clean statement keeps the session in the pool (end to end).
+        foreach (var sql in new[] { "INSERT INTO T VALUES (1)", "CREATE TABLE I1036_T (A INT)", "ALTER TABLE I1036_T ADD COLUMN B INT", "SELECT MYPROC()" })
+        {
+            using var f = new Nps();
+            var c = new SmartWireConnection(Cs(f, ";Pooling=true"));
+            c.Open();
+            Err(() => NonQuery(c, sql));
+            c.Close();
+            T.Check(c.LastPoolOutcome == "returned", $"#982 S2 '{sql}' keeps the session in the pool: {c.LastPoolOutcome}");
+        }
+        // Review S2: the application marks the session as changed (for
+        // example after SELECT proc(), which the driver cannot see).
+        using (var f = new Nps())
+        {
+            string cs = Cs(f, ";Pooling=true");
+            var c = new SmartWireConnection(cs);
+            T.Check(Err(c.MarkSessionDirty).StartsWith("IOE"), "#982 S2 MarkSessionDirty refuses a closed connection");
+            c.Open();
+            Scalar(c, "SELECT MYPROC()");
+            c.MarkSessionDirty();
+            c.Close();
+            T.Check(c.LastPoolOutcome == "closed: a statement changed the session", $"#982 S2 MarkSessionDirty closes the session at Close: {c.LastPoolOutcome}");
+            Thread.Sleep(200);
+            T.Check(f.EventList().Contains("eof"), "#982 S2 the marked session is closed");
+        }
+        // #1024: SET CLIENT_VERSION is the first statement of the session,
+        // and a pooled session keeps it (a SET by the application makes the
+        // session dirty, so a lent session never has another version).
+        using (var f = new Nps())
+        {
+            string cs = Cs(f, ";Pooling=true");
+            var c1 = new SmartWireConnection(cs);
+            c1.Open();
+            T.Check(f.Seen().FirstOrDefault() == "SET CLIENT_VERSION = 'Release 12.0.5.0'", $"#1024 the first statement sets the client version: [{f.Seen().FirstOrDefault()}]");
+            c1.Close();
+            var c2 = new SmartWireConnection(cs);
+            T.Check(OpenWithin(c2, 5000) && Scalar(c2, "SELECT 3") == "3", "#1024 the pooled session is lent again");
+            T.Check(f.Seen().Count(x => x.StartsWith("SET CLIENT_VERSION")) == 1, "#1024 the lent session keeps its client version (no second SET)");
+            T.Check(SmartWireConnection.ChangesSession("SET CLIENT_VERSION = 'Release 7.2.1.0'"), "#1024 a SET CLIENT_VERSION of the application is a session change");
+            c2.Close();
+        }
         // MaxPoolSize and PoolTimeout.
         using (var f = new Nps())
         {
@@ -446,7 +536,60 @@ internal static class Parity982
         }
     }
 
+    private static string Show(string sql) => sql.Replace("\n", "\\n").Replace("\u00A0", "<NBSP>");
+
+    /// <summary>Review S1/S2: texts that can change the session.</summary>
+    private static readonly string[] DirtyTexts =
+    {
+        "SET TIME ZONE 'UTC'", "SELECT 1; set catalog OTHER", "CREATE TEMP TABLE X (A INT)",
+        "CREATE TEMPORARY TABLE X (A INT)", "CREATE GLOBAL TEMPORARY TABLE X (A INT)", "CREATE LOCAL TEMP TABLE X (A INT)",
+        "ALTER SESSION SET PRIORITY TO LOW", "RESET TIME ZONE",
+        "CALL MYPROC()", "EXEC MYPROC()", "EXECUTE MYPROC()", "EXECUTE PROCEDURE MYPROC()", "exec myproc()",
+        "VACUUM", "LOCK TABLE T", "SET/**/SCHEMA OTHER", "/* c */ -- x\n  SET SCHEMA S",
+        "\u00A0SET SCHEMA S", "/* /* nested */ SELECT 1; */ CALL P()", "SELECT 1; /* c */ CALL P()",
+        "INSERT INTO T VALUES (1); SET X = 1", "SELECT 1;\nCREATE\tTEMP TABLE X (A INT)", "CREATE", "ALTER",
+        "(SELECT 1)",
+        // Measured live: SELECT ... INTO TEMP makes a temp table.
+        "SELECT 1 AS A INTO TEMP TABLE X", "select a into temporary x from t", "SELECT 1 INTO /* c */ TEMP X",
+        "WITH A AS (SELECT 1 AS X) SELECT X INTO TEMP T2 FROM A", "SELECT 1 INTO GLOBAL TEMP X", "SELECT 1 INTO LOCAL TEMP X",
+    };
+
+    /// <summary>Review S2: texts that cannot change the session.</summary>
+    private static readonly string[] CleanTexts =
+    {
+        "SELECT 1", "select 1;", "WITH A AS (SELECT 1) SELECT * FROM A", "INSERT INTO T VALUES (1)", "UPDATE T SET A = 1",
+        "DELETE FROM T", "TRUNCATE TABLE T", "BEGIN", "START TRANSACTION", "COMMIT", "END", "ROLLBACK", "ABORT",
+        "SHOW TIME ZONE", "EXPLAIN SELECT 1", "DROP TABLE T", "GRANT SELECT ON T TO U", "REVOKE SELECT ON T FROM U",
+        "COMMENT ON TABLE T IS 'SET x'", "GROOM TABLE T", "GENERATE STATISTICS ON T", "CREATE TABLE T (A INT)",
+        "CREATE OR REPLACE VIEW V AS SELECT 1", "CREATE EXTERNAL TABLE E SAMEAS T USING (DATAOBJECT ('/tmp/x'))",
+        "ALTER TABLE T ADD COLUMN B INT", "-- SET x\nSELECT 1", "/* SET */ SELECT 1", "SELECT 'SET x'; INSERT INTO T VALUES (1)",
+        "SELECT 1; ; ", "SELECT MYPROC()", "",
+        "SELECT 'INTO TEMP' FROM T", "SELECT \"INTO\" FROM T", "SELECT 1 -- into temp x\n FROM T", "SELECT 1 /* INTO TEMP */ FROM T",
+        "SELECT 1 AS A INTO I1036_T FROM T", "SELECT INTO_TEMP FROM T",
+        "CREATE OR REPLACE PROCEDURE P() RETURNS INT LANGUAGE NZPLSQL AS BEGIN_PROC BEGIN EXECUTE IMMEDIATE 'SET X = 1'; CALL Q(); END; END_PROC",
+    };
+
     // ---- the pool: risk review (transactions, cancel, races, slots) --------
+
+    /// <summary>Review N5: the pool key holds the OS identity, so two
+    /// ticket caches (or two Windows users) never share a session.</summary>
+    private static void PoolKeyIdentity()
+    {
+        string? old = Environment.GetEnvironmentVariable("KRB5CCNAME");
+        try
+        {
+            var p = SmartWireConnection.Parse("Host=h;Database=D;Username=u;Kerberos=true");
+            var rs = SessionSettings.Resolve("h", 5480, "D", p);
+            Environment.SetEnvironmentVariable("KRB5CCNAME", "FILE:/tmp/krb5cc_i1036_a");
+            string ka = SmartWireConnection.PoolKey("CS", rs);
+            Environment.SetEnvironmentVariable("KRB5CCNAME", "FILE:/tmp/krb5cc_i1036_b");
+            string kb = SmartWireConnection.PoolKey("CS", rs);
+            T.Check(ka != kb, "#982 N5 another ticket cache gives another pool");
+            T.Check(ka.StartsWith("CS\u0001") && ka.Contains(Environment.UserName) && ka.Contains("krb5cc_i1036_a"),
+                "#982 N5 the pool key holds the OS user and the ticket cache, after the connection string");
+        }
+        finally { Environment.SetEnvironmentVariable("KRB5CCNAME", old); }
+    }
 
     private static SessionPool PoolOf(string cs) => SessionPool.FindByPrefix(cs + "\u0001").Single();
 
@@ -474,6 +617,54 @@ internal static class Parity982
                 $"#982 a session with a cancel in progress is not pooled: {c.LastPoolOutcome}");
             gate.Set();
             cancel.Wait(10000);
+        }
+
+        // Review S1: the ROLLBACK of an open transaction at Close hits its
+        // deadline, and the deadline sends a cancel. The ROLLBACK ends
+        // before that cancel request does. The cancel can then stop the
+        // statement of the next borrower, so the session must be closed.
+        using (var f = new Nps())
+        {
+            var c = new SmartWireConnection(Cs(f, ";Pooling=true"));
+            c.Open();
+            c.BeginTransaction();
+            using var gate = new ManualResetEventSlim();
+            using var inSender = new ManualResetEventSlim();
+            c.Wire.CancelSender = (_, _, _) => { inSender.Set(); gate.Wait(15000); };
+            f.Extra = st => { if (st == "ROLLBACK") Thread.Sleep(1000); return null; };
+            var old = SmartWireConnection.CancelRollbackDeadline;
+            SmartWireConnection.CancelRollbackDeadline = TimeSpan.FromMilliseconds(200);
+            try { c.Close(); }
+            finally { SmartWireConnection.CancelRollbackDeadline = old; gate.Set(); }
+            T.Check(inSender.IsSet && f.Seen()[^1] == "ROLLBACK", $"#982 S1 the deadline of the return-time ROLLBACK sent a cancel: {inSender.IsSet}");
+            T.Check(c.LastPoolOutcome == "closed: a cancel request is in progress",
+                $"#982 S1 a cancel of the return-time ROLLBACK keeps the session out of the pool: {c.LastPoolOutcome}");
+        }
+
+        // Review S1: a data reader that read to its end lets go of the
+        // session; Close then gives the session to the pool. A late Close
+        // of that reader must not arm the DrainTimeout watchdog of the
+        // session, which now runs the statement of another connection.
+        using (var f = new Nps())
+        {
+            string cs = Cs(f, ";Pooling=true;DrainTimeout=1");
+            var c1 = new SmartWireConnection(cs);
+            c1.Open();
+            var rcmd = c1.CreateCommand();
+            rcmd.CommandText = "SELECT 3";
+            var rdr = rcmd.ExecuteReader();
+            while (rdr.Read()) { }
+            c1.Close();
+            T.Check(c1.LastPoolOutcome == "returned", $"#982 S1 a reader at its end lets the session go back: {c1.LastPoolOutcome}");
+            var c2 = new SmartWireConnection(cs);
+            T.Check(OpenWithin(c2, 5000), "#982 S1 the next Open takes the session");
+            // SLOW sends nothing for 1.5 s: longer than DrainTimeout=1.
+            var slow = Task.Run(() => Scalar(c2, "SLOW"));
+            Thread.Sleep(300);
+            rdr.Dispose();
+            T.Check(slow.Wait(10000) && slow.Result == "1",
+                $"#982 S1 the late Close of an old reader does not stop the statement of the next borrower: {(slow.IsCompleted ? slow.Result : "running")}");
+            c2.Close();
         }
 
         // Close returns the session. A statement that another thread starts

@@ -107,8 +107,12 @@ public sealed class SmartWireConnection : DbConnection
         set => _connectionString = value ?? "";
     }
 
-    public override string Database => Wire.Database;
-    public override string DataSource => Wire.Host;
+    // Review N3: a pooled Close gives the session away and the connection
+    // holds a new, unconnected wire. Database and DataSource keep the
+    // values of the last Open then, as after an unpooled Close.
+    public override string Database => Wire.Database is { Length: > 0 } d ? d : _lastDatabase;
+    public override string DataSource => Wire.Host is { Length: > 0 } h ? h : _lastDataSource;
+    private string _lastDatabase = "", _lastDataSource = "";
     /// <summary>The server's version() text, read once at Open (#155: so it
     /// works also in a failed transaction).</summary>
     public override string ServerVersion
@@ -311,9 +315,29 @@ public sealed class SmartWireConnection : DbConnection
     /// Close gave that session to the pool before the statement took its lock.</summary>
     internal const string ReturnedToPool = "connection is closed: its session went back to the connection pool";
 
-    private static string PoolKey(string cs, ResolvedSession session) =>
-        cs + "\u0001" + session.QueryTimeout.ToString(System.Globalization.CultureInfo.InvariantCulture)
+    /// <summary>#982: the pool key: the connection string, the OS identity
+    /// and the resolved session settings. Review N5: with Kerberos and no
+    /// password in the connection string, the server login comes from the
+    /// OS identity (the Windows logon or impersonated user, or the ticket
+    /// cache on POSIX). Two OS identities in one process (a service that
+    /// impersonates its callers, or a KRB5CCNAME change) must never share
+    /// a session: the key holds the identity too.</summary>
+    internal static string PoolKey(string cs, ResolvedSession session) =>
+        cs + "\u0001" + OsIdentity() + "\u0001" + session.QueryTimeout.ToString(System.Globalization.CultureInfo.InvariantCulture)
         + "\u0001" + string.Join("\u0001", session.SetRows.Select(v => v.Sql));
+
+    /// <summary>Review N5: the OS identity that ambient Kerberos uses. On
+    /// Windows, Environment.UserName gives the impersonated user of the
+    /// thread when there is one. On POSIX, the ticket cache is KRB5CCNAME,
+    /// else the default cache of the user.</summary>
+    internal static string OsIdentity()
+    {
+        string user = OperatingSystem.IsWindows()
+            ? Environment.UserDomainName + "\\" + Environment.UserName
+            : Environment.UserName;
+        string cache = Environment.GetEnvironmentVariable("KRB5CCNAME") ?? "";
+        return user + "|" + cache;
+    }
 
     private void ResetSessionState()
     {
@@ -352,10 +376,11 @@ public sealed class SmartWireConnection : DbConnection
         try
         {
             if (w.OpenReader is not null) return "a data reader is open";
-            if (_sessionDirty) return "a statement changed the session";
             // A cancel in progress can reach the next statement on this
             // session, which would be the statement of another connection.
+            // Checked before the session change, so the reason names it.
             if (w.CancelPending) return CancelInProgress;
+            if (_sessionDirty) return "a statement changed the session";
             if (_inTx)
             {
                 // The transaction object must say what happened: the session
@@ -371,6 +396,8 @@ public sealed class SmartWireConnection : DbConnection
             // Let go of the session BEFORE the pool can lend it, and while
             // the lock is held: a statement of this connection that starts
             // now finds the unconnected wire, never the pooled session.
+            _lastDatabase = w.Database;
+            _lastDataSource = w.Host;
             Wire = new WireProtocol();
             ResetSessionState();
             _state = ConnectionState.Closed;
@@ -381,25 +408,114 @@ public sealed class SmartWireConnection : DbConnection
         return null;
     }
 
-    /// <summary>#982: true when a statement of the text can change the
-    /// session: SET (also SET CATALOG, SET SCHEMA, SET SESSION), RESET,
-    /// ALTER SESSION, or CREATE TEMP / TEMPORARY TABLE. A change that a
-    /// stored procedure makes inside its body is not seen.</summary>
+    /// <summary>#982 review S2: the first keywords of the statements that
+    /// cannot change the session. CREATE and ALTER have extra checks in
+    /// <see cref="ChangesSession"/>.</summary>
+    private static readonly HashSet<string> SessionSafeKeywords = new(StringComparer.Ordinal)
+    {
+        "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "TRUNCATE",
+        "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT",
+        "SHOW", "EXPLAIN", "DROP", "GRANT", "REVOKE", "COMMENT", "GROOM", "GENERATE",
+    };
+
+    /// <summary>
+    /// #982 review S2: true when a statement of the text can change the
+    /// session. This is an allowlist and it fails closed: a statement is
+    /// clean only when its first keyword is in <see cref="SessionSafeKeywords"/>,
+    /// or it is a CREATE that is not CREATE TEMP / TEMPORARY / GLOBAL /
+    /// LOCAL, or an ALTER that is not ALTER SESSION. Every other statement
+    /// (SET, RESET, CALL, EXEC, EXECUTE, an unknown or a new keyword) is a
+    /// change. Why fail closed: a false change costs one new session, but
+    /// a false "clean" gives the next borrower a changed session and wrong
+    /// data with no error. Limit: a procedure called in a SELECT
+    /// (SELECT proc()) is not seen; the application calls
+    /// <see cref="MarkSessionDirty"/> after such a call.
+    /// </summary>
     internal static bool ChangesSession(string sql)
     {
         foreach (var part in StatementParts(sql))
         {
+            if (IsBlankOrComment(part)) continue;
             string k = KeywordFrom(part, 0, out int e);
-            if (k is "SET" or "RESET") return true;
-            if (k == "ALTER" && KeywordFrom(part, e, out _) == "SESSION") return true;
             if (k == "CREATE")
             {
-                string k2 = KeywordFrom(part, e, out int e2);
-                if (k2 == "GLOBAL" || k2 == "LOCAL") k2 = KeywordFrom(part, e2, out _);
-                if (k2 is "TEMP" or "TEMPORARY") return true;
+                // CREATE GLOBAL TEMPORARY TABLE and CREATE LOCAL TEMP TABLE
+                // make a session object too. A CREATE with no second word
+                // is not understood, so it is a change.
+                string k2 = KeywordFrom(part, e, out _);
+                if (k2 is "" or "TEMP" or "TEMPORARY" or "GLOBAL" or "LOCAL") return true;
+                continue;
             }
+            if (k == "ALTER")
+            {
+                string k2 = KeywordFrom(part, e, out _);
+                if (k2 is "" or "SESSION") return true;
+                continue;
+            }
+            if (!SessionSafeKeywords.Contains(k)) return true;
+            // Measured on NPS 7.2 and 11.2: SELECT ... INTO TEMP [TABLE] t
+            // makes a temp table, so a SELECT or WITH with INTO TEMP,
+            // TEMPORARY, GLOBAL or LOCAL is a change.
+            if (k is "SELECT" or "WITH" && HasIntoTemp(part)) return true;
         }
         return false;
+    }
+
+    /// <summary>#982 review S2: true when the statement has the word INTO,
+    /// outside quotes and comments, followed by TEMP, TEMPORARY, GLOBAL or
+    /// LOCAL.</summary>
+    private static bool HasIntoTemp(string part)
+    {
+        int i = 0, n = part.Length;
+        while (i < n)
+        {
+            char ch = part[i];
+            if (char.IsLetter(ch) || ch == '_')
+            {
+                int e = i + 1;
+                while (e < n && (char.IsLetterOrDigit(part[e]) || part[e] == '_')) e++;
+                if (e - i == 4 && string.Compare(part, i, "INTO", 0, 4, StringComparison.OrdinalIgnoreCase) == 0
+                    && KeywordFrom(part, e, out _) is "TEMP" or "TEMPORARY" or "GLOBAL" or "LOCAL")
+                    return true;
+                i = e;
+            }
+            else if (ch is '\'' or '"')
+            {
+                int e = i + 1;
+                while (e < n && !(part[e] == ch && (e + 1 >= n || part[e + 1] != ch))) e += part[e] == ch ? 2 : 1;
+                i = e + 1;
+            }
+            else if (string.CompareOrdinal(part, i, "--", 0, 2) == 0)
+            {
+                int e = part.IndexOf('\n', i);
+                i = e < 0 ? n : e + 1;
+            }
+            else if (string.CompareOrdinal(part, i, "/*", 0, 2) == 0)
+            {
+                int e = SkipBlockComment(part, i);
+                i = e < 0 ? n : e;
+            }
+            else i++;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// #982 review S2: mark the session of this connection as changed, so
+    /// that Close closes it and never gives it back to the connection pool
+    /// (Pooling=true). The driver finds a session change only in the first
+    /// keyword of each statement. Call this method after a statement that
+    /// changes the session in a way that the driver cannot see, for example
+    /// a procedure called in a SELECT (SELECT my_proc()) that runs SET or
+    /// CREATE TEMP TABLE. Without Pooling=true, Close always closes the
+    /// session, and this method has no effect.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The connection is not open.</exception>
+    public void MarkSessionDirty()
+    {
+        if (State != ConnectionState.Open)
+            throw new InvalidOperationException("MarkSessionDirty: the connection is not open");
+        _sessionDirty = true;
     }
 
     /// <summary>#982: close every idle session of the pool of this

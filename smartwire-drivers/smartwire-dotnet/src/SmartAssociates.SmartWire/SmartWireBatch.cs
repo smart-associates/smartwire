@@ -108,10 +108,13 @@ public sealed class SmartWireBatch : DbBatch
         }
     }
 
+    /// <summary>Review N4: -1 when no statement of the batch has a count
+    /// (only SELECT or DDL), as DbBatch.ExecuteNonQuery of the other
+    /// providers. 0 means that a statement with a count changed no row.</summary>
     private static int Total(List<Protocol.NpsStatementResult> results)
-        => (int)Math.Min(Math.Max(SmartWireCommand.AffectedRows(results), 0), int.MaxValue);
+        => (int)Math.Min(SmartWireCommand.AffectedRows(results), int.MaxValue);
 
-    /// <summary>The sum of the INSERT, UPDATE and DELETE counts of the batch; 0 when no statement has a count.</summary>
+    /// <summary>The sum of the INSERT, UPDATE and DELETE counts of the batch; -1 when no statement has a count.</summary>
     public override int ExecuteNonQuery()
     {
         var r = Build().RunAll();

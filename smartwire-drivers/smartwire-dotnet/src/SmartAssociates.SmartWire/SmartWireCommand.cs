@@ -121,10 +121,14 @@ public sealed class SmartWireCommand : DbCommand
         string sql = Render();
         var run = t_asyncRun ?? new System.Runtime.CompilerServices.StrongBox<long>();
         var conn = Conn;
-        var sink = new RowStream(conn.Wire);
+        // Review N6: read the session once. With Pooling=true a Close on
+        // another thread can change conn.Wire between two reads, and the
+        // reader would then claim a session that is not its own.
+        var wire = conn.Wire;
+        var sink = new RowStream(wire);
         // PR #821 review: claim the connection in one atomic step.
-        conn.Wire.CheckNoReader();
-        conn.Wire.ClaimReader(sink);
+        wire.CheckNoReader();
+        wire.ClaimReader(sink);
         var th = new Thread(() =>
         {
             sink.ProducerThreadId = Environment.CurrentManagedThreadId;

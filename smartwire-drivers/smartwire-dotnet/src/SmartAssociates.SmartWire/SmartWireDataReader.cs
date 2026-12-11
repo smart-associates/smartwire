@@ -472,18 +472,27 @@ public sealed class SmartWireDataReader : DbDataReader
     /// #982: the exact value of a NUMERIC column, also NUMERIC(38,s) with
     /// more digits than System.Decimal holds (28-29). SqlDecimal holds 38
     /// digits, the NPS maximum, so no value is rounded. Also for an integer
-    /// column. A NULL throws, as GetDecimal does: check IsDBNull first.
+    /// column. A NULL gives SqlDecimal.Null, as in SqlClient: a SqlTypes
+    /// value has its own NULL (review N2).
     /// </summary>
     public SqlDecimal GetSqlDecimal(int ordinal)
     {
-        string text = Required(ordinal);
         int oid = _r.Columns[ordinal].Oid;
         if (oid is not (1700 or 20 or 23 or 21 or 2500))
             throw new InvalidCastException($"column {ordinal} is {GetDataTypeName(ordinal)}, not a NUMERIC or integer; GetSqlDecimal reads NUMERIC and integer columns only");
+        if (IsDBNull(ordinal)) return SqlDecimal.Null;
+        string text = Required(ordinal);
         try { return SqlDecimal.Parse(text.Trim()); }
-        catch (Exception e) when (e is FormatException or OverflowException)
+        catch (OverflowException e)
         {
             throw new SmartWireException($"the server text '{text}' is not a NUMERIC value that SqlDecimal holds (38 digits)", "22003", e);
+        }
+        catch (FormatException e)
+        {
+            // Review N1: text that is not a number is 22P02 (invalid text
+            // representation), as in GetBigInteger; 22003 is for a number
+            // that is too large.
+            throw new SmartWireException($"the server text '{text}' is not a NUMERIC value", "22P02", e);
         }
     }
 
