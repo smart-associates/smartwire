@@ -13,7 +13,7 @@ import {
 } from "./sql";
 import { checkTlsOptions, forwardSecret, tlsConnectOptions, tlsError, type TlsChoice } from "./tlsopts";
 import type {
-  CharVarcharEncoding, Column, ConnectOptions, Logger, QueryOptions, Result, Row, RowMode, StreamOptions, Value,
+  CharVarcharEncoding, Column, ConnectOptions, Logger, QueryOptions, Result, RowMode, StreamOptions, Value,
 } from "./types";
 import { WireReader } from "./wire";
 import { objectKeys, toObject } from "./rows";
@@ -472,7 +472,7 @@ export class Connection {
    * throws; the server has run all of them (`error.results`). Use
    * queryAll() for multi-statement SQL.
    */
-  async query<R extends Row = Row>(sql: string, params?: readonly unknown[], options?: QueryOptions): Promise<Result<R>> {
+  async query<R = Record<string, Value>>(sql: string, params?: readonly unknown[], options?: QueryOptions): Promise<Result<R>> {
     const results = await this.queryAll<R>(sql, params, options);
     if (results.length > 1) {
       throw new SmartWireError(`the SQL text has ${results.length} statements and the server ran all of them; ` +
@@ -486,7 +486,7 @@ export class Connection {
    * order. On a server error in statement k, `error.results` holds the
    * results before k; the server does not run the rest.
    */
-  async queryAll<R extends Row = Row>(sql: string, params?: readonly unknown[], options: QueryOptions = {}): Promise<Result<R>[]> {
+  async queryAll<R = Record<string, Value>>(sql: string, params?: readonly unknown[], options: QueryOptions = {}): Promise<Result<R>[]> {
     const text = params === undefined ? sql : renderParams(sql, params);
     const mode = options.rowMode ?? this.rowMode;
     let raw: RawResult[];
@@ -528,7 +528,7 @@ export class Connection {
    * cancel would abort the transaction). The socket never closes in the
    * middle of an answer.
    */
-  stream<R extends Row = Row>(sql: string, params?: readonly unknown[], options: StreamOptions = {}): RowStream<R> {
+  stream<R = Record<string, Value>>(sql: string, params?: readonly unknown[], options: StreamOptions = {}): RowStream<R> {
     const text = params === undefined ? sql : renderParams(sql, params);
     return new RowStream<R>(this, text, options, options.rowMode ?? this.rowMode);
   }
@@ -1075,7 +1075,7 @@ export class Connection {
 }
 
 /** Convert an internal result to the row mode of the call. */
-function shape<R extends Row>(r: RawResult, mode: RowMode): Result<R> {
+function shape<R>(r: RawResult, mode: RowMode): Result<R> {
   if (mode === "array") return r as unknown as Result<R>;
   const keys = objectKeys(r.columns);
   return { ...r, rows: r.rows.map((row) => toObject(keys, row)) as R[] };

@@ -3,7 +3,7 @@
 
 import { connect, type Connection } from "./connection";
 import { SmartWireError } from "./errors";
-import type { ConnectOptions, QueryOptions, Result, Row } from "./types";
+import type { ConnectOptions, QueryOptions, Result, Value } from "./types";
 
 export interface PoolOptions extends ConnectOptions {
   /** The most connections open at one time. Default 10. */
@@ -157,7 +157,7 @@ export class Pool {
   }
 
   /** Run one statement on a pool connection. */
-  query<R extends Row = Row>(sql: string, params?: readonly unknown[], options?: QueryOptions): Promise<Result<R>> {
+  query<R = Record<string, Value>>(sql: string, params?: readonly unknown[], options?: QueryOptions): Promise<Result<R>> {
     return this.use((c) => c.query<R>(sql, params, options));
   }
 

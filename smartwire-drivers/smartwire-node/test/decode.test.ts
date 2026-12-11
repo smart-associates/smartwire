@@ -11,7 +11,10 @@ const quiet = { warn: (): void => undefined };
 
 function le(n: number, size: number, signed = true): Buffer {
   const b = Buffer.alloc(size);
-  if (size === 1) signed ? b.writeInt8(n) : b.writeUInt8(n);
+  if (size === 1) {
+    if (signed) b.writeInt8(n);
+    else b.writeUInt8(n);
+  }
   else if (size === 2) b.writeInt16LE(n);
   else b.writeInt32LE(n);
   return b;
@@ -79,7 +82,7 @@ describe("DBOS tuples: every type", () => {
   it("decodes each type to its JavaScript value", async () => {
     await withServer(answer, { rowMode: "array" }, async (c) => {
       const r = await c.query("SELECT * FROM all_types");
-      const v = r.rows[0] as unknown[];
+      const v = r.rows[0] as unknown as unknown[];
       assert.equal(v[0], -128);
       assert.equal(v[1], -32768);
       assert.equal(v[2], 2147483647);

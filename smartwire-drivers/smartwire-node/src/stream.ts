@@ -248,7 +248,7 @@ const registry = new FinalizationRegistry<StreamCore>((core) => core.dropped());
  * `columns` is set when the row descriptor arrives. `result` is the
  * statement's result (command tag and notices, no rows) after the end.
  */
-export class RowStream<R extends Row = Row> implements AsyncIterableIterator<R> {
+export class RowStream<R = Record<string, Value>> implements AsyncIterableIterator<R> {
   private readonly core: StreamCore;
 
   /** @internal Use Connection.stream(). */

@@ -4,10 +4,12 @@
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { connect } from "../src/index";
+import { checkTlsOptions, tlsConnectOptions } from "../src/tlsopts";
 import { FakeNps, target } from "./fakenps";
 
 let dir: string;
@@ -156,8 +158,6 @@ describe("TLS options (unit)", () => {
   // Node's own default floor is TLS 1.2 too, so a fake server cannot show
   // that the driver sets it; the options can. A process that starts Node
   // with --tls-min-v1.0 must still get TLS 1.2 from the driver.
-  const net = require("node:net") as typeof import("node:net");
-  const { checkTlsOptions, tlsConnectOptions } = require("../src/tlsopts") as typeof import("../src/tlsopts");
   const quiet = { warn: (): void => undefined };
 
   it("sets TLS 1.2 as the floor and checks the certificate by default", () => {
