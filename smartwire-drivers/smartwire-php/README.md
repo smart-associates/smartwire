@@ -141,8 +141,9 @@ Offline test: `php -d ffi.enable=1 test/char_varchar_encoding_952_test.php`.
 ## Session settings from files and the environment (#981)
 
 Since 0.2.12, libsmartwire applies NPS session settings (time zone, client
-name, priority, query timeout and more) to EVERY PHP connect. The PHP API
-has no parameter for them yet. Three sources give settings, lowest first:
+name, priority, query timeout and more) to EVERY PHP connect. Four sources
+give settings, lowest first (the `session` parameter of `connect()` is the
+fourth, see [Session settings per connection](#session-settings-per-connection-985)):
 
 1. The machine file `/etc/smartwire/session.conf`.
 2. The user file `~/.smartwire/session.conf` (of the user that runs PHP,
@@ -208,8 +209,8 @@ print_r($nz->tlsInfo());   // ['protocol' => 'TLSv1.2', 'cipher' => ..., 'forwar
   before any network I/O.
 - libsmartwire offers TLS 1.2 and later only, at OpenSSL security level 1
   (#179). An appliance that offers only TLS 1.0/1.1 fails the connect.
-- These calls need libsmartwire 0.2.9 or later (`SmartWire::MIN_LIBRARY_VERSION`),
-  which has `smartwire_connect_opts_flags` (#134). With an older library,
+- These calls need libsmartwire 0.2.12 or later (`SmartWire::MIN_LIBRARY_VERSION`,
+  #985), which has `smartwire_connect_opts_flags` (#134) and the API of #981. With an older library,
   every connect throws a `SmartWireException` that names the library path,
   its version and the missing function.
 
@@ -227,8 +228,9 @@ query runs. So libsmartwire sends the NPS cancel request on a new socket,
 reads the rest of the answer (at most 10 s), and closes the connection only
 if that fails. A transaction that the cancelled call itself opened is rolled
 back; one that you opened earlier stays `TX_FAILED` until your ROLLBACK.
-There is no `cancel()` method: PHP runs one call at a time, so no PHP code can
-run while a query call waits.
+PHP runs one call at a time, so no PHP code can run while a `query()` call
+waits: the timeout is the way to stop such a statement. Inside a stream,
+`cancel()` stops it (see [Cancel](#cancel-985)).
 
 ## Multi-statement results, notices and transactions (#175)
 
@@ -359,9 +361,128 @@ foreach ($nz->stream('SELECT id, name FROM big_table') as $row) {
 - `stream()` is a generator. The SQL is sent when the `foreach` starts.
 - A `break` out of the `foreach` reads the rest of the answer and drops it. The driver never closes the socket mid-answer (NPS 7.2 restarts when a client does that). It sends no cancel, so a `break` out of a large result takes the time to read the rest. To stop a long statement, use `setQueryTimeout()`. A server that sends no data for the drain timeout during that read (connect parameter `$drainTimeoutMs` or `setDrainTimeout()`, default 60 s, counted again from each read) ends it: the driver closes the connection, with no cancel, and the next call throws. The error says that the server may still run the statement and rolls back an open transaction.
 - While a stream is open, every other query call on the connection throws "a stream is open on this connection".
-- `stream()` gives the rows of one statement and takes no parameters.
+- `stream()` gives the rows of one statement. Since 0.2.12 it takes `'?'` parameters as `queryParams()` does: `$nz->stream('SELECT * FROM t WHERE id > ?', [5])` (#985).
 - When the connection is closed with `close()` before the end of a stream, the next step of the `foreach` throws "the connection was closed before the end of the stream". The dropped rows never read as a complete result.
 - A fatal error inside the `foreach` (for example `max_execution_time`) skips the generator's `finally` block. A shutdown function of the driver then reads the rest of each open stream. **Limit:** after a `memory_limit` fatal error, PHP 8.0 runs no shutdown function and no `atexit()` handler (measured), so no code can read the rest. Size `memory_limit` so that the loop body cannot exhaust it.
+
+## Cancel (#985)
+
+`cancel()` sends the NPS cancel request for the statement that runs on the connection (libsmartwire `smartwire_cancel()`: a new socket, the login key). PHP runs one call at a time, so a statement runs while PHP code runs only inside a stream. Call `cancel()` in the `foreach` body to stop a statement whose other rows you do not need:
+
+```php
+foreach ($nz->stream('SELECT * FROM big_table') as $row) {
+    if (found($row)) {
+        $nz->cancel();   // true: the request was sent
+    }
+}
+// the next row read throws SmartWireException, getSqlState() === '57014'
+```
+
+- `cancel()` returns `false` when no statement runs, and sends nothing.
+- It throws when the request cannot be sent. A failed cancel never reads as "nothing to cancel".
+- libsmartwire never closes the socket of the connection. It reads the answer to its end, and the connection stays usable.
+- The cancel key goes in plaintext, also on a TLS session (NPS has no TLS cancel).
+- A cancel during row delivery on NPS 7.2 is under investigation (#1045).
+
+## Transactions (#985)
+
+```php
+$nz->beginTransaction();
+$nz->execute("INSERT INTO t VALUES (1)");
+$nz->commit();                    // or $nz->rollBack()
+
+$id = $nz->transaction(function (SmartWire $c) {
+    $c->execute("INSERT INTO t VALUES (2)");
+    return 2;                     // COMMIT, then transaction() returns 2
+});                               // an exception: ROLLBACK, then the same exception
+```
+
+The methods call the C transaction API (`smartwire_begin()`, `smartwire_commit()`, `smartwire_rollback()`):
+
+- `beginTransaction()` with a transaction open throws SQLSTATE `25001` and sends nothing. NPS answers a second BEGIN with a notice only.
+- `commit()` with no transaction open throws `25P01` and sends nothing. NPS answers such a COMMIT with a success tag. In a failed transaction (`TX_FAILED`) libsmartwire sends ROLLBACK and `commit()` throws `40000`. A COMMIT whose answer breaks off throws `08007`: check the data before a retry.
+- `rollBack()` sends ROLLBACK also with no transaction open, so it is safe in a clean-up path.
+- `inTransaction()` is true for `TX_ACTIVE` and `TX_FAILED`.
+- `transaction($fn)` commits when `$fn` returns and rolls back when it throws. A failed roll-back is logged at WARNING and never hides the exception of `$fn`.
+- A client decode error (SQLSTATE `22021`) does not fail the transaction. A server error does.
+
+## Session settings per connection (#985)
+
+```php
+$nz = SmartWire::connect($host, 'SALES', $user, $password, session: [
+    'time_zone' => 'Europe/Warsaw',
+    'client_application_name' => 'billing',
+    'query_timeout' => 600,        // seconds; the default of setQueryTimeout()
+]);
+```
+
+libsmartwire checks every name and value against `session-settings.json` before any network I/O. An unknown name or a bad value throws, and no socket opens. After the login, libsmartwire runs one SET per setting, after `SET CLIENT_VERSION`. A failed SET fails the connect. These values replace the values of the files and the environment, setting by setting. `true` and `false` go as true and false; a float as its shortest exact text. A key that is not a name, a value that is not a scalar and a NUL byte throw before any I/O. `connectKerberos()` takes the same parameter.
+
+## Prepared statements and batches (#985)
+
+```php
+$st = $nz->prepare('SELECT name FROM t WHERE id = ?');   // checked once, nothing sent
+$st->query([1]);                     // rows by name
+$st->execute([2])->getValues();      // a SmartWireResult
+foreach ($st->stream([3]) as $row) { ... }
+
+$counts = $nz->executeBatch('INSERT INTO t VALUES (?, ?)', [[1, 'a'], [2, 'b'], [3, null]]);
+// [1, 1, 1]; updateCount() is the total
+```
+
+- NPS has no server-side prepare on this protocol. `prepare()` (libsmartwire `smartwire_prepare()`) checks the SQL text and finds the placeholders once; each execute binds the values on the client, as `queryParams()` does.
+- `executeBatch()` sends many sets in one message (at most 1000 sets or 64 KiB of SQL text). With no transaction open, it runs in its own transaction: a failure rolls back every set. In an open transaction, a failed set fails the transaction. `getFailedSet()` on the exception names the set that failed (1 = the first).
+- Each set must hold one value per placeholder. A set with too few or too many values throws before anything is sent.
+- The statement must be one INSERT, UPDATE or DELETE. NPS runs each set as its own statement; for a bulk load, use an external table.
+
+## Typed values (#985)
+
+`setTypedFetch(true)` gives PHP types in every result and stream of the connection:
+
+| NPS type | PHP value |
+|---|---|
+| BYTEINT, SMALLINT, INTEGER, BIGINT | `int` |
+| REAL, DOUBLE PRECISION | `float` |
+| BOOLEAN | `bool` |
+| DATE, TIMESTAMP | `\DateTimeImmutable` in UTC (DATE at 00:00:00); the year is astronomical (44 BC is -43) |
+| NUMERIC | `string`, exact decimal text |
+| TIME, TIME WITH TIME ZONE, INTERVAL, character and binary types | `string` |
+
+libsmartwire converts each value (`smartwire_get_int64()` and so on). A value that does not convert exactly throws; it is never a zero. The default is strings. `SmartWireResult::getColumnTypes()` gives the type OID of each column.
+
+## PDO: SmartWirePDO (#985)
+
+```php
+use SmartAssociates\SmartWire\SmartWirePDO;
+
+$pdo = new SmartWirePDO('smartwire:host=nps.example.com;port=5480;dbname=SALES', $user, $password);
+$st = $pdo->prepare('SELECT id, name FROM customers WHERE region = :region');
+$st->execute(['region' => 'EU']);
+foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) { ... }
+```
+
+`SmartWirePDO` extends `\PDO`, and `SmartWirePDOStatement` extends `\PDOStatement`. Code that type-hints `\PDO` (a framework, or the PDO connection wrapper of Doctrine DBAL) accepts them.
+
+Why not `new PDO('smartwire:...')`: a real PDO driver is a compiled PHP extension. It must be built for each PHP minor version, each thread-safety build and each platform, and installed with root rights next to PHP. The SmartWire packages install one PHP file over libsmartwire. The userland classes keep the PDO contract (the methods, the fetch modes, the attributes, the error modes and `PDOException` with the SQLSTATE as its code) with no build step. They need ext-pdo, which every common PHP build has (RHEL: the `php-pdo` package). Without ext-pdo, the classes do not exist, and the `SmartWire` API still works.
+
+- DSN keys: `host`, `port`, `dbname` (also `database`), `security_level`, `kerberos` (1 = Kerberos login), `ssl_verify`, `ssl_root_cert`, `local_data_dir`, `char_varchar_encoding`, `require_forward_secrecy`, `drain_timeout_ms`. An unknown key and a key given twice throw.
+- The DSN cannot name the library: `lib=` throws. A DSN often comes from configuration that a less-trusted party can edit, and loading a native library runs its code. Give the path in the option `SmartWirePDO::ATTR_LIB_PATH` or in `SMARTWIRE_LIB`.
+- The password, the DSN and the options are `#[\SensitiveParameter]`: on PHP 8.2 and later a stack trace does not show them.
+- Options: the PDO attributes, `SmartWirePDO::ATTR_LIB_PATH`, `SmartWirePDO::ATTR_SESSION` (session settings), `SmartWirePDO::ATTR_UNBUFFERED`, `SmartWirePDO::ATTR_QUERY_TIMEOUT_MS`. `ATTR_PERSISTENT` throws `IM001`: SmartWire keeps no connection between requests.
+- Placeholders: `?` or `:name`, not both (`HY093`). The driver finds them with the lexer rules of libsmartwire: literals, quoted identifiers and comments are skipped, and `::` is a cast. The values are bound on the client (quotes doubled). `ATTR_EMULATE_PREPARES` is accepted and always reads true.
+- Values: `int`, `float` and `bool` by column type; NUMERIC and the date and time types are strings, as in other PDO drivers. `ATTR_STRINGIFY_FETCHES` gives strings. `ATTR_CASE` and `ATTR_ORACLE_NULLS` apply.
+- Fetch modes: `FETCH_ASSOC`, `NUM`, `BOTH`, `OBJ`, `NAMED`, `COLUMN`, `CLASS` (also with `FETCH_PROPS_LATE`), `INTO`, `BOUND`, `KEY_PAIR`, `FUNC`, `GROUP`, `UNIQUE`. `FETCH_LAZY`, `FETCH_CLASSTYPE` and scrollable cursors throw `IM001`.
+- Errors: `ERRMODE_EXCEPTION` (default), `ERRMODE_WARNING` and `ERRMODE_SILENT`. The exception is a `SmartWirePDOException` (a `PDOException`); `getCode()` is the SQLSTATE, `HY000` when libsmartwire names none.
+- Transactions: `beginTransaction()`, `commit()`, `rollBack()` and `inTransaction()` use the C transaction API. As in PDO, `commit()` and `rollBack()` with no transaction open throw and send nothing. `ATTR_AUTOCOMMIT` false throws `IM001`: use `beginTransaction()`.
+- `ATTR_UNBUFFERED` (connection or `prepare()` option): the rows stream from the socket, one per `fetch()`. The connection takes no other statement until the last row or `closeCursor()`. `closeCursor()` reads the rest with no cancel; `$pdo->getSmartWire()->cancel()` between two `fetch()` calls stops the statement.
+- `nextRowset()` reads each rowset of a multi-statement text without parameters.
+- `quote()` doubles single quotes and refuses a NUL byte. `lastInsertId()` throws `IM001`: NPS has no last-insert id. Read `NEXT VALUE FOR` a sequence.
+- `getSmartWire()` gives the native connection, for `cancel()`, `executeBatch()`, `stream()` and `notices()`.
+- PHP 8.0 makes `queryString` read-only for a subclass, so it is unset there; `getQueryString()` works on every version.
+
+## Async (#985)
+
+There is no async API. A fiber (Amp, ReactPHP, Revolt) can only wait without a block when the driver gives the event loop a socket to watch. libsmartwire has no such API: each call reads the socket to its end in C, so a fiber would block the whole event loop. An async PHP API needs a non-blocking libsmartwire API first.
 
 ## SQLSTATE of a server error (#817)
 
@@ -375,7 +496,9 @@ All classes are in the namespace `SmartAssociates\SmartWire`. The source is `src
 |---|---|
 | `SmartWire` | A connection. Created with `SmartWire::connect()` or `SmartWire::connectKerberos()`. |
 | `SmartWireResult` | The result of one statement, by column position. |
+| `SmartWireStatement` | A prepared statement (#985). Created with `SmartWire::prepare()`. |
 | `SmartWireException` | Every error of the driver. Extends `\RuntimeException`. |
+| `SmartWirePDO`, `SmartWirePDOStatement`, `SmartWirePDOException` | The PDO classes (#985). They exist when ext-pdo is loaded. |
 
 ### Connect
 
@@ -387,14 +510,14 @@ public static function connect(string $host, string $database, string $user,
     ?string $libPath = null, ?string $localDataDir = null,
     ?string $sslVerify = null, ?string $sslRootCert = null,
     bool $requireForwardSecrecy = false, int $drainTimeoutMs = 60000,
-    ?string $charVarcharEncoding = null): SmartWire
+    ?string $charVarcharEncoding = null, array $session = []): SmartWire
 
 public static function connectKerberos(string $host, string $database,
     string $user = '', int $port = 5480, int $securityLevel = 0,
     ?string $libPath = null, ?string $localDataDir = null,
     ?string $sslVerify = null, ?string $sslRootCert = null,
     bool $requireForwardSecrecy = false, int $drainTimeoutMs = 60000,
-    ?string $charVarcharEncoding = null): SmartWire
+    ?string $charVarcharEncoding = null, array $session = []): SmartWire
 ```
 
 Both throw `SmartWireException` when the connect fails. The message holds the reason from libsmartwire. `connectKerberos()` uses the ticket cache (`KRB5CCNAME`) and has no `$password`. `$host` must be the fully qualified name in the appliance keytab.
