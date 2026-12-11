@@ -13,6 +13,12 @@ Each check runs in a transaction (autocommit=False) on table I1025_T:
    stays usable.
 5. SMARTWIRE_TEST_CANCEL=1 only (never on NPS 7.2): query_timeout on a
    running SELECT raises QueryTimeoutError; rollback() and SELECT 1 work.
+6. SMARTWIRE_TEST_CANCEL=1 only: the hard cap (shortened to 3 s) sends
+   the held cancel of a running stream that the application stopped
+   reading.
+7. SMARTWIRE_TEST_CANCEL=1 only: the cap on a complete answer that the
+   application does not read: QueryTimeoutError, the row is not
+   committed, the connection stays usable.
 
 SMARTWIRE_TEST_NO_CANCEL=1 (use it on NPS 7.2): the test blocks every
 cancel request before it leaves the client, runs checks 1 to 3 only, and
@@ -37,6 +43,9 @@ import smartwire  # noqa: E402
 TABLE = "I1025_T"
 SLOW = ("select count(*) from _v_relation_column a cross join "
         "_v_relation_column b cross join _v_relation_column c")
+# S2 check 6: a stream of many rows that runs until a cancel.
+STREAM = ("select a.name from _v_relation_column a cross join "
+          "_v_relation_column b cross join _v_relation_column c")
 FAILS = []
 
 
@@ -214,6 +223,65 @@ def run(host):
         check(label, "5 SELECT 1 works after the timeout",
               [list(r) for r in cur.fetchall()] == [[1]])
         c.rollback()
+
+        # 6. The hard cap (S2), shortened to 3 s: the application stops
+        # fetching a running stream. No read happens, so only the timer
+        # of the held cancel can send it.
+        c.LATE_CANCEL_HARD_CAP = 3.0
+        del sent[:]
+        cur.fetch_size = 10
+        cur.query_timeout = 1
+        t0 = time.monotonic()
+        cur.execute(STREAM)
+        cur.fetchone()
+        time.sleep(2.5)
+        held = len(sent)
+        time.sleep(2.5)
+        check(label, "6 the paused stream holds the cancel, then the cap "
+              "sends it", held == 0 and len(sent) == 1,
+              "%d then %d, at %.1f s" % (held, len(sent), (
+                  sent[0] - t0) if sent else -1))
+        try:
+            while cur.fetchmany(1000):
+                pass
+            check(label, "6 the stream ends with QueryTimeoutError", False,
+                  "no error")
+        except smartwire.QueryTimeoutError:
+            check(label, "6 the stream ends with QueryTimeoutError", True)
+        cur.query_timeout = None
+        c.rollback()
+        cur.execute("SELECT 1")
+        check(label, "6 SELECT 1 works after the cap cancel",
+              [list(r) for r in cur.fetchall()] == [[1]])
+        c.rollback()
+
+        # 7. The cap on a complete answer that the application does not
+        # read: the cancel reaches the idle transaction, and the driver
+        # reports the late error (no silent success).
+        del sent[:]
+        cur.execute("INSERT INTO %s VALUES (107)" % TABLE)
+        cur.fetch_size = 2
+        cur.query_timeout = 1
+        cur.execute("SELECT n FROM %s WHERE n <= 5 ORDER BY n" % TABLE)
+        cur.fetchone()
+        time.sleep(5.0)
+        try:
+            cur.fetchall()
+            check(label, "7 the cap cancel on a complete answer is "
+                  "reported", False, "no error")
+        except smartwire.QueryTimeoutError as exc:
+            check(label, "7 the cap cancel on a complete answer is "
+                  "reported", len(sent) == 1 and "rollback()" in str(exc),
+                  len(sent))
+        cur.query_timeout = None
+        cur.fetch_size = 0
+        c.rollback()
+        check(label, "7 the row is not committed", committed(host, 107) == 0)
+        cur.execute("SELECT 1")
+        check(label, "7 SELECT 1 works after the late error",
+              [list(r) for r in cur.fetchall()] == [[1]])
+        c.rollback()
+        c.LATE_CANCEL_HARD_CAP = 30.0
 
     cur.execute("DROP TABLE %s" % TABLE)
     c.commit()
