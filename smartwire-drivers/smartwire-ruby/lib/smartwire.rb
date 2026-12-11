@@ -596,7 +596,8 @@ module SmartWire
                      local_data_dir: nil, require_forward_secrecy: false, unload_overwrite: false, unload_timestamp: false,
                      connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
                      tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
-                     drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS, char_varchar_encoding: 'latin9')
+                     drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS, char_varchar_encoding: 'latin9',
+                     autocommit: true, on_notice: nil)
       # (#748) A port outside 1..65535 reaches the OS wrapped (70000 became
       # 4464) or as a raw SocketError, so the login went to another service.
       # Refuse it here, before any network I/O. A String is refused too.
@@ -629,16 +630,28 @@ module SmartWire
       end
       # (#950) An unknown value raises here, before any network I/O.
       char_enc = SmartWire.char_varchar_encoding(char_varchar_encoding)
+      # (#983) Only true or false: a String such as 'false' is truthy in Ruby
+      # and would turn a wanted transaction into autocommit in silence.
+      unless [true, false].include?(autocommit)
+        raise Error, "autocommit must be true or false, got #{autocommit.inspect}; nothing was sent"
+      end
+      unless on_notice.nil? || on_notice.respond_to?(:call)
+        raise Error, "on_notice must respond to call (a Proc), got #{on_notice.class}; nothing was sent"
+      end
 
       client = new
       client.instance_variable_set(:@char_enc, char_enc)
       client.unload_overwrite = unload_overwrite == true
       client.unload_timestamp = unload_timestamp == true
       client.instance_variable_set(:@stream_drain_seconds, drain_seconds)
+      client.instance_variable_set(:@notice_handler, on_notice)
       client.instance_variable_set(:@keepalive,
                                    tcp_keepalive ? [tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count] : nil)
       client.send(:do_connect, host, port, database, user, password, security_level, kerberos,
                ssl_verify, ssl_root_cert, local_data_dir, require_forward_secrecy, connect_timeout)
+      # (#983) Set after the connect statements: they always run in autocommit.
+      client.instance_variable_set(:@autocommit, autocommit)
+      client
     end
 
     DEFAULT_CONNECT_TIMEOUT = 30
@@ -678,6 +691,9 @@ module SmartWire
       @busy = false
       @in_tx = false     # (#237) a transaction is open, by the tags
       @tx_failed = false # (#237) a statement in it failed
+      @autocommit = true # (#983) false: the driver sends BEGIN before a statement
+      @notices = []      # (#983) the notices of the last call
+      @notice_handler = nil
     end
 
     # #188: the NPS CancelRequest code (PostgreSQL CancelRequest), the deadline
@@ -749,6 +765,122 @@ module SmartWire
       raise Error, DATESTYLE_REFUSED if SmartWire.sets_datestyle?(sql)
 
       execute(sql)
+    end
+
+    # ---- transactions (#983) ------------------------------------------------
+    # NPS sends no transaction status. The driver follows the transaction
+    # from the command tags (#237): BEGIN opens it, COMMIT and ROLLBACK end
+    # it, also when they come from SQL text. After a statement fails inside
+    # a transaction, every statement except ROLLBACK raises
+    # TransactionAbortedError (25P02) and is not sent, and #commit rolls
+    # back and raises TransactionRolledBackError (40000), as the Python and
+    # JDBC drivers do (#140). NPS has no SAVEPOINT, so there are no nested
+    # transactions.
+
+    # (#983) true (the default): each statement commits on its own. false:
+    # the driver sends BEGIN before the first statement, and the statements
+    # run in one transaction until #commit or #rollback.
+    attr_reader :autocommit
+
+    # (#983) Setting true while a transaction is open commits it first (as
+    # JDBC setAutoCommit). When that commit raises, autocommit stays false.
+    def autocommit=(value)
+      raise Error, "autocommit must be true or false, got #{value.inspect}" unless [true, false].include?(value)
+
+      commit if value && !@autocommit && @in_tx
+      @autocommit = value
+    end
+
+    # (#983) true while a transaction is open (by the server tags).
+    def in_transaction? = @in_tx
+
+    # (#983) true when a statement failed inside the open transaction: only
+    # #rollback (or a COMMIT, which rolls back and raises 40000) ends it.
+    def transaction_failed? = @in_tx && @tx_failed
+
+    # (#983) The notices (Strings such as "NOTICE:  ...") of the last call,
+    # at most 100. Each call starts a new list.
+    def notices = @notices.dup
+
+    # (#983) Give each notice to the block (or Proc) as it arrives, or stop
+    # with nil. The block runs inside the read of the answer: keep it short.
+    # An error in it is logged as a WARNING and the statement goes on.
+    def on_notice(handler = nil, &blk)
+      h = blk || handler
+      raise Error, "on_notice needs a block, a Proc or nil, got #{h.class}" unless h.nil? || h.respond_to?(:call)
+
+      @notice_handler = h
+    end
+
+    # (#983) Send BEGIN. A transaction that is open already raises Error and
+    # sends nothing: NPS has no nested transactions.
+    def begin_transaction
+      raise Error, 'connection is closed' unless @s
+      raise Error, 'a transaction is open already (NPS has no nested transactions); nothing was sent' if @in_tx
+
+      execute('BEGIN')
+      raise Error, "BEGIN did not open a transaction (last transaction tag #{@tx_tag.inspect})" unless @in_tx
+
+      nil
+    end
+
+    # (#983) Commit the open transaction. With no open transaction it sends
+    # nothing. A failed transaction is rolled back and raises
+    # TransactionRolledBackError (40000). A COMMIT that the server rolls back
+    # raises 40000; a link lost during the COMMIT raises
+    # CommitOutcomeUnknownError (08007) (#252, #282).
+    def commit
+      raise Error, 'connection is closed' unless @s
+
+      settle_open_stream
+      return nil unless @in_tx
+
+      execute('COMMIT')
+      # Only this answer's own COMMIT tag is a commit: never success one
+      # answer behind.
+      return nil if !@in_tx && @tx_tag == 'COMMIT'
+
+      raise Error, "COMMIT did not end the transaction (last transaction tag #{@tx_tag.inspect})"
+    end
+
+    # (#983) Roll back the open transaction, also a failed one. With no open
+    # transaction it sends nothing.
+    def rollback
+      raise Error, 'connection is closed' unless @s
+
+      settle_open_stream
+      return nil unless @in_tx
+
+      execute('ROLLBACK')
+      return nil if !@in_tx && @tx_tag == 'ROLLBACK'
+
+      raise Error, "ROLLBACK was not confirmed by the server (last transaction tag #{@tx_tag.inspect}); " \
+                   'the transaction state is unknown'
+    end
+
+    # (#983) Run the block in a transaction and return its value.
+    #
+    #   c.transaction { |conn| conn.do('INSERT ...'); conn.do('UPDATE ...') }
+    #
+    # The block returns normally: COMMIT (a failed transaction raises 40000).
+    # The block raises, or leaves early (break, return, throw): ROLLBACK, and
+    # the exception goes on. An early exit is not a success, so the work is
+    # never committed by accident. A transaction that is open already raises
+    # Error and sends nothing (NPS has no SAVEPOINT).
+    def transaction
+      raise ArgumentError, 'transaction needs a block' unless block_given?
+      raise Error, 'a transaction is open already: NPS has no nested transactions; nothing was sent' if @in_tx
+
+      begin_transaction
+      done = false
+      begin
+        value = yield self
+        done = true
+      ensure
+        rollback_after_block unless done
+      end
+      commit
+      value
     end
 
     # (#816) Run a SELECT and give its rows one at a time, as the driver
@@ -885,14 +1017,59 @@ module SmartWire
       # answers on one socket. Refuse it; send nothing.
       settle_open_stream if sink.nil?
 
+      @notices = [] # (#983) each call starts a new list
+
       Thread.handle_interrupt(Object => :on_blocking) do
         @cancel_mutex.synchronize do
           @running = (@stmt_seq += 1)
           @query_thread = Thread.current
         end
+        implicit_begin(sql) if !@autocommit && !@in_tx && !tx_control?(sql)
         run_query(sql, sink)
       ensure
         finish_statement
+      end
+    end
+
+    # (#983) autocommit = false: open the transaction before the statement,
+    # as the Python driver (#146) and JDBC do. The state follows the server
+    # tags, so after a COMMIT or ROLLBACK the next statement opens a new one.
+    def implicit_begin(sql)
+      raise Error, "SQL text must be a String, got #{sql.class}: nothing was sent" unless sql.is_a?(String)
+      raise Error, 'empty SQL statement: nothing was sent to the server' if sql.strip.empty?
+
+      run_query('BEGIN')
+      return if @in_tx
+
+      raise Error, "BEGIN did not open a transaction (last transaction tag #{@tx_tag.inspect}); " \
+                   'the statement was not sent'
+    end
+
+    # (#983) A text that starts a transaction or ends one gets no implicit BEGIN.
+    TX_CONTROL = %w[BEGIN START COMMIT ROLLBACK ABORT END].freeze
+    def tx_control?(sql)
+      sql.is_a?(String) && TX_CONTROL.any? { |kw| first_keyword?(sql, kw) }
+    end
+
+    # (#983) Keep a notice of this call (at most MAX_NOTICES, at most
+    # MAX_NOTICE_CHARS characters: the oldest go first) and give it to the
+    # on_notice handler. A handler error must not stop the read of the
+    # answer: the rest of the answer would stay on the socket and the next
+    # statement would read it. The driver logs the error as a WARNING.
+    MAX_NOTICES = 100
+    MAX_NOTICE_CHARS = 1 << 20
+    def add_notice(text)
+      text = text[-MAX_NOTICE_CHARS..] if text.length > MAX_NOTICE_CHARS
+      @notices << text
+      @notices.shift while @notices.size > MAX_NOTICES
+      total = @notices.sum(&:length)
+      total -= @notices.shift.length while total > MAX_NOTICE_CHARS && @notices.size > 1
+      return unless (h = @notice_handler)
+
+      begin
+        h.call(text)
+      rescue StandardError => e
+        warn "smartwire: WARNING - the on_notice handler raised #{e.class}: #{e.message}; the statement goes on"
       end
     end
 
@@ -1266,6 +1443,7 @@ module SmartWire
           raise err
         when 'N' # notice
           text = read_body.split("\0").first.to_s.strip
+          add_notice(text) # (#983) the caller gets every notice
           # (#282) Keep a "COMMIT ignored" notice until the tag of its
           # statement arrives (any case: match it case-insensitively).
           ignored = text if text.match?(/commit ignored/i)
@@ -1637,6 +1815,18 @@ module SmartWire
       !!(s[i..] =~ /\A#{kw}(?![A-Za-z0-9_$])/i)
     end
 
+    # (#983) The block of #transaction did not end normally. Roll back when
+    # the connection still can. A failed ROLLBACK must not hide the error of
+    # the block: log it as a WARNING. A closed connection needs nothing: the
+    # server rolled back when the session ended.
+    def rollback_after_block
+      return unless @s && @in_tx
+
+      rollback
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      warn "smartwire: WARNING - the ROLLBACK after the transaction block failed (#{e.class}: #{e.message})"
+    end
+
     # (#237) A statement in a failed transaction. COMMIT: send ROLLBACK in
     # its place and raise 40000. Any other statement: raise 25P02. Nothing is
     # sent for that statement.
@@ -1757,6 +1947,7 @@ module SmartWire
 
         body = read_n_until(len, deadline) or return false
         note_tx_tag(body) if r == 'C'
+        add_notice(body.split("\0").first.to_s.strip) if r == 'N' # (#983) also while a drain runs
         # (#237) The cancelled statement failed: inside a transaction, NPS
         # has aborted the transaction. Later statements must raise 25P02 and
         # COMMIT must raise 40000, never read as success.

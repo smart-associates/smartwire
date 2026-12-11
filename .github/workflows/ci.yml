@@ -562,6 +562,8 @@ jobs:
       # (#816) each_row streams; early end drains, never closes mid-answer; timeout counts only the server wait
       - run: ruby smartwire-ruby/test/stream_816_test.rb
       - run: ruby smartwire-ruby/test/char_encoding_950_test.rb
+      # (#983) transaction API, autocommit, the failed state, notices
+      - run: ruby smartwire-ruby/test/tx_api_983_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl

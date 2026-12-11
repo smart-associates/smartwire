@@ -1,0 +1,256 @@
+#!/usr/bin/env ruby
+# Test for #983, part 1: the transaction API and notices.
+# - begin_transaction, commit, rollback, transaction { } and autocommit,
+#   with the failed-transaction state of #237 (25P02 until ROLLBACK; COMMIT
+#   of a failed transaction rolls back and raises 40000), as the Python and
+#   JDBC drivers (#140).
+# - autocommit = false: the driver sends BEGIN before the first statement,
+#   and again after each commit or rollback.
+# - A decode error (22021) is a client-side read error: it does not fail the
+#   transaction (coordinator rule).
+# - Notices: Client#notices holds the notices of the last call; on_notice
+#   gets each notice as it arrives.
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+require 'smartwire'
+require_relative 'fake_nps_816'
+
+SmartWire::Client.drain_seconds = 4
+
+def notice(text) = msg('N', "NOTICE:  #{text}\n\0")
+BAD_UTF8 = "ab\xE9cd".b
+
+def varchar_desc = msg('T', [1].pack('s>') + "V\0" + [1043, -1, -1].pack('l> s> l>') + "\0")
+
+def bad_tuple
+  head = [0, 1, 0, 0, 0, 0, 4, 0, 1].pack('l>9')
+  field = [SmartWire::Client::SW_VARCHAR, 40, 0, 0, 0, 0, 0, 0, 0].pack('l>9')
+  rec = "\0\0\0\0".b + [BAD_UTF8.bytesize + 2].pack('v') + BAD_UTF8
+  rec << "\0" if rec.bytesize.odd?
+  msg('X', head + field) + msg('Y', [rec.bytesize].pack('l>') + rec)
+end
+
+# The fake follows the transaction like NPS: after an error inside a
+# transaction it answers *ABORT STATE*, and COMMIT then rolls back.
+class TxFake
+  attr_reader :fake
+
+  def initialize
+    @in_tx = false
+    @failed = false
+    @fake = FakeNps.new { |sql, c, _f| c.write(answer(sql)) }
+  end
+
+  def seen = @fake.seen.reject { |s| s.start_with?('set ') }
+
+  def answer(sql)
+    up = sql.strip.upcase
+    return done('BEGIN') + ready.tap { @in_tx = true; @failed = false } if up == 'BEGIN'
+    return done('ROLLBACK') + ready.tap { @in_tx = false; @failed = false } if up == 'ROLLBACK'
+    if up == 'COMMIT'
+      was = @failed
+      @in_tx = false
+      @failed = false
+      return was ? notice('transaction is aborted, COMMIT ignored') + done('COMMIT') + ready : done('COMMIT') + ready
+    end
+    return notice('current transaction is aborted') + done('*ABORT STATE*') + ready if @failed
+    case up
+    when 'FAIL'
+      @failed = true if @in_tx
+      server_error('ERROR:  division by zero')
+    when 'NOTE' then notice('one') + notice('two') + row_desc + data_row(1) + done + ready
+    when 'BAD' then varchar_desc + bad_tuple + done + ready
+    else row_desc + data_row(1) + done + ready
+    end
+  end
+end
+
+t = TxFake.new
+c = connect(t.fake)
+
+# ---- defaults ---------------------------------------------------------------
+check(c.autocommit == true, 'autocommit is true by default')
+check(!c.in_transaction? && !c.transaction_failed?, 'no transaction at connect')
+before = t.seen.size
+c.commit
+c.rollback
+check(t.seen.size == before, "commit and rollback with no transaction send nothing: #{t.seen.last(2)}")
+
+# ---- begin / commit ---------------------------------------------------------
+c.begin_transaction
+check(c.in_transaction?, 'begin_transaction opens a transaction')
+begin
+  c.begin_transaction
+  check(false, 'a second begin_transaction must raise')
+rescue SmartWire::Error => e
+  check(e.message.include?('open'), "second begin: #{e.message}")
+end
+c.query('SELECT 1')
+c.commit
+check(!c.in_transaction?, 'commit ends the transaction')
+check(t.seen.last(3) == %w[BEGIN SELECT\ 1 COMMIT], "begin, select, commit: #{t.seen.last(3)}")
+
+# ---- rollback ---------------------------------------------------------------
+c.begin_transaction
+c.query('SELECT 1')
+c.rollback
+check(!c.in_transaction? && t.seen.last == 'ROLLBACK', "rollback sends ROLLBACK: #{t.seen.last}")
+
+# ---- the failed state: 25P02 until rollback, commit raises 40000 ------------
+c.begin_transaction
+begin
+  c.query('FAIL')
+  check(false, 'FAIL must raise')
+rescue SmartWire::Error => e
+  check(e.message.include?('division by zero'), "server error: #{e.message}")
+end
+check(c.transaction_failed?, 'the transaction is failed after the error')
+n = t.seen.size
+begin
+  c.query('SELECT 1')
+  check(false, 'a statement in a failed transaction must raise')
+rescue SmartWire::TransactionAbortedError => e
+  check(e.sqlstate == '25P02', "25P02, got #{e.sqlstate}")
+end
+check(t.seen.size == n, 'the refused statement was not sent')
+begin
+  c.commit
+  check(false, 'commit of a failed transaction must raise')
+rescue SmartWire::TransactionRolledBackError => e
+  check(e.sqlstate == '40000', "40000, got #{e.sqlstate}")
+end
+check(t.seen.last == 'ROLLBACK', "commit of a failed transaction sends ROLLBACK: #{t.seen.last}")
+check(!c.in_transaction? && !c.transaction_failed?, 'no transaction after the failed commit')
+
+# ---- transaction { } ---------------------------------------------------------
+v = c.transaction { |conn| conn.query('SELECT 1').rows }
+check(v == [['1']], "transaction returns the block value: #{v.inspect}")
+check(t.seen.last(3) == %w[BEGIN SELECT\ 1 COMMIT], "transaction commits: #{t.seen.last(3)}")
+begin
+  c.transaction do |conn|
+    conn.query('SELECT 1')
+    raise ArgumentError, 'boom'
+  end
+  check(false, 'the block error must propagate')
+rescue ArgumentError => e
+  check(e.message == 'boom', 'the original error propagates')
+end
+check(t.seen.last == 'ROLLBACK' && !c.in_transaction?, "an error in the block rolls back: #{t.seen.last}")
+# A non-local exit (break) is not a success: roll back.
+c.transaction { |conn| conn.query('SELECT 1'); break }
+check(t.seen.last == 'ROLLBACK', "a break out of the block rolls back: #{t.seen.last}")
+# Nested: refused, nothing sent, the outer transaction stays.
+c.transaction do |conn|
+  n = t.seen.size
+  begin
+    conn.transaction { conn.query('SELECT 1') }
+    check(false, 'a nested transaction must raise')
+  rescue SmartWire::Error => e
+    check(e.message.include?('nested') && t.seen.size == n, "nested refused, nothing sent: #{e.message}")
+  end
+end
+check(t.seen.last == 'COMMIT', 'the outer transaction commits')
+# A block that rescues a server error and returns: the commit raises 40000.
+begin
+  c.transaction do |conn|
+    begin
+      conn.query('FAIL')
+    rescue SmartWire::Error
+      nil
+    end
+    :done
+  end
+  check(false, 'a transaction with a failed statement must not read as committed')
+rescue SmartWire::TransactionRolledBackError => e
+  check(e.sqlstate == '40000', "40000 at the end of the block: #{e.sqlstate}")
+end
+check(!c.in_transaction?, 'no transaction after the rolled-back block')
+
+# ---- 22021 does not fail the transaction ------------------------------------
+c2 = connect(t.fake, char_varchar_encoding: 'utf8')
+c2.transaction do |conn|
+  begin
+    conn.query('BAD')
+    check(false, 'BAD must raise 22021')
+  rescue SmartWire::CharDecodeError
+    nil
+  end
+  check(!conn.transaction_failed?, 'a decode error does not fail the transaction')
+  check(conn.query('SELECT 1').rows == [['1']], 'the next statement runs after 22021')
+end
+check(t.seen.last == 'COMMIT', "the commit after a 22021 sends COMMIT: #{t.seen.last}")
+c2.close
+
+# ---- autocommit = false -----------------------------------------------------
+c.autocommit = false
+check(t.seen.last == 'COMMIT', 'setting autocommit sends nothing')
+n = t.seen.size
+c.query('SELECT 1')
+check(t.seen[n..] == ['BEGIN', 'SELECT 1'] && c.in_transaction?, "implicit BEGIN: #{t.seen[n..]}")
+c.query('SELECT 1')
+check(t.seen.size == n + 3, 'no second BEGIN inside the open transaction')
+c.commit
+n = t.seen.size
+c.each_row('SELECT 1') { |_r| nil }
+check(t.seen[n..] == ['BEGIN', 'SELECT 1'], "each_row opens the transaction too: #{t.seen[n..]}")
+c.rollback
+# A BEGIN, COMMIT or ROLLBACK text gets no extra BEGIN.
+n = t.seen.size
+c.query('BEGIN')
+check(t.seen[n..] == ['BEGIN'], "no implicit BEGIN before BEGIN: #{t.seen[n..]}")
+# autocommit = true while a transaction is open commits it (as JDBC).
+c.autocommit = true
+check(t.seen.last == 'COMMIT' && !c.in_transaction? && c.autocommit, 'autocommit = true commits')
+n = t.seen.size
+c.query('SELECT 1')
+check(t.seen[n..] == ['SELECT 1'], 'autocommit again: no BEGIN')
+c.close
+c3 = connect(t.fake, autocommit: false)
+n = t.seen.size
+c3.query('SELECT 1')
+check(t.seen[n..] == ['BEGIN', 'SELECT 1'], "connect(autocommit: false): #{t.seen[n..]}")
+c3.rollback
+c3.close
+begin
+  connect(t.fake, autocommit: 'no')
+  check(false, 'autocommit must be true or false')
+rescue SmartWire::Error => e
+  check(e.message.include?('autocommit'), e.message)
+end
+
+# ---- notices ----------------------------------------------------------------
+got = []
+c4 = connect(t.fake, on_notice: ->(text) { got << text })
+c4.query('NOTE')
+check(c4.notices == ['NOTICE:  one', 'NOTICE:  two'], "notices of the call: #{c4.notices.inspect}")
+check(got == ['NOTICE:  one', 'NOTICE:  two'], "on_notice got each notice: #{got.inspect}")
+c4.query('SELECT 1')
+check(c4.notices.empty?, 'the next call clears the notices')
+c4.on_notice { |text| raise "handler bug #{text}" }
+begin
+  r = c4.query('NOTE')
+  check(r.rows == [['1']], 'a failing handler does not break the statement')
+rescue StandardError => e
+  check(false, "a handler error must not break the statement: #{e.class}: #{e.message}")
+end
+check(c4.query('SELECT 1').rows == [['1']], 'the connection is in step after a handler error')
+c4.on_notice(nil)
+# The COMMIT-ignored notice reaches the caller too.
+c4.begin_transaction
+c4.query('FAIL') rescue nil
+c4.instance_variable_set(:@tx_failed, false) # let COMMIT go out, as an unseen failure
+begin
+  c4.commit
+  check(false, 'COMMIT ignored must raise')
+rescue SmartWire::TransactionRolledBackError
+  check(c4.notices.any? { |n| n.include?('COMMIT ignored') }, "commit-ignored notice kept: #{c4.notices.inspect}")
+end
+# At most 100 notices are kept: the oldest go first.
+many = FakeNps.new { |_sql, s, _f| s.write((1..150).map { |i| notice("n#{i}") }.join + row_desc + data_row(1) + done + ready) }
+c5 = connect(many)
+c5.query('SELECT 1')
+check(c5.notices.size == 100 && c5.notices.first == 'NOTICE:  n51', "100 newest notices: #{c5.notices.size} #{c5.notices.first}")
+c5.close
+many.close
+c4.close
+t.fake.close
+finish!
