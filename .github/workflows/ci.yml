@@ -263,6 +263,7 @@ jobs:
           python smartwire-airbyte/test/binary_809_test.py
           python smartwire-arrow/test/numeric_ps_577_test.py
           python smartwire-arrow/test/binary_byteint_808_test.py
+          python smartwire-arrow/test/encoding_958_test.py
       - name: rebuild the three wheels from driver-src
         run: |
           pip install --upgrade setuptools wheel
