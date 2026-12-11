@@ -170,7 +170,7 @@ selects the decoder. Set it to the character set of the database.
 | `latin1`, `latin`, `iso-8859-1` | ISO 8859-1 |
 | `utf8`, `utf-8` | UTF-8, strict |
 
-- NCHAR, NVARCHAR and JSON are always UTF-8.
+- NCHAR and NVARCHAR are always UTF-8. JSON, JSONB and JSONPATH have their own rule: see [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063).
 - `Connection::connect` refuses any other value before any network I/O.
 - With `utf8`, a value that is not valid UTF-8 fails the call with SQLSTATE
   `22021`. The error names the column. The driver never gives NULL, an empty
@@ -184,6 +184,26 @@ selects the decoder. Set it to the character set of the database.
 let mut opts = ConnectOpts::new("nps-host", "DEVELOPMENT", "admin", "password");
 opts.char_varchar_encoding = "utf8".into();
 let mut conn = Connection::connect(&opts)?;
+```
+
+## JSON, JSONB and JSONPATH encoding (#1063)
+
+NPS 11.2 has no fixed wire encoding for JSON, JSONB and JSONPATH values. Measured in a LATIN9 database: when every character of a value exists in LATIN9, the server sends LATIN9 bytes (`é` is `e9`). When one character does not exist in LATIN9, the server sends the UTF-8 bytes of the whole value. `ConnectOpts::json_encoding` selects the decoder. The rule is the same for a table column and for an expression with no FROM.
+
+| Value (case-insensitive) | Decoder |
+|---|---|
+| `auto` (default) | UTF-8. When the bytes are not valid UTF-8: LATIN9. It never fails. |
+| `utf8`, `utf-8` | UTF-8, strict. A value that is not valid UTF-8 fails the call with SQLSTATE `22021`. |
+| `latin9`, `latin-9`, `iso-8859-15` | ISO 8859-15 for every value. |
+
+- Limit of the server: a LATIN9 value whose bytes are also valid UTF-8 reads as the UTF-8 text with `auto`. Example: the stored text `Ã©` has the bytes `c3 a9` and reads as `é`. The bytes cannot show this case. Use `latin9` if your data holds such values and no character outside LATIN9.
+- `Connection::connect` refuses any other value before any network I/O.
+- A `22021` error never fails an open transaction.
+- NPS 7.2 has no JSON types.
+
+```rust
+let mut opts = ConnectOpts::new("nps-host", "DEVELOPMENT", "admin", "password");
+opts.json_encoding = "utf8".into();
 ```
 
 ## Session settings (#980)
@@ -246,6 +266,7 @@ The crate has one cargo feature, `tls`. It is off by default and links the syste
 | `tcp_keepalive_count` | `u32` | `4` | Unanswered probes before the OS drops the link. Valid 1 to 127. |
 | `drain_timeout` | `std::time::Duration` | `DEFAULT_DRAIN_TIMEOUT` (60 s) | No-data limit while a `query_iter()` stream ends early. Must be greater than 0. |
 | `char_varchar_encoding` | `String` | `"latin9"` | Decoder of CHAR, VARCHAR and VARFIXEDCHAR values. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-947). |
+| `json_encoding` | `String` | `"auto"` | Decoder of JSON, JSONB and JSONPATH values. See [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063). |
 | `session` | `Vec<(String, String)>` | empty | Session settings of this connection, for example `("time_zone", "Europe/Warsaw")`. See [Session settings](#session-settings-980). |
 
 See [TLS](#tls), [TLS 1.2 floor](#tls-12-floor-179), [TCP keepalive](#tcp-keepalive-257) and [CHAR and VARCHAR encoding](#char-and-varchar-encoding-947).
@@ -287,6 +308,7 @@ let mut conn = Connection::connect(&opts)?;
 | `set_drain_timeout(&mut self, d: Duration)` | `Result<()>` | Set the drain timeout. Zero is an error. |
 | `drain_timeout(&self)` | `Duration` | The current drain timeout. |
 | `char_varchar_encoding(&self)` | `&'static str` | The CHAR and VARCHAR decoder: `"latin9"`, `"latin1"` or `"utf8"`. |
+| `json_encoding(&self)` | `&'static str` | The JSON decoder: `"auto"`, `"utf8"` or `"latin9"`. |
 | `cancel_handle(&self)` | `Option<CancelHandle>` | A handle that cancels the running query from another thread. `None` when the server sent no cancel key. |
 
 `query()` and `execute()` refuse `SET DATESTYLE` before anything is sent, because the driver reads ISO dates only.

@@ -89,6 +89,10 @@ const NZ_NVARCHAR: i32 = 26;
 const NZ_JSON: i32 = 30;
 const NZ_JSONB: i32 = 31;
 const NZ_JSONPATH: i32 = 32;
+/// (#1063) The type OIDs of the JSON types in a row description ('T').
+const OID_JSON: i32 = 2652;
+const OID_JSONB: i32 = 2653;
+const OID_JSONPATH: i32 = 2654;
 
 // external-table block protocol statuses
 const EXTAB_SOCK_DATA: i32 = 1;
@@ -673,12 +677,25 @@ pub struct ConnectOpts {
     /// "latin9" (default, ISO-8859-15), "latin1" (ISO-8859-1) or "utf8".
     /// Also accepted, case-insensitive: "latin-9", "iso-8859-15", "latin",
     /// "iso-8859-1" and "utf-8". Set it to the character set of the
-    /// database. NCHAR, NVARCHAR and JSON are always UTF-8: (#964) a value
+    /// database. NCHAR and NVARCHAR are always UTF-8: (#964) a value
     /// of these types that is not valid UTF-8 fails the query with SQLSTATE
     /// 22021, whatever this option is. [`Connection::connect`] refuses an unknown value before any network
     /// I/O. With "utf8", a value that is not valid UTF-8 fails the query
     /// with SQLSTATE 22021; the driver never replaces the bytes.
     pub char_varchar_encoding: String,
+    /// (#1063, contract 9.11) The decoder of JSON, JSONB and JSONPATH
+    /// values: "auto" (default), "utf8" or "latin9" (case-insensitive).
+    /// NPS 11.2 has no fixed encoding for these types: in a LATIN9 database
+    /// it sends LATIN9 bytes when every character of the value exists in
+    /// LATIN9, and the UTF-8 bytes of the whole value otherwise. "auto"
+    /// decodes UTF-8 and, when the bytes are not valid UTF-8, LATIN9; it
+    /// never fails. Limit of the server: a LATIN9 value whose bytes are
+    /// also valid UTF-8 (`Ã©`, bytes `c3 a9`) reads as the UTF-8 character
+    /// (`é`); the bytes cannot show this case. "utf8" is strict (a value
+    /// that is not UTF-8 fails with SQLSTATE 22021), and "latin9" decodes
+    /// every value as LATIN9. [`Connection::connect`] refuses an unknown
+    /// value before any network I/O.
+    pub json_encoding: String,
     /// (#980) Session settings of this connection: (name, value) pairs of
     /// the shared catalog `session-settings.json`, for example
     /// `("time_zone", "Europe/Warsaw")` or `("query_timeout", "600")`.
@@ -719,6 +736,7 @@ impl ConnectOpts {
             tcp_keepalive_count: 4,
             drain_timeout: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
             char_varchar_encoding: "latin9".into(),
+            json_encoding: "auto".into(),
             session: Vec::new(),
         }
     }
@@ -749,6 +767,7 @@ impl ConnectOpts {
             tcp_keepalive_count: 4,
             drain_timeout: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
             char_varchar_encoding: "latin9".into(),
+            json_encoding: "auto".into(),
             session: Vec::new(),
         }
     }
@@ -803,6 +822,8 @@ pub struct Connection {
     ext_load_error: Option<String>,
     /// (#947) ConnectOpts::char_varchar_encoding.
     char_enc: latin9::CharEncoding,
+    /// (#1063) ConnectOpts::json_encoding.
+    json_enc: latin9::JsonEncoding,
     /// (#947, #964) The first value of this call that the driver could not
     /// decode (CHAR or VARCHAR with `char_enc`; NCHAR, NVARCHAR, JSON or a
     /// text row as UTF-8), and the count of results kept before its result
@@ -1607,6 +1628,8 @@ impl Connection {
         // (#947) An unknown encoding fails here. A silent fall-back to
         // LATIN9 would give wrong text in every row with no error.
         let char_enc = latin9::CharEncoding::parse(&opts.char_varchar_encoding).map_err(Error::new)?;
+        // (#1063) The same for the decoder of the JSON types.
+        let json_enc = latin9::JsonEncoding::parse(&opts.json_encoding).map_err(Error::new)?;
         // (#816) A zero drain_timeout would fail every early end at once.
         if opts.drain_timeout.is_zero() {
             return Err(Error::new(
@@ -1684,7 +1707,7 @@ impl Connection {
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
             local_data_dir: opts.local_data_dir.clone(), unload_overwrite: opts.unload_overwrite, unload_timestamp: opts.unload_timestamp, unl_created: None, ext_refused: None,
-            ext_load_error: None, char_enc, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, char_enc, json_enc, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
@@ -2701,6 +2724,11 @@ impl Connection {
     /// "latin1" or "utf8"; see [`ConnectOpts::char_varchar_encoding`].
     pub fn char_varchar_encoding(&self) -> &'static str { self.char_enc.name() }
 
+    /// (#1063) The canonical name of the decoder of JSON, JSONB and
+    /// JSONPATH values: "auto", "utf8" or "latin9"; see
+    /// [`ConnectOpts::json_encoding`].
+    pub fn json_encoding(&self) -> &'static str { self.json_enc.name() }
+
     /// (#188) A handle that cancels the running query from another thread;
     /// see [`CancelHandle`]. `None` when the server sent no BackendKeyData.
     pub fn cancel_handle(&self) -> Option<CancelHandle> {
@@ -2890,7 +2918,16 @@ impl Connection {
                         // UTF-8. (#964) Strict: the lossy decode gave U+FFFD in
                         // silence. Read the rest of the row, so that a
                         // malformed message still fails at once.
-                        let mut text = match latin9::utf8(v) {
+                        // (#1063, contract 9.11) A JSON, JSONB or JSONPATH
+                        // value has the same bytes here as on the table
+                        // path: UTF-8, else LATIN9.
+                        let is_json = matches!(rs.columns[i].oid, OID_JSON | OID_JSONB | OID_JSONPATH);
+                        let decoded = if is_json { self.json_enc.decode(v) } else {
+                            latin9::utf8(v).map_err(|why| format!(
+                                "the bytes of a text-format value are not valid UTF-8 ({why}); \
+                                 the session encoding is UTF-8"))
+                        };
+                        let mut text = match decoded {
                             Ok(t) => t,
                             Err(why) => {
                                 if bad.is_none() { bad = Some((i, why)); }
@@ -2910,9 +2947,7 @@ impl Connection {
                     }
                     if let Some((col, why)) = bad {
                         let name = rs.columns.get(col).map(|c| c.name.clone()).unwrap_or_default();
-                        self.note_decode_error(col, &name, &format!(
-                            "the bytes of a text-format value are not valid UTF-8 ({why}); \
-                             the session encoding is UTF-8"));
+                        self.note_decode_error(col, &name, &why);
                     }
                     // (#947, #964) After a value that could not be decoded,
                     // the rows of this call are incomplete: drop the later
@@ -2933,7 +2968,7 @@ impl Connection {
                     // (#947) After a value that could not be decoded, the
                     // rows of this call are incomplete: drop the later rows,
                     // but still check that each message is well formed.
-                    match d.decode_tuple(&body, rs.columns.len(), self.char_enc)? {
+                    match d.decode_tuple(&body, rs.columns.len(), self.char_enc, self.json_enc)? {
                         Ok(_) if self.decode_error.is_some() => {}
                         Ok(row) => {
                             if st.stream { return Ok(st.yield_row(row)); }
@@ -3556,7 +3591,7 @@ impl DbosDesc {
     /// stream position is lost. (#947, #964) The inner error is a value that
     /// the driver cannot decode: the column index and the reason. The
     /// message itself is whole, so the caller can read on to 'Z'.
-    fn decode_tuple(&self, body: &[u8], cols: usize, enc: latin9::CharEncoding)
+    fn decode_tuple(&self, body: &[u8], cols: usize, enc: latin9::CharEncoding, json: latin9::JsonEncoding)
         -> Result<std::result::Result<Vec<Option<String>>, (usize, String)>> {
         let mut p = Cursor::new(body);
         let rec_len = p.i32()?;
@@ -3599,7 +3634,17 @@ impl DbosDesc {
                     }
                     s
                 }
-                NZ_NCHAR | NZ_NVARCHAR | NZ_JSON | NZ_JSONB | NZ_JSONPATH => {
+                // (#1063, contract 9.11) The JSON types have no fixed wire
+                // encoding: UTF-8, else LATIN9 (json_encoding auto). Strict
+                // UTF-8 refused a LATIN9 value such as {"a":"é"}.
+                NZ_JSON | NZ_JSONB | NZ_JSONPATH => {
+                    let n = vlen(le_u16(rec, pos)?)?;
+                    match json.decode(sl(rec, pos + 2, n)?) {
+                        Ok(s) => s,
+                        Err(why) => return Ok(Err((i, why))),
+                    }
+                }
+                NZ_NCHAR | NZ_NVARCHAR => {
                     let n = vlen(le_u16(rec, pos)?)?;
                     // (#964) Strict UTF-8: bytes that are not UTF-8 fail the
                     // call with the column. The lossy decode gave U+FFFD, and
@@ -3607,7 +3652,7 @@ impl DbosDesc {
                     let mut s = match latin9::utf8(sl(rec, pos + 2, n)?) {
                         Ok(s) => s,
                         Err(why) => return Ok(Err((i, format!(
-                            "the bytes of an NCHAR, NVARCHAR or JSON value are not valid UTF-8 ({why}); \
+                            "the bytes of an NCHAR or NVARCHAR value are not valid UTF-8 ({why}); \
                              the server always sends these types as UTF-8")))),
                     };
                     if self.ftype[i] == NZ_NCHAR {
@@ -3929,7 +3974,7 @@ mod tests {
         fn one(d: &DbosDesc, rec: Vec<u8>) -> Vec<Option<String>> {
             let mut body = (rec.len() as i32).to_be_bytes().to_vec();
             body.extend(rec);
-            d.decode_tuple(&body, d.num_fields, Default::default()).unwrap().unwrap()
+            d.decode_tuple(&body, d.num_fields, Default::default(), Default::default()).unwrap().unwrap()
         }
         let iv = |us: i64, months: i32| {
             let d = desc(vec![NZ_INTERVAL], vec![12], vec![0], vec![true], 12);
@@ -4262,7 +4307,7 @@ mod tests {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
             local_data_dir: None, unload_overwrite: false, unload_timestamp: false, unl_created: None, ext_refused: None,
-            ext_load_error: None, char_enc: Default::default(), decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, char_enc: Default::default(), json_enc: Default::default(), decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
@@ -8619,7 +8664,7 @@ END_PROC;";
         }
     }
 
-    /// (#964) Bytes that are not UTF-8 in an NCHAR, NVARCHAR, JSON or
+    /// (#964) Bytes that are not UTF-8 in an NCHAR, NVARCHAR or
     /// unknown-type value fail the query with 22021 and the column, for
     /// every char_varchar_encoding: the server sends these types as UTF-8.
     /// No replacement character comes back. The driver reads the answer to
@@ -8627,7 +8672,8 @@ END_PROC;";
     #[test]
     fn invalid_utf8_in_nvarchar_json_fails_the_query_964() {
         for enc in ["latin9", "latin1", "utf8"] {
-            for ftype in [NZ_NVARCHAR, NZ_NCHAR, NZ_JSON, NZ_JSONB, NZ_JSONPATH, 99] {
+            // (#1063) The JSON types left this list: contract 9.11.
+            for ftype in [NZ_NVARCHAR, NZ_NCHAR, 99] {
                 let mut input = dbos_text_answer(ftype, 3, &[b"ok ", b"\xc3(x", b"ok "]);
                 input.extend(select_answer("42"));
                 let (_s, mut c) = conn_with(enc, &input);
@@ -8698,6 +8744,8 @@ END_PROC;";
 
     /// (#1070) The late-cancel rules of contract 9.10.1.
     mod late_cancel_1070;
+    /// (#1063) The decode of JSON, JSONB and JSONPATH, contract 9.11.
+    mod json_1063;
 }
 
 /// Adapter that lets the TLS layer own the pre-upgrade stream box (keeping
