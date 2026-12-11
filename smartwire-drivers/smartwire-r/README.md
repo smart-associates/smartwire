@@ -21,8 +21,11 @@ or, from R, `install.packages("smartwire-drivers/smartwire-r", repos = NULL,
 type = "source")`. The package needs the CRAN packages DBI, bit64, blob and
 hms. It has no compiled code.
 
-Where no package can be installed, the file `R/smartwire.R` still works
-alone with base R. It gives the `sw_*` functions only (no DBI):
+Where no package can be installed, the driver still works with base R and
+one `source()` line. It gives the `sw_*` functions only (no DBI). Keep the
+folders `R/` and `inst/` together: `R/smartwire.R` loads `R/session.R` (the
+session settings), which reads `inst/session-settings.json`. For the catalog
+functions, also run `source()` on `R/catalog.R`:
 
 ```r
 source("/path/to/smartwire-drivers/smartwire-r/R/smartwire.R")
@@ -131,7 +134,8 @@ sw_connect(host, database, user, password,
            port = 5480L, security_level = 0L,
            local_data_dir = NULL, query_timeout = NULL,
            unload_overwrite = FALSE, unload_timestamp = FALSE,
-           drain_seconds = NULL, char_varchar_encoding = "latin9")
+           drain_seconds = NULL, char_varchar_encoding = "latin9",
+           json_encoding = "auto", session = NULL)
 ```
 
 Returns the connection, an environment. A bad argument stops with an error
@@ -151,6 +155,8 @@ before any network I/O.
 | `unload_timestamp` | logical | `FALSE` | Write to `NAME.YYYYMMDD-HHMMSS` when the unload name is taken. Only `TRUE` counts. |
 | `drain_seconds` | positive number (s) or `NULL` | `NULL` | Longest wait with no data when the driver drains an answer after an early end of a streamed result. `NULL` uses the R option `smartwire.drain_seconds`, else 60. |
 | `char_varchar_encoding` | character | `"latin9"` | Encoding of the bytes of CHAR, VARCHAR and VARFIXEDCHAR columns: `"latin9"`, `"latin1"` or `"utf8"`. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-955). |
+| `json_encoding` | character | `"auto"` | Decode of JSON, JSONB and JSONPATH values: `"auto"`, `"utf8"` or `"latin9"`. See [JSON, JSONB and JSONPATH](#json-jsonb-and-jsonpath-1063). |
+| `session` | named list or `NULL` | `NULL` | NPS session settings for this connection. See [Session settings](#session-settings-988). |
 
 ```r
 con <- sw_connect("nps-host", "DEV", "admin", "secret", query_timeout = 300)
@@ -244,6 +250,106 @@ UTF-8.
 con <- sw_connect("nps-host", "DEV", "admin", "secret", char_varchar_encoding = "utf8")
 ```
 
+## JSON, JSONB and JSONPATH (#1063)
+
+NPS 11.2 has no fixed encoding for these types. It sends a value in LATIN9
+when every character of the value exists in LATIN9. It sends the value in
+UTF-8 when one character does not exist in LATIN9. The wire has no marker.
+
+With `json_encoding = "auto"` (the default) the driver decodes the bytes as
+UTF-8. When the bytes are not valid UTF-8, it decodes them as LATIN9. This
+never raises an error.
+
+- `json_encoding = "utf8"` forces UTF-8. Bytes that are not valid UTF-8 raise
+  an error with `sqlstate` 22021.
+- `json_encoding = "latin9"` forces LATIN9.
+
+Limit of `"auto"`: a LATIN9 value whose bytes are also valid UTF-8 reads as
+the UTF-8 text. Example: the LATIN9 text `Ã©` has the bytes `c3 a9`, and the
+driver returns `é`. The bytes cannot show this case.
+
+NCHAR and NVARCHAR are always strict UTF-8. NPS 7.2 has no JSON types.
+
+## Session settings (#988)
+
+The driver can set NPS session settings on every new connection: time zone,
+client names, priority, optimizer switches and more. `sw_session_settings()`
+lists them.
+
+```r
+con <- sw_connect("nps-host", "DEV", "admin", "secret",
+                  session = list(time_zone = "Europe/Warsaw", priority = "LOW"))
+```
+
+With DBI, give the same `session` argument to `dbConnect()`.
+
+The driver reads settings from four places. A later place wins, setting by
+setting:
+
+1. The machine file `/etc/smartwire/session.conf`.
+2. The user file `~/.smartwire/session.conf`.
+3. Environment variables `SMARTWIRE_SESSION_<NAME>`, for example
+   `SMARTWIRE_SESSION_TIME_ZONE=Europe/Warsaw`.
+4. The `session` argument.
+
+The files use INI format. A `[host:port/database]` section wins over
+`[default]` for that connection.
+
+```ini
+[default]
+time_zone = Europe/Warsaw
+
+[nps-host:5480/DEV]
+priority = LOW
+```
+
+The driver refuses a file that another user could change. Root must own the
+machine file. You or root must own the user file. No file may be
+group-writable or world-writable. The file and its folder must not be
+symbolic links. Every folder on the path must belong to root or to the file
+owner, and another user may write a folder only when it has the sticky bit.
+
+On Windows the driver refuses every session file that exists, because base R
+cannot read file owners and access rights. There, use the environment
+variables or the `session` argument.
+
+A bad name or value stops `sw_connect()` before it opens a socket. When the
+server refuses a setting, the driver closes the connection. The error names
+the setting, the server text and the source.
+
+`query_timeout` is a client setting. The `query_timeout` argument wins over
+it. `SMARTWIRE_SESSION_CATALOG` can name a site catalog that switches rows on
+or off, or adds `SET` rows. `options(smartwire.debug = TRUE)` shows each
+applied setting.
+
+## Catalog and DDL (#1018)
+
+These functions read the NPS catalog. Each takes an `sw_connect()` connection
+or a DBI connection, and returns a data.frame of text columns.
+
+```r
+sw_databases(con)
+sw_schemas(con)
+sw_tables(con, pattern = "SALES%")            # a LIKE pattern
+sw_views(con); sw_procedures(con); sw_synonyms(con); sw_sequences(con)
+sw_columns(con, "ORDERS", schema = "ADMIN")
+sw_keys(con, "ORDERS")                        # primary, unique and foreign keys
+cat(sw_ddl(con, "table", "ORDERS", schema = "ADMIN"))
+```
+
+- Names are the names as NPS stores them: an unquoted name is upper case.
+  `sw_like_escape()` makes a pattern that matches one name exactly.
+- `all_databases = TRUE` lists the objects of every database, where the
+  function has that argument.
+- `sw_ddl()` gives the CREATE statement of a table (columns, types, NOT NULL,
+  DEFAULT, constraints, DISTRIBUTE ON, ORGANIZE ON), a view, a procedure, a
+  synonym or a sequence. `sw_ddl_statements()` gives the statements one by one.
+- Every query and DDL rule comes from the file `inst/catalog-queries.json`.
+  The R option `smartwire.catalog_file` names another file.
+- A failed read is an error, never an empty result. An object that does not
+  exist is an error of class `smartwire_not_found`.
+- Booleans come back as the text `true` or `false`.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
@@ -252,6 +358,7 @@ con <- sw_connect("nps-host", "DEV", "admin", "secret", char_varchar_encoding = 
 | Full type decoding incl. real-table scans (dbos tuples) | ✅ exact BIGINT + NUMERIC(38) via digit arithmetic |
 | Injection-safe `?` parameters | ✅ |
 | Affected-row counts | ✅ |
+| Session settings, catalog functions and DDL reconstruction | ✅ |
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
 | TLS | ❌ honestly refused - base R sockets cannot do TLS; front with stunnel/ssh if you need an encrypted hop |
@@ -407,6 +514,17 @@ sw_clear_result(res)
   server.
 - With `options(warn = 2)`, the warnings of the cancel and close steps
   become messages, so that they cannot stop a close halfway.
+- No cancel after the complete answer (#1069). A cancel request that
+  reaches NPS after the end of a statement rolls back an open transaction.
+  So before the first cancel of a statement, the driver reads the bytes that
+  it has already received. When they hold the end of the answer, the driver
+  sends no cancel and the result stands. It sends the cancel when the socket
+  is empty for 5 ms, after 8 MiB, or after 1 s of reading.
+- When a cancel still crosses the end of an answer inside a transaction, NPS
+  11.2 sends one more error. The driver reads it, marks the transaction
+  failed and raises SQLSTATE 57014. The connection stays open. Each later
+  statement of the transaction looks for such an error first: a `COMMIT`
+  then rolls back and raises SQLSTATE 40000.
 
 ## BOOLEAN and VARBINARY with no FROM (#669)
 

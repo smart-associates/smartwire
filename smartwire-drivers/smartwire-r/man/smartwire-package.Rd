@@ -19,6 +19,7 @@
 \alias{sw_cancel}
 \alias{sw_column_info}
 \alias{sw_notices}
+\alias{sw_session_settings}
 \alias{print.smartwire_result}
 \title{smartwire: a pure R driver and DBI backend for IBM Netezza (NPS)}
 \description{
@@ -39,8 +40,10 @@ appliance prints the values; \code{attr(df, "oids")} holds the type OIDs.
 \section{The sw_* functions}{
 
 \itemize{
-\item \code{sw_connect(host, database, user, password, port = 5480L, security_level = 0L, local_data_dir = NULL, query_timeout = NULL, unload_overwrite = FALSE, unload_timestamp = FALSE, drain_seconds = NULL, char_varchar_encoding = "latin9")}
-opens a connection.
+\item \code{sw_connect(host, database, user, password, port = 5480L, security_level = 0L, local_data_dir = NULL, query_timeout = NULL, unload_overwrite = FALSE, unload_timestamp = FALSE, drain_seconds = NULL, char_varchar_encoding = "latin9", json_encoding = "auto", session = NULL)} opens a connection. \code{json_encoding}
+("auto", "utf8" or "latin9") sets the decode of JSON, JSONB and JSONPATH
+values. \code{session} is a named list of NPS session settings.
+\item \code{sw_session_settings()} lists the session settings that the driver knows.
 \item \code{sw_close(con)} closes it. A busy connection is cancelled and drained first.
 \item \code{sw_query(con, sql)} gives the rows of the last row set as a data frame.
 \item \code{sw_query_multi(con, sql)} gives one result for each statement.
@@ -51,6 +54,9 @@ opens a connection.
 \item \code{sw_send_query(con, sql, timeout)}, \code{sw_fetch(res, n)}, \code{sw_has_completed(res)},
 \code{sw_clear_result(res)}, \code{sw_cancel(res)} and \code{sw_column_info(res)} stream a result.
 \item \code{sw_notices(con)} gives the NOTICE texts of the last call (at most 100).
+\item \code{sw_databases()}, \code{sw_schemas()}, \code{sw_tables()}, \code{sw_views()}, \code{sw_columns()},
+\code{sw_procedures()}, \code{sw_synonyms()}, \code{sw_sequences()} and \code{sw_keys()} read the
+catalog; \code{sw_ddl(con, kind, name)} gives the CREATE statement of an object.
 }
 
 See the README of the driver for every rule of these functions.

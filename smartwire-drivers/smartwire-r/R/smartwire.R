@@ -96,12 +96,16 @@
 # "utf8", bytes that are not valid UTF-8 raise 22021. LIMIT of "auto": a
 # LATIN9 value whose bytes are also valid UTF-8 (A with tilde then the
 # copyright sign, bytes c3 a9) reads as the UTF-8 character (e with acute).
+# session (#988): NPS session settings for this connection, as a named list
+# (time_zone = "Europe/Warsaw", priority = "LOW"). See R/session.R and
+# sw_session_settings(). The settings files and the SMARTWIRE_SESSION_*
+# variables apply too; this argument wins over them.
 sw_connect <- function(host, database, user, password,
                        port = 5480L, security_level = 0L,
                        local_data_dir = NULL, query_timeout = NULL,
                        unload_overwrite = FALSE, unload_timestamp = FALSE,
                        drain_seconds = NULL, char_varchar_encoding = "latin9",
-                       json_encoding = "auto") {
+                       json_encoding = "auto", session = NULL) {
   # (#955) Check the encoding first: an unknown value must stop before any
   # network I/O, and never fall back to LATIN9 in silence.
   char_enc <- .sw_char_encoding(char_varchar_encoding)
@@ -130,6 +134,17 @@ sw_connect <- function(host, database, user, password,
   # (#263) Resolve the host name once. The session socket and the cancel
   # request both use this address, so a cancel cannot reach another server
   # of a round-robin name, and needs no second lookup.
+  # (#988) Session settings (R/session.R): resolve and check them before any
+  # network I/O. A bad name, value or settings file stops the connect here.
+  # The settings must never be skipped in silence, so a missing R/session.R
+  # (a script that sourced only this file) is an error too.
+  if (!exists(".sw_session_resolve", mode = "function"))
+    stop("smartwire: R/session.R is not loaded; install the package, or source ",
+         "R/session.R after R/smartwire.R", call. = FALSE)
+  sess <- .sw_session_resolve(session, host, port, database)
+  # The query_timeout argument wins over the session setting of that name.
+  if (is.null(query_timeout) && !is.null(sess$query_timeout) && sess$query_timeout > 0)
+    query_timeout <- sess$query_timeout
   addr <- .sw_resolve(host)
   s <- socketConnection(addr, port, open = "r+b", blocking = TRUE, timeout = 60)
   con <- new.env(parent = emptyenv())
@@ -249,6 +264,7 @@ sw_connect <- function(host, database, user, password,
   .sw_run(con, paste0("SET CLIENT_VERSION = '", .SW$CLIENT_VERSION, "'"))
   sw_query(con, "set nz_encoding to 'utf8'")
   .sw_run(con, "set DateStyle to 'ISO'")  # (#488) past the user guard
+  .sw_session_apply(con, sess)            # (#988) after the bootstrap, under its 60 s limit
   con$query_timeout <- query_timeout
   # (#263) R closes the socket of an unreachable connection in garbage
   # collection, also while a statement runs (for example after an interrupt).
@@ -3385,3 +3401,25 @@ sw_query_params <- function(con, sql, params) {
   }
   paste(out, collapse = "")
 }
+
+# ---- (#988) source() of this file alone ------------------------------------------
+# sw_connect() needs R/session.R (the session settings). The package loads
+# every file of R/. A script that runs source("R/smartwire.R") gets
+# R/session.R from the same folder here, into the same environment, so the
+# one source() line of the README and of the tests still gives a working
+# driver. `ofile` exists only in the frame of a source() call, so this does
+# nothing while R installs the package.
+.sw_source_siblings <- function(env) {
+  of <- NULL
+  for (i in rev(seq_len(sys.nframe()))) {
+    of <- get0("ofile", envir = sys.frame(i), inherits = FALSE)
+    if (is.character(of) && length(of) == 1L) break
+    of <- NULL
+  }
+  if (is.null(of) || !identical(basename(of), "smartwire.R")) return(invisible(FALSE))
+  sib <- file.path(dirname(of), "session.R")
+  if (!file.exists(sib)) return(invisible(FALSE))
+  source(sib, local = env)
+  invisible(TRUE)
+}
+.sw_source_siblings(environment())

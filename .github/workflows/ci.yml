@@ -897,6 +897,12 @@ jobs:
       # (#1063) JSON, JSONB, JSONPATH: UTF-8, else LATIN9; json_encoding
       - run: Rscript test/json_encoding_1063_test.R
         working-directory: smartwire-drivers/smartwire-r
+      # (#988) session settings from the shared session-settings.json
+      - run: Rscript test/session_settings_988_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#1018) catalog reader and DDL reconstruction
+      - run: Rscript test/catalog_1018_test.R
+        working-directory: smartwire-drivers/smartwire-r
       # (#988) the package: build, then R CMD check with the testthat tests
       # (the DBI backend offline; the DBItest live suite skips with no lab
       # variables). A WARNING fails the step, as an ERROR does.

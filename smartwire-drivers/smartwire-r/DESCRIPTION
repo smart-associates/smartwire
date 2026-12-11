@@ -29,4 +29,5 @@ Collate:
     'smartwire.R'
     'dbi.R'
     'reexports.R'
+    'session.R'
     'smartwire-package.R'
