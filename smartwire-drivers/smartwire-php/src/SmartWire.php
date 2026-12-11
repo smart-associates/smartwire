@@ -105,7 +105,7 @@ final class SmartWireResult
 
     /**
      * (#985) The PG-style type OID of each column, in order (INTEGER 23,
-     * VARCHAR 1043, NUMERIC 1700, DATE 1082, TIMESTAMP 1114, BOOLEAN 16,
+     * VARCHAR 1043, NUMERIC 1700, DATE 1082, TIMESTAMP 1184, BOOLEAN 16,
      * BYTEINT 2500, NVARCHAR 2530, ...).
      * @return list<int>
      */
@@ -1715,7 +1715,9 @@ final class SmartWire
                 $out = self::$outBufs['int'] ??= $ffi->new('int');
                 $rc = (int) $ffi->smartwire_get_bool($res, $r, $c, \FFI::addr($out));
                 break;
-            case 1082: case 1114:                   // DATE, TIMESTAMP
+            // DATE, TIMESTAMP. NPS 7.2 and 11.2 send TIMESTAMP with OID 1184
+            // (measured 2026-12-11), not 1114; both are mapped.
+            case 1082: case 1114: case 1184:
                 if (!$dates) {
                     return $text;
                 }
@@ -1735,11 +1737,18 @@ final class SmartWire
                 return $out->cdata !== 0;
             case 700: case 701:
                 return (float) $out->cdata;
-            case 1082: case 1114:
+            case 1082: case 1114: case 1184:
                 // setDate() takes year 0 and negative years; the zone is UTC
                 // so no daylight-saving gap can move the wall-clock time.
                 self::$utcEpoch ??= new \DateTimeImmutable('1970-01-01 00:00:00', new \DateTimeZone('UTC'));
-                return self::$utcEpoch
+                $base = self::$utcEpoch;
+                if ($out->has_offset) {
+                    // A value with its own offset keeps it.
+                    $o = (int) $out->offset_seconds;
+                    $base = $base->setTimezone(new \DateTimeZone(sprintf('%s%02d:%02d', $o < 0 ? '-' : '+',
+                                                                          intdiv(abs($o), 3600), intdiv(abs($o) % 3600, 60))));
+                }
+                return $base
                     ->setDate($out->year, $out->month, $out->day)
                     ->setTime($out->hour, $out->minute, $out->second, $out->microsecond);
             default:
@@ -2555,7 +2564,7 @@ class SmartWirePDOStatement extends \PDOStatement
         }
         $oid = $this->types[$column] ?? 0;
         $native = [16 => 'BOOL', 20 => 'INT8', 21 => 'INT2', 23 => 'INT4', 2500 => 'BYTEINT', 700 => 'FLOAT4',
-                   701 => 'FLOAT8', 1700 => 'NUMERIC', 1082 => 'DATE', 1083 => 'TIME', 1114 => 'TIMESTAMP',
+                   701 => 'FLOAT8', 1700 => 'NUMERIC', 1082 => 'DATE', 1083 => 'TIME', 1114 => 'TIMESTAMP', 1184 => 'TIMESTAMP',
                    1266 => 'TIMETZ', 1186 => 'INTERVAL', 1042 => 'BPCHAR', 1043 => 'VARCHAR', 2522 => 'NCHAR',
                    2530 => 'NVARCHAR', 2568 => 'VARBINARY', 2569 => 'VARBINARY', 25 => 'TEXT'][$oid] ?? 'UNKNOWN';
         $pdoType = in_array($oid, [20, 21, 23, 2500], true) ? \PDO::PARAM_INT

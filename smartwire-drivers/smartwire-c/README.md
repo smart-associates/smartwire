@@ -181,7 +181,7 @@ The result owns every pointer it returns. The pointers stay valid until `smartwi
 | `int smartwire_ncols(const smartwire_result *r)` | count | Number of columns. |
 | `int smartwire_nrows(const smartwire_result *r)` | count | Number of rows. |
 | `const char *smartwire_col_name(const smartwire_result *r, int col)` | name, or `NULL` | Column name. |
-| `int smartwire_col_oid(const smartwire_result *r, int col)` | type OID, or `-1` | PG-style type OID (INT4 23, VARCHAR 1043, NUMERIC 1700, DATE 1082, TIMESTAMP 1114, BOOL 16). |
+| `int smartwire_col_oid(const smartwire_result *r, int col)` | type OID, or `-1` | PG-style type OID (INT4 23, VARCHAR 1043, NUMERIC 1700, DATE 1082, TIMESTAMP 1184 (as NPS 7.2 and 11.2 send it, #985), BOOL 16). |
 | `const char *smartwire_value(const smartwire_result *r, int row, int col)` | UTF-8 text, or `NULL` | Cell value. `NULL` is SQL NULL, and also a bad index. |
 | `long long smartwire_value_len(const smartwire_result *r, int row, int col)` | byte length, or `-1` | Byte length. Use it for BINARY and VARBINARY values that hold a NUL byte. `-1` is SQL NULL or a bad index. |
 | `const char *smartwire_result_tag(const smartwire_result *r)` | tag, or `NULL` | Command tag of the statement, for example `"INSERT 0 5"`. `NULL` for comment-only SQL. |

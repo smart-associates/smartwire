@@ -21,7 +21,7 @@ use SmartAssociates\SmartWire\SmartWireStatement;
 
 $lib = fake_lib();
 const TYPED_COLS = [['I4', 23], ['I8', 20], ['BI', 2500], ['B', 16], ['F8', 701], ['F4', 700],
-                    ['N', 1700], ['D', 1082], ['TS', 1114], ['T', 1083], ['V', 1043], ['NUL', 23]];
+                    ['N', 1700], ['D', 1082], ['TS', 1184], ['T', 1083], ['V', 1043], ['NUL', 23], ['TS0', 1114]];
 [$port, $pid, $log] = fake_start(function (string $sql) {
     if ($sql === 'BEGIN' || $sql === 'COMMIT' || $sql === 'ROLLBACK') {
         return fr_cmd($sql);
@@ -34,9 +34,10 @@ const TYPED_COLS = [['I4', 23], ['I8', 20], ['BI', 2500], ['B', 16], ['F8', 701]
     }
     if ($sql === 'SELECT TYPED') {
         return fr_select(TYPED_COLS, [['-7', '9007199254740993', '5', 'true', '0.1', '1.5', '-12.50',
-                                       '2026-12-11', '2026-12-11 10:20:30.123456', '10:20:30', "O'B", null],
+                                       '2026-12-11', '2026-12-11 10:20:30.123456', '10:20:30', "O'B", null,
+                                       '2026-12-11 01:02:03'],
                                       ['0', '0', '0', 'false', '-1e+300', '-0', '0', '0044-03-15 BC',
-                                       '1999-12-31 23:59:59', '00:00:00', '', null]]);
+                                       '1999-12-31 23:59:59', '00:00:00', '', null, '2000-01-01 00:00:00']]);
     }
     if ($sql === 'SELECT BADINT') {
         return fr_select([['I', 23]], [['1.5']]);
@@ -139,7 +140,10 @@ try {
     check($a['D'] instanceof DateTimeImmutable && $a['D']->format('Y-m-d H:i:s') === '2026-12-11 00:00:00',
           'DATE gives DateTimeImmutable');
     check($a['TS'] instanceof DateTimeImmutable && $a['TS']->format('Y-m-d H:i:s.u') === '2026-12-11 10:20:30.123456'
-          && $a['TS']->getTimezone()->getName() === 'UTC', 'TIMESTAMP gives DateTimeImmutable in UTC with microseconds');
+          && $a['TS']->getTimezone()->getName() === 'UTC',
+          'TIMESTAMP (OID 1184, as NPS sends it) gives DateTimeImmutable in UTC with microseconds');
+    check($a['TS0'] instanceof DateTimeImmutable && $a['TS0']->format('Y-m-d H:i:s') === '2026-12-11 01:02:03',
+          'OID 1114 gives DateTimeImmutable too');
     check($b['D'] instanceof DateTimeImmutable && (int) $b['D']->format('Y') === -43 && $b['D']->format('m-d') === '03-15',
           '44 BC is the astronomical year -43 (' . ($b['D'] instanceof DateTimeImmutable ? $b['D']->format('Y-m-d') : var_export($b['D'], true)) . ')');
     check($a['T'] === '10:20:30' && $a['V'] === "O'B" && $b['V'] === '', 'TIME and VARCHAR stay strings');
