@@ -282,6 +282,10 @@ typedef struct {
     long long rows_out;        /* rows handed out from sres */
     int skip_rows;             /* a later row-returning statement: drop its rows */
     int discard;               /* smartwire_stream_close(): drop all that comes */
+    /* (#948) The recorded statement error is the client decode error of
+     * char_varchar_encoding. A later server error must still reach the
+     * caller (see the 'E' branch). */
+    int enc_err;
 } sw_rd;
 #define SW_MAX_NOTICE_BYTES (1024 * 1024)
 
@@ -1190,6 +1194,34 @@ static size_t sw_utf8_bad_at(const unsigned char *p, size_t n)
         i += k + 1;
     }
     return n;
+}
+
+/* (#948) Copy s into out (cap bytes with the NUL), cut on a UTF-8
+ * character boundary: a cut inside a character would put invalid UTF-8
+ * into an error text that the caller may decode strictly. */
+static void sw_utf8_cut(char *out, size_t cap, const char *s)
+{
+    size_t n = strlen(s);
+    if (n >= cap) {
+        n = cap - 1;
+        while (n && ((unsigned char)s[n] & 0xC0) == 0x80) n--;   /* s[n] starts a char */
+    }
+    memcpy(out, s, n);
+    out[n] = 0;
+}
+
+/* (#948) ASCII case-blind compare of two NUL-ended strings. strcasecmp()
+ * follows the C locale of the host program: in a Turkish locale "I" and
+ * "i" do not match, so "UTF8" could fail there. */
+static int sw_ascii_ieq(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+        unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
+        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y + 32);
+        if (x != y) return 0;
+        if (!x) return 1;
+    }
 }
 
 /* (#948) The decode of the bytes of one CHAR or VARCHAR value with the
@@ -3450,17 +3482,19 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
                      * and read on to ReadyForQuery. A return here would leave
                      * the rest of the answer in the socket, and a close here
                      * aborts a running query (NPS 7.2 then restarts). */
-                    char msg[512];
-                    const char *cn = i < rd->res->ncols && rd->res->names &&
-                                     rd->res->names[i] ? rd->res->names[i] : "?";
+                    char msg[512], cn[132];
+                    sw_utf8_cut(cn, sizeof cn,
+                                i < rd->res->ncols && rd->res->names && rd->res->names[i]
+                                ? rd->res->names[i] : "?");
                     snprintf(msg, sizeof msg, "invalid character data (SQLSTATE 22021): "
-                             "column %d (%.128s): the bytes of a CHAR or VARCHAR value "
+                             "column %d (%s): the bytes of a CHAR or VARCHAR value "
                              "are not valid UTF-8 (byte 0x%02x at byte offset %zu); set "
                              "char_varchar_encoding to the encoding of the database",
                              i + 1, cn, c->dbos.bad_byte, c->dbos.bad_off);
                     free(vb.p);
                     for (int k = 0; k < i; k++) free(row[k]);
                     free(row); free(lens); free(body);
+                    if (!rd->have_err) rd->enc_err = 1;
                     sw_stmt_error(c, &rd->have_err, "%s", msg);
                     sw_rd_free_res(rd);
                     rd->skip_rows = 1;
@@ -3568,13 +3602,25 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
             if (!body) goto fail;
             char *nl = (char *)body;
             nl[strcspn(nl, "\r\n")] = 0;
-            if (!rd->have_err) sw_note_server_error(c, nl);      /* (#817) */
+            /* (#948) A client decode error came first. The server error
+             * is the real state (the server ends the statement, and in a
+             * transaction it fails the transaction), so the server text and
+             * its SQLSTATE come first and the decode error follows. The
+             * caller must never see only a client error here. */
+            int after_enc = rd->enc_err && !c->ext_load_failed;
+            if (!rd->have_err || after_enc) sw_note_server_error(c, nl);      /* (#817) */
             /* (#292) After our load ERROR frame, this is the server's own
              * text. The local reason stays first in the error; the two
              * join at 'Z'. */
             if (c->ext_load_failed) {
                 if (!c->ext_load_srv[0])
                     snprintf(c->ext_load_srv, sizeof c->ext_load_srv, "%s", nl);
+            } else if (after_enc) {
+                char cl[400];                   /* the decode error fits */
+                sw_utf8_cut(cl, sizeof cl, c->err);
+                nz_set_err(c, "%s", nl);
+                sw_err_append(c, "; also: %s", cl);
+                rd->enc_err = 0;
             } else
                 sw_stmt_error(c, &rd->have_err, "%s", nl);
             free(body);
@@ -4891,7 +4937,7 @@ static int sw_cv_enc_parse(const char *v, int *out, char *errbuf, size_t errlen)
     *out = SW_ENC_LATIN9;
     if (!v) return 0;
     for (size_t i = 0; i < sizeof sw_cv_enc_names / sizeof sw_cv_enc_names[0]; i++)
-        if (strcasecmp(v, sw_cv_enc_names[i].name) == 0) {
+        if (sw_ascii_ieq(v, sw_cv_enc_names[i].name)) {
             *out = sw_cv_enc_names[i].enc;
             return 0;
         }

@@ -196,6 +196,35 @@ static void answer_bad_rows(void)
     frame('Z', Z0, 0);
 }
 
+/* (review) 'T' with columns A and B */
+static void frame_T2(void)
+{
+    unsigned char b[64] = {0, 2, 'A', 0};
+    size_t o = 4; o += 11;
+    b[o++] = 'B'; b[o++] = 0; o += 11;
+    frame('T', b, o);
+}
+
+/* (review) 'X' with two VARCHAR(20) fields at offsets 4 and 26 */
+static void frame_X2(void)
+{
+    unsigned char b[108] = {0};
+    put_be32(b + 24, 48); put_be32(b + 32, 2);
+    put_be32(b + 36, T_VARCHAR); put_be32(b + 40, 20); put_be32(b + 48, 4); put_be32(b + 64, 1);
+    put_be32(b + 72, T_VARCHAR); put_be32(b + 76, 20); put_be32(b + 84, 26); put_be32(b + 100, 1);
+    frame('X', b, sizeof b);
+}
+
+static void frame_Y2(const char *a, const char *v)
+{
+    unsigned char y[80] = {0};
+    size_t na = strlen(a), nb = strlen(v);
+    put_be32(y, 52);
+    y[8] = (unsigned char)(na + 2); memcpy(y + 10, a, na);
+    y[30] = (unsigned char)(nb + 2); memcpy(y + 32, v, nb);
+    frame('Y', y, 56);
+}
+
 static void wire_tests(void)
 {
     /* latin9 (the default, cv_enc 0) decodes the bytes: the control case. */
@@ -246,6 +275,43 @@ static void wire_tests(void)
     smartwire_result_free(r);
     end();
 
+    /* utf8, a bad value in column 2 of statement 1 of 2: the error names
+     * column 2, no later result is kept, and the connection is in step. */
+    begin(SW_ENC_UTF8);
+    frame_T2(); frame_X2();
+    frame_Y2("good", "\xA4x");
+    frame_C("SELECT 1");
+    frame_T_name(); frame_X_varchar(); frame_Y("fine"); frame_C("SELECT 1");
+    frame('Z', Z0, 0);
+    answer_select1();
+    r = smartwire_query_multi(&C, "SELECT A, B FROM T; SELECT NAME FROM T");
+    CHECK(!r && strstr(C.err, "column 2 (B)"), "multi utf8: fails and names column 2: %s", C.err);
+    CHECK(smartwire_next_result(&C) == NULL, "multi utf8: no later result is kept");
+    r = smartwire_query(&C, "SELECT 1");
+    CHECK(r && strcmp(smartwire_value(r, 0, 0), "1") == 0,
+          "multi utf8: SELECT 1 after the error = [%s]", r ? smartwire_value(r, 0, 0) : C.err);
+    smartwire_result_free(r);
+    end();
+
+    /* (review) utf8, a bad value, then a server error in a transaction. The
+     * server error is the real state: its text and SQLSTATE come first,
+     * the decode error follows, and the transaction is failed. */
+    begin(SW_ENC_UTF8);
+    C.in_tx = 1;
+    frame_T_name(); frame_X_varchar(); frame_Y("\xA4");
+    { const char *e = "ERROR:  Divide by 0\n"; frame('E', e, strlen(e) + 1); }
+    frame('Z', Z0, 0);
+    r = smartwire_query(&C, "SELECT NAME, 1/0 FROM T");
+    CHECK(!r, "E after utf8 error: the statement fails");
+    smartwire_result_free(r);
+    CHECK(strncmp(C.err, "ERROR:  Divide by 0", 19) == 0 &&
+          strstr(C.err, "; also: invalid character data (SQLSTATE 22021): column 1 (NAME)"),
+          "E after utf8 error: server text first, decode error kept: %s", C.err);
+    CHECK(strcmp(smartwire_sqlstate(&C), "22012") == 0,
+          "E after utf8 error: SQLSTATE is the server's 22012 (got [%s])", smartwire_sqlstate(&C));
+    CHECK(C.tx_failed == 1, "E after utf8 error: the transaction is failed");
+    end();
+
     /* utf8 with valid UTF-8 bytes: the text comes back unchanged. */
     begin(SW_ENC_UTF8);
     frame_T_name();
@@ -277,6 +343,29 @@ int main(void)
     parse_bad("utf16");
     parse_bad("latin15");
     parse_bad("utf8 ");
+
+    /* 1b. (review) the option match is ASCII-only and case-blind */
+    CHECK(sw_ascii_ieq("ISO-8859-1", "iso-8859-1") && sw_ascii_ieq("Utf-8", "utf-8") &&
+          !sw_ascii_ieq("utf8", "utf-8") && !sw_ascii_ieq("latin1", "latin") &&
+          !sw_ascii_ieq("\xC4\xB0SO-8859-1", "iso-8859-1"),
+          "ASCII case-blind compare");
+
+    /* 1c. (review) the column name in an error is cut on a character
+     * boundary: 'é' is 2 bytes, so a cut at 4 bytes keeps "ab" + 'é'
+     * only when it fits whole. */
+    {
+        char out[5];
+        sw_utf8_cut(out, sizeof out, "abc\xC3\xA9x");        /* room for 4 bytes */
+        CHECK(strcmp(out, "abc") == 0, "cut before a 2-byte character: [%s]", out);
+        sw_utf8_cut(out, sizeof out, "ab\xC3\xA9x");
+        CHECK(strcmp(out, "ab\xC3\xA9") == 0, "cut after a whole character: [%s]", out);
+        sw_utf8_cut(out, sizeof out, "a\xE2\x82\xACz");
+        CHECK(strcmp(out, "a\xE2\x82\xAC") == 0, "a 3-byte character that fits: [%s]", out);
+        sw_utf8_cut(out, sizeof out, "ab\xE2\x82\xAC");
+        CHECK(strcmp(out, "ab") == 0, "a 3-byte character that does not fit: [%s]", out);
+        sw_utf8_cut(out, sizeof out, "ab");
+        CHECK(strcmp(out, "ab") == 0, "a short name stays whole: [%s]", out);
+    }
 
     /* 2. connect */
     size_t full = sizeof(smartwire_opts);
