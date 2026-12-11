@@ -424,10 +424,13 @@ internal static class Late1055
         using var c = Open(f);
         using var cmd = c.CreateCommand();
         cmd.CommandText = "FLOOD";
-        var t = new Thread(() => { Thread.Sleep(150); cmd.Cancel(); }) { IsBackground = true };
-        t.Start();
+        // Cancel() comes from the reader between two reads: the reader does
+        // not wait on the server then, so the driver must hold the cancel.
+        int fills = 0;
+        c.Wire.BeforeFillHook = () => { if (Interlocked.Increment(ref fills) == 20) cmd.Cancel(); };
         var sw = Stopwatch.StartNew();
         string r = Run(cmd, async);
+        c.Wire.BeforeFillHook = null;
         T.Check(r.StartsWith("[57014] statement cancelled", StringComparison.Ordinal), $"9.10.1 rule 2 {M(async)}: the {what} sends the held cancel: {r.Split('\n')[0]}");
         T.Check(sw.ElapsedMilliseconds < 8000, $"9.10.1 rule 2 {M(async)}: the {what} ended the statement in time ({sw.ElapsedMilliseconds} ms)");
         T.Check(f.Cancels == 1, $"9.10.1 rule 5 {M(async)}: one cancel went out ({f.Cancels})");
@@ -453,9 +456,21 @@ internal static class Late1055
                 c.Wire.CancelSender = (_, _, _) => { Interlocked.Increment(ref tries); throw new SocketException(111); };
                 using var cmd = c.CreateCommand();
                 cmd.CommandText = "FLOOD";
-                if (byTimeout) cmd.CommandTimeout = 1;
-                else new Thread(() => { Thread.Sleep(150); cmd.Cancel(); }) { IsBackground = true }.Start();
+                // The cancel must come while the reader is between two reads
+                // (a reader that waits on the server gets the cancel at once,
+                // and that failure is the error of Cancel()). Cancel() comes
+                // from the reader. For the timeout, the reader stays outside
+                // a read while the 1 s timer fires.
+                int fills = 0;
+                var sw = Stopwatch.StartNew();
+                if (byTimeout)
+                {
+                    cmd.CommandTimeout = 1;
+                    c.Wire.BeforeFillHook = () => { long ms = sw.ElapsedMilliseconds; if (ms is >= 800 and < 1300) Thread.Sleep((int)(1300 - ms)); };
+                }
+                else c.Wire.BeforeFillHook = () => { if (Interlocked.Increment(ref fills) == 20) cmd.Cancel(); };
                 string r = Run(cmd, false);
+                c.Wire.BeforeFillHook = null;
                 string how = byTimeout ? "timeout" : "Cancel()";
                 T.Check(Volatile.Read(ref tries) == 1, $"9.9.3 {how}: the held cancel was tried once ({tries})");
                 T.Check(r.Contains("Query was cancelled", StringComparison.Ordinal)
