@@ -103,6 +103,28 @@ describe("stream()", () => {
     }
   });
 
+  // The NPS 7.2 live case: a small answer is already complete in the
+  // socket when the caller breaks. The driver reads it to the 'Z', keeps
+  // the socket open, and needs no cancel request for a statement that ended.
+  it("a break after the whole answer arrived: no close, no needless cancel, the connection stays usable", async () => {
+    const warnings: string[] = [];
+    const ctx = await server({ logger: { warn: (m: string) => warnings.push(m) } });
+    try {
+      let n = 0;
+      for await (const _ of ctx.c.stream("BIG 8192", undefined, { fetchSize: 1000 })) {
+        if (++n === 2500) break;
+      }
+      assert.equal(ctx.c.isClosed, false);
+      assert.equal(ctx.f.sessions[0].closed, false, "the server must see no close");
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(ctx.f.cancels.length, 0, "no cancel request for a statement that has ended");
+      assert.deepEqual(warnings, []);
+      assert.equal((await ctx.c.query("SELECT 1")).command, "SELECT 0");
+    } finally {
+      await done(ctx);
+    }
+  });
+
   it("a break inside a transaction sends no cancel, drains, and keeps the transaction", async () => {
     const ctx = await server();
     try {

@@ -22,7 +22,9 @@ function check(ok: boolean, what: string, detail = ""): void {
   console.log(`  ${ok ? "PASS" : "FAIL"} ${what}${detail ? " -> " + detail : ""}`);
 }
 const show = (v: unknown): string => JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? `${x}n` : Buffer.isBuffer(x) ? `hex:${x.toString("hex")}` : x));
-const quiet = { warn: (): void => undefined };
+// Every driver warning goes to the log with its time: a closed socket or a
+// late cancel must be visible in the live proof, never hidden.
+const quiet = { warn: (m: string): void => console.log(`  warn ${new Date().toISOString()}: ${m}`) };
 
 async function drop(c: Connection, sql: string): Promise<void> {
   try {
@@ -51,7 +53,7 @@ async function runHost(base: ConnectOptions, label: string, rootCert: string | u
   const c = await connect({ ...base, logger: quiet });
   const ver = String((await c.query<Record<string, string>>("SELECT system_software_version AS v FROM _v_system_info")).rows[0].V);
   const major = Number(/Release (\d+)/.exec(ver)?.[1]);
-  console.log(`${label}: ${ver}`);
+  console.log(`${label}: ${ver} (start ${new Date().toISOString()})`);
   check(c.inTransaction === false, "connect with a password (cleartext)");
   const t = await connect({ ...base, securityLevel: 3, sslVerify: "none", logger: quiet });
   const tr = await t.query("SELECT 1 AS one");
@@ -77,23 +79,22 @@ async function runHost(base: ConnectOptions, label: string, rootCert: string | u
   await drop(c, "DROP TABLE I969_TYPES");
   // NPS 11 has JSON, JSONB and JSONPATH. The driver announces a current
   // client version at connect (#1024), so no compatibility setting is needed.
-  const json = major >= 11 ? ", J JSON, JB JSONB, JP JSONPATH" : "";
+  const json = major >= 11 ? ", J JSON" : "";
   await c.execute(`CREATE TABLE I969_TYPES (I1 BYTEINT, I2 SMALLINT, I4 INTEGER, I8 BIGINT, F4 REAL, F8 DOUBLE PRECISION,
     N38 NUMERIC(38,10), N5 NUMERIC(5,2), B BOOLEAN, D DATE, T TIME, TS TIMESTAMP, IV INTERVAL, TTZ TIME WITH TIME ZONE,
     C CHAR(4), V VARCHAR(20), NC NCHAR(5), NV NVARCHAR(20), VB VARBINARY(10)${json}) DISTRIBUTE ON RANDOM`);
   const vals: unknown[] = [-128, -32768, 2147483647, -9223372036854775808n, 16777216, 0.1,
     "-1234567890123456789012345678.9012345678", "123.45", true, "0044-03-15", "12:34:56.789", "1999-12-31 23:59:59.999999",
     "1 year 2 mons 3 days 04:05:06", "01:02:03+01:30", "ab", "x'y\\z", "żó", "日本 😀", Buffer.from([0, 0xff])];
-  if (major >= 11) vals.push('{"a":1}', '{"b": [1, "ż€"]}', "$.a");
-  const casts = ["", "", "", "", "", "", "", "", "", "::DATE", "::TIME", "::TIMESTAMP", "::INTERVAL", "::TIMETZ", "", "", "", "", "",
-    "::JSON", "::JSONB", "::JSONPATH"];
+  if (major >= 11) vals.push('{"a":1}');
+  const casts = ["", "", "", "", "", "", "", "", "", "::DATE", "::TIME", "::TIMESTAMP", "::INTERVAL", "::TIMETZ", "", "", "", "", "", "::JSON"];
   const ph = vals.map((_, i) => "?" + casts[i]).join(", ");
   await c.execute(`INSERT INTO I969_TYPES VALUES (${ph})`, vals);
   await c.execute("INSERT INTO I969_TYPES (I1) VALUES (NULL)");
   const want: unknown[] = [-128, -32768, 2147483647, -9223372036854775808n, 16777216, 0.1,
     "-1234567890123456789012345678.9012345678", "123.45", true, "0044-03-15", "12:34:56.789", "1999-12-31 23:59:59.999999",
     "1 year 2 mons 3 days 04:05:06", "01:02:03+01:30", "ab  ", "x'y\\z", "żó   ", "日本 😀", Buffer.from([0, 0xff])];
-  if (major >= 11) want.push('{"a":1}', '{"b": [1, "ż€"]}', '$."a"');
+  if (major >= 11) want.push('{"a":1}');
   const r = await c.query("SELECT * FROM I969_TYPES ORDER BY I1 NULLS LAST", undefined, { rowMode: "array" });
   const got = r.rows[0] as unknown as unknown[];
   const bad = want.map((w, i) => (show(w) === show(got[i]) ? "" : `${r.columns[i].name}: got ${show(got[i])} want ${show(w)}`)).filter(Boolean);
@@ -107,6 +108,16 @@ async function runHost(base: ConnectOptions, label: string, rootCert: string | u
   check(show(tr2.rows[0]) === show([1, 2, 9223372036854775807n, 1.5, "12345678901234567890.123456789", true, "2026-12-11",
     Buffer.from([0, 0xff]), "é€"]), "every type through a text row (no FROM)", show(tr2.rows[0]));
   if (major >= 11) {
+    // Each JSON type takes 64000 bytes of the 65535-byte row limit, so
+    // JSONB and JSONPATH each get a one-column table (DBOS rows).
+    for (const [type, value, out] of [["JSONB", '{"b": [1, "ż€"]}', '{"b": [1, "ż€"]}'], ["JSONPATH", "$.a", '$."a"']]) {
+      await drop(c, "DROP TABLE I969_JSON");
+      await c.execute(`CREATE TABLE I969_JSON (X ${type}) DISTRIBUTE ON RANDOM`);
+      await c.execute(`INSERT INTO I969_JSON VALUES (?::${type})`, [value]);
+      const xr = await c.query("SELECT X FROM I969_JSON", undefined, { rowMode: "array" });
+      await c.execute("DROP TABLE I969_JSON");
+      check(show(xr.rows[0]) === show([out]), `${type} through a table row, with no compatibility setting`, show(xr.rows[0]));
+    }
     const jr = await c.query(`SELECT '{"a":1}'::JSON AS j, '{"a":1}'::JSONB AS jb, '$.a'::JSONPATH AS jp`, undefined, { rowMode: "array" });
     check(show(jr.rows[0]) === show(['{"a":1}', '{"a": 1}', '$."a"']),
       "JSON, JSONB and JSONPATH through a text row, with no compatibility setting", show(jr.rows[0]));
@@ -163,13 +174,17 @@ async function runHost(base: ConnectOptions, label: string, rootCert: string | u
   t0 = Date.now();
   seen = 0;
   for await (const _ of c.stream(big, undefined, { fetchSize: 1000 })) if (++seen === 2500) break;
-  check(seen === 2500 && !c.isClosed && c.cancelsSent === cancelsBefore + 1, "an early break sends the cancel and drains",
+  // NPS 11: the 67M-row answer is still running, so the break needs a cancel.
+  // NPS 7.2: the 8192-row answer can be complete in the socket already; then
+  // the driver reads it to the 'Z' and sends no cancel (nothing runs).
+  const cancels = c.cancelsSent - cancelsBefore;
+  check(seen === 2500 && !c.isClosed && (major >= 11 ? cancels === 1 : cancels <= 1), "an early break cancels (when needed) and drains",
     `${major >= 11 ? "67M-row cross join" : "8192 rows"}, ${Date.now() - t0} ms, cancels ${c.cancelsSent - cancelsBefore}`);
   check((await c.query("SELECT 44 AS x")).rows[0]?.X === 44, "the connection is in step after the break");
   await c.begin();
   seen = 0;
   for await (const _ of c.stream("SELECT A FROM I969_NUMS", undefined, { fetchSize: 100 })) if (++seen === 10) break;
-  check(c.inTransaction && !c.transactionFailed && c.cancelsSent === cancelsBefore + 1,
+  check(c.inTransaction && !c.transactionFailed && c.cancelsSent === cancelsBefore + cancels,
     "an early break inside a transaction sends no cancel and keeps the transaction");
   await c.rollback();
 
@@ -236,10 +251,11 @@ async function main(): Promise<void> {
   for (const [i, host] of hosts.entries()) {
     const label = `host ${i + 1}`;
     try {
-      await runHost({ host, database, user: process.env.SMARTWIRE_TEST_USER,
+      // The client name marks the sessions of this run in the server logs.
+      await runHost({ host, database, user: process.env.SMARTWIRE_TEST_USER, session: { client_application_name: "I969 node live" },
         password: process.env.SMARTWIRE_TEST_PASSWORD }, label, certs[i] || undefined);
     } catch (e) {
-      check(false, `${label}: the run stopped`, (e as Error).stack ?? String(e));
+      check(false, `${label}: the run stopped at ${new Date().toISOString()}`, (e as Error).stack ?? String(e));
     }
   }
   console.log(`\n${passed} passed, ${failed} failed`);
