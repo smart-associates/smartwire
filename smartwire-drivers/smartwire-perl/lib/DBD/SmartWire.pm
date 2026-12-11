@@ -217,7 +217,10 @@ sub ping {
     # #816: an open stream makes every other statement fail with "busy". The
     # server sends that stream now, so the session is alive: a ping of 0
     # here would make a pool drop a good connection.
-    return $client->{s} ? 1 : 0 if $client->{stream};
+    if ($client->{stream}) {
+        $client->check_held_cancel;    # #1066: the 30 s bound of a held cancel
+        return $client->{s} ? 1 : 0;
+    }
     my $res = eval { $client->query('SELECT 1') };
     return $res ? 1 : 0;
 }
@@ -404,9 +407,16 @@ sub bind_param {
 
 # DBI $sth->cancel (#188): ask the server to stop the running statement, for
 # example from an alarm handler. See Smart::Wire::Client::cancel.
+# #1066 (docs/session-settings.md 9.6.4): cancel acts on the statement of
+# THIS handle. While another handle of the connection streams its result,
+# this handle runs nothing, so cancel does nothing and returns 0. Before, it
+# cancelled the stream of the other handle.
 sub cancel {
     my $sth = shift;
     my $client = $sth->{Database}{sw_client} or return 0;
+    my $stream = $client->{stream};
+    return 0 if $stream && !$sth->{nz_executing}
+             && !($sth->{nz_stream} && $sth->{nz_stream} == $stream);
     return $client->cancel;
 }
 
@@ -418,6 +428,7 @@ sub execute {
     # #816: a new execute ends the open stream of this handle first.
     $sth->finish if $sth->{nz_stream};
     my ($stream, $more);
+    local $sth->{nz_executing} = 1;    # #1066: cancel from a signal handler acts on this handle
     my $res    = eval {
         # #481: AutoCommit off and no open transaction: open one first, unless
         # the statement itself starts or ends a transaction.

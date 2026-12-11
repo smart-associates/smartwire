@@ -82,6 +82,43 @@ driver has no other thread. `disconnect` from an alarm handler while a
 statement runs sends the cancel request, and the connection closes when the
 statement has ended.
 
+No cancel after the complete answer (#1066): a cancel request that reaches
+NPS after the end of the statement aborts an open transaction. So the
+driver sends the request at once only when it waits for the server. When
+bytes of the answer are already received, the driver holds the request and
+reads these bytes first. This applies to `cancel`, to a `die` from an alarm
+handler and to `disconnect`.
+
+- The driver sends the held request when a read finds no byte for 5 ms,
+  after 8 MiB or 1 s of reading with no end of the answer, or 30 s after
+  the cancel moment.
+- When the driver reads the end of the answer first, it sends nothing. The
+  statement ends as normal, and the transaction stays usable. After a `die`
+  the caller still gets its own error.
+- `cancel` returns 1 when the request went out or is held.
+- If a request still crosses the end of the answer inside a transaction,
+  NPS 11.2 aborts the transaction and sends a late error. The driver waits
+  0.5 s for it, marks the transaction failed and raises: SQLSTATE `57014`
+  after `cancel`, or the caller's own error after a `die`. The connection
+  stays open. The next statement fails with `25P02` until `rollback`, and
+  `commit` fails with `40000`. A late error that comes later is read
+  before the next statement, with a WARNING.
+- A timeout or an interrupt that hits `COMMIT` before its answer gives an
+  error with SQLSTATE `08007` (commit outcome unknown) in front of the
+  caller's error text. A `COMMIT` that the server answers with `ROLLBACK`
+  or with the notice `COMMIT ignored` during the drain gives `40000`.
+- `$sth->cancel` acts only on the statement of that handle. While another
+  handle of the connection streams a result, it does nothing and returns 0.
+- Limit of Perl: the driver has no thread and no timer of its own, because
+  the alarm belongs to the caller. So the driver checks the 30 s bound each
+  time it runs: at each message that it reads, at each fetch, at `finish`,
+  `disconnect` and `ping`, and at the next statement (which fails with
+  "busy" while a stream is open). A program that pauses a streamed fetch
+  for a long time after `cancel` can call `$client->check_held_cancel`. It
+  sends a request that is held for 30 s or more, and returns 1 while a
+  request is still held. While the program does not call the driver, a held
+  request stays held.
+
 Streamed results (#816): DBI `fetchrow_*` reads each row from the socket
 when you ask for it, so memory stays flat for any row count (measured live:
 1,000,000 one-column rows on NPS 11.2). This applies to a SQL text of ONE statement. A
@@ -282,6 +319,7 @@ this. Use a `local_data_dir` that only the driver user can write.
 ## Changes in this version
 
 - **Behaviour change (#984): DBI `execute` of a text with several statements.** Before, the handle held only the LAST result set that had columns. Now the handle holds the FIRST set that has columns. Call `$sth->more_results` to move to the next set. Code that read the last set of such a text must call `more_results` until it returns false, or must send one statement for each `execute`. A text with one statement is not affected. `NAME`, `TYPE`, `PRECISION`, `SCALE` and `NUM_OF_FIELDS` follow the current set.
+- **Behaviour change (#1066): no cancel after the complete answer.** `cancel`, a `die` from an alarm handler and `disconnect` hold the cancel request while bytes of the answer are already received. See "No cancel after the complete answer" above. `$sth->cancel` no longer cancels the stream of another handle.
 - **Session start (#1024).** The first statement after login is `SET CLIENT_VERSION = 'Release 12.0.5.0'`. NPS 11.2 then returns JSON, JSONB and JSONPATH columns as text. Before, `SELECT *` on such a table failed on NPS 11.2.
 
 ## API reference
@@ -376,7 +414,8 @@ Create the client with `Smart::Wire::Client->connect(%opts)`. It croaks when the
 | `notices` | array reference | The NOTICE texts of the last SQL text, also of an open stream. |
 | `typmod_header` | integer or `undef` | The size header of the row descriptor of this server (12 or 16), measured at connect. |
 | `closed_in_transaction` | `1` or `0` | `1` when the connection closed while a transaction was open. The server rolled it back. |
-| `cancel` | `1` or `0` | Send the cancel request. `1` when the server took it, `0` when no statement runs. Call it from a signal handler. |
+| `cancel` | `1` or `0` | Ask the server to stop the running statement. `1` when the request went out or is held (#1066), `0` when no statement runs or the send failed. Call it from a signal handler. |
+| `check_held_cancel` | `1` or `0` | Apply the 30 s bound of a held cancel request now. `1` while a request is still held. |
 | `unload_overwrite([$on])` | `1` or `0` | Get or set the unload overwrite policy. |
 | `unload_timestamp([$on])` | `1` or `0` | Get or set the unload timestamp option. |
 | `disconnect` | `1` | Close the connection. While a statement runs, it sends the cancel request and the connection closes when the statement has ended. |
