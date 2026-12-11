@@ -26,7 +26,7 @@ Scope of the MIT terms above
 ----------------------------
 
 The MIT licence above covers the code Smart Associates Limited authored in
-this repository: sixteen of the nineteen drivers under `smartwire-drivers/`,
+this repository: fourteen of the seventeen drivers under `smartwire-drivers/`,
 the packaging and installer tooling under `packaging/`, the documentation, and
 all other original content.
 
