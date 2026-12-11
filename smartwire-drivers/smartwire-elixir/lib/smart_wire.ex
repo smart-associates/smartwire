@@ -258,9 +258,10 @@ defmodule SmartWire do
   `latin-9`, `iso-8859-15`, `latin1`, `latin`, `iso-8859-1`, `utf8` and
   `utf-8` are accepted as a string or an atom, case ignored. Any other value
   returns `{:error, message}` before any network I/O. An untyped literal
-  (DBOS type 18) decodes as VARCHAR. NCHAR, NVARCHAR, JSON, JSONB and
-  JSONPATH are always UTF-8. A row of a query with no FROM comes as text in
-  the session encoding (UTF-8), and the option does not apply to it. Bytes
+  (DBOS type 18) decodes as VARCHAR. NCHAR and NVARCHAR are always UTF-8.
+  JSON, JSONB and JSONPATH follow `:json_encoding`. A row of a query with
+  no FROM comes as text in the session encoding (UTF-8), and the option
+  does not apply to it. Bytes
   that are not valid UTF-8 in a UTF-8 value (#1003), or in a CHAR or VARCHAR
   value under `utf8`, make the call return
   `{:error, message}` (SQLSTATE 22021) that names the column. The driver
@@ -271,6 +272,21 @@ defmodule SmartWire do
   and the transaction is failed. In `stream/3`, the rows before the bad
   value come first, and the error comes when the caller asks for the bad
   row: a caller that stops before it gets no error.
+
+  `:json_encoding` (#1063) selects the decode of JSON, JSONB and JSONPATH:
+  `auto` (the default: UTF-8 when the bytes are valid UTF-8, else LATIN9,
+  never an error), `utf8` (strict, SQLSTATE 22021) or `latin9`.
+
+  `:session` (#1073) is a map or a keyword list of session settings from
+  the settings catalog, for example `session: %{time_zone: "UTC",
+  query_timeout: 600}`. See `SmartWire.Session`. The driver applies each
+  setting as one statement after the login; a refused setting fails
+  `connect/1`.
+
+  `:kerberos` (#1072): `true` logs in with the Kerberos ticket of this
+  user, through the helper program of `SmartWire.Kerberos`. The driver
+  requires mutual authentication and never sends a password; `:password`
+  must then be absent.
   """
   @fs_needs_tls "require_forward_secrecy needs a TLS session, but the server declined TLS " <>
                   "(or the security level allows cleartext); the connection was closed before authentication."

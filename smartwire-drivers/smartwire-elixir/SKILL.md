@@ -23,17 +23,28 @@ from one process at a time (wrap in your own GenServer/pool for sharing).
   `deps` optional-only. A session-changing statement closes the pooled
   session; each statement runs in its own process (#188).
 - (#1024) First session statement: `set client_version = 'Release 12.0.5.0'`.
-- (#1003) NCHAR, NVARCHAR, JSON* and text rows are strict UTF-8 (22021).
+- (#1003) NCHAR, NVARCHAR and text rows are strict UTF-8 (22021).
+- (#1063) JSON, JSONB and JSONPATH decode as UTF-8 and then LATIN9
+  (`json_encoding`: auto, utf8, latin9). In auto there is never a 22021.
+- (#1068) No cancel request goes out after the complete answer is read.
+  After a cancel in a transaction the driver looks for a late server error
+  before the next statement; a COMMIT after a late abort is SQLSTATE 40000.
+- (#1073) Session settings come from `priv/session-settings.json` (a copy of
+  the shared catalog), the machine file, the user file, the environment and
+  `session:`. `query_timeout` cancels at its moment. A result has `notices`.
+- (#1039) `SmartWire.Catalog` reads every catalog query and DDL rule from
+  `priv/catalog-queries.json` (a copy of the shared file). No catalog SQL
+  in code. A failed read raises.
 - Ported from the fully-debugged reference drivers — passed the full live
   E2E on the first run.
 - **hex.pm publication is GATED** — nothing outside our GitHub until the
   user explicitly says. The blog says "coming soon".
-- **Kerberos honestly unavailable** (2026-07-29 audit): calling
-  `gss_init_sec_context()` from the BEAM needs a NIF or a Port, both of
-  which require a C compiler and a build step — exactly the dependency
-  `deps: []` + OTP-stdlib-only is built to avoid. See README.md's
-  "Kerberos" section for the two workarounds (password auth; a
-  Kerberos-capable driver).
+- (#1072) **Kerberos** (`kerberos: true`) runs through a helper program
+  (`c_src/smartwire_gss_helper.c`, a Port) on the system GSSAPI. Mutual
+  authentication is required, and the driver never sends a password with
+  `kerberos: true`. The core driver still has no NIF and no hex
+  dependency; only the Kerberos login needs the compiled helper. Linux and
+  macOS only. No connect option names the helper.
 
 ## Status — COMPLETE & live-tested (2026-07-22)
 All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 lab appliance (NPS 11.2, SHA-256):

@@ -288,6 +288,9 @@ defmodule Session1073Test do
     {:ok, r} = SmartWire.query(c, "notices")
     check("a statement keeps at most the last 100 notices, oldest first",
           length(r.notices) == 100 and hd(r.notices) =~ "n51" and List.last(r.notices) =~ "n150", inspect({length(r.notices), Enum.take(r.notices, 2)}))
+    {:ok, [one]} = SmartWire.query_multi(c, "notices")
+    check("the result of one statement holds at most 100 notices too (the cap is at the read, not only at the merge)",
+          length(one.notices) == 100 and hd(one.notices) =~ "n51", inspect(length(one.notices)))
     {:ok, rs} = SmartWire.query_multi(c, "two")
     check("each statement of a text has its own notices", Enum.map(rs, &length(&1.notices)) == [1, 2], inspect(rs))
     {:ok, r} = SmartWire.query(c, "two")

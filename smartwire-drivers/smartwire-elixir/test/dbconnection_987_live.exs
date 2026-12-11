@@ -1,11 +1,14 @@
 # Live #987: the DBConnection layer on NPS 11.2 and 7.2. Pool, typed values
 # with parameters, commit, rollback, a failed statement, a stream in
 # batches, a SET that closes the session, and the :after_connect setup.
+# Also mark_session_dirty/1, a session setting of the pool (#1073) and the
+# notices of a result. SMARTWIRE_TEST_SECURITY_LEVEL=3 runs the pool over TLS.
 # Creates I987_T in the test database and drops it. No cancel test here.
 #   SMARTWIRE_TEST_HOSTS="hostA,hostB" SMARTWIRE_TEST_USER=.. SMARTWIRE_TEST_PASSWORD=..
-#   SMARTWIRE_TEST_DB=.. elixir test/dbconnection_987_live.exs
+#   SMARTWIRE_TEST_DB=.. [SMARTWIRE_TEST_SECURITY_LEVEL=3] elixir test/dbconnection_987_live.exs
 Mix.install([{:db_connection, "~> 2.7"}, {:decimal, ">= 3.2.1 and < 4.0.0"}], consolidate_protocols: false)
-Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
+System.put_env("SMARTWIRE_SESSION_MACHINE_FILE", "")
+System.put_env("SMARTWIRE_SESSION_USER_FILE", "")
 Code.require_file("../lib/smart_wire.ex", __DIR__)
 Code.require_file("../lib/smart_wire/types.ex", __DIR__)
 Code.require_file("../lib/smart_wire/db_connection.ex", __DIR__)
@@ -20,14 +23,16 @@ if hosts == [] or is_nil(user) or is_nil(pw) or is_nil(db) do
   System.halt(2)
 end
 
-Logger.configure(level: :warning)
+Logger.configure(level: :error)
+level = String.to_integer(System.get_env("SMARTWIRE_TEST_SECURITY_LEVEL") || "0")
 alias SmartWire.DB
 
 fails =
   hosts
   |> Enum.with_index(1)
   |> Enum.map(fn {h, i} ->
-    opts = [host: h, database: db, user: user, password: pw, pool_size: 1]
+    opts = [host: h, database: db, user: user, password: pw, pool_size: 1, security_level: level]
+    IO.puts("host#{i}: security_level #{level}")
     {:ok, pool} = DB.start_link(opts)
     bad = :counters.new(1, [])
 
@@ -67,6 +72,12 @@ fails =
     {:ok, s2} = DB.query(pool, "SELECT CURRENT_SID")
     check.("SET closes the session: the next query has a new session", s1.rows != s2.rows, {s1.rows, s2.rows})
 
+    {:ok, d1} = DB.query(pool, "SELECT CURRENT_SID")
+    {:ok, d2} = DB.transaction(pool, fn c -> DB.mark_session_dirty(c); DB.query!(c, "SELECT CURRENT_SID") end)
+    {:ok, d3} = DB.query(pool, "SELECT CURRENT_SID")
+    check.("mark_session_dirty/1: the session stays to the end of the transaction, then the pool opens a new one",
+           d1.rows == d2.rows and d3.rows != d1.rows, {d1.rows, d2.rows, d3.rows})
+
     res = DB.query(pool, "BEGIN")
     check.("BEGIN in a query is refused", match?({:error, %{__struct__: SmartWire.Error, sqlstate: "25000"}}, res), res)
 
@@ -80,6 +91,13 @@ fails =
     {:ok, a2} = DB.query(apool, "SELECT CURRENT_SID")
     check.("the :after_connect SET keeps the session", a1.rows == a2.rows, {a1.rows, a2.rows})
     GenServer.stop(apool)
+
+    # (#1073) A session setting of the pool: every session of the pool has it.
+    {:ok, spool} = DB.start_link(opts ++ [pool_size: 2, session: %{time_zone: "Asia/Tokyo"}])
+    zones = for _ <- 1..4, do: (case DB.query(spool, "SHOW TIME ZONE") do {:ok, r} -> r.notices; e -> e end)
+    check.("the session setting time_zone reaches the sessions of the pool, and SHOW gives it as a notice",
+           Enum.all?(zones, fn n -> is_list(n) and Enum.any?(n, &(&1 =~ "Asia/Tokyo")) end), zones)
+    GenServer.stop(spool)
     :counters.get(bad, 1)
   end)
   |> Enum.sum()
