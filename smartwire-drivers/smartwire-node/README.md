@@ -2,7 +2,8 @@
 
 `smartwire` is a pure JavaScript driver for Netezza Performance Server (NPS).
 It implements the NPS wire protocol directly over `node:net` and `node:tls`.
-It has no native module, no ODBC layer and no runtime dependency. It is
+It has no native module, no ODBC layer and no runtime dependency. Kerberos
+login needs the optional package `kerberos`. It is
 written in TypeScript and ships its type definitions.
 
 It needs Node.js 18 or later. It is tested live on NPS 7.2 and NPS 11.2.
@@ -52,6 +53,8 @@ await conn.close();
 | Option | Default | Meaning |
 |---|---|---|
 | `host`, `database`, `user`, `password` | | The target and the login. |
+| `kerberos` | `false` | Log in with the Kerberos ticket (see "Kerberos login"). |
+| `localDataDir`, `unloadOverwrite`, `unloadTimestamp` | | The files of external tables (see "External tables"). |
 | `port` | `5480` | |
 | `securityLevel` | `0` | 0 prefer cleartext, 1 only cleartext, 2 prefer TLS, 3 only TLS. |
 | `sslVerify` | `"full"` | `"full"`: chain and host name. `"ca"`: chain only. `"none"`: no check (warns once). |
@@ -201,10 +204,76 @@ driver refuses the machine and user files, because it cannot check their owner
 and access rights in pure JavaScript. Use the environment or
 `connect({ session })` there.
 
-## Not in this version
+## Kerberos login
 
-Kerberos login and external-table load and unload come in a later version.
-SQL that names an external table is refused before the send.
+```bash
+npm install kerberos      # the optional GSSAPI binding (MongoDB, Apache-2.0)
+kinit user@REALM
+```
+
+```js
+const conn = await connect({ host: "nps.example.com", database: "SALES", user: "etl", kerberos: true });
+```
+
+The driver uses the ticket cache of the caller (`KRB5CCNAME`). `host` must
+be the host name of the appliance principal `netezza/<host>`, never an IP
+address. The package `kerberos` is an optional peer dependency: the driver
+installs and works without it, and a connect with `kerberos: true` then
+fails before any network I/O with the install hint. On Linux the package
+also needs the system GSSAPI library (RHEL: `krb5-libs`; Debian and
+Ubuntu: `libgssapi-krb5-2`). On Windows it uses SSPI.
+
+The driver checks the reply of the server (mutual authentication): a
+server that cannot prove its identity is refused. With `kerberos: true`
+the driver never falls back to a password login, and it never sends a
+password. Without `kerberos: true`, a Kerberos-mapped user is refused with
+a hint. The driver refuses crypt password authentication (code 4).
+
+## External tables
+
+`REMOTESOURCE 'odbc'` moves the data of an external table through the
+connection, from and to files on the client host.
+
+```js
+// Unload: the server sends the rows; the driver writes a NEW local file.
+await conn.execute("CREATE EXTERNAL TABLE '/data/out/sales.dat' USING (REMOTESOURCE 'odbc' DELIMITER '|') " +
+  "AS SELECT * FROM sales");
+// Load: the driver reads the local file and sends it.
+await conn.execute("INSERT INTO sales SELECT * FROM EXTERNAL '/data/in/sales.dat' SAMEAS sales " +
+  "USING (REMOTESOURCE 'odbc' DELIMITER '|' LOGDIR '/data/logs')");
+```
+
+The server names the files, so the driver treats each name as untrusted:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `localDataDir` | | The only directory for the files. A path outside it, a symlink at the last component and a file with more than one hard link are refused. A relative name is below it. |
+| `unloadOverwrite` | `false` | An unload replaces a regular file that exists (never through a symlink, never a device). |
+| `unloadTimestamp` | `false` | When the unload file exists, write to `NAME.YYYYMMDD-HHMMSS` (local time), then `.2`, `.3`, and so on. |
+
+- An unload creates its file with `O_EXCL` and `O_NOFOLLOW`. Without
+  `unloadOverwrite` it never replaces a file, also not one that appears
+  during the statement. A FIFO with a reader is written, never created.
+- A failed statement removes the unload file that it created, but only
+  when the name still points at that same file.
+- The `.nzlog`, `.nzbad` and `.nzstats` files of a load never replace a
+  file: the driver writes to `NAME.2`, `NAME.3`, and so on, with a warning
+  and a notice. A log file that cannot be written never fails the load
+  (its rows are committed in autocommit); the driver logs a warning and
+  adds a notice. With `localDataDir`, a log file outside it goes to the
+  same name inside it.
+- A load file that cannot be read gets the error frame, never an empty
+  end: the load fails and loads no row. The session stays usable. When
+  the server does not end a failed load, the driver sends a cancel request
+  at half the drain time and at the full drain time, and closes the
+  connection only after both.
+- A refusal never stops the protocol in the middle: the driver reads the
+  answer to its end, then the statement fails with the reason.
+
+Node.js has no `openat()`. The driver checks the directory components with
+the canonical path before the open, and the opened file after it (with
+`/proc/self/fd` on Linux; on macOS and Windows with a second resolve and a
+device and inode compare).
 
 ## Tests
 
@@ -212,6 +281,7 @@ SQL that names an external table is refused before the send.
 npm ci
 npm run lint && npm run typecheck && npm test   # offline, with a fake NPS server
 npm run live    # needs SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD
+npx tsc -p tsconfig.json && node build/test/live970.js   # Kerberos and external tables; also SMARTWIRE_TEST_KRB_USER
 ```
 
 ## Licence

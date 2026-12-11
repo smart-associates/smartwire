@@ -58,7 +58,31 @@ export interface ConnectOptions {
   port?: number;
   database: string;
   user: string;
+  /** The password. Not used (never sent) with `kerberos: true`. */
   password?: string;
+  /**
+   * Log in with the Kerberos ticket of the caller (kinit) instead of a
+   * password. Needs the optional npm package "kerberos". The driver checks
+   * the reply of the server (mutual authentication) and never falls back
+   * to a password login. `host` must be the host name of the appliance
+   * principal netezza/<host>, never an IP address. Default false.
+   */
+  kerberos?: boolean;
+  /**
+   * External tables with REMOTESOURCE 'odbc': the only directory where the
+   * driver reads and writes the files that the server names. A path outside
+   * it, a symlink at the last component and a file with more than one hard
+   * link are refused. A relative name is below this directory. Default: no
+   * confinement (the files are still created with O_EXCL and O_NOFOLLOW).
+   */
+  localDataDir?: string;
+  /** An unload replaces a regular file that exists (never through a link). Default false. */
+  unloadOverwrite?: boolean;
+  /**
+   * When the unload file exists, write to NAME.YYYYMMDD-HHMMSS (local time),
+   * then NAME.YYYYMMDD-HHMMSS.2, and so on. Default false: the statement fails.
+   */
+  unloadTimestamp?: boolean;
   /**
    * 0 prefer cleartext (the default), 1 only cleartext, 2 prefer TLS,
    * 3 only TLS. Any other value fails before any network I/O.

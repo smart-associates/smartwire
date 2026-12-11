@@ -2,14 +2,18 @@
 // transactions, cancel and drain. The behaviour copies smartwire-python-async.
 
 import * as crypto from "node:crypto";
+import * as fs from "node:fs";
 import * as net from "node:net";
+import * as path from "node:path";
 import * as tls from "node:tls";
 import { parseCharVarcharEncoding } from "./charenc";
 import { DbosDescriptor, parseDataRow, parseRowDescription } from "./decode";
 import { CommitOutcomeUnknownError, SmartWireError } from "./errors";
+import { checkExtOptions, ExtStatement, MAX_EXT_NAME, type ExtOptions, type Sink } from "./exttab";
+import { kerberosError, kerberosLoader, servicePrincipal, stripGss, wrapGss, type GssClient, type KerberosModule } from "./kerberos";
 import { resolveSettings, settingStatements } from "./session";
 import {
-  firstKeyword, renderParams, setsDatestyle, statementCount, txEndStatements, usesExternalTable,
+  firstKeyword, renderParams, setsDatestyle, statementCount, txEndStatements,
 } from "./sql";
 import { checkTlsOptions, forwardSecret, tlsConnectOptions, tlsError, type TlsChoice } from "./tlsopts";
 import type {
@@ -38,9 +42,13 @@ const CLIENT_TYPE_ODBC = 2;
 const AUTH_OK = 0;
 const AUTH_KRB5 = 2;
 const AUTH_PASSWORD = 3;
+const AUTH_CRYPT = 4;
 const AUTH_MD5 = 5;
 const AUTH_SHA256 = 6;
 const AUTH_GSS = 7;
+const AUTH_GSS_CONTINUE = 8;
+/** The longest Kerberos field that the driver reads from the server. */
+const MAX_KRB_FIELD = 1 << 20;
 
 const CANCEL_REQUEST_CODE = 80877102;
 /**
@@ -54,6 +62,20 @@ const HS_ERROR_MAX = 1024;
 const MAX_MESSAGE = 1 << 30;
 const MAX_NOTICES = 100;
 const MAX_NOTICE_CHARS = 1 << 20;
+
+// The external-table data channel (REMOTESOURCE 'odbc').
+const EXTAB_DATA = 1;
+const EXTAB_ERROR = 2;
+const EXTAB_DONE = 3;
+/**
+ * #292: the answer of the client to a load that it cannot finish. NPS reads
+ * exactly 8 bytes after the int32 status, whatever the int16 lengths say.
+ * The server answers with 'x', 'e', 'E' and 'Z', and the session stays
+ * usable. The server never shows the two strings; the local reason stays
+ * in the local error, so a false server cannot probe the client files.
+ */
+const EXTAB_ERROR_FRAME = Buffer.from([0, 0, 0, 2, 0, 2, 0x45, 0x52, 0, 2, 0x4f, 0x52]);
+const LOG_SUFFIX: Record<number, string> = { 1: ".nzlog", 2: ".nzbad", 3: ".nzstats" };
 
 const ABORT_STATE = "*ABORT STATE*";
 const TX_ABORTED = "the transaction is aborted because an earlier statement failed; roll back " +
@@ -163,6 +185,11 @@ export class Connection {
   /** The background drain of a stream that its caller dropped. */
   private recovery: Promise<void> | undefined;
   private pendingCancels = new Set<Promise<void>>();
+  private extOpts: ExtOptions = { localDataDir: undefined, unloadOverwrite: false, unloadTimestamp: false };
+  /** The external-table file state of the running statement. */
+  private ext: ExtStatement | undefined;
+  /** #292: the guard of a failed load. */
+  private loadGuard: { timers: NodeJS.Timeout[]; fired: boolean; sent: number } | undefined;
 
   /** @internal Use connect(). */
   constructor(sock: net.Socket, opts: { host: string; port: number; database: string; user: string; log: Logger }) {
@@ -315,7 +342,10 @@ export class Connection {
   // ---- login -----------------------------------------------------------------------
 
   /** @internal The handshake, the TLS upgrade, the authentication and the bootstrap. */
-  async login(o: { password: string | undefined; securityLevel: number; tls: TlsChoice; requireForwardSecrecy: boolean }): Promise<void> {
+  async login(o: {
+    password: string | undefined; securityLevel: number; tls: TlsChoice; requireForwardSecrecy: boolean;
+    kerberos?: KerberosModule;
+  }): Promise<void> {
     const i16 = (...v: number[]): Buffer => {
       const b = Buffer.alloc(2 * v.length);
       v.forEach((x, k) => b.writeInt16BE(x, 2 * k));
@@ -398,10 +428,29 @@ export class Connection {
     if (t !== 0x52) throw new SmartWireError(`auth: expected 'R' got 0x${t.toString(16).padStart(2, "0")}`);
     const code = await this.reader.int32();
     if (code === AUTH_KRB5 || code === AUTH_GSS) {
-      // NPS sends the same code for a user name that does not exist.
-      throw new SmartWireError(`the server asks for Kerberos login for user '${this.user}' (authentication code ${code}). ` +
-        "NPS sends this code also when the user name does not exist: check the user name. This driver version has no " +
-        "Kerberos login");
+      if (o.kerberos === undefined) {
+        // NPS sends the same code for a user name that does not exist.
+        throw new SmartWireError(`the server asks for Kerberos login for user '${this.user}' (authentication code ${code}). ` +
+          "NPS sends this code also when the user name does not exist: check the user name, or connect with " +
+          "kerberos: true to use Kerberos");
+      }
+      if (code === AUTH_KRB5) await this.kerberosSendauth(o.kerberos);
+      else await this.kerberosGss(o.kerberos);
+    } else if (o.kerberos !== undefined) {
+      // kerberos: true never falls back to another login. A bare AUTH_OK
+      // proves nothing about the server (anybody can send it), and a
+      // password code would send a password that the caller did not offer.
+      if (code === AUTH_OK) {
+        throw new SmartWireError("kerberos: true was requested but the server sent AUTH_OK with no Kerberos exchange; " +
+          "the server is not authenticated, so the driver refuses to continue");
+      }
+      throw new SmartWireError(`kerberos: true was requested but the server offered authentication code ${code} for user ` +
+        `'${this.user}', not Kerberos: this user is not Kerberos-mapped on this appliance. The driver sent no password`);
+    } else if (code === AUTH_CRYPT) {
+      // AUTH_REQ_CRYPT is Unix crypt(3): a weak hash with a 2-byte salt
+      // that the server chooses. Refuse it: never send a password that way.
+      throw new SmartWireError("the server asks for crypt password authentication (code 4), which the driver refuses: " +
+        "crypt(3) is weak. Use MD5 or SHA-256 password authentication on the server, or Kerberos");
     } else if (code === AUTH_PASSWORD || code === AUTH_MD5 || code === AUTH_SHA256) {
       if (o.password === undefined || o.password === null) {
         throw new SmartWireError("the server asks for a password but no password was provided");
@@ -428,6 +477,124 @@ export class Connection {
         this.backendKey = [k.readInt32BE(0), k.readInt32BE(4)];
       } else if (r === 0x5a) break;
       else if (r === 0x45) throw new SmartWireError("authentication failed: " + (await this.readErrorBody()));
+    }
+  }
+
+  // ---- Kerberos --------------------------------------------------------------------
+  // Two length conventions. In the sendauth exchange each int32 length
+  // counts only the bytes after it (writeLp, readLp). Every other message
+  // on this socket, and the GSS tokens of code 7, use a length that counts
+  // its own 4 bytes too (sendFramed). Do not mix them: one wrong length
+  // makes the server wait for bytes that never come.
+
+  private writeLp(payload: Buffer): void {
+    const head = Buffer.alloc(4);
+    head.writeInt32BE(payload.length, 0);
+    this.write(Buffer.concat([head, payload]));
+  }
+
+  private async readLp(what: string): Promise<Buffer> {
+    const n = await this.reader.int32();
+    if (n < 0 || n > MAX_KRB_FIELD) throw new SmartWireError(`Kerberos: the ${what} length ${n} from the server is out of range`);
+    return n ? Buffer.from(await this.reader.read(n)) : Buffer.alloc(0);
+  }
+
+  /** The first GSS token. Every local failure comes before the first byte goes out. */
+  private async gssStart(mod: KerberosModule): Promise<[GssClient, Buffer]> {
+    let client: GssClient;
+    let first: Buffer;
+    try {
+      client = await mod.initializeClient(servicePrincipal(this.host), {
+        flags: mod.GSS_C_MUTUAL_FLAG, mechOID: mod.GSS_MECH_OID_KRB5,
+      });
+      first = Buffer.from(await client.step(""), "base64");
+    } catch (e) {
+      throw kerberosError("context initialisation", e);
+    }
+    // With mutual authentication the context must wait for the reply of
+    // the server. Complete now means that the server is never checked.
+    // (SSPI on Windows marks every step complete, so the check is POSIX only.)
+    if (kerberosLoader.platform !== "win32" && client.contextComplete) {
+      throw new SmartWireError("Kerberos: the security context completed with no reply from the server, so mutual " +
+        "authentication is not in effect; the driver refuses to continue");
+    }
+    return [client, first];
+  }
+
+  /**
+   * AUTH_REQ_KRB5 (code 2): the krb5_sendauth exchange. The same bytes as
+   * smartwire-python-async and the C driver. The AP-REP of the server must
+   * pass the GSSAPI check (mutual authentication): a false server can send
+   * any blob with the tag 0x6f, but only the real one can make a valid AP-REP.
+   */
+  private async kerberosSendauth(mod: KerberosModule): Promise<void> {
+    const [client, token] = await this.gssStart(mod);
+    const apReq = stripGss(token);
+    // Two separate fields, each with its NUL in the counted length.
+    this.writeLp(Buffer.from("KRB5_SENDAUTH_V1.0\0", "ascii"));
+    this.writeLp(Buffer.from("netezza\0", "ascii"));
+    // ONE ack byte (0 = accepted) before the server reads the AP-REQ.
+    const ack = await this.reader.byte();
+    if (ack !== 0) {
+      throw new SmartWireError(`Kerberos: the server refused the sendauth handshake (ack byte 0x${ack.toString(16).padStart(2, "0")}); ` +
+        "Kerberos may be off for this database or user on the appliance");
+    }
+    this.writeLp(apReq);
+    const status = await this.reader.int32();
+    if (status !== 0) {
+      throw new SmartWireError(`Kerberos: the appliance refused the AP-REQ (status ${status}): the ticket is for another ` +
+        "service principal, or the keytab of the appliance does not match the KDC");
+    }
+    const apRep = await this.readLp("AP-REP");
+    if (apRep.length === 0 || apRep[0] !== 0x6f) {
+      const got = apRep.length ? `${apRep.length} bytes that start with 0x${apRep[0].toString(16).padStart(2, "0")}` : "0 bytes";
+      throw new SmartWireError(`Kerberos: expected the AP-REP of the server (tag 0x6f), got ${got}; the server is not authenticated`);
+    }
+    try {
+      await client.step(wrapGss(apRep).toString("base64"));
+    } catch (e) {
+      throw kerberosError("check of the server reply (AP-REP)", e);
+    }
+    if (!client.contextComplete) {
+      throw new SmartWireError("Kerberos: the AP-REP did not complete mutual authentication; the server is not authenticated");
+    }
+    // The server sends 'R' + AUTH_OK next; the login loop reads it.
+  }
+
+  /**
+   * AUTH_REQ_GSS (code 7): the GSS exchange. Tokens go in sendFramed
+   * framing; a server token comes as 'R', int32 8 (continue), int32 length
+   * (not counting itself) and the token. AUTH_OK counts only after the
+   * client has checked at least one server token and the context is
+   * complete: NPS 11.2 sends AUTH_OK with no AP-REP on this path, and the
+   * driver refuses that (the server is not authenticated).
+   */
+  private async kerberosGss(mod: KerberosModule): Promise<void> {
+    const [client, token] = await this.gssStart(mod);
+    this.sendFramed(token);
+    let serverTokens = 0;
+    for (;;) {
+      const tag = await this.reader.byte();
+      if (tag === 0x45) throw new SmartWireError(`GSS auth: authentication failed: ${await this.readErrorBody()} (frame 'E')`);
+      if (tag !== 0x52) throw new SmartWireError(`GSS auth: expected 'R', got 0x${tag.toString(16).padStart(2, "0")}`);
+      const code = await this.reader.int32();
+      if (code === AUTH_OK) {
+        if (serverTokens === 0 || !client.contextComplete) {
+          throw new SmartWireError("Kerberos: the server sent AUTH_OK before mutual authentication was complete (no " +
+            "verified reply token from the server); the server is not authenticated, so the driver refuses to continue");
+        }
+        return;
+      }
+      if (code !== AUTH_GSS_CONTINUE) throw new SmartWireError(`GSS auth: unexpected authentication code ${code} (expected 8 or 0)`);
+      const tokenIn = await this.readLp("GSS token");
+      let out: Buffer;
+      try {
+        out = Buffer.from(await client.step(tokenIn.toString("base64")), "base64");
+      } catch (e) {
+        throw kerberosError("check of the server token", e);
+      }
+      serverTokens++;
+      if (out.length) this.sendFramed(out);
     }
   }
 
@@ -510,7 +677,8 @@ export class Connection {
   }
 
   /** @internal */
-  configure(o: { enc: CharVarcharEncoding; rowMode: RowMode; drainTimeoutMs: number }): void {
+  configure(o: { enc: CharVarcharEncoding; rowMode: RowMode; drainTimeoutMs: number; ext?: ExtOptions }): void {
+    if (o.ext !== undefined) this.extOpts = o.ext;
     this.enc = o.enc;
     this.rowMode = o.rowMode;
     this.drainTimeoutMs = o.drainTimeoutMs;
@@ -731,9 +899,6 @@ export class Connection {
     if (!sql || !sql.trim()) throw new SmartWireError("empty SQL: the statement text is empty or blank; nothing was sent");
     if (sql.includes("\0")) throw new SmartWireError("the SQL text contains a NUL character, which would cut the query on the wire; nothing was sent");
     if (!this.ownDatestyle && setsDatestyle(sql)) throw new SmartWireError(DATESTYLE_REFUSED);
-    if (usesExternalTable(sql)) {
-      throw new SmartWireError("external tables are not supported by this version of the Node.js driver; nothing was sent");
-    }
   }
 
   /** @internal One call: the checks, the run, the timeout and the cancel. */
@@ -959,8 +1124,235 @@ export class Connection {
     try {
       return await this.readAnswer(sql, sink);
     } catch (e) {
+      const fired = this.stopLoadGuard();
       if (!this.inStep && !this.closed) this.abandon(linkLost(e));
-      throw e;
+      let err = e;
+      if (fired.fired && e instanceof SmartWireError) {
+        // #292: the server did not end the failed load after the cancels.
+        err = new SmartWireError(`external table load failed: ${this.ext?.loadError ?? this.ext?.refused ?? "the server " +
+          "stopped the load"}; the server did not end the failed load within ${timing.drain} s after ${fired.sent} ` +
+          `cancel(s), so the connection is closed (${e.message})`, { sqlstate: "08006", results: e.results, cause: e });
+      }
+      // #862: a failed statement removes each unload file that it created.
+      // The error stays the error; a failed removal is added to its text.
+      const problems = this.ext?.removeCreated() ?? [];
+      if (problems.length && err instanceof Error) err.message += "; " + problems.join("; ");
+      throw err;
+    } finally {
+      this.stopLoadGuard();
+      this.ext = undefined;
+    }
+  }
+
+  /**
+   * #292: after the ERROR frame (or a parser abort of the server), the
+   * server can wait for bytes that never come. At half the drain time the
+   * guard sends a cancel request, at the full drain time a second one;
+   * only then, if the answer has still not ended, it closes the socket
+   * (a close while a query runs restarts NPS 7.2).
+   */
+  private startLoadGuard(): void {
+    this.stopLoadGuard();
+    const g = { timers: [] as NodeJS.Timeout[], fired: false, sent: 0 };
+    const active = (): boolean => this.loadGuard === g && !this.closed && !this.inStep;
+    const cancel = async (part: string): Promise<void> => {
+      if (!active()) return;
+      if (this.backendKey === undefined) {
+        this.log.warn(`smartwire: external table load: no answer at ${part} the drain time, and the server sent no cancel key`);
+        return;
+      }
+      this.log.warn(`smartwire: external table load: no answer at ${part} the drain time (${timing.drain} s); sending a cancel request`);
+      const before = this.cancelsSent;
+      try {
+        await this.sendCancel(active);
+      } catch (e) {
+        this.log.warn(`smartwire: external table load: the cancel at ${part} the drain time was not sent: ${(e as Error).message}`);
+      }
+      g.sent += this.cancelsSent - before;
+    };
+    const half = setTimeout(() => void cancel("half of"), (timing.drain / 2) * 1000);
+    const full = setTimeout(() => {
+      void cancel("all of").then(() => {
+        if (!active()) return;
+        g.fired = true;
+        this.log.warn(`smartwire: external table load: no answer from the server after ${g.sent} cancel(s) in ` +
+          `${timing.drain} s; the connection is closed`);
+        this.abandon();
+      });
+    }, timing.drain * 1000);
+    half.unref();
+    full.unref();
+    g.timers.push(half, full);
+    this.loadGuard = g;
+  }
+
+  /** End the guard. Returns whether it closed the socket, and its cancel count. */
+  private stopLoadGuard(): { fired: boolean; sent: number } {
+    const g = this.loadGuard;
+    this.loadGuard = undefined;
+    if (g === undefined) return { fired: false, sent: 0 };
+    for (const t of g.timers) clearTimeout(t);
+    return { fired: g.fired, sent: g.sent };
+  }
+
+  /** A write that waits for the socket buffer (the data blocks of a load). */
+  private async writeWait(b: Buffer): Promise<void> {
+    this.write(b);
+    if (!this.sock.writableNeedDrain) return;
+    const sock = this.sock;
+    await new Promise<void>((resolve, reject) => {
+      const done = (): void => { sock.off("close", lost); resolve(); };
+      const lost = (): void => { sock.off("drain", done); reject(new SmartWireError("connection closed", { sqlstate: "08006" })); };
+      sock.once("drain", done);
+      sock.once("close", lost);
+    });
+  }
+
+  /** #123: a NUL-terminated file name of the external-table channel. */
+  private async readCname(): Promise<string> {
+    const name: number[] = [];
+    for (;;) {
+      const b = await this.reader.byte();
+      if (b === 0) break;
+      if (name.length >= MAX_EXT_NAME - 1) this.malformed(`external table file name of ${MAX_EXT_NAME} bytes or more`);
+      name.push(b);
+    }
+    return Buffer.from(name).toString("utf8");
+  }
+
+  /** 'u': the server starts an unload and names the file. The driver acks with 4 zero bytes. */
+  private async extUnloadStart(ext: ExtStatement): Promise<Sink> {
+    await this.reader.read(26); // 10 bytes of preamble, 16 reserved
+    const n = await this.reader.int32();
+    if (n < 0 || n > MAX_EXT_NAME) this.malformed(`external table file name length ${n}`);
+    const raw = await this.reader.read(n);
+    const z = raw.indexOf(0);
+    const name = raw.toString("utf8", 0, z < 0 ? raw.length : z).trim();
+    const out = ext.openUnload(name);
+    this.write(Buffer.alloc(4));
+    return out;
+  }
+
+  /** 'U': the data blocks of an unload, up to DONE. */
+  private async extUnloadData(ext: ExtStatement, out: Sink): Promise<void> {
+    await this.reader.read(4); // pad
+    try {
+      for (;;) {
+        const status = await this.reader.int32();
+        if (status === EXTAB_DATA) {
+          const n = await this.reader.int32();
+          if (n < 0 || n > MAX_MESSAGE) this.malformed(`external table data block length ${n}`);
+          await out.write(await this.reader.read(n));
+          if (out.error !== undefined) ext.refuse(`unload: ${out.error}`);
+        } else if (status === EXTAB_DONE) {
+          return;
+        } else if (status === EXTAB_ERROR) {
+          const l1 = (await this.reader.read(2)).readUInt16BE(0);
+          const emsg = (await this.reader.read(l1)).toString("utf8");
+          const l2 = (await this.reader.read(2)).readUInt16BE(0);
+          const eobj = (await this.reader.read(l2)).toString("utf8");
+          // The statement fails after the 'Z'; read on to keep the stream in step.
+          ext.refuse(`external table unload failed: ${emsg} (${eobj})`);
+          return;
+        } else {
+          this.malformed(`external table unload status ${status}`);
+        }
+      }
+    } finally {
+      out.close();
+      if (out.error !== undefined) ext.refuse(`unload: ${out.error}`);
+    }
+  }
+
+  /** The ERROR frame, then the guard of the wait for the answer. */
+  private extSendLoadError(guard: boolean): void {
+    this.write(EXTAB_ERROR_FRAME);
+    if (guard) this.startLoadGuard();
+  }
+
+  /**
+   * 'l': the server asks for the file of a load. A refused or failed file
+   * gets the ERROR frame, never DONE: DONE reads as an empty file, and an
+   * autocommit load would commit 0 rows. A cancel of the caller during the
+   * load also sends the ERROR frame and stops the data.
+   */
+  private async extLoad(ext: ExtStatement): Promise<void> {
+    await this.reader.read(4); // pad
+    const name = await this.readCname();
+    await this.reader.read(4); // host version
+    const v = Buffer.alloc(4);
+    v.writeInt32BE(1, 0); // client version 1
+    this.write(v);
+    await this.reader.read(4); // format
+    const block = await this.reader.int32();
+    let fd: number | undefined;
+    try {
+      fd = ext.openLoad(name, block);
+    } catch (e) {
+      ext.loadError = `load: cannot read ${name}: ${(e as Error).message}`;
+      this.extSendLoadError(true);
+      return;
+    }
+    if (fd === undefined) {
+      this.extSendLoadError(true);
+      return;
+    }
+    try {
+      const buf = Buffer.alloc(block);
+      for (;;) {
+        if (this.run?.cancelReason !== undefined) {
+          // The cancel request is on its way; the cancel drain bounds the wait.
+          ext.loadError = `the statement was cancelled (${this.run.cancelReason}) during the load`;
+          this.extSendLoadError(false);
+          return;
+        }
+        let n: number;
+        try {
+          n = fs.readSync(fd, buf, 0, block, null);
+        } catch (e) {
+          ext.loadError = `load: cannot read ${name}: ${(e as Error).message}`;
+          this.extSendLoadError(true);
+          return;
+        }
+        if (n === 0) break; // #71: never spin on an empty read
+        const head = Buffer.alloc(8);
+        head.writeInt32BE(EXTAB_DATA, 0);
+        head.writeInt32BE(n, 4);
+        await this.writeWait(Buffer.concat([head, buf.subarray(0, n)]));
+        if (n < block) break; // a short block is the end of the file
+      }
+      const done = Buffer.alloc(4);
+      done.writeInt32BE(EXTAB_DONE, 0);
+      this.write(done);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /** 'e': a log, bad-row or statistics file of a load, up to a zero length. */
+  private async extLog(ext: ExtStatement): Promise<void> {
+    const n = await this.reader.int32();
+    if (n < 0 || n > MAX_EXT_NAME) this.malformed(`external table log directory length ${n}`);
+    const raw = await this.reader.read(n);
+    const z = raw.indexOf(0);
+    const dir = raw.toString("utf8", 0, z < 0 ? raw.length : z).trim();
+    const name = await this.readCname();
+    const kind = await this.reader.int32();
+    const out = ext.openLog(path.join(dir, name + (LOG_SUFFIX[kind] ?? ".log")));
+    try {
+      for (;;) {
+        const len = await this.reader.int32();
+        if (len === 0) break;
+        if (len < 0 || len > MAX_MESSAGE) this.malformed(`external table log block length ${len}`);
+        await out.write(await this.reader.read(len));
+      }
+    } finally {
+      out.close();
+      if (out.error !== undefined) {
+        // A log file never fails the statement: the load is done.
+        this.log.warn(`smartwire: the external-table log file was not written completely: ${out.error}`);
+        addNotices(this.notices, `the external-table log file was not written completely: ${out.error}`);
+      }
     }
   }
 
@@ -982,113 +1374,179 @@ export class Connection {
     let abortState = false;
     let commitIgnored = false;
     let decodeError: string | undefined;
+    let serverAbort = false;
+    const ext = new ExtStatement(this.extOpts, this.log, (text) => {
+      addNotices(res.notices, text);
+      addNotices(this.notices, text);
+    });
+    this.ext = ext;
+    let unload: Sink | undefined;
     const r = this.reader;
-    for (;;) {
-      const hp = r.need(9);
-      if (hp !== undefined) await hp;
-      const hdr = r.take(9);
-      r.progress++;
-      const t = hdr[0];
-      const len = hdr.readInt32BE(5);
-      if (len < 0 || len > MAX_MESSAGE) this.malformed(`message 0x${t.toString(16)} length ${len}`);
-      const bp = r.need(len);
-      if (bp !== undefined) await bp;
-      const body = r.take(len);
-      switch (t) {
-        case 0x5a: { // 'Z' ReadyForQuery
-          this.inStep = true;
-          if (res.columns.length || res.rows.length) results.push(res);
-          else if (res.notices.length) {
-            if (results.length) for (const n of res.notices) addNotices(results[results.length - 1].notices, n);
-            else results.push(res);
+    try {
+      for (;;) {
+        // Every message starts with its type and a 4-byte marker. The
+        // external-table messages have their own layout after it; every other
+        // message has an int32 length and a body.
+        const hp = r.need(5);
+        if (hp !== undefined) await hp;
+        const t = r.take(5)[0];
+        r.progress++;
+        switch (t) {
+          case 0x75: // 'u' unload start
+            unload?.close();
+            unload = await this.extUnloadStart(ext);
+            continue;
+          case 0x55: { // 'U' unload data
+            if (unload === undefined) this.malformed("'U' before 'u'");
+            const u = unload;
+            unload = undefined;
+            await this.extUnloadData(ext, u);
+            continue;
           }
-          const out = results as unknown as Result[];
-          if (commitIgnored) throw new SmartWireError(TX_ROLLED_BACK + " (the server ignored COMMIT)", { sqlstate: "40000", results: out });
-          if (abortState) throw new SmartWireError("the server ignored the statement: " + TX_ABORTED, { sqlstate: "25P02", results: out });
-          if (decodeError !== undefined) throw new SmartWireError(decodeError, { sqlstate: "22021", results: out });
-          return results;
-        }
-        case 0x49: // 'I' EmptyQueryResponse: NPS sends it with a body, and a 'Z' follows
-          break;
-        case 0x54: // 'T' row descriptor
-          res.columns = this.parse(() => parseRowDescription(body, this.varlena64));
-          if (sink !== undefined && results.length === 0) sink.setColumns(res.columns);
-          break;
-        case 0x44: { // 'D' text row
-          let bad: { col: number; text: string } | undefined;
-          const row = this.parse(() => parseDataRow(body, res.columns, (col, text) => { bad ??= { col, text }; }));
-          if (bad !== undefined) decodeError ??= columnText(res.columns, bad);
-          if (decodeError !== undefined) break; // no value of a failed decode reaches the caller
-          if (sink === undefined) res.rows.push(row);
-          else if (results.length === 0 && decodeError === undefined) {
-            const p = sink.push(row);
-            if (p !== undefined) await p;
-          }
-          break;
-        }
-        case 0x58: // 'X' DBOS tuple descriptor
-          dbos = this.parse(() => new DbosDescriptor(body, this.enc));
-          break;
-        case 0x59: { // 'Y' DBOS tuple
-          if (dbos === undefined) this.malformed("'Y' before 'X'");
-          const d = dbos;
-          const row = this.parse(() => d.decode(body, res.columns.length));
-          if (dbos.decodeError !== undefined) decodeError ??= columnText(res.columns, dbos.decodeError);
-          if (decodeError !== undefined) break; // no value of a failed decode reaches the caller
-          if (sink === undefined) res.rows.push(row);
-          else if (results.length === 0) {
-            const p = sink.push(row);
-            if (p !== undefined) await p;
-          }
-          break;
-        }
-        case 0x43: { // 'C' CommandComplete
-          const z = body.indexOf(0);
-          res.command = body.toString("utf8", 0, z < 0 ? body.length : z).trim();
-          const tag = res.command.split(/\s+/);
-          if (tag.length >= 3 && tag[0] === "INSERT") res.rowCount = Number(tag[2]);
-          else if (tag.length >= 2 && (tag[0] === "UPDATE" || tag[0] === "DELETE")) res.rowCount = Number(tag[1]);
-          const head = (tag[0] ?? "").toUpperCase();
-          if (res.command === ABORT_STATE) {
-            abortState = true;
-            this.inTx = this.txFailed = true;
-          } else if (head === "BEGIN") {
-            this.inTx = true;
-            this.txFailed = false;
-          } else if (head === "COMMIT" || head === "ROLLBACK") {
-            this.txEndTags[head]++;
-            if (head === "COMMIT" && res.notices.some((n) => n.includes("COMMIT ignored"))) {
-              commitIgnored = true;
-              this.commitIgnored = true;
+          case 0x6c: // 'l' load
+            await this.extLoad(ext);
+            continue;
+          case 0x78: // 'x' the load has ended
+            await r.read(4);
+            if (this.loadGuard === undefined && ext.loadError === undefined) {
+              // #477: the server stopped the load itself (MAXERRORS reached).
+              // It sends 'e', 'E' and 'Z' next: read on, under the guard.
+              this.log.warn("smartwire: external table: the server cancelled the load (parser abort); reading its answer");
+              serverAbort = true;
+              this.startLoadGuard();
             }
-            this.inTx = this.txFailed = false;
+            continue;
+          case 0x65: // 'e' a log file
+            await this.extLog(ext);
+            continue;
+          default:
+            break;
+        }
+        const lp = r.need(4);
+        if (lp !== undefined) await lp;
+        const len = r.take(4).readInt32BE(0);
+        if (len < 0 || len > MAX_MESSAGE) this.malformed(`message 0x${t.toString(16)} length ${len}`);
+        const bp = r.need(len);
+        if (bp !== undefined) await bp;
+        const body = r.take(len);
+        switch (t) {
+          case 0x5a: { // 'Z' ReadyForQuery
+            this.inStep = true;
+            this.stopLoadGuard();
+            if (res.columns.length || res.rows.length) results.push(res);
+            else if (res.notices.length) {
+              if (results.length) for (const n of res.notices) addNotices(results[results.length - 1].notices, n);
+              else results.push(res);
+            }
+            const out = results as unknown as Result[];
+            if (ext.loadError !== undefined) {
+              // #292: the ERROR frame keeps the session; the server ended the
+              // load with no 'E'. Report the local reason.
+              if (this.inTx) this.txFailed = true;
+              const also = ext.refused !== undefined ? `; also: ${ext.refused}` : "";
+              throw new SmartWireError(`external table load failed: ${ext.loadError}${also}; the server sent no error`, { results: out });
+            }
+            if (ext.refused !== undefined) throw new SmartWireError(ext.refused, { results: out });
+            if (serverAbort) {
+              // #477: an abort with no 'E' must never read as a success.
+              if (this.inTx) this.txFailed = true;
+              throw new SmartWireError("external table: cancelled by the server (parser abort); the server sent no error", { results: out });
+            }
+            if (commitIgnored) throw new SmartWireError(TX_ROLLED_BACK + " (the server ignored COMMIT)", { sqlstate: "40000", results: out });
+            if (abortState) throw new SmartWireError("the server ignored the statement: " + TX_ABORTED, { sqlstate: "25P02", results: out });
+            if (decodeError !== undefined) throw new SmartWireError(decodeError, { sqlstate: "22021", results: out });
+            return results;
           }
-          results.push(res);
-          res = newRaw();
-          dbos = undefined;
-          break;
+          case 0x49: // 'I' EmptyQueryResponse: NPS sends it with a body, and a 'Z' follows
+            break;
+          case 0x54: // 'T' row descriptor
+            res.columns = this.parse(() => parseRowDescription(body, this.varlena64));
+            if (sink !== undefined && results.length === 0) sink.setColumns(res.columns);
+            break;
+          case 0x44: { // 'D' text row
+            let bad: { col: number; text: string } | undefined;
+            const row = this.parse(() => parseDataRow(body, res.columns, (col, text) => { bad ??= { col, text }; }));
+            if (bad !== undefined) decodeError ??= columnText(res.columns, bad);
+            if (decodeError !== undefined) break; // no value of a failed decode reaches the caller
+            if (sink === undefined) res.rows.push(row);
+            else if (results.length === 0 && decodeError === undefined) {
+              const p = sink.push(row);
+              if (p !== undefined) await p;
+            }
+            break;
+          }
+          case 0x58: // 'X' DBOS tuple descriptor
+            dbos = this.parse(() => new DbosDescriptor(body, this.enc));
+            break;
+          case 0x59: { // 'Y' DBOS tuple
+            if (dbos === undefined) this.malformed("'Y' before 'X'");
+            const d = dbos;
+            const row = this.parse(() => d.decode(body, res.columns.length));
+            if (dbos.decodeError !== undefined) decodeError ??= columnText(res.columns, dbos.decodeError);
+            if (decodeError !== undefined) break; // no value of a failed decode reaches the caller
+            if (sink === undefined) res.rows.push(row);
+            else if (results.length === 0) {
+              const p = sink.push(row);
+              if (p !== undefined) await p;
+            }
+            break;
+          }
+          case 0x43: { // 'C' CommandComplete
+            // #862: this statement ended well, so its unload file is a good
+            // result; an error of a LATER statement must not remove it.
+            if (ext.refused === undefined) ext.forget();
+            const z = body.indexOf(0);
+            res.command = body.toString("utf8", 0, z < 0 ? body.length : z).trim();
+            const tag = res.command.split(/\s+/);
+            if (tag.length >= 3 && tag[0] === "INSERT") res.rowCount = Number(tag[2]);
+            else if (tag.length >= 2 && (tag[0] === "UPDATE" || tag[0] === "DELETE")) res.rowCount = Number(tag[1]);
+            const head = (tag[0] ?? "").toUpperCase();
+            if (res.command === ABORT_STATE) {
+              abortState = true;
+              this.inTx = this.txFailed = true;
+            } else if (head === "BEGIN") {
+              this.inTx = true;
+              this.txFailed = false;
+            } else if (head === "COMMIT" || head === "ROLLBACK") {
+              this.txEndTags[head]++;
+              if (head === "COMMIT" && res.notices.some((n) => n.includes("COMMIT ignored"))) {
+                commitIgnored = true;
+                this.commitIgnored = true;
+              }
+              this.inTx = this.txFailed = false;
+            }
+            results.push(res);
+            res = newRaw();
+            dbos = undefined;
+            break;
+          }
+          case 0x45: { // 'E' server error: read to 'Z' first, or the stream desyncs
+            const z = body.indexOf(0);
+            let text = body.toString("utf8", 0, z < 0 ? body.length : z).trim();
+            await this.drainToReady(res);
+            this.stopLoadGuard();
+            if (this.inTx) this.txFailed = true;
+            // A refusal or a load error of this statement belongs to this error.
+            if (ext.refused !== undefined) text = `${text}; also: ${ext.refused}`;
+            if (ext.loadError !== undefined) text = `external table load failed: ${ext.loadError}; server: ${text}`;
+            throw new SmartWireError(text, { results: results as unknown as Result[] });
+          }
+          case 0x4e: { // 'N' notice: EXPLAIN and SHOW answer only with a notice
+            const text = noticeText(body);
+            addNotices(res.notices, text);
+            addNotices(this.notices, text);
+            break;
+          }
+          case 0x50: case 0x4c: // 'P' portal, 'L' log
+            break;
+          default:
+            // The position in the stream is unknown after an unknown message.
+            // Close: never read the next answer as this one.
+            this.malformed(`unexpected message type 0x${t.toString(16).padStart(2, "0")}`);
         }
-        case 0x45: { // 'E' server error: read to 'Z' first, or the stream desyncs
-          const z = body.indexOf(0);
-          const text = body.toString("utf8", 0, z < 0 ? body.length : z).trim();
-          await this.drainToReady(res);
-          if (this.inTx) this.txFailed = true;
-          throw new SmartWireError(text, { results: results as unknown as Result[] });
-        }
-        case 0x4e: { // 'N' notice: EXPLAIN and SHOW answer only with a notice
-          const text = noticeText(body);
-          addNotices(res.notices, text);
-          addNotices(this.notices, text);
-          break;
-        }
-        case 0x50: case 0x4c: // 'P' portal, 'L' log
-          break;
-        default:
-          // The position in the stream is unknown after an unknown message
-          // (also an external-table message: this version has no data
-          // channel). Close: never read the next answer as this one.
-          this.malformed(`unexpected message type 0x${t.toString(16).padStart(2, "0")}`);
       }
+    } finally {
+      unload?.close(); // never leak the file on an error path
     }
   }
 
@@ -1197,6 +1655,12 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   const keepAlive = o.tcpKeepAlive ?? true;
   if (typeof keepAlive !== "boolean") throw new SmartWireError("tcpKeepAlive must be true or false; no connection was opened");
   const log = o.logger ?? defaultLogger;
+  const ext = checkExtOptions(o);
+  const useKerberos = o.kerberos ?? false;
+  if (typeof useKerberos !== "boolean") throw new SmartWireError("kerberos must be true or false; no connection was opened");
+  // The optional "kerberos" package loads here, before any network I/O:
+  // a host without it fails at once with the install hint.
+  const krb = useKerberos ? kerberosLoader.load() : undefined;
   // Bad session names or values fail here, before any network I/O.
   const settings = resolveSettings(o.host, port, o.database, o.session, process.env, (m) => log.debug?.(m));
 
@@ -1222,11 +1686,13 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   sock.setNoDelay(true);
   if (keepAlive) sock.setKeepAlive(true, 60_000);
   const c = new Connection(sock, { host: o.host, port, database: o.database, user: o.user, log });
-  c.configure({ enc, rowMode, drainTimeoutMs: drainTimeout });
+  c.configure({ enc, rowMode, drainTimeoutMs: drainTimeout, ext });
   let timer: NodeJS.Timeout | undefined;
   try {
     // No statement runs during the login, so a close at the deadline is safe.
-    const login = c.login({ password: o.password, securityLevel: level, tls: tlsChoice, requireForwardSecrecy: requireFs });
+    const login = c.login({
+      password: o.password, securityLevel: level, tls: tlsChoice, requireForwardSecrecy: requireFs, kerberos: krb,
+    });
     login.catch(() => undefined); // the race below reports it
     await Promise.race([
       login,

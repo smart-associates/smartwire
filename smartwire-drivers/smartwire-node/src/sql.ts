@@ -205,26 +205,3 @@ export function setsDatestyle(sql: string): boolean {
   });
 }
 
-/**
- * True when the text names an external table outside literals and
- * comments. This driver version has no external-table data channel (a
- * later issue adds it): the driver refuses such SQL before the send,
- * because the server would wait for a client file transfer.
- */
-export function usesExternalTable(sql: string): boolean {
-  if (!/external/i.test(sql)) return false;
-  let code: string;
-  try {
-    code = codeOnly(sql);
-  } catch {
-    return true;
-  }
-  return /\bEXTERNAL\b/i.test(code);
-}
-
-/** The SQL text with literals, quoted identifiers and comments blanked. */
-function codeOnly(sql: string): string {
-  const out = new Array<string>(sql.length).fill(" ");
-  for (const i of scanCode(sql, () => true)) out[i] = sql[i];
-  return out.join("");
-}
