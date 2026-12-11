@@ -3654,6 +3654,14 @@ class Connection():
 
         def conn_send_query():
 
+            # #1024 (owner decision): SET CLIENT_VERSION is the first
+            # statement of the session. NPS decides from it which data
+            # types the client gets (NPS 11.2 refuses JSON to an old
+            # client version), so no statement may run before it.
+            if not self.execute(self._cursor, "SET CLIENT_VERSION = '%s'"
+                                % smartwire_client_version, None):
+                return False
+
             if not self.execute(self._cursor, "set nz_encoding to "
                                               "'utf8'", None):
                 return False
@@ -3694,11 +3702,6 @@ class Connection():
                 for c1, c2, c3, c4, c5 in results:
                     self.log.debug("c1 = %s, c2 = %s, c3 = %s, c4 = %s, "
                                    "c5 = %s" % (c1, c2, c3, c4, c5))
-
-            client_info = "SET CLIENT_VERSION = '{}'"
-            query = client_info.format(smartwire_client_version)
-            if not self.execute(self._cursor, query, None):
-                return False
 
             if not self.execute(self._cursor, "select ascii(' ') as space, "
                                               "encoding as ccsid "
