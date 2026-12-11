@@ -144,7 +144,7 @@ VARBINARY text that is not `X'<hex>'` raises `SmartWire::Error`.
 
 ## Encoding of CHAR and VARCHAR (#950)
 
-NPS stores `CHAR`, `VARCHAR` and `VARFIXEDCHAR` values as bytes in the encoding of the database, and does not convert them for the session. The connect option `char_varchar_encoding:` tells the driver how to decode these bytes. `NCHAR`, `NVARCHAR` and `JSON` are always UTF-8.
+NPS stores `CHAR`, `VARCHAR` and `VARFIXEDCHAR` values as bytes in the encoding of the database, and does not convert them for the session. The connect option `char_varchar_encoding:` tells the driver how to decode these bytes. `NCHAR` and `NVARCHAR` are always UTF-8. For `JSON`, `JSONB` and `JSONPATH`, see [Encoding of JSON, JSONB and JSONPATH](#encoding-of-json-jsonb-and-jsonpath-1063).
 
 | Value | Accepted spellings (any case, String or Symbol) | Decode |
 |---|---|---|
@@ -156,7 +156,7 @@ NPS stores `CHAR`, `VARCHAR` and `VARFIXEDCHAR` values as bytes in the encoding 
 - Any other value raises `SmartWire::Error` at connect, before any network I/O. The driver never falls back to `latin9` in silence.
 - With `utf8`, bytes that are not valid UTF-8 raise `SmartWire::CharDecodeError` (SQLSTATE `22021`). The message names the column, the byte and its offset. The value never becomes `nil`, an empty String or U+FFFD in silence. The driver reads the rest of the answer before it raises, so the connection stays usable. `each_row` gives the rows before the bad row, then raises.
 - `Client#char_varchar_encoding` gives the canonical name of the connection: `'latin9'`, `'latin1'` or `'utf8'`.
-- (#1000) `NCHAR`, `NVARCHAR`, `JSON`, `JSONB`, `JSONPATH` and every value of a text row (a query with no FROM) must be valid UTF-8 in every mode. Invalid bytes raise `SmartWire::CharDecodeError` (SQLSTATE `22021`) that names the column, after the driver reads the rest of the answer. The error does not mark a transaction failed: the next statement and `COMMIT` work.
+- (#1000) `NCHAR`, `NVARCHAR` and every value of a text row (a query with no FROM) must be valid UTF-8 in every mode. `JSON`, `JSONB` and `JSONPATH` follow `json_encoding:`. Invalid bytes raise `SmartWire::CharDecodeError` (SQLSTATE `22021`) that names the column, after the driver reads the rest of the answer. The error does not mark a transaction failed: the next statement and `COMMIT` work.
 - The option applies to table columns (the rows that NPS sends in its internal row format). A value that the server computes with no table (for example `SELECT 'abc'`) arrives as UTF-8 text of the session and does not use the option.
 
 ```ruby
@@ -164,6 +164,28 @@ c = SmartWire::Client.connect(host: 'nps-host', database: 'DEVELOPMENT', user: '
       password: 'secret', char_varchar_encoding: 'utf8')
 c.query('SELECT name FROM customers').rows # => UTF-8 Strings, or CharDecodeError
 c.char_varchar_encoding                     # => "utf8"
+```
+
+## Encoding of JSON, JSONB and JSONPATH (#1063)
+
+NPS 11.2 has no fixed wire encoding for `JSON`, `JSONB` and `JSONPATH`. In a LATIN9 database the server stores and sends a value as LATIN9 bytes when every character of the value exists in LATIN9 (`é` is the byte `e9`). When one character does not exist in LATIN9, the server keeps the UTF-8 bytes of the whole value. The wire has no marker for the encoding. NPS 7.2 has no JSON types.
+
+The connect option `json_encoding:` tells the driver how to decode these values, on the table path and on the text-row path.
+
+| Value | Accepted spellings (any case, String or Symbol) | Decode |
+|---|---|---|
+| `auto` (default) | `auto` | UTF-8. If the bytes are not valid UTF-8, LATIN9. This never raises. |
+| `utf8` | `utf8`, `utf-8` | UTF-8 only. Invalid bytes raise `SmartWire::CharDecodeError` (SQLSTATE `22021`), as for `NVARCHAR`. |
+| `latin9` | `latin9`, `latin-9`, `iso-8859-15` | LATIN9 only. Use it when every JSON value holds only LATIN9 text. |
+
+- Limit of the server with `auto`: a LATIN9 value whose bytes are also valid UTF-8 reads as the UTF-8 character. For example the LATIN9 text `Ã©` (bytes `c3 a9`) reads as `é`. The bytes cannot show this case. If all your JSON text is LATIN9, set `json_encoding: 'latin9'`.
+- Any other value raises `SmartWire::Error` at connect, before any network I/O.
+- `Client#json_encoding` gives the canonical name: `'auto'`, `'utf8'` or `'latin9'`.
+
+```ruby
+c = SmartWire::Client.connect(host: 'nps-host', database: 'DEVELOPMENT', user: 'admin', password: 'secret')
+c.query('SELECT doc FROM events').rows   # '{"a":"é"}' and '{"a":"é ż"}' both read right
+c.json_encoding                          # => "auto"
 ```
 
 ## API reference
@@ -180,7 +202,7 @@ SmartWire::Client.connect(host:, database:, user:, password: nil, port: 5480,
   local_data_dir: nil, require_forward_secrecy: false, unload_overwrite: false,
   unload_timestamp: false, connect_timeout: 30, tcp_keepalive: true,
   tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
-  drain_seconds: 60, char_varchar_encoding: 'latin9', autocommit: true,
+  drain_seconds: 60, char_varchar_encoding: 'latin9', json_encoding: 'auto', autocommit: true,
   on_notice: nil, typed: false, session: nil) # => SmartWire::Client
 ```
 
@@ -210,6 +232,7 @@ SmartWire::Client.connect(host:, database:, user:, password: nil, port: 5480,
 | `typed:` | true or false | `false` | `true`: Ruby values in place of Strings (#983). |
 | `session:` | Hash or nil | `nil` | Session settings (#983, #102). See [Session settings](#session-settings-983-contract-102). |
 | `char_varchar_encoding:` | String or Symbol | `'latin9'` | The encoding of the stored bytes of `CHAR`, `VARCHAR` and `VARFIXEDCHAR` columns. See [Encoding of CHAR and VARCHAR](#encoding-of-char-and-varchar-950). An unknown value raises `Error` before any network I/O. |
+| `json_encoding:` | String or Symbol | `'auto'` | How the driver decodes `JSON`, `JSONB` and `JSONPATH` values: `auto` (UTF-8, else LATIN9), `utf8` or `latin9`. See [Encoding of JSON, JSONB and JSONPATH](#encoding-of-json-jsonb-and-jsonpath-1063). An unknown value raises `Error` before any network I/O. |
 
 See [Large results: stream the rows](#large-results-stream-the-rows-816).
 
@@ -303,7 +326,7 @@ All driver errors are `SmartWire::Error` (a `StandardError`) or a subclass.
 | `SmartWire::ConnectTimeoutError` | none | The `connect_timeout:` deadline ended the handshake. |
 | `SmartWire::QueryTimeoutError` | `57014` | The `timeout:` of `each_row` ended the statement. |
 | `SmartWire::CompletedAfterTimeoutError` | 01000 | The timeout expired, but the statement completed before the cancel took effect. It was not cancelled. |
-| `SmartWire::CharDecodeError` | `22021` | With `char_varchar_encoding: 'utf8'`, the bytes of a `CHAR` or `VARCHAR` value are not valid UTF-8. The connection stays usable. |
+| `SmartWire::CharDecodeError` | `22021` | The bytes of a value are not valid UTF-8: a `CHAR` or `VARCHAR` value with `char_varchar_encoding: 'utf8'`, a JSON value with `json_encoding: 'utf8'`, an `NCHAR` or `NVARCHAR` value, or a text-row value. The connection stays usable. |
 | `SmartWire::Kerberos::Unavailable` | none | No usable GSSAPI library is installed. Inherits `StandardError`. |
 | `SmartWire::Kerberos::Error` | none | A GSSAPI call or the Kerberos exchange failed. Inherits `StandardError`. |
 

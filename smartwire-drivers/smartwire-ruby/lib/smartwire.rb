@@ -215,9 +215,10 @@ module SmartWire
   end
 
   # (#1000) bytes as a UTF-8 String, or CharDecodeError (SQLSTATE 22021)
-  # that names the column. NPS sends NCHAR, NVARCHAR, JSON and every value
-  # of a text row as UTF-8 (the session is nz_encoding utf8). A value with
-  # invalid bytes must never reach the caller as data in silence.
+  # that names the column. NPS sends NCHAR, NVARCHAR and every value of a
+  # text row as UTF-8 (the session is nz_encoding utf8), but not JSON, JSONB
+  # and JSONPATH (#1063, json_text). A value with invalid bytes must never
+  # reach the caller as data in silence.
   def self.utf8_text(bytes, i, names, kind)
     s = bytes.dup.force_encoding(Encoding::UTF_8)
     return s if s.valid_encoding?
@@ -254,6 +255,44 @@ module SmartWire
 
     raise Error, "invalid char_varchar_encoding #{value.inspect}; allowed values: latin9 (default), latin-9, " \
                  'iso-8859-15, latin1, latin, iso-8859-1, utf8, utf-8; no connection was opened'
+  end
+
+  # (#1063, docs/session-settings.md 9.11) The connect option json_encoding:
+  # :auto, :utf8 or :latin9. NPS 11.2 has no fixed wire encoding for JSON,
+  # JSONB and JSONPATH: a value whose characters all exist in LATIN9 comes
+  # as LATIN9 bytes, every other value as UTF-8 bytes, and the wire has no
+  # marker. An unknown value raises: a silent default would give wrong
+  # characters with no sign.
+  JSON_ENCODINGS = { 'auto' => :auto, 'utf8' => :utf8, 'utf-8' => :utf8,
+                     'latin9' => :latin9, 'latin-9' => :latin9, 'iso-8859-15' => :latin9 }.freeze
+
+  def self.json_encoding(value)
+    key = value.to_s.downcase if value.is_a?(String) || value.is_a?(Symbol)
+    found = JSON_ENCODINGS[key]
+    return found if found
+
+    raise Error, "invalid json_encoding #{value.inspect}; allowed values: auto (default), utf8, utf-8, latin9, " \
+                 'latin-9, iso-8859-15; no connection was opened'
+  end
+
+  # (#1063) The bytes of one JSON, JSONB or JSONPATH value as a UTF-8
+  # String. mode :auto (or nil): UTF-8, and bytes that are not valid UTF-8
+  # are LATIN9; this never raises. Limit of the server: LATIN9 bytes that
+  # are also valid UTF-8 (0xC3 0xA9) read as the UTF-8 character.
+  # :latin9 forces LATIN9. :utf8 forces UTF-8: invalid bytes raise
+  # CharDecodeError (SQLSTATE 22021).
+  def self.json_text(bytes, mode, i, names)
+    unless mode == :latin9
+      s = bytes.dup.force_encoding(Encoding::UTF_8)
+      return s if s.valid_encoding?
+
+      if mode == :utf8
+        raise CharDecodeError, "#{utf8_fault(bytes, i, names, 'a JSON, JSONB or JSONPATH')}; " \
+                               'set json_encoding to auto or latin9'
+      end
+    end
+    # LATIN9 maps every byte to one character: this cannot fail.
+    bytes.dup.force_encoding(Encoding::ISO_8859_15).encode(Encoding::UTF_8)
   end
 
   # (#817) The rows of error-rules.json: a copy of the table of the sync
@@ -770,6 +809,9 @@ module SmartWire
     SW_UNKNOWN = 18; SW_INT2 = 19; SW_INT8 = 20; SW_VARFIXEDCHAR = 21
     SW_GEOMETRY = 22; SW_VARBINARY = 23; SW_NCHAR = 25; SW_NVARCHAR = 26
     SW_JSON = 30; SW_JSONB = 31; SW_JSONPATH = 32
+    # (#1063) The type OIDs of JSON, JSONB and JSONPATH in a row
+    # description (live NPS 11.2.1.10; NPS 7.2 has no JSON types).
+    JSON_OIDS = [2652, 2653, 2654].freeze
 
     # Affected-row count of the last call: the total of its INSERT, UPDATE and
     # DELETE statements (#635); with none of them, the count from the last
@@ -854,7 +896,7 @@ module SmartWire
                      connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
                      tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
                      drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS, char_varchar_encoding: 'latin9',
-                     autocommit: true, on_notice: nil, typed: false, session: nil)
+                     json_encoding: 'auto', autocommit: true, on_notice: nil, typed: false, session: nil)
       # (#748) A port outside 1..65535 reaches the OS wrapped (70000 became
       # 4464) or as a raw SocketError, so the login went to another service.
       # Refuse it here, before any network I/O. A String is refused too.
@@ -887,6 +929,7 @@ module SmartWire
       end
       # (#950) An unknown value raises here, before any network I/O.
       char_enc = SmartWire.char_varchar_encoding(char_varchar_encoding)
+      json_enc = SmartWire.json_encoding(json_encoding) # (#1063) the same: before any network I/O
       # (#983) Only true or false: a String such as 'false' is truthy in Ruby
       # and would turn a wanted transaction into autocommit in silence.
       unless [true, false].include?(autocommit)
@@ -903,6 +946,7 @@ module SmartWire
 
       client = new
       client.instance_variable_set(:@char_enc, char_enc)
+      client.instance_variable_set(:@json_enc, json_enc)
       client.unload_overwrite = unload_overwrite == true
       client.unload_timestamp = unload_timestamp == true
       client.instance_variable_set(:@stream_drain_seconds, drain_seconds)
@@ -968,6 +1012,9 @@ module SmartWire
     # (#950) The canonical name of the char_varchar_encoding of this
     # connection: 'latin9', 'latin1' or 'utf8'.
     def char_varchar_encoding = (@char_enc || CHAR_VARCHAR_ENCODINGS['latin9']).name
+
+    # (#1063) The json_encoding of this connection: 'auto', 'utf8' or 'latin9'.
+    def json_encoding = (@json_enc || :auto).to_s
     # Ruby 3.0 raises Errno::ETIMEDOUT for a TCP connect_timeout; Ruby 3.2
     # and later raise IO::TimeoutError.
     TCP_TIMEOUT_ERRORS = [Errno::ETIMEDOUT, (IO::TimeoutError if defined?(IO::TimeoutError))].compact.freeze
@@ -2111,8 +2158,14 @@ module SmartWire
             pos += 4
             # On our UTF-8 session every 'D'-format value is UTF-8. (#1000)
             # Invalid bytes raise CharDecodeError at 'Z', never data.
+            # (#1063) Not JSON, JSONB and JSONPATH: the server sends their
+            # stored bytes, LATIN9 or UTF-8 (live 11.2: 'é'::VARCHAR comes
+            # as c3a9 here, '{"a":"é"}'::JSON as e9).
             begin
-              text = SmartWire.utf8_text(body[pos, incl - 4], i, res.columns, 'a text-format')
+              raw = body[pos, incl - 4]
+              text = if JSON_OIDS.include?(res.columns[i].oid) then SmartWire.json_text(raw, @json_enc, i, res.columns)
+                     else SmartWire.utf8_text(raw, i, res.columns, 'a text-format')
+                     end
             rescue CharDecodeError => e
               pending ||= e
               row = nil
@@ -2141,7 +2194,7 @@ module SmartWire
           next if pending.is_a?(CharDecodeError) || pending.is_a?(ValueDecodeError)
 
           begin
-            row = @dbos.decode_tuple(body, res.columns.size, @char_enc, res.columns)
+            row = @dbos.decode_tuple(body, res.columns.size, @char_enc, res.columns, @json_enc)
           rescue CharDecodeError => e
             pending ||= e
             next
@@ -4994,8 +5047,8 @@ module SmartWire
   # its own two bytes, padded to even length. Null bitmap at record offset 2,
   # bit k = PHYSICAL field k, LSB-first per byte. CHAR/VARCHAR carry the
   # STORED encoding regardless of session nz_encoding: the connect option
-  # char_varchar_encoding (#950, default LATIN9) decodes them. N-types and
-  # JSON are UTF-8.
+  # char_varchar_encoding (#950, default LATIN9) decodes them. N-types are
+  # UTF-8. JSON, JSONB and JSONPATH are UTF-8 or LATIN9 (#1063, json_encoding).
   class DbosDesc
 
     def self.parse(body)
@@ -5043,7 +5096,8 @@ module SmartWire
 
     # (#950) enc is the CharVarcharEncoding of the connection (nil: LATIN9).
     # names is the Array of Column of the row set, for the error text.
-    def decode_tuple(body, cols, enc = nil, names = nil)
+    # (#1063) json is the json_encoding of the connection (nil: :auto).
+    def decode_tuple(body, cols, enc = nil, names = nil, json = nil)
       enc ||= CHAR_VARCHAR_ENCODINGS['latin9']
       rec_len = body[0, 4].unpack1('l>')
       rec = body[4, rec_len]
@@ -5070,12 +5124,17 @@ module SmartWire
             s = char_text(rec[pos + 2, len], enc, i, names)
             s = s.ljust(flen) if @type[i] == C::SW_VARFIXEDCHAR
             s
-          when C::SW_NCHAR, C::SW_NVARCHAR, C::SW_JSON, C::SW_JSONB, C::SW_JSONPATH
+          when C::SW_JSON, C::SW_JSONB, C::SW_JSONPATH
+            # (#1063, 9.11) UTF-8, else LATIN9: NPS keeps the bytes of the
+            # stored value and has no fixed encoding for these types.
+            len = rec[pos, 2].unpack1('v') - 2
+            SmartWire.json_text(rec[pos + 2, len], json, i, names)
+          when C::SW_NCHAR, C::SW_NVARCHAR
             len = rec[pos, 2].unpack1('v') - 2
             # (#1000) NPS stores these types as UTF-8. Invalid bytes raise
             # CharDecodeError: a String with bad bytes would fail later, far
             # from the column that holds them, or reach the caller's data.
-            s = SmartWire.utf8_text(rec[pos + 2, len], i, names, 'an NCHAR, NVARCHAR or JSON')
+            s = SmartWire.utf8_text(rec[pos + 2, len], i, names, 'an NCHAR or NVARCHAR')
             # (#486) The dbos size of NCHAR(n) is n, the character count
             # (live 7.2 and 11.2), not a byte count: pad to n characters.
             s = s.ljust(flen) if @type[i] == C::SW_NCHAR
