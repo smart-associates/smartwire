@@ -88,8 +88,8 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.24"
-__all__ = ["connect", "Connection", "Result", "Column", "SmartWireError"]
+__version__ = "0.3.26"
+__all__ = ["connect", "create_pool", "Pool", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
 
@@ -4199,3 +4199,336 @@ async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.St
         await c.query("set DateStyle to 'ISO'")
     finally:
         c._own_datestyle = False
+
+
+# ---- connection pool (#978) ---------------------------------------------------
+
+def _pool_size(name: str, value, low: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < low:
+        raise SmartWireError(f"{name} must be an integer of {low} or more, not {value!r};"
+                             " no connection was opened")
+    return value
+
+
+def _pool_seconds(name: str, value, zero_ok: bool) -> Optional[float]:
+    if value is None:
+        return None
+    if (isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value)
+            or value < 0 or (value == 0 and not zero_ok)):
+        raise SmartWireError(f"{name} must be a number of seconds {'of 0 or more' if zero_ok else 'above 0'}"
+                             f" or None, not {value!r}; no connection was opened")
+    return float(value)
+
+
+class _PoolAcquire:
+    """The result of Pool.acquire(): `await` it for a connection that you
+    release yourself, or use it with `async with` to release at the end."""
+
+    def __init__(self, pool: "Pool", timeout):
+        self._pool = pool
+        self._timeout = timeout
+        self._conn: Optional[Connection] = None
+
+    def __await__(self):
+        return self._pool._acquire(self._timeout).__await__()
+
+    async def __aenter__(self) -> Connection:
+        self._conn = await self._pool._acquire(self._timeout)
+        return self._conn
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            await self._pool.release(conn)
+
+
+class Pool:
+    """#978: a pool of NPS connections for one asyncio event loop. Make it
+    with create_pool(). One connection runs one statement at a time, so a
+    pool is the way to run statements of several tasks at once.
+
+    acquire() gives an idle connection (the most recently released first)
+    or opens a new one up to max_size. At max_size it waits for a release;
+    after acquire_timeout seconds it raises SmartWireError. A connection
+    that was idle for health_check_after seconds or more gets "SELECT 1"
+    first; when that fails, the pool closes it and takes another one.
+
+    release() makes the connection clean for the next caller: it reads an
+    open stream to its end (no cancel, never a close mid-query: NPS 7.2
+    restarts), waits for a cancel drain, rolls back an open or failed
+    transaction, and puts query_timeout back to the session value. A
+    connection that cannot be made clean (closed, still running a statement
+    of another task, a ROLLBACK that fails) is closed, with a cancel and
+    drain first when a statement still runs.
+
+    The pool does not undo other session state: SET statements and
+    temporary tables stay with the connection. Use connect(session=...)
+    through create_pool() for settings that every connection needs.
+
+    close() closes the idle connections at once. A connection in use
+    closes when its caller releases it. acquire() after close() raises."""
+
+    def __init__(self, *, min_size: int = 1, max_size: int = 10,
+                 acquire_timeout: Optional[float] = 60.0,
+                 health_check_after: Optional[float] = 30.0,
+                 health_check_timeout: float = 10.0,
+                 reset_timeout: float = 10.0,
+                 **connect_kwargs):
+        self._min = _pool_size("min_size", min_size, 0)
+        self._max = _pool_size("max_size", max_size, 1)
+        if self._min > self._max:
+            raise SmartWireError(f"min_size ({min_size}) must not be above max_size ({max_size});"
+                                 " no connection was opened")
+        self._acquire_timeout = _pool_seconds("acquire_timeout", acquire_timeout, False)
+        self._health_after = _pool_seconds("health_check_after", health_check_after, True)
+        self._health_timeout = _pool_seconds("health_check_timeout", health_check_timeout, False) or 10.0
+        self._reset_timeout = _pool_seconds("reset_timeout", reset_timeout, False) or 10.0
+        self._connect_kwargs = connect_kwargs
+        self._idle: "deque" = deque()          # (connection, loop time of the release)
+        self._in_use: set = set()
+        self._size = 0                         # idle + in use + opening + resetting
+        self._waiters: "deque" = deque()       # futures of acquire() calls that wait
+        self._closing: set = set()             # background close tasks
+        self._opened = False
+        self._closed = False
+
+    # -- state, for monitoring --
+    @property
+    def size(self) -> int:
+        """The connections of the pool: idle, in use, and opening."""
+        return self._size
+
+    @property
+    def idle(self) -> int:
+        return len(self._idle)
+
+    @property
+    def in_use(self) -> int:
+        return len(self._in_use)
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    # -- open and close --
+    async def open(self) -> "Pool":
+        """Open min_size connections. A failure closes the ones opened and
+        raises: a pool that cannot log in fails at the start."""
+        if self._opened:
+            return self
+        self._check_open()
+        self._opened = True
+        try:
+            while self._size < self._min:
+                self._size += 1
+                try:
+                    conn = await connect(**self._connect_kwargs)
+                except BaseException:
+                    self._size -= 1
+                    raise
+                self._idle.append((conn, asyncio.get_running_loop().time()))
+        except BaseException:
+            await self.close()
+            raise
+        return self
+
+    def __await__(self):
+        return self.open().__await__()
+
+    async def __aenter__(self) -> "Pool":
+        return await self.open()
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        """Close the idle connections now; a connection in use closes when
+        it is released. Safe to call twice."""
+        self._closed = True
+        while self._waiters:
+            fut = self._waiters.popleft()
+            if not fut.done():
+                fut.set_result(None)       # the waiter sees the closed pool
+        idle, self._idle = list(self._idle), deque()
+        for conn, _since in idle:
+            self._size -= 1
+            await self._close_quietly(conn)
+        if self._closing:
+            await asyncio.gather(*list(self._closing), return_exceptions=True)
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise SmartWireError("the pool is closed")
+
+    # -- acquire and release --
+    def acquire(self, *, timeout: Optional[float] = None) -> _PoolAcquire:
+        """A connection of the pool: `async with pool.acquire() as conn:`,
+        or `conn = await pool.acquire()` and later `await
+        pool.release(conn)`. timeout (seconds) replaces acquire_timeout for
+        this call."""
+        return _PoolAcquire(self, _pool_seconds("timeout", timeout, False)
+                            if timeout is not None else self._acquire_timeout)
+
+    async def _acquire(self, timeout: Optional[float]) -> Connection:
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        while True:
+            self._check_open()
+            if self._idle:
+                conn, since = self._idle.pop()
+                self._in_use.add(conn)          # reserved during the check
+                try:
+                    ok = await self._usable(conn, loop.time() - since)
+                except BaseException:
+                    self._in_use.discard(conn)
+                    self._drop(conn)
+                    raise
+                if ok:
+                    return conn
+                self._in_use.discard(conn)
+                self._drop(conn)
+                continue
+            if self._size < self._max:
+                self._size += 1
+                try:
+                    conn = await connect(**self._connect_kwargs)
+                except BaseException:
+                    self._size -= 1
+                    self._wake()
+                    raise
+                if self._closed:
+                    self._size -= 1
+                    await self._close_quietly(conn)
+                    self._check_open()
+                self._in_use.add(conn)
+                return conn
+            fut = loop.create_future()
+            self._waiters.append(fut)
+            try:
+                if deadline is None:
+                    await fut
+                else:
+                    await asyncio.wait_for(fut, max(deadline - loop.time(), 0))
+            except asyncio.TimeoutError:
+                raise SmartWireError(
+                    f"the pool has no connection free within {timeout:g} s (max_size {self._max},"
+                    f" {len(self._in_use)} in use); release connections or raise max_size") from None
+            except asyncio.CancelledError:
+                # A wake-up that came with the cancel goes to the next waiter.
+                if fut.done() and not fut.cancelled():
+                    self._wake()
+                raise
+            finally:
+                with contextlib.suppress(ValueError):
+                    self._waiters.remove(fut)
+
+    async def _usable(self, conn: Connection, idle_for: float) -> bool:
+        """False for a closed connection, and for one that fails the health
+        check after health_check_after seconds of idle time."""
+        if conn._closed:
+            return False
+        if self._health_after is None or idle_for < self._health_after:
+            return True
+        try:
+            await asyncio.wait_for(conn.query("SELECT 1"), self._health_timeout)
+            return not conn._closed
+        except (SmartWireError, OSError, asyncio.TimeoutError) as e:
+            _log.warning("smartwire_async pool: the health check of an idle connection failed;"
+                         " closing it and taking another one: %s", e)
+            return False
+
+    async def release(self, conn: Connection) -> None:
+        """Give a connection back. See the class text for the reset."""
+        if conn not in self._in_use:
+            raise SmartWireError("release(): this connection is not in use from this pool"
+                                 " (released twice, or from another pool)")
+        self._in_use.discard(conn)
+        try:
+            ok = await self._reset(conn)
+        except BaseException:
+            self._drop(conn)
+            raise
+        if ok and not self._closed:
+            self._idle.append((conn, asyncio.get_running_loop().time()))
+            self._wake()
+        else:
+            self._drop(conn)
+
+    async def _reset(self, conn: Connection) -> bool:
+        if conn._closed:
+            return False
+        st = conn._stream
+        if st is not None and not st._finished:
+            try:
+                await st.aclose()        # #816: reads the rest, no cancel
+            except SmartWireError as e:
+                _log.warning("smartwire_async pool: the open stream of a released connection"
+                             " did not drain: %s", e)
+                return False
+        await conn._wait_recovery()
+        if conn._closed:
+            return False
+        if conn._busy:
+            _log.warning("smartwire_async pool: a connection was released while a statement"
+                         " of another task still runs on it; closing it (cancel and drain)")
+            return False
+        if conn._in_tx:
+            try:
+                await asyncio.wait_for(conn.rollback(), self._reset_timeout)
+            except (SmartWireError, OSError, asyncio.TimeoutError) as e:
+                _log.warning("smartwire_async pool: ROLLBACK on release failed; closing the"
+                             " connection: %s", e)
+                return False
+            if conn._in_tx or conn._closed:
+                return False
+            _log.info("smartwire_async pool: rolled back the open transaction of a released"
+                      " connection")
+        conn._query_timeout, conn._query_timeout_source = conn._session_query_timeout
+        conn.notices = []
+        return True
+
+    # -- helpers --
+    def _wake(self) -> None:
+        while self._waiters:
+            fut = self._waiters.popleft()
+            if not fut.done():
+                fut.set_result(None)
+                return
+
+    def _drop(self, conn: Connection) -> None:
+        """Take a connection out of the pool and close it in the
+        background: close() cancels and drains a running statement first."""
+        self._size -= 1
+        task = asyncio.ensure_future(self._close_quietly(conn))
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+        self._wake()
+
+    @staticmethod
+    async def _close_quietly(conn: Connection) -> None:
+        try:
+            await conn.close()
+        except Exception as e:      # close() itself never raises; a log is enough
+            _log.warning("smartwire_async pool: closing a connection failed: %r", e)
+
+
+def create_pool(*, min_size: int = 1, max_size: int = 10,
+                acquire_timeout: Optional[float] = 60.0,
+                health_check_after: Optional[float] = 30.0,
+                health_check_timeout: float = 10.0,
+                reset_timeout: float = 10.0,
+                **connect_kwargs) -> Pool:
+    """#978: a connection pool. The other keyword arguments go to connect()
+    for each new connection (host, database, user, password, session, ...).
+
+        async with smartwire_async.create_pool(host=..., database=..., user=...,
+                                               password=..., max_size=5) as pool:
+            async with pool.acquire() as conn:
+                rows = (await conn.query("SELECT 1")).rows
+
+    `pool = await create_pool(...)` works too; then `await pool.close()`.
+    The size and time options are checked before any network I/O. See Pool."""
+    return Pool(min_size=min_size, max_size=max_size, acquire_timeout=acquire_timeout,
+                health_check_after=health_check_after,
+                health_check_timeout=health_check_timeout, reset_timeout=reset_timeout,
+                **connect_kwargs)
