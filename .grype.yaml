@@ -3,3 +3,25 @@
 # fixture, which is vulnerable on purpose.
 exclude:
   - './scripts/ci/tests/fixtures/**'
+
+# PR #1034 review M2: module-level matches only. Grype matches go.sum by
+# module version, so it reports every advisory of these two modules. The
+# Go driver links only golang.org/x/crypto/md4, golang.org/x/crypto/pbkdf2
+# and golang.org/x/net/http2/hpack (through gokrb5). The govulncheck step
+# of the Go CI job (scripts/ci/govulncheck_gate.py) reads the call graph
+# and fails on any symbol-level finding outside the standard library, so a
+# call into vulnerable code still goes red. Each rule names the exact
+# version: a version bump ends the rule, and the new version is scanned.
+# The driver stays buildable with Go 1.23 (coordinator decision), and the
+# fixed x/* versions need a newer Go.
+ignore:
+  - package:
+      name: golang.org/x/crypto
+      version: v0.33.0
+      type: go-module
+    reason: "module-level only; govulncheck symbol scan clean; linked packages md4, pbkdf2, http2/hpack"
+  - package:
+      name: golang.org/x/net
+      version: v0.35.0
+      type: go-module
+    reason: "module-level only; govulncheck symbol scan clean; linked packages md4, pbkdf2, http2/hpack"

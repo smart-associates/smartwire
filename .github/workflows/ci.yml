@@ -407,6 +407,18 @@ jobs:
         with: {go-version: "1.22", cache: false}  # 8 self-hosted runners share ~/go/pkg/mod; a cache restore fails with "File exists"
       - run: go build ./... && go vet ./... && go test ./...
         working-directory: smartwire-drivers/smartwire-go/driver-src
+      - name: govulncheck - no call into a vulnerable symbol outside the standard library
+        # PR #1034 review M2: .grype.yaml ignores the module-level matches of
+        # golang.org/x/crypto v0.33.0 and golang.org/x/net v0.35.0. This step
+        # is the other half: it reads the call graph and fails when the
+        # driver calls a vulnerable symbol of a module. Standard library
+        # findings belong to the Go toolchain of this job and do not fail
+        # it. govulncheck v1.1.4 is the last release that builds with Go 1.22.
+        working-directory: smartwire-drivers/smartwire-go/driver-src
+        run: |
+          GOBIN="$RUNNER_TEMP/govulncheck-bin" go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          "$RUNNER_TEMP/govulncheck-bin/govulncheck" -format json ./... > "$RUNNER_TEMP/govulncheck.json"
+          python3 ../../../scripts/ci/govulncheck_gate.py "$RUNNER_TEMP/govulncheck.json"
       - name: gofmt must be clean
         run: test -z "$(gofmt -l driver-src driver-src/hstore driver-src/oid)"
       - name: cross-compile linux/darwin/windows
