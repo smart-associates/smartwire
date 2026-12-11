@@ -27,9 +27,9 @@ sub Z   { msg('Z') }
 
 # fake(@replies): one reply for each SQL text, in order. A reply is the bytes
 # to send, or [bytes, 'CLOSE'] to send the bytes and then close the socket.
-# The two session settings of connect() get their answers first.
+# The three session settings of connect() get their answers first.
 sub fake {
-    my @replies = (tag('SET VARIABLE') . Z(), tag('SET VARIABLE') . Z(), @_);
+    my @replies = ((tag('SET VARIABLE') . Z()) x 3, @_);
     my $ls = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0,
                                    Listen => 5, ReuseAddr => 1) or die $!;
     my $port = $ls->sockport;
@@ -69,7 +69,7 @@ sub fake {
 }
 sub seen { my ($pid, $r) = @_; waitpid($pid, 0); local $/; my $t = <$r> // ''; return [ map { s/^SQL://r } grep { /^SQL:/ } split /\n/, $t ] }
 sub client { Smart::Wire::Client->connect(host => '127.0.0.1', port => $_[0], database => 'D', user => 'u', password => 'p') }
-sub post_login { my $all = shift; return [ @$all[2 .. $#$all] ] }    # drop the two SET texts
+sub post_login { my $all = shift; return [ @$all[3 .. $#$all] ] }    # drop the three session texts
 
 
 my $IGN = "NOTICE:  transaction is aborted, COMMIT ignored; now accepting queries\n\0";

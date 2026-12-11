@@ -1,7 +1,7 @@
 #!/usr/bin/env perl
 # Test for #753: a Kerberos-mapped user (the server answers authentication
-# code 2) gets a text that says Kerberos, says this driver does not support it
-# and names the drivers that do. Other unknown codes keep the old text.
+# code 2) gets a text that says Kerberos and names the option that turns it on
+# (#984). Other unknown codes keep the old text.
 # Offline: a forked loopback server plays the handshake, then sends the code.
 use strict;
 use warnings;
@@ -45,11 +45,13 @@ sub login_with_code {
 }
 
 my $err = login_with_code(2);
-check($err =~ /Kerberos/ && $err =~ /authentication code 2/ && $err =~ /does not support/
-      && $err =~ /README/ && $err =~ /Rust/ && $err =~ /user does not exist/,
+# #984: the driver now supports Kerberos, so the text names the option
+# that turns it on, and still names a missing user as a cause.
+check($err =~ /Kerberos/ && $err =~ /authentication code 2/ && $err =~ /kerberos => 1/
+      && $err =~ /user name does not exist/,
       "code 2: Kerberos text expected, got: $err");
 check($err !~ /^unsupported auth code/, "code 2: the old text must be gone");
-print "ok #753 code 2 names Kerberos, the README and the drivers that support it\n";
+print "ok #753 code 2 names Kerberos, the kerberos option and a missing user\n";
 $err = login_with_code(99);
 check($err =~ /unsupported auth code 99/, "code 99: unchanged text expected, got: $err");
 print "ok #753 an unknown code keeps its text\n";
