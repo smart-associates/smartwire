@@ -458,7 +458,7 @@ final class SmartWire
      *        shortest text.
      */
     public static function connect(string $host, string $database, string $user,
-                                   string $password, int $port = 5480,
+                                   #[\SensitiveParameter] string $password, int $port = 5480,
                                    int $securityLevel = 0,
                                    ?string $libPath = null,
                                    ?string $localDataDir = null,
@@ -487,7 +487,8 @@ final class SmartWire
      * local_data_dir. FFI does not copy strings into a struct, so every
      * field string is an owned C buffer that lives until the call returns.
      */
-    private static function connectOpts(array $o, ?string $libPath, string $fallback): self
+    private static function connectOpts(#[\SensitiveParameter] array $o, ?string $libPath,
+                                        string $fallback): self
     {
         // (#747) The C library took 70000 as 4464 and turned a port of zero or
         // less into 5480, so the login went to another service. Refuse a bad
@@ -2643,8 +2644,10 @@ class SmartWirePDOStatement extends \PDOStatement
  * DSN keys: host, port (5480), dbname (also database), security_level (0-3,
  * see SmartWire::connect()), kerberos (1 = Kerberos login, no password),
  * ssl_verify, ssl_root_cert, local_data_dir, char_varchar_encoding,
- * require_forward_secrecy (0/1), drain_timeout_ms, lib (the libsmartwire
- * path). An unknown key throws.
+ * require_forward_secrecy (0/1), drain_timeout_ms. An unknown key, a key
+ * given twice and 'lib' throw: the library path comes only from the option
+ * ATTR_LIB_PATH or SMARTWIRE_LIB, because a DSN often comes from
+ * configuration that a less-trusted party can edit.
  *
  * NPS has no server-side prepare on this protocol: every statement binds
  * its values on the client, injection-safe (quotes doubled; '?' and :name
@@ -2662,10 +2665,15 @@ class SmartWirePDO extends \PDO
     public const ATTR_SESSION = 1002;
     /** Connection attribute: the query timeout in milliseconds (SmartWire::setQueryTimeout()). */
     public const ATTR_QUERY_TIMEOUT_MS = 1003;
+    /**
+     * Constructor option: the path of libsmartwire. Else SMARTWIRE_LIB, else
+     * the install location of the libnz package. The DSN cannot name it.
+     */
+    public const ATTR_LIB_PATH = 1004;
 
     private const DSN_KEYS = ['host', 'port', 'dbname', 'database', 'security_level', 'kerberos', 'ssl_verify',
                               'ssl_root_cert', 'local_data_dir', 'char_varchar_encoding',
-                              'require_forward_secrecy', 'drain_timeout_ms', 'lib'];
+                              'require_forward_secrecy', 'drain_timeout_ms'];
 
     private SmartWire $nz;
     /** @var array<int, mixed> */
@@ -2687,8 +2695,9 @@ class SmartWirePDO extends \PDO
      * @param array<int, mixed>|null $options PDO attributes, and ATTR_SESSION
      * @throws \PDOException always on a failure, whatever ATTR_ERRMODE says (as PDO)
      */
-    public function __construct(string $dsn, ?string $username = null, ?string $password = null,
-                                ?array $options = null)
+    public function __construct(#[\SensitiveParameter] string $dsn, ?string $username = null,
+                                #[\SensitiveParameter] ?string $password = null,
+                                #[\SensitiveParameter] ?array $options = null)
     {
         // Do NOT call parent::__construct(): no PDO driver named smartwire is
         // registered, and this class overrides every method of \PDO.
@@ -2703,7 +2712,15 @@ class SmartWirePDO extends \PDO
         if (!is_array($session)) {
             throw new SmartWirePDOException('ATTR_SESSION must be an array of name => value', 'HY000');
         }
-        unset($options[self::ATTR_SESSION], $options[\PDO::ATTR_PERSISTENT]);
+        // The library path comes only from this option or SMARTWIRE_LIB,
+        // never from the DSN: a DSN often comes from configuration that a
+        // less-trusted party can edit, and loading a native library runs
+        // its code.
+        $lib = $options[self::ATTR_LIB_PATH] ?? null;
+        if ($lib !== null && !is_string($lib)) {
+            throw new SmartWirePDOException('ATTR_LIB_PATH must be a string path', 'HY000');
+        }
+        unset($options[self::ATTR_SESSION], $options[self::ATTR_LIB_PATH], $options[\PDO::ATTR_PERSISTENT]);
         try {
             $int = static function (string $k, int $default) use ($d): int {
                 if (!isset($d[$k])) {
@@ -2718,17 +2735,17 @@ class SmartWirePDO extends \PDO
                 throw new SmartWirePDOException('the DSN has no host', 'HY000');
             }
             // Positional arguments: PHP 8.0 cannot unpack string keys.
-            $db = $d['dbname'] ?? $d['database'] ?? '';
+            $db = $d['dbname'] ?? '';
             $port = $int('port', 5480);
             $level = $int('security_level', 0);
             $fs = $int('require_forward_secrecy', 0) !== 0;
             $drain = $int('drain_timeout_ms', 60000);
             $this->nz = $int('kerberos', 0) !== 0
-                ? SmartWire::connectKerberos($d['host'], $db, (string) $username, $port, $level, $d['lib'] ?? null,
+                ? SmartWire::connectKerberos($d['host'], $db, (string) $username, $port, $level, $lib,
                       $d['local_data_dir'] ?? null, $d['ssl_verify'] ?? null, $d['ssl_root_cert'] ?? null, $fs,
                       $drain, $d['char_varchar_encoding'] ?? null, $session)
                 : SmartWire::connect($d['host'], $db, (string) $username, (string) $password, $port, $level,
-                      $d['lib'] ?? null, $d['local_data_dir'] ?? null, $d['ssl_verify'] ?? null,
+                      $lib, $d['local_data_dir'] ?? null, $d['ssl_verify'] ?? null,
                       $d['ssl_root_cert'] ?? null, $fs, $drain, $d['char_varchar_encoding'] ?? null, $session);
         } catch (SmartWireException $e) {
             throw new SmartWirePDOException($e->getMessage(), '08001', $e);
@@ -2745,8 +2762,9 @@ class SmartWirePDO extends \PDO
     }
 
     /** PHP 8.4 PDO::connect(): the same as new SmartWirePDO(...). */
-    public static function connect(string $dsn, ?string $username = null, ?string $password = null,
-                                   ?array $options = null): static
+    public static function connect(#[\SensitiveParameter] string $dsn, ?string $username = null,
+                                   #[\SensitiveParameter] ?string $password = null,
+                                   #[\SensitiveParameter] ?array $options = null): static
     {
         return new static($dsn, $username, $password, $options);
     }
@@ -2774,6 +2792,18 @@ class SmartWirePDO extends \PDO
                 throw new SmartWirePDOException("DSN part '$part' is not key=value", 'HY000');
             }
             $k = strtolower(trim(substr($part, 0, $eq)));
+            if ($k === 'database') {
+                $k = 'dbname';
+            }
+            if ($k === 'lib') {
+                throw new SmartWirePDOException("DSN key 'lib' is not allowed: a DSN must not load a native "
+                    . 'library. Give the path in the option SmartWirePDO::ATTR_LIB_PATH or in SMARTWIRE_LIB',
+                    'HY000');
+            }
+            if (array_key_exists($k, $out)) {
+                // Two values for one key: neither may win in silence.
+                throw new SmartWirePDOException("DSN key '$k' is given twice", 'HY000');
+            }
             if (!in_array($k, self::DSN_KEYS, true)) {
                 throw new SmartWirePDOException("unknown DSN key '$k' (known: " . implode(', ', self::DSN_KEYS) . ')',
                                                 'HY000');

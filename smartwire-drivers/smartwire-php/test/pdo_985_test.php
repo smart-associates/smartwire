@@ -59,11 +59,12 @@ function last_sql(string $log): string
     return (string) end($s);
 }
 
-$dsn = "smartwire:host=127.0.0.1;port=$port;dbname=DB;lib=$lib";
+$dsn = "smartwire:host=127.0.0.1;port=$port;dbname=DB";
+$opt = [SmartWirePDO::ATTR_LIB_PATH => $lib];
 try {
     /* ---- DSN and connect ---- */
-    $pdo = new SmartWirePDO($dsn, 'u985', 'pw', [PDO::ATTR_EMULATE_PREPARES => false,
-                                                 PDO::ATTR_STRINGIFY_FETCHES => false]);
+    $pdo = new SmartWirePDO($dsn, 'u985', 'pw', $opt + [PDO::ATTR_EMULATE_PREPARES => false,
+                                                        PDO::ATTR_STRINGIFY_FETCHES => false]);
     check($pdo instanceof PDO, 'a SmartWirePDO is a PDO');
     check($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'smartwire', 'ATTR_DRIVER_NAME is smartwire');
     check($pdo->getAttribute(PDO::ATTR_ERRMODE) === PDO::ERRMODE_EXCEPTION, 'the default error mode is ERRMODE_EXCEPTION');
@@ -71,12 +72,19 @@ try {
     check($pdo->getAttribute(PDO::ATTR_SERVER_VERSION) === 'Release 11.2.1.0 [Build 1]', 'ATTR_SERVER_VERSION reads VERSION()');
     check($pdo->getSmartWire() instanceof SmartWire, 'getSmartWire() gives the native connection');
     foreach (['mysql:host=x' => 'smartwire:', "smartwire:host=127.0.0.1;port=$port;dbname=DB;colour=red" => 'colour',
-              "smartwire:host=127.0.0.1;port=1;dbname=DB;lib=$lib" => 'SQLSTATE[08001]'] as $bad => $needle) {
-        $e = thrown(fn() => new SmartWirePDO($bad, 'u', 'p'));
+              "smartwire:host=127.0.0.1;port=1;dbname=DB" => 'SQLSTATE[08001]',
+              // (#985 review) a DSN must never load a native library
+              "smartwire:host=127.0.0.1;port=$port;dbname=DB;lib=/tmp/evil.so" => "DSN key 'lib' is not allowed",
+              "smartwire:host=127.0.0.1;port=$port;dbname=DB;LIB=/tmp/evil.so" => "DSN key 'lib' is not allowed",
+              // a key given twice: neither value wins in silence
+              "smartwire:host=127.0.0.1;port=$port;dbname=DB;host=other" => "DSN key 'host' is given twice",
+              "smartwire:host=127.0.0.1;port=$port;dbname=DB;database=OTHER" => "DSN key 'dbname' is given twice"]
+             as $bad => $needle) {
+        $e = thrown(fn() => new SmartWirePDO($bad, 'u', 'p', $opt));
         check($e instanceof PDOException && str_contains($e->getMessage(), $needle),
               "bad DSN or refused connect throws PDOException ($needle: " . ($e ? $e->getMessage() : 'none') . ')');
     }
-    $e = thrown(fn() => new SmartWirePDO($dsn, 'u', 'p', [PDO::ATTR_PERSISTENT => true]));
+    $e = thrown(fn() => new SmartWirePDO($dsn, 'u', 'p', $opt + [PDO::ATTR_PERSISTENT => true]));
     check($e instanceof PDOException && $e->getCode() === 'IM001', 'ATTR_PERSISTENT is refused with IM001');
 
     /* ---- placeholders ---- */
@@ -261,10 +269,40 @@ try {
     $pdo->setAttribute(SmartWirePDO::ATTR_UNBUFFERED, false);
 
     /* ---- connect() of PHP 8.4 and the session option ---- */
-    $p2 = SmartWirePDO::connect($dsn, 'u985', 'pw', [SmartWirePDO::ATTR_SESSION => ['client_user_id' => 'u985']]);
+    $p2 = SmartWirePDO::connect($dsn, 'u985', 'pw', $opt + [SmartWirePDO::ATTR_SESSION => ['client_user_id' => 'u985']]);
     check($p2 instanceof SmartWirePDO && last_sql($log) === "SET CLIENT_USER_ID TO 'u985'",
           'SmartWirePDO::connect() and ATTR_SESSION (' . last_sql($log) . ')');
     $p2 = null;
+
+    /* ---- (#985 review) the password never shows in a stack trace ---- */
+    ini_set('zend.exception_ignore_args', '0');
+    $secret = 'Pw985-Secret-Value';
+    // No closure here: print_r() of a closure frame shows its captured
+    // variables, and the test itself would show the password.
+    $e = null;
+    try {
+        new SmartWirePDO("smartwire:host=127.0.0.1;port=1;dbname=DB", 'u', $secret, $opt);
+    } catch (PDOException $e) {
+    }
+    $traces = '';
+    for ($x = $e; $x !== null; $x = $x->getPrevious()) {
+        // The string form shows an array as "Array"; a logger that reads
+        // getTrace() sees the argument values, so check both.
+        $traces .= $x->getTraceAsString() . "\n" . print_r($x->getTrace(), true) . "\n";
+    }
+    if (PHP_VERSION_ID >= 80200) {
+        check($e instanceof PDOException && !str_contains($traces, 'Pw985') && str_contains($traces, 'SensitiveParameterValue'),
+              'a failed connect shows no password in any stack trace (' . ($e ? 'checked ' . strlen($traces) . ' bytes' : 'no exception') . ')');
+        $e = null;
+        try {
+            SmartWire::connect('127.0.0.1', 'DB', 'u', $secret, 1, 0, $lib);
+        } catch (Throwable $e) {
+        }
+        check($e !== null && !str_contains($e->getTraceAsString() . print_r($e->getTrace(), true), 'Pw985'),
+              'SmartWire::connect() shows no password in its trace');
+    } else {
+        echo "ok the trace check needs PHP 8.2 (SensitiveParameter); this is " . PHP_VERSION . "\n";
+    }
 } finally {
     fake_stop($pid, $log);
 }
