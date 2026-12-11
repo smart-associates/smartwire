@@ -272,6 +272,32 @@ check(clash.zero? && lost_tx.zero?, "no shared connection (#{clash}), no lost tr
 check(pool6.stats[:in_use].zero? && pool6.stats[:open] <= 3, "capacity count after the stress: #{pool6.stats}")
 pool6.close
 
+# ---- (#1026 S3) a session SET by one user never reaches the next ----------------
+# SET CATALOG, SET SCHEMA, SET TIME ZONE, RESET and ALTER SESSION change the
+# session on the server; checkin cannot undo them. The pool drops such a
+# connection at checkin, and the next checkout logs in again.
+pool7 = SmartWire::Pool.new(size: 1, **opts)
+l7 = pool7.checkout
+check(!l7.session_changed?, 'the SET statements of the connect do not count')
+before = logins.call
+l7.query('UPDATE t SET x = 1')
+check(!l7.session_changed?, 'an UPDATE ... SET is not a session change')
+pool7.checkin(l7)
+check(pool7.stats[:idle] == 1, "a clean connection goes back to the pool: #{pool7.stats}")
+['SET CATALOG OTHERDB', 'set schema s2', "SET TIME ZONE 'UTC'", 'RESET ALL', 'ALTER SESSION SET PRIORITY TO LOW',
+ "SELECT 1; /* x */ SET SCHEMA s3"].each do |q|
+  l7 = pool7.checkout
+  conn = cl.(l7)
+  l7.query(q)
+  check(l7.session_changed?, "#{q.inspect} is a session change")
+  pool7.checkin(l7)
+  check(conn.closed? && pool7.stats[:open].zero?, "#{q.inspect}: the connection is closed and dropped: #{pool7.stats}")
+end
+l7 = pool7.checkout
+check(logins.call > before && !l7.session_changed?, 'the next checkout gets a new session')
+pool7.checkin(l7)
+pool7.close
+
 [pool, pool2].each(&:close)
 fake.close
 finish!

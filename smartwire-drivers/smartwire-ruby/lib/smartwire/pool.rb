@@ -120,8 +120,9 @@ module SmartWire
 
     # Give a connection back. The pool resets it first: it reads an open
     # RowStream to its end, rolls back an open transaction, and puts back
-    # autocommit, typed, on_notice and query_timeout. A closed connection, or one whose
-    # reset fails, is closed and dropped. After #close the connection is
+    # autocommit, typed, on_notice and query_timeout. A closed connection, one whose
+    # reset fails, or one whose session a SET, RESET or ALTER SESSION
+    # changed (#1026), is closed and dropped. After #close the connection is
     # closed.
     def checkin(lease)
       # Claim the connection in ONE step under the lock: a second checkin of
@@ -208,6 +209,11 @@ module SmartWire
     # unknown state must never go to the next user.
     def reset(client)
       return false if client.closed?
+      # (#1026) A SET CATALOG, SET SCHEMA, SET TIME ZONE, RESET or ALTER
+      # SESSION of this user changed the session on the server, and a
+      # checkin cannot undo it: drop the connection, so the next user gets
+      # a new session with the connect settings.
+      return false if client.session_changed?
 
       client.rollback # also reads an open RowStream to its end (no cancel)
       client.autocommit = @autocommit

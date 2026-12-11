@@ -390,6 +390,21 @@ module SmartWire
     end
   end
 
+  # (#1026) True when a statement of sql changes the session on the server:
+  # SET (CATALOG, SCHEMA, TIME ZONE, ...), RESET or ALTER SESSION. A
+  # SmartWire::Pool drops such a connection at checkin, because a checkin
+  # cannot undo it and the next user would inherit it. When the split is
+  # not sure, any such word counts: the check can only drop too much.
+  def self.changes_session?(sql)
+    s = sql.to_s.b
+    return false unless s.match?(/set|alter/i)
+
+    words = statement_words(s)
+    return s.match?(/\b(?:SET|RESET)\b|\bALTER\s+SESSION\b/i) if words.nil?
+
+    words.any? { |w| %w[SET RESET].include?(w[0]) || (w[0] == 'ALTER' && w[1] == 'SESSION') }
+  end
+
   # (#983) Wait until io (a socket, or an SSLSocket by its TCP socket) is
   # ready to read (dir :read) or write, at most timeout seconds. Truthy
   # when ready, nil at the timeout. IO.select does not call the hook of a
@@ -816,6 +831,9 @@ module SmartWire
         raise
       end
       client.instance_variable_set(:@autocommit, autocommit)
+      # (#1026) The SET statements of the connect are the session that every
+      # user of the connection expects: they do not count as a change.
+      client.instance_variable_set(:@session_changed, false)
       client
     end
 
@@ -995,6 +1013,12 @@ module SmartWire
 
     # (#983) true after #close, or after the driver closed a broken link.
     def closed? = @s.nil?
+
+    # (#1026) true when a statement after the connect changed the session
+    # on the server (SET, RESET or ALTER SESSION; see SmartWire.changes_session?).
+    # SmartWire::Pool drops such a connection at checkin. A SET inside a
+    # stored procedure is not seen.
+    def session_changed? = @session_changed == true
 
     # (#983) true while a transaction is open (by the server tags).
     def in_transaction? = @in_tx
@@ -1226,6 +1250,9 @@ module SmartWire
       settle_open_stream if sink.nil?
 
       @notices = [] # (#983) each call starts a new list
+      # (#1026) Mark the change before the send: a SET that fails or is
+      # interrupted can still have changed the session.
+      @session_changed = true if !@session_changed && SmartWire.changes_session?(sql)
       # (#983) query_timeout: the server-wait budget of this call. each_row
       # sets its own budget (stream_rows) before it calls here.
       unless sink
