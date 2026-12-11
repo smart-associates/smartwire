@@ -55,6 +55,7 @@
 //! honestly instead of silently downgrading.
 
 mod cancel;
+pub mod catalog;
 mod conn;
 mod extopen;
 mod hash;
@@ -73,6 +74,7 @@ mod tls;
 mod testsrv;
 
 pub use cancel::{CancelHandle, DEFAULT_DRAIN_TIMEOUT};
+pub use catalog::{Catalog, CatalogRow, CatalogRows, Keys};
 pub use types::{ColumnIndex, Date, FromSql, Interval, Numeric, Row, Time, TimeTz, Timestamp};
 
 /// (#980) A parameter list for [`Connection::query_params`] from plain

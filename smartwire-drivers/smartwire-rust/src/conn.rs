@@ -824,6 +824,8 @@ pub struct Connection {
     char_enc: latin9::CharEncoding,
     /// (#1063) ConnectOpts::json_encoding.
     json_enc: latin9::JsonEncoding,
+    /// (#1013) The version numbers of the server, read once by the catalog.
+    pub(crate) nps_version: Option<Vec<u32>>,
     /// (#947, #964) The first value of this call that the driver could not
     /// decode (CHAR or VARCHAR with `char_enc`; NCHAR, NVARCHAR, JSON or a
     /// text row as UTF-8), and the count of results kept before its result
@@ -1707,7 +1709,7 @@ impl Connection {
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
             local_data_dir: opts.local_data_dir.clone(), unload_overwrite: opts.unload_overwrite, unload_timestamp: opts.unload_timestamp, unl_created: None, ext_refused: None,
-            ext_load_error: None, char_enc, json_enc, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, char_enc, json_enc, nps_version: None, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
@@ -4307,7 +4309,7 @@ mod tests {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
             local_data_dir: None, unload_overwrite: false, unload_timestamp: false, unl_created: None, ext_refused: None,
-            ext_load_error: None, char_enc: Default::default(), json_enc: Default::default(), decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, char_enc: Default::default(), json_enc: Default::default(), nps_version: None, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
@@ -8746,6 +8748,8 @@ END_PROC;";
     mod late_cancel_1070;
     /// (#1063) The decode of JSON, JSONB and JSONPATH, contract 9.11.
     mod json_1063;
+    /// (#1013) The catalog reader and the DDL renderer.
+    mod catalog_1013;
 }
 
 /// Adapter that lets the TLS layer own the pre-upgrade stream box (keeping
