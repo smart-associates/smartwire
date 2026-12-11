@@ -1742,11 +1742,20 @@ module SmartWire
     def cancel
       return false unless @backend_pid && @backend_key && @peer
 
-      run = nil
-      @cancel_mutex.synchronize do
-        return false if @running.zero?
+      run = @cancel_mutex.synchronize { @running }
+      return false if run.zero?
 
-        run = @running
+      cancel_run(run)
+    end
+
+    private
+
+    # A cancel for the statement with the number run only: send it at once,
+    # or hold it (9.10.1). False when that statement runs no more.
+    def cancel_run(run)
+      @cancel_mutex.synchronize do
+        return false unless @running == run
+
         return true if @send_busy # a send for this statement runs now (9.10.1 step 5)
 
         unless @reader_blocked || @ext_sending || @cancel_out_run == run
@@ -1764,8 +1773,6 @@ module SmartWire
       end
       sent
     end
-
-    private
 
     # ---- 9.10.1: the held cancel ----------------------------------------
     HOLD_PROBE = 0.005       # a probe read finds no byte within 5 ms
@@ -1880,13 +1887,25 @@ module SmartWire
     # A wait of the reader on the server, marked for cancel().
     def reader_wait(dir, timeout)
       return SmartWire.wait_ready(@s, dir, timeout) unless @cancel_mutex # an instance made with allocate (tests)
-      return :data if probe_before_wait(dir)
+      return :data unless mark_blocked(dir)
 
-      @cancel_mutex.synchronize { @reader_blocked = true }
       begin
         SmartWire.wait_ready(@s, dir, timeout)
       ensure
         Thread.handle_interrupt(Object => :never) { @cancel_mutex.synchronize { @reader_blocked = false } }
+      end
+    end
+
+    # Mark that the reader waits on the server. False when bytes arrived in
+    # the probe of a held cancel (read on; nothing is marked). The mark and
+    # the test for a held cancel are one step under the lock: a cancel()
+    # between the probe and the mark starts a hold, and the reader probes
+    # again. Without that, the reader blocked with the hold pending, and
+    # the cancel went out only at the 30 s bound.
+    def mark_blocked(dir)
+      loop do
+        return false if probe_before_wait(dir)
+        return true unless @cancel_mutex.synchronize { hold_pending?.tap { |held| @reader_blocked = true unless held } }
       end
     end
 
@@ -3079,12 +3098,12 @@ module SmartWire
     # (a close under a running query restarts NPS 7.2, #188), so this is the
     # one way out of a drain that waits for a slow server.
     def drain_wait(dir, left)
-      return :data if probe_before_wait(dir) # (9.10.1) a held cancel: probe, then send
+      # (9.10.1) A held cancel: probe, then send. Then the drain waits on
+      # the server, and cancel() sends at once. Before, a cancel() during
+      # the drain of an early stream end was held until the 30 s bound,
+      # because only the main reader set this mark.
+      return :data unless mark_blocked(dir)
 
-      # (9.10.1) The drain waits on the server: cancel() sends at once.
-      # Before, a cancel() during the drain of an early stream end was held
-      # until the 30 s bound, because only the main reader set this mark.
-      @cancel_mutex.synchronize { @reader_blocked = true }
       begin
         Thread.handle_interrupt(SignalException => :immediate) { SmartWire.wait_ready(@s, dir, left) }
       ensure
@@ -4955,23 +4974,12 @@ module SmartWire
       g&.kill unless g.nil? || g == Thread.current
     end
 
-    # A cancel for statement seq only.
+    # A cancel for statement seq only. (9.10.1) It follows the rules of
+    # cancel(): one send at a time, held while the reader takes bytes, and
+    # the statement reads a late answer to it. Before, this send went out
+    # with no check, also when the answer had just completed.
     def cancel_statement(seq)
-      return unless @backend_pid && @backend_key && @peer
-
-      @cancel_mutex.synchronize do
-        return unless @running == seq
-
-        @cancel_inflight += 1
-      end
-      begin
-        send_cancel_request
-      ensure
-        @cancel_mutex.synchronize do
-          @cancel_inflight -= 1
-          @cancel_cv.broadcast
-        end
-      end
+      cancel_run(seq) if @backend_pid && @backend_key && @peer
     end
 
     # (#656, owner decision) A server-named log file opens exclusively and

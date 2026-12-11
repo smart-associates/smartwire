@@ -19,6 +19,7 @@
 # K, L  A hold ends with its statement; the read time counts from the hold.
 # M  The drain of a large answer is fast and drops what it read.
 # O  Client#close from the on_notice handler is refused.
+# P  A cancel() between the probe of the reader and its wait is not lost.
 $LOAD_PATH.unshift File.expand_path('../lib', __dir__)
 require 'smartwire'
 require_relative 'fake_nps_816'
@@ -81,6 +82,12 @@ fake = FakeNps.new do |sql, c, f|
     got = f.wait_cancel(3)
     log << [:row_stall, got]
     c.write(server_error('ERROR:  Query was cancelled.'))
+  when 'STALL_PLAIN' # P: nothing until a cancel
+    f.forget_cancels
+    t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    got = f.wait_cancel(2)
+    log << [:plain, got ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 : nil]
+    c.write(got ? server_error('ERROR:  Query was cancelled.') : row_desc + data_row(1) + done + ready)
   when 'FAILS' # K: an error after the notice
     c.write(msg('N', "NOTICE:  go\n\0") + server_error('ERROR:  no such thing'))
   when 'CROSS' # E: the answer completes after the cancel; the late 'E' comes 1.2 s later
@@ -261,6 +268,25 @@ c = SmartWire::Client.allocate
 c.instance_variable_set(:@read_t0, mono.call - 5)
 c.instance_variable_set(:@hold_at, mono.call)
 check(c.send(:hold_read_now) < 0.5, "L the wait before the hold does not count (#{c.send(:hold_read_now)})")
+
+# P: cancel() comes between the probe of the reader and its wait on the
+# server. The reader must see the new hold before it blocks, or the cancel
+# goes out only at the wall-clock bound.
+c = connect(fake)
+armed = true
+c.define_singleton_method(:probe_before_wait) do |dir|
+  if armed
+    armed = false
+    @cancel_mutex.synchronize { start_hold(@running, public: true) } # as cancel() does when the reader runs
+    return false
+  end
+  super(dir)
+end
+r = (c.query('STALL_PLAIN') rescue $!)
+_, dt = log.pop
+check(dt && dt < 1.0, "P a cancel between the probe and the wait goes out at once (#{dt.inspect} s)")
+check(r.is_a?(SmartWire::Error) && r.message.include?('cancelled'), "P the statement is cancelled (#{r.inspect[0, 80]})")
+c.close
 
 # F: a held cancel goes out before the driver closes the socket in the
 # middle of an answer (here: a protocol error closes at once).
