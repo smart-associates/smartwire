@@ -914,6 +914,9 @@ module SmartWire
       @autocommit = value
     end
 
+    # (#983) true after #close, or after the driver closed a broken link.
+    def closed? = @s.nil?
+
     # (#983) true while a transaction is open (by the server tags).
     def in_transaction? = @in_tx
 
@@ -4078,3 +4081,5 @@ module SmartWire
     end
   end
 end
+
+require_relative 'smartwire/pool' # (#983)
