@@ -428,7 +428,23 @@ impl Drop for Transaction<'_> {
 /// the list. The typed variants render only from checked values: digits,
 /// `-`, `:`, `.`, `+`, a space and `BC`, so no text of the caller reaches
 /// the SQL.
+///
+/// (#1054) The enum is `#[non_exhaustive]`: a later release can add a
+/// variant, so a `match` on `Value` outside the crate needs a `_` arm:
+///
+/// ```compile_fail,E0004
+/// # use smartwire_rs::Value;
+/// fn kind(v: &Value) -> &str {
+///     match v {
+///         Value::Null => "null", Value::Bool(_) => "bool", Value::Int(_) => "int",
+///         Value::Float(_) => "float", Value::Text(_) => "text", Value::Numeric(_) => "numeric",
+///         Value::Date(_) => "date", Value::Time(_) => "time", Value::Timestamp(_) => "timestamp",
+///         Value::TimeTz(_) => "timetz", Value::Interval(_) => "interval", Value::Bytes(_) => "bytes",
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Value {
     Null,
     Bool(bool),
@@ -547,7 +563,26 @@ impl<T: Read + Write> Stream for T {}
 /// Connection options. `security_level`: 0 prefer unsecured (default),
 /// 1 only unsecured, 2 prefer secured (TLS), 3 only secured (TLS). (#234)
 /// [`Connection::connect`] refuses any other value before any network I/O.
+///
+/// (#1054) The struct is `#[non_exhaustive]`: a later release can add a
+/// field and your code still compiles. Start from [`ConnectOpts::new`],
+/// [`ConnectOpts::new_kerberos`] or `Default`, then set the fields:
+///
+/// ```
+/// # use smartwire_rs::ConnectOpts;
+/// let mut o = ConnectOpts::new("nps-host", "DEV", "admin", "pw");
+/// o.port = 5481;
+/// o.drain_timeout = std::time::Duration::from_secs(5);
+/// ```
+///
+/// A struct literal does not compile outside the crate:
+///
+/// ```compile_fail,E0639
+/// # use smartwire_rs::ConnectOpts;
+/// let o = ConnectOpts { port: 5481, ..Default::default() };
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ConnectOpts {
     pub host: String,
     pub port: u16,
@@ -648,9 +683,8 @@ pub struct ConnectOpts {
 }
 
 /// (#134 review) The same defaults as [`ConnectOpts::new`] with empty host,
-/// database, user and password. Build options with
-/// `ConnectOpts { host: ..., ..Default::default() }` (or `new()`), so a
-/// field added in a later release does not break your code.
+/// database, user and password. (#1054) Set the fields on the value; see
+/// [`ConnectOpts`].
 impl Default for ConnectOpts {
     fn default() -> Self { ConnectOpts::new("", "", "", "") }
 }
