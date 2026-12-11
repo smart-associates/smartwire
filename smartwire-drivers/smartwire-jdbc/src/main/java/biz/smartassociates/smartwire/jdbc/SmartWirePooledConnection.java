@@ -185,6 +185,10 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
         private Object statementProxy(Statement s, Class<?> type) {
             Class<?> iface = CallableStatement.class.isAssignableFrom(type) ? CallableStatement.class
                 : PreparedStatement.class.isAssignableFrom(type) ? PreparedStatement.class : Statement.class;
+            // #1031: ResultSet.getStatement() gives the statement of the driver, not
+            // this proxy. Its getConnection() must give the handle too: a close of
+            // the physical connection would end the pooled connection.
+            if (s instanceof SmartWireStatement) ((SmartWireStatement) s).handle = proxy;
             synchronized (statements) {
                 // Keep only open statements, so a long-lived handle does not grow the list.
                 statements.removeIf(x -> x instanceof SmartWireStatement && ((SmartWireStatement) x).isClosed());
@@ -203,6 +207,7 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
                         if (closed) throw new SQLException("the connection handle is closed", "08003");
                         return proxy;
                     }
+                    if (unwrapsToProxy(p, m, a)) return p;   // #1031: unwrap(Statement.class) gives this proxy
                     return call(s, m, a);
                 });
         }
@@ -217,9 +222,19 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
                             default: return "SmartWirePooledConnection metadata " + md;
                         }
                     }
+                    // #1031: the metadata of a closed handle would run its queries on
+                    // the session of the next borrower (inside that transaction). So
+                    // every call after the close fails, as a call on the handle does.
+                    if (closed) throw new SQLException("the connection handle is closed", "08003");
                     if ("getConnection".equals(m.getName()) && m.getParameterCount() == 0) return proxy;
+                    if (unwrapsToProxy(p, m, a)) return p;
                     return call(md, m, a);
                 });
+        }
+
+        /** unwrap(iface) for an interface that the proxy p implements: give p, never the object of the driver. */
+        private boolean unwrapsToProxy(Object p, Method m, Object[] a) {
+            return "unwrap".equals(m.getName()) && a != null && a.length == 1 && a[0] instanceof Class && ((Class<?>) a[0]).isInstance(p);
         }
 
         /**

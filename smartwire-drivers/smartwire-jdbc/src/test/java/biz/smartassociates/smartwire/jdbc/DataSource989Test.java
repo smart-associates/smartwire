@@ -254,6 +254,27 @@ public class DataSource989Test {
             check(!f.queries().contains("COMMIT"), "no COMMIT: " + f.queries());
         }
         closeDuringRun();
+        // (9) #1031 S1, N1: no object of a handle reaches the physical
+        // connection, and the metadata of a closed handle runs nothing.
+        {
+            FakeWire f = new FakeWire().select("X", "1").Z();
+            Events ev = new Events();
+            PooledConnection pc = pool(f, ev);
+            Connection h = pc.getConnection();
+            DatabaseMetaData md = h.getMetaData();
+            check(md.unwrap(DatabaseMetaData.class) == md, "DatabaseMetaData.unwrap gives the proxy");
+            Statement st = h.createStatement();
+            check(st.unwrap(Statement.class) == st, "Statement.unwrap(Statement) gives the proxy");
+            try (ResultSet rs = st.executeQuery("SELECT 1")) {
+                check(rs.getStatement().getConnection() == h, "ResultSet.getStatement().getConnection() gives the handle");
+            }
+            h.close();
+            Connection h2 = pc.getConnection();
+            check("08003".equals(state(md::getCatalogs)), "metadata of a closed handle: 08003");
+            check("08003".equals(state(md::getConnection)), "metadata getConnection of a closed handle: 08003");
+            check(f.queries().equals(List.of("SELECT 1")), "the metadata of the closed handle sent nothing: " + f.queries());
+            check(!h2.isClosed(), "the next handle stays open");
+        }
     }
 
     /**

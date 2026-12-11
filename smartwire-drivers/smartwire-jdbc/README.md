@@ -243,10 +243,14 @@ the driver makes the physical connection clean for the next borrower:
 
 When a step fails, or a call through the handle fails with an SQLSTATE of
 class 08, the listeners get `connectionErrorOccurred`, and the pool must
-drop the connection. `Statement.getConnection()` and
-`DatabaseMetaData.getConnection()` give the logical handle.
-`ResultSet.getStatement()` gives the statement of the driver; do not close
-its connection. Session settings (`SET` commands) stay on the physical
+drop the connection. `Statement.getConnection()`,
+`DatabaseMetaData.getConnection()` and
+`ResultSet.getStatement().getConnection()` give the logical handle, and
+`unwrap(Statement.class)` or `unwrap(DatabaseMetaData.class)` gives the
+object of the handle. Only `unwrap(SmartWireConnection.class)` reaches the
+physical connection: do not close it. After the handle closes, its
+`DatabaseMetaData` refuses every call with SQLSTATE 08003, as the handle
+does. Session settings (`SET` commands) stay on the physical
 connection. The driver has no statement pooling, so it never calls a
 `StatementEventListener`. NPS has no two-phase commit, so the driver has no
 `XADataSource`.

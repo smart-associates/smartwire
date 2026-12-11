@@ -526,7 +526,10 @@ class SmartWireStatement implements Statement {
         if (connection != null) connection.forget(this);
     }
     @Override public boolean isClosed() { return closed; }
-    @Override public Connection getConnection() { return connection; }
+    /** #1031: the logical handle of a pooled connection that made this statement, or null. */
+    volatile Connection handle;
+    /** The pooled handle when there is one (#1031), so that rs.getStatement().getConnection().close() closes only the handle. */
+    @Override public Connection getConnection() { Connection h = handle; return h != null ? h : connection; }
     SmartWireConnection connectionForMeta() { return connection; }
 
     // Reasonable no-op/default behaviour for the common tuning knobs.
