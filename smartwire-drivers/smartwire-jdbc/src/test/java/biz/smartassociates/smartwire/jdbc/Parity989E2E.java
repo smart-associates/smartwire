@@ -64,7 +64,7 @@ public class Parity989E2E {
 
     static void cleanup(Connection c) {
         for (String s : new String[]{"DROP PROCEDURE I989_P(INTEGER)", "DROP PROCEDURE I989_FAIL(INTEGER)",
-                "DROP PROCEDURE I989_REF()", "DROP TABLE I989_T IF EXISTS", "DROP SCHEMA I989_S RESTRICT", "DROP TABLE I989_RO IF EXISTS"}) {
+                "DROP PROCEDURE I989_REF()", "DROP TABLE I989_T IF EXISTS", "DROP SCHEMA I989_S RESTRICT", "DROP TABLE I989_RO IF EXISTS", "DROP TABLE I989_J IF EXISTS"}) {
             try { exec(c, s); } catch (SQLException ignore) { /* not there */ }
         }
     }
@@ -206,10 +206,37 @@ public class Parity989E2E {
     /** #1024: SET CLIENT_VERSION at login: NPS 11.x sends JSON, JSONB and JSONPATH. NPS 7.2 has no JSON type: the login and a query are the check. */
     static void json(String label, Connection c) throws SQLException {
         String v = text(c, "SELECT VERSION()");
+        boolean json72 = false;
+        try (ResultSet ti = c.getMetaData().getTypeInfo()) {
+            while (ti.next()) if (ti.getString("TYPE_NAME").startsWith("JSON")) json72 = true;
+        }
         if (v.contains("Release 7.")) {
             check(label, "CLIENT_VERSION: the login works on " + v, text(c, "SELECT 1").equals("1"));
+            check(label, "#1044: getTypeInfo on NPS 7.2 lists no JSON type", !json72);
             return;
         }
+        // #1044: getTypeInfo and getColumns name the JSON types.
+        java.util.Map<String, Integer> info = new java.util.HashMap<>();
+        try (ResultSet ti = c.getMetaData().getTypeInfo()) {
+            while (ti.next()) info.put(ti.getString("TYPE_NAME"), ti.getInt("DATA_TYPE"));
+        }
+        check(label, "#1044: getTypeInfo lists JSON, JSONB, JSONPATH as LONGNVARCHAR",
+            Integer.valueOf(Types.LONGNVARCHAR).equals(info.get("JSON")) && Integer.valueOf(Types.LONGNVARCHAR).equals(info.get("JSONB"))
+            && Integer.valueOf(Types.LONGNVARCHAR).equals(info.get("JSONPATH")));
+        exec(c, "CREATE TABLE I989_J (ID INTEGER, J JSON)");
+        try {
+            exec(c, "INSERT INTO I989_J VALUES (1, '{\"k\":\"v\"}')");
+            try (ResultSet col = c.getMetaData().getColumns(null, null, "I989_J", "J")) {
+                check(label, "#1044: getColumns of a JSON column", col.next() && "JSON".equals(col.getString("TYPE_NAME"))
+                    && col.getInt("DATA_TYPE") == Types.LONGNVARCHAR);
+            }
+            try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery("SELECT J FROM I989_J")) {
+                ResultSetMetaData md = rs.getMetaData();
+                check(label, "#1044: a JSON table column: " + md.getColumnTypeName(1) + " " + md.getColumnType(1),
+                    rs.next() && "JSON".equals(md.getColumnTypeName(1)) && md.getColumnType(1) == Types.LONGNVARCHAR
+                    && rs.getObject(1) instanceof String && rs.getString(1).contains("\"k\""));
+            }
+        } finally { exec(c, "DROP TABLE I989_J IF EXISTS"); }
         try (Statement s = c.createStatement();
              ResultSet rs = s.executeQuery("SELECT '{\"a\":1}'::JSON AS J, '{\"a\":1}'::JSONB AS JB, '$.\"a\"'::JSONPATH AS JP, NULL::JSON AS JN")) {
             ResultSetMetaData md = rs.getMetaData();
@@ -218,7 +245,9 @@ public class Parity989E2E {
             check(label, "CLIENT_VERSION: JSONB value " + rs.getString(2), rs.getString(2) != null && rs.getString(2).contains("\"a\""));
             check(label, "CLIENT_VERSION: JSONPATH value " + rs.getString(3), rs.getString(3) != null && rs.getString(3).contains("a"));
             check(label, "CLIENT_VERSION: NULL JSON is null", rs.getString(4) == null && rs.wasNull());
-            System.out.println("  INFO " + label + ": type names " + md.getColumnTypeName(1) + ", " + md.getColumnTypeName(2) + ", " + md.getColumnTypeName(3));
+            check(label, "#1044: type names " + md.getColumnTypeName(1) + ", " + md.getColumnTypeName(2) + ", " + md.getColumnTypeName(3),
+                "JSON".equals(md.getColumnTypeName(1)) && "JSONB".equals(md.getColumnTypeName(2)) && "JSONPATH".equals(md.getColumnTypeName(3))
+                && md.getColumnType(1) == Types.LONGNVARCHAR && "java.lang.String".equals(md.getColumnClassName(3)));
         } catch (SQLException e) {
             check(label, "CLIENT_VERSION: JSON types on " + v + ": " + e.getSQLState() + " " + e.getMessage(), false);
         }
