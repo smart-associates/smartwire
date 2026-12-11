@@ -1290,6 +1290,7 @@ module SmartWire
     def implicit_begin(sql)
       raise Error, "SQL text must be a String, got #{sql.class}: nothing was sent" unless sql.is_a?(String)
       raise Error, 'empty SQL statement: nothing was sent to the server' if sql.strip.empty?
+      refuse_nul(sql) # (#1026) before the BEGIN: nothing of the call goes out
 
       run_query('BEGIN')
       return if @in_tx
@@ -1461,6 +1462,17 @@ module SmartWire
       err.define_singleton_method(:message) { text }
     end
 
+    # (#1026) NPS reads the simple-query text up to the first NUL byte and
+    # reads the bytes after it as a NEW message, so "x\0P....DROP TABLE t"
+    # runs a second statement. literal refuses a NUL in a bound value; this
+    # check covers every SQL text, also one that a caller or an ORM built.
+    def refuse_nul(sql)
+      return unless sql.b.include?("\0")
+
+      raise Error, 'the SQL text contains a NUL byte: NPS ends the statement at a NUL and would read the rest ' \
+                   'as another statement; nothing was sent'
+    end
+
     def run_query_body(sql, sink = nil)
       driver_error = false
       @stream_stopped = false # (#816) the stream ended early and was drained
@@ -1476,6 +1488,7 @@ module SmartWire
       # That is never what the caller meant (an empty variable, a bad split),
       # so refuse it here and send nothing, as the C driver does.
       raise Error, 'empty SQL statement: nothing was sent to the server' if sql.strip.empty?
+      refuse_nul(sql)
 
       # (#271) An external-table refusal belongs to the statement that made
       # it. When that statement ended with a server error, the refusal stayed

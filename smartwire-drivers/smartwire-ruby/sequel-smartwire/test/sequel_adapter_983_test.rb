@@ -136,6 +136,31 @@ begin
 rescue Sequel::DatabaseError => e
   check(e.wrapped_exception.sqlstate == '42P01', "sqlstate 42P01: #{e.wrapped_exception.sqlstate.inspect}")
 end
+
+# ---- (#1026 M2) a NUL byte in a String value: refused, nothing sent ---------------------
+# NPS ends the statement text at a NUL and reads the rest as a new message,
+# so "x\0P....DROP TABLE VICTIM" ran the DROP. The adapter refuses it when
+# it builds the literal; a Blob (hex literal) may hold NUL bytes.
+n = sent.call.size
+evil = "x\0P\xFF\xFF\xFF\xFFDROP TABLE VICTIM\0".b
+begin
+  db[:items].where(name: evil).all
+  check(false, 'a String value with a NUL byte must raise')
+rescue Sequel::Error => e
+  check(e.message.include?('NUL'), "the error names the NUL byte: #{e.class}: #{e.message}")
+end
+check(sent.call.size == n, "nothing was sent: #{sent.call[n..].inspect}")
+check(!fake.seen.any? { |q| q.include?('VICTIM') }, 'the bytes after the NUL never reached the server')
+# The adapter refuses it when it builds the SQL text (Dataset#sql runs nothing).
+begin
+  db[:items].where(name: evil).sql
+  check(false, 'the literal of a String with a NUL byte must raise')
+rescue Sequel::Error => e
+  check(e.message.include?('NUL'), "the literal names the NUL byte: #{e.class}: #{e.message}")
+end
+check(db[:items].where(name: "O'x").sql.end_with?(%q(("NAME" = 'O''x'))), 'a String without NUL is quoted as before')
+db[:items].insert(id: 9, data: Sequel.blob("a\0b".b))
+check(sent.call.last.end_with?("X'610062')"), "a Blob with a NUL byte goes as hex: #{sent.call.last}")
 db.disconnect
 fake.close
 finish!

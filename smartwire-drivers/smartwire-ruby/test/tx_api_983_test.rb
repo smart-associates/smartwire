@@ -251,6 +251,31 @@ c5.query('SELECT 1')
 check(c5.notices.size == 100 && c5.notices.first == 'NOTICE:  n51', "100 newest notices: #{c5.notices.size} #{c5.notices.first}")
 c5.close
 many.close
+
+# ---- (#1026 M2) a NUL byte in the SQL text: refused, nothing sent -------------------
+# NPS reads the simple-query text up to the first NUL and runs the bytes
+# after it as a NEW message: "x\0P....DROP TABLE v\0" was two statements.
+# Every path (query, query_multi, do, each_row, and the implicit BEGIN of
+# autocommit false) must refuse it before any byte goes out.
+evil = "SELECT 1\0P\xFF\xFF\xFF\xFFDROP TABLE VICTIM".b
+c4.query('SELECT 1')
+[[:query], [:query_multi], [:do], [:each_row]].each do |m,|
+  [true, false].each do |ac|
+    c4.autocommit = ac
+    n = t.seen.size
+    begin
+      m == :each_row ? c4.each_row(evil) { nil } : c4.public_send(m, evil)
+      check(false, "#{m} with a NUL byte must raise")
+    rescue SmartWire::Error => e
+      check(e.message.include?('NUL'), "#{m}: #{e.message}")
+    end
+    check(t.seen.size == n, "#{m} (autocommit #{ac}): nothing was sent: #{t.seen[n..].inspect}")
+    check(!c4.in_transaction?, "#{m} (autocommit #{ac}): no BEGIN went out")
+  end
+end
+c4.autocommit = true
+check(!t.seen.any? { |s| s.include?('VICTIM') }, 'the bytes after the NUL never reached the server')
+check(c4.query('SELECT 1').rows == [['1']], 'the connection is in step after the refusal')
 c4.close
 t.fake.close
 finish!

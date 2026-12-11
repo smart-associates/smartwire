@@ -191,6 +191,20 @@ module Sequel
       # The columns of the stream that runs on this thread's connection.
       def yield_columns = db.synchronize(@opts[:server], &:stream_columns)
 
+      # (#1026) NPS ends the statement text at a NUL byte and reads the rest
+      # as a new message, so a NUL in a value could run a second statement.
+      # Refuse it when the literal is built, before any SQL text exists. The
+      # driver refuses a NUL in any SQL text too; this error names the value.
+      # A Blob goes as a hex literal (literal_blob_append) and may hold NUL.
+      def literal_string_append(sql, v)
+        if v.b.include?("\0")
+          raise Sequel::InvalidValue, 'a String value contains a NUL byte: NPS ends the statement at a NUL; ' \
+                                      'use Sequel.blob for binary data'
+        end
+
+        super
+      end
+
       # NPS binary values: the hex literal.
       def literal_blob_append(sql, v)
         sql << "X'" << v.unpack1('H*') << "'"
