@@ -286,8 +286,11 @@ public class LateCancel1064Test {
     /** close() while a held cancel waits and the query has no 'Z': the cancel goes out before the socket closes. */
     static void closeSendsTheHeldCancelFirst() throws Exception {
         long oldBytes = WireConnection.lateCancelMaxBytes, oldRead = WireConnection.lateCancelMaxReadMs;
+        long oldProbe = WireConnection.lateCancelProbeMs;
         try (Fake f = new Fake()) {
             WireConnection w = f.wire();
+            // A long probe time: a pause of the flood on a loaded machine must not release the hold.
+            WireConnection.lateCancelProbeMs = 10_000;
             // The bounds are far away, so the hold stays while the reader takes the flood.
             WireConnection.lateCancelMaxBytes = Long.MAX_VALUE / 4;
             WireConnection.lateCancelMaxReadMs = 600_000;
@@ -314,6 +317,7 @@ public class LateCancel1064Test {
             WireConnection.afterSendForTests = null;
             WireConnection.lateCancelMaxBytes = oldBytes;
             WireConnection.lateCancelMaxReadMs = oldRead;
+            WireConnection.lateCancelProbeMs = oldProbe;
         }
     }
 

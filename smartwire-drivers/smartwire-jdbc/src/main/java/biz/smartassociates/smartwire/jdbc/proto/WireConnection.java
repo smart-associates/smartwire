@@ -1314,8 +1314,9 @@ public final class WireConnection {
 
         /** Wait for the release or the void; at the cap the cancel goes out. */
         public boolean await() throws InterruptedException {
-            synchronized(this){
-                while(state==WAIT){
+            while(true){
+                synchronized(this){
+                    if(state!=WAIT) break;
                     long left=lateCancelCapMs-(System.nanoTime()-start)/1_000_000L;
                     if(left<=0){
                         // 9.10.1: the cap also applies when nobody reads (a paused set).
@@ -1323,19 +1324,22 @@ public final class WireConnection {
                         state=SEND;
                         break;
                     }
-                    // A reader that is blocked inside one socket read (a TLS
-                    // record that is only partly here) takes no probe: the
-                    // wait looks at it each probe time, and a read that did
-                    // not return since the last look is a wait on the server.
                     wait(Math.max(1,Math.min(left,lateCancelProbeMs)));
-                    if(state==WAIT && readerStuck()){
-                        LOG.fine("the reader waits on the server inside one read; the driver sends the held cancel");
-                        state=SEND;
-                    }
+                    if(state!=WAIT) break;
                 }
+                // A reader that is blocked inside one socket read (a TLS
+                // record that is only partly here) takes no probe. Look at it
+                // each probe time: a read call that did not return since the
+                // last look is a wait on the server. The look takes holdLock,
+                // so it runs outside the monitor of this hold (the reader
+                // settles a hold while it has holdLock).
+                if(readerStuck() && settle(SEND))
+                    LOG.fine("the reader waits on the server inside one read; the driver sends the held cancel");
             }
-            if(state==SEND) unhold(this);
-            return state==SEND;
+            boolean send;
+            synchronized(this){ send=state==SEND; }
+            if(send) unhold(this);
+            return send;
         }
         /** True for the one thread that may send this cancel. */
         public synchronized boolean claim(){ if(state!=SEND || claimed) return false; claimed=true; return true; }
