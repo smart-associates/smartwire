@@ -164,6 +164,38 @@ check(c.query('SELECT 1').rows == [['1']], 'the connection is in step after the 
 # 4. A plain query (readpartial: already fiber friendly; kept as a guard).
 during, out, = beside_ticker { c.query('SLOW').rows }
 check(out == [['1']] && during >= 5, "query wait yielded: #{during} ticks")
+
+# 5. (#1026 S5) Two callers on one Client: the second is refused, nothing
+# is sent. Before, fiber B wrote its statement while fiber A waited for its
+# answer: B read A's answer, and A read B's (or the stream broke).
+n = fake.seen.size
+ra = rb = nil
+Thread.new do
+  Fiber.set_scheduler(TestScheduler.new)
+  Fiber.schedule { ra = (c.query('SLOW').rows rescue $!) }
+  Fiber.schedule { rb = (c.query('SELECT 2').rows rescue $!) }
+end.join
+check(ra == [['1']], "fiber A gets its own answer: #{ra.inspect}")
+check(rb.is_a?(SmartWire::Error) && rb.message.include?('busy'), "fiber B is refused: #{rb.inspect}")
+check(fake.seen[n..] == ['SLOW'], "only A's statement was sent: #{fake.seen[n..].inspect}")
+check(c.query('SELECT 3').rows == [['1']], 'the connection is in step after the refusal')
+# The same from two threads.
+n = fake.seen.size
+ta = Thread.new { c.query('SLOW').rows rescue $! }
+sleep 0.1
+tb = (c.query('SELECT 2').rows rescue $!)
+check(ta.value == [['1']], "thread A gets its answer: #{ta.value.inspect}")
+check(tb.is_a?(SmartWire::Error) && tb.message.include?('busy'), "thread B is refused: #{tb.inspect}")
+check(fake.seen[n..] == ['SLOW'], "only A's statement was sent: #{fake.seen[n..].inspect}")
+# A call from inside the on_notice handler (same fiber) would interleave too.
+nf = FakeNps.new { |_q, sock, _f| sock.write(msg('N', "NOTICE:  hi\n\0") + row_desc + data_row(1) + done + ready) }
+inner = nil
+cn = connect(nf, on_notice: ->(_t) { inner = (cn.query('SELECT 9') rescue $!) })
+check(cn.query('SELECT 1').rows == [['1']], 'the outer statement completes')
+check(inner.is_a?(SmartWire::Error) && inner.message.include?('busy'), "a call from the handler is refused: #{inner.inspect}")
+check(nf.seen.count { |q| q == 'SELECT 9' }.zero?, 'the inner statement was not sent')
+cn.close
+nf.close
 c.close
 fake.close
 finish!

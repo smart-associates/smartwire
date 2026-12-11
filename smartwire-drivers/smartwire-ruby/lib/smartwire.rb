@@ -1189,6 +1189,9 @@ module SmartWire
       @streaming = false
       @stream_fiber = @open_stream = @wait_budget = nil
       finish_statement
+      # (#1026) The suspended reader of the stream never resumes, so its
+      # claim on the connection ends here.
+      @cancel_mutex.synchronize { @owner = nil }
       return if ok
 
       stream_lost!
@@ -1216,6 +1219,12 @@ module SmartWire
       timeout = @query_timeout if timeout.nil?
       timeout = nil unless timeout.to_f.positive?
 
+      # (#1026) Claim before any stream state changes: a second caller must
+      # not overwrite the state of the running statement.
+      with_owner { stream_owned(sql, timeout, stream, &blk) }
+    end
+
+    def stream_owned(sql, timeout, stream, &blk)
       count = 0
       begin
         @streaming = true
@@ -1243,12 +1252,51 @@ module SmartWire
       count
     end
 
+    # (#1026) A second caller (another thread or fiber, or a call from
+    # inside the on_notice handler) while a statement runs: refused, and
+    # nothing of the running statement changes. Before, its statement went
+    # out in the middle of the first answer, so each caller read the other
+    # caller's answer.
+    BUSY_OTHER = 'busy: another statement runs on this connection (in another thread or fiber, or the ' \
+                 'statement that called this on_notice handler); a Client runs one statement at a time: ' \
+                 'use one Client (or one SmartWire::Pool lease) per thread or fiber; nothing was sent'
+
+    # (#1026) Run the block as the one caller of this connection. The claim
+    # and its release cannot be split by an asynchronous exception: the
+    # claim runs masked, and the ensure that releases it is already active.
+    def with_owner
+      claimed = false
+      begin
+        Thread.handle_interrupt(Object => :never) do
+          @cancel_mutex.synchronize do
+            raise Error, BUSY_OTHER if @owner
+
+            @owner = Fiber.current
+          end
+          claimed = true
+        end
+        yield
+      ensure
+        if claimed
+          Thread.handle_interrupt(Object => :never) do
+            @cancel_mutex.synchronize { @owner = nil if @owner.equal?(Fiber.current) }
+          end
+        end
+      end
+    end
+
     def execute(sql, sink = nil)
       raise Error, 'connection is closed' unless @s # (#29) a load error ends the session
       # (#816) A second statement while a stream is open would interleave two
       # answers on one socket. Refuse it; send nothing.
       settle_open_stream if sink.nil?
+      # (#1026) stream_rows (the only caller with a sink) holds the claim.
+      return with_owner { execute_owned(sql, sink) } if sink.nil?
 
+      execute_owned(sql, sink)
+    end
+
+    def execute_owned(sql, sink)
       @notices = [] # (#983) each call starts a new list
       # (#1026) Mark the change before the send: a SET that fails or is
       # interrupted can still have changed the session.
