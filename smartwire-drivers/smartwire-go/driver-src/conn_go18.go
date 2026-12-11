@@ -13,15 +13,61 @@ import (
 	"time"
 )
 
+// errQueryTimeout is the cause of a context that the session setting
+// query_timeout made (#979).
+var errQueryTimeout = errors.New("query_timeout expired")
+
+// withQueryTimeout applies the session setting query_timeout (#979, docs
+// section 7 and 9.6.1): a statement gets a deadline, and the cancel of
+// #182 and #188 stops it on the server. A context with an earlier deadline
+// keeps it. When the server sent no cancel key, the statement fails before
+// it is sent: a timeout is never left unenforced in silence.
+//
+// The timer covers the statement and the fetch of its rows: it runs until
+// rows.Close. When it expires, the driver sends the cancel only while it
+// must wait for the server (late_cancel.go, PR #1034 review M1). When the
+// whole answer up to 'Z' already came, no cancel goes out, and the caller
+// reads the rest of the rows with no error.
+func (cn *conn) withQueryTimeout(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	if cn.queryTimeout <= 0 {
+		return ctx, func() {}, nil
+	}
+	if !cn.haveCancelKey {
+		return nil, nil, fmterrorf("query_timeout is set but the server sent no cancel key, so the driver cannot enforce it")
+	}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= cn.queryTimeout {
+		return ctx, func() {}, nil
+	}
+	c, cancel := context.WithTimeoutCause(ctx, cn.queryTimeout, errQueryTimeout)
+	return c, cancel, nil
+}
+
+// timeoutErr names the query timeout when it ended the statement.
+func (cn *conn) timeoutErr(ctx context.Context, err error) error {
+	if err == nil || err == io.EOF || ctx == nil || !errors.Is(context.Cause(ctx), errQueryTimeout) {
+		return err
+	}
+	return fmt.Errorf("pq: the query timeout of %v (session setting query_timeout) expired, and the driver cancelled the statement: %w", cn.queryTimeout, err)
+}
+
 // Implement the "QueryerContext" interface
 func (cn *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	list := make([]driver.Value, len(args))
 	for i, nv := range args {
 		list[i] = nv.Value
 	}
+	ctx, stopTimeout, terr := cn.withQueryTimeout(ctx)
+	if terr != nil {
+		return nil, terr
+	}
 	finish := cn.watchCancel(ctx)
+	if finish == nil {
+		finish = func() {}
+	}
+	inner := finish
+	finish = func() { inner(); stopTimeout() }
 	r, err := cn.query(query, list)
-	err = withCtxErr(ctx, err)
+	err = cn.timeoutErr(ctx, withCtxErr(ctx, err))
 	if err == nil && r == nil {
 		// GH #152: never hand database/sql a nil Rows (it panicked here).
 		err = fmterrorf("no result for the query")
@@ -44,12 +90,61 @@ func (cn *conn) ExecContext(ctx context.Context, query string, args []driver.Nam
 		list[i] = nv.Value
 	}
 
+	ctx, stopTimeout, terr := cn.withQueryTimeout(ctx)
+	if terr != nil {
+		return nil, terr
+	}
+	defer stopTimeout()
 	if finish := cn.watchCancel(ctx); finish != nil {
 		defer finish()
 	}
 
 	res, err := cn.Exec(query, list)
-	return res, withCtxErr(ctx, err)
+	return res, cn.timeoutErr(ctx, withCtxErr(ctx, err))
+}
+
+// stmtQuery interpolates the arguments of a prepared statement into its
+// text, with the same safe literal boundary as stmt.execQuery.
+func (st *stmt) stmtQuery(args []driver.NamedValue) (string, error) {
+	if len(args) != len(st.paramTyps) {
+		return "", elog.Fatalf(chopPath(funName()), "got %d parameters but the statement requires %d", len(args), len(st.paramTyps))
+	}
+	list := make([]driver.Value, len(args))
+	for i, nv := range args {
+		list[i] = nv.Value
+	}
+	query, err := nzInterpolate(st.query, list)
+	if err != nil {
+		return "", elog.Fatalf(chopPath(funName()), err.Error())
+	}
+	return query, nil
+}
+
+// QueryContext and ExecContext of a prepared statement (#979). Without them
+// database/sql checks the context only before the call, so a prepared
+// statement ignored a cancel and the session setting query_timeout in
+// silence. They run the interpolated text through the connection, which
+// applies the timeout and the cancel of #182 and #188.
+func (st *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	if st.cn.bad {
+		return nil, driver.ErrBadConn
+	}
+	query, err := st.stmtQuery(args)
+	if err != nil {
+		return nil, err
+	}
+	return st.cn.QueryContext(ctx, query, nil)
+}
+
+func (st *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	if st.cn.bad {
+		return nil, driver.ErrBadConn
+	}
+	query, err := st.stmtQuery(args)
+	if err != nil {
+		return nil, err
+	}
+	return st.cn.ExecContext(ctx, query, nil)
 }
 
 // Implement the "ConnBeginTx" interface
@@ -132,26 +227,71 @@ func (cn *conn) watchCancel(ctx context.Context) func() {
 				// runs. Nothing is sent when no statement runs (a
 				// transaction context that ends between statements), so a
 				// cancel never reaches a later statement on purpose.
-				if !cn.stmtRunning.Load() {
+				run, wake := cn.cancelNowOrWait()
+				if !run {
 					finished <- struct{}{}
 					return
 				}
-				_ = cn.c.SetDeadline(time.Now().Add(cancelDrainTimeout))
+				if wake != nil {
+					// PR #1034 review M1 (late_cancel.go): the reader does
+					// not wait for the server now. The whole answer can be
+					// here already, and a late cancel aborts an idle
+					// transaction on NPS. Send the cancel only when the
+					// reader must wait for the server. Review 3: or at the
+					// latest lateCancelHardCap after the context ended. A
+					// caller that takes long with each row, or stops to
+					// read and does not close the rows, never makes the
+					// reader wait, so only this timer ends the statement.
+					hardCap := time.NewTimer(lateCancelHardCap)
+					select {
+					case <-wake:
+					case <-hardCap.C:
+						elog.Infoln(chopPath(funName()), "the answer did not reach 'Z' within", lateCancelHardCap, "after the context ended: sending the cancel request")
+					case <-finished:
+						// The answer reached 'Z', or the rows were closed,
+						// with no wait for the server: no cancel, no
+						// deadline, the connection stays in step.
+						hardCap.Stop()
+						cn.dropCancelWake(wake)
+						return
+					}
+					hardCap.Stop()
+				}
+				gen, claimed := cn.claimCancel()
+				if !claimed {
+					// The statement ended, or the other watcher of this
+					// statement (transaction and statement context) sent
+					// the cancel: no second cancel (review 2 S1).
+					finished <- struct{}{}
+					return
+				}
+				// claimCancel started the drain deadline, or the next
+				// socket read of the reader starts it (review 3).
 				cn.sendCancel()
+				cn.cancelDone()
 				// F2 addendum 4: a cancel can be lost (sent before the
 				// backend starts the query, or ignored). If 'Z' has not
 				// come at half the drain deadline, send it once more.
 				// The connection closes only at the full deadline.
 				retry := time.NewTimer(cancelDrainTimeout / 2)
 				defer retry.Stop()
-				select {
-				case finished <- struct{}{}:
-					return
-				case <-retry.C:
-				}
-				if cn.stmtRunning.Load() {
-					elog.Infoln(chopPath(funName()), "no answer at half the drain deadline: sending the cancel request again")
-					cn.sendCancel()
+				for {
+					select {
+					case finished <- struct{}{}:
+						return
+					case <-retry.C:
+					}
+					wait, again := cn.cancelRetryDue(gen)
+					if wait > 0 {
+						retry.Reset(wait)
+						continue
+					}
+					if again {
+						elog.Infoln(chopPath(funName()), "no answer at half the drain deadline: sending the cancel request again")
+						cn.sendCancel()
+						cn.cancelDone()
+					}
+					break
 				}
 				finished <- struct{}{}
 			case <-finished:
@@ -170,7 +310,7 @@ func (cn *conn) watchCancel(ctx context.Context) func() {
 					cn.txnStatus = txnStatusIdle
 					_ = cn.c.Close()
 				} else {
-					_ = cn.c.SetDeadline(time.Time{})
+					cn.setSockDeadline(time.Time{})
 				}
 			case finished <- struct{}{}:
 			}

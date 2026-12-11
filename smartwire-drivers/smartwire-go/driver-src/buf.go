@@ -25,6 +25,12 @@ type protocolError struct {
 }
 
 func (e *protocolError) Error() string {
+	var ne net.Error
+	if e.cause != nil && errors.As(e.cause, &ne) && ne.Timeout() {
+		// Review 2 N5 of PR #1034: a read deadline expired (the drain
+		// deadline after a cancel). The server did not close anything.
+		return "smartwire: the server did not answer before the read deadline (" + e.msg + "): " + e.cause.Error()
+	}
 	if e.cause != nil {
 		return "smartwire: the server closed the connection (" + e.msg + "): " + e.cause.Error()
 	}

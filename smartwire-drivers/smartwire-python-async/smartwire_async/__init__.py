@@ -92,8 +92,48 @@ class _HsErrorLength(Exception):
     """#273: the length of a handshake error text is out of range."""
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
+# #1051: the bounds of a held cancel (the values of smartwire-python #1025
+# and Go PR #1034). A cancel request that reaches a session after its 'Z'
+# finds the session idle, and NPS 11.2 then aborts an open transaction
+# (measured). So when a timeout or a task cancel comes while the complete
+# answer can already be on the socket, the driver holds the cancel and lets
+# the reader take the bytes that are already here. The cancel goes out at
+# the first of: a probe window of _LATE_CANCEL_PROBE seconds brings no new
+# byte (the server still works); _LATE_CANCEL_MAX_BYTES arrive during the
+# hold and no 'Z' (more than the socket buffers hold, so the server still
+# sends); _LATE_CANCEL_MAX_READ seconds of hold and no 'Z' (a server that
+# keeps sending does not extend the timeout). See Connection._hold_cancel.
+_LATE_CANCEL_PROBE = 0.005
+_LATE_CANCEL_MAX_BYTES = 8 << 20
+_LATE_CANCEL_MAX_READ = 1.0
+# #1051: the longest wait for the late 'E' of a cancel that went out while
+# the statement ended by itself in a transaction (measured on NPS 11.2: the
+# 'E' is on the socket when the server closes the cancel socket).
+_LATE_CANCEL_ERROR_WAIT = 0.5
+# #1051 (the Go review): the hard wall-clock cap of a held cancel, from the
+# first hold of the statement (the timeout or cancel moment). The hold
+# bounds above count only the time and bytes of a hold, so a stream caller
+# that works slowly on each row of a still-running answer, or that stops
+# reading, held the cancel for ever. A timer sends it at the cap.
+_LATE_CANCEL_CAP = 30.0
 
-__version__ = "0.3.27"
+# The server texts that answer a cancel request: "Query was cancelled" (NPS
+# 7.2 and 11.2), "Current transaction block is aborted" (inside NZPLSQL,
+# docs/session-settings.md 9.10), "Transaction rolled back by client" (NPS
+# 11.2, measured for #978) and "Compiler cancelled" (NPS 11.2 when the
+# cancel comes while the server compiles the plan: "ERROR:  15 : Compiler
+# cancelled during N.pln (Terminated (signal 15))", measured for #1051;
+# before, that timeout raised with no SQLSTATE). Only a call that sent a
+# cancel reads these texts as a cancel.
+_CANCEL_ANSWERS = ("Query was cancelled", "Current transaction block is aborted",
+                   "Transaction rolled back by client", "Compiler cancelled")
+
+
+def _is_cancel_answer(text: str) -> bool:
+    return any(t in text for t in _CANCEL_ANSWERS)
+
+
+__version__ = "0.3.28"
 __all__ = ["connect", "create_pool", "Pool", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -180,6 +220,56 @@ def _check_char_encoding(value) -> str:
             f"char_varchar_encoding must be latin9, latin1 or utf8 (got {value!r});"
             " no connection was opened")
     return codec
+
+
+# #1063 (docs/session-settings.md 9.11): NPS 11.2 has no fixed wire encoding
+# for JSON, JSONB and JSONPATH. When every character of a value exists in
+# LATIN9, the server sends LATIN9 bytes; else it sends the UTF-8 bytes of
+# the whole value (measured). The wire has no marker. So "auto" decodes as
+# UTF-8 and, when the bytes are not valid UTF-8, as LATIN9. "utf8" and
+# "latin9" force one decode for a site that knows what it stores.
+# Server limit: a LATIN9 value whose bytes are also valid UTF-8 ("Ã©",
+# bytes c3 a9) reads as the UTF-8 character ("é") with "auto".
+_JSON_ENCODINGS = {"auto": "auto", "utf-8": "utf8", "iso8859-15": "latin9"}
+_JSON_OIDS = {2652: "JSON", 2653: "JSONB", 2654: "JSONPATH"}   # the 'T' type OIDs
+
+
+def _check_json_encoding(value) -> str:
+    """#1063: "auto", "utf8" or "latin9" for the json_encoding option, or
+    raise SmartWireError before any network I/O. Case and the spellings
+    utf-8, latin-9 and iso-8859-15 do not matter. An unknown value never
+    falls back to "auto" in silence."""
+    mode = None
+    if isinstance(value, str) and value.strip():
+        name = value.strip().lower()
+        if name == "auto":
+            mode = "auto"
+        else:
+            try:
+                mode = _JSON_ENCODINGS.get(
+                    _codecs.lookup(_CHAR_ENCODING_SPELLINGS.get(name, name)).name)
+            except LookupError:
+                mode = None
+    if mode is None:
+        raise SmartWireError(
+            f"json_encoding must be auto, utf8 or latin9 (got {value!r});"
+            " no connection was opened")
+    return mode
+
+
+def _json_text(raw: bytes, mode: str) -> str:
+    """#1063: the text of a JSON, JSONB or JSONPATH value. "auto": UTF-8,
+    and LATIN9 when the bytes are not valid UTF-8 (LATIN9 has a character
+    for every byte, so this never fails). "utf8" raises UnicodeDecodeError
+    for bad bytes; the caller turns that into 22021 after the 'Z'."""
+    if mode == "latin9":
+        return str(raw, "iso8859-15")
+    try:
+        return str(raw, "utf-8")
+    except UnicodeDecodeError:
+        if mode == "utf8":
+            raise
+        return str(raw, "iso8859-15")
 
 
 class SmartWireError(Exception):
@@ -345,13 +435,15 @@ class _Dbos:
     # codec cannot decode. The caller raises after the answer ends, as for
     # type_error, so the stream stays in step.
     char_error: Optional[Tuple[int, str]] = None
-    # #997: (field index, type name, reason) of the first NCHAR, NVARCHAR,
-    # JSON or unknown-type value that is not valid UTF-8. These types are
-    # always UTF-8, so char_varchar_encoding does not apply to them.
+    # #997: (field index, type name, reason) of the first NCHAR or NVARCHAR
+    # value that is not valid UTF-8 (always UTF-8, so char_varchar_encoding
+    # does not apply), or of a JSON value with json_encoding "utf8" (#1063).
     utf8_error: Optional[Tuple[int, str, str]] = None
+    json_encoding = "auto"              # #1063: see _json_text
 
     def __init__(self, body: bytes, text_values: bool = False,
-                 encoding: str = _DEFAULT_CHAR_ENCODING):
+                 encoding: str = _DEFAULT_CHAR_ENCODING, json_encoding: str = "auto"):
+        self.json_encoding = json_encoding
         # #453: False gives typed values; True gives the str form of 0.3.8.
         self.text_values = text_values
         self.encoding = encoding
@@ -434,8 +526,7 @@ class _Dbos:
             return bytes(raw)
 
     def _utf8(self, raw: bytes, i: int):
-        """#997: an NCHAR, NVARCHAR, JSON or unknown-type value. These are
-        always UTF-8. Before, errors="replace" turned bad bytes into U+FFFD
+        """#997: an NCHAR or NVARCHAR value. These are always UTF-8. Before, errors="replace" turned bad bytes into U+FFFD
         with no error, so damaged data read as good data. Now bad bytes
         record utf8_error and stay raw bytes in the row; the caller raises
         22021 after the 'Z', so the connection stays in step."""
@@ -444,6 +535,16 @@ class _Dbos:
         except UnicodeDecodeError as exc:
             if self.utf8_error is None:
                 self.utf8_error = (i, _DBOS_TYPE_NAMES.get(self.ftype[i], "text"), exc.reason)
+            return bytes(raw)
+
+    def _json(self, raw: bytes, i: int):
+        """#1063: a JSON, JSONB or JSONPATH value (see _json_text). Only
+        json_encoding "utf8" can fail; the error is reported as for _utf8."""
+        try:
+            return _json_text(raw, self.json_encoding)
+        except UnicodeDecodeError as exc:
+            if self.utf8_error is None:
+                self.utf8_error = (i, _DBOS_TYPE_NAMES.get(self.ftype[i], "JSON"), exc.reason)
             return bytes(raw)
 
     def _varying(self, rec: bytes, p: int) -> bytes:
@@ -477,7 +578,9 @@ class _Dbos:
         if t in (_T_VARCHAR, _T_VARFIXEDCHAR):
             s = self._char(self._varying(rec, p), i)
             return s.ljust(flen) if t == _T_VARFIXEDCHAR and isinstance(s, str) else s
-        if t in (_T_NCHAR, _T_NVARCHAR, _T_JSON, _T_JSONB, _T_JSONPATH):
+        if t in (_T_JSON, _T_JSONB, _T_JSONPATH):
+            return self._json(self._varying(rec, p), i)
+        if t in (_T_NCHAR, _T_NVARCHAR):
             s = self._utf8(self._varying(rec, p), i)
             # #453 (as sync #376): NCHAR(n) is fixed width, but the server
             # sends it without the trailing blanks. The field size is n
@@ -523,7 +626,12 @@ class _Dbos:
             if acc >= 1 << (32 * words - 1):   # sign
                 acc -= 1 << (32 * words)
             return _fmt_decimal(acc, scale)
-        # _T_UNKNOWN and anything unhandled: varying text (#997: strict)
+        if t == _T_UNKNOWN:
+            # #1063 (docs/session-settings.md 9.11): NPS sends an untyped
+            # literal in the database encoding, as a VARCHAR. Strict UTF-8
+            # raised 22021 for 'é'.
+            return self._char(self._varying(rec, p), i)
+        # anything unhandled: varying text (#997: strict)
         return self._utf8(self._varying(rec, p), i)
 
 
@@ -552,6 +660,90 @@ def _first_keyword(sql: str) -> str:
     while j < n and (sql[j].isalnum() or sql[j] == "_"):
         j += 1
     return sql[i:j].upper()
+
+
+# The pool rule (as the .NET driver): the first keywords of the statements
+# that cannot change the session. CREATE, ALTER, SELECT and WITH have extra
+# checks in _changes_session.
+_SESSION_SAFE_KEYWORDS = frozenset((
+    "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "TRUNCATE",
+    "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT",
+    "SHOW", "EXPLAIN", "DROP", "GRANT", "REVOKE", "COMMENT", "GROOM", "GENERATE"))
+_TEMP_WORDS = ("TEMP", "TEMPORARY", "GLOBAL", "LOCAL")
+_SQL_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+
+
+def _code_only(sql: str) -> str:
+    """The SQL text with each literal, quoted identifier and comment
+    replaced by one blank. An unterminated one raises SmartWireError."""
+    out, i, n = [], 0, len(sql)
+    while i < n:
+        c = sql[i]
+        if c in "'\"":
+            j = i + 1
+            while True:
+                k = sql.find(c, j)
+                if k < 0:
+                    raise SmartWireError(f"unterminated quote at offset {i}")
+                if k + 1 < n and sql[k + 1] == c:
+                    j = k + 2
+                    continue
+                break
+            out.append(" ")
+            i = k + 1
+        elif sql.startswith("--", i):
+            e = sql.find("\n", i)
+            out.append(" ")
+            i = n if e < 0 else e
+        elif sql.startswith("/*", i):
+            e = sql.find("*/", i + 2)
+            if e < 0 or sql.find("/*", i + 2, e) >= 0:
+                # NPS nests comments and this scanner does not: not understood.
+                raise SmartWireError(f"unterminated or nested comment at offset {i}")
+            out.append(" ")
+            i = e + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _changes_session(sql: str) -> bool:
+    """True when a statement of the SQL text can change the session, so
+    that a pool must not give the connection to another caller.
+
+    This is an allowlist, and it fails closed. A statement is clean only
+    when its first keyword is in _SESSION_SAFE_KEYWORDS, or it is a CREATE
+    that is not CREATE TEMP, TEMPORARY, GLOBAL or LOCAL, or an ALTER that is
+    not ALTER SESSION. SELECT ... INTO TEMP makes a temporary table
+    (measured on NPS 7.2 and 11.2 for the .NET driver), so it is a change.
+    Every other statement (SET, RESET, CALL, EXEC, EXECUTE, an unknown
+    keyword, text that cannot be split) is a change. Why fail closed: a
+    false change costs one new connection, but a false "clean" gives the
+    next caller a changed session and wrong data with no error.
+    Limit: a procedure called inside a SELECT is not seen; call
+    Connection.mark_session_dirty() after such a statement."""
+    try:
+        code = _code_only(sql)
+    except SmartWireError:
+        return True
+    for part in code.split(";"):
+        words = [w.upper() for w in _SQL_WORD_RE.findall(part)]
+        if not words:
+            continue
+        first, second = words[0], words[1] if len(words) > 1 else ""
+        if first == "CREATE":
+            if second == "" or second in _TEMP_WORDS:
+                return True
+        elif first == "ALTER":
+            if second in ("", "SESSION"):
+                return True
+        elif first not in _SESSION_SAFE_KEYWORDS:
+            return True
+        elif first in ("SELECT", "WITH"):
+            if any(w == "INTO" and nxt in _TEMP_WORDS for w, nxt in zip(words, words[1:])):
+                return True
+    return False
 
 
 def _notice_text(body: bytes) -> str:
@@ -718,8 +910,11 @@ _TYPED_DBOS = {
 }
 # The 'D' row path (a query with no table) gives the server's text by type
 # OID. OIDs measured on NPS 7.2 and 11.2: BYTEINT 2500, TIMESTAMP 1184.
+# #1011: OID 26 is the type "oid" (an unsigned 32-bit number: OBJID and
+# ATTTYPID of the catalog views). It came back as text; the sync driver
+# gives an int.
 _TYPED_OID = {
-    2500: int, 21: int, 23: int, 20: int, 700: float, 701: float,
+    2500: int, 21: int, 23: int, 20: int, 26: int, 700: float, 701: float,
     16: lambda s: s == "t", 1700: Decimal, 1082: _typed_date,
     1083: _typed_time, 1114: _typed_timestamp, 1184: _typed_timestamp,
 }
@@ -813,6 +1008,7 @@ class _StreamCore:
         self._progress = 0                # messages read, rows or not
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._drain_error: Optional[SmartWireError] = None
+        self._held_cancel = False      # #1051: see _begin_stop
         self.columns: List[Tuple[str, int]] = []
         self.column_info: List[Column] = []
         self.result: Optional[Result] = None
@@ -921,6 +1117,7 @@ class _StreamCore:
                 self._space.set()
                 continue
             if self._work.done():
+                await self._check_cap_cancel()
                 self._end()             # raises the error of the statement
                 raise StopAsyncIteration
             await self._wait_server()
@@ -938,7 +1135,14 @@ class _StreamCore:
             # drain, and raise; the time between rows never counts (#816).
             c = self._conn
             try:
-                sent_at = await c._try_cancel(self._work)
+                # #1051: the reader can still take bytes that are already
+                # here. A batch or the end of the answer in that time means
+                # that the server answered: no cancel, no timeout. The time
+                # and the bytes of each hold add up for the statement, and
+                # the cap timer bounds the wall-clock time.
+                if not await c._hold_cancel(self._work, self._ready):
+                    return
+                sent_at = await c._try_cancel(self._work, held=True)
             except asyncio.CancelledError:
                 self._begin_stop(cancel=not c._in_tx)
                 raise
@@ -952,9 +1156,15 @@ class _StreamCore:
                 self._timeout = None
                 return
             await asyncio.shield(self._begin_stop(cancel=True, sent_at=sent_at))
+            # #1051: the cancel crossed the 'Z' and aborted the open
+            # transaction (the drain read the late 'E'). Say so.
+            late, c._late_cancel_text = c._late_cancel_text, None
+            aborted = ("; the cancel request reached the server after the end of the answer: the"
+                       f" server aborted the open transaction (server: {late}); call rollback()"
+                       if late is not None else "")
             raise SmartWireError(f"query timeout: the server sent no answer within {self._timeout:g} s;"
-                                 " the driver sent a cancel request and read the answer to its end",
-                                 sqlstate="57014") from None
+                                 " the driver sent a cancel request and read the answer to its end"
+                                 + aborted, sqlstate="57014") from None
         except asyncio.CancelledError:
             # The caller's task is cancelled: cancel and drain in the
             # background (outside a transaction), as query() does (#188).
@@ -962,6 +1172,40 @@ class _StreamCore:
             raise
         finally:
             self._waited += loop.time() - t0
+
+    async def _check_cap_cancel(self) -> None:
+        """#1051: the cap timer sent the cancel of this stream. The answer
+        ended: when it ended by itself in a transaction, the cancel can
+        have reached the idle session. Read the late 'E' (the transaction
+        is then failed) while the connection is still busy, and raise the
+        timeout. A cancel answer of the statement is the timeout too."""
+        c = self._conn
+        if not c._cap_fired:
+            return
+        await c._wait_cap_send()
+        why = (f"query timeout: the stream waited for the server longer than {self._timeout or 0:g} s,"
+               f" and the held cancel request went out at the cap of {_LATE_CANCEL_CAP:g} s")
+        exc = self._work.exception()
+        if exc is None:
+            late = await c._read_late_cancel()
+            if late is None:
+                return       # the cancel came after the end and changed nothing
+            self._finished = True
+            c._busy = False
+            c._work = None
+            c._stream = None
+            raise SmartWireError(why + "; it reached the server after the end of the answer: the"
+                                 f" server aborted the open transaction (server: {late}); call"
+                                 " rollback(). The connection is usable", sqlstate="57014",
+                                 results=self._work.result())
+        text = str(exc)
+        if isinstance(exc, SmartWireError) and _is_cancel_answer(text):
+            self._finished = True
+            c._busy = False
+            c._work = None
+            c._stream = None
+            raise SmartWireError(why + ", which stopped the statement; the connection is usable",
+                                 sqlstate="57014", results=exc.results) from exc
 
     def _end(self) -> None:
         c = self._conn
@@ -979,6 +1223,14 @@ class _StreamCore:
 
     def _begin_stop(self, cancel: bool, sent_at: Optional[float] = None) -> asyncio.Future:
         c = self._conn
+        if not cancel:
+            # #1051: an early close reads the rest with no cancel (owner
+            # decision, #816). A held cancel of an earlier timeout must not
+            # go out at the cap during that drain. Remember it: when the
+            # drain must end before the 'Z', the held cancel goes out before
+            # the socket closes (docs/session-settings.md 9.10.1, last rule).
+            self._held_cancel = c._cap_timer is not None
+            c._stop_cancel_cap()
         self._finished = True
         self._release()
         if c._recovery is None or c._recovery.done():
@@ -1013,6 +1265,20 @@ class _StreamCore:
                             _log.warning("smartwire_async: the server sent no message for %g s"
                                          " while the closed stream drained; closing the"
                                          " connection", limit)
+                            if self._held_cancel:
+                                # #1051: the timeout of this stream held a
+                                # cancel, and the early close stopped it. A
+                                # close while the statement runs restarts NPS
+                                # 7.2 (#188), so the held cancel goes out
+                                # first, and the answer gets the drain time.
+                                self._held_cancel = False
+                                if await c._try_cancel(work, held=True) is not None:
+                                    with contextlib.suppress(asyncio.TimeoutError, Exception):
+                                        await asyncio.wait_for(asyncio.shield(work), _DRAIN_SECONDS)
+                                if work.done() and not c._closed:
+                                    # The statement ended in step. The error
+                                    # below says "closed": keep that true.
+                                    c._abandon()
                             work.cancel()      # out of step: _run closes the connection
                             with contextlib.suppress(BaseException):
                                 await work
@@ -1215,6 +1481,7 @@ class Connection:
         # sets the checked value of char_varchar_encoding; LATIN9 is the
         # encoding that NPS stores.
         self._char_varchar_encoding = _DEFAULT_CHAR_ENCODING
+        self._json_encoding = "auto"      # #1063: checked by connect()
         # #656: False refuses an unload to a file that exists and keeps an
         # existing log file; connect(unload_overwrite=True) replaces them.
         self._unload_overwrite = False
@@ -1288,6 +1555,39 @@ class Connection:
     _query_timeout = 0.0
     _query_timeout_source = "connection.query_timeout"
     _session_query_timeout: Tuple[float, str] = (0.0, "connection.query_timeout")
+    # #1051: the state of a held cancel (see _hold_cancel). Class defaults,
+    # so that a Connection built without __init__ (a test) works.
+    # _rx_bytes: the bytes that the reader took from the stream reader.
+    # _stmt_sent: the SQL text of the current statement went out.
+    # _stmt_cancel_sent: a cancel request went out during the current (or
+    #   the last) statement; a late answer of it can follow the 'Z'.
+    # _hold_spent, _hold_bytes: the time and the bytes of the holds of the
+    #   current statement (one statement can hold more than once: a stream).
+    # _ext_sending: an external-table load sends a file; the reader does
+    #   not read then.
+    # _late_cancel_text: the server text of a late cancel answer that the
+    #   drain of the current statement read.
+    _rx_bytes = 0
+    _stmt_sent = False
+    _stmt_cancel_sent = False
+    _hold_spent = 0.0
+    _hold_bytes = 0
+    _ext_sending = False
+    _late_cancel_text: Optional[str] = None
+    # _late_unread: a cancel request went out and nothing has waited for its
+    #   late answer yet (see _absorb_late_cancel).
+    _late_unread = False
+    # The pool rule: _pooled is set by Pool for its connections;
+    # _session_dirty means that a statement changed the session (or
+    # mark_session_dirty() was called), so release() closes the connection.
+    _pooled = False
+    _session_dirty = False
+    # _cap_timer: the timer of the wall-clock cap; _cap_send: the task of
+    # the cancel that the cap sent; _cap_fired: the cap sent the cancel of
+    # the current statement (a stream then raises 57014).
+    _cap_timer: Optional[asyncio.TimerHandle] = None
+    _cap_send: Optional[asyncio.Future] = None
+    _cap_fired = False
 
     @property
     def query_timeout(self) -> float:
@@ -1343,7 +1643,9 @@ class Connection:
 
     async def _read_n(self, n: int) -> bytes:
         try:
-            return await self._r.readexactly(n)
+            data = await self._r.readexactly(n)
+            self._rx_bytes += n    # #1051: a held cancel measures the progress of the reader
+            return data
         except asyncio.IncompleteReadError as e:
             # #288: the server or the network closed the link. Pass that
             # cause, so the log does not blame the client for the close.
@@ -1645,6 +1947,9 @@ class Connection:
             # for the drain, so the connection is free when the error comes.
             sent_at = await self._try_cancel(work)
             if sent_at is None:
+                # #1051: the reader read the 'Z' while the cancel was held.
+                # The answer is complete and the session is idle: a cancel
+                # now would abort an open transaction. Give the answer.
                 # Review M1 (docs/session-settings.md 9.9.3 and 9.10 step 3,
                 # as smartwire-python): no cancel went out, so no drain
                 # deadline starts. A close at a deadline would close the
@@ -1701,6 +2006,17 @@ class Connection:
                                  " is closed", sqlstate="57014")
         exc = work.exception()
         if exc is None:
+            late, self._late_cancel_text = self._late_cancel_text, None
+            if late is not None:
+                # #1051: the statement ended by itself, but the cancel went
+                # out at the same time and reached the idle session: NPS
+                # aborted the open transaction. Its work is lost, so the
+                # call must fail; the rows must never read as a success.
+                raise SmartWireError(
+                    why + "; the statement ended at the same time, and the cancel request reached"
+                    f" the server after the end: the server aborted the open transaction"
+                    f" (server: {late}); call rollback(). The connection is usable",
+                    sqlstate="57014", results=work.result())
             return work.result()
         text = str(exc)
         # The answer to a cancel (as smartwire-python #572 and .NET #440):
@@ -1708,11 +2024,8 @@ class Connection:
         # aborted" (NZPLSQL, section 9.10) and "Transaction rolled back by
         # client" (NPS 11.2, measured live for #978). The last text also
         # ends a failed external-table load: that is why only a sent cancel
-        # may read these texts as a cancel.
-        if isinstance(exc, SmartWireError) and (
-                "Query was cancelled" in text
-                or "Current transaction block is aborted" in text
-                or "Transaction rolled back by client" in text):
+        # may read these texts as a cancel (see _CANCEL_ANSWERS).
+        if isinstance(exc, SmartWireError) and _is_cancel_answer(text):
             raise SmartWireError(why + ", which stopped it; the connection is usable",
                                  sqlstate="57014", results=exc.results) from exc
         raise exc
@@ -1762,6 +2075,19 @@ class Connection:
 
     async def _exec(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
         """The transaction gate and one simple query. The caller holds _busy."""
+        # #1051: a cancel of the last statement can have reached the idle
+        # session after its 'Z'. Read that late answer first: it aborted an
+        # open transaction, so the gate below must see the failed state
+        # (commit() then rolls back and raises; it never reports a commit).
+        if self._pooled and not self._session_dirty and _changes_session(sql):
+            # Before the send: the statement can change the session also
+            # when the call is cancelled or its answer fails.
+            self._session_dirty = True
+        await self._absorb_late_cancel()
+        self._stmt_cancel_sent = self._stmt_sent = self._cap_fired = False
+        self._hold_spent, self._hold_bytes = 0.0, 0
+        self._late_cancel_text = None
+        self._late_unread = False
         self._tx_end_tags = {"COMMIT": 0, "ROLLBACK": 0}
         self._commit_ignored = False
         self._exec_seq += 1
@@ -1866,6 +2192,9 @@ class Connection:
         r, w = await asyncio.wait_for(asyncio.open_connection(addr, port),
                                       _CANCEL_CONNECT_SECONDS)
         try:
+            # #1051: from this write on, the server can apply the cancel.
+            # A late answer of it can follow the 'Z' of the statement.
+            self._stmt_cancel_sent = self._late_unread = True
             w.write(struct.pack(">iiii", 16, _CANCEL_REQUEST_CODE, pid, key))
             await w.drain()
             self.cancels_sent += 1
@@ -1880,17 +2209,34 @@ class Connection:
         finally:
             w.close()
 
-    async def _try_cancel(self, work: asyncio.Future) -> Optional[float]:
+    async def _try_cancel(self, work: asyncio.Future, held: bool = False) -> Optional[float]:
         """Send one CancelRequest for `work`. Return the loop time at the
         start of a send that went out, or None when no cancel went out (the
         statement has ended, the server sent no cancel key, or the send
         failed). Review M1: only a sent cancel may start a drain deadline
-        (docs/session-settings.md 9.9.3 and 9.10 step 3)."""
+        (docs/session-settings.md 9.9.3 and 9.10 step 3).
+
+        #1051: the cancel waits in _hold_cancel first (held=True: the
+        caller did the hold). When the reader reads the 'Z' in that time,
+        no cancel goes out."""
         if work.done():
             return None
         if self._backend_key is None:
             _log.warning("smartwire_async: no BackendKeyData from the server, so no cancel"
                          " request; reading the answer to its end instead")
+            return None
+        cap = self._cap_send
+        if cap is not None and cap is not asyncio.current_task():
+            # #1051: the cap timer sent (or sends now) a cancel for this
+            # statement. Use that send once; a second send could arrive
+            # after the 'Z'.
+            self._cap_send = None
+            sent = await asyncio.shield(cap)
+            if sent is not None:
+                return sent
+        if not held and not await self._hold_cancel(work):
+            return None
+        if work.done() or self._answer_read():
             return None
         started = asyncio.get_running_loop().time()
         try:
@@ -1899,6 +2245,213 @@ class Connection:
             _log.warning("smartwire_async: the cancel request was not sent: %r", e)
             return None
         return started
+
+    # ---- the held cancel (#1051) ---------------------------------------------
+    # A timeout or a task cancel can come while the complete answer, 'Z'
+    # included, is already on the socket or in the stream reader buffer, and
+    # the reader has not read it yet (a large answer: the reader decodes
+    # slower than the network delivers). The server session is then idle. A
+    # cancel request that reaches an idle session in a transaction makes NPS
+    # 11.2 abort the transaction and send 'E' and 'Z' after the 'Z' of the
+    # answer (measured). The caller saw success, and the next statement or
+    # COMMIT failed, or the #739 check closed the connection.
+    #
+    # In asyncio the reader is the task that awaits the stream reader. It
+    # waits on the server when it awaits a read and the event loop has no
+    # more bytes for it. So: the cancel goes out at once when the reader
+    # waits on the server, when a cancel already went out for the statement,
+    # or while an external-table load sends a file. Else the cancel waits
+    # while the reader takes the bytes that are already here, and goes out at
+    # the first of: a probe window brings no new byte; the hold bounds
+    # (_LATE_CANCEL_MAX_BYTES, _LATE_CANCEL_MAX_READ); the wall-clock cap
+    # (_LATE_CANCEL_CAP, a timer, so that an idle caller of a stream is
+    # covered too). The 'Z' voids the held cancel. A small race stays, as in
+    # every PostgreSQL client: the 'Z' and the cancel can cross. Then the
+    # driver reads the late 'E' (see _read_late_cancel).
+
+    def _rx_total(self) -> int:
+        """#1051: the bytes that the transport gave to the stream reader so
+        far: the bytes that the reader took plus the bytes that wait."""
+        return self._rx_bytes + len(getattr(self._r, "_buffer", b"") or b"")
+
+    def _reader_waits(self) -> bool:
+        """#1051: the reader awaits a read and the buffer has too few bytes."""
+        waiter = getattr(self._r, "_waiter", None)
+        return waiter is not None and not waiter.done()
+
+    def _answer_read(self) -> bool:
+        """#1051: the reader read the 'Z' of the current statement."""
+        return self._stmt_sent and self._in_step
+
+    async def _hold_cancel(self, work: asyncio.Future,
+                           until: Optional[asyncio.Event] = None) -> bool:
+        """#1051: hold the cancel of `work` while the reader takes the bytes
+        that are already here. Returns True when the cancel must go out now,
+        False when the reader read the 'Z' (or `until` is set: a stream got
+        a batch, so the server answered). See the rule above."""
+        if work.done() or self._answer_read():
+            return False
+        if self._stmt_cancel_sent or self._ext_sending:
+            return True
+        loop = asyncio.get_running_loop()
+        self._start_cancel_cap(work)
+
+        def ended() -> bool:
+            return (work.done() or self._answer_read()
+                    or (until is not None and until.is_set()))
+
+        seen = self._rx_total()
+        if self._reader_waits():
+            # The event loop can have bytes for the reader that it has not
+            # given yet. Two loop steps poll the socket and feed them.
+            for _ in range(2):
+                await asyncio.sleep(0)
+            if ended():
+                return False
+            if self._rx_total() == seen and self._reader_waits():
+                return True    # the reader waits on the server: the statement runs
+        _log.info("smartwire_async: the cancel request waits while the driver reads the bytes"
+                  " that are already here (#1051)")
+        while True:
+            if self._stmt_cancel_sent or self._cap_send is not None:
+                return True    # the cap timer sent the cancel during this hold
+            if self._hold_bytes >= _LATE_CANCEL_MAX_BYTES or self._hold_spent >= _LATE_CANCEL_MAX_READ:
+                _log.info("smartwire_async: the answer did not reach 'Z' within the read bounds"
+                          " (%d bytes, %.2f s): sending the cancel request",
+                          self._hold_bytes, self._hold_spent)
+                return True
+            t0 = loop.time()
+            await asyncio.wait({work}, timeout=_LATE_CANCEL_PROBE)
+            self._hold_spent += loop.time() - t0
+            now = self._rx_total()
+            self._hold_bytes += now - seen
+            if ended():
+                return False
+            if now == seen:
+                return True    # no byte in the probe window: the server still works
+            seen = now
+
+    def _start_cancel_cap(self, work: asyncio.Future) -> None:
+        """#1051: the wall-clock cap of a held cancel. The hold bounds count
+        only the time and the bytes inside a hold. A stream caller that
+        works slowly on each row, or that stops reading, holds the cancel
+        for ever without this cap. The timer starts at the first hold of
+        the statement and sends the cancel at _LATE_CANCEL_CAP seconds when
+        the statement still runs."""
+        if self._cap_timer is not None or self._cap_send is not None:
+            return
+        loop = asyncio.get_running_loop()
+        self._cap_timer = loop.call_later(_LATE_CANCEL_CAP, self._cap_fire, work)
+        work.add_done_callback(lambda _f: self._stop_cancel_cap())
+
+    def _stop_cancel_cap(self) -> None:
+        """#1051: stop the cap timer. A send that started runs to its end: a
+        cancel that is cut off could stop the NEXT statement."""
+        timer, self._cap_timer = self._cap_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def _cap_fire(self, work: asyncio.Future) -> None:
+        self._cap_timer = None
+        if work.done() or self._answer_read() or self._stmt_cancel_sent or self._closed:
+            return
+        _log.warning("smartwire_async: the held cancel request reached the cap of %g s after the"
+                     " timeout or cancel; sending it now (#1051)", _LATE_CANCEL_CAP)
+        self._cap_send = asyncio.ensure_future(self._cap_cancel(work))
+
+    async def _cap_cancel(self, work: asyncio.Future) -> Optional[float]:
+        sent = await self._try_cancel(work, held=True)
+        if sent is not None:
+            self._cap_fired = True     # only a cancel that went out
+        return sent
+
+    async def _wait_cap_send(self) -> None:
+        """#1051: a cap send of the last statement must end before the next
+        statement goes out (see _send_cancel: a late cancel can stop it)."""
+        cap, self._cap_send = self._cap_send, None
+        if cap is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(cap)
+
+    async def _read_late_frames(self, first: Optional[bytes] = None) -> str:
+        """#1051: read the late answer of a cancel: 'E', then 'Z' (measured
+        on NPS 11.2 when a cancel reaches a session that is idle in a
+        transaction). Mark the transaction failed: the server aborted it.
+        Returns the server text. Any other byte is a malformed stream."""
+        self._in_step = False      # an error inside the frames closes the connection
+        tag = first if first is not None else await self._read_n(1)
+        if tag != b"E":
+            await self._malformed(f"{tag!r} after ReadyForQuery, before the next query")
+        await self._read_n(4)
+        text = (await self._read_body()).split(b"\0")[0].decode("utf-8", "replace").strip()
+        if await self._read_n(1) != b"Z":
+            await self._malformed("late cancel error without ReadyForQuery")
+        await self._read_n(4)
+        await self._read_body()
+        self._in_step = True
+        _log.warning("smartwire_async: a cancel request reached the server after the statement had"
+                     " ended; server: %s%s", text,
+                     "; the open transaction is aborted" if self._in_tx else "")
+        if self._in_tx:
+            self._tx_failed = True
+        return text
+
+    async def _read_late_cancel(self) -> Optional[str]:
+        """#1051: a cancel went out, and the statement still ended without
+        an error in a transaction. When the cancel came too late, NPS
+        aborted the transaction and sends 'E' and 'Z' after the 'Z' of the
+        answer. Wait for it at most _LATE_CANCEL_ERROR_WAIT seconds and read
+        it. Returns the server text, or None when no late answer came.
+        Never a close for a late 'E': the session is in step after its 'Z'."""
+        if not (self._stmt_cancel_sent and self._in_tx and self._answer_read()
+                and not self._closed):
+            return None
+        self._late_unread = False     # this call does the wait
+        try:
+            first = await asyncio.wait_for(self._read_n(1), _LATE_CANCEL_ERROR_WAIT)
+        except asyncio.TimeoutError:
+            return None     # readexactly took no byte: the stream is unchanged
+        self._in_step = False
+        try:
+            return await asyncio.wait_for(self._read_late_frames(first), _DRAIN_SECONDS)
+        except asyncio.TimeoutError:
+            self._abandon()
+            raise SmartWireError("the late answer of a cancel request did not end within"
+                                 f" {_DRAIN_SECONDS:g} s; the connection is closed") from None
+
+    async def _absorb_late_cancel(self) -> None:
+        """#1051: before the next statement, read a late cancel answer of
+        the last statement (see _read_late_cancel). Without this, the #739
+        check closed the connection at the next statement, and COMMIT
+        reported an unknown outcome."""
+        self._stop_cancel_cap()
+        await self._wait_cap_send()
+        if not self._stmt_cancel_sent or self._closed or not self._in_step:
+            return
+        # The event loop can have bytes that it has not given to the
+        # stream reader yet. Two loop steps poll the socket and feed them.
+        for _ in range(2):
+            await asyncio.sleep(0)
+        if (self._late_unread and self._in_tx and not self._tx_failed
+                and not getattr(self._r, "_buffer", None)):
+            # A cancel went out, the statement still ended without an error
+            # in a transaction, and no path has waited for the late answer
+            # (a send that failed after its write, or the cap timer during
+            # query_all()). The late 'E' can still be on the network. Without
+            # this wait, the next statement read it as its own answer, or a
+            # COMMIT of the aborted transaction read as committed.
+            await self._read_late_cancel()
+            return
+        for _ in range(2):       # at most one late answer per cancel sent
+            buf = getattr(self._r, "_buffer", None)
+            if not buf or buf[:1] != b"E":
+                return
+            try:
+                await asyncio.wait_for(self._read_late_frames(), _DRAIN_SECONDS)
+            except asyncio.TimeoutError:
+                self._abandon()
+                raise SmartWireError("the late answer of a cancel request did not end within"
+                                     f" {_DRAIN_SECONDS:g} s; the connection is closed") from None
 
     async def _cancel_and_drain(self, work: asyncio.Future,
                                 sent_at: Optional[float] = None) -> None:
@@ -1960,6 +2513,13 @@ class Connection:
                 # Normal: "Query was cancelled." arrives in step. A protocol or
                 # decode error has already closed the connection in _run.
                 _log.info("smartwire_async: the cancelled statement ended with: %s", e)
+            if (work.done() and not work.cancelled() and work.exception() is None
+                    and not self._close_after_recovery):
+                # #1051: a cancel went out, and the statement still ended by
+                # itself. In a transaction the cancel can have reached the
+                # idle session: read the late 'E' now, mark the transaction
+                # failed and keep the connection. query_all() raises 57014.
+                self._late_cancel_text = await self._read_late_cancel()
             if not self._closed and not self._in_step:
                 self._abandon()
             if self._rollback_after_recovery and self._in_tx and not self._closed:
@@ -2092,6 +2652,7 @@ class Connection:
             await self._malformed(f"{bytes(self._r._buffer[:1])!r} after "
                                   "ReadyForQuery, before the next query")
         self._w.write(b"P\xff\xff\xff\xff" + sql.encode() + b"\0")
+        self._stmt_sent = True    # #1051: from now on, a 'Z' read is the end of this answer
         await self._drain()
 
         # #156: multi-statement SQL sends T/D/C for each statement before one
@@ -2221,12 +2782,17 @@ class Connection:
                         # raise 22021 there.
                         raw = body[p:p + incl - 4]
                         p += incl - 4
+                        # #1063: a JSON, JSONB or JSONPATH value has the same
+                        # bytes here as on the table path: see _json_text.
+                        json_kind = _JSON_OIDS.get(res.columns[i][1])
                         try:
-                            row[i] = raw.decode()
+                            row[i] = (raw.decode() if json_kind is None
+                                      else _json_text(raw, self._json_encoding))
                         except UnicodeDecodeError as exc:
                             row[i] = bytes(raw)
                             if char_error is None:
-                                char_error = self._utf8_error_text(res, i, "text", exc.reason)
+                                char_error = self._utf8_error_text(res, i, json_kind or "text",
+                                                                   exc.reason)
                             continue
                         if res.columns[i][1] in _BINARY_TEXT_OIDS:
                             try:
@@ -2244,7 +2810,7 @@ class Connection:
                     await self._take_row(res, row, results, stream, type_error or char_error)
                 elif ch == "X":        # dbos tuple descriptor (real tables)
                     self._dbos = _Dbos(await self._read_body(), self._text_values,
-                                       self._char_varchar_encoding)
+                                       self._char_varchar_encoding, self._json_encoding)
                 elif ch == "Y":        # dbos data tuple
                     body = await self._read_body()
                     if self._dbos is None:
@@ -2375,8 +2941,10 @@ class Connection:
         name = f"{i + 1}"
         if i < len(res.columns):
             name += f" ({res.columns[i][0]})"
+        hint = ("; json_encoding is utf8: set it to auto or latin9 to read LATIN9 bytes"
+                if kind in _JSON_OIDS.values() else "")
         return (f"column {name}: the bytes of a {kind} value are not valid UTF-8 ({reason});"
-                " the value stays raw bytes in e.results")
+                " the value stays raw bytes in e.results" + hint)
 
     @staticmethod
     async def _take_row(res: Result, row: List[Any], results: List[Result],
@@ -2691,6 +3259,19 @@ class Connection:
         if k is None and where.startswith("set"):
             where = "reading the parameter sets failed"
         e.args = (f"{e.args[0] if e.args else ''} [executemany: {where}; {fate}]",) + e.args[1:]
+
+    def mark_session_dirty(self) -> None:
+        """Tell the pool that this session is changed, so that release()
+        closes the connection and never gives it to another caller. The
+        driver sees a session change only in the first keywords of each
+        statement (SET, CALL, CREATE TEMP TABLE and so on). Call this after
+        a statement that changes the session in a way that the driver
+        cannot see, for example a procedure called inside a SELECT that
+        runs SET or makes a temporary table. On a connection that is not
+        from a pool, the call has no effect."""
+        if self._closed:
+            raise SmartWireError("mark_session_dirty(): the connection is closed")
+        self._session_dirty = True
 
     async def query_params(self, sql: str, params: Sequence) -> Result:
         """Injection-safe '?' binding by client-side interpolation (NPS's
@@ -3178,6 +3759,15 @@ class Connection:
             f.close()
 
     async def _ext_load_file(self) -> None:
+        # #1051: the reader does not read while the driver sends the file. A
+        # held cancel would wait for the whole file, so it goes out at once.
+        self._ext_sending = True
+        try:
+            await self._ext_load_file_send()
+        finally:
+            self._ext_sending = False
+
+    async def _ext_load_file_send(self) -> None:
         await self._read_n(4)                     # fixed pad
         name = await self._read_ext_cname()
         await self._read_n(4)                     # host version
@@ -3893,6 +4483,7 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                   tcp_keepalive_count: int = 4,
                   text_values: bool = False,
                   char_varchar_encoding: str = "latin9",
+                  json_encoding: str = "auto",
                   drain_timeout: float = 60.0,
                   unload_overwrite: bool = False,
                   unload_timestamp: bool = False,
@@ -3976,11 +4567,22 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     bytes of CHAR, VARCHAR and VARFIXEDCHAR values. "latin9" (ISO-8859-15,
     what NPS stores), "latin1" (ISO-8859-1) or "utf8", case-insensitive;
     the spellings "latin-9", "iso-8859-15", "latin", "iso-8859-1" and
-    "utf-8" work too. NCHAR, NVARCHAR and JSON stay UTF-8. Any other value
+    "utf-8" work too. NCHAR and NVARCHAR stay UTF-8. Any other value
     raises SmartWireError before any network I/O. With "utf8", bytes that
     are not valid UTF-8 raise SmartWireError (sqlstate 22021) after the
     end of the answer; the connection stays usable, and the bad value stays
-    raw bytes in e.results.
+    raw bytes in e.results. An untyped literal (the unknown type) decodes
+    with this encoding too.
+
+    json_encoding (#1063, default "auto"): the decode of JSON, JSONB and
+    JSONPATH values. NPS 11.2 sends LATIN9 bytes when every character of
+    the value exists in LATIN9, and UTF-8 bytes otherwise, with no marker.
+    "auto" decodes as UTF-8 and, when the bytes are not valid UTF-8, as
+    LATIN9; it never raises 22021. "utf8" is strict UTF-8 (bad bytes raise
+    22021 after the end of the answer). "latin9" always decodes as LATIN9.
+    Any other value raises SmartWireError before any network I/O. Server
+    limit: with "auto", a LATIN9 value whose bytes are also valid UTF-8
+    ("Ã©", bytes c3 a9) reads as the UTF-8 character ("é").
 
     drain_timeout (#816, default 60 s): after an early end of a stream
     (aclose(), the end of `async with`, conn.close(), a dropped stream), the
@@ -4034,6 +4636,7 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                              " no connection was opened")
     # #945: an unknown encoding fails here, never falls back to LATIN9.
     char_codec = _check_char_encoding(char_varchar_encoding)
+    json_mode = _check_json_encoding(json_encoding)     # #1063
     # #257: checked before any network I/O.
     # #450: a truth test made any non-empty string ("no", "off") turn
     # keepalive ON. Accept a bool or true/false/1/0/yes/no/on/off only.
@@ -4095,6 +4698,7 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         c.port = port
         c._text_values = text_values         # #453
         c._char_varchar_encoding = char_codec   # #945, checked above
+        c._json_encoding = json_mode            # #1063, checked above
         c._drain_timeout = float(drain_timeout)   # #816
         c._unload_overwrite = unload_overwrite   # #656, checked above
         c._unload_timestamp = unload_timestamp   # #656, checked above
@@ -4425,9 +5029,15 @@ class Pool:
     of another task, a ROLLBACK that fails) is closed, with a cancel and
     drain first when a statement still runs.
 
-    The pool does not undo other session state: SET statements and
-    temporary tables stay with the connection. Use connect(session=...)
-    through create_pool() for settings that every connection needs.
+    The pool cannot undo other session state. So a connection that ran
+    SET, ALTER SESSION, CALL, EXEC, EXECUTE, CREATE TEMP TABLE, SELECT ...
+    INTO TEMP or a statement that the driver does not know is closed at
+    release(), and the next caller gets a new connection (see
+    _changes_session; the rule fails closed). After a statement that
+    changes the session in a way the driver cannot see (a procedure called
+    inside a SELECT), call conn.mark_session_dirty(). Use
+    connect(session=...) through create_pool() for settings that every
+    connection needs.
 
     close() closes the idle connections at once. A connection in use
     closes when its caller releases it. acquire() after close() raises."""
@@ -4490,6 +5100,7 @@ class Pool:
                 except BaseException:
                     self._size -= 1
                     raise
+                conn._pooled = True      # after the connect statements: they are the base state
                 self._idle.append((conn, asyncio.get_running_loop().time()))
         except BaseException:
             await self.close()
@@ -4564,6 +5175,7 @@ class Pool:
                     self._size -= 1
                     await self._close_quietly(conn)
                     self._check_open()
+                conn._pooled = True      # after the connect statements: they are the base state
                 self._in_use.add(conn)
                 return conn
             fut = loop.create_future()
@@ -4645,6 +5257,13 @@ class Pool:
         if conn._busy:
             _log.warning("smartwire_async pool: a connection was released while a statement"
                          " of another task still runs on it; closing it (cancel and drain)")
+            return False
+        if conn._session_dirty:
+            # A statement changed the session (SET, CALL, a temporary
+            # table, ...). The next caller must not get that state, and the
+            # pool cannot undo it: close the connection. See _changes_session.
+            _log.info("smartwire_async pool: a statement changed the session of a released"
+                      " connection; closing it")
             return False
         if conn._in_tx:
             try:

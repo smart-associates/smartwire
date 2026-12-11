@@ -10,11 +10,17 @@ import (
 // NPS sends it for a Kerberos user and for a user that does not exist.
 func TestKerberosAuthRequestNamesKerberos531(t *testing.T) {
 	elog.Initialize("OFF", "", "")
-	for _, code := range []byte{AUTH_REQ_KRB4, AUTH_REQ_KRB5} {
+	// #979: Kerberos is opt in; the text names the key kerberos=true.
+	for _, code := range []byte{AUTH_REQ_KRB5, AUTH_REQ_GSS} {
 		_, ok, err := authWithin(t, "krb", func(s net.Conn) { s.Write([]byte{'R', 0, 0, 0, code}) })
-		if ok || err == nil || !strings.Contains(err.Error(), "Kerberos") || !strings.Contains(err.Error(), "does not exist") {
+		if ok || err == nil || !strings.Contains(err.Error(), "Kerberos") || !strings.Contains(err.Error(), "does not exist") ||
+			!strings.Contains(err.Error(), "kerberos=true") {
 			t.Errorf("code %d: ok=%v err=%v", code, ok, err)
 		}
+	}
+	_, ok, err := authWithin(t, "krb4", func(s net.Conn) { s.Write([]byte{'R', 0, 0, 0, AUTH_REQ_KRB4}) })
+	if ok || err == nil || !strings.Contains(err.Error(), "Kerberos 4") {
+		t.Errorf("code 1: ok=%v err=%v", ok, err)
 	}
 }
 
