@@ -32,6 +32,8 @@ fake = FakeNps.new do |sql, c, _f|
 end
 logins = -> { fake.seen.count { |s| s.start_with?("set nz_encoding") } }
 opts = { host: '127.0.0.1', port: fake.port, database: 'D', user: 'u', password: 'p' }
+# (#1026) checkout gives a Pool::Lease; the connection behind it:
+cl = ->(lease) { lease.instance_variable_get(:@client) }
 
 # ---- bad options: refused before any connect ----------------------------------
 [{ size: 0 }, { size: 'x' }, { checkout_timeout: 0 }, { checkout_timeout: -1 }].each do |bad|
@@ -44,15 +46,15 @@ check(logins.call.zero?, 'no connect for a refused pool, and none at Pool.new')
 
 # ---- reuse ------------------------------------------------------------------------
 pool = SmartWire::Pool.new(size: 2, checkout_timeout: 1, **opts)
-a = pool.with { |c| c.query('SELECT 1'); c }
-b = pool.with { |c| c.query('SELECT 1'); c }
+a = pool.with { |c| c.query('SELECT 1'); cl.(c) }
+b = pool.with { |c| c.query('SELECT 1'); cl.(c) }
 check(a.equal?(b) && logins.call == 1, "one connection reused: logins #{logins.call}")
 check(pool.stats == { size: 2, open: 1, idle: 1, in_use: 0 }, "stats: #{pool.stats}")
 
 # ---- limit and timeout ------------------------------------------------------------
 c1 = pool.checkout
 c2 = pool.checkout
-check(!c1.equal?(c2) && logins.call == 2, 'two connections for two checkouts')
+check(!cl.(c1).equal?(cl.(c2)) && logins.call == 2, 'two connections for two checkouts')
 t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 begin
   pool.checkout(timeout: 0.3)
@@ -67,7 +69,7 @@ waiter = Thread.new { got = pool.checkout(timeout: 3) }
 sleep 0.1
 pool.checkin(c1)
 waiter.join
-check(got.equal?(c1), 'a waiting checkout gets the connection that came back')
+check(cl.(got).equal?(cl.(c1)), 'a waiting checkout gets the connection that came back')
 pool.checkin(got)
 pool.checkin(c2)
 begin
@@ -103,6 +105,7 @@ c = pool2.checkout
 c.close
 pool2.checkin(c)
 check(pool2.stats[:open].zero?, "closed connection dropped: #{pool2.stats}")
+check(c.checked_in? && c.inspect.include?('checked in'), 'the lease is checked in')
 c = pool2.checkout
 check(!c.closed? && logins.call == before + 1, 'a new connection after the drop')
 # A reset that fails: the connection is closed and dropped.
@@ -110,7 +113,7 @@ c.begin_transaction
 fail_rollback = true
 pool2.checkin(c)
 fail_rollback = false
-check(c.closed? && pool2.stats[:open].zero?, "failed reset: closed and dropped #{pool2.stats}")
+check(cl.(c).closed? && pool2.stats[:open].zero?, "failed reset: closed and dropped #{pool2.stats}")
 
 # ---- a double checkin: exactly one wins ----------------------------------------
 # Thread A checks in; its reset is slow (0.4 s). Thread B checks in the same
@@ -118,7 +121,7 @@ check(c.closed? && pool2.stats[:open].zero?, "failed reset: closed and dropped #
 # the connection once: never one connection for two callers.
 pool4 = SmartWire::Pool.new(size: 2, **opts)
 dc = pool4.checkout
-dc.define_singleton_method(:rollback) { sleep 0.4; super() }
+cl.(dc).define_singleton_method(:rollback) { sleep 0.4; super() }
 results = Queue.new
 ta = Thread.new do
   pool4.checkin(dc)
@@ -139,11 +142,11 @@ check(outcomes.count(:ok) == 1, "exactly one checkin succeeds: #{outcomes.inspec
 err = outcomes.find { |o| o.is_a?(Exception) }
 check(err.is_a?(SmartWire::Error) && err.message.include?('not checked out'), "the other raises: #{err.inspect}")
 idle = pool4.instance_variable_get(:@idle)
-check(idle.count { |x| x.equal?(dc) } == 1, "the idle list holds it once: #{idle.size}")
+check(idle.count { |x| x.equal?(cl.(dc)) } == 1, "the idle list holds it once: #{idle.size}")
 check(pool4.stats == { size: 2, open: 1, idle: 1, in_use: 0 }, "capacity count: #{pool4.stats}")
 x1 = pool4.checkout
 x2 = pool4.checkout
-check(!x1.equal?(x2), 'two checkouts get two different connections')
+check(!cl.(x1).equal?(cl.(x2)), 'two checkouts get two different connections')
 pool4.checkin(x1)
 pool4.checkin(x2)
 pool4.close
@@ -167,9 +170,9 @@ threads = 8.times.map do
   Thread.new do
     15.times do
       pool3.with do |conn|
-        lock.synchronize { clash = true if holders[conn]; holders[conn] = true }
+        lock.synchronize { clash = true if holders[cl.(conn)]; holders[cl.(conn)] = true }
         conn.query('SLOW')
-        lock.synchronize { holders.delete(conn) }
+        lock.synchronize { holders.delete(cl.(conn)) }
       end
     end
   rescue StandardError => e
@@ -187,13 +190,88 @@ pool3.close
 check(pool3.stats[:idle].zero?, 'close closes the idle connections')
 check(!held.closed?, 'a checked-out connection stays open until its checkin')
 pool3.checkin(held)
-check(held.closed?, 'checkin after close closes it')
+check(cl.(held).closed?, 'checkin after close closes it')
 begin
   pool3.checkout
   check(false, 'checkout after close must raise')
 rescue SmartWire::Error => e
   check(e.message.include?('closed'), e.message)
 end
+
+# ---- (#1026 M5) a late second checkin: refused, nothing changes ----------------
+# A checks in, B checks the same connection out and opens a transaction,
+# then A checks in again (a bug in A: an ensure plus an explicit checkin).
+# The old pool took the late checkin and rolled back B's transaction in
+# silence, and gave the connection to C while B still held it.
+pool5 = SmartWire::Pool.new(size: 2, **opts)
+la = pool5.checkout
+pool5.checkin(la)
+lb = pool5.checkout
+lb.begin_transaction
+n = fake.seen.size
+begin
+  pool5.checkin(la)
+  check(false, 'a late second checkin must raise')
+rescue SmartWire::Error => e
+  check(e.message.include?('not checked out'), "the late checkin raises: #{e.message}")
+end
+check(lb.in_transaction? && fake.seen.size == n, "B's transaction is untouched, nothing was sent: #{fake.seen[n..].inspect}")
+check(pool5.stats == { size: 2, open: 1, idle: 0, in_use: 1 }, "the late checkin changed no count: #{pool5.stats}")
+lc = pool5.checkout
+check(!lc.instance_variable_get(:@client).equal?(lb.instance_variable_get(:@client)),
+      'C gets another connection, never the one that B holds')
+begin
+  la.query('SELECT 1')
+  check(false, 'a call through a checked-in lease must raise')
+rescue SmartWire::Error => e
+  check(e.message.include?('checked in'), "a stale lease refuses every call: #{e.message}")
+end
+check(lb.in_transaction?, 'the refused call sent nothing on the connection of B')
+lb.rollback
+pool5.checkin(lb)
+pool5.checkin(lc)
+begin
+  pool5.checkin(SmartWire::Client.connect(**opts).tap(&:close))
+  check(false, 'a Client that the pool did not give must raise')
+rescue SmartWire::Error => e
+  check(e.message.include?('not checked out'), e.message)
+end
+pool5.close
+
+# The stress form: a late checkin from a second thread while other threads
+# check the same connection out. No connection may serve two callers, and
+# no checkin may reset the connection of another caller.
+pool6 = SmartWire::Pool.new(size: 3, checkout_timeout: 10, **opts)
+holders = {}.compare_by_identity
+lock = Mutex.new
+clash = 0
+lost_tx = 0
+errors = []
+ths = 6.times.map do
+  Thread.new do
+    60.times do |k|
+      lease = pool6.checkout
+      conn = lease.instance_variable_get(:@client)
+      lock.synchronize { clash += 1 if holders[conn]; holders[conn] = true }
+      lease.begin_transaction if k.even?
+      lease.query('SELECT 1')
+      lock.synchronize { lost_tx += 1 if k.even? && !lease.in_transaction? }
+      lease.rollback
+      lock.synchronize { holders.delete(conn) }
+      late = Thread.new { (pool6.checkin(lease) rescue nil) } if (k % 5).zero?
+      (pool6.checkin(lease) rescue nil)
+      late&.join
+    end
+  rescue StandardError => e
+    lock.synchronize { errors << "#{e.class}: #{e.message}" }
+  end
+end
+ths.each(&:join)
+check(errors.empty?, "no errors under late checkins: #{errors.first(3)}")
+check(clash.zero? && lost_tx.zero?, "no shared connection (#{clash}), no lost transaction (#{lost_tx})")
+check(pool6.stats[:in_use].zero? && pool6.stats[:open] <= 3, "capacity count after the stress: #{pool6.stats}")
+pool6.close
+
 [pool, pool2].each(&:close)
 fake.close
 finish!

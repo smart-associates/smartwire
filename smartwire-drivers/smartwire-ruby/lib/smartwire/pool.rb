@@ -15,6 +15,51 @@ module SmartWire
   class PoolTimeoutError < Error; end
 
   class Pool
+    # (#1026) What #checkout gives: one checkout of one connection. It
+    # passes every call to its SmartWire::Client until #checkin. Each
+    # checkout gets a NEW lease, also for the same connection. So a late
+    # second checkin by caller A (an ensure plus an explicit checkin) names
+    # A's old lease: the pool refuses it and changes nothing. Before, it
+    # took that checkin, rolled back the transaction of caller B, who held
+    # the connection now, and gave the connection to a third caller. After
+    # #checkin, every call through the lease raises: the connection belongs
+    # to the pool or to the next caller.
+    class Lease
+      STALE = 'this pool lease was checked in: the connection belongs to the pool or to the next caller; ' \
+              'check out again (nothing was sent)'
+
+      def initialize(pool, client)
+        @pool = pool
+        @client = client
+        @active = true
+      end
+
+      def checked_in? = !@active
+
+      def is_a?(klass) = super || (@active && @client.is_a?(klass))
+      alias kind_of? is_a?
+
+      def inspect = "#<SmartWire::Pool::Lease #{@active ? 'active' : 'checked in'}>"
+      alias to_s inspect
+
+      def respond_to_missing?(name, include_private = false)
+        (@active && @client.respond_to?(name, false)) || super
+      end
+
+      def method_missing(name, *args, **kw, &blk)
+        return super unless @client.respond_to?(name, false)
+        raise Error, STALE unless @active
+
+        @client.public_send(name, *args, **kw, &blk)
+      end
+
+      private
+
+      # The pool's view, under the pool lock.
+      def lease_client(pool) = (pool.equal?(@pool) && @active ? @client : nil)
+      def expire! = (@active = false)
+    end
+
     def initialize(size: 5, checkout_timeout: 5, **connect_options)
       raise Error, "size must be an Integer of 1 or more, got #{size.inspect}" unless size.is_a?(Integer) && size >= 1
       unless checkout_timeout.is_a?(Numeric) && checkout_timeout.positive?
@@ -31,14 +76,14 @@ module SmartWire
       @mutex = Mutex.new
       @cond = ConditionVariable.new
       @idle = []                         # connections ready for a checkout
-      @out = {}.compare_by_identity      # checked-out connections
+      @out = {}.compare_by_identity      # checked-out connection => its Lease
       @returning = {}.compare_by_identity # checked in, the reset runs now
       @opening = 0                       # connects that run now
       @closed = false
     end
 
-    # Check a connection out, give it to the block, and check it in again,
-    # also when the block raises. Returns the value of the block.
+    # Check a connection out, give its Lease to the block, and check it in
+    # again, also when the block raises. Returns the value of the block.
     def with(timeout: @checkout_timeout)
       c = checkout(timeout: timeout)
       begin
@@ -48,9 +93,9 @@ module SmartWire
       end
     end
 
-    # A connection for this thread or fiber only, until #checkin. Waits at
-    # most timeout seconds when size connections are in use, then raises
-    # PoolTimeoutError. A connect error goes to the caller.
+    # A Lease on a connection for this thread or fiber only, until #checkin.
+    # Waits at most timeout seconds when size connections are in use, then
+    # raises PoolTimeoutError. A connect error goes to the caller.
     def checkout(timeout: @checkout_timeout)
       deadline = mono + timeout
       @mutex.synchronize do
@@ -58,8 +103,7 @@ module SmartWire
           raise Error, 'the pool is closed' if @closed
 
           if (c = @idle.pop) # the most recently used: its link is the warmest
-            @out[c] = true
-            return c
+            return @out[c] = Lease.new(self, c)
           end
           if @out.size + @returning.size + @idle.size + @opening < @size
             @opening += 1
@@ -79,16 +123,26 @@ module SmartWire
     # autocommit, typed, on_notice and query_timeout. A closed connection, or one whose
     # reset fails, is closed and dropped. After #close the connection is
     # closed.
-    def checkin(client)
+    def checkin(lease)
       # Claim the connection in ONE step under the lock: a second checkin of
       # the same connection (also at the same time, from another thread)
       # finds it gone and raises. A check here and a delete after the reset
       # let both checkins reset it and put it in the idle list twice, so one
       # connection went to two callers. While the reset runs, the connection
       # counts in @returning, so the capacity count stays right.
+      # (#1026) Only the lease of the CURRENT checkout claims it: a stale
+      # lease (checked in already) raises and changes nothing, also when
+      # the same connection is checked out again by another caller.
+      client = nil
       @mutex.synchronize do
-        raise Error, 'this connection is not checked out from this pool' unless @out.delete(client)
+        client = lease.instance_of?(Lease) ? lease.__send__(:lease_client, self) : nil
+        unless client && @out[client].equal?(lease)
+          raise Error, 'this connection is not checked out from this pool with this lease (checked in already, ' \
+                       'or from another pool); nothing was changed'
+        end
 
+        @out.delete(client)
+        lease.__send__(:expire!)
         @returning[client] = true
       end
       ok = false
@@ -136,16 +190,17 @@ module SmartWire
 
     def open_connection
       c = nil
+      lease = nil
       begin
         c = Client.connect(**@connect_options)
       ensure
         @mutex.synchronize do
           @opening -= 1
-          @out[c] = true if c
+          @out[c] = lease = Lease.new(self, c) if c
           @cond.signal unless c # a failed connect frees the slot
         end
       end
-      c
+      lease
     end
 
     # True when the connection is clean for the next user. Every failure is
