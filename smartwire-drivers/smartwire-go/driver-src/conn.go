@@ -605,6 +605,9 @@ type conn struct {
 	// unloadCreated lists the unload files that the open statement created
 	// by an exclusive create (#862); a failed statement removes them.
 	unloadCreated []unloadCreated
+	// queryTimeout is the session setting query_timeout (#979): the driver
+	// cancels a statement that runs longer. Zero means no limit.
+	queryTimeout time.Duration
 }
 
 // Handle driver-side settings in parsed connection string.
@@ -780,6 +783,14 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 		return nil, err
 	}
 
+	// #979: resolve the session settings before the dial. A bad name,
+	// value or file fails here, with no network I/O.
+	settings, err := resolveSession(o)
+	if err != nil {
+		elog.Fatalf(chopPath(funName()), err.Error())
+		return nil, err
+	}
+
 	cn.c, err = dial(ctx, c.dialer, o)
 	if err != nil {
 		if cn.c != nil {
@@ -807,6 +818,10 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return cn, err
 		}
+	}
+
+	if err = cn.startSession(settings); err != nil {
+		return nil, err
 	}
 
 	return cn, nil
@@ -1014,7 +1029,7 @@ func parseOpts(name string, o values) error {
 		// stores it. The end-of-text branch below stored it as a key, and
 		// the unknown-key error showed it (security review of PR #272).
 		key := string(keyRunes)
-		if afterBarePassword && !connKeys[key] {
+		if afterBarePassword && !isConnKey(key) {
 			return errBarePassword()
 		}
 
@@ -2270,6 +2285,9 @@ func (cn *conn) ssl(o values) error {
 // driver's options and should not be sent to the server in the connection
 // startup packet.
 func isDriverSetting(key string) bool {
+	if strings.HasPrefix(key, dsnSessionPrefix) { // #979: session settings
+		return true
+	}
 	switch key {
 	case "host", "port":
 		return true
@@ -2687,7 +2705,7 @@ func (res *rows) stale() bool {
 // true) or to the end of the response. A server error in any statement of
 // the query is returned, also after the rows of earlier statements (GH #152).
 func (res *rows) Next(dest []driver.Value) error {
-	return withCtxErr(res.ctx, res.next1(dest))
+	return res.cn.timeoutErr(res.ctx, withCtxErr(res.ctx, res.next1(dest)))
 }
 
 func (res *rows) next1(dest []driver.Value) (err error) {

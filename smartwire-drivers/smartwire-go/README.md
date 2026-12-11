@@ -129,6 +129,50 @@ The driver reads `krb5.conf` from `KRB5_CONFIG`, else `/etc/krb5.conf`, to find 
 
 The driver announces the client type ODBC, so NPS offers the KRB5 sendauth exchange (auth code 2). Its AP-REP lets the driver check the server, and the driver refuses an AP-REP that does not decrypt with the session key or does not answer this request. NPS 7.2 and 11.2 end the GSS exchange (auth code 7) with no AP-REP, so there the server does not prove its identity: the driver refuses it. Code 7 is offered only for some client types; check `NZGO_CLIENT_TYPE` if you see that error.
 
+## Session settings
+
+The driver applies the shared Smart Associates session settings (#979), as
+the Python, .NET and JDBC drivers do. The catalog
+`smartwire-drivers/session-settings.json` lists each setting, its SQL, its
+value type and its limits. The driver embeds a copy of it, and a test fails
+when the copy and the shared file differ. The full contract is in
+`docs/session-settings.md`.
+
+The driver reads the settings from four sources. A later source wins:
+
+1. The machine file: `/etc/smartwire/session.conf` (Windows:
+   `%ProgramData%\SmartWire\session.conf`). `SMARTWIRE_SESSION_MACHINE_FILE`
+   names another file; an empty value switches it off.
+2. The user file: `~/.smartwire/session.conf` (Windows:
+   `%APPDATA%\SmartWire\session.conf`). `SMARTWIRE_SESSION_USER_FILE`
+   names another file.
+3. The environment: `SMARTWIRE_SESSION_<NAME>=value`.
+4. The connection string: `session.<name>=value`.
+
+A file has a `[default]` section and `[host:port/database]` sections. The
+section of the target wins over `[default]`.
+
+```go
+db, err := sql.Open("smartwire",
+    "host=nps-host dbname=SALES user=alice session.time_zone=Europe/Warsaw session.priority=low session.query_timeout=600")
+```
+
+After the login the driver runs one `SET` statement for each setting, in
+the catalog order. It checks each value against the catalog and builds the
+SQL literal from the checked value only. An unknown or switched-off name,
+a bad value, an unsafe file or a failed `SET` fails the connection with an
+error that names the setting and its source. The driver never skips a
+setting. A machine file, and a site catalog that
+`SMARTWIRE_SESSION_CATALOG` names, must be a regular file that root owns
+and that only root can write (Windows: SYSTEM, Administrators or
+TrustedInstaller). The driver refuses a symbolic link.
+
+`query_timeout` (alias `statement_timeout`, seconds, 0 is no limit) is a
+client setting. The driver cancels a statement that runs longer, with the
+cancel of the "Cancel" section, and the error names `query_timeout`. It
+applies to `Query`, `Exec`, prepared statements and `ExecBatch`. A
+context with an earlier deadline keeps its deadline.
+
 ## Behaviour changes in 0.2.9
 
 These changes alter what your code receives. Read them before you upgrade.
@@ -192,6 +236,7 @@ db, err := sql.Open("smartwire",
 | `unloadoverwrite` | bool | `false` | `true` lets an unload replace an existing client file. See "Behaviour changes in 0.2.9". |
 | `unloadtimestamp` | bool | `false` | `true` writes a taken unload name to `NAME.YYYYMMDD-HHMMSS`. `unloadoverwrite` wins. |
 | `kerberos`, `krb5ccache`, `krb5keytab`, `krb5principal` | see "Kerberos" | `false` | Kerberos login (#979). |
+| `session.<name>` | see "Session settings" | none | A session setting from the shared catalog (#979). |
 | `char_varchar_encoding` | `latin9`, `latin1`, `utf8` (case ignored; also `latin-9`, `iso-8859-15`, `latin`, `iso-8859-1`, `utf-8`) | `latin9` | Decode of `CHAR`, `VARCHAR` and `VARFIXEDCHAR` table columns. Set it to the encoding of the bytes that the database holds. An unknown value fails before the connection opens. Under `utf8`, bytes that are not valid UTF-8 make `rows.Next` return an error with SQLSTATE `22021` that names the column; the connection stays usable. `NCHAR`, `NVARCHAR` and the JSON types are always UTF-8, and invalid bytes in them give the same error (#999). A computed value (no table column) arrives in the session encoding, UTF-8, and the key does not apply to it. |
 | `logLevel` | `OFF`, `DEBUG`, `INFO`, `FATAL` | none (the driver logs at `INFO` to the current directory) | Process-wide log level. A later connection with a different `logLevel`, `logPath` or `additionalLogFile` returns an error. |
 | `logPath` | path | current directory | Directory of the log file. |

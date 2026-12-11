@@ -42,6 +42,12 @@ string sets `logLevel=OFF`, because nzgo writes its log file into the process
 CWD and would otherwise litter the source tree; use
 `SMARTWIRE_TEST_GO_CONNINFO` if you want to exercise logging.
 
+The Kerberos live tests of #979 (`live_979_test.go`) also read
+`SMARTWIRE_TEST_KRB5CCNAME` (a FILE ticket cache; else `KRB5CCNAME`) and
+`SMARTWIRE_TEST_KRB_USER` (default `adam`). They skip when no ticket cache is
+set. The session settings live tests (`live_session_979_test.go`) use the
+password user and set every active row of the shipped catalog.
+
 The JSON/JSONB/JSONPATH tests self-skip against servers older than the release
 that introduced each type, so a full pass on NPS 7.x legitimately shows skips.
 

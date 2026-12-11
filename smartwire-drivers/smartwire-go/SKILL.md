@@ -92,6 +92,13 @@ ticket cache (`krb5ccache`, `KRB5CCNAME`) or a keytab. It verifies the
 AP-REP of auth code 2 and refuses auth code 7, which ends with no AP-REP on
 NPS 7.2 and 11.2. See README.md, section "Kerberos".
 
+## Session settings (#979)
+The driver embeds `driver-src/session-settings.json`, a byte copy of
+`smartwire-drivers/session-settings.json`; `TestSessionCatalogCopyIsTheSharedFile979`
+fails when they differ, so copy the shared file after each catalog change.
+Code: `driver-src/session.go` and `session_trust_*.go`. See README.md,
+section "Session settings".
+
 ## External-facing write-up
 Commercial blog post: `blog.html` (SA web theme) + `blog.md` (GitHub twin) —
 the driver's defects, the fixes (incl. external tables on NPS 7), and the

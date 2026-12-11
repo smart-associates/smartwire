@@ -13,15 +13,55 @@ import (
 	"time"
 )
 
+// errQueryTimeout is the cause of a context that the session setting
+// query_timeout made (#979).
+var errQueryTimeout = errors.New("query_timeout expired")
+
+// withQueryTimeout applies the session setting query_timeout (#979, docs
+// section 7 and 9.6.1): a statement gets a deadline, and the cancel of
+// #182 and #188 stops it on the server. A context with an earlier deadline
+// keeps it. When the server sent no cancel key, the statement fails before
+// it is sent: a timeout is never left unenforced in silence.
+func (cn *conn) withQueryTimeout(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	if cn.queryTimeout <= 0 {
+		return ctx, func() {}, nil
+	}
+	if !cn.haveCancelKey {
+		return nil, nil, fmterrorf("query_timeout is set but the server sent no cancel key, so the driver cannot enforce it")
+	}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= cn.queryTimeout {
+		return ctx, func() {}, nil
+	}
+	c, cancel := context.WithTimeoutCause(ctx, cn.queryTimeout, errQueryTimeout)
+	return c, cancel, nil
+}
+
+// timeoutErr names the query timeout when it ended the statement.
+func (cn *conn) timeoutErr(ctx context.Context, err error) error {
+	if err == nil || err == io.EOF || ctx == nil || !errors.Is(context.Cause(ctx), errQueryTimeout) {
+		return err
+	}
+	return fmt.Errorf("pq: the query timeout of %v (session setting query_timeout) expired, and the driver cancelled the statement: %w", cn.queryTimeout, err)
+}
+
 // Implement the "QueryerContext" interface
 func (cn *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	list := make([]driver.Value, len(args))
 	for i, nv := range args {
 		list[i] = nv.Value
 	}
+	ctx, stopTimeout, terr := cn.withQueryTimeout(ctx)
+	if terr != nil {
+		return nil, terr
+	}
 	finish := cn.watchCancel(ctx)
+	if finish == nil {
+		finish = func() {}
+	}
+	inner := finish
+	finish = func() { inner(); stopTimeout() }
 	r, err := cn.query(query, list)
-	err = withCtxErr(ctx, err)
+	err = cn.timeoutErr(ctx, withCtxErr(ctx, err))
 	if err == nil && r == nil {
 		// GH #152: never hand database/sql a nil Rows (it panicked here).
 		err = fmterrorf("no result for the query")
@@ -44,12 +84,61 @@ func (cn *conn) ExecContext(ctx context.Context, query string, args []driver.Nam
 		list[i] = nv.Value
 	}
 
+	ctx, stopTimeout, terr := cn.withQueryTimeout(ctx)
+	if terr != nil {
+		return nil, terr
+	}
+	defer stopTimeout()
 	if finish := cn.watchCancel(ctx); finish != nil {
 		defer finish()
 	}
 
 	res, err := cn.Exec(query, list)
-	return res, withCtxErr(ctx, err)
+	return res, cn.timeoutErr(ctx, withCtxErr(ctx, err))
+}
+
+// stmtQuery interpolates the arguments of a prepared statement into its
+// text, with the same safe literal boundary as stmt.execQuery.
+func (st *stmt) stmtQuery(args []driver.NamedValue) (string, error) {
+	if len(args) != len(st.paramTyps) {
+		return "", elog.Fatalf(chopPath(funName()), "got %d parameters but the statement requires %d", len(args), len(st.paramTyps))
+	}
+	list := make([]driver.Value, len(args))
+	for i, nv := range args {
+		list[i] = nv.Value
+	}
+	query, err := nzInterpolate(st.query, list)
+	if err != nil {
+		return "", elog.Fatalf(chopPath(funName()), err.Error())
+	}
+	return query, nil
+}
+
+// QueryContext and ExecContext of a prepared statement (#979). Without them
+// database/sql checks the context only before the call, so a prepared
+// statement ignored a cancel and the session setting query_timeout in
+// silence. They run the interpolated text through the connection, which
+// applies the timeout and the cancel of #182 and #188.
+func (st *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	if st.cn.bad {
+		return nil, driver.ErrBadConn
+	}
+	query, err := st.stmtQuery(args)
+	if err != nil {
+		return nil, err
+	}
+	return st.cn.QueryContext(ctx, query, nil)
+}
+
+func (st *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	if st.cn.bad {
+		return nil, driver.ErrBadConn
+	}
+	query, err := st.stmtQuery(args)
+	if err != nil {
+		return nil, err
+	}
+	return st.cn.ExecContext(ctx, query, nil)
 }
 
 // Implement the "ConnBeginTx" interface
