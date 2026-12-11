@@ -855,6 +855,14 @@ pub struct Connection {
     /// (#273) A handle on the socket for the receive timeout of the
     /// handshake error reader. `Some` only while `connect` runs.
     hs_ctl: Option<Box<dyn cancel::SockCtl>>,
+    /// (#1014) A statement of this connection can have changed the session
+    /// (see [`crate::pool::changes_session`]), or the caller said so with
+    /// [`Connection::mark_session_dirty`]. A pool never reuses it.
+    session_dirty: bool,
+    /// (#1014) The query timeout and the drain limit that connect set up.
+    /// [`Connection::recycle`] restores them for the next borrower.
+    base_query_timeout: Option<std::time::Duration>,
+    base_drain: std::time::Duration,
 }
 
 /// (#29) The stream of a connection the server ended: every call fails.
@@ -1674,6 +1682,7 @@ impl Connection {
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
             run_state: Default::default(), commit_answer: None, commit_ignored: None, hs_ctl,
+            session_dirty: false, base_query_timeout: None, base_drain: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
         };
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
@@ -1857,6 +1866,12 @@ impl Connection {
         c.install_timer(Some(Box::new(ctl)));
         c.set_drain_timeout(opts.drain_timeout)?;
         c.apply_session_settings(&settings)?;
+        // (#1014) The bootstrap and the session settings ARE the session of
+        // a fresh connect: they do not make it dirty. Keep the client
+        // settings that a pool restores at each checkin.
+        c.session_dirty = false;
+        c.base_query_timeout = c.query_timeout;
+        c.base_drain = opts.drain_timeout;
         guard.0 = None;   // connected: the connection owns the socket now
         Ok(c)
     }
@@ -2180,6 +2195,9 @@ impl Connection {
         // (#158) Notices belong to one call: clear them before any refusal,
         // or a refused call shows the notices of the call before it.
         self.notices.clear();
+        // (#1014) Mark before the send: a statement that fails half-way can
+        // still have changed the session. A false mark costs one reconnect.
+        if !self.session_dirty && crate::pool::changes_session(sql) { self.session_dirty = true; }
         if self.tx_failed && !self.closed && !first_keyword_is(sql, "ROLLBACK") {
             self.results.clear();
             if first_keyword_is(sql, "COMMIT") {
@@ -2473,6 +2491,102 @@ impl Connection {
     /// (#816) The no-data limit of the drain after an early end of a stream.
     pub fn drain_timeout(&self) -> std::time::Duration {
         self.timer.as_ref().map_or(crate::cancel::DEFAULT_DRAIN_TIMEOUT, |t| t.borrow().drain_idle)
+    }
+
+    /// (#1014) True when the connection is closed: the server ended it,
+    /// the link was lost, or the driver closed it after an error. Every
+    /// later call fails with "connection closed".
+    pub fn is_closed(&self) -> bool { self.closed }
+
+    /// (#1014) True when a statement since the connect can have changed
+    /// the session (SET, ALTER SESSION, CALL, EXEC, CREATE TEMP, SELECT
+    /// ... INTO TEMP, an unknown statement; see
+    /// [`crate::pool::changes_session`]), or after
+    /// [`Connection::mark_session_dirty`]. A pool discards such a
+    /// connection at checkin and never gives it to another borrower.
+    pub fn session_changed(&self) -> bool { self.session_dirty }
+
+    /// (#1014) Mark the session as changed, so that a pool discards this
+    /// connection at checkin. The driver sees a change only in the first
+    /// keyword of each statement. Call this after a statement that changes
+    /// the session in a way the driver cannot see, for example a procedure
+    /// called in a SELECT (`SELECT my_proc()`) that runs SET or CREATE TEMP
+    /// TABLE. Without a pool it has no effect.
+    pub fn mark_session_dirty(&mut self) { self.session_dirty = true; }
+
+    /// (#1014) The pool checkin. `Ok` when the next borrower can get this
+    /// connection as a fresh connect gives it; `Err` with the reason when
+    /// the pool must discard it. The steps, in this order:
+    ///
+    /// 1. A closed connection is discarded.
+    /// 2. A changed session ([`Connection::session_changed`]) is discarded.
+    /// 3. The query timeout and the drain limit go back to the values of
+    ///    the connect; the notices and the partial results are cleared.
+    /// 4. An open or failed transaction is rolled back. The ROLLBACK must
+    ///    end within the drain deadline (10 s, a cancel included). When it
+    ///    fails, the driver closes the connection, so the server rolls
+    ///    back, and the connection is discarded.
+    /// 5. The socket must be idle: no EOF and no unexpected byte from the
+    ///    server. This never blocks.
+    ///
+    /// A discarded connection closes when the pool drops it. No statement
+    /// runs then, so the close is safe on NPS 7.2.
+    pub fn recycle(&mut self) -> Result<()> {
+        if self.closed { return Err(Error::new("the connection is closed")); }
+        if self.session_dirty {
+            return Err(Error::new("a statement changed the session (SET, ALTER SESSION, CALL, CREATE TEMP, \
+                                   or mark_session_dirty), so the session is not reused"));
+        }
+        // The timeout of the borrower must not apply to the ROLLBACK below,
+        // and must not reach the next borrower.
+        self.query_timeout = self.base_query_timeout;
+        if let Some(t) = &self.timer { t.borrow_mut().drain_idle = self.base_drain; }
+        self.notices.clear();
+        self.results.clear();
+        self.last_update_count = -1;
+        if self.in_tx {
+            if let Some(t) = &self.timer { t.borrow_mut().cap_next_call(); }
+            if let Err(e) = self.run("ROLLBACK") {
+                self.close_stream();
+                return Err(Error::new(format!("the ROLLBACK of the open transaction failed, so the driver closed \
+                                               the connection: {}", e.message())));
+            }
+            if self.in_tx {
+                self.close_stream();
+                return Err(Error::new("the ROLLBACK did not end the transaction, so the driver closed the connection"));
+            }
+        }
+        self.idle_check()
+    }
+
+    /// (#1014) The health check of a pool checkout: the connection is
+    /// open, its socket is idle, and one `SELECT 1` round trip works.
+    pub fn ping(&mut self) -> Result<()> {
+        if self.closed { return Err(Error::new("the connection is closed")); }
+        self.idle_check()?;
+        match self.query("SELECT 1")? {
+            Some(r) if r.rows.len() == 1 => Ok(()),
+            _ => Err(Error::new("the health check SELECT 1 gave no row")),
+        }
+    }
+
+    /// (#1014) Step 5 of `recycle`: an idle session has nothing to read.
+    /// EOF or a byte means that the server ended the session (or sent an
+    /// error while idle): the driver closes its side.
+    fn idle_check(&mut self) -> Result<()> {
+        let r = self.timer.as_ref().and_then(|t| t.borrow().idle_ok());
+        match r {
+            Some(Ok(true)) | None => Ok(()),
+            Some(Ok(false)) => {
+                self.close_stream();
+                Err(Error::new("the server ended the session or sent data while it was idle; \
+                                the driver closed the connection"))
+            }
+            Some(Err(e)) => {
+                self.close_stream();
+                Err(Error::new(format!("the idle check of the socket failed: {e}; the driver closed the connection")))
+            }
+        }
     }
 
     /// (#188) The query timeout; see [`Connection::set_query_timeout`].
@@ -4014,6 +4128,7 @@ mod tests {
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
             run_state: Default::default(), commit_answer: None, commit_ignored: None, hs_ctl: None,
+            session_dirty: false, base_query_timeout: None, base_drain: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
         }
     }
 
@@ -7768,6 +7883,114 @@ mod tests {
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "no cancel socket may open");
         assert!(c.in_transaction() && !c.transaction_failed());
         drop(server);
+    }
+
+    // ---- (#1014) pool checkin and checkout ----------------------------------
+
+    /// A connection on one end of a socket pair with the deadline stream
+    /// (so the idle check has a socket handle). The test writes the answers.
+    /// A server that answers each query with the next answer, only after
+    /// the query came, so the socket is quiet between two calls. It then
+    /// keeps the socket open until the test ends. Gives the queries.
+    fn respond(mut server: std::os::unix::net::UnixStream, answers: Vec<Vec<u8>>)
+        -> std::thread::JoinHandle<Vec<String>> {
+        std::thread::spawn(move || {
+            let mut got = Vec::new();
+            for a in answers {
+                got.push(read_p(&mut server));
+                server.write_all(&a).unwrap();
+            }
+            let mut rest = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut server, &mut rest);
+            got
+        })
+    }
+    fn pooled_pair() -> (std::os::unix::net::UnixStream, Connection) {
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let ctl = client.try_clone().unwrap();
+        let mut c = fake_conn(client);
+        c.install_timer(Some(Box::new(ctl)));
+        (server, c)
+    }
+
+    /// (#1014) A statement that can change the session marks the
+    /// connection, and recycle() then refuses the reuse. A clean statement
+    /// leaves it reusable. mark_session_dirty() marks it too.
+    #[test]
+    fn session_change_blocks_the_reuse_1014() {
+        let (server, mut c) = pooled_pair();
+        let _h = respond(server, vec![answer(&["INSERT 0 1"]), answer(&["SET VARIABLE"])]);
+        c.execute("INSERT INTO t VALUES (1)").unwrap();
+        assert!(!c.session_changed());
+        c.recycle().expect("a clean session is reused");
+        c.execute("SET TIME ZONE 'UTC'").unwrap();
+        assert!(c.session_changed());
+        let e = c.recycle().unwrap_err();
+        assert!(e.message().contains("changed the session"), "{}", e.message());
+        let (_server2, mut c2) = pooled_pair();
+        c2.mark_session_dirty();
+        assert!(c2.recycle().is_err());
+    }
+
+    /// (#1014) recycle() rolls back an open transaction and restores the
+    /// query timeout of the connect for the next borrower.
+    #[test]
+    fn recycle_rolls_back_and_restores_the_settings_1014() {
+        let (server, mut c) = pooled_pair();
+        let h = respond(server, vec![answer(&["BEGIN"]), answer(&["INSERT 0 1"]), answer(&["ROLLBACK"])]);
+        c.begin().unwrap();
+        c.execute("INSERT INTO t VALUES (1)").unwrap();
+        c.set_query_timeout(Some(std::time::Duration::from_secs(5)));
+        c.set_drain_timeout(std::time::Duration::from_secs(3)).unwrap();
+        c.recycle().expect("recycle");
+        assert!(!c.in_transaction() && !c.is_closed());
+        assert_eq!((c.query_timeout(), c.drain_timeout()), (None, crate::cancel::DEFAULT_DRAIN_TIMEOUT));
+        drop(c);
+        assert_eq!(h.join().unwrap(), ["BEGIN", "INSERT INTO t VALUES (1)", "ROLLBACK"]);
+    }
+
+    /// (#1014) A ROLLBACK that fails at checkin closes the connection, so
+    /// the server rolls back and no borrower gets a transaction of unknown
+    /// state.
+    #[test]
+    fn failed_rollback_at_checkin_closes_1014() {
+        let (server, mut c) = pooled_pair();
+        let _h = respond(server, vec![answer(&["BEGIN"]), failed_answer("ERROR:  no")]);
+        c.begin().unwrap();
+        let e = c.recycle().unwrap_err();
+        assert!(e.message().contains("the ROLLBACK of the open transaction failed"), "{}", e.message());
+        assert!(c.is_closed() && !c.in_transaction());
+    }
+
+    /// (#1014) The idle check: a session with a byte to read, or at EOF, is
+    /// not reused, and the driver closes it. A quiet socket passes.
+    #[test]
+    fn idle_check_finds_a_dead_session_1014() {
+        let (server, mut c) = pooled_pair();
+        c.recycle().expect("a quiet session passes");
+        drop(server);   // the server ended the session
+        assert!(c.recycle().unwrap_err().message().contains("ended the session"));
+        assert!(c.is_closed());
+        let (mut server, mut c) = pooled_pair();
+        server.write_all(&error("FATAL:  terminating connection")).unwrap();
+        assert!(c.ping().unwrap_err().message().contains("ended the session"));
+        assert!(c.is_closed());
+        let (server, mut c) = pooled_pair();
+        let h = respond(server, vec![select_answer("1")]);
+        c.ping().expect("ping");
+        drop(c);
+        assert_eq!(h.join().unwrap(), ["SELECT 1"]);
+    }
+
+    /// (#1014) The bootstrap and the session settings of the connect do not
+    /// mark the session: a fresh connection is reusable.
+    #[test]
+    fn a_fresh_connect_is_clean_1014() {
+        let (port, _rx) = serve_login_recording(SESSION_STATEMENTS + 1, Vec::new());
+        let mut o = opts_for(port);
+        o.session = vec![("client_name".into(), "app".into())];
+        let c = Connection::connect(&o).expect("connect");
+        assert!(!c.session_changed());
     }
 
     /// The pid and key of BackendKeyData 'K' are kept at connect.

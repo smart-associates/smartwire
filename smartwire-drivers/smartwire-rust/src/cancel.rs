@@ -209,14 +209,42 @@ impl CancelHandle {
 /// Sets the receive timeout of the query socket (a clone of it).
 pub(crate) trait SockCtl: Send {
     fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()>;
+    /// (#1014) The pool health check of an idle session: `Ok(true)` when
+    /// the socket has nothing to read (the session waits for a statement).
+    /// EOF or any byte (the server ended the session or sent an error)
+    /// gives `Ok(false)`. The check never blocks.
+    fn idle_ok(&self) -> std::io::Result<bool>;
 }
+
+/// Run one non-blocking look at the socket, then restore blocking mode.
+fn idle_look(set_nb: impl Fn(bool) -> std::io::Result<()>, look: impl Fn(&mut [u8]) -> std::io::Result<usize>)
+    -> std::io::Result<bool> {
+    set_nb(true)?;
+    let mut b = [0u8; 1];
+    let r = look(&mut b);
+    set_nb(false)?;
+    match r {
+        Ok(_) => Ok(false),   // EOF (0) or a byte the session did not ask for
+        Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 impl SockCtl for TcpStream {
     fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> { TcpStream::set_read_timeout(self, d) }
+    fn idle_ok(&self) -> std::io::Result<bool> {
+        idle_look(|nb| self.set_nonblocking(nb), |b| self.peek(b))
+    }
 }
 #[cfg(unix)]
 impl SockCtl for std::os::unix::net::UnixStream {
     fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
         std::os::unix::net::UnixStream::set_read_timeout(self, d)
+    }
+    /// Tests only. UnixStream has no stable peek, so this reads the byte:
+    /// a session that fails the check is discarded, so the byte is not needed.
+    fn idle_ok(&self) -> std::io::Result<bool> {
+        idle_look(|nb| self.set_nonblocking(nb), |b| (&*self).read(b))
     }
 }
 
@@ -285,6 +313,13 @@ impl TimerState {
             if ctl.set_read_timeout(d).is_ok() { self.cur = d; }
         }
     }
+
+    /// (#1014) See [`SockCtl::idle_ok`]. `None` when there is no socket handle.
+    pub(crate) fn idle_ok(&self) -> Option<std::io::Result<bool>> { self.ctl.as_ref().map(|c| c.idle_ok()) }
+
+    /// (#1014) The next call (a ROLLBACK at a pool checkin) must end within
+    /// the drain deadline, its cancel and drain included.
+    pub(crate) fn cap_next_call(&mut self) { self.next_cap = Some(Instant::now() + self.drain); }
 
     /// Start a call: a query timeout, or none. With a `next_cap`, the call
     /// ignores the timeout: it cancels at half of the time left, and the

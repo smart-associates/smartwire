@@ -61,6 +61,7 @@ mod hash;
 mod keepalive;
 mod kerberos;
 mod latin9;
+pub mod pool;
 mod session;
 mod types;
 mod sqlstate;
