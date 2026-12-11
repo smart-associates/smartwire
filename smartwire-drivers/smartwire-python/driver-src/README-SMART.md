@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.69`)
+# smartwire — Smart Associates build of IBM/nzpy (`0.2.12`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,8 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.69-py3-none-any.whl
+pip install smartwire                                    # from PyPI, from 0.2.12
+pip install /path/to/smartwire-0.2.12-py3-none-any.whl  # the wheel file
 ```
 
 ## Verified E2E (July 2026)
@@ -62,8 +63,13 @@ against:
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
 
-## smart.70 (December 2026) — no cancel request after the complete answer (#1025), a connection pool (#977)
+## 0.2.12 (December 2026) — the distribution is `smartwire`, on PyPI (#941); no cancel request after the complete answer (#1025), a connection pool (#977)
 
+- The distribution name is now `smartwire`, the same as the import name: `pip install smartwire`. `smartwire-python` is an alias package that depends on `smartwire` of the same version. The import name does not change.
+- The version is now the SmartWire release number, the same for `smartwire`, `smartwire-python`, `smartwire-sqlalchemy` and `smartwire-pyida`. PyPI refuses a local version such as `1.17.6+smart.69`. The IBM base (nzpy 1.17.6, commit 76434bb) is named in the package description. The code is the code of `1.17.6+smart.69`.
+- The wheel file is `smartwire-0.2.12-py3-none-any.whl` (before: `smartwire_python-1.17.6+smart.69-py3-none-any.whl`). Uninstall an installed `smartwire-python` 1.17.6+smart.N before you install `smartwire`: both hold the `smartwire` module, and pip does not upgrade from 1.17.6 to 0.2.12. In the wrong order pip removes the `smartwire` module and reports success; `pip install --force-reinstall --no-deps smartwire` repairs it. The section "Upgrade from a repository wheel" of the README and of each PyPI page gives the steps, and `test/alias_upgrade_941_test.py` runs them in CI.
+- `Requires-Python` is now `>=3.9`. Before, it said `>=3.5`, but the driver uses f-strings and scramp 1.4.5 needs Python 3.8.
+- The PyPI page is `PYPI.md` in this folder.
 - #1025: a `query_timeout`, `cancel()` or Ctrl-C that came when the complete answer (ReadyForQuery included) was already on the socket sent a cancel request. The cancel then reached the session while it was idle in the transaction. NPS aborted the transaction and sent an error frame after ReadyForQuery: the caller saw success, and the next statement or `rollback()` closed the connection (`ConnectionClosedError`). Measured on NPS 11.2. Now every socket read of the connection reports to the cancel logic. A cancel goes out at once only while the driver waits for the server. Otherwise it waits until the driver has read the bytes that are already here: it goes out when a read finds no byte within 5 ms, after 8 MiB read without ReadyForQuery, or after 1 s spent in socket reads without ReadyForQuery (the bounds of the Go driver). A timer sends it at the latest 30 s after the timeout or the `cancel()` call, also when the application stops fetching or fetches slowly. ReadyForQuery cancels a waiting cancel. A cancel that still crosses the end of the statement: the driver reads the late error, marks the open transaction failed, and raises `QueryTimeoutError` (or `OperationalError` with SQLSTATE 57014 for `cancel()`); `commit()` reads a late error first and raises `TransactionRolledBackError`. The connection stays usable. A Ctrl-C after the server sent the complete answer no longer fails the transaction. `cancel()` on a statement whose answer may be complete returns `True` and sends the request from a helper thread, only when the driver must wait for the server.
 - #977: a thread-safe connection pool, `smartwire.create_pool()` (see README.md, "Connection pool"). A lease is one checkout: after the return, it and its cursors refuse every call. The return rolls back an open or failed transaction and resets `autocommit` and `query_timeout`. A session that ran SQL that can change it (fail-closed allowlist of first keywords, as the .NET pool) is closed, never reused; `Connection.mark_session_dirty()` marks a change that the driver cannot see. Streaming was already in place (#408); a new test proves that 40 MB of rows stream in less than 16 MB of heap.
 

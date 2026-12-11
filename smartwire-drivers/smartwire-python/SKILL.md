@@ -1,6 +1,6 @@
 ---
 name: smartwire-python
-description: Use the Smart Associates internal smartwire-python build (1.17.6+smart.x) whenever Python code talks to Netezza® — especially for external tables (CETA / SELECT FROM EXTERNAL), which stock nzpy cannot do on NPS 7.x. Covers why the fork exists, where the wheel lives, how the REMOTESOURCE auto-adaptation works, and the smart.2 parameterized-query (ANALYZE) + escaping fixes.
+description: Use the Smart Associates smartwire driver (PyPI `smartwire`, from 0.2.12; before, smartwire-python 1.17.6+smart.x) whenever Python code talks to Netezza® — especially for external tables (CETA / SELECT FROM EXTERNAL), which stock nzpy cannot do on NPS 7.x. Covers why the fork exists, where the wheel lives, how the REMOTESOURCE auto-adaptation works, and the smart.2 parameterized-query (ANALYZE) + escaping fixes.
 ---
 # smartwire-python — Smart Associates internal build
 
@@ -10,12 +10,19 @@ Any Python project connecting to Netezza with smartwire-python, on any NPS gener
 cannot do client-side external tables on NPS 7.x, and legacy SQL written
 with `REMOTESOURCE 'odbc'` breaks on NPS 11.x.
 
-## Canonical version: `1.17.6+smart.69`
+## Canonical version: `0.2.12`
 This is THE Python build to use in every Smart Associates project until a
-newer `+smart.N` supersedes it. Never `pip install nzpy` from PyPI.
+newer SmartWire release supersedes it. Never `pip install nzpy` from PyPI.
+From 0.2.12 (#941) the distribution is `smartwire` (`pip install smartwire`)
+and the version is the SmartWire release number; `smartwire-python` is an
+alias that depends on `smartwire` of the same version. The code of 0.2.12 is
+the code of `1.17.6+smart.69`. Uninstall an old `smartwire-python`
+1.17.6+smart.N before you install `smartwire`: both hold the module. In the
+wrong order pip removes the module and reports success; repair it with
+`pip install --force-reinstall --no-deps smartwire`.
 
 ## Where to get it
-- **This skill ships it**: `wheels/smartwire_python-1.17.6+smart.69-py3-none-any.whl`
+- **This skill ships it**: `wheels/smartwire-0.2.12-py3-none-any.whl`
   (alongside this SKILL.md) — copy into any project.
 - Fork source: the out-of-tree fork repo `smartwire-python-smart`, branch
   `smart/remotesource-nps7`. The wheel above is what that repo's `dist/`
@@ -113,9 +120,14 @@ NPS 7.2.1.11 and 11.2.1.10.
   E2E-verified on NPS 7.2 + 11.2.
 
 ## Maintenance rules
-- Rebase the fork when IBM® releases a new nzpy upstream; bump the local version
-  (`1.17.x+smart.N`) in BOTH `setup.py` and `smartwire/_version.py`; rebuild the
-  wheel; refresh `pg_smf/vendor/wheels/` and every `smartwire-python==` pin.
+- Rebase the fork when IBM® releases a new nzpy upstream, and update the IBM
+  base named in `driver-src/PYPI.md`.
+- A release sets the SmartWire version in `smartwire/_version.py` (setup.py
+  reads it), in `alias-src/pyproject.toml` (also its `smartwire==` pin), and
+  in the `__version__` of smartwire-sqlalchemy and smartwire-pyida. Rebuild
+  the wheels; `scripts/ci/python_packages.py check` refuses a mismatch.
+  Refresh `pg_smf/vendor/wheels/`, and change every `smartwire-python==` pin
+  there to `smartwire==`.
 - Re-run the E2E matrix after any rebase: unload+load with
   `REMOTESOURCE 'python'` on an NPS 7.2 box AND an NPS 11 box
   (the lab hosts are in the local, untracked test configuration).
