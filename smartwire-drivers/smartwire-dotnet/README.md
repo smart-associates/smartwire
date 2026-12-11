@@ -33,7 +33,7 @@ full), `SslRootCert`, `RequireForwardSecrecy`, `Kerberos`,
 `KerberosUsername`, `KerberosPassword`, `KerberosDomain`,
 `RemoteSourceRewrite`, `LocalDataDir`, `UnloadOverwrite`, `UnloadTimestamp`, `TcpKeepalive`,
 `TcpKeepaliveIdle`, `TcpKeepaliveInterval`, `TcpKeepaliveCount`, `DrainTimeout`,
-`char_varchar_encoding`, `Pooling`, `MaxPoolSize`, `ConnectionIdleLifetime`,
+`char_varchar_encoding`, `json_encoding`, `Pooling`, `MaxPoolSize`, `ConnectionIdleLifetime`,
 `PoolTimeout` and `Session.<name>`. Keys are not
 case-sensitive. `Open()` refuses an unknown key and a bad value of
 `Port`, `SecurityLevel`, `SslVerify` or `RequireForwardSecrecy` before it
@@ -77,7 +77,7 @@ the stored encoding of the database. The driver decodes them as LATIN9
 | `latin1` | `latin`, `iso-8859-1` | ISO-8859-1 |
 | `utf8` | `utf-8` | UTF-8 |
 
-The key and the value are not case-sensitive. NCHAR, NVARCHAR and JSON
+The key and the value are not case-sensitive. NCHAR and NVARCHAR
 are always UTF-8. `Open()` refuses an unknown or empty value before it
 connects. The driver never falls back to LATIN9 in silence.
 
@@ -87,7 +87,7 @@ NULL, an empty string or U+FFFD for such a value. The driver reads the
 rest of the answer first, so the connection stays open. The server
 statement did not fail, so an open transaction continues.
 
-The same rule applies to NCHAR, NVARCHAR and JSON values and to every
+The same rule applies to NCHAR and NVARCHAR values and to every other
 value of a text-format row (a SELECT with no FROM), whatever the key
 says (#995). A data reader throws the error when `Read()` comes to the
 refused row. A reader that you close before that row, or a result set
@@ -97,6 +97,30 @@ value. A server error is always thrown.
 ```csharp
 var cs = "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret;char_varchar_encoding=utf8";
 ```
+
+### JSON, JSONB and JSONPATH (#1063)
+
+NPS 11.2 has no fixed encoding for these types. When every character of
+a value exists in LATIN9, the server sends the value in LATIN9. When one
+character does not exist in LATIN9, the server sends the whole value in
+UTF-8. The bytes have no marker. The driver therefore decodes a JSON,
+JSONB or JSONPATH value as UTF-8, and when the bytes are not valid UTF-8,
+as LATIN9. It never fails such a value with SQLSTATE 22021.
+
+The connection string key `json_encoding` forces one decoder:
+
+| Value | Also accepted | Decoder |
+|---|---|---|
+| `auto` (default) | | UTF-8; LATIN9 when the bytes are not valid UTF-8 |
+| `utf8` | `utf-8` | UTF-8 only; other bytes fail with SQLSTATE 22021 |
+| `latin9` | `latin-9`, `iso-8859-15` | LATIN9 only |
+
+Limit of the server: a LATIN9 value whose bytes are also valid UTF-8
+reads as the UTF-8 text. For example, the LATIN9 text `Ã©` has the bytes
+`c3 a9`, and the driver reads `é`. The bytes cannot show this case. Set
+`json_encoding=latin9` when all JSON text of the database is LATIN9.
+`char_varchar_encoding` does not change the JSON rule. NPS 7.2 has no
+JSON types.
 
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
@@ -116,12 +140,78 @@ var cs = "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret;char
 | Exact NUMERIC(38): `GetSqlDecimal`, `GetFieldValue<SqlDecimal>` / `<BigInteger>` (#982) | ✅ |
 | Connection pool, opt-in (`Pooling=true`) (#982) | ✅ |
 | JSON, JSONB and JSONPATH columns on NPS 11.2 (#1024) | ✅ |
+| Catalog API, `GetSchema` and DDL reconstruction (#1015) | ✅ |
 
 The driver sends `SET CLIENT_VERSION = 'Release 12.0.5.0'` as the first
 statement of each session (#1024). NPS 11.2 sends JSON, JSONB and
 JSONPATH values only to a client of Release 11.2 or later; with no
 client version it fails with "Client does not support JSON datatype".
 NPS 7.2 accepts the statement. The values read as text.
+
+## Catalog API and DDL reconstruction (#1015)
+
+`connection.Catalog` lists the objects of the system and gives the CREATE
+text of an object. `connection.GetSchema` gives the same lists through
+the ADO.NET standard.
+
+```csharp
+using var conn = new SmartWireConnection(cs);
+conn.Open();
+var cat = conn.Catalog;
+
+DataTable tables = cat.Tables(schemaPattern: "ADMIN", tablePattern: "SALES%");
+DataTable columns = cat.Columns("ADMIN", "SALES_2026");
+DataTable keys = cat.PrimaryKey("ADMIN", "SALES_2026");
+
+string ddl = cat.TableDdl("ADMIN", "SALES_2026");
+// CREATE TABLE "ADMIN"."SALES_2026" ( ... ) DISTRIBUTE ON ("ID") ORGANIZE ON ("DAY");
+// COMMENT ON TABLE ... ; COMMENT ON COLUMN ... ;
+
+DataTable same = conn.GetSchema("Tables", new[] { null, "ADMIN", "SALES%", null });
+```
+
+- Lists: `Databases`, `Schemas`, `Tables`, `Views`, `Columns`,
+  `Procedures`, `Synonyms`, `Sequences`, `PrimaryKey`, `UniqueKeys`,
+  `ForeignKeys` and `ReferencingKeys`. Each gives a `DataTable`. The
+  column names are those of the catalog query, in lower case
+  (`database`, `schema`, `tablename`, `attname`, `format_type`, ...).
+- DDL: `TableDdl`, `ViewDdl`, `ProcedureDdl`, `SynonymDdl` and
+  `SequenceDdl` give the statements as one text. `Ddl(kind, parameters)`
+  gives them as a list. The table text has the columns, the types, NOT
+  NULL, DEFAULT, the primary, unique and foreign keys, `DISTRIBUTE ON`,
+  `ORGANIZE ON` and the `COMMENT` statements. The DDL rule refuses an
+  external table and a temporary table.
+- `Query(key, parameters)` and `QueryAsync` run a query of the catalog
+  file by its key (`QueryKeys` lists the keys). `DdlAsync` is the async
+  form of `Ddl`.
+- Every query and every DDL rule is a row of `catalog-queries.json`. The
+  driver embeds a byte-equal copy of the file that all SmartWire drivers
+  share, and picks the row for the version of the server. The driver code
+  holds no catalog SQL.
+- A name is the name as NPS stores it: an unquoted name is upper case, a
+  quoted name keeps its case. The driver does not fold the case. A
+  pattern is a LIKE pattern: `%` and `_` match, and a backslash before
+  `_` or `%` matches that character. A `null` pattern matches every name.
+  A `null` database is the current database.
+- A value goes into the SQL as a literal through the same function as a
+  command parameter (quotes doubled, a NUL refused). A database, schema
+  or sequence name that becomes an identifier is quoted.
+- A failed catalog read throws. It never gives an empty table. A list
+  with no match is an empty table with its columns. A lookup of one
+  object (`Columns`, `TableDdl` and the other DDL methods) that finds no
+  row throws "no such object".
+- `GetSchema()` lists the collections: `MetaDataCollections`,
+  `Restrictions`, `DataSourceInformation`, `Databases`, `Schemas`,
+  `Tables`, `Views`, `Columns`, `Procedures`, `Synonyms`, `Sequences`,
+  `PrimaryKeys`, `UniqueKeys`, `ForeignKeys`, `ReferencingKeys`, and
+  every other query key of the file under its own name. The restrictions
+  of a collection are the parameters of its query, in order (see the
+  `Restrictions` collection): for `Tables` they are `database`,
+  `schema_pattern`, `table_pattern` and `objtype_pattern`. `Columns` and
+  the key collections need `schema` and `relation`.
+- Limits: the lists read the catalog views of one database. The driver
+  does not use the cross-database `_xdb` views. A sequence DDL starts at
+  the next value of the sequence, as the catalog file says.
 
 ## ADO.NET provider parts (#982)
 
@@ -203,6 +293,13 @@ NPS 7.2 accepts the statement. The values read as text.
 - A TLS handshake that fails before the server certificate (no shared
   protocol version or cipher suite) now says so. Only a rejected
   certificate gives "certificate verification failed".
+- A rejected certificate names the cause (#1043). With `SslVerify=full`,
+  a host-name mismatch names the host name that the driver checked and
+  the DNS names and IP addresses in the certificate's subjectAltName. A
+  chain that is not trusted asks for `SslRootCert`. The text says that a
+  stock appliance certificate cannot pass `full` only when the
+  certificate has no subjectAltName, and it gives the end date only when
+  the certificate is expired.
 - TLS 1.2 is the floor on every OS (#179, #982): the driver offers TLS
   1.2 and TLS 1.3 only, also on Windows and macOS, where the OS policy
   chose the versions before. An NPS 7 rack that speaks only TLS 1.0 or
@@ -239,6 +336,26 @@ NPS 7.2 accepts the statement. The values read as text.
   timeout and to `Cancel()` from another thread. `Cancel()` with no
   statement running sends nothing. A timeout can therefore take up to
   5 s longer when the server is slow to apply the cancel.
+- No cancel after the complete answer (#1025). A cancel request that
+  reaches NPS after the end of the statement aborts an open transaction.
+  When the query timeout expires or `Cancel()` is called, the driver
+  sends the cancel request at once only when the reader waits on the
+  server or an external-table load sends its file. Else it holds the
+  request while the reader takes bytes that are already received. The
+  held request goes out when a read gets no byte within 5 ms, when the
+  reader has read 8 MiB or for 1 s with no end of the answer, or after
+  30 s (a timer, so it also applies when the application has stopped
+  reading). When the reader finds the end of the answer first, the driver
+  sends nothing, and the statement gives its result.
+- A held request can still cross a complete answer. In a transaction,
+  the driver then waits at most 0.5 s for the extra error of the server,
+  marks the transaction failed and throws the timeout or cancel error
+  (57014). The connection stays open. An extra error that comes later is
+  read before the next statement, never as its answer. A `COMMIT` after
+  such an abort fails with SQLSTATE 40000 (rolled back), and the text
+  names the cancel request.
+- A close that must end a read before the end of the answer sends a held
+  cancel request first.
 - A cancel can be lost (sent before the statement starts, or ignored).
   If the server has not ended the statement at half the drain deadline
   (5 s), the driver sends the cancel request once more. It closes only at
@@ -288,7 +405,8 @@ NPS 7.2 accepts the statement. The values read as text.
   a reader with `FieldCount` 0.
 - `SELECT 1; SELECT 2` gives two result sets: call `NextResult()`.
   `ExecuteNonQuery` and `RecordsAffected` add up the INSERT, UPDATE and
-  DELETE counts of all statements. An error in any statement throws.
+  DELETE counts of all statements. Both give -1 when no statement has a
+  count. An error in any statement throws.
 - An empty or blank `CommandText` throws, and nothing goes to the server.
 - `cmd.Transaction` is not checked, as in Npgsql. NPS has one session per
   connection, so every command on a connection runs in that connection's
@@ -570,6 +688,7 @@ The format is `Key=Value;Key=Value`. Keys are not case-sensitive. `Open()` refus
 | `TcpKeepaliveCount` | integer, 1..127 | `4` | Probes with no answer before the OS drops the connection. |
 | `DrainTimeout` | integer seconds, 1..2000000 | `60` | Time without a server message before an early reader end closes the connection. See [Streaming results](#streaming-results-816). |
 | `char_varchar_encoding` | `latin9`, `latin1`, `utf8` | `latin9` | The encoding of CHAR, VARCHAR and VARFIXEDCHAR bytes. See [Text encoding of CHAR and VARCHAR](#text-encoding-of-char-and-varchar-949). |
+| `json_encoding` | `auto`, `utf8`, `latin9` | `auto` | The decoder of JSON, JSONB and JSONPATH bytes. See [JSON, JSONB and JSONPATH](#json-jsonb-and-jsonpath-1063). |
 | `Pooling` | boolean | `false` | `true` turns on the connection pool. See [ADO.NET provider parts](#adonet-provider-parts-982). |
 | `MaxPoolSize` | integer, 1..10000 | `100` | The most open sessions of one pool. |
 | `ConnectionIdleLifetime` | integer seconds, 1..86400 | `300` | An idle pooled session older than this is closed. |
@@ -597,6 +716,8 @@ conn.Open();
 | `Open()` | `void` | Connects. Throws `SmartWireException` for a bad key or value or a failed login. |
 | `Close()` | `void` | Closes the connection. It drains a running statement first. It throws when a `DrainTimeout` ended an open reader. `Dispose` writes that error to stderr and never throws. |
 | `CreateCommand()` | `SmartWireCommand` | A typed command on this connection. |
+| `Catalog` | `SmartWireCatalog` | The catalog API and the DDL reconstruction. See [Catalog API and DDL reconstruction](#catalog-api-and-ddl-reconstruction-1015). |
+| `GetSchema()`, `GetSchema(string)`, `GetSchema(string, string?[])` | `DataTable` | The ADO.NET schema collections. A failed read throws. |
 | `BeginTransaction()`, `BeginTransaction(IsolationLevel)` | `SmartWireTransaction` via `DbTransaction` | Sends `BEGIN`. Every level but `Chaos` is accepted, and the transaction reports `Serializable`. A second transaction on the connection throws `InvalidOperationException`. |
 | `ChangeDatabase(string)` | `void` | Throws `NotSupportedException`. Open a new connection. |
 | `InTransaction` | `bool` | `true` while a transaction is open. |
@@ -607,7 +728,51 @@ conn.Open();
 | `SessionQueryTimeout` | `int` | The `query_timeout` of the session in seconds. `0` is no limit. |
 | `DebugLog` | `static Action<string>?` | Optional sink. The driver writes one line for each applied session setting. |
 
-`OpenAsync` and `CloseAsync` are the `DbConnection` base methods, which call `Open()` and `Close()`.
+`OpenAsync`, `CloseAsync` and `DisposeAsync` use real async socket I/O (#1016). See [Async methods](#async-methods-1016).
+
+### Async methods (#1016)
+
+Each async method runs the same code as its sync method, with real async
+socket I/O. No thread waits for the server, and the async producer of a
+data reader is an async call, not a thread.
+
+- `OpenAsync`: the pool wait, the TCP dial, the TLS handshake, the login
+  and the session statements. Its token ends the pool wait and the login.
+  No statement runs during the login, so the driver closes the socket
+  then, and the Task ends as Canceled. The session statements after the
+  login run to their end. The Kerberos exchange stays sync.
+- `CloseAsync` and `DisposeAsync` of the connection: a statement that runs
+  on another call gets the cancel request and drains first (#188); the
+  ROLLBACK of a pooled session uses async I/O too.
+- `ExecuteNonQueryAsync`, `ExecuteScalarAsync`, `ExecuteReaderAsync`,
+  `ReadAsync`, `NextResultAsync`, the reader's `CloseAsync` and
+  `DisposeAsync`, `BeginTransactionAsync`, the transaction's `CommitAsync`,
+  `RollbackAsync` and `DisposeAsync`, and the batch methods.
+- A cancelled token sends the NPS cancel request for the statement of
+  that call only. The call reads the answer on to its end, as the sync
+  path does (#188), and the Task ends as Canceled. The driver never
+  closes the socket under a running statement. If the server does not
+  end the statement within 10 s, the driver closes the connection.
+- A token that fires when the complete answer is already received sends
+  no cancel, and the call gives its result. The same applies to
+  `Cancel()` and to the query timeout: a cancel request after the answer
+  can reach the idle session and abort its open transaction (see
+  "No cancel after the complete answer" above).
+- The token callback does not send the cancel request on the thread that
+  cancels the token: the send dials a socket and can take up to 5 s, so
+  it runs on a pool thread. The error text of a token cancel says "the
+  cancellation token fired"; the text of `Cancel()` says "Cancel() was
+  called".
+- An `InfoMessage` handler runs while the statement holds the connection.
+  A statement that a task or thread from the handler runs on the same
+  connection fails with "connection busy".
+- `GetFieldValueAsync` and `IsDBNullAsync` complete at once: the row is in
+  memory when `ReadAsync` returns.
+- The external-table data channel (a load or unload with
+  `REMOTESOURCE`) moves data between the socket and the local file with
+  sync I/O, also in an async call.
+- An async call runs on the caller's thread until its first wait for the
+  server.
 
 ### SmartWireCommand
 
@@ -619,10 +784,10 @@ conn.Open();
 | `CommandType` | `CommandType` | Default `Text`. |
 | `Connection`, `Transaction`, `Parameters` | base properties | The connection, the transaction and the `SmartWireParameterCollection` of the command. |
 | `Notices` | `IReadOnlyList<string>` | Notices of the last execution, at most 100. |
-| `ExecuteNonQuery()` | `int` | The total of the INSERT, UPDATE and DELETE counts of all statements. `0` when none has a count. |
+| `ExecuteNonQuery()` | `int` | The total of the INSERT, UPDATE and DELETE counts of all statements. `-1` when no statement has a count (only SELECT, DDL, BEGIN, COMMIT or ROLLBACK), as the other ADO.NET providers do. `0` means that a statement with a count changed no row. |
 | `ExecuteScalar()` | `object?` | The first column of the first row. `DBNull.Value` for SQL NULL, `null` when no row. |
 | `ExecuteReader()`, `ExecuteReader(CommandBehavior)` | `SmartWireDataReader` via `DbDataReader` | Returns at the first result set and streams the rest. `CommandBehavior.CloseConnection` closes the connection when the reader closes. |
-| `ExecuteNonQueryAsync(CancellationToken)`, `ExecuteScalarAsync(CancellationToken)`, `ExecuteReaderAsync(...)` | `Task` | Each runs the sync path on its own dedicated thread, so the call returns at once. A cancelled token cancels the statement on the server. |
+| `ExecuteNonQueryAsync(CancellationToken)`, `ExecuteScalarAsync(CancellationToken)`, `ExecuteReaderAsync(...)` | `Task` | Real async socket I/O (#1016): no thread waits for the server. The token sends the server cancel; the call reads the answer to its end, so the connection stays usable. See [Async methods](#async-methods-1016). |
 | `Cancel()` | `void` | Sends the server cancel for the running statement. The next read throws with SQLSTATE `57014`. |
 | `Prepare()` | `void` | Does nothing. The driver binds values on the client. |
 
@@ -653,7 +818,8 @@ The reader streams. See [Streaming results](#streaming-results-816) for the buff
 | Member | Purpose |
 |---|---|
 | `Read()`, `ReadAsync(CancellationToken)` | Move to the next row. `ReadAsync` waits for the row without a thread. |
-| `NextResult()` | Move to the next result set of a multi-statement text. It drops the rest of the current set. |
+| `NextResult()`, `NextResultAsync(CancellationToken)` | Move to the next result set of a multi-statement text. It drops the rest of the current set. `NextResultAsync` waits without a thread. |
+| `Close()`, `CloseAsync()`, `DisposeAsync()` | Read the rest of the answer and drop it (no cancel). The async forms wait without a thread. |
 | `FieldCount`, `HasRows`, `IsClosed`, `Depth`, `RecordsAffected` | State. `RecordsAffected` is complete after the last row or `Close()`. |
 | `Notices` | Notices of the statement. Complete after the last row or `Close()`. |
 | `GetName(int)`, `GetOrdinal(string)`, `GetDataTypeName(int)`, `GetFieldType(int)`, `GetSchemaTable()` | Column metadata. |

@@ -4,14 +4,14 @@ using SmartAssociates.SmartWire;
 using SmartAssociates.SmartWire.Protocol;
 using static Wire155;
 
-// #995: NCHAR, NVARCHAR, JSON and text-format ('D') values are UTF-8. The
+// #995: NCHAR, NVARCHAR and text-format ('D') values are UTF-8. The
 // decoder put U+FFFD in place of invalid bytes and gave no error, so a wrong
 // value read as data. Now an invalid value fails the statement with SQLSTATE
 // 22021 and the column name, after the answer is read to its end, so the
 // connection stays in step (the rule of #949 and of the Rust driver, PR #993).
 internal static class Utf995
 {
-    private const int NZ_NCHAR = 25, NZ_NVARCHAR = 26, NZ_JSON = 30, NZ_JSONB = 31;
+    private const int NZ_NCHAR = 25, NZ_NVARCHAR = 26;
     private static readonly byte[] BadUtf8 = { 0x61, 0xC3, 0x28, 0x62 };
 
     private static byte[] Be32(int v) => new[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v };
@@ -72,7 +72,8 @@ internal static class Utf995
         // 1. The decoder: valid UTF-8 reads unchanged; invalid UTF-8 is an
         // error, never U+FFFD.
         const string valid = "€uro Š ž œ Ÿ café ż";
-        foreach (var type in new[] { NZ_NVARCHAR, NZ_JSON, NZ_JSONB })
+        // #1063: JSON and JSONB left this rule (UTF-8, else LATIN9; see Json1063).
+        foreach (var type in new[] { NZ_NVARCHAR })
         {
             string ok = Decode(type, 64, Encoding.UTF8.GetBytes(valid));
             T.Check(ok == valid, $"#995 valid UTF-8 (type {type}) reads unchanged: [{ok}]");
@@ -93,13 +94,12 @@ internal static class Utf995
         {
             "NVARCHAR" => Scan(NZ_NVARCHAR, 2530, good, BadUtf8, good),
             "NCHAR" => Scan(NZ_NCHAR, 2522, BadUtf8),
-            "JSON" => Scan(NZ_JSON, 25, good, BadUtf8),
             "TEXTROW" => TextRows(good, BadUtf8, good),
             "TEXTOK" => TextRows(Encoding.UTF8.GetBytes(valid)),
             _ => null,
         };
         using var c = Open(f);
-        foreach (var (sql, col) in new[] { ("NVARCHAR", "column 1 (N)"), ("NCHAR", "column 1 (N)"), ("JSON", "column 1 (N)"), ("TEXTROW", "column 1 (T)") })
+        foreach (var (sql, col) in new[] { ("NVARCHAR", "column 1 (N)"), ("NCHAR", "column 1 (N)"), ("TEXTROW", "column 1 (T)") })
         {
             var (rows, err) = ReadAll(c, sql);
             T.Check(err.StartsWith("[22021]") && err.Contains(col) && err.Contains("not valid UTF-8"), $"#995 {sql}: a clear error with the column: {err}");

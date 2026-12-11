@@ -10,7 +10,8 @@
 // length. The null bitmap starts at record offset 2, bit k = PHYSICAL field
 // k, LSB-first within each byte. CHAR/VARCHAR carry the STORED encoding
 // (LATIN9 by default) regardless of the session nz_encoding; the connection
-// string key char_varchar_encoding selects it (#949). N-types and JSON are UTF-8.
+// string key char_varchar_encoding selects it (#949). N-types are UTF-8.
+// JSON, JSONB and JSONPATH: UTF-8, else LATIN9 (#1063, key json_encoding).
 //
 // Verified live against NPS 7.2 and 11.2 (full type matrix E2E).
 
@@ -32,10 +33,13 @@ internal sealed class DbosDesc
     private bool[] _fixed = [];
     // #949: the decoder of CHAR, VARCHAR and VARFIXEDCHAR (char_varchar_encoding).
     private CharVarcharEncoding _enc;
+    // #1063: the decoder of JSON, JSONB and JSONPATH (json_encoding).
+    private JsonEncoding _json;
 
-    public static DbosDesc Parse(byte[] body, CharVarcharEncoding enc = CharVarcharEncoding.Latin9)
+    public static DbosDesc Parse(byte[] body, CharVarcharEncoding enc = CharVarcharEncoding.Latin9,
+        JsonEncoding json = JsonEncoding.Auto)
     {
-        var d = new DbosDesc { _enc = enc };
+        var d = new DbosDesc { _enc = enc, _json = json };
         int p = 0;
         int I32() { int v = (body[p] << 24) | (body[p + 1] << 16) | (body[p + 2] << 8) | body[p + 3]; p += 4; return v; }
         I32();                        // version
@@ -130,8 +134,11 @@ internal sealed class DbosDesc
                 NZ_BOOL => rec[pos] != 0 ? "true" : "false",
                 NZ_CHAR => CharVarchar.Decode(_enc, rec.AsSpan(pos, flen), i), // fixed width
                 NZ_VARCHAR or NZ_VARFIXEDCHAR => DecodeVarchar(rec, pos, flen, _type[i], i),
-                NZ_NCHAR or NZ_NVARCHAR or NZ_JSON or NZ_JSONB or NZ_JSONPATH
-                    => DecodeNText(rec, pos, flen, _type[i], i),
+                NZ_NCHAR or NZ_NVARCHAR => DecodeNText(rec, pos, flen, _type[i], i),
+                // #1063: the server sends these in LATIN9 or in UTF-8, with
+                // no marker. Strict UTF-8 failed every LATIN9 value.
+                NZ_JSON or NZ_JSONB or NZ_JSONPATH
+                    => CharVarchar.DecodeJson(_json, rec.AsSpan(pos + 2, LeU16(rec, pos) - 2), i),
                 NZ_BINARY or NZ_VARBINARY or NZ_GEOMETRY => DecodeBinary(rec, pos),
                 NZ_DATE => FormatDate(LeI32(rec, pos)),
                 NZ_TIME => FmtTime(LeI64(rec, pos)),
@@ -157,8 +164,7 @@ internal sealed class DbosDesc
     {
         int n = LeU16(rec, pos) - 2;
         // #995: strict UTF-8. Invalid bytes are an error, never U+FFFD.
-        var s = CharVarchar.Utf8(rec.AsSpan(pos + 2, n), column,
-            type is NZ_NCHAR or NZ_NVARCHAR ? "an NCHAR or NVARCHAR" : "a JSON");
+        var s = CharVarchar.Utf8(rec.AsSpan(pos + 2, n), column, "an NCHAR or NVARCHAR");
         // #528: the size of NCHAR is its width in characters (NCHAR(4) has
         // size 4, measured on NPS 7.2 and 11.2). Dividing it by 4 padded
         // 'ab' to 1 character, so the blanks of NCHAR(4) were lost.
