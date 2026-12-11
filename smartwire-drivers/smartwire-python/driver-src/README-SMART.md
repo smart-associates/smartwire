@@ -1,4 +1,4 @@
-# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.68`)
+# smartwire-python — Smart Associates build of IBM/nzpy (`1.17.6+smart.69`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -48,7 +48,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 ## Install
 
 ```bash
-pip install /path/to/smartwire_python-1.17.6+smart.68-py3-none-any.whl
+pip install /path/to/smartwire_python-1.17.6+smart.69-py3-none-any.whl
 ```
 
 ## Verified E2E (July 2026)
@@ -61,6 +61,10 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## smart.69 (December 2026) — a row decode error keeps the transaction usable (#972)
+
+- #972: a CHAR or VARCHAR value that `char_varchar_encoding` cannot decode raised `DataError`, and the driver then sent a cancel and drained the answer. The answer was often complete already, so the cancel came while the session was idle inside the transaction. NPS then aborted the transaction and sent an error frame after ReadyForQuery, and the next `rollback()` closed the connection (`ConnectionClosedError`; SQLAlchemy showed `InterfaceError`). Now the driver keeps the first row read error, reads the answer to its end with no cancel and no rows, and raises it. A decode error is `CharacterDecodeError` (a `DataError`, `sqlstate` 22021, `sqlstate_source` "client"), also for NCHAR, NVARCHAR and text-row bytes that are not valid UTF-8 (before, a raw `UnicodeDecodeError`). It does not fail the transaction: the next statement, `commit()` and `rollback()` work. When the server also sent an error, the server error is raised and the transaction is failed. The failed statement gives no result set; the sets before it stay readable. Unfetched rows that a `close()` or a new `execute()` discards raise nothing. A BC date that Python cannot hold (`DataError`) follows the same path.
 
 ## smart.68 (December 2026) — the module imports on Python 3.14 (#882)
 

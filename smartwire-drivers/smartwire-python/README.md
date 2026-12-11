@@ -1,4 +1,4 @@
-# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.68`)
+# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.69`)
 
 A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
 open-source Python DB-API driver for IBM Netezza (NPS), carrying many fixes
@@ -43,6 +43,15 @@ when your SQL text sends them.
 - `COMMIT` or `COMMIT WORK` as SQL text that the server answers with
   the tag ROLLBACK raises `TransactionRolledBackError`, as `commit()` does
   (#243). This also applies to a COMMIT inside multi-statement text.
+- A row value that the driver cannot decode raises `CharacterDecodeError`
+  (a `DataError`, `sqlstate` 22021, `sqlstate_source` "client"): CHAR or
+  VARCHAR bytes that `char_varchar_encoding` cannot decode, or NCHAR,
+  NVARCHAR or text-row bytes that are not valid UTF-8. The driver reads
+  the answer to its end with no cancel. The error does not fail the
+  transaction: the next statement, `commit()` and `rollback()` work. When
+  the server also sent an error, the server error is raised and the
+  transaction is failed. Unfetched rows that a `close()` or a new
+  `execute()` discards raise nothing (#972).
 - A COMMIT that NPS answers with the notice "COMMIT ignored" (the server
   aborted the transaction) raises `TransactionRolledBackError` with the
   notice text, for `commit()` and for COMMIT as SQL text (#282).
@@ -196,7 +205,7 @@ wire-level design (ported from, and verified consistent with, the
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.68-py3-none-any.whl
+pip install wheels/smartwire_python-1.17.6+smart.69-py3-none-any.whl
 ```
 
 The `port` argument of `connect()` defaults to 5480, the NPS port. A SQLAlchemy
@@ -474,6 +483,7 @@ All classes are in the `smartwire` namespace and derive from PEP 249: `Warning`,
 | `TransactionRolledBackError` | `OperationalError` | `commit()` ended in a rollback (`sqlstate` 40000). |
 | `CommitOutcomeUnknownError` | `OperationalError` | The link broke during COMMIT (`sqlstate` 08007). |
 | `ClientFileError` | `OperationalError`, `ProgrammingError` | An external-table client file failed locally. |
+| `CharacterDecodeError` | `DataError` | A text value of a row does not decode (`sqlstate` 22021). The transaction stays usable. |
 | `ConnectionClosedError` | `InterfaceError` | The connection is closed (`smartwire.core`). |
 
 A server error is raised as `ServerProgrammingError`, `ServerIntegrityError`, `ServerDataError` or `ServerOperationalError` (in `smartwire.core`). Each has `sqlstate`, `sqlstate_source` and `rule` attributes. The mapping is in `error-rules.json`.
@@ -521,7 +531,7 @@ Compared with IBM nzpy at fork point `76434bb`. Rows are verified against `git s
 | NEW | `Connection.session_id`, `Connection.query_timeout`, `Connection.executemany_bulk_rows` | | Session id, time limit, bulk threshold |
 | NEW | `Cursor.nextset()` | | Multi-statement results |
 | NEW | `Cursor.fetch_size`, `Cursor.query_timeout` | | Streaming read size and time limit |
-| NEW | `QueryTimeoutError`, `TransactionAbortedError`, `TransactionRolledBackError`, `CommitOutcomeUnknownError`, `ClientFileError` | | Typed errors |
+| NEW | `QueryTimeoutError`, `TransactionAbortedError`, `TransactionRolledBackError`, `CommitOutcomeUnknownError`, `ClientFileError`, `CharacterDecodeError` | | Typed errors |
 | NEW | `ServerProgrammingError`, `ServerIntegrityError`, `ServerDataError`, `ServerOperationalError` | | Server errors with `sqlstate`, `sqlstate_source`, `rule` |
 | NEW | `ssl` keys `ssl_verify`, `ciphers` | | Certificate check level and cipher list |
 | REMOVED | `nzpy.core.interval2tm`, `nzpy.core.EncodeTimeSpan` | Module functions (not in `__all__`) | Gone; the driver formats intervals with `IntervalToText` |
@@ -531,7 +541,7 @@ Compared with IBM nzpy at fork point `76434bb`. Rows are verified against `git s
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire_python-1.17.6+smart.68.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire_python-1.17.6+smart.69.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
 `setup.py`). Four files are new: `kerberos.py`, `session.py`,
