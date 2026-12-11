@@ -241,6 +241,7 @@ final class SmartWireConnection implements Connection {
         this.wire.requireForwardSecrecy = p.requireForwardSecrecy;
         this.wire.remoteSourceRewrite = p.remoteSourceRewrite;
         this.wire.charVarcharEncoding = charEncoding(p.charVarcharEncoding);   // #956
+        this.wire.jsonEncoding = WireConnection.JsonEncoding.valueOf(p.jsonEncoding.toUpperCase(java.util.Locale.ROOT));   // #1063
         applyKeepAlive(p, this.wire);   // #257
         this.batchExternalTable = p.batchExternalTable;
         this.wire.winSsoHelper = p.winSsoHelper;

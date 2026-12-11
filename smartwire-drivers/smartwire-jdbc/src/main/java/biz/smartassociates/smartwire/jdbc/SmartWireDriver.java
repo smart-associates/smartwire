@@ -116,6 +116,8 @@ public class SmartWireDriver implements Driver {
         public int drainTimeoutSeconds = 60;
         /** #956: char_varchar_encoding, canonical: latin9 (default), latin1 or utf8. */
         public String charVarcharEncoding = "latin9";
+        /** #1063: json_encoding, canonical: auto (default), utf8 or latin9. */
+        public String jsonEncoding = "auto";
     }
 
     /** Parse {@code jdbc:smartwire://host:port/db?k=v&...} merged with props. */
@@ -268,6 +270,18 @@ public class SmartWireDriver implements Driver {
         return b.toString();
     }
 
+    /** #1063: the canonical json_encoding, or an error before any network I/O. */
+    static String normaliseJsonEncoding(String v) {
+        if (v == null || v.trim().isEmpty()) return "auto";   // #463 rule: an empty value is "not set"
+        String k = pythonCodecKey(v);
+        if (k.equals("auto")) return "auto";
+        String c = CHAR_ENCODING_SPELLINGS.get(k);
+        if ("utf8".equals(c) || "latin9".equals(c)) return c;
+        // #381: never echo the value.
+        throw new IllegalArgumentException("json_encoding must be auto (the default), utf8 or latin9"
+            + " (the given value is not shown)");
+    }
+
     /** #956: the canonical char_varchar_encoding, or an error before any network I/O. */
     static String normaliseCharEncoding(String v) {
         // #463 rule: an empty value (a tool template) is "not set".
@@ -332,7 +346,11 @@ public class SmartWireDriver implements Driver {
         // #956: the same key and spellings as smartwire-python.
         new Prop("char_varchar_encoding", "latin9", new String[] {"latin9", "latin1", "utf8"},
             "Decode of the stored bytes of a CHAR or VARCHAR table value: latin9 (NPS storage), latin1, or utf8 (bytes"
-            + " that a loader stored as UTF-8; other bytes fail with 22021). Rows with no table are always UTF-8."));
+            + " that a loader stored as UTF-8; other bytes fail with 22021). Rows with no table are always UTF-8."),
+        // #1063 (session-settings 9.11): the same key in every SmartWire driver.
+        new Prop("json_encoding", "auto", new String[] {"auto", "utf8", "latin9"},
+            "Decode of a JSON, JSONB or JSONPATH value: auto (UTF-8, and LATIN9 when the bytes are not valid UTF-8;"
+            + " never an error), utf8 (other bytes fail with 22021) or latin9."));
 
     /** Lower-case name or alias to the canonical name. */
     private static final java.util.Map<String, String> CANON = new java.util.HashMap<>();
@@ -520,6 +538,7 @@ public class SmartWireDriver implements Driver {
             case "loginTimeout": p.loginTimeoutSeconds = intIn(k, v, 0, 2147483); break;
             case "drainTimeout": p.drainTimeoutSeconds = intIn(k, v, 1, 2147483); break;
             case "char_varchar_encoding": p.charVarcharEncoding = normaliseCharEncoding(v); break;   // #956
+            case "json_encoding": p.jsonEncoding = normaliseJsonEncoding(v); break;   // #1063
             // #381: socketTimeout maps to query_timeout, NOT to a socket read
             // timeout. A read timeout closes the socket mid-query, and that can
             // restart NPS 7.2 (#188). query_timeout cancels and drains instead.

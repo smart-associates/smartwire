@@ -528,11 +528,12 @@ two forms:
 
 The connection property `char_varchar_encoding` sets how the driver decodes
 the stored bytes of a table row. It has no effect on a row with no table:
-the driver decodes that row as UTF-8 for every value. NCHAR, NVARCHAR and
-JSON values are UTF-8 for every value.
+the driver decodes that row as UTF-8 for every value. NCHAR and NVARCHAR
+values are UTF-8 for every value. JSON, JSONB and JSONPATH values have their
+own rule: see [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063).
 
-The UTF-8 decode is strict (#996). When an NCHAR, NVARCHAR, JSON, JSONB or
-JSONPATH value, or a value of a row with no table, is not valid UTF-8, the
+The UTF-8 decode is strict (#996). When an NCHAR or NVARCHAR value, or a
+value of a row with no table that is not JSON, is not valid UTF-8, the
 statement fails with SQLSTATE 22021 (`SQLDataException`). The message names
 the column and the type. The driver never puts U+FFFD in place of the bytes.
 The driver reads the answer to its end before it raises, so the connection
@@ -555,6 +556,30 @@ not show the value.
 ```
 jdbc:smartwire://nps-host:5480/DEV?user=u&char_varchar_encoding=utf8
 ```
+
+### JSON, JSONB and JSONPATH encoding (#1063)
+
+NPS 11.2 has no fixed wire encoding for a JSON, JSONB or JSONPATH value. When
+every character of the value exists in LATIN9, the server sends LATIN9 bytes
+(`é` is `e9`, `€` is `a4`). When one character does not exist in LATIN9, the
+server sends the UTF-8 bytes of the whole value. The wire has no marker.
+
+The connection property `json_encoding` sets the decode:
+
+| Value | What the driver does |
+|---|---|
+| `auto` (default) | Decodes the bytes as UTF-8. When they are not valid UTF-8, it decodes them as LATIN9. It never raises 22021 for these types. |
+| `utf8` | Decodes the bytes as UTF-8. Other bytes fail the read with SQLSTATE 22021, with the rules of the strict decode above. |
+| `latin9` | Decodes each byte as LATIN9. |
+
+Limit of the server: a LATIN9 value whose bytes are also valid UTF-8 reads as
+the UTF-8 text with `auto`. For example the two LATIN9 characters `Ã©` (bytes
+`c3 a9`) read as `é`. The bytes cannot show this case. Use
+`json_encoding=latin9` when you know that every value is LATIN9.
+
+`utf8` and `latin9` accept the `smartwire-python` spellings (`UTF-8`,
+`ISO-8859-15`). Any other value fails the connect with SQLSTATE HY024 before
+a socket opens. NPS 7.2 has no JSON types.
 
 The option changes only the read. The driver sends SQL text as UTF-8, and
 the server converts it to LATIN9 when it stores a CHAR or VARCHAR value. So
@@ -700,6 +725,7 @@ Give a property in the URL query or in the `Properties` object. The driver match
 | `drainTimeout` | seconds, 1..2147483 | `60` | Time without data while a close reads the rest of an open result set. After it the driver closes the socket and the close throws 08006. |
 | `ApplicationName` | string | none | Alias of `session.client_application_name`. |
 | `char_varchar_encoding` | `latin9`, `latin1`, `utf8` (and the `smartwire-python` spellings) | `latin9` | Decode of the stored bytes of a CHAR or VARCHAR table value. `utf8` refuses bytes that are not UTF-8 with 22021. A row with no table is always UTF-8. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-956). |
+| `json_encoding` | `auto`, `utf8`, `latin9` | `auto` | Decode of a JSON, JSONB or JSONPATH value: UTF-8, and LATIN9 when the bytes are not valid UTF-8. See [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063). |
 | `session.<name>` | per setting | per setting | A session setting that the catalog `session-settings.json` lists. |
 
 The catalog `smartwire-drivers/session-settings.json` defines the `session.<name>` keys. The active rows are `time_zone`, `client_application_name`, `client_workstation_name`, `client_user_id`, `client_accounting_string`, `priority`, `query_timeout`, `inlist_threshold`, `show_deleted_records`, `serializable`, `max_query_restarts`, `enable_hashjoin`, `enable_mergejoin`, `enable_nestloop`, `enable_seqscan`, `enable_jit_stats`, `enable_jit_join`, `enable_factrel_planner` and `factrel_size_threshold`. The contract is in `docs/session-settings.md`.

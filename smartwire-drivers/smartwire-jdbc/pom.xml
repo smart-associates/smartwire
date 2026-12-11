@@ -341,6 +341,9 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.CliHelpTest"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- #1063: JSON, JSONB and JSONPATH read as UTF-8, else LATIN9 (9.11) -->
+                <java classname="biz.smartassociates.smartwire.jdbc.Json1063Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.Json1044Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
               </target>

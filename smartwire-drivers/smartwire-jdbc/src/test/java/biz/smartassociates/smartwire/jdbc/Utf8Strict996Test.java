@@ -8,7 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.*;
 
 /**
- * #996: NCHAR, NVARCHAR, JSON and text-format ('D') values are UTF-8 on the
+ * #996: NCHAR, NVARCHAR and text-format ('D') values are UTF-8 on the
  * wire. Bytes that are not UTF-8 must fail the statement with SQLSTATE 22021
  * and the column name, never become U+FFFD in silence. The driver reads the
  * answer to its 'Z' first, so the connection stays in step. Offline, no
@@ -23,7 +23,7 @@ public class Utf8Strict996Test {
     }
 
     /** The DBOS field type codes of WireConnection (package-private there). */
-    static final int NZ_NCHAR = 25, NZ_NVARCHAR = 26, NZ_JSON = 30, NZ_JSONB = 31;
+    static final int NZ_NCHAR = 25, NZ_NVARCHAR = 26;
     /** LATIN9 bytes of "€uro": 0xA4 is not a valid UTF-8 start byte. */
     static final byte[] BAD = {(byte) 0xA4, 'u', 'r', 'o'};
     /** A truncated 3-byte sequence (the first two bytes of the euro sign). */
@@ -76,8 +76,10 @@ public class Utf8Strict996Test {
         java.util.List<String[]> rows = ok.wire().query("SELECT V FROM T").rows;
         check(t1.equals(rows.get(0)[0]) && t2.equals(rows.get(1)[0]), "valid NVARCHAR reads unchanged");
 
-        int[][] cases = {{NZ_NVARCHAR, 40}, {NZ_NCHAR, 10}, {NZ_JSON, 40}, {NZ_JSONB, 40}};
-        String[] names = {"NVARCHAR", "NCHAR", "JSON", "JSONB"};
+        // #1063: JSON and JSONB left this list. They have no fixed wire
+        // encoding (session-settings 9.11); Json1063Test has their rule.
+        int[][] cases = {{NZ_NVARCHAR, 40}, {NZ_NCHAR, 10}};
+        String[] names = {"NVARCHAR", "NCHAR"};
         for (int k = 0; k < cases.length; k++) {
             for (byte[] bad : new byte[][]{BAD, TRUNC}) {
                 // A good row, the bad row, a good row: no row is returned, the

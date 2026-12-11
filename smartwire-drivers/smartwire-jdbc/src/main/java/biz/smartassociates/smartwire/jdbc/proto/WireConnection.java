@@ -1698,6 +1698,30 @@ public final class WireConnection {
     /** #956: the first CHAR or VARCHAR decode error of this answer, reported at its 'Z'. */
     private String charFailure;
 
+    /**
+     * #1063 (session-settings 9.11): the decode of a JSON, JSONB or JSONPATH
+     * value. NPS 11.2 has no fixed wire encoding for these types: it sends
+     * LATIN9 bytes when every character of the value exists in LATIN9, and
+     * the UTF-8 bytes of the whole value otherwise. The wire has no marker.
+     * AUTO reads UTF-8 and, when the bytes are not valid UTF-8, LATIN9; it
+     * never fails. UTF8 and LATIN9 force one decode (UTF8 can refuse a byte).
+     */
+    public enum JsonEncoding { AUTO, UTF8, LATIN9 }
+    /** #1063: the connection option json_encoding. */
+    public JsonEncoding jsonEncoding = JsonEncoding.AUTO;
+
+    /** #1063: the text of a JSON, JSONB or JSONPATH value by the rule of mode. */
+    public static String decodeJson(byte[] v, JsonEncoding mode) throws java.nio.charset.CharacterCodingException {
+        if(mode==JsonEncoding.LATIN9) return Latin9.decode(v);
+        if(mode==JsonEncoding.UTF8) return Latin9.utf8(v);
+        // Strict UTF-8 first: a lossy decode would never reach the LATIN9 branch.
+        try { return Latin9.utf8(v); }
+        catch(java.nio.charset.CharacterCodingException e){ return Latin9.decode(v); }
+    }
+
+    /** #1063: the row-descriptor type of a text row is JSON, JSONB or JSONPATH. */
+    static boolean isJsonOid(int oid){ return oid==Wire.OID_JSON || oid==Wire.OID_JSONB || oid==Wire.OID_JSONPATH; }
+
     /** #956: the text of the stored bytes of a CHAR or VARCHAR field (column index col). */
     private String decodeChar(byte[] v, int col) throws CharDecodeFailure {
         switch(charVarcharEncoding){
@@ -1729,7 +1753,11 @@ public final class WireConnection {
      * while NCHAR/NVARCHAR/TEXT arrive as UTF-8 — so only the char family
      * needs the LATIN9 decoder.
      */
-    private String decodeText(int oid, byte[] v) throws java.nio.charset.CharacterCodingException { return decodeCell(oid, v, utf8Session); }
+    private String decodeText(int oid, byte[] v) throws java.nio.charset.CharacterCodingException {
+        // #1063: the JSON types follow their own rule on the text-row path too.
+        if(isJsonOid(oid)) return decodeJson(v, jsonEncoding);
+        return decodeCell(oid, v, utf8Session);
+    }
 
     /** The same decode as a static, so a test can run it without a socket.
      *  #996: a value that must be UTF-8 and is not throws, never gives U+FFFD. */
@@ -1923,7 +1951,15 @@ public final class WireConnection {
                 row[i]=decodeChar(v,i);
                 break;
             }
-            case NZ_NCHAR: case NZ_NVARCHAR: case NZ_JSON: case NZ_JSONB: case NZ_JSONPATH: {
+            case NZ_JSON: case NZ_JSONB: case NZ_JSONPATH: {
+                int n=varLen(rec,p);                  // #1063: UTF-8 or LATIN9 on the wire, no marker
+                byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
+                try { row[i]=decodeJson(v, jsonEncoding); }
+                // Only json_encoding=utf8 can refuse a byte (22021, reported at 'Z').
+                catch(java.nio.charset.CharacterCodingException e){ throw new CharDecodeFailure(i, utf8TypeName(d.type[i])); }
+                break;
+            }
+            case NZ_NCHAR: case NZ_NVARCHAR: {
                 int n=varLen(rec,p);                  // UTF-8 on the wire
                 byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
                 // #996: strict. A lossy decode gave U+FFFD for a damaged
