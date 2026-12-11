@@ -1,0 +1,40 @@
+// Error classes of the smartwire Node.js driver.
+
+import type { Result } from "./types";
+
+/**
+ * The server's error text, or a clear client-side message.
+ *
+ * `results` holds the results of the statements that completed before the
+ * error, in order (multi-statement SQL). `sqlstate` is set for the errors
+ * of the driver itself: 25P02 (the transaction is aborted), 40000 (rolled
+ * back, not committed), 25001 (a transaction is already open), 57014 (the
+ * statement was cancelled or timed out), 08006 (the connection is lost),
+ * 22021 (CHAR or VARCHAR bytes that are not valid in the configured
+ * encoding). NPS sends no SQLSTATE, so a server error has `sqlstate`
+ * undefined.
+ */
+export class SmartWireError extends Error {
+  readonly sqlstate: string | undefined;
+  results: Result[];
+
+  constructor(message: string, options: { sqlstate?: string; results?: Result[]; cause?: unknown } = {}) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
+    this.name = "SmartWireError";
+    this.sqlstate = options.sqlstate;
+    this.results = options.results ?? [];
+  }
+}
+
+/**
+ * The connection was lost during the COMMIT round trip, before the tag of
+ * the server arrived. The server may have committed, so nobody can know the
+ * outcome. Read the data again before you run the transaction again.
+ * sqlstate 08007, the same as the other smartwire drivers.
+ */
+export class CommitOutcomeUnknownError extends SmartWireError {
+  constructor(message: string, options: { results?: Result[]; cause?: unknown } = {}) {
+    super(message, { ...options, sqlstate: "08007" });
+    this.name = "CommitOutcomeUnknownError";
+  }
+}
