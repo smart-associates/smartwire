@@ -232,5 +232,62 @@ public class DataSource989Test {
             check(!f.queries().contains("COMMIT"), "a transaction left open is never committed: " + f.queries());
             check(ev.got.size() == 1 && ev.got.get(0).startsWith("error"), "transaction left open: connectionErrorOccurred, got " + ev.got);
         }
+        closeDuringRun();
+    }
+
+    /**
+     * (8) #1031 M1: the pool closes the handle while another thread runs a
+     * statement of it. The close must wait for the run (it holds the query
+     * lock from BEGIN to the end of the answer), then roll back. Before, the
+     * close read "no transaction", switched auto-commit on, and the next
+     * borrower ran inside the transaction of the previous borrower: its
+     * auto-commit INSERT was rolled back at its own close.
+     */
+    static void closeDuringRun() throws Exception {
+        FakeWire f = new FakeWire();
+        f.C("BEGIN").Z().C("INSERT 0 1").Z();   // borrower 1, on thread B
+        f.C("ROLLBACK").Z();                    // the handle close
+        f.C("INSERT 0 1").Z();                  // borrower 2, auto-commit
+        java.util.concurrent.CountDownLatch reached = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch open = new java.util.concurrent.CountDownLatch(1);
+        f.gate(0, reached, open);               // the reader of thread B waits before the BEGIN answer
+        Events ev = new Events();
+        PooledConnection pc = pool(f, ev);
+        Connection h = pc.getConnection();
+        h.setAutoCommit(false);
+        Statement st = h.createStatement();
+        Thread b = new Thread(() -> {
+            try { st.executeUpdate("INSERT INTO T VALUES (1)"); } catch (SQLException ignore) { /* the outcome of borrower 1 is not checked */ }
+        });
+        b.start();
+        check(reached.await(10, java.util.concurrent.TimeUnit.SECONDS), "thread B is in its run");
+        List<Throwable> closeErr = new java.util.concurrent.CopyOnWriteArrayList<>();
+        Thread a = new Thread(() -> { try { h.close(); } catch (Throwable e) { closeErr.add(e); } });
+        a.start();
+        a.join(1000);
+        boolean waited = a.isAlive();
+        open.countDown();
+        b.join(10000);
+        a.join(10000);
+        check(waited, "the handle close waits for the run of the other thread");
+        check(!a.isAlive() && !b.isAlive() && closeErr.isEmpty(), "both threads end, the close has no error: " + closeErr);
+        check(f.queries().equals(List.of("BEGIN", "INSERT INTO T VALUES (1)", "ROLLBACK")),
+            "the close rolled back the run of borrower 1: " + f.queries());
+        Connection h2 = pc.getConnection();
+        SmartWireConnection phys = h2.unwrap(SmartWireConnection.class);
+        check(h2.getAutoCommit() && !phys.inTransaction(), "borrower 2: auto-commit on, no transaction open");
+        try (Statement s2 = h2.createStatement()) { s2.executeUpdate("INSERT INTO T VALUES (2)"); }
+        h2.close();
+        check(f.queries().equals(List.of("BEGIN", "INSERT INTO T VALUES (1)", "ROLLBACK", "INSERT INTO T VALUES (2)")),
+            "the auto-commit INSERT of borrower 2 is not rolled back: " + f.queries());
+        check(ev.got.equals(List.of("closed", "closed")), "events: " + ev.got);
+        // The auto-commit reset of the pool refuses an open transaction and sends no COMMIT.
+        FakeWire g = new FakeWire().C("BEGIN").Z().C("INSERT 0 1").Z().C("COMMIT").Z();
+        SmartWireConnection c = g.connection();
+        c.setAutoCommit(false);
+        try (Statement s = c.createStatement()) { s.executeUpdate("INSERT INTO T VALUES (3)"); }
+        check("25000".equals(state(c::autoCommitOnForPool)), "autoCommitOnForPool refuses an open transaction");
+        check(!c.getAutoCommit() && c.inTransaction() && !g.queries().contains("COMMIT"),
+            "autoCommitOnForPool committed nothing: " + g.queries());
     }
 }

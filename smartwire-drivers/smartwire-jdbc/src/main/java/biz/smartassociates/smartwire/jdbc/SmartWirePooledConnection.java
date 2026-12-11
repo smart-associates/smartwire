@@ -208,14 +208,23 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
             SQLException err = null;
             try {
                 for (Statement s : all) s.close();   // each drains its own open set (#816), never a socket close
-                if (physical.isClosed()) throw new SQLException("the physical connection is closed", "08003");
-                if (physical.inTransaction()) physical.rollback();
-                // setAutoCommit(true) commits an open transaction (JDBC). After
-                // the ROLLBACK none may be open; if one is, the pool must drop it.
-                if (physical.inTransaction())
-                    throw new SQLException("a transaction is still open after the ROLLBACK of the handle close", "25000");
-                if (!physical.getAutoCommit()) physical.setAutoCommit(true);
-                physical.clearWarnings();
+                // #1031: another thread can still run a statement of this handle.
+                // Its run holds queryLock from BEGIN to the end of its answer. So
+                // the check of the transaction, the ROLLBACK and the auto-commit
+                // reset are one step under that lock: the close waits for the run,
+                // and no transaction can open between the check and the reset.
+                // Without the lock the next borrower got auto-commit on inside the
+                // transaction of the previous borrower.
+                synchronized (physical.queryLock) {
+                    if (physical.isClosed()) throw new SQLException("the physical connection is closed", "08003");
+                    if (physical.inTransaction()) physical.rollback();
+                    // setAutoCommit(true) commits an open transaction (JDBC). After
+                    // the ROLLBACK none may be open; if one is, the pool must drop it.
+                    if (physical.inTransaction())
+                        throw new SQLException("a transaction is still open after the ROLLBACK of the handle close", "25000");
+                    physical.autoCommitOnForPool();   // refuses (never commits) when a transaction is open
+                    physical.clearWarnings();
+                }
             } catch (SQLException e) {
                 err = e;
             } catch (RuntimeException e) {

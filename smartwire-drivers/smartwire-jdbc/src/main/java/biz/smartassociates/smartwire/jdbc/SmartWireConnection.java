@@ -992,6 +992,20 @@ final class SmartWireConnection implements Connection {
     /** True while a transaction is open on the server. */
     boolean inTransaction() { return inTx; }
 
+    /**
+     * #1031 (pooled handle close): switch auto-commit on, and send nothing.
+     * setAutoCommit(true) commits an open transaction (JDBC), and a pool
+     * must never commit the work of a borrower. So an open transaction here
+     * is an error, and the flag stays as it is. The caller holds queryLock,
+     * so no statement of another thread can open a transaction in between.
+     */
+    void autoCommitOnForPool() throws SQLException {
+        checkOpen();
+        if (inTx) throw new SQLException("auto-commit was not switched on: a transaction is still open on the pooled"
+            + " connection (it is never committed for the next borrower)", "25000");
+        autoCommit = true;
+    }
+
     /** #184: a statement failed in the open transaction (the server ignores the rest). */
     boolean transactionFailed() { return txFailed; }
 
