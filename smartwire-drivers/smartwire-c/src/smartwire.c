@@ -4019,6 +4019,39 @@ smartwire_result *smartwire_next_result(smartwire_conn *c)
     return NULL;
 }
 
+/* ---- transactions (#981) ----------------------------------------------------
+ *
+ * The helpers run BEGIN, COMMIT and ROLLBACK through the same path as
+ * smartwire_query(), so the rules of #153, #251 and #282 apply unchanged:
+ * COMMIT of a FAILED transaction becomes ROLLBACK plus 40000, a COMMIT that
+ * the server rolls back is 40000, and a broken answer is 08007.
+ */
+static int sw_tx_call(smartwire_conn *c, const char *sql)
+{
+    if (!c) return -1;
+    int brc = sw_begin_call(c, sql);
+    if (brc) return -1;                 /* re-entrant (-2) or a stream is open */
+    /* NPS answers a second BEGIN with a notice only, and a COMMIT with no
+     * transaction with a success tag. Neither may read as what the caller
+     * asked for, so refuse them here and send nothing. */
+    if (strcmp(sql, "BEGIN") == 0 && (c->in_tx || c->tx_failed)) {
+        nz_set_err(c, "a transaction is already open (status %s): BEGIN was not sent "
+                      "(SQLSTATE 25001)", c->tx_failed ? "FAILED" : "ACTIVE");
+        return -1;
+    }
+    if (strcmp(sql, "COMMIT") == 0 && !c->in_tx && !c->tx_failed) {
+        nz_set_err(c, "no transaction is open: COMMIT was not sent (SQLSTATE 25P01)");
+        return -1;
+    }
+    int rc = sw_exec(c, sql);
+    results_clear(c);
+    return rc ? -1 : 0;
+}
+
+int smartwire_begin(smartwire_conn *c) { return sw_tx_call(c, "BEGIN"); }
+int smartwire_commit(smartwire_conn *c) { return sw_tx_call(c, "COMMIT"); }
+int smartwire_rollback(smartwire_conn *c) { return sw_tx_call(c, "ROLLBACK"); }
+
 /* ---- streams (#816) -------------------------------------------------------
  *
  * smartwire_query() reads the whole answer before it returns, so the memory
