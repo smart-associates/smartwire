@@ -127,6 +127,16 @@ c.query_timeout      # 600; c.query_timeout = 0 switches it off
 - `time_zone` accepts only an IANA zone name that the client knows (the `tzinfo` gem, or the system zone folder), never an offset: NPS falls back to UTC in silence for an unknown name.
 - File trust on Linux and macOS: the machine file and the site catalog (`SMARTWIRE_SESSION_CATALOG`) must belong to root, the user file to the current user or root; none may be group- or world-writable or a link. On Windows the driver cannot read a file ACL yet: it refuses an existing session file with an error and never reads it unchecked. Use the variables or `session:`, or switch the file off with `SMARTWIRE_SESSION_MACHINE_FILE=` and `SMARTWIRE_SESSION_USER_FILE=`.
 
+## No cancel after the complete answer (#983)
+
+A cancel request that reaches NPS after the end of a statement, while the session is idle in a transaction, aborts that transaction. The driver follows `docs/session-settings.md` section 9.10.1, for `Client#cancel` and for `query_timeout`:
+
+- It sends the cancel at once when the reader waits on the server, when an external-table load sends its file, or when a cancel for the statement went out already.
+- Otherwise it holds the cancel while the reader takes the bytes that have arrived. It sends the held cancel when a 5 ms probe finds no byte, after 8 MiB or 1 s of reading with no end of the answer, or after 30 s of wall-clock time. A timer applies the 30 s bound, also when the caller of `each_row` has stopped reading.
+- When the reader reads the end of the answer, the held cancel is void: the driver sends nothing, and the statement returns its result.
+- A held cancel can still cross a complete answer. In a transaction the server then aborts the transaction. The driver reads that late answer (it waits at most 0.5 s), marks the transaction failed and raises SQLSTATE `57014` (`QueryTimeoutError` for a timeout). The connection stays open: roll back. A late answer that arrives after that wait is read before the next statement, which then raises `25P02`; `COMMIT` raises `40000`.
+- `Client#close` inside the `on_notice` handler raises `SmartWire::Error`: the statement that called the handler still runs, and a close under it restarts NPS 7.2. Close after the statement has ended.
+
 ## SQLSTATE of a server error (#817)
 
 NPS sends no SQLSTATE. `SmartWire::Error#sqlstate` comes from the first
@@ -298,7 +308,7 @@ c = SmartWire::Client.connect(host: 'nps-host', database: 'DEVELOPMENT',
 | `typed`, `typed=` | true or false | `true`: Ruby values in place of Strings. |
 | `query_timeout`, `query_timeout=` | Numeric | Seconds of server wait per statement; `0` is no limit. |
 | `session_settings` | Array | The applied session settings with their sources. |
-| `cancel` | `true` or `false` | Ask the server to stop the running statement. Safe from another thread. `false` when no statement runs. The statement raises `Query was cancelled.`. |
+| `cancel` | `true` or `false` | Ask the server to stop the running statement. Safe from another thread. `false` when no statement runs. The statement raises the server's cancel error (`Query was cancelled.`). `true` also when the driver holds the cancel: see [No cancel after the complete answer](#no-cancel-after-the-complete-answer-983). |
 | `close` | `nil` | Close the connection. Drains an open `RowStream` first. Raises `Error` inside an `each_row` block. |
 | `render_params(sql, params)` | String | The SQL text with the parameters bound. It sends nothing. Raises `Error` when the counts differ. |
 | `last_update_count` | Integer | Affected rows of the last call. For a multi-statement text, the total of the INSERT, UPDATE and DELETE counts. `-1` when none. |
