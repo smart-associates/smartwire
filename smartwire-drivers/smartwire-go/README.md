@@ -35,8 +35,8 @@ go mod tidy
 ```
 
 Go ignores the version after `@` when a `replace` directive names a folder.
-`go mod tidy` adds the one dependency of the driver (`golang-jwt/jwt/v5`) to
-your `go.mod`. Go 1.21 or later is needed. Then import the driver as shown
+`go mod tidy` adds the dependencies of the driver (`golang-jwt/jwt/v5`, and
+`jcmturner/gokrb5/v8` with `golang.org/x/crypto` for Kerberos) to your `go.mod`. Go 1.21 or later is needed. Then import the driver as shown
 in the next section. Or vendor the `driver-src` folder into your own tree.
 
 ## Use
@@ -104,40 +104,181 @@ driver then reads the answer to the end for 10 s at most and keeps the
 connection. It
 closes the connection only when that read fails.
 
+When a context ends while your code still reads the rows, the driver
+first reads what the server already sent. On NPS a cancel that comes after
+the whole answer aborts an open transaction, so no cancel goes out when
+the answer ends there. The cancel goes out at the first of these events:
+
+- A read finds no byte within 5 ms: the driver must wait for the server.
+- The driver read 8 MiB after the context ended, and the answer did not
+  end.
+- The driver was busy reading for 1 s after the context ended, and the
+  answer did not end. A pause of 10 ms or more between two reads is the
+  time of your code with a row, and it does not count.
+- The connection cannot set a read deadline.
+- 30 s passed since the context ended. This is a hard cap: the held cancel
+  goes out whether your code reads rows or not.
+
+A cancel goes out at once when the driver waits for the server, or when an
+external-table load sends a file. A held cancel goes out at the latest 30 s
+after the timeout. After the cancel, the next `Next` reads the rest of the
+answer at once and returns the error (SQLSTATE 57014). The 10 s read limit
+starts at that read, so code that comes back late keeps its connection.
+
+A cancel at the cap can reach the server after a complete answer. Outside
+a transaction NPS ignores it. In a transaction NPS aborts the transaction
+and sends an error. The driver reads that error before your next
+statement. The statement fails with SQLSTATE 57014 and does not run.
+COMMIT rolls back and fails with SQLSTATE 40000: nothing was committed.
+The connection stays open. Roll back and run the transaction again.
+
 ## Kerberos
 
-**Not supported in this build, on purpose.** Kerberos authentication
-requires calling `gss_init_sec_context()` in the system GSSAPI C library,
-and Go's only way to call an arbitrary existing C function is **cgo**.
-This fork deliberately avoids cgo already — `conn.go` has a guarded
-`user.Current()` fallback specifically so the driver works "in a container
-whose arbitrary UID has no passwd entry (OpenShift/scratch images
-**without cgo**)" (see the comment above `userCurrent()`), i.e. staying
-cgo-free on `CGO_ENABLED=0` builds is an existing, load-bearing design
-goal, not an oversight. Turning on cgo just for Kerberos would:
-- require a C compiler and `CGO_ENABLED=1` at every build, including the
-  scratch/OpenShift containers this driver is explicitly built to run in
-  today with no C toolchain present;
-- break static, fully self-contained cross-compilation (`GOOS=linux
-  GOARCH=amd64 go build` producing one binary that runs anywhere) — cgo
-  binaries dynamically link libc and the target's GSSAPI library, so a
-  binary built on one distro can fail to run on another;
-- apply to every consumer of this package, not just the ones who need
-  Kerberos, since cgo is a whole-binary compilation mode, not a
-  per-feature opt-in.
+The driver supports Kerberos login with no cgo (#979). It builds the Kerberos
+AP-REQ with the pure-Go library `github.com/jcmturner/gokrb5/v8` (Apache-2.0),
+so `CGO_ENABLED=0` builds and cross-compiles still work.
 
-An external, Kerberos-capable module (calling into `golang.org/x/net/`
-style OS-specific hooks, or invoking `kinit`-populated tickets via a
-separate GSSAPI wrapper package with its own cgo/build tag) is a
-legitimate design for a DIFFERENT package, but it is not "add Kerberos to
-this zero-cgo driver" — it is a second driver with a different
-dependency profile. Out of scope here.
+```go
+db, err := sql.Open("smartwire",
+    "host=nps.example.com port=5480 dbname=SALES user=alice kerberos=true")
+```
 
-Two honest workarounds:
-1. **Password authentication** - fully supported today (MD5 and
-   SHA-256, negotiated automatically).
-2. **Use a driver that supports Kerberos** - the C, Python, JDBC, .NET,
-   or Rust smartwire drivers all implement it live against NPS.
+1. Run `kinit` to get a ticket in a FILE ticket cache.
+2. Set `kerberos=true` in the connection string.
+3. Give the appliance name as `host`, exactly as the appliance keytab holds it (`netezza/<host>@REALM`). An IP address does not work.
+
+| Key | Purpose |
+|---|---|
+| `kerberos` | `true` asks for Kerberos login. The server must then prove its identity (mutual authentication). The driver refuses a server that asks for a password (it sends no password) or that sends AUTH_OK with no Kerberos exchange. Without `kerberos=true`, a Kerberos request of the server is an error: NPS sends it also for a user name that does not exist. |
+| `krb5ccache` | The ticket cache file. The default is `KRB5CCNAME`, then `/tmp/krb5cc_<uid>`. Only a FILE cache can be read: a `KEYRING:`, `KCM:`, `API:` or `MSLSA:` cache gives an error that says so (run `kinit -c FILE:/path`). On Windows there is no default cache file: set `krb5ccache` or `KRB5CCNAME` to a FILE cache, for example `FILE:C:\Users\alice\krb5cc` after `kinit -c FILE:C:\Users\alice\krb5cc`. The driver cannot read the Windows logon (LSA) cache. |
+| `krb5keytab`, `krb5principal` | Log in from a keytab instead of a ticket cache. `krb5principal` is `user@REALM`. This needs a KDC in `krb5.conf`. |
+
+The driver reads `krb5.conf` from `KRB5_CONFIG`, else `/etc/krb5.conf`, to find the KDC and the realms. On Windows the default is `%ProgramData%\MIT\Kerberos5\krb5.ini` (the MIT Kerberos for Windows file), and a `KRB5_CONFIG` list uses `;` between the files. A service ticket that is already in the cache needs no KDC.
+
+The driver announces the client type ODBC, so NPS offers the KRB5 sendauth exchange (auth code 2). Its AP-REP lets the driver check the server, and the driver refuses an AP-REP that does not decrypt with the session key or does not answer this request. NPS 7.2 and 11.2 end the GSS exchange (auth code 7) with no AP-REP, so there the server does not prove its identity: the driver refuses it. Code 7 is offered only for some client types; check `NZGO_CLIENT_TYPE` if you see that error.
+
+## Session settings
+
+The driver applies the shared Smart Associates session settings (#979), as
+the Python, .NET and JDBC drivers do. The catalog
+`smartwire-drivers/session-settings.json` lists each setting, its SQL, its
+value type and its limits. The driver embeds a copy of it, and a test fails
+when the copy and the shared file differ. The full contract is in
+`docs/session-settings.md`.
+
+The driver reads the settings from four sources. A later source wins:
+
+1. The machine file: `/etc/smartwire/session.conf` (Windows:
+   `%ProgramData%\SmartWire\session.conf`). `SMARTWIRE_SESSION_MACHINE_FILE`
+   names another file; an empty value switches it off.
+2. The user file: `~/.smartwire/session.conf` (Windows:
+   `%APPDATA%\SmartWire\session.conf`). `SMARTWIRE_SESSION_USER_FILE`
+   names another file.
+3. The environment: `SMARTWIRE_SESSION_<NAME>=value`.
+4. The connection string: `session.<name>=value`.
+
+A file has a `[default]` section and `[host:port/database]` sections. The
+section of the target wins over `[default]`.
+
+```go
+db, err := sql.Open("smartwire",
+    "host=nps-host dbname=SALES user=alice session.time_zone=Europe/Warsaw session.priority=low session.query_timeout=600")
+```
+
+After the login the driver runs one `SET` statement for each setting, in
+the catalog order. It checks each value against the catalog and builds the
+SQL literal from the checked value only. An unknown or switched-off name,
+a bad value, an unsafe file or a failed `SET` fails the connection with an
+error that names the setting and its source. The driver never skips a
+setting. A machine file, and a site catalog that
+`SMARTWIRE_SESSION_CATALOG` names, must be a regular file that root owns
+and that only root can write (Windows: SYSTEM, Administrators or
+TrustedInstaller). The driver refuses a symbolic link.
+
+`query_timeout` (alias `statement_timeout`, seconds, 0 is no limit) is a
+client setting. The driver cancels a statement that runs longer, with the
+cancel of the "Cancel" section, and the error names `query_timeout`. A
+context with an earlier deadline keeps its deadline.
+
+The scope of `query_timeout`:
+
+- It applies to each call of `Query`, `Exec` and a prepared statement.
+- For `Query`, the timer runs until `rows.Close`, so it also covers the
+  time that your code takes to fetch the rows.
+- When the timer expires, the driver applies the rules of the "Cancel"
+  section. When the server already sent the whole answer, the driver
+  sends no cancel, and you can read the rest of the rows with no error. A
+  late cancel would abort an open transaction on NPS, and the next
+  statement or `COMMIT` would fail.
+- `ExecBatch` sends the sets in round trips of up to 1000 sets. The
+  timeout applies to each round trip, not to the whole batch.
+
+## Catalog and DDL
+
+The package `biz.smartassociates/smartwire-go/v12/catalog` lists the objects
+of a database and returns the DDL text that makes an object again (#1012).
+
+```go
+import "biz.smartassociates/smartwire-go/v12/catalog"
+
+cat, err := catalog.Open(ctx, db) // *sql.DB, *sql.Conn or *sql.Tx
+tables, err := cat.Tables(ctx, "", "ADMIN", "ORD%")
+for _, t := range tables {
+    fmt.Println(t.String("tablename"), t.String("objtype"))
+}
+ddl, err := cat.TableDDL(ctx, "", "ADMIN", "ORDERS") // []string, one statement each
+```
+
+- **Lists:** `Databases`, `Schemas`, `Tables`, `Table`, `Views`, `Columns`,
+  `Procedures`, `Synonyms`, `Sequences`, `PrimaryKey`, `UniqueKeys`,
+  `ForeignKeys`, `ReferencingKeys`, `Keys`, `DistributionColumns` and
+  `OrganizeColumns`. Each row is a `catalog.Row`: a map from the column
+  name in lower case to the value, with the helpers `String`, `Bool` and
+  `Int64`.
+- **DDL:** `TableDDL` (columns, types, `NOT NULL`, `DEFAULT`, constraints,
+  `DISTRIBUTE ON`, `ORGANIZE ON`, comments), `ViewDDL`, `ProcedureDDL`,
+  `SynonymDDL` and `SequenceDDL`. Each returns the statements in order,
+  each with its `;`. `SequenceDDL` needs the database name.
+- **Names.** A name is the name as NPS stores it: an unquoted name is upper
+  case, and a quoted name keeps its case. The package does not fold the
+  case. A database `""` means the database of the connection. A pattern is
+  a `LIKE` pattern, and `""` means every name. In a pattern `_` matches one
+  character: `catalog.EscapeLike(name)` gives the pattern of one exact
+  name.
+- **Errors.** A failed catalog read is an error. It is never an empty
+  list. A lookup of one object that finds no row gives an error for which
+  `errors.Is(err, catalog.ErrNotFound)` is true. A list with no row gives
+  an empty list and no error.
+- **The queries are data.** Every catalog query and every DDL rule comes
+  from `catalog-queries.json`, the file that all SmartWire drivers share.
+  The package has no catalog SQL of its own. It reads the release of the
+  server once and picks the rows for that release. `Query(ctx, key,
+  params)` and `DDL(ctx, object, params)` run a row of the file by its
+  name. `catalog.Load` and `catalog.OpenFile` use another file, for a site
+  that must change a query before the next release.
+- **Values and identifiers.** A value goes to the server as a `?`
+  parameter of the driver. A database, schema or sequence name that
+  becomes an identifier is quoted, and a double quote in it is doubled. A
+  name with a NUL byte is refused before anything is sent.
+- **Every database.** `QueryAllDatabases(ctx, "tables", params)` reads the
+  cross-database view. NPS refuses that view to a user without the right;
+  the function then reads each database in turn. If one database refuses
+  the read, the call fails: a part of the answer is never returned as the
+  answer.
+- **Review the DDL of objects that another user owns.** A column default,
+  a view definition, a type text and a procedure body come from the
+  catalog as text that the owner of the object wrote. The package refuses
+  an object when such a value could end its place in the DDL text: a `;`
+  outside literals, a literal, quoted name or comment with no end, or the
+  text `END_PROC` inside a procedure body. The error wraps
+  `catalog.ErrUnsafeDDL`. These checks do not make the DDL safe to run. A
+  default expression, a view query and a procedure body still run with
+  your rights when you run the DDL or use the object. Read the DDL of an
+  object that you do not own before you run it.
+- **Limits.** The table rule refuses an external table and a temporary
+  table. A view text is the text that NPS keeps after it rewrites the
+  view. `CREATE SEQUENCE` starts at the next value of the sequence. A table
+  with a foreign key needs the referred table first.
 
 ## Behaviour changes in 0.2.9
 
@@ -170,7 +311,7 @@ These changes alter what your code receives. Read them before you upgrade.
 
 ## API reference
 
-Everything below is read from `driver-src` on `main` (`go doc -all`). The package is `smartwire`, in the module `biz.smartassociates/smartwire-go/v12`. Most programs use only `database/sql`: import the package for its side effect and call `sql.Open("smartwire", dsn)`. See "Use" above. The sub-packages are `smartwire/hstore` (type `Hstore`, a `sql.Scanner` and `driver.Valuer` for `hstore`) and `smartwire/oid` (type `Oid` and the `T_*` constants of the type OIDs, and `TypeName`).
+Everything below is read from `driver-src` on `main` (`go doc -all`). The package is `smartwire`, in the module `biz.smartassociates/smartwire-go/v12`. Most programs use only `database/sql`: import the package for its side effect and call `sql.Open("smartwire", dsn)`. See "Use" above. The sub-packages are `smartwire/catalog` (see "Catalog and DDL"), `smartwire/hstore` (type `Hstore`, a `sql.Scanner` and `driver.Valuer` for `hstore`) and `smartwire/oid` (type `Oid` and the `T_*` constants of the type OIDs, and `TypeName`).
 
 ### Connection string
 
@@ -201,7 +342,10 @@ db, err := sql.Open("smartwire",
 | `localdatadir` | path | none | Confine the client files that the server names in external-table frames to this directory. |
 | `unloadoverwrite` | bool | `false` | `true` lets an unload replace an existing client file. See "Behaviour changes in 0.2.9". |
 | `unloadtimestamp` | bool | `false` | `true` writes a taken unload name to `NAME.YYYYMMDD-HHMMSS`. `unloadoverwrite` wins. |
-| `char_varchar_encoding` | `latin9`, `latin1`, `utf8` (case ignored; also `latin-9`, `iso-8859-15`, `latin`, `iso-8859-1`, `utf-8`) | `latin9` | Decode of `CHAR`, `VARCHAR` and `VARFIXEDCHAR` table columns. Set it to the encoding of the bytes that the database holds. An unknown value fails before the connection opens. Under `utf8`, bytes that are not valid UTF-8 make `rows.Next` return an error that names the column; the connection stays usable. `NCHAR`, `NVARCHAR` and `JSON` are always UTF-8. A computed value (no table column) arrives in the session encoding, UTF-8, and the key does not apply to it. |
+| `kerberos`, `krb5ccache`, `krb5keytab`, `krb5principal` | see "Kerberos" | `false` | Kerberos login (#979). |
+| `session.<name>` | see "Session settings" | none | A session setting from the shared catalog (#979). |
+| `char_varchar_encoding` | `latin9`, `latin1`, `utf8` (case ignored; also `latin-9`, `iso-8859-15`, `latin`, `iso-8859-1`, `utf-8`) | `latin9` | Decode of `CHAR`, `VARCHAR` and `VARFIXEDCHAR` table columns. Set it to the encoding of the bytes that the database holds. An unknown value fails before the connection opens. Under `utf8`, bytes that are not valid UTF-8 make `rows.Next` return an error with SQLSTATE `22021` that names the column; the connection stays usable. `NCHAR` and `NVARCHAR` are always UTF-8, and invalid bytes in them give the same error (#999). A computed value (no table column) arrives in the session encoding, UTF-8, and the key does not apply to it. |
+| `json_encoding` | `auto`, `utf8`, `latin9` (case ignored) | `auto` | Decode of `JSON`, `JSONB` and `JSONPATH` values (NPS 11 and later). NPS sends such a value in LATIN9 when all its characters exist in LATIN9, and in UTF-8 when one character does not. `auto` decodes UTF-8, and LATIN9 when the bytes are not valid UTF-8; it never fails. `latin9` always decodes LATIN9. `utf8` is strict: invalid bytes give SQLSTATE `22021`. An unknown value fails before the connection opens. Limit of the server: under `auto`, a LATIN9 value whose bytes are also valid UTF-8 (for example `Ã©`, bytes `c3 a9`) reads as the UTF-8 character (`é`). The bytes cannot show this case. |
 | `logLevel` | `OFF`, `DEBUG`, `INFO`, `FATAL` | none (the driver logs at `INFO` to the current directory) | Process-wide log level. A later connection with a different `logLevel`, `logPath` or `additionalLogFile` returns an error. |
 | `logPath` | path | current directory | Directory of the log file. |
 | `additionalLogFile` | path or `stdout` | none | A second log destination. `additionalLogPath` is an alias. |
@@ -246,6 +390,8 @@ The connection implements `driver.Conn`, `driver.ConnBeginTx`, `driver.ExecerCon
 | `BeginTx` with `ReadOnly: true` | Sends `SET TRANSACTION READ ONLY` after `BEGIN`. If the server refuses, the driver rolls back and returns the error. The four ANSI isolation levels and the default are accepted, and NPS runs each as SERIALIZABLE. Any other level returns an error. |
 | `?` markers | The driver replaces each `?` with the quoted argument. `nil`, `bool` and `time.Time` arguments are accepted. |
 | `Exec` of several statements | A failure after one or more statements ran returns a `*BatchError`. |
+| `ExecBatch(ctx, conn *sql.Conn, query string, sets [][]any) (BatchResult, error)` | Runs one `INSERT`, `UPDATE` or `DELETE` statement once for each parameter set, many sets in one round trip (#979). Outside a transaction it opens one transaction for the batch and commits once: a failure rolls back every set. Inside a transaction of the same connection the sets run in that transaction. The driver builds the SQL text of each set with the `?` rules, so a value never ends its literal. A text with a `;` outside literals is refused. A failed set gives a `*BatchError` (`SetsRun` = sets before it). `BatchResult` has `Sets int` and `RowsAffected int64`. |
+| `Rows.Next` | Streams: the driver reads one server message for each row and keeps no rows, so a result of any size reads in bounded memory. |
 | Context cancel or timeout | Sends the NPS cancel request. See "Cancel". |
 
 ### Errors
@@ -341,13 +487,14 @@ Compared with IBM nzgo at fork point `8c25d58` (tag v12.0.12). Rows are verified
 | CHANGED | Table column `INTEGER`, `SMALLINT`, `BYTEINT` | `int32`, `int16`, `int8` | `int64` |
 | CHANGED | Table column `BOOLEAN` | `byte` | `bool` |
 | CHANGED | Table column `CHAR`, `VARCHAR` text | Invalid UTF-8 for LATIN9 characters | Decoded as LATIN9 |
-| NEW | Connection keys | None | `localdatadir`, `unloadoverwrite`, `unloadtimestamp`, `tcp_keepalive`, `tcp_keepalive_idle`, `tcp_keepalive_interval`, `tcp_keepalive_count`, `require_forward_secrecy`, `char_varchar_encoding` |
+| NEW | Connection keys | None | `localdatadir`, `unloadoverwrite`, `unloadtimestamp`, `tcp_keepalive`, `tcp_keepalive_idle`, `tcp_keepalive_interval`, `tcp_keepalive_count`, `require_forward_secrecy`, `char_varchar_encoding`, `json_encoding` |
 | NEW | `Connector.SetNoticeHandler()`, `NoticeReader` | None | Server notices |
 | NEW | `Error.SQLState()`, `Error.Is()` | None | SQLSTATE from `error-rules.json`; `errors.Is(err, ErrInFailedTransaction)` |
 | NEW | `BatchError` | None | Error of a multi-statement `Exec` that failed part way |
 | NEW | `SecurityWarnings` | None | Logger of security warnings |
 | NEW | `AnnouncedClientType`, `NPSCLIENT_TYPE_ODBC`, `SmartVersion` | None | See above |
 | NEW | Connection methods `IsValid()`, `ResetSession()` | None | `driver.Validator` and `driver.SessionResetter` |
+| NEW | Package `catalog` | None | Catalog lists and DDL text from the shared file `catalog-queries.json` (see "Catalog and DDL") |
 | REMOVED | `Sock_clear_socket()` method of the connection type (reachable only through an interface assertion) | Present | Gone. No exported package-level name of upstream is removed |
 
 ## Licence and attribution
