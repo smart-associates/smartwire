@@ -294,6 +294,30 @@ NCHAR(n) is padded to n characters. A BC DATE or TIMESTAMP raises
 connection stays usable. `connect(..., text_values=True)` gives every value
 as `str`, the form of 0.3.8 and older. This is a breaking change.
 
+## Text encoding of CHAR and VARCHAR (#945)
+
+NPS stores CHAR, VARCHAR and VARFIXEDCHAR as LATIN9 (ISO-8859-15). The
+driver decodes them as LATIN9 by default. When your site stores other
+bytes in these types, set `char_varchar_encoding` in `connect()`:
+
+```python
+conn = await smartwire_async.connect(host="nps-host", database="DEVELOPMENT",
+                                     user="admin", password="secret",
+                                     char_varchar_encoding="utf8")
+```
+
+- `latin9` (default; also `latin-9`, `iso-8859-15`): ISO-8859-15. `€uro Š ž œ Ÿ` reads back unchanged.
+- `latin1` (also `latin`, `iso-8859-1`): ISO-8859-1. The same bytes read back as `¤uro ¦ ¸ ½ ¾`.
+- `utf8` (also `utf-8`): UTF-8.
+
+Case does not matter. NCHAR, NVARCHAR and JSON stay UTF-8. Any other
+value raises `SmartWireError` before any network I/O; the driver never
+falls back to LATIN9. With `utf8`, bytes that are not valid UTF-8 raise
+`SmartWireError` (sqlstate 22021) after the end of the answer. The message
+names the column. The connection stays usable, and `e.results` keeps the
+bad value as raw `bytes`. The driver never returns NULL, an empty string
+or a replacement character for such a value.
+
 ## Column sizes (0.3.14, #577)
 
 `Result.column_info` holds one `Column` per result column: `name`,
@@ -332,6 +356,7 @@ All arguments are keyword-only. `connect()` returns a `Connection`. It raises `S
 | `tcp_keepalive_interval` | `int` | `15` | Seconds between probes. |
 | `tcp_keepalive_count` | `int` | `4` | Number of lost probes before the connection counts as dead. |
 | `text_values` | `bool` | `False` | `True` returns every value as `str` in the text format of the appliance (the form of 0.3.8 and older). See [Typed values](#typed-values-039-453). A non-`bool` raises. |
+| `char_varchar_encoding` | `str` | `"latin9"` | Encoding of CHAR, VARCHAR and VARFIXEDCHAR bytes: `"latin9"`, `"latin1"` or `"utf8"`. Other values raise. See [Text encoding](#text-encoding-of-char-and-varchar-945). |
 | `drain_timeout` | `float` | `60.0` | Seconds without a server message before an early stream end closes the connection. See [Large results](#large-results-stream-0324-816). |
 | `unload_overwrite` | `bool` | `False` | `True` replaces an existing client file of an unload. See [Client files](#client-files-of-an-unload-or-a-load-log-656). |
 | `unload_timestamp` | `bool` | `False` | `True` writes an unload whose file exists to `NAME.YYYYMMDD-HHMMSS`. `unload_overwrite` wins. |
@@ -410,7 +435,7 @@ async with conn.stream("SELECT * FROM big_table", fetch_size=5000, timeout=300) 
 | Attribute | Type | Meaning |
 |---|---|---|
 | `results` | `List[Result]` | Results of the statements that completed before the error. |
-| `sqlstate` | `Optional[str]` | Set for driver transaction errors (`25P02`, `40000`, `25001`) and for server errors that a row of `error-rules.json` matches. `None` when no rule matches, because NPS sends no SQLSTATE. |
+| `sqlstate` | `Optional[str]` | Set for driver transaction errors (`25P02`, `40000`, `25001`), for value errors (`22008` a BC date, `22021` CHAR or VARCHAR bytes that the encoding cannot decode) and for server errors that a row of `error-rules.json` matches. `None` when no rule matches, because NPS sends no SQLSTATE. |
 | `sqlstate_source` | `Optional[str]` | `"rule"` when a rule gave `sqlstate`. |
 | `rule` | `Optional[int]` | The `rule_order` of that rule. |
 
