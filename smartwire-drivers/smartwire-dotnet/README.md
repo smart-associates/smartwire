@@ -641,8 +641,20 @@ the SQL. It changes only that option value; text in string literals, quoted
 identifiers and comments stays as written. Set `RemoteSourceRewrite=false`
 to send the SQL unchanged. The appliance shows the session as ODBC.
 
-NuGet publication coming soon. Until then: project-reference
-`src/SmartAssociates.SmartWire` or `dotnet pack` it yourself.
+## Install
+
+```bash
+dotnet add package SmartAssociates.SmartWire
+```
+
+The package version on nuget.org can differ from the assembly version of
+`SmartAssociates.SmartWire.dll`: the assembly version changes only with a
+release of the SmartWire installers.
+
+The source is in the folder `smartwire-drivers/smartwire-dotnet` of the
+repository <https://github.com/smart-associates/smartwire>. A checkout of
+the repository works as a project reference to
+`src/SmartAssociates.SmartWire`.
 
 ## API reference
 
@@ -868,4 +880,4 @@ Built by [Smart Associates](https://smart-associates.biz) - two decades of
 IBM Netezza engineering. Part of our native-drivers programme (Python, Go,
 Java/JDBC, Rust, .NET, and more).
 
-*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
+*IBM®, Netezza® and PureData® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates Limited is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

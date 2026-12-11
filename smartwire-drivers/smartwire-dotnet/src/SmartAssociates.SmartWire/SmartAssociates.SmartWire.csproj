@@ -12,6 +12,32 @@
     <!-- Zero package dependencies by design: MD5/SHA-256 come from the BCL
          (System.Security.Cryptography), TLS from SslStream — all in-box. -->
   </PropertyGroup>
+  <!-- NuGet package metadata (Issue #941). The properties in this group
+       do not go into the assembly, so the assembly in the installers keeps
+       its bytes. PackageVersion is the version on nuget.org; Version stays
+       the assembly version and moves with the installer release.
+       PackageDescription is the text on nuget.org; Description stays the
+       assembly description. .github/workflows/nuget-publish.yml checks the
+       packed values (scripts/ci/registry_packages.py nupkg). -->
+  <PropertyGroup>
+    <PackageId>SmartAssociates.SmartWire</PackageId>
+    <PackageVersion>0.2.13</PackageVersion>
+    <PackageDescription>Smart Associates pure .NET ADO.NET driver for IBM Netezza (NPS): the NPS wire protocol over a TcpClient, with no ODBC and no native libraries. Tested on NPS 7.2 and NPS 11.2.</PackageDescription>
+    <PackageProjectUrl>https://smart-associates.biz</PackageProjectUrl>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>netezza ibm-netezza nps netezza-performance-server puredata puredata-system-for-analytics ado-net database sql</PackageTags>
+  </PropertyGroup>
+  <!-- RepositoryUrl goes into the assembly as metadata and changes its bytes
+       (measured). So only the NuGet build sets it:
+       "dotnet pack -p:SmartWireNuGetBuild=true" in nuget-publish.yml. Each
+       other build gives the assembly that the installers hold. -->
+  <PropertyGroup Condition="'$(SmartWireNuGetBuild)' == 'true'">
+    <RepositoryUrl>https://github.com/smart-associates/smartwire</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
   <ItemGroup>
     <!-- #102: exact copy of smartwire-drivers/session-settings.json;
          tests/SessionSettingsTest fails when the two differ. -->

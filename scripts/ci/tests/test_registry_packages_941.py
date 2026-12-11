@@ -1,20 +1,29 @@
-"""#941: the upload rules for crates.io and npm.
+"""#941: the upload rules for crates.io, npm and nuget.org.
 
-Three parts:
+Four parts:
 1. The checks of scripts/ci/registry_packages.py fire (tag, crate file list,
-   npm file list).
-2. .github/workflows/crates-publish.yml and npm-publish.yml keep their safety
-   rules. problems() lists each broken rule of a workflow text. One test
+   npm file list, NuGet package).
+2. .github/workflows/crates-publish.yml, npm-publish.yml and
+   nuget-publish.yml keep their safety rules. problems() lists each broken rule of a workflow text. One test
    passes the real file. The mutation tests break one rule each in a copy of
    the real text and assert that problems() names it, so no rule passes by
    accident.
-3. The two manifests obey the registry rules (versions, keywords, repository,
+3. The manifests obey the registry rules (versions, keywords, repository,
    file lists).
+4. The NuGet login of nuget-publish.yml runs here against a local HTTP server:
+   it pushes with the key of a good answer, and it pushes nothing after each
+   bad answer.
 """
+import http.server
 import importlib.util
+import io
 import json
+import os
 import pathlib
 import re
+import subprocess
+import threading
+import zipfile
 
 import pytest
 import yaml
@@ -29,6 +38,8 @@ WORKFLOWS = ROOT / ".github/workflows"
 CI = WORKFLOWS / "ci.yml"
 RUST = ROOT / "smartwire-drivers/smartwire-rust"
 NODE = ROOT / "smartwire-drivers/smartwire-node"
+DOTNET = ROOT / "smartwire-drivers/smartwire-dotnet"
+CSPROJ = DOTNET / "src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj"
 
 _spec = importlib.util.spec_from_file_location("registry_packages", ROOT / "scripts/ci/registry_packages.py")
 rp = importlib.util.module_from_spec(_spec)
@@ -152,18 +163,29 @@ def test_the_commands_exit_1_on_a_failed_rule(tmp_path, capsys, monkeypatch):
 SPECS = {
     "crates-publish.yml": {
         "tag": "rust-v", "environment": "crates-io", "secret": "CARGO_REGISTRY_TOKEN",
-        "publish": "cargo publish --locked", "publish_permissions": None,
+        "publish": "cargo publish --locked", "upload": "publish", "publish_permissions": None,
         "files": "registry_packages.py crate-files", "ci_job": "rust",
         "directory": "smartwire-drivers/smartwire-rust", "checkout_in_publish": True,
     },
     "npm-publish.yml": {
         "tag": "node-v", "environment": "npm", "secret": "NPM_TOKEN",
-        "publish": "npm publish ./package/smartwire-*.tgz --provenance --access public",
+        "publish": "npm publish ./package/smartwire-*.tgz --provenance --access public", "upload": "publish",
         "publish_permissions": {"id-token": "write"},
         "files": "registry_packages.py npm-files", "ci_job": "node",
         "directory": "smartwire-drivers/smartwire-node", "checkout_in_publish": False,
     },
+    # No stored secret: the last step gets a key for one hour from nuget.org.
+    "nuget-publish.yml": {
+        "tag": "dotnet-v", "environment": "nuget", "secret": None,
+        "publish": 'dotnet nuget push package/SmartAssociates.SmartWire.*.nupkg --api-key "$key" --source "$NUGET_SOURCE"',
+        "upload": "nuget push", "publish_permissions": {"id-token": "write"},
+        "files": "registry_packages.py nupkg", "ci_job": "dotnet",
+        "directory": "smartwire-drivers/smartwire-dotnet", "checkout_in_publish": False,
+    },
 }
+NUGET_ENV = {"NUGET_USER": "${{ vars.NUGET_USER }}",
+             "NUGET_TOKEN_URL": "https://www.nuget.org/api/v2/token",
+             "NUGET_SOURCE": "https://api.nuget.org/v3/index.json"}
 PINNED = re.compile(r"actions/[a-z-]+@[0-9a-f]{40}")
 
 
@@ -252,14 +274,22 @@ def problems(text, spec, ci_runs):
         bad.append("publish: the permissions are not %s" % spec["publish_permissions"])
     psteps = publish["steps"]
     last = psteps[-1]
-    secret = "${{ secrets.%s }}" % spec["secret"]
-    command = [line.strip() for line in last.get("run", "").splitlines() if "publish" in line]
+    command = [line.strip() for line in last.get("run", "").splitlines() if spec["upload"] in line]
     if command != [spec["publish"]]:
         bad.append("publish: the last step is not the upload command")
-    if list(last.get("env", {}).values()) != [secret] or "if" in last:
-        bad.append("publish: the last step does not get exactly the secret %s" % spec["secret"])
-    if text.count("secrets.") != 1:
-        bad.append("a secret is used outside the last step")
+    if spec["secret"]:
+        secret = "${{ secrets.%s }}" % spec["secret"]
+        if list(last.get("env", {}).values()) != [secret] or "if" in last:
+            bad.append("publish: the last step does not get exactly the secret %s" % spec["secret"])
+        if text.count("secrets.") != 1:
+            bad.append("a secret is used outside the last step")
+    else:
+        if last.get("env") != NUGET_ENV or last.get("shell") != "bash" or "if" in last:
+            bad.append("publish: the last step does not have exactly the NuGet login settings")
+        if "secrets." in text or text.count("${{ vars.") != 1:
+            bad.append("a secret or one more variable is used")
+        if "set -euo pipefail" not in last.get("run", "").splitlines()[:1]:
+            bad.append("publish: the last step does not start with set -euo pipefail")
     for st in psteps[:-1]:
         if "run" in st:
             bad.append("publish: a command runs before the upload")
@@ -270,7 +300,7 @@ def problems(text, spec, ci_runs):
         if st.get("uses", "").startswith("actions/checkout@") and st.get("with") != {"persist-credentials": False}:
             bad.append("publish: the checkout keeps credentials or takes another ref")
     uploads = [line for line in text.splitlines()
-               if not line.lstrip().startswith("#") and re.search(r"\b(cargo|npm) publish\b", line)
+               if not line.lstrip().startswith("#") and re.search(r"\b(cargo publish|npm publish|nuget push)\b", line)
                and "--dry-run" not in line]
     if len(uploads) != 1:
         bad.append("more than one upload command")
@@ -335,6 +365,22 @@ MUTATIONS = [
      "    steps:\n      - uses: actions/checkout@" + SHA + "\n      - uses: actions/download-artifact@", "checkout rule"),
     ("npm-publish.yml", "    runs-on: ubuntu-latest\n    environment:", "    runs-on: [self-hosted, smartwire-lab]\n    environment:",
      "not on a GitHub-hosted runner"),
+    ("nuget-publish.yml", "      name: nuget\n", "      name: release\n", "environment is not nuget"),
+    ("nuget-publish.yml", "      - run: dotnet run --project tests/AuthSecurityTest\n", "", "tests/AuthSecurityTest' is missing"),
+    ("nuget-publish.yml", "registry_packages.py nupkg", "registry_packages.py tag", "no file list check"),
+    ("nuget-publish.yml", "    permissions:\n      id-token: write\n", "", "publish: the permissions"),
+    ("nuget-publish.yml", "    runs-on: ubuntu-latest\n    environment:", "    runs-on: [self-hosted, smartwire-lab]\n    environment:",
+     "not on a GitHub-hosted runner"),
+    ("nuget-publish.yml", "NUGET_TOKEN_URL: https://www.nuget.org/api/v2/token", "NUGET_TOKEN_URL: https://example.org/api/v2/token",
+     "exactly the NuGet login settings"),
+    ("nuget-publish.yml", "NUGET_USER: ${{ vars.NUGET_USER }}", "NUGET_USER: someone", "exactly the NuGet login settings"),
+    ("nuget-publish.yml", "NUGET_USER: ${{ vars.NUGET_USER }}", "NUGET_USER: ${{ secrets.NUGET_USER }}", "exactly the NuGet login settings"),
+    ("nuget-publish.yml", "          set -euo pipefail\n", "", "set -euo pipefail"),
+    ("nuget-publish.yml", '--api-key "$key" --source "$NUGET_SOURCE"', '--api-key "$key" --source "$NUGET_SOURCE" --skip-duplicate',
+     "last step is not the upload command"),
+    ("nuget-publish.yml", "    steps:\n      - uses: actions/download-artifact@",
+     "    steps:\n      - uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841\n      - uses: actions/download-artifact@",
+     "not an actions/* action"),
 ]
 CASES = [(name, old, new, expect) for only, old, new, expect in MUTATIONS
          for name in sorted(SPECS) if only in (None, name)]
@@ -438,3 +484,229 @@ def test_the_readme_works_alone_on_the_registry_page(readme):
     assert RELATIVE_LINK.findall(text) == []
     assert "is not on crates.io" not in text and "is not on npm" not in text
     assert "NPS 7.2" in text and "11.2" in text
+
+
+def _csproj():
+    import xml.etree.ElementTree as ET
+    return ET.parse(CSPROJ).getroot()
+
+
+def test_the_nuget_project_keeps_the_assembly_of_the_installers():
+    """Version is the assembly version in the committed installers. Only
+    PackageVersion follows the dotnet-v tag. A property that changes the
+    assembly bytes (RepositoryUrl) is set only in the NuGet build."""
+    root = _csproj()
+    plain = {el.tag: el.text for group in root.findall("PropertyGroup") if group.get("Condition") is None
+             for el in group}
+    assert rp.VERSION.fullmatch(plain["Version"]) and rp.VERSION.fullmatch(plain["PackageVersion"])
+    assert plain["PackageId"] == rp.NUPKG_ID and plain["Authors"] == "Smart Associates Limited"
+    assert plain["PackageLicenseExpression"] == "MIT" and plain["PackageReadmeFile"] == "README.md"
+    assert set(rp.NUPKG_TAGS) <= set(plain["PackageTags"].split())
+    for name in ("RepositoryUrl", "RepositoryType", "PublishRepositoryUrl", "Copyright", "Company", "Product"):
+        assert name not in plain, "%s changes the assembly; set it only in the NuGet build" % name
+    cond = [g for g in root.findall("PropertyGroup") if g.get("Condition") is not None]
+    assert [g.get("Condition") for g in cond] == ["'$(SmartWireNuGetBuild)' == 'true'"]
+    assert {el.tag: el.text for el in cond[0]} == {"RepositoryUrl": rp.REPOSITORY, "RepositoryType": "git"}
+    text = (WORKFLOWS / "nuget-publish.yml").read_text()
+    assert "dotnet pack -c Release -p:SmartWireNuGetBuild=true " in text
+    assert "-getProperty:PackageVersion" in text
+    readme = (DOTNET / "README.md").read_text(encoding="utf-8")
+    assert rp.NOTICE in readme and rp.RELATIVE_LINK.findall(readme) == []
+    assert "dotnet add package SmartAssociates.SmartWire" in readme
+
+
+# ---- the NuGet package check --------------------------------------------------------
+
+NUSPEC = """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2012/06/nuspec.xsd">
+  <metadata>
+    <id>SmartAssociates.SmartWire</id>
+    <version>0.2.13</version>
+    <authors>Smart Associates Limited</authors>
+    <license type="expression">MIT</license>
+    <licenseUrl>https://licenses.nuget.org/MIT</licenseUrl>
+    <readme>README.md</readme>
+    <projectUrl>https://smart-associates.biz/</projectUrl>
+    <description>A driver. Tested on NPS 7.2 and NPS 11.2.</description>
+    <tags>netezza ibm-netezza nps netezza-performance-server puredata puredata-system-for-analytics sql</tags>
+    <repository type="git" url="https://github.com/smart-associates/smartwire" commit="%s" />
+    <dependencies><group targetFramework="net8.0" /></dependencies>
+  </metadata>
+</package>""" % ("ab" * 20)
+PSMDCP = "package/services/metadata/core-properties/%s.psmdcp" % ("0f" * 16)
+
+
+def _nupkg(path, nuspec=NUSPEC, readme=None, drop=(), add=()):
+    files = {"[Content_Types].xml": "x", "_rels/.rels": "x", PSMDCP: "x",
+             "SmartAssociates.SmartWire.nuspec": "\ufeff" + nuspec,
+             "README.md": "# driver\n\n*%s*\n" % rp.NOTICE if readme is None else readme,
+             "lib/net8.0/SmartAssociates.SmartWire.dll": "MZ"}
+    for name in add:
+        files[name] = "x"
+    with zipfile.ZipFile(path, "w") as z:
+        for name, data in files.items():
+            if name not in drop:
+                z.writestr(name, data)
+    return str(path)
+
+
+def test_the_good_nupkg_passes(tmp_path):
+    assert rp.check_nupkg(_nupkg(tmp_path / "p.nupkg"), "0.2.13") == []
+    assert rp.main(["nupkg", _nupkg(tmp_path / "q.nupkg"), "0.2.13"]) == 0
+    assert rp.main(["nupkg", _nupkg(tmp_path / "q.nupkg"), "0.2.14"]) == 1
+
+
+@pytest.mark.parametrize("old, new, expect", [
+    ("<id>SmartAssociates.SmartWire</id>", "<id>SmartWire</id>", "the id is not"),
+    ("<version>0.2.13</version>", "<version>0.2.11</version>", "differs from 0.2.13"),
+    ("<authors>Smart Associates Limited</authors>", "<authors>root</authors>", "the authors are not"),
+    ('<license type="expression">MIT</license>', '<license type="expression">Apache-2.0</license>', "the licence is not"),
+    ('<license type="expression">MIT</license>', "", "the licence is not"),
+    ("<readme>README.md</readme>", "", "the readme is not"),
+    ("https://smart-associates.biz/", "https://example.org/", "the project URL is wrong"),
+    (" Tested on NPS 7.2 and NPS 11.2.", "", "the description lacks"),
+    (" puredata ", " ", "the tags lack ['puredata']"),
+    ('url="https://github.com/smart-associates/smartwire"', 'url="https://github.com/other/smartwire"', "the repository is not"),
+    ('<repository type="git" url="https://github.com/smart-associates/smartwire" commit="%s" />' % ("ab" * 20), "",
+     "the repository is not"),
+    ('<group targetFramework="net8.0" />', '<group targetFramework="net8.0"><dependency id="X" version="1.0.0" /></group>',
+     "has a dependency"),
+])
+def test_a_bad_nuspec_is_refused(tmp_path, old, new, expect):
+    assert old in NUSPEC
+    bad = rp.check_nupkg(_nupkg(tmp_path / "p.nupkg", nuspec=NUSPEC.replace(old, new)), "0.2.13")
+    assert any(expect in line for line in bad), bad
+
+
+@pytest.mark.parametrize("change, expect", [
+    ({"add": ["lib/net8.0/SmartAssociates.SmartWire.pdb"]}, "SmartWire.pdb must not be in the package"),
+    ({"add": ["content/session.conf"]}, "content/session.conf must not be"),
+    ({"drop": ["README.md"]}, "README.md is not in the package"),
+    ({"drop": ["lib/net8.0/SmartAssociates.SmartWire.dll"]}, "SmartWire.dll is not in the package"),
+    ({"drop": [PSMDCP]}, "not exactly one core-properties file"),
+    ({"readme": "# driver for IBM Netezza\n"}, "lacks the trademark notice"),
+    ({"readme": "see [the guide](INSTALL.md)\n\n*%s*\n" % rp.NOTICE}, "has a relative link"),
+])
+def test_a_bad_nupkg_is_refused(tmp_path, change, expect):
+    bad = rp.check_nupkg(_nupkg(tmp_path / "p.nupkg", **change), "0.2.13")
+    assert any(expect in line for line in bad), bad
+
+
+# ---- part 4: the NuGet login of the publish step, against a local server -----------
+
+JWT, KEY = "oidc-jwt-" + "j" * 24, "nuget-key-" + "k" * 24
+GOOD_OIDC = (200, json.dumps({"value": JWT}))
+GOOD_TOKEN = (200, json.dumps({"apiKey": KEY, "expires": "soon"}))
+
+
+class _Server(http.server.ThreadingHTTPServer):
+    def __init__(self, oidc, token):
+        self.answers, self.seen = {"GET": oidc, "POST": token}, []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _answer(self, method):
+                size = int(self.headers.get("Content-Length") or 0)
+                self.server.seen.append((method, self.path, dict(self.headers), self.rfile.read(size).decode()))
+                code, body = self.server.answers[method]
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body.encode())))
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def do_GET(self):
+                self._answer("GET")
+
+            def do_POST(self):
+                self._answer("POST")
+
+            def log_message(self, *args):
+                pass
+
+        super().__init__(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+
+def _login(tmp_path, oidc=GOOD_OIDC, token=GOOD_TOKEN, user="smartuser", packages=1, down=False):
+    """Run the real last step of nuget-publish.yml. "dotnet" is a recorder."""
+    doc = yaml.safe_load((WORKFLOWS / "nuget-publish.yml").read_text())
+    step = doc["jobs"]["publish"]["steps"][-1]
+    work, tools = tmp_path / "work", tmp_path / "bin"
+    (work / "package").mkdir(parents=True)
+    tools.mkdir()
+    for i in range(packages):
+        (work / "package" / ("SmartAssociates.SmartWire.0.2.%d.nupkg" % (13 + i))).write_bytes(b"PK")
+    pushed = tmp_path / "pushed.json"
+    recorder = tools / "dotnet"
+    recorder.write_text("#!/usr/bin/env python3\nimport json, sys\njson.dump(sys.argv[1:], open(%r, 'w'))\n" % str(pushed))
+    recorder.chmod(0o755)
+    server = _Server(oidc, token)
+    base = "http://127.0.0.1:%d" % server.server_address[1]
+    if down:
+        server.shutdown()
+        server.server_close()
+    env = {"PATH": "%s:%s" % (tools, os.environ["PATH"]), "HOME": str(tmp_path), "NO_PROXY": "127.0.0.1",
+           "RUNNER_TEMP": str(tmp_path), "TMPDIR": str(tmp_path),
+           "ACTIONS_ID_TOKEN_REQUEST_URL": base + "/oidc?api-version=2", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token",
+           "NUGET_USER": user, "NUGET_TOKEN_URL": base + "/api/v2/token", "NUGET_SOURCE": NUGET_ENV["NUGET_SOURCE"]}
+    try:
+        run = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]], cwd=work, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+    finally:
+        if not down:
+            server.shutdown()
+            server.server_close()
+    args = json.loads(pushed.read_text()) if pushed.exists() else None
+    left = [p.name for p in tmp_path.iterdir() if p.name.startswith("tmp.")]
+    return run, args, server.seen, left
+
+
+def test_the_nuget_login_pushes_with_the_key_of_nuget_org(tmp_path):
+    run, args, seen, left = _login(tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert args == ["nuget", "push", "package/SmartAssociates.SmartWire.0.2.13.nupkg", "--api-key", KEY,
+                    "--source", "https://api.nuget.org/v3/index.json"]
+    (m1, path1, head1, _), (m2, path2, head2, body2) = seen
+    assert (m1, path1) == ("GET", "/oidc?api-version=2&audience=https%3A%2F%2Fwww.nuget.org")
+    assert head1["Authorization"] == "bearer request-token"
+    assert (m2, path2) == ("POST", "/api/v2/token")
+    assert head2["Authorization"] == "Bearer " + JWT and head2["Content-Type"] == "application/json"
+    assert json.loads(body2) == {"username": "smartuser", "tokenType": "ApiKey"}
+    # The log shows the token and the key only in the mask commands.
+    lines = run.stdout.splitlines()
+    assert "::add-mask::" + JWT in lines and "::add-mask::" + KEY in lines
+    for secret in (JWT, KEY, "request-token"):
+        shown = [line for line in lines + run.stderr.splitlines() if secret in line]
+        assert all(line.startswith("::add-mask::") for line in shown), shown
+    assert left == [], "the answer file stays on the runner"
+
+
+@pytest.mark.parametrize("change, expect", [
+    ({"oidc": (500, "down")}, "OIDC provider answered HTTP 500"),
+    ({"oidc": (200, "{}")}, "OIDC answer has no token"),
+    ({"oidc": (200, '{"value": ""}')}, "OIDC answer has no token"),
+    ({"oidc": (200, '{"value": null}')}, "OIDC answer has no token"),
+    ({"oidc": (200, "<html>")}, "OIDC answer has no token"),
+    ({"token": (401, '{"error": "No matching trust policy"}')}, "answered HTTP 401: No matching trust policy"),
+    ({"token": (403, "<html>forbidden</html>")}, "answered HTTP 403"),
+    ({"token": (500, "")}, "answered HTTP 500"),
+    # Only 200 is a good answer, also when the body has a key.
+    ({"token": (201, json.dumps({"apiKey": KEY}))}, "answered HTTP 201"),
+    ({"token": (200, "{}")}, "has no apiKey"),
+    ({"token": (200, '{"apiKey": ""}')}, "has no apiKey"),
+    ({"token": (200, '{"apiKey": null}')}, "has no apiKey"),
+    ({"token": (200, '{"apiKey": 5}')}, "has no apiKey"),
+    ({"token": (200, "not json")}, "has no apiKey"),
+    ({"user": ""}, "NUGET_USER is empty"),
+    ({"packages": 2}, "Not exactly one package file"),
+    ({"packages": 0}, "Not exactly one package file"),
+    ({"down": True}, "No answer from the GitHub OIDC provider"),
+])
+def test_the_nuget_login_fails_closed(tmp_path, change, expect):
+    run, args, seen, left = _login(tmp_path, **change)
+    assert run.returncode != 0
+    assert args is None, "the push ran after a failed login"
+    assert "::error::" in run.stdout and expect in run.stdout, run.stdout + run.stderr
+    assert KEY not in run.stdout + run.stderr
+    if "user" in change or "packages" in change:
+        assert seen == [], "a request went out before the input checks"
+    assert left == []
