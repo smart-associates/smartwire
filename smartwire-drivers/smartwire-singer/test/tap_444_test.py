@@ -99,7 +99,8 @@ CAT = put("cat.json", {"streams": [
 msgs = run("--config", CFG, "--catalog", CAT, "--state", STATE)
 assert {m["stream"] for m in msgs if m["type"] == "SCHEMA"} == {"x1"}, msgs
 # #991: the tap streams the rows; the bookmark is rendered as a literal.
-assert SQL == [("SELECT * FROM (SELECT * FROM t) _sw_inc WHERE ID >= '4' ORDER BY ID", [])], SQL
+assert SQL == [("SELECT * FROM (SELECT * FROM t\n) _sw_probe LIMIT 0", []),
+               ("SELECT * FROM (SELECT * FROM t\n) _sw_inc WHERE ID >= '4' ORDER BY ID", [])], SQL
 BAD = put("bad.json", {"streams": [{"tap_stream_id": "nope", "selected": True}]})
 try:
     run("--config", CFG, "--catalog", BAD)

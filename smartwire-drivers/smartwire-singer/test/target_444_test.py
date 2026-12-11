@@ -27,6 +27,8 @@ class _Res:
 
 
 class _Conn:
+    transaction_failed = False
+
     async def execute(self, sql):
         LOG.append(sql)
 

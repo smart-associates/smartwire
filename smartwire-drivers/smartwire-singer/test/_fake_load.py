@@ -3,6 +3,8 @@
 Measured on NPS 7.2 and 11.2 with DELIMITER '|' ESCAPECHAR '\\' NULLVALUE
 'NULL': a '\\' makes the next character plain text (also '|', LF and CR),
 and a field that is the NULL token with no escape, in any case, is NULL.
+A CR with no '\\' before it ends the record (CRINSTRING is off by
+default, NPS documentation; not measured), so the row is rejected.
 Without CTRLCHARS 'TRUE', a field with a control character other than TAB,
 LF and CR rejects the row, and MAXERRORS 1 ends the load with an error.
 """
@@ -33,6 +35,13 @@ def parse(data):
             field.append(data[i + 1])
             i += 2
             continue
+        if ch == "\r":
+            # NPS ends the record at a CR that has no escape (CRINSTRING is
+            # off by default), so the row has too few fields and is
+            # rejected. A loader that forgot to escape CR must fail here.
+            raise smartwire_async.SmartWireError(
+                "ERROR:  External Table : count of bad input rows reached maxerrors limit"
+                " (an unescaped CR ends the record)")
         if ch == "|":
             end_field()
             field, escaped_start = [], None

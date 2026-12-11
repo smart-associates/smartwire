@@ -51,6 +51,11 @@ except ImportError:  # dev-checkout convenience
             "pip install /path/to/smartwire-drivers/smartwire-python-async"
         ) from None
 
+try:
+    from . import _sigterm
+except ImportError:  # run as a script from this directory
+    import _sigterm
+
 _DEFAULT_BATCH = 1000
 
 
@@ -184,7 +189,10 @@ def _bind(col: str, typ: str, v: Any) -> Any:
             # No value in the text: it can be personal data (#991).
             raise ValueError(f"column {col}: a value needs more than "
                              f"{scale} decimal places of {typ}")
-        return d
+        # The value at the scale of the column: its text then fits the
+        # tight field width (precision + 3). "1.50000000000000" for a
+        # numeric(5,2) becomes "1.50"; the value does not change.
+        return d.quantize(_decimal.Decimal(1).scaleb(-scale), context=ctx) if d.is_finite() else d
     # #991: a Python parse error quotes the value ("invalid literal for
     # int() with base 10: 'x'"), so it is replaced with a text with no value.
     try:
@@ -204,9 +212,14 @@ def _bind(col: str, typ: str, v: Any) -> Any:
 
 # #991: the text width of the external-table field of each non-text column
 # type. The server casts the text to the column type, as it cast the INSERT
-# literal before.
-_FIELD_WIDTH = {"bigint": 64, "boolean": 16, "date": 64, "timestamp": 64}
-_NUMERIC_WIDTH = 120
+# literal before. The widths are tight: NPS limits the row of the external
+# table to 65535 bytes too, and wide fields (120 for each NUMERIC) made a
+# stream with long strings and many numbers pass that limit. A value that
+# is longer than its field raises before the load, with no value in the
+# text. bigint: "-9223372036854775808"; boolean: "false"; date:
+# "0044-03-15 BC"; timestamp: "0044-03-15 10:00:00.123456789 BC".
+_FIELD_WIDTH = {"bigint": 20, "integer": 11, "smallint": 6, "boolean": 5, "date": 16,
+                "timestamp": 32, "float": 32, "double precision": 32, "real": 32}
 _NULL_TOKEN = "NULL"
 
 
@@ -232,7 +245,9 @@ def _field_text(col: str, v: Any) -> str:
             # NaN and Infinity have no NPS NUMERIC form: fail before the load.
             raise ValueError(f"column {col}: a decimal value is NaN or infinite, not a"
                              " finite number")
-        s = str(v)
+        # "f": never the exponent form ("1E+5"), which is longer than the
+        # field and which the server may refuse.
+        s = format(v, "f")
     elif isinstance(v, (str, _dt.date, _dt.time)):
         s = str(v)
     else:
@@ -250,8 +265,10 @@ def _field_type(typ: str) -> str:
     """#991: the external-table column type that carries a column's text."""
     if typ.startswith("nvarchar("):
         return typ
-    if typ.startswith("numeric("):
-        return "varchar(%d)" % _NUMERIC_WIDTH
+    m = re.match(r"^numeric\((\d+),(\d+)\)$", typ)
+    if m:
+        # The digits, a sign, a decimal point and a leading "0".
+        return "varchar(%d)" % (int(m.group(1)) + 3)
     return "varchar(%d)" % _FIELD_WIDTH[typ]
 
 
@@ -495,7 +512,9 @@ class Target:
                                   + ", ".join(n for n, _ in fields) + f" FROM {stage}",
                                   len(rows), st, batch_dir)
             finally:
-                if not getattr(self._conn, "_tx_failed", False):
+                # The public flag of the driver: a DROP inside a failed
+                # transaction fails too and hides the load error.
+                if not self._conn.transaction_failed:
                     await self._conn.execute(f"DROP TABLE {stage}")
         finally:
             shutil.rmtree(batch_dir, ignore_errors=True)
@@ -549,7 +568,9 @@ async def _run_in(cfg: Dict[str, Any], stream, work: str, data_dir: str) -> None
         text_values=True)
     target = Target(conn, cfg.get("schema", ""), cfg.get("batch_size", _DEFAULT_BATCH), work)
     try:
-        for line in stream:
+        # #991: a SIGTERM while the target waits for input ends the run at
+        # once; no statement is in flight then.
+        for line in _sigterm.blocking_lines(stream):
             line = line.strip()
             if not line:
                 continue
@@ -573,7 +594,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
     with open(args.config) as fh:
         cfg = json.load(fh)
-    asyncio.run(_run(cfg, sys.stdin))
+    try:
+        # #991: a SIGTERM cancels the running statement and drains its
+        # answer before the rollback and the close (NPS 7.2 restarts, #188).
+        _sigterm.run("target-smartwire", lambda: _run(cfg, sys.stdin))
+    except _sigterm.Terminated as e:
+        sys.stderr.write(f"target-smartwire: {e}; no row of this run was committed after"
+                         " the last STATE\n")
+        return 143
     return 0
 
 

@@ -143,9 +143,11 @@ run sends such a row, because it has no bookmark. A `FULL_TABLE` sync sends it
 too. No later incremental run sends it. Use a NOT NULL replication key column,
 or `FULL_TABLE` replication, for a table where the key can be NULL.
 
-NPS sorts NULL keys first in ascending order, so the bookmark moves on every
-run that sends a non-NULL key. Only when every row sent has a NULL key does the
-tap keep the older bookmark; the next run then reads those rows again.
+The bookmark is the last non-NULL key that the run sent, also when a row with
+a NULL key comes last. Only when every row sent has a NULL key does the tap
+keep the older bookmark; the next run then reads those rows again. Before the
+stream starts, the tap checks with a `LIMIT 0` query that the replication key
+is a column of the stream.
 
 In a catalog, the stream metadata `replication-key` sets the key, and
 `replication-method` of `FULL_TABLE` clears it. A `replication_key` that is not
@@ -236,7 +238,15 @@ tap-smartwire --config tap.json --state state.json \
   null both directions.
 - The target creates the table if absent and loads each batch with one
   external-table statement (#991). It re-emits STATE downstream per the
-  Singer convention.
+  Singer convention. The text field of a non-text column is tight
+  (NUMERIC(p,s): p+3 characters, BIGINT 20, TIMESTAMP 32, DATE 16, BOOLEAN 5),
+  so a wide stream stays below the 65535-byte row limit of NPS. A value longer
+  than its field is refused before the load.
+- SIGTERM (#991): the tap and the target cancel the running statement, read
+  the rest of its answer, roll back and close; then they exit with code 143.
+  The socket never closes in the middle of an answer (NPS 7.2 restarts when
+  it does). A target that waits for input ends at once. Send SIGTERM, not
+  SIGKILL, and give the run some seconds to end.
 
 Runs standalone or under Meltano. PyPI / Meltano-hub publication coming soon.
 

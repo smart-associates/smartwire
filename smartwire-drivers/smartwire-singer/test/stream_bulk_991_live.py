@@ -16,6 +16,10 @@ Checks on each host:
     the bookmark on, and the target upserts them;
   - a bad value fails the load: the run raises with no row value in the
     error, rolls back, and the target table keeps its rows;
+  - a wide stream (4 free strings that share the 15000-character budget,
+    50 NUMBERs and one BIGINT, BOOLEAN, DATE, TIMESTAMP and NUMERIC(12,3))
+    loads: the tight field widths keep the external table below 65535
+    bytes, and the extreme values of each type fit their fields;
   - no temp directory of the target is left.
 """
 import asyncio
@@ -31,7 +35,7 @@ sys.path[:0] = [os.path.join(HERE, ".."), os.path.join(HERE, "..", "..", "smartw
 import smartwire_async as sa  # noqa: E402
 from smartwire_singer import tap, target  # noqa: E402
 
-SRC, SEED, DST, BAD = "I991_SRC", "I991_SEED", "I991_DST", "I991_BAD"
+SRC, SEED, DST, BAD, WIDE = "I991_SRC", "I991_SEED", "I991_DST", "I991_BAD", "I991_WIDE"
 TRICKY = ["NULL", "null", "", "a|b", "a\\b", "x" + chr(10) + "y", "x" + chr(13) + "z",
           "€ uro", "\\NULL", "tab" + chr(9) + "x", "bell" + chr(7), chr(1) + chr(31)]
 N = len(TRICKY) + 1 + 2000  # tricky rows, the NULL row, the generated rows
@@ -95,7 +99,8 @@ def setup(host):
 
 
 def teardown(host):
-    asyncio.run(sql_all(host, ["DROP TABLE %s" % t for t in (SRC, SEED, DST, BAD)], ignore=True))
+    asyncio.run(sql_all(host, ["DROP TABLE %s" % t for t in (SRC, SEED, DST, BAD, WIDE)],
+                         ignore=True))
 
 
 def run_tap(host, stream_cfg, state=None):
@@ -191,6 +196,40 @@ def run(label, host):
         s1 = asyncio.run(rows_of(host, "SELECT s FROM %s WHERE id = 1" % DST))
         check(label, "failed load rolled back: rows unchanged", n == str(N + 1) and s1 == [["NULL"]],
               (n, s1))
+        # The wide stream (#991 review W-S1).
+        props = {"s%d" % i: {"type": ["string", "null"]} for i in range(4)}
+        props.update({"n%d" % i: {"type": ["number", "null"]} for i in range(50)})
+        props.update({"i": {"type": ["integer", "null"]}, "b": {"type": ["boolean", "null"]},
+                      "d": {"type": ["string", "null"], "format": "date"},
+                      "t": {"type": ["string", "null"], "format": "date-time"},
+                      "p": {"type": ["string", "number", "null"], "x-precision": 12,
+                            "x-scale": 3}})
+        r1 = {"s0": "x" * 3750, "s1": chr(233) * 3750, "s2": "y", "s3": None,
+              "n0": "-1234567890123456789012345678.1234567890", "n1": "1E+5",
+              "n2": "0.0000000001", "i": -9223372036854775808, "b": False,
+              "d": "-0043-03-15", "t": "-0043-03-15T10:20:30.123456", "p": "-123456789.125"}
+        r1.update({"n%d" % i: i for i in range(3, 50)})
+        lines = [json.dumps({"type": "SCHEMA", "stream": WIDE, "key_properties": [],
+                             "schema": {"properties": props}})]
+        # The JSON numbers as JSON numbers (the target parses them exactly).
+        rec = json.dumps({"type": "RECORD", "stream": WIDE, "record": r1})
+        for k in ("n0", "n1", "n2", "p"):
+            rec = rec.replace('"%s": "%s"' % (k, r1[k]), '"%s": %s' % (k, r1[k]))
+        lines.append(rec)
+        lines.append(json.dumps({"type": "RECORD", "stream": WIDE, "record": {"s2": "only"}}))
+        try:
+            run_target(host, "\n".join(lines))
+            got = asyncio.run(rows_of(host, "SELECT length(s0), length(s1), n0, n1, n2, n49, i, b,"
+                                      " d, t, p FROM %s WHERE s3 IS NULL AND s2 = 'y'" % WIDE))
+            n = asyncio.run(rows_of(host, "SELECT count(*) FROM %s" % WIDE))[0][0]
+            want = ["3750", "3750", "-1234567890123456789012345678.1234567890",
+                    "100000.0000000000", "0.0000000001", "49.0000000000",
+                    "-9223372036854775808", "false", "0044-03-15 BC",
+                    "0044-03-15 10:20:30.123456 BC", "-123456789.125"]
+            check(label, "wide stream loads; extreme values fit their fields",
+                  n == "2" and len(got) == 1 and got[0] == want, (n, got, want))
+        except Exception as e:
+            check(label, "wide stream loads; extreme values fit their fields", False, repr(e))
         check(label, "no temp directory left", ours() == before, (before, ours()))
     finally:
         teardown(host)

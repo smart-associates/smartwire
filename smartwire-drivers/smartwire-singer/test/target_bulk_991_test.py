@@ -38,14 +38,20 @@ class _Res:
 
 
 class _Conn:
-    _tx_failed = False
+    # The driver keeps its flag private; the target must read the public
+    # property transaction_failed (a private name can change).
+    _failed = False
+
+    @property
+    def transaction_failed(self):
+        return self._failed
 
     async def execute(self, sql):
         LOG.append(sql)
-        if self._tx_failed and not sql.startswith("ROLLBACK"):
+        if self._failed and not sql.startswith("ROLLBACK"):
             raise smartwire_async.SmartWireError("aborted", sqlstate="25P02")
         if sql.startswith("ROLLBACK"):
-            self._tx_failed = False
+            self._failed = False
         return 0
 
     async def query(self, sql):
@@ -61,7 +67,7 @@ class _Conn:
                 with open(os.path.join(d, "TESTDB.nzbad"), "w") as fh:
                     fh.write("2|" + SECRET + "\n")
             if MODE["fail"]:
-                self._tx_failed = True
+                self._failed = True
                 raise smartwire_async.SmartWireError(MODE["fail"])
             rows = read_rows(sql)
             LOADS.append((sql.split()[2], rows))
@@ -256,6 +262,45 @@ check("keyed: stage, DELETE EXISTS, INSERT, DROP",
       == ["CREATE TABLE", "CREATE TEMP", "DELETE FROM", "DROP TABLE"], LOG)
 err = run([schema({"id": I, "a": S}, keys=["id"]), rec({"a": "no key"})])
 check("keyed: a record with no key raises", isinstance(err, ValueError), repr(err))
+
+# 8. Tight field widths (#991 review): a wide stream (4 free strings that
+#    share the 15000-character budget, 50 numbers, and one column of each
+#    other type) keeps its external table below 65535 bytes. NPS counts 4
+#    bytes for an NVARCHAR character and 1 for a VARCHAR byte.
+import re  # noqa: E402
+
+N = {"type": ["number", "null"]}
+wide = {"s%d" % i: S for i in range(4)}
+wide.update({"n%d" % i: N for i in range(50)})
+wide.update({"i": I, "b": B, "d": D, "t": {"type": ["string", "null"], "format": "date-time"},
+             "p": {"type": ["string", "number", "null"], "x-precision": 12, "x-scale": 3}})
+err = run([schema(wide), rec({"s0": "x" * 3750, "n0": 1, "i": -9223372036854775808,
+                              "b": False, "d": "-0043-03-15",
+                              "t": "-0043-03-15T10:00:00.123456789", "p": "-123456789.125"})])
+load = [x for x in LOG if isinstance(x, str) and " FROM EXTERNAL " in x]
+decl = re.findall(r"X\d+ (n?varchar)\((\d+)\)", load[0]) if load else []
+size = sum(int(n) * (4 if t == "nvarchar" else 1) for t, n in decl)
+check("wide stream: loads", err is None and len(decl) == len(wide), repr(err))
+check("wide stream: external row below 65535 bytes", 0 < size + 2 * len(decl) <= 65535, size)
+fields = dict(re.findall(r"(X\d+) (n?varchar\(\d+\))", load[0])) if load else {}
+cols = list(wide)
+want = {"n0": "varchar(41)", "i": "varchar(20)", "b": "varchar(5)", "d": "varchar(16)",
+        "t": "varchar(32)", "p": "varchar(15)"}
+got = {c: fields.get("X%d" % (cols.index(c) + 1)) for c in want}
+check("tight widths: numeric(p,s) p+3, bigint 20, boolean 5, date 16, timestamp 32",
+      got == want, got)
+# The value at the column scale, never the exponent form: trailing zeros
+# and 1E+5 fit their field.
+P52 = {"type": ["string", "number", "null"], "x-precision": 5, "x-scale": 2}
+err = run([schema({"p": P52, "n": N}),
+           '{"type":"RECORD","stream":"s1","record":{"p":1.50000000000000,"n":1E+5}}',
+           '{"type":"RECORD","stream":"s1","record":{"p":-999.99,"n":-0.0000000001}}'])
+check("numeric text at the column scale, no exponent", err is None and table_rows()
+      == [["1.50", "100000.0000000000"], ["-999.99", "-0.0000000001"]], (repr(err), table_rows()))
+err = run([schema({"p": P52}), rec({"p": 123456})])
+check("numeric too large for its field: refused before the load, no value",
+      isinstance(err, ValueError) and "123456" not in str(err)
+      and not any(" FROM EXTERNAL " in str(x) for x in LOG), repr(err))
 
 print("%d failure(s)" % failures)
 sys.exit(1 if failures else 0)

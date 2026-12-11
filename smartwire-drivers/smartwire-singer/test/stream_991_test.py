@@ -106,8 +106,9 @@ seq = [e for e in LOG if e[0] in ("row", "emit")]
 want = [("row", 1), ("emit", "SCHEMA"), ("emit", "RECORD"), ("row", 2), ("emit", "RECORD"),
         ("row", 3), ("emit", "RECORD"), ("emit", "STATE")]
 check("SCHEMA after the first row; each RECORD before the next row", seq == want, seq)
-check("rows read with conn.stream()", [e[0] for e in LOG if e[0] in ("stream", "query")]
-      == ["stream"], LOG)
+check("rows read with conn.stream(), after a LIMIT 0 probe of the key",
+      [e[0] for e in LOG if e[0] in ("stream", "query")] == ["query", "stream"]
+      and [e[1] for e in LOG if e[0] == "query"][0].endswith(") _sw_probe LIMIT 0"), LOG)
 state = [m for m in msgs if m["type"] == "STATE"][-1]["value"]
 check("bookmark is the last key", state["bookmarks"]["inc"]["replication_key_value"]
       == "2024-05-02 11:00:00.5", state)
@@ -120,7 +121,7 @@ st = put("st.json", {"bookmarks": {"inc": {"replication_key": "TS",
                                            "replication_key_value": "2024-05-02 11:00:00.5"}}})
 msgs, err = run("--config", CFG, "--state", st)
 sql = [e[1] for e in LOG if e[0] == "stream"][0]
-check("incremental SQL", sql == "SELECT * FROM (SELECT * FROM t) _sw_inc WHERE TS >= "
+check("incremental SQL", sql == "SELECT * FROM (SELECT * FROM t\n) _sw_inc WHERE TS >= "
       "'2024-05-02 11:00:00.5' ORDER BY TS", sql)
 check("incremental reads from the bookmark on",
       [m["record"]["ID"] for m in msgs if m["type"] == "RECORD"] == [3], msgs)
@@ -158,6 +159,8 @@ msgs, err = run("--config", BAD)
 check("unknown replication_key raises", isinstance(err, ValueError) and "NOPE" in str(err)
       and "is not a column of stream" in str(err), repr(err))
 check("unknown replication_key: no RECORD", "RECORD" not in [m["type"] for m in msgs], msgs)
+check("unknown replication_key: refused before the stream starts",
+      not any(e[0] == "stream" for e in LOG), LOG)
 
 # 6. Discover reads the columns with LIMIT 0, never the rows.
 msgs, err = run("--config", CFG, "--discover")
@@ -165,6 +168,46 @@ q = [e for e in LOG if e[0] in ("query", "stream")]
 check("discover: one LIMIT 0 query, no stream", len(q) == 1 and q[0][0] == "query"
       and q[0][1].endswith(" LIMIT 0"), q)
 check("discover: catalog has the stream", msgs and msgs[-1]["streams"][0]["stream"] == "inc", msgs)
+
+# 7. The bookmark is the last non-NULL key. A row with a NULL key at the
+#    end (a server that sorts NULL last) must not drop the bookmark.
+TABLE.append(["4", None])
+msgs, err = run("--config", CFG)
+TABLE.pop()
+state = [m for m in msgs if m["type"] == "STATE"][-1]["value"]
+check("NULL key at the end: bookmark is the last non-NULL key", err is None
+      and state["bookmarks"].get("inc", {}).get("replication_key_value")
+      == "2024-05-02 11:00:00.5", state)
+
+# 8. Stream SQL that ends with a -- comment: the ")" of each wrap is on a
+#    new line, so the comment does not hide it.
+CMT = put("cmt.json", {"host": "h", "database": "d", "user": "u", "streams": [
+    {"stream": "inc", "sql": "SELECT * FROM t -- note", "replication_key": "TS"}]})
+msgs, err = run("--config", CMT)
+sent = [e[1] for e in LOG if e[0] in ("query", "stream")]
+run("--config", CMT, "--discover")
+sent += [e[1] for e in LOG if e[0] in ("query", "stream")]
+check("trailing -- comment: every wrap keeps its alias", err is None and len(sent) == 3 and all(
+    re.search(r"\) _sw_(probe|inc|disc)", re.sub(r"--[^\n]*", "", q)) for q in sent), sent)
+
+# 9. A value that does not convert: the error names the stream and the
+#    column, never the value (it goes to the pipeline logs).
+import traceback  # noqa: E402
+TABLE.append(["SECRET4711", "2024-06-01 00:00:00"])
+msgs, err = run("--config", CFG)
+TABLE.pop()
+text = "" if err is None else "".join(traceback.format_exception(type(err), err, err.__traceback__))
+check("bad INT value: error names the column, no value", isinstance(err, ValueError)
+      and "column ID" in str(err) and "SECRET4711" not in text, text[-300:])
+
+# 10. SIGTERM: cancel and drain before the close. The test runs the tap
+#     and the target in child processes against a fake server; it lives in
+#     its own file and runs from here, in the CI step of this file.
+import subprocess  # noqa: E402
+r = subprocess.run([sys.executable, os.path.join(HERE, "sigterm_991_test.py")],
+                   capture_output=True, text=True, timeout=300)
+print(r.stdout, end="")
+check("sigterm_991_test passes", r.returncode == 0, r.stderr[-2000:])
 
 print("%d failure(s)" % failures)
 sys.exit(1 if failures else 0)

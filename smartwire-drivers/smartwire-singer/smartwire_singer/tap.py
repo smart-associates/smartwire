@@ -47,6 +47,11 @@ except ImportError:  # dev-checkout convenience
             "pip install /path/to/smartwire-drivers/smartwire-python-async"
         ) from None
 
+try:
+    from . import _sigterm
+except ImportError:  # run as a script from this directory
+    import _sigterm
+
 # PG-style type OIDs → JSON-Schema types for the Singer SCHEMA message.
 # #810: BYTEINT is OID 2500 (measured on NPS 7.2 and 11.2). It was typed string.
 _INT = {2500, 21, 23, 20}
@@ -250,6 +255,26 @@ def _plan(cfg: Dict[str, Any], catalog: Optional[Dict[str, Any]]) -> List[Dict[s
     return out
 
 
+def _wrap(body: str, alias: str) -> str:
+    """The stream SQL as a subquery. The ")" goes on a new line: a "--"
+    comment at the end of the stream SQL must not hide it."""
+    return f"SELECT * FROM ({body}\n) {alias}"
+
+
+def _row_record(name: str, cols: List[str], oids: List[int], row) -> Dict[str, Any]:
+    """One RECORD from one row. A value that does not convert raises with
+    the stream, the column and the type, never the value: a value can be
+    personal data, and the error goes to the pipeline logs (#991)."""
+    rec = {}
+    for i, col in enumerate(cols):
+        try:
+            rec[col] = _record_value(oids[i], row[i])
+        except (ValueError, ArithmeticError, TypeError) as e:
+            raise ValueError(f"stream {name}: column {col} (type OID {oids[i]}): a value does"
+                             f" not convert ({type(e).__name__})") from None
+    return rec
+
+
 def _stream_head(name: str, p: Dict[str, Any], rows, rkey: Optional[str]):
     """#991: emit the SCHEMA message of a stream from the columns of its
     RowStream, and return (column names, type OIDs, index of the
@@ -307,7 +332,14 @@ async def _run(cfg: Dict[str, Any], discover: bool,
                 # last row gives the next bookmark.
                 rk = _ident(rkey)
                 body = sql.strip().rstrip(";")
-                sql = f"SELECT * FROM ({body}) _sw_inc"
+                # #991: check the replication key with the columns (LIMIT 0)
+                # before the stream starts. An error inside the stream
+                # comes only after the server has begun to send rows.
+                probe = await conn.query(_wrap(body, "_sw_probe") + " LIMIT 0")
+                if rk.upper() not in [c[0].upper() for c in probe.columns]:
+                    raise ValueError("replication_key %r is not a column of stream %r"
+                                     % (rkey, name))
+                sql = _wrap(body, "_sw_inc")
                 bm = bookmarks.get(name, {})
                 if bm.get("replication_key") == rkey and \
                         bm.get("replication_key_value") is not None:
@@ -325,7 +357,7 @@ async def _run(cfg: Dict[str, Any], discover: bool,
                 # #991: the catalog needs the columns, not the rows. The
                 # full query read every row of the table into memory.
                 body = sql.strip().rstrip(";")
-                res = await conn.query(f"SELECT * FROM ({body}) _sw_disc LIMIT 0")
+                res = await conn.query(_wrap(body, "_sw_disc") + " LIMIT 0")
                 schema = {"type": "object", "properties": _schema_props(res)}
                 meta = {"selected-by-default": True,
                         "table-key-properties": p["key_properties"],
@@ -355,10 +387,11 @@ async def _run(cfg: Dict[str, Any], discover: bool,
                     if head is None:
                         head = _stream_head(name, p, rows, rkey)
                     cols, oids, kidx = head
-                    rec = {cols[i]: _record_value(oids[i], row[i])
-                           for i in range(len(cols))}
+                    rec = _row_record(name, cols, oids, row)
                     _emit({"type": "RECORD", "stream": name, "record": rec})
-                    if kidx is not None:
+                    if kidx is not None and row[kidx] is not None:
+                        # The last non-NULL key: a NULL key (where the
+                        # server sorts NULL last) never ends the bookmark.
                         last_key = row[kidx]
                 if head is None:
                     # No row: the driver knows the columns at the end.
@@ -400,7 +433,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     state = _load(args.state)
     if state and "value" in state and "bookmarks" not in state:
         state = state["value"]          # a saved STATE message
-    asyncio.run(_run(cfg, args.discover, _load(args.catalog), state))
+    catalog = _load(args.catalog)
+    try:
+        # #991: a SIGTERM cancels the running statement and drains its
+        # answer before the socket closes (NPS 7.2 restarts, #188).
+        _sigterm.run("tap-smartwire", lambda: _run(cfg, args.discover, catalog, state))
+    except _sigterm.Terminated as e:
+        sys.stderr.write(f"tap-smartwire: {e}\n")
+        return 143
     return 0
 
 
