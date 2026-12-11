@@ -133,6 +133,8 @@ jobs:
           python test/char_encoding_945_test.py
           python test/session_settings_978_test.py
           python test/executemany_978_test.py
+          python test/pool_978_test.py
+          python test/notices_978_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
