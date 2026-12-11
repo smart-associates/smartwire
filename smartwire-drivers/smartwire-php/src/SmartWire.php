@@ -802,29 +802,6 @@ final class SmartWire
     }
 
     /**
-     * (#175) The transaction state: TX_IDLE, TX_ACTIVE or TX_FAILED. NPS sends
-     * no transaction status, so smartwire keeps it from the command tags and
-     * errors. In TX_FAILED every statement except ROLLBACK throws SQLSTATE
-     * 25P02 and is not sent; COMMIT sends ROLLBACK and throws SQLSTATE 40000.
-     * A closed connection is TX_IDLE (the server rolls back an open
-     * transaction when the session ends).
-     */
-    /**
-     * (#188) Statement timeout in milliseconds; 0 (default) = none. When a
-     * statement runs longer, libsmartwire sends the NPS cancel request on a
-     * new socket, reads the rest of the answer to the end (at most 10 s),
-     * and closes the connection only if that fails: NPS 7.2 restarts the
-     * whole system when a client closes its socket while a query runs. The
-     * call then throws "query timed out after N ms and was cancelled: ..."
-     * and the connection stays usable. A transaction that the cancelled call
-     * itself opened is rolled back; one you opened earlier stays failed
-     * (TX_FAILED) until your ROLLBACK.
-     *
-     * PHP runs one call at a time, so no PHP code can run while a query()
-     * call waits: the timeout is the way to stop such a statement. Inside a
-     * stream, cancel() stops it too (#985).
-     */
-    /**
      * (#985) Cancel the statement that runs on this connection. PHP runs
      * one call at a time, so a statement runs while PHP code runs only
      * inside a stream: call cancel() in the foreach body of stream() (or
@@ -881,6 +858,21 @@ final class SmartWire
         self::$ffi->smartwire_set_drain_timeout($this->conn, $milliseconds);
     }
 
+    /**
+     * (#188) Statement timeout in milliseconds; 0 (default) = none. When a
+     * statement runs longer, libsmartwire sends the NPS cancel request on a
+     * new socket, reads the rest of the answer to the end (at most 10 s),
+     * and closes the connection only if that fails: NPS 7.2 restarts the
+     * whole system when a client closes its socket while a query runs. The
+     * call then throws "query timed out after N ms and was cancelled: ..."
+     * and the connection stays usable. A transaction that the cancelled call
+     * itself opened is rolled back; one you opened earlier stays failed
+     * (TX_FAILED) until your ROLLBACK.
+     *
+     * PHP runs one call at a time, so no PHP code can run while a query()
+     * call waits: the timeout is the way to stop such a statement. Inside a
+     * stream, cancel() stops it too (#985).
+     */
     public function setQueryTimeout(int $milliseconds): void
     {
         $this->requireOpen();
@@ -919,6 +911,100 @@ final class SmartWire
         self::$ffi->smartwire_set_unload_timestamp($this->conn, $on ? 1 : 0);
     }
 
+    /**
+     * (#985) Open a transaction: smartwire_begin() sends BEGIN. With a
+     * transaction open (also a failed one) it sends nothing and throws
+     * SQLSTATE 25001: NPS answers a second BEGIN with a notice only, so a
+     * nested BEGIN would read as a new transaction.
+     * @throws SmartWireException
+     */
+    public function beginTransaction(): void
+    {
+        $this->txCall('smartwire_begin', 'BEGIN');
+    }
+
+    /**
+     * (#985) Commit the open transaction (smartwire_commit()). With no
+     * transaction open it sends nothing and throws 25P01: NPS answers such a
+     * COMMIT with a success tag, so a lost BEGIN would look like a commit.
+     * In a failed transaction (TX_FAILED) libsmartwire sends ROLLBACK and
+     * this throws 40000. A COMMIT that the server rolls back throws 40000;
+     * a COMMIT whose answer breaks off throws 08007 (outcome unknown: check
+     * the data before a retry). After it returns, no transaction is open.
+     * @throws SmartWireException
+     */
+    public function commit(): void
+    {
+        $this->txCall('smartwire_commit', 'COMMIT');
+    }
+
+    /**
+     * (#985) Roll back (smartwire_rollback()). It sends ROLLBACK also with no
+     * transaction open (the server then sends a notice), so it is safe in a
+     * clean-up path. After it returns, no transaction is open.
+     * @throws SmartWireException
+     */
+    public function rollBack(): void
+    {
+        $this->txCall('smartwire_rollback', 'ROLLBACK');
+    }
+
+    /** (#985) True while a transaction is open (TX_ACTIVE or TX_FAILED). */
+    public function inTransaction(): bool
+    {
+        return $this->transactionStatus() !== self::TX_IDLE;
+    }
+
+    /**
+     * (#985) Run $fn($this) in a transaction: BEGIN, then COMMIT when $fn
+     * returns, and its value. When $fn throws, roll back and throw the SAME
+     * exception. A failed roll-back is logged at WARNING (error_log) and
+     * never replaces the exception of $fn. A failed COMMIT throws (40000 or
+     * 08007, see commit()). Inside an open transaction it throws 25001 and
+     * does not run $fn.
+     * @template T
+     * @param callable(SmartWire): T $fn
+     * @return T
+     */
+    public function transaction(callable $fn)
+    {
+        $this->beginTransaction();
+        try {
+            $result = $fn($this);
+        } catch (\Throwable $e) {
+            try {
+                $this->rollBack();
+            } catch (\Throwable $r) {
+                error_log('SmartWire WARNING: the roll-back after a failed transaction() failed: '
+                          . $r->getMessage());
+            }
+            throw $e;
+        }
+        $this->commit();
+        return $result;
+    }
+
+    /** (#985) One libsmartwire transaction call: 0, or -1 with the error. */
+    private function txCall(string $fn, string $what): void
+    {
+        $this->notices = [];
+        $this->requireOpen();
+        $this->afterCall(function () use ($fn, $what): void {
+            if ((int) self::$ffi->$fn($this->conn) !== 0) {
+                throw self::failure((string) self::cstr(self::$ffi->smartwire_error($this->conn)), $what, [],
+                                    $this->libSqlState());
+            }
+        });
+    }
+
+    /**
+     * (#175) The transaction state: TX_IDLE, TX_ACTIVE or TX_FAILED. NPS sends
+     * no transaction status, so smartwire keeps it from the command tags and
+     * errors. In TX_FAILED every statement except ROLLBACK throws SQLSTATE
+     * 25P02 and is not sent; COMMIT sends ROLLBACK and throws SQLSTATE 40000.
+     * A closed connection is TX_IDLE (the server rolls back an open
+     * transaction when the session ends).
+     */
     public function transactionStatus(): int
     {
         if ($this->conn === null) {

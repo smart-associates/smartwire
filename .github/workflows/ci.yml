@@ -647,6 +647,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/cancel_test.php
       # (#985) cancel() inside a stream: CancelRequest, 57014, the connection stays usable
       - run: php -d ffi.enable=1 smartwire-php/test/cancel_985_test.php
+      # (#985) beginTransaction/commit/rollBack/transaction(): 25001, 25P01, 40000, 22021 keeps the transaction
+      - run: php -d ffi.enable=1 smartwire-php/test/transaction_985_test.php
       # (#235) closed connection, NUL in SQL, duplicate column names, bool and array params
       - run: php -d ffi.enable=1 smartwire-php/test/issue235_test.php
       # (#280) a bound float round-trips exactly; NAN and INF are refused
