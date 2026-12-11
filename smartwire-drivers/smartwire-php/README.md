@@ -64,8 +64,9 @@ $nz->close();
 ```
 
 `connect()` takes an optional `securityLevel` (0 prefer unsecured, 2/3 TLS),
-`libPath`, `localDataDir`, `sslVerify`, `sslRootCert` and
-`requireForwardSecrecy`. `connectKerberos()` takes the same last five.
+`libPath`, `localDataDir`, `sslVerify`, `sslRootCert`,
+`requireForwardSecrecy`, `drainTimeoutMs` and `charVarcharEncoding`.
+`connectKerberos()` takes the same options.
 
 `localDataDir` turns on external-table file containment. The appliance names
 the client file for each external-table load, unload and log transfer. With
@@ -93,6 +94,40 @@ $nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret',
 ```
 
 Offline test: `php -d ffi.enable=1 test/ssl_verify_test.php`.
+
+## Encoding of CHAR and VARCHAR (#952)
+
+NPS keeps CHAR, VARCHAR and VARFIXEDCHAR values in one byte per character.
+The driver decodes these bytes as LATIN9 (ISO 8859-15) by default. Some
+sites keep LATIN1 text, or the raw UTF-8 bytes of an application, in these
+types. Set `charVarcharEncoding` to the encoding of your data. The driver
+always returns PHP strings in UTF-8.
+
+| Value (case is ignored) | Decode |
+|---|---|
+| `null` (default), `'latin9'`, `'latin-9'`, `'iso-8859-15'` | LATIN9 |
+| `'latin1'`, `'latin'`, `'iso-8859-1'` | LATIN1 |
+| `'utf8'`, `'utf-8'` | UTF-8 |
+
+```php
+$nz = SmartWire::connect('nps-host', 'DEVELOPMENT', 'admin', 'secret',
+                         charVarcharEncoding: 'utf8');
+```
+
+- NCHAR, NVARCHAR and JSON are always UTF-8. The option does not change them.
+- Text rows of a statement with no FROM come in the session encoding. The
+  option does not change them.
+- An unknown value throws at connect, before any network I/O.
+- With `'utf8'`, a CHAR or VARCHAR value that is not valid UTF-8 fails the
+  statement. The message names the column. `getSqlState()` gives `'22021'`.
+  The value never becomes null, an empty string or a replacement character.
+  The driver reads the server answer to its end first, so the connection
+  stays usable. In `stream()`, the rows before the bad row arrive first.
+- The option needs a libsmartwire that reads it. An older library would
+  decode LATIN9 in silence, so the driver refuses the connect with an error
+  that names the library.
+
+Offline test: `php -d ffi.enable=1 test/char_varchar_encoding_952_test.php`.
 
 ## TLS forward secrecy (#134) and the TLS floor (#179)
 
@@ -298,13 +333,15 @@ public static function connect(string $host, string $database, string $user,
     string $password, int $port = 5480, int $securityLevel = 0,
     ?string $libPath = null, ?string $localDataDir = null,
     ?string $sslVerify = null, ?string $sslRootCert = null,
-    bool $requireForwardSecrecy = false, int $drainTimeoutMs = 60000): SmartWire
+    bool $requireForwardSecrecy = false, int $drainTimeoutMs = 60000,
+    ?string $charVarcharEncoding = null): SmartWire
 
 public static function connectKerberos(string $host, string $database,
     string $user = '', int $port = 5480, int $securityLevel = 0,
     ?string $libPath = null, ?string $localDataDir = null,
     ?string $sslVerify = null, ?string $sslRootCert = null,
-    bool $requireForwardSecrecy = false, int $drainTimeoutMs = 60000): SmartWire
+    bool $requireForwardSecrecy = false, int $drainTimeoutMs = 60000,
+    ?string $charVarcharEncoding = null): SmartWire
 ```
 
 Both throw `SmartWireException` when the connect fails. The message holds the reason from libsmartwire. `connectKerberos()` uses the ticket cache (`KRB5CCNAME`) and has no `$password`. `$host` must be the fully qualified name in the appliance keytab.
@@ -323,6 +360,7 @@ Both throw `SmartWireException` when the connect fails. The message holds the re
 | `$sslRootCert` | `?string` | `null` | PEM file with the appliance certificate or its CA. Setting it implies `'ca'`. |
 | `$requireForwardSecrecy` | `bool` | `false` | Refuse a TLS session without forward secrecy, before the login. See [TLS forward secrecy](#tls-forward-secrecy-134-and-the-tls-floor-179). |
 | `$drainTimeoutMs` | `int` | `60000` | Drain timeout in ms for an early end of `stream()`. `0` is no limit. Allowed 0 to 2147483647. |
+| `$charVarcharEncoding` | `?string` | `null` (LATIN9) | Decode of CHAR and VARCHAR: `'latin9'`, `'latin1'` or `'utf8'`, with the spellings in [Encoding of CHAR and VARCHAR](#encoding-of-char-and-varchar-952). An unknown value throws before any network I/O. |
 
 TCP keepalive has no PHP option. The driver leaves it at the libsmartwire default, which is on.
 
