@@ -18,4 +18,6 @@ dependencies = []
 
 # #817: the SQLSTATE rules ship with the package.
 [tool.setuptools.package-data]
-smartwire_async = ["error-rules.json"]
+# #978: the session-settings catalog, a byte copy of
+# smartwire-drivers/session-settings.json (a test checks it).
+smartwire_async = ["error-rules.json", "session-settings.json"]

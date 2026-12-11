@@ -58,6 +58,11 @@ from decimal import Decimal
 from typing import Any, List, Optional, Sequence, Tuple
 
 from smartwire_async import _kerberos
+# #978: the session-settings resolver. _session.py is a byte copy of
+# smartwire-python driver-src/smartwire/session.py, and session-settings.json
+# of smartwire-drivers/session-settings.json (a test checks both), so every
+# driver reads the shared catalog with the same rules.
+from smartwire_async import _session
 
 _log = logging.getLogger("smartwire_async")
 
@@ -1225,6 +1230,31 @@ class Connection:
     _stream: Optional["_StreamCore"] = None
     # #816: the no-message limit of a drain after an early stream end.
     _drain_timeout = 60.0
+    # #978: the query_timeout (seconds, 0 = no limit) and where it comes
+    # from. connect() sets them from the session setting query_timeout; the
+    # pool puts them back on release.
+    _query_timeout = 0.0
+    _query_timeout_source = "connection.query_timeout"
+    _session_query_timeout: Tuple[float, str] = (0.0, "connection.query_timeout")
+
+    @property
+    def query_timeout(self) -> float:
+        """#978: the limit in seconds of each statement of query(),
+        query_all(), execute(), query_params() and executemany(), and the
+        default timeout of stream(). 0 means no limit. The session setting
+        query_timeout (docs/session-settings.md) gives the value at
+        connect; set this attribute to change it. A statement that runs
+        longer is cancelled with the NPS CancelRequest, its answer is read
+        to its end, and the call raises SmartWireError (sqlstate 57014). The
+        connection stays usable. SQL text with BEGIN, COMMIT, ROLLBACK,
+        ABORT, END or START is never timed out: a cancel there would leave
+        the outcome of the transaction unknown."""
+        return self._query_timeout
+
+    @query_timeout.setter
+    def query_timeout(self, value) -> None:
+        self._query_timeout = _check_query_timeout(value, "connection.query_timeout")
+        self._query_timeout_source = "connection.query_timeout"
 
     @property
     def in_transaction(self) -> bool:
@@ -1539,6 +1569,7 @@ class Connection:
         # Wait for it (at most about _DRAIN_SECONDS), then run.
         await self._wait_recovery()
         self._check_can_run(sql)
+        limit = self._statement_timeout(sql)
         self._busy = True
         # #188: the answer is read in its own task. When the caller is
         # cancelled (asyncio.CancelledError, also the timeout of
@@ -1548,18 +1579,71 @@ class Connection:
         self._work = work
         handed_over = False
         try:
-            return await asyncio.shield(work)
-        except asyncio.CancelledError:
+            if not limit:
+                return await asyncio.shield(work)
+            try:
+                return await asyncio.wait_for(asyncio.shield(work), limit)
+            except asyncio.TimeoutError:
+                pass
+            # #978: query_timeout. Cancel and read the answer to its end
+            # (#188: never a close mid-query), then raise. The caller waits
+            # for the drain, so the connection is free when the error comes.
+            handed_over = True
             if not work.done():
+                self._recovery = asyncio.ensure_future(self._cancel_and_drain(work))
+                await asyncio.shield(self._recovery)
+            else:
+                self._busy = False
+                self._work = None
+            return self._timed_out(work, limit)
+        except asyncio.CancelledError:
+            if not handed_over and not work.done():
                 handed_over = True
                 self._recovery = asyncio.ensure_future(self._cancel_and_drain(work))
-            elif not work.cancelled():
+            elif work.done() and not work.cancelled():
                 work.exception()   # the answer came in the same step; mark it read
             raise
         finally:
             if not handed_over:
                 self._busy = False
                 self._work = None
+
+    def _statement_timeout(self, sql: str) -> float:
+        """#978: the query_timeout of this SQL text, or 0. Text with
+        transaction control is never timed out (see query_timeout). With no
+        cancel key, a timeout cannot be enforced: refuse before the send
+        (docs/session-settings.md 9.6.1), never run the statement unbounded
+        in silence."""
+        limit = self._query_timeout
+        if not limit or _has_tx_control(sql):
+            return 0
+        if self._backend_key is None:
+            raise SmartWireError(
+                f"query_timeout is set ({limit:g} s, from {self._query_timeout_source}) but the"
+                " server sent no cancel key, so the driver cannot enforce it; nothing was sent")
+        return limit
+
+    def _timed_out(self, work: asyncio.Future, limit: float) -> List[Result]:
+        """#978: the outcome of a statement after its query_timeout and
+        the drain. A statement that ended by itself during the cancel
+        returns its results: it ran to its end. A server error that is not
+        the cancel stays that error."""
+        why = (f"query timeout: the statement ran longer than {limit:g} s (query_timeout, from"
+               f" {self._query_timeout_source}); the driver cancelled it")
+        if work.cancelled():
+            raise SmartWireError(why + " and the answer did not end in time, so the connection"
+                                 " is closed", sqlstate="57014")
+        exc = work.exception()
+        if exc is None:
+            return work.result()
+        text = str(exc).lower()
+        if isinstance(exc, SmartWireError) and ("cancelled" in text or "canceled" in text
+                                                or "transaction block is aborted" in text):
+            # NPS answers a cancel with "Query was cancelled." or, in
+            # NZPLSQL, "Current transaction block is aborted" (section 9.10).
+            raise SmartWireError(why + "; the connection is usable", sqlstate="57014",
+                                 results=exc.results) from exc
+        raise exc
 
     def _check_can_run(self, sql: str) -> None:
         """The checks before a statement is sent (query_all and stream)."""
@@ -1588,7 +1672,10 @@ class Connection:
                timeout: Optional[float] = None) -> "RowStream":
         """#816: run ONE SELECT and give its rows as the caller reads them,
         with flat memory. query() and query_all() keep the whole result.
-        See RowStream for the close, cancel and timeout rules."""
+        See RowStream for the close, cancel and timeout rules. #978: with
+        timeout None, the query_timeout of the connection applies (0: none)."""
+        if timeout is None and self._query_timeout:
+            timeout = self._query_timeout
         return RowStream(self, sql, fetch_size, timeout)
 
     async def _exec(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
@@ -3493,6 +3580,43 @@ def _set_tcp_keepalive(sock, idle: int, interval: int, count: int,
     return missing
 
 
+def _check_query_timeout(value, source: str) -> float:
+    """#978: query_timeout must be a finite number of seconds in the range
+    of the query_timeout row of the session catalog (the same limits as the
+    session setting, and as smartwire-python #448). 0 means no limit."""
+    try:
+        row = _session.load_catalog().get("query_timeout") or {}
+    except _session.SettingError as e:
+        raise SmartWireError(str(e)) from None
+    low, high = row.get("min", 0), row.get("max")
+    if (isinstance(value, bool) or not isinstance(value, numbers.Real)
+            or not math.isfinite(value) or value < low
+            or (high is not None and value > high)):
+        raise SmartWireError(f"query_timeout (from {source}) must be a number of seconds from"
+                             f" {low} to {high} (0 means no limit), not {value!r}")
+    return float(value)
+
+
+async def _apply_session_settings(c: "Connection", settings: list) -> None:
+    """#978: run the active 'set' rows in rule_order, one statement each
+    (docs/session-settings.md section 6). A failed statement is never
+    skipped: it fails connect(), which closes the socket. The server has
+    answered the statement, so the close is not mid-query."""
+    for row, sql, checked, source in _session.statements(settings):
+        try:
+            await c.query(sql)
+        except SmartWireError as e:
+            raise SmartWireError(f"session setting '{row['name']}' failed: {e} (from {source})",
+                                 sqlstate=e.sqlstate) from e
+        _log.debug("smartwire_async: session setting %s = %r applied (from %s)",
+                   row["name"], checked, source)
+    for row, checked, _lit, source in settings:
+        if row["apply"] == "client" and _session.normalise(row["name"]) == "query_timeout":
+            c._query_timeout = _check_query_timeout(checked, source)
+            c._query_timeout_source = source
+    c._session_query_timeout = (c._query_timeout, c._query_timeout_source)
+
+
 async def connect(*, host: str, database: str, user: str, password: str = None,
                   port: int = 5480, security_level: int = 0,
                   kerberos: bool = False,
@@ -3508,7 +3632,8 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                   char_varchar_encoding: str = "latin9",
                   drain_timeout: float = 60.0,
                   unload_overwrite: bool = False,
-                  unload_timestamp: bool = False) -> Connection:
+                  unload_timestamp: bool = False,
+                  session: Optional[dict] = None) -> Connection:
     """Open a connection. security_level: 0 prefer unsecured (default),
     1 only unsecured, 2 prefer TLS, 3 only TLS. Any other value raises
     SmartWireError before any network I/O (#233). A failed or cancelled
@@ -3600,7 +3725,17 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     sends no message for drain_timeout seconds, the driver closes the
     connection and raises. The limit starts again at each message. It also
     applies before the first message: a sort longer than drain_timeout
-    then fails. Raise it when you expect long sorts."""
+    then fails. Raise it when you expect long sorts.
+
+    session (#978): NPS session settings, as a dict such as
+    {"time_zone": "Europe/Warsaw", "client_application_name": "etl",
+    "query_timeout": 300}. The names and values are the rows of the shared
+    catalog session-settings.json (docs/session-settings.md), the same as
+    in smartwire-python. The machine file, the user file and the
+    SMARTWIRE_SESSION_* environment variables apply too; this argument wins.
+    A bad name, value or file raises SmartWireError before any network
+    I/O. The driver runs each SET after login; a failed SET fails connect()
+    and closes the socket. query_timeout becomes Connection.query_timeout."""
     # #233: a security option must fail closed, before any network I/O.
     # Unchecked, 9 hung for ever, -1 gave a CLEARTEXT session and "2" a
     # struct.error. Only the integers 0 to 3 pass. bool is an int subclass
@@ -3652,6 +3787,13 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         raise ValueError(f"drain_timeout must be a number of seconds above 0, not {drain_timeout!r}")
     keepalive_tuning = _check_keepalive_options(
         (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count))
+    # #978: resolved and checked before any network I/O (docs section 4): a
+    # bad name, value or file fails here, and no socket is opened.
+    try:
+        settings = _session.resolve(host, port, database, session,
+                                    log=logging.getLogger("smartwire_async.session"))
+    except _session.SettingError as e:
+        raise SmartWireError(str(e)) from None
     if require_forward_secrecy and security_level == 1:
         # #134 amendment: level 1 never attempts TLS. Refuse before any I/O.
         raise SmartWireError(_FS_NEEDS_TLS)
@@ -3699,6 +3841,7 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                      password=password, security_level=security_level, kerberos=kerberos,
                      ssl_verify=ssl_verify, ssl_root_cert=ssl_root_cert,
                      require_forward_secrecy=require_forward_secrecy)
+        await _apply_session_settings(c, settings)    # #978: after the bootstrap SETs
     except ConnectionError as e:
         # #447: a TCP reset in the login phase escaped as a raw OSError.
         # The caller catches SmartWireError, so wrap it (and still close).
