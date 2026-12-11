@@ -80,6 +80,12 @@ check(SW.render_params("SELECT ?, ?, ?, ?", [Date(2026, 1, 2), DateTime(2026, 1,
       "Date, DateTime, Time and Decimal render as literals")
 e = threw(() -> SW.render_params("SELECT ?", [Date(0, 1, 1)]))
 check(e isa SW.SmartWireError, "a Date before year 1 is refused")
+# A TIME of NPS holds microseconds: a Time with nanoseconds has no exact
+# literal, and the driver must refuse it, not round it.
+e = threw(() -> SW.render_params("SELECT ?", [Time(1, 2, 3) + Nanosecond(1)]))
+check(e isa SW.SmartWireError && occursin("nanosecond", e.msg), "a Time with nanoseconds is refused")
+check(SW.render_params("SELECT ?", [Time(1, 2, 3) + Microsecond(4)]) == "SELECT '01:02:03.000004'",
+      "a Time with microseconds renders exactly")
 
 # ---- 4. through the driver (fake appliance) -------------------------------------
 const REFUSE_ROLLBACK = Ref(false)

@@ -34,7 +34,10 @@ end
 const WIDE = [(SmartWire.T_NCHAR, "NCHAR"), (SmartWire.T_NVARCHAR, "NVARCHAR"),
               (SmartWire.T_JSON, "JSON"), (SmartWire.T_JSONB, "JSONB"),
               (SmartWire.T_JSONPATH, "JSONPATH")]
-for (t, name) in WIDE, enc in (:latin9, :latin1, :utf8), (bad, why) in BAD_SEQS
+# (#1063) JSON, JSONB and JSONPATH follow contract 9.11 since the owner
+# decision: test/json_encoding_1063_test.jl. NCHAR and NVARCHAR stay strict.
+const STRICT = WIDE[1:2]
+for (t, name) in STRICT, enc in (:latin9, :latin1, :utf8), (bad, why) in BAD_SEQS
     local e = try one(t, bad, enc); nothing catch x; x end
     check(e isa SmartWire.CharDecodeError && e.col == 1 && occursin(name, e.what),
           "$name under $enc: $why throws CharDecodeError ($(repr(e)))")

@@ -280,11 +280,12 @@ function positional(params)
 end
 
 "Run a prepared statement with its values; returns the `Result`."
-function query(st::Statement, params=())
+function query(st::Statement, params=(); timeout=nothing)
     p = positional(params)
     length(p) == st.nparams || throw(SmartWireError("$(length(p)) parameters supplied but " *
         "$(st.nparams) placeholders; nothing was sent"))
-    st.nparams == 0 ? query(st.conn, st.sql) : query_params(st.conn, st.sql, p)
+    st.nparams == 0 ? query(st.conn, st.sql; timeout=timeout) :
+        query_params(st.conn, st.sql, p; timeout=timeout)
 end
 
 # Bound values of the types that typed results return, so a value read from
@@ -298,7 +299,13 @@ function literal(v::Dates.DateTime)
     Dates.year(v) >= 1 || throw(SmartWireError("a DateTime before year 1 has no literal here: $v"))
     "'" * Dates.format(v, "yyyy-mm-dd HH:MM:SS.sss") * "'"
 end
-literal(v::Dates.Time) = "'" * string(v) * "'"
+# A TIME of NPS holds microseconds. A value with nanoseconds is refused: the
+# driver never drops digits of a bound value in silence.
+function literal(v::Dates.Time)
+    Dates.nanosecond(v) == 0 || throw(SmartWireError("a Time with nanoseconds has no literal " *
+        "here: NPS TIME holds microseconds ($v)"))
+    "'" * string(v) * "'"
+end
 # Only digits, a sign and a point: a bare NUMERIC literal, as for an Integer.
 literal(v::Decimal) = " " * string(v)
 

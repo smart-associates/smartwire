@@ -792,6 +792,19 @@ jobs:
       # (#986) typed values, cursors, prepare, transaction do-block, notices, Tasks
       - run: julia --project=. test/dbapi_986_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      # (#1067) no cancel after the complete answer, and the late 'E' (contract 9.10.1)
+      - run: julia --project=. test/late_cancel_1067_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#1063) JSON, JSONB and JSONPATH: UTF-8, else LATIN9 (contract 9.11)
+      - run: julia --project=. test/json_encoding_1063_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#986) session settings from the shared catalog, with the catalog copy check
+      - run: julia --project=. test/session_settings_986_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#986) the query timeout of non-stream calls
+      - run: julia --project=. test/query_timeout_986_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#1041) the catalog API and the DDL reconstruction, with the catalog copy check
       # (#986) DBInterface.jl and Tables.jl: package extension and include mode.
       # Only these tests need registry packages; the driver needs none.
       - run: julia --project=test/interfaces -e 'using Pkg; Pkg.instantiate()'

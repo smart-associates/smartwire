@@ -46,16 +46,18 @@ or a Tuple). The result is a Tables.jl table:
   on the connection throws "busy".
 
 `typed=false` gives the text of each value instead of Julia types.
+`timeout` (seconds) replaces the query timeout of the connection for this call.
 """
-function DBInterface.execute(st::SW.Statement, params=(); typed::Bool=true, stream::Bool=false)
+function DBInterface.execute(st::SW.Statement, params=(); typed::Bool=true, stream::Bool=false,
+                             timeout=nothing)
     if stream
         p = SW.positional(params)
         length(p) == st.nparams || throw(SW.SmartWireError("$(length(p)) parameters supplied " *
             "but $(st.nparams) placeholders; nothing was sent"))
         sql = st.nparams == 0 ? st.sql : SW.render_params(st.sql, p)
-        return SW.StreamCursor(SW.stream(st.conn, sql); typed=typed)
+        return SW.StreamCursor(SW.stream(st.conn, sql; timeout=timeout); typed=typed)
     end
-    SW.Cursor(SW.query(st, params); typed=typed)
+    SW.Cursor(SW.query(st, params; timeout=timeout); typed=typed)
 end
 DBInterface.execute(c::SW.Connection, sql::AbstractString, params=(); kw...) =
     DBInterface.execute(SW.prepare(c, sql), params; kw...)
