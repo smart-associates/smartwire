@@ -202,7 +202,11 @@ conn = await smartwire_async.connect(..., session={
 ```
 
 - A bad name, value or file raises `SmartWireError` before any network I/O.
-- After login the driver runs one `SET` for each setting, in catalog order.
+- After login the driver first sends `SET CLIENT_VERSION = 'Release 12.0.5.0'`,
+  the value of every smartwire driver (#1024). Without it, NPS 11.2 refuses
+  JSON, JSONB and JSONPATH values ("Client does not support JSON
+  datatype"). With it, they come as text, with their own type names.
+- Then the driver runs one `SET` for each setting, in catalog order.
   A failed `SET` fails `connect()`, and the driver closes the socket.
 - `query_timeout` (seconds, 0 = no limit) is a client setting. It becomes
   `conn.query_timeout`, which you can also set. The limit applies to the

@@ -76,6 +76,11 @@ _FS_NEEDS_TLS = ("require_forward_secrecy needs a TLS session, but the server de
                  " (or the security level allows cleartext); the connection was closed before"
                  " authentication.")
 _DRAIN_SECONDS = 10.0
+# #1024: the client version that every smartwire driver announces after
+# login (the same value in every driver). NPS 11.2 sends JSON from 11.0.10,
+# JSONB from 11.1.0 and JSONPATH from 11.2 (measured). Review this value
+# when a new NPS release adds a type that the decoders do not know.
+_CLIENT_VERSION = "Release 12.0.5.0"
 # #477: the reason when the server stopped a load ('x') and then went silent.
 _SERVER_ABORT = "cancelled by server (parser abort)"
 _HS_ERROR_SECONDS = 5.0     # #273: one deadline for the whole read of a handshake error text
@@ -4344,8 +4349,13 @@ async def _login(c: Connection, reader: asyncio.StreamReader, writer: asyncio.St
             # password the bare form: _read_error_body reads both.
             raise SmartWireError("authentication failed: " + await c._read_error_body())
 
-    # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
-    # keep the stored encoding — see decode paths) + ISO dates.
+    # 6. session bootstrap. #1024 (owner decision 2026-12-11): first the
+    # client version, as the Go driver does. NPS 11.2 refuses JSON, JSONB
+    # and JSONPATH ("Client does not support JSON datatype") to a session
+    # with no or an old CLIENT_VERSION. NPS 7.2 accepts the statement.
+    await c.query(f"SET CLIENT_VERSION = '{_CLIENT_VERSION}'")
+    # Then UTF-8 for frontend-computed text (dbos tuples keep the stored
+    # encoding — see decode paths) + ISO dates.
     await c.query("set nz_encoding to 'utf8'")
     # #488: the one SET DATESTYLE the driver sends itself.
     c._own_datestyle = True
