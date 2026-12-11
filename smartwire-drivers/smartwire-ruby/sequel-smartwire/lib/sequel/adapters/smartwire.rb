@@ -98,7 +98,111 @@ module Sequel
         "DROP TABLE #{quote_schema_table(name)}#{' IF EXISTS' if options[:if_exists]}"
       end
 
+      # ---- (#1017) schema parsing through the catalog API of the driver ----
+      # Every catalog query comes from the driver's catalog-queries.json.
+      # A failed catalog read raises Sequel::DatabaseError: it never gives
+      # an empty list.
+      def supports_schema_parsing? = true
+      def supports_foreign_key_parsing? = true
+
+      # The tables of the current database as Symbols. schema: one schema
+      # (default: every schema of the database).
+      def tables(opts = OPTS) = catalog_names(:tables, :tablename, opts)
+
+      # The views of the current database as Symbols.
+      def views(opts = OPTS) = catalog_names(:views, :viewname, opts)
+
+      # NPS has no indexes (a zone map needs none), so every table has none.
+      def indexes(_table, _opts = OPTS) = {}
+
+      # The foreign keys of a table, in Sequel's form. NPS records a foreign
+      # key and does not enforce it.
+      def foreign_key_list(table, opts = OPTS)
+        m = output_identifier_meth
+        with_catalog(opts) do |cat|
+          schema, name = catalog_relation(cat, table, opts)
+          cat.keys(name, schema: schema)[:foreign_keys].group_by { |r| r[:constraintname] }.map do |cname, rows|
+            { name: m.call(cname), columns: rows.map { |r| m.call(r[:attname]) },
+              key: rows.map { |r| m.call(r[:pkattname]) }, table: m.call(rows.first[:pkrelation]),
+              on_update: fk_action(rows.first[:updt_type]), on_delete: fk_action(rows.first[:del_type]),
+              deferrable: rows.first[:deferrable].to_s.upcase == 'DEFERRABLE' }
+          end
+        end
+      end
+
       private
+
+      # (#1017) Run the block with the Catalog of a connection. A driver
+      # error becomes a Sequel::DatabaseError, as for every statement.
+      def with_catalog(opts)
+        synchronize(opts[:server]) do |conn|
+          yield conn.catalog
+        rescue ::SmartWire::Error => e
+          raise_error(e, disconnect: e.is_a?(::SmartWire::ConnectionLostError) || conn.closed?)
+        end
+      end
+
+      def catalog_names(reader, column, opts)
+        m = output_identifier_meth
+        schema = opts[:schema] && input_identifier_meth.call(opts[:schema].to_s)
+        with_catalog(opts) do |cat|
+          cat.public_send(reader, nil, schema: schema && ::SmartWire::Catalog.like_exact(schema)).map { |r| m.call(r[column]) }
+        end
+      end
+
+      # [schema, name] of a table or view as NPS stores them. With no
+      # schema: the one schema of the database that holds the name. A name
+      # in no schema, or in more than one, raises: a guess could give the
+      # columns of another table.
+      def catalog_relation(cat, table, opts)
+        im = input_identifier_meth(opts[:dataset])
+        schema, name = schema_and_table(table)
+        name = im.call(name.to_s)
+        schema ||= opts[:schema]
+        return [im.call(schema.to_s), name] if schema
+
+        exact = ::SmartWire::Catalog.like_exact(name)
+        found = (cat.tables(exact) + cat.views(exact)).map { |r| r[:schema] }.uniq
+        return [found.first, name] if found.size == 1
+
+        raise Sequel::DatabaseError, "no table or view #{name.inspect} in the current database" if found.empty?
+
+        raise Sequel::DatabaseError, "the name #{name.inspect} is in the schemas #{found.sort.join(', ')}: " \
+                                     'give the schema (Sequel[:schema][:table])'
+      end
+
+      # Sequel's DB.schema: [[column, {db_type:, allow_null:, default:,
+      # primary_key:}], ...]. Sequel adds :type and :ruby_default.
+      def schema_parse_table(table_name, opts)
+        m = output_identifier_meth(opts[:dataset])
+        with_catalog(opts) do |cat|
+          schema, name = catalog_relation(cat, table_name, opts)
+          cols = cat.columns(name, schema: schema)
+          pk = cat.query('primary_key', schema: schema, relation: name).map { |r| r[:attname] }
+          cols.map do |r|
+            # auto_increment false: NPS has no auto-increment column (Sequel
+            # assumes one for an integer primary key).
+            [m.call(r[:attname]), { db_type: r[:format_type], type: schema_column_type(r[:format_type]),
+                                    allow_null: ![true, 't', 'true'].include?(r[:attnotnull]),
+                                    default: r[:coldefault], primary_key: pk.include?(r[:attname]),
+                                    auto_increment: false }]
+          end
+        end
+      end
+
+      # NPS type names that Sequel's rules do not know: NATIONAL CHARACTER
+      # (VARYING), BYTEINT, and TIMESTAMP, TIME WITH TIME ZONE and INTERVAL.
+      def schema_column_type(db_type)
+        case db_type.to_s
+        when /\Anational character/i then :string
+        when /\Abyteint/i then :integer
+        when /\Atime with time zone|\Ainterval/i then :string # the driver gives a String
+        else super
+        end
+      end
+
+      # 'NO ACTION' gives :no_action.
+      def fk_action(text) = text.to_s.downcase.tr(' ', '_').to_sym
 
       # Not named run: Sequel::Database#run is public API.
       def driver_call(conn, sql, &blk)

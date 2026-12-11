@@ -30,10 +30,10 @@ DB.drop_table?(:items)                             # DROP TABLE "ITEMS" IF EXIST
 - `insert` returns nil: NPS has no RETURNING and no auto-increment column. Give the key (for example from `NEXT VALUE FOR seq`).
 - `Dataset#stream` reads the rows with `each_row`. Inside its block, the same connection runs no other statement (the driver raises "busy"): read first, then write.
 - Errors are `Sequel::DatabaseError` with the driver error as `wrapped_exception` (with `sqlstate`). A lost link is a `Sequel::DatabaseDisconnectError`.
-- Schema parsing (`DB.schema`, `DB.tables`, `DB.indexes`) is not in this adapter: it needs the catalog API of the driver (#950). `Sequel::Model` works: it reads the columns of a dataset.
+- Schema parsing (#1017) uses the catalog API of the driver: `DB.tables`, `DB.views`, `DB.schema(:table)`, and `DB.foreign_key_list(:table)`. `DB.tables(schema: 'ADMIN')` lists one schema; with no schema it lists every schema of the database. `DB.schema(:t)` finds the one schema that holds the name; a name in more than one schema raises, and `DB.schema(Sequel[:admin][:t])` names the schema. `DB.indexes` gives `{}`: NPS has no indexes. NPS records a primary or foreign key and does not enforce it. A failed catalog read raises `Sequel::DatabaseError`; it never gives an empty list. `Sequel::Model` works.
 
 ## ActiveRecord
 
-An ActiveRecord adapter is feasible but larger: Arel visitor, quoting, type map, column definitions, and schema statements and the schema dumper, which need the catalog API (#950). It should come after that API.
+An ActiveRecord adapter is feasible but larger: Arel visitor, quoting, type map, column definitions, and schema statements and the schema dumper on the catalog API of the driver (`client.catalog`, #1017).
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
