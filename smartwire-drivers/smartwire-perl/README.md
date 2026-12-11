@@ -266,11 +266,12 @@ NPS 11.2. The driver measures it at connect, in the same round trip as `SET
 DateStyle` (a `VARCHAR(1)` probe), and never guesses it. When the probe
 fails, the driver warns and the sizes from the declaration are `undef`.
 
-## BOOLEAN and VARBINARY with no FROM (#666)
+## BOOLEAN, VARBINARY and ST_GEOMETRY with no FROM (#666)
 
 A query with no FROM clause gives the same value as the table path: BOOLEAN
-is `true` or `false`, VARBINARY is a byte string of the raw bytes. A
-VARBINARY text that is not `X'<hex>'` dies.
+is `true` or `false`, VARBINARY and ST_GEOMETRY are a byte string of the raw
+bytes. A VARBINARY or ST_GEOMETRY text that is not `X'<hex>'` dies. Before,
+an ST_GEOMETRY value with no FROM came back as the text `X'<hex>'`.
 
 ## CHAR and VARCHAR encoding (#951)
 
@@ -343,6 +344,7 @@ this. Use a `local_data_dir` that only the driver user can write.
 - **Behaviour change (#984): DBI `execute` of a text with several statements.** Before, the handle held only the LAST result set that had columns. Now the handle holds the FIRST set that has columns. Call `$sth->more_results` to move to the next set. Code that read the last set of such a text must call `more_results` until it returns false, or must send one statement for each `execute`. A text with one statement is not affected. `NAME`, `TYPE`, `PRECISION`, `SCALE` and `NUM_OF_FIELDS` follow the current set.
 - **Behaviour change (#1066): no cancel after the complete answer.** `cancel`, a `die` from an alarm handler and `disconnect` hold the cancel request while bytes of the answer are already received. See "No cancel after the complete answer" above. `$sth->cancel` no longer cancels the stream of another handle.
 - **Behaviour change (#1063): JSON, JSONB and JSONPATH decode.** A value with LATIN9 bytes now reads; before, it failed with `22021`. The option `json_encoding` forces one decode.
+- **ST_GEOMETRY with no FROM** now gives the raw bytes, as a table row does. Before, it gave the text `X'<hex>'`.
 - **Session start (#1024).** The first statement after login is `SET CLIENT_VERSION = 'Release 12.0.5.0'`. NPS 11.2 then returns JSON, JSONB and JSONPATH columns as text. Before, `SELECT *` on such a table failed on NPS 11.2.
 
 ## API reference

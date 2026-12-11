@@ -655,6 +655,8 @@ jobs:
       - run: perl smartwire-perl/test/late_cancel_1066_test.pl
       # (#1063) JSON, JSONB and JSONPATH read as UTF-8 or LATIN9; the option json_encoding
       - run: perl smartwire-perl/test/json_encoding_1063_test.pl
+      # (#666) text rows by type; ST_GEOMETRY text X'..' gives bytes
+      - run: perl smartwire-perl/test/text_row_types_666_test.pl
       - run: make -C smartwire-c all
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#656) an unload never replaces a file without setUnloadOverwrite(true)

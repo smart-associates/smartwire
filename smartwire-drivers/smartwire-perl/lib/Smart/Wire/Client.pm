@@ -1507,11 +1507,15 @@ sub _step {
                 $v = 'true'  if $v eq 't';
                 $v = 'false' if $v eq 'f';
             }
-            elsif ($oid == 2568 || $oid == 2569) {
+            elsif ($oid == 2568 || $oid == 2569 || $oid == 2552) {
                 # (#666) VARBINARY (2569: a hex literal) comes as the text
                 # X'00FF'. The table path gives the raw bytes. A text in
                 # another form dies: wrong bytes must never look like data.
-                Carp::croak("VARBINARY text is not X'..': $v")
+                # ST_GEOMETRY (2552) comes in the same form (measured live on
+                # NPS 7.2 and 11.2: CAST(X'0102FF' AS ST_GEOMETRY(20)) is
+                # the text X'0102FF'). Before, the caller got that text,
+                # while a table row gave the 3 bytes.
+                Carp::croak(($oid == 2552 ? 'ST_GEOMETRY' : 'VARBINARY') . " text is not X'..': $v")
                     unless $v =~ /\A[Xx]'((?:[0-9A-Fa-f]{2})*)'\z/;
                 push @row, pack('H*', $1);
                 next;
