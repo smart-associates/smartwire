@@ -4233,17 +4233,18 @@ class Connection():
 
     def _cancel_ticket(self):
         # Caller holds _cancel_lock (s.9.6.3): take pid and key here, send
-        # outside the lock.
+        # outside the lock. Review N4: the ticket also names the statement
+        # that it cancels.
         warn_tls = False
         if not self._cancel_tls_warned and _is_tls_socket(self._usock):
             self._cancel_tls_warned = warn_tls = True
         pid, key = self._backend_key_data
-        return pid, key, warn_tls
+        return pid, key, warn_tls, getattr(self, "_statement_seq", None)
 
     CANCEL_CONNECT_TIMEOUT = 5.0
 
     def _send_cancel(self, ticket):
-        pid, key, warn_tls = ticket
+        pid, key, warn_tls = ticket[:3]
         packet = struct.pack("!iiii", 16, 80877102, pid, key)
         # NPS does TLS only inside its own handshake: a TLS-first cancel
         # socket hangs, and a plaintext cancel works on a TLS session
@@ -4296,8 +4297,19 @@ class Connection():
                 s.close()
         self.log.info("cancel request sent for backend pid %s", pid)
         # #1025: a late cancel can abort an idle transaction; the end of
-        # the statement reads its answer.
-        self._late_cancel_sent = True
+        # the statement reads its answer. Review N4: set under the lock,
+        # and only while the statement of the ticket is the last one. The
+        # end of a statement waits for a send CANCEL_CONNECT_TIMEOUT at
+        # most, so a slower send must not mark the next statement.
+        lock = getattr(self, "_cancel_lock", None)
+        with self._cancel_cv() if lock is not None else _NO_LOCK:
+            if len(ticket) < 4 or ticket[3] == getattr(
+                    self, "_statement_seq", None):
+                self._late_cancel_sent = True
+            else:
+                self.log.warning("the cancel request for backend pid %s "
+                                 "ended after the next statement started",
+                                 pid)
         return True
 
     def handle_ERROR_RESPONSE(self, data, ps):

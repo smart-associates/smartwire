@@ -857,6 +857,32 @@ def test_held_cancel_thread_ends_when_release_is_lost():
     print("ok   the held cancel thread ends when its release is lost")
 
 
+def test_slow_send_does_not_mark_next_statement():
+    """Review N4: the end of a statement waits for a cancel send for
+    CANCEL_CONNECT_TIMEOUT at most. A send that outlives that wait must
+    not mark the NEXT statement as cancelled (its end would then wait for
+    a late error, and a pool would close the session)."""
+    srv = Server()
+    c = _conn(srv, autocommit=True)
+    cur = c.cursor()
+    cur.execute("SELECT ROWS 1")
+    _rows(cur)
+    with c._cancel_cv():
+        ticket = c._cancel_ticket()     # taken for the statement before
+    cur.execute("SELECT ROWS 1")        # the next statement
+    _rows(cur)
+    c._send_cancel(ticket)              # the slow send ends only now
+    assert not c._late_cancel_sent, \
+        "a slow cancel send marked the next statement"
+    with c._cancel_cv():
+        ticket = c._cancel_ticket()
+    c._send_cancel(ticket)
+    assert c._late_cancel_sent, "a send for this statement must mark it"
+    srv.close()
+    print("ok   a cancel send that outlives its statement does not mark "
+          "the next one")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
