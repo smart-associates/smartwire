@@ -292,7 +292,9 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
          */
         private void restoreSession() throws SQLException {
             if (!sessionRecorded) return;
-            if (physical.isReadOnly() != initialReadOnly) physical.setReadOnly(initialReadOnly);
+            // NPS refuses SET CATALOG in a read-only session (live, NPS 11.2):
+            // switch read-write on first, and read-only on last.
+            if (physical.isReadOnly() && !initialReadOnly) physical.setReadOnly(false);
             if (catalogSet) {
                 physical.setCatalog(initialCatalog);
                 catalogSet = false;
@@ -303,6 +305,7 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
             }
             if (!java.util.Objects.equals(physical.getClientInfo(SmartWireConnection.APP_INFO), initialApp))
                 physical.setClientInfo(SmartWireConnection.APP_INFO, initialApp);
+            if (physical.isReadOnly() != initialReadOnly) physical.setReadOnly(initialReadOnly);
         }
 
         /** unwrap(iface) for an interface that the proxy p implements: give p, never the object of the driver. */

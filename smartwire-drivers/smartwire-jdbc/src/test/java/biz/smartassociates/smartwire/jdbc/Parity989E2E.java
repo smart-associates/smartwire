@@ -9,9 +9,10 @@ import javax.sql.PooledConnection;
 
 /**
  * Live proof for #989: SmartWireDataSource, SmartWireConnectionPoolDataSource
- * (logical handle close: rollback, drain of an open set, reuse) and the
- * CallableStatement batch. Objects I989_T, I989_P, I989_FAIL and I989_REF
- * are dropped at the end. Small data only (NPS 7.2 is fragile); every
+ * (logical handle close: rollback, drain of an open set, reuse, #1031 session
+ * restore) and the CallableStatement batch; #1024: JSON, JSONB and JSONPATH
+ * on NPS 11.x. Objects I989_T, I989_P, I989_FAIL, I989_REF and the schema
+ * I989_S are dropped at the end. Small data only (NPS 7.2 is fragile); every
  * answer is read to its end, and no connection closes under a query.
  * Env: SMARTWIRE_TEST_HOSTS, _USER, _PASSWORD, _DB (a scratch database).
  */
@@ -37,6 +38,8 @@ public class Parity989E2E {
                     setup(c);
                     dataSource(label, ds, h, db, user, pwd);
                     pool(label, h, db, user, pwd);
+                    poolSession(label, c, h, db, user, pwd);
+                    json(label, c);
                     callableBatch(label, c);
                 } finally { cleanup(c); }
             } catch (SQLException e) {
@@ -61,7 +64,7 @@ public class Parity989E2E {
 
     static void cleanup(Connection c) {
         for (String s : new String[]{"DROP PROCEDURE I989_P(INTEGER)", "DROP PROCEDURE I989_FAIL(INTEGER)",
-                "DROP PROCEDURE I989_REF()", "DROP TABLE I989_T IF EXISTS"}) {
+                "DROP PROCEDURE I989_REF()", "DROP TABLE I989_T IF EXISTS", "DROP SCHEMA I989_S RESTRICT", "DROP TABLE I989_RO IF EXISTS"}) {
             try { exec(c, s); } catch (SQLException ignore) { /* not there */ }
         }
     }
@@ -128,6 +131,96 @@ public class Parity989E2E {
         } finally {
             pc.close();
         }
+    }
+
+    /**
+     * #1031 S2: read-only, catalog, schema and ApplicationName that a handle
+     * set through the Connection API are back to the first values for the
+     * next handle. The schema check needs CREATE SCHEMA; without the
+     * privilege it is printed as SKIP, not counted.
+     */
+    static void poolSession(String label, Connection c, String h, String db, String user, String pwd) throws SQLException {
+        // A schema to switch to: I989_S, or else another schema of the database.
+        String other = null;
+        try { exec(c, "CREATE SCHEMA I989_S"); other = "I989_S"; }
+        catch (SQLException e) {
+            try (Statement s = c.createStatement();
+                 ResultSet rs = s.executeQuery("SELECT SCHEMA FROM _V_SCHEMA WHERE SCHEMA <> CURRENT_SCHEMA ORDER BY SCHEMA LIMIT 1")) {
+                if (rs.next()) other = rs.getString(1).trim();
+            } catch (SQLException e2) { /* no schema list: the check is skipped below */ }
+            if (other == null) System.out.println("  SKIP " + label + ": pool schema restore (CREATE SCHEMA: " + e.getSQLState() + ", no other schema)");
+        }
+        boolean haveSchema = other != null;
+        SmartWireConnectionPoolDataSource cpds = new SmartWireConnectionPoolDataSource();
+        cpds.setServerName(h);
+        cpds.setDatabaseName(db);
+        cpds.setUser(user);
+        cpds.setPassword(pwd);
+        PooledConnection pc = cpds.getPooledConnection();
+        Events ev = new Events();
+        pc.addConnectionEventListener(ev);
+        try {
+            Connection h1 = pc.getConnection();
+            String cat0 = text(h1, "SELECT CURRENT_CATALOG"), schema0 = text(h1, "SELECT CURRENT_SCHEMA");
+            String app0 = h1.getClientInfo("ApplicationName");
+            // NPS refuses SET CATALOG in a read-only session: the catalog first.
+            h1.setCatalog("SYSTEM");
+            check(label, "pool session: setCatalog(SYSTEM) works on handle 1", "SYSTEM".equalsIgnoreCase(text(h1, "SELECT CURRENT_CATALOG")));
+            h1.setReadOnly(true);
+            try (Statement s = h1.createStatement()) {
+                s.executeUpdate("CREATE TABLE I989_RO (A INTEGER)");
+                check(label, "pool session: a read-only handle must not write", false);
+            } catch (SQLException e) {
+                check(label, "pool session: the read-only handle cannot write (" + e.getSQLState() + ")", true);
+            }
+            h1.setClientInfo("ApplicationName", "I989_APP");
+            h1.close();
+            Connection h2 = pc.getConnection();
+            check(label, "pool session: the next handle is not read-only", !h2.isReadOnly());
+            check(label, "pool session: the next handle is in " + cat0, cat0.equalsIgnoreCase(text(h2, "SELECT CURRENT_CATALOG")));
+            check(label, "pool session: the schema after the catalog restore is " + schema0, schema0.equalsIgnoreCase(text(h2, "SELECT CURRENT_SCHEMA")));
+            check(label, "pool session: the ApplicationName is back to " + app0,
+                java.util.Objects.equals(app0, h2.getClientInfo("ApplicationName")));
+            try (Statement s = h2.createStatement()) {
+                check(label, "pool session: the next handle writes again", s.executeUpdate("INSERT INTO I989_T VALUES (302)") == 1);
+            }
+            if (haveSchema) {
+                h2.setSchema(other);
+                check(label, "pool session: setSchema(" + other + ") works on handle 2", other.equalsIgnoreCase(text(h2, "SELECT CURRENT_SCHEMA")));
+            }
+            h2.close();
+            Connection h3 = pc.getConnection();
+            check(label, "pool session: handle 3 is in schema " + schema0, schema0.equalsIgnoreCase(text(h3, "SELECT CURRENT_SCHEMA")));
+            h3.close();
+            check(label, "pool session: three connectionClosed events, no error: " + ev.got, ev.got.equals(List.of("closed", "closed", "closed")));
+        } finally {
+            pc.close();
+        }
+    }
+
+    /** #1024: SET CLIENT_VERSION at login: NPS 11.x sends JSON, JSONB and JSONPATH. NPS 7.2 has no JSON type: the login and a query are the check. */
+    static void json(String label, Connection c) throws SQLException {
+        String v = text(c, "SELECT VERSION()");
+        if (v.contains("Release 7.")) {
+            check(label, "CLIENT_VERSION: the login works on " + v, text(c, "SELECT 1").equals("1"));
+            return;
+        }
+        try (Statement s = c.createStatement();
+             ResultSet rs = s.executeQuery("SELECT '{\"a\":1}'::JSON AS J, '{\"a\":1}'::JSONB AS JB, '$.\"a\"'::JSONPATH AS JP, NULL::JSON AS JN")) {
+            ResultSetMetaData md = rs.getMetaData();
+            check(label, "CLIENT_VERSION: a JSON row", rs.next());
+            check(label, "CLIENT_VERSION: JSON value " + rs.getString(1), rs.getString(1) != null && rs.getString(1).contains("\"a\""));
+            check(label, "CLIENT_VERSION: JSONB value " + rs.getString(2), rs.getString(2) != null && rs.getString(2).contains("\"a\""));
+            check(label, "CLIENT_VERSION: JSONPATH value " + rs.getString(3), rs.getString(3) != null && rs.getString(3).contains("a"));
+            check(label, "CLIENT_VERSION: NULL JSON is null", rs.getString(4) == null && rs.wasNull());
+            System.out.println("  INFO " + label + ": type names " + md.getColumnTypeName(1) + ", " + md.getColumnTypeName(2) + ", " + md.getColumnTypeName(3));
+        } catch (SQLException e) {
+            check(label, "CLIENT_VERSION: JSON types on " + v + ": " + e.getSQLState() + " " + e.getMessage(), false);
+        }
+    }
+
+    static String text(Connection c, String sql) throws SQLException {
+        try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery(sql)) { rs.next(); return String.valueOf(rs.getString(1)).trim(); }
     }
 
     static void callableBatch(String label, Connection c) throws SQLException {
