@@ -9,7 +9,7 @@
 drivers:
 
   libnz:
-    version: "0.2.11"
+    version: "0.2.12"
     package: "smartwire"
     display_name: "SmartWire C Library"
     summary: "Smart Associates C client library for IBM® Netezza® (NPS)"
@@ -54,7 +54,7 @@ drivers:
       # produce .dylib), not on this Linux build host — not a defect.
 
   php:
-    version: "0.2.11"
+    version: "0.2.12"
     package: "smartwire-php"
     display_name: "SmartWire for PHP"
     summary: "Smart Associates PHP FFI driver for IBM® Netezza® (requires libnz)"

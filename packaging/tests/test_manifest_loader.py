@@ -40,10 +40,13 @@ def test_every_driver_covers_every_format():
 
 
 def test_all_versions_are_0_2_3():
-    # Package version == driver version; all five drivers declare 0.2.11
-    # (bumped from 0.1.0 for the security fixes, #36-#48).
+    # Package version == driver version. The release raises each driver that
+    # changed. (#1046) The 0.2.12 integration branch raised libnz (the C API
+    # of #981) and php, which depends on that API; jdbc and dotnet stay at
+    # 0.2.11 until their release change.
     drivers = load_manifest(REPO_MANIFEST)
-    assert {d.version for d in drivers.values()} == {"0.2.11"}
+    assert {k: d.version for k, d in drivers.items()} == {
+        "libnz": "0.2.12", "php": "0.2.12", "jdbc": "0.2.11", "dotnet": "0.2.11"}
 
 
 def test_php_depends_on_libnz():

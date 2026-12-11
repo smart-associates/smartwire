@@ -54,7 +54,7 @@ Result values are UTF-8 C strings. A `NULL` pointer is SQL NULL.
 
 | Name | Kind | Meaning |
 |---|---|---|
-| `SMARTWIRE_VERSION` | macro | Version the caller compiled against, for example `"0.2.9"`. |
+| `SMARTWIRE_VERSION` | macro | Version the caller compiled against, for example `"0.2.12"`. It equals the libnz release version (#1046). |
 | `smartwire_conn` | opaque struct | An open connection. One statement in flight at a time. |
 | `smartwire_result` | opaque struct | A fully fetched result set. Free it with `smartwire_result_free()`. |
 | `smartwire_stream` | opaque struct | A row-by-row reader. See [Large results: streams](#large-results-streams-816). |
