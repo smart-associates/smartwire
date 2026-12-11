@@ -979,6 +979,18 @@ module SmartWire
       @cancel_mutex = Mutex.new
       @cancel_cv = ConditionVariable.new
       @cancel_inflight = 0
+      # (9.10.1) A held cancel: the run it is for, when and at which received
+      # byte count it was asked, and whether cancel() asked for it.
+      @hold_run = nil
+      @hold_at = nil
+      @hold_rx = 0
+      @hold_read = 0.0  # seconds the reader has spent reading since the hold
+      @hold_public = false
+      @send_busy = false # one cancel send at a time (9.10.1 step 5)
+      @cancel_out_run = 0 # the run for which a cancel went out (EOF read)
+      @reader_blocked = false # the reader waits on the server, no byte buffered
+      @ext_sending = false # an external-table load sends its file
+      @rx_total = 0 # bytes received on the session
       @running = 0 # number of the running statement; 0 when idle
       @stmt_seq = 0
       @backend_pid = @backend_key = nil
@@ -1008,8 +1020,12 @@ module SmartWire
       # Seconds that the driver reads the answer of a cancelled statement
       # before it closes the connection (#188). Default 10. Tests lower it.
       attr_accessor :drain_seconds
+      # (9.10.1) The wall-clock bound of a held cancel, in seconds. Default
+      # 30 (the contract). Tests lower it.
+      attr_accessor :cancel_hold_seconds
     end
     self.drain_seconds = 10
+    self.cancel_hold_seconds = 30.0
 
     # ---- query channel ------------------------------------------------------
 
@@ -1489,11 +1505,57 @@ module SmartWire
 
       @last_cancel_at = at
       @drain_exc = @handler_exc = nil
+      failed_before = @tx_failed
       close_quietly unless read_late_cancel_error
       raise_drain_exc
+      # (9.10.1) The cancel crossed the complete answer and the server aborted
+      # the transaction: raise 57014 (the connection stays open). An error
+      # that the statement raised already goes on.
+      raise late_cancel_error if @s && @tx_failed && !failed_before && $!.nil?
     rescue *DRIVER_ERRORS => e
+      raise if e.equal?(@late_cancel_err)
       warn "smartwire: WARNING - the read after a late cancel failed (#{e.message}); closing the connection"
       close_quietly
+    end
+
+    def late_cancel_error
+      why = 'reached the server after the statement had completed, and the server aborted the open ' \
+            'transaction: roll back (SQLSTATE 57014)'
+      # The held cancel of a query timeout raises the timeout error.
+      @late_cancel_err = if @budget_out_at then QueryTimeoutError.new("query timeout: the cancel of the query timeout #{why}")
+                         else Error.new("Client#cancel #{why}").tap { |e| e.sqlstate = '57014' }
+                         end
+    end
+
+    # (9.10.1) A late 'E' of a cancel that arrived after the late read: read
+    # it and its 'Z' before the next statement, never as its answer. It
+    # marks the transaction failed, so the statement raises 25P02 and a
+    # COMMIT raises 40000. The connection stays open.
+    def absorb_late_error
+      return unless @in_tx && @s && @cancel_sent_at
+
+      @rbuf ||= +''.b
+      @rpos ||= 0
+      if @rbuf.bytesize == @rpos
+        chunk = @s.read_nonblock(65_536, exception: false)
+        return unless chunk.is_a?(String)
+
+        @rbuf << chunk
+        took(chunk.bytesize)
+      end
+      return unless @rbuf.byteslice(@rpos, 1) == 'E'
+
+      @busy = true
+      @cancel_sent_at = nil
+      if drain_until(mono + CANCEL_SECONDS)
+        warn 'smartwire: WARNING - a late answer to a cancel was read before the statement: the server ' \
+             'aborted the open transaction (roll back)'
+      else
+        close_quietly
+        raise ConnectionLostError, 'the late answer to a cancel did not end; the connection is closed'
+      end
+    rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+      nil # the send reports the broken link
     end
 
     # (#983) Run the SET statements of the resolved session settings, and
@@ -1570,9 +1632,12 @@ module SmartWire
       return call_handler_in_drain(h, text) if in_drain
 
       begin
+        @in_handler = true
         h.call(text)
       rescue StandardError => e
         warn "smartwire: WARNING - the on_notice handler raised #{e.class}: #{e.message}; the statement goes on"
+      ensure
+        @in_handler = false
       end
     end
 
@@ -1585,6 +1650,7 @@ module SmartWire
     # a Fiber scheduler a wait in the handler must not switch back into
     # the drain.
     def call_handler_in_drain(handler, text)
+      @in_handler = true
       kept = Fiber.new(blocking: true) do
         handler.call(text)
         nil
@@ -1598,6 +1664,8 @@ module SmartWire
       end.resume
       @handler_exc ||= kept if kept
       nil
+    ensure
+      @in_handler = false
     end
 
     public
@@ -1609,34 +1677,179 @@ module SmartWire
     # until the server closes that connection, at most 5 s. The running
     # statement then fails with "Query was cancelled." (or "Current
     # transaction block is aborted ..." inside an NZPLSQL procedure).
-    # Returns true when the server took the request, false otherwise. When
-    # no statement runs, it sends nothing and returns false, so a cancel can
-    # never stop the NEXT statement: the end of every statement also waits
-    # (at most 5 s) until each cancel request in flight has finished.
+    # Returns true when the server took the request, or when the driver
+    # holds it (below); false otherwise. When no statement runs, it sends
+    # nothing and returns false, so a cancel can never stop the NEXT
+    # statement: the end of every statement also waits (at most 5 s) until
+    # each cancel request in flight has finished.
+    #
+    # (docs/session-settings.md 9.10.1) A cancel that reaches NPS after the
+    # 'Z' of the statement, inside a transaction, aborts that transaction.
+    # So the driver sends at once only when the reader waits on the server
+    # (no byte buffered), an external-table load sends its file, or a
+    # cancel for this statement went out already. Otherwise it holds the
+    # cancel while the reader takes the bytes that have arrived. It sends
+    # the held cancel when a 5 ms probe finds no byte, after 8 MiB or 1 s
+    # of reading with no 'Z', at cancel_hold_seconds (30 s) of wall-clock
+    # time, or before any close of the socket. A 'Z' voids it.
     def cancel
       return false unless @backend_pid && @backend_key && @peer
 
+      run = nil
       @cancel_mutex.synchronize do
         return false if @running.zero?
 
+        run = @running
+        return true if @send_busy # a send for this statement runs now (9.10.1 step 5)
+
+        unless @reader_blocked || @ext_sending || @cancel_out_run == run
+          start_hold(run, public: true)
+          return true
+        end
+        @send_busy = true
         @cancel_inflight += 1
       end
       sent = false
       begin
         sent = send_cancel_request
       ensure
-        @cancel_mutex.synchronize do
-          # (#1026 S2) The statement reads a late answer to this cancel
-          # before its call returns (late_public_cancel).
-          @public_cancel_at = mono if sent
-          @cancel_inflight -= 1
-          @cancel_cv.broadcast
-        end
+        release_send(run, sent, true)
       end
       sent
     end
 
     private
+
+    # ---- 9.10.1: the held cancel ----------------------------------------
+    HOLD_PROBE = 0.005       # a probe read finds no byte within 5 ms
+    HOLD_BYTES = 8 << 20     # 8 MiB read after the cancel moment with no 'Z'
+    HOLD_READ_SECONDS = 1.0  # 1 s spent reading after the cancel moment
+
+    # Under @cancel_mutex. Hold a cancel for run (one hold per run). A timer
+    # sends it at cancel_hold_seconds, also when the caller stopped reading.
+    def start_hold(run, public:)
+      return if @hold_run == run
+
+      # The reader reads these with no lock: set @hold_run last.
+      @hold_at = mono
+      @hold_rx = @rx_total
+      @hold_read = 0.0
+      @hold_public = public
+      @hold_run = run
+      limit = self.class.cancel_hold_seconds
+      Thread.new do
+        @cancel_mutex.synchronize do
+          deadline = mono + limit
+          while @hold_run == run && (left = deadline - mono).positive?
+            @cancel_cv.wait(@cancel_mutex, left)
+          end
+        end
+        send_held_cancel(run)
+      end
+    end
+
+    def hold_pending?
+      @hold_run && @hold_run == @running && !@send_busy
+    end
+
+    # Send the held cancel of run (the current run when nil), once. A
+    # failed send is a WARNING (send_cancel_request), and the statement
+    # runs on (9.9.3).
+    def send_held_cancel(run = nil)
+      @cancel_mutex.synchronize do
+        run ||= @running
+        return false unless @hold_run && @hold_run == run && @running == run && !@send_busy
+
+        @send_busy = true
+        @cancel_inflight += 1
+      end
+      sent = false
+      begin
+        sent = send_cancel_request
+      ensure
+        # A held cancel can cross the complete answer (the 30 s bound), also
+        # the held cancel of a timeout: the statement reads its late answer
+        # before the call returns.
+        release_send(run, sent, true)
+      end
+      sent
+    end
+
+    # The end of one cancel send. public: the late answer of this cancel is
+    # read before the call returns (late_public_cancel, #1026 S2).
+    def release_send(run, sent, public)
+      @cancel_mutex.synchronize do
+        if sent
+          @cancel_out_run = run
+          @cancel_sent_at = mono
+          @public_cancel_at = mono if public
+        end
+        @hold_run = nil if @hold_run == run # sent or failed: the hold is over
+        @send_busy = false
+        @cancel_inflight -= 1
+        @cancel_cv.broadcast
+      end
+    end
+
+    # The reader has read a 'Z': a held cancel is void (9.10.1 step 3).
+    def void_hold
+      @cancel_mutex.synchronize do
+        next unless @hold_run
+
+        @hold_run = nil
+        @cancel_cv.broadcast
+      end
+    end
+
+    # The reader took bytes: count them, and send a held cancel after 8 MiB
+    # or 1 s of reading with no 'Z'.
+    def took(n)
+      @rx_total = (@rx_total || 0) + n # nil: an instance made with allocate (tests)
+      return unless @hold_run
+
+      send_held_cancel if @rx_total - @hold_rx >= HOLD_BYTES || @hold_read + hold_read_now >= HOLD_READ_SECONDS
+    end
+
+    # The seconds of the current read that count for the held cancel: from
+    # the hold moment, never the wait on the server before it.
+    def hold_read_now
+      t0 = @read_t0
+      at = @hold_at
+      t0 && at ? [mono - [t0, at].max, 0.0].max : 0.0
+    end
+
+    # Before the reader blocks on the server. With a held cancel: a probe of
+    # 5 ms; a byte in that time means "read on" (truthy). Otherwise send the
+    # held cancel, then the reader blocks. The blocked state lets cancel()
+    # send at once.
+    def probe_before_wait(dir)
+      return false unless @hold_run && hold_pending?
+      return :data if SmartWire.wait_ready(@s, dir, HOLD_PROBE)
+
+      send_held_cancel
+      false
+    end
+
+    # A wait of the reader on the server, marked for cancel().
+    def reader_wait(dir, timeout)
+      return SmartWire.wait_ready(@s, dir, timeout) unless @cancel_mutex # an instance made with allocate (tests)
+      return :data if probe_before_wait(dir)
+
+      @cancel_mutex.synchronize { @reader_blocked = true }
+      begin
+        SmartWire.wait_ready(@s, dir, timeout)
+      ensure
+        Thread.handle_interrupt(Object => :never) { @cancel_mutex.synchronize { @reader_blocked = false } }
+      end
+    end
+
+    # Before a close of a socket in the middle of an answer: send the held
+    # cancel first (9.10.1, last rule).
+    def send_held_before_close
+      send_held_cancel if @hold_run && @s
+    rescue StandardError
+      nil
+    end
 
     ABORTED_MSG = 'the transaction is aborted because an earlier statement failed; ' \
                   'roll back (SQLSTATE 25P02)'
@@ -1781,6 +1994,7 @@ module SmartWire
       # still answers with a tag, and it answers COMMIT with "COMMIT" while it
       # rolls back. So refuse the statement here, and make COMMIT a ROLLBACK
       # that raises: nothing may read as committed. ROLLBACK passes.
+      absorb_late_error # (9.10.1) a late 'E' is never the answer of this statement
       refuse_in_failed_tx(sql) if @tx_failed && !first_keyword?(sql, 'ROLLBACK')
 
       @busy = true # until this statement's 'Z' is read (#188)
@@ -1789,6 +2003,7 @@ module SmartWire
       @drain_events = nil # (#1026 M-A) what the drain after a cancel read
       @completed_after_timeout = false # (#1026 M-A) set by timeout_outcome!
       @cancels_sent = 0 # (#1026) the cancels that went out for this statement
+      @budget_out_at = nil # (9.10.1) the timeout moment of a held timeout cancel
       @last_cancel_at = nil
       # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
       @s.write("P\xFF\xFF\xFF\xFF".b + sql.b + "\0")
@@ -1821,6 +2036,7 @@ module SmartWire
         when 'Z' # ReadyForQuery: length (always 0) + empty body
           read_body
           @busy = false
+          void_hold # (9.10.1) the answer is complete: a held cancel is void
           @last_update_count = dml_total if dml_total
           # (#298) A "COMMIT ignored" notice that came AFTER its COMMIT tag is
           # still set here. The COMMIT tag already read as success, so the
@@ -2028,7 +2244,13 @@ module SmartWire
           ext_unload_data(unload_file)
           unload_file = nil
         when 'l'
-          ext_load_file
+          # (9.10.1) While the load sends its file, cancel() sends at once.
+          @cancel_mutex.synchronize { @ext_sending = true }
+          begin
+            ext_load_file
+          ensure
+            @cancel_mutex.synchronize { @ext_sending = false }
+          end
         when 'x'
           read_n(4)
           # (#292) After our EXTAB_ERROR frame the server answers 'x', the log
@@ -2172,6 +2394,7 @@ module SmartWire
     MAX_MESSAGE = 1 << 30
     def next_message_type(sql)
       done = false
+      @read_t0 = mono # (9.10.1) the reading time of a held cancel
       @budget_on = true # (#816) only these waits count for the each_row timeout
       fill(1)
       if STANDARD_TYPES.include?(@rbuf.byteslice(@rpos, 1))
@@ -2196,8 +2419,11 @@ module SmartWire
       # (#1026 S2) The answer can be complete now: it landed as the time ran
       # out. Then no cancel (in a transaction NPS would abort it) and no
       # timeout: read the answer as normal.
-      retry if answer_end_buffered?
-      sent = @backend_pid && @backend_key && @peer && send_cancel_counted
+      # (9.10.1) Not when the held cancel of this timeout went out already:
+      # the server's "Query was cancelled." is then the answer to the
+      # timeout, and the drain reads it.
+      retry if !timeout_cancel_out? && answer_end_buffered?
+      sent = @backend_pid && @backend_key && @peer && (cancel_already_out? || send_cancel_counted)
       unless sent || @drain_exc
         warn 'smartwire: WARNING - the query timeout expired, but the cancel request could not be sent; ' \
              'the statement runs on and the driver reads its answer'
@@ -2216,6 +2442,8 @@ module SmartWire
       done = true
       raise
     ensure
+      @hold_read += hold_read_now if @hold_run
+      @read_t0 = nil
       @budget_on = false
       # (#298) Tell run_query that this statement ended by an interrupt, so it
       # can name the COMMIT outcome after the drain.
@@ -2225,6 +2453,12 @@ module SmartWire
       # 'E'. The statement has ended, so a cancel could only hit the idle
       # session (and abort its transaction): read the 'Z' with no cancel.
       Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql, sent: sql.nil? ? :ended : false) } unless done
+    end
+
+    # (9.10.1) The timeout moment of this statement has passed, and its held
+    # cancel went out (8 MiB, 1 s or the wall-clock bound).
+    def timeout_cancel_out?
+      @budget_out_at && @cancel_mutex.synchronize { @cancel_out_run == @running && @running.nonzero? }
     end
 
     # (#1026) After the drain of a timeout cancel. When a late cancel
@@ -2254,6 +2488,7 @@ module SmartWire
     def finish_statement(late: false)
       @cancel_mutex.synchronize do
         @running = 0
+        @hold_run = nil # (9.10.1) a held cancel of an ended statement is never sent
         @late_reader = Fiber.current if late
         @query_thread = nil
         @cancel_cv.broadcast
@@ -2664,11 +2899,58 @@ module SmartWire
 
     # (#1026) A cancel send that counts: the late-answer check (S2) needs the
     # number of cancels and the time of the last one.
+    # (9.10.1 step 5) Only one cancel send runs for one statement: wait for
+    # a send in flight (a held cancel, cancel()) to end first.
     def send_cancel_counted
-      return false unless send_cancel_shielded
+      run = @running
+      claimed = false
+      3.times do
+        claimed = @cancel_mutex.synchronize do
+          if @send_busy
+            @cancel_cv.wait(@cancel_mutex, CANCEL_SECONDS)
+            false
+          else
+            @send_busy = true
+            @cancel_inflight += 1
+            true
+          end
+        end
+        break if claimed
+      end
+      return false unless claimed
+
+      sent = false
+      begin
+        sent = send_cancel_shielded
+      ensure
+        release_send(run, sent, false)
+      end
+      return false unless sent
 
       @cancels_sent = (@cancels_sent || 0) + 1
       @last_cancel_at = mono
+      true
+    end
+
+    # (9.10.1) A held cancel of this statement went out already (its timer,
+    # or the 8 MiB / 1 s bound): count it, and send no second one. The
+    # timeout drain reads its late answer itself (S2), so the late read of
+    # a public cancel is not needed.
+    def cancel_already_out?
+      at = @cancel_mutex.synchronize do
+        deadline = mono + CANCEL_SECONDS
+        while @send_busy && (left = deadline - mono).positive?
+          @cancel_cv.wait(@cancel_mutex, left)
+        end
+        next nil unless @cancel_out_run == @running && @running.nonzero?
+
+        @public_cancel_at = nil
+        @cancel_sent_at
+      end
+      return false unless at
+
+      @cancels_sent = (@cancels_sent || 0) + 1
+      @last_cancel_at = at
       true
     end
 
@@ -2705,11 +2987,12 @@ module SmartWire
       false # the next read reports the broken link
     end
 
-    # (#1026 S2) Wait until 1 s after the last cancel for the late 'E' of
-    # a cancel that hit the idle transaction. True when the stream is in
-    # step (no late answer, or the late 'E' and 'Z' were read); false
-    # when that read failed.
-    LATE_CANCEL_WAIT = 1.0
+    # (#1026 S2, 9.10.1) Wait at most 0.5 s after the last cancel for the
+    # late 'E' of a cancel that hit the idle transaction. True when the
+    # stream is in step (no late answer, or the late 'E' and 'Z' were
+    # read); false when that read failed. A later 'E' is read before the
+    # next statement (absorb_late_error).
+    LATE_CANCEL_WAIT = 0.5
     def read_late_cancel_error
       until_t = @last_cancel_at + LATE_CANCEL_WAIT
       while @rbuf.bytesize == @rpos
@@ -2743,7 +3026,17 @@ module SmartWire
     # (a close under a running query restarts NPS 7.2, #188), so this is the
     # one way out of a drain that waits for a slow server.
     def drain_wait(dir, left)
-      Thread.handle_interrupt(SignalException => :immediate) { SmartWire.wait_ready(@s, dir, left) }
+      return :data if probe_before_wait(dir) # (9.10.1) a held cancel: probe, then send
+
+      # (9.10.1) The drain waits on the server: cancel() sends at once.
+      # Before, a cancel() during the drain of an early stream end was held
+      # until the 30 s bound, because only the main reader set this mark.
+      @cancel_mutex.synchronize { @reader_blocked = true }
+      begin
+        Thread.handle_interrupt(SignalException => :immediate) { SmartWire.wait_ready(@s, dir, left) }
+      ensure
+        Thread.handle_interrupt(Object => :never) { @cancel_mutex.synchronize { @reader_blocked = false } }
+      end
     rescue *DRIVER_ERRORS
       raise
     rescue SignalException => e
@@ -2882,11 +3175,13 @@ module SmartWire
         @drain_e = true if r == 'E' # (#1026) the drain read the server's error
         if r == 'Z'
           @busy = false
+          void_hold # (9.10.1)
           return true
         end
       end
     end
 
+    DRAIN_CHUNK = 65_536
     def read_n_until(n, deadline)
       while @rbuf.bytesize - @rpos < n
         if @resend_at && mono >= @resend_at
@@ -2900,17 +3195,32 @@ module SmartWire
         left = [left, @resend_at - mono].compact.min if @resend_at
         left = 0 if left&.negative?
 
-        case (chunk = @s.read_nonblock(n - (@rbuf.bytesize - @rpos), exception: false))
+        # Drop the bytes that are read already, as fill does. Without this
+        # the buffer kept the whole drained answer, and each append copied
+        # it (take shares the tail of the buffer): the drain of a 20 MiB
+        # answer did not end in 90 s, so the drain deadline closed the
+        # socket under the running statement.
+        if @rpos.positive?
+          @rbuf = @rbuf.byteslice(@rpos, @rbuf.bytesize - @rpos)
+          @rpos = 0
+        end
+        # Read ahead (every read goes through this buffer): one system call
+        # for many small messages.
+        want = [n - (@rbuf.bytesize - @rpos), DRAIN_CHUNK].max
+        case (chunk = @s.read_nonblock(want, exception: false))
         when :wait_readable then drain_wait(:read, left)
         when :wait_writable then drain_wait(:write, left)
         when nil then return nil
-        else @rbuf << chunk
+        else
+          @rbuf << chunk
+          took(chunk.bytesize)
         end
       end
       take(n)
     end
 
     def close_quietly
+      send_held_before_close if @busy # (9.10.1) a held cancel goes before the close
       @s&.close
     rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
       nil
@@ -3113,6 +3423,16 @@ module SmartWire
     # drain_seconds and closes under the statement only at the full deadline:
     # a close under a running query restarts an NPS 7.2 system.
     def close
+      # A close from the on_notice handler comes in the middle of the answer
+      # of the statement that called the handler. The handler runs inside
+      # the reader, so the driver cannot read that answer to its end first,
+      # and a close under a running query restarts NPS 7.2 (#188). Before,
+      # the socket closed there, and the statement then failed with a raw
+      # NoMethodError.
+      if @in_handler && @busy
+        raise Error, 'close inside the on_notice handler: the statement that called the handler still runs; ' \
+                     'close after it has ended; nothing was closed'
+      end
       if @streaming
         # (#816) Never close the socket in the middle of a stream (#188).
         # Inside the each_row block the stream cannot end here: leave the
@@ -3134,9 +3454,8 @@ module SmartWire
         end
       end
       wait_other_statement
-      @s&.close
-      @s = nil
-      @in_tx = @tx_failed = false
+      close_quietly # (9.10.1) sends a held cancel before the close
+      nil
     end
 
     private
@@ -3635,6 +3954,8 @@ module SmartWire
 
     # Reads go through a buffer (#188): readpartial either returns bytes or
     # raises before it returns any, so an interrupt never loses a byte.
+    TIMEOUT_MSG = 'query timeout: the query timeout expired (the server did not answer ' \
+                  'within the timeout); the statement was cancelled (SQLSTATE 57014)'
     def fill(n)
       @rbuf ||= +''.b # an instance made with allocate (tests) has no buffer yet
       @rpos ||= 0
@@ -3662,18 +3983,45 @@ module SmartWire
             case (chunk = @s.read_nonblock(want, exception: false))
             when :wait_readable, :wait_writable
               t0 = mono
-              ready = @wait_budget.positive? &&
-                      SmartWire.wait_ready(@s, chunk == :wait_readable ? :read : :write, @wait_budget)
+              dir = chunk == :wait_readable ? :read : :write
+              # (9.10.1) The budget is used up and the reader did not wait
+              # yet: a 5 ms probe first. A byte in that time is read (the
+              # answer may end now); no byte means the reader waits on the
+              # server, and the timeout cancels at once.
+              ready = if @wait_budget.positive? then reader_wait(dir, @wait_budget)
+                      else @cancel_out_run != @running && SmartWire.wait_ready(@s, dir, HOLD_PROBE)
+                      end
               @wait_budget -= mono - t0
-              unless ready
-                raise QueryTimeoutError, 'query timeout: the query timeout expired (the server did not answer ' \
-                                         'within the timeout); the statement was cancelled (SQLSTATE 57014)'
+              if ready && !@wait_budget.positive? && !@budget_out_at
+                # The timeout moment. Bytes arrive: hold the cancel (took
+                # sends it after 8 MiB or 1 s of reading with no 'Z'). The
+                # 30 s bound also holds when the caller stops reading.
+                @budget_out_at = mono
+                @cancel_mutex.synchronize { start_hold(@running, public: false) }
               end
+              raise QueryTimeoutError, TIMEOUT_MSG unless ready
             when nil then raise EOFError
-            else @rbuf << chunk
+            else
+              @rbuf << chunk
+              took(chunk.bytesize)
+              # The held cancel of the timeout went out (8 MiB, 1 s or the
+              # 30 s bound) and the answer goes on: the timeout ends the
+              # statement now. Without this, a server that sends with no
+              # gap never reached the wait above, and the statement ended
+              # with the server's "Query was cancelled.", not the timeout.
+              raise QueryTimeoutError, TIMEOUT_MSG if @budget_out_at && @cancel_out_run == @running
             end
           else
-            @rbuf << @s.readpartial(want)
+            # (9.10.1) Read what has arrived; mark a wait on the server, so
+            # that cancel() knows whether to send at once or hold.
+            case (chunk = @s.read_nonblock(want, exception: false))
+            when :wait_readable then reader_wait(:read, nil)
+            when :wait_writable then reader_wait(:write, nil)
+            when nil then raise EOFError
+            else
+              @rbuf << chunk
+              took(chunk.bytesize)
+            end
           end
         rescue EOFError
           # (#252) ConnectionLostError: the link is lost, not a protocol error.
@@ -3932,6 +4280,7 @@ module SmartWire
         read_body # (#237) 'I' has a length and a body too (live framing)
         if r == 'Z'
           @busy = false
+          void_hold # (9.10.1)
           return
         end
       end

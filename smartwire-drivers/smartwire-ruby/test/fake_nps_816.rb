@@ -48,6 +48,10 @@ class FakeNps
     nil
   end
 
+  # Forget the cancels that no query waited for, so that the next
+  # wait_cancel sees only a new one.
+  def forget_cancels = @cancel_q.clear
+
   def close
     @server.close rescue nil
     @thread.kill
@@ -74,6 +78,9 @@ class FakeNps
   end
 
   def main_conn(c, head)
+    # No Nagle delay: a second small write must not wait for the ACK of the
+    # first one (up to 40 ms), or the timing tests measure the TCP stack.
+    c.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
     buf = head
     loop do
       buf += c.read(4 - buf.bytesize) if buf.bytesize < 4

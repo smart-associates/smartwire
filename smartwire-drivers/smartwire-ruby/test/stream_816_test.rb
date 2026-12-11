@@ -387,7 +387,10 @@ c2e = connect(lx)
 c2e.begin_transaction
 Thread.new { sleep 0.25; c2e.cancel } # 'ENDS' answers at 0.4 s; the server applies the cancel after it
 r = begin; c2e.query('ENDS'); rescue StandardError => e; e; end
-check(r.is_a?(SmartWire::Result) && r.rows == [['8']], "S2 cancel(): the statement completed: #{r.inspect}")
+# (docs/session-settings.md 9.10.1) The statement completed, but the cancel
+# crossed it and the server aborted the transaction: 57014, connection open.
+check(r.is_a?(SmartWire::Error) && r.sqlstate == '57014' && r.message.include?('aborted'),
+      "S2 cancel(): the late cancel raises 57014 (9.10.1): #{r.inspect}")
 check(c2e.transaction_failed?, 'S2 cancel(): the late cancel aborted the transaction, and the driver says so')
 err = begin; c2e.query('SELECT 42'); nil; rescue StandardError => e; e; end
 check(err.is_a?(SmartWire::TransactionAbortedError), "S2 cancel(): the next statement is not fed the late 'E': #{err.inspect}")
