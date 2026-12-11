@@ -16,6 +16,14 @@ from one process at a time (wrap in your own GenServer/pool for sharing).
   rows, update_count}`, values `String | nil`), `query_params/3`
   (injection-safe `?`), `execute/2` (count), `close/1`. Errors are
   `{:error, message}` with the server's text verbatim.
+- (#987) Optional DBConnection layer: `SmartWire.Protocol` (behaviour),
+  `SmartWire.Query`, `SmartWire.DB` (pool, transactions, streams) and
+  `SmartWire.Types` (typed values). It compiles only when the application
+  adds `db_connection`; NUMERIC needs `decimal` >= 3.2.1. The core keeps
+  `deps` optional-only. A session-changing statement closes the pooled
+  session; each statement runs in its own process (#188).
+- (#1024) First session statement: `set client_version = 'Release 12.0.5.0'`.
+- (#1003) NCHAR, NVARCHAR, JSON* and text rows are strict UTF-8 (22021).
 - Ported from the fully-debugged reference drivers — passed the full live
   E2E on the first run.
 - **hex.pm publication is GATED** — nothing outside our GitHub until the

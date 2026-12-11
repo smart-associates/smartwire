@@ -1,8 +1,10 @@
 # smart_wire - pure-Elixir driver for IBM® Netezza®
 
-Connect Elixir to IBM Netezza (NPS) with **zero hex dependencies**: the NPS
-wire protocol implemented on OTP's standard library (`:gen_tcp`, `:crypto`,
-`:ssl`). No ODBC, no NIFs, nothing to compile natively.
+Connect Elixir to IBM Netezza (NPS) with **zero hex dependencies** in the
+core driver: the NPS wire protocol implemented on OTP's standard library
+(`:gen_tcp`, `:crypto`, `:ssl`). No ODBC, no NIFs, nothing to compile
+natively. The optional `DBConnection` layer (pool, transactions, streams,
+typed values) needs the `db_connection` and `decimal` packages (#987).
 
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) from the same code path.
@@ -361,6 +363,7 @@ end
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
 | TLS (`security_level:` 2/3, incl. NPS 7 legacy TLS + weak certs) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
+| DBConnection pool, transactions, streams, typed values (#987) | ✅ |
 | Kerberos authentication | ❌ honestly refused - see "Kerberos" below |
 
 ## BOOLEAN and VARBINARY with no FROM (#668)
@@ -385,10 +388,13 @@ decode them.
 - The value is a string or an atom, case ignored (`"UTF-8"`, `:utf8`).
 - Any other value returns `{:error, message}` before any network I/O. The
   driver never falls back to LATIN9.
-- NCHAR, NVARCHAR and JSON are always UTF-8.
+- An untyped literal (DBOS type 18) decodes as VARCHAR, with this option.
+- NCHAR, NVARCHAR, JSON, JSONB and JSONPATH are always UTF-8 (#1003).
 - A query with no FROM sends its rows as text in the session encoding
   (UTF-8). The option does not apply to these rows.
-- Under `utf8`, bytes that are not valid UTF-8 make the call return
+- Bytes that are not valid UTF-8 in a value that must be UTF-8 (NCHAR,
+  NVARCHAR, JSON, JSONB, JSONPATH, every value of a row with no FROM), or
+  in a CHAR or VARCHAR value under `utf8`, make the call return
   `{:error, message}`. The message names the column, and
   `query!/2` raises `SmartWire.Error` with `sqlstate` `"22021"`. The
   driver first reads the rest of the answer and sends no cancel request,
@@ -408,6 +414,92 @@ decode them.
                                 char_varchar_encoding: "utf8")
 conn.char_varchar_encoding  # :utf8
 ```
+
+## Session start (#1024)
+
+After the login the driver sends these statements, in this order:
+`set client_version = 'Release 12.0.5.0'` (the same value in every
+SmartWire driver: NPS 11.2 then gives JSON, JSONB and JSONPATH values with
+their real types), `set nz_encoding to 'utf8'` and
+`set DateStyle to 'ISO'`. A refused statement fails the connect.
+
+## DBConnection: pool, transactions, streams, typed values (#987)
+
+Add the two optional packages next to the driver:
+
+```elixir
+defp deps do
+  [{:smart_wire, path: "/path/to/smartwire-drivers/smartwire-elixir"},
+   {:db_connection, "~> 2.7"},
+   {:decimal, ">= 3.2.1 and < 4.0.0"}]
+end
+```
+
+```elixir
+{:ok, pool} = SmartWire.DB.start_link(host: "nps-host", database: "SALES",
+                                      user: "u", password: "p", pool_size: 5)
+{:ok, r} = SmartWire.DB.query(pool, "SELECT id, amount FROM t WHERE id = ?", [7])
+r.rows  # [[7, Decimal.new("12.50")]]
+
+{:ok, n} = SmartWire.DB.transaction(pool, fn conn ->
+  SmartWire.DB.query!(conn, "INSERT INTO t VALUES (?, ?)", [8, Decimal.new("1.50")]).num_rows
+end)
+
+{:ok, ids} = SmartWire.DB.transaction(pool, fn conn ->
+  SmartWire.DB.stream(conn, "SELECT id FROM t", [], max_rows: 500)
+  |> Enum.flat_map(& &1.rows)
+end)
+```
+
+`SmartWire.Protocol` implements the `DBConnection` behaviour and
+`SmartWire.Query` the `DBConnection.Query` protocol, so a library that
+takes a `DBConnection` module can use it directly.
+
+Options: every option of `SmartWire.connect/1` except `:timeout`, every
+`DBConnection` start option, `:statement_timeout` (ms, default 30000: after
+it the driver cancels the statement and drains the answer) and `:types`
+(`:elixir`, the default, or `:text`). An unknown option raises
+`ArgumentError`. `DBConnection`'s own `:timeout` (default 15000 ms) bounds
+the whole call: set it above `:statement_timeout` plus 20 s.
+
+Typed values (`SmartWire.Types`):
+
+| NPS type | Elixir term |
+|---|---|
+| BYTEINT, SMALLINT, INTEGER, BIGINT | integer |
+| REAL, DOUBLE PRECISION | float, or `:NaN`, `:inf`, `:"-inf"` |
+| NUMERIC | `Decimal` |
+| BOOLEAN | `true` / `false` |
+| DATE | `Date` (1 BC is year 0) |
+| TIME | `Time` |
+| TIMESTAMP | `NaiveDateTime` |
+| TIME WITH TIME ZONE | `{Time, offset_seconds}` |
+| INTERVAL | `%SmartWire.Interval{months, microseconds}` |
+| VARBINARY, ST_GEOMETRY | binary |
+| every text type | `String.t()` |
+
+Rules of the pool:
+
+- Use `SmartWire.DB.transaction/3`. A BEGIN, COMMIT, ROLLBACK, START, END or
+  ABORT statement in a query is refused, and nothing is sent. A query that
+  still leaves a transaction open outside `transaction/3` is rolled back
+  and returns an error (SQLSTATE 25000). A failed statement in a
+  transaction makes the transaction return `{:error, :rollback}`: the
+  driver never sends COMMIT for it.
+- A statement that can change the session (SET, RESET, ALTER SESSION, CALL,
+  EXEC, EXECUTE, CREATE TEMP, SELECT ... INTO TEMP, or a keyword that the
+  driver does not know) closes that session after the statement, or at the
+  end of its transaction. The pool opens a new session, so the next borrower
+  never gets a changed one. Put session settings in `:after_connect`: its
+  statements do not close the session. A procedure called inside a SELECT
+  is not seen.
+- Each statement runs in a process of its own. When the caller exits during
+  a statement, that process reads the answer to its end, and the pool
+  cancels the statement and waits for its end before it closes the socket
+  (a close under a running query restarts NPS 7.2, #188).
+- A stream must run inside `transaction/3` or `DBConnection.run/3`. An early
+  end reads the rest of the answer and drops it, with no cancel (#816). A
+  statement that changes the session cannot run as a stream.
 
 ## Kerberos
 

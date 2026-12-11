@@ -87,7 +87,7 @@ defmodule SmartWire do
     the appliance's text format. `update_count` carries the affected-row
     count for DML (-1 when the command tag had none).
     """
-    defstruct columns: [], rows: [], update_count: -1
+    defstruct columns: [], rows: [], update_count: -1, num_rows: nil
   end
 
   defstruct [:transport, :sock, :host, :database, :user, :local_data_dir,
@@ -154,6 +154,9 @@ defmodule SmartWire do
                  :drain_timeout, :tcp_keepalive, :tcp_keepalive_idle, :tcp_keepalive_interval,
                  :tcp_keepalive_count,
                  :ssl_verify, :ssl_root_cert, :char_varchar_encoding]
+
+  @doc false
+  def connect_keys, do: @connect_keys
 
   @doc false
   def unknown_option_error(opts) do
@@ -1261,6 +1264,43 @@ defmodule SmartWire do
 
   def statement_keywords(_sql), do: :unknown
 
+  # (#987, brief rule 8, as .NET PR #1036) The first keywords of the
+  # statements that cannot change the session. CREATE and ALTER have extra
+  # checks below.
+  @session_safe ~w(SELECT WITH INSERT UPDATE DELETE TRUNCATE BEGIN START COMMIT END ROLLBACK ABORT
+                   SHOW EXPLAIN DROP GRANT REVOKE COMMENT GROOM GENERATE)
+  @temp_words ~w(TEMP TEMPORARY GLOBAL LOCAL)
+
+  @doc """
+  True when a statement of the SQL text can change the session (#987): SET,
+  RESET, ALTER SESSION, CALL, EXEC, EXECUTE, CREATE TEMP (TEMPORARY, GLOBAL,
+  LOCAL), SELECT or WITH ... INTO TEMP, or any first keyword that the driver
+  does not know. It is an allowlist and it fails closed: a text that the
+  driver cannot split counts as a change. WHY: a false change costs one new
+  session, but a false "clean" gives the next borrower of a pooled session a
+  changed session and wrong data with no error. Limit: a procedure called
+  in a SELECT (SELECT my_proc()) is not seen.
+  """
+  def changes_session?(sql) when is_binary(sql) do
+    sql
+    |> lex(new_stmt(:all), [])
+    |> Enum.any?(fn
+      [] -> false
+      ["CREATE", w | _] -> w in @temp_words
+      ["CREATE"] -> true
+      ["ALTER", w | _] -> w == "SESSION"
+      ["ALTER"] -> true
+      [k | rest] when k in ["SELECT", "WITH"] -> into_temp?(rest)
+      [k | _] -> k not in @session_safe
+    end)
+  catch
+    :unknown -> true
+  end
+
+  defp into_temp?(["INTO", w | _]) when w in @temp_words, do: true
+  defp into_temp?([_ | rest]), do: into_temp?(rest)
+  defp into_temp?([]), do: false
+
   # (#488) The driver sets DateStyle ISO at connect and parses ISO date text
   # only. After a SQL SET DATESTYLE the server sends dates in another form and
   # the reads go wrong, so the statement is refused before the send. When the
@@ -1281,7 +1321,7 @@ defmodule SmartWire do
 
   def sets_datestyle?(_sql), do: false
 
-  defp new_stmt, do: %{words: [], nwords: 0, content: false, body: false}
+  defp new_stmt(keep \\ 4), do: %{words: [], nwords: 0, content: false, body: false, keep: keep}
 
   defp lex(<<>>, st, acc) do
     if st.body, do: throw(:unknown)
@@ -1301,7 +1341,7 @@ defmodule SmartWire do
     lex(skip_quoted(r, q), %{st | content: true}, acc)
   end
 
-  defp lex(<<?;, r::binary>>, %{body: false} = st, acc), do: lex(r, new_stmt(), end_stmt(st, acc))
+  defp lex(<<?;, r::binary>>, %{body: false} = st, acc), do: lex(r, new_stmt(st.keep), end_stmt(st, acc))
 
   defp lex(<<c, _::binary>> = b, st, acc) when c in ?a..?z or c in ?A..?Z or c == ?_ do
     {word, rest} = take_word(b, 0)
@@ -1337,8 +1377,9 @@ defmodule SmartWire do
   end
 
   defp add_word(st, word) do
-    # Only the first four words matter (CREATE OR REPLACE PROCEDURE).
-    words = if st.nwords < 4, do: [word | st.words], else: st.words
+    # Only the first four words matter (CREATE OR REPLACE PROCEDURE), unless
+    # the caller asks for all (#987, the session-change check).
+    words = if st.keep == :all or st.nwords < st.keep, do: [word | st.words], else: st.words
     %{st | words: words, nwords: st.nwords + 1, content: true}
   end
 
@@ -1444,6 +1485,40 @@ defmodule SmartWire do
       inner: Stream.resource(fn -> stream_open(conn, sql, opts) end, &stream_next/1, &stream_after/1)
     )
   end
+
+  # ---- the cursor of the DBConnection layer (#987) -------------------------------
+  # The DBConnection callbacks drive the stream of stream/3 one step at a
+  # time, with the same reader process and the same early-end rules (#816).
+
+  @doc false
+  def run_multi(conn, sql), do: query_multi_struct(conn, sql)
+
+  @doc false
+  def pick(results), do: pick_result(results)
+
+  @doc false
+  # True while the socket of the connection is open.
+  def open?(%__MODULE__{transport: :ssl, sock: s}), do: match?({:ok, _}, :ssl.connection_information(s, [:protocol]))
+  def open?(%__MODULE__{sock: s}), do: :erlang.port_info(s) != :undefined
+
+  @doc false
+  def cursor_open(conn, sql, opts),
+    do: stream_open(conn, sql, Keyword.put(opts, :with_columns, true))
+
+  @doc false
+  # {:cont, items, cur} while the answer goes on, {:halt, items, cur} at its
+  # end. An item is a row or {:columns, cols}. A failure raises Error.
+  def cursor_next(cur) do
+    case stream_next(cur) do
+      {:halt, cur} -> {:halt, [], cur}
+      # A decode error waits for the next call: the rows before it come first.
+      {items, %{done: true} = cur} when not is_map_key(cur, :decode_error) -> {:halt, items, cur}
+      {items, cur} -> {:cont, items, cur}
+    end
+  end
+
+  @doc false
+  def cursor_close(cur), do: stream_after(cur)
 
   defp stream_open(%{state: st} = conn, sql, opts) do
     batch = Keyword.get(opts, :batch_size, 1000)

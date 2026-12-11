@@ -869,6 +869,9 @@ jobs:
       # (#1024) SET CLIENT_VERSION = 'Release 12.0.5.0' is the first session statement
       - run: elixir test/client_version_1024_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      # (#987) the DBConnection layer: pool, transactions, session discard, streams, typed values
+      - run: elixir test/dbconnection_987_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r
