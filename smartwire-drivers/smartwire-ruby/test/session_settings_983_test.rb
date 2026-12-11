@@ -103,6 +103,15 @@ evil = "x'; DROP TABLE t; --"
 _row, sql, = S.statements(S.resolve('h', 5480, 'D', { 'client_application_name' => evil }, env)).first
 check(sql == "SET CLIENT_APPLICATION_NAME TO 'x''; DROP TABLE t; --'", "one literal: #{sql}")
 check(SmartWire.statement_heads(sql) == ['SET'], 'the statement has no second statement')
+# (#1026 M1) String#sub reads \' \` \& \0 and \\ in its replacement as
+# back-references: "\'" put the text AFTER {value} (the closing quote) into
+# the statement, so the value ended the literal and injected a statement.
+["\\'; DROP TABLE t; --", "\\`; DROP TABLE t; --", "a\\&b", "a\\0b", "a\\\\'b"].each do |v|
+  _row, sql, = S.statements(S.resolve('h', 5480, 'D', { 'client_application_name' => v }, env)).first
+  want = "SET CLIENT_APPLICATION_NAME TO '#{v.gsub("'", "''")}'"
+  check(sql == want, "the value goes in verbatim: #{v.inspect} gave #{sql.inspect}")
+  check(SmartWire.statement_heads(sql) == ['SET'], "one statement for #{v.inspect}: #{sql.inspect}")
+end
 
 # ---- 5. precedence and sections ---------------------------------------------------------
 machine = write('machine.conf', <<~INI)

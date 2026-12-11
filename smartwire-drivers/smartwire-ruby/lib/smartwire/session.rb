@@ -493,9 +493,13 @@ module SmartWire
     end
 
     # [[row, sql, checked value, source]] for each 'set' row.
+    # (#1026) The literal goes in with the block form of sub. The String
+    # form reads \' \` \& \0 and \\ in the replacement as back-references,
+    # so a value with "\'" put the end of the template into the literal and
+    # a second statement into the SQL text.
     def statements(resolved)
       resolved.select { |r| r[0]['apply'] == 'set' }
-              .map { |row, checked, literal, source| [row, row['sql_template'].sub('{value}', literal), checked, source] }
+              .map { |row, checked, literal, source| [row, row['sql_template'].sub('{value}') { literal }, checked, source] }
     end
   end
 end
