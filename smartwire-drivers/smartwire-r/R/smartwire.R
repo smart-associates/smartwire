@@ -75,11 +75,20 @@
 # for minutes, and that is not a failure. A number of seconds stops a statement
 # that runs longer: the driver sends the NPS cancel request, reads the answer to
 # its end, and raises an error with sqlstate 57014. The connection stays usable.
+# char_varchar_encoding (#955): the decode of CHAR, VARCHAR and VARFIXEDCHAR
+# table columns: "latin9" (the default, ISO 8859-15), "latin1" (ISO 8859-1)
+# or "utf8". Also accepted, case ignored: latin-9, iso-8859-15, latin,
+# iso-8859-1, utf-8. NCHAR, NVARCHAR and JSON are always UTF-8. Under utf8,
+# bytes that are not valid UTF-8 raise an error with sqlstate 22021 that
+# names the column.
 sw_connect <- function(host, database, user, password,
                        port = 5480L, security_level = 0L,
                        local_data_dir = NULL, query_timeout = NULL,
                        unload_overwrite = FALSE, unload_timestamp = FALSE,
-                       drain_seconds = NULL) {
+                       drain_seconds = NULL, char_varchar_encoding = "latin9") {
+  # (#955) Check the encoding first: an unknown value must stop before any
+  # network I/O, and never fall back to LATIN9 in silence.
+  char_enc <- .sw_char_encoding(char_varchar_encoding)
   if (!is.null(drain_seconds) &&
       (!is.numeric(drain_seconds) || length(drain_seconds) != 1L ||
        is.na(drain_seconds) || drain_seconds <= 0))
@@ -127,6 +136,7 @@ sw_connect <- function(host, database, user, password,
   # old fixed limit of 60 s; query_timeout applies after them.
   con$query_timeout <- 60
   con$drain_seconds <- drain_seconds       # (#816) see .sw_early_drain_seconds()
+  con$char_enc <- char_enc                 # (#955) see .sw_char_decode()
 
   ok <- FALSE
   on.exit(if (!ok) try(close(s), silent = TRUE), add = TRUE)
@@ -1540,7 +1550,11 @@ print.smartwire_result <- function(x, ...) {
 # caller reads on to 'Z' and then raises. Never stop in the middle of an answer.
 .sw_decode_guard <- function(st, expr)
   tryCatch(expr, error = function(e) {
-    .sw_set_err(st, paste0("cannot decode a value of the answer: ", conditionMessage(e)))
+    # (#955) A decode error that knows its SQLSTATE (22021, bytes not valid
+    # in the configured encoding) keeps it, so the caller can tell a data
+    # error from a broken stream.
+    .sw_set_err(st, paste0("cannot decode a value of the answer: ", conditionMessage(e)),
+                if (inherits(e, "smartwire_decode_error")) e$sqlstate)
     st$rows <- list()
     NULL
   })
@@ -1625,7 +1639,8 @@ print.smartwire_result <- function(x, ...) {
     if (is.null(st$cols))
       stop("protocol error: dbos tuple 'Y' before a row descriptor 'T'", call. = FALSE)
     if (is.null(st$dbos)) stop("'Y' before 'X'")
-    row <- .sw_decode_guard(st, .dbos_decode(st$dbos, body, length(st$cols)))
+    row <- .sw_decode_guard(st, .dbos_decode(st$dbos, body, length(st$cols),
+                                             con$char_enc, st$cols))
     if (!is.null(row)) .sw_push_row(st, row)
   } else if (ch == "C") {              # CommandComplete: tag like "INSERT 0 5"
     tag <- .raw_str(body)
@@ -2602,7 +2617,9 @@ sw_query_params <- function(con, sql, params) {
   p
 }
 
-.dbos_decode <- function(d, body, cols) {
+# enc (#955) is the decode of CHAR, VARCHAR and VARFIXEDCHAR: "latin9" (also
+# for NULL), "latin1" or "utf8". names are the column names for the error text.
+.dbos_decode <- function(d, body, cols, enc = "latin9", names = NULL) {
   rec_len <- .unpack_i32(body[1:4])
   rec <- body[5:(4 + rec_len)]
   row <- rep(NA_character_, cols)
@@ -2633,14 +2650,17 @@ sw_query_params <- function(con, sql, params) {
       } else if (t == .SW$T_BOOL) {
         if (as.integer(rec[pos + 1]) == 0) "false" else "true"
       } else if (t == .SW$T_CHAR) {
-        .latin9(rec[(pos + 1):(pos + flen)])         # fixed width, LATIN9
+        .sw_char_decode(rec[(pos + 1):(pos + flen)], enc, i, names[i])   # fixed width
       } else if (t %in% c(.SW$T_VARCHAR, .SW$T_VARFIXEDCHAR)) {
         len <- .le16(rec, pos) - 2L                  # length includes itself
         # len == 0 must yield "": R's a:b range DESCENDS when b < a, so the
         # old slice returned two stray bytes (the next field's length) and
         # every empty VARCHAR decoded as garbage.
-        s <- if (len > 0L) .latin9(rec[(pos + 3):(pos + 2 + len)]) else ""
-        if (t == .SW$T_VARFIXEDCHAR) s <- formatC(s, width = -flen, flag = "-")
+        s <- if (len > 0L) .sw_char_decode(rec[(pos + 3):(pos + 2 + len)], enc, i, names[i]) else ""
+        # (#955) Pad with paste0(), not formatC(): formatC() drops the UTF-8
+        # mark of the string, so a C locale shows the bytes as escapes.
+        if (t == .SW$T_VARFIXEDCHAR && nchar(s) < flen)
+          s <- paste0(s, strrep(" ", flen - nchar(s)))
         s
       } else if (t %in% c(.SW$T_NCHAR, .SW$T_NVARCHAR, .SW$T_JSON,
                           .SW$T_JSONB, .SW$T_JSONPATH)) {
@@ -2745,13 +2765,17 @@ sw_query_params <- function(con, sql, params) {
 # Every byte 0x00-0x7F is itself; 0x80-0xFF is the LATIN1 code point, whose
 # UTF-8 form is the standard two-byte encoding; the eight LATIN9-specific
 # positions below override that with their real code points.
-.LATIN9_HIGH <- local({
-  # default: byte b (>= 0x80) is code point b -> 2-byte UTF-8
+# (#955) LATIN1: byte b (>= 0x80) is code point b -> 2-byte UTF-8.
+.LATIN1_HIGH <- local({
   tbl <- lapply(128:255, function(b) as.raw(c(
     bitwOr(192L, bitwShiftR(b, 6L)),
     bitwOr(128L, bitwAnd(b, 63L))
   )))
   names(tbl) <- as.character(128:255)
+  tbl
+})
+.LATIN9_HIGH <- local({
+  tbl <- .LATIN1_HIGH
   # the eight positions where LATIN9 differs from LATIN1
   tbl[["164"]] <- as.raw(c(0xE2, 0x82, 0xAC))  # 0xA4 EURO SIGN        U+20AC
   tbl[["166"]] <- as.raw(c(0xC5, 0xA0))        # 0xA6 S with caron     U+0160
@@ -2764,7 +2788,7 @@ sw_query_params <- function(con, sql, params) {
   tbl
 })
 
-.latin9 <- function(bytes) {
+.latin9 <- function(bytes, high = .LATIN9_HIGH) {
   iv <- as.integer(bytes)
   if (!any(iv > 127L)) {                       # pure ASCII: identical in UTF-8
     s <- rawToChar(bytes)
@@ -2774,9 +2798,75 @@ sw_query_params <- function(con, sql, params) {
   out <- vector("list", length(iv))
   for (i in seq_along(iv)) {
     b <- iv[i]
-    out[[i]] <- if (b < 128L) bytes[i] else .LATIN9_HIGH[[as.character(b)]]
+    out[[i]] <- if (b < 128L) bytes[i] else high[[as.character(b)]]
   }
   s <- rawToChar(unlist(out))
+  Encoding(s) <- "UTF-8"
+  s
+}
+
+# (#955) The accepted values of char_varchar_encoding: the spellings of the
+# Python driver. The match ignores case.
+.SW_CHAR_ENCODINGS <- c("latin9" = "latin9", "latin-9" = "latin9",
+                        "iso-8859-15" = "latin9", "latin1" = "latin1",
+                        "latin" = "latin1", "iso-8859-1" = "latin1",
+                        "utf8" = "utf8", "utf-8" = "utf8")
+
+# (#955) The canonical encoding of a char_varchar_encoding value. An unknown
+# value is an error: a silent fall back to LATIN9 gives wrong characters with
+# no sign. sw_connect() calls this before any network I/O.
+.sw_char_encoding <- function(v) {
+  if (is.character(v) && length(v) == 1L && !is.na(v)) {
+    enc <- .SW_CHAR_ENCODINGS[tolower(v)]
+    if (!is.na(enc)) return(unname(enc))
+  }
+  stop("smartwire: invalid char_varchar_encoding ",
+       paste(deparse(v), collapse = " "),
+       "; allowed values: latin9 (default), latin-9, iso-8859-15, latin1, latin, ",
+       "iso-8859-1, utf8, utf-8; no connection was opened", call. = FALSE)
+}
+
+# (#955) The 0-based offset of the first byte that does not start a valid
+# UTF-8 sequence. Only the error path calls it, so speed does not matter.
+.sw_utf8_bad_at <- function(bytes) {
+  n <- length(bytes); at <- 1L
+  while (at <= n) {
+    b <- as.integer(bytes[at])
+    len <- if (b < 0x80L) 1L else if (b >= 0xC2L && b <= 0xDFL) 2L
+           else if (b >= 0xE0L && b <= 0xEFL) 3L else if (b >= 0xF0L && b <= 0xF4L) 4L
+           else 0L
+    if (len == 0L || at + len - 1L > n ||
+        !validUTF8(rawToChar(bytes[at:(at + len - 1L)])))
+      return(at - 1L)
+    at <- at + len
+  }
+  NA_integer_
+}
+
+# (#955) Decode the bytes of one CHAR, VARCHAR or VARFIXEDCHAR value with the
+# encoding of the connection. The result is marked UTF-8. Under utf8, bytes
+# that are not valid UTF-8 stop with a "smartwire_decode_error" (SQLSTATE
+# 22021) that names the column. An R string with such bytes would print as
+# escapes or turn into U+FFFD later, and the caller would not see the fault.
+# The caller (.sw_decode_guard) reads the answer to 'Z' before it raises.
+.sw_char_decode <- function(bytes, enc, col = NA_integer_, name = NULL) {
+  if (is.null(enc) || identical(enc, "latin9")) return(.latin9(bytes))
+  if (identical(enc, "latin1")) return(.latin9(bytes, .LATIN1_HIGH))
+  if (!identical(enc, "utf8"))
+    stop("smartwire: internal error: unknown CHAR/VARCHAR encoding ", enc, call. = FALSE)
+  s <- rawToChar(bytes)
+  if (!validUTF8(s)) {
+    at <- .sw_utf8_bad_at(bytes)
+    if (is.na(at)) at <- 0L
+    what <- if (is.null(name) || is.na(name)) sprintf("column %d", col)
+            else sprintf("column %d (%s)", col, name)
+    msg <- sprintf(paste0("%s: the bytes of a CHAR or VARCHAR value are not valid UTF-8 ",
+                          "(byte 0x%02X at byte offset %d); set char_varchar_encoding ",
+                          "to the encoding of the database (SQLSTATE 22021)"),
+                   what, as.integer(bytes[at + 1L]), at)
+    stop(structure(class = c("smartwire_decode_error", "error", "condition"),
+                   list(message = msg, call = NULL, sqlstate = "22021")))
+  }
   Encoding(s) <- "UTF-8"
   s
 }
