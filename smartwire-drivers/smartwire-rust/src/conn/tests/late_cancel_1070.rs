@@ -285,3 +285,59 @@ fn watch_sends_a_held_timeout_once_and_it_reads_as_a_timeout() {
     no_cancel(&l);
     assert!(!c.is_closed());
 }
+
+/// A statement fails for its own reason, and the cancel crosses that
+/// complete answer. The late 'E' comes while the transaction is already
+/// failed: the ROLLBACK reads it first, then its own answer.
+#[test]
+fn late_error_after_a_failed_statement_does_not_shift_the_answers() {
+    let (mut srv, l, mut c) = setup();
+    begin(&mut srv, &mut c);
+    let s = std::thread::spawn(move || {
+        let mut got = vec![read_p(&mut srv)];
+        let (cs, _) = accept_cancel(&l);
+        drop(cs);
+        srv.write_all(&failed_answer("ERROR:  division by zero")).unwrap();
+        got.push(read_p(&mut srv));                       // ROLLBACK
+        srv.write_all(&failed_answer(CANCELLED)).unwrap();  // the late 'E' first
+        srv.write_all(&answer(&["ROLLBACK"])).unwrap();
+        got.push(read_p(&mut srv));
+        srv.write_all(&select_all(2)).unwrap();
+        got
+    });
+    let k = cancel_soon(&c);
+    assert!(c.execute("INSERT INTO t VALUES (1/0)").is_err());
+    assert!(k.join().unwrap());
+    assert!(c.transaction_failed());
+    c.rollback().unwrap();
+    assert!(!c.in_transaction() && !c.is_closed());
+    assert_eq!(c.query("SELECT a FROM t").unwrap().unwrap().rows.len(), 2, "the SELECT reads its own answer");
+    assert_eq!(s.join().unwrap(), ["INSERT INTO t VALUES (1/0)", "ROLLBACK", "SELECT a FROM t"]);
+}
+
+/// A protocol error closes the connection in the middle of an answer. A
+/// cancel that is still held goes out first (never a close under a query
+/// that nobody cancelled).
+#[test]
+fn held_cancel_is_sent_before_a_close_mid_answer() {
+    let (mut srv, l, mut c) = setup();
+    let mut input = select_head(1);
+    input.extend_from_slice(&[b'D', 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);   // a negative length
+    srv.write_all(&input).unwrap();
+    let mut it = c.query_iter("SELECT a FROM t").unwrap();
+    assert!(it.cancel_handle().unwrap().cancel().unwrap(), "held");
+    let s = std::thread::spawn(move || { let (cs, req) = accept_cancel(&l); drop(cs); req });
+    let items: Vec<_> = it.by_ref().collect();
+    assert!(items.last().unwrap().is_err(), "{items:?}");
+    drop(it);
+    assert!(c.is_closed());
+    assert_eq!(s.join().unwrap(), CANCEL_REQ);
+}
+
+/// The password is not in the debug print of the options.
+#[test]
+fn connect_opts_debug_hides_the_password() {
+    let o = ConnectOpts::new("h", "d", "u", "s3cret-pw");
+    let text = format!("{o:?}");
+    assert!(!text.contains("s3cret-pw") && text.contains("<redacted>") && text.contains("host"), "{text}");
+}

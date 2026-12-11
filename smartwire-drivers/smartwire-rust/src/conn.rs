@@ -593,7 +593,7 @@ impl<T: Read + Write + Send> Stream for T {}
 /// # use smartwire_rs::ConnectOpts;
 /// let o = ConnectOpts { port: 5481, ..Default::default() };
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct ConnectOpts {
     pub host: String,
@@ -710,6 +710,26 @@ pub struct ConnectOpts {
 /// (#134 review) The same defaults as [`ConnectOpts::new`] with empty host,
 /// database, user and password. (#1054) Set the fields on the value; see
 /// [`ConnectOpts`].
+/// The password never shows in a `{:?}` print: a pool, a logger or a panic
+/// message that prints the options must not leak it.
+impl std::fmt::Debug for ConnectOpts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectOpts")
+            .field("host", &self.host).field("port", &self.port).field("database", &self.database)
+            .field("user", &self.user).field("password", &"<redacted>")
+            .field("security_level", &self.security_level).field("ssl_verify", &self.ssl_verify)
+            .field("ssl_root_cert", &self.ssl_root_cert).field("local_data_dir", &self.local_data_dir)
+            .field("unload_overwrite", &self.unload_overwrite).field("unload_timestamp", &self.unload_timestamp)
+            .field("kerberos", &self.kerberos).field("require_forward_secrecy", &self.require_forward_secrecy)
+            .field("tcp_keepalive", &self.tcp_keepalive).field("tcp_keepalive_idle", &self.tcp_keepalive_idle)
+            .field("tcp_keepalive_interval", &self.tcp_keepalive_interval)
+            .field("tcp_keepalive_count", &self.tcp_keepalive_count).field("drain_timeout", &self.drain_timeout)
+            .field("char_varchar_encoding", &self.char_varchar_encoding).field("json_encoding", &self.json_encoding)
+            .field("session", &self.session)
+            .finish()
+    }
+}
+
 impl Default for ConnectOpts {
     fn default() -> Self { ConnectOpts::new("", "", "", "") }
 }
@@ -2367,6 +2387,13 @@ impl Connection {
                     answer and aborted the open transaction; roll it back; the connection is usable")));
             }
         }
+        // (#1070) The statement failed and a cancel went out: the cancel can
+        // have ended the statement (the usual case, nothing more comes), or
+        // it crossed the complete answer of a statement that failed for
+        // another reason. Then a late 'E' can still come. The driver does
+        // not wait for it (0.5 s on every cancelled statement), but the
+        // next call reads it first, never as its own answer.
+        if cancelled && result.is_err() && self.in_tx && !self.closed { self.late_cancel = true; }
         // (#188) The cancel hit this call after its BEGIN, or hit a COMMIT:
         // a transaction is open that the caller did not keep. Roll it back
         // within the SAME drain deadline: the ROLLBACK, its cancel and its
@@ -2557,6 +2584,13 @@ impl Connection {
     /// "connection closed". The server rolls back an open transaction when
     /// the socket closes, so the transaction state is cleared too.
     fn close_stream(&mut self) {
+        // (#1070, #188) A cancel that is still held goes out before the
+        // socket closes under a running statement: NPS 7.2 restarts when a
+        // client closes mid-query, and the cancel ends the query first.
+        let held = self.run_state.held_call();
+        if held != 0 && !self.closed {
+            if let Some(h) = self.cancel_handle() { h.send_held(held); }
+        }
         self.closed = true;
         self.s = Box::new(ClosedStream);
         // (#188) The timer holds a clone of the socket: drop it too, or the
