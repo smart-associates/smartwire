@@ -201,6 +201,7 @@ db, err := sql.Open("smartwire",
 | `localdatadir` | path | none | Confine the client files that the server names in external-table frames to this directory. |
 | `unloadoverwrite` | bool | `false` | `true` lets an unload replace an existing client file. See "Behaviour changes in 0.2.9". |
 | `unloadtimestamp` | bool | `false` | `true` writes a taken unload name to `NAME.YYYYMMDD-HHMMSS`. `unloadoverwrite` wins. |
+| `char_varchar_encoding` | `latin9`, `latin1`, `utf8` (case ignored; also `latin-9`, `iso-8859-15`, `latin`, `iso-8859-1`, `utf-8`) | `latin9` | Decode of `CHAR`, `VARCHAR` and `VARFIXEDCHAR` table columns. Set it to the encoding of the bytes that the database holds. An unknown value fails before the connection opens. Under `utf8`, bytes that are not valid UTF-8 make `rows.Next` return an error that names the column; the connection stays usable. `NCHAR`, `NVARCHAR` and `JSON` are always UTF-8. A computed value (no table column) arrives in the session encoding, UTF-8, and the key does not apply to it. |
 | `logLevel` | `OFF`, `DEBUG`, `INFO`, `FATAL` | none (the driver logs at `INFO` to the current directory) | Process-wide log level. A later connection with a different `logLevel`, `logPath` or `additionalLogFile` returns an error. |
 | `logPath` | path | current directory | Directory of the log file. |
 | `additionalLogFile` | path or `stdout` | none | A second log destination. `additionalLogPath` is an alias. |
@@ -340,7 +341,7 @@ Compared with IBM nzgo at fork point `8c25d58` (tag v12.0.12). Rows are verified
 | CHANGED | Table column `INTEGER`, `SMALLINT`, `BYTEINT` | `int32`, `int16`, `int8` | `int64` |
 | CHANGED | Table column `BOOLEAN` | `byte` | `bool` |
 | CHANGED | Table column `CHAR`, `VARCHAR` text | Invalid UTF-8 for LATIN9 characters | Decoded as LATIN9 |
-| NEW | Connection keys | None | `localdatadir`, `unloadoverwrite`, `unloadtimestamp`, `tcp_keepalive`, `tcp_keepalive_idle`, `tcp_keepalive_interval`, `tcp_keepalive_count`, `require_forward_secrecy` |
+| NEW | Connection keys | None | `localdatadir`, `unloadoverwrite`, `unloadtimestamp`, `tcp_keepalive`, `tcp_keepalive_idle`, `tcp_keepalive_interval`, `tcp_keepalive_count`, `require_forward_secrecy`, `char_varchar_encoding` |
 | NEW | `Connector.SetNoticeHandler()`, `NoticeReader` | None | Server notices |
 | NEW | `Error.SQLState()`, `Error.Is()` | None | SQLSTATE from `error-rules.json`; `errors.Is(err, ErrInFailedTransaction)` |
 | NEW | `BatchError` | None | Error of a multi-statement `Exec` that failed part way |

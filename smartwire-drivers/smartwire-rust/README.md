@@ -158,6 +158,34 @@ A query with no FROM clause gives BOOLEAN as `"true"` or `"false"`, as the
 table path does. VARBINARY is the text `X'00FF'` on both paths (#482); read
 the bytes with `Rows::get_bytes`.
 
+## CHAR and VARCHAR encoding (#947)
+
+NPS sends CHAR, VARCHAR and VARFIXEDCHAR values of a table in the character
+set of the database, with no conversion. `ConnectOpts::char_varchar_encoding`
+selects the decoder. Set it to the character set of the database.
+
+| Value (case-insensitive) | Decoder |
+|---|---|
+| `latin9` (default), `latin-9`, `iso-8859-15` | ISO 8859-15 |
+| `latin1`, `latin`, `iso-8859-1` | ISO 8859-1 |
+| `utf8`, `utf-8` | UTF-8, strict |
+
+- NCHAR, NVARCHAR and JSON are always UTF-8.
+- `Connection::connect` refuses any other value before any network I/O.
+- With `utf8`, a value that is not valid UTF-8 fails the call with SQLSTATE
+  `22021`. The error names the column. The driver never gives NULL, an empty
+  string or a replacement character for it. The driver reads the answer to
+  its end, so the connection stays usable. `take_partial_results()` holds
+  only the results before the failed result set.
+- In a `query_iter()` stream, the rows before the bad value come back, then
+  the error.
+
+```rust
+let mut opts = ConnectOpts::new("nps-host", "DEVELOPMENT", "admin", "password");
+opts.char_varchar_encoding = "utf8".into();
+let mut conn = Connection::connect(&opts)?;
+```
+
 ## API reference
 
 The package is `smartwire`. The library you import is `smartwire_rs`. Everything below is exported from the crate root: `Connection`, `ConnectOpts`, `Value`, `Rows`, `Column`, `StatementResult`, `QueryIter`, `Transaction`, `TlsInfo`, `CancelHandle`, `Error`, `Result`, `MAX_NOTICES`, `MAX_NOTICE_BYTES` and `DEFAULT_DRAIN_TIMEOUT`. The source is `src/conn.rs` and `src/cancel.rs`. For the behaviour of each area, see the linked sections of this README.
@@ -194,8 +222,9 @@ The crate has one cargo feature, `tls`. It is off by default and links the syste
 | `tcp_keepalive_interval` | `u32` | `15` | Seconds between probes. Valid 1 to 32767. |
 | `tcp_keepalive_count` | `u32` | `4` | Unanswered probes before the OS drops the link. Valid 1 to 127. |
 | `drain_timeout` | `std::time::Duration` | `DEFAULT_DRAIN_TIMEOUT` (60 s) | No-data limit while a `query_iter()` stream ends early. Must be greater than 0. |
+| `char_varchar_encoding` | `String` | `"latin9"` | Decoder of CHAR, VARCHAR and VARFIXEDCHAR values. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-947). |
 
-See [TLS](#tls), [TLS 1.2 floor](#tls-12-floor-179) and [TCP keepalive](#tcp-keepalive-257).
+See [TLS](#tls), [TLS 1.2 floor](#tls-12-floor-179), [TCP keepalive](#tcp-keepalive-257) and [CHAR and VARCHAR encoding](#char-and-varchar-encoding-947).
 
 ```rust
 let mut opts = ConnectOpts::new("nps-host", "DEVELOPMENT", "admin", "password");
@@ -231,6 +260,7 @@ let mut conn = Connection::connect(&opts)?;
 | `query_timeout(&self)` | `Option<Duration>` | The current query timeout. |
 | `set_drain_timeout(&mut self, d: Duration)` | `Result<()>` | Set the drain timeout. Zero is an error. |
 | `drain_timeout(&self)` | `Duration` | The current drain timeout. |
+| `char_varchar_encoding(&self)` | `&'static str` | The CHAR and VARCHAR decoder: `"latin9"`, `"latin1"` or `"utf8"`. |
 | `cancel_handle(&self)` | `Option<CancelHandle>` | A handle that cancels the running query from another thread. `None` when the server sent no cancel key. |
 
 `query()` and `execute()` refuse `SET DATESTYLE` before anything is sent, because the driver reads ISO dates only.
@@ -325,7 +355,7 @@ A drop without either call rolls back. When that rollback fails, the connection 
 | Capability | Status |
 |---|---|
 | Connect + authenticate (MD5 / SHA-256, negotiated) | ✅ |
-| Full type decoding, real-table scans (dbos tuples) | ✅ int1/2/4/8, float4/8, numeric ≤38 digits, bool, date/time/timestamp/interval/timetz, char/varchar (LATIN9), nchar/nvarchar/json (UTF-8) |
+| Full type decoding, real-table scans (dbos tuples) | ✅ int1/2/4/8, float4/8, numeric ≤38 digits, bool, date/time/timestamp/interval/timetz, char/varchar (LATIN9 default, LATIN1 or UTF-8, #947), nchar/nvarchar/json (UTF-8) |
 | Injection-safe `?` parameters | ✅ |
 | Affected-row counts | ✅ |
 | External tables (bulk load AND unload, `REMOTESOURCE 'odbc'`) + .nzlog/.nzbad | ✅ |

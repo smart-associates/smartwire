@@ -550,7 +550,10 @@ type conn struct {
 	npsMajor int
 	// announcedClientType is the HSV2 client type that this connection
 	// sent: NPSCLIENT_TYPE_ODBC (the default) or NPSCLIENT_TYPE_GOLANG.
-	announcedClientType     int
+	announcedClientType int
+	// #946: the decode of CHAR, VARCHAR and VARFIXEDCHAR table columns.
+	// The zero value is LATIN9.
+	charVarcharEnc          charEncoding
 	protocol1               int
 	protocol2               int
 	commandNumber           int
@@ -766,6 +769,12 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return nil, err
 		}
+	}
+	// #946: an unknown char_varchar_encoding fails here, before the dial.
+	// A silent fall back to LATIN9 would give wrong characters.
+	if cn.charVarcharEnc, err = charEncodingFromOpts(o); err != nil {
+		elog.Fatalf(chopPath(funName()), err.Error())
+		return nil, err
 	}
 
 	cn.c, err = dial(ctx, c.dialer, o)
@@ -2275,6 +2284,8 @@ func isDriverSetting(key string) bool {
 		return true
 	case "binary_parameters":
 		return true
+	case "char_varchar_encoding":
+		return true
 
 	default:
 		return false
@@ -2699,8 +2710,11 @@ func (res *rows) next1(dest []driver.Value) (err error) {
 			res.dbosTuple = true
 		case 'Y': // a DBOS data tuple
 			res.status = PGRES_TUPLES_OK
-			res.Res_read_dbos_tuple(body, dest)
-			return nil
+			// #946: a CHAR or VARCHAR value that char_varchar_encoding
+			// cannot decode is an error of this row. The message is read
+			// in full, so the connection stays usable; rows.Close reads
+			// the rest of the response.
+			return res.Res_read_dbos_tuple(body, dest)
 		case 'C':
 			r, t, perr := cn.parseComplete(tag)
 			if perr != nil {
@@ -3227,7 +3241,7 @@ func (res *rows) Res_get_dbos_column_descriptions(r *readBuf) {
 	return
 }
 
-func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
+func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeErr error) {
 
 	// For alignment issues, the buffer is defined as Int8 array
 	// as this is used for Int8s (in date-time data-types)
@@ -3263,6 +3277,23 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 			malformed("DBOS tuple has %d fields, the row has %d columns", numFields, len(dest))
 		}
 		dest = make([]driver.Value, numFields) // rows.Close discards the row
+		// #946: a discarded row reaches no caller, so a decode error of
+		// it must not fail rows.Close or NextResultSet.
+		defer func() { decodeErr = nil }()
+	}
+	// #946: decode a CHAR or VARCHAR value with char_varchar_encoding.
+	// The first failure is kept, and the rest of the row is still read.
+	enc := res.cn.charVarcharEnc
+	decodeChar := func(b []byte) string {
+		s, err := enc.decode(b)
+		if err != nil && decodeErr == nil {
+			name := ""
+			if field_lf < len(res.colNames) {
+				name = fmt.Sprintf(" (%s)", res.colNames[field_lf])
+			}
+			decodeErr = fmt.Errorf("smartwire: column %d%s: %w", field_lf+1, name, err)
+		}
+		return s
 	}
 	for i := 0; i < numFields; i++ {
 		if p := res.dbosTupleDescriptor.field_physField[i]; p < 0 || p >= bitmaplen*8 {
@@ -3389,8 +3420,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 			byteBuf := append([]byte(nil), fieldDataP.next(fldlen)...) //make a copy
 
 			// Smart Associates fork: CHAR is LATIN9 on the wire — decode it
-			// (upstream string(byteBuf) corrupted €/Š/ž/œ/Ÿ). See decodeLatin9.
-			dest[field_lf] = decodeLatin9(byteBuf)
+			// (upstream string(byteBuf) corrupted €/Š/ž/œ/Ÿ). #946: the
+			// connection key char_varchar_encoding selects the decode.
+			dest[field_lf] = decodeChar(byteBuf)
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=CHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
 		case NzTypeVarFixedChar:
@@ -3403,7 +3435,7 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2
 			fieldDataP.next(2)
 			byteBuf := append([]byte(nil), fieldDataP.next(cursize)...)
-			decoded := decodeLatin9(byteBuf)
+			decoded := decodeChar(byteBuf) // #946: char_varchar_encoding
 			if fldlen > cursize {
 				decoded += strings.Repeat(" ", fldlen-cursize)
 			}
@@ -3440,7 +3472,7 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2
 			fieldDataP.next(2)
 			byteBuf := append([]byte(nil), fieldDataP.next(cursize)...)
-			dest[field_lf] = decodeLatin9(byteBuf)
+			dest[field_lf] = decodeChar(byteBuf) // #946: char_varchar_encoding
 			fldlen = cursize
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=VARCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
 
@@ -3675,7 +3707,7 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) {
 		}
 		cur_field++
 	}
-
+	return decodeErr
 }
 
 // Conn_processAuthResponse reads the server messages after the password
