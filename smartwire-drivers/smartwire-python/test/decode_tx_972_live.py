@@ -16,6 +16,9 @@ InterfaceError. The checks, each in a transaction (autocommit=False):
    commit() works. Unfetched bad rows: cursor.close() raises nothing.
 5. The same through SQLAlchemy (smartwire-sqlalchemy): DataError, not
    InterfaceError; the with-block exit (rollback) works.
+6. "SELECT bad; INSERT": the error text names the later statement, and
+   commit() commits it.
+7. A BC DATE in a transaction: DataError 22008; commit() works.
 
 Small queries only (NPS 7.2 restarts when a client closes mid-query). The
 tables are dropped at the end.
@@ -154,6 +157,40 @@ def run_raw(label, host, admin):
         check(label, "4 commit() works", exc is None, repr(exc)[:70])
         ids = committed_ids(admin)
         check(label, "4 row 5 is committed", ids == [2, 3, 5], ids)
+    finally:
+        u.close()
+
+    # 6. Review S1: a statement after the failed one ran; the text says so.
+    u = connect(host, char_varchar_encoding="utf8")
+    u.autocommit = False
+    try:
+        _, exc = attempt(lambda: u.cursor().execute(
+            "select v from %s; insert into %s values (6)" % (TABLE, TABLE_T)))
+        check(label, "6 DataError names the later statement",
+              is_22021(exc) and "1 later statement(s)" in str(exc)
+              and "open transaction" in str(exc), str(exc)[-90:])
+        _, exc = attempt(u.commit)
+        check(label, "6 commit() works", exc is None, repr(exc)[:70])
+        ids = committed_ids(admin)
+        check(label, "6 row 6 is committed", ids == [2, 3, 5, 6], ids)
+    finally:
+        u.close()
+
+    # 7. Review S2 a, N3: a BC DATE in a transaction (22008).
+    u = connect(host)
+    u.autocommit = False
+    try:
+        u.cursor().execute("insert into %s values (7)" % TABLE_T)
+        _, exc = attempt(lambda: u.cursor().execute(
+            "select '0044-03-15 BC'::date as d"))
+        check(label, "7 BC DATE raises DataError 22008",
+              isinstance(exc, smartwire.DataError)
+              and getattr(exc, "sqlstate", None) == "22008",
+              "%s %s" % (type(exc).__name__, getattr(exc, "sqlstate", None)))
+        _, exc = attempt(u.commit)
+        check(label, "7 commit() works", exc is None, repr(exc)[:70])
+        ids = committed_ids(admin)
+        check(label, "7 row 7 is committed", ids == [2, 3, 5, 6, 7], ids)
     finally:
         u.close()
 

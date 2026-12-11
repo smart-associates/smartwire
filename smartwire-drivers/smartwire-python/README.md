@@ -43,15 +43,20 @@ when your SQL text sends them.
 - `COMMIT` or `COMMIT WORK` as SQL text that the server answers with
   the tag ROLLBACK raises `TransactionRolledBackError`, as `commit()` does
   (#243). This also applies to a COMMIT inside multi-statement text.
-- A row value that the driver cannot decode raises `CharacterDecodeError`
-  (a `DataError`, `sqlstate` 22021, `sqlstate_source` "client"): CHAR or
-  VARCHAR bytes that `char_varchar_encoding` cannot decode, or NCHAR,
-  NVARCHAR or text-row bytes that are not valid UTF-8. The driver reads
-  the answer to its end with no cancel. The error does not fail the
-  transaction: the next statement, `commit()` and `rollback()` work. When
-  the server also sent an error, the server error is raised and the
-  transaction is failed. Unfetched rows that a `close()` or a new
-  `execute()` discards raise nothing (#972).
+- A row value that the driver cannot read raises a `ClientReadError` (a
+  `DataError`, `sqlstate_source` "client"). `CharacterDecodeError`
+  (`sqlstate` 22021) is for CHAR, VARCHAR or JSON bytes that
+  `char_varchar_encoding` cannot decode, and for NCHAR, NVARCHAR or
+  text-row bytes that are not valid UTF-8. `DateValueError` (`sqlstate`
+  22008) is for a BC date in typed mode. The driver reads the answer to
+  its end with no cancel. The error does not fail the transaction: the
+  next statement, `commit()` and `rollback()` work. When the server also
+  sent an error, the server error is raised and the transaction is
+  failed. Unfetched rows that a `close()` or a new `execute()` discards
+  raise nothing (#972).
+- The statements of a SQL text after the one with the bad row still run
+  on the server. The error text says how many ran, and whether they are
+  committed (autocommit) or in the open transaction.
 - A COMMIT that NPS answers with the notice "COMMIT ignored" (the server
   aborted the transaction) raises `TransactionRolledBackError` with the
   notice text, for `commit()` and for COMMIT as SQL text (#282).
@@ -321,7 +326,7 @@ These changes alter what your code receives. Read them before you upgrade.
   `text_values=True` to get the old strings. `cursor.description` has seven
   items. NCHAR(n) is padded to n characters in every mode (#376).
 - **BC dates (#340).** A DATE or TIMESTAMP keeps a four-digit year and the
-  ` BC` marker. A BC value in typed mode raises `DataError`, not a wrong AD
+  ` BC` marker. A BC value in typed mode raises `DateValueError` (a `DataError`, `sqlstate` 22008), not a wrong AD
   date. The years 1 to 99 come back as real dates.
 - **VARBINARY and ST_GEOMETRY return `bytes` (#341).** All 256 byte values
   stay intact. Before, the driver decoded them as text.
@@ -483,7 +488,9 @@ All classes are in the `smartwire` namespace and derive from PEP 249: `Warning`,
 | `TransactionRolledBackError` | `OperationalError` | `commit()` ended in a rollback (`sqlstate` 40000). |
 | `CommitOutcomeUnknownError` | `OperationalError` | The link broke during COMMIT (`sqlstate` 08007). |
 | `ClientFileError` | `OperationalError`, `ProgrammingError` | An external-table client file failed locally. |
-| `CharacterDecodeError` | `DataError` | A text value of a row does not decode (`sqlstate` 22021). The transaction stays usable. |
+| `ClientReadError` | `DataError` | The client cannot read a value of a row (`sqlstate_source` "client"). The transaction stays usable. |
+| `CharacterDecodeError` | `ClientReadError` | A text value of a row does not decode (`sqlstate` 22021). |
+| `DateValueError` | `ClientReadError` | A BC DATE or TIMESTAMP in typed mode (`sqlstate` 22008). |
 | `ConnectionClosedError` | `InterfaceError` | The connection is closed (`smartwire.core`). |
 
 A server error is raised as `ServerProgrammingError`, `ServerIntegrityError`, `ServerDataError` or `ServerOperationalError` (in `smartwire.core`). Each has `sqlstate`, `sqlstate_source` and `rule` attributes. The mapping is in `error-rules.json`.
@@ -531,7 +538,7 @@ Compared with IBM nzpy at fork point `76434bb`. Rows are verified against `git s
 | NEW | `Connection.session_id`, `Connection.query_timeout`, `Connection.executemany_bulk_rows` | | Session id, time limit, bulk threshold |
 | NEW | `Cursor.nextset()` | | Multi-statement results |
 | NEW | `Cursor.fetch_size`, `Cursor.query_timeout` | | Streaming read size and time limit |
-| NEW | `QueryTimeoutError`, `TransactionAbortedError`, `TransactionRolledBackError`, `CommitOutcomeUnknownError`, `ClientFileError`, `CharacterDecodeError` | | Typed errors |
+| NEW | `QueryTimeoutError`, `TransactionAbortedError`, `TransactionRolledBackError`, `CommitOutcomeUnknownError`, `ClientFileError`, `ClientReadError`, `CharacterDecodeError`, `DateValueError` | | Typed errors |
 | NEW | `ServerProgrammingError`, `ServerIntegrityError`, `ServerDataError`, `ServerOperationalError` | | Server errors with `sqlstate`, `sqlstate_source`, `rule` |
 | NEW | `ssl` keys `ssl_verify`, `ciphers` | | Certificate check level and cipher list |
 | REMOVED | `nzpy.core.interval2tm`, `nzpy.core.EncodeTimeSpan` | Module functions (not in `__all__`) | Gone; the driver formats intervals with `IntervalToText` |

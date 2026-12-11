@@ -92,7 +92,24 @@ class DecodeNps(FakeNps):
                              + core.i_pack(len(data)) + data)
             self._tag("SELECT %d" % len(self.dbos_rows))
             return True
+        # One-row text answers (review S2): name, type oid, value bytes.
+        rows = {"select bad2": (b"u", 25, b"\xfe\xff"),
+                "select bcdate": (b"d", 1082, b"0044-03-15 BC"),
+                "select plain": (b"p", 4242, b"x")}
+        key = stmt.strip().lower()
+        if key in rows and not (self.in_tx and self.aborted):
+            name, oid, value = rows[key]
+            self._row_desc(name, oid)
+            self._data_row(value)
+            self._tag("SELECT 1")
+            return True
         return FakeNps._run(self, stmt)
+
+
+def _plain_data_error(data, offset, length):
+    # A DataError that is not a ClientReadError (review S2 e).
+    raise core.DataError("a row conversion error that is not a client "
+                         "read error")
 
 
 def _conn(srv, autocommit=False, encoding="latin9"):
@@ -108,6 +125,9 @@ def _conn(srv, autocommit=False, encoding="latin9"):
     c._char_varchar_encoding = encoding
     c._text_values = False
     c.pg_types[1043] = c.pg_types[25]
+    c.pg_types[1082] = (core.FC_TEXT, lambda d, o, n: core._date_text_in(
+        d[o:o + n].decode("ascii")))
+    c.pg_types[4242] = (core.FC_TEXT, _plain_data_error)
     # The DBOS frames of DecodeNps: one column of srv.dbos_type; each 'Y'
     # carries 3 header bytes and the field.
 
@@ -385,6 +405,173 @@ def test_autocommit_decode_error_sends_no_cancel():
     finally:
         listener.close()
     print("ok   #972 autocommit: DataError 22021, no cancel, in step")
+
+
+def test_statements_after_the_failed_one_are_named():
+    """Review S1: the statements after the decode error ran on the server.
+    The error text says how many, and where they are."""
+    # In a transaction: the INSERT is in the open transaction.
+    srv = DecodeNps()
+    c, listener = _conn(srv)
+    try:
+        c.cursor().execute("INSERT INTO t VALUES (1)")
+        exc = _expect_decode_error(lambda: c.cursor().execute(
+            "SELECT bad; INSERT INTO t VALUES (9)"), "in a transaction")
+        assert ("1 later statement(s) of the SQL text ran on the server"
+                in str(exc)), exc
+        assert "open transaction" in str(exc), exc
+        c.commit()
+        assert srv.committed == [1, 9], srv.committed
+    finally:
+        listener.close()
+    # Autocommit: the INSERT is committed.
+    srv = DecodeNps()
+    c, listener = _conn(srv, autocommit=True)
+    try:
+        exc = _expect_decode_error(lambda: c.cursor().execute(
+            "SELECT bad; INSERT INTO t VALUES (9); INSERT INTO t VALUES "
+            "(10)"), "autocommit")
+        assert "2 later statement(s)" in str(exc), exc
+        assert "committed (autocommit)" in str(exc), exc
+        assert srv.committed == [9, 10], srv.committed
+    finally:
+        listener.close()
+    # The failed statement is the last one: no note.
+    srv = DecodeNps()
+    c, listener = _conn(srv, autocommit=True)
+    try:
+        exc = _expect_decode_error(lambda: c.cursor().execute(
+            "INSERT INTO t VALUES (3); SELECT bad"), "last statement")
+        assert "later statement" not in str(exc), exc
+    finally:
+        listener.close()
+    print("ok   #972 S1: the error names the statements that ran after "
+          "the failed one, committed or in the transaction")
+
+
+def test_bc_date_row_keeps_the_transaction():
+    """Review S2 a and N3: a BC DATE row is a client read error (22008)."""
+    srv = DecodeNps()
+    c, listener = _conn(srv)
+    try:
+        c.cursor().execute("INSERT INTO t VALUES (1)")
+        try:
+            c.cursor().execute("SELECT bcdate")
+        except core.DataError as exc:
+            assert getattr(exc, "sqlstate", None) == "22008", exc
+            assert getattr(exc, "sqlstate_source", None) == "client", exc
+        else:
+            raise AssertionError("the BC date did not raise")
+        _assert_usable(c, srv, listener, "BC date")
+        c.cursor().execute("INSERT INTO t VALUES (2)")
+        c.commit()
+        assert srv.committed == [1, 2], srv.committed
+    finally:
+        listener.close()
+    print("ok   #972 BC DATE row: DataError 22008, no cancel, commit works")
+
+
+def test_first_of_two_row_errors_is_raised():
+    """Review S2 b: two bad rows in a text answer; the first one wins."""
+    srv = DecodeNps()
+    c, listener = _conn(srv)
+    try:
+        exc = _expect_decode_error(lambda: c.cursor().execute(
+            "SELECT bad; SELECT bad2"), "two bad rows")
+        assert "column 1 (t)" in str(exc), (
+            "not the error of the first bad row: %s" % exc)
+        _assert_usable(c, srv, listener, "two bad rows")
+    finally:
+        listener.close()
+    print("ok   #972 two bad rows: the error of the first one is raised")
+
+
+def test_stale_row_error_never_drops_the_next_rows():
+    """Review S2 c: a row error, then an interrupt before 'Z' (the read-on
+    phase). The next statement returns its own rows. Also the reset at
+    the send alone: a row error that an earlier path left behind."""
+    srv = DecodeNps()
+    c, listener = _conn(srv, autocommit=True)
+    state = {"armed": False}
+
+    def on_read(s, n):
+        # The first type byte after the 'C' of "SELECT bad": between
+        # messages, after the row error, before 'Z'.
+        if state["armed"] and n == 1 and s.out[:1] == b"Z":
+            state["armed"] = False
+            raise KeyboardInterrupt()
+    srv.on_read = on_read
+    try:
+        state["armed"] = True
+        cur = c.cursor()
+        try:
+            cur.execute("SELECT 1; SELECT bad; SELECT 2")
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("no KeyboardInterrupt")
+        srv.on_read = None
+        assert c._sock is not None, "the drain closed the connection"
+        # Review N1: the sets from the failed statement on are dropped;
+        # set 1 stays readable.
+        assert [list(r) for r in cur.fetchall()] == [[1]], "set 1"
+        assert cur.nextset() is None, "a set of or after the failed statement"
+        assert _select(c, 8) == [[8]], "the next query lost its rows"
+        # The reset at the send: a stale error must not drop rows.
+        c._row_read_error = core.CharacterDecodeError("stale")
+        c._row_read_error_sets = 0
+        assert _select(c, 9) == [[9]], "a stale row error dropped the rows"
+    finally:
+        listener.close()
+    print("ok   #972 a row error, then an interrupt before Z: the next "
+          "query returns its rows")
+
+
+def test_streamed_error_after_a_complete_set_is_deferred():
+    """Review S2 d (#661): set 1 streams; statement 2 has the bad row. The
+    rows of set 1 come first; the next fetch raises the 22021 error."""
+    srv = DecodeNps()
+    srv.dbos_rows = (b"r1", b"r2", b"r3", b"r4", b"r5")
+    c, listener = _conn(srv, encoding="utf8")
+    try:
+        c.cursor().execute("INSERT INTO t VALUES (1)")
+        cur = c.cursor()
+        cur.fetch_size = 2
+        cur.execute("SELECT dbos; SELECT bad")
+        rows = [r[0] for r in cur.fetchall()]
+        assert rows == ["r1", "r2", "r3", "r4", "r5"], (
+            "the rows of set 1 were lost: %r" % rows)
+        _expect_decode_error(cur.fetchone, "deferred")
+        _assert_usable(c, srv, listener, "deferred")
+        c.commit()
+        assert srv.committed == [1], srv.committed
+    finally:
+        listener.close()
+    print("ok   #972 streamed set 1, bad row in statement 2: all set 1 "
+          "rows, then DataError 22021")
+
+
+def test_only_client_read_errors_are_read_on():
+    """Review S2 e: a DataError that is not a ClientReadError takes the
+    rule F recovery (cancel and drain), as before."""
+    srv = DecodeNps()
+    c, listener = _conn(srv, autocommit=True)
+    try:
+        try:
+            c.cursor().execute("SELECT plain")
+        except core.ClientReadError as exc:
+            raise AssertionError("a plain DataError became a client read "
+                                 "error: %r" % exc)
+        except core.DataError:
+            pass
+        else:
+            raise AssertionError("no error")
+        assert listener.packets, ("a plain DataError was read on to 'Z' "
+                                  "with no rule F recovery")
+        assert _select(c, 6) == [[6]]
+    finally:
+        listener.close()
+    print("ok   #972 a plain DataError of a row takes the rule F recovery")
 
 
 if __name__ == "__main__":
