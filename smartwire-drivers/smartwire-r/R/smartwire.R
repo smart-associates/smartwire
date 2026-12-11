@@ -347,6 +347,15 @@ sw_close <- function(con) {
     .sw_sock_close(con)
   }
   con$closed <- TRUE
+    # (#1069) No cancel when the rest of the answer is already received.
+    if (isTRUE(con$busy) &&
+        isTRUE(tryCatch(.sw_cancel_gate(con, function() {
+          m <- .sw_msg(con)
+          if (is.null(m$body)) stop("an external-table message")
+          if (m$type == "Z") con$busy <- FALSE
+          m$type
+        }), interrupt = function(i) FALSE, error = function(e) FALSE)))
+      con$busy <- FALSE
   con$busy <- FALSE
 })
 
@@ -446,6 +455,105 @@ sw_close <- function(con) {
       .sw_wait(con)
       m <- .sw_msg(con)
       if (is.null(m$body)) return(FALSE)
+# (#1069, rule 9.10.1 of docs/session-settings.md) A cancel request that
+# reaches NPS after the 'Z' of the statement, while the session is idle in a
+# transaction, aborts that transaction: NPS 11.2 then sends an extra 'E'
+# ("Query was cancelled.") and 'Z'. So before the first cancel of a statement
+# the driver reads the bytes that are already received, one message at a
+# time with step(), which handles the message and gives its type. It sends
+# the cancel (FALSE) at the first of: a probe finds no byte within 5 ms, 8 MiB
+# read, 1 s of reading. When it reads the 'Z', the answer is complete and the
+# driver sends nothing (TRUE). R runs one thread and the caller waits in this
+# loop, so the 30 s bound of the rule (for a caller that stopped reading)
+# cannot apply. With the stream position unknown, the cancel goes at once.
+.SW_HOLD_PROBE_SECS <- 0.005
+.SW_HOLD_MAX_BYTES <- 8 * 1048576
+.SW_HOLD_MAX_SECS <- 1
+.sw_cancel_gate <- function(con, step) {
+  if (!isTRUE(con$framing_ok) || isTRUE(con$sock_closed) || isTRUE(con$closed)) return(FALSE)
+  t0 <- Sys.time(); rx0 <- if (is.null(con$rx)) 0 else con$rx
+  repeat {
+    rx <- if (is.null(con$rx)) 0 else con$rx
+    if (rx - rx0 >= .SW_HOLD_MAX_BYTES ||
+        as.numeric(Sys.time() - t0, units = "secs") >= .SW_HOLD_MAX_SECS) return(FALSE)
+    if (!isTRUE(socketSelect(list(con$s), timeout = .SW_HOLD_PROBE_SECS))) return(FALSE)
+    if (identical(step(), "Z")) return(TRUE)
+    if (!isTRUE(con$framing_ok)) return(FALSE)
+  }
+}
+
+# (#1069, rule 9.10.1) After a cancel that was sent, the answer ended with no
+# cancel error: the cancel can have crossed the 'Z'. Inside a transaction the
+# driver then waits at most 0.5 s for the late 'E' and its 'Z'. The text of
+# the late error when it came (the transaction is failed now); else NULL, and
+# the next statement looks for it first (.sw_late_cancel_check()).
+.SW_LATE_WAIT_SECS <- 0.5
+.sw_late_cancel_wait <- function(con, st) {
+  if (!isTRUE(con$in_tx) || isTRUE(con$closed) || isTRUE(con$sock_closed)) return(NULL)
+  if (identical(st$err_sqlstate, "57014")) return(NULL)  # the statement took the cancel
+  if (isTRUE(socketSelect(list(con$s), timeout = .SW_LATE_WAIT_SECS)))
+    return(.sw_late_cancel_read(con))
+  con$late_watch <- TRUE
+  NULL
+}
+
+# Read the late 'E' and its 'Z' (a NOTICE may come too). Any other message
+# after a complete answer is a broken stream. The session is idle on the
+# server, so a close is safe then.
+.sw_late_cancel_read <- function(con) {
+  con$late_watch <- FALSE
+  con$deadline <- Sys.time() + .sw_drain_seconds(); con$resend_at <- NULL
+  con$draining <- TRUE
+  on.exit({ con$deadline <- NULL; con$draining <- FALSE })
+  txt <- NULL
+  r <- tryCatch({
+    repeat {
+      .sw_wait(con)
+      m <- .sw_msg(con)
+      if (is.null(m$body)) stop(sprintf("unexpected message '%s'", m$type), call. = FALSE)
+      if (m$type == "Z") break
+      if (m$type == "E") {
+        b <- m$body; z <- which(b == 0)
+        if (length(z)) b <- b[seq_len(z[1] - 1L)]
+        if (is.null(txt)) txt <- trimws(.r_utf8(b))
+      } else if (m$type != "N") stop(sprintf("unexpected message '%s'", m$type), call. = FALSE)
+    }
+    NULL
+  }, interrupt = function(i) simpleError("interrupted"), error = function(e) e)
+  if (inherits(r, "error")) {
+    msg <- paste0("unexpected data after the end of an answer (", conditionMessage(r),
+                  "); the driver closed the connection, and the server rolls back an open transaction")
+    .sw_sock_close(con)
+    con$closed <- TRUE; con$busy <- FALSE; con$broken <- msg
+    con$in_tx <- FALSE; con$tx_failed <- FALSE
+    stop(.sw_error(msg, sqlstate = "08006"))
+  }
+  if (isTRUE(con$in_tx)) con$tx_failed <- TRUE
+  if (is.null(txt)) "the server sent an error after the end of the answer" else txt
+}
+
+# (#1069, rule 9.10.1) Before a statement: a late 'E' of an earlier cancel
+# that is already received is read first, never as the answer of this
+# statement. A ROLLBACK then runs; a COMMIT becomes a ROLLBACK and raises
+# 40000 (the caller's failed-transaction rule); any other statement raises
+# 57014 and is not sent.
+.sw_late_cancel_check <- function(con, sql) {
+  if (!isTRUE(con$late_watch)) return(invisible())
+  # The watch stays on for every statement of the transaction: the late 'E'
+  # can come after the first look. Outside a transaction NPS sends none.
+  if (!isTRUE(con$in_tx) || isTRUE(con$closed) || isTRUE(con$sock_closed)) {
+    con$late_watch <- FALSE
+    return(invisible())
+  }
+  if (!isTRUE(socketSelect(list(con$s), timeout = 0))) return(invisible())
+  txt <- .sw_late_cancel_read(con)
+  if (.sw_first_keyword_is(sql, "ROLLBACK") || .sw_first_keyword_is(sql, "COMMIT"))
+    return(invisible())
+  stop(.sw_error(paste0("a cancel request of the previous statement reached the server after ",
+                        "the end of its answer, and the server rolled back the transaction (",
+                        txt, "). Nothing was sent; call ROLLBACK"), sqlstate = "57014"))
+}
+
       if (m$type == "Z") { con$busy <- FALSE; return(TRUE) }
     }
   }, error = function(e) FALSE)
@@ -716,6 +824,7 @@ sw_send_query <- function(con, sql, timeout = con$query_timeout) {
   res$eof <- FALSE                       # TRUE when 'Z' was read
   res$first_done <- FALSE                # TRUE after the tag of the row set
   res$state <- "open"
+  .sw_late_cancel_check(con, sql)        # (#1069) a late 'E' of an earlier cancel
   res$cols <- NULL; res$oids <- NULL
   con$update_count <- -1L
   con$notices <- character(0)            # (#988) the notices of this call only
@@ -816,6 +925,11 @@ print.smartwire_result <- function(x, ...) {
 }
 
 # (#816) A second statement while a streamed result is open would read the
+  # (#1069) The cancel came after the end of the answer: the server rolled
+  # back the open transaction. That must not read as a clean cancel.
+  if (!is.null(res$late_cancel))
+    stop(.sw_error(paste0("the cancel request came after the end of the answer, and the server ",
+                          "rolled back the transaction (", res$late_cancel, ")"), sqlstate = "57014"))
 # rows of that result as its own answer. Refuse it and send nothing.
 .sw_refuse_busy <- function(con)
   if (!is.null(con$stream) && identical(con$stream$state, "open"))
@@ -860,6 +974,16 @@ print.smartwire_result <- function(x, ...) {
       .sw_stream_wait(res)
       suspendInterrupts({
         m <- .sw_msg(con)
+# (#1069) One message of a streamed answer for .sw_cancel_gate(). keep =
+# FALSE drops the rows (sw_cancel()); TRUE keeps them (a timeout).
+.sw_stream_step <- function(res, keep) suspendInterrupts({
+  m <- .sw_msg(res$con)
+  if (is.null(m$body))
+    stop(sprintf("unexpected message '%s' in a streamed result", m$type), call. = FALSE)
+  if (keep || !(m$type %in% c("D", "Y"))) .sw_stream_handle(res, m$type, m$body)
+  m$type
+})
+
         if (is.null(m$body))
           stop(sprintf("unexpected message '%s' in a streamed result", m$type), call. = FALSE)
         .sw_stream_handle(res, m$type, m$body)
@@ -886,7 +1010,7 @@ print.smartwire_result <- function(x, ...) {
       invokeRestart("abort")
     }
     # The timeout: cancel, drain, 57014.
-    ok <- .sw_stream_drain(res, cancel = TRUE)
+    ok <- .sw_stream_drain(res, cancel = TRUE, gate = FALSE)
     res$state <- "failed"
     srv <- res$st$err
     res$why <- paste0("the statement was cancelled (", why, ")",
@@ -896,12 +1020,21 @@ print.smartwire_result <- function(x, ...) {
     stop(.sw_error(res$why, sqlstate = "57014"))
   }
   if (!is.null(st$err)) {
+    # (#1069) The timeout, but the rest of the answer is already received:
+    # read it, send no cancel; the rows stand.
+    g <- tryCatch(.sw_cancel_gate(con, function() .sw_stream_step(res, keep = TRUE)),
+                  interrupt = function(i) FALSE, error = function(e) e)
+    if (isTRUE(g)) next
+    if (inherits(g, "error")) .sw_stream_fail(res, conditionMessage(g))
     # A server error (or a decode error) ends the stream. Read the rest
     # without a cancel (owner rule), then raise the FIRST error.
     if (!isTRUE(res$eof)) .sw_stream_drain(res, cancel = FALSE)
     res$state <- "failed"; res$why <- st$err; res$why_sqlstate <- st$err_sqlstate
     st$rows <- list()
     if (!is.null(res$drain_err))
+                      if (!is.null(res$late_cancel))
+                        paste0("; the cancel came after the end of the answer, and the server ",
+                               "rolled back the transaction (", res$late_cancel, ")"),
       stop(.sw_error(paste0(st$err, " (then: ", res$drain_err, ")"), sqlstate = "08006"))
     stop(.sw_error(st$err, sqlstate = st$err_sqlstate, rule = st$err_rule))
   }
@@ -947,7 +1080,7 @@ print.smartwire_result <- function(x, ...) {
 #     then the drain runs as for sw_query() (#263): one deadline, a second
 #     cancel request at half of it.
 # A Ctrl-C does not cut the drain. TRUE when 'Z' was read.
-.sw_stream_drain <- function(res, cancel) suspendInterrupts({
+.sw_stream_drain <- function(res, cancel, gate = TRUE) suspendInterrupts({
   con <- res$con; st <- res$st
   if (isTRUE(res$eof)) return(TRUE)
   if (isTRUE(con$closed) || isTRUE(con$sock_closed)) return(FALSE)
@@ -962,6 +1095,14 @@ print.smartwire_result <- function(x, ...) {
   }
   st$rows <- list()
   res$draining <- TRUE
+  res$late_cancel <- NULL
+  if (cancel && gate) {
+    # (#1069) No cancel when the rest of the answer is already received.
+    g <- tryCatch(.sw_cancel_gate(con, function() .sw_stream_step(res, keep = FALSE)),
+                  interrupt = function(i) FALSE, error = function(e) e)
+    if (isTRUE(g)) { st$rows <- list(); return(TRUE) }
+    if (inherits(g, "error")) return(.sw_stream_drain_broken(res, g))
+  }
   on.exit({ con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE
             res$draining <- FALSE }, add = TRUE)
   repeat {
@@ -975,7 +1116,12 @@ print.smartwire_result <- function(x, ...) {
     }, interrupt = function(i) NA,
        smartwire_timeout = function(e) "timeout",
        error = function(e) e)
-    if (isTRUE(r)) { st$rows <- list(); return(TRUE) }
+    if (isTRUE(r)) {
+      st$rows <- list()
+      # (#1069) The cancel can have crossed the end of the answer.
+      if (cancel) res$late_cancel <- .sw_late_cancel_wait(con, st)
+      return(TRUE)
+    }
     if (identical(r, "timeout")) {
       # The last resort: the server sent nothing for the whole deadline.
       # (#816, owner decision) This is an ERROR for the caller, not only a
@@ -994,21 +1140,7 @@ print.smartwire_result <- function(x, ...) {
       if (identical(con$stream, res)) con$stream <- NULL
       return(FALSE)
     }
-    if (inherits(r, "error")) {
-      # (PR #836 review) A reset or a broken message in the drain is an
-      # error for the caller, never a clean clear. The stream position is
-      # lost, so the socket closes here (it cannot leak).
-      msg <- paste0("the connection failed while the driver read the rest of a streamed ",
-                    "result (", conditionMessage(r), "); the driver closed the connection. ",
-                    "The server may still run the statement, and it rolls back an open transaction")
-      .sw_sock_close(con)
-      con$closed <- TRUE; con$busy <- FALSE
-      con$broken <- msg
-      res$drain_err <- msg
-      con$in_tx <- FALSE; con$tx_failed <- FALSE
-      if (identical(con$stream, res)) con$stream <- NULL
-      return(FALSE)
-    }
+    if (inherits(r, "error")) return(.sw_stream_drain_broken(res, r))
   }
 })
 
@@ -1023,6 +1155,23 @@ print.smartwire_result <- function(x, ...) {
   k <- .sw_statement_keywords(sql, starts = TRUE)
   if (is.null(k))
     return(grepl("\\bSET\\s+((SESSION|LOCAL)\\s+)?DATESTYLE\\b", sql, ignore.case = TRUE, perl = TRUE))
+# (PR #836 review) A reset or a broken message in the drain is an error for
+# the caller, never a clean clear. The stream position is lost, so the socket
+# closes here (it cannot leak). FALSE.
+.sw_stream_drain_broken <- function(res, r) {
+  con <- res$con
+  msg <- paste0("the connection failed while the driver read the rest of a streamed ",
+                "result (", conditionMessage(r), "); the driver closed the connection. ",
+                "The server may still run the statement, and it rolls back an open transaction")
+  .sw_sock_close(con)
+  con$closed <- TRUE; con$busy <- FALSE
+  con$broken <- msg
+  res$drain_err <- msg
+  con$in_tx <- FALSE; con$tx_failed <- FALSE
+  if (identical(con$stream, res)) con$stream <- NULL
+  FALSE
+}
+
   any(grepl(.SW_DATESTYLE_RE, k, ignore.case = TRUE, perl = TRUE))
 }
 .sw_refuse_datestyle <- function(sql)
@@ -1249,6 +1398,7 @@ print.smartwire_result <- function(x, ...) {
       if (!is.null(rb))
         stop(.sw_error(paste0("COMMIT refused: the transaction failed, and the ",
                               "ROLLBACK sent in its place failed too: ", rb),
+  .sw_late_cancel_check(con, sql)        # (#1069) a late 'E' of an earlier cancel
                        sqlstate = "40000"))
       stop(.sw_error(paste("the transaction was rolled back, not committed: a",
                            "statement in it failed (SQLSTATE 40000)"),
@@ -1311,16 +1461,26 @@ print.smartwire_result <- function(x, ...) {
   suspendInterrupts(repeat {
     why <- tryCatch({
       if (!is.null(st$cancelled) && !isTRUE(st$cancel_sent)) {
-        st$cancel_sent <- TRUE
-        .sw_start_drain(con)
-        .sw_cancel(con)                  # cut by an interrupt: the resend covers it
+        # (#1069) No cancel for an answer that is already received: read
+        # it first. The 'Z' came: the statement ended, its result stands.
+        # (No return() here: it would leave .sw_run_core() with this text
+        # as the result of the call.)
+        if (!isTRUE(st$gated)) {
+          st$gated <- TRUE
+          complete <- .sw_cancel_gate(con, function() .sw_answer_step(con, st))
+        }
+        if (!complete) {
+          st$cancel_sent <- TRUE
+          .sw_start_drain(con)
+          .sw_cancel(con)                # cut by an interrupt: the resend covers it
+        }
       }
-      .sw_answer(con, st)
-      NULL
+      if (complete) "complete" else { .sw_answer(con, st); NULL }
     }, interrupt = function(i) "interrupted",
        smartwire_timeout = function(e)
          if (isTRUE(st$cancel_sent)) "the drain deadline passed"
          else if (!is.null(con$ext_load_err)) .SW_EXT_GUARD
+      complete <- FALSE
          else sprintf("the query_timeout of %s s passed", format(con$query_timeout)),
        error = function(e) e)
     if (is.null(why)) break
@@ -1335,6 +1495,7 @@ print.smartwire_result <- function(x, ...) {
     # (PR #297 review) After the first stop, a further Ctrl-C does not cut
     # the drain: go on to 'Z' or the deadline.
     if (identical(why, "interrupted") && isTRUE(st$cancel_sent) && isTRUE(con$framing_ok))
+    if (identical(why, "complete")) { st$cancelled <- NULL; break }
       next
     if (identical(why, .SW_EXT_GUARD)) {
       # (#292) The server did not end a failed load within the drain
@@ -1382,6 +1543,9 @@ print.smartwire_result <- function(x, ...) {
     if (isTRUE(con$in_tx)) con$tx_failed <- TRUE
     stop(.sw_error(paste0("external table load failed: ", local_err,
                           if (!is.null(st$err)) paste0(" (server: ", st$err, ")")),
+  # (#1069) A cancel that crossed the end of the answer inside a transaction:
+  # read the late 'E' (at most 0.5 s), so the next statement cannot take it.
+  if (isTRUE(st$cancel_sent)) st$late <- .sw_late_cancel_wait(con, st)
                    st$results, st$err_sqlstate))
   }
   # 'Z' was read: the connection is in step again.
@@ -1402,6 +1566,10 @@ print.smartwire_result <- function(x, ...) {
     err <- paste0(err, "; the transaction is rolled back",
                   if (!is.null(rb)) paste0(" (the ROLLBACK failed: ", rb, ")"))
     con$in_tx <- FALSE; con$tx_failed <- FALSE
+  if (!is.null(st$late))
+    stop(.sw_error(paste0("the statement was cancelled (", st$cancelled, ") after the end ",
+                          "of its answer, and the server rolled back the transaction (",
+                          st$late, ")"), st$results, "57014"))
   }
   if (!is.null(st$cancelled)) {
     # (#263) The cancelled statement failed: report the cancel. A statement
@@ -1528,12 +1696,18 @@ print.smartwire_result <- function(x, ...) {
       if (!is.null(m$body)) .sw_handle(con, st, m$type, m$body)
       m$type
     })
-    if (ch == "Z") return(invisible())
     if (ch %in% c("u", "U", "l", "x", "e")) {
       if (ch == "u") {
         st$unload_fh <- .ext_unload_init(con)
       } else if (ch == "U") {
         if (is.null(st$unload_fh)) stop("'U' before 'u'")
+    if (.sw_answer_step(con, st) == "Z") return(invisible())
+  }
+}
+
+# One message of the answer, the external-table channel included. Gives the
+# message type. (#1069) .sw_cancel_gate() reads with it too.
+.sw_answer_step <- function(con, st) {
         fh <- st$unload_fh
         st$unload_fh <- NULL
         .ext_unload_data(con, fh)
@@ -1550,7 +1724,7 @@ print.smartwire_result <- function(x, ...) {
       }
       con$framing_ok <- TRUE
     }
-  }
+    ch
 }
 
 # Append a row to the rows of the statement. The list leaves the environment
@@ -2006,6 +2180,8 @@ sw_query_params <- function(con, sql, params) {
     buf <- c(buf, chunk)
   }
   buf
+  # (#1069) The bytes read, for the 8 MiB bound of .sw_cancel_gate().
+  con$rx <- if (is.null(con$rx)) 9 + len else con$rx + 9 + len
 }
 # (#95) A NUL-terminated server-chosen name, capped at .SW_EXT_MAX_NAME bytes.
 # The buffer doubles, so a long name costs linear time, not one copy per byte.
