@@ -115,6 +115,10 @@ func NewConnector(dsn string) (*Connector, error) {
 	if err := checkCharVarcharEncoding(o); err != nil {
 		return nil, err
 	}
+	// #979: a wrong Kerberos key fails here, before any network I/O.
+	if err := checkKerberosConfig(o); err != nil {
+		return nil, err
+	}
 
 	// Use the "fallback" application name if necessary
 	if fallback, ok := o["fallback_application_name"]; ok {

@@ -277,6 +277,9 @@ const (
 	AUTH_REQ_CRYPT
 	AUTH_REQ_MD5
 	AUTH_REQ_SHA256
+	// #979: the GSS-API exchange (code 7) and its continuation (code 8).
+	AUTH_REQ_GSS
+	AUTH_REQ_GSS_CONT
 )
 
 /*
@@ -764,7 +767,7 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 	// #226: NewConnector checks this too; a Connector made in another way
 	// must not reach the dial with an unknown key, an invalid sslmode or
 	// securityLevel, or a root certificate that does not exist.
-	for _, check := range []func(values) error{checkConnKeys, checkSecurityConfig, checkConnValues, checkRootCert} {
+	for _, check := range []func(values) error{checkConnKeys, checkSecurityConfig, checkConnValues, checkRootCert, checkKerberosConfig} {
 		if err = check(o); err != nil {
 			elog.Fatalf(chopPath(funName()), err.Error())
 			return nil, err
@@ -2285,6 +2288,8 @@ func isDriverSetting(key string) bool {
 	case "binary_parameters":
 		return true
 	case "char_varchar_encoding":
+		return true
+	case "kerberos", "krb5ccache", "krb5keytab", "krb5principal": // #979
 		return true
 
 	default:
@@ -3880,7 +3885,21 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 	}
 
 	res := true
-	switch code := x.int32(); code {
+	code := x.int32()
+	// #979: with kerberos=true, Kerberos is required. A password code is a
+	// downgrade: refuse it before the password or its digest goes out. A
+	// bare AUTH_OK proves nothing about the server: any peer can send it.
+	if kerberosRequested(o) {
+		switch code {
+		case AUTH_REQ_OK:
+			cn.bad = true
+			return false, elog.Fatalf(chopPath(funName()), "kerberos=true was requested, but the server sent AUTH_OK with no Kerberos exchange; the server is not authenticated, so the driver refuses the connection")
+		case AUTH_REQ_PASSWORD, AUTH_REQ_CRYPT, AUTH_REQ_MD5, AUTH_REQ_SHA256:
+			cn.bad = true
+			return false, elog.Fatalf(chopPath(funName()), "kerberos=true was requested, but the server asks for a password (authentication code %d); this user does not use Kerberos on the server. The driver sent no password", code)
+		}
+	}
+	switch code {
 	case AUTH_REQ_OK:
 		// OK
 		//return result as true
@@ -3967,13 +3986,26 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 		}
 		res, err = cn.Conn_processAuthResponse() //process server response
 
-	case AUTH_REQ_KRB4, AUTH_REQ_KRB5:
-		// #531: the text was "Unknown authentication response: 2". NPS asks
-		// for Kerberos for a Kerberos user, and also for a user that does
-		// not exist, so the text names both causes.
-		err = elog.Fatalf(chopPath(funName()), "the server asks for Kerberos login (authentication code %d), "+
-			"which the smartwire Go driver does not support (see the Kerberos section of the smartwire-go README); "+
-			"NPS also asks for it when the user does not exist on the server", code)
+	case AUTH_REQ_KRB5, AUTH_REQ_GSS:
+		// #531, #786: NPS asks for Kerberos for a Kerberos user, and also
+		// for a user that does not exist, so the text names both causes.
+		// #979: Kerberos is opt in. A caller who gave a password must not
+		// get a Kerberos login in silence.
+		if !kerberosRequested(o) {
+			err = elog.Fatalf(chopPath(funName()), "the server asks for Kerberos login for this user (authentication code %d). "+
+				"NPS sends this code also when the user name does not exist: check the user name, "+
+				"or connect with kerberos=true to use Kerberos", code)
+			res = false
+			break
+		}
+		if err = cn.krbLogin(o, code); err != nil {
+			cn.bad = true
+			res = false
+			break
+		}
+		res, err = cn.Conn_processAuthResponse()
+	case AUTH_REQ_KRB4:
+		err = elog.Fatalf(chopPath(funName()), "the server asks for Kerberos 4 login (authentication code 1), which no smartwire driver supports")
 		res = false
 	default:
 		err = elog.Fatalf(chopPath(funName()), "unsupported authentication method (code %d) requested by the server", code)

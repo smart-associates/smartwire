@@ -35,8 +35,8 @@ go mod tidy
 ```
 
 Go ignores the version after `@` when a `replace` directive names a folder.
-`go mod tidy` adds the one dependency of the driver (`golang-jwt/jwt/v5`) to
-your `go.mod`. Go 1.21 or later is needed. Then import the driver as shown
+`go mod tidy` adds the dependencies of the driver (`golang-jwt/jwt/v5`, and
+`jcmturner/gokrb5/v8` with `golang.org/x/crypto` for Kerberos) to your `go.mod`. Go 1.21 or later is needed. Then import the driver as shown
 in the next section. Or vendor the `driver-src` folder into your own tree.
 
 ## Use
@@ -106,38 +106,28 @@ closes the connection only when that read fails.
 
 ## Kerberos
 
-**Not supported in this build, on purpose.** Kerberos authentication
-requires calling `gss_init_sec_context()` in the system GSSAPI C library,
-and Go's only way to call an arbitrary existing C function is **cgo**.
-This fork deliberately avoids cgo already — `conn.go` has a guarded
-`user.Current()` fallback specifically so the driver works "in a container
-whose arbitrary UID has no passwd entry (OpenShift/scratch images
-**without cgo**)" (see the comment above `userCurrent()`), i.e. staying
-cgo-free on `CGO_ENABLED=0` builds is an existing, load-bearing design
-goal, not an oversight. Turning on cgo just for Kerberos would:
-- require a C compiler and `CGO_ENABLED=1` at every build, including the
-  scratch/OpenShift containers this driver is explicitly built to run in
-  today with no C toolchain present;
-- break static, fully self-contained cross-compilation (`GOOS=linux
-  GOARCH=amd64 go build` producing one binary that runs anywhere) — cgo
-  binaries dynamically link libc and the target's GSSAPI library, so a
-  binary built on one distro can fail to run on another;
-- apply to every consumer of this package, not just the ones who need
-  Kerberos, since cgo is a whole-binary compilation mode, not a
-  per-feature opt-in.
+The driver supports Kerberos login with no cgo (#979). It builds the Kerberos
+AP-REQ with the pure-Go library `github.com/jcmturner/gokrb5/v8` (Apache-2.0),
+so `CGO_ENABLED=0` builds and cross-compiles still work.
 
-An external, Kerberos-capable module (calling into `golang.org/x/net/`
-style OS-specific hooks, or invoking `kinit`-populated tickets via a
-separate GSSAPI wrapper package with its own cgo/build tag) is a
-legitimate design for a DIFFERENT package, but it is not "add Kerberos to
-this zero-cgo driver" — it is a second driver with a different
-dependency profile. Out of scope here.
+```go
+db, err := sql.Open("smartwire",
+    "host=nps.example.com port=5480 dbname=SALES user=alice kerberos=true")
+```
 
-Two honest workarounds:
-1. **Password authentication** - fully supported today (MD5 and
-   SHA-256, negotiated automatically).
-2. **Use a driver that supports Kerberos** - the C, Python, JDBC, .NET,
-   or Rust smartwire drivers all implement it live against NPS.
+1. Run `kinit` to get a ticket in a FILE ticket cache.
+2. Set `kerberos=true` in the connection string.
+3. Give the appliance name as `host`, exactly as the appliance keytab holds it (`netezza/<host>@REALM`). An IP address does not work.
+
+| Key | Purpose |
+|---|---|
+| `kerberos` | `true` asks for Kerberos login. The server must then prove its identity (mutual authentication). The driver refuses a server that asks for a password (it sends no password) or that sends AUTH_OK with no Kerberos exchange. Without `kerberos=true`, a Kerberos request of the server is an error: NPS sends it also for a user name that does not exist. |
+| `krb5ccache` | The ticket cache file. The default is `KRB5CCNAME`, then `/tmp/krb5cc_<uid>`. Only a FILE cache can be read: a `KEYRING:`, `KCM:` or `API:` cache gives an error that says so (run `kinit -c FILE:/path`). |
+| `krb5keytab`, `krb5principal` | Log in from a keytab instead of a ticket cache. `krb5principal` is `user@REALM`. This needs a KDC in `krb5.conf`. |
+
+The driver reads `krb5.conf` from `KRB5_CONFIG`, else `/etc/krb5.conf`, to find the KDC and the realms. A service ticket that is already in the cache needs no KDC.
+
+The driver announces the client type ODBC, so NPS offers the KRB5 sendauth exchange (auth code 2). Its AP-REP lets the driver check the server, and the driver refuses an AP-REP that does not decrypt with the session key or does not answer this request. NPS 7.2 and 11.2 end the GSS exchange (auth code 7) with no AP-REP, so there the server does not prove its identity: the driver refuses it. Code 7 is offered only for some client types; check `NZGO_CLIENT_TYPE` if you see that error.
 
 ## Behaviour changes in 0.2.9
 
@@ -201,6 +191,7 @@ db, err := sql.Open("smartwire",
 | `localdatadir` | path | none | Confine the client files that the server names in external-table frames to this directory. |
 | `unloadoverwrite` | bool | `false` | `true` lets an unload replace an existing client file. See "Behaviour changes in 0.2.9". |
 | `unloadtimestamp` | bool | `false` | `true` writes a taken unload name to `NAME.YYYYMMDD-HHMMSS`. `unloadoverwrite` wins. |
+| `kerberos`, `krb5ccache`, `krb5keytab`, `krb5principal` | see "Kerberos" | `false` | Kerberos login (#979). |
 | `char_varchar_encoding` | `latin9`, `latin1`, `utf8` (case ignored; also `latin-9`, `iso-8859-15`, `latin`, `iso-8859-1`, `utf-8`) | `latin9` | Decode of `CHAR`, `VARCHAR` and `VARFIXEDCHAR` table columns. Set it to the encoding of the bytes that the database holds. An unknown value fails before the connection opens. Under `utf8`, bytes that are not valid UTF-8 make `rows.Next` return an error with SQLSTATE `22021` that names the column; the connection stays usable. `NCHAR`, `NVARCHAR` and the JSON types are always UTF-8, and invalid bytes in them give the same error (#999). A computed value (no table column) arrives in the session encoding, UTF-8, and the key does not apply to it. |
 | `logLevel` | `OFF`, `DEBUG`, `INFO`, `FATAL` | none (the driver logs at `INFO` to the current directory) | Process-wide log level. A later connection with a different `logLevel`, `logPath` or `additionalLogFile` returns an error. |
 | `logPath` | path | current directory | Directory of the log file. |
