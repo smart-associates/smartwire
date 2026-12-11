@@ -719,7 +719,7 @@ module SmartWire
                      connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
                      tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
                      drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS, char_varchar_encoding: 'latin9',
-                     autocommit: true, on_notice: nil, typed: false)
+                     autocommit: true, on_notice: nil, typed: false, session: nil)
       # (#748) A port outside 1..65535 reaches the OS wrapped (70000 became
       # 4464) or as a raw SocketError, so the login went to another service.
       # Refuse it here, before any network I/O. A String is refused too.
@@ -762,6 +762,10 @@ module SmartWire
         raise Error, "on_notice must respond to call (a Proc), got #{on_notice.class}; nothing was sent"
       end
 
+      # (#983) Session settings (#102): resolve and check them all before any
+      # network I/O. A bad name, value or file raises Session::SettingError.
+      resolved = Session.resolve(host, port, database, session)
+
       client = new
       client.instance_variable_set(:@char_enc, char_enc)
       client.unload_overwrite = unload_overwrite == true
@@ -773,10 +777,43 @@ module SmartWire
                                    tcp_keepalive ? [tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count] : nil)
       client.send(:do_connect, host, port, database, user, password, security_level, kerberos,
                ssl_verify, ssl_root_cert, local_data_dir, require_forward_secrecy, connect_timeout)
-      # (#983) Set after the connect statements: they always run in autocommit.
+      # (#983) Apply the session settings after login, in rule_order. A
+      # failed SET fails the connect and closes the connection: a setting
+      # is never skipped. The driver statements of the connect and these
+      # SETs always run in autocommit.
+      begin
+        client.send(:apply_session, resolved)
+      rescue Exception # rubocop:disable Lint/RescueException
+        client.send(:close_quietly)
+        raise
+      end
       client.instance_variable_set(:@autocommit, autocommit)
       client
     end
+
+    # (#983) The query_timeout of the connection in seconds (0 = no limit).
+    # The session setting query_timeout gives the default. It counts the
+    # time that the driver waits for the server during a statement. When it
+    # is used up, the driver cancels the statement, reads the answer to its
+    # end and raises QueryTimeoutError (57014); the connection stays usable.
+    # The timeout: of each_row replaces it for that call.
+    attr_reader :query_timeout
+
+    def query_timeout=(seconds)
+      unless seconds.is_a?(Numeric) && !seconds.negative? && seconds.finite?
+        raise Error, "query_timeout must be 0 (no limit) or a positive number of seconds, got #{seconds.inspect}"
+      end
+
+      @query_timeout = seconds
+    end
+
+    # (#983) The query_timeout that the session settings gave (0 = none).
+    # SmartWire::Pool puts it back at checkin.
+    def session_query_timeout = @session_query_timeout || 0
+
+    # (#983) [[setting name, value, source]] of the session settings that
+    # this connection applied (or uses on the client, as query_timeout).
+    def session_settings = @session_settings.map(&:dup)
 
     DEFAULT_CONNECT_TIMEOUT = 30
     DEFAULT_STREAM_DRAIN_SECONDS = 60
@@ -817,6 +854,8 @@ module SmartWire
       @tx_failed = false # (#237) a statement in it failed
       @autocommit = true # (#983) false: the driver sends BEGIN before a statement
       @notices = []      # (#983) the notices of the last call
+      @query_timeout = 0 # (#983) seconds; 0 = no limit
+      @session_settings = [].freeze
       @notice_handler = nil
     end
 
@@ -1118,9 +1157,12 @@ module SmartWire
     def stream_rows(sql, timeout, stream, &blk)
       settle_open_stream
       raise Error, DATESTYLE_REFUSED if SmartWire.sets_datestyle?(sql)
-      unless timeout.nil? || (timeout.is_a?(Numeric) && timeout.positive?)
-        raise Error, "timeout must be a positive number of seconds or nil, got #{timeout.inspect}"
+      unless timeout.nil? || (timeout.is_a?(Numeric) && !timeout.negative? && timeout.finite?)
+        raise Error, "timeout must be 0 (no limit), a positive number of seconds or nil, got #{timeout.inspect}"
       end
+      # (#983) nil: the query_timeout of the connection; 0: no limit.
+      timeout = @query_timeout if timeout.nil?
+      timeout = nil unless timeout.to_f.positive?
 
       count = 0
       begin
@@ -1156,6 +1198,18 @@ module SmartWire
       settle_open_stream if sink.nil?
 
       @notices = [] # (#983) each call starts a new list
+      # (#983) query_timeout: the server-wait budget of this call. each_row
+      # sets its own budget (stream_rows) before it calls here.
+      unless sink
+        limit = @query_timeout.to_f
+        @wait_budget = limit.positive? ? limit : nil
+      end
+      if @wait_budget && !(@backend_pid && @backend_key)
+        # s.9.6.1: a timeout that cannot be enforced is never ignored.
+        @wait_budget = nil unless sink
+        raise Error, 'query_timeout is set but the server sent no cancel key, so the driver cannot enforce it; ' \
+                     'nothing was sent'
+      end
 
       Thread.handle_interrupt(Object => :on_blocking) do
         @cancel_mutex.synchronize do
@@ -1165,7 +1219,24 @@ module SmartWire
         implicit_begin(sql) if !@autocommit && !@in_tx && !tx_control?(sql)
         run_query(sql, sink)
       ensure
+        @wait_budget = nil unless sink
         finish_statement
+      end
+    end
+
+    # (#983) Run the SET statements of the resolved session settings, and
+    # take query_timeout. The error names the setting, the server text and
+    # the source.
+    def apply_session(resolved)
+      @session_settings = resolved.map { |row, checked, _lit, source| [row['name'], checked, source].freeze }.freeze
+      resolved.each do |row, checked, _lit, _source|
+        self.query_timeout = checked if row['apply'] == 'client' && Session.normalise(row['name']) == 'query_timeout'
+      end
+      @session_query_timeout = @query_timeout
+      Session.statements(resolved).each do |row, sql, _checked, source|
+        execute(sql)
+      rescue Error => e
+        raise Session::SettingError, "session setting '#{row['name']}' failed (from #{source}): #{e.message}"
       end
     end
 
@@ -1762,6 +1833,9 @@ module SmartWire
       # raise 57014. The connection stays usable.
       done = true
       @wait_budget = nil
+      # (#983) Tell run_query that a timeout ended the statement, so that a
+      # COMMIT among it gets its outcome (40000 or 08007), as for #298.
+      @interrupted = $!
       Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql) }
       raise
     rescue *DRIVER_ERRORS
@@ -2881,8 +2955,8 @@ module SmartWire
                       SmartWire.wait_ready(@s, chunk == :wait_readable ? :read : :write, @wait_budget)
               @wait_budget -= mono - t0
               unless ready
-                raise QueryTimeoutError, 'query timeout: the server did not answer within the each_row ' \
-                                         'timeout; the statement was cancelled (SQLSTATE 57014)'
+                raise QueryTimeoutError, 'query timeout: the query timeout expired (the server did not answer ' \
+                                         'within the timeout); the statement was cancelled (SQLSTATE 57014)'
               end
             when nil then raise EOFError
             else @rbuf << chunk
@@ -4095,3 +4169,4 @@ module SmartWire
 end
 
 require_relative 'smartwire/pool' # (#983)
+require_relative 'smartwire/session' # (#983)

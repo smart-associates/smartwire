@@ -76,7 +76,7 @@ module SmartWire
 
     # Give a connection back. The pool resets it first: it reads an open
     # RowStream to its end, rolls back an open transaction, and puts back
-    # autocommit, typed and on_notice. A closed connection, or one whose
+    # autocommit, typed, on_notice and query_timeout. A closed connection, or one whose
     # reset fails, is closed and dropped. After #close the connection is
     # closed.
     def checkin(client)
@@ -158,6 +158,7 @@ module SmartWire
       client.autocommit = @autocommit
       client.typed = @typed
       client.on_notice(@on_notice)
+      client.query_timeout = client.session_query_timeout
       !client.closed?
     rescue StandardError => e
       warn "smartwire: WARNING - the pool could not reset a connection (#{e.class}: #{e.message}); closing it"
