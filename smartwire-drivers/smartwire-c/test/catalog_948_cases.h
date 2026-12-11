@@ -52,8 +52,8 @@ static const struct q_case { const char *name, *key; const char *params[13];
       "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE '%' AND synonym_name LIKE '%' ORDER BY database, schema, synonym_name" },
     { "sequences", "sequences", { NULL },
       "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE '%' AND seqname LIKE '%' AND objid > 200000 ORDER BY database, schema, seqname" },
-    { "sequence_attributes", "sequence_attributes", { "database", "SWTEST", "schema", "ADMIN", "sequence", "S\"1", NULL },
-      "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"SWTEST\".\"ADMIN\".\"S\"\"1\"" },
+    { "sequence_attributes", "sequence_attributes", { "database", "TESTDB", "schema", "ADMIN", "sequence", "S\"1", NULL },
+      "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"TESTDB\".\"ADMIN\".\"S\"\"1\"" },
     { "sequence_attributes: no database", "sequence_attributes", { "schema", "ADMIN", "sequence", "S1", NULL },
       NULL },
     { "sequence_attributes: an empty schema", "sequence_attributes", { "database", "D", "schema", "", "sequence", "S1", NULL },
@@ -76,48 +76,48 @@ static const struct ddl_case {
     { "table: every clause", "table", { "schema", "ADMIN", "relation", "I948_T", NULL }, 7, {
         { "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema = 'ADMIN' AND tablename = 'I948_T' AND objid > 200000",
           7, { "DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
-            { "SWTEST", "ADMIN", "I948_T", "TABLE", "ADMIN", "the table's comment", "300001" },
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "ADMIN", "the table's comment", "300001" },
         } },
         { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_T' ORDER BY attnum",
           12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 4, {
-            { "SWTEST", "ADMIN", "I948_T", "TABLE", "1", "ID", "INTEGER", "t", NULL, NULL, "23", "4" },
-            { "SWTEST", "ADMIN", "I948_T", "TABLE", "2", "NAME", "CHARACTER VARYING(20)", "f", "'x'", NULL, "23", "4" },
-            { "SWTEST", "ADMIN", "I948_T", "TABLE", "3", "QTY", "INTEGER", "f", "0", "it's the quantity", "23", "4" },
-            { "SWTEST", "ADMIN", "I948_T", "TABLE", "4", "we\"ird name", "DATE", "f", NULL, NULL, "23", "4" },
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "1", "ID", "INTEGER", "t", NULL, NULL, "23", "4" },
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "2", "NAME", "CHARACTER VARYING(20)", "f", "'x'", NULL, "23", "4" },
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "3", "QTY", "INTEGER", "f", "0", "it's the quantity", "23", "4" },
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "4", "we\"ird name", "DATE", "f", NULL, NULL, "23", "4" },
         } },
         { "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = 'ADMIN' AND relation = 'I948_T' ORDER BY conseq",
           8, { "DATABASE", "SCHEMA", "RELATION", "CONSTRAINTNAME", "CONSEQ", "ATTNAME", "DEFERRABLE", "DEFERRED" }, 1, {
-            { "SWTEST", "ADMIN", "I948_T", "I948_T_PK", "1", "ID", "f", "f" },
+            { "TESTDB", "ADMIN", "I948_T", "I948_T_PK", "1", "ID", "f", "f" },
         } },
         { "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'u' AND schema = 'ADMIN' AND relation = 'I948_T' ORDER BY constraintname, conseq",
           8, { "DATABASE", "SCHEMA", "RELATION", "CONSTRAINTNAME", "CONSEQ", "ATTNAME", "DEFERRABLE", "DEFERRED" }, 3, {
-            { "SWTEST", "ADMIN", "I948_T", "U1", "1", "NAME", "f", "f" },
-            { "SWTEST", "ADMIN", "I948_T", "U1", "2", "QTY", "f", "f" },
-            { "SWTEST", "ADMIN", "I948_T", "U2", "1", "QTY", "f", "f" },
+            { "TESTDB", "ADMIN", "I948_T", "U1", "1", "NAME", "f", "f" },
+            { "TESTDB", "ADMIN", "I948_T", "U1", "2", "QTY", "f", "f" },
+            { "TESTDB", "ADMIN", "I948_T", "U2", "1", "QTY", "f", "f" },
         } },
         { "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND schema = 'ADMIN' AND relation = 'I948_T' ORDER BY constraintname, conseq",
           17, { "DATABASE", "SCHEMA", "RELATION", "CONSTRAINTNAME", "CONSEQ", "ATTNAME", "PKDATABASE", "PKSCHEMA", "PKRELATION", "PKATTNAME", "PKCONSEQ", "UPDT_TYPE", "DEL_TYPE", "MATCH_TYPE", "DEFERRABLE", "DEFERRED", "REFCONSTRNAME" }, 2, {
-            { "SWTEST", "ADMIN", "I948_T", "FK1", "1", "ID", "SWTEST", "ADMIN", "I948_P", "PID", "1", "NO ACTION", "CASCADE", "SIMPLE", "f", "f", "I948_P_PK" },
-            { "SWTEST", "ADMIN", "I948_T", "FK1", "2", "QTY", "SWTEST", "ADMIN", "I948_P", "PQ", "2", "NO ACTION", "CASCADE", "SIMPLE", "f", "f", "I948_P_PK" },
+            { "TESTDB", "ADMIN", "I948_T", "FK1", "1", "ID", "TESTDB", "ADMIN", "I948_P", "PID", "1", "NO ACTION", "CASCADE", "SIMPLE", "f", "f", "I948_P_PK" },
+            { "TESTDB", "ADMIN", "I948_T", "FK1", "2", "QTY", "TESTDB", "ADMIN", "I948_P", "PQ", "2", "NO ACTION", "CASCADE", "SIMPLE", "f", "f", "I948_P_PK" },
         } },
         { "SELECT database, schema, tablename, distseqno, attname FROM _v_table_dist_map WHERE schema = 'ADMIN' AND tablename = 'I948_T' ORDER BY distseqno",
           5, { "DATABASE", "SCHEMA", "TABLENAME", "DISTSEQNO", "ATTNAME" }, 2, {
-            { "SWTEST", "ADMIN", "I948_T", "1", "ID" },
-            { "SWTEST", "ADMIN", "I948_T", "2", "NAME" },
+            { "TESTDB", "ADMIN", "I948_T", "1", "ID" },
+            { "TESTDB", "ADMIN", "I948_T", "2", "NAME" },
         } },
         { "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM _v_table_organize_column o JOIN _v_table t ON t.objid = o.objid WHERE o.schema = 'ADMIN' AND o.tablename = 'I948_T' ORDER BY o.orgseqno",
           5, { "DATABASE", "SCHEMA", "TABLENAME", "ORGSEQNO", "ATTNAME" }, 1, {
-            { "SWTEST", "ADMIN", "I948_T", "1", "QTY" },
+            { "TESTDB", "ADMIN", "I948_T", "1", "QTY" },
         } },
       }, 3, { "CREATE TABLE \"ADMIN\".\"I948_T\"\n(\n    \"ID\" INTEGER NOT NULL,\n    \"NAME\" CHARACTER VARYING(20) DEFAULT 'x',\n    \"QTY\" INTEGER DEFAULT 0,\n    \"we\"\"ird name\" DATE,\n    CONSTRAINT \"I948_T_PK\" PRIMARY KEY (\"ID\"),\n    CONSTRAINT \"U1\" UNIQUE (\"NAME\", \"QTY\"),\n    CONSTRAINT \"U2\" UNIQUE (\"QTY\"),\n    CONSTRAINT \"FK1\" FOREIGN KEY (\"ID\", \"QTY\") REFERENCES \"ADMIN\".\"I948_P\" (\"PID\", \"PQ\") ON UPDATE NO ACTION ON DELETE CASCADE\n)\nDISTRIBUTE ON (\"ID\", \"NAME\")\nORGANIZE ON (\"QTY\");", "COMMENT ON TABLE \"ADMIN\".\"I948_T\" IS 'the table''s comment';", "COMMENT ON COLUMN \"ADMIN\".\"I948_T\".\"QTY\" IS 'it''s the quantity';" } },
     { "table: no key, RANDOM distribution, no comment", "table", { "schema", "ADMIN", "relation", "I948_T", NULL }, 7, {
         { "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema = 'ADMIN' AND tablename = 'I948_T' AND objid > 200000",
           7, { "DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
-            { "SWTEST", "ADMIN", "I948_T", "TABLE", "ADMIN", NULL, "300001" },
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "ADMIN", NULL, "300001" },
         } },
         { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_T' ORDER BY attnum",
           12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 1, {
-            { "SWTEST", "ADMIN", "I948_T", "TABLE", "1", "ID", "INTEGER", "f", NULL, NULL, "23", "4" },
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "1", "ID", "INTEGER", "f", NULL, NULL, "23", "4" },
         } },
         { "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = 'ADMIN' AND relation = 'I948_T' ORDER BY conseq",
           8, { "DATABASE", "SCHEMA", "RELATION", "CONSTRAINTNAME", "CONSEQ", "ATTNAME", "DEFERRABLE", "DEFERRED" }, 0, {
@@ -138,11 +138,11 @@ static const struct ddl_case {
     { "table: another database", "table", { "schema", "ADMIN", "relation", "I948_T", "database", "D2", NULL }, 7, {
         { "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"D2\".._v_table WHERE schema = 'ADMIN' AND tablename = 'I948_T' AND objid > 200000",
           7, { "DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
-            { "SWTEST", "ADMIN", "I948_T", "TABLE", "ADMIN", NULL, "300001" },
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "ADMIN", NULL, "300001" },
         } },
         { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM \"D2\".._v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_T' ORDER BY attnum",
           12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 1, {
-            { "SWTEST", "ADMIN", "I948_T", "TABLE", "1", "ID", "INTEGER", "f", NULL, NULL, "23", "4" },
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "1", "ID", "INTEGER", "f", NULL, NULL, "23", "4" },
         } },
         { "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM \"D2\".._v_relation_keydata WHERE contype = 'p' AND schema = 'ADMIN' AND relation = 'I948_T' ORDER BY conseq",
           8, { "DATABASE", "SCHEMA", "RELATION", "CONSTRAINTNAME", "CONSEQ", "ATTNAME", "DEFERRABLE", "DEFERRED" }, 0, {
@@ -155,7 +155,7 @@ static const struct ddl_case {
         } },
         { "SELECT database, schema, tablename, distseqno, attname FROM \"D2\".._v_table_dist_map WHERE schema = 'ADMIN' AND tablename = 'I948_T' ORDER BY distseqno",
           5, { "DATABASE", "SCHEMA", "TABLENAME", "DISTSEQNO", "ATTNAME" }, 1, {
-            { "SWTEST", "ADMIN", "I948_T", "1", "ID" },
+            { "TESTDB", "ADMIN", "I948_T", "1", "ID" },
         } },
         { "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM \"D2\".._v_table_organize_column o JOIN \"D2\".._v_table t ON t.objid = o.objid WHERE o.schema = 'ADMIN' AND o.tablename = 'I948_T' ORDER BY o.orgseqno",
           5, { "DATABASE", "SCHEMA", "TABLENAME", "ORGSEQNO", "ATTNAME" }, 0, {
@@ -169,12 +169,12 @@ static const struct ddl_case {
     { "table: two object rows", "table", { "schema", "ADMIN", "relation", "I948_T", NULL }, 7, {
         { "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema = 'ADMIN' AND tablename = 'I948_T' AND objid > 200000",
           7, { "DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 2, {
-            { "SWTEST", "ADMIN", "I948_T", "TABLE", "ADMIN", NULL, "300001" },
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "ADMIN", NULL, "300001" },
             { "OTHER", "ADMIN", "I948_T", "TABLE", "ADMIN", NULL, "300001" },
         } },
         { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_T' ORDER BY attnum",
           12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 1, {
-            { "SWTEST", "ADMIN", "I948_T", "TABLE", "1", "ID", "INTEGER", "f", NULL, NULL, "23", "4" },
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "1", "ID", "INTEGER", "f", NULL, NULL, "23", "4" },
         } },
         { "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = 'ADMIN' AND relation = 'I948_T' ORDER BY conseq",
           8, { "DATABASE", "SCHEMA", "RELATION", "CONSTRAINTNAME", "CONSEQ", "ATTNAME", "DEFERRABLE", "DEFERRED" }, 0, {
@@ -195,11 +195,11 @@ static const struct ddl_case {
     { "table: an external table is refused", "table", { "schema", "ADMIN", "relation", "I948_T", NULL }, 7, {
         { "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema = 'ADMIN' AND tablename = 'I948_T' AND objid > 200000",
           7, { "DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
-            { "SWTEST", "ADMIN", "I948_T", "EXTERNAL TABLE", "ADMIN", NULL, "300001" },
+            { "TESTDB", "ADMIN", "I948_T", "EXTERNAL TABLE", "ADMIN", NULL, "300001" },
         } },
         { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_T' ORDER BY attnum",
           12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 1, {
-            { "SWTEST", "ADMIN", "I948_T", "TABLE", "1", "ID", "INTEGER", "f", NULL, NULL, "23", "4" },
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "1", "ID", "INTEGER", "f", NULL, NULL, "23", "4" },
         } },
         { "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = 'ADMIN' AND relation = 'I948_T' ORDER BY conseq",
           8, { "DATABASE", "SCHEMA", "RELATION", "CONSTRAINTNAME", "CONSEQ", "ATTNAME", "DEFERRABLE", "DEFERRED" }, 0, {
@@ -220,7 +220,7 @@ static const struct ddl_case {
     { "table: the table row but no column row", "table", { "schema", "ADMIN", "relation", "I948_T", NULL }, 2, {
         { "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema = 'ADMIN' AND tablename = 'I948_T' AND objid > 200000",
           7, { "DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
-            { "SWTEST", "ADMIN", "I948_T", "TABLE", "ADMIN", NULL, "300001" },
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "ADMIN", NULL, "300001" },
         } },
         { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_T' ORDER BY attnum",
           12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 0, {
@@ -231,13 +231,13 @@ static const struct ddl_case {
     { "view: with a comment", "view", { "schema", "ADMIN", "view", "I948_V", NULL }, 1, {
         { "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = 'ADMIN' AND viewname = 'I948_V'",
           6, { "DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION" }, 1, {
-            { "SWTEST", "ADMIN", "I948_V", "ADMIN", "a view; with 'quotes'", "SELECT 1 AS ONE;" },
+            { "TESTDB", "ADMIN", "I948_V", "ADMIN", "a view; with 'quotes'", "SELECT 1 AS ONE;" },
         } },
       }, 2, { "CREATE OR REPLACE VIEW \"ADMIN\".\"I948_V\" AS\nSELECT 1 AS ONE;", "COMMENT ON VIEW \"ADMIN\".\"I948_V\" IS 'a view; with ''quotes''';" } },
     { "view: the definition has no terminator", "view", { "schema", "ADMIN", "view", "I948_V", NULL }, 1, {
         { "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = 'ADMIN' AND viewname = 'I948_V'",
           6, { "DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION" }, 1, {
-            { "SWTEST", "ADMIN", "I948_V", "ADMIN", NULL, "SELECT 1 AS ONE\n" },
+            { "TESTDB", "ADMIN", "I948_V", "ADMIN", NULL, "SELECT 1 AS ONE\n" },
         } },
       }, 1, { "CREATE OR REPLACE VIEW \"ADMIN\".\"I948_V\" AS\nSELECT 1 AS ONE;" } },
     { "view: no such view", "view", { "schema", "ADMIN", "view", "I948_V", NULL }, 1, {
@@ -248,35 +248,35 @@ static const struct ddl_case {
     { "procedure", "procedure", { "schema", "ADMIN", "procedure", "I948_P", "arguments", "(INTEGER)", NULL }, 1, {
         { "SELECT database, schema, procedure, proceduresignature, arguments, returns, varargs, executedasowner, owner, description, proceduresource FROM _v_procedure WHERE schema = 'ADMIN' AND procedure = 'I948_P' AND arguments = '(INTEGER)'",
           11, { "DATABASE", "SCHEMA", "PROCEDURE", "PROCEDURESIGNATURE", "ARGUMENTS", "RETURNS", "VARARGS", "EXECUTEDASOWNER", "OWNER", "DESCRIPTION", "PROCEDURESOURCE" }, 1, {
-            { "SWTEST", "ADMIN", "I948_P", "I948_P(INTEGER)", "(INTEGER)", "INTEGER", "f", "t", "ADMIN", NULL, "\nBEGIN\n  RETURN $1 + 1;\nEND;\n" },
+            { "TESTDB", "ADMIN", "I948_P", "I948_P(INTEGER)", "(INTEGER)", "INTEGER", "f", "t", "ADMIN", NULL, "\nBEGIN\n  RETURN $1 + 1;\nEND;\n" },
         } },
       }, 1, { "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"I948_P\"(INTEGER)\nRETURNS INTEGER\nEXECUTE AS OWNER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\n  RETURN $1 + 1;\nEND;\nEND_PROC;" } },
     { "procedure: VARARGS, caller rights, a comment", "procedure", { "schema", "ADMIN", "procedure", "I948_P", "arguments", "(VARARGS)", NULL }, 1, {
         { "SELECT database, schema, procedure, proceduresignature, arguments, returns, varargs, executedasowner, owner, description, proceduresource FROM _v_procedure WHERE schema = 'ADMIN' AND procedure = 'I948_P' AND arguments = '(VARARGS)'",
           11, { "DATABASE", "SCHEMA", "PROCEDURE", "PROCEDURESIGNATURE", "ARGUMENTS", "RETURNS", "VARARGS", "EXECUTEDASOWNER", "OWNER", "DESCRIPTION", "PROCEDURESOURCE" }, 1, {
-            { "SWTEST", "ADMIN", "I948_P", "I948_P(INTEGER)", "(VARARGS)", "INTEGER", "t", "f", "ADMIN", "adds one", "\nBEGIN\n  RETURN $1 + 1;\nEND;\n" },
+            { "TESTDB", "ADMIN", "I948_P", "I948_P(INTEGER)", "(VARARGS)", "INTEGER", "t", "f", "ADMIN", "adds one", "\nBEGIN\n  RETURN $1 + 1;\nEND;\n" },
         } },
       }, 2, { "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"I948_P\"(VARARGS)\nRETURNS INTEGER\nEXECUTE AS CALLER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\n  RETURN $1 + 1;\nEND;\nEND_PROC;", "COMMENT ON PROCEDURE \"ADMIN\".\"I948_P\"(VARARGS) IS 'adds one';" } },
     { "synonym", "synonym", { "schema", "ADMIN", "synonym", "I948_S", NULL }, 1, {
         { "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM _v_synonym WHERE schema = 'ADMIN' AND synonym_name = 'I948_S'",
           8, { "DATABASE", "SCHEMA", "SYNONYM_NAME", "REFDATABASE", "REFSCHEMA", "REFOBJNAME", "OWNER", "DESCRIPTION" }, 1, {
-            { "SWTEST", "ADMIN", "I948_S", "SWTEST", "ADMIN", "I948_T", "ADMIN", NULL },
+            { "TESTDB", "ADMIN", "I948_S", "TESTDB", "ADMIN", "I948_T", "ADMIN", NULL },
         } },
-      }, 1, { "CREATE SYNONYM \"ADMIN\".\"I948_S\" FOR \"SWTEST\".\"ADMIN\".\"I948_T\";" } },
-    { "sequence", "sequence", { "database", "SWTEST", "schema", "ADMIN", "sequence", "S1", NULL }, 1, {
-        { "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"SWTEST\".\"ADMIN\".\"S1\"",
+      }, 1, { "CREATE SYNONYM \"ADMIN\".\"I948_S\" FOR \"TESTDB\".\"ADMIN\".\"I948_T\";" } },
+    { "sequence", "sequence", { "database", "TESTDB", "schema", "ADMIN", "sequence", "S1", NULL }, 1, {
+        { "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"TESTDB\".\"ADMIN\".\"S1\"",
           11, { "SEQUENCE_NAME", "DATA_TYPE", "DATATYPE", "LAST_VALUE", "INCREMENT_BY", "MIN_VALUE", "MAX_VALUE", "IS_CYCLED", "IS_CALLED", "CACHE_VALUE", "START_WITH" }, 1, {
             { "S1", "BIGINT", "20", "7", "2", "1", "100", "f", "t", "1", "9" },
         } },
       }, 1, { "CREATE SEQUENCE \"ADMIN\".\"S1\" AS BIGINT START WITH 9 INCREMENT BY 2 MINVALUE 1 MAXVALUE 100 NO CYCLE;" } },
-    { "sequence: CYCLE", "sequence", { "database", "SWTEST", "schema", "ADMIN", "sequence", "S1", NULL }, 1, {
-        { "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"SWTEST\".\"ADMIN\".\"S1\"",
+    { "sequence: CYCLE", "sequence", { "database", "TESTDB", "schema", "ADMIN", "sequence", "S1", NULL }, 1, {
+        { "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"TESTDB\".\"ADMIN\".\"S1\"",
           11, { "SEQUENCE_NAME", "DATA_TYPE", "DATATYPE", "LAST_VALUE", "INCREMENT_BY", "MIN_VALUE", "MAX_VALUE", "IS_CYCLED", "IS_CALLED", "CACHE_VALUE", "START_WITH" }, 1, {
             { "S1", "BIGINT", "20", "7", "2", "1", "100", "t", "t", "1", "9" },
         } },
       }, 1, { "CREATE SEQUENCE \"ADMIN\".\"S1\" AS BIGINT START WITH 9 INCREMENT BY 2 MINVALUE 1 MAXVALUE 100 CYCLE;" } },
-    { "sequence: an unknown data type is refused", "sequence", { "database", "SWTEST", "schema", "ADMIN", "sequence", "S1", NULL }, 1, {
-        { "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"SWTEST\".\"ADMIN\".\"S1\"",
+    { "sequence: an unknown data type is refused", "sequence", { "database", "TESTDB", "schema", "ADMIN", "sequence", "S1", NULL }, 1, {
+        { "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"TESTDB\".\"ADMIN\".\"S1\"",
           11, { "SEQUENCE_NAME", "DATA_TYPE", "DATATYPE", "LAST_VALUE", "INCREMENT_BY", "MIN_VALUE", "MAX_VALUE", "IS_CYCLED", "IS_CALLED", "CACHE_VALUE", "START_WITH" }, 1, {
             { "S1", NULL, "20", "7", "2", "1", "100", "f", "t", "1", "9" },
         } },

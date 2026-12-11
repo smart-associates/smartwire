@@ -1028,6 +1028,15 @@ smartwire_result *smartwire_catalog_keys(smartwire_conn *c, const char *kind,
  * EXTERNAL TABLE), or when a catalog query fails: never part of the DDL.
  * The DDL names the schema but not the database. The DDL of a table with a
  * foreign key needs the referred table first.
+ *
+ * WARNING: a column default, a view definition and a procedure source are
+ * text that the owner of the object wrote. When you run the DDL of an
+ * object that another user owns, that text runs with YOUR rights. Review
+ * such DDL before you run it. The library refuses catalog text that would
+ * end its statement and start another one: a ';' outside a literal or a
+ * comment (one ';' at the end of a view definition is allowed), a literal,
+ * a quoted name or a comment with no end, and END_PROC in a procedure
+ * source. The library cannot judge what the text itself does.
  */
 smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
                                         const char *const *params);

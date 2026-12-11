@@ -50,7 +50,7 @@ QUERY_CASES = [
     ("synonyms", "synonyms", {}),
     ("sequences", "sequences", {}),
     ("sequence_attributes", "sequence_attributes",
-     {"database": "SWTEST", "schema": "ADMIN", "sequence": 'S"1'}),
+     {"database": "TESTDB", "schema": "ADMIN", "sequence": 'S"1'}),
     ("sequence_attributes: no database", "sequence_attributes",
      {"schema": "ADMIN", "sequence": "S1"}),
     ("sequence_attributes: an empty schema", "sequence_attributes",
@@ -58,36 +58,36 @@ QUERY_CASES = [
     ("an unknown key", "no_such_key", {}),
 ]
 
-T = {"database": "SWTEST", "schema": "ADMIN", "tablename": "I948_T", "objtype": "TABLE",
+T = {"database": "TESTDB", "schema": "ADMIN", "tablename": "I948_T", "objtype": "TABLE",
      "owner": "ADMIN", "description": None, "objid": "300001"}
 
 
 def col(n, name, typ, notnull="f", default=None, desc=None):
-    return {"database": "SWTEST", "schema": "ADMIN", "relation": "I948_T", "relation_type": "TABLE",
+    return {"database": "TESTDB", "schema": "ADMIN", "relation": "I948_T", "relation_type": "TABLE",
             "attnum": str(n), "attname": name, "format_type": typ, "attnotnull": notnull,
             "coldefault": default, "description": desc, "atttypid": "23", "attcolleng": "4"}
 
 
 def key(name, seq, att, **more):
-    r = {"database": "SWTEST", "schema": "ADMIN", "relation": "I948_T", "constraintname": name,
+    r = {"database": "TESTDB", "schema": "ADMIN", "relation": "I948_T", "constraintname": name,
          "conseq": str(seq), "attname": att, "deferrable": "f", "deferred": "f"}
     r.update(more)
     return r
 
 
 def fk(name, seq, att, pkatt):
-    return key(name, seq, att, pkdatabase="SWTEST", pkschema="ADMIN", pkrelation="I948_P",
+    return key(name, seq, att, pkdatabase="TESTDB", pkschema="ADMIN", pkrelation="I948_P",
                pkattname=pkatt, pkconseq=str(seq), updt_type="NO ACTION", del_type="CASCADE",
                match_type="SIMPLE", refconstrname="I948_P_PK")
 
 
 def dist(n, att):
-    return {"database": "SWTEST", "schema": "ADMIN", "tablename": "I948_T", "distseqno": str(n),
+    return {"database": "TESTDB", "schema": "ADMIN", "tablename": "I948_T", "distseqno": str(n),
             "attname": att}
 
 
 def org(n, att):
-    return {"database": "SWTEST", "schema": "ADMIN", "tablename": "I948_T", "orgseqno": str(n),
+    return {"database": "TESTDB", "schema": "ADMIN", "tablename": "I948_T", "orgseqno": str(n),
             "attname": att}
 
 
@@ -97,13 +97,13 @@ COLS = [col(1, "ID", "INTEGER", "t"), col(2, "NAME", "CHARACTER VARYING(20)", "f
 SEQ = {"sequence_name": "S1", "data_type": "BIGINT", "datatype": "20", "last_value": "7",
        "increment_by": "2", "min_value": "1", "max_value": "100", "is_cycled": "f",
        "is_called": "t", "cache_value": "1", "start_with": "9"}
-PROC = {"database": "SWTEST", "schema": "ADMIN", "procedure": "I948_P",
+PROC = {"database": "TESTDB", "schema": "ADMIN", "procedure": "I948_P",
         "proceduresignature": "I948_P(INTEGER)", "arguments": "(INTEGER)", "returns": "INTEGER",
         "varargs": "f", "executedasowner": "t", "owner": "ADMIN", "description": None,
         "proceduresource": "\nBEGIN\n  RETURN $1 + 1;\nEND;\n"}
-VIEW = {"database": "SWTEST", "schema": "ADMIN", "viewname": "I948_V", "owner": "ADMIN",
+VIEW = {"database": "TESTDB", "schema": "ADMIN", "viewname": "I948_V", "owner": "ADMIN",
         "description": "a view; with 'quotes'", "definition": "SELECT 1 AS ONE;"}
-SYN = {"database": "SWTEST", "schema": "ADMIN", "synonym_name": "I948_S", "refdatabase": "SWTEST",
+SYN = {"database": "TESTDB", "schema": "ADMIN", "synonym_name": "I948_S", "refdatabase": "TESTDB",
        "refschema": "ADMIN", "refobjname": "I948_T", "owner": "ADMIN", "description": None}
 
 # (name, object, params, {query key: rows})
@@ -143,12 +143,12 @@ DDL_CASES = [
      {"procedure_definition": [dict(PROC, arguments="(VARARGS)", varargs="t", executedasowner="f",
                                     description="adds one")]}),
     ("synonym", "synonym", {"schema": "ADMIN", "synonym": "I948_S"}, {"synonym": [SYN]}),
-    ("sequence", "sequence", {"database": "SWTEST", "schema": "ADMIN", "sequence": "S1"},
+    ("sequence", "sequence", {"database": "TESTDB", "schema": "ADMIN", "sequence": "S1"},
      {"sequence_attributes": [SEQ]}),
-    ("sequence: CYCLE", "sequence", {"database": "SWTEST", "schema": "ADMIN", "sequence": "S1"},
+    ("sequence: CYCLE", "sequence", {"database": "TESTDB", "schema": "ADMIN", "sequence": "S1"},
      {"sequence_attributes": [dict(SEQ, is_cycled="t")]}),
     ("sequence: an unknown data type is refused", "sequence",
-     {"database": "SWTEST", "schema": "ADMIN", "sequence": "S1"},
+     {"database": "TESTDB", "schema": "ADMIN", "sequence": "S1"},
      {"sequence_attributes": [dict(SEQ, data_type=None)]}),
     ("an unknown object kind", "index", {"schema": "ADMIN"}, {}),
 ]

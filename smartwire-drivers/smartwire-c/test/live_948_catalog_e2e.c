@@ -12,6 +12,8 @@
  *   DDL     for each object: build the DDL, drop the object, run the DDL,
  *           build the DDL again. The two DDL texts and the catalog rows
  *           before and after must be the same.
+ * A column default and a view literal hold a quote, a backslash and a ';':
+ * the DDL must keep them, and the check of catalog text must accept them.
  * Small queries only.
  */
 #include "smartwire.h"
@@ -140,12 +142,12 @@ int main(void)
         run("CREATE TABLE I948_P (PID INTEGER NOT NULL, PQ INTEGER NOT NULL, "
             "CONSTRAINT I948_P_PK PRIMARY KEY (PID, PQ)) DISTRIBUTE ON (PID)") == 0 &&
         run("CREATE TABLE I948_T (ID INTEGER NOT NULL, NAME VARCHAR(20) DEFAULT 'x', "
-            "QTY INTEGER DEFAULT 0, \"we ird\" DATE, CONSTRAINT I948_T_PK PRIMARY KEY (ID), "
+            "QTY INTEGER DEFAULT 0, \"we ird\" DATE, TXT VARCHAR(20) DEFAULT 'a''b\\;c', CONSTRAINT I948_T_PK PRIMARY KEY (ID), "
             "CONSTRAINT I948_T_U UNIQUE (NAME, QTY), CONSTRAINT I948_T_FK FOREIGN KEY (ID, QTY) "
             "REFERENCES I948_P (PID, PQ)) DISTRIBUTE ON (ID, NAME) ORGANIZE ON (QTY)") == 0 &&
         run("COMMENT ON TABLE I948_T IS 'the table''s comment'") == 0 &&
         run("COMMENT ON COLUMN I948_T.QTY IS 'the quantity'") == 0 &&
-        run("CREATE VIEW I948_V AS SELECT ID, NAME FROM I948_T WHERE QTY > 0") == 0 &&
+        run("CREATE VIEW I948_V AS SELECT ID, NAME, 'q''\\;' AS LIT FROM I948_T WHERE QTY > 0") == 0 &&
         run("COMMENT ON VIEW I948_V IS 'a view'") == 0 &&
         run("CREATE SYNONYM I948_S FOR I948_T") == 0 &&
         run("CREATE SEQUENCE I948_Q AS BIGINT START WITH 5 INCREMENT BY 2 MINVALUE 1 MAXVALUE 1000 NO CYCLE") == 0 &&
@@ -195,10 +197,10 @@ int main(void)
     if (r && smartwire_nrows(r) == 1) snprintf(args, sizeof args, "%s", smartwire_value(r, 0, 4));
     smartwire_result_free(r);
     r = smartwire_catalog_columns(c, NULL, schema, "I948_T");
-    CHECK(r && smartwire_nrows(r) == 4 && strcmp(smartwire_value(r, 0, 5), "ID") == 0 &&
+    CHECK(r && smartwire_nrows(r) == 5 && strcmp(smartwire_value(r, 0, 5), "ID") == 0 &&
           strcmp(smartwire_value(r, 3, 5), "we ird") == 0 &&
           strcmp(smartwire_value(r, 1, 6), "CHARACTER VARYING(20)") == 0,
-          "columns: the 4 columns of I948_T in order, with the type text");
+          "columns: the 5 columns of I948_T in order, with the type text");
     smartwire_result_free(r);
     static const struct { const char *kind, *table; int rows; } K[] = {
         {"primary", "I948_T", 1}, {"unique", "I948_T", 2}, {"foreign", "I948_T", 2},

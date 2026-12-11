@@ -97,8 +97,8 @@ static void test_results(void)
     answer_version("Release 7.2.1.11-P2 [Build 7]");
     const char *names[] = {"DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID"};
     const char *const rows[2][CASE_MAX_COLS] = {
-        {"SWTEST", "ADMIN", "I948_A", "TABLE", "ADMIN", NULL, "300001"},
-        {"SWTEST", "ADMIN", "I948_B", "TABLE", "ADMIN", "second", "300002"} };
+        {"TESTDB", "ADMIN", "I948_A", "TABLE", "ADMIN", NULL, "300001"},
+        {"TESTDB", "ADMIN", "I948_B", "TABLE", "ADMIN", "second", "300002"} };
     answer_rows(7, names, 2, rows);
     smartwire_result *r = smartwire_catalog_tables(&C, NULL, "ADMIN", "I948%");
     CHECK(r && smartwire_nrows(r) == 2 && smartwire_ncols(r) == 7 &&
@@ -323,11 +323,11 @@ static void test_ddl(void)
     begin_conn();
     answer_version(CASE_VERSION_TEXT);
     const char *n7[] = {"DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID"};
-    const char *const ext[1][CASE_MAX_COLS] = {{"SWTEST", "ADMIN", "X", "EXTERNAL TABLE", "ADMIN", NULL, "300001"}};
+    const char *const ext[1][CASE_MAX_COLS] = {{"TESTDB", "ADMIN", "X", "EXTERNAL TABLE", "ADMIN", NULL, "300001"}};
     answer_rows(7, n7, 1, ext);
     const char *n12[] = {"DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME",
                          "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG"};
-    const char *const c1[1][CASE_MAX_COLS] = {{"SWTEST", "ADMIN", "X", "TABLE", "1", "ID", "INTEGER", "f", NULL, NULL, "23", "4"}};
+    const char *const c1[1][CASE_MAX_COLS] = {{"TESTDB", "ADMIN", "X", "TABLE", "1", "ID", "INTEGER", "f", NULL, NULL, "23", "4"}};
     answer_rows(12, n12, 1, c1);
     answer_empty(ncols_of("primary_key")); answer_empty(ncols_of("unique_keys"));
     answer_empty(ncols_of("foreign_keys"));
@@ -344,6 +344,73 @@ static void test_ddl(void)
     end_conn();
 }
 
+/* The answers of a generated case, with one value replaced. */
+static const struct ddl_case *case_named(const char *name)
+{
+    for (size_t i = 0; i < sizeof ddl_cases / sizeof ddl_cases[0]; i++)
+        if (strcmp(ddl_cases[i].name, name) == 0) return &ddl_cases[i];
+    assert(!"no such case");
+    return NULL;
+}
+
+static smartwire_result *ddl_with(const char *case_name, int src, int col, const char *value)
+{
+    const struct ddl_case *d = case_named(case_name);
+    begin_conn();
+    answer_version(CASE_VERSION_TEXT);
+    for (int s = 0; s < d->nsrc; s++) {
+        const char *vals[CASE_MAX_ROWS][CASE_MAX_COLS];
+        memcpy(vals, d->src[s].vals, sizeof vals);
+        if (s == src) vals[0][col] = value;
+        answer_rows(d->src[s].ncols, d->src[s].names, d->src[s].nrows, (const char *const (*)[CASE_MAX_COLS])vals);
+    }
+    return smartwire_catalog_ddl(&C, d->object, d->params);
+}
+
+/* Text from the catalog is the text of the object owner. It must not end
+ * its statement and start another one. */
+static void test_ddl_untrusted(void)
+{
+    static const char *const TBL = "table: no key, RANDOM distribution, no comment";
+    static const char *const VIEW = "view: with a comment";
+    static const char *const PROC = "procedure";
+    static const struct { const char *what, *kase; int src, col; const char *value, *in_ddl, *why; } t[] = {
+        /* column default: column 8 of the source 'columns' */
+        {"default: a literal with ' \\ and ;", TBL, 1, 8, "'a''b\\;c'", "DEFAULT 'a''b\\;c'", NULL},
+        {"default: a ';' in a quoted name and in a comment", TBL, 1, 8, "\"x;y\"() /* ; */ + 1", "DEFAULT \"x;y\"() /* ; */ + 1", NULL},
+        {"default: a second statement", TBL, 1, 8, "0); DROP TABLE VICTIM; --", NULL, "';'"},
+        {"default: a ';' at the end", TBL, 1, 8, "0;", NULL, "';'"},
+        {"default: a literal with no end", TBL, 1, 8, "'abc", NULL, "no end"},
+        {"default: a quoted name with no end", TBL, 1, 8, "\"abc", NULL, "no end"},
+        {"default: a block comment with no end", TBL, 1, 8, "1 /* x", NULL, "no end"},
+        {"default: a line comment with no end", TBL, 1, 8, "1 -- x", NULL, "\"--\" comment"},
+        {"type text: a second statement", TBL, 1, 6, "INTEGER); DROP TABLE VICTIM; --", NULL, "';'"},
+        /* view definition: column 5 of the source 'view' */
+        {"view: a literal with ' \\ and ;", VIEW, 0, 5, "SELECT 'q''\\;' AS LIT;", "AS\nSELECT 'q''\\;' AS LIT;", NULL},
+        {"view: a ';' at the end and blanks", VIEW, 0, 5, "SELECT 1 AS ONE; \n", "AS\nSELECT 1 AS ONE; \n", NULL},
+        {"view: a second statement", VIEW, 0, 5, "SELECT 1; DROP TABLE VICTIM;", NULL, "';'"},
+        {"view: one ';' that is not the last character", VIEW, 0, 5, "SELECT 1; DROP TABLE VICTIM", NULL, "';'"},
+        {"view: a literal with no end", VIEW, 0, 5, "SELECT 'x", NULL, "no end"},
+        {"view: a line comment with no end", VIEW, 0, 5, "SELECT 1 -- x", NULL, "\"--\" comment"},
+        /* procedure source: column 10 of the source 'procedure_definition' */
+        {"procedure: ';' and quotes in the body", PROC, 0, 10, "\nBEGIN\n  RETURN 'a;''b';\nEND;\n", "BEGIN_PROC\nBEGIN\n  RETURN 'a;''b';\nEND;\nEND_PROC", NULL},
+        {"procedure: END_PROC in the body", PROC, 0, 10, "\nBEGIN RETURN 1; END;\nEND_PROC; DROP TABLE VICTIM; BEGIN_PROC\n", NULL, "END_PROC"},
+        {"procedure: end_proc in lower case", PROC, 0, 10, "BEGIN RETURN 1; END; end_Proc", NULL, "END_PROC"},
+        {"procedure: a second statement in the return type", PROC, 0, 5, "INTEGER LANGUAGE NZPLSQL AS BEGIN_PROC x END_PROC; DROP TABLE VICTIM", NULL, "';'"},
+    };
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+        smartwire_result *r = ddl_with(t[i].kase, t[i].src, t[i].col, t[i].value);
+        if (t[i].in_ddl)
+            CHECK(r && strstr(smartwire_value(r, 0, 0), t[i].in_ddl) != NULL,
+                  "untrusted %s: accepted, the text is in the DDL unchanged (%s)", t[i].what, smartwire_error(&C));
+        else
+            CHECK(!r && strstr(smartwire_error(&C), "is refused") && strstr(smartwire_error(&C), t[i].why),
+                  "untrusted %s: refused (%s)", t[i].what, smartwire_error(&C));
+        smartwire_result_free(r);
+        end_conn();
+    }
+}
+
 int main(void)
 {
     test_pick();
@@ -351,6 +418,7 @@ int main(void)
     test_queries();
     test_results();
     test_ddl();
+    test_ddl_untrusted();
     if (failures) { printf("catalog_948_test: %d FAILED\n", failures); return 1; }
     printf("catalog_948_test: all passed\n");
     return 0;

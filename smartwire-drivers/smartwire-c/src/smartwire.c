@@ -10916,14 +10916,17 @@ static int sw_ddl_fmt(sw_ddl_ctx *x, const char *tpl, nz_buf *out);
 
 /* The value of a field: a list of the group, a part of the clause, the
  * current row, the object row, then the parameters. *val is a new string,
- * or NULL for SQL NULL. Returns 0, or -1 with c->err (an unknown field is
+ * or NULL for SQL NULL. *rendered = 1 when the library made the text itself
+ * (a list of quoted names, a part whose fields were checked). Returns 0, or -1 with c->err (an unknown field is
  * an error, never an empty text). */
-static int sw_ddl_get(sw_ddl_ctx *x, const char *name, char **val)
+static int sw_ddl_get(sw_ddl_ctx *x, const char *name, char **val, int *rendered)
 {
     *val = NULL;
+    *rendered = 0;
     for (int i = 0; x->lists && i < x->lists->n; i++)
         if (strcmp(x->lists->keys[i], name) == 0) {
             if (!(*val = strdup(x->list_vals[i]))) goto oom;
+            *rendered = 1;
             return 0;
         }
     const sw_json *part = swj_get(swj_get(x->clause, "parts"), name);
@@ -10932,13 +10935,15 @@ static int sw_ddl_get(sw_ddl_ctx *x, const char *name, char **val)
         int pass = 1;
         const char *f;
         char *fv;
+        int unused;
+        *rendered = 1;
         if ((f = sw_cq_str(part, "if"))) {
-            if (sw_ddl_get(x, f, &fv)) return -1;
+            if (sw_ddl_get(x, f, &fv, &unused)) return -1;
             pass = pass && sw_ddl_true(fv);
             free(fv);
         }
         if ((f = sw_cq_str(part, "if_set"))) {
-            if (sw_ddl_get(x, f, &fv)) return -1;
+            if (sw_ddl_get(x, f, &fv, &unused)) return -1;
             pass = pass && sw_ddl_set(fv);
             free(fv);
         }
@@ -10972,6 +10977,68 @@ oom:
     return -1;
 }
 
+/* A raw {field} goes into the DDL as SQL text, and the text comes from the
+ * catalog: a column default, a view definition, a procedure source. The
+ * owner of the object wrote it, and the owner can be another principal than
+ * the user who runs the DDL. So the text must not be able to end its
+ * statement and start one of its own.
+ *   in_proc_body   The text stands between BEGIN_PROC and END_PROC, where
+ *                  NPS reads raw text up to END_PROC. The text must not
+ *                  hold END_PROC (any case).
+ *   else           The text must be whole for the SQL lexer of the library
+ *                  (sw_scan_sql): no unterminated literal, quoted name or
+ *                  comment, and no ';' outside a literal or a comment. One
+ *                  ';' is allowed as the last character when the text ends
+ *                  the template (a view definition ends with ';').
+ * Returns 0, or -1 with c->err. */
+static int sw_ddl_raw_check(sw_ddl_ctx *x, const char *name, const char *v,
+                            int in_proc_body, int ends_template)
+{
+    const char *why = NULL;
+    if (in_proc_body) {
+        size_t n = strlen(v);
+        for (size_t i = 0; i + 8 <= n && !why; i++)
+            if (v[i] == 'E' || v[i] == 'e') {
+                char w[9];
+                memcpy(w, v + i, 8); w[8] = 0;
+                if (sw_ascii_ieq(w, "END_PROC")) why = "the text holds END_PROC, which ends the procedure body";
+            }
+    } else {
+        sw_scan sc;
+        char keep[sizeof x->c->err];
+        memcpy(keep, x->c->err, sizeof keep);
+        if (sw_scan_sql(x->c, v, &sc)) {
+            why = "the text has a literal, a quoted name or a comment with no end";
+        } else {
+            size_t n = strlen(v), last = n;
+            while (last && (v[last - 1] == ' ' || v[last - 1] == '\t' || v[last - 1] == '\n' || v[last - 1] == '\r')) last--;
+            int trailing = sc.nsemi == 1 && last && sc.last_semi == last - 1 && ends_template;
+            if (sc.nsemi && !trailing) why = "the text holds a ';' that ends the statement";
+            sw_scan_free(&sc);
+            /* A "--" comment with no line end would take the DDL text that
+             * follows the value. The lexer does not report it. Proof by a
+             * second scan: with a quote added, text that is NOT inside such
+             * a comment has a literal with no end. */
+            char *probe = !why ? malloc(n + 2) : NULL;
+            if (!why && !probe) { nz_set_err(x->c, "out of memory"); return -1; }
+            if (probe) {
+                memcpy(probe, v, n); probe[n] = '\''; probe[n + 1] = 0;
+                if (sw_scan_sql(x->c, probe, &sc) == 0) {
+                    sw_scan_free(&sc);
+                    why = "the text ends inside a \"--\" comment";
+                }
+                free(probe);
+            }
+        }
+        memcpy(x->c->err, keep, sizeof keep);
+    }
+    if (!why) return 0;
+    nz_set_err(x->c, "no DDL of the %s: the catalog text of \"%s\" is refused: %s. The owner of an "
+                     "object writes this text, so the library does not put it into DDL",
+               x->object, name, why);
+    return -1;
+}
+
 /* {field} the raw text, {field:ident} a quoted identifier, {field:literal}
  * a string literal. A NULL field is '' as raw text; as an identifier or a
  * literal it is an error (a name "None" would be wrong DDL). */
@@ -10989,8 +11056,15 @@ static int sw_ddl_fmt(sw_ddl_ctx *x, const char *tpl, nz_buf *out)
                 if (nl >= sizeof name) { nz_set_err(x->c, "catalog: a DDL field name is too long"); return -1; }
                 memcpy(name, p + 1, nl); name[nl] = 0;
                 char *v;
-                if (sw_ddl_get(x, name, &v)) return -1;
+                int rendered = 0;
+                if (sw_ddl_get(x, name, &v, &rendered)) return -1;
                 int rc = 0;
+                if (mode == 0 && v && !rendered) {
+                    /* between BEGIN_PROC and END_PROC of this template? */
+                    const char *bp = strstr(tpl, "BEGIN_PROC");
+                    int body = bp && bp < p && strstr(e, "END_PROC") != NULL;
+                    if (sw_ddl_raw_check(x, name, v, body, e[1] == 0 && x->depth == 0)) { free(v); return -1; }
+                }
                 if (mode && !v) {
                     nz_set_err(x->c, "catalog: DDL field \"%s\" of the %s rule is NULL, and the "
                                      "rule needs it as %s", name, x->object,

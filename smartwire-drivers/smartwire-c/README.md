@@ -398,6 +398,14 @@ smartwire_result_free(d);
 - The DDL names the schema and not the database. A rule refuses an object
   that it cannot rebuild (an EXTERNAL TABLE, a TEMP TABLE). The DDL of a
   table with a foreign key needs the referred table first.
+- **Review the DDL of an object that another user owns before you run it.**
+  A column default, a view definition and a procedure source are text that
+  the owner wrote, and they run with your rights. The library refuses
+  catalog text that would end its statement and start another one: a `;`
+  outside a literal or a comment (one `;` at the end of a view definition
+  is allowed), a literal, a quoted name or a comment with no end, and
+  `END_PROC` in a procedure source. The library cannot judge what the text
+  itself does.
 - A list reads the view of one database. The file also names an `_xdb` view
   for some lists; the library does not use it.
 - Live proof on NPS 7.2 and 11.2 (`build/live_948_catalog_e2e`): for a
