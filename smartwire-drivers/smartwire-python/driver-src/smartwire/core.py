@@ -2348,6 +2348,80 @@ def _first_keyword(sql):
     return sql[i:j].upper()
 
 
+# #977: the first keywords of a statement that leaves the session as it
+# was, so that a pool can give the session to the next caller. Every other
+# keyword (SET, RESET, CALL, EXEC, EXECUTE, LOCK, ...) changes the session
+# or can change it: fail closed (the rule of the .NET pool, PR #1036).
+_SESSION_CLEAN_KEYWORDS = frozenset((
+    "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "BEGIN",
+    "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SHOW", "EXPLAIN", "DROP",
+    "GRANT", "REVOKE", "COMMENT", "GROOM", "GENERATE", "CREATE", "ALTER"))
+# A temporary table lives as long as the session.
+_TEMP_WORDS = frozenset(("TEMP", "TEMPORARY", "GLOBAL", "LOCAL"))
+
+
+def _statement_words(sql):
+    """#977: the words (upper case) of each statement of the SQL text,
+    outside literals and comments. A literal or quoted identifier is the
+    word "'" or '"'. Raises ProgrammingError when the text cannot be split
+    (an unterminated literal, a nested comment)."""
+    statements, words, word, last = [], [], [], -2
+    for i in _code_positions(sql):
+        c = sql[i]
+        if c.isalnum() or c == "_":
+            if word and i != last + 1:
+                words.append("".join(word).upper())
+                word = []
+            word.append(c)
+            last = i
+            continue
+        if word:
+            words.append("".join(word).upper())
+            word = []
+        if c == ";":
+            if words:
+                statements.append(words)
+            words = []
+        elif c in "'\"":
+            words.append(c)
+    if word:
+        words.append("".join(word).upper())
+    if words:
+        statements.append(words)
+    return statements
+
+
+def _changes_session(sql):
+    """#977: True when the SQL text can change the session beyond the
+    transaction (session settings, temporary tables, procedures). Fail
+    closed: an unknown keyword or a text that cannot be split counts as a
+    change."""
+    if isinstance(sql, (bytes, bytearray)):
+        sql = bytes(sql).decode("utf8", "replace")
+    if not isinstance(sql, str):
+        return True
+    try:
+        statements = _statement_words(sql)
+    except ProgrammingError:
+        return True
+    for words in statements:
+        first = words[0]
+        if first not in _SESSION_CLEAN_KEYWORDS:
+            return True
+        second = words[1] if len(words) > 1 else ""
+        if first == "CREATE" and second in _TEMP_WORDS:
+            return True
+        if first == "ALTER" and second == "SESSION":
+            return True
+        if first in ("SELECT", "WITH"):
+            # SELECT ... INTO TEMP t makes a temporary table (measured on
+            # NPS 7.2 and 11.2 by the .NET pool work, PR #1036).
+            for k in range(len(words) - 1):
+                if words[k] == "INTO" and words[k + 1] in _TEMP_WORDS:
+                    return True
+    return False
+
+
 _TX_END_WORD_RE = re.compile(r"\b(commit|end)\b", re.IGNORECASE)
 _TX_ROLLBACK_WORD_RE = re.compile(r"\b(rollback|abort)\b", re.IGNORECASE)
 
@@ -3949,6 +4023,19 @@ class Connection():
     _ext_loading = False
     _drain_saw_error = False
 
+    # #977: set by smartwire.pool. With _track_session, every SQL text is
+    # checked, and a text that can change the session (SET, a temporary
+    # table, CALL ...) marks it dirty: the pool then closes it.
+    _track_session = False
+    _session_dirty = False
+
+    def mark_session_dirty(self):
+        """#977: tell a pool that this session changed in a way that the
+        driver cannot see (for example "SELECT my_proc()", a procedure that
+        runs SET). The pool then closes the session at its return, and
+        never gives it to another caller."""
+        self._session_dirty = True
+
     def _watch_socket_file(self):
         """#1025: let the socket file report its socket reads to this
         connection. A file that is not from _socket_file (a test double)
@@ -4777,6 +4864,10 @@ class Connection():
         stream position is known, or closes the connection."""
         if self._sock is None:
             raise ConnectionClosedError()
+        if (self._track_session and not self._session_dirty
+                and _changes_session(query)):
+            # #977: a pool must not give this session to another caller.
+            self._session_dirty = True
         lock = self._exec_lock()
         # One connection, one statement at a time: a second thread fails
         # at once, before it writes anything.

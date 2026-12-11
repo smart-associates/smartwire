@@ -313,6 +313,10 @@ BINARY = DBAPITypeObject(
 ROWID = DBAPITypeObject("ROWID", 26)
 """ROWID type oid"""
 
+# #977: the connection pool.
+from smartwire.pool import (Pool, PooledConnection,  # noqa: E402
+                            PoolTimeoutError, create_pool)
+
 # #614: __all__ must hold names (str). It held the objects, so
 # `from smartwire import *` raised TypeError.
 __all__ = [
@@ -330,7 +334,8 @@ __all__ = [
     "TimeFromTicks", "Timestamp", "TimestampFromTicks", "Interval",
     "PGEnum", "PGJson", "PGJsonb", "PGTsvector", "PGText", "PGVarchar",
     "LogOptions", "STRING", "NUMBER", "DATETIME", "BINARY", "ROWID",
-    "apilevel", "threadsafety", "paramstyle"]
+    "apilevel", "threadsafety", "paramstyle",
+    "Pool", "PooledConnection", "PoolTimeoutError", "create_pool"]
 
 """Version string for smartwire.
     .. versionadded:: 1.9.11

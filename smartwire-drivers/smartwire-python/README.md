@@ -97,6 +97,40 @@ cursor stay readable, in memory. An error after rows raises at the fetch
 that meets it. One thread at a time may use the connection, also while a
 result is open. `cursor.rowcount` is -1 after a SELECT in every mode, also with `fetch_size = 0` and after the last row: NPS sends no row count for a SELECT (as before #408). INSERT, UPDATE and DELETE give their count. `commit()`, `rollback()` and `close()` may run on another thread (for example a SQLAlchemy pool reset) when the owner thread does not read at that time.
 
+## Connection pool (#977)
+
+`smartwire.create_pool()` keeps NPS sessions for reuse. It is thread-safe.
+The keyword arguments of `smartwire.connect()` go to each new session.
+
+```python
+import smartwire
+
+pool = smartwire.create_pool(max_size=8, host="nps", database="DB",
+                             user="u", password="p")
+with pool.acquire() as conn:          # a lease: one checkout
+    cur = conn.cursor()
+    cur.execute("SELECT 1")
+pool.close()
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `min_size` | 0 | Sessions that `create_pool()` opens at the start. |
+| `max_size` | 10 | The most sessions. At the limit, `acquire()` waits. |
+| `acquire_timeout` | 60 s | `acquire()` raises `PoolTimeoutError` (an `OperationalError`) after this wait. `acquire(timeout=...)` sets it for one call. |
+| `health_check_after` | 30 s | A session idle this long runs `SELECT 1` at `acquire()`. A session that fails is closed and replaced. `None` turns the check off. |
+| `max_idle` | 600 s | A session idle this long is closed at `acquire()`. |
+
+- A lease ends with the `with` block, `conn.close()` or `pool.release(conn)`. After that, the lease and every cursor that it made raise `InterfaceError`.
+- At the return the pool rolls back an open or failed transaction, and puts `autocommit` and `query_timeout` back to their values at the login.
+- An open result is read to its end when its answer is already complete. When the server still works on it, the driver cancels it and reads the answer to ReadyForQuery, and the pool closes the session (#188, #1025).
+- The pool closes, and never reuses, a session that ran SQL that can change the session: any first keyword outside SELECT, WITH, INSERT, UPDATE, DELETE, TRUNCATE, BEGIN, START, COMMIT, END, ROLLBACK, ABORT, SHOW, EXPLAIN, DROP, GRANT, REVOKE, COMMENT, GROOM, GENERATE, CREATE and ALTER. So SET, RESET, CALL, EXEC, EXECUTE and LOCK close the session. So do `ALTER SESSION`, `CREATE TEMP` (also TEMPORARY, GLOBAL, LOCAL) and `SELECT ... INTO TEMP`. SQL text that the driver cannot split counts as a change.
+- A procedure that runs SET inside `SELECT my_proc()` is not visible to the driver. Call `conn.mark_session_dirty()` after it.
+- The pool also closes a session with a cancel request in flight, or one that sent a cancel during its last statement.
+- `pool.size`, `pool.idle`, `pool.in_use` and `pool.discarded` show the state.
+
+SQLAlchemy has its own pool; use it with the `smartwire-sqlalchemy` dialect.
+
 ## Multi-statement SQL and `nextset()`
 
 SQL text with more than one statement gives one result set for each
