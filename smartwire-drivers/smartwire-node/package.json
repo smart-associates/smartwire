@@ -1,20 +1,31 @@
 {
   "name": "smartwire",
-  "version": "0.1.0",
-  "description": "Smart Associates pure-JavaScript driver for IBM Netezza (NPS): the NPS wire protocol over node:net and node:tls, with no native module and no runtime dependencies.",
+  "version": "0.2.13",
+  "description": "Smart Associates pure-JavaScript driver for IBM Netezza (NPS): the NPS wire protocol over node:net and node:tls, with no native module and no runtime dependencies. Tested on NPS 7.2 and NPS 11.2.",
   "license": "MIT",
   "author": "Smart Associates Limited <smartwire-support@smart.associates>",
   "homepage": "https://smart-associates.biz",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/smart-associates/smartwire.git",
+    "directory": "smartwire-drivers/smartwire-node"
+  },
   "bugs": {
+    "url": "https://github.com/smart-associates/smartwire/issues",
     "email": "smartwire-support@smart.associates"
   },
   "keywords": [
     "netezza",
+    "ibm-netezza",
     "nps",
+    "netezza-performance-server",
     "puredata",
+    "puredata-system-for-analytics",
     "database",
     "driver",
-    "sql"
+    "sql",
+    "data-warehouse",
+    "typescript"
   ],
   "type": "commonjs",
   "main": "dist/index.js",
@@ -33,6 +44,11 @@
     "README.md",
     "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/",
+    "provenance": true
+  },
   "engines": {
     "node": ">=18"
   },
