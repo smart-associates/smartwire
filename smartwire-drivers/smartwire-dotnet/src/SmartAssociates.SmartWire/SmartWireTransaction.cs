@@ -38,22 +38,32 @@ public sealed class SmartWireTransaction : DbTransaction
 
     /// <summary>Take the connection for one Commit or Rollback. #155: a
     /// busy connection (another thread runs a statement) is refused BEFORE
-    /// any state change: nothing is sent, and the transaction stays usable.</summary>
-    private void Use(string op)
+    /// any state change: nothing is sent, and the transaction stays usable.
+    /// Returns the lock to release.</summary>
+    private object Use(string op)
     {
         if (_done)
             throw new InvalidOperationException($"{op}: this transaction has already ended; begin a new one");
-        _conn.Wire.CheckNoReader(); // #816
-        if (!Monitor.TryEnter(_conn.Wire.IoLock))
-            throw _conn.Wire.Busy();
+        // #982: read the session once, and unlock the same one. A pooled
+        // Close can give the session to the pool between the read and the
+        // lock; a second read would then unlock the new, unconnected
+        // session, and the lock of the pooled session would stay held.
+        // Commit then refuses: the pooled Close marked this transaction
+        // "CLOSED" before its ROLLBACK.
+        var wire = _conn.Wire;
+        wire.CheckNoReader(); // #816
+        _conn.BeforeLockHook?.Invoke();
+        if (!Monitor.TryEnter(wire.IoLock))
+            throw wire.Busy();
         _done = true;
+        return wire.IoLock;
     }
 
     public override void Commit()
     {
-        Use("Commit");
+        var held = Use("Commit");
         try { CommitCore(); }
-        finally { Monitor.Exit(_conn.Wire.IoLock); }
+        finally { Monitor.Exit(held); }
     }
 
     private void CommitCore()
@@ -81,9 +91,9 @@ public sealed class SmartWireTransaction : DbTransaction
 
     public override void Rollback()
     {
-        Use("Rollback");
+        var held = Use("Rollback");
         try { RollbackCore(); }
-        finally { Monitor.Exit(_conn.Wire.IoLock); }
+        finally { Monitor.Exit(held); }
     }
 
     private void RollbackCore()

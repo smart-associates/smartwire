@@ -95,6 +95,10 @@ public sealed class WireProtocol : IDisposable
     private Stream _s = Stream.Null;
     public string Host = "", Database = "", User = "";
 
+    /// <summary>#1024: the first statement of every session. The text must
+    /// start with "Release"; NPS compares the version number.</summary>
+    internal const string ClientVersionSql = "SET CLIENT_VERSION = 'Release 12.0.5.0'";
+
     /// <summary>Affected-row count from the last command tag ("INSERT 0 5"); -1 if none.</summary>
     public long LastUpdateCount = -1;
 
@@ -121,6 +125,17 @@ public sealed class WireProtocol : IDisposable
     private bool _krbCompleted;
 
     public bool IsOpen => _tcp?.Connected ?? false;
+
+    /// <summary>#982: an idle pooled session is fit to lend: the socket is
+    /// open and shows no data and no end. The server sends nothing to an
+    /// idle session, so readable data means an end or a message that the
+    /// driver did not ask for; such a session is closed, never lent.</summary>
+    internal bool IdleAlive()
+    {
+        if (_tcp is not { Connected: true } tcp) return false;
+        try { return !tcp.Client.Poll(0, System.Net.Sockets.SelectMode.SelectRead); }
+        catch (Exception) { return false; }
+    }
 
     // ---- low-level reads/writes (message envelope is BIG-endian) -----------
 
@@ -362,22 +377,7 @@ public sealed class WireProtocol : IDisposable
     /// </summary>
     private Stream UpgradeToTls(string host, int securityLevel)
     {
-        var options = new SslClientAuthenticationOptions
-        {
-            TargetHost = host,
-            // The OS policy chooses the protocol versions. On Linux the suite
-            // list below has TLS 1.2 and 1.3 suites only, so a rack that
-            // speaks only TLS 1.0 or 1.1 fails there (SHA-1 suites wait for
-            // the owner decision in #179). Such a rack needs enable_tls_v12
-            // in its postgresql.conf (TLS-CERTIFICATES.md, section 5).
-            EnabledSslProtocols = System.Security.Authentication.SslProtocols.None,
-        };
-        // #180: on Linux the offered suites come from the host OpenSSL
-        // configuration. With no system cipher list, .NET offers only ECDHE
-        // and DHE suites, and NPS 7.2 (static RSA only) ends the handshake.
-        // Offer the forward-secret suites first and the static RSA suites
-        // that NPS 7.2 needs last. Windows and macOS keep the OS defaults.
-        if (OperatingSystem.IsLinux()) options.CipherSuitesPolicy = LinuxSuites;
+        var options = TlsOptions(host);
 
         // #180: the certificate callback runs only when the handshake got as
         // far as the certificate, so it tells a certificate failure from a
@@ -434,6 +434,30 @@ public sealed class WireProtocol : IDisposable
         }
         CheckForwardSecrecy(ssl, host);
         return ssl;
+    }
+
+    /// <summary>The client TLS options of every TLS session.</summary>
+    internal static SslClientAuthenticationOptions TlsOptions(string host)
+    {
+        var options = new SslClientAuthenticationOptions
+        {
+            TargetHost = host,
+            // #982 (owner decision #179: TLS 1.2 is the floor in every
+            // driver): offer TLS 1.2 and 1.3 only. Before, the value None let
+            // the OS policy choose, and an old Windows or macOS policy still
+            // offers TLS 1.0 and 1.1. A rack that speaks only TLS 1.0 or 1.1
+            // now fails on every OS; it needs enable_tls_v12 in its
+            // postgresql.conf (TLS-CERTIFICATES.md, section 5).
+            EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls12
+                                | System.Security.Authentication.SslProtocols.Tls13,
+        };
+        // #180: on Linux the offered suites come from the host OpenSSL
+        // configuration. With no system cipher list, .NET offers only ECDHE
+        // and DHE suites, and NPS 7.2 (static RSA only) ends the handshake.
+        // Offer the forward-secret suites first and the static RSA suites
+        // that NPS 7.2 needs last. Windows and macOS keep the OS defaults.
+        if (OperatingSystem.IsLinux()) options.CipherSuitesPolicy = LinuxSuites;
+        return options;
     }
 
     /// <summary>#180: the suites offered on Linux, forward-secret first.</summary>
@@ -514,9 +538,14 @@ public sealed class WireProtocol : IDisposable
         return n.StartsWith("TLS_ECDHE_", StringComparison.Ordinal) || n.StartsWith("TLS_DHE_", StringComparison.Ordinal);
     }
 
+    /// <summary>#982: the TLS version of the session ("TLSv1.2"), or null
+    /// for a cleartext session. Set after the handshake.</summary>
+    internal string? TlsProtocol { get; private set; }
+
     private void CheckForwardSecrecy(SslStream ssl, string host)
     {
         var p = ssl.SslProtocol;
+        TlsProtocol = TlsProtocolName(p);
         var cs = ssl.NegotiatedCipherSuite;
         if (IsForwardSecret(p, cs)) return;
         string what = $"{TlsProtocolName(p)} {cs}";
@@ -917,8 +946,14 @@ public sealed class WireProtocol : IDisposable
             }
         }
 
-        // 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
-        // keep the stored encoding — see the decode paths) + ISO dates.
+        // 6. session bootstrap. #1024 (owner decision): the client version
+        // comes first. NPS 11.2 sends JSON, JSONB and JSONPATH only to a
+        // client that says it is Release 11.2 or later; with no version it
+        // fails "Client does not support JSON datatype". NPS 7.2 accepts
+        // the statement. The same text as the Go and JDBC drivers.
+        Query(ClientVersionSql);
+        // UTF-8 for frontend-computed text (dbos tuples keep the stored
+        // encoding — see the decode paths) + ISO dates.
         Query("set nz_encoding to 'utf8'");
         Query("set DateStyle to 'ISO'");
     }
@@ -1411,6 +1446,12 @@ public sealed class WireProtocol : IDisposable
     /// <summary>Cancel requests sent or in progress (guarded by _runLock).</summary>
     private int _cancelsInFlight;
     private bool _cancelSent;
+
+    /// <summary>#982: a cancel request is still in progress. The statement
+    /// can have ended before the server applied the cancel; the cancel can
+    /// then reach the next statement on this session, so the connection
+    /// pool must not lend such a session to another connection.</summary>
+    internal bool CancelPending { get { lock (_runLock) return _cancelsInFlight > 0; } }
 
     /// <summary>True when the driver sent a CancelRequest during the last
     /// Query() call.</summary>
