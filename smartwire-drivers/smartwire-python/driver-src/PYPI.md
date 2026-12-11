@@ -159,6 +159,7 @@ error at connect time. The file format and the rules are in
 | INTERVAL | `str`, for example `-3 mons` |
 | BOOLEAN | `bool` |
 | CHAR, VARCHAR | `str`, decoded with `char_varchar_encoding` (default `'latin9'`) |
+| JSON, JSONB, JSONPATH (NPS 11.2) | `str`: the JSON text, decoded as UTF-8, or as LATIN9 when the bytes are not valid UTF-8 (`json_encoding`) |
 | NCHAR, NVARCHAR | `str` (UTF-8). NCHAR(n) is padded to n characters. |
 | VARBINARY, ST_GEOMETRY | `bytes` |
 | NULL | `None` |

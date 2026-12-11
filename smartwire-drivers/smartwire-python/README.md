@@ -50,9 +50,10 @@ when your SQL text sends them.
   (#243). This also applies to a COMMIT inside multi-statement text.
 - A row value that the driver cannot read raises a `ClientReadError` (a
   `DataError`, `sqlstate_source` "client"). `CharacterDecodeError`
-  (`sqlstate` 22021) is for CHAR, VARCHAR or JSON bytes that
+  (`sqlstate` 22021) is for CHAR or VARCHAR bytes that
   `char_varchar_encoding` cannot decode, and for NCHAR, NVARCHAR or
-  text-row bytes that are not valid UTF-8. `DateValueError` (`sqlstate`
+  text-row bytes that are not valid UTF-8. A JSON, JSONB or JSONPATH
+  value raises it only with `json_encoding='utf8'`. `DateValueError` (`sqlstate`
   22008) is for a BC date in typed mode. The driver reads the answer to
   its end with no cancel. The error does not fail the transaction: the
   next statement, `commit()` and `rollback()` work. When the server also
@@ -518,6 +519,7 @@ error at connect time. The file format and the rules are in
 | INTERVAL | `str`, for example `-3 mons` |
 | BOOLEAN | `bool` |
 | CHAR, VARCHAR | `str`, decoded with `char_varchar_encoding` (default `'latin9'`) |
+| JSON, JSONB, JSONPATH (NPS 11.2) | `str`: the JSON text, decoded as UTF-8, or as LATIN9 when the bytes are not valid UTF-8 (`json_encoding`) |
 | NCHAR, NVARCHAR | `str` (UTF-8). NCHAR(n) is padded to n characters. |
 | VARBINARY, ST_GEOMETRY | `bytes` |
 | NULL | `None` |
@@ -527,6 +529,34 @@ BC date raises `DateValueError` (`sqlstate` 22008), because Python cannot hold
 it. A timezone-aware `datetime` parameter raises `InterfaceError`, so the
 offset is never lost without notice.
 
+
+## JSON values (#1063)
+
+NPS 11.2 sends a JSON, JSONB or JSONPATH value with no fixed encoding.
+When every character of the value exists in LATIN9, the bytes are LATIN9
+(`é` is `e9`). When one character does not, the bytes are the UTF-8 form
+of the whole value. The wire has no marker.
+
+The driver decodes such a value as UTF-8. If the bytes are not valid
+UTF-8, it decodes them as LATIN9. It never raises `CharacterDecodeError`
+for these types in this mode. The value is the JSON text as `str`; use
+`json.loads(value)` to parse it.
+
+`connect(json_encoding=...)` forces one decode:
+
+| Value | Decode |
+|---|---|
+| `'auto'` (default) | UTF-8, then LATIN9 when the bytes are not valid UTF-8 |
+| `'utf8'` | UTF-8 only. Invalid bytes raise `CharacterDecodeError` (22021). |
+| `'latin9'` | LATIN9 only |
+
+Known limit of the server: a LATIN9 value whose bytes are also valid
+UTF-8 reads as the UTF-8 text. Example: `Ã©` (bytes `c3 a9`) reads as
+`é`. The bytes cannot show this case. If all your JSON text is LATIN9,
+set `json_encoding='latin9'`.
+
+NCHAR and NVARCHAR stay strict UTF-8. CHAR and VARCHAR use
+`char_varchar_encoding`. NPS 7.2 has no JSON types.
 
 ## Cancel and timeouts
 
@@ -580,7 +610,8 @@ conn = smartwire.connect(user="alice", host="nps-host.example.com",
 | `datestyle` | str | `'ISO'` | `'ISO'` is the only value the driver reads. See "Dates and `connect()` options". |
 | `logLevel` | int or None | `-1` | `-1` or `None` sets no level (the application's logging decides). 0 DEBUG, 1 INFO, 2 WARNING, or a `logging` level. |
 | `tcp_keepalive` | bool | `True` | TCP keepalive. See "TCP keepalive (#257)". |
-| `char_varchar_encoding` | str | `'latin9'` | Python codec for CHAR and VARCHAR. An unknown codec raises before a socket opens. |
+| `char_varchar_encoding` | str | `'latin9'` | Python codec for CHAR and VARCHAR, in any case; `latin-9` is also accepted. An unknown codec raises before a socket opens. |
+| `json_encoding` | str | `'auto'` | Decode of JSON, JSONB and JSONPATH values: `'auto'`, `'utf8'` or `'latin9'`. See "JSON values (#1063)". Another value raises before a socket opens. |
 | `logOptions` | `LogOptions` | `LogOptions.Inherit` | `Inherit` follows the application's logging. `Logfile` also writes a log file. |
 | `pgOptions` | str | `None` | Sent to the server in the startup message. |
 | `kerberos` | bool | `False` | Authenticate from the Kerberos ticket cache. See "Kerberos authentication". |

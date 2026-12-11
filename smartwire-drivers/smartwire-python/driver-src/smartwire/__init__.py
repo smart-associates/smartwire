@@ -73,7 +73,8 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
             require_forward_secrecy=False, tcp_keepalive_idle=60,
             tcp_keepalive_interval=15, tcp_keepalive_count=4,
             text_values=False, unload_overwrite=False,
-            unload_timestamp=False, executemany_bulk_rows=20):
+            unload_timestamp=False, executemany_bulk_rows=20,
+            json_encoding='auto'):
     # logLevel (#567): -1 (the default) or None sets no level: the driver
     # logger follows the application's logging configuration (WARNING when
     # the application configures nothing). The default is an int, so that
@@ -113,6 +114,10 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
     # True writes an unload whose file exists to NAME.YYYYMMDD-HHMMSS (local
     # time), then .2, .3, ..., with a WARNING and a cursor notice that name
     # the new file. unload_overwrite=True wins over it.
+    # json_encoding (#1063): 'auto' (the default) decodes a JSON, JSONB or
+    # JSONPATH value as UTF-8 and, when its bytes are not valid UTF-8, as
+    # LATIN9. NPS 11.2 sends these types in either encoding with no marker.
+    # 'utf8' or 'latin9' forces one decode.
     # executemany_bulk_rows (#842): executemany() of a plain
     # "INSERT INTO t [(all columns)] VALUES (?, ...)" batch with at least
     # this many sets, under autocommit, loads the rows through an external
@@ -154,7 +159,8 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
                       text_values=text_values,
                       unload_overwrite=unload_overwrite,
                       unload_timestamp=unload_timestamp,
-                      executemany_bulk_rows=executemany_bulk_rows)
+                      executemany_bulk_rows=executemany_bulk_rows,
+                      json_encoding=json_encoding)
 
 
 # #258: the result of session_state().

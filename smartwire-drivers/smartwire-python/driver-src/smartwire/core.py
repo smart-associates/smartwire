@@ -2855,17 +2855,57 @@ TCP_KEEPALIVE_DEFAULTS = (("tcp_keepalive_idle", 60, 32767),
 _MACOS_TCP_KEEPALIVE = 0x10   # <netinet/tcp.h>; Python < 3.10 lacks the name
 
 
+# #944: spellings of the other drivers that the Python codec registry does
+# not know (codecs.lookup("latin-9") raises LookupError).
+_ENCODING_SPELLINGS = {"latin-9": "latin9"}
+
+
 def _check_encoding(name):
-    """#615: the codec name of char_varchar_encoding, or InterfaceError."""
-    if isinstance(name, str) and name:
+    """#615: the codec name of char_varchar_encoding, or InterfaceError.
+
+    #944: case and blanks around the name do not matter, and 'latin-9' is
+    LATIN9, as in the other drivers. Every other Python codec name still
+    works."""
+    if isinstance(name, str) and name.strip():
         try:
-            return codecs.lookup(name).name
+            key = name.strip().lower()
+            return codecs.lookup(_ENCODING_SPELLINGS.get(key, key)).name
         except LookupError:
             pass
     raise InterfaceError(
         "char_varchar_encoding must be the name of a Python text encoding, "
         "for example 'latin9' or 'utf8' (got %r); no connection was opened"
         % (name,))
+
+
+# #1063 (contract 9.11): the codec of each json_encoding value. 'auto' is
+# UTF-8 first and LATIN9 when the bytes are not valid UTF-8.
+_JSON_ENCODINGS = {"utf-8": "utf8", "iso8859-15": "latin9"}
+# The type OIDs of JSON, JSONB and JSONPATH in a text row (the path with no
+# table), measured on NPS 11.2.1.10. NPS 7.2 has no JSON types.
+_JSON_TEXT_OIDS = frozenset((2652, 2653, 2654))
+
+
+def _check_json_encoding(value):
+    """#1063: 'auto', 'utf8' or 'latin9' for json_encoding, or
+    InterfaceError before any network I/O. None means the default. Only
+    these three: the server stores a JSON value in LATIN9 or in UTF-8, so
+    another codec could only give wrong text."""
+    if value is None:
+        return "auto"
+    if isinstance(value, str) and value.strip():
+        key = value.strip().lower()
+        if key == "auto":
+            return "auto"
+        try:
+            codec = codecs.lookup(_ENCODING_SPELLINGS.get(key, key)).name
+        except LookupError:
+            codec = None
+        if codec in _JSON_ENCODINGS:
+            return _JSON_ENCODINGS[codec]
+    raise InterfaceError(
+        "json_encoding must be 'auto', 'utf8' or 'latin9' (got %r); "
+        "no connection was opened" % (value,))
 
 
 def _check_keepalive_options(values):
@@ -3095,6 +3135,8 @@ class Connection():
     _text_values = False
     # #656: False (the default) refuses an unload to a file that exists;
     # connect(unload_overwrite=True) replaces the file.
+    # #1063: the decode of JSON, JSONB and JSONPATH values (contract 9.11).
+    _json_encoding = "auto"
     _unload_overwrite = False
     # #656: True writes an unload whose file exists to a new name with a
     # time stamp; unload_overwrite=True wins over it.
@@ -3191,7 +3233,9 @@ class Connection():
             tcp_keepalive_idle=60, tcp_keepalive_interval=15,
             tcp_keepalive_count=4, text_values=False,
             unload_overwrite=False, unload_timestamp=False,
-            executemany_bulk_rows=20):
+            executemany_bulk_rows=20, json_encoding="auto"):
+        # #1063: checked before any network I/O, as char_varchar_encoding.
+        self._json_encoding = _check_json_encoding(json_encoding)
         # #656: the server names the unload file. Without local_data_dir it
         # can name any client file, so the driver must not replace an
         # existing file unless the caller asks for it.
@@ -4722,6 +4766,10 @@ class Connection():
                 # #342: NPS sends TIMESTAMP as text here; give a datetime,
                 # as the table path does.
                 field['func'] = self._timestamp_text_in
+            elif field['type_oid'] in _JSON_TEXT_OIDS:
+                # #1063: before, the default strict UTF-8 text reader
+                # raised 22021 for a JSON value in LATIN9 bytes.
+                field['func'] = self._json_text_in
 
     def _timestamp_text_in(self, data, offset, length):
         return _typed_timestamp(
@@ -6432,6 +6480,42 @@ class Connection():
                 "; set char_varchar_encoding to the encoding of the "
                 "database") from None
 
+    def _json_text(self, raw):
+        """#1063 (contract 9.11): the text of a JSON, JSONB or JSONPATH
+        value. NPS 11.2 sends these values with no fixed encoding: LATIN9
+        bytes when every character exists in LATIN9, else the UTF-8 bytes
+        of the whole value. So 'auto' decodes as UTF-8 and, when the bytes
+        are not valid UTF-8, as LATIN9, which never fails. Before, one
+        fixed codec gave wrong text or an error for one of the two cases.
+        Known limit of the server: LATIN9 bytes that are also valid UTF-8
+        ('Ã©', c3 a9) read as the UTF-8 character; json_encoding='latin9'
+        is for a caller who stores only LATIN9 text. Only 'utf8' can raise
+        UnicodeDecodeError."""
+        mode = self._json_encoding
+        if mode == "latin9":
+            return str(raw, "iso8859-15")
+        try:
+            return str(raw, "utf-8")
+        except UnicodeDecodeError:
+            if mode == "utf8":
+                raise
+            return str(raw, "iso8859-15")
+
+    def _decode_json(self, cursor, raw, cur_field, what):
+        """#1063: a JSON value of a table row; DataError 22021 only under
+        json_encoding='utf8' (the decode-error rule of #972 applies)."""
+        try:
+            return self._json_text(raw)
+        except UnicodeDecodeError as e:
+            raise self._decode_error(
+                cursor, cur_field, what, "utf8", e,
+                "; json_encoding='utf8' is set, and 'auto' also reads "
+                "LATIN9 bytes") from None
+
+    def _json_text_in(self, data, offset, length):
+        """#1063: a JSON, JSONB or JSONPATH value of a text row."""
+        return self._json_text(data[offset:offset + length])
+
     def _decode_error(self, cursor, cur_field, what, encoding, err,
                       hint=""):
         """#972: the CharacterDecodeError of a value that does not decode.
@@ -6636,9 +6720,17 @@ class Connection():
             if fldtype in [NzTypeVarChar, NzTypeVarFixedChar,
                            NzTypeJson, NzTypeJsonb, NzTypeJsonpath, NzTypeVector]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
-                value = self._decode_char(
-                    cursor, fieldDataP[2:cursize + 2], cur_field,
-                    _CHAR_VALUE_NAMES.get(fldtype, "a CHAR or VARCHAR value"))
+                if fldtype in (NzTypeJson, NzTypeJsonb, NzTypeJsonpath):
+                    # #1063: these types have their own decode rule, not
+                    # char_varchar_encoding (see _json_text).
+                    value = self._decode_json(
+                        cursor, fieldDataP[2:cursize + 2], cur_field,
+                        _CHAR_VALUE_NAMES[fldtype])
+                else:
+                    value = self._decode_char(
+                        cursor, fieldDataP[2:cursize + 2], cur_field,
+                        _CHAR_VALUE_NAMES.get(fldtype,
+                                              "a CHAR or VARCHAR value"))
                 row.append(value)
                 self.log.debug("field=%d, datatype=%s, "
                                "value_info=%s", cur_field + 1,
@@ -7741,9 +7833,13 @@ class Connection():
                     # #972: a DataError with the column (sqlstate 22021),
                     # not a raw UnicodeDecodeError. The frame is read
                     # whole, so the answer reader can read on to 'Z'.
+                    hint = ""
+                    if func == self._json_text_in:
+                        hint = ("; json_encoding='utf8' is set, and 'auto' "
+                                "also reads LATIN9 bytes")
                     raise self._decode_error(
                         cursor, i, "a text value", self._client_encoding,
-                        e) from None
+                        e, hint) from None
                 data_idx += vlen - 4
         if data_idx != end:
             self._malformed_frame("data row has %d bytes after its last "
