@@ -184,6 +184,32 @@ module SmartWire
   # (#983) NPS writes 1 BC as "0001 ... BC"; Ruby counts it as year 0.
   def self.astro_year(digits, bc) = bc ? 1 - digits.to_i : digits.to_i
 
+  # (#1000) The text of a decode fault: the column (number and name), the
+  # first bad byte and its offset. kind names the type ('an NVARCHAR', ...).
+  def self.utf8_fault(bytes, i, names, kind)
+    b = bytes.b
+    at = 0
+    b.dup.force_encoding(Encoding::UTF_8).each_char do |ch|
+      break unless ch.valid_encoding?
+
+      at += ch.bytesize
+    end
+    name = names && names[i] ? " (#{names[i].name})" : ''
+    "column #{i + 1}#{name}: the bytes of #{kind} value are not valid UTF-8 " \
+      "(byte 0x#{format('%02X', b.getbyte(at))} at offset #{at})"
+  end
+
+  # (#1000) bytes as a UTF-8 String, or CharDecodeError (SQLSTATE 22021)
+  # that names the column. NPS sends NCHAR, NVARCHAR, JSON and every value
+  # of a text row as UTF-8 (the session is nz_encoding utf8). A value with
+  # invalid bytes must never reach the caller as data in silence.
+  def self.utf8_text(bytes, i, names, kind)
+    s = bytes.dup.force_encoding(Encoding::UTF_8)
+    return s if s.valid_encoding?
+
+    raise CharDecodeError, utf8_fault(bytes, i, names, kind)
+  end
+
   # (#950) One value of the connect option char_varchar_encoding: the
   # canonical name and the Ruby encoding of the stored bytes.
   CharVarcharEncoding = Struct.new(:name, :encoding) do
@@ -1557,7 +1583,10 @@ module SmartWire
         when 'D' # PG-style row: null bitmap (MSB first) + len-prefixed values
           body = read_body
           raise Error, "'D' before 'T'" unless res
-          next if pending.is_a?(ValueDecodeError) # (#983) drop the rest, raise at 'Z'
+          # (#1000) After a decode error, read the rest of the answer and drop
+          # it, as the 'Y' path does (#950): the error goes to the caller at 'Z'.
+          # (#983) The same for a typed value that does not parse.
+          next if pending.is_a?(CharDecodeError) || pending.is_a?(ValueDecodeError)
 
           n = res.columns.size
           bm = body[0, (n + 7) / 8]
@@ -1568,10 +1597,20 @@ module SmartWire
             next if present.zero?
             incl = body[pos, 4].unpack1('l>')
             pos += 4
-            # on our UTF-8 session every 'D'-format value is UTF-8
-            row[i] = text_row_value(body[pos, incl - 4].force_encoding('UTF-8'), res.columns[i].oid)
+            # On our UTF-8 session every 'D'-format value is UTF-8. (#1000)
+            # Invalid bytes raise CharDecodeError at 'Z', never data.
+            begin
+              text = SmartWire.utf8_text(body[pos, incl - 4], i, res.columns, 'a text-format')
+            rescue CharDecodeError => e
+              pending ||= e
+              row = nil
+              break
+            end
+            row[i] = text_row_value(text, res.columns[i].oid)
             pos += incl - 4
           end
+          next unless row
+
           if @typed
             row = typed_row(row, res.columns)
             (pending ||= row; next) if row.is_a?(ValueDecodeError)
@@ -4007,7 +4046,10 @@ module SmartWire
             s
           when C::SW_NCHAR, C::SW_NVARCHAR, C::SW_JSON, C::SW_JSONB, C::SW_JSONPATH
             len = rec[pos, 2].unpack1('v') - 2
-            s = rec[pos + 2, len].force_encoding('UTF-8')
+            # (#1000) NPS stores these types as UTF-8. Invalid bytes raise
+            # CharDecodeError: a String with bad bytes would fail later, far
+            # from the column that holds them, or reach the caller's data.
+            s = SmartWire.utf8_text(rec[pos + 2, len], i, names, 'an NCHAR, NVARCHAR or JSON')
             # (#486) The dbos size of NCHAR(n) is n, the character count
             # (live 7.2 and 11.2), not a byte count: pad to n characters.
             s = s.ljust(flen) if @type[i] == C::SW_NCHAR
@@ -4047,7 +4089,7 @@ module SmartWire
             fmt_decimal(acc, scale)
           else # SW_UNKNOWN and anything unhandled: varying text
             len = [rec[pos, 2].unpack1('v') - 2, 0].max
-            rec[pos + 2, len].force_encoding('UTF-8')
+            SmartWire.utf8_text(rec[pos + 2, len], i, names, 'a') # (#1000)
           end
       end
       row
@@ -4065,15 +4107,7 @@ module SmartWire
       return s.encode(Encoding::UTF_8) unless enc.encoding == Encoding::UTF_8
       return s if s.valid_encoding?
 
-      at = 0
-      s.each_char do |ch|
-        break unless ch.valid_encoding?
-
-        at += ch.bytesize
-      end
-      name = names && names[i] ? " (#{names[i].name})" : ''
-      raise CharDecodeError, "column #{i + 1}#{name}: the bytes of a CHAR or VARCHAR value are not valid UTF-8 " \
-                             "(byte 0x#{format('%02X', bytes.getbyte(at))} at offset #{at}); " \
+      raise CharDecodeError, "#{SmartWire.utf8_fault(bytes, i, names, 'a CHAR or VARCHAR')}; " \
                              'set char_varchar_encoding to the encoding of the database'
     end
 
