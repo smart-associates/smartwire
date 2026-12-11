@@ -117,6 +117,22 @@ _LATE_CANCEL_ERROR_WAIT = 0.5
 # reading, held the cancel for ever. A timer sends it at the cap.
 _LATE_CANCEL_CAP = 30.0
 
+# The server texts that answer a cancel request: "Query was cancelled" (NPS
+# 7.2 and 11.2), "Current transaction block is aborted" (inside NZPLSQL,
+# docs/session-settings.md 9.10), "Transaction rolled back by client" (NPS
+# 11.2, measured for #978) and "Compiler cancelled" (NPS 11.2 when the
+# cancel comes while the server compiles the plan: "ERROR:  15 : Compiler
+# cancelled during N.pln (Terminated (signal 15))", measured for #1051;
+# before, that timeout raised with no SQLSTATE). Only a call that sent a
+# cancel reads these texts as a cancel.
+_CANCEL_ANSWERS = ("Query was cancelled", "Current transaction block is aborted",
+                   "Transaction rolled back by client", "Compiler cancelled")
+
+
+def _is_cancel_answer(text: str) -> bool:
+    return any(t in text for t in _CANCEL_ANSWERS)
+
+
 __version__ = "0.3.28"
 __all__ = ["connect", "create_pool", "Pool", "Connection", "Result", "Column", "SmartWireError"]
 
@@ -810,8 +826,11 @@ _TYPED_DBOS = {
 }
 # The 'D' row path (a query with no table) gives the server's text by type
 # OID. OIDs measured on NPS 7.2 and 11.2: BYTEINT 2500, TIMESTAMP 1184.
+# #1011: OID 26 is the type "oid" (an unsigned 32-bit number: OBJID and
+# ATTTYPID of the catalog views). It came back as text; the sync driver
+# gives an int.
 _TYPED_OID = {
-    2500: int, 21: int, 23: int, 20: int, 700: float, 701: float,
+    2500: int, 21: int, 23: int, 20: int, 26: int, 700: float, 701: float,
     16: lambda s: s == "t", 1700: Decimal, 1082: _typed_date,
     1083: _typed_time, 1114: _typed_timestamp, 1184: _typed_timestamp,
 }
@@ -1096,9 +1115,7 @@ class _StreamCore:
                                  " rollback(). The connection is usable", sqlstate="57014",
                                  results=self._work.result())
         text = str(exc)
-        if isinstance(exc, SmartWireError) and (
-                "Query was cancelled" in text or "Transaction rolled back by client" in text
-                or "Current transaction block is aborted" in text):
+        if isinstance(exc, SmartWireError) and _is_cancel_answer(text):
             self._finished = True
             c._busy = False
             c._work = None
@@ -1918,11 +1935,8 @@ class Connection:
         # aborted" (NZPLSQL, section 9.10) and "Transaction rolled back by
         # client" (NPS 11.2, measured live for #978). The last text also
         # ends a failed external-table load: that is why only a sent cancel
-        # may read these texts as a cancel.
-        if isinstance(exc, SmartWireError) and (
-                "Query was cancelled" in text
-                or "Current transaction block is aborted" in text
-                or "Transaction rolled back by client" in text):
+        # may read these texts as a cancel (see _CANCEL_ANSWERS).
+        if isinstance(exc, SmartWireError) and _is_cancel_answer(text):
             raise SmartWireError(why + ", which stopped it; the connection is usable",
                                  sqlstate="57014", results=exc.results) from exc
         raise exc

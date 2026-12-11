@@ -87,6 +87,7 @@ class FakeNps:
         self.writer = None
         self.cancel_delay = 0.0     # the server applies a cancel this late
         self.ignore_first = False   # the first cancel is lost
+        self.cancel_text = CANCELLED    # the error text of a cancelled statement
         self.late_delay = 0.0       # the late 'E' arrives this long after the cancel socket closes
 
     def log(self, kind, detail=None):
@@ -140,7 +141,7 @@ class FakeNps:
 
     async def cancelled_answer(self, writer):
         self.running = False
-        writer.write(frame("E", CANCELLED) + z())
+        writer.write(frame("E", self.cancel_text) + z())
         if self.in_tx:
             self.aborted = True
 
@@ -165,6 +166,8 @@ class FakeNps:
             # The complete answer at once: the statement has ended on the
             # server, and the session is idle (in a transaction or not).
             writer.write(desc() + rows(int(words[1])) + tag("SELECT") + z())
+        elif u == "HANG_SELF":           # ends with the cancel text, with no cancel
+            await self.cancelled_answer(writer)
         elif u == "HANG":
             await self.cancel_now.wait()
             await self.cancelled_answer(writer)
@@ -302,6 +305,30 @@ async def no_cancel_commit_works(conn, nps, value):
           f"no cancel request went out: {nps.cancels()}")
     await conn.commit()
     check(nps.committed == [value], f"the INSERT before is committed: {nps.committed}")
+    check(not conn._closed, "the connection stays open")
+
+
+async def t_compiler_cancel_text_is_a_timeout(conn, nps):
+    """NPS 11.2 answers a cancel that comes while it compiles the plan
+    with another text (measured live for #1051). A sent cancel reads it as
+    the cancel answer: 57014. Before, the call raised the raw text with no
+    SQLSTATE, so a timeout did not read as a timeout."""
+    nps.cancel_text = b"ERROR:  15 : Compiler cancelled during 248441.pln (Terminated (signal 15))\n\0"
+    await timeout_57014(conn, "HANG", 0.2, 2.0)
+    st = conn.stream("HANG", timeout=0.2)
+    try:
+        async for _ in st:
+            pass
+        check(False, "the stream must time out")
+    except SmartWireError as e:
+        check(e.sqlstate == "57014", f"the stream raises 57014: {e.sqlstate} {e}")
+    # With no cancel sent, the same text is a plain server error.
+    try:
+        await conn.query("HANG_SELF")
+        check(False, "the statement must fail")
+    except SmartWireError as e:
+        check(e.sqlstate != "57014" and "Compiler cancelled" in str(e),
+              f"no cancel sent: the server text, not a timeout: {e.sqlstate} {e}")
     check(not conn._closed, "the connection stays open")
 
 
@@ -665,7 +692,7 @@ async def t_cap_crosses_reader_ahead(conn, nps):
 
 
 TESTS = [t_timeout_complete_answer_no_cancel, t_task_cancel_complete_answer_no_cancel,
-         t_stream_complete_answer_no_cancel, t_reader_waits_sends_at_once,
+         t_stream_complete_answer_no_cancel, t_reader_waits_sends_at_once, t_compiler_cancel_text_is_a_timeout,
          t_probe_finds_no_byte, t_bytes_bound, t_time_bound, t_second_cancel_at_once,
          t_ext_send_at_once, t_late_error_raises_57014,
          t_late_error_read_before_next_statement, t_late_error_still_on_the_network, t_cap_slow_consumer, t_cap_idle_consumer,

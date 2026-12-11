@@ -168,7 +168,20 @@ async def run(host, label):
         await cleanup(c)
         return
 
-    # 4. A cancel that crosses the 'Z' (forced).
+    # 4. A cancel that crosses the 'Z' (forced). The statement must run
+    # longer than the timeout and then end by itself: take the first size
+    # that runs 0.6 s or more on its second run (the first run also
+    # compiles the plan), and 40 % of that time as the timeout.
+    for bound in (2000, 4000, 6000, 9000, 14000):
+        crossing_sql = ("SELECT COUNT(DISTINCT a.N + b.N) FROM I1051_T a, I1051_T b"
+                        f" WHERE a.N < {bound} AND b.N < {bound}")
+        await c.query(crossing_sql)
+        t = time.monotonic()
+        await c.query(crossing_sql)
+        crossing_time = time.monotonic() - t
+        if crossing_time >= 0.6:
+            break
+    check(crossing_time >= 0.6, f"4 a statement that runs long enough: {crossing_time:.2f} s")
     await c.begin()
     await c.execute("INSERT INTO I1051_M VALUES (4)")
     real = Connection._send_cancel
@@ -180,8 +193,8 @@ async def run(host, label):
         await real(conn)
     Connection._send_cancel = after_z
     try:
-        c.query_timeout = 0.2
-        await c.query("SELECT COUNT(*) FROM I1051_T a, I1051_T b WHERE a.N < 2000 AND b.N < 2000")
+        c.query_timeout = crossing_time * 0.4
+        await c.query(crossing_sql)
         check(False, "4 the call raises")
     except SmartWireError as e:
         check(e.sqlstate == "57014" and "aborted the open transaction" in str(e),
@@ -252,7 +265,7 @@ async def run(host, label):
         c.query_timeout = 0.5
         try:
             await c.query("SELECT COUNT(DISTINCT a.N + b.N) FROM I1051_T a, I1051_T b"
-                          " WHERE a.N < 6000 AND b.N < 6000")
+                          " WHERE a.N < 16000 AND b.N < 16000")
             check(False, "7 the statement times out")
         except SmartWireError as e:
             check(e.sqlstate == "57014" and len(spy.sent) == 1,
