@@ -82,6 +82,43 @@ driver has no other thread. `disconnect` from an alarm handler while a
 statement runs sends the cancel request, and the connection closes when the
 statement has ended.
 
+No cancel after the complete answer (#1066): a cancel request that reaches
+NPS after the end of the statement aborts an open transaction. So the
+driver sends the request at once only when it waits for the server. When
+bytes of the answer are already received, the driver holds the request and
+reads these bytes first. This applies to `cancel`, to a `die` from an alarm
+handler and to `disconnect`.
+
+- The driver sends the held request when a read finds no byte for 5 ms,
+  after 8 MiB or 1 s of reading with no end of the answer, or 30 s after
+  the cancel moment.
+- When the driver reads the end of the answer first, it sends nothing. The
+  statement ends as normal, and the transaction stays usable. After a `die`
+  the caller still gets its own error.
+- `cancel` returns 1 when the request went out or is held.
+- If a request still crosses the end of the answer inside a transaction,
+  NPS 11.2 aborts the transaction and sends a late error. The driver waits
+  0.5 s for it, marks the transaction failed and raises: SQLSTATE `57014`
+  after `cancel`, or the caller's own error after a `die`. The connection
+  stays open. The next statement fails with `25P02` until `rollback`, and
+  `commit` fails with `40000`. A late error that comes later is read
+  before the next statement, with a WARNING.
+- A timeout or an interrupt that hits `COMMIT` before its answer gives an
+  error with SQLSTATE `08007` (commit outcome unknown) in front of the
+  caller's error text. A `COMMIT` that the server answers with `ROLLBACK`
+  or with the notice `COMMIT ignored` during the drain gives `40000`.
+- `$sth->cancel` acts only on the statement of that handle. While another
+  handle of the connection streams a result, it does nothing and returns 0.
+- Limit of Perl: the driver has no thread and no timer of its own, because
+  the alarm belongs to the caller. So the driver checks the 30 s bound each
+  time it runs: at each message that it reads, at each fetch, at `finish`,
+  `disconnect` and `ping`, and at the next statement (which fails with
+  "busy" while a stream is open). A program that pauses a streamed fetch
+  for a long time after `cancel` can call `$client->check_held_cancel`. It
+  sends a request that is held for 30 s or more, and returns 1 while a
+  request is still held. While the program does not call the driver, a held
+  request stays held.
+
 Streamed results (#816): DBI `fetchrow_*` reads each row from the socket
 when you ask for it, so memory stays flat for any row count (measured live:
 1,000,000 one-column rows on NPS 11.2). This applies to a SQL text of ONE statement. A
@@ -229,15 +266,16 @@ NPS 11.2. The driver measures it at connect, in the same round trip as `SET
 DateStyle` (a `VARCHAR(1)` probe), and never guesses it. When the probe
 fails, the driver warns and the sizes from the declaration are `undef`.
 
-## BOOLEAN and VARBINARY with no FROM (#666)
+## BOOLEAN, VARBINARY and ST_GEOMETRY with no FROM (#666)
 
 A query with no FROM clause gives the same value as the table path: BOOLEAN
-is `true` or `false`, VARBINARY is a byte string of the raw bytes. A
-VARBINARY text that is not `X'<hex>'` dies.
+is `true` or `false`, VARBINARY and ST_GEOMETRY are a byte string of the raw
+bytes. A VARBINARY or ST_GEOMETRY text that is not `X'<hex>'` dies. Before,
+an ST_GEOMETRY value with no FROM came back as the text `X'<hex>'`.
 
 ## CHAR and VARCHAR encoding (#951)
 
-NPS stores CHAR, VARCHAR and VARFIXEDCHAR in one byte per character. A table row carries these bytes unchanged. The connection option `char_varchar_encoding` tells the driver how to decode them. NCHAR, NVARCHAR and JSON are always UTF-8.
+NPS stores CHAR, VARCHAR and VARFIXEDCHAR in one byte per character. A table row carries these bytes unchanged. The connection option `char_varchar_encoding` tells the driver how to decode them. NCHAR and NVARCHAR are always UTF-8. JSON, JSONB and JSONPATH have their own rule: see [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063).
 
 | Value | Accepted spellings (case is ignored) | Use |
 |---|---|---|
@@ -256,8 +294,106 @@ my $c = Smart::Wire::Client->connect(host => 'nps-host', database => 'DEVELOPMEN
 - Every value gives Perl character strings.
 - Under `utf8`, bytes that are not valid UTF-8 fail the statement. The error names the column, the byte and its offset, and has SQLSTATE `22021` (`$dbh->state`, or `$@->sqlstate` from the client). The value never becomes NULL, an empty string or a replacement character. The driver reads the rest of the answer first and sends no cancel, so the connection stays usable. A streamed result gives the rows before the bad row, then the error.
 - A query with no FROM (for example `SELECT 'abc'`) returns text in the session encoding, UTF-8. The option does not apply there.
-- (#1001) NCHAR, NVARCHAR, JSON, JSONB, JSONPATH and every value of a text row (a query with no FROM) must be valid UTF-8 in every mode. Invalid bytes fail the statement with SQLSTATE `22021`, and the error names the column, the byte and its offset. The driver reads the rest of the answer first and sends no cancel.
+- (#1001) NCHAR, NVARCHAR and every value of a text row (a query with no FROM), except JSON, JSONB and JSONPATH, must be valid UTF-8 in every mode. Invalid bytes fail the statement with SQLSTATE `22021`, and the error names the column, the byte and its offset. The driver reads the rest of the answer first and sends no cancel.
 - A decode error (`22021`) does not mark a transaction failed: the next statement and `COMMIT` work. When the server also sends an error in the same answer, the server error wins and the transaction is failed. Rows that the caller never fetches (an early `finish`) never raise a decode error.
+
+## JSON, JSONB and JSONPATH encoding (#1063)
+
+NPS 11.2 has no fixed wire encoding for JSON, JSONB and JSONPATH values. Measured on NPS 11.2 in a LATIN9 database: when every character of a value exists in LATIN9, the server sends LATIN9 bytes (`é` is `e9`, `€` is `a4`). When one character does not exist in LATIN9, the server sends the UTF-8 bytes of the whole value. A table row and a row of a query with no FROM are the same. NPS 7.2 has no JSON types.
+
+The connection option `json_encoding` selects the decode:
+
+| Value | Accepted spellings (case is ignored) | Decode |
+|---|---|---|
+| `auto` (default) | `auto` | UTF-8. If the bytes are not valid UTF-8, LATIN9. It never raises `22021`. |
+| `utf8` | `utf8`, `utf-8` | UTF-8 only. Invalid bytes fail the statement with SQLSTATE `22021`, under the same rules as `char_varchar_encoding=utf8`. |
+| `latin9` | `latin9`, `latin-9`, `iso-8859-15` | LATIN9 only, for a site that stores only LATIN9 text. |
+
+```perl
+my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT;'
+    . 'json_encoding=latin9', 'admin', 'secret', { RaiseError => 1 });
+my $c = Smart::Wire::Client->connect(host => 'nps-host', database => 'DEVELOPMENT',
+    user => 'admin', password => 'secret', json_encoding => 'utf8');
+```
+
+- An unknown or empty value fails the connect before any network I/O.
+- Limit of the server: a LATIN9 value whose bytes are also valid UTF-8 reads as the UTF-8 text under `auto`. Example: the two characters `Ã©` have the bytes `c3 a9`, and `auto` reads them as `é`. The bytes cannot show this case. Use `json_encoding=latin9` when the database holds only LATIN9 text.
+
+## Catalog and DDL (#1020)
+
+`Smart::Wire::Catalog` lists the objects of a database and gives the DDL of
+one object. Each catalog query and each DDL rule is a row of the file
+`catalog-queries.json`, which the driver ships next to the module. The
+driver reads the NPS version once for each connection and uses the first
+active row whose version range holds it. The same file drives each
+smartwire driver, so each driver gives the same answer.
+
+```perl
+use Smart::Wire::Catalog;
+my $c = Smart::Wire::Client->connect(host => 'nps', database => 'DEV',
+    user => 'admin', password => 'secret');
+
+my $tables = Smart::Wire::Catalog::tables($c, schema_pattern => 'ADMIN', pattern => 'ORD%');
+print "$_->{schema}.$_->{tablename} ($_->{objtype})\n" for @$tables;
+
+my $cols = Smart::Wire::Catalog::columns($c, 'ORDERS', schema => 'ADMIN');
+my $keys = Smart::Wire::Catalog::keys($c, 'ORDERS', schema => 'ADMIN');
+print Smart::Wire::Catalog::ddl($c, 'table', 'ORDERS', schema => 'ADMIN'), "\n";
+```
+
+| Function | Options | Result |
+|---|---|---|
+| `databases($c)` | `pattern` | List of rows |
+| `schemas($c)` | `pattern`, `database`, `include_system` | List of rows |
+| `tables($c)` | `pattern`, `schema_pattern`, `objtype_pattern`, `database`, `include_system` | List of rows; `objtype` is `TABLE`, `EXTERNAL TABLE` or `TEMP TABLE` |
+| `views($c)` | `pattern`, `schema_pattern`, `database`, `include_system` | List of rows |
+| `procedures($c)` | `pattern`, `schema_pattern`, `database` | List of rows; `arguments` is the text that `ddl` needs |
+| `synonyms($c)` | `pattern`, `schema_pattern`, `database` | List of rows |
+| `sequences($c)` | `pattern`, `schema_pattern`, `database`, `include_system` | List of rows |
+| `columns($c, $relation, schema => ..)` | `database` | The columns of a table or a view, in order |
+| `keys($c, $table, schema => ..)` | `database` | A hash with the lists `primary_key`, `unique_keys`, `foreign_keys`, `referencing_keys` |
+| `ddl($c, $kind, $name, schema => ..)` | `database`; `arguments` for a procedure | The DDL as one text |
+| `ddl_statements($c, $kind, $name, schema => ..)` | as `ddl` | The DDL as a list of statements, in run order |
+| `query($c, $key, %params)` | the parameters of the row | The rows of one query of the file |
+
+- A row is a hash. Its keys are the column names of the file, in lower case. SQL NULL is `undef`.
+- A pattern is a `LIKE` pattern. `Smart::Wire::Catalog::escape_like($name)` puts a backslash before each `_`, `%` and backslash, so that the pattern matches only that name.
+- A name (`$relation`, `schema`, `database`) is the name as NPS stores it: `ORDERS`, not `orders`.
+- `$kind` is `table`, `view`, `procedure`, `synonym` or `sequence`. The DDL of a sequence needs `database`.
+- `include_system => 1` also lists the system objects.
+- Each value goes to the server as a literal through the parameter code of the driver. Each name goes as a quoted identifier. The driver refuses a NUL character and an empty name.
+- **Not found is an error.** `columns`, `keys`, `ddl` and `ddl_statements` raise a `Smart::Wire::Catalog::Error` with `->not_found` true and `->sqlstate` `42704` for an object that does not exist. They never give an empty answer for it. The list functions give an empty list when nothing matches.
+- **A failed read is an error.** A server error (no permission, no such database) comes through as the `Smart::Wire::Client::Error` of the driver.
+- The DDL of a table has the columns, `NOT NULL`, `DEFAULT`, the primary, unique and foreign keys, `DISTRIBUTE ON`, `ORGANIZE ON` and the comments. The driver refuses the DDL of an external table or a temporary table, with the reason from the file.
+- The text of a view is the text that NPS stores. NPS rewrites it at `CREATE VIEW`, so it can differ from the text that you wrote.
+
+### DBI
+
+The standard DBI catalog methods use the same queries:
+
+```perl
+my $sth = $dbh->table_info(undef, 'ADMIN', 'ORD%', 'TABLE,VIEW');
+$sth = $dbh->column_info(undef, 'ADMIN', 'ORDERS', '%');
+my @pk = $dbh->primary_key(undef, 'ADMIN', 'ORDERS');
+$sth = $dbh->primary_key_info(undef, 'ADMIN', 'ORDERS');
+$sth = $dbh->foreign_key_info(undef, 'ADMIN', 'CUSTOMERS', undef, 'ADMIN', 'ORDERS');
+```
+
+- `table_info` gives the types `TABLE`, `EXTERNAL TABLE`, `TEMP TABLE`, `VIEW`, `SYNONYM` and `SEQUENCE`. The schema and the table are `LIKE` patterns. The catalog argument is a database name.
+- `column_info` takes patterns for the schema, the table and the column.
+- `primary_key_info` and `foreign_key_info` take names, not patterns.
+- As DBI specifies, these methods give a statement handle with no rows for an object that does not exist. A failed read is a DBI error.
+
+The other functions are driver methods. Call them with `func`:
+
+```perl
+my $ddl  = $dbh->func('table', 'ORDERS', schema => 'ADMIN', 'sw_ddl');
+my $list = $dbh->func('table', 'ORDERS', schema => 'ADMIN', 'sw_ddl_statements');
+my $rows = $dbh->func(schema_pattern => 'ADMIN', 'sw_tables');
+my $keys = $dbh->func('ORDERS', schema => 'ADMIN', 'sw_keys');
+```
+
+The methods are `sw_databases`, `sw_schemas`, `sw_tables`, `sw_views`, `sw_columns`, `sw_procedures`, `sw_synonyms`, `sw_sequences`, `sw_keys`, `sw_ddl`, `sw_ddl_statements` and `sw_catalog_query`. They take the arguments of the function of the same name, with no connection argument. An error, also "not found" with the state `42704`, is a DBI error.
 
 ## A failed unload (#862)
 
@@ -282,6 +418,10 @@ this. Use a `local_data_dir` that only the driver user can write.
 ## Changes in this version
 
 - **Behaviour change (#984): DBI `execute` of a text with several statements.** Before, the handle held only the LAST result set that had columns. Now the handle holds the FIRST set that has columns. Call `$sth->more_results` to move to the next set. Code that read the last set of such a text must call `more_results` until it returns false, or must send one statement for each `execute`. A text with one statement is not affected. `NAME`, `TYPE`, `PRECISION`, `SCALE` and `NUM_OF_FIELDS` follow the current set.
+- **Behaviour change (#1066): no cancel after the complete answer.** `cancel`, a `die` from an alarm handler and `disconnect` hold the cancel request while bytes of the answer are already received. See "No cancel after the complete answer" above. `$sth->cancel` no longer cancels the stream of another handle.
+- **Behaviour change (#1063): JSON, JSONB and JSONPATH decode.** A value with LATIN9 bytes now reads; before, it failed with `22021`. The option `json_encoding` forces one decode.
+- **New (#1020): catalog API and DDL.** `Smart::Wire::Catalog` lists databases, schemas, tables, views, columns, keys, procedures, synonyms and sequences, and gives the DDL of an object. DBI has `table_info`, `column_info`, `primary_key_info` and `foreign_key_info`. See "Catalog and DDL" above.
+- **ST_GEOMETRY with no FROM** now gives the raw bytes, as a table row does. Before, it gave the text `X'<hex>'`.
 - **Session start (#1024).** The first statement after login is `SET CLIENT_VERSION = 'Release 12.0.5.0'`. NPS 11.2 then returns JSON, JSONB and JSONPATH columns as text. Before, `SELECT *` on such a table failed on NPS 11.2.
 
 ## API reference
@@ -312,6 +452,7 @@ Each key marked "attribute" can also be given in the DBI connect attribute hash 
 | `tcp_keepalive_count` | `sw_tcp_keepalive_count` | integer | `4` | Unanswered probes before the OS drops the link. 1 to 127. |
 | `drain_timeout` | `sw_drain_timeout` | seconds, above 0 | `60` | No-data limit while a stream ends early. |
 | `char_varchar_encoding` | `sw_char_varchar_encoding` | `latin9`, `latin1`, `utf8` | `latin9` | Decode of CHAR, VARCHAR and VARFIXEDCHAR table columns. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-951). |
+| `json_encoding` | `sw_json_encoding` | `auto`, `utf8`, `latin9` | `auto` | Decode of JSON, JSONB and JSONPATH values. See [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063). |
 | `kerberos` | `sw_kerberos` | boolean | off | Log in with the Kerberos ticket of the caller. Needs the Perl module GSSAPI. See [Kerberos](#kerberos). |
 | `krb_host` | `sw_krb_host` | string | the `host` value | The host part of the service principal `netezza/<host>`, when `host` is an address. |
 
@@ -376,7 +517,8 @@ Create the client with `Smart::Wire::Client->connect(%opts)`. It croaks when the
 | `notices` | array reference | The NOTICE texts of the last SQL text, also of an open stream. |
 | `typmod_header` | integer or `undef` | The size header of the row descriptor of this server (12 or 16), measured at connect. |
 | `closed_in_transaction` | `1` or `0` | `1` when the connection closed while a transaction was open. The server rolled it back. |
-| `cancel` | `1` or `0` | Send the cancel request. `1` when the server took it, `0` when no statement runs. Call it from a signal handler. |
+| `cancel` | `1` or `0` | Ask the server to stop the running statement. `1` when the request went out or is held (#1066), `0` when no statement runs or the send failed. Call it from a signal handler. |
+| `check_held_cancel` | `1` or `0` | Apply the 30 s bound of a held cancel request now. `1` while a request is still held. |
 | `unload_overwrite([$on])` | `1` or `0` | Get or set the unload overwrite policy. |
 | `unload_timestamp([$on])` | `1` or `0` | Get or set the unload timestamp option. |
 | `disconnect` | `1` | Close the connection. While a statement runs, it sends the cancel request and the connection closes when the statement has ended. |
@@ -427,6 +569,7 @@ eval { $c->query('SELECT * FROM no_such_table'); 1 }
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
 | TLS (`security_level` 2/3, incl. NPS 7 self-signed certs) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
+| Catalog lists and DDL of tables, views, procedures, synonyms and sequences (#1020) | ✅ |
 | Kerberos authentication (`kerberos=1`, needs the Perl module GSSAPI) | ✅ see "Kerberos" below |
 
 ## Kerberos

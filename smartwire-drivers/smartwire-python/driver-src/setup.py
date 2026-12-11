@@ -101,6 +101,10 @@ setup(
     packages=("smartwire",),
     # The session settings catalog (#102): an exact copy of
     # smartwire-drivers/session-settings.json; a test checks it.
+    # The catalog queries and DDL rules (#944): an exact copy of
+    # smartwire-drivers/catalog-queries.json; the packaging gate
+    # packaging/catalog_queries.py and catalog_944_test.py check it.
     package_data={"smartwire": ["session-settings.json",
-                                "error-rules.json"]},
+                                "error-rules.json",
+                                "catalog-queries.json"]},
 )

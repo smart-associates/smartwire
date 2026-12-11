@@ -4,13 +4,28 @@ A family of database drivers that speak the NPS wire protocol directly — no
 ODBC layer, no vendor client install. One protocol, implemented natively in
 each language, verified live against real appliances.
 
-Fourteen of the eighteen are clean-room implementations written from the
+Fifteen of the nineteen are clean-room implementations written from the
 protocol. The remaining four — the Python driver, the SQLAlchemy dialect, the
 Go driver and the in-database analytics library — are **derivative works of
 IBM code**, not clean-room: they are maintained forks under their own upstream
 licences. Which is which is stated
 per row in [`smartwire-drivers/README.md`](smartwire-drivers/README.md), and
 the full inventory is in [`NOTICE`](NOTICE).
+
+## Install from a package registry
+
+These packages are published. Each row was checked by an install from the registry and a live query on NPS 7.2 and NPS 11.2.
+
+| Driver | Registry | Package | Install |
+|---|---|---|---|
+| JDBC | [Maven Central](https://central.sonatype.com/artifact/biz.smart-associates/smartwire-jdbc) | `biz.smart-associates:smartwire-jdbc` | Maven: `<groupId>biz.smart-associates</groupId>` `<artifactId>smartwire-jdbc</artifactId>` |
+| Python (DB-API) | [PyPI](https://pypi.org/project/smartwire/) | `smartwire` | `pip install smartwire` |
+| SQLAlchemy dialect | [PyPI](https://pypi.org/project/smartwire-sqlalchemy/) | `smartwire-sqlalchemy` | `pip install smartwire-sqlalchemy` |
+| In-database analytics (pyida) | [PyPI](https://pypi.org/project/smartwire-pyida/) | `smartwire-pyida` | `pip install smartwire-pyida` |
+
+`smartwire-python` on [PyPI](https://pypi.org/project/smartwire-python/) is an alias that installs `smartwire`.
+
+The other drivers install from the [installers](installers/README.md) or from their folder in [`smartwire-drivers/`](smartwire-drivers/). This table gets a row when a driver reaches its registry.
 
 ## What's here
 
@@ -49,6 +64,16 @@ See [`smartwire-drivers/TLS-CERTIFICATES.md`](smartwire-drivers/TLS-CERTIFICATES
 **opt-in and off by default** — a broken default must never stop you connecting.
 When you want the stronger guarantee, see
 [`smartwire-drivers/TLS-CERTIFICATES.md`](smartwire-drivers/TLS-CERTIFICATES.md).
+
+## What we tested
+
+Each driver has offline tests that CI runs on each change, and live tests that
+we run on NPS 7.2 and NPS 11.2. [`docs/what-we-tested.md`](docs/what-we-tested.md)
+says what we checked and where the evidence is: login and Kerberos, TLS, values
+bound into SQL, the cancel rule that keeps NPS 7.2 from restarting, memory
+during large reads, the data types in our differential test, encodings,
+external-table load and unload, catalog and metadata calls, the installers and
+reproducible builds. It also shows how to run the tests yourself.
 
 ## Licence
 

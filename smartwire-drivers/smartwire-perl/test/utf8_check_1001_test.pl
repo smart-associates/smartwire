@@ -29,8 +29,9 @@ sub is_ {
 }
 
 my $SW = 'Smart::Wire::Client';
-my %TYPES = (NCHAR => $SW->SW_NCHAR, NVARCHAR => $SW->SW_NVARCHAR, JSON => $SW->SW_JSON,
-             JSONB => $SW->SW_JSONB, JSONPATH => $SW->SW_JSONPATH, UNKNOWN => $SW->SW_UNKNOWN);
+# #1063: JSON, JSONB and JSONPATH have their own rule (json_encoding); see
+# json_encoding_1063_test.pl.
+my %TYPES = (NCHAR => $SW->SW_NCHAR, NVARCHAR => $SW->SW_NVARCHAR, UNKNOWN => $SW->SW_UNKNOWN);
 
 # ---- 1. the dbos decode of each type ------------------------------------------
 sub desc1 {
@@ -136,13 +137,10 @@ sub sent_sql {
 
 my $ncols = [['ID', $SW->SW_VARCHAR, 8], ['NAME', $SW->SW_NVARCHAR, 20]];
 my $nv_bad = answer_rows($ncols, ['1', $TEXTB], ['2', "caf\xE9"], ['3', 'ok']);
-my $jcols = [['ID', $SW->SW_VARCHAR, 8], ['DOC', $SW->SW_JSON, 64]];
-my $js_bad = answer_rows($jcols, ['1', '{"a":1}'], ['2', "{\"a\":\"\xFF\"}"]);
 my $tcols = [['A', 23], ['B', 1043]];
 my $tx_bad = answer_text($tcols, ['1', 'ok'], ['2', "ab\xC3"], ['3', 'ok']);
 
-for my $case (['NVARCHAR table row', $nv_bad, qr/column 2 \(NAME\).*NCHAR, NVARCHAR or JSON.*0xe9 at byte offset 3/],
-              ['JSON table row', $js_bad, qr/column 2 \(DOC\).*NCHAR, NVARCHAR or JSON.*0xff at byte offset 6/],
+for my $case (['NVARCHAR table row', $nv_bad, qr/column 2 \(NAME\).*NCHAR or NVARCHAR.*0xe9 at byte offset 3/],
               ['text row', $tx_bad, qr/column 2 \(B\).*text-format.*0xc3 at byte offset 2/]) {
     my ($what, $answer, $re) = @$case;
     for my $enc ('latin9', 'utf8') {

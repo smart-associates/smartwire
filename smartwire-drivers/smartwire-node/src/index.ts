@@ -11,6 +11,7 @@ export { RowStream } from "./stream";
 export { Pool, type PoolOptions } from "./pool";
 export { SmartWireError, CommitOutcomeUnknownError } from "./errors";
 export { literal, renderParams } from "./sql";
+export { Catalog, type CatalogParams, type CatalogRow, type TableKeys } from "./catalog";
 export type {
-  CharVarcharEncoding, Column, ConnectOptions, Logger, QueryOptions, Result, Row, RowMode, SslVerify, StreamOptions, Value,
+  BatchOptions, BatchResult, CharVarcharEncoding, Column, ConnectOptions, JsonEncoding, Logger, QueryOptions, Result, Row, RowMode, SslVerify, StreamOptions, Value,
 } from "./types";

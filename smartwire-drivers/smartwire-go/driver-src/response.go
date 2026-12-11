@@ -20,6 +20,7 @@ package smartwire
 import (
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 )
@@ -239,6 +240,15 @@ func (cn *conn) startStatement(query string) (send string, after error, err erro
 			return "", nil, driver.ErrBadConn
 		}
 	}
+	// Review 3 of PR #1034: a cancel that reached the server after the
+	// answer of the last statement aborted the transaction. Its 'E' and
+	// 'Z' come before the answer of this statement, so read them first.
+	// lateErr is never lost: this statement fails with it, and COMMIT
+	// rolls back with it. Only ROLLBACK goes on.
+	lateErr := cn.readLateAnswers()
+	if cn.bad {
+		return "", nil, driver.ErrBadConn
+	}
 	cn.respGen++
 	cn.respErr = nil
 	cn.respAbort = false
@@ -247,16 +257,31 @@ func (cn *conn) startStatement(query string) (send string, after error, err erro
 	// #250: END (and END WORK, END TRANSACTION) is a COMMIT. The first
 	// command tag of the answer tells whether the server committed.
 	cn.respCommit = kw == "COMMIT" || kw == "END"
+	if lateErr != nil && kw != "ROLLBACK" && cn.txnStatus != txnStatusInFailedTransaction {
+		// The late answer had an 'E' but the transaction is not marked
+		// failed: never send the statement as if nothing happened.
+		return "", nil, lateErr
+	}
 	if cn.txnStatus == txnStatusInFailedTransaction {
 		cn.respCommit = false
 		switch kw {
 		case "ROLLBACK":
 		case "COMMIT", "END":
+			after := errTxRolledBack()
 			if hasMoreSQLAfterCommit(query) {
-				return "ROLLBACK", errTxRolledBackRest(), nil
+				after = errTxRolledBackRest()
 			}
-			return "ROLLBACK", errTxRolledBack(), nil
+			if lateErr != nil {
+				// Section 9.10.1 rule 3: a COMMIT after a late abort is
+				// "rolled back" (40000) first, so errors.As gives 40000.
+				// The late cancel is the cause and stays in the chain.
+				after = fmt.Errorf("%w; %w", after, lateErr)
+			}
+			return "ROLLBACK", after, nil
 		default:
+			if lateErr != nil {
+				return "", nil, lateErr
+			}
 			return "", nil, errTxAborted()
 		}
 	}
@@ -295,15 +320,34 @@ func (cn *conn) sendQuery(query string) error {
 	return nil
 }
 
-// setRespOpen sets respOpen and its copy for the watchCancel goroutine.
-func (cn *conn) setRespOpen(open bool) {
+// setRespOpen sets respOpen and its copy for the watchCancel goroutine. It
+// returns the number of cancel requests of the statement that ends.
+func (cn *conn) setRespOpen(open bool) (cancels int) {
 	if open {
 		// #292: the connection stays open after a failed load, so the
 		// reason of an earlier statement never fails this one.
 		cn.extLoadErr, cn.extRefused, cn.respAborted = "", "", false
 	}
 	cn.respOpen = open
+	// PR #1034 review M1: the lock orders this change against the
+	// watchCancel goroutine. When the answer reached 'Z', a cancel that
+	// waits for the next socket read is void: the statement has ended.
+	cn.cancelMu.Lock()
 	cn.stmtRunning.Store(open)
+	// A new statement, or the end of one, starts with no cancel sent and
+	// none waiting.
+	cn.cancelWake = nil
+	cn.cancelSent = false
+	// Review 3: the count, the drain-pending state and the statement
+	// number belong to one statement.
+	cancels = cn.cancelsSent
+	cn.cancelsSent = 0
+	cn.drainPending = false
+	if open {
+		cn.cancelGen++
+	}
+	cn.cancelMu.Unlock()
+	return cancels
 }
 
 // recvBody reads the int32 length and the body of a framed message.
@@ -423,9 +467,12 @@ func (cn *conn) nextRespMsg1() (typ byte, body readBuf, tag string, err error) {
 			return typ, nil, tag, nil
 		case 'Z':
 			cn.recvBody()
-			cn.setRespOpen(false)
+			cancels := cn.setRespOpen(false)
 			err = cn.respErr
 			cn.respErr = nil
+			// Review 3 of PR #1034: count the answers that late cancels of
+			// this statement can still send (late_cancel.go).
+			cn.noteLateAnswers(cancels, err)
 			// GH #5, #292: the server is ready again, so the connection is back
 			// in step and the local reason of a failed or refused load can be
 			// surfaced as this statement's failure. The error holds the local

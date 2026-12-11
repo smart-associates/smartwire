@@ -25,6 +25,7 @@ require 'base64'
 require 'openssl'
 require 'fiber' # (#816) Fiber.current on Ruby before 3.1
 require 'fcntl' # (#656) clear O_NONBLOCK after a FIFO open
+require 'io/wait' # (#983) IO#wait_readable: a wait that a Fiber scheduler sees
 require_relative 'smartwire/kerberos'
 
 module SmartWire
@@ -93,6 +94,21 @@ module SmartWire
     def sqlstate = '57014'
   end
 
+  # (#1026) The timeout expired and the driver sent a cancel, but the
+  # statement COMPLETED before the cancel took effect: the server sent its
+  # tags and 'Z' and no error. It was not cancelled: in autocommit its work
+  # is committed, in a transaction the work is in that transaction. The
+  # rows that came after the timeout were read and dropped. Not a
+  # QueryTimeoutError (57014): a caller that retries a "cancelled" INSERT
+  # would store the row twice. Error#results holds the results read before
+  # the timeout.
+  # (#1026) SQLSTATE 01000 (warning): the statement succeeded, so the code
+  # is from the warning class, never 57014 (cancelled). The state of the
+  # work (committed, rolled back, open transaction) is in the message.
+  class CompletedAfterTimeoutError < Error
+    def sqlstate = '01000'
+  end
+
   # (#950) The bytes of a CHAR, VARCHAR or VARFIXEDCHAR value are not valid
   # in the char_varchar_encoding of the connection (only utf8 can fail).
   # The message names the column. The driver read the whole answer before
@@ -100,6 +116,88 @@ module SmartWire
   class CharDecodeError < Error
     def sqlstate = '22021'
   end
+
+  # (#983) A value that typed: true cannot convert (the server text does not
+  # parse as its type). The driver read the whole answer before it raised.
+  class ValueDecodeError < Error
+    def sqlstate = '22P02'
+  end
+
+  # (#983) Binary data for a parameter: it binds as the hex literal X'..',
+  # which NPS stores in VARBINARY as the same bytes. A plain String binds as
+  # text. The value is a String with the bytes.
+  class Blob < String
+    def initialize(bytes = '')
+      super(bytes.to_s.b)
+    end
+  end
+
+  # (#983) OIDs that typed: true converts. Every other type stays a String:
+  # TIME, TIMETZ and INTERVAL have no exact Ruby class.
+  INTEGER_OIDS = [20, 21, 23, 2500].freeze
+  FLOAT_OIDS = [700, 701].freeze
+  NUMERIC_OID = 1700
+  BOOL_OID = 16
+  DATE_OID = 1082
+  # NPS sends a TIMESTAMP column as OID 1184 (live 7.2 and 11.2), with no
+  # zone in the text; 1114 is the PostgreSQL OID. Both mean TIMESTAMP.
+  TIMESTAMP_OIDS = [1114, 1184].freeze
+  DATE_RE = /\A(\d{4,})-(\d\d)-(\d\d)( BC)?\z/.freeze
+  TIMESTAMP_RE = /\A(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(?:\.(\d{1,6}))?( BC)?\z/.freeze
+  FLOAT_WORDS = { 'NaN' => Float::NAN, 'Infinity' => Float::INFINITY, '-Infinity' => -Float::INFINITY }.freeze
+
+  # (#983) The Ruby value of the server text of one value (typed: true).
+  # Integer for the integer types; BigDecimal for NUMERIC (every digit);
+  # Float for REAL and DOUBLE; true or false; Date for DATE and a UTC Time
+  # for TIMESTAMP, both in the proleptic Gregorian calendar as NPS (Ruby's
+  # default calendar is Julian before 1582) and with year 0 for 1 BC. A
+  # TIMESTAMP has no zone: the Time is UTC with the same wall clock, because
+  # a local Time cannot hold a wall clock in a daylight-saving gap. Text
+  # that does not parse raises ValueDecodeError: a guess would be wrong
+  # data with no sign.
+  def self.cast_value(text, oid)
+    return text if text.nil?
+
+    case oid
+    when *INTEGER_OIDS then Integer(text, 10)
+    when NUMERIC_OID
+      raise ArgumentError unless text.match?(/\A[+-]?(\d+(\.\d*)?|\.\d+)\z/)
+
+      require 'bigdecimal'
+      BigDecimal(text)
+    when *FLOAT_OIDS then FLOAT_WORDS.fetch(text) { Float(text) }
+    when BOOL_OID then { 'true' => true, 'false' => false }.fetch(text) { raise ArgumentError }
+    when DATE_OID
+      m = DATE_RE.match(text) or raise ArgumentError
+      require 'date'
+      Date.new(astro_year(m[1], m[4]), m[2].to_i, m[3].to_i, Date::GREGORIAN)
+    when *TIMESTAMP_OIDS
+      m = TIMESTAMP_RE.match(text) or raise ArgumentError
+      h, mi, sec = m[4].to_i, m[5].to_i, m[6].to_i
+      raise ArgumentError if h > 23 || mi > 59 || sec > 59
+
+      usec = m[7] ? m[7].ljust(6, '0').to_i : 0
+      y, mo, d = astro_year(m[1], m[8]), m[2].to_i, m[3].to_i
+      raise ArgumentError unless mo.between?(1, 12) && d.between?(1, 31)
+
+      t = Time.utc(y, mo, d, h, mi, sec + Rational(usec, 1_000_000))
+      raise ArgumentError unless t.month == mo && t.day == d # Time.utc rolls 02-30 over
+
+      t
+    else text
+    end
+  rescue ArgumentError, TypeError, Date::Error
+    raise ValueDecodeError, "the server text #{text.to_s[0, 60].inspect} of type OID #{oid} does not parse as its type"
+  end
+
+  # (#983) The text of a date or timestamp for NPS: year 0 and below get
+  # the BC form ("0044-03-15 BC" for Ruby year -43).
+  def self.bc_text(year, rest)
+    year <= 0 ? "#{format('%04d', 1 - year)}#{rest} BC" : "#{format('%04d', year)}#{rest}"
+  end
+
+  # (#983) NPS writes 1 BC as "0001 ... BC"; Ruby counts it as year 0.
+  def self.astro_year(digits, bc) = bc ? 1 - digits.to_i : digits.to_i
 
   # (#1000) The text of a decode fault: the column (number and name), the
   # first bad byte and its offset. kind names the type ('an NVARCHAR', ...).
@@ -117,9 +215,10 @@ module SmartWire
   end
 
   # (#1000) bytes as a UTF-8 String, or CharDecodeError (SQLSTATE 22021)
-  # that names the column. NPS sends NCHAR, NVARCHAR, JSON and every value
-  # of a text row as UTF-8 (the session is nz_encoding utf8). A value with
-  # invalid bytes must never reach the caller as data in silence.
+  # that names the column. NPS sends NCHAR, NVARCHAR and every value of a
+  # text row as UTF-8 (the session is nz_encoding utf8), but not JSON, JSONB
+  # and JSONPATH (#1063, json_text). A value with invalid bytes must never
+  # reach the caller as data in silence.
   def self.utf8_text(bytes, i, names, kind)
     s = bytes.dup.force_encoding(Encoding::UTF_8)
     return s if s.valid_encoding?
@@ -156,6 +255,44 @@ module SmartWire
 
     raise Error, "invalid char_varchar_encoding #{value.inspect}; allowed values: latin9 (default), latin-9, " \
                  'iso-8859-15, latin1, latin, iso-8859-1, utf8, utf-8; no connection was opened'
+  end
+
+  # (#1063, docs/session-settings.md 9.11) The connect option json_encoding:
+  # :auto, :utf8 or :latin9. NPS 11.2 has no fixed wire encoding for JSON,
+  # JSONB and JSONPATH: a value whose characters all exist in LATIN9 comes
+  # as LATIN9 bytes, every other value as UTF-8 bytes, and the wire has no
+  # marker. An unknown value raises: a silent default would give wrong
+  # characters with no sign.
+  JSON_ENCODINGS = { 'auto' => :auto, 'utf8' => :utf8, 'utf-8' => :utf8,
+                     'latin9' => :latin9, 'latin-9' => :latin9, 'iso-8859-15' => :latin9 }.freeze
+
+  def self.json_encoding(value)
+    key = value.to_s.downcase if value.is_a?(String) || value.is_a?(Symbol)
+    found = JSON_ENCODINGS[key]
+    return found if found
+
+    raise Error, "invalid json_encoding #{value.inspect}; allowed values: auto (default), utf8, utf-8, latin9, " \
+                 'latin-9, iso-8859-15; no connection was opened'
+  end
+
+  # (#1063) The bytes of one JSON, JSONB or JSONPATH value as a UTF-8
+  # String. mode :auto (or nil): UTF-8, and bytes that are not valid UTF-8
+  # are LATIN9; this never raises. Limit of the server: LATIN9 bytes that
+  # are also valid UTF-8 (0xC3 0xA9) read as the UTF-8 character.
+  # :latin9 forces LATIN9. :utf8 forces UTF-8: invalid bytes raise
+  # CharDecodeError (SQLSTATE 22021).
+  def self.json_text(bytes, mode, i, names)
+    unless mode == :latin9
+      s = bytes.dup.force_encoding(Encoding::UTF_8)
+      return s if s.valid_encoding?
+
+      if mode == :utf8
+        raise CharDecodeError, "#{utf8_fault(bytes, i, names, 'a JSON, JSONB or JSONPATH')}; " \
+                               'set json_encoding to auto or latin9'
+      end
+    end
+    # LATIN9 maps every byte to one character: this cannot fail.
+    bytes.dup.force_encoding(Encoding::ISO_8859_15).encode(Encoding::UTF_8)
   end
 
   # (#817) The rows of error-rules.json: a copy of the table of the sync
@@ -307,6 +444,90 @@ module SmartWire
     end
   end
 
+  # (#1026 S-C) The first keywords of the statements that cannot change the
+  # session. CREATE and ALTER have extra checks in changes_session?. The
+  # list is the one of the .NET driver (#982).
+  SESSION_SAFE_KEYWORDS = %w[SELECT WITH INSERT UPDATE DELETE TRUNCATE BEGIN START COMMIT END ROLLBACK
+                             ABORT SHOW EXPLAIN DROP GRANT REVOKE COMMENT GROOM GENERATE].freeze
+  TEMP_WORDS = %w[TEMP TEMPORARY GLOBAL LOCAL].freeze
+
+  # (#1026 S-C) True when a statement of sql can change the session on the
+  # server. A SmartWire::Pool drops such a connection at checkin, because a
+  # checkin cannot undo it and the next user would inherit it. This is an
+  # allowlist and it fails closed, as the .NET driver (#982): a statement
+  # is clean only when its first keyword is in SESSION_SAFE_KEYWORDS, or it
+  # is a CREATE that is not CREATE TEMP / TEMPORARY / GLOBAL / LOCAL, or an
+  # ALTER that is not ALTER SESSION. SET, RESET, CALL, EXEC, EXECUTE and an
+  # unknown or new keyword are changes. A SELECT or WITH with INTO TEMP
+  # makes a temp table (measured on NPS 7.2 and 11.2), so it is a change
+  # too. A text that the split is not sure of is a change. Why fail closed:
+  # a false change costs one new session, a false "clean" gives the next
+  # user a changed session and wrong data with no error. Limit: a
+  # procedure called in a SELECT (SELECT my_proc()) is not seen; call
+  # Client#mark_session_dirty after it.
+  def self.changes_session?(sql)
+    words = statement_words(sql)
+    return true if words.nil?
+
+    words.any? do |w|
+      case w[0]
+      when 'CREATE' then w[1].nil? || TEMP_WORDS.include?(w[1])
+      when 'ALTER' then w[1].nil? || w[1] == 'SESSION'
+      when 'SELECT', 'WITH' then into_temp?(sql)
+      else !SESSION_SAFE_KEYWORDS.include?(w[0])
+      end
+    end
+  end
+
+  # (#1026 S-C) True when sql has the word INTO, outside quotes and
+  # comments, followed by TEMP, TEMPORARY, GLOBAL or LOCAL (comments between
+  # the two words are skipped). The whole text is scanned: it can only find
+  # too much, never too little.
+  def self.into_temp?(sql)
+    s = sql.to_s.b
+    n = s.bytesize
+    i = 0
+    after_into = false
+    while i < n
+      c = s.getbyte(i)
+      if (c | 0x20).between?(97, 122) || c == 95 || c >= 128
+        j = i + 1
+        j += 1 while j < n && (w = s.getbyte(j)) && ((w | 0x20).between?(97, 122) || w == 95 || w == 36 ||
+                                                     w.between?(48, 57) || w >= 128)
+        word = s.byteslice(i, j - i).upcase
+        return true if after_into && TEMP_WORDS.include?(word)
+
+        after_into = word == 'INTO'
+        i = j
+      elsif [39, 34].include?(c) # a literal or a quoted identifier
+        k = i + 1
+        k += (s.getbyte(k) == c ? 2 : 1) while k < n && !(s.getbyte(k) == c && s.getbyte(k + 1) != c)
+        after_into = false
+        i = k + 1
+      elsif c == 45 && s.getbyte(i + 1) == 45 # --
+        k = s.index("\n", i)
+        i = k.nil? ? n : k + 1
+      elsif c == 47 && s.getbyte(i + 1) == 42 # /*
+        i = skip_block_comment(s, i) || n
+      else
+        after_into = false unless [32, 9, 10, 13, 12, 11].include?(c)
+        i += 1
+      end
+    end
+    false
+  end
+
+  # (#983) Wait until io (a socket, or an SSLSocket by its TCP socket) is
+  # ready to read (dir :read) or write, at most timeout seconds. Truthy
+  # when ready, nil at the timeout. IO.select does not call the hook of a
+  # Fiber scheduler on Ruby 3.0 (measured), so one wait blocked every fiber
+  # of the thread; IO#wait_readable and #wait_writable call io_wait. With
+  # no scheduler they wait like IO.select.
+  def self.wait_ready(io, dir, timeout)
+    io = io.to_io
+    dir == :read ? io.wait_readable(timeout) : io.wait_writable(timeout)
+  end
+
   # #134: true when a TLS session with this protocol and OpenSSL cipher name
   # has forward secrecy. TLS 1.3 always has it. Below TLS 1.3, only an
   # ephemeral (EC)DHE key exchange has it; RSA key exchange (for example
@@ -401,8 +622,12 @@ module SmartWire
   class RowStream
     include Enumerable
 
-    def initialize(client, sql, timeout)
+    # guard: (#1026 S-B) the SmartWire::Pool::Lease that made the stream, or
+    # nil. After the checkin of that lease the stream refuses: the
+    # connection belongs to the next caller.
+    def initialize(client, sql, timeout, guard: nil)
       @client = client
+      @guard = guard
       @state = :new # :new, :open, :done, :closed, :lost, :superseded
       @reading = false
       @enum = Enumerator.new do |y|
@@ -423,6 +648,7 @@ module SmartWire
       raise ConnectionLostError, LOST if @state == :lost
       raise Error, SUPERSEDED if @state == :superseded
       raise Error, 'the row stream is closed' if @state == :closed
+      raise Error, Pool::Lease::STALE if @guard&.checked_in?
 
       @state = :open
       @reading = true
@@ -461,7 +687,7 @@ module SmartWire
     def close
       if @state == :open
         @state = :closed
-        @client.send(:end_open_stream, self)
+        @client.send(:close_stream, self)
       end
       @state = :closed if %i[new open done].include?(@state)
       nil
@@ -476,6 +702,50 @@ module SmartWire
 
     def mark_ended(state)
       @state = state if %i[new open].include?(@state)
+    end
+  end
+
+  # (#983) A SQL template with '?' placeholders, checked once. NPS has no
+  # server-side prepare on the simple-query channel: each call binds the
+  # values on the client with the same literal rules as query_params (#80,
+  # #93, #487), then sends the text. Made by Client#prepare.
+  class Statement
+    attr_reader :sql, :param_count
+
+    # via: (#1026 S-B) the SmartWire::Pool::Lease that made the statement,
+    # or nil. Every call goes through it, so after the checkin of the lease
+    # the statement refuses and sends nothing.
+    def initialize(client, sql, via: nil)
+      raise Error, "SQL text must be a String, got #{sql.class}: nothing was sent" unless sql.is_a?(String)
+      raise Error, 'empty SQL statement: nothing was sent to the server' if sql.strip.empty?
+
+      @client = client
+      @via = via
+      @sql = sql.dup.freeze
+      @positions = SmartWire.placeholder_positions(@sql).freeze # raises for a bad template
+      @param_count = @positions.size
+    end
+
+    def query(*params) = target.query(render(params))
+    def query_multi(*params) = target.query_multi(render(params))
+    def do(*params) = target.do(render(params))
+
+    def each_row(*params, timeout: nil, &blk) = target.each_row(render(params), timeout: timeout, &blk)
+
+    # One count per set; see Client#execute_batch.
+    def execute_batch(param_sets) = target.execute_batch(@sql, param_sets)
+
+    # The SQL text with the values bound. It sends nothing.
+    def render(params) = @client.send(:render_at, @sql, @positions, params)
+
+    private
+
+    # The lease when the statement came from one (it refuses after the
+    # checkin), else the client.
+    def target
+      raise Error, Pool::Lease::STALE if @via&.checked_in?
+
+      @via || @client
     end
   end
 
@@ -539,6 +809,9 @@ module SmartWire
     SW_UNKNOWN = 18; SW_INT2 = 19; SW_INT8 = 20; SW_VARFIXEDCHAR = 21
     SW_GEOMETRY = 22; SW_VARBINARY = 23; SW_NCHAR = 25; SW_NVARCHAR = 26
     SW_JSON = 30; SW_JSONB = 31; SW_JSONPATH = 32
+    # (#1063) The type OIDs of JSON, JSONB and JSONPATH in a row
+    # description (live NPS 11.2.1.10; NPS 7.2 has no JSON types).
+    JSON_OIDS = [2652, 2653, 2654].freeze
 
     # Affected-row count of the last call: the total of its INSERT, UPDATE and
     # DELETE statements (#635); with none of them, the count from the last
@@ -622,7 +895,8 @@ module SmartWire
                      local_data_dir: nil, require_forward_secrecy: false, unload_overwrite: false, unload_timestamp: false,
                      connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
                      tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
-                     drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS, char_varchar_encoding: 'latin9')
+                     drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS, char_varchar_encoding: 'latin9',
+                     json_encoding: 'auto', autocommit: true, on_notice: nil, typed: false, session: nil)
       # (#748) A port outside 1..65535 reaches the OS wrapped (70000 became
       # 4464) or as a raw SocketError, so the login went to another service.
       # Refuse it here, before any network I/O. A String is refused too.
@@ -655,17 +929,73 @@ module SmartWire
       end
       # (#950) An unknown value raises here, before any network I/O.
       char_enc = SmartWire.char_varchar_encoding(char_varchar_encoding)
+      json_enc = SmartWire.json_encoding(json_encoding) # (#1063) the same: before any network I/O
+      # (#983) Only true or false: a String such as 'false' is truthy in Ruby
+      # and would turn a wanted transaction into autocommit in silence.
+      unless [true, false].include?(autocommit)
+        raise Error, "autocommit must be true or false, got #{autocommit.inspect}; nothing was sent"
+      end
+      raise Error, "typed must be true or false, got #{typed.inspect}; nothing was sent" unless [true, false].include?(typed)
+      unless on_notice.nil? || on_notice.respond_to?(:call)
+        raise Error, "on_notice must respond to call (a Proc), got #{on_notice.class}; nothing was sent"
+      end
+
+      # (#983) Session settings (#102): resolve and check them all before any
+      # network I/O. A bad name, value or file raises Session::SettingError.
+      resolved = Session.resolve(host, port, database, session)
 
       client = new
       client.instance_variable_set(:@char_enc, char_enc)
+      client.instance_variable_set(:@json_enc, json_enc)
       client.unload_overwrite = unload_overwrite == true
       client.unload_timestamp = unload_timestamp == true
       client.instance_variable_set(:@stream_drain_seconds, drain_seconds)
+      client.instance_variable_set(:@notice_handler, on_notice)
+      client.typed = typed
       client.instance_variable_set(:@keepalive,
                                    tcp_keepalive ? [tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count] : nil)
       client.send(:do_connect, host, port, database, user, password, security_level, kerberos,
                ssl_verify, ssl_root_cert, local_data_dir, require_forward_secrecy, connect_timeout)
+      # (#983) Apply the session settings after login, in rule_order. A
+      # failed SET fails the connect and closes the connection: a setting
+      # is never skipped. The driver statements of the connect and these
+      # SETs always run in autocommit.
+      begin
+        client.send(:apply_session, resolved)
+      rescue Exception # rubocop:disable Lint/RescueException
+        client.send(:close_quietly)
+        raise
+      end
+      client.instance_variable_set(:@autocommit, autocommit)
+      # (#1026) The SET statements of the connect are the session that every
+      # user of the connection expects: they do not count as a change.
+      client.instance_variable_set(:@session_changed, false)
+      client
     end
+
+    # (#983) The query_timeout of the connection in seconds (0 = no limit).
+    # The session setting query_timeout gives the default. It counts the
+    # time that the driver waits for the server during a statement. When it
+    # is used up, the driver cancels the statement, reads the answer to its
+    # end and raises QueryTimeoutError (57014); the connection stays usable.
+    # The timeout: of each_row replaces it for that call.
+    attr_reader :query_timeout
+
+    def query_timeout=(seconds)
+      unless seconds.is_a?(Numeric) && !seconds.negative? && seconds.finite?
+        raise Error, "query_timeout must be 0 (no limit) or a positive number of seconds, got #{seconds.inspect}"
+      end
+
+      @query_timeout = seconds
+    end
+
+    # (#983) The query_timeout that the session settings gave (0 = none).
+    # SmartWire::Pool puts it back at checkin.
+    def session_query_timeout = @session_query_timeout || 0
+
+    # (#983) [[setting name, value, source]] of the session settings that
+    # this connection applied (or uses on the client, as query_timeout).
+    def session_settings = @session_settings.map(&:dup)
 
     DEFAULT_CONNECT_TIMEOUT = 30
     DEFAULT_STREAM_DRAIN_SECONDS = 60
@@ -682,6 +1012,14 @@ module SmartWire
     # (#950) The canonical name of the char_varchar_encoding of this
     # connection: 'latin9', 'latin1' or 'utf8'.
     def char_varchar_encoding = (@char_enc || CHAR_VARCHAR_ENCODINGS['latin9']).name
+
+    # (#1017) The catalog API and the DDL reconstruction on this connection:
+    # client.catalog.tables(schema: 'ADMIN'), client.catalog.ddl(:table, ...).
+    # See SmartWire::Catalog. Every query comes from catalog-queries.json.
+    def catalog = (@catalog ||= Catalog.new(self))
+
+    # (#1063) The json_encoding of this connection: 'auto', 'utf8' or 'latin9'.
+    def json_encoding = (@json_enc || :auto).to_s
     # Ruby 3.0 raises Errno::ETIMEDOUT for a TCP connect_timeout; Ruby 3.2
     # and later raise IO::TimeoutError.
     TCP_TIMEOUT_ERRORS = [Errno::ETIMEDOUT, (IO::TimeoutError if defined?(IO::TimeoutError))].compact.freeze
@@ -693,6 +1031,18 @@ module SmartWire
       @cancel_mutex = Mutex.new
       @cancel_cv = ConditionVariable.new
       @cancel_inflight = 0
+      # (9.10.1) A held cancel: the run it is for, when and at which received
+      # byte count it was asked, and whether cancel() asked for it.
+      @hold_run = nil
+      @hold_at = nil
+      @hold_rx = 0
+      @hold_read = 0.0  # seconds the reader has spent reading since the hold
+      @hold_public = false
+      @send_busy = false # one cancel send at a time (9.10.1 step 5)
+      @cancel_out_run = 0 # the run for which a cancel went out (EOF read)
+      @reader_blocked = false # the reader waits on the server, no byte buffered
+      @ext_sending = false # an external-table load sends its file
+      @rx_total = 0 # bytes received on the session
       @running = 0 # number of the running statement; 0 when idle
       @stmt_seq = 0
       @backend_pid = @backend_key = nil
@@ -704,19 +1054,30 @@ module SmartWire
       @busy = false
       @in_tx = false     # (#237) a transaction is open, by the tags
       @tx_failed = false # (#237) a statement in it failed
+      @autocommit = true # (#983) false: the driver sends BEGIN before a statement
+      @notices = []      # (#983) the notices of the last call
+      @query_timeout = 0 # (#983) seconds; 0 = no limit
+      @session_settings = [].freeze
+      @notice_handler = nil
     end
 
     # #188: the NPS CancelRequest code (PostgreSQL CancelRequest), the deadline
     # of the cancel connection, and the deadline of the drain after a cancel.
     CANCEL_REQUEST_CODE = 80_877_102
+    # (#1024) The client version that the driver announces at login.
+    CLIENT_VERSION = 'Release 12.0.5.0'
     CANCEL_SECONDS = 5
 
     class << self
       # Seconds that the driver reads the answer of a cancelled statement
       # before it closes the connection (#188). Default 10. Tests lower it.
       attr_accessor :drain_seconds
+      # (9.10.1) The wall-clock bound of a held cancel, in seconds. Default
+      # 30 (the contract). Tests lower it.
+      attr_accessor :cancel_hold_seconds
     end
     self.drain_seconds = 10
+    self.cancel_hold_seconds = 30.0
 
     # ---- query channel ------------------------------------------------------
 
@@ -775,6 +1136,156 @@ module SmartWire
       raise Error, DATESTYLE_REFUSED if SmartWire.sets_datestyle?(sql)
 
       execute(sql)
+    end
+
+    # ---- transactions (#983) ------------------------------------------------
+    # NPS sends no transaction status. The driver follows the transaction
+    # from the command tags (#237): BEGIN opens it, COMMIT and ROLLBACK end
+    # it, also when they come from SQL text. After a statement fails inside
+    # a transaction, every statement except ROLLBACK raises
+    # TransactionAbortedError (25P02) and is not sent, and #commit rolls
+    # back and raises TransactionRolledBackError (40000), as the Python and
+    # JDBC drivers do (#140). NPS has no SAVEPOINT, so there are no nested
+    # transactions.
+
+    # (#983) false (the default): every value is a String (nil is NULL), as
+    # before. true: SmartWire.cast_value converts the values of each row
+    # (Integer, BigDecimal, Float, true/false, Date, Time; see README).
+    attr_reader :typed
+
+    def typed=(value)
+      raise Error, "typed must be true or false, got #{value.inspect}" unless [true, false].include?(value)
+
+      @typed = value
+    end
+
+    # (#983) true (the default): each statement commits on its own. false:
+    # the driver sends BEGIN before the first statement, and the statements
+    # run in one transaction until #commit or #rollback.
+    attr_reader :autocommit
+
+    # (#983) Setting true while a transaction is open commits it first (as
+    # JDBC setAutoCommit). When that commit raises, autocommit stays false.
+    def autocommit=(value)
+      raise Error, "autocommit must be true or false, got #{value.inspect}" unless [true, false].include?(value)
+
+      commit if value && !@autocommit && @in_tx
+      @autocommit = value
+    end
+
+    # (#983) true after #close, or after the driver closed a broken link.
+    def closed? = @s.nil?
+
+    # (#1026) true when a statement after the connect can have changed the
+    # session on the server (see SmartWire.changes_session?: SET, RESET,
+    # ALTER SESSION, CREATE TEMP, SELECT ... INTO TEMP, CALL, EXEC, an
+    # unknown keyword). SmartWire::Pool drops such a connection at checkin.
+    # A change inside a procedure called in a SELECT is not seen: call
+    # #mark_session_dirty after it.
+    def session_changed? = @session_changed == true
+
+    # (#1026 S-C) Mark the session of this connection as changed, so that
+    # SmartWire::Pool closes it at checkin and never gives it to the next
+    # caller. Call it after a statement that changes the session in a way
+    # that the driver cannot see, for example SELECT my_proc() where the
+    # procedure runs SET or CREATE TEMP TABLE. Works through a pool lease.
+    def mark_session_dirty
+      raise Error, 'mark_session_dirty: the connection is closed' unless @s
+
+      @session_changed = true
+      nil
+    end
+
+    # (#983) true while a transaction is open (by the server tags).
+    def in_transaction? = @in_tx
+
+    # (#983) true when a statement failed inside the open transaction: only
+    # #rollback (or a COMMIT, which rolls back and raises 40000) ends it.
+    def transaction_failed? = @in_tx && @tx_failed
+
+    # (#983) The notices (Strings such as "NOTICE:  ...") of the last call,
+    # at most 100. Each call starts a new list.
+    def notices = @notices.dup
+
+    # (#983) Give each notice to the block (or Proc) as it arrives, or stop
+    # with nil. The block runs inside the read of the answer: keep it short.
+    # An error in it is logged as a WARNING and the statement goes on.
+    def on_notice(handler = nil, &blk)
+      h = blk || handler
+      raise Error, "on_notice needs a block, a Proc or nil, got #{h.class}" unless h.nil? || h.respond_to?(:call)
+
+      @notice_handler = h
+    end
+
+    # (#983) Send BEGIN. A transaction that is open already raises Error and
+    # sends nothing: NPS has no nested transactions.
+    def begin_transaction
+      raise Error, 'connection is closed' unless @s
+      raise Error, 'a transaction is open already (NPS has no nested transactions); nothing was sent' if @in_tx
+
+      execute('BEGIN')
+      raise Error, "BEGIN did not open a transaction (last transaction tag #{@tx_tag.inspect})" unless @in_tx
+
+      nil
+    end
+
+    # (#983) Commit the open transaction. With no open transaction it sends
+    # nothing. A failed transaction is rolled back and raises
+    # TransactionRolledBackError (40000). A COMMIT that the server rolls back
+    # raises 40000; a link lost during the COMMIT raises
+    # CommitOutcomeUnknownError (08007) (#252, #282).
+    def commit
+      raise Error, 'connection is closed' unless @s
+
+      settle_claimed
+      return nil unless @in_tx
+
+      execute('COMMIT')
+      # Only this answer's own COMMIT tag is a commit: never success one
+      # answer behind.
+      return nil if !@in_tx && @tx_tag == 'COMMIT'
+
+      raise Error, "COMMIT did not end the transaction (last transaction tag #{@tx_tag.inspect})"
+    end
+
+    # (#983) Roll back the open transaction, also a failed one. With no open
+    # transaction it sends nothing.
+    def rollback
+      raise Error, 'connection is closed' unless @s
+
+      settle_claimed
+      return nil unless @in_tx
+
+      execute('ROLLBACK')
+      return nil if !@in_tx && @tx_tag == 'ROLLBACK'
+
+      raise Error, "ROLLBACK was not confirmed by the server (last transaction tag #{@tx_tag.inspect}); " \
+                   'the transaction state is unknown'
+    end
+
+    # (#983) Run the block in a transaction and return its value.
+    #
+    #   c.transaction { |conn| conn.do('INSERT ...'); conn.do('UPDATE ...') }
+    #
+    # The block returns normally: COMMIT (a failed transaction raises 40000).
+    # The block raises, or leaves early (break, return, throw): ROLLBACK, and
+    # the exception goes on. An early exit is not a success, so the work is
+    # never committed by accident. A transaction that is open already raises
+    # Error and sends nothing (NPS has no SAVEPOINT).
+    def transaction
+      raise ArgumentError, 'transaction needs a block' unless block_given?
+      raise Error, 'a transaction is open already: NPS has no nested transactions; nothing was sent' if @in_tx
+
+      begin_transaction
+      done = false
+      begin
+        value = yield self
+        done = true
+      ensure
+        rollback_after_block unless done
+      end
+      commit
+      value
     end
 
     # (#816) Run a SELECT and give its rows one at a time, as the driver
@@ -837,6 +1348,18 @@ module SmartWire
       end_open_stream(@open_stream)
     end
 
+    # (#1026 S-A) Read the rest of an abandoned RowStream under the claim of
+    # this caller, and give the claim back. A stream in use gives "busy".
+    def settle_claimed = with_owner { nil }
+
+    # (#1026 S-A) RowStream#close: read the rest of this stream under a claim,
+    # so that no other caller reads the socket at the same time.
+    def close_stream(stream)
+      return unless @streaming && @open_stream.equal?(stream)
+
+      with_owner { nil }
+    end
+
     # (#816) Read the rest of the answer of an open RowStream from the socket
     # and drop it. No cancel (owner decision). The suspended reader is never
     # resumed (a fiber cannot resume in another thread). The stream sits at
@@ -845,15 +1368,27 @@ module SmartWire
     def end_open_stream(stream)
       return unless @streaming && @open_stream.equal?(stream)
 
-      ok = begin
-        !(@busy && @s) || drain_until(nil, idle: drain_seconds)
-      rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
-        warn "smartwire: WARNING - the read of the rest of the stream failed (#{e.message})"
-        false
+      reader = @stream_fiber
+      @drain_exc = @handler_exc = nil
+      begin
+        ok = begin
+          !(@busy && @s) || drain_until(nil, idle: drain_seconds)
+        rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
+          warn "smartwire: WARNING - the read of the rest of the stream failed (#{e.message})"
+          false
+        end
+      ensure
+        # (#1026 S-D) Also after a second interrupt that closed the socket.
+        @streaming = false
+        @stream_fiber = @open_stream = @wait_budget = nil
+        finish_statement
+        # (#1026) The suspended reader of the stream never resumes, so its
+        # claim on the connection ends here. (#1026 S-A) Never another
+        # caller's claim: a caller that took the claim over keeps it.
+        @cancel_mutex.synchronize { @owner = nil if @owner.equal?(reader) }
       end
-      @streaming = false
-      @stream_fiber = @open_stream = @wait_budget = nil
-      finish_statement
+      close_quietly if !ok && @drain_exc # (#1026) the kept exception goes first
+      raise_drain_exc
       return if ok
 
       stream_lost!
@@ -872,12 +1407,20 @@ module SmartWire
 
     # (#816) The body of each_row. stream is the RowStream that runs it, or nil.
     def stream_rows(sql, timeout, stream, &blk)
-      settle_open_stream
       raise Error, DATESTYLE_REFUSED if SmartWire.sets_datestyle?(sql)
-      unless timeout.nil? || (timeout.is_a?(Numeric) && timeout.positive?)
-        raise Error, "timeout must be a positive number of seconds or nil, got #{timeout.inspect}"
+      unless timeout.nil? || (timeout.is_a?(Numeric) && !timeout.negative? && timeout.finite?)
+        raise Error, "timeout must be 0 (no limit), a positive number of seconds or nil, got #{timeout.inspect}"
       end
+      # (#983) nil: the query_timeout of the connection; 0: no limit.
+      timeout = @query_timeout if timeout.nil?
+      timeout = nil unless timeout.to_f.positive?
 
+      # (#1026) Claim before any stream state changes: a second caller must
+      # not overwrite the state of the running statement.
+      with_owner { stream_owned(sql, timeout, stream, &blk) }
+    end
+
+    def stream_owned(sql, timeout, stream, &blk)
       count = 0
       begin
         @streaming = true
@@ -905,21 +1448,276 @@ module SmartWire
       count
     end
 
+    # (#1026) A second caller (another thread or fiber, or a call from
+    # inside the on_notice handler) while a statement runs: refused, and
+    # nothing of the running statement changes. Before, its statement went
+    # out in the middle of the first answer, so each caller read the other
+    # caller's answer.
+    BUSY_OTHER = 'busy: another statement runs on this connection (in another thread or fiber, or the ' \
+                 'statement that called this on_notice handler); a Client runs one statement at a time: ' \
+                 'use one Client (or one SmartWire::Pool lease) per thread or fiber; nothing was sent'
+
+    # (#1026) Run the block as the one caller of this connection. The claim
+    # and its release cannot be split by an asynchronous exception: the
+    # claim runs masked, and the ensure that releases it is already active.
+    # (#1026 S-A) A RowStream that no thread reads holds the claim through
+    # its suspended reader. The caller takes that claim over in the same
+    # step, and only then reads the rest of the stream (settle_open_stream).
+    # Before, the drain ran before the claim, so two callers could both
+    # pass while the stream was open, and the second read the answer of
+    # the first.
+    def with_owner
+      claimed = false
+      begin
+        Thread.handle_interrupt(Object => :never) do
+          @cancel_mutex.synchronize do
+            raise Error, (@streaming ? BUSY_MSG : BUSY_OTHER) if @owner && !abandoned_stream_owner?
+
+            @owner = Fiber.current
+          end
+          claimed = true
+        end
+        settle_open_stream
+        yield
+      ensure
+        if claimed
+          Thread.handle_interrupt(Object => :never) do
+            @cancel_mutex.synchronize { @owner = nil if @owner.equal?(Fiber.current) }
+          end
+        end
+      end
+    end
+
+    # (#1026 S-A) Under the claim lock: the claim belongs to the suspended
+    # reader of an open RowStream that no thread reads now.
+    def abandoned_stream_owner?
+      @streaming && (st = @open_stream) && !st.reading? && @owner.equal?(@stream_fiber) &&
+        !@stream_fiber.equal?(Fiber.current)
+    end
+
     def execute(sql, sink = nil)
       raise Error, 'connection is closed' unless @s # (#29) a load error ends the session
       # (#816) A second statement while a stream is open would interleave two
-      # answers on one socket. Refuse it; send nothing.
-      settle_open_stream if sink.nil?
+      # answers on one socket: with_owner refuses it or, for a stream that no
+      # thread reads, reads its rest first. (#1026) stream_rows (the only
+      # caller with a sink) holds the claim.
+      return with_owner { execute_owned(sql, sink) } if sink.nil?
+
+      execute_owned(sql, sink)
+    end
+
+    def execute_owned(sql, sink)
+      @notices = [] # (#983) each call starts a new list
+      # (#1026) Mark the change before the send: a SET that fails or is
+      # interrupted can still have changed the session.
+      @session_changed = true if !@session_changed && SmartWire.changes_session?(sql)
+      # (#983) query_timeout: the server-wait budget of this call. each_row
+      # sets its own budget (stream_rows) before it calls here.
+      unless sink
+        limit = @query_timeout.to_f
+        @wait_budget = limit.positive? ? limit : nil
+      end
+      if @wait_budget && !(@backend_pid && @backend_key)
+        # s.9.6.1: a timeout that cannot be enforced is never ignored.
+        @wait_budget = nil unless sink
+        raise Error, 'query_timeout is set but the server sent no cancel key, so the driver cannot enforce it; ' \
+                     'nothing was sent'
+      end
 
       Thread.handle_interrupt(Object => :on_blocking) do
         @cancel_mutex.synchronize do
           @running = (@stmt_seq += 1)
           @query_thread = Thread.current
+          @public_cancel_at = nil # (#1026) only a cancel of THIS statement counts
         end
+        implicit_begin(sql) if !@autocommit && !@in_tx && !tx_control?(sql)
         run_query(sql, sink)
       ensure
-        finish_statement
+        @wait_budget = nil unless sink
+        finish_statement(late: true)
+        Thread.handle_interrupt(Object => :never) do
+          late_public_cancel
+        ensure
+          @cancel_mutex.synchronize do
+            @late_reader = nil
+            @cancel_cv.broadcast # (#1026 S-E) a close that waits goes on
+          end
+        end
       end
+    end
+
+    # (#1026 S2) Client#cancel from another thread can reach the server just
+    # after the 'Z' of the statement. Live NPS 7.2 and 11.2: in a
+    # transaction the server then aborts it and sends 'E' and 'Z'. Read
+    # them now (finish_statement has waited for every cancel send), or the
+    # NEXT statement reads them as its own answer.
+    def late_public_cancel
+      at = @cancel_mutex.synchronize { @public_cancel_at.tap { @public_cancel_at = nil } }
+      return unless at && @s && !@busy && @in_tx
+
+      @last_cancel_at = at
+      @drain_exc = @handler_exc = nil
+      failed_before = @tx_failed
+      close_quietly unless read_late_cancel_error
+      raise_drain_exc
+      # (9.10.1) The cancel crossed the complete answer and the server aborted
+      # the transaction: raise 57014 (the connection stays open). An error
+      # that the statement raised already goes on.
+      raise late_cancel_error if @s && @tx_failed && !failed_before && $!.nil?
+    rescue *DRIVER_ERRORS => e
+      raise if e.equal?(@late_cancel_err)
+      warn "smartwire: WARNING - the read after a late cancel failed (#{e.message}); closing the connection"
+      close_quietly
+    end
+
+    def late_cancel_error
+      why = 'reached the server after the statement had completed, and the server aborted the open ' \
+            'transaction: roll back (SQLSTATE 57014)'
+      # The held cancel of a query timeout raises the timeout error.
+      @late_cancel_err = if @budget_out_at then QueryTimeoutError.new("query timeout: the cancel of the query timeout #{why}")
+                         else Error.new("Client#cancel #{why}").tap { |e| e.sqlstate = '57014' }
+                         end
+    end
+
+    # (9.10.1) A late 'E' of a cancel that arrived after the late read: read
+    # it and its 'Z' before the next statement, never as its answer. It
+    # marks the transaction failed, so the statement raises 25P02 and a
+    # COMMIT raises 40000. The connection stays open.
+    def absorb_late_error
+      return unless @in_tx && @s && @cancel_sent_at
+
+      @rbuf ||= +''.b
+      @rpos ||= 0
+      if @rbuf.bytesize == @rpos
+        chunk = @s.read_nonblock(65_536, exception: false)
+        return unless chunk.is_a?(String)
+
+        @rbuf << chunk
+        took(chunk.bytesize)
+      end
+      return unless @rbuf.byteslice(@rpos, 1) == 'E'
+
+      @busy = true
+      @cancel_sent_at = nil
+      if drain_until(mono + CANCEL_SECONDS)
+        warn 'smartwire: WARNING - a late answer to a cancel was read before the statement: the server ' \
+             'aborted the open transaction (roll back)'
+      else
+        close_quietly
+        raise ConnectionLostError, 'the late answer to a cancel did not end; the connection is closed'
+      end
+    rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+      nil # the send reports the broken link
+    end
+
+    # (#983) Run the SET statements of the resolved session settings, and
+    # take query_timeout. The error names the setting, the server text and
+    # the source.
+    def apply_session(resolved)
+      @session_settings = resolved.map { |row, checked, _lit, source| [row['name'], checked, source].freeze }.freeze
+      resolved.each do |row, checked, _lit, _source|
+        self.query_timeout = checked if row['apply'] == 'client' && Session.normalise(row['name']) == 'query_timeout'
+      end
+      @session_query_timeout = @query_timeout
+      Session.statements(resolved).each do |row, sql, _checked, source|
+        execute(sql)
+      rescue Error => e
+        raise Session::SettingError, "session setting '#{row['name']}' failed (from #{source}): #{e.message}"
+      end
+    end
+
+    # (#983) The row with each value converted (typed: true), or the
+    # ValueDecodeError (with the column) for the caller to raise at 'Z',
+    # after the rest of the answer is read: a raise in mid-answer would
+    # leave the answer on the socket.
+    def typed_row(row, columns)
+      row.each_with_index.map { |v, i| SmartWire.cast_value(v, columns[i].oid) }
+    rescue ValueDecodeError => e
+      i = row.each_index.find do |k|
+        SmartWire.cast_value(row[k], columns[k].oid)
+        false
+      rescue ValueDecodeError
+        true
+      end
+      ValueDecodeError.new("column #{i.to_i + 1} (#{columns[i.to_i]&.name}): #{e.message}")
+    end
+
+    # (#983) autocommit = false: open the transaction before the statement,
+    # as the Python driver (#146) and JDBC do. The state follows the server
+    # tags, so after a COMMIT or ROLLBACK the next statement opens a new one.
+    def implicit_begin(sql)
+      raise Error, "SQL text must be a String, got #{sql.class}: nothing was sent" unless sql.is_a?(String)
+      raise Error, 'empty SQL statement: nothing was sent to the server' if sql.strip.empty?
+      refuse_nul(sql) # (#1026) before the BEGIN: nothing of the call goes out
+
+      run_query('BEGIN')
+      return if @in_tx
+
+      raise Error, "BEGIN did not open a transaction (last transaction tag #{@tx_tag.inspect}); " \
+                   'the statement was not sent'
+    end
+
+    # (#983) A text that starts a transaction or ends one gets no implicit BEGIN.
+    TX_CONTROL = %w[BEGIN START COMMIT ROLLBACK ABORT END].freeze
+    def tx_control?(sql)
+      sql.is_a?(String) && TX_CONTROL.any? { |kw| first_keyword?(sql, kw) }
+    end
+
+    # (#983) Keep a notice of this call (at most MAX_NOTICES, at most
+    # MAX_NOTICE_CHARS characters: the oldest go first) and give it to the
+    # on_notice handler. A handler error must not stop the read of the
+    # answer: the rest of the answer would stay on the socket and the next
+    # statement would read it. The driver logs the error as a WARNING.
+    MAX_NOTICES = 100
+    MAX_NOTICE_CHARS = 1 << 20
+    # (#1026) in_drain: the drain after a cancel or an early end runs it.
+    # There an exception that is not a StandardError is kept for the end
+    # of the drain (raise_drain_exc), so the drain reads on to 'Z'.
+    def add_notice(text, in_drain: false)
+      text = text[-MAX_NOTICE_CHARS..] if text.length > MAX_NOTICE_CHARS
+      @notices << text
+      @notices.shift while @notices.size > MAX_NOTICES
+      total = @notices.sum(&:length)
+      total -= @notices.shift.length while total > MAX_NOTICE_CHARS && @notices.size > 1
+      return unless (h = @notice_handler)
+
+      return call_handler_in_drain(h, text) if in_drain
+
+      begin
+        @in_handler = true
+        h.call(text)
+      rescue StandardError => e
+        warn "smartwire: WARNING - the on_notice handler raised #{e.class}: #{e.message}; the statement goes on"
+      ensure
+        @in_handler = false
+      end
+    end
+
+    # (#1026 S-F) The handler inside a drain runs in its own fiber. There a
+    # throw finds no catch and becomes UncaughtThrowError, which the driver
+    # can hold. Before, a throw (it is no exception) left the drain in the
+    # middle of the answer, and the driver closed the socket under the
+    # running statement with a wrong WARNING. The drain reads on to 'Z';
+    # raise_drain_exc then throws again or raises. A blocking fiber: under
+    # a Fiber scheduler a wait in the handler must not switch back into
+    # the drain.
+    def call_handler_in_drain(handler, text)
+      @in_handler = true
+      kept = Fiber.new(blocking: true) do
+        handler.call(text)
+        nil
+      rescue UncaughtThrowError => e
+        e # a throw: kept (UncaughtThrowError is a StandardError)
+      rescue StandardError => e
+        warn "smartwire: WARNING - the on_notice handler raised #{e.class}: #{e.message}; the statement goes on"
+        nil
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        e # UncaughtThrowError for a throw, or Interrupt, Timeout and others
+      end.resume
+      @handler_exc ||= kept if kept
+      nil
+    ensure
+      @in_handler = false
     end
 
     public
@@ -931,29 +1729,198 @@ module SmartWire
     # until the server closes that connection, at most 5 s. The running
     # statement then fails with "Query was cancelled." (or "Current
     # transaction block is aborted ..." inside an NZPLSQL procedure).
-    # Returns true when the server took the request, false otherwise. When
-    # no statement runs, it sends nothing and returns false, so a cancel can
-    # never stop the NEXT statement: the end of every statement also waits
-    # (at most 5 s) until each cancel request in flight has finished.
+    # Returns true when the server took the request, or when the driver
+    # holds it (below); false otherwise. When no statement runs, it sends
+    # nothing and returns false, so a cancel can never stop the NEXT
+    # statement: the end of every statement also waits (at most 5 s) until
+    # each cancel request in flight has finished.
+    #
+    # (docs/session-settings.md 9.10.1) A cancel that reaches NPS after the
+    # 'Z' of the statement, inside a transaction, aborts that transaction.
+    # So the driver sends at once only when the reader waits on the server
+    # (no byte buffered), an external-table load sends its file, or a
+    # cancel for this statement went out already. Otherwise it holds the
+    # cancel while the reader takes the bytes that have arrived. It sends
+    # the held cancel when a 5 ms probe finds no byte, after 8 MiB or 1 s
+    # of reading with no 'Z', at cancel_hold_seconds (30 s) of wall-clock
+    # time, or before any close of the socket. A 'Z' voids it.
     def cancel
       return false unless @backend_pid && @backend_key && @peer
 
-      @cancel_mutex.synchronize do
-        return false if @running.zero?
+      run = @cancel_mutex.synchronize { @running }
+      return false if run.zero?
 
-        @cancel_inflight += 1
-      end
-      begin
-        send_cancel_request
-      ensure
-        @cancel_mutex.synchronize do
-          @cancel_inflight -= 1
-          @cancel_cv.broadcast
-        end
-      end
+      cancel_run(run)
     end
 
     private
+
+    # A cancel for the statement with the number run only: send it at once,
+    # or hold it (9.10.1). False when that statement runs no more.
+    def cancel_run(run)
+      @cancel_mutex.synchronize do
+        return false unless @running == run
+
+        return true if @send_busy # a send for this statement runs now (9.10.1 step 5)
+
+        unless @reader_blocked || @ext_sending || @cancel_out_run == run
+          start_hold(run, public: true)
+          return true
+        end
+        @send_busy = true
+        @cancel_inflight += 1
+      end
+      sent = false
+      begin
+        sent = send_cancel_request
+      ensure
+        release_send(run, sent, true)
+      end
+      sent
+    end
+
+    # ---- 9.10.1: the held cancel ----------------------------------------
+    HOLD_PROBE = 0.005       # a probe read finds no byte within 5 ms
+    HOLD_BYTES = 8 << 20     # 8 MiB read after the cancel moment with no 'Z'
+    HOLD_READ_SECONDS = 1.0  # 1 s spent reading after the cancel moment
+
+    # Under @cancel_mutex. Hold a cancel for run (one hold per run). A timer
+    # sends it at cancel_hold_seconds, also when the caller stopped reading.
+    def start_hold(run, public:)
+      return if @hold_run == run
+
+      # The reader reads these with no lock: set @hold_run last.
+      @hold_at = mono
+      @hold_rx = @rx_total
+      @hold_read = 0.0
+      @hold_public = public
+      @hold_run = run
+      limit = self.class.cancel_hold_seconds
+      Thread.new do
+        @cancel_mutex.synchronize do
+          deadline = mono + limit
+          while @hold_run == run && (left = deadline - mono).positive?
+            @cancel_cv.wait(@cancel_mutex, left)
+          end
+        end
+        send_held_cancel(run)
+      end
+    end
+
+    def hold_pending?
+      @hold_run && @hold_run == @running && !@send_busy
+    end
+
+    # Send the held cancel of run (the current run when nil), once. A
+    # failed send is a WARNING (send_cancel_request), and the statement
+    # runs on (9.9.3).
+    def send_held_cancel(run = nil)
+      @cancel_mutex.synchronize do
+        run ||= @running
+        return false unless @hold_run && @hold_run == run && @running == run && !@send_busy
+
+        @send_busy = true
+        @cancel_inflight += 1
+      end
+      sent = false
+      begin
+        sent = send_cancel_request
+      ensure
+        # A held cancel can cross the complete answer (the 30 s bound), also
+        # the held cancel of a timeout: the statement reads its late answer
+        # before the call returns.
+        release_send(run, sent, true)
+      end
+      sent
+    end
+
+    # The end of one cancel send. public: the late answer of this cancel is
+    # read before the call returns (late_public_cancel, #1026 S2).
+    def release_send(run, sent, public)
+      @cancel_mutex.synchronize do
+        if sent
+          @cancel_out_run = run
+          @cancel_sent_at = mono
+          @public_cancel_at = mono if public
+        end
+        @hold_run = nil if @hold_run == run # sent or failed: the hold is over
+        @send_busy = false
+        @cancel_inflight -= 1
+        @cancel_cv.broadcast
+      end
+    end
+
+    # The reader has read a 'Z': a held cancel is void (9.10.1 step 3).
+    def void_hold
+      @cancel_mutex.synchronize do
+        next unless @hold_run
+
+        @hold_run = nil
+        @cancel_cv.broadcast
+      end
+    end
+
+    # The reader took bytes: count them, and send a held cancel after 8 MiB
+    # or 1 s of reading with no 'Z'.
+    def took(n)
+      @rx_total = (@rx_total || 0) + n # nil: an instance made with allocate (tests)
+      return unless @hold_run
+
+      send_held_cancel if @rx_total - @hold_rx >= HOLD_BYTES || @hold_read + hold_read_now >= HOLD_READ_SECONDS
+    end
+
+    # The seconds of the current read that count for the held cancel: from
+    # the hold moment, never the wait on the server before it.
+    def hold_read_now
+      t0 = @read_t0
+      at = @hold_at
+      t0 && at ? [mono - [t0, at].max, 0.0].max : 0.0
+    end
+
+    # Before the reader blocks on the server. With a held cancel: a probe of
+    # 5 ms; a byte in that time means "read on" (truthy). Otherwise send the
+    # held cancel, then the reader blocks. The blocked state lets cancel()
+    # send at once.
+    def probe_before_wait(dir)
+      return false unless @hold_run && hold_pending?
+      return :data if SmartWire.wait_ready(@s, dir, HOLD_PROBE)
+
+      send_held_cancel
+      false
+    end
+
+    # A wait of the reader on the server, marked for cancel().
+    def reader_wait(dir, timeout)
+      return SmartWire.wait_ready(@s, dir, timeout) unless @cancel_mutex # an instance made with allocate (tests)
+      return :data unless mark_blocked(dir)
+
+      begin
+        SmartWire.wait_ready(@s, dir, timeout)
+      ensure
+        Thread.handle_interrupt(Object => :never) { @cancel_mutex.synchronize { @reader_blocked = false } }
+      end
+    end
+
+    # Mark that the reader waits on the server. False when bytes arrived in
+    # the probe of a held cancel (read on; nothing is marked). The mark and
+    # the test for a held cancel are one step under the lock: a cancel()
+    # between the probe and the mark starts a hold, and the reader probes
+    # again. Without that, the reader blocked with the hold pending, and
+    # the cancel went out only at the 30 s bound.
+    def mark_blocked(dir)
+      loop do
+        return false if probe_before_wait(dir)
+        return true unless @cancel_mutex.synchronize { hold_pending?.tap { |held| @reader_blocked = true unless held } }
+      end
+    end
+
+    # Before a close of a socket in the middle of an answer: send the held
+    # cancel first (9.10.1, last rule).
+    def send_held_before_close
+      send_held_cancel if @hold_run && @s
+    rescue StandardError
+      nil
+    end
 
     ABORTED_MSG = 'the transaction is aborted because an earlier statement failed; ' \
                   'roll back (SQLSTATE 25P02)'
@@ -1057,6 +2024,17 @@ module SmartWire
       err.define_singleton_method(:message) { text }
     end
 
+    # (#1026) NPS reads the simple-query text up to the first NUL byte and
+    # reads the bytes after it as a NEW message, so "x\0P....DROP TABLE t"
+    # runs a second statement. literal refuses a NUL in a bound value; this
+    # check covers every SQL text, also one that a caller or an ORM built.
+    def refuse_nul(sql)
+      return unless sql.b.include?("\0")
+
+      raise Error, 'the SQL text contains a NUL byte: NPS ends the statement at a NUL and would read the rest ' \
+                   'as another statement; nothing was sent'
+    end
+
     def run_query_body(sql, sink = nil)
       driver_error = false
       @stream_stopped = false # (#816) the stream ended early and was drained
@@ -1072,6 +2050,7 @@ module SmartWire
       # That is never what the caller meant (an empty variable, a bad split),
       # so refuse it here and send nothing, as the C driver does.
       raise Error, 'empty SQL statement: nothing was sent to the server' if sql.strip.empty?
+      refuse_nul(sql)
 
       # (#271) An external-table refusal belongs to the statement that made
       # it. When that statement ended with a server error, the refusal stayed
@@ -1086,10 +2065,17 @@ module SmartWire
       # still answers with a tag, and it answers COMMIT with "COMMIT" while it
       # rolls back. So refuse the statement here, and make COMMIT a ROLLBACK
       # that raises: nothing may read as committed. ROLLBACK passes.
+      absorb_late_error # (9.10.1) a late 'E' is never the answer of this statement
       refuse_in_failed_tx(sql) if @tx_failed && !first_keyword?(sql, 'ROLLBACK')
 
       @busy = true # until this statement's 'Z' is read (#188)
       @interrupted = false
+      @drain_exc = @handler_exc = nil # (#1026) an exception that a drain keeps until its end
+      @drain_events = nil # (#1026 M-A) what the drain after a cancel read
+      @completed_after_timeout = false # (#1026 M-A) set by timeout_outcome!
+      @cancels_sent = 0 # (#1026) the cancels that went out for this statement
+      @budget_out_at = nil # (9.10.1) the timeout moment of a held timeout cancel
+      @last_cancel_at = nil
       # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
       @s.write("P\xFF\xFF\xFF\xFF".b + sql.b + "\0")
       @s.flush
@@ -1121,6 +2107,7 @@ module SmartWire
         when 'Z' # ReadyForQuery: length (always 0) + empty body
           read_body
           @busy = false
+          void_hold # (9.10.1) the answer is complete: a held cancel is void
           @last_update_count = dml_total if dml_total
           # (#298) A "COMMIT ignored" notice that came AFTER its COMMIT tag is
           # still set here. The COMMIT tag already read as success, so the
@@ -1181,7 +2168,8 @@ module SmartWire
           raise Error, "'D' before 'T'" unless res
           # (#1000) After a decode error, read the rest of the answer and drop
           # it, as the 'Y' path does (#950): the error goes to the caller at 'Z'.
-          next if pending.is_a?(CharDecodeError)
+          # (#983) The same for a typed value that does not parse.
+          next if pending.is_a?(CharDecodeError) || pending.is_a?(ValueDecodeError)
 
           n = res.columns.size
           bm = body[0, (n + 7) / 8]
@@ -1194,8 +2182,14 @@ module SmartWire
             pos += 4
             # On our UTF-8 session every 'D'-format value is UTF-8. (#1000)
             # Invalid bytes raise CharDecodeError at 'Z', never data.
+            # (#1063) Not JSON, JSONB and JSONPATH: the server sends their
+            # stored bytes, LATIN9 or UTF-8 (live 11.2: 'é'::VARCHAR comes
+            # as c3a9 here, '{"a":"é"}'::JSON as e9).
             begin
-              text = SmartWire.utf8_text(body[pos, incl - 4], i, res.columns, 'a text-format')
+              raw = body[pos, incl - 4]
+              text = if JSON_OIDS.include?(res.columns[i].oid) then SmartWire.json_text(raw, @json_enc, i, res.columns)
+                     else SmartWire.utf8_text(raw, i, res.columns, 'a text-format')
+                     end
             rescue CharDecodeError => e
               pending ||= e
               row = nil
@@ -1206,6 +2200,10 @@ module SmartWire
           end
           next unless row
 
+          if @typed
+            row = typed_row(row, res.columns)
+            (pending ||= row; next) if row.is_a?(ValueDecodeError)
+          end
           sink ? deliver(sink, row, sql) : res.rows << row
         when 'X' # dbos tuple descriptor (real-table scans)
           @dbos = DbosDesc.parse(read_body)
@@ -1217,13 +2215,17 @@ module SmartWire
           # answer and drop it: a close in mid-answer restarts NPS 7.2 (#188),
           # and a raise here would leave the answer on the socket. The error
           # goes to the caller at 'Z'.
-          next if pending.is_a?(CharDecodeError)
+          next if pending.is_a?(CharDecodeError) || pending.is_a?(ValueDecodeError)
 
           begin
-            row = @dbos.decode_tuple(body, res.columns.size, @char_enc, res.columns)
+            row = @dbos.decode_tuple(body, res.columns.size, @char_enc, res.columns, @json_enc)
           rescue CharDecodeError => e
             pending ||= e
             next
+          end
+          if @typed
+            row = typed_row(row, res.columns)
+            (pending ||= row; next) if row.is_a?(ValueDecodeError)
           end
           sink ? deliver(sink, row, sql) : res.rows << row
         when 'C' # CommandComplete: tag like "INSERT 0 5"
@@ -1238,24 +2240,8 @@ module SmartWire
           # (#282) The notice belongs to this statement only.
           notice = ignored
           ignored = nil
-          if up == 'COMMIT' && notice
-            # (#282) Live NPS 7.2 and 11.2 answer the COMMIT of a transaction
-            # that the server aborted with this notice and the tag COMMIT,
-            # and roll back. The tag alone reads as success; the notice
-            # decides. The tag already ended the transaction state.
-            verdict ||= commit_ignored_error(notice)
-            res = nil
-            @dbos = nil
-            next
-          end
-          if up == 'ROLLBACK' && commit_rolled_back?(sql, ends, tx_tags, ntags)
-            # (#252) The server answered a COMMIT with ROLLBACK: it aborted
-            # the transaction on its own side. That is never success. The
-            # tag already ended the transaction state (note_tx_tag).
-            verdict ||= TransactionRolledBackError.new(
-              'the transaction was rolled back, not committed: the server answered COMMIT ' \
-              'with ROLLBACK (SQLSTATE 40000)'
-            )
+          if (v = tag_verdict(sql, up, notice, ends, tx_tags, ntags))
+            verdict ||= v
             res = nil
             @dbos = nil
             next
@@ -1306,6 +2292,22 @@ module SmartWire
           raise err
         when 'N' # notice
           text = read_body.split("\0").first.to_s.strip
+          # (#983) The caller gets every notice. (#1026) The handler runs in
+          # the middle of the answer. An exception that is not a
+          # StandardError (Interrupt, the exception of Timeout.timeout,
+          # Fiber#raise) or a throw leaves it: then cancel and drain to 'Z'
+          # as for an interrupt in a read (#188), and the exception goes on.
+          # Before, the driver closed the socket under the running statement.
+          notice_ok = false
+          begin
+            add_notice(text)
+            notice_ok = true
+          ensure
+            unless notice_ok
+              @interrupted = $!.is_a?(Exception) ? $! : true
+              Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql) }
+            end
+          end
           # (#282) Keep a "COMMIT ignored" notice until the tag of its
           # statement arrives (any case: match it case-insensitively).
           ignored = text if text.match?(/commit ignored/i)
@@ -1319,7 +2321,13 @@ module SmartWire
           ext_unload_data(unload_file)
           unload_file = nil
         when 'l'
-          ext_load_file
+          # (9.10.1) While the load sends its file, cancel() sends at once.
+          @cancel_mutex.synchronize { @ext_sending = true }
+          begin
+            ext_load_file
+          ensure
+            @cancel_mutex.synchronize { @ext_sending = false }
+          end
         when 'x'
           read_n(4)
           # (#292) After our EXTAB_ERROR frame the server answers 'x', the log
@@ -1340,6 +2348,9 @@ module SmartWire
       driver_error = true
       raise if e.equal?(verdict)
 
+      # (#1026 M-A) A timeout cancel: the drain read the rest of the answer.
+      # Its tags and notices get the rules of the main loop.
+      ntags, ignored, verdict = fold_drain(sql, ends, tx_tags, ntags, ignored, verdict) if @drain_events && ends
       # (#282) The server said that it ignored the COMMIT, then the link was
       # lost before the tag: the server rolled back.
       verdict ||= commit_ignored_error(ignored) if ignored && link_lost?(e)
@@ -1348,6 +2359,18 @@ module SmartWire
       if verdict
         verdict.results = results
         raise verdict
+      end
+      if e.is_a?(QueryTimeoutError) && @completed_after_timeout
+        # (#1026 S1, M-A) The statement completed before the cancel took
+        # effect. "Committed" only from a clean COMMIT tag: a COMMIT with no
+        # tag or with a "COMMIT ignored" notice goes on to the ensure below,
+        # which raises 08007 or 40000.
+        @completed_after_timeout = false
+        unless commit_unsettled?(ends, tx_tags, ignored)
+          err = completed_after_timeout_error(@drained_tags || [])
+          err.results = results
+          raise err
+        end
       end
       if @load_expired && @ext_refused
         # (#292) The load guard closed the socket: say why.
@@ -1396,12 +2419,16 @@ module SmartWire
         why = @interrupted
         @interrupted = false
         @last_commit_outcome = nil
+        # (#1026 M-A) The drain after an interrupt read the rest of the
+        # answer: its tags and notices count with the rules of the main loop.
+        ntags, ignored, verdict = fold_drain(sql, ends, tx_tags, ntags, ignored, verdict) if @drain_events && ends
         err = interrupted_commit_error(ends, tx_tags, verdict, ignored)
         if err
           @last_commit_outcome = err.is_a?(TransactionRolledBackError) ? :rolled_back : :unknown
           # An Interrupt (Ctrl-C) must stay an Interrupt: the caller stops the
           # program. Record the outcome instead of replacing the exception.
-          raise err unless why.is_a?(Interrupt)
+          # (#1026 S-D) A second interrupt that ended the drain stays too.
+          raise err unless why.is_a?(Interrupt) || $!.is_a?(SignalException)
 
           warn "smartwire: WARNING - interrupted during COMMIT; last_commit_outcome=#{@last_commit_outcome}"
         elsif ends && ends[:commits].positive?
@@ -1444,6 +2471,7 @@ module SmartWire
     MAX_MESSAGE = 1 << 30
     def next_message_type(sql)
       done = false
+      @read_t0 = mono # (9.10.1) the reading time of a held cancel
       @budget_on = true # (#816) only these waits count for the each_row timeout
       fill(1)
       if STANDARD_TYPES.include?(@rbuf.byteslice(@rpos, 1))
@@ -1460,7 +2488,29 @@ module SmartWire
       # raise 57014. The connection stays usable.
       done = true
       @wait_budget = nil
-      Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql) }
+      @budget_on = false
+      # (#1026, 9.9.3) A cancel that cannot be sent: the statement runs on.
+      # No drain deadline starts, nothing reports a timeout, and the driver
+      # reads the answer as normal. Before, it closed the socket after
+      # drain_seconds, under a statement that still ran, and said 57014.
+      # (#1026 S2) The answer can be complete now: it landed as the time ran
+      # out. Then no cancel (in a transaction NPS would abort it) and no
+      # timeout: read the answer as normal.
+      # (9.10.1) Not when the held cancel of this timeout went out already:
+      # the server's "Query was cancelled." is then the answer to the
+      # timeout, and the drain reads it.
+      retry if !timeout_cancel_out? && answer_end_buffered?
+      sent = @backend_pid && @backend_key && @peer && (cancel_already_out? || send_cancel_counted)
+      unless sent || @drain_exc
+        warn 'smartwire: WARNING - the query timeout expired, but the cancel request could not be sent; ' \
+             'the statement runs on and the driver reads its answer'
+        retry
+      end
+      # (#983) Tell run_query that a timeout ended the statement, so that a
+      # COMMIT among it gets its outcome (40000 or 08007), as for #298.
+      @interrupted = $!
+      Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql, sent: sent, timeout: true) }
+      timeout_outcome!
       raise
     rescue *DRIVER_ERRORS
       # Only the driver's own errors (and transport errors) skip the drain.
@@ -1469,20 +2519,54 @@ module SmartWire
       done = true
       raise
     ensure
+      @hold_read += hold_read_now if @hold_run
+      @read_t0 = nil
       @budget_on = false
       # (#298) Tell run_query that this statement ended by an interrupt, so it
       # can name the COMMIT outcome after the drain.
       @interrupted = ($!.is_a?(Exception) ? $! : true) unless done
       # A second interrupt waits until the drain has ended (F2 addendum 3).
-      Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql) } unless done
+      # (#1026 S2) sql nil: drain_to_ready reads the 'Z' after the server's
+      # 'E'. The statement has ended, so a cancel could only hit the idle
+      # session (and abort its transaction): read the 'Z' with no cancel.
+      Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql, sent: sql.nil? ? :ended : false) } unless done
+    end
+
+    # (9.10.1) The timeout moment of this statement has passed, and its held
+    # cancel went out (8 MiB, 1 s or the wall-clock bound).
+    def timeout_cancel_out?
+      @budget_out_at && @cancel_mutex.synchronize { @cancel_out_run == @running && @running.nonzero? }
+    end
+
+    # (#1026) After the drain of a timeout cancel. When a late cancel
+    # aborted the transaction (S2), the QueryTimeoutError gets a note. When
+    # the statement completed (S1), mark it: run_query_body then applies
+    # the COMMIT rules of the main loop to the drained tags (M-A) and
+    # raises 40000, 08007 or CompletedAfterTimeoutError. Before, this
+    # method raised "committed" for a COMMIT that the server rolled back.
+    def timeout_outcome!
+      return unless @s && !@busy
+
+      if @late_abort
+        add_note_to($!, 'the statement completed, but the cancel reached the server after it and the server ' \
+                        'aborted the open transaction: roll back') if $!.is_a?(Error)
+        return
+      end
+      @completed_after_timeout = true if @drain_completed
     end
 
     # #188: the statement has ended. Wait (at most 5 s) until every cancel
     # request from another thread has finished, so it cannot reach the next
     # statement.
-    def finish_statement
+    # late: (#1026 S-E) the late-cancel read follows (late_public_cancel).
+    # In the same step as the end of the statement, mark that read, so that
+    # Client#close from another thread waits for it and never closes the
+    # socket under it.
+    def finish_statement(late: false)
       @cancel_mutex.synchronize do
         @running = 0
+        @hold_run = nil # (9.10.1) a held cancel of an ended statement is never sent
+        @late_reader = Fiber.current if late
         @query_thread = nil
         @cancel_cv.broadcast
         deadline = mono + CANCEL_SECONDS
@@ -1504,7 +2588,7 @@ module SmartWire
     ensure
       unless ok
         @stream_stopped = true
-        Thread.handle_interrupt(Object => :never) { stop_stream(sql) }
+        Thread.handle_interrupt(Object => :never) { stop_stream(sql, original: true) }
       end
     end
 
@@ -1517,17 +2601,22 @@ module SmartWire
     # server that sends goes on, and a server that sends nothing for
     # drain_seconds ends with a close. The deadline wakes the socket wait.
     # Only Client#cancel and the each_row timeout send a cancel.
-    def stop_stream(_sql)
+    # original: (#1026) true when an exception or a throw of the caller is
+    # in flight (deliver): it goes on, and a drain exception is dropped.
+    def stop_stream(_sql, original: false)
       @stream_stopped = true
       @wait_budget = nil
       return unless @busy && @s
 
+      @drain_exc = @handler_exc = nil
       ok = begin
         drain_until(nil, idle: drain_seconds)
       rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
         warn "smartwire: WARNING - the read of the rest of the stream failed (#{e.message})"
         false
       end
+      close_quietly if !ok && @drain_exc # (#1026) the kept exception goes first
+      raise_drain_exc(original: original)
       stream_lost! unless ok
     end
 
@@ -1559,6 +2648,77 @@ module SmartWire
       return ntags == 1 && first_keyword?(sql, 'COMMIT') if ends[:count].nil?
 
       tx_tags['ROLLBACK'] > ends[:rollbacks]
+    end
+
+    # (#252, #282) The verdict of one tag: 40000 for a COMMIT tag after a
+    # "COMMIT ignored" notice, or for a ROLLBACK tag that answers a COMMIT.
+    # nil otherwise. The main loop and the drain after a cancel use this
+    # one rule (#1026 M-A), so a timeout cannot turn a rollback into
+    # "committed".
+    def tag_verdict(sql, up, notice, ends, tx_tags, ntags)
+      # (#282) Live NPS 7.2 and 11.2 answer the COMMIT of a transaction that
+      # the server aborted with this notice and the tag COMMIT, and roll
+      # back. The tag alone reads as success; the notice decides.
+      return commit_ignored_error(notice) if up == 'COMMIT' && notice
+      # (#252) The server answered a COMMIT with ROLLBACK: it aborted the
+      # transaction on its own side. That is never success.
+      return unless up == 'ROLLBACK' && commit_rolled_back?(sql, ends, tx_tags, ntags)
+
+      TransactionRolledBackError.new('the transaction was rolled back, not committed: the server answered ' \
+                                     'COMMIT with ROLLBACK (SQLSTATE 40000)')
+    end
+
+    # (#1026 M-A) Add the messages that the drain after a cancel read (tags,
+    # notices, 'E', 'Z') to the counts of the statement, with the rules of
+    # the main loop. Returns the new [ntags, ignored, verdict].
+    def fold_drain(sql, ends, tx_tags, ntags, ignored, verdict)
+      events = @drain_events
+      @drain_events = nil
+      return [ntags, ignored, verdict] unless events
+
+      @drained_tags = events.filter_map { |kind, text| text if kind == 'C' } # for the S1 message
+
+      events.each do |kind, text|
+        case kind
+        when 'N' then ignored = text if text.match?(/commit ignored/i)
+        when 'E' then ignored = nil
+        when 'Z' then verdict ||= commit_ignored_error(ignored) if ignored && tx_tags['COMMIT'].positive?
+        when 'C'
+          up = text.upcase
+          ntags += 1
+          tx_tags[up] += 1 if %w[COMMIT ROLLBACK].include?(up)
+          notice = ignored
+          ignored = nil
+          verdict ||= tag_verdict(sql, up, notice, ends, tx_tags, ntags)
+        end
+      end
+      [ntags, ignored, verdict]
+    end
+
+    # (#1026 M-A) True when a COMMIT of the text has no clean COMMIT tag:
+    # the outcome is then 40000 (a "COMMIT ignored" notice) or 08007
+    # (no tag), never "committed".
+    def commit_unsettled?(ends, tx_tags, ignored)
+      return false if ends.nil? || ends[:commits].zero?
+
+      !ignored.nil? || tx_tags['COMMIT'] < ends[:commits]
+    end
+
+    # (#1026 S1, M-A) The statement completed before the cancel took effect.
+    # The state comes from the tags of this statement, never from a guess:
+    # "in autocommit" only when autocommit is on.
+    def completed_after_timeout_error(tags)
+      state = if @in_tx then 'its work is in the open transaction (not committed yet)'
+              elsif @tx_tag == 'ROLLBACK' then 'the transaction is rolled back: its work is not stored'
+              elsif @tx_tag == 'COMMIT' then 'the transaction is committed'
+              elsif @autocommit then 'no transaction is open: in autocommit its work is committed'
+              else 'no transaction is open'
+              end
+      tag_text = tags.empty? ? '' : " (#{tags.join(', ')})"
+      CompletedAfterTimeoutError.new(
+        "the query timeout expired and the driver sent a cancel, but the statement completed#{tag_text} before " \
+        "the cancel took effect; it was NOT cancelled: #{state}. The rows after the timeout were not kept"
+      )
     end
 
     # (#282) 40000 for a COMMIT that the server ignored; the notice text
@@ -1615,7 +2775,7 @@ module SmartWire
     def batch_note(emsg, sql, results, was_tx)
       plain = Error.new(emsg)
       n = results.size
-      return plain if n.zero?
+      return plain if n.zero? || @in_batch # (#983) execute_batch names the set itself
 
       heads = SmartWire.statement_heads(sql)
       return plain if heads.nil? || heads.size < n + 1
@@ -1677,6 +2837,18 @@ module SmartWire
       !!(s[i..] =~ /\A#{kw}(?![A-Za-z0-9_$])/i)
     end
 
+    # (#983) The block of #transaction did not end normally. Roll back when
+    # the connection still can. A failed ROLLBACK must not hide the error of
+    # the block: log it as a WARNING. A closed connection needs nothing: the
+    # server rolled back when the session ended.
+    def rollback_after_block
+      return unless @s && @in_tx
+
+      rollback
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      warn "smartwire: WARNING - the ROLLBACK after the transaction block failed (#{e.class}: #{e.message})"
+    end
+
     # (#237) A statement in a failed transaction. COMMIT: send ROLLBACK in
     # its place and raise 40000. Any other statement: raise 25P02. Nothing is
     # sent for that statement.
@@ -1732,7 +2904,7 @@ module SmartWire
             return false
           end
           case sock.read_nonblock(512, exception: false)
-          when :wait_readable then IO.select([sock], nil, nil, left)
+          when :wait_readable then SmartWire.wait_ready(sock, :read, left)
           when nil then return true
           end
         end
@@ -1749,14 +2921,259 @@ module SmartWire
     # lost: sent before the query started, or ignored); 3. roll back a
     # transaction that the cancelled BEGIN or COMMIT left open; 4. close the
     # connection only if 2 or 3 fails.
-    def cancel_and_drain(sql)
+    # (#1026, 9.10.3) Only a cancel that really went out (EOF read) starts
+    # the deadline. When the send fails, the statement runs on: the driver
+    # warns, reads on with no deadline, and sends the cancel again every
+    # half deadline until one goes out. Before, a failed send still started
+    # the deadline, and the driver closed the socket under a running query.
+    # sent: true when the caller sent the first cancel already.
+    # timeout: true for the query timeout of the driver (S1 below), false
+    # for an interrupt of the caller (Timeout.timeout, Interrupt, Thread#raise).
+    # Every caller has an exception or a throw in flight (the interrupt,
+    # the timeout, the exception of the on_notice handler): that ORIGINAL
+    # goes on, never an exception of the on_notice handler that the drain
+    # kept (#1026 S-F).
+    def cancel_and_drain(sql, sent: false, timeout: false)
+      cancel_and_drain_body(sql, sent, timeout)
+      raise_drain_exc(original: true)
+    end
+
+    # (#1026) Raise what the drain kept, after the drain read on to 'Z' (or
+    # its deadline). Two kinds:
+    # - @drain_exc: an exception from outside that reached a wait of the
+    #   drain (Fiber#raise: handle_interrupt does not hold it back, so
+    #   Async::Task#stop arrives here). It always goes on: a stop request
+    #   must not be lost.
+    # - @handler_exc: (#1026 S-F) an exception or a throw of the on_notice
+    #   handler during the drain. original: true when the exception or throw
+    #   that started the drain is in flight: that original goes on, and the
+    #   kept one is logged and dropped. Otherwise it goes on now: a throw is
+    #   thrown again with its tag and value.
+    def raise_drain_exc(original: false)
+      e = @drain_exc
+      h = @handler_exc
+      @drain_exc = @handler_exc = nil
+      if h && (e || original)
+        warn "smartwire: WARNING - the on_notice handler gave #{h.class} during the drain (#{h.message}); " \
+             'it was dropped: the exception that started the drain goes on'
+        h = nil
+      end
+      raise e if e
+      return unless h
+
+      throw h.tag, h.value if h.is_a?(UncaughtThrowError)
+      raise h
+    end
+
+    # (#1026) send_cancel_request inside a drain: an exception other than a
+    # transport error is kept for raise_drain_exc and counts as a failed send.
+    def send_cancel_shielded
+      send_cancel_request
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      @drain_exc ||= e
+      false
+    end
+
+    # (#1026) A cancel send that counts: the late-answer check (S2) needs the
+    # number of cancels and the time of the last one.
+    # (9.10.1 step 5) Only one cancel send runs for one statement: wait for
+    # a send in flight (a held cancel, cancel()) to end first.
+    def send_cancel_counted
+      run = @running
+      claimed = false
+      3.times do
+        claimed = @cancel_mutex.synchronize do
+          if @send_busy
+            @cancel_cv.wait(@cancel_mutex, CANCEL_SECONDS)
+            false
+          else
+            @send_busy = true
+            @cancel_inflight += 1
+            true
+          end
+        end
+        break if claimed
+      end
+      return false unless claimed
+
+      sent = false
+      begin
+        sent = send_cancel_shielded
+      ensure
+        release_send(run, sent, false)
+      end
+      return false unless sent
+
+      @cancels_sent = (@cancels_sent || 0) + 1
+      @last_cancel_at = mono
+      true
+    end
+
+    # (9.10.1) A held cancel of this statement went out already (its timer,
+    # or the 8 MiB / 1 s bound): count it, and send no second one. The
+    # timeout drain reads its late answer itself (S2), so the late read of
+    # a public cancel is not needed.
+    def cancel_already_out?
+      at = @cancel_mutex.synchronize do
+        deadline = mono + CANCEL_SECONDS
+        while @send_busy && (left = deadline - mono).positive?
+          @cancel_cv.wait(@cancel_mutex, left)
+        end
+        next nil unless @cancel_out_run == @running && @running.nonzero?
+
+        @public_cancel_at = nil
+        @cancel_sent_at
+      end
+      return false unless at
+
+      @cancels_sent = (@cancels_sent || 0) + 1
+      @last_cancel_at = at
+      true
+    end
+
+    # (#1026 S2) Read the bytes that the server has sent already (at most
+    # 1 MiB, no wait) into the buffer, and say whether the buffer holds the
+    # whole answer up to and including its 'Z'. Every read goes through
+    # this buffer, so a read ahead loses nothing. A message whose framing
+    # is not standard (an external-table exchange) gives false.
+    def answer_end_buffered?
+      return false unless @s
+
+      got = 0
+      while got < (1 << 20)
+        chunk = @s.read_nonblock(65_536, exception: false)
+        break unless chunk.is_a?(String)
+
+        @rbuf << chunk
+        got += chunk.bytesize
+      end
+      pos = @rpos
+      while pos + 9 <= @rbuf.bytesize
+        t = @rbuf.byteslice(pos, 1)
+        return false unless STANDARD_TYPES.include?(t)
+
+        len = @rbuf.byteslice(pos + 5, 4).unpack1('l>')
+        return false unless len.between?(0, MAX_MESSAGE)
+        return false if pos + 9 + len > @rbuf.bytesize
+        return true if t == 'Z'
+
+        pos += 9 + len
+      end
+      false
+    rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+      false # the next read reports the broken link
+    end
+
+    # (#1026 S2, 9.10.1) Wait at most 0.5 s after the last cancel for the
+    # late 'E' of a cancel that hit the idle transaction. True when the
+    # stream is in step (no late answer, or the late 'E' and 'Z' were
+    # read); false when that read failed. A later 'E' is read before the
+    # next statement (absorb_late_error).
+    LATE_CANCEL_WAIT = 0.5
+    def read_late_cancel_error
+      until_t = @last_cancel_at + LATE_CANCEL_WAIT
+      while @rbuf.bytesize == @rpos
+        left = until_t - mono
+        return true unless left.positive?
+
+        case (chunk = @s.read_nonblock(65_536, exception: false))
+        when :wait_readable then drain_wait(:read, left)
+        when :wait_writable then drain_wait(:write, left)
+        when nil then return false
+        else @rbuf << chunk
+        end
+      end
+      return true unless @rbuf.byteslice(@rpos, 1) == 'E'
+
+      @busy = true # the late answer runs to its own 'Z'
+      ok = drain_until(mono + CANCEL_SECONDS) # its 'E' marks the transaction failed (#237)
+      warn 'smartwire: WARNING - the cancel reached the server after the statement had ended; the server ' \
+           'aborted the open transaction (roll back)' if ok
+      ok
+    end
+
+    # (#1026) A wait of the drain. An exception that is not a driver or
+    # transport error (Fiber#raise) is kept, and the drain reads on: a raise
+    # out of the drain left the answer on the socket, and the driver then
+    # closed the socket under the running statement (NPS 7.2 restarts).
+    # (#1026 S-D) A SECOND interrupt (Ctrl-C again, Thread#raise of an
+    # Interrupt or another SignalException) reaches the wait at once, also
+    # inside the masked drain. The user asks to stop now: the driver closes
+    # the socket and the interrupt goes on. The drain has no hard ceiling
+    # (a close under a running query restarts NPS 7.2, #188), so this is the
+    # one way out of a drain that waits for a slow server.
+    def drain_wait(dir, left)
+      # (9.10.1) A held cancel: probe, then send. Then the drain waits on
+      # the server, and cancel() sends at once. Before, a cancel() during
+      # the drain of an early stream end was held until the 30 s bound,
+      # because only the main reader set this mark.
+      return :data unless mark_blocked(dir)
+
+      begin
+        Thread.handle_interrupt(SignalException => :immediate) { SmartWire.wait_ready(@s, dir, left) }
+      ensure
+        Thread.handle_interrupt(Object => :never) { @cancel_mutex.synchronize { @reader_blocked = false } }
+      end
+    rescue *DRIVER_ERRORS
+      raise
+    rescue SignalException => e
+      warn "smartwire: WARNING - a second interrupt (#{e.class}) during the drain; closing the connection " \
+           'under the running statement'
+      close_quietly
+      raise
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      @drain_exc ||= e
+      nil
+    end
+
+    def cancel_and_drain_body(sql, sent, timeout)
+      @cancel_deadline = @resend_at = nil
+      @drain_e = false
+      @drain_completed = @late_abort = false
+      @cancels_sent ||= 0
       can = @backend_pid && @backend_key && @peer
-      send_cancel_request if can
-      start = mono
-      @resend_at = can ? start + (self.class.drain_seconds / 2.0) : nil
-      ok = drain_until(start + self.class.drain_seconds)
-      @resend_at = nil
-      if ok && rollback_needed?(sql)
+      if sent == :ended || (sent != true && answer_end_buffered?)
+        # (#1026 S2) The answer is complete or the statement has ended:
+        # never a cancel now. Read the rest within one deadline.
+        @cancel_deadline = mono + self.class.drain_seconds
+      elsif sent == true || (can && send_cancel_counted)
+        cancel_went_out
+      elsif can
+        warn 'smartwire: WARNING - the cancel request could not be sent; the statement runs on, and the driver ' \
+             "reads its answer and sends the cancel again every #{self.class.drain_seconds / 2.0} s"
+        @resend_at = mono + (self.class.drain_seconds / 2.0)
+      else
+        warn 'smartwire: WARNING - the server sent no cancel key, so the driver cannot cancel the statement; ' \
+             'it reads the answer to its end'
+      end
+      # (#1026 M-A) Log only the answer of the statement: the late-cancel
+      # read and the ROLLBACK below are not part of it.
+      @drain_log = []
+      begin
+        ok = drain_until(:cancel)
+      ensure
+        @drain_events = (@drain_events || []) + @drain_log
+        @drain_log = nil
+      end
+      @cancel_deadline = @resend_at = nil
+      # (#1026 S1) 'Z' and no 'E': the statement completed, the cancel did
+      # not stop it.
+      @drain_completed = ok && !@drain_e
+      # (#1026 S2) A cancel that reached the server after the statement's 'Z'.
+      # Live NPS 7.2 and 11.2: in a transaction the server then aborts it
+      # and sends 'E' "Query was cancelled." and 'Z' (within 10 ms). Read
+      # them here, or the NEXT statement reads them as its own answer.
+      if ok && @in_tx && @last_cancel_at && (!@drain_e || @cancels_sent > 1)
+        failed_before = @tx_failed
+        ok = read_late_cancel_error
+        @late_abort = @tx_failed && !failed_before
+      end
+      # (#1026 S1) After the driver's own query timeout, a statement that
+      # completed left a known state, and CompletedAfterTimeoutError tells the
+      # caller that its work is in the open transaction: never roll it back.
+      # After an interrupt the caller abandons the call, so the #188 rule
+      # stays: a cancel that hit BEGIN or COMMIT ends with ROLLBACK.
+      if ok && rollback_needed?(sql) && !(timeout && @drain_completed && !@late_abort)
         @s.write("P\xFF\xFF\xFF\xFFROLLBACK\0".b)
         @s.flush
         ok = drain_until(mono + CANCEL_SECONDS)
@@ -1769,6 +3186,31 @@ module SmartWire
     rescue Error, IOError, SystemCallError, OpenSSL::SSL::SSLError => e
       warn "smartwire: WARNING - drain after cancel failed (#{e.message}); closing the connection"
       close_quietly
+    end
+
+    # (#1026) The first cancel that really went out: the drain deadline
+    # starts now, and the cancel goes once more at half of it.
+    def cancel_went_out
+      now = mono
+      @cancel_deadline = now + self.class.drain_seconds
+      @resend_at = now + (self.class.drain_seconds / 2.0)
+    end
+
+    # (#1026) The time to send the cancel again has come. Before the first
+    # real send: try again, and again at each half deadline until one goes
+    # out. After it: this is the one extra send of step 3.
+    def cancel_tick
+      @resend_at = nil
+      # (#1026) Read first: when the 'Z' is in, a cancel would only hit the
+      # idle session (S2). The drain then reads the 'Z' from the buffer.
+      return if answer_end_buffered?
+
+      first = @cancel_deadline.nil?
+      if send_cancel_counted
+        cancel_went_out if first
+      elsif first
+        @resend_at = mono + (self.class.drain_seconds / 2.0)
+      end
     end
 
     # A transaction is open after the drain when this statement opened it
@@ -1784,7 +3226,9 @@ module SmartWire
 
     # Read standard messages ([type][4-byte marker][int32 length][body]) to
     # ReadyForQuery. True at 'Z'; false at the deadline, at EOF, or at a
-    # message whose framing is not standard (external table).
+    # message whose framing is not standard (external table). deadline
+    # :cancel is the cancel deadline, which starts at the first cancel that
+    # went out (nil until then: no limit, #1026).
     def drain_until(deadline, idle: nil)
       loop do
         deadline = mono + idle if idle # (#816) a per-message deadline
@@ -1797,40 +3241,63 @@ module SmartWire
 
         body = read_n_until(len, deadline) or return false
         note_tx_tag(body) if r == 'C'
+        # (#1026 M-A) The drain after a cancel logs what it read, so that
+        # run_query_body applies the COMMIT rules of the main loop to it.
+        @drain_log << [r, body.split("\0").first.to_s.strip] if @drain_log && 'CNEZ'.include?(r)
+        add_notice(body.split("\0").first.to_s.strip, in_drain: true) if r == 'N' # (#983) also while a drain runs
         # (#237) The cancelled statement failed: inside a transaction, NPS
         # has aborted the transaction. Later statements must raise 25P02 and
         # COMMIT must raise 40000, never read as success.
         @tx_failed = true if r == 'E' && @in_tx
+        @drain_e = true if r == 'E' # (#1026) the drain read the server's error
         if r == 'Z'
           @busy = false
+          void_hold # (9.10.1)
           return true
         end
       end
     end
 
+    DRAIN_CHUNK = 65_536
     def read_n_until(n, deadline)
       while @rbuf.bytesize - @rpos < n
         if @resend_at && mono >= @resend_at
-          @resend_at = nil
-          send_cancel_request
+          cancel_tick
+          next # (#1026) cancel_tick can read ahead: test the need again
         end
-        left = deadline - mono
-        return nil if left <= 0
+        dl = deadline == :cancel ? @cancel_deadline : deadline
+        left = dl && dl - mono
+        return nil if left && left <= 0
 
-        left = [left, @resend_at - mono].min if @resend_at
-        left = 0 if left.negative?
+        left = [left, @resend_at - mono].compact.min if @resend_at
+        left = 0 if left&.negative?
 
-        case (chunk = @s.read_nonblock(n - (@rbuf.bytesize - @rpos), exception: false))
-        when :wait_readable then IO.select([@s], nil, nil, left)
-        when :wait_writable then IO.select(nil, [@s], nil, left)
+        # Drop the bytes that are read already, as fill does. Without this
+        # the buffer kept the whole drained answer, and each append copied
+        # it (take shares the tail of the buffer): the drain of a 20 MiB
+        # answer did not end in 90 s, so the drain deadline closed the
+        # socket under the running statement.
+        if @rpos.positive?
+          @rbuf = @rbuf.byteslice(@rpos, @rbuf.bytesize - @rpos)
+          @rpos = 0
+        end
+        # Read ahead (every read goes through this buffer): one system call
+        # for many small messages.
+        want = [n - (@rbuf.bytesize - @rpos), DRAIN_CHUNK].max
+        case (chunk = @s.read_nonblock(want, exception: false))
+        when :wait_readable then drain_wait(:read, left)
+        when :wait_writable then drain_wait(:write, left)
         when nil then return nil
-        else @rbuf << chunk
+        else
+          @rbuf << chunk
+          took(chunk.bytesize)
         end
       end
       take(n)
     end
 
     def close_quietly
+      send_held_before_close if @busy # (9.10.1) a held cancel goes before the close
       @s&.close
     rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
       nil
@@ -1863,10 +3330,158 @@ module SmartWire
 
     # Render '?' placeholders as literals (#80). Public for tests.
     def render_params(sql, params)
+      render_at(sql, SmartWire.placeholder_positions(sql), params)
+    end
+
+    # (#983) Run sql once with each Array of parameters in param_sets, and
+    # return one affected-row count per set (-1 when the tag has none).
+    #
+    #   c.execute_batch('INSERT INTO t VALUES (?, ?)', [[1, 'a'], [2, 'b']])  # => [1, 1]
+    #
+    # Under autocommit, a batch of two or more INSERT, UPDATE or DELETE sets
+    # runs in ONE transaction and commits once, as the Python driver (#835):
+    # a commit per row is slow on NPS. A failed set then rolls back every
+    # set, and the error says "no set is committed". Inside an open
+    # transaction (or with autocommit false) the driver opens none: a failed
+    # set fails that transaction (#237). The error names the failed set.
+    #
+    # The values bind with the literal rules of query_params. The sets go in
+    # chunks (at most BATCH_CHUNK_SETS statements or about BATCH_CHUNK_BYTES
+    # bytes) of statements in one SQL text. The template must be ONE
+    # statement; a trailing ';' and a trailing -- comment are taken off, so
+    # no set can hide the next one. Before each send the driver checks that
+    # the chunk splits into one statement per set.
+    def execute_batch(sql, param_sets)
+      raise Error, 'connection is closed' unless @s
+      raise Error, "SQL text must be a String, got #{sql.class}: nothing was sent" unless sql.is_a?(String)
+      raise Error, 'empty SQL statement: nothing was sent to the server' if sql.strip.empty?
+      raise Error, "param_sets must be an Array of Arrays, got #{param_sets.class}" unless param_sets.respond_to?(:to_a)
+
+      sets = param_sets.to_a
+      bad = sets.index { |p| !p.is_a?(Array) }
+      raise Error, "set #{bad + 1} must be an Array of parameters, got #{sets[bad].class}; nothing was sent" if bad
+
+      tpl = batch_template(sql)
+      positions = SmartWire.placeholder_positions(tpl)
+      return [] if sets.empty?
+
+      settle_claimed
+      own_tx = sets.size > 1 && @autocommit && !@in_tx &&
+               BATCH_TX_KEYWORDS.include?(SmartWire.statement_heads(tpl)&.first)
+      begin_transaction if own_tx
+      counts = []
+      @in_batch = true
+      begin
+        sets.each_slice(BATCH_CHUNK_SETS).each do |slice|
+          texts = []
+          slice.each do |params|
+            texts << render_at(tpl, positions, params)
+          rescue Error => e
+            raise batch_error(e, counts.size + texts.size + 1, sets.size, own_tx)
+          end
+          batch_chunks(texts) { |part| counts.concat(batch_send(part, counts.size, sets.size, own_tx)) }
+        end
+      ensure
+        @in_batch = false
+      end
+      commit if own_tx
+      counts
+    rescue Exception # rubocop:disable Lint/RescueException
+      rollback_after_block if own_tx
+      raise
+    end
+
+    # (#983) Client#prepare: a Statement for sql. A bad template (an
+    # unterminated literal or comment) raises here, before any send.
+    def prepare(sql) = Statement.new(self, sql)
+
+    private
+
+    BATCH_CHUNK_SETS = 1000
+    BATCH_CHUNK_BYTES = 1 << 20
+    BATCH_TX_KEYWORDS = %w[INSERT UPDATE DELETE].freeze
+
+    # (#983) The template without a trailing ';', blanks or -- comment. A
+    # cut is kept only when the rest still scans (a '--' inside a literal
+    # leaves an unterminated literal there, so that cut is not made). The
+    # template must then be exactly one statement.
+    def batch_template(sql)
+      t = sql
+      loop do
+        u = t.rstrip.sub(/;\z/, '')
+        k = u.rindex('--')
+        if k && !u[k..].include?("\n")
+          cut = u[0...k]
+          u = cut if SmartWire.statement_words(cut)
+        end
+        break if u == t
+
+        t = u
+      end
+      heads = SmartWire.statement_heads(t)
+      return t if heads && heads.size == 1
+
+      raise Error, "execute_batch takes one statement, the template has #{heads ? heads.size : 'an unknown number of'} " \
+                   'statements; nothing was sent'
+    end
+
+    # (#983) Split the rendered texts of a slice by size.
+    def batch_chunks(texts)
+      part = []
+      bytes = 0
+      texts.each do |t|
+        if part.any? && bytes + t.bytesize > BATCH_CHUNK_BYTES
+          yield part
+          part = []
+          bytes = 0
+        end
+        part << t
+        bytes += t.bytesize + 3
+      end
+      yield part if part.any?
+    end
+
+    # (#983) Send one chunk and give its counts. The client-side split check
+    # comes first: when the chunk does not split into one statement per set,
+    # nothing of it is sent.
+    def batch_send(texts, done, total, own_tx)
+      text = texts.join("\n;\n")
+      heads = SmartWire.statement_heads(text)
+      unless heads && heads.size == texts.size
+        raise batch_error(Error.new("the SQL text of #{texts.size} sets splits into #{heads ? heads.size : 'an unknown number of'} " \
+                                    'statements; nothing of this chunk was sent'), done + 1, total, own_tx)
+      end
+      begin
+        res = query_multi(text)
+      rescue Error => e
+        raise batch_error(e, done + (e.results&.size || 0) + 1, total, own_tx)
+      end
+      return res.map(&:update_count) if res.size == texts.size
+
+      raise batch_error(Error.new("the server gave #{res.size} results for #{texts.size} sets"), done + 1, total, own_tx)
+    end
+
+    # (#983) Name the failed set and what became of the others. The class
+    # and the SQLSTATE of the error stay.
+    def batch_error(err, k, total, own_tx)
+      state =
+        if own_tx then 'the batch transaction is rolled back, no set is committed'
+        elsif @in_tx then "sets before it ran in the open transaction#{@tx_failed ? ', which is now failed: roll back' : ''}"
+        elsif k > 1 then "sets 1-#{k - 1} are committed"
+        else 'no set ran'
+        end
+      add_note_to(err, "execute_batch: set #{k} of #{total} failed; #{state}")
+      err
+    end
+
+    # Bind params at the placeholder positions of sql (#80, #983).
+    def render_at(sql, positions, params)
+      raise Error, "parameters must be an Array, got #{params.class}" unless params.is_a?(Array)
+
       out = +''
       prev = 0
       p = 0
-      SmartWire.placeholder_positions(sql).each do |i|
+      positions.each do |i|
         raise Error, "parameter #{p + 1} not supplied" if p >= params.size
         out << sql[prev...i] << literal(params[p])
         p += 1
@@ -1877,12 +3492,24 @@ module SmartWire
       out
     end
 
+    public
+
     # Close the connection. When a statement runs in another thread (#188,
     # F2 addendum 4), close first cancels it and waits until that thread has
     # drained the answer to 'Z'. It sends the cancel again at half of
     # drain_seconds and closes under the statement only at the full deadline:
     # a close under a running query restarts an NPS 7.2 system.
     def close
+      # A close from the on_notice handler comes in the middle of the answer
+      # of the statement that called the handler. The handler runs inside
+      # the reader, so the driver cannot read that answer to its end first,
+      # and a close under a running query restarts NPS 7.2 (#188). Before,
+      # the socket closed there, and the statement then failed with a raw
+      # NoMethodError.
+      if @in_handler && @busy
+        raise Error, 'close inside the on_notice handler: the statement that called the handler still runs; ' \
+                     'close after it has ended; nothing was closed'
+      end
       if @streaming
         # (#816) Never close the socket in the middle of a stream (#188).
         # Inside the each_row block the stream cannot end here: leave the
@@ -1892,27 +3519,41 @@ module SmartWire
         # An open RowStream that no thread reads: drain it on the socket
         # (from any thread), then close. A failed drain already closed.
         if @open_stream && !@open_stream.reading?
-          st = @open_stream
-          st.send(:mark_ended, :lost)
+          @open_stream.send(:mark_ended, :lost)
           begin
-            end_open_stream(st)
+            # (#1026 S-A) Take the claim of the stream over, then drain it.
+            settle_claimed
           rescue ConnectionLostError
             nil # the connection is closed, which is what close asked for
+          rescue Error
+            nil # another caller runs a statement now: wait for it below
           end
         end
       end
       wait_other_statement
-      @s&.close
-      @s = nil
-      @in_tx = @tx_failed = false
+      close_quietly # (9.10.1) sends a held cancel before the close
+      nil
     end
 
     private
 
+    # (#1026 S-E) Under the claim lock: a statement of another thread runs,
+    # or its late-cancel read runs (a close under that read raised a raw
+    # IOError in the other thread).
+    # (#1026 S-G) Another fiber of the same thread counts too: under a Fiber
+    # scheduler, a close from fiber B closed the socket under the read of
+    # fiber A and deadlocked. Now it cancels and waits, as for a thread.
+    def statement_elsewhere?
+      return true if @late_reader && !@late_reader.equal?(Fiber.current)
+      return false unless @running.nonzero?
+
+      (@query_thread && @query_thread != Thread.current) || (@owner && !@owner.equal?(Fiber.current))
+    end
+
     def wait_other_statement
       return unless @cancel_mutex # an instance built without initialize (tests)
 
-      other = @cancel_mutex.synchronize { @running.nonzero? && @query_thread && @query_thread != Thread.current }
+      other = @cancel_mutex.synchronize { statement_elsewhere? }
       return unless other
 
       start = mono
@@ -1920,7 +3561,7 @@ module SmartWire
       cancel
       resent = false
       @cancel_mutex.synchronize do
-        while @running.nonzero? && (left = start + limit - mono).positive?
+        while statement_elsewhere? && (left = start + limit - mono).positive?
           if !resent && mono - start >= limit / 2.0
             resent = true
             @cancel_mutex.unlock
@@ -1934,7 +3575,7 @@ module SmartWire
           wait_for = resent ? left : [left, start + (limit / 2.0) - mono].min
           @cancel_cv.wait(@cancel_mutex, wait_for) if wait_for.positive?
         end
-        return if @running.zero?
+        return unless statement_elsewhere?
       end
       warn 'smartwire: WARNING - the statement in another thread did not end within ' \
            "#{limit} s after the cancel; closing the connection"
@@ -2199,6 +3840,11 @@ module SmartWire
       # keep the stored encoding — see decode paths) + ISO dates. (#271) These
       # are statements: the #188 rules apply, not the handshake deadline.
       @io_deadline = nil
+      # (#1024, owner decision 2026-12-11) Announce the client version first.
+      # NPS 11.2 refuses JSON, JSONB and JSONPATH to a client that does not
+      # announce Release 11.2 or later (live: "Client does not support JSON
+      # datatype"). The Go driver sends the same text; NPS 7.2 accepts it.
+      execute("set client_version = '#{CLIENT_VERSION}'")
       query("set nz_encoding to 'utf8'")
       execute("set DateStyle to 'ISO'") # (#488) the driver's own SET passes
       self
@@ -2306,7 +3952,7 @@ module SmartWire
     # (#271) Wait until io is ready, at most until the connect deadline.
     def wait_io(io, dir)
       left = @io_deadline - mono
-      ready = left.positive? && (dir == :read ? IO.select([io], nil, nil, left) : IO.select(nil, [io], nil, left))
+      ready = left.positive? && SmartWire.wait_ready(io, dir, left)
       return if ready
 
       sock = @s
@@ -2385,6 +4031,8 @@ module SmartWire
 
     # Reads go through a buffer (#188): readpartial either returns bytes or
     # raises before it returns any, so an interrupt never loses a byte.
+    TIMEOUT_MSG = 'query timeout: the query timeout expired (the server did not answer ' \
+                  'within the timeout); the statement was cancelled (SQLSTATE 57014)'
     def fill(n)
       @rbuf ||= +''.b # an instance made with allocate (tests) has no buffer yet
       @rpos ||= 0
@@ -2399,7 +4047,7 @@ module SmartWire
           if @io_deadline
             # (#271) Handshake: read without a block past the deadline. Try
             # the read first: a TLS socket can hold decrypted bytes that
-            # IO.select does not see.
+            # a wait on the socket does not see.
             case (chunk = @s.read_nonblock(want, exception: false))
             when :wait_readable then wait_io(@s, :read)
             when :wait_writable then wait_io(@s, :write)
@@ -2412,18 +4060,45 @@ module SmartWire
             case (chunk = @s.read_nonblock(want, exception: false))
             when :wait_readable, :wait_writable
               t0 = mono
-              ready = @wait_budget.positive? &&
-                      (chunk == :wait_readable ? IO.select([@s], nil, nil, @wait_budget) : IO.select(nil, [@s], nil, @wait_budget))
+              dir = chunk == :wait_readable ? :read : :write
+              # (9.10.1) The budget is used up and the reader did not wait
+              # yet: a 5 ms probe first. A byte in that time is read (the
+              # answer may end now); no byte means the reader waits on the
+              # server, and the timeout cancels at once.
+              ready = if @wait_budget.positive? then reader_wait(dir, @wait_budget)
+                      else @cancel_out_run != @running && SmartWire.wait_ready(@s, dir, HOLD_PROBE)
+                      end
               @wait_budget -= mono - t0
-              unless ready
-                raise QueryTimeoutError, 'query timeout: the server did not answer within the each_row ' \
-                                         'timeout; the statement was cancelled (SQLSTATE 57014)'
+              if ready && !@wait_budget.positive? && !@budget_out_at
+                # The timeout moment. Bytes arrive: hold the cancel (took
+                # sends it after 8 MiB or 1 s of reading with no 'Z'). The
+                # 30 s bound also holds when the caller stops reading.
+                @budget_out_at = mono
+                @cancel_mutex.synchronize { start_hold(@running, public: false) }
               end
+              raise QueryTimeoutError, TIMEOUT_MSG unless ready
             when nil then raise EOFError
-            else @rbuf << chunk
+            else
+              @rbuf << chunk
+              took(chunk.bytesize)
+              # The held cancel of the timeout went out (8 MiB, 1 s or the
+              # 30 s bound) and the answer goes on: the timeout ends the
+              # statement now. Without this, a server that sends with no
+              # gap never reached the wait above, and the statement ended
+              # with the server's "Query was cancelled.", not the timeout.
+              raise QueryTimeoutError, TIMEOUT_MSG if @budget_out_at && @cancel_out_run == @running
             end
           else
-            @rbuf << @s.readpartial(want)
+            # (9.10.1) Read what has arrived; mark a wait on the server, so
+            # that cancel() knows whether to send at once or hold.
+            case (chunk = @s.read_nonblock(want, exception: false))
+            when :wait_readable then reader_wait(:read, nil)
+            when :wait_writable then reader_wait(:write, nil)
+            when nil then raise EOFError
+            else
+              @rbuf << chunk
+              took(chunk.bytesize)
+            end
           end
         rescue EOFError
           # (#252) ConnectionLostError: the link is lost, not a protocol error.
@@ -2682,6 +4357,7 @@ module SmartWire
         read_body # (#237) 'I' has a length and a body too (live framing)
         if r == 'Z'
           @busy = false
+          void_hold # (9.10.1)
           return
         end
       end
@@ -2713,7 +4389,19 @@ module SmartWire
       # the server refuses the ISO "T" form of DateTime. Send the wall-clock
       # time with all six digits of microseconds. NPS TIMESTAMP has no zone,
       # so the offset is not sent (the server ignored it before too).
-      when Time, DateTime then "'#{v.strftime('%Y-%m-%d %H:%M:%S.%6N')}'"
+      when Time, DateTime
+        # (#983) Year 0 and below are BC: NPS reads "0001-01-01 ... BC" for
+        # Ruby year 0, and refuses a minus year.
+        # (#1026) A DateTime (like a Date) holds Julian fields before 1582
+        # (Date::ITALY), and NPS reads the fields as proleptic Gregorian:
+        # the literal named another day. gregorian gives the fields of the
+        # SAME day. A Time is always proleptic Gregorian.
+        v = v.gregorian if v.is_a?(DateTime)
+        "'#{SmartWire.bc_text(v.year, v.strftime('-%m-%d %H:%M:%S.%6N'))}'"
+      when Date
+        g = v.gregorian # (#1026) the Gregorian fields of the same day (see above)
+        "'#{SmartWire.bc_text(g.year, g.strftime('-%m-%d'))}'" # (#983) also BC
+      when Blob then "X'#{v.unpack1('H*')}'" # (#983) binary data as the hex literal
       when true then 'true'
       when false then 'false'
       when Integer then ' ' + v.to_s
@@ -3291,23 +4979,12 @@ module SmartWire
       g&.kill unless g.nil? || g == Thread.current
     end
 
-    # A cancel for statement seq only.
+    # A cancel for statement seq only. (9.10.1) It follows the rules of
+    # cancel(): one send at a time, held while the reader takes bytes, and
+    # the statement reads a late answer to it. Before, this send went out
+    # with no check, also when the answer had just completed.
     def cancel_statement(seq)
-      return unless @backend_pid && @backend_key && @peer
-
-      @cancel_mutex.synchronize do
-        return unless @running == seq
-
-        @cancel_inflight += 1
-      end
-      begin
-        send_cancel_request
-      ensure
-        @cancel_mutex.synchronize do
-          @cancel_inflight -= 1
-          @cancel_cv.broadcast
-        end
-      end
+      cancel_run(seq) if @backend_pid && @backend_key && @peer
     end
 
     # (#656, owner decision) A server-named log file opens exclusively and
@@ -3383,8 +5060,8 @@ module SmartWire
   # its own two bytes, padded to even length. Null bitmap at record offset 2,
   # bit k = PHYSICAL field k, LSB-first per byte. CHAR/VARCHAR carry the
   # STORED encoding regardless of session nz_encoding: the connect option
-  # char_varchar_encoding (#950, default LATIN9) decodes them. N-types and
-  # JSON are UTF-8.
+  # char_varchar_encoding (#950, default LATIN9) decodes them. N-types are
+  # UTF-8. JSON, JSONB and JSONPATH are UTF-8 or LATIN9 (#1063, json_encoding).
   class DbosDesc
 
     def self.parse(body)
@@ -3432,7 +5109,8 @@ module SmartWire
 
     # (#950) enc is the CharVarcharEncoding of the connection (nil: LATIN9).
     # names is the Array of Column of the row set, for the error text.
-    def decode_tuple(body, cols, enc = nil, names = nil)
+    # (#1063) json is the json_encoding of the connection (nil: :auto).
+    def decode_tuple(body, cols, enc = nil, names = nil, json = nil)
       enc ||= CHAR_VARCHAR_ENCODINGS['latin9']
       rec_len = body[0, 4].unpack1('l>')
       rec = body[4, rec_len]
@@ -3459,12 +5137,17 @@ module SmartWire
             s = char_text(rec[pos + 2, len], enc, i, names)
             s = s.ljust(flen) if @type[i] == C::SW_VARFIXEDCHAR
             s
-          when C::SW_NCHAR, C::SW_NVARCHAR, C::SW_JSON, C::SW_JSONB, C::SW_JSONPATH
+          when C::SW_JSON, C::SW_JSONB, C::SW_JSONPATH
+            # (#1063, 9.11) UTF-8, else LATIN9: NPS keeps the bytes of the
+            # stored value and has no fixed encoding for these types.
+            len = rec[pos, 2].unpack1('v') - 2
+            SmartWire.json_text(rec[pos + 2, len], json, i, names)
+          when C::SW_NCHAR, C::SW_NVARCHAR
             len = rec[pos, 2].unpack1('v') - 2
             # (#1000) NPS stores these types as UTF-8. Invalid bytes raise
             # CharDecodeError: a String with bad bytes would fail later, far
             # from the column that holds them, or reach the caller's data.
-            s = SmartWire.utf8_text(rec[pos + 2, len], i, names, 'an NCHAR, NVARCHAR or JSON')
+            s = SmartWire.utf8_text(rec[pos + 2, len], i, names, 'an NCHAR or NVARCHAR')
             # (#486) The dbos size of NCHAR(n) is n, the character count
             # (live 7.2 and 11.2), not a byte count: pad to n characters.
             s = s.ljust(flen) if @type[i] == C::SW_NCHAR
@@ -3618,3 +5301,7 @@ module SmartWire
     end
   end
 end
+
+require_relative 'smartwire/pool' # (#983)
+require_relative 'smartwire/session' # (#983)
+require_relative 'smartwire/catalog' # (#1017)

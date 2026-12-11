@@ -75,7 +75,8 @@ class FakeCursor:
             c._send("begin", auto=True)
         self._rows, self.description = c._send(sql), None
         if self._rows is not None:
-            self.description = [("col", 23, None, None, None, None, None)]
+            name = "VERSION" if "version()" in sql.lower() else "col"
+            self.description = [(name, 23, None, None, None, None, None)]
         else:
             self._rows = []
 
@@ -163,7 +164,7 @@ class FakeNpsConnection:
             (self.pending if self.in_transaction
              else self.server.committed).append(int(m.group(1)))
             return None
-        if s == "select version()":
+        if s == "select version() as version":   # #1019: the catalog file
             return [("Release 11.2.1.0 [Build 1]",)]
         if s == "select identifier_case":
             return [("UPPERCASE",)]

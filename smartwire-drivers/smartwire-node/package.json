@@ -29,11 +29,20 @@
   "files": [
     "dist/",
     "session-settings.json",
+    "catalog-queries.json",
     "README.md",
     "LICENSE"
   ],
   "engines": {
     "node": ">=18"
+  },
+  "peerDependencies": {
+    "kerberos": "^2.2.0 || ^7.0.0"
+  },
+  "peerDependenciesMeta": {
+    "kerberos": {
+      "optional": true
+    }
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

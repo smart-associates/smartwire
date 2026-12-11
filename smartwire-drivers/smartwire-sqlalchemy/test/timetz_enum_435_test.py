@@ -12,6 +12,7 @@ import sys
 import warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "driver-src"))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "smartwire-python", "driver-src"))
 warnings.simplefilter("ignore")
@@ -21,26 +22,16 @@ from sqlalchemy.sql import sqltypes  # noqa: E402
 import smartwire_sqlalchemy  # noqa: E402,F401
 from smartwire_sqlalchemy import base  # noqa: E402
 from smartwire_sqlalchemy.smartwire import NetezzaDialect_smartwire  # noqa: E402
+from catalog_replay import ReplayConn  # noqa: E402
 
 
-class Result:
-    def __init__(self, rows):
-        self.rows = rows
-
-    def fetchall(self):
-        return self.rows
-
-
-class Conn:
-    def execute(self, stmt, params=None):
-        return Result([("TTZ", 1266, None, True, 12, "TIME WITH TIME ZONE", None)])
-
-
+conn = ReplayConn([("columns", dict(schema="ADMIN", relation="T"), [
+    {"attname": "TTZ", "atttypid": 1266, "attnotnull": False,
+     "attcolleng": 12, "format_type": "TIME WITH TIME ZONE"}])])
 d = NetezzaDialect_smartwire()
-d.get_table_oid = lambda *a, **k: 42
 d.is_system_in_lowercase = lambda: False
 
-col = d.get_columns(Conn(), "t")[0]
+col = d.get_columns(conn, "t")[0]
 assert isinstance(col["type"], sqltypes.Time), col
 assert not isinstance(col["type"], sqltypes.DateTime), col
 assert col["type"].timezone is True, col

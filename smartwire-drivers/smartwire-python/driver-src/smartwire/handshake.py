@@ -534,8 +534,7 @@ class Handshake():
                             self._usock, server_hostname=self._krb_host)
                     else:
                         self._usock = ssl_context.wrap_socket(self._usock)
-                    self._sock = core._ExactFile(
-                        self._usock.makefile(mode="rwb"))
+                    self._sock = core._socket_file(self._usock)
                     secured = True
                     self.log.info("Secured Connect Success")
                 except ssl.SSLError as tls_err:
