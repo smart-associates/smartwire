@@ -229,6 +229,23 @@ public sealed class WireProtocol : IDisposable
         var b = await ReadNA(4, async).ConfigureAwait(false);
         return (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
     }
+    private async ValueTask SendA(byte[] payload, bool async)
+    {
+        if (!async) { Send(payload); return; }
+        int total = payload.Length + 4;
+        await _s.WriteAsync(new byte[] { (byte)(total >> 24), (byte)(total >> 16), (byte)(total >> 8), (byte)total }).ConfigureAwait(false);
+        await _s.WriteAsync(payload).ConfigureAwait(false);
+        await _s.FlushAsync().ConfigureAwait(false);
+    }
+    private async ValueTask ExpectNA(string step, bool async)
+    {
+        if (!async) { ExpectN(step); return; }
+        byte r = await ReadByteA(true).ConfigureAwait(false);
+        if (r == 'N') return;
+        // The error text after 'E' is read with the sync deadline read (#273, #355).
+        if (r == 'E') throw new SmartWireException($"{step}: authentication failed: {ReadErrorBody()} (frame 'E')");
+        throw new SmartWireException($"{step}: expected 'N' got 0x{r:x2}");
+    }
     private async ValueTask WriteFlushA(byte[] data, bool async)
     {
         if (!async) { _s.Write(data); _s.Flush(); return; }
@@ -415,7 +432,7 @@ public sealed class WireProtocol : IDisposable
     /// <summary>
     /// Upgrade the plain socket to TLS, verifying the certificate when asked.
     /// </summary>
-    private Stream UpgradeToTls(string host, int securityLevel)
+    private async ValueTask<Stream> UpgradeToTlsA(string host, int securityLevel, bool async, CancellationToken ct)
     {
         var options = TlsOptions(host);
 
@@ -447,7 +464,9 @@ public sealed class WireProtocol : IDisposable
 
         try
         {
-            ssl.AuthenticateAsClient(options);
+            // #1016: the async handshake with the same options and checks.
+            if (async) await ssl.AuthenticateAsClientAsync(options, ct).ConfigureAwait(false);
+            else ssl.AuthenticateAsClient(options);
         }
         catch (System.Security.Authentication.AuthenticationException e) when (!certRejected)
         {
@@ -772,13 +791,35 @@ public sealed class WireProtocol : IDisposable
                         string? password, int securityLevel = 0,
                         string? krb5Username = null, string? krb5Password = null, string? krb5Domain = null,
                         string? sslVerify = null, string? sslRootCert = null)
+        => ConnectA(host, port, database, user, password, securityLevel, krb5Username, krb5Password, krb5Domain,
+                    sslVerify, sslRootCert, false, default).GetAwaiter().GetResult();
+
+    /// <summary>#1016: Connect with real async socket I/O. The token stops
+    /// the TCP dial and the TLS handshake (no statement runs then, so a
+    /// close is safe); the session bootstrap statements run to their end.</summary>
+    internal ValueTask ConnectAsync(string host, int port, string database, string user,
+                        string? password, int securityLevel, string? krb5Username, string? krb5Password, string? krb5Domain,
+                        string? sslVerify, string? sslRootCert, CancellationToken ct)
+        => ConnectA(host, port, database, user, password, securityLevel, krb5Username, krb5Password, krb5Domain,
+                    sslVerify, sslRootCert, true, ct);
+
+    internal async ValueTask ConnectA(string host, int port, string database, string user,
+                        string? password, int securityLevel, string? krb5Username, string? krb5Password, string? krb5Domain,
+                        string? sslVerify, string? sslRootCert, bool async, CancellationToken ct)
     {
         // PR #194 review: every refusal and failure in the handshake closes
         // the socket at once, not at garbage collection.
         try
         {
-            ConnectCore(host, port, database, user, password, securityLevel,
-                        krb5Username, krb5Password, krb5Domain, sslVerify, sslRootCert);
+            await ConnectCoreA(host, port, database, user, password, securityLevel,
+                        krb5Username, krb5Password, krb5Domain, sslVerify, sslRootCert, async, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (async && ct.IsCancellationRequested && e is not OperationCanceledException)
+        {
+            // #1016: the token closed the socket during the login; the read
+            // failed because of that, so the caller gets a cancellation.
+            Dispose();
+            throw new OperationCanceledException("OpenAsync: the token cancelled the login before any statement; the socket is closed", e, ct);
         }
         catch (Exception)
         {
@@ -838,10 +879,10 @@ public sealed class WireProtocol : IDisposable
         SessionSettings.Debug?.Invoke(w);
     }
 
-    private void ConnectCore(string host, int port, string database, string user,
+    private async ValueTask ConnectCoreA(string host, int port, string database, string user,
                              string? password, int securityLevel,
                              string? krb5Username, string? krb5Password, string? krb5Domain,
-                             string? sslVerify, string? sslRootCert)
+                             string? sslVerify, string? sslRootCert, bool async, CancellationToken ct)
     {
         SslVerify = NormaliseSslVerify(sslVerify, sslRootCert);
         SslRootCert = sslRootCert;
@@ -865,7 +906,14 @@ public sealed class WireProtocol : IDisposable
                 + "allows only cleartext; use SecurityLevel=2 or 3, or remove the certificate "
                 + "setting. No connection was opened.");
         _tcp = new TcpClient();
-        _tcp.Connect(host, port);
+        // #1016: the token of OpenAsync closes the socket until the login
+        // ends. No statement runs then, so a close cannot hit a running
+        // query (#188). The session statements below run to their end.
+        var loginReg = async && ct.CanBeCanceled
+            ? ct.UnsafeRegister(static o => { try { ((TcpClient)o!).Dispose(); } catch (Exception) { /* closing */ } }, _tcp)
+            : default;
+        if (async) await _tcp.ConnectAsync(host, port, ct).ConfigureAwait(false);
+        else _tcp.Connect(host, port);
         // F2 addendum 4: the cancel dials this address, not a new DNS lookup.
         _peer = _tcp.Client.RemoteEndPoint as System.Net.IPEndPoint;
         _tcp.NoDelay = true;
@@ -874,29 +922,29 @@ public sealed class WireProtocol : IDisposable
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
         ushort version = 6;
-        Send(Cat(I16(HSV2_CLIENT_BEGIN), I16(version)));
+        await SendA(Cat(I16(HSV2_CLIENT_BEGIN), I16(version)), async).ConfigureAwait(false);
         ushort hsVersion;
         while (true)
         {
-            byte r = ReadByte();
+            byte r = (await ReadByteA(async).ConfigureAwait(false));
             if (r == 'N') { hsVersion = version; break; }
             if (r == 'M')
             {
-                int offered = ReadByte() - '0';
+                int offered = (await ReadByteA(async).ConfigureAwait(false)) - '0';
                 // #52: the server may only walk DOWN; anything else is
                 // malformed and would loop forever.
                 if (offered < 1 || offered >= version)
                     throw new SmartWireException($"version negotiation: server offered invalid version {offered}");
                 version = (ushort)offered;
-                Send(Cat(I16(HSV2_CLIENT_BEGIN), I16(version)));
+                await SendA(Cat(I16(HSV2_CLIENT_BEGIN), I16(version)), async).ConfigureAwait(false);
             }
             else if (r == 'E') throw new SmartWireException($"version negotiation: authentication failed: {ReadErrorBody()} (frame 'E')");
             else throw new SmartWireException($"version negotiation: byte 0x{r:x2}");
         }
 
         // 2. database
-        Send(Cat(I16(HSV2_DB), Str(database)));
-        ExpectN("send_database");
+        await SendA(Cat(I16(HSV2_DB), Str(database)), async).ConfigureAwait(false);
+        await ExpectNA("send_database", async).ConfigureAwait(false);
 
         // 3. secure session. 'S' = server will do TLS: send SSL_CONNECT and
         // upgrade the stream in place; 'N' = proceed in the clear.
@@ -906,8 +954,8 @@ public sealed class WireProtocol : IDisposable
         // #752: a certificate check asks for TLS the same way; at level 0 the
         // server answers 'N' even when it offers TLS.
         if ((RequireForwardSecrecy || certCheck) && securityLevel == 0) securityLevel = 2;
-        Send(Cat(I16(HSV2_SSL_NEGOTIATE), I32(securityLevel)));
-        byte sec = ReadByte();
+        await SendA(Cat(I16(HSV2_SSL_NEGOTIATE), I32(securityLevel)), async).ConfigureAwait(false);
+        byte sec = (await ReadByteA(async).ConfigureAwait(false));
         // #134 amendment: cleartext is worse than a TLS session without
         // forward secrecy. Close before the USER frame (no login byte). This
         // check comes first, so the key always gives its own text.
@@ -927,8 +975,8 @@ public sealed class WireProtocol : IDisposable
               + "SslRootCert is set); refusing to continue in cleartext");
         if (sec == 'S')
         {
-            Send(Cat(I16(HSV2_SSL_CONNECT), I32(0)));
-            _s = UpgradeToTls(host, securityLevel);
+            await SendA(Cat(I16(HSV2_SSL_CONNECT), I32(0)), async).ConfigureAwait(false);
+            _s = await UpgradeToTlsA(host, securityLevel, async, ct).ConfigureAwait(false);
         }
         else if (sec == 'E')
             throw new SmartWireException($"secure_session: authentication failed: {ReadErrorBody()} (frame 'E', securityLevel {securityLevel})");
@@ -936,28 +984,28 @@ public sealed class WireProtocol : IDisposable
             throw new SmartWireException($"secure_session: byte 0x{sec:x2} (securityLevel {securityLevel})");
 
         // 4. HSV2 handshake
-        Send(Cat(I16(HSV2_USER), Str(user)));
-        ExpectN("USER");
-        Send(Cat(I16(HSV2_PROTOCOL), I16(3), I16(5)));
-        ExpectN("PROTOCOL");
-        Send(Cat(I16(HSV2_REMOTE_PID), I32(Environment.ProcessId)));
-        ExpectN("REMOTE_PID");
-        Send(Cat(I16(HSV2_CLIENT_TYPE), I16(AnnouncedClientType)));
-        ExpectN("CLIENT_TYPE");
+        await SendA(Cat(I16(HSV2_USER), Str(user)), async).ConfigureAwait(false);
+        await ExpectNA("USER", async).ConfigureAwait(false);
+        await SendA(Cat(I16(HSV2_PROTOCOL), I16(3), I16(5)), async).ConfigureAwait(false);
+        await ExpectNA("PROTOCOL", async).ConfigureAwait(false);
+        await SendA(Cat(I16(HSV2_REMOTE_PID), I32(Environment.ProcessId)), async).ConfigureAwait(false);
+        await ExpectNA("REMOTE_PID", async).ConfigureAwait(false);
+        await SendA(Cat(I16(HSV2_CLIENT_TYPE), I16(AnnouncedClientType)), async).ConfigureAwait(false);
+        await ExpectNA("CLIENT_TYPE", async).ConfigureAwait(false);
         if (hsVersion == CP_VERSION_5)
         {
-            Send(Cat(I16(HSV2_64BIT_VARLENA), I16(1)));
-            ExpectN("64BIT_VARLENA");
+            await SendA(Cat(I16(HSV2_64BIT_VARLENA), I16(1)), async).ConfigureAwait(false);
+            await ExpectNA("64BIT_VARLENA", async).ConfigureAwait(false);
         }
-        Send(Cat(I16(HSV2_CLIENT_DONE), Str(""))); // no ack follows
+        await SendA(Cat(I16(HSV2_CLIENT_DONE), Str("")), async).ConfigureAwait(false); // no ack follows
 
         // 5. authenticate: 'R' + int32 code; MD5/SHA-256 of salt||password,
         // base64 with trailing '=' stripped.
-        byte t = ReadByte();
-        if (t == 'N') t = ReadByte();
+        byte t = (await ReadByteA(async).ConfigureAwait(false));
+        if (t == 'N') t = (await ReadByteA(async).ConfigureAwait(false));
         if (t == 'E') throw new SmartWireException($"auth: authentication failed: {ReadErrorBody()} (frame 'E')");
         if (t != 'R') throw new SmartWireException($"auth: expected 'R' got 0x{t:x2}");
-        int code = ReadI32();
+        int code = (await ReadI32A(async).ConfigureAwait(false));
         // With Kerberos requested, a password code is a downgrade: refuse it
         // before the password or its salted hash is written (#54).
         if ((code == AUTH_REQ_PASSWORD || code == AUTH_REQ_MD5 || code == AUTH_REQ_SHA256)
@@ -981,15 +1029,15 @@ public sealed class WireProtocol : IDisposable
                       + "requested; the server is not authenticated, refusing to continue");
                 break;
             case AUTH_REQ_PASSWORD:
-                Send(Str(password!));
+                await SendA(Str(password!), async).ConfigureAwait(false);
                 break;
             case AUTH_REQ_MD5:
             case AUTH_REQ_SHA256:
             {
-                var salt = ReadN(2);
+                var salt = (await ReadNA(2, async).ConfigureAwait(false));
                 var input = salt.Concat(Encoding.UTF8.GetBytes(password!)).ToArray();
                 byte[] digest = code == AUTH_REQ_MD5 ? MD5.HashData(input) : SHA256.HashData(input);
-                Send(Str(Convert.ToBase64String(digest).TrimEnd('=')));
+                await SendA(Str(Convert.ToBase64String(digest).TrimEnd('=')), async).ConfigureAwait(false);
                 break;
             }
             case AUTH_REQ_KRB5:
@@ -1016,13 +1064,13 @@ public sealed class WireProtocol : IDisposable
         // consume the auth response stream up to ReadyForQuery
         while (true)
         {
-            byte r = ReadByte();
-            if (r != 'R' && r != 'N' && r != 'E') ReadN(8);
-            if (r == 'R') ReadN(4);
+            byte r = (await ReadByteA(async).ConfigureAwait(false));
+            if (r != 'R' && r != 'N' && r != 'E') await ReadNA(8, async).ConfigureAwait(false);
+            if (r == 'R') await ReadNA(4, async).ConfigureAwait(false);
             else if (r == 'K')
             {
                 // #102: keep pid and secret key for the CancelRequest.
-                var k = ReadN(8);
+                var k = (await ReadNA(8, async).ConfigureAwait(false));
                 BackendPid = (k[0] << 24) | (k[1] << 16) | (k[2] << 8) | k[3];
                 BackendKey = (k[4] << 24) | (k[5] << 16) | (k[6] << 8) | k[7];
                 HasBackendKey = true;
@@ -1039,16 +1087,19 @@ public sealed class WireProtocol : IDisposable
             }
         }
 
+        // #1016: the login has ended; from here the token closes nothing.
+        loginReg.Dispose();
+        ct.ThrowIfCancellationRequested();
         // 6. session bootstrap. #1024 (owner decision): the client version
         // comes first. NPS 11.2 sends JSON, JSONB and JSONPATH only to a
         // client that says it is Release 11.2 or later; with no version it
         // fails "Client does not support JSON datatype". NPS 7.2 accepts
         // the statement. The same text as the Go and JDBC drivers.
-        Query(ClientVersionSql);
+        await QueryA(ClientVersionSql, null, async).ConfigureAwait(false);
         // UTF-8 for frontend-computed text (dbos tuples keep the stored
         // encoding — see the decode paths) + ISO dates.
-        Query("set nz_encoding to 'utf8'");
-        Query("set DateStyle to 'ISO'");
+        await QueryA("set nz_encoding to 'utf8'", null, async).ConfigureAwait(false);
+        await QueryA("set DateStyle to 'ISO'", null, async).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1532,7 +1583,10 @@ public sealed class WireProtocol : IDisposable
         }
         if (runId != 0)
         {
-            try { CancelRunning(runId); }
+            // #1016: the cancel send dials a new socket and reads it to EOF
+            // (up to 5 s). An async close does that on a pool thread, so the
+            // caller of CloseAsync does not wait for it.
+            try { if (async) await Task.Run(() => CancelRunning(runId)).ConfigureAwait(false); else CancelRunning(runId); }
             catch (Exception e)
             {
                 string w = $"smartwire: WARNING - close during a statement: the cancel request failed: {e.Message}";

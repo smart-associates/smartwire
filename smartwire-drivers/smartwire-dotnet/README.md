@@ -615,7 +615,7 @@ conn.Open();
 | `SessionQueryTimeout` | `int` | The `query_timeout` of the session in seconds. `0` is no limit. |
 | `DebugLog` | `static Action<string>?` | Optional sink. The driver writes one line for each applied session setting. |
 
-`OpenAsync` and `CloseAsync` are the `DbConnection` base methods, which call `Open()` and `Close()`.
+`OpenAsync`, `CloseAsync` and `DisposeAsync` use real async socket I/O (#1016). See [Async methods](#async-methods-1016).
 
 ### Async methods (#1016)
 
@@ -623,6 +623,14 @@ Each async method runs the same code as its sync method, with real async
 socket I/O. No thread waits for the server, and the async producer of a
 data reader is an async call, not a thread.
 
+- `OpenAsync`: the pool wait, the TCP dial, the TLS handshake, the login
+  and the session statements. Its token ends the pool wait and the login.
+  No statement runs during the login, so the driver closes the socket
+  then, and the Task ends as Canceled. The session statements after the
+  login run to their end. The Kerberos exchange stays sync.
+- `CloseAsync` and `DisposeAsync` of the connection: a statement that runs
+  on another call gets the cancel request and drains first (#188); the
+  ROLLBACK of a pooled session uses async I/O too.
 - `ExecuteNonQueryAsync`, `ExecuteScalarAsync`, `ExecuteReaderAsync`,
   `ReadAsync`, `NextResultAsync`, the reader's `CloseAsync` and
   `DisposeAsync`, `BeginTransactionAsync`, the transaction's `CommitAsync`,

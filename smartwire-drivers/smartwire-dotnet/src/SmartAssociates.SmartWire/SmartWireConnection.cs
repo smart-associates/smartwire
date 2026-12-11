@@ -129,8 +129,18 @@ public sealed class SmartWireConnection : DbConnection
     // (#29) the server can end the session (a load error), so ask the wire too
     public override ConnectionState State => _state == ConnectionState.Open && !Wire.IsOpen ? ConnectionState.Closed : _state;
 
-    public override void Open()
+    public override void Open() => OpenA(false, default).GetAwaiter().GetResult();
+
+    /// <summary>#1016: Open with real async socket I/O: the pool wait, the
+    /// TCP dial, the TLS handshake, the login and the session statements.
+    /// The token stops the pool wait, the dial and the TLS handshake. The
+    /// Kerberos exchange stays sync (the GSS library call is sync).</summary>
+    public override Task OpenAsync(CancellationToken cancellationToken)
+        => OpenA(true, cancellationToken).AsTask();
+
+    private async ValueTask OpenA(bool async, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         if (State == ConnectionState.Open) return;
         // #982: the server ended the pooled session (State shows Closed) and
         // the application calls Open with no Close. The lease of the dead
@@ -228,7 +238,8 @@ public sealed class SmartWireConnection : DbConnection
                 // changed environment or settings file gives another pool,
                 // so a lent session always has the settings of this Open.
                 var pool = SessionPool.For(PoolKey(_connectionString, session), maxPool, TimeSpan.FromSeconds(idleLife));
-                var lease = pool.Rent(TimeSpan.FromSeconds(poolWait));
+                var lease = async ? await pool.RentAsync(TimeSpan.FromSeconds(poolWait), ct).ConfigureAwait(false)
+                                  : pool.Rent(TimeSpan.FromSeconds(poolWait));
                 _lease = lease;
                 if (lease.Reused is { } idle)
                 {
@@ -247,7 +258,7 @@ public sealed class SmartWireConnection : DbConnection
                 }
                 ResetSessionState();
             }
-            Wire.Connect(
+            await Wire.ConnectA(
                 host,
                 port,
                 database,
@@ -259,16 +270,16 @@ public sealed class SmartWireConnection : DbConnection
                 p.GetValueOrDefault("kerberospassword"),
                 p.GetValueOrDefault("kerberosdomain"),
                 p.GetValueOrDefault("sslverify"),
-                p.GetValueOrDefault("sslrootcert"));
+                p.GetValueOrDefault("sslrootcert"), async, ct).ConfigureAwait(false);
             // GH #5: external-table local path allowlist. Unset = unchanged.
             Wire.LocalDataDir = p.GetValueOrDefault("localdatadir");
-            ApplySession(session);
+            await ApplySessionA(session, async).ConfigureAwait(false);
             // #155: read once here, so ServerVersion works in a failed transaction.
             // A reply with no row leaves it null; ServerVersion then asks again.
             // The connection is Open only after this succeeds.
             try
             {
-                var v = Tracked("SELECT version()", Wire.Query);
+                var v = await TrackedA("SELECT version()", s => async ? Wire.QueryAsync(s) : new ValueTask<NpsResult?>(Wire.Query(s)), async).ConfigureAwait(false);
                 _serverVersion = v is { Rows.Count: > 0 } ? v.Rows[0][0] ?? "" : null;
             }
             catch
@@ -277,6 +288,12 @@ public sealed class SmartWireConnection : DbConnection
                 throw;
             }
             _state = ConnectionState.Open;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // #1016: a token cancel of OpenAsync stays a cancellation.
+            ReleaseFailedLease();
+            throw;
         }
         catch (Exception e) when (e is not SmartWireException)
         {
@@ -368,13 +385,13 @@ public sealed class SmartWireConnection : DbConnection
     /// closes a session that does not go back, with the normal close path,
     /// which cancels and drains a running statement first (#188).
     /// </summary>
-    private string? TryReturn(SessionPool.Lease lease)
+    private async ValueTask<string?> TryReturnA(SessionPool.Lease lease, bool async)
     {
         var w = Wire;
         if (_state != ConnectionState.Open || !w.IsOpen || w.IsClosed || w.ClosePending) return "the session is closed";
         if (w.OpenReader is not null) return "a data reader is open";
         // A statement on another thread holds the I/O lock until its 'Z'.
-        if (!w.Gate.TryEnter()) return "a statement runs";
+        if (!w.Gate.TryEnter(async)) return "a statement runs";
         try
         {
             if (w.OpenReader is not null) return "a data reader is open";
@@ -388,7 +405,7 @@ public sealed class SmartWireConnection : DbConnection
                 // The transaction object must say what happened: the session
                 // ended for this connection, and the server rolled back.
                 _apiTx?.Ended("CLOSED");
-                try { Tracked("ROLLBACK", s => w.QueryWithDeadline(s, CancelRollbackDeadline)); }
+                try { await TrackedA("ROLLBACK", s => w.QueryWithDeadlineA(s, CancelRollbackDeadline, async), async).ConfigureAwait(false); }
                 catch (Exception e) { return "the ROLLBACK of the open transaction failed: " + e.Message; }
                 if (_inTx) return "the ROLLBACK did not end the transaction";
                 // The deadline of the ROLLBACK can send a cancel too.
@@ -563,7 +580,7 @@ public sealed class SmartWireConnection : DbConnection
     /// <summary>#102: run the active SET rows in rule_order, one statement
     /// each. A failure closes the connection; a failed statement is never
     /// skipped. No setting = no extra round trip.</summary>
-    private void ApplySession(ResolvedSession session)
+    private async ValueTask ApplySessionA(ResolvedSession session, bool async)
     {
         SessionQueryTimeout = session.QueryTimeout;
         SessionQueryTimeoutSource = session.QueryTimeoutSource;
@@ -571,7 +588,7 @@ public sealed class SmartWireConnection : DbConnection
             SessionSettings.Debug?.Invoke($"session setting query_timeout = {session.QueryTimeout} (client side, from {session.QueryTimeoutSource})");
         foreach (var v in session.SetRows)
         {
-            try { Wire.Query(v.Sql!); }
+            try { if (async) await Wire.QueryAsync(v.Sql!).ConfigureAwait(false); else Wire.Query(v.Sql!); }
             catch (SmartWireException e)
             {
                 Close();
@@ -587,29 +604,44 @@ public sealed class SmartWireConnection : DbConnection
     /// writes that error to stderr as a WARNING and never throws.</summary>
     public override void Close() => CloseCore(true);
 
-    private void CloseCore(bool throwError)
+    private void CloseCore(bool throwError) => CloseCoreA(throwError, false).GetAwaiter().GetResult();
+
+    /// <summary>#1016: Close that waits for a running statement's drain,
+    /// and sends the ROLLBACK of a pooled session, with no thread.</summary>
+    public override Task CloseAsync() => CloseCoreA(true, true).AsTask();
+
+    /// <summary>#1016: Dispose with async I/O. It never throws, as Dispose.</summary>
+    public override async ValueTask DisposeAsync()
+    {
+        await CloseCoreA(false, true).ConfigureAwait(false);
+        base.Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    private async ValueTask CloseCoreA(bool throwError, bool async)
     {
         // #982: a pooled connection gives its session back when it is
         // clean; else it closes it below and frees the pool slot.
         if (_lease is { } lease)
         {
             _lease = null;
-            string? why = TryReturn(lease);
+            string? why = await TryReturnA(lease, async).ConfigureAwait(false);
             LastPoolOutcome = why is null ? "returned" : "closed: " + why;
             if (why is null) return;
             SessionSettings.Debug?.Invoke($"smartwire: the pooled session is closed, not returned: {why}");
-            try { CloseUnpooled(throwError); }
+            try { await CloseUnpooledA(throwError, async).ConfigureAwait(false); }
             finally { lease.Pool.Release(lease); }
             return;
         }
-        CloseUnpooled(throwError);
+        await CloseUnpooledA(throwError, async).ConfigureAwait(false);
     }
 
-    private void CloseUnpooled(bool throwError)
+    private async ValueTask CloseUnpooledA(bool throwError, bool async)
     {
         // F2 addendum 4: a statement on another thread is cancelled and
         // drained first; the socket is never closed under it at once.
-        Wire.CloseAfterDrain();
+        if (async) await Wire.CloseAfterDrainAsync().ConfigureAwait(false);
+        else Wire.CloseAfterDrain();
         // #816: an open reader of the closed session holds nothing any more.
         // PR #821 review: the reader refuses use, so its buffered rows never
         // read as a complete result.

@@ -144,6 +144,22 @@ foreach (var host in hosts.Split(','))
         await using (var p2 = new SmartWireConnection(pcs)) { await p2.OpenAsync(); s2 = Internal(p2, "Wire"); Check(Convert.ToInt32(await ScalarA(p2, "SELECT 2")) == 2, "#1016 pooled second OpenAsync works"); }
         Check(ReferenceEquals(s1, s2), "#1016 the pool lends the same session to the second async open");
         SmartWireConnection.ClearAllPools();
+        // OpenAsync with a cancelled token opens nothing.
+        await using (var x = new SmartWireConnection(cs))
+        {
+            string e = await ErrA(() => x.OpenAsync(new CancellationToken(true)));
+            Check(e.StartsWith("OperationCanceledException") || e.StartsWith("TaskCanceledException"), $"#1016 OpenAsync with a cancelled token: {e}");
+        }
+        // Kerberos login through OpenAsync (the GSS exchange runs inside the
+        // async login). Set SMARTWIRE_TEST_KRB_USER and KRB5CCNAME to run it.
+        if (Environment.GetEnvironmentVariable("SMARTWIRE_TEST_KRB_USER") is { Length: > 0 } ku)
+        {
+            await using var k = new SmartWireConnection($"Host={host};Database={db};Username={ku};Kerberos=true");
+            string e = await ErrA(() => k.OpenAsync());
+            string q = e == "OK" ? Convert.ToString(await ScalarA(k, "SELECT CURRENT_USER")) ?? "null" : "-";
+            Check(e == "OK" && q.Length > 0, $"#1016 Kerberos OpenAsync: {e}, auth code {k.LastKerberosAuthCode}, CURRENT_USER is set {q.Length > 0}");
+        }
+        else Info("Kerberos OpenAsync: skipped (SMARTWIRE_TEST_KRB_USER not set)");
         // Concurrent async statements on 8 connections.
         var conns = new List<SmartWireConnection>();
         for (int i = 0; i < 8; i++) { var x = new SmartWireConnection(cs); await x.OpenAsync(); conns.Add(x); }
