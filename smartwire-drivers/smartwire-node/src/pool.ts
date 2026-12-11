@@ -14,6 +14,39 @@ export interface PoolOptions extends ConnectOptions {
   acquireTimeout?: number;
 }
 
+const RELEASED = "this connection was released to its pool; acquire() a connection again";
+/** What a released lease still answers: the state, never a statement. */
+const AFTER_RELEASE = new Set<string | symbol>(["isClosed", "isBusy", "inTransaction", "transactionFailed", "sessionDirty",
+  "host", "port", "database", "user", "notices", "cancelsSent"]);
+
+/**
+ * One checkout of a pool connection. The caller gets this lease, not the
+ * connection: after release() every method of the lease refuses, so a
+ * reference that the caller kept can never run a statement on a session
+ * that another user has now.
+ */
+function makeLease(conn: Connection): { lease: Connection; revoke: () => void } {
+  let live = true;
+  const lease = new Proxy(conn, {
+    get(target, prop) {
+      const v: unknown = Reflect.get(target, prop, target);
+      if (typeof v !== "function") {
+        if (live || AFTER_RELEASE.has(prop)) return v;
+        throw new SmartWireError(RELEASED);
+      }
+      if (live) return (v as (...a: unknown[]) => unknown).bind(target);
+      // stream() and markSessionDirty() are not async, so they throw at once.
+      if (prop === "stream" || prop === "markSessionDirty") return (): never => { throw new SmartWireError(RELEASED); };
+      return (): Promise<never> => Promise.reject(new SmartWireError(RELEASED));
+    },
+    set(target, prop, value) {
+      if (!live) throw new SmartWireError(RELEASED);
+      return Reflect.set(target, prop, value, target);
+    },
+  });
+  return { lease, revoke: () => { live = false; } };
+}
+
 interface Waiter {
   resolve: (c: Connection) => void;
   reject: (e: Error) => void;
@@ -27,7 +60,8 @@ export class Pool {
   private readonly idleTimeout: number;
   private readonly acquireTimeout: number;
   private readonly idle: { conn: Connection; timer: NodeJS.Timeout | undefined }[] = [];
-  private readonly busy = new Set<Connection>();
+  /** The connections in use: lease -> the connection and the end of the lease. */
+  private readonly busy = new Map<Connection, { conn: Connection; revoke: () => void }>();
   private readonly releasing = new Set<Connection>();
   private readonly waiters: Waiter[] = [];
   private opening = 0;
@@ -54,7 +88,17 @@ export class Pool {
     return this.idle.length;
   }
 
-  /** Take a connection. Give it back with release(). */
+  /** Start one lease of a connection: the caller gets the lease only. */
+  private checkout(conn: Connection): Connection {
+    const l = makeLease(conn);
+    this.busy.set(l.lease, { conn, revoke: l.revoke });
+    return l.lease;
+  }
+
+  /**
+   * Take a connection. Give it back with release(). The object is a lease
+   * of one checkout: after release() it refuses every call.
+   */
   async acquire(): Promise<Connection> {
     if (this.ended) throw new SmartWireError("the pool has ended");
     for (;;) {
@@ -62,8 +106,7 @@ export class Pool {
       if (item === undefined) break;
       clearTimeout(item.timer);
       if (item.conn.isClosed) continue; // the server or the network closed it
-      this.busy.add(item.conn);
-      return item.conn;
+      return this.checkout(item.conn);
     }
     if (this.size < this.max) {
       this.opening++;
@@ -82,8 +125,7 @@ export class Pool {
         await c.close();
         throw new SmartWireError("the pool has ended");
       }
-      this.busy.add(c);
-      return c;
+      return this.checkout(c);
     }
     return new Promise<Connection>((resolve, reject) => {
       const w: Waiter = {
@@ -99,36 +141,48 @@ export class Pool {
   }
 
   /**
-   * Give a connection back. A connection with an open transaction gets a
-   * ROLLBACK first: the next user must never inherit it. A connection that
-   * is closed, busy or cannot roll back leaves the pool.
+   * Give a connection back. The lease ends at once: the object that the
+   * caller holds refuses every later call. A connection with an open
+   * transaction gets a ROLLBACK first: the next user must never inherit
+   * it. A connection that is closed, busy, cannot roll back, or whose
+   * session a statement can have changed (sessionDirty: SET, CALL, CREATE
+   * TEMP TABLE, an unknown statement) leaves the pool and closes.
    */
-  async release(conn: Connection): Promise<void> {
-    if (!this.busy.has(conn)) throw new SmartWireError("release(): the connection is not in use from this pool");
+  async release(lease: Connection): Promise<void> {
+    const held = this.busy.get(lease);
+    if (held === undefined) throw new SmartWireError("release(): the connection is not in use from this pool");
     // A second release() while the first one rolls back would see a busy
     // connection and close it under the first one.
-    if (this.releasing.has(conn)) throw new SmartWireError("release(): the connection is already being released");
-    this.releasing.add(conn);
+    if (this.releasing.has(lease)) throw new SmartWireError("release(): the connection is already being released");
+    this.releasing.add(lease);
+    const conn = held.conn;
+    held.revoke();
+    conn.leaseEpoch++;
     let usable = !conn.isClosed && !conn.isBusy;
     try {
       if (usable && conn.inTransaction) {
         try {
           await conn.rollback();
+          if (conn.inTransaction) usable = false;
         } catch (e) {
           this.log.warn(`smartwire: the pool could not roll back a released connection, so it closes it: ${(e as Error).message}`);
           usable = false;
         }
       }
+      // Fail closed: a session that a statement can have changed (also a
+      // statement that the ROLLBACK undid on the server side only in part,
+      // such as SET) never goes to another user.
+      if (usable && conn.sessionDirty) usable = false;
     } finally {
-      this.releasing.delete(conn);
+      this.releasing.delete(lease);
+      this.busy.delete(lease);
     }
     if (usable && this.waiters.length && !this.ended) {
       const w = this.waiters.shift() as Waiter;
       clearTimeout(w.timer);
-      w.resolve(conn);
+      w.resolve(this.checkout(conn));
       return;
     }
-    this.busy.delete(conn);
     if (!usable || this.ended) {
       await conn.close().catch(() => undefined);
       this.openForWaiter();
@@ -156,8 +210,7 @@ export class Pool {
     this.opening++;
     connect(this.opts).then((c) => {
       this.opening--;
-      this.busy.add(c);
-      w.resolve(c);
+      w.resolve(this.checkout(c));
     }, (e: Error) => {
       this.opening--;
       w.reject(e);

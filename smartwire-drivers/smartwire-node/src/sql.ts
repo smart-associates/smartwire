@@ -183,6 +183,73 @@ export function txEndStatements(sql: string): [number, number] {
     kws.filter((k) => k === "ROLLBACK" || k === "ABORT").length];
 }
 
+// The first keywords of statements that cannot change the session. CREATE
+// and ALTER have extra checks in changesSession.
+const SESSION_SAFE = new Set([
+  "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT",
+  "SHOW", "EXPLAIN", "DROP", "GRANT", "REVOKE", "COMMENT", "GROOM", "GENERATE",
+]);
+
+/** The SQL words of a statement outside literals, quoted identifiers and comments, upper case. */
+function codeWords(part: string): string[] {
+  const words: string[] = [];
+  let cur = "";
+  let last = -2;
+  for (const i of scanCode(part, (c) => /[\p{L}\p{N}_]/u.test(c))) {
+    if (i !== last + 1 && cur) {
+      words.push(cur);
+      cur = "";
+    }
+    cur += part[i];
+    last = i;
+  }
+  if (cur) words.push(cur);
+  return words.map((w) => w.toUpperCase());
+}
+
+/**
+ * True when a statement of the text can change the session, so that a pool
+ * must not give the session to another user. This is an allowlist and it
+ * fails closed: a statement is clean only when its first keyword is in
+ * SESSION_SAFE, or it is a CREATE that is not CREATE TEMP, TEMPORARY,
+ * GLOBAL or LOCAL, or an ALTER that is not ALTER SESSION. Every other
+ * statement (SET, RESET, CALL, EXEC, EXECUTE, an unknown keyword, text
+ * that cannot be split) is a change. SELECT ... INTO TEMP makes a temporary
+ * table (measured on NPS 7.2 and 11.2), so it is a change too. A false
+ * change costs one new session; a false "clean" gives the next user a
+ * changed session and wrong data with no error. Limit: a procedure called
+ * inside a SELECT is not seen; call markSessionDirty() after such a call.
+ */
+export function changesSession(sql: string): boolean {
+  let starts: number[];
+  try {
+    starts = statementStarts(sql);
+  } catch {
+    return true;
+  }
+  for (let k = 0; k < starts.length; k++) {
+    const part = sql.slice(starts[k], k + 1 < starts.length ? starts[k + 1] - 1 : sql.length);
+    const words = codeWords(part);
+    const kw = words[0];
+    if (kw === undefined) continue; // blank, or a comment only
+    if (kw === "CREATE") {
+      if (words[1] === undefined || ["TEMP", "TEMPORARY", "GLOBAL", "LOCAL"].includes(words[1])) return true;
+      continue;
+    }
+    if (kw === "ALTER") {
+      if (words[1] === undefined || words[1] === "SESSION") return true;
+      continue;
+    }
+    if (!SESSION_SAFE.has(kw)) return true;
+    if (kw === "SELECT" || kw === "WITH") {
+      for (let i = 0; i + 1 < words.length; i++) {
+        if (words[i] === "INTO" && ["TEMP", "TEMPORARY", "GLOBAL", "LOCAL"].includes(words[i + 1])) return true;
+      }
+    }
+  }
+  return false;
+}
+
 const SET_DATESTYLE = /(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b/iy;
 
 /**

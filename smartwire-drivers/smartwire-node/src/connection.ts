@@ -15,7 +15,7 @@ import { checkExtOptions, ExtStatement, extHooks, MAX_EXT_NAME, type ExtOptions,
 import { kerberosError, kerberosLoader, servicePrincipal, stripGss, wrapGss, type GssClient, type KerberosModule } from "./kerberos";
 import { resolveSettings, settingStatements } from "./session";
 import {
-  firstKeyword, renderParams, setsDatestyle, statementCount, txEndStatements,
+  changesSession, firstKeyword, renderParams, setsDatestyle, statementCount, txEndStatements,
 } from "./sql";
 import { checkTlsOptions, forwardSecret, tlsConnectOptions, tlsError, type TlsChoice } from "./tlsopts";
 import type {
@@ -221,6 +221,10 @@ export class Connection {
   private ext: ExtStatement | undefined;
   /** #292: the guard of a failed load. */
   private loadGuard: { timers: NodeJS.Timeout[]; fired: boolean; sent: number } | undefined;
+  /** True when a statement of the caller can have changed the session (see changesSession). */
+  private dirty = false;
+  /** @internal The pool raises it at each release: a stream of an old lease refuses. */
+  leaseEpoch = 0;
   /** True while an external-table load sends its file: a cancel goes out at once. */
   private extLoading = false;
   /**
@@ -258,6 +262,24 @@ export class Connection {
   /** True after close() or after the driver closed a broken connection. */
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  /**
+   * True when a statement on this connection can have changed the session:
+   * SET, ALTER SESSION, CALL, EXEC, CREATE TEMP TABLE, SELECT ... INTO TEMP,
+   * or any statement that the driver does not know. A Pool closes such a
+   * connection at release() and never gives it to another user.
+   */
+  get sessionDirty(): boolean {
+    return this.dirty;
+  }
+
+  /**
+   * Tell the pool that the session is changed, for a change that the
+   * driver cannot see (a procedure called inside a SELECT).
+   */
+  markSessionDirty(): void {
+    this.dirty = true;
   }
 
   /** True while a statement or a stream runs. */
@@ -720,6 +742,8 @@ export class Connection {
     }
     const qt = settings.find((s) => s.row.name === "query_timeout");
     if (qt !== undefined) this.defaultTimeoutMs = Number(qt.checked) * 1000;
+    // The session statements of the driver are the clean state of a session.
+    this.dirty = false;
   }
 
   /** @internal */
@@ -1293,6 +1317,8 @@ export class Connection {
   /** The transaction gate and one simple query. */
   private async exec(sql: string, sink?: RowSink): Promise<RawResult[]> {
     await this.absorbLate();
+    // Before the send: a statement that fails half-way can still have changed the session.
+    if (!this.dirty && changesSession(sql)) this.dirty = true;
     this.txEndTags = { COMMIT: 0, ROLLBACK: 0 };
     this.commitIgnored = false;
     this.execSeq++;
