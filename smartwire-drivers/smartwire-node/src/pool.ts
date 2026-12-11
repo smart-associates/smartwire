@@ -3,7 +3,7 @@
 
 import { connect, defaultLogger, type Connection } from "./connection";
 import { SmartWireError } from "./errors";
-import type { ConnectOptions, Logger, QueryOptions, Result, Value } from "./types";
+import type { BatchOptions, BatchResult, ConnectOptions, Logger, QueryOptions, Result, Value } from "./types";
 
 export interface PoolOptions extends ConnectOptions {
   /** The most connections open at one time. Default 10. */
@@ -179,6 +179,11 @@ export class Pool {
   /** Run one statement on a pool connection. */
   query<R = Record<string, Value>>(sql: string, params?: readonly unknown[], options?: QueryOptions): Promise<Result<R>> {
     return this.use((c) => c.query<R>(sql, params, options));
+  }
+
+  /** Run one statement for each parameter set on a pool connection (Connection.executeBatch). */
+  executeBatch(sql: string, sets: readonly (readonly unknown[])[], options?: BatchOptions): Promise<BatchResult> {
+    return this.use((c) => c.executeBatch(sql, sets, options));
   }
 
   /** Close the idle connections and refuse new work. Connections in use close at release(). */

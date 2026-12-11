@@ -12,5 +12,5 @@ export { Pool, type PoolOptions } from "./pool";
 export { SmartWireError, CommitOutcomeUnknownError } from "./errors";
 export { literal, renderParams } from "./sql";
 export type {
-  CharVarcharEncoding, Column, ConnectOptions, JsonEncoding, Logger, QueryOptions, Result, Row, RowMode, SslVerify, StreamOptions, Value,
+  BatchOptions, BatchResult, CharVarcharEncoding, Column, ConnectOptions, JsonEncoding, Logger, QueryOptions, Result, Row, RowMode, SslVerify, StreamOptions, Value,
 } from "./types";

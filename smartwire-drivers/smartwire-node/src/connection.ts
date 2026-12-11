@@ -7,6 +7,7 @@ import * as net from "node:net";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import * as tls from "node:tls";
+import { executeBatch } from "./batch";
 import { parseCharVarcharEncoding, parseJsonEncoding } from "./charenc";
 import { DbosDescriptor, parseDataRow, parseRowDescription } from "./decode";
 import { CommitOutcomeUnknownError, SmartWireError } from "./errors";
@@ -18,7 +19,7 @@ import {
 } from "./sql";
 import { checkTlsOptions, forwardSecret, tlsConnectOptions, tlsError, type TlsChoice } from "./tlsopts";
 import type {
-  CharVarcharEncoding, Column, ConnectOptions, JsonEncoding, Logger, QueryOptions, Result, RowMode, StreamOptions, Value,
+  BatchOptions, BatchResult, CharVarcharEncoding, Column, ConnectOptions, JsonEncoding, Logger, QueryOptions, Result, RowMode, StreamOptions, Value,
 } from "./types";
 import { WireReader } from "./wire";
 import { objectKeys, toObject } from "./rows";
@@ -782,6 +783,26 @@ export class Connection {
     const dml = results.filter((r) => /^(INSERT|UPDATE|DELETE)\b/.test(r.command) && r.rowCount >= 0).map((r) => r.rowCount);
     if (dml.length) return dml.reduce((a, b) => a + b, 0);
     return results.length ? Math.max(results[results.length - 1].rowCount, 0) : 0;
+  }
+
+  /**
+   * Run one statement once for each parameter set. Every set is rendered
+   * before anything is sent, so a bad set fails the call before any I/O.
+   * A batch of two or more INSERT, UPDATE or DELETE sets runs in ONE
+   * transaction when none is open: a failed set rolls the whole batch back,
+   * and the error names the set (`error.batchIndex`). Inside a transaction
+   * of the caller, the batch stays in that transaction. A plain
+   * `INSERT INTO t [(all columns)] VALUES (?, ..., ?)` batch of `bulkRows`
+   * sets or more loads its rows through an external table from a temporary
+   * file in a private directory (inside localDataDir when it is set).
+   */
+  executeBatch(sql: string, sets: readonly (readonly unknown[])[], options?: BatchOptions): Promise<BatchResult> {
+    return executeBatch(this, sql, sets, options);
+  }
+
+  /** @internal What executeBatch needs. */
+  batchEnv(): { localDataDir: string | undefined; log: Logger; closeNow(): void } {
+    return { localDataDir: this.extOpts.localDataDir, log: this.log, closeNow: () => this.abandon() };
   }
 
   /**

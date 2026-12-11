@@ -147,6 +147,25 @@ export interface QueryOptions {
   signal?: AbortSignal;
 }
 
+export interface BatchOptions extends Omit<QueryOptions, "rowMode"> {
+  /**
+   * The number of parameter sets from which a plain INSERT batch loads its
+   * rows through an external table. Default 20. 0 turns that path off.
+   * The timeout of the call applies to each statement of the batch.
+   */
+  bulkRows?: number;
+}
+
+/** The result of executeBatch. */
+export interface BatchResult {
+  /** The total of the affected rows. */
+  rowCount: number;
+  /** The affected rows of each parameter set, in order. */
+  rowCounts: number[];
+  /** The number of sets that the driver loaded through an external table. */
+  bulk: number;
+}
+
 export interface StreamOptions extends QueryOptions {
   /** Rows per batch. The driver holds at most two batches. Default 1000. */
   fetchSize?: number;
