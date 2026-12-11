@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Fixed: invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows is an error
+  (#996).** Before, the driver put U+FFFD in place of the bytes with no
+  error. Now the statement fails with SQLSTATE 22021, and the message names
+  the column and the type. The driver reads the answer to its end first, so
+  the connection stays open, and the transaction rule of #956 applies.
 - **Added: the connection property `char_varchar_encoding` (#956).** The
   values are `latin9` (the default and the behaviour before), `latin1` and
   `utf8`, with the spellings of `smartwire-python`. The property sets how

@@ -114,6 +114,7 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.RowCountTotal635Test
   biz.smartassociates.smartwire.jdbc.Hostile740Test
   biz.smartassociates.smartwire.jdbc.CharEncoding956Test
+  biz.smartassociates.smartwire.jdbc.Utf8Strict996Test
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -221,6 +222,8 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.DateStyle478E2E:SMARTWIRE_TEST_HOSTS"
   # #956: char_varchar_encoding latin9, latin1 and utf8 read LATIN9 and UTF-8 bytes of table I956_ENC; unknown value HY024. Needs SMARTWIRE_TEST_DB.
   "biz.smartassociates.smartwire.jdbc.CharEncoding956E2E:SMARTWIRE_TEST_HOSTS"
+  # #996: strict UTF-8 keeps valid NVARCHAR, NCHAR, text-row and catalog values unchanged (table I996_NV). Needs SMARTWIRE_TEST_DB.
+  "biz.smartassociates.smartwire.jdbc.Utf8Strict996E2E:SMARTWIRE_TEST_HOSTS"
 )
 
 echo "=== compiling (offline maven; no test-scoped deps to resolve) ==="

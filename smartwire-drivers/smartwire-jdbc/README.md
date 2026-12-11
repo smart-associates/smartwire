@@ -423,6 +423,14 @@ the stored bytes of a table row. It has no effect on a row with no table:
 the driver decodes that row as UTF-8 for every value. NCHAR, NVARCHAR and
 JSON values are UTF-8 for every value.
 
+The UTF-8 decode is strict (#996). When an NCHAR, NVARCHAR, JSON, JSONB or
+JSONPATH value, or a value of a row with no table, is not valid UTF-8, the
+statement fails with SQLSTATE 22021 (`SQLDataException`). The message names
+the column and the type. The driver never puts U+FFFD in place of the bytes.
+The driver reads the answer to its end before it raises, so the connection
+stays open. As for `char_varchar_encoding=utf8`, the error does not mark the
+transaction failed, and a row that an early close drops is not decoded.
+
 | Value | What the driver does with the stored bytes | Use it when |
 |---|---|---|
 | `latin9` (default) | Decodes them as LATIN9. This is the behaviour before #956. | Always, unless you know that a loader stored other bytes. |
