@@ -811,6 +811,8 @@ jobs:
       # (#862) a failed unload removes the file that it created
       - run: elixir test/unload_cleanup_862_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/char_varchar_encoding_954_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r
