@@ -131,6 +131,7 @@ jobs:
           python test/sqlstate_817_test.py
           python test/stream_816_test.py
           python test/char_encoding_945_test.py
+          python test/utf8_strict_997_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |

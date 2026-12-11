@@ -107,9 +107,12 @@ class FakeNps:
                     except asyncio.TimeoutError:
                         writer.write(select("late") + z())
                 elif u == "BADUTF":
+                    # A decode error that loses the stream position: a dbos
+                    # tuple with no descriptor. (#997: a value that is not
+                    # UTF-8 is now an in-step data error, so it cannot serve
+                    # here any more.)
                     t = struct.pack(">h", 1) + b"c\0" + struct.pack(">ihib", 23, 4, -1, 0)
-                    writer.write(frame("T", t) + frame("D", b"\x80" + struct.pack(">i", 6) + b"\xff\xfe")
-                                 + tag("SELECT") + z())
+                    writer.write(frame("T", t) + frame("Y", b"\0" * 8) + tag("SELECT") + z())
                 elif u in ("BEGIN", "COMMIT", "ROLLBACK"):
                     writer.write(tag(u) + z())
                 elif u.startswith("SELECT "):
