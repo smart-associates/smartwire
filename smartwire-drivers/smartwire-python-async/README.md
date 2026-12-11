@@ -108,6 +108,16 @@ async with conn.stream("SELECT id, name FROM big_table", timeout=60) as rows:
 print(rows.result.command_tag)
 ```
 
+To bind values, give them as the second argument (0.3.27, #978). The
+binding is the one of `query_params()`: a string is quoted with every quote
+doubled, and a bad value raises before anything is sent.
+
+```python
+async with conn.stream("SELECT id, name FROM big_table WHERE id >= ?", [last_id]) as rows:
+    async for row in rows:
+        handle(row)
+```
+
 - `stream()` runs ONE statement. A text with more statements raises.
 - While a stream is open, the connection is busy: another call raises
   "connection busy". Read the stream to its end, or close it.
@@ -474,7 +484,7 @@ A `Connection` runs one statement at a time. A second call from another task rai
 | `await execute(sql)` | `-> int` | Affected-row count. For several statements: total of INSERT, UPDATE and DELETE. |
 | `await executemany(sql, param_sets)` | `-> int` | Runs a `?` statement once per set; total row count. See [Batches](#batches-executemany-0327-978). |
 | `query_timeout` | property, `float` | Seconds per call (the whole SQL text), 0 = no limit. See [Session settings](#session-settings-and-query_timeout-0327-978). |
-| `stream(sql, *, fetch_size=1000, timeout=None)` | `-> RowStream` | Runs ONE SELECT and gives rows as you read them. Not a coroutine: use `async for` or `async with`. |
+| `stream(sql, params=None, *, fetch_size=1000, timeout=None)` | `-> RowStream` | Runs ONE SELECT and gives rows as you read them. Not a coroutine: use `async for` or `async with`. `params` binds `?` placeholders as `query_params()` does. |
 | `await begin()` | `-> None` | Opens a transaction. Raises with sqlstate `25001` when one is open. |
 | `await commit()` | `-> None` | Commits. Raises with sqlstate `40000` when the server rolled back, and `CommitOutcomeUnknownError` (`08007`) when the link broke during COMMIT. No open transaction: no-op. |
 | `await rollback()` | `-> None` | Rolls back. No open transaction: no-op. |

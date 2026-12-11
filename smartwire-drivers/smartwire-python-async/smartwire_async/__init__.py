@@ -1735,12 +1735,22 @@ class Connection:
         if not getattr(self, "_own_datestyle", False) and _sets_datestyle(sql):
             raise SmartWireError(_DATESTYLE_REFUSED)
 
-    def stream(self, sql: str, *, fetch_size: int = 1000,
+    def stream(self, sql: str, params: Optional[Sequence] = None, *, fetch_size: int = 1000,
                timeout: Optional[float] = None) -> "RowStream":
         """#816: run ONE SELECT and give its rows as the caller reads them,
         with flat memory. query() and query_all() keep the whole result.
         See RowStream for the close, cancel and timeout rules. #978: with
-        timeout None, the query_timeout of the connection applies (0: none)."""
+        timeout None, the query_timeout of the connection applies (0: none).
+
+        #978: `params` (a list or tuple) binds the '?' placeholders of `sql`
+        exactly as query_params() does. A bad parameter raises here, and
+        nothing is sent. Before, a caller had to call the private
+        _render_params()."""
+        if params is not None:
+            if isinstance(params, (str, bytes, bytearray)) or not isinstance(params, Sequence):
+                raise SmartWireError("stream(): params must be a sequence (list or tuple) of"
+                                     f" values, not {type(params).__name__}; nothing was sent")
+            sql = _render_params(sql, params)
         if timeout is None and self._query_timeout:
             timeout = self._query_timeout
         return RowStream(self, sql, fetch_size, timeout)
