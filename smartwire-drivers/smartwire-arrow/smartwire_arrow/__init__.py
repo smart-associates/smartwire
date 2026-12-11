@@ -24,6 +24,10 @@
 #                         host="nps", database="DEV", user="admin",
 #                         password="secret",
 #                         source="SELECT region, amt FROM sales")
+#
+# For a large result, unload_arrow and unload_parquet (#990) let the
+# appliance write the rows through a transient external table, and pyarrow
+# parses the file in C++ (see _unload.py).
 
 import asyncio
 import datetime as _dt
@@ -54,9 +58,10 @@ except ImportError:  # pragma: no cover - dev-checkout convenience
             "pip install /path/to/smartwire-drivers/smartwire-python-async"
         ) from None
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"
 __all__ = ["to_arrow", "to_polars", "register_duckdb", "query_duckdb",
-           "connect", "fetch_arrow"]
+           "connect", "fetch_arrow", "unload_arrow", "unload_arrow_async",
+           "unload_parquet", "unload_parquet_async"]
 
 # PG-style type OIDs (from the row descriptor / Wire.py) → Arrow types and a
 # parser turning the appliance's text rendering into the native value.
@@ -342,3 +347,9 @@ async def connect(**kwargs):
     """Passthrough to smartwire_async.connect() for callers that want the raw
     async driver alongside the Arrow helpers."""
     return await smartwire_async.connect(**kwargs)
+
+
+# #990: the fast unload through a transient external table. Imported last:
+# _unload reads the type map above.
+from ._unload import (unload_arrow, unload_arrow_async, unload_parquet,  # noqa: E402
+                      unload_parquet_async)

@@ -160,6 +160,58 @@ tbl = na.to_arrow(host="nps", database="DEV", user="admin", password="secret",
                   params=["EMEA"])
 ```
 
+### Unload functions (#990)
+
+An unload lets the appliance write the rows through a transient external
+table (`REMOTESOURCE 'odbc'`) to a file in a private temp directory.
+pyarrow parses the file in C++, so no Python object is made for each value.
+The types are the types of `to_arrow`.
+
+| Signature | Returns | Purpose |
+|---|---|---|
+| `unload_arrow(*, host, database, user, password, sql, params=None, port=5480, security_level=0, char_varchar_encoding="latin9", allow_float_rounding=False, **connect_opts)` | `pyarrow.Table` | Unload `sql` and return the typed table. Uses `asyncio.run`. |
+| `async unload_arrow_async(...)` | `pyarrow.Table` | Same as `unload_arrow`, for use inside a running event loop. The file parse runs in a thread. |
+| `unload_parquet(path, *, ..., overwrite=False, parquet_options=None, **connect_opts)` | `int` | Unload `sql` into the Parquet file `path` and return the row count. The batches go to the writer one by one, so the memory use does not grow with the row count. |
+| `async unload_parquet_async(path, *, ...)` | `int` | Same as `unload_parquet`, for use inside a running event loop. |
+
+Rules:
+
+- The server reports the row count of the unload. When the file holds
+  another number of rows, the call raises `SmartWireError`.
+- A failed unload raises the server error. The temp directory is removed in
+  every case. When you set `local_data_dir`, the temp directory goes below
+  it; otherwise the driver gets the temp directory as `local_data_dir`.
+- `unload_parquet` writes to a `.part` file next to `path` and moves it to
+  `path` only after the row counts agree. A failure leaves no file. An
+  existing `path` raises `FileExistsError` unless `overwrite=True`.
+  `parquet_options` go to `pyarrow.parquet.ParquetWriter`, for example
+  `{"compression": "zstd"}`.
+- Each text and binary column gets a NULL indicator column in the unload.
+  NPS writes a NULL and the string `'NULL'` in forms that pyarrow cannot
+  tell apart, so the indicator decides.
+
+Limits, measured on NPS 7.2 and NPS 11.2:
+
+- A top-level `ORDER BY` raises `ValueError`: the wrapping `SELECT` does
+  not keep the order. Sort the result with `Table.sort_by()`.
+- A `REAL` or `DOUBLE PRECISION` column raises `ValueError` before the
+  unload. NPS writes `DOUBLE PRECISION` with 15 and `REAL` with 6
+  significant digits in an external table. Pass `allow_float_rounding=True`
+  to accept that, or cast the column to `NUMERIC` in `sql`.
+- A BC `DATE` or `TIMESTAMP` raises `ValueError` with the column name: NPS
+  writes the year as NUL bytes. Use `to_arrow` for BC values.
+- `CHAR(n)` and `NCHAR(n)` come back padded to `n` characters, `TIME`,
+  `TIME WITH TIME ZONE` and `INTERVAL` in the text form of `to_arrow`.
+
+```python
+tbl = na.unload_arrow(host="nps", database="DEV", user="admin", password="secret",
+                      sql="SELECT id, amt FROM sales WHERE region = ?",
+                      params=["EMEA"]).sort_by("ID")
+rows = na.unload_parquet("/data/sales.parquet", host="nps", database="DEV",
+                         user="admin", password="secret", sql="SELECT * FROM sales",
+                         parquet_options={"compression": "zstd"})
+```
+
 ### Converters
 
 | Signature | Returns | Purpose |
@@ -176,7 +228,7 @@ na.register_duckdb(con, "sales", tbl)
 con.execute("SELECT region, sum(amt) FROM sales GROUP BY 1").fetchall()
 ```
 
-`__version__` is `"0.1.3"`.
+`__version__` is `"0.2.0"`.
 
 ## Scope
 
