@@ -5,12 +5,13 @@
 // in the stored encoding of the database, not in the session encoding.
 // LATIN9 is the default of the appliance, so it is the default here. A
 // database that stores LATIN1 or raw UTF-8 bytes needs the option, or every
-// non-ASCII character reads wrong with no sign. NCHAR, NVARCHAR and JSON are
+// non-ASCII character reads wrong with no sign. NCHAR and NVARCHAR are
 // always UTF-8. A text row ('D') carries the session encoding, UTF-8, so the
-// option does not apply there.
+// option does not apply there. JSON, JSONB and JSONPATH have no fixed
+// encoding on the wire: see decodeJson.
 
 import { SmartWireError } from "./errors";
-import type { CharVarcharEncoding } from "./types";
+import type { CharVarcharEncoding, JsonEncoding } from "./types";
 
 // The accepted spellings, the same as the other drivers. The match ignores
 // case and blanks at the ends.
@@ -63,8 +64,8 @@ const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 export class CharDecodeError extends Error {}
 
 /**
- * Strict UTF-8 for the types that are always UTF-8 (NCHAR, NVARCHAR, JSON,
- * unknown types and text-row cells). Returns undefined for bytes that are
+ * Strict UTF-8 for the types that are always UTF-8 (NCHAR, NVARCHAR and
+ * text-row cells). Returns undefined for bytes that are
  * not UTF-8: a replacement character in their place would read as data.
  */
 export function strictUtf8Text(b: Buffer): string | undefined {
@@ -91,5 +92,39 @@ export function decodeChar(enc: CharVarcharEncoding, b: Buffer): string {
         "to the encoding of the database (latin9 or latin1)");
     }
   }
+  return decodeLatin9(b);
+}
+
+/**
+ * The jsonEncoding option. undefined is "auto". Any other value fails
+ * before any network I/O. The message does not repeat the value.
+ */
+export function parseJsonEncoding(value: unknown): JsonEncoding {
+  if (value === undefined) return "auto";
+  if (typeof value === "string") {
+    const v = value.trim().toLowerCase();
+    if (v === "auto") return "auto";
+    if (v === "utf8" || v === "utf-8") return "utf8";
+    if (v === "latin9" || v === "latin-9" || v === "iso-8859-15") return "latin9";
+  }
+  throw new SmartWireError("jsonEncoding must be auto, utf8 or latin9; no connection was opened");
+}
+
+/**
+ * The text of a JSON, JSONB or JSONPATH value (session-settings.md 9.11,
+ * #1063). NPS 11.2 has no fixed wire encoding for these types: a value
+ * whose characters all exist in LATIN9 comes in LATIN9, any other value in
+ * UTF-8, and the wire has no marker. "auto": UTF-8, and when the bytes are
+ * not valid UTF-8, LATIN9; never an error. "latin9": always LATIN9.
+ * "utf8": strict UTF-8; undefined for other bytes (the caller raises 22021).
+ *
+ * Limit of the server: a LATIN9 value whose bytes are also valid UTF-8
+ * (for example the two characters "Ã©", bytes c3 a9) reads as the UTF-8
+ * character ("é"). The bytes cannot show this case.
+ */
+export function decodeJson(mode: JsonEncoding, b: Buffer): string | undefined {
+  if (mode === "latin9") return decodeLatin9(b);
+  const s = strictUtf8Text(b);
+  if (s !== undefined || mode === "utf8") return s;
   return decodeLatin9(b);
 }
