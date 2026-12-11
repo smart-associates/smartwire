@@ -219,7 +219,7 @@ LIVE_TESTS=(
   # #473: OutOfMemoryError mid-result cancels and drains (NPS 11.2 only; needs java -Xmx64m, so run it by hand).
   # #478: SET DATESTYLE GERMAN and RESET DATESTYLE refused; ISO runs; dates still read.
   "biz.smartassociates.smartwire.jdbc.DateStyle478E2E:SMARTWIRE_TEST_HOSTS"
-  # #956: char_varchar_encoding latin9, latin1 and utf8 read LATIN9 and UTF-8 bytes of table I956_ENC; unknown value HY024.
+  # #956: char_varchar_encoding latin9, latin1 and utf8 read LATIN9 and UTF-8 bytes of table I956_ENC; unknown value HY024. Needs SMARTWIRE_TEST_DB.
   "biz.smartassociates.smartwire.jdbc.CharEncoding956E2E:SMARTWIRE_TEST_HOSTS"
 )
 

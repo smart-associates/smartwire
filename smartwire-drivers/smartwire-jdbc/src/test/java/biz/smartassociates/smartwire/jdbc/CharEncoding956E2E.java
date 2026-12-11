@@ -12,7 +12,7 @@ import java.util.*;
  *      UTF-8 file stores them.
  * Each value of the option reads both rows and a row with no table.
  * Small queries only (NPS 7.2 is fragile); every answer is read to its end.
- * Env: SMARTWIRE_TEST_HOSTS, _USER, _PASSWORD, _DB (default SWTEST).
+ * Env: SMARTWIRE_TEST_HOSTS, _USER, _PASSWORD, _DB (a scratch database).
  */
 public class CharEncoding956E2E {
     static int failed, passed;
@@ -23,8 +23,8 @@ public class CharEncoding956E2E {
     public static void main(String[] a) throws Exception {
         String hosts = System.getenv("SMARTWIRE_TEST_HOSTS"), user = System.getenv("SMARTWIRE_TEST_USER");
         String pwd = System.getenv("SMARTWIRE_TEST_PASSWORD");
-        String db = Optional.ofNullable(System.getenv("SMARTWIRE_TEST_DB")).orElse("SWTEST");
-        if (hosts == null || user == null || pwd == null) { System.out.println("set SMARTWIRE_TEST_HOSTS, _USER, _PASSWORD"); System.exit(2); }
+        String db = System.getenv("SMARTWIRE_TEST_DB");
+        if (hosts == null || user == null || pwd == null || db == null) { System.out.println("set SMARTWIRE_TEST_HOSTS, _USER, _PASSWORD, _DB"); System.exit(2); }
         int n = 0;
         for (String h : hosts.split(",")) {
             String label = "appliance " + (++n);
