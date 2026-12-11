@@ -100,6 +100,26 @@ top-level `table`. If none of the three is present, the tap exits with an error.
 | `table` | string | none | One table. The stream name is the table name. |
 | `stream` | string | `"query"` | Stream name for a top-level `sql`. |
 
+Encoding key in the tap config (#959):
+
+| Key | Type | Default | Purpose |
+|---|---|---|---|
+| `char_varchar_encoding` | string | `"latin9"` | The encoding of the stored bytes of `CHAR` and `VARCHAR` columns: `"latin9"`, `"latin1"` or `"utf8"`. |
+
+Netezza stores `CHAR` and `VARCHAR` as LATIN9 bytes. Some sites store LATIN1
+or UTF-8 bytes in these columns. Set `char_varchar_encoding` to the encoding
+of the stored bytes, and the tap emits the correct text. `NCHAR` and
+`NVARCHAR` are always UTF-8. The case does not matter, and the spellings
+`latin-9`, `iso-8859-15`, `latin`, `iso-8859-1` and `utf-8` also work. An
+unknown value, or `null`, stops the tap with `SmartWireError` before any
+network I/O. With `"utf8"`, bytes that are not valid UTF-8 stop the tap with
+`SmartWireError` and the column name. The target ignores this key.
+
+```json
+{"host": "nps", "database": "DEV", "user": "etl", "password": "...",
+ "table": "CUSTOMERS", "char_varchar_encoding": "utf8"}
+```
+
 Keys of one stream object in `streams`:
 
 | Key | Type | Default | Purpose |

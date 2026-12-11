@@ -192,6 +192,9 @@ for (t in c("empty_sql_237_test.R", "tx_state_237_test.R", "multi_stmt_237_test.
            "error_class_237_test.R", "connect_238_test.R",
            "cancel_close_263_test.R", "commit_outcome_255_test.R",
            "commit_ignored_282_test.R", "exttab_frame_263_test.R",
-           "rows_scale_263_test.R"))
+           "rows_scale_263_test.R",
+           # (#955) char_varchar_encoding: each value, an unknown value,
+           # invalid UTF-8
+           "char_varchar_enc_955_test.R"))
   source(file.path(dirname(src_path), "..", "test", t), local = new.env())
 cat("[OK] unit tests\n")

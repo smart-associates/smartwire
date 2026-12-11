@@ -97,8 +97,92 @@ def test_types_come_from_the_driver_signature():
     print("ok   the option types follow the driver's connect() signature")
 
 
+# #957 part 3: ?char_varchar_encoding=<name> in the URL selects the codec of
+# CHAR and VARCHAR values. The tests go through create_engine() and
+# engine.connect(), the path an application uses, not only through
+# create_connect_args().
+
+def _engine_connect_kwargs(query):
+    """The keyword arguments that engine.connect() gives smartwire.connect().
+
+    A wrapper with functools.wraps keeps the driver signature, so the
+    dialect still converts the typed options. The wrapper raises after it
+    records the call: no socket is opened.
+    """
+    import functools
+    import sqlalchemy as sa
+    import smartwire
+    from unittest import mock
+
+    seen = {}
+
+    class _Stop(Exception):
+        pass
+
+    real = smartwire.connect
+
+    @functools.wraps(real)
+    def recording_connect(*args, **kwargs):
+        seen.update(kwargs)
+        raise _Stop()
+
+    with mock.patch.object(smartwire, "connect", recording_connect):
+        engine = sa.create_engine("smartwire://u:p@h:5480/db" + query)
+        try:
+            engine.connect()
+        except _Stop:
+            pass
+        else:
+            raise AssertionError("smartwire.connect() was not called")
+        finally:
+            engine.dispose()
+    return seen
+
+
+def test_encoding_reaches_the_driver_unchanged_957():
+    for name in ("latin9", "latin1", "utf8", "UTF-8", "iso8859_15",
+                 "cp1252"):
+        got = _engine_connect_kwargs("?char_varchar_encoding=" + name)
+        assert got.get("char_varchar_encoding") == name, (name, got)
+        assert type(got["char_varchar_encoding"]) is str, got
+    # With no query key, the dialect sends nothing and the driver default
+    # (latin9) applies.
+    got = _engine_connect_kwargs("")
+    assert "char_varchar_encoding" not in got, got
+    print("ok   ?char_varchar_encoding reaches smartwire.connect() unchanged")
+
+
+def test_unknown_encoding_fails_at_connect_957():
+    # The driver checks the codec name before any network I/O (#615). Through
+    # the dialect, engine.connect() must raise at once with the option name;
+    # an error at the first CHAR or VARCHAR row would lose the result.
+    import socket
+    import sqlalchemy as sa
+    from unittest import mock
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("a socket was opened for a bad encoding")
+
+    for query in ("?char_varchar_encoding=nosuch",
+                  "?char_varchar_encoding=latin9&char_varchar_encoding=utf8"):
+        engine = sa.create_engine("smartwire://u:p@h:5480/db" + query)
+        try:
+            with mock.patch.object(socket, "socket", no_network), \
+                    mock.patch.object(socket, "create_connection", no_network):
+                engine.connect()
+        except sa.exc.InterfaceError as e:
+            text = str(e)
+            assert "char_varchar_encoding" in text, (query, text)
+            assert "no connection was opened" in text, (query, text)
+        else:
+            raise AssertionError("%s was accepted" % query)
+        finally:
+            engine.dispose()
+    print("ok   an unknown or repeated encoding fails at engine.connect()")
+
+
 if __name__ == "__main__":
-    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    tests =[v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0
     for t in tests:
         try:

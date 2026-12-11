@@ -35,6 +35,7 @@
 
 import asyncio
 import base64
+import codecs as _codecs
 import contextlib
 import hashlib
 import math
@@ -81,7 +82,7 @@ class _HsErrorLength(Exception):
 _CANCEL_CONNECT_SECONDS = 5.0
 _CANCEL_REQUEST_CODE = 80877102
 
-__version__ = "0.3.24"
+__version__ = "0.3.25"
 __all__ = ["connect", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -137,15 +138,37 @@ _T_INT2, _T_INT8, _T_VARFIXEDCHAR, _T_GEOMETRY = 19, 20, 21, 22
 _T_VARBINARY, _T_NCHAR, _T_NVARCHAR = 23, 25, 26
 _T_JSON, _T_JSONB, _T_JSONPATH = 30, 31, 32
 
-# LATIN9 (ISO 8859-15) == LATIN1 except these EIGHT positions. Netezza
-# stores CHAR/VARCHAR as LATIN9 and serves them so inside dbos tuples
-# regardless of the session nz_encoding.
-_LATIN9 = {0xA4: "€", 0xA6: "Š", 0xA8: "š", 0xB4: "Ž",
-           0xB8: "ž", 0xBC: "Œ", 0xBD: "œ", 0xBE: "Ÿ"}
+# #945: Netezza stores CHAR and VARCHAR as LATIN9 and sends those bytes
+# inside dbos tuples whatever the session nz_encoding is. Some sites store
+# LATIN1 or UTF-8 bytes in them, so connect(char_varchar_encoding=...)
+# selects the codec. Only these three: the issue and the other drivers
+# support no more, and a codec that could not round-trip the stored bytes
+# would only hide a wrong setting. The keys are the codecs.lookup() names,
+# so every alias that smartwire-python accepts for them works here too.
+_CHAR_ENCODINGS = {"iso8859-15": "latin9", "iso8859-1": "latin1", "utf-8": "utf8"}
+_DEFAULT_CHAR_ENCODING = "iso8859-15"
+# #945: issue spellings that Python's codec registry does not know
+# (codecs.lookup("latin-9") raises LookupError).
+_CHAR_ENCODING_SPELLINGS = {"latin-9": "latin9"}
 
 
-def _latin9(b: bytes) -> str:
-    return "".join(_LATIN9.get(x, chr(x)) for x in b)
+def _check_char_encoding(value) -> str:
+    """#945: the Python codec name of char_varchar_encoding, or raise
+    SmartWireError before any network I/O. Case and the spellings
+    latin9/latin-9/iso-8859-15, latin1/latin/iso-8859-1 and utf8/utf-8 do
+    not matter. An unknown value never falls back to LATIN9 in silence."""
+    codec = None
+    if isinstance(value, str) and value.strip():
+        try:
+            name = value.strip().lower()
+            codec = _codecs.lookup(_CHAR_ENCODING_SPELLINGS.get(name, name)).name
+        except LookupError:
+            codec = None
+    if codec not in _CHAR_ENCODINGS:
+        raise SmartWireError(
+            f"char_varchar_encoding must be latin9, latin1 or utf8 (got {value!r});"
+            " no connection was opened")
+    return codec
 
 
 class SmartWireError(Exception):
@@ -303,13 +326,26 @@ class _Dbos:
     own two bytes (padded to even length), null bitmap at record offset 2
     (bit k = PHYSICAL field k, LSB-first per byte)."""
 
-    __slots__ = ("nulls_allowed", "fixed_fields_size", "num_fields",
-                 "ftype", "fsize", "foffset", "fphys", "ffixed",
-                 "text_values", "type_error")
+    # #945: no __slots__, so that the class defaults below apply to a
+    # descriptor that a test builds with __new__ (the older tests do).
+    # One _Dbos exists for each statement, so the cost is nil.
+    encoding = _DEFAULT_CHAR_ENCODING   # codec of CHAR/VARCHAR/VARFIXEDCHAR
+    # #945: (field index, reason) of the first CHAR or VARCHAR value that the
+    # codec cannot decode. The caller raises after the answer ends, as for
+    # type_error, so the stream stays in step.
+    char_error: Optional[Tuple[int, str]] = None
+    # #997: (field index, type name, reason) of the first NCHAR, NVARCHAR,
+    # JSON or unknown-type value that is not valid UTF-8. These types are
+    # always UTF-8, so char_varchar_encoding does not apply to them.
+    utf8_error: Optional[Tuple[int, str, str]] = None
 
-    def __init__(self, body: bytes, text_values: bool = False):
+    def __init__(self, body: bytes, text_values: bool = False,
+                 encoding: str = _DEFAULT_CHAR_ENCODING):
         # #453: False gives typed values; True gives the str form of 0.3.8.
         self.text_values = text_values
+        self.encoding = encoding
+        self.char_error = None
+        self.utf8_error = None
         # #453: the first value that cannot be typed (a BC date). The caller
         # raises after the answer ends, so the stream stays in step.
         self.type_error: Optional[str] = None
@@ -374,6 +410,31 @@ class _Dbos:
             row[i] = v
         return row
 
+    def _char(self, raw: bytes, i: int):
+        """#945: a CHAR or VARCHAR value in the codec of the connection.
+        Bytes that the codec cannot decode (only utf8 can fail) record
+        char_error and stay raw bytes in the row: never NULL, an empty
+        string or U+FFFD, which would read as good data."""
+        try:
+            return str(raw, self.encoding)
+        except UnicodeDecodeError as exc:
+            if self.char_error is None:
+                self.char_error = (i, exc.reason)
+            return bytes(raw)
+
+    def _utf8(self, raw: bytes, i: int):
+        """#997: an NCHAR, NVARCHAR, JSON or unknown-type value. These are
+        always UTF-8. Before, errors="replace" turned bad bytes into U+FFFD
+        with no error, so damaged data read as good data. Now bad bytes
+        record utf8_error and stay raw bytes in the row; the caller raises
+        22021 after the 'Z', so the connection stays in step."""
+        try:
+            return str(raw, "utf-8")
+        except UnicodeDecodeError as exc:
+            if self.utf8_error is None:
+                self.utf8_error = (i, _DBOS_TYPE_NAMES.get(self.ftype[i], "text"), exc.reason)
+            return bytes(raw)
+
     def _varying(self, rec: bytes, p: int) -> bytes:
         ln = (rec[p] | (rec[p + 1] << 8)) - 2   # length includes itself
         return rec[p + 2:p + 2 + ln]
@@ -400,18 +461,18 @@ class _Dbos:
             return _real_text(f)
         if t == _T_BOOL:
             return "true" if rec[p] else "false"
-        if t == _T_CHAR:                       # fixed width, LATIN9
-            return _latin9(rec[p:p + flen])
+        if t == _T_CHAR:                       # fixed width
+            return self._char(rec[p:p + flen], i)
         if t in (_T_VARCHAR, _T_VARFIXEDCHAR):
-            s = _latin9(self._varying(rec, p))
-            return s.ljust(flen) if t == _T_VARFIXEDCHAR else s
+            s = self._char(self._varying(rec, p), i)
+            return s.ljust(flen) if t == _T_VARFIXEDCHAR and isinstance(s, str) else s
         if t in (_T_NCHAR, _T_NVARCHAR, _T_JSON, _T_JSONB, _T_JSONPATH):
-            s = self._varying(rec, p).decode("utf-8", "replace")
+            s = self._utf8(self._varying(rec, p), i)
             # #453 (as sync #376): NCHAR(n) is fixed width, but the server
             # sends it without the trailing blanks. The field size is n
             # characters, not bytes (measured on NPS 7.2 and 11.2), so pad
             # to n code points. The old flen // 4 padded NCHAR(4) to 1.
-            return s.ljust(flen) if t == _T_NCHAR else s
+            return s.ljust(flen) if t == _T_NCHAR and isinstance(s, str) else s
         if t in (_T_BINARY, _T_VARBINARY, _T_GEOMETRY):
             # #449: binary data is bytes. Text decoding made 0xff into 'ÿ'
             # and lost the type; the caller could not tell bytes from text.
@@ -451,8 +512,13 @@ class _Dbos:
             if acc >= 1 << (32 * words - 1):   # sign
                 acc -= 1 << (32 * words)
             return _fmt_decimal(acc, scale)
-        # _T_UNKNOWN and anything unhandled: varying text
-        return self._varying(rec, p).decode("utf-8", "replace")
+        # _T_UNKNOWN and anything unhandled: varying text (#997: strict)
+        return self._utf8(self._varying(rec, p), i)
+
+
+# #997: the type names in the 22021 message of _Dbos._utf8.
+_DBOS_TYPE_NAMES = {_T_NCHAR: "NCHAR", _T_NVARCHAR: "NVARCHAR", _T_JSON: "JSON",
+                    _T_JSONB: "JSONB", _T_JSONPATH: "JSONPATH"}
 
 
 def _first_keyword(sql: str) -> str:
@@ -1111,6 +1177,10 @@ class Connection:
         self._dbos: Optional[_Dbos] = None
         # #453: True gives every value as str (the form of 0.3.8 and older).
         self._text_values = False
+        # #945: the codec of CHAR, VARCHAR and VARFIXEDCHAR bytes. connect()
+        # sets the checked value of char_varchar_encoding; LATIN9 is the
+        # encoding that NPS stores.
+        self._char_varchar_encoding = _DEFAULT_CHAR_ENCODING
         # #656: False refuses an unload to a file that exists and keeps an
         # existing log file; connect(unload_overwrite=True) replaces them.
         self._unload_overwrite = False
@@ -1858,6 +1928,7 @@ class Connection:
         abort_state = False      # #156: the server ignored a statement
         commit_ignored = False   # #156: COMMIT of an aborted transaction
         type_error = None        # #453: a value with no Python type
+        char_error = None        # #945: CHAR/VARCHAR bytes the codec cannot decode
         server_abort = False     # #477: 'x' with no load error of ours
         self._dbos = None            # descriptor is per-statement
         unload = None
@@ -1916,6 +1987,11 @@ class Connection:
                         # #453: raised after 'Z', so the connection stays
                         # usable. Never give the value as an AD date.
                         raise SmartWireError(type_error, sqlstate="22008", results=results)
+                    if char_error is not None:
+                        # #945: raised after 'Z' for the same reason. A
+                        # value that is not valid in the codec must never
+                        # read as NULL, an empty string or U+FFFD.
+                        raise SmartWireError(char_error, sqlstate="22021", results=results)
                     return results
                 if ch == "I":
                     # EmptyQueryResponse. #156: NPS 7.2 and 11.2 send it WITH a
@@ -1963,9 +2039,20 @@ class Connection:
                             await self._malformed(f"column {i + 1} value length {incl} does "
                                                   f"not fit the row ({end - p} bytes left)")
                         p += 4
-                        # on our UTF-8 session every 'D' value is UTF-8
-                        row[i] = body[p:p + incl - 4].decode()
+                        # on our UTF-8 session every 'D' value is UTF-8.
+                        # #997: a strict decode raised UnicodeDecodeError in
+                        # the middle of the answer, and the driver closed the
+                        # connection. Keep the raw bytes, read on to 'Z', and
+                        # raise 22021 there.
+                        raw = body[p:p + incl - 4]
                         p += incl - 4
+                        try:
+                            row[i] = raw.decode()
+                        except UnicodeDecodeError as exc:
+                            row[i] = bytes(raw)
+                            if char_error is None:
+                                char_error = self._utf8_error_text(res, i, "text", exc.reason)
+                            continue
                         if res.columns[i][1] in _BINARY_TEXT_OIDS:
                             try:
                                 row[i] = _binary_text(row[i])
@@ -1978,16 +2065,23 @@ class Connection:
                                 type_error = type_error or str(exc)
                     if p != end:
                         await self._malformed(f"data row has {end - p} bytes after its last column")
-                    await self._take_row(res, row, results, stream, type_error)
+                    # #997: a stream gets no row at or after a bad value.
+                    await self._take_row(res, row, results, stream, type_error or char_error)
                 elif ch == "X":        # dbos tuple descriptor (real tables)
-                    self._dbos = _Dbos(await self._read_body(), self._text_values)
+                    self._dbos = _Dbos(await self._read_body(), self._text_values,
+                                       self._char_varchar_encoding)
                 elif ch == "Y":        # dbos data tuple
                     body = await self._read_body()
                     if self._dbos is None:
                         raise SmartWireError("'Y' before 'X'")
                     row = self._dbos.decode(body, len(res.columns))
                     type_error = type_error or self._dbos.type_error
-                    await self._take_row(res, row, results, stream, type_error)
+                    if char_error is None and self._dbos.char_error is not None:
+                        char_error = self._char_error_text(res, *self._dbos.char_error)
+                    if char_error is None and self._dbos.utf8_error is not None:
+                        char_error = self._utf8_error_text(res, *self._dbos.utf8_error)
+                    # #945: a stream gets no row at or after a bad value.
+                    await self._take_row(res, row, results, stream, type_error or char_error)
                 elif ch == "C":        # CommandComplete: tag like "INSERT 0 5"
                     if getattr(self, "_ext_refused", None) is None:
                         # #862 review: this statement of the SQL text ended
@@ -2087,6 +2181,27 @@ class Connection:
         finally:
             if unload is not None:
                 unload.close()         # never leak the handle on an error path
+
+    def _char_error_text(self, res: Result, i: int, reason: str) -> str:
+        """#945: the message for CHAR or VARCHAR bytes that the codec of the
+        connection cannot decode, with the column number and name."""
+        name = f"{i + 1}"
+        if i < len(res.columns):
+            name += f" ({res.columns[i][0]})"
+        return (f"column {name}: the bytes of a CHAR or VARCHAR value are not valid"
+                f" {self._char_varchar_encoding} ({reason}); set char_varchar_encoding"
+                " to the encoding of the stored data (latin9, latin1 or utf8)")
+
+    @staticmethod
+    def _utf8_error_text(res: Result, i: int, kind: str, reason: str) -> str:
+        """#997: the message for a value of an always-UTF-8 type (NCHAR,
+        NVARCHAR, JSON, a text row) whose bytes are not valid UTF-8, with
+        the column number and name."""
+        name = f"{i + 1}"
+        if i < len(res.columns):
+            name += f" ({res.columns[i][0]})"
+        return (f"column {name}: the bytes of a {kind} value are not valid UTF-8 ({reason});"
+                " the value stays raw bytes in e.results")
 
     @staticmethod
     async def _take_row(res: Result, row: List[Any], results: List[Result],
@@ -3438,6 +3553,7 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                   tcp_keepalive_interval: int = 15,
                   tcp_keepalive_count: int = 4,
                   text_values: bool = False,
+                  char_varchar_encoding: str = "latin9",
                   drain_timeout: float = 60.0,
                   unload_overwrite: bool = False,
                   unload_timestamp: bool = False) -> Connection:
@@ -3516,6 +3632,16 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     adds no new hard dependency; a host with no Kerberos runtime still
     connects with a password identically to before.
 
+    char_varchar_encoding (#945, default "latin9"): the encoding of the
+    bytes of CHAR, VARCHAR and VARFIXEDCHAR values. "latin9" (ISO-8859-15,
+    what NPS stores), "latin1" (ISO-8859-1) or "utf8", case-insensitive;
+    the spellings "latin-9", "iso-8859-15", "latin", "iso-8859-1" and
+    "utf-8" work too. NCHAR, NVARCHAR and JSON stay UTF-8. Any other value
+    raises SmartWireError before any network I/O. With "utf8", bytes that
+    are not valid UTF-8 raise SmartWireError (sqlstate 22021) after the
+    end of the answer; the connection stays usable, and the bad value stays
+    raw bytes in e.results.
+
     drain_timeout (#816, default 60 s): after an early end of a stream
     (aclose(), the end of `async with`, conn.close(), a dropped stream), the
     driver reads the rest of the answer with no cancel. When the server
@@ -3556,6 +3682,8 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     if not isinstance(text_values, bool):
         raise SmartWireError(f"text_values must be True or False (got {text_values!r});"
                              " no connection was opened")
+    # #945: an unknown encoding fails here, never falls back to LATIN9.
+    char_codec = _check_char_encoding(char_varchar_encoding)
     # #257: checked before any network I/O.
     # #450: a truth test made any non-empty string ("no", "off") turn
     # keepalive ON. Accept a bool or true/false/1/0/yes/no/on/off only.
@@ -3609,6 +3737,7 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         c = Connection(reader, writer, host, database, user)
         c.port = port
         c._text_values = text_values         # #453
+        c._char_varchar_encoding = char_codec   # #945, checked above
         c._drain_timeout = float(drain_timeout)   # #816
         c._unload_overwrite = unload_overwrite   # #656, checked above
         c._unload_timestamp = unload_timestamp   # #656, checked above
