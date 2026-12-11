@@ -59,15 +59,12 @@ class ArrowBatchStream:
 
     async def open(self) -> "ArrowBatchStream":
         from . import smartwire_async
-        sql = self._sql
-        if self._params:
-            # The driver's own rendering of '?' values (the one of
-            # query_params): conn.stream() takes the SQL text only.
-            sql = smartwire_async._render_params(sql, self._params)
         self._conn = await smartwire_async.connect(**self._kw)
         try:
-            self._rows = self._conn.stream(sql, fetch_size=self._fetch_size,
-                                           timeout=self._timeout)
+            # smartwire_async 0.3.27 (#978): stream() binds the '?' values
+            # as query_params does.
+            self._rows = self._conn.stream(self._sql, self._params or None,
+                                           fetch_size=self._fetch_size, timeout=self._timeout)
             await self._rows.__aenter__()
             # The driver knows the columns after the first row or the end,
             # so the first batch is read now, and the schema comes with it.

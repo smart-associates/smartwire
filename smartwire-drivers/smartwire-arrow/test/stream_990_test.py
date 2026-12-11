@@ -80,7 +80,9 @@ class FakeConn:
         self.stream_obj = None
         self.opts = None
 
-    def stream(self, sql, fetch_size=1000, timeout=None):
+    def stream(self, sql, params=None, fetch_size=1000, timeout=None):
+        if params is not None:   # as smartwire_async 0.3.27 stream(sql, params)
+            sql = smartwire_async._render_params(sql, params)
         self.sql, self.fetch_size, self.timeout = sql, fetch_size, timeout
         self.stream_obj = FakeStream(self, self.data, self.cols, self.fail_at)
         return self.stream_obj
