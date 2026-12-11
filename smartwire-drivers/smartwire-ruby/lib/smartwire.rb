@@ -3336,8 +3336,15 @@ module SmartWire
       when Time, DateTime
         # (#983) Year 0 and below are BC: NPS reads "0001-01-01 ... BC" for
         # Ruby year 0, and refuses a minus year.
+        # (#1026) A DateTime (like a Date) holds Julian fields before 1582
+        # (Date::ITALY), and NPS reads the fields as proleptic Gregorian:
+        # the literal named another day. gregorian gives the fields of the
+        # SAME day. A Time is always proleptic Gregorian.
+        v = v.gregorian if v.is_a?(DateTime)
         "'#{SmartWire.bc_text(v.year, v.strftime('-%m-%d %H:%M:%S.%6N'))}'"
-      when Date then "'#{SmartWire.bc_text(v.year, v.strftime('-%m-%d'))}'" # (#983) also BC
+      when Date
+        g = v.gregorian # (#1026) the Gregorian fields of the same day (see above)
+        "'#{SmartWire.bc_text(g.year, g.strftime('-%m-%d'))}'" # (#983) also BC
       when Blob then "X'#{v.unpack1('H*')}'" # (#983) binary data as the hex literal
       when true then 'true'
       when false then 'false'

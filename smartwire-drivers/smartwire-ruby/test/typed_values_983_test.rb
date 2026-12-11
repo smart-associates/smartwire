@@ -64,7 +64,25 @@ end
 c0 = SmartWire::Client.allocate
 lit = ->(v) { c0.send(:literal, v) }
 check(lit.call(Date.new(2024, 2, 29)) == "'2024-02-29'", "Date literal: #{lit.call(Date.new(2024, 2, 29))}")
-check(lit.call(Date.new(-43, 3, 15)) == "'0044-03-15 BC'", "BC Date literal: #{lit.call(Date.new(-43, 3, 15))}")
+# (#1026 S4) Ruby's Date and DateTime use the Julian calendar before 1582
+# (Date::ITALY); NPS uses the proleptic Gregorian calendar. The literal
+# names the same DAY in Gregorian fields: Julian 44 BC March 15 is
+# Gregorian March 13. The old literal sent the Julian fields: a day off.
+check(lit.call(Date.new(-43, 3, 15)) == "'0044-03-13 BC'", "BC Date literal: #{lit.call(Date.new(-43, 3, 15))}")
+check(lit.call(Date.new(-43, 3, 15, Date::GREGORIAN)) == "'0044-03-15 BC'", 'a Gregorian Date keeps its fields')
+check(lit.call(Date.new(1000, 1, 1)) == "'1000-01-06'", "Julian 1000-01-01 is Gregorian 1000-01-06: #{lit.call(Date.new(1000, 1, 1))}")
+check(lit.call(Date.new(1582, 10, 15)) == "'1582-10-15'" && lit.call(Date.new(1582, 10, 4)) == "'1582-10-14'",
+      'the days at the calendar reform')
+[Date.new(1000, 1, 1), Date.new(-43, 3, 15), Date.new(1, 1, 1), Date.new(0, 12, 31), Date.new(2024, 2, 29)].each do |d|
+  back = cast.call(lit.call(d)[1..-2], 1082)
+  check(back == d && back.jd == d.jd, "Date round trip #{d} (jd #{d.jd}): #{back.inspect}")
+end
+[DateTime.new(1000, 1, 1, 12, 30, 15), DateTime.new(-43, 3, 15, 1, 2, 3)].each do |dt|
+  back = cast.call(lit.call(dt)[1..-2], 1114)
+  g = dt.gregorian # DateTime#to_time copies the Julian fields: build the instant from the Gregorian ones
+  want = Time.utc(g.year, g.month, g.day, g.hour, g.min, g.sec)
+  check(back == want && g.jd == dt.jd, "DateTime round trip #{dt}: #{back.inspect} want #{want.inspect}")
+end
 check(lit.call(Time.utc(0, 1, 1, 0, 0, 0)) == "'0001-01-01 00:00:00.000000 BC'", "BC Time literal: #{lit.call(Time.utc(0, 1, 1))}")
 check(lit.call(Time.utc(2024, 1, 2, 3, 4, 5, 6)) == "'2024-01-02 03:04:05.000006'", 'Time literal unchanged')
 check(lit.call(SmartWire::Blob.new("\x00\xFF'".b)) == "X'00ff27'", "Blob literal: #{lit.call(SmartWire::Blob.new("\x00\xFF'".b))}")
