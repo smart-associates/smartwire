@@ -551,8 +551,9 @@ pub struct ConnectOpts {
     /// "latin9" (default, ISO-8859-15), "latin1" (ISO-8859-1) or "utf8".
     /// Also accepted, case-insensitive: "latin-9", "iso-8859-15", "latin",
     /// "iso-8859-1" and "utf-8". Set it to the character set of the
-    /// database. NCHAR, NVARCHAR and JSON are always UTF-8.
-    /// [`Connection::connect`] refuses an unknown value before any network
+    /// database. NCHAR, NVARCHAR and JSON are always UTF-8: (#964) a value
+    /// of these types that is not valid UTF-8 fails the query with SQLSTATE
+    /// 22021, whatever this option is. [`Connection::connect`] refuses an unknown value before any network
     /// I/O. With "utf8", a value that is not valid UTF-8 fails the query
     /// with SQLSTATE 22021; the driver never replaces the bytes.
     pub char_varchar_encoding: String,
@@ -670,8 +671,9 @@ pub struct Connection {
     ext_load_error: Option<String>,
     /// (#947) ConnectOpts::char_varchar_encoding.
     char_enc: latin9::CharEncoding,
-    /// (#947) The first CHAR or VARCHAR value of this call that the encoding
-    /// could not decode, and the count of results kept before its result
+    /// (#947, #964) The first value of this call that the driver could not
+    /// decode (CHAR or VARCHAR with `char_enc`; NCHAR, NVARCHAR, JSON or a
+    /// text row as UTF-8), and the count of results kept before its result
     /// set. Like `ext_refused`, it is recorded mid-answer and surfaced at
     /// 'Z' (or with the server error): a return mid-answer closes the
     /// connection, and a close mid-query restarts NPS 7.2.
@@ -2445,6 +2447,7 @@ impl Connection {
                     let mut p = Cursor::new(&body);
                     let bm = p.take(bm_bytes)?;
                     let mut row = Vec::with_capacity(n);
+                    let mut bad = None;
                     for i in 0..n {
                         let present = (bm[i / 8] >> (7 - (i % 8))) & 1 != 0;
                         if !present { row.push(None); continue; }
@@ -2452,8 +2455,17 @@ impl Connection {
                         let vlen = (incl_len as i64).checked_sub(4).filter(|v| *v >= 0)
                             .ok_or_else(|| malformed(format!("'D' value length {incl_len} below 4")))?;
                         let v = p.take(vlen as usize)?;
-                        // On our UTF-8 session every 'D'-format text value is UTF-8.
-                        let mut text = latin9::utf8(v);
+                        // On our UTF-8 session every 'D'-format text value is
+                        // UTF-8. (#964) Strict: the lossy decode gave U+FFFD in
+                        // silence. Read the rest of the row, so that a
+                        // malformed message still fails at once.
+                        let mut text = match latin9::utf8(v) {
+                            Ok(t) => t,
+                            Err(why) => {
+                                if bad.is_none() { bad = Some((i, why)); }
+                                String::new()
+                            }
+                        };
                         // (#670) The text row path (a query with no FROM) must
                         // give the value the table path gives for the same
                         // type. NPS sends BOOLEAN (OID 16) as t/f; the table
@@ -2465,8 +2477,19 @@ impl Connection {
                         }
                         row.push(Some(text));
                     }
-                    if st.stream { return Ok(st.yield_row(row)); }
-                    rs.rows.push(row);
+                    if let Some((col, why)) = bad {
+                        let name = rs.columns.get(col).map(|c| c.name.clone()).unwrap_or_default();
+                        self.note_decode_error(col, &name, &format!(
+                            "the bytes of a text-format value are not valid UTF-8 ({why}); \
+                             the session encoding is UTF-8"));
+                    }
+                    // (#947, #964) After a value that could not be decoded,
+                    // the rows of this call are incomplete: drop the later
+                    // rows, and read on to 'Z'.
+                    if self.decode_error.is_none() {
+                        if st.stream { return Ok(st.yield_row(row)); }
+                        rs.rows.push(row);
+                    }
                 }
                 b'X' => { // dbos tuple descriptor (real-table scans)
                     let body = self.read_body()?;
@@ -2486,14 +2509,8 @@ impl Connection {
                             rs.rows.push(row);
                         }
                         Err((col, why)) => {
-                            if self.decode_error.is_none() {
-                                let name = rs.columns.get(col).map(|c| c.name.as_str()).unwrap_or("");
-                                self.decode_error = Some((format!(
-                                    "[22021] column {} ({name}): the bytes of a CHAR or VARCHAR value are not \
-                                     valid {} ({why}); set char_varchar_encoding to the character set of the \
-                                     database. The rows of this result set were not returned",
-                                    col + 1, self.char_enc.name()), self.results.len()));
-                            }
+                            let name = rs.columns.get(col).map(|c| c.name.clone()).unwrap_or_default();
+                            self.note_decode_error(col, &name, &why);
                         }
                     }
                 }
@@ -2609,6 +2626,19 @@ impl Connection {
     }
 
     /// Read a length-framed message body ([int32 len][body]).
+    /// (#947, #964) Record the first value of this call that the driver
+    /// could not decode. The call fails with it at 'Z' (or with the server
+    /// error), after the driver has read the whole answer: a return
+    /// mid-answer closes the connection, and a close mid-query restarts
+    /// NPS 7.2. `col` is 0-based; `why` says what is wrong.
+    fn note_decode_error(&mut self, col: usize, name: &str, why: &str) {
+        if self.decode_error.is_none() {
+            self.decode_error = Some((format!(
+                "[22021] column {} ({name}): {why}. The rows of this result set were not returned",
+                col + 1), self.results.len()));
+        }
+    }
+
     fn read_body(&mut self) -> Result<Vec<u8>> {
         let len = self.read_i32()?;
         if len < 0 { return Err(malformed(format!("negative message length {len}"))); }
@@ -2993,8 +3023,8 @@ impl DbosDesc {
     }
 
     /// Decode one dbos tuple. The outer error is a malformed message: the
-    /// stream position is lost. (#947) The inner error is a CHAR or VARCHAR
-    /// value that `enc` cannot decode: the column index and the reason. The
+    /// stream position is lost. (#947, #964) The inner error is a value that
+    /// the driver cannot decode: the column index and the reason. The
     /// message itself is whole, so the caller can read on to 'Z'.
     fn decode_tuple(&self, body: &[u8], cols: usize, enc: latin9::CharEncoding)
         -> Result<std::result::Result<Vec<Option<String>>, (usize, String)>> {
@@ -3020,13 +3050,13 @@ impl DbosDesc {
                 // (#947) CHAR, VARCHAR and VARFIXEDCHAR use char_varchar_encoding.
                 NZ_CHAR => match enc.decode(sl(rec, pos, flen)?) { // fixed-width
                     Ok(s) => s,
-                    Err(why) => return Ok(Err((i, why))),
+                    Err(why) => return Ok(Err((i, char_reason(enc, &why)))),
                 },
                 NZ_VARCHAR | NZ_VARFIXEDCHAR => {
                     let n = vlen(le_u16(rec, pos)?)?; // length includes itself
                     let mut s = match enc.decode(sl(rec, pos + 2, n)?) {
                         Ok(s) => s,
-                        Err(why) => return Ok(Err((i, why))),
+                        Err(why) => return Ok(Err((i, char_reason(enc, &why)))),
                     };
                     if self.ftype[i] == NZ_VARFIXEDCHAR {
                         let c = s.chars().count(); if c < flen { s.push_str(&" ".repeat(flen - c)); } // CHAR stored varying: pad
@@ -3035,7 +3065,15 @@ impl DbosDesc {
                 }
                 NZ_NCHAR | NZ_NVARCHAR | NZ_JSON | NZ_JSONB | NZ_JSONPATH => {
                     let n = vlen(le_u16(rec, pos)?)?;
-                    let mut s = latin9::utf8(sl(rec, pos + 2, n)?);
+                    // (#964) Strict UTF-8: bytes that are not UTF-8 fail the
+                    // call with the column. The lossy decode gave U+FFFD, and
+                    // the corrupt value read as good data.
+                    let mut s = match latin9::utf8(sl(rec, pos + 2, n)?) {
+                        Ok(s) => s,
+                        Err(why) => return Ok(Err((i, format!(
+                            "the bytes of an NCHAR, NVARCHAR or JSON value are not valid UTF-8 ({why}); \
+                             the server always sends these types as UTF-8")))),
+                    };
                     if self.ftype[i] == NZ_NCHAR {
                         // (#482) The dbos size of an NCHAR is the declared CHARACTER
                         // count (nchar(20) has size 20), not bytes. Dividing by 4 padded
@@ -3115,7 +3153,12 @@ impl DbosDesc {
                 }
                 NZ_UNKNOWN | _ => { // untyped literal / unhandled: varying-text decode
                     let n = (le_u16(rec, pos)? as usize).saturating_sub(2);
-                    latin9::utf8(sl(rec, pos + 2, n)?)
+                    // (#964) Strict UTF-8, as for NVARCHAR: never U+FFFD.
+                    match latin9::utf8(sl(rec, pos + 2, n)?) {
+                        Ok(s) => s,
+                        Err(why) => return Ok(Err((i, format!(
+                            "the bytes of a value of dbos type {} are not valid UTF-8 ({why})", self.ftype[i])))),
+                    }
                 }
             };
             row.push(Some(v));
@@ -3128,6 +3171,13 @@ impl DbosDesc {
 fn le_u16(b: &[u8], o: usize) -> Result<u16> { Ok(u16::from_le_bytes(sl(b, o, 2)?.try_into().unwrap())) }
 fn le_i32(b: &[u8], o: usize) -> Result<i32> { Ok(i32::from_le_bytes(sl(b, o, 4)?.try_into().unwrap())) }
 fn le_i64(b: &[u8], o: usize) -> Result<i64> { Ok(i64::from_le_bytes(sl(b, o, 8)?.try_into().unwrap())) }
+
+/// (#947) The reason text of a CHAR or VARCHAR value that `enc` cannot
+/// decode. The option can fix it, so the text names the option.
+fn char_reason(enc: latin9::CharEncoding, why: &str) -> String {
+    format!("the bytes of a CHAR or VARCHAR value are not valid {} ({why}); set char_varchar_encoding \
+             to the character set of the database", enc.name())
+}
 /// Payload length of a varying field whose u16 length includes its own 2 bytes.
 fn vlen(len: u16) -> Result<usize> {
     (len as usize).checked_sub(2).ok_or_else(|| malformed(format!("dbos varying length {len} below 2")))
@@ -7498,6 +7548,109 @@ END_PROC;";
         let (_s, mut c) = conn_with("utf8", &input);
         let e = c.query("SELECT V, 1/0 FROM T").expect_err("must fail");
         assert!(e.message().contains("division by zero") && e.message().contains("22021"), "{}", e.message());
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+    }
+
+    // ---- (#964) NCHAR, NVARCHAR, JSON and text rows are strict UTF-8 -----
+
+    /// Text-format ('D') rows with raw value bytes: one int4 column.
+    fn text_rows_raw(vals: &[&[u8]]) -> Vec<u8> {
+        let mut f = one_int_column();
+        for v in vals {
+            let mut body = vec![0x80];
+            body.extend_from_slice(&((v.len() + 4) as i32).to_be_bytes());
+            body.extend_from_slice(v);
+            f.extend(frame(b'D', &body));
+        }
+        f
+    }
+
+    /// (#964) Valid UTF-8 in NCHAR, NVARCHAR and JSON reads unchanged.
+    #[test]
+    fn valid_utf8_national_values_read_unchanged_964() {
+        for text in ["€uro Š ž œ Ÿ", "café ż €"] {
+            for ftype in [NZ_NVARCHAR, NZ_JSON, NZ_UNKNOWN] {
+                let b = text.as_bytes();
+                let (_s, mut c) = scripted(&dbos_text_answer(ftype, 40, &[b]));
+                assert_eq!(first_value(c.query("SELECT V FROM T")), text, "type {ftype}");
+            }
+        }
+    }
+
+    /// (#964) Bytes that are not UTF-8 in an NCHAR, NVARCHAR, JSON or
+    /// unknown-type value fail the query with 22021 and the column, for
+    /// every char_varchar_encoding: the server sends these types as UTF-8.
+    /// No replacement character comes back. The driver reads the answer to
+    /// 'Z', so the connection stays open and in step.
+    #[test]
+    fn invalid_utf8_in_nvarchar_json_fails_the_query_964() {
+        for enc in ["latin9", "latin1", "utf8"] {
+            for ftype in [NZ_NVARCHAR, NZ_NCHAR, NZ_JSON, NZ_JSONB, NZ_JSONPATH, NZ_UNKNOWN] {
+                let mut input = dbos_text_answer(ftype, 3, &[b"ok ", b"\xc3(x", b"ok "]);
+                input.extend(select_answer("42"));
+                let (_s, mut c) = conn_with(enc, &input);
+                let e = c.query("SELECT V FROM T").expect_err("bytes that are not UTF-8 must fail");
+                assert_eq!(e.sqlstate(), Some("22021"), "{enc} {ftype}: {}", e.message());
+                assert!(e.message().contains("column 1 (V)") && e.message().contains("not valid UTF-8"),
+                        "{enc} {ftype}: {}", e.message());
+                assert!(!e.message().contains("char_varchar_encoding"), "the option cannot help: {}", e.message());
+                assert!(!c.closed, "the connection must stay open");
+                assert!(c.take_partial_results().is_empty(), "no incomplete result set");
+                assert_eq!(first_value(c.query("SELECT 42")), "42", "the connection must stay in step");
+            }
+        }
+    }
+
+    /// (#964) The same for a text-format row (a query with no FROM).
+    #[test]
+    fn invalid_utf8_in_text_row_fails_the_query_964() {
+        let mut input = text_rows_raw(&[b"ok", b"\xffbad", b"ok"]);
+        input.extend(tag("SELECT"));
+        input.extend(ready());
+        input.extend(select_answer("42"));
+        let (_s, mut c) = scripted(&input);
+        let e = c.query("SELECT 'x'").expect_err("bytes that are not UTF-8 must fail");
+        assert_eq!(e.sqlstate(), Some("22021"), "{}", e.message());
+        assert!(e.message().contains("column 1 (a)") && e.message().contains("not valid UTF-8"), "{}", e.message());
+        assert!(!c.closed);
+        assert!(c.take_partial_results().is_empty(), "no incomplete result set");
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+    }
+
+    /// (#964) Stream mode, text rows: the good row before the bad one
+    /// comes back, then the error, then the end.
+    #[test]
+    fn invalid_utf8_in_text_row_fails_the_stream_964() {
+        let mut input = text_rows_raw(&[b"one", b"\xed\xa0\x80", b"two"]);
+        input.extend(tag("SELECT"));
+        input.extend(ready());
+        input.extend(select_answer("42"));
+        let (_s, mut c) = scripted(&input);
+        {
+            let mut it = c.query_iter("SELECT 'x'").expect("stream starts");
+            assert_eq!(it.next().unwrap().unwrap()[0].as_deref(), Some("one"));
+            let e = it.next().expect("an error item").expect_err("the bad value must fail");
+            assert_eq!(e.sqlstate(), Some("22021"), "{}", e.message());
+            assert!(it.next().is_none(), "no row after the error");
+        }
+        assert!(!c.closed);
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+    }
+
+    /// (#964) Stream mode, NVARCHAR: the same.
+    #[test]
+    fn invalid_utf8_in_nvarchar_fails_the_stream_964() {
+        let mut input = dbos_text_answer(NZ_NVARCHAR, 3, &[b"one", b"\xa4ur", b"two"]);
+        input.extend(select_answer("42"));
+        let (_s, mut c) = scripted(&input);
+        {
+            let mut it = c.query_iter("SELECT V FROM T").expect("stream starts");
+            assert_eq!(it.next().unwrap().unwrap()[0].as_deref(), Some("one"));
+            let e = it.next().expect("an error item").expect_err("the bad value must fail");
+            assert_eq!(e.sqlstate(), Some("22021"), "{}", e.message());
+            assert!(it.next().is_none(), "no row after the error");
+        }
+        assert!(!c.closed);
         assert_eq!(first_value(c.query("SELECT 42")), "42");
     }
 }
