@@ -1,5 +1,8 @@
 """Offline: invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows (issue #997).
 
+Since #1063, JSON, JSONB and JSONPATH follow json_encoding (strict UTF-8
+only with "utf8"), and the unknown type follows char_varchar_encoding.
+
 Before the fix, the dbos decoder read NCHAR, NVARCHAR, JSON, JSONB,
 JSONPATH and unknown-type values with errors="replace": bytes that are not
 UTF-8 became U+FFFD with no error. The 'D' (text row) path raised a raw
@@ -142,10 +145,27 @@ async def expect_22021(conn, sql, col_text, bad):
 async def t_each_type_raises(conn):
     await expect_22021(conn, "NVARCHAR", "column 1 (nv)", BAD_UTF8)
     await expect_22021(conn, "NCHAR", "column 1 (nc)", BAD_UTF8)
+    # #1063 (docs/session-settings.md 9.11): JSON, JSONB and JSONPATH are
+    # strict UTF-8 only with json_encoding "utf8"; the default "auto" reads
+    # such bytes as LATIN9 (test/json_encoding_1063_test.py). The unknown
+    # type decodes through char_varchar_encoding: strict only with "utf8".
+    conn._json_encoding = "utf8"
     await expect_22021(conn, "JSON", "column 1 (j)", BAD_JSON)
     await expect_22021(conn, "JSONB", "column 1 (jb)", BAD_JSON)
     await expect_22021(conn, "JSONPATH", "column 1 (jp)", BAD_UTF8)
-    await expect_22021(conn, "UNKNOWN", "column 1 (u)", BAD_UTF8)
+    conn._json_encoding = "auto"
+    r = await conn.query("JSON")
+    check(r.rows[1] == [BAD_JSON.decode("iso8859-15")], f"JSON, auto: LATIN9, no error: {r.rows!r}")
+    conn._char_varchar_encoding = "utf-8"
+    try:
+        r = await conn.query("UNKNOWN")
+        check(False, f"unknown type, utf8: invalid UTF-8 must raise, got {r.rows!r}")
+    except SmartWireError as e:
+        check(e.sqlstate == "22021" and "column 1 (u)" in str(e)
+              and [BAD_UTF8] in e.results[0].rows, f"unknown type, utf8: 22021, raw bytes: {e}")
+    conn._char_varchar_encoding = "iso8859-15"
+    r = await conn.query("UNKNOWN")
+    check(r.rows[1] == [BAD_UTF8.decode("iso8859-15")], f"unknown type, LATIN9: {r.rows!r}")
 
 
 async def t_text_row_raises(conn):

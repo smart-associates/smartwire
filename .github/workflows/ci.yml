@@ -143,6 +143,10 @@ jobs:
           python test/utf8_strict_997_test.py
           python test/stream_params_978_test.py
           python test/client_version_1024_test.py
+          python test/late_cancel_1051_test.py
+          python test/json_encoding_1063_test.py
+          python test/catalog_1011_test.py
+          python test/pool_session_dirty_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
