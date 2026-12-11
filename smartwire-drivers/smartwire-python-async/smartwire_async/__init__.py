@@ -38,6 +38,7 @@ import base64
 import codecs as _codecs
 import contextlib
 import hashlib
+import itertools
 import math
 import json as _json
 import uuid as _uuid
@@ -2428,6 +2429,109 @@ class Connection:
         e.execute_rowcount = rows
         e.args = (f"{e.args[0] if e.args else ''} [statement {ran + 1} failed; {before} ran"
                   f" ({rows} row{'' if rows == 1 else 's'}){fate}]",)
+
+    async def executemany(self, sql: str, param_sets) -> int:
+        """#978: run the '?' statement `sql` once for each set of values in
+        `param_sets` (an iterable of lists or tuples, read lazily). Returns
+        the total affected-row count. Each set goes through the literal
+        boundary of query_params(): strings quoted with every quote doubled,
+        NUL refused, '?' in literals and comments untouched.
+
+        Two or more INSERT, UPDATE or DELETE sets in autocommit run in ONE
+        transaction with one COMMIT, as smartwire-python executemany (#835):
+        a commit per row is slow on NPS. A failure at set k then rolls back
+        every set: none is committed. One set, other statements, SQL text
+        with its own transaction control and a transaction that the caller
+        opened keep the plain path: each set runs as execute() runs it.
+
+        A failure raises SmartWireError. Its text names the failed set and
+        says which sets are committed. `executemany_failed_set` is the
+        1-based number of that set (None when COMMIT failed) and
+        `executemany_rowcount` the rows that stay done (0 when the batch is
+        rolled back, -1 when the outcome is unknown). conn.notices holds
+        the notices of every set."""
+        if isinstance(param_sets, (str, bytes, bytearray)):
+            raise SmartWireError("param_sets must be an iterable of parameter sets (lists or"
+                                 f" tuples), not {type(param_sets).__name__}")
+        _placeholder_positions(sql)    # a bad template fails before any send
+        sets = iter(param_sets)
+        first = list(itertools.islice(sets, 2))
+        if not first:
+            self.notices = []
+            return 0
+        # #835 (smartwire-python): one transaction for a DML batch in
+        # autocommit. Text with its own COMMIT or ROLLBACK would end the
+        # batch transaction in the middle: plain path.
+        batch_tx = (len(first) > 1 and not self._in_tx
+                    and _first_keyword(sql) in ("INSERT", "UPDATE", "DELETE")
+                    and not _has_tx_control(sql))
+        was_in_tx = self._in_tx
+        notices: List[str] = []
+        state = {"sets": 0, "rows": 0, "failed": None}
+
+        async def run_sets():
+            for params in itertools.chain(first, sets):
+                k = state["sets"] + 1
+                state["failed"] = k
+                if isinstance(params, (str, bytes, bytearray)) or not isinstance(params, Sequence):
+                    raise SmartWireError(f"parameter set {k} must be a sequence (list or tuple) of"
+                                         f" values, not {type(params).__name__}")
+                text = _render_params(sql, params)    # nothing is sent for a bad set
+                try:
+                    n = await self.execute(text)
+                finally:
+                    _add_notices(notices, self.notices)
+                state["sets"], state["rows"], state["failed"] = k, state["rows"] + n, None
+
+        try:
+            if batch_tx:
+                async with self.transaction():
+                    await run_sets()
+            else:
+                await run_sets()
+        except SmartWireError as e:
+            self._explain_executemany_failure(e, state, batch_tx, was_in_tx)
+            raise
+        finally:
+            self.notices = notices
+        return state["rows"]
+
+    def _explain_executemany_failure(self, e: "SmartWireError", state: dict, batch_tx: bool,
+                                     was_in_tx: bool) -> None:
+        """#978: add to the error which set failed and what is committed.
+        The commit claim follows the rule of #716: "committed" only when it
+        is sure, never as a guess."""
+        k, ran, rows = state["failed"], state["sets"], state["rows"]
+        e.executemany_failed_set = k
+        before = ("no set ran before it" if ran == 0 else
+                  "set 1 ran" if ran == 1 else f"sets 1-{ran} ran")
+        if isinstance(e, CommitOutcomeUnknownError):
+            e.executemany_rowcount = -1
+            fate = f"all {ran} sets ran in one transaction; the outcome of its COMMIT is unknown"
+        elif batch_tx and k is None:
+            e.executemany_rowcount = 0
+            fate = f"all {ran} sets ran in one transaction, and COMMIT failed: none is committed"
+        elif batch_tx:
+            if self._in_tx and not self._closed:
+                e.executemany_rowcount = -1
+                fate = (f"{before}; the ROLLBACK of the batch transaction was not confirmed:"
+                        " roll back before you go on")
+            else:
+                e.executemany_rowcount = 0
+                fate = (f"{before}; all sets are rolled back: executemany ran them in one"
+                        " transaction, none is committed")
+        elif was_in_tx:
+            e.executemany_rowcount = rows
+            fate = (f"{before} ({rows} rows) and are NOT committed: "
+                    + ("the transaction is aborted, call rollback()" if self._tx_failed
+                       else "they are in the open transaction"))
+        else:
+            # Autocommit: each earlier set got its own answer, so it is
+            # committed. The failed set is not claimed.
+            e.executemany_rowcount = rows
+            fate = f"{before} ({rows} rows) and are committed" if ran else before
+        where = f"set {k} failed" if k is not None else "COMMIT failed"
+        e.args = (f"{e.args[0] if e.args else ''} [executemany: {where}; {fate}]",) + e.args[1:]
 
     async def query_params(self, sql: str, params: Sequence) -> Result:
         """Injection-safe '?' binding by client-side interpolation (NPS's
