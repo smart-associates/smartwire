@@ -23,14 +23,21 @@ too, and fixed them because they were worth fixing.
 
 ## Install
 
-The module path `biz.smartassociates/smartwire-go/v12` is not on a public
-server, so `go get` fails with "no such host". Point your module at the
-`driver-src` folder of this repository with a `replace` directive. Run these
-commands in your own module:
+The module path is `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12`.
+It follows the folder of the module in this repository, so `go get` and the
+Go module proxy can find it. The tag form is
+`smartwire-drivers/smartwire-go/driver-src/vMAJOR.MINOR.PATCH`.
 
 ```bash
-go mod edit -require=biz.smartassociates/smartwire-go/v12@v12.0.12 \
-            -replace=biz.smartassociates/smartwire-go/v12=/path/to/smartwire-drivers/smartwire-go/driver-src
+go get github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12@latest
+```
+
+To build from a local clone before a release exists, use a `replace` directive.
+Run these commands in your own module:
+
+```bash
+go mod edit -require=github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12@v12.0.0 \
+            -replace=github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12=/path/to/smartwire-drivers/smartwire-go/driver-src
 go mod tidy
 ```
 
@@ -42,7 +49,7 @@ in the next section. Or vendor the `driver-src` folder into your own tree.
 ## Use
 
 ```go
-import _ "biz.smartassociates/smartwire-go/v12"   // this build, vendored
+import _ "github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12"   // this build, vendored
 
 db, err := sql.Open("smartwire", "host=nps-host port=5480 dbname=DEV user=admin password=... sslmode=require")   // require demands TLS; an unknown key or value fails before the dial (#226)
 rows, err := db.Query("SELECT id, name FROM customers WHERE name = ?", "O'Brien")
@@ -53,7 +60,7 @@ registered driver name are ours, because this build is distributed under a
 Smart Associates name rather than upstream's (see `../../NOTICE`):
 
 ```go
-import _ "biz.smartassociates/smartwire-go/v12"   // was: github.com/IBM/nzgo/v12
+import _ "github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12"   // was: github.com/IBM/nzgo/v12
 db, err := sql.Open("smartwire", dsn)              // was: sql.Open("nzgo", dsn)
 ```
 
@@ -215,11 +222,11 @@ The scope of `query_timeout`:
 
 ## Catalog and DDL
 
-The package `biz.smartassociates/smartwire-go/v12/catalog` lists the objects
+The package `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/catalog` lists the objects
 of a database and returns the DDL text that makes an object again (#1012).
 
 ```go
-import "biz.smartassociates/smartwire-go/v12/catalog"
+import "github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/catalog"
 
 cat, err := catalog.Open(ctx, db) // *sql.DB, *sql.Conn or *sql.Tx
 tables, err := cat.Tables(ctx, "", "ADMIN", "ORD%")
@@ -311,7 +318,7 @@ These changes alter what your code receives. Read them before you upgrade.
 
 ## API reference
 
-Everything below is read from `driver-src` on `main` (`go doc -all`). The package is `smartwire`, in the module `biz.smartassociates/smartwire-go/v12`. Most programs use only `database/sql`: import the package for its side effect and call `sql.Open("smartwire", dsn)`. See "Use" above. The sub-packages are `smartwire/catalog` (see "Catalog and DDL"), `smartwire/hstore` (type `Hstore`, a `sql.Scanner` and `driver.Valuer` for `hstore`) and `smartwire/oid` (type `Oid` and the `T_*` constants of the type OIDs, and `TypeName`).
+Everything below is read from `driver-src` on `main` (`go doc -all`). The package is `smartwire`, in the module `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12`. Most programs use only `database/sql`: import the package for its side effect and call `sql.Open("smartwire", dsn)`. See "Use" above. The sub-packages are `smartwire/catalog` (see "Catalog and DDL"), `smartwire/hstore` (type `Hstore`, a `sql.Scanner` and `driver.Valuer` for `hstore`) and `smartwire/oid` (type `Oid` and the `T_*` constants of the type OIDs, and `TypeName`).
 
 ### Connection string
 
@@ -468,7 +475,7 @@ Compared with IBM nzgo at fork point `8c25d58` (tag v12.0.12). Rows are verified
 
 | Kind | Item | IBM nzgo | This build |
 |---|---|---|---|
-| CHANGED | Module path and package name | `github.com/IBM/nzgo/v12`, package `nzgo` | `biz.smartassociates/smartwire-go/v12`, package `smartwire` |
+| CHANGED | Module path and package name | `github.com/IBM/nzgo/v12`, package `nzgo` | `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12`, package `smartwire` |
 | CHANGED | `database/sql` driver name | `sql.Register("nzgo", ...)` | `sql.Register("smartwire", ...)` |
 | CHANGED | Go version in `go.mod` | `go 1.15` | `go 1.21` |
 | CHANGED | Default `port` | `5432` | `5480` |
