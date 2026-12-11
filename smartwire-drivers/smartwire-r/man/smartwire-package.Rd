@@ -57,11 +57,11 @@ See the README of the driver for every rule of these functions.
 }
 
 \author{
-\strong{Maintainer}: Smart Associates Limited \email{info@smart-associates.biz} [copyright holder]
+\strong{Maintainer}: Smart Associates Limited \email{smartwire-support@smart.associates} [copyright holder]
 
 Authors:
 \itemize{
-  \item Smart Associates Limited \email{info@smart-associates.biz} [copyright holder]
+  \item Smart Associates Limited \email{smartwire-support@smart.associates} [copyright holder]
 }
 
 }

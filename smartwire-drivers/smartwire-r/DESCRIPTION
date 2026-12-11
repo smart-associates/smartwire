@@ -3,7 +3,7 @@ Type: Package
 Title: Pure R Driver and 'DBI' Backend for IBM Netezza (NPS)
 Version: 0.2.11.9000
 Authors@R: person("Smart Associates Limited", role = c("aut", "cre", "cph"),
-    email = "info@smart-associates.biz")
+    email = "smartwire-support@smart.associates")
 Description: Connects R to IBM Netezza (NPS) appliances over the native wire
     protocol, with no ODBC or Java layer. Implements the 'DBI' interface:
     typed result columns, streamed fetch in chunks, parameter binding,
