@@ -11,7 +11,8 @@ package Smart::Wire::Client;
 #
 # Only core modules (+ IO::Socket::SSL for TLS, present on every distro):
 # no CPAN build chain required, which matters in the locked-down enterprise
-# environments Netezza actually lives in.
+# environments Netezza actually lives in. A Kerberos login (#984) also needs
+# the module GSSAPI (a distro package); the driver loads it only then.
 
 use strict;
 use warnings;
@@ -67,6 +68,8 @@ use constant {
     CLIENT_TYPE_ODBC   => 2,
 
     AUTH_REQ_OK        => 0,
+    AUTH_REQ_KRB5      => 2,    # legacy krb5_sendauth (#984)
+    AUTH_REQ_GSS       => 7,    # GSS token exchange (#984)
     AUTH_REQ_PASSWORD  => 3,
     AUTH_REQ_MD5       => 5,
     AUTH_REQ_SHA256    => 6,
@@ -107,6 +110,8 @@ sub _warn_unverified_tls_once {
        . "man-in-the-middle. Fix: ssl_verify => 'ca' with ssl_root_cert => <pem>, "
        . "pinning the appliance certificate from <data-dir>/security/server-cert.pem.\n";
 }
+
+use constant CLIENT_VERSION => 'Release 12.0.5.0';    # #1024: the release that the driver announces
 
 use constant TLS_VERSIONS => 'SSLv23:!SSLv2:!SSLv3:!TLSv1:!TLSv1_1';    # TLS 1.2 and later
 use constant TLS_CIPHERS  => 'DEFAULT:AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA256:'
@@ -256,6 +261,10 @@ sub connect {
     my $cv_enc = _char_varchar_encoding($o{char_varchar_encoding});
     my $keepalive = _keepalive_options(%o);    # #257: checked before any I/O
     my $require_fs = _bool_option('require_forward_secrecy', $o{require_forward_secrecy});
+    # #984: Kerberos login from the ticket cache of the caller (KRB5CCNAME).
+    # It is an explicit choice: without it a server that asks for Kerberos
+    # gets an error, never a silent ticket login in place of the password.
+    my $kerberos = _bool_option('kerberos', $o{kerberos});
     my $lvl = $o{security_level} // 0;
     # #238: the level goes on the wire as an unsigned 32-bit number, so -1
     # went out as 4294967295 and 4 reached the server, which answered with an
@@ -500,7 +509,34 @@ sub connect {
     Carp::croak('authentication failed: ' . $self->_handshake_error_text) if $t eq 'E';
     Carp::croak("auth: expected 'R' got '$t'") unless $t eq 'R';
     my $code = unpack('N', $self->_read(4));
-    if ($code == AUTH_REQ_PASSWORD) {
+    if ($kerberos) {
+        # #984 (#42): with kerberos the server must prove its identity in a
+        # Kerberos exchange. A bare AUTH_OK or a password request proves
+        # nothing, and the driver has no password to fall back to.
+        Carp::croak('kerberos was requested but the server sent AUTH_OK with no Kerberos '
+            . 'exchange; the server is not authenticated, so the driver refuses to continue')
+            if $code == AUTH_REQ_OK;
+        Carp::croak("kerberos was requested but the server offered authentication code $code "
+            . "(not Kerberos 5); the user '$o{user}' is not Kerberos-mapped on this appliance")
+            unless $code == AUTH_REQ_KRB5 || $code == AUTH_REQ_GSS;
+        require Smart::Wire::Kerberos;
+        my $s = $self->{s};
+        my %io = (
+            write => sub {
+                local $SIG{PIPE} = 'IGNORE';
+                (print {$s} $_[0]) && $s->flush or Carp::croak("Kerberos: write: $!");
+            },
+            read        => sub { $self->_read($_[0]) },
+            read_i32    => sub { $self->_i32 },
+            send_framed => sub { $self->_send($_[0]) },
+        );
+        # The SPN host is krb_host when given, else host: the name in the
+        # appliance keytab, never an IP address.
+        my $spn_host = $o{krb_host} // $o{host};
+        if ($code == AUTH_REQ_KRB5) { Smart::Wire::Kerberos::sendauth(\%io, $spn_host) }
+        else                        { Smart::Wire::Kerberos::gss(\%io, $spn_host) }
+    }
+    elsif ($code == AUTH_REQ_PASSWORD) {
         $self->_send($o{password} . "\0");
     }
     elsif ($code == AUTH_REQ_MD5 || $code == AUTH_REQ_SHA256) {
@@ -511,15 +547,13 @@ sub connect {
         (my $b64 = MIME::Base64::encode_base64($digest, '')) =~ s/=+$//;
         $self->_send($b64 . "\0");
     }
-    elsif ($code == 1 || $code == 2) {
-        # #753: NPS asks for Kerberos (code 1 Kerberos 4, code 2 Kerberos 5)
-        # for a Kerberos-mapped user, and also for a user that does not exist.
-        # The text "unsupported auth code 2" named neither cause. Say what the
-        # server asks for, that this driver lacks it, and who supports it.
-        Carp::croak("the server asks for Kerberos (GSS) login (authentication code $code), "
-            . "which this driver does not support (see the Kerberos section of the Perl README); "
-            . "use the C, Python, Python-async, JDBC, .NET, Rust, Ruby, Julia or PHP driver for "
-            . "Kerberos. NPS also asks for it when the user does not exist on the server");
+    elsif ($code == 1 || $code == AUTH_REQ_KRB5 || $code == AUTH_REQ_GSS) {
+        # #753, #984: NPS asks for Kerberos for a Kerberos-mapped user, and
+        # also for a user that does not exist. Name both causes, so that a
+        # mistyped user name does not send the caller to Kerberos only.
+        Carp::croak("the server asks for Kerberos login for this user (authentication code "
+            . "$code). NPS sends this code also when the user name does not exist: check the "
+            . 'user name, or connect with kerberos => 1 (DSN key kerberos=1) to use Kerberos');
     }
     elsif ($code != AUTH_REQ_OK) {
         Carp::croak("unsupported auth code $code");
@@ -540,14 +574,54 @@ sub connect {
 
     # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
     # keep the stored encoding — see decode paths) + ISO dates.
+    # #1024 (owner decision): announce the client release first. NPS 11.2
+    # returns JSON, JSONB and JSONPATH natively only to a client of release
+    # 11.2 or later; with no CLIENT_VERSION, SELECT * on such a column
+    # fails. NPS 7.2 accepts the statement.
+    $self->query("SET CLIENT_VERSION = '" . CLIENT_VERSION . "'");
     $self->query("set nz_encoding to 'utf8'");
     {
         # #488: the only DateStyle statement the driver itself may send.
         local $self->{datestyle_own} = 1;
-        $self->query("set DateStyle to 'ISO'");
+        # #984 (as JDBC #281): the same round trip measures the typmod
+        # header. NPS adds a header to the length of CHAR and VARCHAR and to
+        # the precision and scale of NUMERIC in the row descriptor: 16 on
+        # NPS 11.2, 12 on NPS 7.2. A VARCHAR(1) column gives the header of
+        # THIS server. DBI PRECISION and SCALE need it.
+        my $all = eval {
+            $self->_query("set DateStyle to 'ISO'; SELECT CAST('' AS VARCHAR(1)) AS SW_TYPMOD_PROBE");
+        };
+        if (!$all) {
+            my $e = $@;
+            # The server refused the text but answered: the session is in
+            # step, so the probe must not cost the connection. Send SET
+            # DateStyle alone, as before; a broken link fails here as before.
+            die $e unless $self->{s} && $self->{server_error};
+            warn "smartwire: WARNING - the typmod probe failed; DBI PRECISION and SCALE are "
+               . 'undef (not known) for this session: ' . _strip_at($e) . "\n";
+            $self->query("set DateStyle to 'ISO'");
+        }
+        $self->{typmod_header} = _typmod_header_of($all);
     }
     return $self;
 }
+
+# #984: the typmod header from the probe results (a VARCHAR(1) column):
+# typmod - 1, or undef when the probe gave no usable value. Then DBI
+# PRECISION and SCALE are undef ("not known"), never a guess.
+sub _typmod_header_of {
+    my $all = shift;
+    return undef unless ref $all eq 'ARRAY';
+    my ($res) = grep { $_->{columns} } @$all;
+    return undef unless $res && @{ $res->{columns} } == 1;
+    my $m = $res->{columns}[0]{typmod};
+    return undef unless defined $m;
+    my $h = $m - 1;
+    return $h >= 0 && $h <= 64 ? $h : undef;
+}
+
+# #984: the typmod header of this session, or undef when not known.
+sub typmod_header { $_[0]{typmod_header} }
 
 # disconnect while a statement runs (#188, F2 addendum 4): this driver has no
 # other thread, so this is a call from a signal handler (an alarm). Closing
@@ -1063,6 +1137,9 @@ sub _query_start {
     # guard from an earlier statement must never reach this one.
     delete @$self{qw(load_fail load_guard)};
     delete $self->{char_err};    # #951: a decode error belongs to one text
+    # #984: the notices of this text. A new array, so that a DBI statement
+    # handle keeps the notices of its own execute.
+    $self->{notices} = [];
     $self->{q} = { heads => _statement_heads($sql), aligned => 1, ntags => 0 };
     return $sql;    # the encoded text: the caller sends this one
 }
@@ -1092,6 +1169,8 @@ sub _query_end {
     # Review of PR #295: read these now. The #237 ROLLBACK below runs a
     # nested query that sets them again for its own text.
     my ($lost, $srv_err) = @$self{qw(link_lost server_error)};
+    # #984: the notices of this text; a nested ROLLBACK below must not drop them.
+    my $notices = $self->{notices};
     my $open_at_loss = $self->{in_tx};
     my ($old_alarm, $t0, @noted) = (0, 0);
     # #256: the socket is dead (EOF, reset or a failed write). Nothing more
@@ -1163,6 +1242,7 @@ sub _query_end {
         $err = '';
         @res = ($q->{results});
     }
+    $self->{notices} = $notices;    # #984
     if ($commit_err) {
         $self->{failed_statement} = undef;    # query_multi: the whole text
         $err = $commit_err;
@@ -1304,8 +1384,11 @@ sub _step {
             my $z = index($body, "\0", $pos);
             my $name = substr($body, $pos, $z - $pos); $pos = $z + 1;
             my $oid = unpack('l>', substr($body, $pos, 4)); $pos += 4;
+            # #984: atttypmod gives the declared size for DBI PRECISION and
+            # SCALE (with the session header, see _typmod_header_of).
+            my $typmod = unpack('l>', substr($body, $pos + 2, 4));
             $pos += 2 + 4 + 1;           # typlen, atttypmod, format
-            push @cols, { name => $name, oid => $oid };
+            push @cols, { name => $name, oid => $oid, typmod => $typmod };
         }
         $rq->{res} = { columns => \@cols, rows => [] };
         return 'T';
@@ -1313,6 +1396,10 @@ sub _step {
     elsif ($r eq 'D') {   # PG-style row: null bitmap (MSB first) + len-prefixed values
         my $body = $self->_body;
         Carp::croak("'D' before 'T'") unless $rq->{res};
+        # #1001: after a decode error, and in an early end of a stream, read
+        # and drop the rest of the rows, as the 'Y' path does (#951). A row
+        # that the caller never fetches must never raise a decode error.
+        return '' if defined $self->{char_err} || $self->{discard_rows};
         my $n  = @{ $rq->{res}{columns} };
         my $bm = substr($body, 0, int(($n + 7) / 8));
         my $pos = length $bm;
@@ -1339,8 +1426,17 @@ sub _step {
                 push @row, pack('H*', $1);
                 next;
             }
-            utf8::decode($v);    # UTF-8 session: every 'D' value is UTF-8
-            push @row, $v;
+            # UTF-8 session: every 'D' value is UTF-8. #1001: utf8::decode
+            # left invalid bytes in the value with no error. The strict check
+            # records the error; it goes to the caller at 'Z' (SQLSTATE 22021).
+            my $u = eval { _utf8_strict($v, $i, 'a text-format') };
+            if (!defined $u) {
+                my $e = $@;
+                die $e unless ref $e eq 'HASH';
+                $self->{char_err} = $self->_decode_err_text($e);
+                return '';
+            }
+            push @row, $u;
         }
         push @{ $rq->{res}{rows} }, \@row;
         return 'row';
@@ -1368,12 +1464,7 @@ sub _step {
         if (!$row) {
             my $e = $@;
             die $e unless ref $e eq 'HASH' && defined $e->{col};    # a malformed row
-            my $name = $rq->{res}{columns}[ $e->{col} ]{name} // '';
-            $self->{char_err} = sprintf(
-                'column %d (%s): the bytes of a CHAR or VARCHAR value are not valid UTF-8 '
-                . '(invalid byte 0x%02x at byte offset %d); set char_varchar_encoding to the '
-                . "encoding of the database (SQLSTATE 22021)",
-                $e->{col} + 1, $name, $e->{byte}, $e->{at});
+            $self->{char_err} = $self->_decode_err_text($e);
             return '';
         }
         push @{ $rq->{res}{rows} }, $row;
@@ -1441,6 +1532,7 @@ sub _step {
         # #282: NPS answers the COMMIT of a transaction that the server
         # aborted with this notice and the tag COMMIT, and rolls back.
         (my $n = $self->_body) =~ s/\0.*$//s;
+        $self->_add_notice($n);    # #984
         if ($n =~ /COMMIT ignored/i) {
             $n =~ s/^\s*NOTICE:\s*//;
             $n =~ s/^\s+|\s+$//g;
@@ -1470,6 +1562,59 @@ sub _step {
     }
     return '';
 }
+
+# #951, #1001: the text of a decode error ({ col, byte, at, kind }) of the
+# current result. It names the column (number and name), the byte and its
+# offset, and carries SQLSTATE 22021. Only a CHAR or VARCHAR error (no kind)
+# names the char_varchar_encoding option: the other types are always UTF-8.
+sub _decode_err_text {
+    my ($self, $e) = @_;
+    my $name = $self->{rq}{res}{columns}[ $e->{col} ]{name} // '';
+    my $kind = $e->{kind} // 'a CHAR or VARCHAR';
+    return sprintf('column %d (%s): the bytes of %s value are not valid UTF-8 '
+        . '(invalid byte 0x%02x at byte offset %d)%s (SQLSTATE 22021)',
+        $e->{col} + 1, $name, $kind, $e->{byte}, $e->{at},
+        defined $e->{kind} ? '' : '; set char_varchar_encoding to the encoding of the database');
+}
+
+# #984: keep a NOTICE of the server for the caller (notices()). The rule of
+# docs/session-settings.md 9.7 and of the Python driver: at most the last 100
+# notices of one SQL text, at most MAX_NOTICE_BYTES in all (the oldest go
+# first); the text without "NOTICE:", the NUL and the outer white space.
+use constant { MAX_NOTICES => 100, MAX_NOTICE_BYTES => 1 << 20 };
+sub _add_notice {
+    my ($self, $n) = @_;
+    $n =~ s/\A\s*NOTICE:\s*//;
+    $n =~ s/^\s+|\s+$//g;
+    # Notice text is diagnostic, so invalid UTF-8 never raises 22021. Decode
+    # with replacement: each invalid byte becomes U+FFFD, and no raw byte
+    # reaches the caller.
+    require Encode;
+    $n = Encode::decode('UTF-8', $n, Encode::FB_DEFAULT());
+    my $list = $self->{notices} //= [];
+    push @$list, _tail_bytes($n, MAX_NOTICE_BYTES);
+    splice(@$list, 0, @$list - MAX_NOTICES) if @$list > MAX_NOTICES;
+    # The limit counts bytes of UTF-8, not characters.
+    my $total = 0;
+    $total += _utf8_len($_) for @$list;
+    $total -= _utf8_len(shift @$list) while $total > MAX_NOTICE_BYTES && @$list > 1;
+}
+
+sub _utf8_len { my $b = Encode::encode('UTF-8', $_[0]); return length $b }
+
+# The last $max bytes of the UTF-8 form of $s, cut at a character boundary.
+sub _tail_bytes {
+    my ($s, $max) = @_;
+    my $b = Encode::encode('UTF-8', $s);
+    return $s if length $b <= $max;
+    $b = substr($b, -$max);
+    $b =~ s/\A[\x80-\xBF]+//;    # drop the rest of a cut character
+    return Encode::decode('UTF-8', $b);
+}
+
+# #984: the NOTICE texts of the last SQL text (also of an open stream), in
+# order, as a new array reference.
+sub notices { return [ @{ $_[0]{notices} // [] } ] }
 
 # After a server error: consume the stream up to ReadyForQuery so the
 # connection stays usable for the next statement.
@@ -2611,8 +2756,10 @@ sub _dbos_decode {
         elsif ($t == SW_NCHAR || $t == SW_NVARCHAR
             || $t == SW_JSON || $t == SW_JSONB || $t == SW_JSONPATH) {
             my $len = unpack('v', substr($rec, $pos, 2)) - 2;
-            $v = substr($rec, $pos + 2, $len);
-            utf8::decode($v);
+            # #1001: NPS stores these types as UTF-8. utf8::decode left
+            # invalid bytes in the value with no error, so they reached the
+            # caller as data. The strict check dies with the column instead.
+            $v = _utf8_strict(substr($rec, $pos + 2, $len), $i, 'an NCHAR, NVARCHAR or JSON');
             # #485: the dbos size of NCHAR(n) is n, the character count (not
             # bytes), so pad to $flen characters, as the server text does.
             $v .= ' ' x ($flen - length($v)) if $t == SW_NCHAR && length($v) < $flen;
@@ -2676,8 +2823,8 @@ sub _dbos_decode {
         else {             # SW_UNKNOWN and anything unhandled: varying text
             my $len = unpack('v', substr($rec, $pos, 2)) - 2;
             $len = 0 if $len < 0;
-            $v = substr($rec, $pos + 2, $len);
-            utf8::decode($v);
+            # #1001: the same strict check as NVARCHAR: never invalid bytes as data.
+            $v = _utf8_strict(substr($rec, $pos + 2, $len), $i, 'a text');
         }
         push @row, $v;
     }
@@ -2715,6 +2862,20 @@ sub _char_decode {
     utf8::decode($b);
     utf8::upgrade($b);    # an ASCII-only value gets the utf8 flag too
     return $b;
+}
+
+# #1001: the bytes of an NCHAR, NVARCHAR, JSON or text value (column index
+# $i) as a Perl character string. The session is UTF-8 (nz_encoding utf8), so
+# these bytes must be well-formed UTF-8 in every char_varchar_encoding mode.
+# Invalid bytes die with { col, byte, at, kind }; the caller names the column
+# and raises SQLSTATE 22021 after the end of the answer.
+sub _utf8_strict {
+    my ($b, $i, $kind) = @_;
+    my $v = eval { _char_decode('utf8', $b, $i) };
+    return $v if defined $v;
+    my $e = $@;
+    $e->{kind} = $kind if ref $e eq 'HASH';
+    die $e;
 }
 
 # LATIN9 (ISO 8859-15) → Perl string. LATIN9 == LATIN1 except 8 positions.
