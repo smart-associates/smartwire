@@ -274,7 +274,7 @@ VARBINARY text that is not `X'<hex>'` dies.
 
 ## CHAR and VARCHAR encoding (#951)
 
-NPS stores CHAR, VARCHAR and VARFIXEDCHAR in one byte per character. A table row carries these bytes unchanged. The connection option `char_varchar_encoding` tells the driver how to decode them. NCHAR, NVARCHAR and JSON are always UTF-8.
+NPS stores CHAR, VARCHAR and VARFIXEDCHAR in one byte per character. A table row carries these bytes unchanged. The connection option `char_varchar_encoding` tells the driver how to decode them. NCHAR and NVARCHAR are always UTF-8. JSON, JSONB and JSONPATH have their own rule: see [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063).
 
 | Value | Accepted spellings (case is ignored) | Use |
 |---|---|---|
@@ -293,8 +293,30 @@ my $c = Smart::Wire::Client->connect(host => 'nps-host', database => 'DEVELOPMEN
 - Every value gives Perl character strings.
 - Under `utf8`, bytes that are not valid UTF-8 fail the statement. The error names the column, the byte and its offset, and has SQLSTATE `22021` (`$dbh->state`, or `$@->sqlstate` from the client). The value never becomes NULL, an empty string or a replacement character. The driver reads the rest of the answer first and sends no cancel, so the connection stays usable. A streamed result gives the rows before the bad row, then the error.
 - A query with no FROM (for example `SELECT 'abc'`) returns text in the session encoding, UTF-8. The option does not apply there.
-- (#1001) NCHAR, NVARCHAR, JSON, JSONB, JSONPATH and every value of a text row (a query with no FROM) must be valid UTF-8 in every mode. Invalid bytes fail the statement with SQLSTATE `22021`, and the error names the column, the byte and its offset. The driver reads the rest of the answer first and sends no cancel.
+- (#1001) NCHAR, NVARCHAR and every value of a text row (a query with no FROM), except JSON, JSONB and JSONPATH, must be valid UTF-8 in every mode. Invalid bytes fail the statement with SQLSTATE `22021`, and the error names the column, the byte and its offset. The driver reads the rest of the answer first and sends no cancel.
 - A decode error (`22021`) does not mark a transaction failed: the next statement and `COMMIT` work. When the server also sends an error in the same answer, the server error wins and the transaction is failed. Rows that the caller never fetches (an early `finish`) never raise a decode error.
+
+## JSON, JSONB and JSONPATH encoding (#1063)
+
+NPS 11.2 has no fixed wire encoding for JSON, JSONB and JSONPATH values. Measured on NPS 11.2 in a LATIN9 database: when every character of a value exists in LATIN9, the server sends LATIN9 bytes (`é` is `e9`, `€` is `a4`). When one character does not exist in LATIN9, the server sends the UTF-8 bytes of the whole value. A table row and a row of a query with no FROM are the same. NPS 7.2 has no JSON types.
+
+The connection option `json_encoding` selects the decode:
+
+| Value | Accepted spellings (case is ignored) | Decode |
+|---|---|---|
+| `auto` (default) | `auto` | UTF-8. If the bytes are not valid UTF-8, LATIN9. It never raises `22021`. |
+| `utf8` | `utf8`, `utf-8` | UTF-8 only. Invalid bytes fail the statement with SQLSTATE `22021`, under the same rules as `char_varchar_encoding=utf8`. |
+| `latin9` | `latin9`, `latin-9`, `iso-8859-15` | LATIN9 only, for a site that stores only LATIN9 text. |
+
+```perl
+my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT;'
+    . 'json_encoding=latin9', 'admin', 'secret', { RaiseError => 1 });
+my $c = Smart::Wire::Client->connect(host => 'nps-host', database => 'DEVELOPMENT',
+    user => 'admin', password => 'secret', json_encoding => 'utf8');
+```
+
+- An unknown or empty value fails the connect before any network I/O.
+- Limit of the server: a LATIN9 value whose bytes are also valid UTF-8 reads as the UTF-8 text under `auto`. Example: the two characters `Ã©` have the bytes `c3 a9`, and `auto` reads them as `é`. The bytes cannot show this case. Use `json_encoding=latin9` when the database holds only LATIN9 text.
 
 ## A failed unload (#862)
 
@@ -320,6 +342,7 @@ this. Use a `local_data_dir` that only the driver user can write.
 
 - **Behaviour change (#984): DBI `execute` of a text with several statements.** Before, the handle held only the LAST result set that had columns. Now the handle holds the FIRST set that has columns. Call `$sth->more_results` to move to the next set. Code that read the last set of such a text must call `more_results` until it returns false, or must send one statement for each `execute`. A text with one statement is not affected. `NAME`, `TYPE`, `PRECISION`, `SCALE` and `NUM_OF_FIELDS` follow the current set.
 - **Behaviour change (#1066): no cancel after the complete answer.** `cancel`, a `die` from an alarm handler and `disconnect` hold the cancel request while bytes of the answer are already received. See "No cancel after the complete answer" above. `$sth->cancel` no longer cancels the stream of another handle.
+- **Behaviour change (#1063): JSON, JSONB and JSONPATH decode.** A value with LATIN9 bytes now reads; before, it failed with `22021`. The option `json_encoding` forces one decode.
 - **Session start (#1024).** The first statement after login is `SET CLIENT_VERSION = 'Release 12.0.5.0'`. NPS 11.2 then returns JSON, JSONB and JSONPATH columns as text. Before, `SELECT *` on such a table failed on NPS 11.2.
 
 ## API reference
@@ -350,6 +373,7 @@ Each key marked "attribute" can also be given in the DBI connect attribute hash 
 | `tcp_keepalive_count` | `sw_tcp_keepalive_count` | integer | `4` | Unanswered probes before the OS drops the link. 1 to 127. |
 | `drain_timeout` | `sw_drain_timeout` | seconds, above 0 | `60` | No-data limit while a stream ends early. |
 | `char_varchar_encoding` | `sw_char_varchar_encoding` | `latin9`, `latin1`, `utf8` | `latin9` | Decode of CHAR, VARCHAR and VARFIXEDCHAR table columns. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-951). |
+| `json_encoding` | `sw_json_encoding` | `auto`, `utf8`, `latin9` | `auto` | Decode of JSON, JSONB and JSONPATH values. See [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063). |
 | `kerberos` | `sw_kerberos` | boolean | off | Log in with the Kerberos ticket of the caller. Needs the Perl module GSSAPI. See [Kerberos](#kerberos). |
 | `krb_host` | `sw_krb_host` | string | the `host` value | The host part of the service principal `netezza/<host>`, when `host` is an address. |
 

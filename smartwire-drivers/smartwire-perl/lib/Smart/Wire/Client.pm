@@ -266,10 +266,36 @@ sub _char_varchar_encoding {
         . 'latin-9, iso-8859-15, latin1, latin, iso-8859-1, utf8, utf-8; no connection was opened');
 }
 
+# ---- json_encoding (#1063, docs/session-settings.md 9.11) ---------------------
+# NPS 11.2 has no fixed wire encoding for JSON, JSONB and JSONPATH. Measured
+# on NPS 11.2 in a LATIN9 database: when every character of a value exists in
+# LATIN9, the server sends LATIN9 bytes; otherwise it sends the UTF-8 bytes of
+# the whole value. The table path and the text-row path are the same, and
+# the wire has no marker. So 'auto' (the default) decodes UTF-8 first and
+# LATIN9 when the bytes are not valid UTF-8; it never raises 22021. 'utf8'
+# and 'latin9' force one decode.
+our %JSON_ENCODINGS = (
+    'auto'   => 'auto',
+    'utf8'   => 'utf8',   'utf-8'   => 'utf8',
+    'latin9' => 'latin9', 'latin-9' => 'latin9', 'iso-8859-15' => 'latin9',
+);
+
+# The canonical name of a json_encoding value; undef gives auto. An unknown
+# or empty value croaks: a silent default would hide a misspelt option.
+sub _json_encoding {
+    my $v = shift;
+    return 'auto' unless defined $v;
+    (my $k = lc $v) =~ s/^\s+|\s+$//g;
+    return $JSON_ENCODINGS{$k} if !ref $v && $JSON_ENCODINGS{$k};
+    Carp::croak("invalid json_encoding '$v'; allowed values: auto (default), utf8, utf-8, "
+        . 'latin9, latin-9, iso-8859-15; no connection was opened');
+}
+
 sub connect {
     my ($class, %o) = @_;
     # #951: checked before any I/O, so an unknown value never opens a session.
     my $cv_enc = _char_varchar_encoding($o{char_varchar_encoding});
+    my $json_enc = _json_encoding($o{json_encoding});    # #1063: the same
     my $keepalive = _keepalive_options(%o);    # #257: checked before any I/O
     my $require_fs = _bool_option('require_forward_secrecy', $o{require_forward_secrecy});
     # #984: Kerberos login from the ticket cache of the caller (KRB5CCNAME).
@@ -326,6 +352,7 @@ sub connect {
     my $self = bless {
         drain_timeout => $drain_timeout,
         char_varchar_encoding => $cv_enc,    # #951
+        json_encoding => $json_enc,          # #1063
         host     => $o{host},
         database => $o{database},
         user     => $o{user},
@@ -1489,10 +1516,17 @@ sub _step {
                 push @row, pack('H*', $1);
                 next;
             }
+            # #1063: JSON (2652), JSONB (2653) and JSONPATH (2654) have no
+            # fixed encoding, also in a text row (measured live): see
+            # _json_decode. Every other 'D' value is UTF-8.
+            my $json = $oid == 2652 || $oid == 2653 || $oid == 2654;
             # UTF-8 session: every 'D' value is UTF-8. #1001: utf8::decode
             # left invalid bytes in the value with no error. The strict check
             # records the error; it goes to the caller at 'Z' (SQLSTATE 22021).
-            my $u = eval { _utf8_strict($v, $i, 'a text-format') };
+            my $u = eval {
+                $json ? _json_decode($self->{json_encoding}, $v, $i)
+                      : _utf8_strict($v, $i, 'a text-format');
+            };
             if (!defined $u) {
                 my $e = $@;
                 die $e unless ref $e eq 'HASH';
@@ -1522,7 +1556,7 @@ sub _step {
         return '' if $self->{discard_rows};
         my $row = eval {
             _dbos_decode($self->{dbos}, $body, scalar @{ $rq->{res}{columns} },
-                $self->{char_varchar_encoding});
+                $self->{char_varchar_encoding}, $self->{json_encoding});
         };
         if (!$row) {
             my $e = $@;
@@ -3011,7 +3045,7 @@ sub _ext_receive_log_file {
 # bit k = PHYSICAL field k, LSB-first within each byte. CHAR/VARCHAR carry
 # the STORED bytes regardless of session nz_encoding: the connection option
 # char_varchar_encoding selects their decode (#951; LATIN9 by default).
-# N-types and JSON are UTF-8.
+# N-types are UTF-8. JSON types have no fixed encoding (#1063, json_encoding).
 
 sub _dbos_parse {
     my $body = shift;
@@ -3070,7 +3104,7 @@ sub _dbos_field_pos {
 # CHAR or VARCHAR bytes that are not valid UTF-8 die with the hash
 # { col => index, byte => value, at => offset }; the caller names the column.
 sub _dbos_decode {
-    my ($d, $body, $cols, $enc) = @_;
+    my ($d, $body, $cols, $enc, $json_enc) = @_;
     $enc //= 'latin9';
     my $rec_len = unpack('l>', substr($body, 0, 4));
     my $rec     = substr($body, 4, $rec_len);
@@ -3104,13 +3138,17 @@ sub _dbos_decode {
             $raw .= ' ' x ($flen - length($raw)) if $t == SW_VARFIXEDCHAR && length($raw) < $flen;
             $v = _char_decode($enc, $raw, $i);
         }
-        elsif ($t == SW_NCHAR || $t == SW_NVARCHAR
-            || $t == SW_JSON || $t == SW_JSONB || $t == SW_JSONPATH) {
+        elsif ($t == SW_JSON || $t == SW_JSONB || $t == SW_JSONPATH) {
+            # #1063: no fixed encoding; UTF-8 first, else LATIN9 (9.11).
+            my $len = unpack('v', substr($rec, $pos, 2)) - 2;
+            $v = _json_decode($json_enc, substr($rec, $pos + 2, $len), $i);
+        }
+        elsif ($t == SW_NCHAR || $t == SW_NVARCHAR) {
             my $len = unpack('v', substr($rec, $pos, 2)) - 2;
             # #1001: NPS stores these types as UTF-8. utf8::decode left
             # invalid bytes in the value with no error, so they reached the
             # caller as data. The strict check dies with the column instead.
-            $v = _utf8_strict(substr($rec, $pos + 2, $len), $i, 'an NCHAR, NVARCHAR or JSON');
+            $v = _utf8_strict(substr($rec, $pos + 2, $len), $i, 'an NCHAR or NVARCHAR');
             # #485: the dbos size of NCHAR(n) is n, the character count (not
             # bytes), so pad to $flen characters, as the server text does.
             $v .= ' ' x ($flen - length($v)) if $t == SW_NCHAR && length($v) < $flen;
@@ -3226,6 +3264,27 @@ sub _utf8_strict {
     return $v if defined $v;
     my $e = $@;
     $e->{kind} = $kind if ref $e eq 'HASH';
+    die $e;
+}
+
+# #1063 (docs/session-settings.md 9.11): the bytes of one JSON, JSONB or
+# JSONPATH value (column index $i) as a Perl character string. $mode is the
+# json_encoding: 'auto' (undef too) decodes UTF-8, and LATIN9 when the bytes
+# are not valid UTF-8, so it never raises; 'latin9' always decodes LATIN9;
+# 'utf8' is strict and dies with { col, byte, at, kind, hint } (22021).
+# Limit of the server: a LATIN9 value whose bytes are also valid UTF-8 (for
+# example the two characters of bytes c3 a9) reads as the UTF-8 character.
+sub _json_decode {
+    my ($mode, $b, $i) = @_;
+    $mode //= 'auto';
+    return _latin9($b) if $mode eq 'latin9';
+    my $v = eval { _char_decode('utf8', $b, $i) };
+    return $v if defined $v;
+    my $e = $@;
+    die $e unless ref $e eq 'HASH';
+    return _latin9($b) if $mode ne 'utf8';
+    @$e{qw(kind hint)} = ('a JSON, JSONB or JSONPATH',
+        'json_encoding=utf8 forces UTF-8; set json_encoding to auto or latin9');
     die $e;
 }
 

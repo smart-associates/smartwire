@@ -27,6 +27,10 @@ package DBD::SmartWire;
 # with state 22021:
 #   DBI->connect('dbi:SmartWire:host=nps;database=DEV;char_varchar_encoding=utf8', $u, $p);
 #
+# json_encoding (#1063) selects the decode of JSON, JSONB and JSONPATH
+# values: auto (default: UTF-8, and LATIN9 when the bytes are not valid
+# UTF-8), utf8 or latin9. An unknown value fails the connect.
+#
 #   DBI->connect('dbi:SmartWire:host=nps;database=DEV;security_level=3;'
 #              . 'ssl_verify=full;ssl_root_cert=/etc/nz/ca.pem', $u, $p);
 #
@@ -69,13 +73,13 @@ our %DSN_KEYS = map { $_ => 1 } qw(host port database db dbname
     security_level ssl_verify ssl_root_cert local_data_dir unload_overwrite unload_timestamp
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
     tcp_keepalive_interval tcp_keepalive_count drain_timeout char_varchar_encoding
-    kerberos krb_host);
+    json_encoding kerberos krb_host);
 # Security options that the connect attribute hash can also give, with the
 # driver prefix: { sw_ssl_verify => 'full', ... }. A DSN value wins.
 our @ATTR_KEYS = qw(security_level ssl_verify ssl_root_cert local_data_dir unload_overwrite unload_timestamp
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
     tcp_keepalive_interval tcp_keepalive_count drain_timeout char_varchar_encoding
-    kerberos krb_host);
+    json_encoding kerberos krb_host);
 
 sub connect {
     my ($drh, $dsn, $user, $auth, $attr) = @_;
@@ -116,6 +120,7 @@ sub connect {
             tcp_keepalive_count    => $p{tcp_keepalive_count},
             drain_timeout          => $p{drain_timeout},
             char_varchar_encoding  => $p{char_varchar_encoding},    # #951
+            json_encoding          => $p{json_encoding},            # #1063
             kerberos               => $p{kerberos},    # #984
             krb_host               => $p{krb_host},    # #984
         );
