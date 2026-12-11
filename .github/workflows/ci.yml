@@ -828,6 +828,9 @@ jobs:
       # (#1003) invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows is SQLSTATE 22021
       - run: elixir test/utf8_strict_1003_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      # (#1024) SET CLIENT_VERSION = 'Release 12.0.5.0' is the first session statement
+      - run: elixir test/client_version_1024_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r

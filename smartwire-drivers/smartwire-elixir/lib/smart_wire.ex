@@ -116,6 +116,12 @@ defmodule SmartWire do
   # This driver announces ODBC (2); use REMOTESOURCE 'odbc' in SQL.
   @client_type_odbc 2
 
+  # (#1024) The CLIENT_VERSION that every SmartWire driver announces.
+  @client_version "Release 12.0.5.0"
+
+  @doc false
+  def client_version, do: @client_version
+
   @auth_req_ok 0
   @auth_req_password 3
   @auth_req_md5 5
@@ -2024,8 +2030,14 @@ defmodule SmartWire do
     # base64 with trailing '=' stripped.
     conn = %{conn | backend: authenticate(conn, password)}
 
-    # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
-    # keep the stored encoding — see decode paths) + ISO dates.
+    # 6. session bootstrap. (#1024, owner decision 2026-12-11) The FIRST
+    # statement announces the client version: NPS 11.2 refuses JSON, JSONB
+    # and JSONPATH ("Client does not support JSON datatype") to an older
+    # client, and sends them as their real types to this one. Every driver
+    # sends the same value. A refusal fails the connect: it is never skipped.
+    run_query(conn, "set client_version = '#{@client_version}'")
+    # UTF-8 for frontend-computed text (dbos tuples keep the stored
+    # encoding — see decode paths) + ISO dates.
     run_query(conn, "set nz_encoding to 'utf8'")
     run_query(conn, "set DateStyle to 'ISO'")
     conn
