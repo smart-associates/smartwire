@@ -37,8 +37,20 @@ public final class Latin9 {
         return sb.toString();
     }
 
-    public static String utf8(byte[] b) {
-        return new String(b, StandardCharsets.UTF_8);
+    /**
+     * #996: strict UTF-8 for NCHAR, NVARCHAR, JSON and text-format values.
+     * new String(b, UTF_8) turned each invalid byte into U+FFFD with no error,
+     * so damaged data read as a success. A fresh decoder per call: a
+     * CharsetDecoder holds state and this method is static (thread-safe).
+     */
+    public static String utf8(byte[] b) throws java.nio.charset.CharacterCodingException {
+        boolean ascii = true;
+        for (byte x : b) { if ((x & 0x80) != 0) { ascii = false; break; } }
+        if (ascii) return new String(b, StandardCharsets.US_ASCII);
+        return StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+            .decode(java.nio.ByteBuffer.wrap(b)).toString();
     }
 
     /** Self-test (no network). Run: java biz...Latin9 */

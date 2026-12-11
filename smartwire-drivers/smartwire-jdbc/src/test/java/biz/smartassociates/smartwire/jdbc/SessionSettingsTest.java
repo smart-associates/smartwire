@@ -1117,7 +1117,9 @@ public class SessionSettingsTest {
 
     static void noRoundTripWithoutSettings() throws Exception {
         try (FakeServer f = new FakeServer(); SmartWireConnection c = connect(f, Collections.emptyMap(), null)) {
-            check(f.queries.size() == 2, "no setting: only the two bootstrap statements: " + f.queries);
+            check(f.queries.size() == 3, "no setting: only the three bootstrap statements: " + f.queries);
+            // #1024: the first statement after the login names the client release (NPS 11.2 then sends JSON types).
+            check(f.queries.get(0).equals("SET CLIENT_VERSION = 'Release 12.0.5.0'"), "the first session statement is SET CLIENT_VERSION: " + f.queries);
             try (Statement s = c.createStatement()) {
                 check(s.getQueryTimeout() == 0, "default query timeout is 0 (no limit)");
             }
@@ -1126,7 +1128,7 @@ public class SessionSettingsTest {
             Properties props = new Properties();
             props.setProperty("session.application_name", "x'; DROP TABLE t; --");
             try (SmartWireConnection c = connect(f, Collections.emptyMap(), props)) {
-                check(f.queries.size() == 3, "one setting: one statement: " + f.queries);
+                check(f.queries.size() == 4, "one setting: one statement: " + f.queries);
                 for (String q : f.queries)
                     check(!outsideLiterals(q).toUpperCase().contains("DROP"), "no DROP outside a literal on the wire: " + q);
             }

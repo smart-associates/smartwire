@@ -57,16 +57,17 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
      * (NPS 11.2) or "Release 7.2.1.11-P2 [Build 7]" (NPS 7.2). A text with no
      * release number is an error: a 0 would read as a real version.
      */
-    private int releasePart(int group) throws SQLException {
+    /** The release {major, minor} of the server, from one version() query. */
+    private int[] release() throws SQLException {
         String v = getDatabaseProductVersion();
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("Release\\s+(\\d+)\\.(\\d+)").matcher(String.valueOf(v));
         if (!m.find()) throw new SQLException("the server version text has no release number: " + v);
-        return Integer.parseInt(m.group(group));
+        return new int[]{Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2))};
     }
-    @Override public int getDatabaseMajorVersion() throws SQLException { return releasePart(1); }
-    @Override public int getDatabaseMinorVersion() throws SQLException { return releasePart(2); }
-    @Override public int getJDBCMajorVersion() { return 4; }
-    @Override public int getJDBCMinorVersion() { return 2; }
+    @Override public int getDatabaseMajorVersion() throws SQLException { return release()[0]; }
+    @Override public int getDatabaseMinorVersion() throws SQLException { return release()[1]; }
+    @Override public int getJDBCMajorVersion() { return DriverVersion.JDBC_MAJOR; }
+    @Override public int getJDBCMinorVersion() { return DriverVersion.JDBC_MINOR; }
     @Override public String getUserName() { return wire.user; }
     @Override public String getURL() { return "jdbc:smartwire://" + wire.host + "/" + wire.database; }
     @Override public Connection getConnection() { return connection; }
@@ -401,7 +402,7 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
     // #633: every case conversion here uses Locale.ROOT. Under a Turkish default
     // locale "i" becomes a dotted capital I, and type names and key rules no longer match.
     /** Map a catalog FORMAT_TYPE string to a {@link Types} constant. */
-    private static int jdbcTypeOf(String fmt) {
+    static int jdbcTypeOf(String fmt) {
         String f = fmt.toUpperCase(java.util.Locale.ROOT);
         if (f.startsWith("CHARACTER VARYING")) return Types.VARCHAR;
         if (f.startsWith("NATIONAL CHARACTER VARYING")) return Types.NVARCHAR;
@@ -423,8 +424,19 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
         if (f.startsWith("TIME")) return Types.TIME;
         if (f.startsWith("INTERVAL")) return Types.OTHER;
         if (f.startsWith("ST_GEOMETRY") || f.startsWith("VARBINARY") || f.startsWith("BINARY")) return Types.VARBINARY;
+        // #1044: the same type as ResultSetMetaData (Unicode text, getObject gives a String).
+        if (f.equals("JSON") || f.equals("JSONB") || f.equals("JSONPATH")) return Types.LONGNVARCHAR;
         return Types.OTHER;
     }
+    /** #1044: the getTypeInfo rows plus the JSON types that NPS release major.minor has (precision 0: not known). */
+    static Object[][] withJsonTypes(Object[][] types, int major, int minor) {
+        java.util.List<Object[]> all = new java.util.ArrayList<>(java.util.Arrays.asList(types));
+        if (major >= 11) all.add(new Object[]{"JSON", Types.LONGNVARCHAR, 0, null, 0});
+        if (major > 11 || (major == 11 && minor >= 1)) all.add(new Object[]{"JSONB", Types.LONGNVARCHAR, 0, null, 0});
+        if (major > 11 || (major == 11 && minor >= 2)) all.add(new Object[]{"JSONPATH", Types.LONGNVARCHAR, 0, null, 0});
+        return all.toArray(new Object[0][]);
+    }
+
     private static boolean isText(int jdbc) {
         return jdbc == Types.CHAR || jdbc == Types.VARCHAR || jdbc == Types.NCHAR || jdbc == Types.NVARCHAR;
     }
@@ -844,11 +856,17 @@ final class SmartWireDatabaseMetaData extends DefaultDatabaseMetaData {
             {"INTERVAL", Types.OTHER, SmartWireResultSetMetaData.INTERVAL_SIZE, null, 6},
             {"TIME WITH TIME ZONE", Types.TIME_WITH_TIMEZONE, 21, null, 6},
         };
+        // #1044: the JSON types exist from NPS 11.0.10 (JSON), 11.1 (JSONB)
+        // and 11.2 (JSONPATH). NPS 7.2 has none, so its list is unchanged.
+        // A failed version read is an error here, never a list without the JSON types.
+        int[] rel = release();
+        types = withJsonTypes(types, rel[0], rel[1]);
         java.util.Arrays.sort(types, java.util.Comparator.comparingInt(t -> (Integer) t[1]));
         java.util.List<String[]> rows = new java.util.ArrayList<>();
         for (Object[] t : types) {
             int dt = (Integer) t[1];
-            boolean text = dt == Types.CHAR || dt == Types.VARCHAR || dt == Types.NCHAR || dt == Types.NVARCHAR;
+            boolean text = dt == Types.CHAR || dt == Types.VARCHAR || dt == Types.NCHAR || dt == Types.NVARCHAR
+                || dt == Types.LONGNVARCHAR;
             boolean number = dt == Types.TINYINT || dt == Types.SMALLINT || dt == Types.INTEGER || dt == Types.BIGINT
                 || dt == Types.REAL || dt == Types.DOUBLE || dt == Types.NUMERIC;
             String quote = text || dt == Types.OTHER ? "'" : null;

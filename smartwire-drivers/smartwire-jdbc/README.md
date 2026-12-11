@@ -64,6 +64,8 @@ all parameters.
 | TLS (`securityLevel` 2/3), including old self-signed appliance certificates | Yes |
 | `DatabaseMetaData` catalogue browsing | Yes: databases, schemas, tables, views, columns, types, nullability, primary keys |
 | JDBC 4.0 auto-discovery | Yes |
+| `DataSource` and `ConnectionPoolDataSource` | Yes (#989) |
+| Batches on `Statement`, `PreparedStatement` and `CallableStatement` | Yes (`CallableStatement` since #989) |
 
 ## TLS forward secrecy (#134)
 
@@ -170,6 +172,112 @@ try (CallableStatement cs = conn.prepareCall("{? = call MYDB.ADMIN.ADD_DAYS(?, ?
   `withReturnValue()`, and `withCatalogName(...)`. With
   `withProcedureName(...)` alone, Spring treats the `RETURN_VALUE` row as an
   OUT argument, and the driver refuses it.
+
+### Batches of calls (#989)
+
+`addBatch` and `executeBatch` work on a `{call ...}` statement:
+
+```java
+try (CallableStatement cs = conn.prepareCall("{call MYDB.ADMIN.LOAD_DAY(?)}")) {
+    for (Date d : days) { cs.setDate(1, d); cs.addBatch(); }
+    int[] counts = cs.executeBatch();   // each element: Statement.SUCCESS_NO_INFO
+}
+```
+
+- The driver runs the calls in order, one statement each, as for a
+  `PreparedStatement` batch. In auto-commit mode each call commits on its
+  own. For all or nothing, call `setAutoCommit(false)` first.
+- Each element counts as `Statement.SUCCESS_NO_INFO` (-2). The call ran, and
+  NPS gives no row count for it. The driver drops the one-row RETURN value.
+- A call that fails throws `BatchUpdateException` with the server SQLSTATE.
+  `getUpdateCounts()` holds the counts of the calls before it.
+- A `RETURNS REFTABLE(...)` procedure returns a result set, which JDBC
+  refuses in a batch: `BatchUpdateException` with SQLSTATE 0A000, after
+  that call ran.
+- `{? = call ...}` has an OUT parameter (the return value), which JDBC
+  refuses in a batch. `addBatch` throws SQLSTATE 0A000. Use `{call ...}`.
+
+## DataSource and connection pools (#989)
+
+`SmartWireDataSource` implements `javax.sql.DataSource`.
+`SmartWireConnectionPoolDataSource` implements
+`javax.sql.ConnectionPoolDataSource` for the pool of an application server.
+
+```java
+SmartWireDataSource ds = new SmartWireDataSource();
+ds.setServerName("nps-host");          // portNumber defaults to 5480
+ds.setDatabaseName("DEV");
+ds.setUser("u");
+ds.setPassword(secret);
+ds.setProperty("sslVerify", "ca");     // any connection property
+ds.setProperty("sslRootCert", "/etc/nps.pem");
+try (Connection c = ds.getConnection()) { ... }
+```
+
+| Bean property | Meaning |
+|---|---|
+| `serverName`, `portNumber`, `databaseName` | The appliance. `portNumber` 0 means 5480. An IPv6 address needs no brackets. |
+| `url` (also `URL`) | A full `jdbc:smartwire://...` URL, as an alternative to `serverName` and `portNumber`. Give one of the two forms. Both together fail with SQLSTATE 08001. |
+| `user`, `password` | The login. The data source has no `getPassword`. |
+| `loginTimeout` | `DataSource.setLoginTimeout`, in seconds. It sets the `loginTimeout` connection property. A login timeout from `setProperty` or the URL with another value fails with HY024. |
+| `description` | Free text. |
+| `setProperty(key, value)` | Any key of [Connection properties](#connection-properties). The driver checks the keys at `getConnection`. An unknown key fails with HY024, as in a URL. |
+
+- `getConnection(user, password)` uses the given login, not the bean values.
+- The data source is not `Serializable`, because it holds the password. For
+  JNDI, use a bean factory (for example Tomcat
+  `org.apache.naming.factory.BeanFactory`).
+- A pool that takes a `jdbcUrl` (HikariCP, for example) can also use the
+  driver directly with `DriverManager`.
+
+A pooled connection (`getPooledConnection()`) lends out one logical
+`Connection` at a time. When the application closes the logical handle,
+the driver makes the physical connection clean for the next borrower:
+
+1. When a statement of the handle still runs on another thread, it sends
+   the cancel request and waits for the end of the run, at most the cancel
+   and drain deadlines, as `Connection.close()` does (#188). When the
+   server sent no cancel key, the driver cannot cancel: after the
+   deadlines the close fails and the pool must drop the connection. The
+   socket stays open under the query.
+2. It closes each statement of the handle. An open result set reads the
+   rest of its rows and drops them, so the socket never closes in the
+   middle of an answer (#188).
+3. It rolls back an open transaction.
+4. It restores the session values that the handle changed through the
+   `Connection` API: `setReadOnly`, `setCatalog`, `setSchema` and the
+   client info `ApplicationName` get the values of the first handle.
+5. It sets auto-commit on (it never sends COMMIT) and clears the warnings.
+6. It sends `connectionClosed` to the listeners.
+
+The first `setCatalog` or `setSchema` through a pooled handle reads the
+current catalog and schema in one query before the change, so that the
+close can restore both. After a `setCatalog`, the close restores the
+catalog and then the schema. The listeners are called with no lock of the
+driver held. A dead connection sends `connectionErrorOccurred` once.
+`PooledConnection.close()` does not wait for a handle close: it starts the
+physical close at once.
+
+When a step fails, or a call through the handle fails with an SQLSTATE of
+class 08, the listeners get `connectionErrorOccurred`, and the pool must
+drop the connection. After a failed step, `Connection.close()` throws the
+error, and `getConnection()` of the pooled connection refuses every new
+handle with SQLSTATE 08003: the session can still hold the work of the
+previous borrower. `Statement.getConnection()`,
+`DatabaseMetaData.getConnection()` and
+`ResultSet.getStatement().getConnection()` give the logical handle.
+`ResultSet.getStatement()`, `unwrap(Statement.class)` and
+`unwrap(DatabaseMetaData.class)` give the object of the handle. The
+physical connection never reaches the application: the driver has no
+public way to get it. After the handle closes, its
+`DatabaseMetaData` refuses every call with SQLSTATE 08003, as the handle
+does. The close does not reset what SQL text changed: a `SET` command
+(for example `SET CATALOG`, `SET SCHEMA`, `SET TIME ZONE` or a
+`SET ... TO` session setting) and a temporary table stay on the physical
+connection for the next borrower. Use the `Connection` methods, or set the
+value back before the close. The driver has no statement pooling, so it never calls a
+`StatementEventListener`. NPS has no two-phase commit, so the driver has no
+`XADataSource`.
 
 ## Transactions
 
@@ -423,6 +531,14 @@ the stored bytes of a table row. It has no effect on a row with no table:
 the driver decodes that row as UTF-8 for every value. NCHAR, NVARCHAR and
 JSON values are UTF-8 for every value.
 
+The UTF-8 decode is strict (#996). When an NCHAR, NVARCHAR, JSON, JSONB or
+JSONPATH value, or a value of a row with no table, is not valid UTF-8, the
+statement fails with SQLSTATE 22021 (`SQLDataException`). The message names
+the column and the type. The driver never puts U+FFFD in place of the bytes.
+The driver reads the answer to its end before it raises, so the connection
+stays open. As for `char_varchar_encoding=utf8`, the error does not mark the
+transaction failed, and a row that an early close drops is not decoded.
+
 | Value | What the driver does with the stored bytes | Use it when |
 |---|---|---|
 | `latin9` (default) | Decodes them as LATIN9. This is the behaviour before #956. | Always, unless you know that a loader stored other bytes. |
@@ -608,7 +724,8 @@ Connection c = DriverManager.getConnection("jdbc:smartwire://nps-host:5480/DEVEL
 | `SmartWireDriver.getParentLogger()` | Returns the `java.util.logging` logger `biz.smartassociates.smartwire.jdbc`, the parent of every driver logger. |
 | `Connection.abort(Executor)` | Returns at once. The close (cancel, drain, close) runs on the executor. |
 | `Connection.isValid(int timeout)` | Runs a probe query. Returns `false` when `timeout` seconds pass with no answer. A negative value throws HY024. |
-| `Cli` (public class, `main(String[])`) | `java -jar smartwirejdbc.jar --install-dbeaver`, `--uninstall-dbeaver` (each with optional `--dbeaver-config <path>`), `--version` and `--help`. See [One-click DBeaver setup](#one-click-dbeaver-setup). |
+| `SmartWireDataSource`, `SmartWireConnectionPoolDataSource`, `SmartWirePooledConnection` | `javax.sql.DataSource`, `ConnectionPoolDataSource` and `PooledConnection`. See [DataSource and connection pools](#datasource-and-connection-pools-989). |
+| `Cli` (public class, `main(String[])`) | `java -jar smartwirejdbc.jar` with no argument or `--help` (also `-h`, `-?`, `/?`, `help`) prints how to use the jar as a JDBC driver and the DBeaver commands. A double-click on the jar (no console) shows the same help in a dialog. `--version` prints the driver, JDBC and Java versions. `--install-dbeaver` and `--uninstall-dbeaver` (each with optional `--dbeaver-config <path>`) set up DBeaver; see [One-click DBeaver setup](#one-click-dbeaver-setup). An unknown argument exits with code 2. |
 
 ### Optional methods that throw SQLFeatureNotSupportedException
 

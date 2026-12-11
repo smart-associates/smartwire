@@ -257,6 +257,16 @@ public final class WireConnection {
     }
 
     /**
+     * #1038: the login failed at authentication with no server error frame:
+     * NPS asked for Kerberos (code 2 or 7), which it also does for a user
+     * name that does not exist, and the caller did not ask for Kerberos.
+     * The SQLSTATE is 28000 (class 28: a pool must not retry), not 08001.
+     */
+    public static final class AuthenticationFailedException extends IOException {
+        public AuthenticationFailedException(String text, Throwable cause){ super(text, cause); }
+    }
+
+    /**
      * #871: a local-file refusal or error of an external-table load or unload.
      * stepsBefore is the count of statements of the SQL text that were
      * complete when the refused frame came: the tag of the refused statement
@@ -287,8 +297,11 @@ public final class WireConnection {
      */
     public static final class CharDecodeFailure extends IOException {
         final int column;
-        public CharDecodeFailure(String text){ super(text); this.column=-1; }
-        CharDecodeFailure(int column){ super("column "+(column+1)); this.column=column; }
+        /** #996: the UTF-8 type of the value (NVARCHAR, JSON, ...); null for CHAR or VARCHAR. */
+        final String utf8Type;
+        public CharDecodeFailure(String text){ super(text); this.column=-1; this.utf8Type=null; }
+        CharDecodeFailure(int column){ this(column, null); }
+        CharDecodeFailure(int column, String utf8Type){ super("column "+(column+1)); this.column=column; this.utf8Type=utf8Type; }
     }
 
     /**
@@ -981,7 +994,7 @@ public final class WireConnection {
             catch(LoginRejectedException e){ throw e; }
             catch(IOException e){
                 if(kerberosRequested()) throw e;
-                throw new IOException("the server asks for Kerberos login for user '"+user+"'"
+                throw new AuthenticationFailedException("the server asks for Kerberos login for user '"+user+"'"
                     +" (authentication code "+code+"). NPS sends this code also when the user name"
                     +" does not exist: check the user name, or connect with kerberos=true to use"
                     +" Kerberos. The Kerberos step failed: "+e.getMessage(), e);
@@ -1028,6 +1041,13 @@ public final class WireConnection {
         // query: a read timeout mid-query closes the socket, and that can
         // restart NPS 7.2 (#188). Query time limits use cancel and drain.
         if(loginTimeoutMs>0) sock.setSoTimeout(0);
+        // #1024 (owner decision): the first session statement names the client
+        // release. NPS 11.2 compares it and sends JSON (from 11.0.10), JSONB
+        // (from 11.1) and JSONPATH (from 11.2) only to a client of that
+        // release or later. With no CLIENT_VERSION, a read of such a column
+        // failed with "Client does not support JSON datatype". NPS 7.2 accepts
+        // the statement too (live, #1024). A refusal fails the login.
+        query("SET CLIENT_VERSION = '" + Wire.CLIENT_VERSION + "'");
         query("set nz_encoding to 'utf8'");
         utf8Session = true;
         setDateStyleAndProbeTypmod();
@@ -1348,10 +1368,11 @@ public final class WireConnection {
      * while NCHAR/NVARCHAR/TEXT arrive as UTF-8 — so only the char family
      * needs the LATIN9 decoder.
      */
-    private String decodeText(int oid, byte[] v){ return decodeCell(oid, v, utf8Session); }
+    private String decodeText(int oid, byte[] v) throws java.nio.charset.CharacterCodingException { return decodeCell(oid, v, utf8Session); }
 
-    /** The same decode as a static, so a test can run it without a socket. */
-    public static String decodeCell(int oid, byte[] v, boolean utf8Session){
+    /** The same decode as a static, so a test can run it without a socket.
+     *  #996: a value that must be UTF-8 and is not throws, never gives U+FFFD. */
+    public static String decodeCell(int oid, byte[] v, boolean utf8Session) throws java.nio.charset.CharacterCodingException {
         // #331: VARBINARY is raw bytes, not text. Decoding it as text turned
         // byte 0xFF into '?' with no error. ISO-8859-1 maps each byte to one
         // char and back, so the String cell holds the bytes without loss. The
@@ -1544,7 +1565,11 @@ public final class WireConnection {
             case NZ_NCHAR: case NZ_NVARCHAR: case NZ_JSON: case NZ_JSONB: case NZ_JSONPATH: {
                 int n=varLen(rec,p);                  // UTF-8 on the wire
                 byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
-                String s=Latin9.utf8(v);
+                // #996: strict. A lossy decode gave U+FFFD for a damaged
+                // value with no error; the 'Y' handler reports the failure at 'Z'.
+                String s;
+                try { s=Latin9.utf8(v); }
+                catch(java.nio.charset.CharacterCodingException e){ throw new CharDecodeFailure(i, utf8TypeName(d.type[i])); }
                 if(d.type[i]==NZ_NCHAR) s=padNchar(s,flen);
                 row[i]=s;
                 break;
@@ -1597,6 +1622,30 @@ public final class WireConnection {
             }
         }
         return row;
+    }
+
+    /** #996: the SQL name of a UTF-8 DBOS type, for the decode error text. */
+    static String utf8TypeName(int t){
+        switch(t){
+        case NZ_NCHAR: return "NCHAR";
+        case NZ_NVARCHAR: return "NVARCHAR";
+        case NZ_JSON: return "JSON";
+        case NZ_JSONB: return "JSONB";
+        case NZ_JSONPATH: return "JSONPATH";
+        default: return "text-format";
+        }
+    }
+
+    /** #956/#996: the decode error text, reported at the 'Z' of the answer. */
+    static String charFailureText(int c, String name, String utf8Type){
+        String tail=". The server completed the SQL text, and the driver read the rest of the answer; the connection stays open";
+        if(utf8Type==null)
+            return "column "+(c+1)+" ("+name+"): the bytes of a CHAR or VARCHAR value"
+                +" are not valid UTF-8 (char_varchar_encoding=utf8). Set char_varchar_encoding to the encoding of the stored"
+                +" data: latin9 is the NPS storage encoding"+tail;
+        // #996: NPS sends this type as UTF-8, so no driver option applies: the
+        // stored value or the answer is damaged.
+        return "column "+(c+1)+" ("+name+"): the bytes of a "+utf8Type+" value are not valid UTF-8"+tail;
     }
 
     /** Drop a trailing ".0" so whole floats render like the PG text format. */
@@ -1879,6 +1928,11 @@ public final class WireConnection {
                 if(bmBytes>rbuf.length) throw malformed("'D' row null bitmap of "+bmBytes+" bytes in a "+rbuf.length+"-byte body");
                 byte[] bm=new byte[bmBytes]; System.arraycopy(rbuf,rpos,bm,0,bmBytes); rpos+=bmBytes;
                 String[] row=new String[n];
+                // #996: the first value that is not valid UTF-8. After a decode
+                // error no row is stored, so the decode stops; the length
+                // checks still walk the whole row.
+                int badCol=-1;
+                boolean decode = charFailure==null && !(p.discard && cur==p.streamed);
                 for(int i=0;i<n;i++){
                     boolean present=((bm[i/8]>>(7-(i%8)))&1)!=0;
                     if(!present){ row[i]=null; continue; }
@@ -1888,12 +1942,18 @@ public final class WireConnection {
                         throw malformed("'D' row value length "+inclLen+" with "+(rbuf.length-rpos)+" bytes left in the body");
                     int vlen=(int)(inclLen-4);
                     byte[] v=new byte[vlen]; System.arraycopy(rbuf,rpos,v,0,vlen); rpos+=vlen;
-                    row[i]= decodeText(cur.oids[i], v);
+                    if(!decode || badCol>=0) continue;
+                    try { row[i]= decodeText(cur.oids[i], v); }
+                    catch(java.nio.charset.CharacterCodingException e){ badCol=i; }
                 }
                 // #740: bytes after the last value are values the descriptor
                 // does not have. A silent drop gives a wrong row as a success.
                 if(rpos!=rbuf.length) throw malformed("'D' row has "+(rbuf.length-rpos)+" bytes after its "+n+" values");
                 if(p.discard && cur==p.streamed) break;   // #816: an early close keeps no row (the checks above still ran)
+                // #996: as the 'Y' case (#956): no row after a decode error;
+                // read on to the 'Z', which reports the first error.
+                if(charFailure!=null) break;
+                if(badCol>=0){ charFailure=charFailureText(badCol, cur.colNames[badCol], "text-format"); break; }
                 cur.rows.add(row); stored++;
                 if(pause(p,cur)){ p.res=res; p.stored=stored; p.unloadFile=unloadFile; return cur; }
                 break;
@@ -1975,9 +2035,7 @@ public final class WireConnection {
                     if(p.discard && cur==p.streamed) break;
                     int c=e.column;
                     String name=(c>=0 && c<cur.colNames.length) ? cur.colNames[c] : "?";
-                    charFailure="column "+(c+1)+" ("+name+"): the bytes of a CHAR or VARCHAR value"
-                        +" are not valid UTF-8 (char_varchar_encoding=utf8). Set char_varchar_encoding to the encoding of the stored"
-                        +" data: latin9 is the NPS storage encoding. The server completed the SQL text, and the driver read the rest of the answer; the connection stays open";
+                    charFailure=charFailureText(c, name, e.utf8Type);
                     break;
                 }
                 if(p.discard && cur==p.streamed) break;   // #816: an early close keeps no row

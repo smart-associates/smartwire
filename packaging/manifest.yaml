@@ -86,7 +86,7 @@ drivers:
         - {src: "smartwire-drivers/smartwire-php/src/SmartWire.php", dest: "/usr/local/lib/smartwire/SmartWire.php", mode: "0644"}
 
   jdbc:
-    version: "0.2.11"
+    version: "0.2.12"
     package: "smartwire-jdbc"
     display_name: "SmartWire JDBC Driver"
     summary: "Smart Associates pure-Java Type-4 JDBC driver for IBM® Netezza®"
