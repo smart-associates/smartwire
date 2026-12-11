@@ -119,6 +119,19 @@ typedef struct {
     int idle_ms;
     int idle_expired;          /* the limit passed: close with no cancel */
     unsigned start_epoch;
+    /* (#1065, session-settings 9.10.1) tmo_fired: the query timeout has
+     * passed (its cancel is held or sent). cancel_sent: a CancelRequest of
+     * this statement really went out. saw_cancel_err: the answer held the
+     * cancel error of the server, so the cancel did not arrive late. */
+    int tmo_fired;
+    int cancel_sent;
+    int saw_cancel_err;
+    /* (#1065) The bounds of a held cancel, counted by the reader from the
+     * moment it first sees the hold: late_since (0 = no hold seen) and the
+     * bytes read since then. A stream moves late_since on by the time that
+     * the caller held a row, so only the read time of the library counts. */
+    long long late_since;
+    long long late_bytes;
 } sw_qstate;
 
 /* (#948) The decode of CHAR, VARCHAR and VARFIXEDCHAR bytes. 0 is LATIN9,
@@ -243,6 +256,34 @@ struct smartwire_conn {
     unsigned long stmt_seq;    /* statements sent so far */
     unsigned long stmt_no;     /* the running statement; 0 = idle */
     int cancel_inflight;       /* CancelRequests whose EOF read has not ended */
+    /* (#1065, session-settings 9.10.1) A CancelRequest that reaches NPS
+     * after the 'Z' of the statement, while the session is idle in a
+     * transaction, aborts that transaction. So a timeout or a
+     * smartwire_cancel() sends at once only when the reader waits on the
+     * server, an external-table load sends its file, or a cancel of this
+     * statement went out already. Else the cancel is HELD while the reader
+     * takes the bytes that are already here. cancel_mu guards these fields. */
+    int sock_waiting;          /* the reader waits in poll() for the server */
+    int ext_loading;           /* an external-table load sends its file */
+    int stmt_answered;         /* the reader has read the 'Z': nothing to cancel */
+    int sent_count;            /* CancelRequests of this statement that went out */
+    int held;                  /* a cancel waits for the reader */
+    int held_timeout;          /* the held cancel comes from the query timeout */
+    long long held_cap;        /* the wall-clock bound of the held cancel */
+    atomic_int held_flag;      /* copy of held for the lock-free read path */
+    atomic_int sent_timeout;   /* the first sent cancel came from the query timeout */
+    /* (#1065) smartwire_cancel_signal() sets it; the reader takes it. */
+    atomic_int cancel_req;
+    /* (#1065) The watcher thread sends a held cancel at held_cap, also when
+     * the caller does not read (a paused stream). It starts at the first
+     * hold and ends in smartwire_close(). */
+    pthread_t watcher;
+    int watcher_on, watcher_stop;
+    /* (#1065) Reader only. A cancel went out for the last statement, its
+     * answer held no cancel error, and a transaction is open: the cancel
+     * can have reached the server after the 'Z'. The server then sends a
+     * late 'E' and 'Z'. The next statement reads them first. */
+    int late_possible;
     /* (#188 review) After the login the socket is NON-BLOCKING, so a read is
      * tried first and poll() runs only when no data is there. A read outside
      * a statement waits at most io_timeout_ms (0 = no limit). */
@@ -288,6 +329,12 @@ typedef struct {
      * char_varchar_encoding. A later server error must still reach the
      * caller (see the 'E' branch). */
     int enc_err;
+    /* (#1065) late_first: the late answer of a cancel can still come
+     * before the answer of this statement (smartwire_conn.late_possible).
+     * seen_msg: a message of this answer was read. late_skip_z: the 'Z'
+     * that comes next ends the late answer, not the answer of this
+     * statement. */
+    int late_first, seen_msg, late_skip_z;
 } sw_rd;
 #define SW_MAX_NOTICE_BYTES (1024 * 1024)
 
@@ -584,10 +631,144 @@ static void sw_cv_wait_ms(smartwire_conn *c, int (*cond)(const smartwire_conn *)
 static int sw_has_inflight(const smartwire_conn *c) { return c->cancel_inflight > 0; }
 static void sw_wait_inflight(smartwire_conn *c, int ms) { sw_cv_wait_ms(c, sw_has_inflight, ms); }
 
+/* ---- no cancel after the complete answer (#1065, session-settings 9.10.1) --
+ *
+ * A CancelRequest that reaches NPS after the 'Z' of a statement, while the
+ * session is idle in a transaction, aborts that transaction, and the server
+ * sends an extra 'E' and 'Z'. So the library sends a cancel at once only
+ * when the reader waits on the server. Else it HOLDS the cancel while the
+ * reader takes the bytes that are already in the socket or the TLS buffer.
+ * The held cancel goes out at the first of: a probe that finds no byte in
+ * sw_late_probe_ms; sw_late_max_bytes read; sw_late_read_ms of reading;
+ * sw_late_cap_ms of wall-clock time (the watcher thread, so the bound holds
+ * also when the caller does not read). The 'Z' makes the held cancel void. */
+static int sw_late_probe_ms = 5;
+static long long sw_late_max_bytes = 8LL * 1024 * 1024;
+static int sw_late_read_ms = 1000;
+static int sw_late_cap_ms = 30000;
+static int sw_late_wait_ms = 500;     /* the wait for a late 'E' after a crossed cancel */
+
+/* With cancel_mu held: wait once on cancel_cv, at most ms. */
+static void sw_cv_timedwait_ms(smartwire_conn *c, long long ms)
+{
+    struct timespec until;
+    clock_gettime(SW_CV_CLOCK, &until);
+    until.tv_sec += (time_t)(ms / 1000);
+    until.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+    (void)pthread_cond_timedwait(&c->cancel_cv, &c->cancel_mu, &until);
+}
+
+/* With cancel_mu held, and a statement that runs and has no 'Z' yet: send
+ * one CancelRequest. The lock is released for the send, so a slow host
+ * never blocks the reader. A send that worked bumps cancel_epoch: the
+ * reader then starts its drain deadline. Returns 0 or -1 with why. */
+static int sw_cancel_send_locked(smartwire_conn *c, int from_timeout, char *why, size_t whylen)
+{
+    c->cancel_inflight++;
+    pthread_mutex_unlock(&c->cancel_mu);
+    int rc = sw_cancel_request(c, why, whylen);
+    pthread_mutex_lock(&c->cancel_mu);
+    if (rc == 0) {
+        if (c->sent_count++ == 0) atomic_store(&c->sent_timeout, from_timeout);
+        /* (addendum 4) Only a cancel that really went out counts. */
+        atomic_fetch_add(&c->cancel_epoch, 1);
+    }
+    c->cancel_inflight--;
+    pthread_cond_broadcast(&c->cancel_cv);
+    return rc;
+}
+
+/* With cancel_mu held: send the held cancel, if it is still held and the
+ * statement has no 'Z' yet. Only one caller wins the hold, so only one send
+ * runs for it. A failed send is a WARNING, and the statement runs on
+ * (session-settings 9.9.3). */
+static void sw_held_send_locked(smartwire_conn *c)
+{
+    if (!c->held) return;
+    if (!c->stmt_no || c->stmt_answered) {       /* void: nothing to cancel */
+        c->held = 0;
+        atomic_store(&c->held_flag, 0);
+        return;
+    }
+    int tmo = c->held_timeout;
+    c->held = 0;
+    atomic_store(&c->held_flag, 0);
+    char why[256];
+    if (sw_cancel_send_locked(c, tmo, why, sizeof why))
+        fprintf(stderr, "smartwire: WARNING - the cancel of the running statement was not "
+                        "sent, and the statement runs on: %s\n", why);
+}
+
+/* The watcher sends a held cancel at its wall-clock bound. */
+static void *sw_watcher_main(void *arg)
+{
+    smartwire_conn *c = arg;
+    pthread_mutex_lock(&c->cancel_mu);
+    while (!c->watcher_stop) {
+        if (!c->held) { pthread_cond_wait(&c->cancel_cv, &c->cancel_mu); continue; }
+        long long left = c->held_cap - sw_now_ms();
+        if (left > 0) { sw_cv_timedwait_ms(c, left); continue; }
+        sw_held_send_locked(c);
+    }
+    pthread_mutex_unlock(&c->cancel_mu);
+    return NULL;
+}
+
+/* With cancel_mu held: hold a cancel for the reader. Returns 0, or -1 when
+ * the watcher thread cannot start: the caller then sends at once, so a
+ * cancel is never held without its wall-clock bound. */
+static int sw_hold_locked(smartwire_conn *c, int from_timeout)
+{
+    if (!c->watcher_on) {
+        if (pthread_create(&c->watcher, NULL, sw_watcher_main, c) != 0) return -1;
+        c->watcher_on = 1;
+    }
+    c->held = 1;
+    c->held_timeout = from_timeout;
+    c->held_cap = sw_now_ms() + sw_late_cap_ms;
+    atomic_store(&c->held_flag, 1);
+    pthread_cond_broadcast(&c->cancel_cv);      /* the watcher takes the new bound */
+    return 0;
+}
+
+/* The reader: an external-table load starts (1) or ends (0) its file send.
+ * A cancel that was held before the send started goes out now. */
+static void sw_set_ext_loading(smartwire_conn *c, int on)
+{
+    pthread_mutex_lock(&c->cancel_mu);
+    c->ext_loading = on;
+    if (on) sw_held_send_locked(c);
+    pthread_mutex_unlock(&c->cancel_mu);
+}
+
+/* The reader: send the held cancel now. */
+static void sw_reader_send_held(smartwire_conn *c)
+{
+    pthread_mutex_lock(&c->cancel_mu);
+    sw_held_send_locked(c);
+    pthread_mutex_unlock(&c->cancel_mu);
+}
+
+/* The reader has read the 'Z' of the statement: a held cancel is void, and
+ * smartwire_cancel() sends nothing more for this statement. */
+static void sw_mark_answered(smartwire_conn *c)
+{
+    pthread_mutex_lock(&c->cancel_mu);
+    c->stmt_answered = 1;
+    c->held = 0;
+    atomic_store(&c->held_flag, 0);
+    pthread_mutex_unlock(&c->cancel_mu);
+    if (c->q) c->q->late_since = 0;
+}
+
 /* (#188) The deadlines of a running statement, checked before every read
  * with the clock only (no system call):
- * - a smartwire_cancel() that was really sent starts the drain deadline;
- * - the timeout sends the CancelRequest and starts the drain deadline;
+ * - a cancel that was really sent (by smartwire_cancel(), the reader or the
+ *   watcher) starts the drain deadline;
+ * - (#1065) the timeout HOLDS its cancel; sw_wait_io() sends it when the
+ *   reader finds no byte, and this function sends it at the byte bound and
+ *   the read-time bound;
  * - (F2 addendum 4) a cancel can be LOST (sent before the backend started
  *   the query, or ignored). Then the query runs on. So at HALF the drain
  *   deadline without 'Z', the CancelRequest goes out once more; the socket
@@ -600,23 +781,41 @@ static int sw_check_deadlines(smartwire_conn *c)
     sw_qstate *q = c->q;
     if (!q) return 0;
     long long now = sw_now_ms();
-    if (!q->drain_at && atomic_load(&c->cancel_epoch) != q->start_epoch) {
-        q->user_cancelled = 1;
-        q->drain_at = now + sw_drain_ms;
+    int want_timeout = !q->drain_at && !q->tmo_fired && q->timeout_at && now >= q->timeout_at;
+    int want_signal = atomic_load(&c->cancel_req) != 0;
+    if (want_timeout || want_signal) {
+        if (want_timeout) q->tmo_fired = 1;
+        pthread_mutex_lock(&c->cancel_mu);
+        atomic_store(&c->cancel_req, 0);
+        if (c->stmt_no && !c->stmt_answered && !c->held && sw_hold_locked(c, want_timeout && !want_signal)) {
+            /* No watcher thread: send at once, never hold without a bound. */
+            char why[256];
+            if (sw_cancel_send_locked(c, want_timeout && !want_signal, why, sizeof why))
+                fprintf(stderr, "smartwire: WARNING - the cancel of the running statement "
+                                "was not sent, and the statement runs on: %s\n", why);
+        }
+        pthread_mutex_unlock(&c->cancel_mu);
+        now = sw_now_ms();
     }
-    if (!q->drain_at && q->timeout_at && now >= q->timeout_at) {
-        char why[256];
-        q->timed_out = 1;
-        /* A failed send does not close at once: the resend at half the
-         * drain deadline is the second chance. */
-        (void)sw_cancel_request(c, why, sizeof why);
-        q->drain_at = sw_now_ms() + sw_drain_ms;
-        return 0;
+    if (atomic_load(&c->held_flag)) {
+        if (!q->late_since) { q->late_since = now; q->late_bytes = 0; }
+        if (q->late_bytes >= sw_late_max_bytes || now - q->late_since >= sw_late_read_ms) {
+            sw_reader_send_held(c);
+            now = sw_now_ms();
+        }
+    }
+    if (!q->drain_at && atomic_load(&c->cancel_epoch) != q->start_epoch) {
+        q->cancel_sent = 1;
+        if (q->tmo_fired && atomic_load(&c->sent_timeout)) q->timed_out = 1;
+        else q->user_cancelled = 1;
+        q->drain_at = now + sw_drain_ms;
     }
     if (q->drain_at && !q->resent && now >= q->drain_at - sw_drain_ms / 2) {
         char why[256];
         q->resent = 1;
-        (void)sw_cancel_request(c, why, sizeof why);
+        /* This cancel can also cross the end of the answer: the end of the
+         * statement then looks for the late 'E' (#1065). */
+        if (sw_cancel_request(c, why, sizeof why) == 0) q->cancel_sent = 1;
         now = sw_now_ms();
     }
     if (q->drain_at && now >= q->drain_at) {
@@ -634,7 +833,12 @@ static int sw_check_deadlines(smartwire_conn *c)
 /* Wait until the socket has data (ev = POLLIN) or room (POLLOUT). In a
  * statement: wait in steps of at most 200 ms and run the deadlines between
  * them (that is how a smartwire_cancel() from another thread is seen).
- * Outside a statement: wait at most io_timeout_ms (0 = no limit). */
+ * Outside a statement: wait at most io_timeout_ms (0 = no limit).
+ * (#1065) The caller comes here only after a read found no byte. With a
+ * held cancel, the first step is the probe: sw_late_probe_ms without a
+ * byte sends the cancel. poll() takes no byte, so a probe (also one that a
+ * signal interrupts) never loses or reorders data. While the reader sleeps
+ * in poll(), sock_waiting tells smartwire_cancel() to send at once. */
 static int sw_wait_io(smartwire_conn *c, short ev)
 {
     if (c->fd < 0) { nz_set_err(c, "connection closed"); return -1; }
@@ -649,14 +853,30 @@ static int sw_wait_io(smartwire_conn *c, short ev)
         }
     }
     long long wait_start = sw_now_ms();          /* (#816) for q->idle_ms */
+    int waited = 0;                              /* a poll() of this call found no data */
     for (;;) {
         if (sw_check_deadlines(c)) return -1;
         long long now = sw_now_ms();
+        if (atomic_load(&c->held_flag)) {
+            if (!waited) {
+                long long pend = now + sw_late_probe_ms;
+                int pr = 0;
+                for (long long left = sw_late_probe_ms; left > 0; left = pend - sw_now_ms()) {
+                    struct pollfd pp = { c->fd, ev, 0 };
+                    pr = poll(&pp, 1, (int)left);
+                    if (pr > 0) return 0;
+                    if (pr < 0 && errno != EINTR) { nz_set_err(c, "poll: %s", strerror(errno)); return -1; }
+                }
+                waited = 1;
+            }
+            sw_reader_send_held(c);              /* the reader waits on the server */
+            continue;
+        }
         long long until = now + 200;
         if (q->drain_at && q->drain_at < until) until = q->drain_at;
         if (q->drain_at && !q->resent && q->drain_at - sw_drain_ms / 2 < until)
             until = q->drain_at - sw_drain_ms / 2;
-        if (!q->drain_at && q->timeout_at && q->timeout_at < until) until = q->timeout_at;
+        if (!q->drain_at && !q->tmo_fired && q->timeout_at && q->timeout_at < until) until = q->timeout_at;
         if (q->idle_ms) {
             if (now >= wait_start + q->idle_ms) {
                 nz_set_err(c, "the server sent no data for %d ms (the drain timeout) while the "
@@ -669,10 +889,21 @@ static int sw_wait_io(smartwire_conn *c, short ev)
             if (wait_start + q->idle_ms < until) until = wait_start + q->idle_ms;
         }
         if (until < now) until = now;
+        /* Under the lock: a smartwire_cancel() either sees sock_waiting and
+         * sends at once, or its hold is seen here before the sleep. */
+        pthread_mutex_lock(&c->cancel_mu);
+        if (c->held) { pthread_mutex_unlock(&c->cancel_mu); continue; }
+        c->sock_waiting = 1;
+        pthread_mutex_unlock(&c->cancel_mu);
         struct pollfd p = { c->fd, ev, 0 };
         int r = poll(&p, 1, (int)(until - now));
+        int perr = errno;
+        pthread_mutex_lock(&c->cancel_mu);
+        c->sock_waiting = 0;
+        pthread_mutex_unlock(&c->cancel_mu);
         if (r > 0) return 0;
-        if (r < 0 && errno != EINTR) { nz_set_err(c, "poll: %s", strerror(errno)); return -1; }
+        if (r < 0 && perr != EINTR) { nz_set_err(c, "poll: %s", strerror(perr)); return -1; }
+        if (r == 0) waited = 1;
     }
 }
 
@@ -738,6 +969,7 @@ static int read_n(smartwire_conn *c, void *buf, size_t n)
                 nz_set_err(c, "SSL_read failed");
                 return -1;
             }
+            if (c->q && c->q->late_since) c->q->late_bytes += r;   /* (#1065) */
             buf = (char *)buf + r; n -= (size_t)r;
         }
         return 0;
@@ -752,6 +984,7 @@ static int read_n(smartwire_conn *c, void *buf, size_t n)
             continue;
         }
         if (r <= 0) { nz_set_err(c, "connection closed mid-message"); return -1; }
+        if (c->q && c->q->late_since) c->q->late_bytes += r;       /* (#1065) */
         buf = (char *)buf + r; n -= (size_t)r;
     }
     return 0;
@@ -2782,18 +3015,23 @@ static int ext_load_file(smartwire_conn *c)
     if (block <= 0 || block > (1 << 24)) { fclose(f); nz_set_err(c, "load: bad block size %d", block); return -1; }
     unsigned char *buf = malloc((size_t)block);
     if (!buf) { fclose(f); nz_set_err(c, "out of memory"); return -1; }
+    /* (#1065) While the file goes out, the server has no complete answer:
+     * a cancel is sent at once, never held (session-settings 9.10.1). */
+    sw_set_ext_loading(c, 1);
     for (;;) {
         size_t got = fread(buf, 1, (size_t)block, f);
         if (got > 0) {
             unsigned char hdr[8];
             put_i32(hdr, EXTAB_DATA); put_i32(hdr + 4, (uint32_t)got);
             if (raw_write(c, hdr, 8) || raw_write(c, buf, got)) {
+                sw_set_ext_loading(c, 0);
                 free(buf); fclose(f); return -1;
             }
         }
         if (got < (size_t)block) {                      /* short block = EOF or error */
             if (ferror(f)) {                            /* (#29) a read failed */
                 nz_set_err(c, "load: read error on %s: %s", fname, strerror(errno));
+                sw_set_ext_loading(c, 0);
                 free(buf); fclose(f);
                 return ext_load_error(c);
             }
@@ -2803,7 +3041,9 @@ static int ext_load_file(smartwire_conn *c)
     free(buf);
     fclose(f);
     unsigned char done[4]; put_i32(done, EXTAB_DONE);
-    return raw_write(c, done, 4);
+    int drc = raw_write(c, done, 4);
+    sw_set_ext_loading(c, 0);
+    return drc;
 }
 
 /* (#656, owner decision) Open a server-named log file (.nzlog, .nzbad,
@@ -2994,7 +3234,15 @@ static void sw_abandon(smartwire_conn *c)
     if (c->fd >= 0) {
         /* (#816, owner decision) The drain of an early stream end sends no
          * cancel, also when its drain timeout passes. */
-        if (c->have_key && !(c->q && c->q->idle_expired)) {
+        /* (#1065) But a cancel that the caller asked for and that is still
+         * held goes out before the socket closes: a held cancel is never
+         * dropped (session-settings 9.10.1, last rule). */
+        pthread_mutex_lock(&c->cancel_mu);
+        int was_held = c->held;
+        c->held = 0;
+        atomic_store(&c->held_flag, 0);
+        pthread_mutex_unlock(&c->cancel_mu);
+        if (c->have_key && (was_held || !(c->q && c->q->idle_expired))) {
             char why[256];
             if (sw_cancel_request(c, why, sizeof why))
                 sw_err_append(c, " (the cancel before the close failed: %s)", why);
@@ -3022,6 +3270,116 @@ static int sw_is_framed_type(int r)
  * connection. This is the rule of Python _recover_stream, Elixir #240 and
  * Julia #260. Returns 0 when 'Z' came; else -1 with c->err kept, and the
  * caller abandons the connection. */
+/* (#1065) Read one byte when one comes within wait_ms. Returns the byte, -2
+ * when none came, or -1 with c->err set. It works on a blocking and on a
+ * non-blocking socket: poll() waits, and a read runs only when data is
+ * there. No byte is lost: a TLS record that is not complete stays in the
+ * TLS buffer. */
+static int sw_try_byte(smartwire_conn *c, int wait_ms)
+{
+    if (c->fd < 0) { nz_set_err(c, "connection closed"); return -1; }
+    long long until = sw_now_ms() + wait_ms;
+    for (;;) {
+        short ev = POLLIN;
+        int ready = 0;
+#ifndef SMARTWIRE_NO_TLS
+        if (c->ssl && SSL_has_pending(c->ssl)) ready = 1;
+#endif
+        if (!ready) {
+            long long left = until - sw_now_ms();
+            struct pollfd p = { c->fd, ev, 0 };
+            int pr = poll(&p, 1, left > 0 ? (int)left : 0);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr < 0) { nz_set_err(c, "poll: %s", strerror(errno)); return -1; }
+            if (pr == 0) return -2;
+        }
+        unsigned char b;
+#ifndef SMARTWIRE_NO_TLS
+        if (c->ssl) {
+            int r = SSL_read(c->ssl, &b, 1);
+            if (r == 1) return b;
+            int e = SSL_get_error(c->ssl, r);
+            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                if (sw_now_ms() >= until) return -2;
+                continue;
+            }
+            nz_set_err(c, "SSL_read failed");
+            return -1;
+        }
+#endif
+        ssize_t r = read(c->fd, &b, 1);
+        if (r == 1) return b;
+        if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (sw_now_ms() >= until) return -2;
+            continue;
+        }
+        nz_set_err(c, "connection closed mid-message");
+        return -1;
+    }
+}
+
+static void notice_add(smartwire_conn *c, const char *text);
+static unsigned char *read_body(smartwire_conn *c, int32_t *len_out);
+
+/* (#1065) Between two statements, in a transaction, after a cancel that can
+ * have crossed the end of an answer: read the late 'E' and its 'Z' when
+ * they come within wait_ms. Returns 1 (read: the server aborted the
+ * transaction; srv holds its text), 0 (nothing came), or -1 (the read
+ * failed; the connection is closed). The session is idle on the server, so
+ * a failure closes with NO cancel: one more cancel would be late again. */
+static int sw_late_take(smartwire_conn *c, int wait_ms, char *srv, size_t srvlen)
+{
+    if (srvlen) srv[0] = 0;
+    int r = sw_try_byte(c, wait_ms);
+    if (r == -2) return 0;
+    sw_qstate tq, *outer = c->q;
+    memset(&tq, 0, sizeof tq);
+    tq.start_epoch = atomic_load(&c->cancel_epoch);
+    tq.idle_ms = sw_drain_ms;                   /* a silent server cannot block */
+    c->q = &tq;
+    int got_e = 0, at_z = 0;
+    while (r >= 0) {
+        unsigned char marker[4];
+        if (read_n(c, marker, 4)) break;
+        if (r != 'E' && r != 'N' && r != 'Z') {
+            nz_set_err(c, "protocol error: message type 0x%02x between two statements", r);
+            break;
+        }
+        int32_t len;
+        unsigned char *body = read_body(c, &len);
+        if (!body) break;
+        if (r == 'E' && !got_e) {
+            got_e = 1;
+            body[strcspn((char *)body, "\r\n")] = 0;
+            snprintf(srv, srvlen, "%s", (char *)body);
+            sw_note_server_error(c, (char *)body);
+        } else if (r == 'N') {
+            notice_add(c, (const char *)body);
+        }
+        free(body);
+        if (r == 'Z') { at_z = 1; break; }
+        /* After the 'E' its 'Z' must come. After a notice alone, nothing
+         * more may come. */
+        r = got_e ? read_byte(c) : sw_try_byte(c, 0);
+        if (r == -2) { c->q = outer; return 0; }
+    }
+    if (at_z && got_e) { c->q = outer; return 1; }
+    if (at_z) nz_set_err(c, "protocol error: ReadyForQuery between two statements");
+    tq.idle_expired = 1;                        /* sw_abandon(): no cancel */
+    sw_abandon(c);
+    c->q = outer;
+    return -1;
+}
+
+static int sw_contains_ci(const char *hay, const char *needle);
+/* (#1065) The two texts that NPS sends for a cancelled statement
+ * (session-settings 9.10). */
+static int sw_is_cancel_text(const char *t)
+{
+    return sw_contains_ci(t, "Query was cancelled") ||
+           sw_contains_ci(t, "transaction block is aborted");
+}
+
 static int sw_recover(smartwire_conn *c)
 {
     sw_qstate *q = c->q;
@@ -3031,6 +3389,9 @@ static int sw_recover(smartwire_conn *c)
     /* No cancel key or a failed send: drain anyway; the statement may end
      * by itself within the deadline. */
     int crc = sw_cancel_request(c, cwhy, sizeof cwhy);
+    /* (#1065) This cancel can reach the server after the 'Z': the end of
+     * the statement then looks for the late 'E'. */
+    if (crc == 0) q->cancel_sent = 1;
     if (!q->drain_at) q->drain_at = sw_now_ms() + sw_drain_ms;
     int at_z = 0;
     for (;;) {
@@ -3053,9 +3414,10 @@ static int sw_recover(smartwire_conn *c)
             body[strcspn((char *)body, "\r\n")] = 0;
             snprintf(srv, sizeof srv, "%s", (char *)body);
             sw_note_server_error(c, srv);                        /* (#817) */
+            if (sw_is_cancel_text(srv)) q->saw_cancel_err = 1;   /* (#1065) */
         }
         free(body);
-        if (r == 'Z') { at_z = 1; break; }
+        if (r == 'Z') { sw_mark_answered(c); at_z = 1; break; }
     }
     char derr[512];
     snprintf(derr, sizeof derr, "%s", c->err);
@@ -3161,6 +3523,12 @@ static int sw_contains_ci(const char *hay, const char *needle)
 
 #define SW_ABORTED_MSG "the transaction is aborted because an earlier statement " \
                        "failed; roll back (SQLSTATE 25P02)"
+/* (#1065) The texts after a late cancel aborted the transaction. */
+#define SW_LATE_ABORTED "the transaction is aborted: a cancel reached the server after " \
+                        "the answer of the statement before; roll back (SQLSTATE 25P02)"
+#define SW_LATE_COMMIT "the transaction was rolled back, not committed: a cancel reached " \
+                       "the server after the answer of the statement before and aborted " \
+                       "the transaction (SQLSTATE 40000)"
 
 /* (#817) NPS sends no SQLSTATE in its error frame (live, 7.2 and 11.2): the
  * frame holds only the text. These rows map the text to a SQLSTATE. They are
@@ -3289,6 +3657,8 @@ static void sw_err_prefix(smartwire_conn *c, const char *pre)
 /* (#816) The start and the end of one statement, shared by sw_run_ex() and
  * the stream calls. sw_stmt_begin() marks the statement as running (from now
  * on smartwire_cancel() sends a CancelRequest) and starts its timeout. */
+static int sw_late_take(smartwire_conn *c, int wait_ms, char *srv, size_t srvlen);
+
 static void sw_stmt_begin(smartwire_conn *c, sw_qstate *q, int internal)
 {
     memset(q, 0, sizeof *q);
@@ -3299,7 +3669,19 @@ static void sw_stmt_begin(smartwire_conn *c, sw_qstate *q, int internal)
      * the epoch later and is seen; none can fall between the two. */
     pthread_mutex_lock(&c->cancel_mu);
     q->start_epoch = atomic_load(&c->cancel_epoch);
-    if (!c->q) c->stmt_no = ++c->stmt_seq;     /* smartwire_cancel() may send now */
+    if (!c->q) {
+        c->stmt_no = ++c->stmt_seq;            /* smartwire_cancel() may send now */
+        /* A smartwire_cancel_signal() from before this statement had
+         * nothing to cancel. */
+        atomic_store(&c->cancel_req, 0);
+    }
+    /* (#1065) The state of the held cancel belongs to one statement. */
+    c->stmt_answered = 0;
+    c->sent_count = 0;
+    c->held = 0;
+    c->sock_waiting = c->ext_loading = 0;
+    atomic_store(&c->held_flag, 0);
+    atomic_store(&c->sent_timeout, 0);
     pthread_mutex_unlock(&c->cancel_mu);
     if (q->timeout_ms > 0) q->timeout_at = sw_now_ms() + q->timeout_ms;
 }
@@ -3314,9 +3696,45 @@ static int sw_stmt_end(smartwire_conn *c, sw_qstate *q, int top, int in_tx_befor
          * go out. At most the cancel deadline. */
         pthread_mutex_lock(&c->cancel_mu);
         c->stmt_no = 0;
+        c->held = 0;                            /* (#1065) a held cancel is void */
+        atomic_store(&c->held_flag, 0);
         pthread_cond_broadcast(&c->cancel_cv);  /* a waiting smartwire_close() */
         sw_wait_inflight(c, sw_cancel_io_ms + 1000);
         pthread_mutex_unlock(&c->cancel_mu);
+        /* (#1065) A cancel that went out after the last read of the
+         * statement (the watcher, smartwire_cancel()). */
+        if (!q->cancel_sent && atomic_load(&c->cancel_epoch) != q->start_epoch) {
+            q->cancel_sent = 1;
+            if (q->tmo_fired && atomic_load(&c->sent_timeout)) q->timed_out = 1;
+            else q->user_cancelled = 1;
+        }
+        /* (#1065, session-settings 9.10.1) A cancel went out, and the answer
+         * held no cancel error: the cancel can have reached the server
+         * after the 'Z'. In a transaction the server then aborts it and
+         * sends a late 'E' and 'Z'. Wait a short time for them and read
+         * them, so the next statement never reads them as its answer. The
+         * transaction is failed, and this call fails as a cancelled call.
+         * When nothing comes, the next statement looks again. */
+        if (q->cancel_sent && !q->saw_cancel_err && c->in_tx && !c->closed && c->fd >= 0) {
+            char keep[512], srv[256] = "";
+            snprintf(keep, sizeof keep, "%s", c->err);
+            int lr = sw_late_take(c, sw_late_wait_ms, srv, sizeof srv);
+            if (lr == 1) {
+                c->tx_failed = 1;
+                if (rc == 0) {
+                    nz_set_err(c, "the cancel reached the server after the complete answer and "
+                                  "aborted the open transaction; roll back: %s", srv);
+                    rc = -1;
+                } else {
+                    snprintf(c->err, sizeof c->err, "%s", keep);
+                }
+            } else if (lr == 0) {
+                snprintf(c->err, sizeof c->err, "%s", keep);
+                c->late_possible = 1;
+            } else {
+                rc = -1;                        /* the connection is closed */
+            }
+        }
     }
     if (!(q->timed_out || q->user_cancelled) || rc == 0 || c->closed) return rc;
 
@@ -3371,6 +3789,19 @@ static int sw_send_query(smartwire_conn *c, const char *sql, int internal)
     if (!internal) notices_clear(c);
     if (c->closed) { nz_set_err(c, "connection closed"); return -1; }   /* (#29) */
 
+    /* (#1065) A cancel of the statement before can have reached the server
+     * after its 'Z'. A late 'E' that is here already is read FIRST: the
+     * transaction is then failed, so the rules below refuse this statement
+     * (25P02) and turn COMMIT into ROLLBACK (40000). */
+    int late_aborted = 0;
+    if (c->late_possible && !c->in_tx) c->late_possible = 0;
+    if (c->late_possible) {
+        char srv[256];
+        int lr = sw_late_take(c, 0, srv, sizeof srv);
+        if (lr < 0) return -1;
+        if (lr == 1) { c->tx_failed = 1; c->late_possible = 0; late_aborted = 1; c->err[0] = 0; }
+    }
+
     /* (#153) NPS answers an empty or blank string with EmptyQueryResponse.
      * That is never what the caller meant (an empty variable, a bad split),
      * so refuse it here and send nothing. */
@@ -3392,13 +3823,15 @@ static int sw_send_query(smartwire_conn *c, const char *sql, int internal)
                 snprintf(why, sizeof why, "%s", c->err);
                 nz_set_err(c, "COMMIT refused: the transaction failed, and the "
                               "ROLLBACK sent in its place failed too: %s", why);
+            } else if (late_aborted) {
+                nz_set_err(c, "%s", SW_LATE_COMMIT);
             } else {
                 nz_set_err(c, "the transaction was rolled back, not committed: "
                               "a statement in it failed (SQLSTATE 40000)");
             }
             return -1;
         }
-        nz_set_err(c, "%s", SW_ABORTED_MSG);
+        nz_set_err(c, "%s", late_aborted ? SW_LATE_ABORTED : SW_ABORTED_MSG);
         return -1;
     }
     dbos_free(&c->dbos);                                /* per-statement */
@@ -3429,6 +3862,8 @@ static int sw_run_core(smartwire_conn *c, const char *sql, int internal)
     sw_rd rd;
     memset(&rd, 0, sizeof rd);
     rd.sql = sql;
+    rd.late_first = c->late_possible;       /* (#1065) */
+    c->late_possible = 0;
     return sw_read_answer(c, &rd);
 }
 
@@ -3477,12 +3912,18 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
         if (r < 0) goto fail;
         unsigned char marker[4];
         if (read_n(c, marker, 4)) goto fail;            /* marker follows every byte */
+        int first_msg = !rd->seen_msg;                  /* (#1065) */
+        rd->seen_msg = 1;
 
         if (r == 'Z') {                                 /* ReadyForQuery: len 0 + body */
             int32_t len;
             unsigned char *body = read_body(c, &len);
             if (!body) goto fail;
             free(body);
+            /* (#1065) The 'Z' of a late cancel answer: the answer of this
+             * statement comes after it. */
+            if (rd->late_skip_z) { rd->late_skip_z = 0; continue; }
+            sw_mark_answered(c);    /* a held cancel is void; nothing more is sent */
             if (rd->unload) { fclose(rd->unload); rd->unload = NULL; }
             ext_unl_finish(c, rd->have_err || c->ext_refused);   /* (#862) */
             /* (#292) The load failed on the client and the server has now
@@ -3939,6 +4380,28 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
             if (!body) goto fail;
             char *nl = (char *)body;
             nl[strcspn(nl, "\r\n")] = 0;
+            /* (#1065, session-settings 9.10.1) The late answer of a cancel
+             * that crossed the answer of the statement before: it is the
+             * first message here, no cancel went out for THIS statement,
+             * and a transaction is open. The server aborted the
+             * transaction. Read the 'E' and its 'Z', then the real answer
+             * of this statement. Nothing of this statement may read as
+             * success, and a COMMIT is rolled back (40000). ROLLBACK is
+             * what the caller needs now: it runs with no error. */
+            if (first_msg && rd->late_first && c->in_tx && c->q && !c->q->cancel_sent &&
+                atomic_load(&c->cancel_epoch) == c->q->start_epoch &&
+                sw_contains_ci(nl, "Query was cancelled")) {
+                rd->late_skip_z = 1;
+                c->tx_failed = 1;
+                if (!sw_first_keyword_is(sql, "ROLLBACK")) {
+                    sw_note_server_error(c, nl);
+                    sw_stmt_error(c, &rd->have_err, "%s",
+                                  sw_is_commit(sql) ? SW_LATE_COMMIT : SW_LATE_ABORTED);
+                }
+                free(body);
+                continue;
+            }
+            if (c->q && sw_is_cancel_text(nl)) c->q->saw_cancel_err = 1;
             /* (#948) A client decode error came first. The server error
              * is the real state (the server ends the statement, and in a
              * transaction it fails the transaction), so the server text and
@@ -4359,6 +4822,8 @@ static int sw_stream_pump(smartwire_stream *s)
      * while the server has already sent them. */
     if (s->caller_since && s->q.timeout_at && !s->q.drain_at)
         s->q.timeout_at += sw_now_ms() - s->caller_since;
+    /* (#1065) The same for the read-time bound of a held cancel. */
+    if (s->caller_since && s->q.late_since) s->q.late_since += sw_now_ms() - s->caller_since;
     s->caller_since = 0;
     c->q = &s->q;
     int r = sw_read_answer(c, &s->rd);
@@ -4377,6 +4842,7 @@ static int sw_stream_drain(smartwire_stream *s)
     s->rd.discard = 1;
     if (s->caller_since && s->q.timeout_at && !s->q.drain_at)     /* as sw_stream_pump() */
         s->q.timeout_at += sw_now_ms() - s->caller_since;
+    if (s->caller_since && s->q.late_since) s->q.late_since += sw_now_ms() - s->caller_since;
     s->caller_since = 0;
     /* (#816, owner decision) An early close NEVER sends a cancel, in or
      * out of a transaction: it reads the rest of the answer and drops it.
@@ -4417,6 +4883,8 @@ smartwire_stream *smartwire_stream_open(smartwire_conn *c, const char *sql)
         return NULL;
     }
     c->stream = s;
+    s->rd.late_first = c->late_possible;    /* (#1065) */
+    c->late_possible = 0;
     /* Read to the row descriptor (1), or to the end of an answer with no
      * rows (0). A failure before the first row returns NULL: the reader has
      * read the answer to its end, or closed a broken connection. */
@@ -8297,7 +8765,13 @@ void smartwire_close(smartwire_conn *c)
     }
     pthread_mutex_lock(&c->cancel_mu);
     sw_cv_wait_ms(c, sw_has_inflight, sw_cancel_io_ms + 1000);
+    /* (#1065) End the watcher of held cancels before the lock goes. No
+     * statement runs here, so it holds nothing. */
+    int join_watcher = c->watcher_on;
+    c->watcher_stop = 1;
+    pthread_cond_broadcast(&c->cancel_cv);
     pthread_mutex_unlock(&c->cancel_mu);
+    if (join_watcher) pthread_join(c->watcher, NULL);
     /* (#264) A connection marked broken whose socket is still open may have
      * a statement in flight: cancel it before the close (NPS 7.2 restarts
      * on a close under a running query). The library now closes such a
@@ -8398,18 +8872,23 @@ int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen)
     if (!c) { snprintf(errbuf, errlen, "smartwire_cancel: connection is NULL"); return -1; }
     /* Nothing runs: send nothing, so a cancel can never reach a LATER
      * statement. (A statement that starts in the next microseconds is not
-     * cancelled; call again.) */
+     * cancelled; call again.) (#1065) The same holds after the reader has
+     * read the 'Z': the statement is complete. */
     pthread_mutex_lock(&c->cancel_mu);
-    if (!c->stmt_no) { pthread_mutex_unlock(&c->cancel_mu); return 1; }
-    c->cancel_inflight++;
-    pthread_mutex_unlock(&c->cancel_mu);
-    int rc = sw_cancel_request(c, errbuf, errlen);
-    pthread_mutex_lock(&c->cancel_mu);
-    /* (addendum 4) Only a cancel that really went out counts: the running
-     * call starts its drain deadline when it sees the new epoch. */
-    if (rc == 0) atomic_fetch_add(&c->cancel_epoch, 1);
-    c->cancel_inflight--;
-    pthread_cond_broadcast(&c->cancel_cv);
+    if (!c->stmt_no || c->stmt_answered) { pthread_mutex_unlock(&c->cancel_mu); return 1; }
+    if (c->held) { pthread_mutex_unlock(&c->cancel_mu); return 0; }   /* one hold is enough */
+    /* (#1065, session-settings 9.10.1) Send at once only when the server
+     * cannot have sent the complete answer already: the reader waits on
+     * the server, a load sends its file, or a cancel of this statement
+     * went out before. Else hold the cancel: the reader sends it when it
+     * finds no byte, and the watcher sends it at the wall-clock bound.
+     * Without a cancel key nothing can be held: the send reports that. */
+    if (c->have_key && !c->sock_waiting && !c->ext_loading && !c->sent_count &&
+        sw_hold_locked(c, 0) == 0) {
+        pthread_mutex_unlock(&c->cancel_mu);
+        return 0;
+    }
+    int rc = sw_cancel_send_locked(c, 0, errbuf, errlen);
     pthread_mutex_unlock(&c->cancel_mu);
     return rc ? -1 : 0;
 }

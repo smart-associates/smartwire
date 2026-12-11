@@ -433,6 +433,42 @@ void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
  */
 int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen);
 
+/*
+ * (0.2.12, #1065) No cancel after the complete answer. A CancelRequest that
+ * reaches NPS after the end of a statement, while a transaction is open,
+ * aborts that transaction (measured on NPS 11.2). So the query timeout and
+ * smartwire_cancel() send the request at once only when the query thread
+ * waits for the server (or an external-table load sends its file, or a
+ * cancel of this statement went out before). When bytes of the answer are
+ * already received, the library HOLDS the cancel and reads on. It sends the
+ * held cancel at the first of these events: the reader finds no byte for
+ * 5 ms; 8 MiB read; 1 s of reading; 30 s of wall-clock time (a timer
+ * thread of the library, so the bound also holds when the caller does not
+ * read, for example a paused stream). When the reader reads the end of the
+ * answer first, the held cancel is void, nothing is sent, and the call
+ * returns its result.
+ *   - smartwire_cancel() returns 0 also when it holds the cancel. A later
+ *     send failure of a held cancel is a WARNING on stderr, and the
+ *     statement runs on. It returns 1 when the reader has read the end of
+ *     the answer already.
+ *   - A cancel can still cross a complete answer (for example at the 30 s
+ *     bound). In a transaction the server then sends a late error. The
+ *     library reads it (it waits at most 0.5 s at the end of the call, and
+ *     looks again before the next statement), so no later statement reads
+ *     it as its own answer. The call fails as a cancelled call (the server
+ *     text gives SQLSTATE 57014), the transaction is FAILED, and the
+ *     connection stays open. The next statement fails with 25P02, and a
+ *     COMMIT is rolled back and fails with 40000. ROLLBACK works.
+ *
+ * smartwire_cancel_signal() is the form for a signal handler: it only sets
+ * an atomic flag (async-signal-safe: no lock, no memory, no I/O). The query
+ * thread takes the flag at its next read or within 200 ms and then cancels
+ * as above. A flag that is set while no statement runs is dropped at the
+ * start of the next statement. While no call runs on c (a paused stream),
+ * the flag waits for the next call on c. Returns 0, or -1 for NULL.
+ */
+int smartwire_cancel_signal(smartwire_conn *c);
+
 /* Free a string returned by this library (e.g. smartwire_tls_peer_cert_pem). */
 void smartwire_free_string(char *s);
 

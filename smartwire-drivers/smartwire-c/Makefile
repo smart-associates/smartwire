@@ -66,7 +66,7 @@ else
 # deliberately no -lgssapi_krb5 here — a build host without Kerberos still
 # produces a working library (password auth unaffected). -ldl ships inside
 # glibc, so it adds no package dependency.
-LDLIBS   = -lssl -lcrypto -ldl
+LDLIBS   = -lssl -lcrypto -ldl -lpthread
 
 all: build/libsmartwire.so build/libsmartwire.a
 
@@ -227,6 +227,11 @@ build/cancel_test: test/cancel_test.c src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/cancel_test.c -ldl -lpthread
 
+# (#1065) No cancel after the complete answer (session-settings 9.10.1).
+build/late_cancel_1065_test: test/late_cancel_1065_test.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/late_cancel_1065_test.c -ldl -lpthread
+
 # (#42) Unity build with stub GSSAPI entry points (no KDC, no ticket): a bad
 # AP-REP, an early GSS AUTH_OK and a bare AUTH_OK must all be refused.
 build/krb_mutual_test: test/krb_mutual_test.c src/smartwire.c include/smartwire.h
@@ -338,6 +343,12 @@ build/live_1005_e2e: test/live_1005_e2e.c build/libsmartwire.a
 build/live_1024_json_e2e: test/live_1024_json_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/live_1024_json_e2e.c build/libsmartwire.a $(LDLIBS)
 
+# (#1065) Live proof of the late cancel rule on NPS 11.2 (unity build: it
+# shortens the hold bounds). Opt-in: SMARTWIRE_TEST_ALLOW_CANCEL=1.
+build/live_1065_e2e: test/live_1065_e2e.c src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/live_1065_e2e.c $(LDLIBS) -lpthread
+
 # (#981) Live proof: transactions, batches, prepared statements, typed accessors. Opt-in.
 build/live_981_e2e: test/live_981_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/live_981_e2e.c build/libsmartwire.a $(LDLIBS)
@@ -373,7 +384,7 @@ build/issue264_e2e: test/issue264_e2e.c src/smartwire.c include/smartwire.h
 check: sw-env-check build/error_frame_test build/decoder_bounds_test build/ssl_negotiate_test \
        build/anon_tls_test build/krb_mutual_test build/version_test build/ext_links_test \
        build/param_lexer_test build/ext_guard_test build/protocol_sync_test \
-       build/forward_secrecy_test build/tls_floor_test build/cancel_test \
+       build/forward_secrecy_test build/tls_floor_test build/cancel_test build/late_cancel_1065_test \
        build/recover_264_test build/null_handle_275_test \
        build/ext_abandon_287_test build/auth_error_273_test \
        build/read_until_tls_307_test build/poll_error_307_test build/float_roundtrip_308_test \
@@ -390,7 +401,7 @@ check: sw-env-check build/error_frame_test build/decoder_bounds_test build/ssl_n
 	./build/krb_mutual_test && ./build/version_test && ./build/ext_links_test && \
 	./build/param_lexer_test && ./build/ext_guard_test && \
 	./build/protocol_sync_test && ./build/forward_secrecy_test && \
-	./build/tls_floor_test && ./build/cancel_test && \
+	./build/tls_floor_test && ./build/cancel_test && ./build/late_cancel_1065_test && \
 	./build/recover_264_test && ./build/null_handle_275_test && \
 	./build/ext_abandon_287_test && ./build/auth_error_273_test && \
 	./build/read_until_tls_307_test && ./build/poll_error_307_test && \

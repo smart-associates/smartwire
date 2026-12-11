@@ -143,7 +143,8 @@ smartwire_conn *c = smartwire_connect_opts2(&o, sizeof o,
 | `smartwire_result *smartwire_query_multi(smartwire_conn *c, const char *sql)` | first result, or `NULL` | Run SQL and read one result per statement. |
 | `smartwire_result *smartwire_next_result(smartwire_conn *c)` | next result, or `NULL` | The next result of the last `smartwire_query_multi()`. Read to `NULL`, then check `smartwire_error()`. |
 | `long long smartwire_update_count(const smartwire_conn *c)` | row count, `-1` if none | Affected rows of the last statement. For a multi-statement text it is the total of the INSERT, UPDATE and DELETE counts. `-1` for a `NULL` handle. |
-| `int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen)` | `0`, `1` or `-1` | Cancel the running statement. Thread-safe. `0` request sent, `1` no statement runs, `-1` error (`errbuf` may be `NULL`). Do not call `smartwire_close()` while another thread is in a call on `c`. |
+| `int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen)` | `0`, `1` or `-1` | Cancel the running statement. Thread-safe. `0` request sent or held, `1` no statement runs or its answer is complete, `-1` error (`errbuf` may be `NULL`). Do not call `smartwire_close()` while another thread is in a call on `c`. See [Cancel and the complete answer](#cancel-and-the-complete-answer-1065). |
+| `int smartwire_cancel_signal(smartwire_conn *c)` | `0`, or `-1` for `NULL` | The cancel for a signal handler: it sets one atomic flag (async-signal-safe). The query thread takes the flag at its next read or within 200 ms, then cancels as `smartwire_cancel()` does. |
 
 `smartwire_query()`, `smartwire_query_params()` and `smartwire_query_multi()` return `NULL` for an empty SQL text, a `NULL` `sql`, a statement in a failed transaction (SQLSTATE `25P02`) and a statement error. Read the reason with `smartwire_error()`. After a server error the connection stays usable. After an I/O error the connection closes and the error ends with `; connection closed`. The rules for COMMIT and multi-statement text are in [Multi-statement SQL, transactions and notices](#multi-statement-sql-transactions-and-notices-153).
 
@@ -298,8 +299,9 @@ connection; a COMMIT reports that its outcome is unknown.
 An NPS database stores CHAR, VARCHAR and VARFIXEDCHAR in one byte per
 character, normally LATIN9 (ISO 8859-15). The library decodes these bytes to
 UTF-8 with the encoding that `smartwire_opts.char_varchar_encoding` names.
-NCHAR, NVARCHAR and JSON are always UTF-8, and this option does not change
-them.
+NCHAR and NVARCHAR are always UTF-8, and this option does not change
+them. JSON, JSONB and JSONPATH follow `json_encoding`
+([JSON, JSONB and JSONPATH encoding](#json-jsonb-and-jsonpath-encoding-1063)).
 
 | Value (case is ignored) | Decode |
 |---|---|
@@ -338,6 +340,33 @@ o.char_varchar_encoding = "utf8";
 char err[512];
 smartwire_conn *c = smartwire_connect_opts2(&o, sizeof o, 0, err, sizeof err);
 ```
+
+## Cancel and the complete answer (#1065)
+
+A CancelRequest that reaches NPS after the end of a statement, while a
+transaction is open, aborts that transaction (measured on NPS 11.2). The
+server then sends a late error after the answer. So the query timeout,
+`smartwire_cancel()` and `smartwire_cancel_signal()` follow these rules:
+
+- The library sends the cancel at once when the query thread waits for the
+  server, when an external-table load sends its file, or when a cancel of
+  this statement went out before.
+- When bytes of the answer are already received, the library holds the
+  cancel and reads on. It sends the held cancel at the first of: no byte for
+  5 ms; 8 MiB read; 1 s of reading; 30 s of wall-clock time. A timer thread
+  of the library keeps the 30 s bound, also when the caller does not read (a
+  paused stream).
+- When the reader reads the end of the answer first, the cancel is void:
+  nothing is sent, and the call returns its result.
+- A held cancel that cannot be sent later gives a WARNING on stderr, and the
+  statement runs on. The same holds for the cancel of a query timeout.
+- A cancel can still cross a complete answer, for example at the 30 s
+  bound. In a transaction the library then reads the late error: it waits at
+  most 0.5 s at the end of the call and looks again before the next
+  statement. The call fails as a cancelled call (SQLSTATE `57014`), the
+  transaction is FAILED, and the connection stays open. The next statement
+  fails with `25P02`. A COMMIT is rolled back and fails with `40000`.
+  ROLLBACK works.
 
 ## Failed local-file load (#292)
 
