@@ -123,6 +123,6 @@ jobs:
       - name: Publish (permanent)
         run: |
           test "$(ls package/smartwire-*.tgz | wc -l)" = 1
-          npm publish package/smartwire-*.tgz --provenance --access public
+          npm publish ./package/smartwire-*.tgz --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

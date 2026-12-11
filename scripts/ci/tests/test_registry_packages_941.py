@@ -158,7 +158,7 @@ SPECS = {
     },
     "npm-publish.yml": {
         "tag": "node-v", "environment": "npm", "secret": "NPM_TOKEN",
-        "publish": "npm publish package/smartwire-*.tgz --provenance --access public",
+        "publish": "npm publish ./package/smartwire-*.tgz --provenance --access public",
         "publish_permissions": {"id-token": "write"},
         "files": "registry_packages.py npm-files", "ci_job": "node",
         "directory": "smartwire-drivers/smartwire-node", "checkout_in_publish": False,
@@ -326,7 +326,7 @@ MUTATIONS = [
     ("npm-publish.yml", "      - run: npm run lint\n", "", "'npm run lint' is missing"),
     ("npm-publish.yml", "registry_packages.py npm-files", "registry_packages.py tag", "no file list check"),
     ("npm-publish.yml", " --provenance --access public\n", " --access public\n", "last step is not the upload command"),
-    ("npm-publish.yml", "npm publish package/smartwire-*.tgz", "npm publish", "last step is not the upload command"),
+    ("npm-publish.yml", "npm publish ./package/smartwire-*.tgz", "npm publish", "last step is not the upload command"),
     ("npm-publish.yml", "    permissions:\n      id-token: write\n", "", "publish: the permissions"),
     ("npm-publish.yml", "    permissions:\n      id-token: write\n", "    permissions:\n      id-token: write\n      contents: write\n",
      "publish: the permissions"),
