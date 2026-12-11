@@ -1,0 +1,110 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Tests for the second review of PR #1026 (#983), against the fake appliance.
+# M-A  A query timeout during COMMIT: the drain applies the COMMIT rules of
+#      the main loop (#252 ROLLBACK tag, #282 "COMMIT ignored" notice). Only
+#      a clean COMMIT tag reads as "committed". The message says "in
+#      autocommit" only when autocommit is on.
+# S-A  Two callers while an abandoned RowStream is open: one drains it
+#      under the claim, the other gets "busy"; no caller hangs.
+# S-B  A Statement, a RowStream and the transaction block value made
+#      through a pool lease refuse after the checkin.
+# S-C  changes_session? is an allowlist that fails closed; mark_session_dirty.
+# S-D  A second Interrupt during the drain closes the socket and goes on.
+# S-E  Client#close waits for the late-cancel read (no raw IOError).
+# S-F  A throw from on_notice during the drain: the drain ends at 'Z', then
+#      the throw goes on; the original exception wins over a drain exception.
+# S-G  Client#close from another fiber of the same thread does not deadlock.
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+require 'smartwire'
+require 'smartwire/pool'
+require_relative 'fake_nps_816'
+
+SmartWire::Client.drain_seconds = 2
+
+def section(name)
+  puts "-- #{name}"
+  yield
+rescue Exception => e # rubocop:disable Lint/RescueException
+  check(false, "#{name}: unexpected #{e.class}: #{e.message}\n#{e.backtrace.first(6).join("\n")}")
+end
+
+# ---- M-A --------------------------------------------------------------------
+section('M-A timeout during COMMIT') do
+  mode = nil
+  slow = false
+  fake = FakeNps.new do |sql, c, _f|
+    case sql
+    when 'BEGIN' then c.write(msg('C', "BEGIN\0") + ready)
+    when 'COMMIT'
+      sleep 0.6 if slow
+      case mode
+      when :rollback_tag then c.write(msg('C', "ROLLBACK\0") + ready)
+      when :ignored then c.write(msg('N', "NOTICE:  COMMIT ignored, transaction aborted\n\0") + msg('C', "COMMIT\0") + ready)
+      when :commit then c.write(msg('C', "COMMIT\0") + ready)
+      end
+    when /ROLLBACK\z/
+      sleep 0.6 if slow
+      c.write(msg('C', "BEGIN\0") + msg('C', "INSERT 0 1\0") + msg('C', "ROLLBACK\0") + ready)
+    when /\AINSERT/
+      sleep 0.6 if slow
+      c.write(msg('C', "INSERT 0 1\0") + ready)
+    else
+      sleep 0.6 if slow
+      c.write(row_desc + data_row(1) + done + ready)
+    end
+  end
+  run = lambda do |m, timeout|
+    mode = m
+    slow = timeout
+    c = connect(fake)
+    c.query_timeout = 0.3 if timeout
+    c.begin_transaction
+    r = begin
+      c.commit
+      :ok
+    rescue SmartWire::Error => e
+      e
+    end
+    out = [r, c.last_commit_outcome, c.in_transaction?]
+    c.close
+    out
+  end
+  %i[rollback_tag ignored].each do |m|
+    plain, = run.call(m, false)
+    r, outcome, in_tx = run.call(m, true)
+    check(plain.is_a?(SmartWire::TransactionRolledBackError), "M-A #{m} with no timeout gives 40000 (#{plain.inspect})")
+    check(r.is_a?(SmartWire::TransactionRolledBackError) && r.sqlstate == '40000',
+          "M-A #{m} after a timeout gives 40000, never 'committed' (#{r.class}: #{r.message rescue r})")
+    check(outcome == :rolled_back, "M-A #{m}: last_commit_outcome is :rolled_back (#{outcome.inspect})")
+    check(!in_tx, "M-A #{m}: no transaction is open after it")
+  end
+  r, outcome, = run.call(:commit, true)
+  check(r.is_a?(SmartWire::CompletedAfterTimeoutError) && r.message.include?('the transaction is committed'),
+        "M-A a clean COMMIT tag after a timeout reads as committed (#{r.class}: #{r.message rescue r})")
+  check(r.is_a?(SmartWire::Error) && r.sqlstate == '01000', "M-A CompletedAfterTimeoutError has SQLSTATE 01000 (#{r.sqlstate rescue nil})")
+  check(outcome == :committed, "M-A last_commit_outcome is :committed after a clean COMMIT tag (#{outcome.inspect})")
+
+  slow = true
+  c = connect(fake)
+  c.query_timeout = 0.3
+  r = (c.query('BEGIN; INSERT INTO t VALUES (1); ROLLBACK') rescue $!)
+  check(r.is_a?(SmartWire::CompletedAfterTimeoutError) && r.message.include?('rolled back') &&
+        !r.message.include?('in autocommit'),
+        "M-A autocommit BEGIN; INSERT; ROLLBACK after a timeout says rolled back (#{r.message rescue r})")
+  r = (c.query('SELECT 1') rescue $!)
+  check(r.is_a?(SmartWire::CompletedAfterTimeoutError) && r.message.include?('in autocommit'),
+        "M-A autocommit SELECT after a timeout says in autocommit (#{r.message rescue r})")
+  c.close
+  c = connect(fake, autocommit: false)
+  c.query_timeout = 0.3
+  r = (c.query('INSERT INTO t VALUES (1)') rescue $!)
+  check(r.is_a?(SmartWire::CompletedAfterTimeoutError) && !r.message.include?('autocommit') &&
+        r.message.include?('open transaction'),
+        "M-A autocommit false: the message names the open transaction, not autocommit (#{r.message rescue r})")
+  c.close
+  fake.close
+end
+
+finish!

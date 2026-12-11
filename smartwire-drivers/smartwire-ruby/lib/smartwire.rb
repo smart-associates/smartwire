@@ -102,7 +102,11 @@ module SmartWire
   # QueryTimeoutError (57014): a caller that retries a "cancelled" INSERT
   # would store the row twice. Error#results holds the results read before
   # the timeout.
+  # (#1026) SQLSTATE 01000 (warning): the statement succeeded, so the code
+  # is from the warning class, never 57014 (cancelled). The state of the
+  # work (committed, rolled back, open transaction) is in the message.
   class CompletedAfterTimeoutError < Error
+    def sqlstate = '01000'
   end
 
   # (#950) The bytes of a CHAR, VARCHAR or VARFIXEDCHAR value are not valid
@@ -1631,6 +1635,8 @@ module SmartWire
       @busy = true # until this statement's 'Z' is read (#188)
       @interrupted = false
       @drain_exc = nil # (#1026) an exception that a drain keeps until its end
+      @drain_events = nil # (#1026 M-A) what the drain after a cancel read
+      @completed_after_timeout = false # (#1026 M-A) set by timeout_outcome!
       @cancels_sent = 0 # (#1026) the cancels that went out for this statement
       @last_cancel_at = nil
       # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
@@ -1790,24 +1796,8 @@ module SmartWire
           # (#282) The notice belongs to this statement only.
           notice = ignored
           ignored = nil
-          if up == 'COMMIT' && notice
-            # (#282) Live NPS 7.2 and 11.2 answer the COMMIT of a transaction
-            # that the server aborted with this notice and the tag COMMIT,
-            # and roll back. The tag alone reads as success; the notice
-            # decides. The tag already ended the transaction state.
-            verdict ||= commit_ignored_error(notice)
-            res = nil
-            @dbos = nil
-            next
-          end
-          if up == 'ROLLBACK' && commit_rolled_back?(sql, ends, tx_tags, ntags)
-            # (#252) The server answered a COMMIT with ROLLBACK: it aborted
-            # the transaction on its own side. That is never success. The
-            # tag already ended the transaction state (note_tx_tag).
-            verdict ||= TransactionRolledBackError.new(
-              'the transaction was rolled back, not committed: the server answered COMMIT ' \
-              'with ROLLBACK (SQLSTATE 40000)'
-            )
+          if (v = tag_verdict(sql, up, notice, ends, tx_tags, ntags))
+            verdict ||= v
             res = nil
             @dbos = nil
             next
@@ -1908,6 +1898,9 @@ module SmartWire
       driver_error = true
       raise if e.equal?(verdict)
 
+      # (#1026 M-A) A timeout cancel: the drain read the rest of the answer.
+      # Its tags and notices get the rules of the main loop.
+      ntags, ignored, verdict = fold_drain(sql, ends, tx_tags, ntags, ignored, verdict) if @drain_events && ends
       # (#282) The server said that it ignored the COMMIT, then the link was
       # lost before the tag: the server rolled back.
       verdict ||= commit_ignored_error(ignored) if ignored && link_lost?(e)
@@ -1916,6 +1909,18 @@ module SmartWire
       if verdict
         verdict.results = results
         raise verdict
+      end
+      if e.is_a?(QueryTimeoutError) && @completed_after_timeout
+        # (#1026 S1, M-A) The statement completed before the cancel took
+        # effect. "Committed" only from a clean COMMIT tag: a COMMIT with no
+        # tag or with a "COMMIT ignored" notice goes on to the ensure below,
+        # which raises 08007 or 40000.
+        @completed_after_timeout = false
+        unless commit_unsettled?(ends, tx_tags, ignored)
+          err = completed_after_timeout_error(@drained_tags || [])
+          err.results = results
+          raise err
+        end
       end
       if @load_expired && @ext_refused
         # (#292) The load guard closed the socket: say why.
@@ -1964,12 +1969,16 @@ module SmartWire
         why = @interrupted
         @interrupted = false
         @last_commit_outcome = nil
+        # (#1026 M-A) The drain after an interrupt read the rest of the
+        # answer: its tags and notices count with the rules of the main loop.
+        ntags, ignored, verdict = fold_drain(sql, ends, tx_tags, ntags, ignored, verdict) if @drain_events && ends
         err = interrupted_commit_error(ends, tx_tags, verdict, ignored)
         if err
           @last_commit_outcome = err.is_a?(TransactionRolledBackError) ? :rolled_back : :unknown
           # An Interrupt (Ctrl-C) must stay an Interrupt: the caller stops the
           # program. Record the outcome instead of replacing the exception.
-          raise err unless why.is_a?(Interrupt)
+          # (#1026 S-D) A second interrupt that ended the drain stays too.
+          raise err unless why.is_a?(Interrupt) || $!.is_a?(SignalException)
 
           warn "smartwire: WARNING - interrupted during COMMIT; last_commit_outcome=#{@last_commit_outcome}"
         elsif ends && ends[:commits].positive?
@@ -2067,13 +2076,13 @@ module SmartWire
       Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql, sent: sql.nil? ? :ended : false) } unless done
     end
 
-    # (#1026) After the drain of a timeout cancel: when the statement
-    # completed (S1), raise CompletedAfterTimeoutError and not 57014. When
-    # a late cancel aborted the transaction (S2), the QueryTimeoutError
-    # gets a note. Otherwise return, and the caller raises the 57014.
+    # (#1026) After the drain of a timeout cancel. When a late cancel
+    # aborted the transaction (S2), the QueryTimeoutError gets a note. When
+    # the statement completed (S1), mark it: run_query_body then applies
+    # the COMMIT rules of the main loop to the drained tags (M-A) and
+    # raises 40000, 08007 or CompletedAfterTimeoutError. Before, this
+    # method raised "committed" for a COMMIT that the server rolled back.
     def timeout_outcome!
-      tags = @drain_tags || []
-      @drain_tags = nil
       return unless @s && !@busy
 
       if @late_abort
@@ -2081,17 +2090,7 @@ module SmartWire
                         'aborted the open transaction: roll back') if $!.is_a?(Error)
         return
       end
-      return unless @drain_completed
-
-      @interrupted = false # the outcome is known: no COMMIT guess (#298)
-      state = if @in_tx then 'its work is in the open transaction (not committed yet)'
-              elsif tags.any? { |t| t.casecmp?('COMMIT') } then 'the transaction is committed'
-              else 'no transaction is open: in autocommit its work is committed'
-              end
-      tag_text = tags.empty? ? '' : " (#{tags.join(', ')})"
-      raise CompletedAfterTimeoutError,
-            "the query timeout expired and the driver sent a cancel, but the statement completed#{tag_text} before " \
-            "the cancel took effect; it was NOT cancelled: #{state}. The rows after the timeout were not kept"
+      @completed_after_timeout = true if @drain_completed
     end
 
     # #188: the statement has ended. Wait (at most 5 s) until every cancel
@@ -2179,6 +2178,77 @@ module SmartWire
       return ntags == 1 && first_keyword?(sql, 'COMMIT') if ends[:count].nil?
 
       tx_tags['ROLLBACK'] > ends[:rollbacks]
+    end
+
+    # (#252, #282) The verdict of one tag: 40000 for a COMMIT tag after a
+    # "COMMIT ignored" notice, or for a ROLLBACK tag that answers a COMMIT.
+    # nil otherwise. The main loop and the drain after a cancel use this
+    # one rule (#1026 M-A), so a timeout cannot turn a rollback into
+    # "committed".
+    def tag_verdict(sql, up, notice, ends, tx_tags, ntags)
+      # (#282) Live NPS 7.2 and 11.2 answer the COMMIT of a transaction that
+      # the server aborted with this notice and the tag COMMIT, and roll
+      # back. The tag alone reads as success; the notice decides.
+      return commit_ignored_error(notice) if up == 'COMMIT' && notice
+      # (#252) The server answered a COMMIT with ROLLBACK: it aborted the
+      # transaction on its own side. That is never success.
+      return unless up == 'ROLLBACK' && commit_rolled_back?(sql, ends, tx_tags, ntags)
+
+      TransactionRolledBackError.new('the transaction was rolled back, not committed: the server answered ' \
+                                     'COMMIT with ROLLBACK (SQLSTATE 40000)')
+    end
+
+    # (#1026 M-A) Add the messages that the drain after a cancel read (tags,
+    # notices, 'E', 'Z') to the counts of the statement, with the rules of
+    # the main loop. Returns the new [ntags, ignored, verdict].
+    def fold_drain(sql, ends, tx_tags, ntags, ignored, verdict)
+      events = @drain_events
+      @drain_events = nil
+      return [ntags, ignored, verdict] unless events
+
+      @drained_tags = events.filter_map { |kind, text| text if kind == 'C' } # for the S1 message
+
+      events.each do |kind, text|
+        case kind
+        when 'N' then ignored = text if text.match?(/commit ignored/i)
+        when 'E' then ignored = nil
+        when 'Z' then verdict ||= commit_ignored_error(ignored) if ignored && tx_tags['COMMIT'].positive?
+        when 'C'
+          up = text.upcase
+          ntags += 1
+          tx_tags[up] += 1 if %w[COMMIT ROLLBACK].include?(up)
+          notice = ignored
+          ignored = nil
+          verdict ||= tag_verdict(sql, up, notice, ends, tx_tags, ntags)
+        end
+      end
+      [ntags, ignored, verdict]
+    end
+
+    # (#1026 M-A) True when a COMMIT of the text has no clean COMMIT tag:
+    # the outcome is then 40000 (a "COMMIT ignored" notice) or 08007
+    # (no tag), never "committed".
+    def commit_unsettled?(ends, tx_tags, ignored)
+      return false if ends.nil? || ends[:commits].zero?
+
+      !ignored.nil? || tx_tags['COMMIT'] < ends[:commits]
+    end
+
+    # (#1026 S1, M-A) The statement completed before the cancel took effect.
+    # The state comes from the tags of this statement, never from a guess:
+    # "in autocommit" only when autocommit is on.
+    def completed_after_timeout_error(tags)
+      state = if @in_tx then 'its work is in the open transaction (not committed yet)'
+              elsif @tx_tag == 'ROLLBACK' then 'the transaction is rolled back: its work is not stored'
+              elsif @tx_tag == 'COMMIT' then 'the transaction is committed'
+              elsif @autocommit then 'no transaction is open: in autocommit its work is committed'
+              else 'no transaction is open'
+              end
+      tag_text = tags.empty? ? '' : " (#{tags.join(', ')})"
+      CompletedAfterTimeoutError.new(
+        "the query timeout expired and the driver sent a cancel, but the statement completed#{tag_text} before " \
+        "the cancel took effect; it was NOT cancelled: #{state}. The rows after the timeout were not kept"
+      )
     end
 
     # (#282) 40000 for a COMMIT that the server ignored; the notice text
@@ -2499,7 +2569,6 @@ module SmartWire
     def cancel_and_drain_body(sql, sent, timeout)
       @cancel_deadline = @resend_at = nil
       @drain_e = false
-      @drain_tags = []
       @drain_completed = @late_abort = false
       @cancels_sent ||= 0
       can = @backend_pid && @backend_key && @peer
@@ -2517,7 +2586,15 @@ module SmartWire
         warn 'smartwire: WARNING - the server sent no cancel key, so the driver cannot cancel the statement; ' \
              'it reads the answer to its end'
       end
-      ok = drain_until(:cancel)
+      # (#1026 M-A) Log only the answer of the statement: the late-cancel
+      # read and the ROLLBACK below are not part of it.
+      @drain_log = []
+      begin
+        ok = drain_until(:cancel)
+      ensure
+        @drain_events = (@drain_events || []) + @drain_log
+        @drain_log = nil
+      end
       @cancel_deadline = @resend_at = nil
       # (#1026 S1) 'Z' and no 'E': the statement completed, the cancel did
       # not stop it.
@@ -2603,10 +2680,10 @@ module SmartWire
         return false if len.negative? || len > (1 << 30)
 
         body = read_n_until(len, deadline) or return false
-        if r == 'C'
-          note_tx_tag(body)
-          @drain_tags << body.split("\0").first.to_s.strip if @drain_tags # (#1026) for the S1 error
-        end
+        note_tx_tag(body) if r == 'C'
+        # (#1026 M-A) The drain after a cancel logs what it read, so that
+        # run_query_body applies the COMMIT rules of the main loop to it.
+        @drain_log << [r, body.split("\0").first.to_s.strip] if @drain_log && 'CNEZ'.include?(r)
         add_notice(body.split("\0").first.to_s.strip, in_drain: true) if r == 'N' # (#983) also while a drain runs
         # (#237) The cancelled statement failed: inside a transaction, NPS
         # has aborted the transaction. Later statements must raise 25P02 and
