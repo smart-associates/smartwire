@@ -8,7 +8,7 @@ Phase-3 ecosystem glue. Two Singer console tools on our smartwire_async driver:
 - **tap-smartwire** — extracts Netezza → Singer message stream (SCHEMA/RECORD/
   STATE JSON lines on stdout); `--discover` emits a catalog.
 - **target-smartwire** — reads a Singer stream on stdin → CREATE TABLE +
-  batched injection-safe INSERT into Netezza.
+  one external-table load for each batch into Netezza (#991).
 
 Pipe them, mix with any Singer tap/target (tap-salesforce | target-smartwire;
 tap-smartwire | target-snowflake), or run under Meltano. No ODBC.
@@ -19,10 +19,11 @@ tap-smartwire | target-snowflake), or run under Meltano. No ODBC.
   else nvarchar(4000)). Singer 'number' is scale-less, so a numeric round-
   trips at the target's default scale (value preserved, width widens) — a
   documented, expected behaviour, verified in the E2E.
-- target loads via per-row injection-safe INSERT (safe on NPS 7 which lacks
-  multi-row VALUES); batch_size config. A high-volume target would stage via
-  external tables — noted as a refinement; batched INSERT is the portable
-  reference default.
+- target loads each batch (batch_size) with one transient external table
+  statement (REMOTESOURCE 'odbc', #991); the server row count must equal the
+  batch. Keyed streams go through the temp table SW_SINGER_STAGE.
+- tap streams rows with conn.stream() (#991); memory does not grow with the
+  table.
 - target re-emits STATE to stdout (Singer convention) after flushing so the
   bookmark is truthful.
 - **PyPI/Meltano-hub publication is GATED** — nothing outside our GitHub
