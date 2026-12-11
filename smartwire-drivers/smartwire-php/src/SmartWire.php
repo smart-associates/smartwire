@@ -48,16 +48,26 @@ class SmartWireException extends \RuntimeException
     private ?string $sqlState;
     /** @var list<SmartWireResult> */
     private array $results;
+    private ?int $failedSet;
 
     public function __construct(string $message = '', ?string $sqlState = null,
-                                array $results = [], ?\Throwable $previous = null)
+                                array $results = [], ?\Throwable $previous = null,
+                                ?int $failedSet = null)
     {
         parent::__construct($message, 0, $previous);
         $this->sqlState = $sqlState;
         $this->results = $results;
+        $this->failedSet = $failedSet;
     }
 
     public function getSqlState(): ?string { return $this->sqlState; }
+
+    /**
+     * (#985) For a failed executeBatch(): the number of the parameter set
+     * that failed (1 = the first), or null when no set failed (a refused
+     * batch or a failed COMMIT). Every other exception gives null.
+     */
+    public function getFailedSet(): ?int { return $this->failedSet; }
 
     /** @return list<SmartWireResult> */
     public function getResults(): array { return $this->results; }
@@ -75,18 +85,31 @@ final class SmartWireResult
     private array $columns;
     private ?string $tag;
     private int $updateCount;
+    /** @var list<int> */
+    private array $types;
 
     /**
-     * @param list<list<?string>> $values the rows, each a list of values in column order
+     * @param list<list<mixed>> $values the rows, each a list of values in column order
      * @param list<string> $columns the column names in order
+     * @param list<int> $types (#985) the type OID of each column
      */
-    public function __construct(array $values, array $columns, ?string $tag, int $updateCount)
+    public function __construct(array $values, array $columns, ?string $tag, int $updateCount,
+                                array $types = [])
     {
         $this->values = $values;
         $this->columns = $columns;
         $this->tag = $tag;
         $this->updateCount = $updateCount;
+        $this->types = $types;
     }
+
+    /**
+     * (#985) The PG-style type OID of each column, in order (INTEGER 23,
+     * VARCHAR 1043, NUMERIC 1700, DATE 1082, TIMESTAMP 1184, BOOLEAN 16,
+     * BYTEINT 2500, NVARCHAR 2530, ...).
+     * @return list<int>
+     */
+    public function getColumnTypes(): array { return $this->types; }
 
     /**
      * @return list<array<string,?string>> rows keyed by column name, as query() gives them
@@ -118,8 +141,9 @@ final class SmartWireResult
     /**
      * (#235) The rows as lists of values in column order: $values[$row][$col],
      * with the names in getColumns(). This works also when two columns
-     * have the same name. Values are strings; null = SQL NULL.
-     * @return list<list<?string>>
+     * have the same name. Values are strings (typed values after
+     * SmartWire::setTypedFetch(true), #985); null = SQL NULL.
+     * @return list<list<mixed>>
      */
     public function getValues(): array { return $this->values; }
 
@@ -134,6 +158,117 @@ final class SmartWireResult
 }
 
 /**
+ * (#985) A prepared statement: SmartWire::prepare() makes it. libsmartwire
+ * checked the SQL text and found its '?' placeholders once; each execute
+ * binds the values on the client (NPS has no server-side prepare on this
+ * protocol) and runs on the connection that prepared it. It holds no
+ * server resource. close() (or the end of the object) frees the C handle.
+ */
+final class SmartWireStatement
+{
+    /** @var \FFI\CData|null the smartwire_stmt*; null after close() */
+    private $st;
+    private string $sql;
+    private int $nparams;
+    /** @var \Closure the connection's private call path (SmartWire::prepare()) */
+    private \Closure $run;
+
+    /** @internal SmartWire::prepare() makes the statement. */
+    public function __construct($st, string $sql, int $nparams, \Closure $run)
+    {
+        $this->st = $st;
+        $this->sql = $sql;
+        $this->nparams = $nparams;
+        $this->run = $run;
+    }
+
+    /** The number of '?' placeholders. */
+    public function paramCount(): int { return $this->nparams; }
+
+    /** The SQL text as prepared. */
+    public function getSql(): string { return $this->sql; }
+
+    /**
+     * Run the statement with one value per placeholder (a list; null = SQL
+     * NULL; the rules of SmartWire::queryParams()).
+     * @param list<?scalar> $params
+     */
+    public function execute(array $params = []): SmartWireResult
+    {
+        return ($this->run)('stmtExecute', $this->handle(), $this->sql, $params);
+    }
+
+    /**
+     * Run the statement and give the rows keyed by column name, as
+     * SmartWire::query() does.
+     * @param list<?scalar> $params
+     * @return list<array<string,mixed>>
+     */
+    public function query(array $params = []): array
+    {
+        return $this->execute($params)->getRows();
+    }
+
+    /**
+     * Run the statement and give its rows one at a time, as
+     * SmartWire::stream() does (flat memory; a break drains with no cancel).
+     * @param list<?scalar> $params
+     * @return \Generator<int, array<string,mixed>>
+     */
+    public function stream(array $params = []): \Generator
+    {
+        return ($this->run)('stmtStream', $this->handle(), $this->sql, $params);
+    }
+
+    /**
+     * Run the statement once for each parameter set; see
+     * SmartWire::executeBatch(). The statement must be one INSERT, UPDATE
+     * or DELETE.
+     * @param list<list<?scalar>> $sets
+     * @return list<int> the row count of each set
+     */
+    public function executeBatch(array $sets): array
+    {
+        return ($this->run)('stmtBatch', $this->handle(), $this->sql, $this->nparams, $sets);
+    }
+
+    /**
+     * @internal (#985) For SmartWirePDOStatement: a stream whose first value
+     * (key 'meta') is [column names, type OIDs], then each row as a list.
+     * $mode is the value mode (SmartWire::VALUES_*) of this stream only.
+     * $onEnd(int $closeRc, int $updateCount, ?string $error, ?string $sqlState)
+     * runs when the stream ends: see SmartWire::streamRows().
+     */
+    public function streamValues(array $params, int $mode, ?\Closure $onEnd = null): \Generator
+    {
+        return ($this->run)('stmtStream', $this->handle(), $this->sql, $params, false, $mode, $onEnd);
+    }
+
+    /** Free the C handle. Later calls throw. A second close() does nothing. */
+    public function close(): void
+    {
+        if ($this->st !== null) {
+            $st = $this->st;
+            $this->st = null;
+            ($this->run)('stmtFree', $st);
+        }
+    }
+
+    public function __destruct()
+    {
+        $this->close();
+    }
+
+    private function handle()
+    {
+        if ($this->st === null) {
+            throw new SmartWireException('the prepared statement is closed');
+        }
+        return $this->st;
+    }
+}
+
+/**
  * One NPS connection. Backed by an opaque smartwire handle; one in-flight
  * statement at a time (the protocol is request/response).
  */
@@ -141,7 +276,7 @@ final class SmartWire
 {
     /* Version surface for package verification — the installer's smoke test
        reads this to prove which SmartWire.php actually landed on disk. */
-    public const VERSION = '0.2.11';
+    public const VERSION = '0.2.12';
 
     /** (#175) Transaction states, as smartwire_transaction_status() gives them. */
     public const TX_IDLE = 0;     // no transaction open
@@ -156,6 +291,14 @@ final class SmartWire
 
     /** @var callable|null (#175) called once per notice after each query call */
     private $noticeHandler = null;
+
+    /** (#985) How rows give values: one of the VALUES_* constants. */
+    private int $valueMode = self::VALUES_TEXT;
+
+    /** @internal (#985) value modes: text; int/float/bool (PDO); also DateTimeImmutable */
+    public const VALUES_TEXT = 0;
+    public const VALUES_SCALAR = 1;
+    public const VALUES_TYPED = 2;
 
     /** Shared FFI binding to smartwire (created once per process). */
     private static ?\FFI $ffi = null;
@@ -184,6 +327,8 @@ final class SmartWire
             int         tcp_keepalive_interval;
             int         tcp_keepalive_count;
             const char *char_varchar_encoding;
+            const char *const *session;
+            const char *json_encoding;
         } smartwire_opts;
         smartwire_conn *smartwire_connect_opts(const smartwire_opts *opts,
                             char *errbuf, size_t errlen);
@@ -225,6 +370,34 @@ final class SmartWire
         int smartwire_stream_close(smartwire_stream *s);
         const char *smartwire_stream_error(const smartwire_stream *s);
         const char *smartwire_sqlstate(const smartwire_conn *c);
+        const char *smartwire_libversion(void);
+        int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen);
+        smartwire_stream *smartwire_stream_open_params(smartwire_conn *c, const char *sql,
+                                   int nparams, const char *const *params);
+        int smartwire_begin(smartwire_conn *c);
+        int smartwire_commit(smartwire_conn *c);
+        int smartwire_rollback(smartwire_conn *c);
+        int smartwire_get_int64(const smartwire_result *r, int row, int col, long long *out);
+        int smartwire_get_double(const smartwire_result *r, int row, int col, double *out);
+        int smartwire_get_bool(const smartwire_result *r, int row, int col, int *out);
+        typedef struct {
+            int year, month, day;
+            int hour, minute, second, microsecond;
+            int has_offset;
+            int offset_seconds;
+        } smartwire_datetime;
+        int smartwire_get_datetime(const smartwire_result *r, int row, int col,
+                                   smartwire_datetime *out, size_t out_size);
+        typedef struct smartwire_stmt smartwire_stmt;
+        smartwire_stmt *smartwire_prepare(smartwire_conn *c, const char *sql);
+        int smartwire_stmt_nparams(const smartwire_stmt *st);
+        smartwire_result *smartwire_stmt_execute(smartwire_conn *c, const smartwire_stmt *st,
+                                   int nparams, const char *const *params);
+        smartwire_stream *smartwire_stmt_stream(smartwire_conn *c, const smartwire_stmt *st,
+                                   int nparams, const char *const *params);
+        int smartwire_execute_batch(smartwire_conn *c, const smartwire_stmt *st, int nsets,
+                                   const char *const *params, long long *counts, int *failed_set);
+        void smartwire_stmt_free(smartwire_stmt *st);
         C;
 
     /** (#134) SMARTWIRE_REQUIRE_FORWARD_SECRECY in smartwire.h */
@@ -269,13 +442,44 @@ final class SmartWire
      *        'latin-9', 'iso-8859-15') = LATIN9, the NPS default; 'latin1'
      *        (also 'latin', 'iso-8859-1') = LATIN1; 'utf8' (also 'utf-8') =
      *        UTF-8. Case is ignored. The returned PHP strings are UTF-8.
-     *        NCHAR, NVARCHAR and JSON are always UTF-8. An unknown value
+     *        NCHAR and NVARCHAR are always UTF-8; JSON follows
+     *        $jsonEncoding. An unknown value
      *        throws before any network I/O. Under 'utf8', a value that is
      *        not valid UTF-8 fails the statement with SQLSTATE 22021 and the
      *        column name, never a silent wrong value.
+     * @param array<string, string|int|float|bool> $session (#985) NPS session
+     *        settings of this connection, name => value, for example
+     *        ['time_zone' => 'Europe/Warsaw', 'priority' => 'LOW',
+     *        'query_timeout' => 600]. The names and the rules are the
+     *        catalog session-settings.json; docs/session-settings.md is the
+     *        contract. libsmartwire checks every name and value before any
+     *        network I/O (an unknown name or a bad value throws, and no
+     *        socket opens) and runs one SET per setting after the login. A
+     *        failed SET fails the connect. These values replace the ones of
+     *        /etc/smartwire/session.conf, ~/.smartwire/session.conf and the
+     *        SMARTWIRE_SESSION_<NAME> variables, setting by setting.
+     *        query_timeout (seconds) is the default of setQueryTimeout().
+     *        false is sent as false and true as true; a float as its exact
+     *        shortest text.
+     * @param string|null $jsonEncoding (#1063) the decode of JSON, JSONB
+     *        and JSONPATH values. NPS 11.2 has no fixed encoding for these
+     *        types: it sends LATIN9 bytes when every character of the value
+     *        exists in LATIN9, else the UTF-8 bytes of the whole value.
+     *        null or 'auto' = UTF-8 when the bytes are valid UTF-8, else
+     *        LATIN9; never an error. 'utf8' (also 'utf-8') = UTF-8 only: a
+     *        value that is not valid UTF-8 fails the statement with
+     *        SQLSTATE 22021. 'latin9' (also 'latin-9', 'iso-8859-15') =
+     *        LATIN9 only. Case is ignored. An unknown value throws before
+     *        any network I/O. Limit of the server under 'auto': a LATIN9
+     *        value whose bytes are also valid UTF-8 (for example the two
+     *        characters of the bytes c3 a9) reads as the UTF-8 character.
+     *        libsmartwire does the decode. A libsmartwire that does not
+     *        read this option decodes these types as UTF-8 only: null then
+     *        behaves as 'utf8', and 'auto' and 'latin9' throw before any
+     *        network I/O.
      */
     public static function connect(string $host, string $database, string $user,
-                                   string $password, int $port = 5480,
+                                   #[\SensitiveParameter] string $password, int $port = 5480,
                                    int $securityLevel = 0,
                                    ?string $libPath = null,
                                    ?string $localDataDir = null,
@@ -283,17 +487,20 @@ final class SmartWire
                                    ?string $sslRootCert = null,
                                    bool $requireForwardSecrecy = false,
                                    int $drainTimeoutMs = 60000,
-                                   ?string $charVarcharEncoding = null): self
+                                   ?string $charVarcharEncoding = null,
+                                   array $session = [],
+                                   ?string $jsonEncoding = null): self
     {
         return self::connectOpts([
             'host' => $host, 'port' => $port, 'database' => $database,
-            'user' => $user, 'password' => $password,
+            'user' => $user, 'password' => $password, 'session' => $session,
             'security_level' => $securityLevel, 'kerberos' => 0,
             'local_data_dir' => $localDataDir,
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
             'require_forward_secrecy' => $requireForwardSecrecy,
             'drain_timeout_ms' => $drainTimeoutMs,
             'char_varchar_encoding' => $charVarcharEncoding,
+            'json_encoding' => $jsonEncoding,
         ], $libPath, 'connect failed');
     }
 
@@ -303,7 +510,8 @@ final class SmartWire
      * local_data_dir. FFI does not copy strings into a struct, so every
      * field string is an owned C buffer that lives until the call returns.
      */
-    private static function connectOpts(array $o, ?string $libPath, string $fallback): self
+    private static function connectOpts(#[\SensitiveParameter] array $o, ?string $libPath,
+                                        string $fallback): self
     {
         // (#747) The C library took 70000 as 4464 and turned a port of zero or
         // less into 5480, so the login went to another service. Refuse a bad
@@ -317,11 +525,35 @@ final class SmartWire
         if ($dt < 0 || $dt > 2147483647) {
             throw new SmartWireException('the drain timeout must be 0 (none) to 2147483647 milliseconds; nothing was sent');
         }
+        // (#1063) Check the json_encoding value here, before the library
+        // loads: an older library does not read the field, so it would
+        // take a wrong value in silence.
+        $json = $o['json_encoding'] ?? null;
+        if ($json !== null) {
+            $json = self::JSON_ENCODINGS[strtolower($json)] ?? null;
+            if ($json === null) {
+                throw new SmartWireException(sprintf(
+                    'json_encoding: unknown value %s (use auto, utf8 or latin9); nothing was sent',
+                    var_export(substr($o['json_encoding'], 0, 64), true)));
+            }
+        }
+        $o['json_encoding'] = $json;
         if (self::$ffi === null) {
             self::$libLoaded = $libPath ?? self::libraryPath();
             self::$ffi = self::load(self::$libLoaded);
         }
         $ffi = self::$ffi;
+        // (#1063) A libsmartwire that does not read json_encoding decodes
+        // JSON as UTF-8 only. 'utf8' is then what the library does. 'auto'
+        // and 'latin9' are not: refuse them, before any I/O, so the caller
+        // never gets another decode than the one that it asked for.
+        if ($json !== null && $json !== 'utf8' && !self::libraryReadsJsonEncoding()) {
+            throw new SmartWireException(sprintf(
+                'libsmartwire at %s (version %s) does not read json_encoding, so it would decode JSON '
+                . 'values as UTF-8 only; install a newer libnz package, or set SMARTWIRE_LIB or '
+                . '$libPath to a newer library; no connection was opened',
+                self::$libLoaded, self::libVersion($ffi)));
+        }
         // (#952) An older libsmartwire ignores char_varchar_encoding and
         // decodes CHAR and VARCHAR as LATIN9. Then 'utf8' would give wrong
         // characters with no error. Refuse the connect, before any I/O.
@@ -336,7 +568,7 @@ final class SmartWire
         $owned = [];
         try {
             foreach (['host', 'database', 'user', 'password', 'local_data_dir',
-                      'ssl_verify', 'ssl_root_cert', 'char_varchar_encoding'] as $f) {
+                      'ssl_verify', 'ssl_root_cert', 'char_varchar_encoding', 'json_encoding'] as $f) {
                 $v = $o[$f] ?? null;
                 if ($v === null) {
                     continue;
@@ -356,6 +588,22 @@ final class SmartWire
                 $owned[] = $buf;
                 // The instance form: the static FFI::cast() is deprecated from PHP 8.3.
                 $opts->$f = $ffi->cast('char*', $buf);
+            }
+            // (#985) The session settings: name, value, ..., NULL. The
+            // array and its strings are owned here and live until the call
+            // returns. CDEF binds only a library of 0.2.12 or later (see
+            // MIN_LIBRARY_VERSION), so the library reads this field.
+            $session = $o['session'] ?? [];
+            if ($session !== []) {
+                $pairs = self::sessionPairs($session);
+                $sess = $ffi->new('char*[' . (count($pairs) + 1) . ']');   // zeroed: the last entry is NULL
+                foreach ($pairs as $i => $text) {
+                    $buf = $ffi->new('char[' . (strlen($text) + 1) . ']', false);
+                    \FFI::memcpy($buf, $text . "\0", strlen($text) + 1);
+                    $owned[] = $buf;
+                    $sess[$i] = $ffi->cast('char*', $buf);
+                }
+                $opts->session = $ffi->cast('const char *const *', \FFI::addr($sess[0]));
             }
             $opts->port = $o['port'];
             $opts->security_level = $o['security_level'];
@@ -412,6 +660,8 @@ final class SmartWire
      * @param bool $requireForwardSecrecy see connect(). With it, no Kerberos
      *        token leaves the client on a non-forward-secret session.
      * @param string|null $charVarcharEncoding (#952) see connect().
+     * @param array<string, string|int|float|bool> $session (#985) see connect().
+     * @param string|null $jsonEncoding (#1063) see connect().
      */
     public static function connectKerberos(string $host, string $database,
                                    string $user = '', int $port = 5480,
@@ -422,21 +672,92 @@ final class SmartWire
                                    ?string $sslRootCert = null,
                                    bool $requireForwardSecrecy = false,
                                    int $drainTimeoutMs = 60000,
-                                   ?string $charVarcharEncoding = null): self
+                                   ?string $charVarcharEncoding = null,
+                                   array $session = [],
+                                   ?string $jsonEncoding = null): self
     {
         // kerberos = 1: smartwire ignores password by contract, so none is set.
         // errbuf (in connectOpts) includes the explicit "run kinit" text when
         // no ticket is present.
         return self::connectOpts([
             'host' => $host, 'port' => $port, 'database' => $database,
-            'user' => $user, 'password' => null,
+            'user' => $user, 'password' => null, 'session' => $session,
             'security_level' => $securityLevel, 'kerberos' => 1,
             'local_data_dir' => $localDataDir,
             'ssl_verify' => $sslVerify, 'ssl_root_cert' => $sslRootCert,
             'require_forward_secrecy' => $requireForwardSecrecy,
             'drain_timeout_ms' => $drainTimeoutMs,
             'char_varchar_encoding' => $charVarcharEncoding,
+            'json_encoding' => $jsonEncoding,
         ], $libPath, 'kerberos connect failed');
+    }
+
+    /**
+     * (#985) The session parameter as a flat list: name, value, name, ...
+     * Refuse what C cannot see as given, before any network I/O: a key that
+     * is not a name (a list), a value that is not a scalar, and a NUL byte
+     * (C would read the string only to the NUL). libsmartwire checks the
+     * names and the values against the catalog.
+     * @return list<string>
+     */
+    private static function sessionPairs(array $session): array
+    {
+        $out = [];
+        foreach ($session as $name => $value) {
+            if (!is_string($name)) {
+                throw new SmartWireException('session settings must be name => value pairs (got the key '
+                    . var_export($name, true) . '); no connection was opened');
+            }
+            if (is_bool($value)) {
+                $text = $value ? 'true' : 'false';
+            } elseif (is_float($value)) {
+                try {
+                    $text = self::floatText($value, 0);
+                } catch (SmartWireException $e) {
+                    throw new SmartWireException("session setting '$name': " . $e->getMessage()
+                        . '; no connection was opened');
+                }
+            } elseif (is_int($value) || is_string($value)) {
+                $text = (string) $value;
+            } else {
+                throw new SmartWireException("session setting '$name' must be a string, int, float or bool (got "
+                    . get_debug_type($value) . '); no connection was opened');
+            }
+            foreach ([$name, $text] as $t) {
+                if (strpos($t, "\0") !== false) {
+                    throw new SmartWireException("session setting '$name' contains a NUL byte; no connection was opened");
+                }
+            }
+            $out[] = $name;
+            $out[] = $text;
+        }
+        return $out;
+    }
+
+    /** (#1063) The spellings of json_encoding and the value that the library gets. */
+    private const JSON_ENCODINGS = ['auto' => 'auto', 'utf8' => 'utf8', 'utf-8' => 'utf8',
+                                    'latin9' => 'latin9', 'latin-9' => 'latin9', 'iso-8859-15' => 'latin9'];
+
+    /** (#1063) Cached result of libraryReadsJsonEncoding() for the bound library. */
+    private static ?bool $jsonRead = null;
+
+    /**
+     * (#1063) True when the bound libsmartwire reads
+     * smartwire_opts.json_encoding, so JSON, JSONB and JSONPATH values
+     * follow the option ('auto' by default). False for a library that
+     * decodes these types as UTF-8 only. The check is the one of
+     * libraryReadsEncoding(): a connect with an unknown json_encoding and
+     * with forward secrecy at security_level 1. A library that reads the
+     * field refuses the value first. Both checks run before any network
+     * I/O. Any other answer counts as "does not read".
+     * Throws before the first connect, when no library is bound yet.
+     */
+    public static function libraryReadsJsonEncoding(): bool
+    {
+        if (self::$ffi === null) {
+            throw new SmartWireException('no libsmartwire is loaded yet: connect first');
+        }
+        return self::$jsonRead ??= self::probeOption('json_encoding', 'json_encoding: unknown value');
     }
 
     /** (#952) Path of the bound library, for error texts. */
@@ -457,9 +778,17 @@ final class SmartWire
      */
     private static function libraryReadsEncoding(\FFI $ffi): bool
     {
-        if (self::$encodingRead !== null) {
-            return self::$encodingRead;
-        }
+        return self::$encodingRead ??= self::probeOption('char_varchar_encoding', 'invalid char_varchar_encoding');
+    }
+
+    /**
+     * The probe of libraryReadsEncoding() and libraryReadsJsonEncoding():
+     * true when the library refuses an unknown value of the option $field
+     * with an error text that starts with $answer. No network I/O.
+     */
+    private static function probeOption(string $field, string $answer): bool
+    {
+        $ffi = self::$ffi;
         $owned = [];
         $cstr = function (string $v) use ($ffi, &$owned) {
             $buf = $ffi->new('char[' . (strlen($v) + 1) . ']', false);
@@ -474,19 +803,31 @@ final class SmartWire
             $opts->user = $cstr('probe');
             $opts->port = 1;
             $opts->security_level = 1;
-            $opts->char_varchar_encoding = $cstr('?probe');
+            $opts->$field = $cstr('?probe');
             $errbuf = $ffi->new('char[512]');
             $conn = $ffi->smartwire_connect_opts2(\FFI::addr($opts), \FFI::sizeof($opts),
                                                   self::FLAG_REQUIRE_FORWARD_SECRECY, $errbuf, 512);
             if (!self::isNullPtr($conn)) {
                 $ffi->smartwire_close($conn);
-                return self::$encodingRead = false;
+                return false;
             }
-            return self::$encodingRead =
-                str_starts_with(\FFI::string($errbuf), 'invalid char_varchar_encoding');
+            return str_starts_with(\FFI::string($errbuf), $answer);
         } finally {
             foreach ($owned as $buf) \FFI::free($buf);
         }
+    }
+
+    /**
+     * (#985) The version of the bound libsmartwire (smartwire_libversion()),
+     * for example '0.2.12'. Throws before the first connect, when no library
+     * is bound yet.
+     */
+    public static function libraryVersion(): string
+    {
+        if (self::$ffi === null) {
+            throw new SmartWireException('no libsmartwire is bound yet: connect first');
+        }
+        return (string) self::cstr(self::$ffi->smartwire_libversion());
     }
 
     /** (#952) The version text of the bound library, or '?' when it has none. */
@@ -500,8 +841,15 @@ final class SmartWire
         }
     }
 
-    /** Oldest libsmartwire that has every function in CDEF. */
-    public const MIN_LIBRARY_VERSION = '0.2.9';
+    /**
+     * Oldest libsmartwire that has every function in CDEF. (#985) The
+     * transaction, typed-value, prepare and batch functions came with
+     * 0.2.12 (#981), in the same change as smartwire_opts.session. So a
+     * library that binds CDEF also reads the session field: an older
+     * library, which would ignore the session settings in silence, fails
+     * the bind with an error that names this version.
+     */
+    public const MIN_LIBRARY_VERSION = '0.2.12';
 
     /**
      * Bind CDEF to the library. FFI::cdef resolves EVERY function at once,
@@ -596,24 +944,53 @@ final class SmartWire
      *   rest of the answer and drops it. It sends no cancel (owner
      *   decision): the time of the break grows with the rows that are left.
      *   libsmartwire never closes the socket mid-answer (NPS 7.2 restarts
-     *   when a client does, #188).
+     *   when a client does, #188). To stop the statement, call cancel() in
+     *   the foreach body (#985).
      * - While the stream is open, every other query call on this connection
      *   throws "a stream is open on this connection".
-     * - It gives the rows of ONE statement. It takes no parameters: put
-     *   literal values in the SQL text with care, or use queryParams().
+     * - It gives the rows of ONE statement.
+     * - (#985) $params binds '?' placeholders as queryParams() does
+     *   (smartwire_stream_open_params()).
      * - The query timeout counts only the time the driver waits for the
      *   server, not the time the caller holds a row.
-     * @return \Generator<int, array<string,?string>>
+     * @param list<?scalar> $params
+     * @return \Generator<int, array<string,mixed>>
      * @throws SmartWireException as query() does, also in the middle of the
      *         rows: the rows before the error were already given.
      */
-    public function stream(string $sql): \Generator
+    public function stream(string $sql, array $params = []): \Generator
+    {
+        $ffi = self::$ffi;
+        return $this->streamRows($sql, $params,
+            fn($arr, int $n) => $n === 0 ? $ffi->smartwire_stream_open($this->conn, $sql)
+                                         : $ffi->smartwire_stream_open_params($this->conn, $sql, $n, $arr));
+    }
+
+    /**
+     * (#816, #985) The generator of stream() and SmartWireStatement::stream():
+     * $open($cParams, $n) opens the libsmartwire stream.
+     * $valueMode (VALUES_*) applies to this stream only; null = the mode of
+     * the connection. $onEnd, when given, receives the outcome of the
+     * stream close: ($closeRc, $updateCount, $error, $sqlState). $error is
+     * null when the connection is ready again. The PDO layer needs it,
+     * because a generator cannot throw from the close: closeCursor() must
+     * report a failed drain, and rowCount() must keep the count of THIS
+     * statement, not read the count of a later one.
+     */
+    private function streamRows(string $sql, array $params, callable $open, bool $byName = true,
+                                ?int $valueMode = null, ?\Closure $onEnd = null): \Generator
     {
         $this->notices = [];
         $this->requireOpen();
         self::refuseNulInSql($sql);
         $ffi = self::$ffi;
-        $s = $ffi->smartwire_stream_open($this->conn, $sql);
+        $owned = [];
+        try {
+            [$arr, $n] = $this->cParams($params, $owned);
+            $s = $open($arr, $n);
+        } finally {
+            foreach ($owned as $buf) \FFI::free($buf);
+        }
         if (self::isNullPtr($s)) {
             try {
                 throw self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, [],
@@ -628,14 +1005,23 @@ final class SmartWire
             $res = $ffi->smartwire_stream_result($s);
             $ncols = $ffi->smartwire_ncols($res);
             $names = [];
+            $oids = [];
             for ($c = 0; $c < $ncols; $c++) {
                 $names[$c] = self::cstr($ffi->smartwire_col_name($res, $c));
+                $oids[$c] = (int) $ffi->smartwire_col_oid($res, $c);
             }
             // (#235) Rows keyed by name: two columns with the same name throw,
             // as getRows() does. The finally block drains the answer.
-            (new SmartWireResult([], $names, null, -1))->getRows();
+            if ($byName) {
+                (new SmartWireResult([], $names, null, -1))->getRows();
+            } else {
+                // (#985) The PDO layer needs the columns before the first row.
+                yield 'meta' => [$names, $oids];
+            }
+            $mode = $valueMode ?? $this->valueMode;
             while (($rc = $ffi->smartwire_stream_next($s)) === 1) {
-                yield array_combine($names, self::rowValues($res, 0, $ncols));
+                $vals = self::rowValues($res, 0, $ncols, $mode, $oids);
+                yield $byName ? array_combine($names, $vals) : $vals;
             }
             if ($rc < 0) {
                 // After close() of the connection the stream fails too: the
@@ -655,7 +1041,14 @@ final class SmartWire
             }
             unset(self::$openStreams[$key]);
             $crc = $ffi->smartwire_stream_close($s);
-            if ($crc !== 0 && $this->conn === $conn && $conn !== null) {
+            // After close() the handle $conn is freed: never read through it.
+            $gone = $this->conn !== $conn || $conn === null;
+            if ($onEnd !== null) {
+                $onEnd($crc, $crc === 0 && !$gone ? (int) $ffi->smartwire_update_count($conn) : -1,
+                       $gone ? 'the connection was closed before the end of the result'
+                             : ($crc !== 0 ? (string) self::cstr($ffi->smartwire_error($conn)) : null),
+                       $gone ? '08003' : ($crc !== 0 ? ($this->libSqlState() ?: 'HY000') : null));
+            } elseif ($crc !== 0 && !$gone) {
                 error_log('SmartWire WARNING: the close of a stream ' . ($crc < 0
                     ? 'failed, and the connection is closed: ' : 'read an error in the rest of the answer: ')
                     . self::cstr($ffi->smartwire_error($conn)));
@@ -766,28 +1159,55 @@ final class SmartWire
     }
 
     /**
-     * (#175) The transaction state: TX_IDLE, TX_ACTIVE or TX_FAILED. NPS sends
-     * no transaction status, so smartwire keeps it from the command tags and
-     * errors. In TX_FAILED every statement except ROLLBACK throws SQLSTATE
-     * 25P02 and is not sent; COMMIT sends ROLLBACK and throws SQLSTATE 40000.
-     * A closed connection is TX_IDLE (the server rolls back an open
-     * transaction when the session ends).
-     */
-    /**
-     * (#188) Statement timeout in milliseconds; 0 (default) = none. When a
-     * statement runs longer, libsmartwire sends the NPS cancel request on a
-     * new socket, reads the rest of the answer to the end (at most 10 s),
-     * and closes the connection only if that fails: NPS 7.2 restarts the
-     * whole system when a client closes its socket while a query runs. The
-     * call then throws "query timed out after N ms and was cancelled: ..."
-     * and the connection stays usable. A transaction that the cancelled call
-     * itself opened is rolled back; one you opened earlier stays failed
-     * (TX_FAILED) until your ROLLBACK.
+     * (#985) Cancel the statement that runs on this connection. PHP runs
+     * one call at a time, so a statement runs while PHP code runs only
+     * inside a stream: call cancel() in the foreach body of stream() (or
+     * between fetch() calls of an unbuffered SmartWirePDOStatement) to stop
+     * a statement whose other rows you do not need. A break alone does not
+     * stop it: the break reads the rest of the answer, with no cancel.
      *
-     * There is no cancel() method: PHP runs one call at a time, so no PHP
-     * code can run while a query call waits. The timeout is the way to stop
-     * a statement from PHP.
+     * libsmartwire (smartwire_cancel()) sends the NPS CancelRequest on a new
+     * socket and waits until the server applied it. It never closes the
+     * socket of the connection (NPS 7.2 restarts when a client does,
+     * #188). The next row read then throws the server text with SQLSTATE
+     * 57014, after libsmartwire read the answer to its end, and the
+     * connection stays usable. The cancel key goes in plaintext, also on a
+     * TLS session (NPS has no TLS cancel). A cancel during row delivery on
+     * NPS 7.2 is under investigation (#1045).
+     *
+     * (#1065, docs/session-settings.md 9.10.1) A CancelRequest that reaches
+     * NPS after the end of the statement aborts an open transaction. So
+     * libsmartwire sends the request at once only when it waits for the
+     * server. When bytes of the answer are already received, it holds the
+     * cancel and reads on; it sends the held cancel when the server sends
+     * no more for 5 ms, after 8 MiB or 1 s of reading, or after 30 s. When
+     * the end of the answer comes first, nothing is sent, and the stream
+     * gives its last rows and ends with no error.
+     *
+     * @return bool true when the request was sent or is held; false when
+     *         no statement runs or the end of the answer is already read
+     *         (nothing is sent)
+     * @throws SmartWireException when the server sent no cancel key, when
+     *         a request that goes out at once could not be sent, and after
+     *         close(). A held request that cannot be sent later is a
+     *         WARNING of libsmartwire on stderr, and the statement runs on.
      */
+    public function cancel(): bool
+    {
+        $this->requireOpen();
+        $ffi = self::$ffi;
+        $errbuf = $ffi->new('char[512]');
+        $rc = (int) $ffi->smartwire_cancel($this->conn, $errbuf, 512);
+        if ($rc === 0) {
+            return true;
+        }
+        if ($rc === 1) {
+            return false;
+        }
+        // A failed send must never read as "nothing to cancel".
+        throw new SmartWireException('cancel failed: ' . (\FFI::string($errbuf) ?: 'no reason given'));
+    }
+
     /**
      * (#816) The drain timeout of an early stream end: the longest wait for
      * the next data while a break out of stream() reads the rest of the
@@ -807,6 +1227,21 @@ final class SmartWire
         self::$ffi->smartwire_set_drain_timeout($this->conn, $milliseconds);
     }
 
+    /**
+     * (#188) Statement timeout in milliseconds; 0 (default) = none. When a
+     * statement runs longer, libsmartwire sends the NPS cancel request on a
+     * new socket, reads the rest of the answer to the end (at most 10 s),
+     * and closes the connection only if that fails: NPS 7.2 restarts the
+     * whole system when a client closes its socket while a query runs. The
+     * call then throws "query timed out after N ms and was cancelled: ..."
+     * and the connection stays usable. A transaction that the cancelled call
+     * itself opened is rolled back; one you opened earlier stays failed
+     * (TX_FAILED) until your ROLLBACK.
+     *
+     * PHP runs one call at a time, so no PHP code can run while a query()
+     * call waits: the timeout is the way to stop such a statement. Inside a
+     * stream, cancel() stops it too (#985).
+     */
     public function setQueryTimeout(int $milliseconds): void
     {
         $this->requireOpen();
@@ -845,6 +1280,100 @@ final class SmartWire
         self::$ffi->smartwire_set_unload_timestamp($this->conn, $on ? 1 : 0);
     }
 
+    /**
+     * (#985) Open a transaction: smartwire_begin() sends BEGIN. With a
+     * transaction open (also a failed one) it sends nothing and throws
+     * SQLSTATE 25001: NPS answers a second BEGIN with a notice only, so a
+     * nested BEGIN would read as a new transaction.
+     * @throws SmartWireException
+     */
+    public function beginTransaction(): void
+    {
+        $this->txCall('smartwire_begin', 'BEGIN');
+    }
+
+    /**
+     * (#985) Commit the open transaction (smartwire_commit()). With no
+     * transaction open it sends nothing and throws 25P01: NPS answers such a
+     * COMMIT with a success tag, so a lost BEGIN would look like a commit.
+     * In a failed transaction (TX_FAILED) libsmartwire sends ROLLBACK and
+     * this throws 40000. A COMMIT that the server rolls back throws 40000;
+     * a COMMIT whose answer breaks off throws 08007 (outcome unknown: check
+     * the data before a retry). After it returns, no transaction is open.
+     * @throws SmartWireException
+     */
+    public function commit(): void
+    {
+        $this->txCall('smartwire_commit', 'COMMIT');
+    }
+
+    /**
+     * (#985) Roll back (smartwire_rollback()). It sends ROLLBACK also with no
+     * transaction open (the server then sends a notice), so it is safe in a
+     * clean-up path. After it returns, no transaction is open.
+     * @throws SmartWireException
+     */
+    public function rollBack(): void
+    {
+        $this->txCall('smartwire_rollback', 'ROLLBACK');
+    }
+
+    /** (#985) True while a transaction is open (TX_ACTIVE or TX_FAILED). */
+    public function inTransaction(): bool
+    {
+        return $this->transactionStatus() !== self::TX_IDLE;
+    }
+
+    /**
+     * (#985) Run $fn($this) in a transaction: BEGIN, then COMMIT when $fn
+     * returns, and its value. When $fn throws, roll back and throw the SAME
+     * exception. A failed roll-back is logged at WARNING (error_log) and
+     * never replaces the exception of $fn. A failed COMMIT throws (40000 or
+     * 08007, see commit()). Inside an open transaction it throws 25001 and
+     * does not run $fn.
+     * @template T
+     * @param callable(SmartWire): T $fn
+     * @return T
+     */
+    public function transaction(callable $fn)
+    {
+        $this->beginTransaction();
+        try {
+            $result = $fn($this);
+        } catch (\Throwable $e) {
+            try {
+                $this->rollBack();
+            } catch (\Throwable $r) {
+                error_log('SmartWire WARNING: the roll-back after a failed transaction() failed: '
+                          . $r->getMessage());
+            }
+            throw $e;
+        }
+        $this->commit();
+        return $result;
+    }
+
+    /** (#985) One libsmartwire transaction call: 0, or -1 with the error. */
+    private function txCall(string $fn, string $what): void
+    {
+        $this->notices = [];
+        $this->requireOpen();
+        $this->afterCall(function () use ($fn, $what): void {
+            if ((int) self::$ffi->$fn($this->conn) !== 0) {
+                throw self::failure((string) self::cstr(self::$ffi->smartwire_error($this->conn)), $what, [],
+                                    $this->libSqlState());
+            }
+        });
+    }
+
+    /**
+     * (#175) The transaction state: TX_IDLE, TX_ACTIVE or TX_FAILED. NPS sends
+     * no transaction status, so smartwire keeps it from the command tags and
+     * errors. In TX_FAILED every statement except ROLLBACK throws SQLSTATE
+     * 25P02 and is not sent; COMMIT sends ROLLBACK and throws SQLSTATE 40000.
+     * A closed connection is TX_IDLE (the server rolls back an open
+     * transaction when the session ends).
+     */
     public function transactionStatus(): int
     {
         if ($this->conn === null) {
@@ -887,13 +1416,33 @@ final class SmartWire
         $this->notices = [];
         $this->requireOpen();
         self::refuseNulInSql($sql);
+        $owned = [];
+        try {
+            // (#235) The try covers the parameter loop: a refused parameter
+            // must also free the unmanaged buffers of the parameters before it.
+            [$arr, $n] = $this->cParams($params, $owned);
+            // Zero parameters means there is nothing to bind (FFI cannot make
+            // a zero-size array): same statement, same result, plain query.
+            return $this->afterCall(fn() => $this->collect($n === 0
+                ? $ffi->smartwire_query($this->conn, $sql)
+                : $ffi->smartwire_query_params($this->conn, $sql, $n, $arr), $sql));
+        } finally {
+            foreach ($owned as $buf) \FFI::free($buf);  // free the manual bufs
+        }
+    }
+
+    /**
+     * Build the C char*[] of the string-rendered parameters; null stays
+     * NULL so smartwire emits SQL NULL. The per-parameter buffers go into
+     * $owned: FFI does not copy them, so the caller frees them after the
+     * call. Returns [array or null, count].
+     * @return array{0: ?\FFI\CData, 1: int}
+     */
+    private function cParams(array $params, array &$owned): array
+    {
         $n = count($params);
-        // FFI cannot instantiate a zero-size CData: new("char*[0]") throws.
-        // Zero parameters means there is nothing to bind — same statement,
-        // same result — so use the plain query path.
         if ($n === 0) {
-            return $this->afterCall(
-                fn() => $this->collect($ffi->smartwire_query($this->conn, $sql), $sql));
+            return [null, 0];
         }
         // (#235) Read $params[0..n-1] only from a list. A key such as 'x' or
         // a list that starts at 1 made $params[$i] a missing value, which
@@ -902,46 +1451,234 @@ final class SmartWire
             throw new SmartWireException(
                 'the parameters must be a list (keys 0, 1, 2, ...); named or shifted keys are not supported');
         }
-        // Build a C char*[] of the string-rendered params; null stays NULL
-        // so smartwire emits SQL NULL. Keep the per-param buffers alive until
-        // after the call (owned_strings) — FFI does not copy them.
+        return [self::fillParams($params, $owned, 0), $n];
+    }
+
+    /**
+     * (#985) Fill a new C char*[] with the texts of $values (a list), each
+     * in an unmanaged buffer added to $owned. $base numbers the values in
+     * error texts (a batch passes the offset of the set).
+     */
+    private static function fillParams(array $values, array &$owned, int $base): \FFI\CData
+    {
+        $ffi = self::$ffi;
+        $n = count($values);
         $arr = $ffi->new("char*[$n]");
-        $owned = [];
-        // (#235) The try covers the loop: a refused parameter must also
-        // free the unmanaged buffers of the parameters before it.
-        try {
-            for ($i = 0; $i < $n; $i++) {
-                $p = $params[$i];
-                if ($p === null) {
-                    $arr[$i] = null;
-                } else {
-                    $s = self::paramText($p, $i);
-                    // GH #4. PHP strings are length-counted and may contain NUL;
-                    // the C API below takes NUL-TERMINATED char*, so an embedded
-                    // NUL is where the two string models disagree. libsmartwire's
-                    // interpolation loop stops at the first NUL, so the parameter
-                    // would be silently TRUNCATED mid-value and a shortened literal
-                    // sent to the appliance -- no error, wrong query. This layer is
-                    // the only one that still knows the true byte length, so the
-                    // check has to happen here: by the time C sees a char* the
-                    // information is already gone. Refused, not escaped -- a NUL
-                    // has no representation in a Netezza string literal.
-                    if (strpos($s, "\0") !== false) {
-                        throw new SmartWireException(
-                            'parameter value contains a NUL byte, which would truncate the query on the wire'
-                        );
-                    }
-                    $buf = $ffi->new('char[' . (strlen($s) + 1) . ']', false);
-                    \FFI::memcpy($buf, $s, strlen($s));
-                    $buf[strlen($s)] = "\0";
-                    $owned[] = $buf;
-                    $arr[$i] = $ffi->cast('char*', $buf);  // instance form (static is deprecated in PHP 8.3)
-                }
+        foreach ($values as $i => $p) {
+            if ($p === null) {
+                $arr[$i] = null;
+                continue;
             }
-            return $this->afterCall(
-                fn() => $this->collect($ffi->smartwire_query_params($this->conn, $sql, $n, $arr), $sql));
+            $s = self::paramText($p, $base + $i);
+            // GH #4. PHP strings are length-counted and may contain NUL;
+            // the C API below takes NUL-TERMINATED char*, so an embedded
+            // NUL is where the two string models disagree. libsmartwire's
+            // interpolation loop stops at the first NUL, so the parameter
+            // would be silently TRUNCATED mid-value and a shortened literal
+            // sent to the appliance -- no error, wrong query. This layer is
+            // the only one that still knows the true byte length, so the
+            // check has to happen here: by the time C sees a char* the
+            // information is already gone. Refused, not escaped -- a NUL
+            // has no representation in a Netezza string literal.
+            if (strpos($s, "\0") !== false) {
+                throw new SmartWireException(
+                    'parameter value contains a NUL byte, which would truncate the query on the wire'
+                );
+            }
+            $buf = $ffi->new('char[' . (strlen($s) + 1) . ']', false);
+            $owned[] = $buf;
+            \FFI::memcpy($buf, $s . "\0", strlen($s) + 1);
+            $arr[$i] = $ffi->cast('char*', $buf);  // instance form (static is deprecated in PHP 8.3)
+        }
+        return $arr;
+    }
+
+    /**
+     * (#985) Prepare a statement with '?' placeholders. libsmartwire
+     * (smartwire_prepare()) checks the SQL text and finds the placeholders
+     * ONCE, and sends nothing: NPS has no server-side prepare on this
+     * protocol, so each execute binds the values on the client, as
+     * queryParams() does (quotes doubled, NULL as NULL). Use it for a
+     * statement that runs many times, and for executeBatch().
+     * @throws SmartWireException for empty SQL or an unterminated literal,
+     *         identifier or block comment
+     */
+    public function prepare(string $sql): SmartWireStatement
+    {
+        $this->requireOpen();
+        self::refuseNulInSql($sql);
+        $ffi = self::$ffi;
+        $st = $ffi->smartwire_prepare($this->conn, $sql);
+        if (self::isNullPtr($st)) {
+            throw self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, [],
+                                $this->libSqlState());
+        }
+        // The statement calls back into this connection through $run, a
+        // closure in the scope of this class: the C handles stay private.
+        $run = function (string $op, ...$args) {
+            return $this->$op(...$args);
+        };
+        return new SmartWireStatement($st, $sql, (int) $ffi->smartwire_stmt_nparams($st), $run);
+    }
+
+    /**
+     * (#985) Run one INSERT, UPDATE or DELETE once for each parameter set:
+     * $nz->executeBatch('INSERT INTO t VALUES (?, ?)', [[1, 'a'], [2, 'b']]).
+     * libsmartwire (smartwire_execute_batch()) sends many sets in one
+     * message (at most 1000 sets or 64 KiB of SQL text), so a batch takes
+     * one round trip per message, not per set. NPS still runs each set as
+     * its own statement; for a bulk load use an external table.
+     * - No transaction open: BEGIN first, COMMIT at the end; a failure rolls
+     *   back every set (all or nothing).
+     * - A transaction open: the sets run in it; a failed set fails it, and
+     *   you must roll it back.
+     * - A failed transaction: nothing is sent (25P02).
+     * @param list<list<?scalar>> $sets each set holds one value per placeholder
+     * @return list<int> the row count of each set; updateCount() is the total
+     * @throws SmartWireException on a failure; getFailedSet() names the set
+     */
+    public function executeBatch(string $sql, array $sets): array
+    {
+        $st = $this->prepare($sql);
+        try {
+            return $st->executeBatch($sets);
         } finally {
-            foreach ($owned as $buf) \FFI::free($buf);  // free the manual bufs
+            $st->close();
+        }
+    }
+
+    /** @internal (#985) SmartWireStatement::execute() */
+    private function stmtExecute(\FFI\CData $st, string $sql, array $params): SmartWireResult
+    {
+        $this->notices = [];
+        $this->requireOpen();
+        $ffi = self::$ffi;
+        $owned = [];
+        try {
+            [$arr, $n] = $this->cParams($params, $owned);
+            return $this->afterCall(fn() => $this->collect(
+                $ffi->smartwire_stmt_execute($this->conn, $st, $n, $arr), $sql));
+        } finally {
+            foreach ($owned as $buf) \FFI::free($buf);
+        }
+    }
+
+    /** @internal (#985) SmartWireStatement::stream() and streamValues() */
+    private function stmtStream(\FFI\CData $st, string $sql, array $params, bool $byName = true,
+                                ?int $valueMode = null, ?\Closure $onEnd = null): \Generator
+    {
+        $ffi = self::$ffi;
+        return $this->streamRows($sql, $params,
+            fn($arr, int $n) => $ffi->smartwire_stmt_stream($this->conn, $st, $n, $arr), $byName, $valueMode, $onEnd);
+    }
+
+    /** @internal (#985) SmartWireStatement::executeBatch() */
+    private function stmtBatch(\FFI\CData $st, string $sql, int $nparams, array $sets): array
+    {
+        $this->notices = [];
+        $this->requireOpen();
+        // C takes one flat array of nsets * nparams values and cannot see
+        // where one set ends: a set with one value too few would shift every
+        // later value into the wrong column and the wrong row. So check each
+        // set here, before anything is sent.
+        if (array_values($sets) !== $sets) {
+            throw new SmartWireException('the parameter sets must be a list (keys 0, 1, 2, ...); nothing was sent');
+        }
+        $flat = [];
+        foreach ($sets as $k => $set) {
+            if (!is_array($set) || array_values($set) !== $set) {
+                throw new SmartWireException(sprintf('parameter set %d is %s, not a list of values; nothing was sent',
+                    $k + 1, is_array($set) ? 'an array with keys' : get_debug_type($set)));
+            }
+            if (count($set) !== $nparams) {
+                throw new SmartWireException(sprintf(
+                    'parameter set %d has %d values, but the statement has %d placeholders; nothing was sent',
+                    $k + 1, count($set), $nparams));
+            }
+            foreach ($set as $v) {
+                $flat[] = $v;
+            }
+        }
+        $nsets = count($sets);
+        if ($nsets === 0) {
+            return [];      // no set, no statement: nothing to send
+        }
+        if ($nsets > 2147483647 || count($flat) > 2147483647) {
+            throw new SmartWireException('too many parameter sets for one batch; nothing was sent');
+        }
+        $ffi = self::$ffi;
+        $owned = [];
+        try {
+            $arr = $flat === [] ? null : self::fillParams($flat, $owned, 0);
+            $counts = $ffi->new("long long[$nsets]");
+            $failed = $ffi->new('int');
+            return $this->afterCall(function () use ($ffi, $st, $sql, $nsets, $arr, $counts, $failed): array {
+                if ((int) $ffi->smartwire_execute_batch($this->conn, $st, $nsets, $arr, $counts,
+                                                         \FFI::addr($failed)) !== 0) {
+                    $e = self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, [],
+                                       $this->libSqlState());
+                    throw new SmartWireException($e->getMessage(), $e->getSqlState(), [], null,
+                                                 $failed->cdata > 0 ? (int) $failed->cdata : null);
+                }
+                $out = [];
+                for ($i = 0; $i < $nsets; $i++) {
+                    $out[] = (int) $counts[$i];
+                }
+                return $out;
+            });
+        } finally {
+            foreach ($owned as $buf) \FFI::free($buf);
+        }
+    }
+
+    /** @internal (#985) SmartWireStatement::close() */
+    private static function stmtFree(\FFI\CData $st): void
+    {
+        self::$ffi->smartwire_stmt_free($st);
+    }
+
+    /**
+     * (#985) Give typed values: with true, query(), queryParams(),
+     * queryResult(), queryMulti(), stream() and prepared statements give
+     *   - int for BYTEINT, SMALLINT, INTEGER, BIGINT and OID (the object
+     *     ids of the catalog views),
+     *   - float for REAL and DOUBLE PRECISION,
+     *   - bool for BOOLEAN,
+     *   - \DateTimeImmutable in UTC for DATE (time 00:00:00) and TIMESTAMP
+     *     (with microseconds); the year is astronomical (44 BC is -43).
+     *     UTC, because NPS sends no zone: the wall-clock value is kept as is.
+     * NUMERIC stays exact decimal text (PHP has no decimal type). TIME,
+     * TIME WITH TIME ZONE, INTERVAL, the character types and the binary
+     * types stay strings. null is SQL NULL. libsmartwire converts each value
+     * (smartwire_get_int64() and so on); a value that does not convert
+     * exactly throws, never a zero. Default false: every value is a string.
+     */
+    public function setTypedFetch(bool $on): void
+    {
+        $this->valueMode = $on ? self::VALUES_TYPED : self::VALUES_TEXT;
+    }
+
+    /** (#985) True when setTypedFetch(true) is in effect. */
+    public function typedFetch(): bool
+    {
+        return $this->valueMode === self::VALUES_TYPED;
+    }
+
+    /**
+     * @internal (#985) Run $fn with the value mode $mode (VALUES_*), then
+     * restore the mode of the connection. The PDO layer reads scalars, but
+     * it must not change what getSmartWire()->query() gives to other code
+     * on the same connection. Only for buffered calls: a stream takes its
+     * mode as an argument, because its rows are read after $fn returns.
+     */
+    public function withValueMode(int $mode, callable $fn)
+    {
+        $saved = $this->valueMode;
+        $this->valueMode = $mode;
+        try {
+            return $fn();
+        } finally {
+            $this->valueMode = $saved;
         }
     }
 
@@ -952,6 +1689,266 @@ final class SmartWire
         // columns with the same name are no error here (#235).
         $this->queryResult($sql);
         return max(0, $this->updateCount());
+    }
+
+    /* ---- (#952) catalog API and DDL reconstruction ---------------------- */
+
+    /** (#952) The catalog document of this connection; null = the shipped copy. */
+    private ?SmartWireCatalog $catalog = null;
+
+    /** @var list<int>|null (#952) the NPS version, read once for each connection */
+    private ?array $npsVersion = null;
+
+    /**
+     * (#952) Use another catalog document for the catalog methods of this
+     * connection: the text of a catalog-queries.json file with a row that a
+     * site added or changed. null goes back to the shipped copy. The
+     * document is data that this application chose; no connection string
+     * and no environment variable can set it.
+     * @throws SmartWireException when the text is not a catalog document
+     */
+    public function setCatalog(?string $json): void
+    {
+        $this->catalog = $json === null ? null : new SmartWireCatalog($json);
+    }
+
+    private function catalogDoc(): SmartWireCatalog
+    {
+        return $this->catalog ?? SmartWireCatalog::shipped();
+    }
+
+    /**
+     * (#952) The version numbers of the server, for example [11, 2, 1, 10].
+     * The catalog query 'nps_version' reads them once for each connection.
+     * @return list<int>
+     */
+    public function npsVersion(): array
+    {
+        if ($this->npsVersion === null) {
+            $row = $this->catalogDoc()->versionQuery();
+            $rows = $this->catalogRun($row, []);
+            // A missing version must never select a query row by chance.
+            if (count($rows) !== 1 || !is_string($rows[0]['version'] ?? null)) {
+                throw new SmartWireException("the catalog query 'nps_version' gave no version text");
+            }
+            $this->npsVersion = SmartWireCatalog::parseVersion($rows[0]['version']);
+        }
+        return $this->npsVersion;
+    }
+
+    /**
+     * Run one query row and give its rows, keyed by the column names of the
+     * file. The values are PHP int, float and bool where the column has
+     * such a type, else strings; null is SQL NULL.
+     */
+    private function catalogRun(array $row, array $params, bool $allDatabases = false): array
+    {
+        [$sql, $values] = SmartWireCatalog::build($row, $params, $allDatabases);
+        $res = $this->withValueMode(self::VALUES_SCALAR, fn() => $this->queryResult($sql, $values));
+        $want = $row['columns'] ?? [];
+        $have = array_map('strtolower', $res->getColumns());
+        // The rows are keyed by the names of the file. If the server gives
+        // other columns, a value would get the name of another column.
+        if ($have !== $want) {
+            throw new SmartWireException(sprintf(
+                "the catalog query '%s' gave the columns (%s), not (%s) as the catalog file says",
+                $row['key'] ?? '?', implode(', ', $have), implode(', ', $want)));
+        }
+        $out = [];
+        foreach ($res->getValues() as $vals) {
+            $out[] = array_combine($want, $vals);
+        }
+        return $out;
+    }
+
+    /**
+     * (#952) Run the catalog query $key of catalog-queries.json and return
+     * its rows. Each row is an array keyed by the lower-case column names
+     * that the file gives for the query ('database', 'schema',
+     * 'tablename', ...). BOOLEAN and integer columns are PHP bool and int.
+     *
+     * The named methods below (tables(), columns(), ...) call this method.
+     * Use it directly for a key that has no method, for example a row that
+     * a site added (setCatalog()).
+     *
+     * Rules of the parameters (the file is the contract):
+     * - A name is the name as NPS stores it: an unquoted name is upper
+     *   case, a quoted name keeps its case. The driver does not fold the
+     *   case and adds the quotes itself.
+     * - A parameter that is absent or null takes its default; for a
+     *   pattern that is '%', which matches every name.
+     * - A pattern is an NPS LIKE pattern. '_' matches any one character and
+     *   backslash is the escape character: 'I952\_T' matches only I952_T.
+     * - 'database' reads the catalog of another database.
+     *
+     * A failed read throws. A query for one object (columns(), the DDL
+     * sources) throws with SQLSTATE 42704 when the object does not exist;
+     * it never gives an empty list for it.
+     *
+     * @param array<string, string|int|null> $params parameter name => value
+     * @param bool $allDatabases read the view that holds every database
+     *        (the _xdb view of the row); the user needs the right to read it
+     * @return list<array<string, string|int|float|bool|null>>
+     * @throws SmartWireException
+     */
+    public function catalogQuery(string $key, array $params = [], bool $allDatabases = false): array
+    {
+        $row = $this->catalogDoc()->query($key, $this->npsVersion());
+        return SmartWireCatalog::checkRows($row, $this->catalogRun($row, $params, $allDatabases));
+    }
+
+    /** (#952) The databases: database, owner, objid, defschema, encoding. */
+    public function databases(?string $pattern = null): array
+    {
+        return $this->catalogQuery('databases', ['database_pattern' => $pattern]);
+    }
+
+    /**
+     * (#952) The schemas: database, schema, owner, schemaid. The system
+     * schemas (schemaid up to 200000) are left out; $minSchemaId 0 lists
+     * them too.
+     */
+    public function schemas(?string $pattern = null, ?string $database = null, ?int $minSchemaId = null): array
+    {
+        return $this->catalogQuery('schemas', ['database' => $database, 'schema_pattern' => $pattern,
+                                               'min_schemaid' => $minSchemaId]);
+    }
+
+    /**
+     * (#952) The tables: database, schema, tablename, objtype ('TABLE',
+     * 'EXTERNAL TABLE', 'TEMP TABLE'), owner, description, objid.
+     */
+    public function tables(?string $schemaPattern = null, ?string $tablePattern = null,
+                           ?string $database = null, ?string $objtypePattern = null): array
+    {
+        return $this->catalogQuery('tables', ['database' => $database, 'schema_pattern' => $schemaPattern,
+            'table_pattern' => $tablePattern, 'objtype_pattern' => $objtypePattern]);
+    }
+
+    /** (#952) The views: database, schema, viewname, owner, description, objid. */
+    public function views(?string $schemaPattern = null, ?string $viewPattern = null,
+                          ?string $database = null): array
+    {
+        return $this->catalogQuery('views', ['database' => $database, 'schema_pattern' => $schemaPattern,
+                                             'view_pattern' => $viewPattern]);
+    }
+
+    /**
+     * (#952) The columns of one table, view or sequence, in order:
+     * attnum, attname, format_type ('CHARACTER VARYING(20)'), attnotnull,
+     * coldefault, description and more. Throws when the relation does not
+     * exist.
+     */
+    public function columns(string $schema, string $relation, ?string $database = null): array
+    {
+        return $this->catalogQuery('columns', ['database' => $database, 'schema' => $schema,
+                                               'relation' => $relation]);
+    }
+
+    /**
+     * (#952) The stored procedures: database, schema, procedure,
+     * proceduresignature, arguments ('(INTEGER, CHARACTER VARYING(20))'),
+     * returns and more. One row for each overload.
+     */
+    public function procedures(?string $schemaPattern = null, ?string $procedurePattern = null,
+                               ?string $database = null): array
+    {
+        return $this->catalogQuery('procedures', ['database' => $database, 'schema_pattern' => $schemaPattern,
+                                                  'procedure_pattern' => $procedurePattern]);
+    }
+
+    /** (#952) The synonyms: database, schema, synonym_name, refdatabase, refschema, refobjname, ... */
+    public function synonyms(?string $schemaPattern = null, ?string $synonymPattern = null,
+                             ?string $database = null): array
+    {
+        return $this->catalogQuery('synonyms', ['database' => $database, 'schema_pattern' => $schemaPattern,
+                                                'synonym_pattern' => $synonymPattern]);
+    }
+
+    /** (#952) The sequences: database, schema, seqname, owner, objid. */
+    public function sequences(?string $schemaPattern = null, ?string $sequencePattern = null,
+                              ?string $database = null): array
+    {
+        return $this->catalogQuery('sequences', ['database' => $database, 'schema_pattern' => $schemaPattern,
+                                                 'sequence_pattern' => $sequencePattern]);
+    }
+
+    /**
+     * (#952) The keys of one table: ['primary_key' => rows, 'unique_keys'
+     * => rows, 'foreign_keys' => rows, 'referencing_keys' => rows]. Each
+     * list has one row for each key column, in key order. foreign_keys are
+     * the keys of this table that refer to other tables; referencing_keys
+     * are the foreign keys of other tables that refer to this table. NPS
+     * records keys and does not enforce them. A table with no key gives
+     * four empty lists; a failed read throws.
+     * @return array<string, list<array<string, mixed>>>
+     */
+    public function keys(string $schema, string $relation, ?string $database = null): array
+    {
+        $p = ['database' => $database, 'schema' => $schema, 'relation' => $relation];
+        $out = [];
+        foreach (['primary_key', 'unique_keys', 'foreign_keys', 'referencing_keys'] as $key) {
+            $out[$key] = $this->catalogQuery($key, $p);
+        }
+        return $out;
+    }
+
+    /**
+     * (#952) The CREATE statements of one object, built from the catalog
+     * with the DDL rules of catalog-queries.json. $kind is 'table', 'view',
+     * 'procedure', 'synonym' or 'sequence'. The list holds the CREATE
+     * statement first, then one COMMENT ON statement for each comment.
+     * Each statement ends with ';'. Run them one by one with execute().
+     *
+     * $params takes the parameter names of the rule:
+     *   table      schema, relation, [database]
+     *   view       schema, view, [database]
+     *   procedure  schema, procedure, arguments, [database]; arguments is
+     *              the text of the ARGUMENTS column of procedures(), for
+     *              example '(INTEGER, CHARACTER VARYING(20))'
+     *   synonym    schema, synonym, [database]
+     *   sequence   database, schema, sequence (all three are needed)
+     *
+     * A table gives its columns, types, NOT NULL, DEFAULT, primary, unique
+     * and foreign keys, DISTRIBUTE ON and ORGANIZE ON. An object that does
+     * not exist throws (SQLSTATE 42704). An EXTERNAL TABLE or a TEMP TABLE
+     * throws (SQLSTATE 0A000). The result is never empty.
+     * @param array<string, string|null> $params
+     * @return list<string>
+     * @throws SmartWireException
+     */
+    public function ddlStatements(string $kind, array $params): array
+    {
+        return $this->catalogDoc()->renderDdl($kind, $this->npsVersion(), $params,
+            fn(string $key, array $p) => $this->catalogRun($this->catalogDoc()->query($key, $this->npsVersion()), $p));
+    }
+
+    /**
+     * (#952) The DDL of one object as one text: the statements of
+     * ddlStatements(), each on a new line. $name is the object name as NPS
+     * stores it. $arguments is needed for a procedure, and $database for a
+     * sequence.
+     *
+     *     echo $nz->ddl('table', 'ADMIN', 'ORDERS');
+     *     echo $nz->ddl('procedure', 'ADMIN', 'P', null, '(INTEGER)');
+     *
+     * @throws SmartWireException as ddlStatements()
+     */
+    public function ddl(string $kind, string $schema, string $name, ?string $database = null,
+                        ?string $arguments = null): string
+    {
+        $doc = $this->catalogDoc();
+        $version = $this->npsVersion();
+        $params = ['schema' => $schema, $doc->ddlNameParam($kind, $version) => $name];
+        // Pass 'database' and 'arguments' only when they have a value, or
+        // when the rule knows them: the rule then reports a missing one.
+        $known = $doc->ddlParamNames($kind, $version);
+        foreach (['database' => $database, 'arguments' => $arguments] as $k => $v) {
+            if ($v !== null || in_array($k, $known, true)) {
+                $params[$k] = $v;
+            }
+        }
+        return implode("\n", $this->ddlStatements($kind, $params));
     }
 
     /**
@@ -1046,8 +2043,13 @@ final class SmartWire
         return $this->conn === null ? null : self::cstr(self::$ffi->smartwire_sqlstate($this->conn));
     }
 
-    /** (#816) The values of row $r of a smartwire_result*, by column position. */
-    private static function rowValues($res, int $r, int $ncols): array
+    /**
+     * (#816) The values of row $r of a smartwire_result*, by column position.
+     * (#985) $mode VALUES_SCALAR or VALUES_TYPED converts by the type OID in
+     * $oids.
+     */
+    private static function rowValues($res, int $r, int $ncols, int $mode = self::VALUES_TEXT,
+                                      array $oids = []): array
     {
         $ffi = self::$ffi;
         $row = [];
@@ -1058,10 +2060,83 @@ final class SmartWire
             // x'00ff00' must not become "". NULL (SQL NULL) is null.
             $v = $ffi->smartwire_value($res, $r, $c);
             $len = $ffi->smartwire_value_len($res, $r, $c);
-            $row[] = ($v === null || \FFI::isNull($v) || $len < 0)
-                ? null : ($len === 0 ? '' : \FFI::string($v, (int) $len));
+            if ($v === null || \FFI::isNull($v) || $len < 0) {
+                $row[] = null;
+                continue;
+            }
+            $text = $len === 0 ? '' : \FFI::string($v, (int) $len);
+            $row[] = $mode === self::VALUES_TEXT ? $text
+                : self::typedValue($res, $r, $c, $oids[$c] ?? 0, $text, $mode === self::VALUES_TYPED);
         }
         return $row;
+    }
+
+    /** @var array<string, \FFI\CData> (#985) out buffers of the typed accessors */
+    private static array $outBufs = [];
+    private static ?\DateTimeImmutable $utcEpoch = null;
+
+    /**
+     * (#985) One non-null value as a PHP type, by its type OID. The C
+     * accessor converts the text form; SMARTWIRE_ECONVERT (-2) throws, so a
+     * value that does not convert is never a zero.
+     */
+    private static function typedValue($res, int $r, int $c, int $oid, string $text, bool $dates)
+    {
+        $ffi = self::$ffi;
+        switch ($oid) {
+            // (#952) OID is the type of the object ids in the catalog views
+            // (OBJID): an unsigned 32-bit number, so it fits a PHP int.
+            case 20: case 21: case 23: case 2500: case 26:   // BIGINT, SMALLINT, INTEGER, BYTEINT, OID
+                $out = self::$outBufs['i64'] ??= $ffi->new('long long');
+                $rc = (int) $ffi->smartwire_get_int64($res, $r, $c, \FFI::addr($out));
+                break;
+            case 700: case 701:                     // REAL, DOUBLE PRECISION
+                $out = self::$outBufs['dbl'] ??= $ffi->new('double');
+                $rc = (int) $ffi->smartwire_get_double($res, $r, $c, \FFI::addr($out));
+                break;
+            case 16:                                // BOOLEAN
+                $out = self::$outBufs['int'] ??= $ffi->new('int');
+                $rc = (int) $ffi->smartwire_get_bool($res, $r, $c, \FFI::addr($out));
+                break;
+            // DATE, TIMESTAMP. NPS 7.2 and 11.2 send TIMESTAMP with OID 1184
+            // (measured 2026-12-11), not 1114; both are mapped.
+            case 1082: case 1114: case 1184:
+                if (!$dates) {
+                    return $text;
+                }
+                $out = self::$outBufs['dt'] ??= $ffi->new('smartwire_datetime');
+                $rc = (int) $ffi->smartwire_get_datetime($res, $r, $c, \FFI::addr($out), \FFI::sizeof($out));
+                break;
+            default:
+                return $text;
+        }
+        if ($rc !== 0) {
+            throw new SmartWireException(sprintf(
+                'column %d: the value %s does not convert to a PHP value of its type (OID %d, accessor code %d)',
+                $c + 1, var_export($text, true), $oid, $rc));
+        }
+        switch ($oid) {
+            case 16:
+                return $out->cdata !== 0;
+            case 700: case 701:
+                return (float) $out->cdata;
+            case 1082: case 1114: case 1184:
+                // setDate() takes year 0 and negative years; the zone is UTC
+                // so no daylight-saving gap can move the wall-clock time.
+                self::$utcEpoch ??= new \DateTimeImmutable('1970-01-01 00:00:00', new \DateTimeZone('UTC'));
+                $base = self::$utcEpoch;
+                if ($out->has_offset) {
+                    // A value with its own offset keeps it.
+                    $o = (int) $out->offset_seconds;
+                    $base = $base->setTimezone(new \DateTimeZone(sprintf('%s%02d:%02d', $o < 0 ? '-' : '+',
+                                                                          intdiv(abs($o), 3600), intdiv(abs($o) % 3600, 60))));
+                }
+                return $base
+                    ->setDate($out->year, $out->month, $out->day)
+                    ->setTime($out->hour, $out->minute, $out->second, $out->microsecond);
+            default:
+                return (int) $out->cdata;
+        }
     }
 
     /** (#175) Copy one smartwire_result* into a SmartWireResult and free it. */
@@ -1072,17 +2147,19 @@ final class SmartWire
             $ncols = $ffi->smartwire_ncols($res);
             $nrows = $ffi->smartwire_nrows($res);
             $names = [];
+            $oids = [];
             for ($c = 0; $c < $ncols; $c++) {
                 $names[$c] = self::cstr($ffi->smartwire_col_name($res, $c));
+                $oids[$c] = (int) $ffi->smartwire_col_oid($res, $c);
             }
             // (#235) Keep the values by position. A row keyed by name kept
             // only the last of two columns with the same name, in silence.
             $rows = [];
             for ($r = 0; $r < $nrows; $r++) {
-                $rows[] = self::rowValues($res, $r, $ncols);
+                $rows[] = self::rowValues($res, $r, $ncols, $this->valueMode, $oids);
             }
             return new SmartWireResult($rows, $names, self::cstr($ffi->smartwire_result_tag($res)),
-                                       (int) $ffi->smartwire_result_update_count($res));
+                                       (int) $ffi->smartwire_result_update_count($res), $oids);
         } finally {
             $ffi->smartwire_result_free($res);
         }
@@ -1300,4 +2377,3266 @@ final class SmartWire
         if (is_string($v)) return $v;                 // non-null (auto-converted)
         return \FFI::isNull($v) ? null : \FFI::string($v);  // CData pointer
     }
+}
+
+/*
+ * (#985) PDO-compatible classes. A real PDO driver ("new PDO('smartwire:...')")
+ * must be a compiled C extension, built for each PHP minor version, each
+ * thread-safety build and each platform, which the SmartWire packages cannot
+ * ship next to a pure-PHP FFI driver. These userland classes EXTEND \PDO and
+ * \PDOStatement instead, so code that type-hints \PDO or \PDOStatement
+ * accepts them, and they keep the PDO contract: the same methods, fetch
+ * modes, attributes, error modes and PDOException with the SQLSTATE as its
+ * code. They do not call the \PDO constructor: no PDO driver is registered.
+ * They need ext-pdo (in every common PHP build; RHEL: the php-pdo package);
+ * without it, the classes do not exist and the SmartWire API still works.
+ */
+if (\class_exists(\PDO::class)) {
+
+/**
+ * (#985) The PDOException of SmartWirePDO: getCode() is the SQLSTATE
+ * ('HY000' when libsmartwire names none), errorInfo is [SQLSTATE, null,
+ * message], and getPrevious() is the SmartWireException, when there is one.
+ */
+class SmartWirePDOException extends \PDOException
+{
+    public function __construct(string $message, string $sqlState, ?\Throwable $previous = null)
+    {
+        parent::__construct("SQLSTATE[$sqlState]: $message", 0, $previous);
+        // PDOException keeps the SQLSTATE string in $code (PDO does the same).
+        $this->code = $sqlState;
+        $this->errorInfo = [$sqlState, null, $message];
+    }
+}
+
+/**
+ * (#985) The PDOStatement of SmartWirePDO. A buffered statement (the
+ * default) reads the whole result at execute(), as pdo_pgsql does; with
+ * SmartWirePDO::ATTR_UNBUFFERED it reads one row from the socket per
+ * fetch() (flat memory), and the connection takes no other statement until
+ * the last row or closeCursor(). closeCursor() before the end reads the rest
+ * of the answer with no cancel (NPS 7.2 restarts when a client closes its
+ * socket under a running statement); call
+ * $pdo->getSmartWire()->cancel() between two fetch() calls to stop it.
+ * A statement without parameters reads every rowset of a multi-statement
+ * text (nextRowset()); with parameters it gives the result of the last
+ * statement that returns rows, as SmartWire::queryParams().
+ */
+class SmartWirePDOStatement extends \PDOStatement
+{
+    private SmartWirePDO $pdo;
+    private SmartWire $nz;
+    private SmartWireStatement $st;
+    private string $sql;
+    /** @var list<string>|null */
+    private ?array $names;
+    private int $count;
+    private bool $unbuffered;
+    /** @var array<int|string, array{0: mixed, 1: int}> */
+    private array $bound = [];
+    /** @var array<int|string, array{0: mixed, 1: int}> by reference */
+    private array $boundRefs = [];
+    /** @var array<int|string, mixed> bindColumn() references */
+    private array $boundCols = [];
+    private array $fetchMode;
+    private array $errorInfo = ['00000', null, null];
+    private array $attrs = [];
+
+    /** @var list<SmartWireResult> buffered rowsets */
+    private array $results = [];
+    private int $rowset = 0;
+    private int $pos = 0;
+    private ?\Generator $gen = null;
+    private array $cols = [];
+    private array $types = [];
+    private int $streamed = 0;
+    private bool $executed = false;
+    /**
+     * The end of the current unbuffered result: {count, error, state}. The
+     * stream writes it when it closes. A small object, not a closure on
+     * $this: a cycle statement -> stream -> statement would keep the stream
+     * open (and the connection busy) until the cycle collector runs.
+     */
+    private ?\stdClass $end = null;
+
+    /** fetch() and fetchAll() default: PDO::FETCH_DEFAULT, which PHP 8.0.0 to 8.0.6 do not define. */
+    private const FETCH_DEFAULT = 0;
+
+    /**
+     * @internal SmartWirePDO::prepare() calls this before the constructor
+     * of a subclass (ATTR_STATEMENT_CLASS), as PDO does.
+     */
+    private function init(SmartWirePDO $pdo, SmartWire $nz, string $query, SmartWireStatement $st,
+                          ?array $names, int $count, bool $unbuffered): void
+    {
+        $this->pdo = $pdo;
+        $this->nz = $nz;
+        $this->sql = $query;
+        $this->st = $st;
+        $this->names = $names;
+        $this->count = $count;
+        $this->unbuffered = $unbuffered;
+        $this->fetchMode = [$pdo->attr(\PDO::ATTR_DEFAULT_FETCH_MODE)];
+        try {
+            $this->queryString = $query;
+        } catch (\Error $e) {
+            // PHP 8.0 makes queryString read-only for a userland subclass;
+            // getQueryString() gives the text on every PHP version.
+        }
+    }
+
+    /** The SQL text as prepared (queryString is read-only on PHP 8.0). */
+    public function getQueryString(): string
+    {
+        return $this->sql;
+    }
+
+    private function fail(\Throwable $e): bool
+    {
+        $this->errorInfo = SmartWirePDO::infoOf($e);
+        return $this->pdo->fail($e);
+    }
+
+    private function ok(): void
+    {
+        $this->errorInfo = ['00000', null, null];
+        $this->pdo->clearError();
+    }
+
+    public function errorCode(): ?string
+    {
+        return $this->errorInfo[0];
+    }
+
+    public function errorInfo(): array
+    {
+        return $this->errorInfo;
+    }
+
+    /** A parameter key: 1-based int for '?', the name without ':' for :name. */
+    private function key($param)
+    {
+        if ($this->names === null) {
+            if (!is_int($param) || $param < 1 || $param > $this->count) {
+                throw new SmartWirePDOException('Invalid parameter number: ' . var_export($param, true)
+                    . " (the statement has {$this->count} '?' placeholders, numbered from 1)", 'HY093');
+            }
+            return $param;
+        }
+        $name = ltrim((string) $param, ':');
+        if (!in_array($name, $this->names, true)) {
+            throw new SmartWirePDOException("Invalid parameter number: parameter :$name was not defined", 'HY093');
+        }
+        return $name;
+    }
+
+    public function bindValue(string|int $param, mixed $value, int $type = \PDO::PARAM_STR): bool
+    {
+        try {
+            $k = $this->key($param);
+            unset($this->boundRefs[$k]);
+            $this->bound[$k] = [$value, $type];
+            return true;
+        } catch (SmartWirePDOException $e) {
+            return $this->fail($e);
+        }
+    }
+
+    public function bindParam(string|int $param, mixed &$var, int $type = \PDO::PARAM_STR, int $maxLength = 0,
+                              mixed $driverOptions = null): bool
+    {
+        try {
+            $k = $this->key($param);
+            unset($this->bound[$k]);
+            $this->boundRefs[$k] = [&$var, $type];
+            return true;
+        } catch (SmartWirePDOException $e) {
+            return $this->fail($e);
+        }
+    }
+
+    public function bindColumn(string|int $column, mixed &$var, int $type = \PDO::PARAM_STR, int $maxLength = 0,
+                               mixed $driverOptions = null): bool
+    {
+        $this->boundCols[$column] = &$var;
+        return true;
+    }
+
+    /** The value of one bound parameter, by its PDO type. */
+    private static function paramValue($value, int $type)
+    {
+        if ($value === null || ($type & ~\PDO::PARAM_INPUT_OUTPUT) === \PDO::PARAM_NULL) {
+            return null;
+        }
+        switch ($type & ~\PDO::PARAM_INPUT_OUTPUT) {
+            case \PDO::PARAM_BOOL:
+                return (bool) $value;
+            case \PDO::PARAM_INT:
+                return is_bool($value) ? (int) $value : $value;
+            case \PDO::PARAM_LOB:
+                if (is_resource($value)) {
+                    $s = stream_get_contents($value);
+                    if ($s === false) {
+                        throw new SmartWirePDOException('PARAM_LOB: the stream could not be read', 'HY000');
+                    }
+                    return $s;
+                }
+                return $value;
+        }
+        return $value;
+    }
+
+    /** The values in placeholder order. */
+    private function paramList(?array $params): array
+    {
+        if ($params !== null) {
+            // execute($params) replaces every binding, as in PDO.
+            $byKey = [];
+            if ($this->names === null) {
+                if (array_values($params) !== $params || count($params) !== $this->count) {
+                    throw new SmartWirePDOException(sprintf('Invalid parameter number: %d values for %d placeholders',
+                        count($params), $this->count), 'HY093');
+                }
+                return array_values($params);
+            }
+            foreach ($params as $k => $v) {
+                $name = ltrim((string) $k, ':');
+                if (!in_array($name, $this->names, true)) {
+                    throw new SmartWirePDOException("Invalid parameter number: parameter :$name was not defined",
+                                                    'HY093');
+                }
+                $byKey[$name] = $v;
+            }
+        } else {
+            $byKey = [];
+            foreach ($this->bound as $k => [$v, $t]) {
+                $byKey[$k] = self::paramValue($v, $t);
+            }
+            foreach ($this->boundRefs as $k => $ref) {
+                $byKey[$k] = self::paramValue($ref[0], $ref[1]);
+            }
+        }
+        $out = [];
+        if ($this->names === null) {
+            for ($i = 1; $i <= $this->count; $i++) {
+                if (!array_key_exists($i, $byKey)) {
+                    throw new SmartWirePDOException("Invalid parameter number: parameter $i was not bound", 'HY093');
+                }
+                $out[] = $byKey[$i];
+            }
+            return $out;
+        }
+        foreach ($this->names as $name) {
+            if (!array_key_exists($name, $byKey)) {
+                throw new SmartWirePDOException("Invalid parameter number: parameter :$name was not bound", 'HY093');
+            }
+            $out[] = $byKey[$name];
+        }
+        return $out;
+    }
+
+    /** The value mode of this statement: scalars unless ATTR_STRINGIFY_FETCHES. */
+    private function valueMode(): int
+    {
+        return $this->pdo->attr(\PDO::ATTR_STRINGIFY_FETCHES) ? SmartWire::VALUES_TEXT : SmartWire::VALUES_SCALAR;
+    }
+
+    public function execute(?array $params = null): bool
+    {
+        try {
+            $values = $this->paramList($params);
+            // The rest of an earlier unbuffered result must be read first.
+            // A failed drain fails this execute(): the connection is not
+            // ready, and the next statement must not run on it in silence.
+            $drain = $this->endResult();
+            if ($drain !== null) {
+                throw $drain;
+            }
+            $mode = $this->valueMode();
+            if ($this->unbuffered) {
+                // The stream writes the end of the result into $end: the
+                // update count of THIS statement, and a failed drain.
+                $end = $this->end = (object) ['count' => null, 'error' => null, 'state' => null];
+                $this->gen = $this->st->streamValues($values, $mode,
+                    static function (int $rc, int $count, ?string $error, ?string $state) use ($end): void {
+                        $end->count = $count;
+                        $end->error = $error;
+                        $end->state = $state;
+                    });
+                // Start the generator: it sends the SQL and reads to the row
+                // descriptor, so a statement error fails execute(), as in PDO.
+                $meta = $this->gen->current();
+                if ($this->gen->key() !== 'meta') {
+                    throw new SmartWirePDOException('internal error: the stream gave no column list', 'HY000');
+                }
+                [$this->cols, $this->types] = $meta;
+                $this->gen->next();
+            } else {
+                $this->results = $this->nz->withValueMode($mode, fn() => $values === [] && $this->count === 0
+                    ? $this->nz->queryMulti($this->st->getSql())
+                    : [$this->st->execute($values)]);
+                $this->setRowset(0);
+            }
+            $this->executed = true;
+            $this->ok();
+            return true;
+        } catch (SmartWireException | SmartWirePDOException $e) {
+            $this->gen = null;
+            return $this->fail($e);
+        }
+    }
+
+    private function setRowset(int $i): void
+    {
+        $this->rowset = $i;
+        $this->pos = 0;
+        $r = $this->results[$i];
+        $this->cols = $r->getColumns();
+        $this->types = $r->getColumnTypes();
+    }
+
+    /** The next row as a list, or null at the end. */
+    private function nextValues(): ?array
+    {
+        if ($this->gen !== null) {
+            if (!$this->gen->valid()) {
+                $this->gen = null;
+                return null;
+            }
+            $row = $this->gen->current();
+            $this->gen->next();
+            $this->streamed++;
+            return $row;
+        }
+        if ($this->results === []) {
+            return null;
+        }
+        $vals = $this->results[$this->rowset]->getValues();
+        return $vals[$this->pos++] ?? null;
+    }
+
+    /** Column names after ATTR_CASE. */
+    private function names(): array
+    {
+        $case = $this->pdo->attr(\PDO::ATTR_CASE);
+        return array_map(fn($n) => $case === \PDO::CASE_LOWER ? strtolower($n)
+            : ($case === \PDO::CASE_UPPER ? strtoupper($n) : $n), $this->cols);
+    }
+
+    /** Values after ATTR_ORACLE_NULLS. */
+    private function nulls(array $row): array
+    {
+        $on = $this->pdo->attr(\PDO::ATTR_ORACLE_NULLS);
+        if ($on === \PDO::NULL_EMPTY_STRING) {
+            return array_map(fn($v) => $v === '' ? null : $v, $row);
+        }
+        if ($on === \PDO::NULL_TO_STRING) {
+            return array_map(fn($v) => $v ?? '', $row);
+        }
+        return $row;
+    }
+
+    /** One row in a fetch mode; $args are the setFetchMode() arguments. */
+    private function shape(array $row, int $mode, array $args)
+    {
+        $names = $this->names();
+        switch ($mode & ~(\PDO::FETCH_PROPS_LATE)) {
+            case \PDO::FETCH_ASSOC:
+                return array_combine($names, $row);
+            case \PDO::FETCH_NUM:
+                return $row;
+            case \PDO::FETCH_BOTH:
+                $out = [];
+                foreach ($row as $i => $v) {
+                    $out[$names[$i]] = $v;
+                    $out[$i] = $v;
+                }
+                return $out;
+            case \PDO::FETCH_NAMED:
+                // Two columns with one name give a list of both values.
+                $out = [];
+                $multi = [];
+                foreach ($row as $i => $v) {
+                    $n = $names[$i];
+                    if (!array_key_exists($n, $out)) {
+                        $out[$n] = $v;
+                    } elseif (isset($multi[$n])) {
+                        $out[$n][] = $v;
+                    } else {
+                        $out[$n] = [$out[$n], $v];
+                        $multi[$n] = true;
+                    }
+                }
+                return $out;
+            case \PDO::FETCH_OBJ:
+                return (object) array_combine($names, $row);
+            case \PDO::FETCH_COLUMN:
+                $c = (int) ($args[0] ?? 0);
+                if (!array_key_exists($c, $row)) {
+                    throw new SmartWirePDOException("Invalid column index $c", 'HY000');
+                }
+                return $row[$c];
+            case \PDO::FETCH_CLASS:
+                $class = $args[0] ?? \stdClass::class;
+                $ctor = $args[1] ?? [];
+                $ref = new \ReflectionClass($class);
+                $obj = $ref->newInstanceWithoutConstructor();
+                $late = ($mode & \PDO::FETCH_PROPS_LATE) !== 0;
+                $ctorFn = $ref->getConstructor();
+                if ($late && $ctorFn) {
+                    $ctorFn->invokeArgs($obj, $ctor);
+                }
+                self::setProps($obj, $class, array_combine($names, $row));
+                if (!$late && $ctorFn) {
+                    $ctorFn->invokeArgs($obj, $ctor);
+                }
+                return $obj;
+            case \PDO::FETCH_INTO:
+                $obj = $args[0] ?? null;
+                if (!is_object($obj)) {
+                    throw new SmartWirePDOException('FETCH_INTO needs an object (setFetchMode(FETCH_INTO, $obj))', 'HY000');
+                }
+                self::setProps($obj, get_class($obj), array_combine($names, $row));
+                return $obj;
+            case \PDO::FETCH_BOUND:
+                foreach ($this->boundCols as $col => &$var) {
+                    $i = is_int($col) ? $col - 1 : array_search($col, $names, true);
+                    if ($i === false || !array_key_exists($i, $row)) {
+                        throw new SmartWirePDOException("bindColumn(): no column " . var_export($col, true), 'HY000');
+                    }
+                    $var = $row[$i];
+                }
+                unset($var);
+                return true;
+        }
+        throw new SmartWirePDOException("fetch mode $mode is not supported", 'IM001');
+    }
+
+    /** Set properties as PDO does: also private and protected ones of $class. */
+    private static function setProps(object $obj, string $class, array $props): void
+    {
+        if ((new \ReflectionClass($class))->isInternal()) {
+            // stdClass and other internal classes: no private scope to enter.
+            foreach ($props as $k => $v) {
+                $obj->$k = $v;
+            }
+            return;
+        }
+        $set = function (array $props) {
+            foreach ($props as $k => $v) {
+                $this->$k = $v;
+            }
+        };
+        \Closure::bind($set, $obj, $class)($props);
+    }
+
+    private function mode(int $mode): array
+    {
+        if ($mode === self::FETCH_DEFAULT) {
+            return $this->fetchMode;
+        }
+        return [$mode];
+    }
+
+    public function fetch(int $mode = self::FETCH_DEFAULT, int $cursorOrientation = \PDO::FETCH_ORI_NEXT,
+                          int $cursorOffset = 0): mixed
+    {
+        try {
+            if ($cursorOrientation !== \PDO::FETCH_ORI_NEXT) {
+                throw new SmartWirePDOException('scrollable cursors are not supported: only FETCH_ORI_NEXT', 'IM001');
+            }
+            $m = $this->mode($mode);
+            if (in_array($m[0] & 0xFFFF, [\PDO::FETCH_LAZY, \PDO::FETCH_KEY_PAIR, \PDO::FETCH_FUNC], true)) {
+                throw new SmartWirePDOException('fetch(): mode ' . $m[0] . ' is not supported here'
+                    . ($m[0] === \PDO::FETCH_LAZY ? '' : '; use fetchAll()'), 'IM001');
+            }
+            $row = $this->nextValues();
+            if ($row === null) {
+                $this->ok();
+                return false;
+            }
+            $out = $this->shape($this->nulls($row), $m[0], array_slice($m, 1));
+            $this->ok();
+            return $out;
+        } catch (SmartWireException | SmartWirePDOException $e) {
+            return $this->fail($e);
+        }
+    }
+
+    public function fetchAll(int $mode = self::FETCH_DEFAULT, mixed ...$args): array
+    {
+        try {
+            $m = $mode === self::FETCH_DEFAULT ? $this->fetchMode : array_merge([$mode], $args);
+            $mode = $m[0];
+            $args = array_slice($m, 1);
+            $group = ($mode & \PDO::FETCH_GROUP) !== 0;
+            $unique = ($mode & \PDO::FETCH_UNIQUE) === \PDO::FETCH_UNIQUE;
+            $base = $mode & ~(\PDO::FETCH_GROUP | \PDO::FETCH_UNIQUE);
+            if ($base === \PDO::FETCH_LAZY) {
+                throw new SmartWirePDOException('FETCH_LAZY is not supported', 'IM001');
+            }
+            if ($base === self::FETCH_DEFAULT) {
+                $base = \PDO::FETCH_BOTH;
+            }
+            $out = [];
+            while (($row = $this->nextValues()) !== null) {
+                $row = $this->nulls($row);
+                if ($base === \PDO::FETCH_KEY_PAIR) {
+                    if (count($row) !== 2) {
+                        throw new SmartWirePDOException('FETCH_KEY_PAIR needs exactly 2 columns (got '
+                            . count($row) . ')', 'HY000');
+                    }
+                    $out[$row[0]] = $row[1];
+                    continue;
+                }
+                if ($base === \PDO::FETCH_FUNC) {
+                    $fn = $args[0] ?? null;
+                    if (!is_callable($fn)) {
+                        throw new SmartWirePDOException('FETCH_FUNC needs a callable', 'HY000');
+                    }
+                    $out[] = $fn(...$row);
+                    continue;
+                }
+                if (($group || $unique) && $base === \PDO::FETCH_COLUMN) {
+                    // The rules of PDO (measured with pdo_sqlite on PHP 8.1
+                    // and 8.4): UNIQUE keys by column 0 and gives column $n
+                    // (default 1). GROUP alone gives column 1 by column 0;
+                    // with an explicit $n it keys by column $n and gives
+                    // column 0.
+                    $n = isset($args[0]) ? (int) $args[0] : null;
+                    [$kc, $vc] = $unique ? [0, $n ?? 1] : ($n === null ? [0, 1] : [$n, 0]);
+                    if (!array_key_exists($kc, $row) || !array_key_exists($vc, $row)) {
+                        throw new SmartWirePDOException('FETCH_COLUMN: column ' . max($kc, $vc)
+                            . ' does not exist (the result has ' . count($row) . ')', 'HY000');
+                    }
+                    if ($unique) {
+                        $out[$row[$kc]] = $row[$vc];
+                    } else {
+                        $out[$row[$kc]][] = $row[$vc];
+                    }
+                    continue;
+                }
+                if ($group || $unique) {
+                    $key = array_shift($row);
+                    $saved = $this->cols;
+                    $this->cols = array_slice($this->cols, 1);
+                    try {
+                        $v = $this->shape($row, $base, $args);
+                    } finally {
+                        $this->cols = $saved;
+                    }
+                    if ($unique) {
+                        $out[$key] = $v;
+                    } else {
+                        $out[$key][] = $v;
+                    }
+                    continue;
+                }
+                $out[] = $this->shape($row, $base, $args);
+            }
+            $this->ok();
+            return $out;
+        } catch (SmartWireException | SmartWirePDOException $e) {
+            $this->fail($e);
+            return [];   // reached only in ERRMODE_SILENT and WARNING, with errorInfo() set
+        }
+    }
+
+    public function fetchColumn(int $column = 0): mixed
+    {
+        $saved = $this->fetchMode;
+        $this->fetchMode = [\PDO::FETCH_COLUMN, $column];
+        try {
+            return $this->fetch();
+        } finally {
+            $this->fetchMode = $saved;
+        }
+    }
+
+    public function fetchObject(?string $class = 'stdClass', array $constructorArgs = []): object|false
+    {
+        $saved = $this->fetchMode;
+        $this->fetchMode = [\PDO::FETCH_CLASS, $class ?? \stdClass::class, $constructorArgs];
+        try {
+            return $this->fetch();
+        } finally {
+            $this->fetchMode = $saved;
+        }
+    }
+
+    #[\ReturnTypeWillChange]
+    public function setFetchMode(int $mode, mixed ...$args): bool
+    {
+        if ($mode === \PDO::FETCH_LAZY) {
+            return $this->fail(new SmartWirePDOException('FETCH_LAZY is not supported', 'IM001'));
+        }
+        $this->fetchMode = array_merge([$mode], $args);
+        return true;
+    }
+
+    public function rowCount(): int
+    {
+        if ($this->gen !== null || ($this->executed && $this->results === [])) {
+            // Unbuffered: the rows read so far; a statement with no columns
+            // (INSERT, UPDATE, DELETE) gives its row count. The count comes
+            // from the end of THIS result: the count of the connection
+            // belongs to the last statement, which can be a later one.
+            return $this->cols === [] ? max(0, (int) ($this->end->count ?? 0)) : $this->streamed;
+        }
+        if ($this->results === []) {
+            return 0;
+        }
+        $r = $this->results[$this->rowset];
+        return $r->getColumns() !== [] ? count($r->getValues()) : max(0, $r->getUpdateCount());
+    }
+
+    public function columnCount(): int
+    {
+        return count($this->cols);
+    }
+
+    public function getColumnMeta(int $column): array|false
+    {
+        if (!isset($this->cols[$column])) {
+            return false;
+        }
+        $oid = $this->types[$column] ?? 0;
+        $native = [16 => 'BOOL', 20 => 'INT8', 21 => 'INT2', 23 => 'INT4', 2500 => 'BYTEINT', 700 => 'FLOAT4',
+                   701 => 'FLOAT8', 1700 => 'NUMERIC', 1082 => 'DATE', 1083 => 'TIME', 1114 => 'TIMESTAMP', 1184 => 'TIMESTAMP',
+                   1266 => 'TIMETZ', 1186 => 'INTERVAL', 1042 => 'BPCHAR', 1043 => 'VARCHAR', 2522 => 'NCHAR',
+                   2530 => 'NVARCHAR', 2568 => 'VARBINARY', 2569 => 'VARBINARY', 25 => 'TEXT'][$oid] ?? 'UNKNOWN';
+        $pdoType = in_array($oid, [20, 21, 23, 2500], true) ? \PDO::PARAM_INT
+            : ($oid === 16 ? \PDO::PARAM_BOOL : \PDO::PARAM_STR);
+        return ['name' => $this->names()[$column], 'native_type' => $native, 'pdo_type' => $pdoType,
+                'len' => -1, 'precision' => 0, 'flags' => [], 'table' => '', 'smartwire:oid' => $oid];
+    }
+
+    public function nextRowset(): bool
+    {
+        if ($this->gen !== null || $this->rowset + 1 >= count($this->results)) {
+            return false;
+        }
+        $this->setRowset($this->rowset + 1);
+        return true;
+    }
+
+    /**
+     * End the result. An unbuffered statement reads the rest of the answer
+     * (no cancel), so the connection takes statements again.
+     */
+    public function closeCursor(): bool
+    {
+        $e = $this->endResult();
+        // A failed drain leaves the connection not ready (or closed): that
+        // must never read as a clean close.
+        return $e === null ? true : $this->fail($e);
+    }
+
+    /** End the current result; the error of a failed drain, else null. */
+    private function endResult(): ?SmartWirePDOException
+    {
+        $gen = $this->gen;
+        $end = $this->end;
+        $this->gen = null;
+        $this->results = [];
+        $this->rowset = 0;
+        $this->pos = 0;
+        $this->streamed = 0;
+        $this->executed = false;
+        if ($gen === null) {
+            return null;
+        }
+        // Freeing the generator runs its finally block: the drain, which
+        // writes its outcome into $end.
+        unset($gen);
+        if ($end !== null && $end->error !== null) {
+            return new SmartWirePDOException('the rest of the unbuffered result could not be read: ' . $end->error,
+                                             (string) $end->state);
+        }
+        return null;
+    }
+
+    public function getIterator(): \Iterator
+    {
+        return (function () {
+            while (($row = $this->fetch()) !== false) {
+                yield $row;
+            }
+        })();
+    }
+
+    public function getAttribute(int $name): mixed
+    {
+        return $this->attrs[$name] ?? ($name === SmartWirePDO::ATTR_UNBUFFERED ? $this->unbuffered : null);
+    }
+
+    public function setAttribute(int $attribute, mixed $value): bool
+    {
+        if ($attribute === SmartWirePDO::ATTR_UNBUFFERED) {
+            $this->unbuffered = (bool) $value;
+            return true;
+        }
+        return $this->fail(new SmartWirePDOException("statement attribute $attribute is not supported", 'IM001'));
+    }
+
+    public function debugDumpParams(): ?bool
+    {
+        echo 'SQL: [' . strlen($this->sql) . '] ' . $this->sql . "\n";
+        echo 'Params:  ' . (count($this->bound) + count($this->boundRefs)) . "\n";
+        foreach ($this->bound + $this->boundRefs as $k => $b) {
+            echo 'Key: ' . (is_int($k) ? "Position #$k" : "Name: :$k") . "\n";
+            echo 'paramtype=' . $b[1] . "\n";
+        }
+        return true;
+    }
+}
+
+
+/**
+ * (#985) A PDO for NPS over libsmartwire.
+ *
+ *   $pdo = new SmartWirePDO('smartwire:host=nps;port=5480;dbname=SALES', $user, $password);
+ *   $st = $pdo->prepare('SELECT id, name FROM customers WHERE region = :r');
+ *   $st->execute(['r' => 'EU']);
+ *   foreach ($st as $row) { ... }
+ *
+ * DSN keys: host, port (5480), dbname (also database), security_level (0-3,
+ * see SmartWire::connect()), kerberos (1 = Kerberos login, no password),
+ * ssl_verify, ssl_root_cert, local_data_dir, char_varchar_encoding, json_encoding,
+ * require_forward_secrecy (0/1), drain_timeout_ms. An unknown key, a key
+ * given twice and 'lib' throw: the library path comes only from the option
+ * ATTR_LIB_PATH or SMARTWIRE_LIB, because a DSN often comes from
+ * configuration that a less-trusted party can edit.
+ *
+ * NPS has no server-side prepare on this protocol: every statement binds
+ * its values on the client, injection-safe (quotes doubled; '?' and :name
+ * found with the lexer rules of libsmartwire: literals, quoted
+ * identifiers and comments are skipped, and '::' is a cast).
+ * ATTR_EMULATE_PREPARES is accepted for compatibility and always reads true.
+ */
+class SmartWirePDO extends \PDO
+{
+    /* Driver attributes start at 1000, PDO_ATTR_DRIVER_SPECIFIC of php-src
+       (PHP has no constant for it). */
+    /** Statement and connection attribute: true = rows stream from the socket (flat memory). */
+    public const ATTR_UNBUFFERED = 1001;
+    /** Constructor option: session settings, name => value (see SmartWire::connect()). */
+    public const ATTR_SESSION = 1002;
+    /** Connection attribute: the query timeout in milliseconds (SmartWire::setQueryTimeout()). */
+    public const ATTR_QUERY_TIMEOUT_MS = 1003;
+    /**
+     * Constructor option: the path of libsmartwire. Else SMARTWIRE_LIB, else
+     * the install location of the libnz package. The DSN cannot name it.
+     */
+    public const ATTR_LIB_PATH = 1004;
+
+    private const DSN_KEYS = ['host', 'port', 'dbname', 'database', 'security_level', 'kerberos', 'ssl_verify',
+                              'ssl_root_cert', 'local_data_dir', 'char_varchar_encoding', 'json_encoding',
+                              'require_forward_secrecy', 'drain_timeout_ms'];
+
+    private SmartWire $nz;
+    /** @var array<int, mixed> */
+    private array $attrs = [
+        \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
+        \PDO::ATTR_CASE => \PDO::CASE_NATURAL,
+        \PDO::ATTR_ORACLE_NULLS => \PDO::NULL_NATURAL,
+        \PDO::ATTR_STRINGIFY_FETCHES => false,
+        \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_BOTH,
+        \PDO::ATTR_STATEMENT_CLASS => [SmartWirePDOStatement::class],
+        self::ATTR_UNBUFFERED => false,
+        self::ATTR_QUERY_TIMEOUT_MS => 0,
+    ];
+    private array $errorInfo = ['00000', null, null];
+    private string $serverVersion;
+    private string $where;
+
+    /**
+     * @param array<int, mixed>|null $options PDO attributes, and ATTR_SESSION
+     * @throws \PDOException always on a failure, whatever ATTR_ERRMODE says (as PDO)
+     */
+    public function __construct(#[\SensitiveParameter] string $dsn, ?string $username = null,
+                                #[\SensitiveParameter] ?string $password = null,
+                                #[\SensitiveParameter] ?array $options = null)
+    {
+        // Do NOT call parent::__construct(): no PDO driver named smartwire is
+        // registered, and this class overrides every method of \PDO.
+        $options ??= [];
+        if (!empty($options[\PDO::ATTR_PERSISTENT])) {
+            throw new SmartWirePDOException('ATTR_PERSISTENT is not supported: SmartWire keeps no '
+                . 'connection between requests', 'IM001');
+        }
+        $d = self::parseDsn($dsn);
+        $this->where = ($d['host'] ?? '?') . ':' . ($d['port'] ?? 5480);
+        $session = $options[self::ATTR_SESSION] ?? [];
+        if (!is_array($session)) {
+            throw new SmartWirePDOException('ATTR_SESSION must be an array of name => value', 'HY000');
+        }
+        // The library path comes only from this option or SMARTWIRE_LIB,
+        // never from the DSN: a DSN often comes from configuration that a
+        // less-trusted party can edit, and loading a native library runs
+        // its code.
+        $lib = $options[self::ATTR_LIB_PATH] ?? null;
+        if ($lib !== null && !is_string($lib)) {
+            throw new SmartWirePDOException('ATTR_LIB_PATH must be a string path', 'HY000');
+        }
+        unset($options[self::ATTR_SESSION], $options[self::ATTR_LIB_PATH], $options[\PDO::ATTR_PERSISTENT]);
+        try {
+            $int = static function (string $k, int $default) use ($d): int {
+                if (!isset($d[$k])) {
+                    return $default;
+                }
+                if (!preg_match('/^-?\d+$/', $d[$k])) {
+                    throw new SmartWirePDOException("DSN key $k must be an integer (got '{$d[$k]}')", 'HY000');
+                }
+                return (int) $d[$k];
+            };
+            if (!isset($d['host']) || $d['host'] === '') {
+                throw new SmartWirePDOException('the DSN has no host', 'HY000');
+            }
+            // Positional arguments: PHP 8.0 cannot unpack string keys.
+            $db = $d['dbname'] ?? '';
+            $port = $int('port', 5480);
+            $level = $int('security_level', 0);
+            $fs = $int('require_forward_secrecy', 0) !== 0;
+            $drain = $int('drain_timeout_ms', 60000);
+            $this->nz = $int('kerberos', 0) !== 0
+                ? SmartWire::connectKerberos($d['host'], $db, (string) $username, $port, $level, $lib,
+                      $d['local_data_dir'] ?? null, $d['ssl_verify'] ?? null, $d['ssl_root_cert'] ?? null, $fs,
+                      $drain, $d['char_varchar_encoding'] ?? null, $session, $d['json_encoding'] ?? null)
+                : SmartWire::connect($d['host'], $db, (string) $username, (string) $password, $port, $level,
+                      $lib, $d['local_data_dir'] ?? null, $d['ssl_verify'] ?? null,
+                      $d['ssl_root_cert'] ?? null, $fs, $drain, $d['char_varchar_encoding'] ?? null, $session,
+                      $d['json_encoding'] ?? null);
+        } catch (SmartWireException $e) {
+            throw new SmartWirePDOException($e->getMessage(), '08001', $e);
+        }
+        // ATTR_SERVER_VERSION: read once here and keep it. A later query
+        // for it would replace the update count and the notices of the
+        // user's statement, and it fails while an unbuffered result is
+        // open or a transaction has failed.
+        try {
+            $v = $this->nz->queryResult('SELECT VERSION()')->getValues();
+            if (!isset($v[0][0]) || !is_string($v[0][0])) {
+                throw new SmartWireException('SELECT VERSION() gave no value');
+            }
+            $this->serverVersion = $v[0][0];
+        } catch (SmartWireException $e) {
+            $this->nz->close();
+            throw new SmartWirePDOException('the server version could not be read after the login: '
+                . $e->getMessage(), '08001', $e);
+        }
+        foreach ($options as $attr => $value) {
+            // Options go through setAttribute(); a refused one throws here
+            // (PDO's constructor throws in every error mode).
+            if (!$this->applyAttribute((int) $attr, $value)) {
+                $this->nz->close();
+                throw new SmartWirePDOException((string) $this->errorInfo[2], (string) $this->errorInfo[0]);
+            }
+        }
+    }
+
+    /** PHP 8.4 PDO::connect(): the same as new SmartWirePDO(...). */
+    public static function connect(#[\SensitiveParameter] string $dsn, ?string $username = null,
+                                   #[\SensitiveParameter] ?string $password = null,
+                                   #[\SensitiveParameter] ?array $options = null): static
+    {
+        return new static($dsn, $username, $password, $options);
+    }
+
+    /** The native connection: cancel(), executeBatch(), stream(), notices() and more. */
+    public function getSmartWire(): SmartWire
+    {
+        return $this->nz;
+    }
+
+    /** @return array<string, string> */
+    private static function parseDsn(string $dsn): array
+    {
+        if (!str_starts_with($dsn, 'smartwire:')) {
+            throw new SmartWirePDOException("the DSN must start with 'smartwire:' (got '"
+                . substr($dsn, 0, (int) strpos($dsn . ':', ':') + 1) . "')", 'IM002');
+        }
+        $out = [];
+        foreach (explode(';', substr($dsn, strlen('smartwire:'))) as $part) {
+            if (trim($part) === '') {
+                continue;
+            }
+            $eq = strpos($part, '=');
+            if ($eq === false) {
+                throw new SmartWirePDOException("DSN part '$part' is not key=value", 'HY000');
+            }
+            $k = strtolower(trim(substr($part, 0, $eq)));
+            if ($k === 'database') {
+                $k = 'dbname';
+            }
+            if ($k === 'lib') {
+                throw new SmartWirePDOException("DSN key 'lib' is not allowed: a DSN must not load a native "
+                    . 'library. Give the path in the option SmartWirePDO::ATTR_LIB_PATH or in SMARTWIRE_LIB',
+                    'HY000');
+            }
+            if (array_key_exists($k, $out)) {
+                // Two values for one key: neither may win in silence.
+                throw new SmartWirePDOException("DSN key '$k' is given twice", 'HY000');
+            }
+            if (!in_array($k, self::DSN_KEYS, true)) {
+                throw new SmartWirePDOException("unknown DSN key '$k' (known: " . implode(', ', self::DSN_KEYS) . ')',
+                                                'HY000');
+            }
+            $out[$k] = trim(substr($part, $eq + 1));
+        }
+        return $out;
+    }
+
+    /**
+     * @internal Record an error and act by ATTR_ERRMODE: throw (EXCEPTION),
+     * warn and return false (WARNING), or return false (SILENT).
+     */
+    public function fail(\Throwable $e): bool
+    {
+        $info = self::infoOf($e);
+        $this->errorInfo = $info;
+        $mode = $this->attrs[\PDO::ATTR_ERRMODE];
+        if ($mode === \PDO::ERRMODE_EXCEPTION) {
+            throw $e instanceof SmartWirePDOException ? $e
+                : new SmartWirePDOException($info[2], $info[0], $e);
+        }
+        if ($mode === \PDO::ERRMODE_WARNING) {
+            // PDO raises E_WARNING. PHP lets userland code raise only the
+            // E_USER_* levels, so this is E_USER_WARNING (see the README).
+            trigger_error("SmartWirePDO: SQLSTATE[{$info[0]}]: {$info[2]}", E_USER_WARNING);
+        }
+        return false;
+    }
+
+    /** @internal [SQLSTATE, null, message] of an error. */
+    public static function infoOf(\Throwable $e): array
+    {
+        if ($e instanceof SmartWirePDOException) {
+            return $e->errorInfo;
+        }
+        $state = $e instanceof SmartWireException ? ($e->getSqlState() ?? 'HY000') : 'HY000';
+        return [$state, null, $e->getMessage()];
+    }
+
+    /** @internal A successful call clears the error state. */
+    public function clearError(): void
+    {
+        $this->errorInfo = ['00000', null, null];
+    }
+
+    /** @internal The connection attributes that statements read. */
+    public function attr(int $a)
+    {
+        return $this->attrs[$a] ?? null;
+    }
+
+    public function errorCode(): ?string
+    {
+        return $this->errorInfo[0];
+    }
+
+    public function errorInfo(): array
+    {
+        return $this->errorInfo;
+    }
+
+    public function prepare(string $query, array $options = []): SmartWirePDOStatement|false
+    {
+        try {
+            $cls = $this->attrs[\PDO::ATTR_STATEMENT_CLASS];
+            $unbuffered = $this->attrs[self::ATTR_UNBUFFERED];
+            // An option that the driver cannot honour must fail here: in
+            // silence, ATTR_CURSOR => CURSOR_SCROLL would give a forward-only
+            // cursor to code that scrolls back.
+            foreach ($options as $k => $v) {
+                switch ($k) {
+                    case self::ATTR_UNBUFFERED:
+                        $unbuffered = (bool) $v;
+                        break;
+                    case \PDO::ATTR_CURSOR:
+                        if ($v !== \PDO::CURSOR_FWDONLY) {
+                            throw new SmartWirePDOException('prepare(): only ATTR_CURSOR => CURSOR_FWDONLY is '
+                                . 'supported: NPS gives forward-only cursors', 'IM001');
+                        }
+                        break;
+                    case \PDO::ATTR_EMULATE_PREPARES:
+                        break;      // values are always bound on the client
+                    case \PDO::ATTR_STATEMENT_CLASS:
+                        $why = self::statementClassError($v);
+                        if ($why !== null) {
+                            throw new SmartWirePDOException("prepare(): $why", 'HY000');
+                        }
+                        $cls = $v;
+                        break;
+                    default:
+                        throw new SmartWirePDOException("prepare(): option $k is not supported", 'IM001');
+                }
+            }
+            [$sql, $names, $count] = self::placeholders($query);
+            $st = $this->nz->prepare($sql);
+            // As PDO: make the object without its constructor, set up the
+            // statement, then run the constructor of the class (it may be
+            // protected) with the ATTR_STATEMENT_CLASS arguments.
+            $ref = new \ReflectionClass($cls[0]);
+            $stmt = $ref->newInstanceWithoutConstructor();
+            \Closure::bind(function (array $a) { $this->init(...$a); }, $stmt, SmartWirePDOStatement::class)(
+                [$this, $this->nz, $query, $st, $names, $count, (bool) $unbuffered]);
+            $ctor = $ref->getConstructor();
+            if ($ctor !== null) {
+                if (PHP_VERSION_ID < 80100) {
+                    $ctor->setAccessible(true);
+                }
+                $ctor->invokeArgs($stmt, $cls[1] ?? []);
+            }
+            $this->clearError();
+            return $stmt;
+        } catch (SmartWireException | SmartWirePDOException $e) {
+            return $this->fail($e);
+        }
+    }
+
+    /**
+     * Why $v is not a valid ATTR_STATEMENT_CLASS value, or null. The class
+     * must extend SmartWirePDOStatement: the methods of a class that
+     * extends \PDOStatement directly belong to the native PDO drivers and
+     * cannot read a SmartWire result. Its constructor may be protected, as
+     * PDO requires; [class, [args]] passes the arguments to it.
+     */
+    private static function statementClassError($v): ?string
+    {
+        if (!is_array($v) || !isset($v[0]) || !is_string($v[0]) || !class_exists($v[0])) {
+            return 'ATTR_STATEMENT_CLASS must be [class name] or [class name, [constructor arguments]]';
+        }
+        if (!is_a($v[0], SmartWirePDOStatement::class, true)) {
+            return "ATTR_STATEMENT_CLASS: {$v[0]} must extend " . SmartWirePDOStatement::class
+                . ' (a class that extends \PDOStatement directly needs a native PDO driver)';
+        }
+        if (isset($v[1]) && !is_array($v[1])) {
+            return 'ATTR_STATEMENT_CLASS: the constructor arguments must be an array';
+        }
+        if (($v[1] ?? []) !== [] && (new \ReflectionClass($v[0]))->getConstructor() === null) {
+            return "ATTR_STATEMENT_CLASS: {$v[0]} has no constructor, so it takes no constructor arguments";
+        }
+        return null;
+    }
+
+    public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): SmartWirePDOStatement|false
+    {
+        $st = $this->prepare($query);
+        if ($st === false) {
+            return false;
+        }
+        if ($fetchMode !== null && !$st->setFetchMode($fetchMode, ...$fetchModeArgs)) {
+            return false;
+        }
+        return $st->execute() ? $st : false;
+    }
+
+    public function exec(string $statement): int|false
+    {
+        try {
+            $n = $this->nz->execute($statement);
+            $this->clearError();
+            return $n;
+        } catch (SmartWireException $e) {
+            return $this->fail($e);
+        }
+    }
+
+    /**
+     * Quote a value as an NPS string literal: single quotes, every embedded
+     * quote doubled. On NPS a backslash is a plain character, so this is the
+     * complete defence. A NUL byte has no literal and is refused.
+     */
+    public function quote(string $string, int $type = \PDO::PARAM_STR): string|false
+    {
+        if (strpos($string, "\0") !== false) {
+            return $this->fail(new SmartWirePDOException('quote(): the value contains a NUL byte, which has '
+                . 'no NPS string literal', 'HY000'));
+        }
+        $this->clearError();
+        return "'" . str_replace("'", "''", $string) . "'";
+    }
+
+    /*
+     * As PDO: a nested beginTransaction(), and commit() or rollBack() with
+     * no transaction, throw a PDOException in EVERY error mode, with the
+     * texts of PDO, and send nothing. These are mistakes in the calling
+     * code; a false return in ERRMODE_SILENT would hide a lost COMMIT.
+     */
+    public function beginTransaction(): bool
+    {
+        if ($this->nz->inTransaction()) {
+            throw new \PDOException('There is already an active transaction');
+        }
+        return $this->tx(fn() => $this->nz->beginTransaction());
+    }
+
+    public function commit(): bool
+    {
+        if (!$this->nz->inTransaction()) {
+            throw new \PDOException('There is no active transaction');
+        }
+        return $this->tx(fn() => $this->nz->commit());
+    }
+
+    public function rollBack(): bool
+    {
+        if (!$this->nz->inTransaction()) {
+            throw new \PDOException('There is no active transaction');
+        }
+        return $this->tx(fn() => $this->nz->rollBack());
+    }
+
+    public function inTransaction(): bool
+    {
+        return $this->nz->inTransaction();
+    }
+
+    private function tx(callable $call): bool
+    {
+        try {
+            $call();
+            $this->clearError();
+            return true;
+        } catch (SmartWireException $e) {
+            return $this->fail($e);
+        }
+    }
+
+    /** NPS has no last-insert id. Use a sequence: SELECT NEXT VALUE FOR seq. */
+    public function lastInsertId(?string $name = null): string|false
+    {
+        return $this->fail(new SmartWirePDOException('lastInsertId() is not supported: NPS has no '
+            . 'last-insert id; read NEXT VALUE FOR a sequence before the INSERT', 'IM001'));
+    }
+
+    public function getAttribute(int $attribute): mixed
+    {
+        switch ($attribute) {
+            case \PDO::ATTR_DRIVER_NAME:
+                return 'smartwire';
+            case \PDO::ATTR_CLIENT_VERSION:
+                return SmartWire::libraryVersion();
+            case \PDO::ATTR_SERVER_VERSION:
+                return $this->serverVersion;     // read at connect
+            case \PDO::ATTR_SERVER_INFO:
+            case \PDO::ATTR_CONNECTION_STATUS:
+                return 'SmartWire connection to ' . $this->where;
+            case \PDO::ATTR_AUTOCOMMIT:
+                return !$this->nz->inTransaction();
+            case \PDO::ATTR_EMULATE_PREPARES:
+                return true;
+            case \PDO::ATTR_PERSISTENT:
+                return false;
+        }
+        if (array_key_exists($attribute, $this->attrs)) {
+            return $this->attrs[$attribute];
+        }
+        return $this->fail(new SmartWirePDOException("attribute $attribute is not supported", 'IM001'));
+    }
+
+    public function setAttribute(int $attribute, mixed $value): bool
+    {
+        if (!$this->applyAttribute($attribute, $value)) {
+            return $this->fail(new SmartWirePDOException((string) $this->errorInfo[2], (string) $this->errorInfo[0]));
+        }
+        return true;
+    }
+
+    /** Set one attribute; false with errorInfo set when it is refused. */
+    private function applyAttribute(int $a, $v): bool
+    {
+        $bad = function (string $why, string $state = 'HY000'): bool {
+            $this->errorInfo = [$state, null, $why];
+            return false;
+        };
+        switch ($a) {
+            case \PDO::ATTR_ERRMODE:
+                if (!in_array($v, [\PDO::ERRMODE_SILENT, \PDO::ERRMODE_WARNING, \PDO::ERRMODE_EXCEPTION], true)) {
+                    return $bad('invalid ATTR_ERRMODE');
+                }
+                break;
+            case \PDO::ATTR_CASE:
+                if (!in_array($v, [\PDO::CASE_NATURAL, \PDO::CASE_LOWER, \PDO::CASE_UPPER], true)) {
+                    return $bad('invalid ATTR_CASE');
+                }
+                break;
+            case \PDO::ATTR_ORACLE_NULLS:
+                if (!in_array($v, [\PDO::NULL_NATURAL, \PDO::NULL_EMPTY_STRING, \PDO::NULL_TO_STRING], true)) {
+                    return $bad('invalid ATTR_ORACLE_NULLS');
+                }
+                break;
+            case \PDO::ATTR_STRINGIFY_FETCHES:
+                // Each statement reads it at execute(); the value mode of
+                // the shared SmartWire connection does not change.
+                $v = (bool) $v;
+                break;
+            case \PDO::ATTR_DEFAULT_FETCH_MODE:
+                if (!is_int($v)) {
+                    return $bad('invalid ATTR_DEFAULT_FETCH_MODE');
+                }
+                break;
+            case \PDO::ATTR_STATEMENT_CLASS:
+                $why = self::statementClassError($v);
+                if ($why !== null) {
+                    return $bad($why);
+                }
+                break;
+            case \PDO::ATTR_EMULATE_PREPARES:
+                // NPS has no server-side prepare on this protocol: the values
+                // are always bound on the client (injection-safe). Accept the
+                // attribute so that framework defaults work.
+                return true;
+            case \PDO::ATTR_AUTOCOMMIT:
+                if ($v) {
+                    return true;
+                }
+                return $bad('ATTR_AUTOCOMMIT false is not supported: open a transaction with beginTransaction()',
+                            'IM001');
+            case \PDO::ATTR_TIMEOUT:
+                return $bad('ATTR_TIMEOUT is not supported; use SmartWirePDO::ATTR_QUERY_TIMEOUT_MS', 'IM001');
+            case self::ATTR_UNBUFFERED:
+                $v = (bool) $v;
+                break;
+            case self::ATTR_QUERY_TIMEOUT_MS:
+                try {
+                    $this->nz->setQueryTimeout((int) $v);
+                } catch (SmartWireException $e) {
+                    return $bad($e->getMessage());
+                }
+                $v = (int) $v;
+                break;
+            default:
+                return $bad("attribute $a is not supported", 'IM001');
+        }
+        $this->attrs[$a] = $v;
+        return true;
+    }
+
+    /**
+     * Find the placeholders with the lexer rules of libsmartwire (smartwire.c
+     * sw_scan_sql): skip 'literals' and "identifiers" (a doubled quote is an
+     * escape), -- comments to the end of the line and block comments. A
+     * '?' outside them is a positional placeholder; ':name' (letters,
+     * digits, '_') is a named one, and '::' is a cast. Each :name becomes
+     * '?' in the returned SQL, so libsmartwire binds it. Mixed forms throw
+     * HY093. An unterminated literal or comment is left to libsmartwire,
+     * which refuses it.
+     * @return array{0: string, 1: ?list<string>, 2: int} [sql, names or null, count]
+     */
+    public static function placeholders(string $sql): array
+    {
+        $out = '';
+        $names = [];
+        $positional = 0;
+        $len = strlen($sql);
+        $i = 0;
+        while ($i < $len) {
+            $ch = $sql[$i];
+            if ($ch === "'" || $ch === '"') {
+                $j = $i + 1;
+                while ($j < $len) {
+                    if ($sql[$j] === $ch) {
+                        if ($j + 1 < $len && $sql[$j + 1] === $ch) {
+                            $j += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    $j++;
+                }
+                if ($j >= $len) {                 // unterminated: libsmartwire refuses it
+                    return [$out . substr($sql, $i), $names === [] ? null : $names, $names === [] ? $positional : count($names)];
+                }
+                $out .= substr($sql, $i, $j - $i + 1);
+                $i = $j + 1;
+            } elseif ($ch === '-' && ($sql[$i + 1] ?? '') === '-') {
+                $j = strpos($sql, "\n", $i);
+                $j = $j === false ? $len : $j;
+                $out .= substr($sql, $i, $j - $i);
+                $i = $j;
+            } elseif ($ch === '/' && ($sql[$i + 1] ?? '') === '*') {
+                $j = strpos($sql, '*/', $i + 2);
+                if ($j === false) {
+                    return [$out . substr($sql, $i), $names === [] ? null : $names, $names === [] ? $positional : count($names)];
+                }
+                $out .= substr($sql, $i, $j + 2 - $i);
+                $i = $j + 2;
+            } elseif ($ch === '?') {
+                $positional++;
+                $out .= '?';
+                $i++;
+            } elseif ($ch === ':' && ($sql[$i + 1] ?? '') === ':') {
+                $out .= '::';                     // a cast
+                $i += 2;
+            } elseif ($ch === ':' && preg_match('/\G:([A-Za-z0-9_]+)/', $sql, $m, 0, $i)) {
+                $names[] = $m[1];
+                $out .= '?';
+                $i += strlen($m[0]);
+            } else {
+                $out .= $ch;
+                $i++;
+            }
+        }
+        if ($names !== [] && $positional > 0) {
+            throw new SmartWirePDOException('Invalid parameter number: mixed named and positional parameters', 'HY093');
+        }
+        return [$out, $names === [] ? null : $names, $names === [] ? $positional : count($names)];
+    }
+}
+
+}
+
+/**
+ * (#952) The reader of catalog-queries.json and the renderer of DDL.
+ *
+ * catalog-queries.json holds every catalog query and every DDL rule of the
+ * SmartWire drivers as data. This class picks the row for a key and the
+ * server version, builds the SQL text, and renders the DDL statements of an
+ * object. It holds no catalog SQL and no DDL rule: a change of a query or of
+ * a rule is a change of the file. The SmartWire catalog methods
+ * (tables(), columns(), ddl() and so on) use the copy that this file ships
+ * in SHIPPED_JSON. The copy is byte-equal to
+ * smartwire-drivers/catalog-queries.json (test/catalog_952_test.php proves
+ * it), and it is in this file because the SmartWire packages install one
+ * PHP file. SmartWire::setCatalog() takes another document, for a site that
+ * adds or changes a row.
+ */
+final class SmartWireCatalog
+{
+    /** @var array<string, mixed> the decoded document */
+    private array $doc;
+
+    private static ?self $shipped = null;
+
+    /**
+     * @param string|null $json the text of a catalog-queries.json document;
+     *        null = the copy that this file ships
+     * @throws SmartWireException when the text is not a catalog document
+     */
+    public function __construct(?string $json = null)
+    {
+        $doc = json_decode($json ?? self::SHIPPED_JSON, true);
+        // A document without these parts would give "no row" for every key.
+        // That must be an error here, with its cause, not at the first query.
+        if (!is_array($doc) || !is_array($doc['queries'] ?? null)
+            || !is_array($doc['ddl']['objects'] ?? null)
+            || !is_string($doc['ddl']['statement_terminator'] ?? null)
+            || $doc['ddl']['statement_terminator'] === '') {
+            throw new SmartWireException(
+                'the catalog document is not valid: it needs "queries", "ddl.objects" and '
+                . '"ddl.statement_terminator"' . (is_array($doc) ? '' : ' (' . json_last_error_msg() . ')'));
+        }
+        $this->doc = $doc;
+    }
+
+    /** The reader of the shipped copy (made once for each process). */
+    public static function shipped(): self
+    {
+        return self::$shipped ??= new self();
+    }
+
+    /**
+     * The numbers of an NPS version: 'Release 7.2.1.11-P2 [Build 7]' or
+     * '11.2.1.10' gives [11, 2, 1, 10].
+     * @return list<int>
+     */
+    public static function parseVersion(string $text): array
+    {
+        $at = strpos($text, 'Release');
+        $tail = $at === false ? $text : substr($text, $at + 7);
+        if (!preg_match('/\d+(?:\.\d+)*/', $tail, $m)) {
+            throw new SmartWireException("no NPS version in '$text'");
+        }
+        return array_map('intval', explode('.', $m[0]));
+    }
+
+    /** A bound compares on as many numbers as it has: max_nps "7.2" holds 7.2.1.11. */
+    private static function inRange(array $row, array $version): bool
+    {
+        foreach (['min_nps' => -1, 'max_nps' => 1] as $field => $bad) {
+            if (($row[$field] ?? null) === null) {
+                continue;
+            }
+            $bound = self::parseVersion((string) $row[$field]);
+            $have = array_slice($version, 0, count($bound));
+            if (($have <=> $bound) === $bad) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** The first active row, in rule_order, whose version range holds $version. */
+    private static function pick(array $rows, array $version, string $what): array
+    {
+        usort($rows, fn($a, $b) => ($a['rule_order'] ?? 0) <=> ($b['rule_order'] ?? 0));
+        foreach ($rows as $row) {
+            if (($row['is_active'] ?? false) === true && self::inRange($row, $version)) {
+                return $row;
+            }
+        }
+        throw new SmartWireException(sprintf(
+            'the catalog has no active row for %s on NPS %s', $what, implode('.', $version)));
+    }
+
+    /**
+     * The query row for $key on the server version $version.
+     * @param list<int> $version as parseVersion() gives it
+     */
+    public function query(string $key, array $version): array
+    {
+        return self::pick(array_values(array_filter($this->doc['queries'],
+            fn($r) => ($r['key'] ?? null) === $key)), $version, "the query '$key'");
+    }
+
+    /**
+     * The query row that reads the server version. No version is known
+     * before it runs, so this is the first active row of the key
+     * 'nps_version', whatever its version range is.
+     */
+    public function versionQuery(): array
+    {
+        $rows = array_values(array_filter($this->doc['queries'],
+            fn($r) => ($r['key'] ?? null) === 'nps_version' && ($r['is_active'] ?? false) === true));
+        usort($rows, fn($a, $b) => ($a['rule_order'] ?? 0) <=> ($b['rule_order'] ?? 0));
+        if ($rows === []) {
+            throw new SmartWireException("the catalog has no active row for the query 'nps_version'");
+        }
+        return $rows[0];
+    }
+
+    /** The DDL rule row of the object kind $name ('table', 'view', ...) on $version. */
+    public function ddlObject(string $name, array $version): array
+    {
+        return self::pick(array_values(array_filter($this->doc['ddl']['objects'],
+            fn($o) => ($o['object'] ?? null) === $name)), $version, "the DDL object '$name'");
+    }
+
+    /**
+     * A name as a quoted identifier: "My Table". A double quote in the name
+     * is doubled. The name is used as NPS stores it: no case folding.
+     * @throws SmartWireException for an empty name or a NUL byte
+     */
+    public static function quoteIdent(string $name): string
+    {
+        // An empty name must not mean "the current database" in silence,
+        // and a NUL byte would cut the SQL text short in the C library.
+        if ($name === '') {
+            throw new SmartWireException('an identifier is empty; nothing was sent');
+        }
+        if (strpos($name, "\0") !== false) {
+            throw new SmartWireException('an identifier contains a NUL byte; nothing was sent');
+        }
+        return '"' . str_replace('"', '""', $name) . '"';
+    }
+
+    /**
+     * A text as a string literal: 'customer''s name'. A single quote is
+     * doubled; NPS gives a backslash no meaning in a literal.
+     * @throws SmartWireException for a NUL byte
+     */
+    public static function quoteLiteral(string $text): string
+    {
+        if (strpos($text, "\0") !== false) {
+            throw new SmartWireException('a text for a literal contains a NUL byte; nothing was sent');
+        }
+        return "'" . str_replace("'", "''", $text) . "'";
+    }
+
+    /**
+     * The positions of each :name outside literals, quoted names and ::
+     * casts.
+     * @return list<array{0:int,1:int,2:string}> [start, end, name]
+     */
+    private static function namedParams(string $sql): array
+    {
+        $out = [];
+        $n = strlen($sql);
+        for ($i = 0; $i < $n;) {
+            $ch = $sql[$i];
+            if ($ch === "'" || $ch === '"') {
+                for ($j = $i + 1; $j < $n; $j++) {
+                    if ($sql[$j] === $ch) {
+                        if ($j + 1 < $n && $sql[$j + 1] === $ch) {     // '' or "" inside the text
+                            $j++;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                $i = $j + 1;
+                continue;
+            }
+            if ($ch === ':') {
+                if ($i + 1 < $n && $sql[$i + 1] === ':') {             // a cast such as '0'::NUMERIC
+                    $i += 2;
+                    continue;
+                }
+                if (preg_match('/\G[A-Za-z_][A-Za-z0-9_]*/', $sql, $m, 0, $i + 1)) {
+                    $out[] = [$i, $i + 1 + strlen($m[0]), $m[0]];
+                    $i += 1 + strlen($m[0]);
+                    continue;
+                }
+            }
+            $i++;
+        }
+        return $out;
+    }
+
+    /**
+     * Build the SQL text of a query row.
+     *
+     * {FROM} becomes the view of the row, with "<database>".. before it when
+     * the parameter 'database' has a value; {IDENT:x} becomes the quoted
+     * identifier x. Each :name of the kind 'value' or 'like' becomes a '?',
+     * and its value goes into the returned list, for
+     * SmartWire::queryParams(). Each :name of the kind 'int' becomes its
+     * digits. A parameter that is absent or null takes its default. A
+     * required parameter with no value is an error, never a NULL bind:
+     * "schema LIKE NULL" gives no rows, which reads as "no tables".
+     *
+     * @param array<string, mixed> $row a query row of the document
+     * @param array<string, string|int|null> $params parameter name => value
+     * @param bool $allDatabases read the _xdb view of the row, which holds
+     *        the rows of every database
+     * @return array{0:string,1:list<string>} the SQL text and the values of its '?'
+     * @throws SmartWireException for an unknown, missing or wrong parameter
+     */
+    public static function build(array $row, array $params = [], bool $allDatabases = false): array
+    {
+        $key = (string) ($row['key'] ?? '?');
+        $defs = [];
+        foreach ($row['params'] ?? [] as $p) {
+            $defs[$p['name']] = $p;
+        }
+        $unknown = array_diff(array_keys($params), array_keys($defs));
+        if ($unknown !== []) {
+            sort($unknown);
+            throw new SmartWireException(
+                "the catalog query '$key' has no parameter " . implode(', ', $unknown) . '; nothing was sent');
+        }
+        $values = [];
+        foreach ($defs as $name => $p) {
+            $v = $params[$name] ?? $p['default'] ?? null;
+            if ($v === null && !empty($p['required'])) {
+                throw new SmartWireException("the catalog query '$key' needs the parameter '$name'; nothing was sent");
+            }
+            if ($v !== null) {
+                $kind = $p['kind'] ?? '';
+                if ($kind === 'int') {
+                    // The digits go into the SQL text as they are, so only
+                    // an integer can pass.
+                    if (!is_int($v) && !(is_string($v) && preg_match('/^-?\d{1,18}$/', $v))) {
+                        throw new SmartWireException(
+                            "the catalog query '$key': the parameter '$name' must be an integer; nothing was sent");
+                    }
+                    $v = (int) $v;
+                } elseif (is_string($v) || is_int($v)) {
+                    $v = (string) $v;
+                    if ($kind === 'identifier') {
+                        self::quoteIdent($v);            // refuses '' and NUL now, before any other work
+                    } elseif (strpos($v, "\0") !== false) {
+                        throw new SmartWireException(
+                            "the catalog query '$key': the parameter '$name' contains a NUL byte; nothing was sent");
+                    }
+                } else {
+                    throw new SmartWireException(sprintf(
+                        "the catalog query '%s': the parameter '%s' is %s; it must be a string or an integer; nothing was sent",
+                        $key, $name, get_debug_type($v)));
+                }
+            }
+            $values[$name] = $v;
+        }
+        $database = $values['database'] ?? null;
+        if ($allDatabases) {
+            if (($row['xdb_view'] ?? null) === null) {
+                throw new SmartWireException(
+                    "the catalog query '$key' has no view of every database; nothing was sent");
+            }
+            if ($database !== null) {
+                throw new SmartWireException(
+                    "the catalog query '$key': give a database or ask for every database, not both; nothing was sent");
+            }
+        }
+        // {FROM}, {FROM:_v_view} and {IDENT:name} are filled in ONE pass: a
+        // value put in by one placeholder is never scanned again, so a
+        // database named "{IDENT:schema}" stays inside its quotes.
+        $sql = preg_replace_callback('/\{FROM(?::(_v_[a-z0-9_]+))?\}|\{IDENT:([a-z_][a-z0-9_]*)\}/',
+            function (array $m) use ($row, $values, $database, $allDatabases, $key) {
+                if (($m[2] ?? '') === '') {
+                    $other = $m[1] ?? '';
+                    if ($allDatabases) {
+                        if ($other !== '') {
+                            throw new SmartWireException(
+                                "the catalog query '$key' joins a second view, which has no form for every database; nothing was sent");
+                        }
+                        return $row['xdb_view'];
+                    }
+                    return ($database !== null ? self::quoteIdent($database) . '..' : '')
+                        . ($other !== '' ? $other : $row['view']);
+                }
+                $v = $values[$m[2]] ?? null;
+                if ($v === null) {
+                    throw new SmartWireException(
+                        "the catalog query '$key' needs the identifier '{$m[2]}'; nothing was sent");
+                }
+                return self::quoteIdent((string) $v);
+            }, (string) $row['sql']);
+        $out = '';
+        $ordered = [];
+        $last = 0;
+        foreach (self::namedParams($sql) as [$start, $end, $name]) {
+            if (!isset($defs[$name])) {
+                throw new SmartWireException(
+                    "the catalog query '$key' uses :$name, which is not in its params; nothing was sent");
+            }
+            $out .= substr($sql, $last, $start - $last);
+            if (($defs[$name]['kind'] ?? '') === 'int') {
+                $out .= (string) $values[$name];
+            } else {
+                $out .= '?';
+                $ordered[] = $values[$name];
+            }
+            $last = $end;
+        }
+        return [$out . substr($sql, $last), $ordered];
+    }
+
+    /**
+     * True for boolean true, a number other than 0, and a text other than
+     * '', 'f', 'false', '0' and 'no' (any case). null is false.
+     */
+    public static function isTrue($v): bool
+    {
+        if ($v === null) {
+            return false;
+        }
+        if (is_bool($v)) {
+            return $v;
+        }
+        if (is_int($v) || is_float($v)) {
+            return $v != 0;
+        }
+        return !in_array(strtolower(trim((string) $v)), ['', 'f', 'false', '0', 'no'], true);
+    }
+
+    /** True when a value is there: DEFAULT 0 is set, although '0' is not true. */
+    public static function isSet($v): bool
+    {
+        return $v !== null && $v !== '';
+    }
+
+    /** The test of a clause or of a part: 'if' is a BOOLEAN test, 'if_set' a presence test. */
+    private static function passes(array $spec, callable $get): bool
+    {
+        if (!empty($spec['if']) && !self::isTrue($get($spec['if']))) {
+            return false;
+        }
+        if (!empty($spec['if_set']) && !self::isSet($get($spec['if_set']))) {
+            return false;
+        }
+        return true;
+    }
+
+    /** The text of a value in a template: null is '', a boolean is true or false. */
+    private static function text($v): string
+    {
+        return $v === null ? '' : (is_bool($v) ? ($v ? 'true' : 'false') : (string) $v);
+    }
+
+    private static function fmt(string $template, callable $get): string
+    {
+        return preg_replace_callback('/\{([a-z_][a-z0-9_]*)(?::(ident|literal))?\}/',
+            function (array $m) use ($get) {
+                $v = $get($m[1]);
+                $how = $m[2] ?? '';
+                if ($how === 'ident') {
+                    // A NULL name is '' here, and quoteIdent() refuses it:
+                    // it must never become the identifier "".
+                    return self::quoteIdent(self::text($v));
+                }
+                return $how === 'literal' ? self::quoteLiteral(self::text($v)) : self::text($v);
+            }, $template);
+    }
+
+    /** A field comes from the lists of the group, the parts, the row, the object row, then the parameters. */
+    private static function lookup(array $clause, ?array $row, array $objRow, array $params, array $extra): callable
+    {
+        $parts = $clause['parts'] ?? [];
+        $get = function (string $name) use (&$get, $parts, $row, $objRow, $params, $extra) {
+            if (array_key_exists($name, $extra)) {
+                return $extra[$name];
+            }
+            if (isset($parts[$name])) {
+                $p = $parts[$name];
+                return self::fmt(self::passes($p, $get) ? $p['then'] : ($p['else'] ?? ''), $get);
+            }
+            foreach ([$row, $objRow, $params] as $src) {
+                if ($src !== null && array_key_exists($name, $src)) {
+                    return $src[$name];
+                }
+            }
+            throw new SmartWireException(
+                "the DDL field '$name' is not in the row, the object row or the parameters");
+        };
+        return $get;
+    }
+
+    /**
+     * Apply the empty_means of a query row: no row where it is 'not_found'
+     * is an error (no such object), never an empty answer.
+     */
+    public static function checkRows(array $row, array $rows): array
+    {
+        if ($rows === [] && ($row['empty_means'] ?? null) === 'not_found') {
+            throw new SmartWireException(
+                "the catalog query '" . ($row['key'] ?? '?') . "' found no row: no such object", '42704');
+        }
+        return $rows;
+    }
+
+    /**
+     * Render the DDL statements of one object.
+     *
+     * @param string $name the object kind: 'table', 'view', 'procedure', 'synonym', 'sequence'
+     * @param list<int> $version the server version, as parseVersion() gives it
+     * @param array<string, string|int|null> $params the parameters of the DDL rule
+     * @param callable(string, array): list<array<string, mixed>> $fetch runs
+     *        the query of a key with its parameters and gives the rows,
+     *        keyed by the lower-case column names of the file
+     * @return list<string> the statements in order, each with its terminator
+     * @throws SmartWireException when the object does not exist, a guard
+     *         refuses it, or a read fails. It never gives empty DDL.
+     */
+    public function renderDdl(string $name, array $version, array $params, callable $fetch): array
+    {
+        $obj = $this->ddlObject($name, $version);
+        $term = $this->doc['ddl']['statement_terminator'];
+        $shown = json_encode($params, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $known = array_column($obj['params'] ?? [], 'name');
+        $unknown = array_diff(array_keys($params), $known);
+        if ($unknown !== []) {
+            throw new SmartWireException(
+                "the DDL of a $name has no parameter " . implode(', ', $unknown) . '; nothing was sent');
+        }
+        $rows = [];
+        foreach ($obj['sources'] as $src => $key) {
+            $qrow = $this->query($key, $version);
+            $names = array_column($qrow['params'] ?? [], 'name');
+            $rows[$src] = self::checkRows($qrow, $fetch($key, array_intersect_key($params, array_flip($names))));
+        }
+        $found = $rows[$obj['object_source']];
+        if (count($found) !== 1) {
+            // Two object rows must not give the DDL of one of them.
+            throw new SmartWireException(sprintf('%s %s: %d object rows, not 1', $name, $shown, count($found)));
+        }
+        $objRow = $found[0];
+        foreach ($obj['guards'] ?? [] as $g) {
+            $v = $objRow[$g['field']] ?? null;
+            if ((array_key_exists('in', $g) && !in_array($v, $g['in'], true))
+                || (!empty($g['set']) && !self::isSet($v))) {
+                throw new SmartWireException(sprintf('%s %s: %s is %s: %s', $name, $shown, $g['field'],
+                    var_export($v, true), $g['reason'] ?? 'refused'), '0A000');
+            }
+        }
+        $statements = [];
+        $current = null;
+        foreach ($obj['clause_order'] as $cname) {
+            $clause = $obj['clauses'][$cname];
+            $hasSource = !empty($clause['source']);
+            $srcRows = array_values(array_filter($hasSource ? $rows[$clause['source']] : [$objRow],
+                fn($r) => self::passes($clause, fn($f) => $r[$f] ?? null)));
+            $items = [];
+            $groupBy = $clause['group_by'] ?? null;
+            if ($groupBy !== null && $groupBy !== '') {
+                $groups = [];
+                foreach ($srcRows as $r) {
+                    $v = $groupBy === '*' ? '*' : ($r[$groupBy] ?? null);
+                    $groups[$v === null ? "\0null" : 'v' . self::text($v)][] = $r;
+                }
+                foreach ($groups as $grp) {
+                    $extra = [];
+                    foreach ($clause['lists'] ?? [] as $listName => $field) {
+                        // A name that is missing or NULL is '' here, and
+                        // quoteIdent() refuses it.
+                        $extra[$listName] = implode(', ', array_map(
+                            fn($r) => self::quoteIdent(self::text($r[$field] ?? null)), $grp));
+                    }
+                    $items[] = self::fmt($clause['template'], self::lookup($clause, $grp[0], $objRow, $params, $extra));
+                }
+            } else {
+                foreach ($srcRows as $r) {
+                    $items[] = self::fmt($clause['template'], self::lookup($clause, $r, $objRow, $params, []));
+                }
+            }
+            if ($items !== []) {
+                if ($hasSource && !empty($clause['new_statement'])) {
+                    foreach ($items as $t) {
+                        $statements[] = ($clause['prefix'] ?? '') . $t . ($clause['suffix'] ?? '');
+                    }
+                    $current = null;
+                    continue;
+                }
+                $text = ($clause['prefix'] ?? '') . implode($clause['separator'] ?? '', $items) . ($clause['suffix'] ?? '');
+            } elseif ($hasSource && array_key_exists('if_empty', $clause)) {
+                $text = $clause['if_empty'];
+            } else {
+                continue;
+            }
+            if (!empty($clause['new_statement']) || $current === null) {
+                $statements[] = $text;
+                $current = count($statements) - 1;
+            } else {
+                $statements[$current] .= $text;
+            }
+        }
+        if ($statements === []) {
+            throw new SmartWireException("$name $shown: the DDL rule gave no statement");
+        }
+        return array_map(fn($s) => str_ends_with(rtrim($s), $term) ? $s : rtrim($s, "\n") . $term, $statements);
+    }
+
+    /**
+     * The name of the parameter that holds the object name of a DDL rule:
+     * the one parameter that is not 'database', 'schema' or 'arguments'.
+     */
+    public function ddlNameParam(string $name, array $version): string
+    {
+        $obj = $this->ddlObject($name, $version);
+        $own = array_values(array_diff(array_column($obj['params'] ?? [], 'name'),
+                                       ['database', 'schema', 'arguments']));
+        if (count($own) !== 1) {
+            throw new SmartWireException(
+                "the DDL rule of a $name has no single name parameter; use ddlStatements() with named parameters");
+        }
+        return $own[0];
+    }
+
+    /** The parameter names of the DDL rule of an object kind. @return list<string> */
+    public function ddlParamNames(string $name, array $version): array
+    {
+        return array_column($this->ddlObject($name, $version)['params'] ?? [], 'name');
+    }
+
+    /**
+     * The shipped copy of smartwire-drivers/catalog-queries.json, byte for
+     * byte (without the last newline). Do not edit it here: change the
+     * master file and run `php test/catalog_952_test.php --update`.
+     */
+    public const SHIPPED_JSON = <<<'SMARTWIRE_CATALOG_JSON'
+{
+  "_about": "Catalog queries and DDL rules that the SmartWire drivers share (#943). Rows are data: add or change a row, not code. A reader picks, for a key, the first row in rule_order with is_active=true whose version range holds the server version; min_nps and max_nps compare on as many numbers as they have, so max_nps '7.2' holds 7.2.1.11 and null means no limit. SQL placeholders: :name is a bound value of the 'params' list (a driver binds it in its own style); {FROM} is the 'view' of the row and {FROM:_v_x} names another view, each as \"<database>\"..view when the database parameter is set; {IDENT:name} is the parameter as a quoted identifier. Param kinds: 'value' (exact, as NPS stores the name: unquoted names are upper case), 'like' (a LIKE pattern, default '%'), 'int', 'identifier'. 'columns' lists the result columns in order. 'xdb_view' is the cross-database form of 'view' (one query for all databases) when it exists; NPS refuses it to a user without the right ('Permission denied'), so a reader falls back to the view of each database. Each driver ships a byte-equal copy of this file; the gate packaging/tests/test_catalog_queries_943.py fails when a copy differs. packaging/catalog_queries.py is the reference reader and validator.",
+  "version": 1,
+  "parameter_contract": {
+    "_about": "How a driver passes parameters. Read it as data; a driver must not guess.",
+    "identifier_case": "stored",
+    "identifier_case_about": "A 'value' or 'identifier' parameter is the name exactly as NPS stores it: an unquoted name is upper case, a quoted name keeps its case, spaces and hyphens. The driver must not fold the case and must not add quotes: the reader quotes an 'identifier' itself and binds a 'value' as text. An empty identifier is an error. NPS refuses a double quote inside a name (\"invalid character\", live 7.2 and 11.2); the reader still doubles one.",
+    "null_means_default": true,
+    "null_means_default_about": "A parameter that is absent or NULL takes its 'default' (for a 'like' pattern '%', which matches every name). A required parameter with no value is an error, never a NULL bind.",
+    "like_escape": "\\",
+    "like_escape_about": "NPS LIKE takes backslash as the escape character with no ESCAPE clause (live 7.2 and 11.2). To match a name that holds '_' or '%' as such, put a backslash before each '_', '%' and backslash: I943\\_T matches I943_T and not I943XT.",
+    "empty_means": [
+      "not_found",
+      "empty"
+    ],
+    "empty_means_about": "Per query: 'not_found' means no row is an error (no such object); 'empty' means no row is a valid answer (no keys, RANDOM distribution).",
+    "xdb_view_about": "Only a query with no 'value' parameter may have an xdb_view. An exact lookup reads the view of one database: the _xdb view would give the rows of every database with the same schema and name."
+  },
+  "queries": [
+    {
+      "key": "nps_version",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": null,
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT version() AS version",
+      "params": [],
+      "columns": [
+        "version"
+      ],
+      "used_by": [
+        "sqlalchemy _get_server_version_info"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "Gives 'Release 7.2.1.11-P2 [Build 7]' or 'Release 11.2.1.10 [Build 300]'. A reader takes the numbers after 'Release' and compares them with min_nps and max_nps."
+    },
+    {
+      "key": "databases",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": null,
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, owner, objid, defschema, encoding FROM _v_database WHERE database LIKE :database_pattern ORDER BY database",
+      "params": [
+        {
+          "name": "database_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        }
+      ],
+      "columns": [
+        "database",
+        "owner",
+        "objid",
+        "defschema",
+        "encoding"
+      ],
+      "used_by": [
+        "jdbc getCatalogs"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "_v_database is global: it has no per-database or _xdb form."
+    },
+    {
+      "key": "schemas",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_schema",
+      "xdb_view": "_v_schema_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, owner, schemaid FROM {FROM} WHERE schema LIKE :schema_pattern AND schemaid > :min_schemaid ORDER BY database, schema",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_schemaid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "owner",
+        "schemaid"
+      ],
+      "used_by": [
+        "jdbc getSchemas",
+        "sqlalchemy get_schema_names"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "min_schemaid (default 200000, as SQLAlchemy uses) hides the system schemas such as DEFINITION_SCHEMA and INFORMATION_SCHEMA; min_schemaid=0 lists them. The lab test database had no schema below 200000. The lab users get 'Permission denied' on the _xdb view."
+    },
+    {
+      "key": "tables",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_table",
+      "xdb_view": "_v_table_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND tablename LIKE :table_pattern AND objtype LIKE :objtype_pattern AND objid > :min_objid ORDER BY database, schema, tablename",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "table_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "objtype_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "tablename",
+        "objtype",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [
+        "jdbc getTables",
+        "sqlalchemy get_table_names",
+        "pyida ida_tables (reads _v_objects)"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "OBJTYPE is 'TABLE', 'EXTERNAL TABLE' or 'TEMP TABLE'. In a LIKE pattern '_' matches any one character: use the exact key 'table' for one table."
+    },
+    {
+      "key": "table",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_table",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM {FROM} WHERE schema = :schema AND tablename = :relation AND objid > :min_objid",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "tablename",
+        "objtype",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [
+        "sqlalchemy get_table_oid",
+        "sqlalchemy has_table"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "One table, by the names as NPS stores them (unquoted names are upper case). No row means no such table. OBJTYPE can be 'EXTERNAL TABLE' or 'TEMP TABLE': the table DDL rule refuses both."
+    },
+    {
+      "key": "views",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_view",
+      "xdb_view": "_v_view_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, viewname, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND viewname LIKE :view_pattern AND objid > :min_objid ORDER BY database, schema, viewname",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "view_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "viewname",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [
+        "jdbc getTables",
+        "sqlalchemy get_view_names"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "Every database also shows about 310 built-in system views (objid < 200000; 309 on 7.2, 311 on 11.2). min_objid=0 lists them too."
+    },
+    {
+      "key": "view",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_view",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, viewname, owner, description, definition FROM {FROM} WHERE schema = :schema AND viewname = :view",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "view",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "viewname",
+        "owner",
+        "description",
+        "definition"
+      ],
+      "used_by": [
+        "sqlalchemy get_view_definition"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "DEFINITION is the text that NPS keeps after it rewrites the view, with a ';' at the end, for example: SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC); The same on 7.2 and 11.2."
+    },
+    {
+      "key": "columns",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_column",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM {FROM} WHERE schema = :schema AND name = :relation ORDER BY attnum",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "relation_type",
+        "attnum",
+        "attname",
+        "format_type",
+        "attnotnull",
+        "coldefault",
+        "description",
+        "atttypid",
+        "attcolleng"
+      ],
+      "used_by": [
+        "jdbc getColumns",
+        "sqlalchemy get_columns"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "Works for a table, a view and a sequence (RELATION_TYPE TABLE, VIEW, SEQUENCE). FORMAT_TYPE carries the size: CHARACTER VARYING(20), NUMERIC(12,3), NATIONAL CHARACTER VARYING(30). COLDEFAULT is the catalog text: 'x'::\"NVARCHAR\" for a VARCHAR column with DEFAULT 'x', 0, NOW(). ATTNOTNULL is BOOLEAN."
+    },
+    {
+      "key": "distribution_columns",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_table_dist_map",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, tablename, distseqno, attname FROM {FROM} WHERE schema = :schema AND tablename = :relation ORDER BY distseqno",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "tablename",
+        "distseqno",
+        "attname"
+      ],
+      "used_by": [
+        "sqlalchemy get_table_options"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "No row means DISTRIBUTE ON RANDOM. DISTSEQNO keeps the order of DISTRIBUTE ON (CUST, ID)."
+    },
+    {
+      "key": "organize_columns",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_table_organize_column",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM {FROM} o JOIN {FROM:_v_table} t ON t.objid = o.objid WHERE o.schema = :schema AND o.tablename = :relation ORDER BY o.orgseqno",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "tablename",
+        "orgseqno",
+        "attname"
+      ],
+      "used_by": [
+        "sqlalchemy get_table_options"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "This view has no DATABASE and no OWNER column (7.2 and 11.2), so the query takes DATABASE from _v_table of the same database. No row means no ORGANIZE ON."
+    },
+    {
+      "key": "primary_key",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_keydata",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM {FROM} WHERE contype = 'p' AND schema = :schema AND relation = :relation ORDER BY conseq",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "constraintname",
+        "conseq",
+        "attname",
+        "deferrable",
+        "deferred"
+      ],
+      "used_by": [
+        "jdbc getPrimaryKeys",
+        "sqlalchemy get_pk_constraint"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "One row per key column. NPS records the key but does not enforce it. DEFERRABLE is 'NOT DEFERRABLE' and DEFERRED is 'INITIALLY IMMEDIATE' by default."
+    },
+    {
+      "key": "unique_keys",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_keydata",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM {FROM} WHERE contype = 'u' AND schema = :schema AND relation = :relation ORDER BY constraintname, conseq",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "constraintname",
+        "conseq",
+        "attname",
+        "deferrable",
+        "deferred"
+      ],
+      "used_by": [
+        "jdbc getIndexInfo",
+        "sqlalchemy get_unique_constraints"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "One row per key column, grouped by CONSTRAINTNAME."
+    },
+    {
+      "key": "foreign_keys",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_keydata",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM {FROM} WHERE contype = 'f' AND schema = :schema AND relation = :relation ORDER BY constraintname, conseq",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "constraintname",
+        "conseq",
+        "attname",
+        "pkdatabase",
+        "pkschema",
+        "pkrelation",
+        "pkattname",
+        "pkconseq",
+        "updt_type",
+        "del_type",
+        "match_type",
+        "deferrable",
+        "deferred",
+        "refconstrname"
+      ],
+      "used_by": [
+        "jdbc getImportedKeys",
+        "sqlalchemy get_foreign_keys"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "The keys of this table that refer to other tables. UPDT_TYPE and DEL_TYPE are 'NO ACTION', 'CASCADE' and so on. MATCH_TYPE is 'UNSPECIFIED'. REFCONSTRNAME is the referred key; it is '' (not NULL) on a primary or unique key row."
+    },
+    {
+      "key": "referencing_keys",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_keydata",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM {FROM} WHERE contype = 'f' AND pkschema = :schema AND pkrelation = :relation ORDER BY database, schema, relation, constraintname, conseq",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "constraintname",
+        "conseq",
+        "attname",
+        "pkdatabase",
+        "pkschema",
+        "pkrelation",
+        "pkattname",
+        "pkconseq",
+        "updt_type",
+        "del_type",
+        "match_type",
+        "deferrable",
+        "deferred",
+        "refconstrname"
+      ],
+      "used_by": [
+        "jdbc getExportedKeys"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "The foreign keys of other tables that refer to this table. NPS keeps a foreign key in the catalog of the database of the referring table."
+    },
+    {
+      "key": "procedures",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_procedure",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND procedure LIKE :procedure_pattern ORDER BY database, schema, procedure, proceduresignature",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "procedure_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "procedure",
+        "proceduresignature",
+        "arguments",
+        "numargs",
+        "returns",
+        "varargs",
+        "executedasowner",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [
+        "jdbc getProcedures",
+        "jdbc getProcedureColumns"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "_v_procedure has no _xdb form: read it in each database. ARGUMENTS is '(INTEGER, CHARACTER VARYING(20))'; a VARARGS procedure has '()' and VARARGS true. EXECUTEDASOWNER is BOOLEAN: false means EXECUTE AS CALLER."
+    },
+    {
+      "key": "procedure_definition",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_procedure",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, procedure, proceduresignature, arguments, returns, varargs, executedasowner, owner, description, proceduresource FROM {FROM} WHERE schema = :schema AND procedure = :procedure AND arguments = :arguments",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "procedure",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "arguments",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "procedure",
+        "proceduresignature",
+        "arguments",
+        "returns",
+        "varargs",
+        "executedasowner",
+        "owner",
+        "description",
+        "proceduresource"
+      ],
+      "used_by": [],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "One overload, by the name and ARGUMENTS as NPS stores them: P and (INTEGER, CHARACTER VARYING(20)). Do not look it up by PROCEDURESIGNATURE: NPS keeps the name there as the CREATE wrote it, so a quoted CREATE gives \"P\"(INTEGER) and an unquoted one P(INTEGER) (live 7.2). PROCEDURESOURCE is the text between BEGIN_PROC and END_PROC, with its newlines."
+    },
+    {
+      "key": "synonyms",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_synonym",
+      "xdb_view": "_v_synonym_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND synonym_name LIKE :synonym_pattern ORDER BY database, schema, synonym_name",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "synonym_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "synonym_name",
+        "refdatabase",
+        "refschema",
+        "refobjname",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "REFDATABASE, REFSCHEMA and REFOBJNAME name the object as the CREATE SYNONYM gave it."
+    },
+    {
+      "key": "synonym",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_synonym",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM {FROM} WHERE schema = :schema AND synonym_name = :synonym",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "synonym",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "synonym_name",
+        "refdatabase",
+        "refschema",
+        "refobjname",
+        "owner",
+        "description"
+      ],
+      "used_by": [],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": ""
+    },
+    {
+      "key": "sequences",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_sequence",
+      "xdb_view": "_v_sequence_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, seqname, owner, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND seqname LIKE :sequence_pattern AND objid > :min_objid ORDER BY database, schema, seqname",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "sequence_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "seqname",
+        "owner",
+        "objid"
+      ],
+      "used_by": [
+        "sqlalchemy has_sequence"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "_v_sequence has no START, INCREMENT or limits: see 'sequence_attributes'."
+    },
+    {
+      "key": "sequence_attributes",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": null,
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM {IDENT:database}.{IDENT:schema}.{IDENT:sequence}",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "identifier",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "sequence",
+          "kind": "identifier",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "sequence_name",
+        "data_type",
+        "datatype",
+        "last_value",
+        "increment_by",
+        "min_value",
+        "max_value",
+        "is_cycled",
+        "is_called",
+        "cache_value",
+        "start_with"
+      ],
+      "used_by": [],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "A sequence reads as a one-row relation. The lab users get 'Permission denied' on _vt_sequence. DATATYPE is the type OID: 20 BIGINT, 23 INTEGER, 21 SMALLINT, 2500 BYTEINT (live, 7.2 and 11.2); another OID gives a NULL DATA_TYPE, and the sequence DDL rule refuses it. START_WITH is LAST_VALUE before the first NEXT VALUE, else the next value; NPS hands out values from a cache, so a new sequence that starts there gives no value twice. Version difference: CACHE_VALUE of a default INTEGER sequence is 10000 on 7.2 and 100000 on 11.2. CREATE SEQUENCE has no CACHE clause, so the DDL omits it."
+    }
+  ],
+  "ddl": {
+    "_about": "DDL reconstruction rules as data (#943). A renderer picks the first active object row for the server version, in rule_order, as for the queries. It runs each query of 'sources' with the object parameters; the first row of 'object_source' is the object row. Each source keeps the 'empty_means' of its query: no row where it is 'not_found' is an error, never empty DDL, and more than one object row is an error too. Each guard of 'guards' must hold on the object row ({field, in: [values]} or {field, set: true}), else the renderer refuses with the guard reason. It then renders the clauses in 'clause_order'. A clause with 'new_statement' starts a new statement; with a 'source', each rendered row or group is a statement of its own. A clause without 'new_statement' adds its text to the current statement. The renderer gives the statements in order and adds 'statement_terminator' to each one that does not already end with it. Clause fields: 'source' (a source name; none means the object row only); 'if' (a field: render only a row where it is true); 'if_set' (a field: render only a row where it is not NULL and not ''); 'group_by' (a field: render once for each group of rows with the same value, in the order of the first row; '*' makes one group of all rows); 'lists' ({name: field}: in a group, the field of each row as a quoted identifier, joined with ', '); 'template'; 'separator' (between rendered rows or groups); 'prefix' and 'suffix' (around the joined text when it is not empty); 'if_empty' (the text when the source has no row); 'parts' ({name: {if or if_set, then, else}}: a template chosen by a field). Placeholders: {field} the raw text, {field:ident} a quoted identifier (\" doubled), {field:literal} a string literal (' doubled). A field comes from the current row, then the object row, then the parameters. A field is true when it is boolean true, a number other than 0, or a text other than '', 'f', 'false', '0', 'no' (any case); NULL is false. Use 'if' only for a BOOLEAN column and 'if_set' for a value: with 'if', a DEFAULT 0 reads as false (the live round trip lost one). The live run renders each active object, drops the object, runs the DDL and compares the catalog rows before and after.",
+    "statement_terminator": ";",
+    "objects": [
+      {
+        "object": "table",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": false,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "relation",
+            "kind": "value",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "table": "table",
+          "columns": "columns",
+          "primary_key": "primary_key",
+          "unique_keys": "unique_keys",
+          "foreign_keys": "foreign_keys",
+          "distribution_columns": "distribution_columns",
+          "organize_columns": "organize_columns"
+        },
+        "object_source": "table",
+        "guards": [
+          {
+            "field": "objtype",
+            "in": [
+              "TABLE"
+            ],
+            "reason": "only a permanent table: an EXTERNAL TABLE or a TEMP TABLE needs other DDL"
+          }
+        ],
+        "clause_order": [
+          "create",
+          "columns",
+          "primary_key",
+          "unique_keys",
+          "foreign_keys",
+          "close",
+          "distribute",
+          "organize",
+          "table_comment",
+          "column_comments"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE TABLE {schema:ident}.{tablename:ident}\n(\n"
+          },
+          "columns": {
+            "source": "columns",
+            "template": "    {attname:ident} {format_type}{default}{not_null}",
+            "separator": ",\n",
+            "parts": {
+              "default": {
+                "if_set": "coldefault",
+                "then": " DEFAULT {coldefault}",
+                "else": ""
+              },
+              "not_null": {
+                "if": "attnotnull",
+                "then": " NOT NULL",
+                "else": ""
+              }
+            }
+          },
+          "primary_key": {
+            "source": "primary_key",
+            "group_by": "constraintname",
+            "lists": {
+              "columns": "attname"
+            },
+            "template": ",\n    CONSTRAINT {constraintname:ident} PRIMARY KEY ({columns})"
+          },
+          "unique_keys": {
+            "source": "unique_keys",
+            "group_by": "constraintname",
+            "lists": {
+              "columns": "attname"
+            },
+            "template": ",\n    CONSTRAINT {constraintname:ident} UNIQUE ({columns})"
+          },
+          "foreign_keys": {
+            "source": "foreign_keys",
+            "group_by": "constraintname",
+            "lists": {
+              "columns": "attname",
+              "pk_columns": "pkattname"
+            },
+            "template": ",\n    CONSTRAINT {constraintname:ident} FOREIGN KEY ({columns}) REFERENCES {pkschema:ident}.{pkrelation:ident} ({pk_columns}) ON UPDATE {updt_type} ON DELETE {del_type}"
+          },
+          "close": {
+            "template": "\n)\n"
+          },
+          "distribute": {
+            "source": "distribution_columns",
+            "group_by": "*",
+            "lists": {
+              "columns": "attname"
+            },
+            "template": "DISTRIBUTE ON ({columns})",
+            "if_empty": "DISTRIBUTE ON RANDOM"
+          },
+          "organize": {
+            "source": "organize_columns",
+            "group_by": "*",
+            "lists": {
+              "columns": "attname"
+            },
+            "template": "\nORGANIZE ON ({columns})"
+          },
+          "table_comment": {
+            "if_set": "description",
+            "new_statement": true,
+            "template": "COMMENT ON TABLE {schema:ident}.{tablename:ident} IS {description:literal}"
+          },
+          "column_comments": {
+            "source": "columns",
+            "if_set": "description",
+            "new_statement": true,
+            "template": "COMMENT ON COLUMN {schema:ident}.{tablename:ident}.{attname:ident} IS {description:literal}"
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": "Clause order of NPS CREATE TABLE: columns, table constraints, DISTRIBUTE ON, ORGANIZE ON. A table with a foreign key needs the referred table first."
+      },
+      {
+        "object": "view",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": false,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "view",
+            "kind": "value",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "view": "view"
+        },
+        "object_source": "view",
+        "guards": [],
+        "clause_order": [
+          "create",
+          "comment"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE OR REPLACE VIEW {schema:ident}.{viewname:ident} AS\n{definition}"
+          },
+          "comment": {
+            "if_set": "description",
+            "new_statement": true,
+            "template": "COMMENT ON VIEW {schema:ident}.{viewname:ident} IS {description:literal}"
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": "DEFINITION already ends with ';', so the renderer adds no second terminator."
+      },
+      {
+        "object": "procedure",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": false,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "procedure",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "arguments",
+            "kind": "value",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "procedure": "procedure_definition"
+        },
+        "object_source": "procedure",
+        "guards": [],
+        "clause_order": [
+          "create",
+          "comment"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE OR REPLACE PROCEDURE {schema:ident}.{procedure:ident}{argument_list}\nRETURNS {returns}\n{execute_as}\nLANGUAGE NZPLSQL AS\nBEGIN_PROC{proceduresource}END_PROC",
+            "parts": {
+              "argument_list": {
+                "if": "varargs",
+                "then": "(VARARGS)",
+                "else": "{arguments}"
+              },
+              "execute_as": {
+                "if": "executedasowner",
+                "then": "EXECUTE AS OWNER",
+                "else": "EXECUTE AS CALLER"
+              }
+            }
+          },
+          "comment": {
+            "if_set": "description",
+            "new_statement": true,
+            "template": "COMMENT ON PROCEDURE {schema:ident}.{procedure:ident}{arguments} IS {description:literal}"
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": ""
+      },
+      {
+        "object": "synonym",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": false,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "synonym",
+            "kind": "value",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "synonym": "synonym"
+        },
+        "object_source": "synonym",
+        "guards": [],
+        "clause_order": [
+          "create"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE SYNONYM {schema:ident}.{synonym_name:ident} FOR {refdatabase:ident}.{refschema:ident}.{refobjname:ident}"
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": "A schema-qualified synonym name works on 7.2 and 11.2."
+      },
+      {
+        "object": "sequence",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "identifier",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "sequence",
+            "kind": "identifier",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "sequence": "sequence_attributes"
+        },
+        "object_source": "sequence",
+        "guards": [
+          {
+            "field": "data_type",
+            "set": true,
+            "reason": "the sequence has a DATATYPE OID that sequence_attributes does not know"
+          }
+        ],
+        "clause_order": [
+          "create"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE SEQUENCE {schema:ident}.{sequence:ident} AS {data_type} START WITH {start_with} INCREMENT BY {increment_by} MINVALUE {min_value} MAXVALUE {max_value} {cycle}",
+            "parts": {
+              "cycle": {
+                "if": "is_cycled",
+                "then": "CYCLE",
+                "else": "NO CYCLE"
+              }
+            }
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": "CREATE SEQUENCE on NPS has no CACHE clause; NPS sets the cache itself, and the default differs by version (see 'sequence_attributes')."
+      }
+    ]
+  }
+}
+SMARTWIRE_CATALOG_JSON;
 }
