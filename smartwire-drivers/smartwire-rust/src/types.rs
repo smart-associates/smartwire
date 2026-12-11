@@ -410,6 +410,11 @@ impl FromSql for f32 {
         if f.is_infinite() && v.is_finite() {
             return Err(Error::new(format!("column {}: the value {v} is out of the range of f32", column.name)));
         }
+        // (#1054) A non-zero value below the smallest f32 would become 0.0:
+        // a silent change of the value, so refuse it as the overflow is refused.
+        if f == 0.0 && v != 0.0 {
+            return Err(Error::new(format!("column {}: the value {v} is too small for f32 (it would read as 0)", column.name)));
+        }
         Ok(f)
     }
 }
@@ -563,6 +568,11 @@ mod tests {
         assert_eq!(get::<f64>(Some("-Infinity")).unwrap(), f64::NEG_INFINITY);
         assert!(get::<f64>(Some("inf")).is_err());
         assert!(get::<f32>(Some("1e300")).is_err(), "no silent infinity");
+        // (#1054) No silent zero; a subnormal f32 and a real zero still read.
+        assert!(get::<f32>(Some("1e-50")).unwrap_err().message().contains("too small for f32"));
+        assert!(get::<f32>(Some("-1e-50")).is_err());
+        assert_eq!(get::<f32>(Some("1e-40")).unwrap(), 1e-40f32);
+        assert_eq!(get::<f32>(Some("-0")).unwrap(), 0.0f32);
         assert_eq!(get::<f32>(Some("0.1")).unwrap(), 0.1f32);
         assert!(get::<bool>(Some("true")).unwrap() && !get::<bool>(Some("f")).unwrap());
         assert!(get::<bool>(Some("yes")).is_err());

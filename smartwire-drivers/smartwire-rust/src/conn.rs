@@ -4917,6 +4917,41 @@ mod tests {
         assert_eq!(sent_queries(server, c), ["BEGIN", "INSERT INTO t VALUES ( 1)", "INSERT INTO t VALUES ( 2)", "ROLLBACK"]);
     }
 
+    /// (#1054) The link is lost in set 2: the driver closed the connection,
+    /// and that cleared the batch transaction. The error says that no set
+    /// is committed, and the driver sends no ROLLBACK on the dead link.
+    #[test]
+    fn execute_batch_lost_link_sends_no_rollback_1054() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["INSERT 0 1"]));
+        let (server, mut c) = scripted(&input);   // then EOF: the link is lost
+        let sets = vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]];
+        let e = c.execute_batch("INSERT INTO t VALUES (?)", &sets).unwrap_err();
+        assert!(e.message().starts_with("execute_batch: set 2 of 3 failed: ") && e.message().contains("all sets are \
+                                         rolled back: execute_batch ran them in one transaction"), "{}", e.message());
+        assert!(c.closed && !c.in_transaction());
+        assert_eq!(sent_queries(server, c), ["BEGIN", "INSERT INTO t VALUES ( 1)", "INSERT INTO t VALUES ( 2)"]);
+    }
+
+    /// (#1054) Set 2 fails and the ROLLBACK after it fails too: the driver
+    /// closes the connection, so the server rolls back, and no later
+    /// statement can run in a transaction of unknown state.
+    #[test]
+    fn execute_batch_failed_rollback_closes_the_connection_1054() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["INSERT 0 1"]));
+        input.extend(failed_answer("ERROR:  boom"));
+        input.extend(failed_answer("ERROR:  rollback refused"));
+        let (server, mut c) = scripted(&input);
+        let sets = vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]];
+        let e = c.execute_batch("INSERT INTO t VALUES (?)", &sets).unwrap_err();
+        assert!(e.message().contains("set 2 of 3 failed: ERROR:  boom; the ROLLBACK was not confirmed, so the driver \
+                                      closed the connection"), "{}", e.message());
+        assert!(c.closed && !c.in_transaction() && !c.transaction_failed());
+        assert!(c.query("SELECT 1").unwrap_err().message().contains("connection closed"));
+        assert_eq!(sent_queries(server, c), ["BEGIN", "INSERT INTO t VALUES ( 1)", "INSERT INTO t VALUES ( 2)", "ROLLBACK"]);
+    }
+
     /// (#980) A bad value in any set fails the call before anything is sent.
     #[test]
     fn execute_batch_checks_every_set_first_980() {
