@@ -16,6 +16,8 @@ namespace SmartAssociates.SmartWire;
 /// Open() refuses an unknown key, a part with no '=', and a bad value of
 /// Port, SecurityLevel, SslVerify or RequireForwardSecrecy before any
 /// network I/O (#227). The known keys are in <see cref="KnownKeys"/>.
+/// <c>char_varchar_encoding</c> (#949): <c>latin9</c> (default),
+/// <c>latin1</c> or <c>utf8</c>, the decoder of CHAR and VARCHAR bytes.
 ///
 /// Kerberos: triggers automatically the moment the appliance's hba rule asks
 /// for it (auth code KRB5=2 or GSS=7 — see WireProtocol.DoGssApiAuth) — no
@@ -178,6 +180,10 @@ public sealed class SmartWireConnection : DbConnection
             // end of a data reader. Default 60; it starts again at each message.
             Wire.DrainTimeout = TimeSpan.FromSeconds(ParseIntKey(p, "draintimeout", "DrainTimeout", 60, 1, 2_000_000,
                 "DrainTimeout must be a whole number of seconds from 1 to 2000000"));
+            // #949: the encoding of CHAR and VARCHAR (default latin9). An
+            // unknown or empty value fails here, before any I/O: a silent
+            // fallback would decode a UTF-8 database wrong with no error.
+            Wire.CharVarcharEncoding = CharVarchar.Parse(p.GetValueOrDefault("char_varchar_encoding"));
             string host = p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required");
             // #227: check the numbers before any I/O. SecurityLevel=9 was sent
             // to the server as is, and the driver then blamed the answer
@@ -332,6 +338,7 @@ public sealed class SmartWireConnection : DbConnection
         "Kerberos", "KerberosUsername", "KerberosPassword", "KerberosDomain",
         "RemoteSourceRewrite", "LocalDataDir", "UnloadOverwrite", "UnloadTimestamp",
         "TcpKeepalive", "TcpKeepaliveIdle", "TcpKeepaliveInterval", "TcpKeepaliveCount", "DrainTimeout",
+        "char_varchar_encoding",
     };
 
     private static readonly HashSet<string> KnownKeySet =
