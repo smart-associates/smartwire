@@ -3144,10 +3144,14 @@ module SmartWire
     # (#1026 S-E) Under the claim lock: a statement of another thread runs,
     # or its late-cancel read runs (a close under that read raised a raw
     # IOError in the other thread).
+    # (#1026 S-G) Another fiber of the same thread counts too: under a Fiber
+    # scheduler, a close from fiber B closed the socket under the read of
+    # fiber A and deadlocked. Now it cancels and waits, as for a thread.
     def statement_elsewhere?
       return true if @late_reader && !@late_reader.equal?(Fiber.current)
+      return false unless @running.nonzero?
 
-      @running.nonzero? && @query_thread && @query_thread != Thread.current
+      (@query_thread && @query_thread != Thread.current) || (@owner && !@owner.equal?(Fiber.current))
     end
 
     def wait_other_statement

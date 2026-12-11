@@ -20,6 +20,7 @@ $LOAD_PATH.unshift File.expand_path('../lib', __dir__)
 require 'smartwire'
 require 'smartwire/pool'
 require_relative 'fake_nps_816'
+require 'rbconfig'
 
 SmartWire::Client.drain_seconds = 2
 
@@ -417,6 +418,73 @@ section('S-F on_notice throw and raise during the drain') do
   fake.close
 ensure
   SmartWire::Client.drain_seconds = 2
+end
+
+# ---- S-G --------------------------------------------------------------------
+# The old code deadlocked the whole process (no thread ran, not even the
+# watchdog), so the parent runs the case in a child process and kills it
+# when it does not end.
+section('S-G close from another fiber of the same thread') do
+  unless ENV['SW_SG_CHILD']
+    pid = Process.spawn({ 'SW_SG_CHILD' => '1', 'ONLY' => 'S-G' }, RbConfig.ruby, __FILE__)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30
+    status = nil
+    until (status = Process.wait2(pid, Process::WNOHANG)&.last) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      sleep 0.2
+    end
+    unless status
+      Process.kill(:KILL, pid)
+      Process.wait(pid)
+    end
+    check(status, 'S-G the case ends: no deadlock of the process')
+    check(status.nil? || status.success?, 'S-G every check of the case passed (see its FAILED lines above)')
+    next
+  end
+  src = File.read(File.expand_path('fiber_io_983_test.rb', __dir__))
+  eval(src[/^class TestScheduler.*?^end\n/m]) unless defined?(TestScheduler) # rubocop:disable Security/Eval
+  midclose = []
+  fake = FakeNps.new do |sql, c, f|
+    if sql == 'SLOW'
+      f.wait_cancel(1.0)
+      if IO.select([c], nil, nil, 0.3) && c.read_nonblock(1, exception: false).nil?
+        midclose << :closed_mid_query
+      else
+        c.write(server_error('ERROR:  Query was cancelled.'))
+      end
+    else
+      c.write(row_desc + data_row(1) + done + ready)
+    end
+  end
+  c = connect(fake)
+  ra = rb = nil
+  th = Thread.new do
+    Fiber.set_scheduler(TestScheduler.new)
+    Fiber.schedule do
+      ra = begin
+        c.query('SLOW').rows
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        e
+      end
+    end
+    Fiber.schedule do
+      sleep 0.2
+      rb = begin
+        c.close
+        :closed
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        e
+      end
+    end
+  end
+  done_in_time = th.join(6)
+  check(done_in_time, 'S-G no deadlock: both fibers end')
+  th.kill unless done_in_time
+  check(rb == :closed, "S-G fiber B closed the connection (#{rb.inspect})")
+  check(ra.is_a?(SmartWire::Error) && ra.message.include?('cancelled'), "S-G fiber A got the cancel error (#{ra.inspect[0, 120]})")
+  check(midclose.empty?, "S-G the server saw no close mid-query (#{midclose.inspect})")
+  check(fake.cancels.size >= 1, 'S-G the close sent a cancel first')
+  check(c.closed?, 'S-G the connection is closed')
+  fake.close
 end
 
 finish!
