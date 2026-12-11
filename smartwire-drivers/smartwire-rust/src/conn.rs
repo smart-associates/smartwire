@@ -863,6 +863,13 @@ pub struct Connection {
     /// [`Connection::recycle`] restores them for the next borrower.
     base_query_timeout: Option<std::time::Duration>,
     base_drain: std::time::Duration,
+    /// (#1070) The TLS pending probe, for the deadline stream.
+    tls_pending: Option<Box<dyn Fn() -> usize + Send>>,
+    /// (#1070, 9.10.1) A cancel of the last call crossed its complete
+    /// answer in an open transaction, and its late 'E' has not come yet.
+    late_cancel: bool,
+    /// (#1070) This call read a late 'E' of an earlier cancel.
+    late_hit: bool,
 }
 
 /// (#29) The stream of a connection the server ended: every call fails.
@@ -1683,6 +1690,7 @@ impl Connection {
             cancel_target: None, timer: None, query_timeout: None,
             run_state: Default::default(), commit_answer: None, commit_ignored: None, hs_ctl,
             session_dirty: false, base_query_timeout: None, base_drain: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
+            tls_pending: None, late_cancel: false, late_hit: false,
         };
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
@@ -1941,6 +1949,7 @@ impl Connection {
         let tls = crate::tls::SslStream::connect_verified(
             self.fd, host, Box::new(BoxKeeper(plain)), &mode, root, require_fs)?;
         self.tls_info = Some(tls.info.clone());
+        self.tls_pending = Some(tls.pending_probe());
         self.s = Box::new(tls);
         Ok(())
     }
@@ -2128,6 +2137,8 @@ impl Connection {
         // (review of #289) After a lost link, say so: "no transaction is
         // open" (25000) would hide that the connection is gone.
         if self.closed { return Err(Error::new("connection closed")); }
+        // (#1070) A late cancel aborted the transaction: 40000 below.
+        let _ = self.take_late_error();
         if !self.in_tx {
             return Err(Error::new("[25000] commit: no transaction is open; nothing was sent"));
         }
@@ -2198,6 +2209,14 @@ impl Connection {
         // (#1014) Mark before the send: a statement that fails half-way can
         // still have changed the session. A false mark costs one reconnect.
         if !self.session_dirty && crate::pool::changes_session(sql) { self.session_dirty = true; }
+        // (#1070, 9.10.1) A late 'E' of the last call's cancel that waits on
+        // the socket is read first, never as the answer of this statement.
+        if let Some(e) = self.take_late_error() {
+            if !first_keyword_is(sql, "ROLLBACK") {
+                self.results.clear();
+                return Err(e);
+            }
+        }
         if self.tx_failed && !self.closed && !first_keyword_is(sql, "ROLLBACK") {
             self.results.clear();
             if first_keyword_is(sql, "COMMIT") {
@@ -2238,7 +2257,11 @@ impl Connection {
             None => (false, false, None),
         };
         // end() waits for a cancel in flight, so it cannot hit the next call.
-        let handle_hit = self.run_state.end(call);
+        let (handle_hit, watch_timeout) = self.run_state.end(call);
+        // (#1070) The watch sent the held timeout cancel (the reader had
+        // stopped): the call still timed out.
+        let timed_out = timed_out || watch_timeout;
+        let cancel_sent = cancel_sent || watch_timeout;
         // Only a cancel request that was really sent counts.
         let cancelled = cancel_sent || handle_hit;
         // (#234) What the cancel did, for the error text. The transaction
@@ -2281,6 +2304,44 @@ impl Connection {
         // (empty SQL) sent nothing, and a refused external-table path with no
         // server error left the server statement successful.
         if self.server_error && self.in_tx { self.tx_failed = true; }
+        // (#1070, 9.10.1) This call read the late 'E' of an earlier cancel
+        // first: the transaction was aborted before this statement. A COMMIT
+        // then rolled back, whatever its tag says.
+        if std::mem::take(&mut self.late_hit) {
+            if first_keyword_is(sql, "COMMIT") {
+                self.in_tx = false;
+                self.tx_failed = false;
+                self.results.clear();
+                return Err(Error::new("[40000] the transaction was rolled back, not committed: a late cancel \
+                                       request aborted it before the COMMIT"));
+            }
+            // Any other statement ran in the aborted transaction. An answer
+            // with no error must not read as success.
+            if result.is_ok() && self.in_tx && !first_keyword_is(sql, "ROLLBACK") {
+                self.tx_failed = true;
+                self.results.clear();
+                return Err(Error::new("[57014] a cancel request of the last call reached the server after its \
+                    complete answer and aborted the open transaction before this statement; roll it back"));
+            }
+        }
+        // (#1070, 9.10.1) A cancel went out but the statement ended without
+        // a server error: the cancel crossed the complete answer. In a
+        // transaction NPS then aborts it and sends a late 'E' and 'Z'. Wait
+        // 0.5 s for them; if they do not come, the next call reads them.
+        if cancelled && result.is_ok() && self.in_tx && !self.closed {
+            let ready = timer.as_ref().is_some_and(|t| t.borrow().input_ready(cancel::LATE_WAIT));
+            if !ready {
+                self.late_cancel = true;
+            } else {
+                if let Err(e) = self.absorb_late_error() { return Err(e); }
+                self.results.clear();
+                let head = if timed_out {
+                    format!("[57014] query timeout after {:?}: ", self.query_timeout.unwrap_or_default())
+                } else { "[57014] ".to_string() };
+                return Err(Error::new(format!("{head}the cancel request reached the server after the complete \
+                    answer and aborted the open transaction; roll it back; the connection is usable")));
+            }
+        }
         // (#188) The cancel hit this call after its BEGIN, or hit a COMMIT:
         // a transaction is open that the caller did not keep. Roll it back
         // within the SAME drain deadline: the ROLLBACK, its cancel and its
@@ -2321,6 +2382,44 @@ impl Connection {
             return Err(Error::new(format!("[25P02] the server ignored the statement: {}", &TX_ABORTED[8..])));
         }
         result
+    }
+
+    /// (#1070, 9.10.1) When a late 'E' of an earlier cancel waits on the
+    /// socket now, read it with its 'Z', mark the transaction failed, and
+    /// give the error. `None` when nothing waits (or no late 'E' can come).
+    fn take_late_error(&mut self) -> Option<Error> {
+        if !self.late_cancel { return None; }
+        if !self.in_tx || self.closed { self.late_cancel = false; return None; }
+        let ready = self.timer.as_ref().is_some_and(|t| t.borrow().input_ready(std::time::Duration::ZERO));
+        if !ready { return None; }
+        Some(match self.absorb_late_error() {
+            Ok(()) => Error::new("[57014] a cancel request of the last call reached the server after its complete \
+                                  answer and aborted the open transaction; nothing was sent; roll it back"),
+            Err(e) => e,
+        })
+    }
+
+    /// (#1070) Read the late answer of a cancel: 'E' (and notices) up to its
+    /// 'Z'. The open transaction is failed after it. Any other message is a
+    /// protocol error, and the connection closes.
+    fn absorb_late_error(&mut self) -> Result<()> {
+        self.late_cancel = false;
+        let r = (|| -> Result<()> {
+            loop {
+                let t = self.read_byte()?;
+                self.read_n(4)?;
+                let body = self.read_body()?;
+                match t {
+                    b'Z' => return Ok(()),
+                    b'E' | b'N' => self.push_notice(String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string()),
+                    other => return Err(malformed(format!("message 0x{other:02x} after the complete answer"))),
+                }
+            }
+        })();
+        match r {
+            Ok(()) => { if self.in_tx { self.tx_failed = true; } Ok(()) }
+            Err(e) => { self.close_stream(); Err(e) }
+        }
     }
 
     /// (#247) The link was lost while a text that starts with COMMIT ran.
@@ -2610,7 +2709,10 @@ impl Connection {
 
     /// (#188) Put the deadline stream around the query stream.
     pub(crate) fn install_timer(&mut self, ctl: Option<Box<dyn cancel::SockCtl>>) {
-        let st = cancel::SharedTimer::new(cancel::TimerState::new(self.cancel_target, ctl));
+        let mut ts = cancel::TimerState::new(self.cancel_target, ctl);
+        ts.run = Some(self.run_state.clone());
+        ts.pending = self.tls_pending.take();
+        let st = cancel::SharedTimer::new(ts);
         let inner = std::mem::replace(&mut self.s, Box::new(ClosedStream));
         self.s = Box::new(cancel::Timed { inner: Box::new(inner), st: st.clone() });
         self.timer = Some(st);
@@ -2682,6 +2784,9 @@ impl Connection {
                 b'Z' => { // ReadyForQuery: length (always 0) + empty body
                     self.read_body()?;
                     self.reached_ready = true;
+                    // (#1070) A late 'E' can only be the first message after
+                    // the crossed cancel. This answer is complete without it.
+                    self.late_cancel = false;
                     // (#1014) The answer is complete: a cancel from now on
                     // would hit an idle session (#1025 class). Stop new ones.
                     self.run_state.answer_complete();
@@ -2883,6 +2988,30 @@ impl Connection {
                           // per statement (found live on the JDBC port).
                     let body = self.read_body()?;
                     let mut msg = String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string();
+                    // (#1070, 9.10.1) The first message of this call is the
+                    // late 'E' of a cancel of the LAST call: read its 'Z' and
+                    // go on to the real answer of this statement.
+                    if self.late_cancel && st.sets == 0 && st.rows.is_none() && self.results.is_empty()
+                        && msg.to_ascii_lowercase().contains("query was cancel")
+                        && !self.run_state.sent_this_call()
+                        && !self.timer.as_ref().is_some_and(|t| t.borrow().cancel_sent) {
+                        loop {
+                            let t = self.read_byte()?;
+                            self.read_n(4)?;
+                            let b = self.read_body()?;
+                            match t {
+                                b'Z' => break,
+                                b'N' => self.push_notice(String::from_utf8_lossy(&b).trim_matches('\0').trim().to_string()),
+                                other => return Err(malformed(format!("message 0x{other:02x} after a late cancel error"))),
+                            }
+                        }
+                        self.late_cancel = false;
+                        self.late_hit = true;
+                        if self.in_tx { self.tx_failed = true; }
+                        self.push_notice(format!("WARNING: a late cancel request of the last call aborted the open \
+                                                  transaction: {msg}"));
+                        return Ok(Step::More);
+                    }
                     // (#817) NPS sends no SQLSTATE field. Map the server text
                     // with error-rules.json and keep the code beside the text,
                     // not in it: the text stays as the server sent it.
@@ -3208,6 +3337,9 @@ impl Connection {
             Err(OpenFail::Io(e)) => return self.ext_load_failed(format!("load: cannot open {load_from}: {e}")),
         };
         let mut buf = vec![0u8; block_size];
+        // (#1070, 9.10.1) While the file goes up, the server cannot have
+        // answered: a cancel goes out at once. end() clears the flag too.
+        self.run_state.set_load_sending(true);
         loop {
             // fill the block as far as the file allows
             let mut off = 0;
@@ -3228,6 +3360,7 @@ impl Connection {
         }
         self.s.write_all(&EXTAB_SOCK_DONE.to_be_bytes())?;
         self.s.flush()?;
+        self.run_state.set_load_sending(false);
         Ok(())
     }
 
@@ -4135,6 +4268,7 @@ mod tests {
             cancel_target: None, timer: None, query_timeout: None,
             run_state: Default::default(), commit_answer: None, commit_ignored: None, hs_ctl: None,
             session_dirty: false, base_query_timeout: None, base_drain: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
+            tls_pending: None, late_cancel: false, late_hit: false,
         }
     }
 
@@ -8561,6 +8695,9 @@ END_PROC;";
         assert!(!c.closed);
         assert_eq!(first_value(c.query("SELECT 42")), "42");
     }
+
+    /// (#1070) The late-cancel rules of contract 9.10.1.
+    mod late_cancel_1070;
 }
 
 /// Adapter that lets the TLS layer own the pre-upgrade stream box (keeping

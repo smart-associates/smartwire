@@ -53,6 +53,17 @@ pub(crate) const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
 /// (#816) The default no-data limit of the drain after an early end of a
 /// stream (owner decision 2026-12-09: a connection option, default 60 s).
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+/// (#1070, 9.10.1) The probe wait: no byte within it means that the
+/// reader waits on the server, so a cancel cannot cross the answer.
+pub(crate) const PROBE: Duration = Duration::from_millis(5);
+/// (#1070, 9.10.1) A held cancel goes out after this much read data, this
+/// much reading time, or this much wall-clock time with no 'Z'.
+const HOLD_BYTES: u64 = 8 << 20;
+const HOLD_READ: Duration = Duration::from_secs(1);
+pub(crate) const HOLD_MAX: Duration = Duration::from_secs(30);
+/// (#1070) After a cancel that crossed a complete answer in a transaction,
+/// the wait for the late 'E' and its 'Z'.
+pub(crate) const LATE_WAIT: Duration = Duration::from_millis(500);
 /// The longest single blocking read while a deadline runs.
 const SLICE: Duration = Duration::from_millis(250);
 /// The PostgreSQL CancelRequest code, which NPS uses too.
@@ -111,6 +122,21 @@ struct RunInner {
     inflight: u32,
     /// The call number that the last CancelHandle request was for.
     hit: u64,
+    /// (#1070, contract 9.10.1) The call whose cancel request is held: the
+    /// complete answer may already be in the client's buffers. 0 when none.
+    held: u64,
+    /// (#1070) The held request is the query timeout of the call, not a
+    /// `CancelHandle::cancel`.
+    held_timeout: bool,
+    /// The call for which a cancel request already went out (any source).
+    sent: u64,
+    /// (#1070) The call whose held timeout cancel was really sent.
+    hit_timeout: u64,
+    /// (#1070) The reader waits on the server since this instant: it is in
+    /// a socket read that has not returned yet.
+    reader_wait: Option<Instant>,
+    /// (#1070) An external-table load sends its file now.
+    load_sending: bool,
 }
 
 /// (#199 review) Which statement call runs, shared by a connection and its
@@ -144,24 +170,97 @@ impl RunState {
     /// transaction and sends an error after the 'Z' (measured on NPS 11.2
     /// in #1025). A request already in flight is waited for by `end`.
     pub(crate) fn answer_complete(&self) {
-        self.lock().running = 0;
+        {
+            let mut g = self.lock();
+            g.running = 0;
+            // (#1070, 9.10.1 step 3) A held cancel is void at 'Z'.
+            g.held = 0;
+        }
+        self.cv.notify_all();
         #[cfg(test)]
         test_hook::fire();
     }
 
+    /// (#1070) The reader starts (true) or ends (false) a socket read. A
+    /// read that is retried after a timeout slice keeps its start.
+    pub(crate) fn reader_waiting(&self, on: bool) {
+        let mut g = self.lock();
+        if !on { g.reader_wait = None; } else if g.reader_wait.is_none() { g.reader_wait = Some(Instant::now()); }
+    }
+    /// (#1070) An external-table load starts or ends the send of its file.
+    pub(crate) fn set_load_sending(&self, on: bool) { self.lock().load_sending = on; }
+    pub(crate) fn load_sending(&self) -> bool { self.lock().load_sending }
+    /// (#1070) A timer cancel of the running call went out.
+    pub(crate) fn mark_sent(&self) { let mut g = self.lock(); g.sent = g.running; }
+    /// (#1070) A cancel of the running call already went out.
+    pub(crate) fn sent_this_call(&self) -> bool { let g = self.lock(); g.running != 0 && g.sent == g.running }
+    /// (#1070) The id of the running call when its cancel is held, else 0.
+    pub(crate) fn held_call(&self) -> u64 { let g = self.lock(); if g.held != 0 && g.held == g.running { g.held } else { 0 } }
+    /// (#1070) Take the held cancel of call `id` for a send: only one send
+    /// runs. False when it is gone (void at 'Z', or another sender took it).
+    /// `Some(true)` when the held request is the query timeout.
+    fn take_held(&self, id: u64) -> Option<bool> {
+        let mut g = self.lock();
+        if g.held != id || g.running != id { return None; }
+        g.held = 0;
+        g.inflight += 1;
+        Some(g.held_timeout)
+    }
+    /// The end of one send (see `CancelHandle::cancel`). `timeout`: the
+    /// request was the held query timeout.
+    fn finish_send(&self, id: u64, ok: bool, timeout: bool) {
+        {
+            let mut g = self.lock();
+            g.inflight -= 1;
+            // Only a request that was really sent counts.
+            if ok {
+                g.sent = id;
+                if timeout { g.hit_timeout = id; } else { g.hit = id; }
+            }
+        }
+        self.cv.notify_all();
+    }
+    /// (#1070) The query timeout of the running call is held. Gives the
+    /// call id when this starts a new hold (the caller starts its watch).
+    fn hold_for_timeout(&self) -> Option<u64> {
+        let mut g = self.lock();
+        if g.running == 0 || g.held == g.running { return None; }
+        g.held = g.running;
+        g.held_timeout = true;
+        Some(g.running)
+    }
+    /// (#1070, 9.10.1 rule 5) The reader sends the timeout cancel itself
+    /// now: the held request is void, and a send in flight is waited for
+    /// (at most 5 s). True when a cancel of this call already went out, so
+    /// the reader sends no second one at this moment.
+    fn claim_send(&self) -> bool {
+        let mut g = self.lock();
+        if g.running != 0 && g.held == g.running { g.held = 0; }
+        let (g, _) = self.cv.wait_timeout_while(g, CANCEL_DEADLINE, |g| g.inflight > 0)
+            .unwrap_or_else(|p| p.into_inner());
+        let sent = g.running != 0 && g.sent == g.running;
+        drop(g);
+        self.cv.notify_all();
+        sent
+    }
+
     /// End call `id`: no new request can start, then wait (at most 5 s) for
     /// the requests in flight to finish their EOF read. Returns whether a
-    /// CancelHandle request hit this call.
-    pub(crate) fn end(&self, id: u64) -> bool {
+    /// CancelHandle request hit this call, and (#1070) whether the held
+    /// timeout cancel of this call was sent by the watch.
+    pub(crate) fn end(&self, id: u64) -> (bool, bool) {
         let mut g = self.lock();
         g.running = 0;
+        g.held = 0;
+        g.reader_wait = None;
+        g.load_sending = false;
         let (g, w) = self.cv.wait_timeout_while(g, CANCEL_DEADLINE, |g| g.inflight > 0)
             .unwrap_or_else(|p| p.into_inner());
         if w.timed_out() {
             eprintln!("WARNING: smartwire: a cancel request was still in flight {CANCEL_DEADLINE:?} \
                        after the statement ended; it can stop the next statement");
         }
-        g.hit == id
+        (g.hit == id, g.hit_timeout == id)
     }
 }
 
@@ -183,27 +282,92 @@ pub struct CancelHandle {
 }
 
 impl CancelHandle {
-    /// Send the cancel request and wait (at most 5 s) for the server to
-    /// confirm it. Returns `Ok(true)` when a request was sent and
-    /// confirmed, and `Ok(false)` when no statement ran (nothing was sent).
+    /// Cancel the running statement. Returns `Ok(false)` when no statement
+    /// runs (nothing is sent), else `Ok(true)`.
+    ///
+    /// (#1070, contract 9.10.1) A cancel that reaches NPS after the
+    /// complete answer, while the session is idle in a transaction, aborts
+    /// that transaction. So the request goes out at once only when the
+    /// reader waits on the server (a socket read that has run 5 ms), when
+    /// a load sends its file, or when a cancel of this statement already
+    /// went out; then `cancel` waits (at most 5 s) for the server to
+    /// confirm it. Otherwise the answer may be complete in the client's
+    /// buffers: the request is HELD and `cancel` returns. The reader sends
+    /// a held request when a 5 ms probe finds no byte, after 8 MiB or 1 s
+    /// of reading, or a timer after 30 s; at 'Z' the held request is void
+    /// and nothing is sent. A held request that fails is a WARNING.
     pub fn cancel(&self) -> Result<bool> {
-        let id = {
-            let mut g = self.run.lock();
-            if g.running == 0 { return Ok(false); }
-            g.inflight += 1;
-            g.running
+        let start = Instant::now();
+        let id = loop {
+            {
+                let mut g = self.run.lock();
+                if g.running == 0 { return Ok(false); }
+                let id = g.running;
+                let blocked = g.reader_wait.is_some_and(|t| t.elapsed() >= PROBE);
+                if blocked || g.load_sending || g.sent == id {
+                    g.held = 0;
+                    g.inflight += 1;
+                    break id;
+                }
+                if start.elapsed() >= PROBE {
+                    if g.held != id {
+                        g.held = id;
+                        g.held_timeout = false;
+                        drop(g);
+                        self.hold_timer(id);
+                    }
+                    return Ok(true);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
         };
         let r = send_cancel(&self.target, CANCEL_DEADLINE);
-        {
-            let mut g = self.run.lock();
-            g.inflight -= 1;
-            // Only a request that was really sent counts.
-            if r.is_ok() { g.hit = id; }
-        }
-        self.run.cv.notify_all();
+        self.run.finish_send(id, r.is_ok(), false);
         r.map(|_| true)
             .map_err(|e| Error::new(format!("cancel request to {} failed: {e}", self.target.addr)))
     }
+
+    /// (#1070, 9.10.1 step 2) The watch of a held request. It sends the
+    /// request when the reader has waited 5 ms in one socket read (no answer
+    /// byte was there), when a load sends its file, or after 30 s. The 30 s
+    /// bound also holds when the caller stopped reading (a paused row
+    /// iterator): the reader cannot send then. The watch ends at once when
+    /// the request is void ('Z') or taken by the reader.
+    pub(crate) fn hold_timer(&self, id: u64) {
+        let h = self.clone();
+        let end = Instant::now() + hold_max();
+        let spawned = std::thread::Builder::new().name("smartwire-held-cancel".into()).spawn(move || {
+            let mut g = h.run.lock();
+            loop {
+                if g.held != id || g.running != id { return; }
+                let blocked = g.reader_wait.is_some_and(|t| t.elapsed() >= PROBE);
+                let now = Instant::now();
+                if blocked || g.load_sending || now >= end { break; }
+                g = h.run.cv.wait_timeout(g, PROBE.min(end - now)).unwrap_or_else(|p| p.into_inner()).0;
+            }
+            drop(g);
+            h.send_held(id);
+        });
+        // No thread: the request must not stay held for ever. Send it now.
+        if spawned.is_err() { self.send_held(id); }
+    }
+
+    /// Send the held request of call `id`, if it is still held.
+    pub(crate) fn send_held(&self, id: u64) {
+        let Some(timeout) = self.run.take_held(id) else { return; };
+        let r = send_cancel(&self.target, CANCEL_DEADLINE);
+        if let Err(e) = &r {
+            eprintln!("WARNING: smartwire: the held cancel request to {} failed: {e}; the statement runs on", self.target.addr);
+        }
+        self.run.finish_send(id, r.is_ok(), timeout);
+    }
+}
+
+/// (#1070) The wall-clock bound of a held cancel; a test makes it short.
+fn hold_max() -> Duration {
+    #[cfg(test)]
+    { if let Some(d) = test_hook::HOLD_MAX.with(|h| h.get()) { return d; } }
+    HOLD_MAX
 }
 
 /// Sets the receive timeout of the query socket (a clone of it).
@@ -213,10 +377,36 @@ pub(crate) trait SockCtl: Send {
     /// the socket has nothing to read (the session waits for a statement).
     /// EOF or any byte (the server ended the session or sent an error)
     /// gives `Ok(false)`. The check never blocks.
-    fn idle_ok(&self) -> std::io::Result<bool>;
+    fn idle_ok(&self) -> std::io::Result<bool> { self.ready(Duration::ZERO).map(|r| !r) }
+    /// (#1070) True when the socket has a byte (or EOF) to read within
+    /// `wait`. It never reads a byte and never changes the read timeout.
+    fn ready(&self, wait: Duration) -> std::io::Result<bool>;
+}
+
+/// (#1070) poll(2) on one socket for input.
+#[cfg(unix)]
+fn poll_in(fd: std::os::raw::c_int, wait: Duration) -> std::io::Result<bool> {
+    #[repr(C)]
+    struct PollFd { fd: std::os::raw::c_int, events: i16, revents: i16 }
+    #[cfg(target_os = "linux")]
+    type Nfds = std::os::raw::c_ulong;
+    #[cfg(not(target_os = "linux"))]
+    type Nfds = std::os::raw::c_uint;
+    extern "C" { fn poll(fds: *mut PollFd, nfds: Nfds, timeout: std::os::raw::c_int) -> std::os::raw::c_int; }
+    const POLLIN: i16 = 1;
+    let mut p = PollFd { fd, events: POLLIN, revents: 0 };
+    let ms = wait.as_millis().min(i32::MAX as u128) as std::os::raw::c_int;
+    loop {
+        // SAFETY: one valid pollfd on the stack; poll writes only revents.
+        let n = unsafe { poll(&mut p, 1, ms) };
+        if n >= 0 { return Ok(n > 0); }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != ErrorKind::Interrupted { return Err(e); }
+    }
 }
 
 /// Run one non-blocking look at the socket, then restore blocking mode.
+#[cfg(not(unix))]
 fn idle_look(set_nb: impl Fn(bool) -> std::io::Result<()>, look: impl Fn(&mut [u8]) -> std::io::Result<usize>)
     -> std::io::Result<bool> {
     set_nb(true)?;
@@ -232,8 +422,24 @@ fn idle_look(set_nb: impl Fn(bool) -> std::io::Result<()>, look: impl Fn(&mut [u
 
 impl SockCtl for TcpStream {
     fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> { TcpStream::set_read_timeout(self, d) }
-    fn idle_ok(&self) -> std::io::Result<bool> {
-        idle_look(|nb| self.set_nonblocking(nb), |b| self.peek(b))
+    #[cfg(unix)]
+    fn ready(&self, wait: Duration) -> std::io::Result<bool> {
+        poll_in(std::os::unix::io::AsRawFd::as_raw_fd(self), wait)
+    }
+    /// Windows: a peek with a short read timeout, then the old timeout.
+    #[cfg(not(unix))]
+    fn ready(&self, wait: Duration) -> std::io::Result<bool> {
+        if wait.is_zero() { return idle_look(|nb| self.set_nonblocking(nb), |b| self.peek(b)).map(|ok| !ok); }
+        let old = self.read_timeout()?;
+        self.set_read_timeout(Some(wait))?;
+        let mut b = [0u8; 1];
+        let r = self.peek(&mut b);
+        self.set_read_timeout(old)?;
+        match r {
+            Ok(_) => Ok(true),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 #[cfg(unix)]
@@ -241,10 +447,8 @@ impl SockCtl for std::os::unix::net::UnixStream {
     fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
         std::os::unix::net::UnixStream::set_read_timeout(self, d)
     }
-    /// Tests only. UnixStream has no stable peek, so this reads the byte:
-    /// a session that fails the check is discarded, so the byte is not needed.
-    fn idle_ok(&self) -> std::io::Result<bool> {
-        idle_look(|nb| self.set_nonblocking(nb), |b| (&*self).read(b))
+    fn ready(&self, wait: Duration) -> std::io::Result<bool> {
+        poll_in(std::os::unix::io::AsRawFd::as_raw_fd(self), wait)
     }
 }
 
@@ -295,14 +499,30 @@ pub(crate) struct TimerState {
     /// (#822) The caller holds control (a row iterator gave it a row): the
     /// deadlines stand still from this instant until `resume`.
     paused_at: Option<Instant>,
+    /// (#1070) The run state of the connection: held handle cancels, the
+    /// cancel already sent, the reader state.
+    pub(crate) run: Option<Arc<RunState>>,
+    /// (#1070) The bytes that the TLS layer has received and not given out
+    /// yet (OpenSSL SSL_pending); `None` without TLS.
+    pub(crate) pending: Option<Box<dyn Fn() -> usize + Send>>,
+    /// (#1070) The bytes read by this connection, for the 8 MiB bound.
+    pub(crate) bytes: u64,
+    /// (#1070) A cancel of the running call is held (9.10.1 step 2).
+    hold: Option<Hold>,
 }
+
+/// (#1070) A held cancel: since when, the bytes read then, and the time
+/// spent in reads since then.
+#[derive(Debug, Clone, Copy)]
+struct Hold { since: Instant, bytes0: u64, read: Duration }
 
 impl TimerState {
     pub(crate) fn new(target: Option<CancelTarget>, ctl: Option<Box<dyn SockCtl>>) -> TimerState {
         TimerState { phase: Phase::Off, target, ctl, cur: None, drain: DRAIN_DEADLINE,
                      timed_out: false, cancel_error: None, cancel_sent: false, resend_at: None,
                      drain_end: None, next_cap: None, cap: None, load_guard: false,
-                     drain_idle: DEFAULT_DRAIN_TIMEOUT, idle_end: None, paused_at: None }
+                     drain_idle: DEFAULT_DRAIN_TIMEOUT, idle_end: None, paused_at: None,
+                     run: None, pending: None, bytes: 0, hold: None }
     }
 
     fn set_timeout(&mut self, d: Option<Duration>) {
@@ -312,6 +532,13 @@ impl TimerState {
             // every read still holds, so this is not fatal.
             if ctl.set_read_timeout(d).is_ok() { self.cur = d; }
         }
+    }
+
+    /// (#1070) True when a byte waits within `wait`: in the TLS layer or
+    /// on the socket. False without a socket handle or on an error.
+    pub(crate) fn input_ready(&self, wait: Duration) -> bool {
+        if self.pending.as_ref().is_some_and(|p| p() > 0) { return true; }
+        self.ctl.as_ref().is_some_and(|c| matches!(c.ready(wait), Ok(true)))
     }
 
     /// (#1014) See [`SockCtl::idle_ok`]. `None` when there is no socket handle.
@@ -332,6 +559,7 @@ impl TimerState {
         self.drain_end = None;
         self.load_guard = false;
         self.paused_at = None;
+        self.hold = None;
         self.cap = self.next_cap.take();
         let now = Instant::now();
         self.phase = match (self.cap, timeout) {
@@ -347,6 +575,7 @@ impl TimerState {
     /// error when no request was sent.
     pub(crate) fn finish(&mut self) -> (bool, bool, Option<String>) {
         self.paused_at = None;
+        self.hold = None;
         self.phase = Phase::Off;
         self.idle_end = None;
         self.load_guard = false;
@@ -381,19 +610,60 @@ impl TimerState {
 
     /// Before each read: fire the cancel when the query deadline passed,
     /// fail when the drain deadline passed, and set the read slice.
+    /// (#1070, contract 9.10.1) True when a cancel must go out now; false
+    /// while the complete answer may sit in the client's buffers (hold it).
+    fn must_send_now(&mut self, now: Instant) -> bool {
+        if self.cancel_sent { return true; }
+        if let Some(run) = &self.run {
+            if run.sent_this_call() || run.load_sending() { return true; }
+        }
+        let Some(ctl) = &self.ctl else { return true; };   // no read deadline possible
+        let h = *self.hold.get_or_insert(Hold { since: now, bytes0: self.bytes, read: Duration::ZERO });
+        if self.bytes.saturating_sub(h.bytes0) >= HOLD_BYTES || h.read >= HOLD_READ
+            || now.saturating_duration_since(h.since) >= hold_max() { return true; }
+        if self.pending.as_ref().is_some_and(|p| p() > 0) { return false; }
+        // A probe that finds no byte within 5 ms: the reader waits on the
+        // server, so the answer is not complete. An error sends too.
+        !matches!(ctl.ready(PROBE), Ok(true))
+    }
+
+    /// (#1070) A held CancelHandle request of the running call goes out now
+    /// when 9.10.1 says so (`force`: a drain that must end before its 'Z').
+    fn send_held_handle(&mut self, now: Instant, force: bool) {
+        let Some(run) = self.run.clone() else { return; };
+        let id = run.held_call();
+        if id == 0 { return; }
+        if !force && !self.must_send_now(now) { return; }
+        if let Some(target) = self.target {
+            CancelHandle { target, run }.send_held(id);
+        }
+    }
+
     fn before_read(&mut self) -> std::io::Result<()> {
         let now = Instant::now();
+        self.send_held_handle(now, false);
         // (#816) The drain after an early end got no data within the limit.
         // The read fails, and the call closes the connection (the stream is
         // not at 'Z'). No cancel goes out here.
         if let Some(idle) = self.idle_end {
             if now >= idle {
+                self.send_held_handle(now, true);   // 9.10 step 4
                 return Err(std::io::Error::new(ErrorKind::TimedOut, format!(
                     "the server sent no data for {:?} (drain_timeout) while the driver read the rest \
                      of the answer after an early end of the stream, so the driver closed the \
                      connection; the server may still run the statement, and it rolls back an open \
                      transaction", self.drain_idle)));
             }
+        }
+        // (#1070) A timeout that fired while the answer may be complete in
+        // the client's buffers: hold the cancel and read on (9.10.1).
+        if matches!(self.phase, Phase::Query(end) if now >= end) && !self.must_send_now(now) {
+            // The watch gives the 30 s bound when the caller stops reading.
+            if let (Some(run), Some(target)) = (self.run.clone(), self.target) {
+                if let Some(id) = run.hold_for_timeout() { CancelHandle { target, run }.hold_timer(id); }
+            }
+            self.set_timeout(Some(SLICE));
+            return Ok(());
         }
         let end = match self.phase {
             Phase::Off => match self.idle_end {
@@ -406,7 +676,14 @@ impl TimerState {
                     None => CANCEL_DEADLINE,
                 };
                 self.timed_out = true;
-                self.send_one(budget);
+                // (#1070) Only one send runs for a statement: when the
+                // watch already sent the held timeout cancel, send no other.
+                if self.run.as_ref().is_some_and(|r| r.claim_send()) {
+                    self.cancel_sent = true;
+                    self.cancel_error = None;
+                } else {
+                    self.send_one(budget);
+                }
                 let start = Instant::now();
                 let mut end = start + self.drain;
                 if let Some(cap) = self.cap { end = end.min(cap); }
@@ -416,6 +693,7 @@ impl TimerState {
                 end
             }
             Phase::Drain(end) if now >= end => {
+                self.send_held_handle(now, true);   // 9.10 step 4
                 if std::mem::take(&mut self.load_guard) {
                     // (#292) The last cancel before the close.
                     self.send_one(CANCEL_DEADLINE);
@@ -448,7 +726,11 @@ impl TimerState {
             None => Err("the server sent no BackendKeyData ('K'), so no cancel request is possible".into()),
         };
         match r {
-            Ok(()) => { self.cancel_sent = true; self.cancel_error = None; }
+            Ok(()) => {
+                self.cancel_sent = true;
+                self.cancel_error = None;
+                if let Some(run) = &self.run { run.mark_sent(); }
+            }
             Err(e) if !self.cancel_sent => self.cancel_error = Some(e),
             Err(_) => {}
         }
@@ -512,13 +794,24 @@ impl<T: Read + Write + Send> ReadWrite for T {}
 
 impl Read for Timed {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let run = self.st.borrow().run.clone();
         loop {
             self.st.borrow_mut().before_read()?;
-            match self.inner.read(buf) {
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-                    && self.st.borrow().deadline_runs() => continue,
-                r => return r,
+            // (#1070) A CancelHandle sends at once only while the reader
+            // has waited 5 ms in this read: then no answer byte was there.
+            if let Some(r) = &run { r.reader_waiting(true); }
+            let t0 = Instant::now();
+            let res = self.inner.read(buf);
+            let waiting = matches!(&res, Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+                && self.st.borrow().deadline_runs();
+            {
+                let mut st = self.st.borrow_mut();
+                if let Ok(n) = &res { st.bytes += *n as u64; }
+                if let Some(h) = st.hold.as_mut() { h.read += t0.elapsed(); }
             }
+            if waiting { continue; }
+            if let Some(r) = &run { r.reader_waiting(false); }
+            return res;
         }
     }
 }
@@ -534,5 +827,8 @@ impl Write for Timed {
 pub(crate) mod test_hook {
     use std::cell::RefCell;
     thread_local! { pub static AFTER_READY: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None); }
+    // (#1070) A short wall-clock bound of a held cancel, for one test.
+    // It is per thread: the thread that starts the hold reads it.
+    thread_local! { pub static HOLD_MAX: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) }; }
     pub fn fire() { AFTER_READY.with(|h| if let Some(f) = h.borrow_mut().take() { f() }); }
 }
