@@ -645,7 +645,9 @@ class _SigintAfterRecv(object):
 
     def recv_into(self, b):
         n = self.s.recv_into(b)
-        if n and self.fired == 0 and self.conn._pos_known:
+        # Only a probe read sets a timeout of its own on the socket.
+        if n and self.fired == 0 and not self.pending \
+                and self.s.gettimeout() == self.conn.LATE_CANCEL_PROBE_WAIT:
             self.pending = True
             self.lost = n
         return n
@@ -660,6 +662,9 @@ def test_probe_keeps_bytes_on_interrupt():
     the connection stays usable."""
     srv = Server()
     c = _conn(srv, autocommit=True)
+    # A long probe wait: on a slow host a 5 ms probe can find no byte of
+    # the flood and send the cancel before the interrupt (CI run).
+    c.LATE_CANCEL_PROBE_WAIT = 0.5
     cur = c.cursor()
     cur.fetch_size = 10
     cur.query_timeout = 0.2
