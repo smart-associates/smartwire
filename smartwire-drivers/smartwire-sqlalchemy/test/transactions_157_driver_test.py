@@ -39,7 +39,9 @@ registry.register("smartwire", "smartwire_sqlalchemy.smartwire",
 SA2 = sa.__version__.startswith("2.")
 INT4, VARCHAR = 23, 1043
 # What the dialect asks on the first connect.
-CANNED = {"select version()": "'Release 11.2.1.0 [Build 1]'",
+# #1019: the version statement is the 'nps_version' query of the shared
+# catalog file; its result column has the name VERSION.
+CANNED = {"select version() as version": "'Release 11.2.1.0 [Build 1]'",
           "select current_schema": "'ADMIN'",
           "select identifier_case": "'UPPERCASE'"}
 
@@ -123,7 +125,8 @@ class FakeNps:
             mm = re.match(r"\s*(\d+|'[^']*')\s*$", item)
             lit = mm.group(1)
             if lit.startswith("'"):
-                cols.append(("?COLUMN?", VARCHAR))
+                name = "VERSION" if lit.startswith("'Release ") else "?COLUMN?"
+                cols.append((name, VARCHAR))
                 values.append(lit[1:-1].encode())
             else:
                 cols.append(("?COLUMN?", INT4))

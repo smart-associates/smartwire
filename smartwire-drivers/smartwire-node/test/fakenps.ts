@@ -134,6 +134,11 @@ export interface FakeOptions {
   backendKey?: boolean;
   /** Keep each cancel socket open this long after the request (ms). */
   cancelHoldMs?: number;
+  /**
+   * Replace the authentication: it runs after CLIENT_DONE and writes the
+   * 'R' frames itself, AUTH_OK included. Return false to end the session.
+   */
+  onAuth?: (r: WireReader, sock: net.Socket) => Promise<boolean>;
   /** Answer one query. Default: the bootstrap SETs and anything else get "SET VARIABLE". */
   onQuery?: (sql: string, s: FakeSession) => void | Promise<void>;
 }
@@ -145,6 +150,8 @@ export interface FakeSession {
   closed: boolean;
   /** Each 'P' query in order. */
   queries: string[];
+  /** The reader of the client bytes (the external-table channel reads it in onQuery). */
+  reader: WireReader;
 }
 
 export class FakeNps {
@@ -244,6 +251,13 @@ export class FakeNps {
       if (op === 1000) break; // CLIENT_DONE: no ack
       sock.write("N");
     }
+    if (this.opts.onAuth !== undefined) {
+      this.authRan = true;
+      if (!(await this.opts.onAuth(r, sock))) return;
+      this.sendReady(sock);
+      await this.session(sock, r);
+      return;
+    }
     const code = this.opts.authCode ?? 5;
     const auth = Buffer.alloc(5);
     auth[0] = 0x52;
@@ -266,8 +280,16 @@ export class FakeNps {
       return;
     }
     // AUTH_OK, BackendKeyData, ReadyForQuery (the shape the client reads).
-    const ok = Buffer.from([0x52, 0, 0, 0, 0]);
-    const parts = [ok];
+    sock.write(Buffer.from([0x52, 0, 0, 0, 0]));
+    this.sendReady(sock);
+    await this.session(sock, r);
+  }
+
+  /** True when onAuth ran. */
+  authRan = false;
+
+  private sendReady(sock: net.Socket): void {
+    const parts: Buffer[] = [];
     if (this.opts.backendKey ?? true) {
       const k = Buffer.alloc(17);
       k[0] = 0x4b;
@@ -278,8 +300,10 @@ export class FakeNps {
     }
     parts.push(Buffer.from([0x5a, 0, 0, 0, 0, 0, 0, 0, 0]));
     sock.write(Buffer.concat(parts));
+  }
 
-    const session: FakeSession = { sock, write: (b) => sock.write(b), closed: false, queries: [] };
+  private async session(sock: net.Socket, r: WireReader): Promise<void> {
+    const session: FakeSession = { sock, write: (b) => sock.write(b), closed: false, queries: [], reader: r };
     const markClosed = (): void => { session.closed = true; };
     sock.on("end", markClosed);
     sock.on("close", markClosed);

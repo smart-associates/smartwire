@@ -1,4 +1,4 @@
-# smartwire — Smart Associates build of IBM/nzpy (`0.2.12`)
+# smartwire — Smart Associates build of IBM/nzpy (`0.2.13`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -49,7 +49,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 
 ```bash
 pip install smartwire                                    # from PyPI, from 0.2.12
-pip install /path/to/smartwire-0.2.12-py3-none-any.whl  # the wheel file
+pip install /path/to/smartwire-0.2.13-py3-none-any.whl  # the wheel file
 ```
 
 ## Verified E2E (July 2026)
@@ -62,6 +62,14 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## 0.2.13 (December 2026) — catalog API and DDL reconstruction (#944), JSON decode rule (#1063), no cancel request after the complete answer (#1025), a connection pool (#977)
+
+- #944: new module `smartwire.catalog`: `databases()`, `schemas()`, `tables()`, `views()`, `columns()`, `keys()`, `procedures()`, `synonyms()`, `sequences()`, `ddl()` and `ddl_statements()` on an open connection (see README.md, "Catalog API and DDL reconstruction"). Every query and every DDL rule comes from the package file `catalog-queries.json`, a copy of the file that all SmartWire drivers share. Values are bound parameters; identifiers are checked and quoted. A failed read raises, and an object that is not there raises `ObjectNotFoundError`; no call returns an empty list for a failure. Proven on NPS 7.2 and NPS 11.2: the DDL of tables, views, a procedure, a sequence and a synonym ran again and gave the same catalog rows.
+- #1063: a JSON, JSONB or JSONPATH value is decoded as UTF-8 and, when its bytes are not valid UTF-8, as LATIN9. NPS 11.2 sends these types in either encoding with no marker. Before, the table path decoded them with `char_varchar_encoding` (LATIN9), so a value with a character outside LATIN9 came back as wrong text with no error, and the text-row path raised `CharacterDecodeError` (22021) for a value in LATIN9 bytes. The new option `connect(json_encoding=...)` (`'auto'`, `'utf8'`, `'latin9'`) forces one decode. Known limit of the server: LATIN9 bytes that are also valid UTF-8 read as the UTF-8 text.
+- #944: `char_varchar_encoding` accepts `latin-9` and any letter case, as the other SmartWire drivers do. Before, `latin-9` was refused.
+- #1025: a `query_timeout`, `cancel()` or Ctrl-C that came when the complete answer (ReadyForQuery included) was already on the socket sent a cancel request. The cancel then reached the session while it was idle in the transaction. NPS aborted the transaction and sent an error frame after ReadyForQuery: the caller saw success, and the next statement or `rollback()` closed the connection (`ConnectionClosedError`). Measured on NPS 11.2. Now every socket read of the connection reports to the cancel logic. A cancel goes out at once only while the driver waits for the server. Otherwise it waits until the driver has read the bytes that are already here: it goes out when a read finds no byte within 5 ms, after 8 MiB read without ReadyForQuery, or after 1 s spent in socket reads without ReadyForQuery (the bounds of the Go driver). A timer sends it at the latest 30 s after the timeout or the `cancel()` call, also when the application stops fetching or fetches slowly. ReadyForQuery cancels a waiting cancel. A cancel that still crosses the end of the statement: the driver reads the late error, marks the open transaction failed, and raises `QueryTimeoutError` (or `OperationalError` with SQLSTATE 57014 for `cancel()`); `commit()` reads a late error first and raises `TransactionRolledBackError`. The connection stays usable. A Ctrl-C after the server sent the complete answer no longer fails the transaction. `cancel()` on a statement whose answer may be complete returns `True` and sends the request from a helper thread, only when the driver must wait for the server.
+- #977: a thread-safe connection pool, `smartwire.create_pool()` (see README.md, "Connection pool"). A lease is one checkout: after the return, it and its cursors refuse every call. The return rolls back an open or failed transaction and resets `autocommit` and `query_timeout`. A session that ran SQL that can change it (fail-closed allowlist of first keywords, as the .NET pool) is closed, never reused; `Connection.mark_session_dirty()` marks a change that the driver cannot see. Streaming was already in place (#408); a new test proves that 40 MB of rows stream in less than 16 MB of heap.
 
 ## 0.2.12 (December 2026) — the distribution is `smartwire`, on PyPI (#941)
 

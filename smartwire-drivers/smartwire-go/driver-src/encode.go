@@ -88,6 +88,14 @@ func binaryDecode(parameterStatus *parameterStatus, s []byte, typ oid.Oid) (inte
 	}
 }
 
+// typeNameOf is the SQL name of a type for an error text.
+func typeNameOf(typ oid.Oid) string {
+	if n, ok := oid.TypeName[typ]; ok {
+		return n
+	}
+	return fmt.Sprintf("type %d", uint32(typ))
+}
+
 func textDecode(parameterStatus *parameterStatus, s []byte, typ oid.Oid) (interface{}, error) {
 	switch typ {
 	case oid.T_char, oid.T_bpchar, oid.T_varchar:
@@ -96,14 +104,23 @@ func textDecode(parameterStatus *parameterStatus, s []byte, typ oid.Oid) (interf
 		// SELECT CAST('€' AS VARCHAR(5)) arrives here as e2 82 ac. The old
 		// LATIN9 decode turned it into "â\x82¬". Only the binary DBOS tuple
 		// (Res_read_dbos_tuple) carries CHAR/VARCHAR as LATIN9; it decodes
-		// with decodeLatin9 there.
+		// with decodeLatin9 there. #999: bytes that are not valid UTF-8
+		// are an error, never a string that hides them.
+		return utf8String(s, typeNameOf(typ))
+	case oid.T_nvarchar, oid.T_text, oid.T_name:
+		return utf8String(s, typeNameOf(typ)) // #999
+	case oid.T_json, oid.T_jsonb, oid.T_jsonpath:
+		// #1063: readTuples decodes these with json_encoding. A caller
+		// without a connection gets the default rule: UTF-8, else LATIN9.
+		return jsonAuto.decode(s, typeNameOf(typ))
+	case oid.T_oid:
 		return string(s), nil
-	case oid.T_nvarchar, oid.T_text, oid.T_name, oid.T_oid, oid.T_json, oid.T_jsonb, oid.T_jsonpath:
-		return string(s), nil
-	case oid.T_nchar, oid.T_interval:
+	case oid.T_nchar:
 		// #673: a string, as the DBOS tuple path gives for a table column.
 		// Before, the text path gave []byte, so v.(string) panicked.
-		return string(s), nil
+		return utf8String(s, "NCHAR") // #999
+	case oid.T_interval:
+		return string(s), nil // #673
 	case oid.T_varbinary, oid.T_st_geometry:
 		// #673: a 'D' text row carries VARBINARY as the text X'00FF'. The
 		// table path gives the decoded bytes, so this path decodes too.

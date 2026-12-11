@@ -89,7 +89,7 @@ from .json import JSONB
 # package on PyPI (PyPI refuses a "+smart.N" local version). setup.py reads
 # this line. The IBM base (nzalchemy master a844fbe, after 11.1.1) is in the
 # package description.
-__version__ = "0.2.12"
+__version__ = "0.2.13"
 
 _registry.register(
     "smartwire.pyodbc", "smartwire_sqlalchemy.pyodbc", "NetezzaDialect_pyodbc"
