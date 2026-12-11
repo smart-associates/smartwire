@@ -721,6 +721,142 @@ def test_kept_interrupt_at_statement_end_is_raised():
           "statement")
 
 
+def test_hard_cap_paused_consumer():
+    """S2 (cross-driver rule): the application stops fetching while the
+    statement still runs. No read happens, so no probe can release the
+    held cancel. A timer sends it at LATE_CANCEL_HARD_CAP after the
+    timeout (30 s; shortened here)."""
+    srv = Server()
+    c = _conn(srv, autocommit=True)
+    c.LATE_CANCEL_HARD_CAP = 0.6
+    cur = c.cursor()
+    cur.fetch_size = 10
+    cur.query_timeout = 0.2
+    cur.execute("SELECT FLOOD")
+    cur.fetchone()
+    time.sleep(0.5)                 # the timer fired; the cancel is held
+    assert srv.cancels == [], "the cancel did not wait for the reader"
+    time.sleep(0.8)                 # no fetch: the cap passes
+    assert len(srv.cancels) == 1, (
+        "a paused consumer got no cancel at the hard cap: %r" % srv.cancels)
+    try:
+        while cur.fetchmany(1000):
+            pass
+    except core.QueryTimeoutError:
+        pass
+    else:
+        raise AssertionError("no QueryTimeoutError")
+    assert len(srv.cancels) == 1, srv.cancels
+    cur.query_timeout = None
+    cur.execute("SELECT ROWS 1")
+    assert _rows(cur) == [0]
+    srv.close()
+    print("ok   the hard cap sends the held cancel of a paused consumer")
+
+
+def test_hard_cap_slow_consumer():
+    """S2: a slow consumer of a streaming answer. Every probe finds bytes,
+    and the reads stay under the byte and read-time bounds, so only the
+    hard cap sends the cancel."""
+    srv = Server()
+    c = _conn(srv, autocommit=True)
+    c.LATE_CANCEL_MAX_BYTES = 1 << 40
+    c.LATE_CANCEL_MAX_READ = 300.0
+    c.LATE_CANCEL_HARD_CAP = 0.8
+    cur = c.cursor()
+    cur.fetch_size = 10
+    cur.query_timeout = 0.2
+    cur.execute("SELECT FLOOD")
+    cur.fetchone()
+    t0 = time.monotonic()
+    timed_out = False
+    try:
+        while time.monotonic() - t0 < 3.0:
+            if not cur.fetchmany(50):
+                break
+            time.sleep(0.05)
+    except core.QueryTimeoutError:
+        timed_out = True
+    assert len(srv.cancels) == 1, (
+        "a slow consumer got no cancel at the hard cap: %r" % srv.cancels)
+    took = srv.cancels[0][0] - t0
+    assert took < 0.2 + 0.8 + 0.8, took
+    if not timed_out:
+        try:
+            while cur.fetchmany(1000):
+                pass
+        except core.QueryTimeoutError:
+            pass
+        else:
+            raise AssertionError("no QueryTimeoutError")
+    cur.query_timeout = None
+    cur.execute("SELECT ROWS 1")
+    assert _rows(cur) == [0]
+    srv.close()
+    print("ok   the hard cap sends the held cancel of a slow consumer "
+          "(%.2f s after the fetch start)" % took)
+
+
+def test_hard_cap_on_complete_answer_fails_tx_visibly():
+    """S2: the cap also fires when the complete answer is already here
+    (the consumer paused). The cancel reaches an idle session in a
+    transaction; the late 'E' logic reports it: QueryTimeoutError, the
+    transaction is failed, and the connection stays usable."""
+    srv = Server()
+    c = _conn(srv)
+    c.LATE_CANCEL_HARD_CAP = 0.4
+    cur = c.cursor()
+    cur.fetch_size = 5
+    cur.query_timeout = 0.2
+    cur.execute("SELECT ROWS 40")
+    cur.fetchone()
+    time.sleep(1.0)
+    assert len(srv.cancels) == 1, srv.cancels
+    try:
+        _rows(cur)
+    except core.QueryTimeoutError as exc:
+        assert "rollback()" in str(exc), exc
+    else:
+        raise AssertionError("the late cancel answer was not reported")
+    assert c._tx_failed and c._sock is not None
+    try:
+        c.commit()
+    except core.TransactionRolledBackError:
+        pass
+    else:
+        raise AssertionError("commit() of an aborted transaction passed")
+    cur.query_timeout = None
+    cur.execute("SELECT ROWS 1")
+    assert _rows(cur) == [0]
+    c.rollback()
+    srv.close()
+    print("ok   a cap cancel that crosses the complete answer fails the "
+          "transaction visibly; the connection stays usable")
+
+
+def test_held_cancel_thread_ends_when_release_is_lost():
+    """S2: a Ctrl-C between `_late_wake = None` and `wake.set()` leaves
+    the Event unset. The thread of the held cancel must not wait for ever:
+    it sees that the statement ended, and sends nothing."""
+    srv = Server()
+    c = _conn(srv)
+    c.LATE_CANCEL_HARD_CAP = 60.0
+    with c._cancel_cv():
+        c._running = 7
+        wake = c._late_cancel_wait()
+    t = threading.Thread(target=c._cancel_after_wake,
+                         args=(7, wake, "timeout"), daemon=True)
+    t.start()
+    with c._cancel_cv():
+        c._late_wake = None         # the release, then the interrupt
+        c._running = None           # the statement ended
+    t.join(3.0)
+    assert not t.is_alive(), "the held cancel thread waits for ever"
+    assert srv.cancels == []
+    srv.close()
+    print("ok   the held cancel thread ends when its release is lost")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

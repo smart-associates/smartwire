@@ -3951,10 +3951,38 @@ class Connection():
         """#1025: wait until the reader releases the cancel (it must wait
         for the server, or a bound passed) or the statement ends. Then send
         it only when the statement still runs."""
+        what = "query_timeout" if kind == "timeout" else "cancel()"
         self.log.info("%s: the cancel request waits until the driver has "
-                      "read the bytes that are already here",
-                      "query_timeout" if kind == "timeout" else "cancel()")
-        wake.wait()
+                      "read the bytes that are already here", what)
+        cv = self._cancel_cv()
+        # S2 (cross-driver rule): a hard cap from the timeout or cancel()
+        # moment. The probe and the read bounds act only when the
+        # application reads. An application that stops fetching (or reads
+        # a streaming answer slowly) would hold the cancel for ever, and
+        # the statement would run on. At the cap this thread sends the
+        # cancel, whatever the reader does. A cap cancel that crosses a
+        # complete answer gives the late 'E' (_late_cancel_error).
+        end = _monotonic() + self.LATE_CANCEL_HARD_CAP
+        while True:
+            left = end - _monotonic()
+            if left <= 0:
+                with cv:
+                    if self._running != seq:
+                        return
+                    if self._late_wake is wake:
+                        self._late_wake = None  # the reader stops probing
+                self.log.warning("%s: the answer did not reach 'Z' within "
+                                 "%s s: the driver sends the cancel request",
+                                 what, self.LATE_CANCEL_HARD_CAP)
+                break
+            # A bounded wait: a Ctrl-C between `_late_wake = None` and
+            # `wake.set()` (_release_late_cancel) can leave the Event
+            # unset. The thread then sees that the statement ended.
+            if wake.wait(min(left, 0.5)):
+                break
+            with cv:
+                if self._running != seq:
+                    return
         try:
             self._cancel_send_for(seq, kind)
         except Exception as exc:
@@ -4010,6 +4038,9 @@ class Connection():
     # although a cancel went out for it (measured on NPS 11.2: the 'E' is
     # on the socket before the server closes the cancel socket).
     LATE_CANCEL_ERROR_WAIT = 0.5
+    # S2 (cross-driver rule, coordinator decision): the longest time that a
+    # cancel waits for the reader, from the timeout or cancel() moment.
+    LATE_CANCEL_HARD_CAP = 30.0
 
     # #1025 state. _sock_waiting: the reader waits in a socket read with
     # no byte here. _late_wake: the Event of a cancel that waits for the
