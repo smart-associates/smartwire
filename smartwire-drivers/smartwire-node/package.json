@@ -29,6 +29,7 @@
   "files": [
     "dist/",
     "session-settings.json",
+    "catalog-queries.json",
     "README.md",
     "LICENSE"
   ],
