@@ -53,7 +53,7 @@ jobs:
           files=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
           echo "$files"
           all=0
-          if echo "$files" | grep -qE '^(\.github/|packaging/|smartwire-drivers/session-settings\.json|testing/)'; then all=1; fi
+          if echo "$files" | grep -qE '^(\.github/|packaging/|smartwire-drivers/session-settings\.json|smartwire-drivers/catalog-queries\.json|testing/)'; then all=1; fi
           list=$(echo "$files" | sed -nE 's#^smartwire-drivers/smartwire-([a-z-]+)/.*#\1#p' | sort -u | tr '\n' ' ')
           echo "all=$all" >> "$GITHUB_OUTPUT"
           echo "list= $list" >> "$GITHUB_OUTPUT"
@@ -259,10 +259,13 @@ jobs:
           python smartwire-singer/test/numeric_ps_577_test.py
           python smartwire-singer/test/inclusive_bookmark_811_test.py
           python smartwire-singer/test/binary_810_test.py
+          python smartwire-singer/test/encoding_959_test.py
           python smartwire-airbyte/test/numeric_ps_577_test.py
           python smartwire-airbyte/test/binary_809_test.py
+          python smartwire-airbyte/test/encoding_960_test.py
           python smartwire-arrow/test/numeric_ps_577_test.py
           python smartwire-arrow/test/binary_byteint_808_test.py
+          python smartwire-arrow/test/encoding_958_test.py
       - name: rebuild the three wheels from driver-src
         run: |
           pip install --upgrade setuptools wheel

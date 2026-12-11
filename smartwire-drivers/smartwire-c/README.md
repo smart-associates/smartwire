@@ -266,8 +266,16 @@ them.
   with `invalid character data (SQLSTATE 22021)`; `smartwire_sqlstate()`
   gives `22021`. The value never becomes NULL, an empty string or a
   replacement character. The library reads the server answer to its end
-  first, so the next statement on the same connection works. In a stream,
-  `smartwire_stream_next()` returns -1 at the bad row.
+  first, so the next statement on the same connection works.
+- When the server also sends an error after the bad value (for example a
+  division by zero in a later row), the server error comes first, with its
+  SQLSTATE, and the decode error follows after `; also: `. In a
+  transaction, the transaction is then failed, as after any server error.
+- In a stream, `smartwire_stream_next()` returns -1 at the bad row, but
+  only after it has read and dropped the rest of the statement. It sends no
+  cancel (the #816 decision: only `smartwire_cancel()` and the query timeout
+  cancel). So a bad byte early in a big stream blocks the call for the whole
+  transfer. Use `smartwire_set_query_timeout()` to limit that time.
 - Only `smartwire_connect_opts2(opts, sizeof *opts, flags, ...)` reads the
   field, and only when the stated size covers it. The other entry points use
   LATIN9.

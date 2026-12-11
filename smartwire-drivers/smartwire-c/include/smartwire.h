@@ -221,7 +221,11 @@ typedef struct {
      * UTF-8 fails the statement with an error that names the column and
      * "(SQLSTATE 22021)". The value never becomes NULL, an empty string or a
      * replacement character. The library reads the server answer to its end
-     * first, so the connection stays usable.
+     * first, so the connection stays usable. A server error that follows
+     * comes first, with its SQLSTATE, and the decode error follows after
+     * "; also: ". In a stream, smartwire_stream_next() returns -1 only after
+     * it has read the rest of the statement (no cancel), so a bad byte early
+     * in a big stream blocks for the whole transfer.
      *
      * Only smartwire_connect_opts2() reads this field, and only when
      * opts_size covers it. The older entry points use LATIN9.
