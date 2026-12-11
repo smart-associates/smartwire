@@ -598,6 +598,7 @@ jobs:
       - run: perl smartwire-perl/test/string_param_484_test.pl
       # (#485) NCHAR padding, BC dates, INTERVAL sign, REAL, Infinity
       - run: perl smartwire-perl/test/decode_485_test.pl
+      - run: perl smartwire-perl/test/char_encoding_951_test.pl
       # (#533) DOUBLE read and bound with all digits
       - run: perl smartwire-perl/test/double_533_test.pl
       - run: perl smartwire-perl/test/float_bind_677_test.pl
