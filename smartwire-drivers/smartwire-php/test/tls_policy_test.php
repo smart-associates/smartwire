@@ -120,7 +120,10 @@ function fake_server($srv, string $pem, int $crypto, string $ciphers, string $re
             fwrite($s, 'N');
         }
         if ($crypto) {
-            stream_context_set_option($s, ['ssl' => [
+            // PHP 8.3 has stream_context_set_options() for an array; PHP 8.4
+            // deprecates the array form of stream_context_set_option().
+            $set = function_exists('stream_context_set_options') ? 'stream_context_set_options' : 'stream_context_set_option';
+            $set($s, ['ssl' => [
                 'local_cert' => $pem, 'ciphers' => $ciphers, 'security_level' => 0,
                 'verify_peer' => false, 'crypto_method' => $crypto]]);
             if (@stream_socket_enable_crypto($s, true, $crypto) !== true) {
