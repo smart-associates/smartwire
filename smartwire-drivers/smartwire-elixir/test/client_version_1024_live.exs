@@ -10,10 +10,10 @@ Code.require_file("../lib/smart_wire.ex", __DIR__)
 hosts = (System.get_env("SMARTWIRE_TEST_HOSTS") || "") |> String.split(",", trim: true)
 user = System.get_env("SMARTWIRE_TEST_USER")
 pw = System.get_env("SMARTWIRE_TEST_PASSWORD")
-db = System.get_env("SMARTWIRE_TEST_DB") || "SWTEST"
+db = System.get_env("SMARTWIRE_TEST_DB")
 
-if hosts == [] or is_nil(user) or is_nil(pw) do
-  IO.puts("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD")
+if hosts == [] or is_nil(user) or is_nil(pw) or is_nil(db) do
+  IO.puts("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD and SMARTWIRE_TEST_DB")
   System.halt(2)
 end
 
