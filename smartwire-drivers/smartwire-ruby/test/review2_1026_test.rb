@@ -156,4 +156,44 @@ section('S-A settle under the claim') do
   fake.close
 end
 
+# ---- S-B --------------------------------------------------------------------
+section('S-B lease objects after checkin') do
+  fake = FakeNps.new do |sql, c, _f|
+    if sql =~ /\A(BEGIN|COMMIT|ROLLBACK)/ then c.write(msg('C', "#{Regexp.last_match(1)}\0") + ready)
+    else c.write(row_desc + data_row(1) + done + ready)
+    end
+  end
+  pool = SmartWire::Pool.new(size: 1, host: '127.0.0.1', port: fake.port, database: 'D', user: 'u', password: 'p')
+  st = raw = rs = st_rs = nil
+  pool.with do |l|
+    st = l.prepare('SELECT ?')
+    check(st.query(5).rows == [['1']], 'S-B a Statement of a lease works before the checkin')
+    v = l.transaction { |conn| raw = conn; :value }
+    check(v == :value, 'S-B Lease#transaction gives the value of the block')
+    rs = l.each_row('SELECT 42') # not started
+    st_rs = st.each_row(9)       # not started, through the Statement
+    check(l.autocommit = true, 'S-B a setter through the lease works')
+  end
+  check(raw.is_a?(SmartWire::Pool::Lease), "S-B the transaction block gets the lease, not the Client (#{raw.class})")
+  held = pool.checkout # caller B holds the same (only) connection now
+  held.begin_transaction
+  n = fake.seen.size
+  [['Statement#query', -> { st.query(7) }], ['transaction block value', -> { raw.query('SELECT 8') }],
+   ['transaction block rollback', -> { raw.rollback }], ['RowStream#to_a', -> { rs.to_a }],
+   ['RowStream of a Statement', -> { st_rs.to_a }], ['Statement#each_row', -> { st.each_row(3) { nil } }]].each do |label, call|
+    r = begin
+      call.call
+      :sent
+    rescue SmartWire::Error => e
+      e
+    end
+    check(r.is_a?(SmartWire::Error) && r.message.include?('checked in'), "S-B #{label} refuses after the checkin (#{r.inspect[0, 120]})")
+  end
+  check(fake.seen[n..].empty?, "S-B nothing went out on the connection of caller B (#{fake.seen[n..].inspect})")
+  check(held.in_transaction?, 'S-B the transaction of caller B is still open')
+  pool.checkin(held)
+  pool.close
+  fake.close
+end
+
 finish!

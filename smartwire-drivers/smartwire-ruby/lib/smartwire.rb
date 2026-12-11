@@ -525,8 +525,12 @@ module SmartWire
   class RowStream
     include Enumerable
 
-    def initialize(client, sql, timeout)
+    # guard: (#1026 S-B) the SmartWire::Pool::Lease that made the stream, or
+    # nil. After the checkin of that lease the stream refuses: the
+    # connection belongs to the next caller.
+    def initialize(client, sql, timeout, guard: nil)
       @client = client
+      @guard = guard
       @state = :new # :new, :open, :done, :closed, :lost, :superseded
       @reading = false
       @enum = Enumerator.new do |y|
@@ -547,6 +551,7 @@ module SmartWire
       raise ConnectionLostError, LOST if @state == :lost
       raise Error, SUPERSEDED if @state == :superseded
       raise Error, 'the row stream is closed' if @state == :closed
+      raise Error, Pool::Lease::STALE if @guard&.checked_in?
 
       @state = :open
       @reading = true
@@ -610,27 +615,41 @@ module SmartWire
   class Statement
     attr_reader :sql, :param_count
 
-    def initialize(client, sql)
+    # via: (#1026 S-B) the SmartWire::Pool::Lease that made the statement,
+    # or nil. Every call goes through it, so after the checkin of the lease
+    # the statement refuses and sends nothing.
+    def initialize(client, sql, via: nil)
       raise Error, "SQL text must be a String, got #{sql.class}: nothing was sent" unless sql.is_a?(String)
       raise Error, 'empty SQL statement: nothing was sent to the server' if sql.strip.empty?
 
       @client = client
+      @via = via
       @sql = sql.dup.freeze
       @positions = SmartWire.placeholder_positions(@sql).freeze # raises for a bad template
       @param_count = @positions.size
     end
 
-    def query(*params) = @client.query(render(params))
-    def query_multi(*params) = @client.query_multi(render(params))
-    def do(*params) = @client.do(render(params))
+    def query(*params) = target.query(render(params))
+    def query_multi(*params) = target.query_multi(render(params))
+    def do(*params) = target.do(render(params))
 
-    def each_row(*params, timeout: nil, &blk) = @client.each_row(render(params), timeout: timeout, &blk)
+    def each_row(*params, timeout: nil, &blk) = target.each_row(render(params), timeout: timeout, &blk)
 
     # One count per set; see Client#execute_batch.
-    def execute_batch(param_sets) = @client.execute_batch(@sql, param_sets)
+    def execute_batch(param_sets) = target.execute_batch(@sql, param_sets)
 
     # The SQL text with the values bound. It sends nothing.
     def render(params) = @client.send(:render_at, @sql, @positions, params)
+
+    private
+
+    # The lease when the statement came from one (it refuses after the
+    # checkin), else the client.
+    def target
+      raise Error, Pool::Lease::STALE if @via&.checked_in?
+
+      @via || @client
+    end
   end
 
   class Client

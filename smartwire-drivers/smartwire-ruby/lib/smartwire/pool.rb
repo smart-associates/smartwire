@@ -32,32 +32,61 @@ module SmartWire
         @pool = pool
         @client = client
         @active = true
+        @lock = Mutex.new # (#1026) the checkin in another thread sets @active
       end
 
-      def checked_in? = !@active
+      def checked_in? = !active?
 
-      def is_a?(klass) = super || (@active && @client.is_a?(klass))
+      def is_a?(klass) = super || (active? && @client.is_a?(klass))
       alias kind_of? is_a?
 
-      def inspect = "#<SmartWire::Pool::Lease #{@active ? 'active' : 'checked in'}>"
+      def inspect = "#<SmartWire::Pool::Lease #{active? ? 'active' : 'checked in'}>"
       alias to_s inspect
 
       def respond_to_missing?(name, include_private = false)
-        (@active && @client.respond_to?(name, false)) || super
+        (active? && @client.respond_to?(name, false)) || super
       end
 
       def method_missing(name, *args, **kw, &blk)
         return super unless @client.respond_to?(name, false)
-        raise Error, STALE unless @active
 
-        @client.public_send(name, *args, **kw, &blk)
+        live_client.public_send(name, *args, **kw, &blk).then { |r| r.equal?(@client) ? self : r }
+      end
+
+      # (#1026 S-B) The block gets the lease, never the Client: a Client kept
+      # from the block would work on after the checkin, on the connection of
+      # the next caller.
+      def transaction(&blk)
+        raise ArgumentError, 'transaction needs a block' unless blk
+
+        live_client.transaction { blk.call(self) }
+      end
+
+      # (#1026 S-B) A Statement that calls through this lease: after the
+      # checkin it refuses and sends nothing.
+      def prepare(sql) = Statement.new(live_client, sql, via: self)
+
+      # (#1026 S-B) With no block, a RowStream that refuses after the
+      # checkin (also one that has not started yet).
+      def each_row(sql, timeout: nil, &blk)
+        return live_client.each_row(sql, timeout: timeout, &blk) if blk
+
+        RowStream.new(live_client, sql, timeout, guard: self)
       end
 
       private
 
+      def active? = @lock.synchronize { @active }
+
+      def live_client
+        raise Error, STALE unless active?
+
+        @client
+      end
+
       # The pool's view, under the pool lock.
-      def lease_client(pool) = (pool.equal?(@pool) && @active ? @client : nil)
-      def expire! = (@active = false)
+      def lease_client(pool) = (pool.equal?(@pool) && active? ? @client : nil)
+      def expire! = @lock.synchronize { @active = false }
     end
 
     def initialize(size: 5, checkout_timeout: 5, **connect_options)
