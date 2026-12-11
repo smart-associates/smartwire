@@ -38,6 +38,8 @@ var connKeys = map[string]bool{
 	"unloadoverwrite": true,
 	// #656: write a taken unload name to NAME.YYYYMMDD-HHMMSS instead.
 	"unloadtimestamp": true,
+	// #946: the decode of CHAR and VARCHAR table columns (see charenc.go).
+	"char_varchar_encoding": true,
 }
 
 // sslModes are the valid sslmode values. disable is not in IBM nzgo since

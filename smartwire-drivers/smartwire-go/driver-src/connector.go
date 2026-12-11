@@ -110,6 +110,11 @@ func NewConnector(dsn string) (*Connector, error) {
 	if _, err := keepaliveFromOpts(o); err != nil {
 		return nil, err
 	}
+	// #946: an unknown char_varchar_encoding fails here, before any network
+	// I/O. It must never fall back to LATIN9 in silence.
+	if err := checkCharVarcharEncoding(o); err != nil {
+		return nil, err
+	}
 
 	// Use the "fallback" application name if necessary
 	if fallback, ok := o["fallback_application_name"]; ok {
