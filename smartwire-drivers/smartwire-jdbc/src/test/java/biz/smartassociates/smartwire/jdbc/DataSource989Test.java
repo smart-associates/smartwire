@@ -364,6 +364,10 @@ public class DataSource989Test {
             Connection h = pc.getConnection();
             Statement st = h.createStatement();
             Thread b = new Thread(() -> { try { st.executeUpdate("INSERT INTO T VALUES (1)"); } catch (SQLException ignore) { } });
+            // A failed check must end the test with its FAIL line. Thread B waits
+            // at the gate: as a normal thread it kept the JVM alive after a failed
+            // check, and the CI job hung with no output.
+            b.setDaemon(true);
             b.start();
             check(reached.await(10, java.util.concurrent.TimeUnit.SECONDS), "thread B is in its run");
             List<String> closeState = new java.util.concurrent.CopyOnWriteArrayList<>();

@@ -30,7 +30,7 @@ import java.util.concurrent.Executor;
  * {@link PreparedStatement}, savepoints, LOB factories, and the rest throw
  * {@link SQLFeatureNotSupportedException} until later increments.
  */
-final class SmartWireConnection implements Connection {
+final class SmartWireConnection implements Connection, SmartWireCatalog {
 
     private final WireConnection wire;
     private final String database;
@@ -68,6 +68,10 @@ final class SmartWireConnection implements Connection {
     /** #188: the run that a cancel was sent for (0 = none), the run whose
      *  drain deadline closed the session, and when that cancel started. */
     private long cancelledRun, abortedRun, cancelStartNanos;
+    /** #1064: the run whose timeout or cancel() came between two of its
+     *  queries (0 = none). No cancel request went out for it (9.10.1: the
+     *  session was idle), but the run sends nothing more. */
+    private long stoppedRun;
     private java.util.concurrent.ScheduledFuture<?> drainTimer, resendTimer;
     /** #188: the thread of the current run (close() from it does not wait). */
     private Thread runThread;
@@ -237,6 +241,7 @@ final class SmartWireConnection implements Connection {
         this.wire.requireForwardSecrecy = p.requireForwardSecrecy;
         this.wire.remoteSourceRewrite = p.remoteSourceRewrite;
         this.wire.charVarcharEncoding = charEncoding(p.charVarcharEncoding);   // #956
+        this.wire.jsonEncoding = WireConnection.JsonEncoding.valueOf(p.jsonEncoding.toUpperCase(java.util.Locale.ROOT));   // #1063
         applyKeepAlive(p, this.wire);   // #257
         this.batchExternalTable = p.batchExternalTable;
         this.wire.winSsoHelper = p.winSsoHelper;
@@ -366,6 +371,7 @@ final class SmartWireConnection implements Connection {
     void endRun(long id) {
         synchronized (cancelLock) {
             if (runId == id) { running = null; runThread = null; runId = 0; }
+            if (stoppedRun == id) stoppedRun = 0;
             if (cancelledRun == id) {
                 cancelledRun = 0;
                 if (drainTimer != null) { drainTimer.cancel(false); drainTimer = null; }
@@ -398,7 +404,7 @@ final class SmartWireConnection implements Connection {
 
     /** #188: true when a cancel request for run id was really sent (EOF read). */
     boolean wasCancelled(long id) {
-        synchronized (cancelLock) { return id != 0 && cancelledRun == id; }
+        synchronized (cancelLock) { return id != 0 && (cancelledRun == id || stoppedRun == id); }
     }
 
     /** #188: true when the drain deadline of run id closed the session. */
@@ -496,6 +502,93 @@ final class SmartWireConnection implements Connection {
 
     /** 9.6.3: the socket opens and sends OUTSIDE the cancel lock. The caller counted it in cancelsInFlight. */
     private boolean send(long id) throws SQLException {
+        // #1064 (9.10.1): a cancel that reaches the server after the 'Z' of
+        // the answer aborts the open transaction. So the cancel goes out at
+        // once only while the reader waits on the server. Else it is held
+        // while the reader takes the bytes that are already here; the 'Z'
+        // voids it. A cancel thread waits for the hold, so cancel() and the
+        // timer return (9.9.3).
+        WireConnection.Hold h;
+        try { h = wire.holdCancel(false); }
+        catch (RuntimeException e) { releaseCancelCount(); throw e; }
+        if (h != null) {
+            // A held cancel is not a send in progress: the end of the call
+            // must not wait for it. heldSend counts it when it really goes out.
+            releaseCancelCount();
+            if (h.voided()) {
+                stopRun(id);
+                lookAgain(id, -1);
+                return true;
+            }
+            SmartWireStatement.async(() -> heldSend(id, h));
+            return true;
+        }
+        return sendNow(id);
+    }
+
+    private void releaseCancelCount() {
+        synchronized (cancelLock) { cancelsInFlight--; cancelLock.notifyAll(); }
+    }
+
+    /**
+     * #1064: the timeout or cancel() of run id came while no query of the run
+     * waited for its 'Z' (between BEGIN and the statement, or after the
+     * answer). A cancel request now would reach an idle session. The run
+     * sends nothing more: its next query is refused as cancelled.
+     */
+    private void stopRun(long id) {
+        synchronized (cancelLock) { if (runId == id && !closed) stoppedRun = id; }
+    }
+
+    /**
+     * #1064: after stopRun. The run can send its next query just now: it
+     * looked at the stop before this moment. Look once more after a short
+     * time, and cancel a query that went out (not the query number done,
+     * which already ended), so the timeout or cancel() is not lost.
+     */
+    private void lookAgain(long id, long done) {
+        SmartWireStatement.schedule(() -> SmartWireStatement.async(() -> {
+            long gen = wire.busyGeneration();
+            if (gen < 0 || gen == done) return;
+            try { cancelRun(id); }
+            catch (SQLException | RuntimeException e) { LOG.warning("the cancel request failed, the statement runs on: " + e.getMessage()); }
+        }), 20);
+    }
+
+    /** #1064: wait for the held cancel on a cancel thread; send it when the wire layer releases it. */
+    private void heldSend(long id, WireConnection.Hold h) {
+        boolean go = false;
+        try {
+            go = h.await() && h.claim();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (RuntimeException e) {
+            LOG.warning("the wait for a held cancel request failed: " + e);
+        }
+        if (go) {
+            // Count first, then look: the end of the call waits for a counted
+            // send (F2 addendum 3), and a query that ended in between gets no cancel.
+            synchronized (cancelLock) { cancelsInFlight++; }
+            if (wire.busyGeneration() != h.gen) { releaseCancelCount(); return; }
+            // 9.9.3: a failure of a held cancel is a WARNING; the statement runs on.
+            try { sendNow(id); }
+            catch (SQLException | RuntimeException e) { LOG.warning("the held cancel request failed, the statement runs on: " + e.getMessage()); }
+            return;
+        }
+        if (!h.voided()) return;
+        // The 'Z' voided the hold. When the run already waits for the answer
+        // of its next query (BEGIN, then the statement), the timeout applies
+        // to that query: start again for it. Else the run sends nothing more.
+        stopRun(id);
+        long gen = wire.busyGeneration();
+        if (gen == h.gen) return;   // a paused set of the same query: the read call ended
+        if (gen < 0) { lookAgain(id, h.gen); return; }
+        try { cancelRun(id); }
+        catch (SQLException | RuntimeException e) { LOG.warning("the cancel request failed, the statement runs on: " + e.getMessage()); }
+    }
+
+    /** The send itself. The caller counted it in cancelsInFlight. */
+    private boolean sendNow(long id) throws SQLException {
         boolean sent = false;
         try {
             warnPlainCancelOnce(wire.isTls());
@@ -565,7 +658,9 @@ final class SmartWireConnection implements Connection {
             if (id == 0 || runThread == Thread.currentThread()) return;
         }
         try {
-            if (wire.hasBackendKey()) cancelRunning(st);
+            // #1076: by run id, so a run with no statement (a metadata query,
+            // commit(), a probe) is cancelled too.
+            if (wire.hasBackendKey()) cancelRun(id);
         } catch (SQLException | RuntimeException e) {
             LOG.warning("close(): the cancel of the running statement failed: " + e.getMessage());
         }
@@ -598,10 +693,14 @@ final class SmartWireConnection implements Connection {
         long id;
         synchronized (cancelLock) {
             st = running; id = runId;
-            if (id == 0 || runThread == Thread.currentThread() || st == null || !sts.contains(st)) return true;
+            if (id == 0 || runThread == Thread.currentThread()) return true;
+            // #1076: a run with no statement (st == null) is a metadata query
+            // or a connection-level call of this handle: the pool gives the
+            // physical connection to one handle at a time.
+            if (st != null && !sts.contains(st)) return true;
         }
         try {
-            if (wire != null && wire.hasBackendKey()) cancelRunning(st);
+            if (wire != null && wire.hasBackendKey()) cancelRun(id);
         } catch (SQLException | RuntimeException e) {
             LOG.warning("pooled handle close: the cancel of the running statement failed: " + e.getMessage());
         }
@@ -1072,7 +1171,20 @@ final class SmartWireConnection implements Connection {
     final Object queryLock = new Object();
 
     private WireConnection.Result tracked(String sql) throws IOException, SQLException {
-        synchronized (queryLock) { return tracked0(sql); }
+        synchronized (queryLock) {
+            // #1076: every query that the driver sends is a run. A metadata
+            // query, a session probe, commit() and rollback() had no run, so
+            // close() and abort() from another thread did not see them and
+            // closed the socket under the running query (NPS 7.2 restarts
+            // then, 9.10). A query inside the run of a statement keeps that run.
+            long own = 0;
+            synchronized (cancelLock) { if (runId == 0) own = beginRun(null); }
+            try {
+                return tracked0(sql);
+            } finally {
+                if (own != 0) { endRun(own); awaitCancels(); }
+            }
+        }
     }
 
     private WireConnection.Result tracked0(String sql) throws IOException, SQLException {
@@ -1104,7 +1216,18 @@ final class SmartWireConnection implements Connection {
             if (!sender.open()) { inTx = false; txFailed = false; }
             throw e;
         }
-        if (track()) {
+        boolean ignoredNow = track();
+        // #1064 (9.10.1): a cancel request went out for this run, and the
+        // answer still ended with no error: the cancel crossed the 'Z'. In a
+        // transaction the server then aborts it and sends a late 'E' and 'Z'.
+        // Wait a short time for them and read them here, so the next
+        // statement never reads them as its own answer.
+        String late = lateCancelAnswer();
+        if (late != null) {
+            if (inTx) txFailed = true;
+            throw new WireConnection.LateCancelAbort(late);
+        }
+        if (ignoredNow) {
             txFailed = true;
             throw new SQLException("the server ignored the statement: the transaction is aborted because an"
                 + " earlier statement in it failed; call rollback()", "25P02");
@@ -1188,6 +1311,21 @@ final class SmartWireConnection implements Connection {
                 } else if (!r.more) {
                     // The tags of the statements after the set (for example a COMMIT).
                     if (track()) txFailed = true;
+                    // #1064: a cancel that crossed the 'Z' of the set (see tracked0).
+                    try {
+                        String late = lateCancelAnswer();
+                        if (late != null) {
+                            if (inTx) txFailed = true;
+                            r.failure = new WireConnection.LateCancelAbort(late);
+                        }
+                    } catch (IOException e) { r.failure = e; }
+                    if (r.failure != null) {
+                        boolean cancelled = (asRun && wasCancelled(id)) || r.cancelSent;
+                        mapped = fired.get() && cancelled
+                            ? new SQLTimeoutException("the query timeout expired while the driver waited for rows;"
+                                + " the driver cancelled the statement (server: " + r.failure.getMessage() + ")", "57014", r.failure)
+                            : streamError(r.failure, cancelled);
+                    }
                 }
             } finally {
                 if (timer != null) timer.cancel(false);
@@ -1198,6 +1336,25 @@ final class SmartWireConnection implements Connection {
     }
 
     private boolean isOpenSession() { return sender.open(); }
+
+    /**
+     * #1064: after an answer that ended with no error. When a cancel request
+     * of this session went out and a transaction is open, wait at most
+     * lateCancelErrorWaitMs for the late answer of the cancel and return the
+     * server text; null when none came. A protocol error closes the session.
+     */
+    private String lateCancelAnswer() throws IOException {
+        if (wire == null) return null;
+        awaitCancels();   // a send in progress ends first (EOF of its socket)
+        if (!wire.lateCancelPossible() || !inTx) return null;
+        String late;
+        try { late = wire.takeLateCancel(WireConnection.lateCancelErrorWaitMs); }
+        catch (IOException e) {
+            if (!sender.open()) { inTx = false; txFailed = false; }
+            throw e;
+        }
+        return late;
+    }
 
     /**
      * #816 (review of PR #824): Statement.cancel() between two batch reads.
@@ -1214,7 +1371,27 @@ final class SmartWireConnection implements Connection {
         r.cancelSent = true;
         try {
             warnPlainCancelOnce(wire.isTls());
-            wire.sendCancel();
+            // #1064 (9.10.1): the rest of the set, with its 'Z', can be here
+            // already. Hold the cancel until a read of the set must wait for
+            // the server; the 'Z' voids it. The 30 s bound sends it also when
+            // the caller reads no more.
+            WireConnection.Hold h = wire.holdCancel(true);
+            if (h == null) { wire.sendCancel(); return true; }
+            if (h.voided()) { r.cancelSent = false; return false; }
+            SmartWireStatement.async(() -> {
+                try {
+                    if (!h.await() || !h.claim()) return;
+                } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+                // The end of a call waits for this send (F2 addendum 3).
+                synchronized (cancelLock) { cancelsInFlight++; }
+                try {
+                    if (wire.busyGeneration() == h.gen) { warnPlainCancelOnce(wire.isTls()); wire.sendCancel(); }
+                } catch (IOException | RuntimeException e) {
+                    LOG.warning("the held cancel request of the open result set failed: " + e.getMessage());
+                } finally {
+                    releaseCancelCount();
+                }
+            });
             return true;
         } catch (IOException e) {
             r.cancelSent = false;
@@ -1238,7 +1415,7 @@ final class SmartWireConnection implements Connection {
     }
 
     private boolean cancelledCurrentRun() {
-        synchronized (cancelLock) { return runId != 0 && cancelledRun == runId; }
+        synchronized (cancelLock) { return runId != 0 && (cancelledRun == runId || stoppedRun == runId); }
     }
 
     /** Follow the command tags of the last query; true when the server ignored a statement. */
@@ -1456,6 +1633,82 @@ final class SmartWireConnection implements Connection {
         if (name.matches("[A-Z_][A-Z0-9_$]*")) return name;
         return "\"" + name.replace("\"", "\"\"") + "\"";
     }
+    // ---- #956: DDL reconstruction (SmartWireCatalog) --------------------------
+
+    /** #956: the NPS release numbers of this session, read once (the catalog rows have version ranges). */
+    private int[] catalogVersion;
+
+    private int[] catalogVersion() throws SQLException {
+        synchronized (queryLock) {
+            if (catalogVersion != null) return catalogVersion;
+            // The version query is a row of the file too. Its range must hold
+            // every release, so the lowest supported release picks it.
+            java.util.Map<String, Object> row = CatalogQueries.query(CatalogQueries.shipped(), "nps_version", new int[]{7, 2});
+            java.util.List<java.util.Map<String, String>> rows =
+                catalogRows(row, CatalogQueries.build(row, java.util.Collections.<String, Object>emptyMap()));
+            if (rows.size() != 1 || rows.get(0).get("version") == null)
+                throw new SQLException("the server gave no version text; the driver cannot choose the catalog queries", "XX000");
+            catalogVersion = CatalogQueries.parseVersion(rows.get(0).get("version"));
+            return catalogVersion;
+        }
+    }
+
+    /**
+     * #956: run one catalog query. It never opens a transaction (metaQuery).
+     * A failed read is an error; the column count must match the 'columns'
+     * of the query row, so a changed view never gives a value under a wrong name.
+     */
+    private java.util.List<java.util.Map<String, String>> catalogRows(java.util.Map<String, Object> queryRow, String sql) throws SQLException {
+        WireConnection.Result r;
+        try { r = metaQuery(sql); }
+        catch (IOException e) {
+            String m = String.valueOf(e.getMessage());
+            if (serverAnswered(e)) throw SqlStates.exception("catalog query '" + queryRow.get("key") + "' failed: " + m, m, e);
+            throw new SQLException("catalog query '" + queryRow.get("key") + "' failed: " + m, isClosed() ? "08006" : null, e);
+        }
+        java.util.List<?> cols = (java.util.List<?>) queryRow.get("columns");
+        if (r == null) throw new SQLException("catalog query '" + queryRow.get("key") + "' gave no row set", "XX000");
+        if (r.more) throw new SQLException("catalog query '" + queryRow.get("key") + "': the row set is not complete", "XX000");
+        java.util.List<java.util.Map<String, String>> out = new java.util.ArrayList<>();
+        for (String[] row : r.rows) {
+            if (row.length != cols.size())
+                throw new SQLException("catalog query '" + queryRow.get("key") + "' gave " + row.length + " columns, not the "
+                    + cols.size() + " of catalog-queries.json", "XX000");
+            java.util.Map<String, String> m = new java.util.LinkedHashMap<>();
+            for (int i = 0; i < row.length; i++) m.put(cols.get(i).toString(), row[i]);
+            out.add(m);
+        }
+        return out;
+    }
+
+    @Override public java.util.List<String> getDdlKinds() throws SQLException {
+        checkOpen();
+        return CatalogQueries.ddlKinds(CatalogQueries.shipped(), catalogVersion());
+    }
+
+    @Override public String getDdl(String kind, String schema, String name) throws SQLException {
+        return String.join("\n", getDdlStatements(kind, null, schema, name, null));
+    }
+
+    @Override public java.util.List<String> getDdlStatements(String kind, String database, String schema, String name, String arguments)
+            throws SQLException {
+        checkOpen();
+        if (kind == null || kind.trim().isEmpty()) throw new SQLException("getDdl: the object kind is empty", "HY024");
+        java.util.Map<String, Object> doc = CatalogQueries.shipped();
+        int[] version = catalogVersion();
+        String k = kind.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!CatalogQueries.ddlKinds(doc, version).contains(k))
+            throw new SQLException("getDdl: no DDL rule for the object kind '" + k + "' on this server; the kinds are "
+                + CatalogQueries.ddlKinds(doc, version), "HY024");
+        java.util.Map<String, Object> params = CatalogQueries.ddlParams(CatalogQueries.ddlObject(doc, k, version),
+            database, getCatalog(), schema, name, arguments);
+        // One lock for all the queries of the object: no other statement of
+        // this connection runs between them.
+        synchronized (queryLock) {
+            return CatalogQueries.renderDdl(doc, k, version, params, this::catalogRows);
+        }
+    }
+
     @Override public DatabaseMetaData getMetaData() throws SQLException {
         checkOpen();
         return new SmartWireDatabaseMetaData(this, wire);

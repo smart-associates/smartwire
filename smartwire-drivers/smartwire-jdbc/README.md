@@ -377,8 +377,10 @@ fake server: 1,000,000 one-column rows read in a 64 MB heap (`-Xmx64m`).
   answer, because that restarts NPS 7.2 (#188). The time of the close grows
   with the unread rows. To stop a large query, use `LIMIT`,
   `Statement.setMaxRows` or `Statement.cancel()`.
-- `Statement.cancel()` also works between two `next()` calls. The driver
-  sends the cancel, and the next `next()` throws SQLSTATE 57014.
+- `Statement.cancel()` also works between two `next()` calls. When the rest
+  of the set is already here, the driver sends no cancel and `next()` gives
+  the rows (#1064). Else the driver sends the cancel, and the next `next()`
+  throws SQLSTATE 57014.
 - When a second statement runs on the connection while a result set is
   open, the driver first reads the rest of the open set into memory. The
   open set stays readable. Memory then grows with the rest of that set, as
@@ -528,11 +530,12 @@ two forms:
 
 The connection property `char_varchar_encoding` sets how the driver decodes
 the stored bytes of a table row. It has no effect on a row with no table:
-the driver decodes that row as UTF-8 for every value. NCHAR, NVARCHAR and
-JSON values are UTF-8 for every value.
+the driver decodes that row as UTF-8 for every value. NCHAR and NVARCHAR
+values are UTF-8 for every value. JSON, JSONB and JSONPATH values have their
+own rule: see [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063).
 
-The UTF-8 decode is strict (#996). When an NCHAR, NVARCHAR, JSON, JSONB or
-JSONPATH value, or a value of a row with no table, is not valid UTF-8, the
+The UTF-8 decode is strict (#996). When an NCHAR or NVARCHAR value, or a
+value of a row with no table that is not JSON, is not valid UTF-8, the
 statement fails with SQLSTATE 22021 (`SQLDataException`). The message names
 the column and the type. The driver never puts U+FFFD in place of the bytes.
 The driver reads the answer to its end before it raises, so the connection
@@ -555,6 +558,30 @@ not show the value.
 ```
 jdbc:smartwire://nps-host:5480/DEV?user=u&char_varchar_encoding=utf8
 ```
+
+### JSON, JSONB and JSONPATH encoding (#1063)
+
+NPS 11.2 has no fixed wire encoding for a JSON, JSONB or JSONPATH value. When
+every character of the value exists in LATIN9, the server sends LATIN9 bytes
+(`é` is `e9`, `€` is `a4`). When one character does not exist in LATIN9, the
+server sends the UTF-8 bytes of the whole value. The wire has no marker.
+
+The connection property `json_encoding` sets the decode:
+
+| Value | What the driver does |
+|---|---|
+| `auto` (default) | Decodes the bytes as UTF-8. When they are not valid UTF-8, it decodes them as LATIN9. It never raises 22021 for these types. |
+| `utf8` | Decodes the bytes as UTF-8. Other bytes fail the read with SQLSTATE 22021, with the rules of the strict decode above. |
+| `latin9` | Decodes each byte as LATIN9. |
+
+Limit of the server: a LATIN9 value whose bytes are also valid UTF-8 reads as
+the UTF-8 text with `auto`. For example the two LATIN9 characters `Ã©` (bytes
+`c3 a9`) read as `é`. The bytes cannot show this case. Use
+`json_encoding=latin9` when you know that every value is LATIN9.
+
+`utf8` and `latin9` accept the `smartwire-python` spellings (`UTF-8`,
+`ISO-8859-15`). Any other value fails the connect with SQLSTATE HY024 before
+a socket opens. NPS 7.2 has no JSON types.
 
 The option changes only the read. The driver sends SQL text as UTF-8, and
 the server converts it to LATIN9 when it stores a CHAR or VARCHAR value. So
@@ -584,6 +611,70 @@ example `SELECT v FROM t; SELECT 1/0`), the driver reports the SQLSTATE of the
 server error, and the transaction is failed as for every server error. An
 early close of a result set (#816) reads the rest of the rows and drops them
 without a decode, so a bad value in a row that you never read gives no error.
+
+## DDL reconstruction (#956)
+
+`connection.unwrap(SmartWireCatalog.class)` gives the DDL of an object from
+the catalog. A pooled handle gives it too.
+
+```java
+SmartWireCatalog cat = conn.unwrap(SmartWireCatalog.class);
+String ddl = cat.getDdl("table", "ADMIN", "ORDERS");          // one text, statements end with ';'
+List<String> stmts = cat.getDdlStatements("procedure", null, "ADMIN", "LOAD_DAY", "(DATE)");
+List<String> kinds = cat.getDdlKinds();                       // table, view, procedure, synonym, sequence
+```
+
+- The catalog queries and the DDL rules are data. The jar holds a byte-equal
+  copy of `catalog-queries.json`, the file that every SmartWire driver
+  ships. Each row has a version range, so the driver reads the server
+  version once per connection and takes the row for it.
+- A name is the name as NPS stores it: an unquoted name is upper case, and a
+  quoted name keeps its case. The driver does not fold the case.
+- `database`: `null` is the current database. `arguments` is only for a
+  procedure: the argument list as the catalog shows it, for example
+  `(INTEGER, CHARACTER VARYING(10))`.
+- A table gives `CREATE TABLE` with the columns, defaults, `NOT NULL`, the
+  primary, unique and foreign keys, `DISTRIBUTE ON` and `ORGANIZE ON`, then
+  one `COMMENT ON` statement for each comment.
+- The calls open no transaction. Inside a failed transaction they throw
+  25P02, as a metadata call does.
+- An object that does not exist is SQLSTATE 42704. An object that the rules
+  cannot rebuild (an external table, a temporary table) is 0A000. A failed
+  catalog read is the error of the server. The methods never return empty
+  DDL.
+- The driver puts each value into the SQL as a literal with the rules of
+  `PreparedStatement` (a quote is doubled, a NUL character is refused), and
+  each identifier in double quotes.
+
+`DatabaseMetaData` stays the JDBC interface for lists (tables, columns,
+`getPrimaryKeys`, `getImportedKeys`, `getExportedKeys`).
+
+## Query timeout and cancel: no cancel after the complete answer (#1064)
+
+A cancel request that reaches NPS after the end of a statement, while the
+session is idle in a transaction, makes NPS abort that transaction. So the
+query timeout, `Statement.cancel()` and a close from another thread do this:
+
+- When the driver waits for the server, the cancel request goes out at once.
+- When bytes of the answer are already here, the driver holds the cancel
+  while it reads them. The end of the answer voids the cancel. The driver
+  sends the held cancel when a read finds no byte for 5 ms, after 8 MiB or
+  1 s of reads with no end of the answer, or after 30 s (also when the
+  application reads no more rows of an open result set).
+- When the timeout or `cancel()` comes between the BEGIN of the driver and
+  the statement, the driver sends no cancel request and does not send the
+  statement. The call fails with SQLSTATE 57014.
+- A cancel can still reach the server after the end of the answer. In a
+  transaction NPS 11.2 then sends a late error. The driver waits at most
+  0.5 s for it and reads it. The call fails with 57014 (the timeout error
+  for a timeout), the transaction is failed (25P02 until `rollback()`, and
+  `commit()` throws 40000), and the connection stays open. When the late
+  error comes later, the next statement or `commit()` reads it first and
+  fails in the same way; the driver does not send that statement.
+- Metadata calls, `commit()`, `rollback()` and `isValid` are runs as a
+  statement is (#1076). `close()` and `abort()` from another thread, and the
+  close of a pooled connection, cancel them and read their answer before
+  they close the socket.
 
 ## TCP keepalive (#257)
 
@@ -700,6 +791,7 @@ Give a property in the URL query or in the `Properties` object. The driver match
 | `drainTimeout` | seconds, 1..2147483 | `60` | Time without data while a close reads the rest of an open result set. After it the driver closes the socket and the close throws 08006. |
 | `ApplicationName` | string | none | Alias of `session.client_application_name`. |
 | `char_varchar_encoding` | `latin9`, `latin1`, `utf8` (and the `smartwire-python` spellings) | `latin9` | Decode of the stored bytes of a CHAR or VARCHAR table value. `utf8` refuses bytes that are not UTF-8 with 22021. A row with no table is always UTF-8. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-956). |
+| `json_encoding` | `auto`, `utf8`, `latin9` | `auto` | Decode of a JSON, JSONB or JSONPATH value: UTF-8, and LATIN9 when the bytes are not valid UTF-8. See [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063). |
 | `session.<name>` | per setting | per setting | A session setting that the catalog `session-settings.json` lists. |
 
 The catalog `smartwire-drivers/session-settings.json` defines the `session.<name>` keys. The active rows are `time_zone`, `client_application_name`, `client_workstation_name`, `client_user_id`, `client_accounting_string`, `priority`, `query_timeout`, `inlist_threshold`, `show_deleted_records`, `serializable`, `max_query_restarts`, `enable_hashjoin`, `enable_mergejoin`, `enable_nestloop`, `enable_seqscan`, `enable_jit_stats`, `enable_jit_join`, `enable_factrel_planner` and `factrel_size_threshold`. The contract is in `docs/session-settings.md`.
@@ -722,6 +814,7 @@ Connection c = DriverManager.getConnection("jdbc:smartwire://nps-host:5480/DEVEL
 | `SmartWireDriver.URL_PREFIX` | `String` constant `jdbc:smartwire:`. |
 | `SmartWireDriver.parse(String url, Properties info)` | Returns the public class `SmartWireDriver.Params` (the parsed host, port, database and options). Throws `SQLException` for a bad URL. |
 | `SmartWireDriver.getParentLogger()` | Returns the `java.util.logging` logger `biz.smartassociates.smartwire.jdbc`, the parent of every driver logger. |
+| `SmartWireCatalog` (public interface) | `getDdl`, `getDdlStatements`, `getDdlKinds` through `connection.unwrap(SmartWireCatalog.class)`. See [DDL reconstruction](#ddl-reconstruction-956). |
 | `Connection.abort(Executor)` | Returns at once. The close (cancel, drain, close) runs on the executor. |
 | `Connection.isValid(int timeout)` | Runs a probe query. Returns `false` when `timeout` seconds pass with no answer. A negative value throws HY024. |
 | `SmartWireDataSource`, `SmartWireConnectionPoolDataSource`, `SmartWirePooledConnection` | `javax.sql.DataSource`, `ConnectionPoolDataSource` and `PooledConnection`. See [DataSource and connection pools](#datasource-and-connection-pools-989). |

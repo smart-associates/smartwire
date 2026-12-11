@@ -906,6 +906,13 @@ public class SessionSettingsTest {
                 inSend.countDown();
                 try { Thread.sleep(1500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             };
+            // #1064 (9.10.1): a cancel request goes out only while a query waits
+            // for its 'Z', so a query of the run waits on the server here.
+            Thread q = new Thread(() -> { try { c.wire().query("DELAY"); } catch (java.io.IOException e) { System.out.println("query: " + e); } });
+            q.setDaemon(true);
+            q.start();
+            for (int i = 0; i < 100 && !f.queries.contains("DELAY"); i++) Thread.sleep(10);
+            Thread.sleep(100);
             try {
                 Thread t = new Thread(() -> { try { c.cancelRun(run); } catch (SQLException e) { System.out.println("cancel: " + e); } });
                 t.start();
@@ -917,6 +924,7 @@ public class SessionSettingsTest {
                 double ms = (System.nanoTime() - t0) / 1e6;
                 check(ms < 300, "endRun and the next beginRun do not wait for the cancel socket: " + ms + " ms");
                 t.join();
+                q.join(5000);
             } finally {
                 SmartWireConnection.beforeCancelSendForTests = null;
             }
