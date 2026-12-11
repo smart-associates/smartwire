@@ -40,6 +40,8 @@ answer42() = vcat(frame('T', vcat(UInt8[0, 1], cstr("A"), i32(23), UInt8[0, 4], 
 mutable struct Fake
     port::Int
     events::Vector{String}     # "seen <sql>", "cancel", "eof", in order
+    main::Any                  # the socket of the session
+    pending::Vector{UInt8}     # the rest of a stalled answer: sent after a cancel
 end
 
 function answer(f::Fake, sql::String)
@@ -49,6 +51,11 @@ function answer(f::Fake, sql::String)
     sql == "ROLLBACK" && return vcat(tagf("ROLLBACK"), frame('Z'))
     # a whole message of a type that does not belong in a query answer
     sql == "WRONGFRAME" && return vcat(frame('K', vcat(i32(1), i32(2))), errz("wrong frame"))
+    # (#1067) The same, but the statement still runs: the rest comes after a cancel.
+    if sql == "WRONGFRAME_RUNS"
+        f.pending = errz("Query was cancelled.")
+        return frame('K', vcat(i32(1), i32(2)))
+    end
     # the external-table parser abort: 'x', marker, 4 bytes; then 'E' and 'Z'
     sql == "PARSERABORT" && return vcat(UInt8['x', 0, 0, 0, 0], i32(0), errz("parser abort"))
     # a whole 'D' message whose body is too short for its bitmap: a decode error
@@ -68,7 +75,7 @@ function answer(f::Fake, sql::String)
         rec = vcat(i32(2), UInt8[0, 10], Vector{UInt8}("disk full!"), UInt8[0, 3], Vector{UInt8}("obj"))
         return vcat(u, UInt8['U', 0, 0, 0, 0], zeros(UInt8, 4), rec, errz("unload failed"))
     end
-    startswith(sql, "set ") && return vcat(tagf("SET VARIABLE"), frame('Z'))
+    startswith(lowercase(sql), "set ") && return vcat(tagf("SET VARIABLE"), frame('Z'))
     vcat(tagf("OK"), frame('Z'))
 end
 
@@ -80,6 +87,7 @@ function main_conn(f::Fake, s, h)
         h = read(s, 4)
     end
     write(s, vcat(UInt8['R'], i32(0), frame('K', vcat(i32(77), i32(88))), frame('Z'))); flush(s)
+    f.main = s
     buf = UInt8[]
     while true
         i = findfirst(==(0x00), buf)
@@ -106,13 +114,17 @@ end
 
 function fake()
     srv = listen(ip"127.0.0.1", 0)
-    f = Fake(Int(getsockname(srv)[2]), String[])
+    f = Fake(Int(getsockname(srv)[2]), String[], nothing, UInt8[])
     @async while true
         s = try accept(srv) catch; break end
         @async begin
             h = read(s, 4)
             if length(h) == 4 && be32(h) == 16
-                read(s, 12); push!(f.events, "cancel"); close(s)
+                read(s, 12); push!(f.events, "cancel")
+                if !isempty(f.pending)
+                    write(f.main, f.pending); flush(f.main); f.pending = UInt8[]
+                end
+                close(s)
             elseif length(h) == 4
                 main_conn(f, s, h)
             end
@@ -136,8 +148,20 @@ for sql in ("WRONGFRAME", "BADROW")
     e = err(() -> SmartWire.query(c, sql))
     check(e isa SmartWire.SmartWireError && !occursin("connection is closed", emsg(e)),
           "1 $sql: a protocol error that keeps the connection, got $(emsg(e))")
-    check("cancel" in f.events, "1 $sql: the cancel is sent before the drain: $(f.events)")
+    # (#1067, contract 9.10.1) The complete answer is in the client's
+    # buffers: the driver holds the cancel, reads to 'Z' and sends nothing.
+    check(!("cancel" in f.events), "1 $sql: no cancel for an answer that is complete: $(f.events)")
     check(!c.closed && is42(c), "1 $sql: the next query must return its own answer (42)")
+    SmartWire.close(c)
+end
+# 1a. The statement still runs after the bad message: the probe finds no
+# byte, so the cancel goes out, and the drain reads the cancelled answer.
+let f = fake(), c = conn(f)
+    e = err(() -> SmartWire.query(c, "WRONGFRAME_RUNS"))
+    check(e isa SmartWire.SmartWireError && !occursin("connection is closed", emsg(e)),
+          "1a: a protocol error that keeps the connection, got $(emsg(e))")
+    check("cancel" in f.events, "1a: the cancel is sent before the drain: $(f.events)")
+    check(!c.closed && is42(c), "1a: the next query must return its own answer (42)")
     SmartWire.close(c)
 end
 
@@ -205,7 +229,7 @@ f = fake(); c = conn(f)
 e = err(() -> SmartWire.query(c, "UNLOADERR"))
 check(e isa SmartWire.SmartWireError && occursin("external table unload failed: disk full! (obj)", emsg(e)),
       "6: the unload error, got $(emsg(e))")
-check("cancel" in f.events, "6: the cancel is sent: $(f.events)")
+check(!("cancel" in f.events), "6: no cancel for an answer that is complete (#1067): $(f.events)")
 check(!c.closed && is42(c), "6: the connection is kept and the next query returns 42")
 SmartWire.close(c)
 

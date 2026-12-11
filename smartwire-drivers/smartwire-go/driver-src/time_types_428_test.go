@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"biz.smartassociates/smartwire-go/v12/oid"
+	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/oid"
 )
 
 // canonTime428 renders a time.Time as NPS text, with " BC" for a year <= 0.

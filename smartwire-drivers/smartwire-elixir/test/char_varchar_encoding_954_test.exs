@@ -11,6 +11,9 @@
 # Run: elixir test/char_varchar_encoding_954_test.exs
 Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
+# (#1073) No session file of this machine can reach the test.
+System.put_env("SMARTWIRE_SESSION_MACHINE_FILE", "")
+System.put_env("SMARTWIRE_SESSION_USER_FILE", "")
 Code.require_file("support/scripted_nps.exs", __DIR__)
 
 defmodule CharVarcharEncoding954Test do

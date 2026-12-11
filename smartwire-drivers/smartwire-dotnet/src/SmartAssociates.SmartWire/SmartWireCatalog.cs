@@ -1,0 +1,332 @@
+using System.Data;
+using System.Data.Common;
+using System.Globalization;
+using System.Text.Json;
+
+namespace SmartAssociates.SmartWire;
+
+/// <summary>
+/// #1015: the catalog API and the DDL reconstruction of one open connection
+/// (<see cref="SmartWireConnection.Catalog"/>). Every query and every DDL
+/// rule comes from the embedded catalog-queries.json (a byte-equal copy of
+/// the file that all SmartWire drivers share). Values go into the SQL as
+/// literals through the driver's literal function; names that become
+/// identifiers are quoted. A failed read throws; it never gives an empty
+/// table. A lookup of one object that finds no row throws too.
+///
+/// Names are the names as NPS stores them: an unquoted name is upper case.
+/// A pattern is a LIKE pattern ('%' and '_'; a backslash escapes them);
+/// null means every name. The column names of a result are those of the
+/// file, in lower case.
+/// </summary>
+public sealed class SmartWireCatalog
+{
+    private readonly SmartWireConnection _conn;
+    private readonly CatalogQueries _doc;
+
+    internal SmartWireCatalog(SmartWireConnection conn, CatalogQueries? doc = null)
+    {
+        _conn = conn;
+        _doc = doc ?? CatalogQueries.Shipped;
+    }
+
+    /// <summary>The query keys of the catalog file (for <see cref="Query"/>).</summary>
+    public IReadOnlyList<string> QueryKeys => _doc.QueryKeys();
+
+    /// <summary>The object kinds that <see cref="Ddl"/> can reconstruct.</summary>
+    public IReadOnlyList<string> DdlKinds => _doc.DdlObjects();
+
+    private int[] Version() => CatalogQueries.ParseVersion(_conn.ServerVersion);
+
+    // ---- the generic read ------------------------------------------------------
+
+    /// <summary>Run the catalog query <paramref name="key"/> with the given
+    /// parameters (names as in the catalog file). An absent or null
+    /// parameter takes its default.</summary>
+    public DataTable Query(string key, IReadOnlyDictionary<string, object?>? parameters = null)
+        => FetchA(Build(key, parameters), false, default).GetAwaiter().GetResult();
+
+    /// <summary>The async form of <see cref="Query"/>.</summary>
+    public Task<DataTable> QueryAsync(string key, IReadOnlyDictionary<string, object?>? parameters = null,
+        CancellationToken cancellationToken = default)
+        => FetchA(Build(key, parameters), true, cancellationToken).AsTask();
+
+    /// <summary>The SQL text of a catalog query, with its values as literals.</summary>
+    internal CatalogStatement Build(string key, IReadOnlyDictionary<string, object?>? parameters)
+        => BuildFor(key, parameters, Version());
+
+    internal CatalogStatement BuildFor(string key, IReadOnlyDictionary<string, object?>? parameters, int[] version)
+        => CatalogQueries.Build(_doc.Query(key ?? throw new ArgumentNullException(nameof(key)), version), parameters, SmartWireCommand.Literal);
+
+    private async ValueTask<DataTable> FetchA(CatalogStatement st, bool async, CancellationToken ct)
+    {
+        string key = CatalogQueries.Str(st.Row, "key") ?? "?";
+        var t = new DataTable(key) { Locale = CultureInfo.InvariantCulture };
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = st.Sql;
+        // An error of the read goes to the caller: never an empty table.
+        DbDataReader r = async ? await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false) : cmd.ExecuteReader();
+        try
+        {
+            for (int i = 0; i < r.FieldCount; i++)
+                t.Columns.Add(r.GetName(i).ToLowerInvariant(), Nullable.GetUnderlyingType(r.GetFieldType(i)) ?? r.GetFieldType(i));
+            var row = new object[r.FieldCount];
+            while (async ? await r.ReadAsync(ct).ConfigureAwait(false) : r.Read())
+            {
+                r.GetValues(row);
+                t.Rows.Add(row);
+            }
+        }
+        finally
+        {
+            if (async) await r.DisposeAsync().ConfigureAwait(false); else r.Dispose();
+        }
+        CatalogQueries.CheckRows(st.Row, t.Rows.Count);
+        t.AcceptChanges();
+        return t;
+    }
+
+    private static Dictionary<string, object?> P(params (string Name, object? Value)[] p)
+        => p.ToDictionary(x => x.Name, x => x.Value);
+
+    // ---- lists -----------------------------------------------------------------
+
+    /// <summary>The databases of the system.</summary>
+    public DataTable Databases(string? databasePattern = null)
+        => Query("databases", P(("database_pattern", databasePattern)));
+
+    /// <summary>The schemas of a database (null: the current database).</summary>
+    public DataTable Schemas(string? database = null, string? schemaPattern = null)
+        => Query("schemas", P(("database", database), ("schema_pattern", schemaPattern)));
+
+    /// <summary>The tables of a database. <paramref name="objTypePattern"/>
+    /// selects TABLE, EXTERNAL TABLE or TEMP TABLE.</summary>
+    public DataTable Tables(string? database = null, string? schemaPattern = null, string? tablePattern = null, string? objTypePattern = null)
+        => Query("tables", P(("database", database), ("schema_pattern", schemaPattern), ("table_pattern", tablePattern), ("objtype_pattern", objTypePattern)));
+
+    /// <summary>The views of a database.</summary>
+    public DataTable Views(string? database = null, string? schemaPattern = null, string? viewPattern = null)
+        => Query("views", P(("database", database), ("schema_pattern", schemaPattern), ("view_pattern", viewPattern)));
+
+    /// <summary>The columns of one table, view or sequence, in order.
+    /// Throws when no such relation exists.</summary>
+    public DataTable Columns(string schema, string relation, string? database = null)
+        => Query("columns", P(("database", database), ("schema", schema), ("relation", relation)));
+
+    /// <summary>The stored procedures of a database, one row per overload.</summary>
+    public DataTable Procedures(string? database = null, string? schemaPattern = null, string? procedurePattern = null)
+        => Query("procedures", P(("database", database), ("schema_pattern", schemaPattern), ("procedure_pattern", procedurePattern)));
+
+    /// <summary>The synonyms of a database.</summary>
+    public DataTable Synonyms(string? database = null, string? schemaPattern = null, string? synonymPattern = null)
+        => Query("synonyms", P(("database", database), ("schema_pattern", schemaPattern), ("synonym_pattern", synonymPattern)));
+
+    /// <summary>The sequences of a database.</summary>
+    public DataTable Sequences(string? database = null, string? schemaPattern = null, string? sequencePattern = null)
+        => Query("sequences", P(("database", database), ("schema_pattern", schemaPattern), ("sequence_pattern", sequencePattern)));
+
+    /// <summary>The primary key of a table, one row per key column. No row: no key.</summary>
+    public DataTable PrimaryKey(string schema, string table, string? database = null)
+        => Query("primary_key", P(("database", database), ("schema", schema), ("relation", table)));
+
+    /// <summary>The unique keys of a table, one row per key column.</summary>
+    public DataTable UniqueKeys(string schema, string table, string? database = null)
+        => Query("unique_keys", P(("database", database), ("schema", schema), ("relation", table)));
+
+    /// <summary>The foreign keys of a table (the keys that refer to other tables).</summary>
+    public DataTable ForeignKeys(string schema, string table, string? database = null)
+        => Query("foreign_keys", P(("database", database), ("schema", schema), ("relation", table)));
+
+    /// <summary>The foreign keys of other tables that refer to this table.</summary>
+    public DataTable ReferencingKeys(string schema, string table, string? database = null)
+        => Query("referencing_keys", P(("database", database), ("schema", schema), ("relation", table)));
+
+    // ---- DDL -------------------------------------------------------------------
+
+    /// <summary>Reconstruct the DDL of one object. <paramref name="kind"/>
+    /// is one of <see cref="DdlKinds"/> (table, view, procedure, synonym,
+    /// sequence); the parameters are those of the catalog file for that
+    /// kind. Returns the statements in order, each with its terminator.
+    /// Throws when the object does not exist or the rule refuses it (an
+    /// external table, for example).</summary>
+    public IReadOnlyList<string> Ddl(string kind, IReadOnlyDictionary<string, object?> parameters)
+        => DdlA(kind, parameters, false, default).GetAwaiter().GetResult();
+
+    /// <summary>The async form of <see cref="Ddl"/>.</summary>
+    public Task<IReadOnlyList<string>> DdlAsync(string kind, IReadOnlyDictionary<string, object?> parameters,
+        CancellationToken cancellationToken = default)
+        => DdlA(kind, parameters, true, cancellationToken).AsTask();
+
+    private async ValueTask<IReadOnlyList<string>> DdlA(string kind, IReadOnlyDictionary<string, object?> parameters, bool async, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(kind);
+        ArgumentNullException.ThrowIfNull(parameters);
+        var version = Version();
+        var obj = _doc.DdlObject(kind, version);
+        var known = CatalogQueries.Params(obj);
+        var unknown = parameters.Keys.Where(k => known.All(p => p.Name != k)).OrderBy(k => k, StringComparer.Ordinal).ToList();
+        if (unknown.Count > 0)
+            throw new SmartWireException($"DDL object '{kind}' has no parameter {string.Join(", ", unknown)}");
+        var rows = new Dictionary<string, IReadOnlyList<IReadOnlyDictionary<string, object?>>>();
+        foreach (var (source, key) in CatalogQueries.DdlSources(obj))
+        {
+            var qrow = _doc.Query(key, version);
+            var names = CatalogQueries.Params(qrow).Select(p => p.Name).ToHashSet();
+            var own = parameters.Where(p => names.Contains(p.Key)).ToDictionary(p => p.Key, p => p.Value);
+            DataTable t;
+            try { t = await FetchA(CatalogQueries.Build(qrow, own, SmartWireCommand.Literal), async, ct).ConfigureAwait(false); }
+            catch (SmartWireException e) when (e.Message.Contains("found no row", StringComparison.Ordinal))
+            {
+                throw new SmartWireException($"no {kind} ({Describe(parameters)}): {e.Message}", e);
+            }
+            rows[source] = ToRows(t);
+        }
+        return _doc.RenderDdl(obj, parameters, rows, SmartWireCommand.Literal);
+    }
+
+    private static string Describe(IReadOnlyDictionary<string, object?> p)
+        => string.Join(", ", p.Where(x => x.Value is not null).Select(x => x.Key + "=" + Convert.ToString(x.Value, CultureInfo.InvariantCulture)));
+
+    internal static IReadOnlyList<IReadOnlyDictionary<string, object?>> ToRows(DataTable t)
+    {
+        var list = new List<IReadOnlyDictionary<string, object?>>(t.Rows.Count);
+        foreach (DataRow r in t.Rows)
+        {
+            var d = new Dictionary<string, object?>(t.Columns.Count);
+            foreach (DataColumn c in t.Columns) d[c.ColumnName] = r.IsNull(c) ? null : r[c];
+            list.Add(d);
+        }
+        return list;
+    }
+
+    private static string Join(IReadOnlyList<string> statements) => string.Join("\n", statements);
+
+    /// <summary>The CREATE TABLE text of a permanent table: columns, types,
+    /// NOT NULL, DEFAULT, constraints, DISTRIBUTE ON, ORGANIZE ON, and the
+    /// COMMENT statements.</summary>
+    public string TableDdl(string schema, string table, string? database = null)
+        => Join(Ddl("table", P(("database", database), ("schema", schema), ("relation", table))));
+
+    /// <summary>The CREATE OR REPLACE VIEW text of a view.</summary>
+    public string ViewDdl(string schema, string view, string? database = null)
+        => Join(Ddl("view", P(("database", database), ("schema", schema), ("view", view))));
+
+    /// <summary>The CREATE OR REPLACE PROCEDURE text of one overload.
+    /// <paramref name="arguments"/> is the ARGUMENTS text as NPS stores it,
+    /// for example "(INTEGER, CHARACTER VARYING(20))" (see <see cref="Procedures"/>).</summary>
+    public string ProcedureDdl(string schema, string procedure, string arguments, string? database = null)
+        => Join(Ddl("procedure", P(("database", database), ("schema", schema), ("procedure", procedure), ("arguments", arguments))));
+
+    /// <summary>The CREATE SYNONYM text of a synonym.</summary>
+    public string SynonymDdl(string schema, string synonym, string? database = null)
+        => Join(Ddl("synonym", P(("database", database), ("schema", schema), ("synonym", synonym))));
+
+    /// <summary>The CREATE SEQUENCE text of a sequence (null database: the
+    /// current database).</summary>
+    public string SequenceDdl(string schema, string sequence, string? database = null)
+        => Join(Ddl("sequence", P(("database", database ?? _conn.Database), ("schema", schema), ("sequence", sequence))));
+
+    // ---- DbConnection.GetSchema ---------------------------------------------
+
+    // The ADO.NET names of the collections whose name is not the query key.
+    // Every other query key of the file is a collection under its own name,
+    // so a new row of the file is a new collection with no code change.
+    private static readonly (string Collection, string Key)[] s_standard =
+    {
+        ("Databases", "databases"), ("Schemas", "schemas"), ("Tables", "tables"), ("Views", "views"),
+        ("Columns", "columns"), ("Procedures", "procedures"), ("Synonyms", "synonyms"), ("Sequences", "sequences"),
+        ("PrimaryKeys", "primary_key"), ("UniqueKeys", "unique_keys"), ("ForeignKeys", "foreign_keys"),
+        ("ReferencingKeys", "referencing_keys"),
+    };
+
+    private IEnumerable<(string Collection, string Key)> Collections()
+    {
+        var keys = _doc.QueryKeys();
+        foreach (var s in s_standard) if (keys.Contains(s.Key)) yield return s;
+        foreach (var k in keys) if (s_standard.All(s => s.Key != k)) yield return (k, k);
+    }
+
+    /// <summary>The restrictions of a collection: the parameters of its
+    /// query, in file order, without the numeric filters.</summary>
+    private static List<string> Restrictions(JsonElement row)
+        => CatalogQueries.Params(row).Where(p => p.Kind != "int").Select(p => p.Name).ToList();
+
+    internal DataTable GetSchema(string? collection, string?[]? restrictions)
+    {
+        collection = string.IsNullOrEmpty(collection) ? DbMetaDataCollectionNames.MetaDataCollections : collection;
+        var version = Version();
+        if (collection.Equals(DbMetaDataCollectionNames.MetaDataCollections, StringComparison.OrdinalIgnoreCase))
+        {
+            NoRestrictions(collection, restrictions);
+            var t = new DataTable(DbMetaDataCollectionNames.MetaDataCollections) { Locale = CultureInfo.InvariantCulture };
+            t.Columns.Add(DbMetaDataColumnNames.CollectionName, typeof(string));
+            t.Columns.Add(DbMetaDataColumnNames.NumberOfRestrictions, typeof(int));
+            t.Columns.Add(DbMetaDataColumnNames.NumberOfIdentifierParts, typeof(int));
+            t.Rows.Add(DbMetaDataCollectionNames.MetaDataCollections, 0, 0);
+            t.Rows.Add(DbMetaDataCollectionNames.Restrictions, 0, 0);
+            t.Rows.Add(DbMetaDataCollectionNames.DataSourceInformation, 0, 0);
+            foreach (var (name, key) in Collections())
+            {
+                var row = _doc.Query(key, version);
+                var rs = Restrictions(row);
+                t.Rows.Add(name, rs.Count, rs.Count(r => !r.EndsWith("_pattern", StringComparison.Ordinal)));
+            }
+            t.AcceptChanges();
+            return t;
+        }
+        if (collection.Equals(DbMetaDataCollectionNames.Restrictions, StringComparison.OrdinalIgnoreCase))
+        {
+            NoRestrictions(collection, restrictions);
+            var t = new DataTable(DbMetaDataCollectionNames.Restrictions) { Locale = CultureInfo.InvariantCulture };
+            t.Columns.Add("CollectionName", typeof(string));
+            t.Columns.Add("RestrictionName", typeof(string));
+            t.Columns.Add("RestrictionNumber", typeof(int));
+            foreach (var (name, key) in Collections())
+            {
+                int n = 0;
+                foreach (var r in Restrictions(_doc.Query(key, version))) t.Rows.Add(name, r, ++n);
+            }
+            t.AcceptChanges();
+            return t;
+        }
+        if (collection.Equals(DbMetaDataCollectionNames.DataSourceInformation, StringComparison.OrdinalIgnoreCase))
+        {
+            NoRestrictions(collection, restrictions);
+            var t = new DataTable(DbMetaDataCollectionNames.DataSourceInformation) { Locale = CultureInfo.InvariantCulture };
+            t.Columns.Add(DbMetaDataColumnNames.DataSourceProductName, typeof(string));
+            t.Columns.Add(DbMetaDataColumnNames.DataSourceProductVersion, typeof(string));
+            t.Columns.Add(DbMetaDataColumnNames.DataSourceProductVersionNormalized, typeof(string));
+            t.Columns.Add(DbMetaDataColumnNames.IdentifierCase, typeof(int));
+            t.Columns.Add(DbMetaDataColumnNames.QuotedIdentifierCase, typeof(int));
+            t.Columns.Add(DbMetaDataColumnNames.ParameterMarkerFormat, typeof(string));
+            // An unquoted name is stored in upper case and matches in any
+            // case; a quoted name keeps its case.
+            t.Rows.Add("IBM Netezza Performance Server", _conn.ServerVersion, string.Join(".", version),
+                (int)IdentifierCase.Insensitive, (int)IdentifierCase.Sensitive, "@{0}");
+            t.AcceptChanges();
+            return t;
+        }
+        var match = Collections().Where(c => c.Collection.Equals(collection, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (match.Count == 0)
+            throw new ArgumentException(
+                $"GetSchema: no collection '{collection}'. The collections are: MetaDataCollections, Restrictions, DataSourceInformation, "
+                + string.Join(", ", Collections().Select(c => c.Collection)), nameof(collection));
+        var qrow = _doc.Query(match[0].Key, version);
+        var names = Restrictions(qrow);
+        if (restrictions is not null && restrictions.Length > names.Count)
+            throw new ArgumentException(
+                $"GetSchema: the collection '{match[0].Collection}' has {names.Count} restrictions ({string.Join(", ", names)}), not {restrictions.Length}",
+                nameof(restrictions));
+        var pars = new Dictionary<string, object?>();
+        for (int i = 0; restrictions is not null && i < restrictions.Length; i++) pars[names[i]] = restrictions[i];
+        var result = FetchA(CatalogQueries.Build(qrow, pars, SmartWireCommand.Literal), false, default).GetAwaiter().GetResult();
+        result.TableName = match[0].Collection;
+        return result;
+    }
+
+    private static void NoRestrictions(string collection, string?[]? restrictions)
+    {
+        if (restrictions is { Length: > 0 })
+            throw new ArgumentException($"GetSchema: the collection '{collection}' takes no restrictions", nameof(restrictions));
+    }
+}

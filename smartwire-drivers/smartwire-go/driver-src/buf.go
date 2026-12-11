@@ -9,7 +9,7 @@ import (
 	"net"
 	"syscall"
 
-	"biz.smartassociates/smartwire-go/v12/oid"
+	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/oid"
 )
 
 // protocolError reports a malformed or truncated server message, or a read

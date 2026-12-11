@@ -69,10 +69,24 @@ internal sealed class SessionPool
     /// <summary>Take a slot, and an idle session when one is usable.</summary>
     internal Lease Rent(TimeSpan wait)
     {
-        if (!_slots.Wait(wait))
-            throw new SmartWireException(
-                $"connection pool exhausted: {Max} sessions of this connection string are open (MaxPoolSize), "
-              + $"and none came back within {wait.TotalSeconds:0} s (PoolTimeout); close or dispose the connections that you no longer use");
+        if (!_slots.Wait(wait)) throw Exhausted(wait);
+        return Take();
+    }
+
+    /// <summary>#1016: Rent that waits for a free slot with no thread.</summary>
+    internal async ValueTask<Lease> RentAsync(TimeSpan wait, CancellationToken ct)
+    {
+        if (!await _slots.WaitAsync(wait, ct).ConfigureAwait(false)) throw Exhausted(wait);
+        return Take();
+    }
+
+    private SmartWireException Exhausted(TimeSpan wait) => new(
+        $"connection pool exhausted: {Max} sessions of this connection string are open (MaxPoolSize), "
+      + $"and none came back within {wait.TotalSeconds:0} s (PoolTimeout); close or dispose the connections that you no longer use");
+
+    /// <summary>The caller holds a slot: lend an idle session that is fit, or none.</summary>
+    private Lease Take()
+    {
         Lease lease;
         lock (_idle) lease = new Lease(this, _generation);
         while (true)

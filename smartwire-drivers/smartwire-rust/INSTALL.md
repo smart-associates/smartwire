@@ -19,10 +19,16 @@ it. For that reason the installer packages were dropped (issue #784).
 The package name is `smartwire`. The library name, which you import, is
 `smartwire_rs`.
 
+```bash
+cargo add smartwire
+# for securityLevel 2/3: cargo add smartwire --features tls
+```
+
+A checkout of the repository works as a path dependency:
+
 ```toml
 [dependencies]
 smartwire = { path = "/path/to/smartwire-drivers/smartwire-rust" }
-# for securityLevel 2/3, add: features = ["tls"]
 ```
 
 A git dependency works the same way:

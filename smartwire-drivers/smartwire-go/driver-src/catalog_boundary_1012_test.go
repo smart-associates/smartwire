@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"biz.smartassociates/smartwire-go/v12/catalog"
+	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/catalog"
 )
 
 func TestCatalogSQLThroughTheLiteralCode1012(t *testing.T) {

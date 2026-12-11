@@ -76,12 +76,13 @@ public sealed class SmartWireCommand : DbCommand
 
     /// <summary>The sum of the INSERT, UPDATE and DELETE counts of every
     /// statement in the text (#155: "INSERT ...; SELECT ..." keeps the
-    /// INSERT count); 0 when no statement has a count.</summary>
-    public override int ExecuteNonQuery()
-    {
-        long n = AffectedRows(Run(Render()));
-        return (int)Math.Min(Math.Max(n, 0), int.MaxValue);
-    }
+    /// INSERT count); -1 when no statement has a count.</summary>
+    public override int ExecuteNonQuery() => NonQueryCount(AffectedRows(Run(Render())));
+
+    /// <summary>#1043: ADO.NET gives -1 when no statement has a count (a
+    /// SELECT, DDL, BEGIN), as SmartWireBatch does. Before, the command gave
+    /// 0, which says "no row changed" and is a different fact.</summary>
+    internal static int NonQueryCount(long n) => n < 0 ? -1 : (int)Math.Min(n, int.MaxValue);
 
     /// <summary>The first column of the first row of the first result set
     /// (#155: of the first, not the last, as ADO.NET defines it).</summary>
@@ -101,8 +102,13 @@ public sealed class SmartWireCommand : DbCommand
     /// statement (for <see cref="SmartWireBatch"/>).</summary>
     internal List<Protocol.NpsStatementResult> RunAll() => Run(Render());
 
-    /// <summary>#982: RunAll on its own thread, with the token cancel of #743.</summary>
-    internal Task<List<Protocol.NpsStatementResult>> RunAllAsync(CancellationToken ct) => RunAsync(RunAll, ct);
+    /// <summary>#982, #1016: RunAll with real async socket I/O and the token cancel of #743.</summary>
+    internal Task<List<Protocol.NpsStatementResult>> RunAllAsync(CancellationToken ct)
+    {
+        string sql;
+        try { sql = Render(); } catch (Exception e) { return Task.FromException<List<Protocol.NpsStatementResult>>(e); }
+        return RunTokenAsync(() => RunA(sql, null, true), ct);
+    }
 
     /// <summary>A reader over every result set of the text, in order
     /// (#155: NextResult). A text with no result set (INSERT, EXPLAIN,
@@ -119,7 +125,7 @@ public sealed class SmartWireCommand : DbCommand
     protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
     {
         string sql = Render();
-        var run = t_asyncRun ?? new System.Runtime.CompilerServices.StrongBox<long>();
+        var run = s_asyncRun.Value ?? new System.Runtime.CompilerServices.StrongBox<long>();
         var conn = Conn;
         // Review N6: read the session once. With Pooling=true a Close on
         // another thread can change conn.Wire between two reads, and the
@@ -133,7 +139,7 @@ public sealed class SmartWireCommand : DbCommand
         {
             sink.ProducerThreadId = Environment.CurrentManagedThreadId;
             sink.Started.Set();
-            t_asyncRun = run;
+            s_asyncRun.Value = run;
             try { Run(sql, sink); }
             catch (Exception e) { sink.EndError = e; }
             finally { sink.ProducerThreadId = -1; sink.Finish(); }
@@ -169,6 +175,10 @@ public sealed class SmartWireCommand : DbCommand
     /// <summary>Run one SQL text through the connection's transaction
     /// tracking (#155) and return the answer of every statement in it.</summary>
     private List<Protocol.NpsStatementResult> Run(string sql, Protocol.IRowSink? sink = null)
+        => RunA(sql, sink, false).GetAwaiter().GetResult();
+
+    /// <summary>#1016: Run for one code path; async=true uses real async socket I/O.</summary>
+    private async ValueTask<List<Protocol.NpsStatementResult>> RunA(string sql, Protocol.IRowSink? sink, bool async)
     {
         // #155: NPS answers an empty or blank text with EmptyQueryResponse.
         // Refuse it here with a clear error and send nothing.
@@ -190,7 +200,11 @@ public sealed class SmartWireCommand : DbCommand
         try
         {
             // Copy the results while the connection lock is held.
-            return conn.Tracked(sql, s => { RunTimed(s, sink); return new List<Protocol.NpsStatementResult>(wire.LastResults); });
+            return await conn.TrackedA(sql, async s =>
+            {
+                await RunTimedA(s, sink, async).ConfigureAwait(false);
+                return new List<Protocol.NpsStatementResult>(wire.LastResults);
+            }, async).ConfigureAwait(false);
         }
         finally
         {
@@ -200,17 +214,17 @@ public sealed class SmartWireCommand : DbCommand
 
     /// <summary>Run one statement under the timeout (#102). The timer
     /// cancels only the statement that this call starts.</summary>
-    private Protocol.NpsResult? RunTimed(string sql, Protocol.IRowSink? sink)
+    private async ValueTask<Protocol.NpsResult?> RunTimedA(string sql, Protocol.IRowSink? sink, bool async)
     {
         var wire = Conn.Wire;
         int timeout = CommandTimeout;
         long runId = wire.NextRunId; // 9.6.2: each run gets a new id
         // #743: tell the async call on this thread which run is its own.
-        if (t_asyncRun is { } slot) Interlocked.Exchange(ref slot.Value, runId);
+        if (s_asyncRun.Value is { } slot) Interlocked.Exchange(ref slot.Value, runId);
         Interlocked.Exchange(ref _currentRun, runId);
         try
         {
-            if (timeout == 0) return wire.Query(sql, sink);
+            if (timeout == 0) return await QueryA(wire, sql, sink, async).ConfigureAwait(false);
             int fired = 0;
             TimerCallback onTimeout = _ =>
             {
@@ -221,7 +235,8 @@ public sealed class SmartWireCommand : DbCommand
                 // reader dropped rows, the reader still says "timeout".
                 if (sink is RowStream ts)
                     ts.DropReason = $"query timeout expired: the statement ran longer than {timeout} s and the driver cancelled it; the rest of the rows was dropped";
-                try { if (!wire.CancelRunning(runId)) Volatile.Write(ref fired, 0); }
+                // 9.9.3: a held cancel whose later send fails clears the flag too.
+                try { if (!wire.CancelRunning(runId, () => Volatile.Write(ref fired, 0))) Volatile.Write(ref fired, 0); }
                 catch (Exception e)
                 {
                     Volatile.Write(ref fired, 0);
@@ -238,7 +253,7 @@ public sealed class SmartWireCommand : DbCommand
             if (sink is RowStream rs) rs.Clock = clock;
             try
             {
-                return wire.Query(sql, sink);
+                return await QueryA(wire, sql, sink, async).ConfigureAwait(false);
             }
             // A timeout only when the timer fired AND the server reports the
             // cancel: during a failed cancel the flag is set, and an unrelated
@@ -267,14 +282,21 @@ public sealed class SmartWireCommand : DbCommand
         // the caller saw only "Transaction rolled back by client".
         catch (SmartWireException e) when (Interlocked.Read(ref _cancelledRun) == runId && IsCancelAnswer(e, wire))
         {
+            // PR #1055 review: say which request cancelled the statement.
+            string by = Volatile.Read(ref _cancelledByToken) ? "the cancellation token fired" : "Cancel() was called";
             throw new SmartWireException(
-                $"statement cancelled: Cancel() was called and the server ended the statement; server: {e.Message}", "57014", e);
+                $"statement cancelled: {by} and the server ended the statement; server: {e.Message}", "57014", e);
         }
         finally { Interlocked.CompareExchange(ref _currentRun, 0, runId); }
     }
 
+    private static ValueTask<Protocol.NpsResult?> QueryA(Protocol.WireProtocol wire, string sql, Protocol.IRowSink? sink, bool async)
+        => async ? wire.QueryAsync(sql, sink) : new ValueTask<Protocol.NpsResult?>(wire.Query(sql, sink));
+
     /// <summary>The run id that Cancel() sent a cancel request for (#440).</summary>
     private long _cancelledRun;
+    /// <summary>The cancel of _cancelledRun came from a cancellation token.</summary>
+    private bool _cancelledByToken;
 
     /// <summary>True when the error is the server's answer to a cancel
     /// request: "Query was cancelled" (NPS 7.2), or, only when a cancel was
@@ -299,35 +321,86 @@ public sealed class SmartWireCommand : DbCommand
     /// <summary>Cancel only the given run, and only while it is this
     /// command's current run (#743 review: a late token retry must never
     /// cancel the next statement).</summary>
-    private bool TryCancel(long run)
+    private bool TryCancel(long run, bool byToken = false)
     {
         if (_conn is null || run == 0 || Interlocked.Read(ref _currentRun) != run) return false;
         // The mark is set before the send: the server error can arrive
         // before CancelRunning returns (as for the timeout timer).
+        Volatile.Write(ref _cancelledByToken, byToken);
         Interlocked.Exchange(ref _cancelledRun, run);
         bool sent = false;
-        try { sent = _conn.Wire.CancelRunning(run); }
+        // 9.9.3: a held cancel whose later send fails clears the mark too.
+        try { sent = _conn.Wire.CancelRunning(run, () => Interlocked.CompareExchange(ref _cancelledRun, 0, run)); }
         finally { if (!sent) Interlocked.CompareExchange(ref _cancelledRun, 0, run); }
         return sent;
     }
 
     // #743: the DbCommand base class ran the Async methods inline, so the
-    // caller got the Task only after the statement ended, every await held
-    // a thread-pool thread, and under load the pool could not run the timer
-    // that cancels the statement. Each async call now runs the unchanged
-    // sync path on its own dedicated thread (LongRunning), so the call
-    // returns at once and the pool stays free. The wire protocol stays
-    // strictly request/response with sync reads under the connection lock:
-    // an async rewrite of it would change the risk-class cancel and drain
-    // code, and this keeps one tested path.
+    // caller got the Task only after the statement ended. #743 then ran the
+    // sync path on a dedicated thread. #1016: each async method now runs the
+    // same code path as the sync method (RunA, TrackedA, QueryA) with real
+    // async socket I/O, so no thread waits for the server. The cancel and
+    // drain rules of the sync path (#188) apply unchanged: the token sends
+    // the server cancel, and the call reads the answer on to 'Z'.
     public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken)
-        => RunAsync(ExecuteNonQuery, cancellationToken);
+    {
+        string sql;
+        try { sql = Render(); } catch (Exception e) { return Task.FromException<int>(e); }
+        return RunTokenAsync(async () => NonQueryCount(AffectedRows(await RunA(sql, null, true).ConfigureAwait(false))), cancellationToken);
+    }
 
     public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken)
-        => RunAsync(ExecuteScalar, cancellationToken);
+    {
+        string sql;
+        try { sql = Render(); } catch (Exception e) { return Task.FromException<object?>(e); }
+        return RunTokenAsync(async () => ScalarOf(await RunA(sql, null, true).ConfigureAwait(false)), cancellationToken);
+    }
+
+    /// <summary>#1016: the typed async reader.</summary>
+    public new async Task<SmartWireDataReader> ExecuteReaderAsync(CancellationToken cancellationToken = default)
+        => (SmartWireDataReader)await ExecuteDbDataReaderAsync(CommandBehavior.Default, cancellationToken).ConfigureAwait(false);
+
+    public new async Task<SmartWireDataReader> ExecuteReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken = default)
+        => (SmartWireDataReader)await ExecuteDbDataReaderAsync(behavior, cancellationToken).ConfigureAwait(false);
 
     protected override Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken)
-        => RunAsync(() => ExecuteDbDataReader(behavior), cancellationToken);
+    {
+        string sql;
+        try { sql = Render(); } catch (Exception e) { return Task.FromException<DbDataReader>(e); }
+        return RunTokenAsync(() => ReaderA(sql, behavior), cancellationToken);
+    }
+
+    /// <summary>#1016: ExecuteDbDataReader with an async producer. The
+    /// producer is an async call, not a thread: it reads the socket with
+    /// async I/O and waits for room in the bounded buffer with no thread.
+    /// The token of the call covers the wait for the first result set.</summary>
+    private async ValueTask<DbDataReader> ReaderA(string sql, CommandBehavior behavior)
+    {
+        var run = s_asyncRun.Value ?? new System.Runtime.CompilerServices.StrongBox<long>();
+        var conn = Conn;
+        // Review N6: read the session once (see ExecuteDbDataReader).
+        var wire = conn.Wire;
+        var sink = new RowStream(wire);
+        wire.CheckNoReader();
+        wire.ClaimReader(sink);
+        _ = ProduceAsync(sql, sink, run);
+        var reader = new SmartWireDataReader(sink, this, () => TryCancel(Interlocked.Read(ref run.Value)));
+        await reader.StartAsync().ConfigureAwait(false); // an early error throws here
+        reader.CloseConnectionOnClose = (behavior & CommandBehavior.CloseConnection) != 0 ? conn : null;
+        return reader;
+    }
+
+    /// <summary>#1016: the async producer of a streamed result. It never
+    /// throws: the error goes to the reader.</summary>
+    private async Task ProduceAsync(string sql, RowStream sink, System.Runtime.CompilerServices.StrongBox<long> run)
+    {
+        // These marks stay in this call flow; the caller does not see them.
+        RowStream.CurrentProducer.Value = sink;
+        s_asyncRun.Value = run;
+        try { await RunA(sql, sink, true).ConfigureAwait(false); }
+        catch (Exception e) { sink.EndError = e; }
+        finally { sink.Finish(); }
+    }
 
     /// <summary>Test hooks (#743): AsyncCancelHook runs in the token
     /// callback just before the cancel send (true for a timer retry), and
@@ -336,72 +409,75 @@ public sealed class SmartWireCommand : DbCommand
     internal static Action<bool>? AsyncCancelHook;
     internal static Action? AsyncBodyHook;
 
-    /// <summary>The run id of the async call that runs on this thread (#743).</summary>
-    [ThreadStatic] private static System.Runtime.CompilerServices.StrongBox<long>? t_asyncRun;
+    /// <summary>The run id of the async call in this call flow (#743).
+    /// #1016: an AsyncLocal, because an async call changes threads.</summary>
+    private static readonly AsyncLocal<System.Runtime.CompilerServices.StrongBox<long>?> s_asyncRun = new();
 
-    private Task<T> RunAsync<T>(Func<T> body, CancellationToken ct)
+    private async Task<T> RunTokenAsync<T>(Func<ValueTask<T>> body, CancellationToken ct)
     {
         // A token that is already cancelled sends nothing.
-        if (ct.IsCancellationRequested) return Task.FromCanceled<T>(ct);
-        return Task.Factory.StartNew(() =>
+        ct.ThrowIfCancellationRequested();
+        int done = 0;
+        Timer? retry = null;
+        var gate = new object();
+        // #743: the token sends the same server cancel as Cancel(). The
+        // statement may not run yet when the token fires (the run starts
+        // inside the connection lock), so retry every 50 ms until the
+        // cancel goes out or the call ends. The call then reads the
+        // server's error and the ReadyForQuery, so the connection stays
+        // usable; the client socket is never closed (#188).
+        // #743 review: the run id of THIS call, set when its statement
+        // starts. The callback cancels only this run id, so a late
+        // retry cannot cancel the next statement of the command (which
+        // could also roll back the caller's transaction). The gate is
+        // held across the done check and the send, and the call takes
+        // the gate before it sets done, so no callback acts after the
+        // call ends.
+        var myRun = new System.Runtime.CompilerServices.StrongBox<long>();
+        void Fire(bool isRetry)
         {
-            int done = 0;
-            Timer? retry = null;
-            var gate = new object();
-            // #743: the token sends the same server cancel as Cancel(). The
-            // statement may not run yet when the token fires (the run starts
-            // inside the connection lock), so retry every 50 ms until the
-            // cancel goes out or the call ends. The sync path then reads the
-            // server's error and the ReadyForQuery, so the connection stays
-            // usable; the client socket is never closed (#188).
-            // #743 review: the run id of THIS call, set when its statement
-            // starts. The callback cancels only this run id, so a late
-            // retry cannot cancel the next statement of the command (which
-            // could also roll back the caller's transaction). The gate is
-            // held across the done check and the send, and the call takes
-            // the gate before it sets done, so no callback acts after the
-            // call ends.
-            var myRun = new System.Runtime.CompilerServices.StrongBox<long>();
-            void Fire(bool isRetry)
+            lock (gate)
             {
-                lock (gate)
+                if (done == 1) return;
+                AsyncCancelHook?.Invoke(isRetry);
+                bool sent;
+                try { sent = TryCancel(Interlocked.Read(ref myRun.Value), byToken: true); }
+                catch (Exception e)
                 {
-                    if (done == 1) return;
-                    AsyncCancelHook?.Invoke(isRetry);
-                    bool sent;
-                    try { sent = TryCancel(Interlocked.Read(ref myRun.Value)); }
-                    catch (Exception e)
-                    {
-                        string w = $"smartwire: WARNING - the cancellation token fired but the cancel could not be sent, so the statement runs on: {e.Message}";
-                        Console.Error.WriteLine(w);
-                        SessionSettings.Debug?.Invoke(w);
-                        return;
-                    }
-                    // The statement has not started yet: try again in 50 ms.
-                    if (!sent) (retry ??= new Timer(_ => Fire(true))).Change(50, Timeout.Infinite);
+                    string w = $"smartwire: WARNING - the cancellation token fired but the cancel could not be sent, so the statement runs on: {e.Message}";
+                    Console.Error.WriteLine(w);
+                    SessionSettings.Debug?.Invoke(w);
+                    return;
                 }
+                // The statement has not started yet: try again in 50 ms.
+                if (!sent) (retry ??= new Timer(_ => Fire(true))).Change(50, Timeout.Infinite);
             }
-            using var reg = ct.Register(() => Fire(false));
-            try
-            {
-                t_asyncRun = myRun;
-                AsyncBodyHook?.Invoke();
-                return body();
-            }
-            // #743: a token cancel is an OperationCanceledException (the Task
-            // is Canceled), as ADO.NET callers expect. Before, it was a
-            // SmartWireException and the Task was Faulted.
-            catch (SmartWireException e) when (ct.IsCancellationRequested
-                && e.Message.StartsWith("statement cancelled", StringComparison.Ordinal))
-            {
-                throw new OperationCanceledException($"the cancellation token cancelled the statement; {e.Message}", e, ct);
-            }
-            finally
-            {
-                t_asyncRun = null;
-                lock (gate) { done = 1; retry?.Dispose(); }
-            }
-        }, ct, TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+        }
+        // PR #1055 review: the token callback runs on the thread that
+        // cancels the token (a UI thread, for example). The cancel send dials
+        // a new socket and reads it to EOF (up to 5 s), so the callback only
+        // queues it on a pool thread. UnsafeRegister and the unsafe queue
+        // carry no execution context, so the send never runs with this
+        // call's session-lock mark.
+        using var reg = ct.UnsafeRegister(_ => ThreadPool.UnsafeQueueUserWorkItem(_ => Fire(false), null), null);
+        try
+        {
+            s_asyncRun.Value = myRun;
+            AsyncBodyHook?.Invoke();
+            return await body().ConfigureAwait(false);
+        }
+        // #743: a token cancel is an OperationCanceledException (the Task
+        // is Canceled), as ADO.NET callers expect. Before, it was a
+        // SmartWireException and the Task was Faulted.
+        catch (SmartWireException e) when (ct.IsCancellationRequested
+            && e.Message.StartsWith("statement cancelled", StringComparison.Ordinal))
+        {
+            throw new OperationCanceledException($"the cancellation token cancelled the statement; {e.Message}", e, ct);
+        }
+        finally
+        {
+            lock (gate) { done = 1; retry?.Dispose(); }
+        }
     }
     /// <summary>
     /// #982: check the command now and keep the scan of its text. NPS has

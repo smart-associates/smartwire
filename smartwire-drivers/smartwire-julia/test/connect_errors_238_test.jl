@@ -105,6 +105,7 @@ emsg(e) = e isa SmartWire.SmartWireError ? e.msg : string(e)
 # 1. security_level outside 0..3 or a Bool: an error at once, no connection.
 f = fake("none")
 connerr(f; level=5)    # compile the path once, so the timing below measures the driver
+connerr(f; level=false)    # the Bool method too: Julia compiles connect again for that type
 for bad in (4, 9, -1, true)
     t0 = time()
     e = connerr(f; level=bad)

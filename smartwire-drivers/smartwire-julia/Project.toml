@@ -1,14 +1,24 @@
 name = "SmartWire"
 uuid = "b1f9a1e0-6c2a-4e6e-9b3a-8f2f6f0e7a01"
-authors = ["Smart Associates Limited <info@smart-associates.biz>"]
+authors = ["Smart Associates Limited <smartwire-support@smart.associates>"]
 version = "0.2.11"
 
 [deps]
 Base64 = "2a0f44e3-6c83-55bd-87e4-b1978d98bd5f"
+Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
 FileWatching = "7b1f6079-737a-58dc-b8bc-7a2ca5c1b5ee"
 Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
 SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
 
+[weakdeps]
+DBInterface = "a10d1c49-ce27-4219-8d33-6db1a4562965"
+Tables = "bd369af6-aec1-5ad0-b16a-f7cc5008161c"
+
+[extensions]
+SmartWireInterfacesExt = ["DBInterface", "Tables"]
+
 [compat]
+DBInterface = "2.5"
+Tables = "1"
 julia = "1.6"

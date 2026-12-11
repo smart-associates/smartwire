@@ -11,10 +11,16 @@ auth) and current **NPS 11.2** (SHA-256 auth), from the same code path.
 
 ## Quick start
 
-The crate is not on crates.io. Use a path dependency on this folder. The
-package name is `smartwire`; the library name, which you import in Rust, is
-`smartwire_rs`. A path dependency takes the version from `Cargo.toml`, so it
-needs no version number here.
+The package name on crates.io is `smartwire`. The library name, which you
+import in Rust, is `smartwire_rs`.
+
+```bash
+cargo add smartwire
+```
+
+The source is in the folder `smartwire-drivers/smartwire-rust` of the
+repository <https://github.com/smart-associates/smartwire>. A checkout of
+the repository works as a path dependency:
 
 ```toml
 [dependencies]
@@ -684,4 +690,4 @@ Built and maintained by [Smart Associates](https://smart-associates.biz) -
 two decades of IBM Netezza engineering. Part of our native-drivers programme
 (Python, Go, Java/JDBC, Rust, and more).
 
-*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
+*IBM®, Netezza® and PureData® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates Limited is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

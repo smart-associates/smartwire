@@ -5,10 +5,24 @@
 # warning must connect with the option. Light queries only.
 #
 #   SMARTWIRE_TEST_HOSTS="hostA,hostB" SMARTWIRE_TEST_USER=... \
-#   SMARTWIRE_TEST_PASSWORD=... SMARTWIRE_TEST_DB=SWTEST \
+#   SMARTWIRE_TEST_PASSWORD=... SMARTWIRE_TEST_DB=.. \
 #   [SMARTWIRE_TEST_EXPECT="nofs,fs"] elixir test/forward_secrecy_e2e.exs
 Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
+
+# (#1074) The test database comes only from SMARTWIRE_TEST_DB: no default.
+defmodule LiveTestDb do
+  def fetch! do
+    case System.get_env("SMARTWIRE_TEST_DB") do
+      v when v in [nil, ""] ->
+        IO.puts("set SMARTWIRE_TEST_DB to the test database: this test has no default database")
+        System.halt(2)
+
+      v ->
+        v
+    end
+  end
+end
 
 defmodule FsLiveCapture do
   def log(%{msg: msg}, %{config: %{pid: pid}}) do
@@ -28,11 +42,11 @@ hosts = env.("SMARTWIRE_TEST_HOSTS") |> String.split(",", trim: true)
 expect = env.("SMARTWIRE_TEST_EXPECT") |> String.split(",", trim: true)
 
 if hosts == [] or env.("SMARTWIRE_TEST_USER") == "" or env.("SMARTWIRE_TEST_PASSWORD") == "" do
-  IO.puts("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD (and SMARTWIRE_TEST_DB)")
+  IO.puts("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD and SMARTWIRE_TEST_DB")
   System.halt(2)
 end
 
-db = case env.("SMARTWIRE_TEST_DB") do "" -> "SWTEST"; d -> d end
+db = LiveTestDb.fetch!()
 :ok = :logger.add_handler(:fs_live, FsLiveCapture, %{config: %{pid: self()}})
 
 drain = fn ->

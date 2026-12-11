@@ -28,7 +28,7 @@ import (
 	"time"
 	"unicode"
 
-	"biz.smartassociates/smartwire-go/v12/oid"
+	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/oid"
 )
 
 // remoteSourceRe matches the REMOTESOURCE option of an external table

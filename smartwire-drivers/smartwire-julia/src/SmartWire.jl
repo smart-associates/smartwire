@@ -29,6 +29,7 @@ using Sockets
 using FileWatching: poll_fd
 using SHA: sha256
 using Base64: base64encode
+import Dates
 
 include("Kerberos.jl")
 using .Kerberos: KerberosError, KerberosUnavailable
@@ -52,6 +53,12 @@ const CP_VERSION_5       = 5
 # external tables, describes and decoding all work through one code path.
 # This driver announces ODBC (2); use REMOTESOURCE 'odbc' in SQL.
 const CLIENT_TYPE_ODBC = 0x0002
+
+# (#1024, owner decision) The client version that every SmartWire driver
+# announces, as the first session statement after login. The value is the
+# same in every driver; a shared CI gate compares them.
+const CLIENT_VERSION = "Release 12.0.5.0"
+const CLIENT_VERSION_SQL = "SET CLIENT_VERSION = '$CLIENT_VERSION'"
 
 const AUTH_OK = 0; const AUTH_PASSWORD = 3; const AUTH_MD5 = 5; const AUTH_SHA256 = 6
 # Kerberos: code 2 is the legacy krb5_sendauth exchange (the path THIS
@@ -340,13 +347,64 @@ mutable struct Connection
     # (the default), :latin1 or :utf8. The connect option
     # char_varchar_encoding sets it. NCHAR, NVARCHAR and JSON stay UTF-8.
     char_enc::Symbol
+    # (#986) The NOTICE texts of the server, oldest first (SmartWire.notices).
+    notices::Vector{String}
+    # (#1063, contract 9.11) The decoder of JSON, JSONB and JSONPATH values:
+    # :auto (UTF-8, else LATIN9), :utf8 (strict) or :latin9.
+    json_enc::Symbol
+    # (#986) One call at a time on the wire: run_call holds this lock, so
+    # statements from several Tasks wait for each other and never mix their
+    # bytes. cancel and close do not take it: they must reach a running call.
+    call_lock::ReentrantLock
+    # ---- #1067 (contract 9.10.1): no cancel after the complete answer --------
+    # A CancelRequest that reaches NPS after the 'Z' of a statement, while the
+    # session is idle in a transaction, aborts the transaction, and the server
+    # then sends an extra 'E' and 'Z'. So a cancel for an answer that may be
+    # complete in the client's buffers is HELD: `held` is the number of the
+    # statement, held_t0 the moment, held_read the seconds the reader spent in
+    # socket reads since then, held_bytes the byte count at that moment.
+    held::Int
+    held_t0::Float64
+    held_read::Float64
+    held_bytes::Int
+    held_timer::Union{Timer,Nothing}
+    bytes_read::Int        # every byte read from the socket or TLS
+    in_read::Bool          # the query task is inside a socket read
+    read_gen::Int
+    ext_sending::Bool      # an external-table load sends its file
+    cancel_sent_seq::Int   # the statement for which a cancel went out
+    drain_saw_cancel::Bool # the last drain read a cancel 'E'
+    sending::Int           # the statement whose cancel send runs now (0 = none)
+    drain_ignored::Union{String,Nothing}  # a "COMMIT ignored" notice of the last drain
+    # (9.10) What the drain after a cancel learned about a COMMIT statement:
+    # :none (no COMMIT), :committed (a clean COMMIT tag), :rolled_back (the
+    # tag ROLLBACK or a "COMMIT ignored" notice) or :unknown.
+    commit_verdict::Symbol
+    # ---- #986 (contract 7, 9.6): the query timeout of non-stream calls --------
+    # query_timeout: the default in seconds (0 = no limit); the session
+    # setting query_timeout sets it. timeout_seq: the statement whose timer
+    # fired and asked for a cancel. timed_out: the limit of the statement
+    # that the timeout cancelled (0 = none), read by locked_call.
+    query_timeout::Float64
+    timeout_seq::Int
+    timed_out::Float64
+    # (#986) The session settings that the connect applied: (name, literal, source).
+    session_applied::Vector{Tuple{String,String,String}}
+    # (#1041) The NPS version and the stored name of the current database,
+    # read once by SmartWire.Catalog.
+    nps_version::Union{Vector{Int},Nothing}
+    catalog_db::Union{String,Nothing}
+    late_pending::Bool     # a late 'E' can still arrive (in a transaction)
+    late_abort::Bool       # a late cancel aborted the transaction
 
     Connection(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed) =
         new(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed,
             nothing, false, Int32(0), Int32(0), ReentrantLock(), 0, 0, 0, nothing,
             false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1, false, false,
             nothing, nothing, 0, Inf, false, nothing, nothing, 0, 60.0, 0.0, false, false, nothing,
-            :latin9)
+            :latin9, String[], :auto, ReentrantLock(),
+            0, 0.0, 0.0, 0, nothing, 0, false, 0, false, 0, false, 0, nothing,
+            :none, 0.0, 0, 0.0, Tuple{String,String,String}[], nothing, nothing, false, false)
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -432,7 +490,34 @@ buffered(c::Connection) = length(c.rbuf) - c.rpos + 1
 function fill_buf!(c::Connection, n::Integer)
     while buffered(c) < n
         k = min(n - buffered(c), READ_CHUNK)
-        append!(c.rbuf, timed_read(c, k))
+        # (#1067, 9.10.1) A held cancel goes out when the answer is not
+        # complete after all: 8 MiB or 1 s of reading after the cancel moment,
+        # or a read that finds no byte within 5 ms (the probe timer below).
+        # The probe is the read itself: it never loses or reorders a byte.
+        h = c.held
+        probe = nothing
+        if h != 0 && h == c.running
+            if c.bytes_read - c.held_bytes >= HOLD_MAX_BYTES || c.held_read >= HOLD_READ_SECONDS
+                @async release_held!(c, h)
+            elseif read_would_wait(c)
+                gen = c.read_gen
+                probe = Timer(PROBE_SECONDS) do _
+                    c.in_read && c.read_gen == gen && (@async release_held!(c, h))
+                end
+            end
+        end
+        t0 = time()
+        c.in_read = true
+        data = try
+            timed_read(c, k)
+        finally
+            c.in_read = false
+            c.read_gen += 1
+            probe === nothing || Base.close(probe)
+            c.held != 0 && (c.held_read += time() - t0)
+        end
+        c.bytes_read += length(data)
+        append!(c.rbuf, data)
     end
 end
 
@@ -861,9 +946,12 @@ function connect(; host::String, database::String, user::String,
                  unload_timestamp::Bool=false,
                  tcp_keepalive::Union{Bool,AbstractString}=true, tcp_keepalive_idle::Integer=60,
                  tcp_keepalive_interval::Integer=15, tcp_keepalive_count::Integer=4,
-                 drain_timeout=60, char_varchar_encoding::AbstractString="latin9")
+                 drain_timeout=60, char_varchar_encoding::AbstractString="latin9",
+                 json_encoding::AbstractString="auto",
+                 session=nothing)
     # (#953) An unknown encoding fails here, before any I/O.
     char_enc = parse_char_encoding(char_varchar_encoding)
+    json_enc = parse_json_encoding(json_encoding)
     # (#816) The drain limit after an early end of a stream. Checked before
     # any I/O.
     (drain_timeout isa Bool || !(drain_timeout isa Real) || !isfinite(drain_timeout) ||
@@ -905,6 +993,10 @@ function connect(; host::String, database::String, user::String,
             (v isa Bool || v < 1 || v > typemax(Int32)) && throw(SmartWireError("$n must be an integer from 1 to $(typemax(Int32)), got $(repr(v)); nothing was sent"))
         end
     end
+    # (#986, contract section 4) The session settings of this target, from
+    # the machine file, the user file, the environment and `session`. Every
+    # bad name, value or file fails here, before any I/O.
+    settings = resolve_session(host, port, database, session)
     sock = Sockets.connect(host, port)
     if tcp_keepalive
         try
@@ -919,10 +1011,14 @@ function connect(; host::String, database::String, user::String,
     c.unload_timestamp = unload_timestamp  # #656: a taken unload name gets a time stamp
     c.drain_timeout = Float64(drain_timeout)
     c.char_enc = char_enc
+    c.json_enc = json_enc
     c.peer = Sockets.getpeername(sock)   # #188: the CancelRequest dials this address
     try
         connect_session!(c, user, password, security_level, kerberos, ssl_verify,
                          ssl_root_cert, database, require_forward_secrecy)
+        # (Contract section 6) After the login and the driver's own
+        # statements. A failed setting fails the connect and closes the socket.
+        apply_session!(c, settings)
     catch
         close_now(c)    # every refusal and error closes the socket (and TLS state)
         rethrow()
@@ -1078,8 +1174,13 @@ function connect_session!(c::Connection, user, password, security_level, kerbero
         end
     end
 
-    # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
-    # keep the stored encoding — see decode paths) + ISO dates.
+    # 6. session bootstrap. (#1024, owner decision) The client version comes
+    # FIRST: NPS 11.2 decides from it whether the client can read the JSON,
+    # JSONB and JSONPATH types. With no version it refuses a JSON column
+    # ("Client does not support JSON datatype"). NPS 7.2 accepts the statement.
+    query(c, CLIENT_VERSION_SQL)
+    # UTF-8 for frontend-computed text (dbos tuples keep the stored encoding,
+    # see the decode paths) + ISO dates.
     query(c, "set nz_encoding to 'utf8'")
     # #488: the only DateStyle statement the driver itself may send.
     run_call(c, "set DateStyle to 'ISO'"; own_datestyle=true)
@@ -1144,7 +1245,7 @@ end
 function abandon!(c::Connection)
     c.closed && return
     try
-        cancel(c)
+        cancel(c; now=true)    # the close follows at once (#1067: no hold)
     catch e
         @warn "smartwire: the CancelRequest before the close failed" exception = e
     end
@@ -1152,10 +1253,15 @@ function abandon!(c::Connection)
 end
 
 function close_now(c::Connection)
+    # (#1067, 9.10.1) A drain that ends before its 'Z' sends a held cancel
+    # before it closes the socket: NPS 7.2 restarts on a close mid-query.
+    c.closed || flush_held!(c)
     c.closed = true
     # (#237) The server rolls back an open transaction when the session ends.
     c.in_tx = false
     c.tx_failed = false
+    c.late_abort = false
+    c.late_pending = false
     empty!(c.rbuf); c.rpos = 1
     if c.tls != C_NULL
         @ccall "libssl".SSL_free(c.tls::Ptr{Cvoid})::Cvoid
@@ -1436,8 +1542,8 @@ A COMMIT statement whose answer has the tag COMMIT and a NOTICE that contains
 40000) with the notice text (#282). NPS answers so when the server aborted
 the transaction and rolled it back.
 """
-function query(c::Connection, sql::String)::Result
-    results = run_call(c, sql)
+function query(c::Connection, sql::String; timeout=nothing)::Result
+    results = run_call(c, sql; timeout=timeout)
     isempty(results) && return Result(Tuple{String,Int32}[], Vector{Union{String,Missing}}[], -1)
     # (#635) One call gives ONE count: the TOTAL of its INSERT, UPDATE and
     # DELETE statements (owner rule, as the Go driver). Only those statements
@@ -1461,7 +1567,7 @@ When statement k fails, it throws a `SmartWireError` whose `results` field
 holds the results of statements 1..k-1. The rules of `query` for empty SQL and
 failed transactions also apply.
 """
-query_multi(c::Connection, sql::String)::Vector{Result} = run_call(c, sql)
+query_multi(c::Connection, sql::String; timeout=nothing)::Vector{Result} = run_call(c, sql; timeout=timeout)
 
 # ---- #816: the row stream ------------------------------------------------------
 
@@ -1555,6 +1661,10 @@ function stream(c::Connection, sql::String; timeout=nothing)::Stream
     end
     c.closed && throw(SmartWireError("connection is closed"))
     c.stream === nothing || throw(SmartWireError(BUSY_MSG))
+    # (#986, contract 7) The query timeout of the connection is the default.
+    timeout === nothing && c.query_timeout > 0 && (timeout = c.query_timeout)
+    # (Contract 9.6.1) No cancel key: the timeout cannot be enforced.
+    timeout !== nothing && !c.has_key && throw(SmartWireError(NO_CANCEL_KEY_MSG * "; nothing was sent"))
     s = Stream(c, Channel{Any}(STREAM_DEPTH), nothing, Tuple{String,Int32}[], Row[], Row[], 1,
                false, 0, :open, nothing, -1, 0)
     c.stream = s
@@ -1601,9 +1711,12 @@ end
 function stream_reader(s::Stream, sql::String, timeout)
     c = s.conn
     try
-        c.wait_budget = timeout === nothing ? Inf : Float64(timeout)
-        c.wait_mode = s.stop ? 2 : 1
-        results = run_call(c, sql; sink=s)
+        # The deadline of the stream starts when this task HOLDS the call
+        # lock. Set earlier, it fired in the read of a call that another task
+        # still ran on this connection, and cancelled that call.
+        arm() = (c.wait_budget = timeout === nothing ? Inf : Float64(timeout);
+                 c.wait_mode = s.stop ? 2 : 1)
+        results = run_call(c, sql; sink=s, on_lock=arm)
         s.sets > 1 && throw(SmartWireError(TWO_SETS_MSG))
         s.stop || isempty(s.batch) || put!(s.ch, s.batch)
         s.batch = Row[]
@@ -1705,6 +1818,15 @@ function Base.close(s::Stream)
         end
     end
     t === nothing || istaskdone(t) || wait(t)
+    # (#1002, decode-error rule) The caller ended the stream before it read
+    # the row that the client could not decode: a row never read never
+    # raises. The answer was read to 'Z', so the connection is in step. A
+    # server error is never dropped here: it has the SQLSTATE of its rule.
+    if client_decode_error(err)
+        @warn "smartwire: a row after the early end of the stream was not valid " *
+              "in its encoding; the caller did not read it" reason = err.msg
+        err = nothing
+    end
     if err !== nothing
         s.err = err
         throw(err)
@@ -1712,10 +1834,20 @@ function Base.close(s::Stream)
     nothing
 end
 
+# (#1002) The error of a value that the client could not decode, with no
+# server error: SQLSTATE 22021 and no rule of error-rules.json.
+client_decode_error(e) = e isa SmartWireError && e.sqlstate == "22021" && e.sqlstate_rule === nothing
+
 close(s::Stream) = Base.close(s)
 
 const ABORTED_MSG = "the transaction is aborted because an earlier statement " *
                     "failed; roll back (SQLSTATE 25P02)"
+# (#1067) Why the transaction failed when a late cancel aborted it.
+const LATE_ABORT_NOTE = "a cancel reached the server after an earlier statement had ended, " *
+    "and the server aborted the transaction"
+# (#1067) The server text of a cancelled statement (9.10).
+is_cancel_text(t::AbstractString) = (l = lowercase(t);
+    occursin("query was cancelled", l) || occursin("transaction block is aborted", l))
 
 # (#237) NPS answers an empty or blank string with EmptyQueryResponse 'I'.
 # That is never what the caller meant (an empty variable, a bad split), so
@@ -1805,43 +1937,93 @@ function sets_datestyle(sql::AbstractString)::Bool
     occursin(_SET_DATESTYLE, replace(sql, _SQL_NOT_CODE => " "))
 end
 
-function run_call(c::Connection, sql::String; own_datestyle::Bool=false, sink=nothing)::Vector{Result}
+function run_call(c::Connection, sql::String; own_datestyle::Bool=false, sink=nothing,
+                  timeout=nothing, on_lock=nothing)::Vector{Result}
     c.closed && throw(SmartWireError("connection is closed"))
+    # A stream has its own deadline (it counts only the waits on the server).
+    limit = sink === nothing ? check_timeout(c, timeout) : 0.0
     # (#816) The answer of an open stream is on the wire: another statement
     # would read it. Refuse and send nothing.
     st = c.stream
     st !== nothing && st.task !== current_task() && throw(SmartWireError(BUSY_MSG))
     sql_blank(sql) && throw(SmartWireError("empty SQL statement: nothing was sent to the server"))
     !own_datestyle && sets_datestyle(sql) && throw(SmartWireError(DATESTYLE_REFUSED))
+    # (#986) Several Tasks may share the connection: one call at a time.
+    lock(c.call_lock) do
+        on_lock === nothing || on_lock()
+        locked_call(c, sql; sink=sink, timeout=limit)
+    end
+end
+
+function locked_call(c::Connection, sql::String; sink=nothing, timeout::Real=0)::Vector{Result}
+    # The state can change while the call waited for the lock.
+    c.closed && throw(SmartWireError("connection is closed"))
+    st = c.stream
+    st !== nothing && st.task !== current_task() && throw(SmartWireError(BUSY_MSG))
+    # (#1067, 9.10.1) A late 'E' of a cancel that crossed the answer of the
+    # statement before: read it first, never as the answer of this statement.
+    # A short probe (10 ms) lets bytes in the kernel reach the socket buffer.
+    c.late_pending && data_within(c, 2 * PROBE_SECONDS) && read_late_error!(c)
     # In a failed transaction the server ignores every statement and still
     # answers with a tag, and it answers COMMIT with "COMMIT" while it rolls
     # back. So refuse the statement here, and make COMMIT a ROLLBACK that
     # throws: nothing may read as committed.
     if c.tx_failed && !first_keyword_is(sql, "ROLLBACK")
         if first_keyword_is(sql, "COMMIT")
+            # The ROLLBACK clears late_abort: read the reason first.
+            reason = c.late_abort ? LATE_ABORT_NOTE : "a statement in it failed"
             why = internal_rollback!(c)
             why === nothing || throw(SmartWireError("COMMIT refused: the transaction " *
                 "failed, and the ROLLBACK sent in its place failed too: $why; " *
                 "the connection is closed"))
             throw(SmartWireError("the transaction was rolled back, not committed: " *
-                "a statement in it failed (SQLSTATE 40000)"))
+                reason * " (SQLSTATE 40000)"))
         end
-        throw(SmartWireError(ABORTED_MSG))
+        throw(SmartWireError(c.late_abort ? ABORTED_MSG * "; " * LATE_ABORT_NOTE : ABORTED_MSG))
     end
     was_tx = c.in_tx
-    results, err = run_statement(c, sql; sink=sink)
+    results, err = run_statement(c, sql; sink=sink, timeout=timeout)
     err === nothing && return results
     srv = c.server_err     # (#817) internal_rollback! below resets it
-    # The server answered COMMIT itself with an error while the transaction is
-    # still open by the tags. NPS ends the transaction there; send ROLLBACK
-    # (as JDBC #140 and C #153), so client and server agree that it is over.
-    if c.in_tx && !c.closed && first_keyword_is(sql, "COMMIT")
+    timed_out = c.timed_out
+    is_commit = first_keyword_is(sql, "COMMIT")
+    if !c.closed && srv !== nothing && is_cancel_text(srv) &&
+       (is_commit || first_keyword_is(sql, "BEGIN") || first_keyword_is(sql, "ROLLBACK"))
+        # (Contract 9.10) A cancel that hits BEGIN, COMMIT or ROLLBACK leaves
+        # the transaction state unknown: send ROLLBACK, and report that no
+        # transaction is open. The outcome of a COMMIT is not known.
+        why = internal_rollback!(c)
+        is_commit && (err *= "; " * COMMIT_CANCEL_UNKNOWN)
+        err *= why === nothing ? "; the driver sent ROLLBACK, and no transaction is open" :
+            "; the ROLLBACK after it failed too ($why); the connection is closed"
+    elseif c.in_tx && !c.closed && is_commit
+        # The server answered COMMIT itself with an error while the transaction is
+        # still open by the tags. NPS ends the transaction there; send ROLLBACK
+        # (as JDBC #140 and C #153), so client and server agree that it is over.
         why = internal_rollback!(c)
         err *= why === nothing ? "; the transaction is rolled back" :
             "; the ROLLBACK after it failed too ($why); the connection is closed"
     end
-    throw(server_error(batch_note(c, sql, err, results, was_tx), results, srv))
+    full = batch_note(c, sql, err, results, was_tx)
+    # (Contract 7) The timer of this statement cancelled it: the timeout error.
+    timed_out > 0 && throw(SmartWireError(timeout_msg(timed_out) * ": " * full, results, "57014", nothing))
+    throw(server_error(full, results, srv))
 end
+
+# (9.10) What the caller must know about a COMMIT that a cancel and drain
+# ended: appended to the error text. "" when the statement was no COMMIT.
+function commit_verdict_note(c::Connection)::String
+    v = c.commit_verdict
+    v === :rolled_back && return "; the transaction was rolled back, not committed" *
+        (c.drain_ignored === nothing ? "" : " (server notice: $(c.drain_ignored))") * " (SQLSTATE 40000)"
+    v === :committed && return "; the COMMIT completed before the cancel (tag COMMIT): the " *
+        "transaction is committed"
+    v === :unknown && return "; " * COMMIT_CANCEL_UNKNOWN
+    ""
+end
+
+const COMMIT_CANCEL_UNKNOWN = "the outcome of the COMMIT is not known: the cancel reached the " *
+    "server during the COMMIT; check the data before you run the transaction again (SQLSTATE 08007)"
 
 # Words that start a statement whose text changes the commit state. A text with
 # one of them gets no commit claim (#716).
@@ -1893,7 +2075,7 @@ function internal_rollback!(c::Connection)
         sprint(showerror, e)
     end
     if why === nothing
-        c.in_tx = false; c.tx_failed = false
+        c.in_tx = false; c.tx_failed = false; c.late_abort = false
     else
         c.closed || close_now(c)
     end
@@ -1901,12 +2083,22 @@ function internal_rollback!(c::Connection)
 end
 
 # One statement on the wire, with the #188 running-statement bookkeeping.
-function run_statement(c::Connection, sql::String; sink=nothing)
-    lock(c.cancel_lock) do
+function run_statement(c::Connection, sql::String; sink=nothing, timeout::Real=0)
+    c.timed_out = 0.0
+    # (Contract 9.6.1) A timeout that the driver cannot enforce fails before
+    # the send: it is never left unenforced in silence.
+    timeout > 0 && !c.has_key && throw(SmartWireError(NO_CANCEL_KEY_MSG * "; nothing was sent"))
+    seq = lock(c.cancel_lock) do
         c.seq += 1
         c.running = c.seq
         c.query_task = current_task()
+        c.timeout_seq = 0
+        c.seq
     end
+    # (Contract 7, 9.6.2) The timer of this run can cancel only this run:
+    # cancel(run=seq) checks the number under the cancel lock. The cancel
+    # follows the hold rule (9.10.1), so it never crosses a complete answer.
+    timer = timeout > 0 ? Timer(_ -> (@async cancel(c; run=seq)), Float64(timeout)) : nothing
     try
         unl_drop!(c)
         local r
@@ -1916,14 +2108,56 @@ function run_statement(c::Connection, sql::String; sink=nothing)
             note = unl_cleanup!(c)
             note === nothing || !(e isa SmartWireError) ||
                 (e = SmartWireError(e.msg * " (" * note * ")", e.results, e.sqlstate, e.sqlstate_rule))
+            # (9.10.1) The held cancel of the timeout crossed the answer:
+            # the error is the timeout error.
+            e isa SmartWireError && e.msg == LATE_CANCEL_MSG && c.timeout_seq == seq &&
+                (e = SmartWireError(timeout_msg(timeout) * ": " * e.msg, e.results, "57014", nothing))
             throw(e)
         end
+        # The server ended the statement with the cancel error after the
+        # timer of this run asked for the cancel: a timeout.
+        r[2] !== nothing && c.timeout_seq == seq && c.server_err !== nothing &&
+            is_cancel_text(c.server_err) && (c.timed_out = Float64(timeout))
         # (#862) A statement error does not throw here: it is the second value.
         note = r[2] === nothing ? (unl_drop!(c); nothing) : unl_cleanup!(c)
         return note === nothing ? r : (r[1], string(r[2], " (", note, ")"))
     finally
+        timer === nothing || Base.close(timer)
         end_statement(c)
     end
+end
+
+const NO_CANCEL_KEY_MSG = "query_timeout is set but the server sent no cancel key, so the " *
+    "driver cannot enforce it"
+timeout_msg(secs) = "the query timeout of $(trim_float(Float64(secs))) s expired, and the " *
+    "driver cancelled the statement (SQLSTATE 57014)"
+
+# (Contract 7) A timeout value: `nothing` (the default of the connection) or
+# a finite number of seconds >= 0 (0 = no limit). Anything else throws before
+# the send.
+function check_timeout(c::Connection, timeout)::Float64
+    timeout === nothing && return c.query_timeout
+    (timeout isa Real && !(timeout isa Bool) && isfinite(timeout) && timeout >= 0) ||
+        throw(SmartWireError("timeout must be a number of seconds (0 = no limit) or nothing, " *
+                             "got $(repr(timeout)); nothing was sent"))
+    Float64(timeout)
+end
+
+"""
+    SmartWire.query_timeout(c) -> Float64
+    SmartWire.set_query_timeout!(c, seconds)
+
+(#986, contract 7) The default query timeout of the connection in seconds;
+0 means no limit. The session setting `query_timeout` sets it at connect. The
+keyword `timeout` of `query`, `query_multi`, `execute`, `query_params` and
+`stream` replaces it for one call. When a statement runs longer, the driver
+sends a CancelRequest and the call throws a `SmartWireError` with `sqlstate`
+"57014". The connection stays usable.
+"""
+query_timeout(c::Connection) = c.query_timeout
+function set_query_timeout!(c::Connection, seconds)
+    seconds === nothing && throw(SmartWireError("the query timeout must be a number of seconds"))
+    c.query_timeout = check_timeout(c, seconds)
 end
 
 # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
@@ -1979,6 +2213,15 @@ function run_query(c::Connection, sql::String; sink=nothing)
     # close under a running query can restart NPS 7.2.
     decode_err = nothing
     decode_keep = 0         # the number of complete results before that value
+    # (#1067) saw_cancel: the answer holds the cancel error. late_skip: a
+    # late 'E' of an earlier statement can come first; it is not this answer.
+    saw_cancel = false
+    late_skip = c.late_pending
+    c.late_pending = false
+    late_e_seen = false
+    late_own = nothing
+    late_aborted = false    # a late 'E' aborted the transaction before this answer
+    late = false
 
     try
         while true
@@ -1996,8 +2239,44 @@ function run_query(c::Connection, sql::String; sink=nothing)
                 body = read_body(c)
                 pos_known = true
             end
+            # (#1067, 9.10.1) The late 'E' and 'Z' of a cancel that crossed
+            # the answer of the statement before: they are not this answer.
+            # Never when a cancel went out for this statement: its 'E' is
+            # the answer.
+            if late_skip
+                if r == 'E' && !late_e_seen && is_cancel_text(String(body))
+                    late_e_seen = true
+                    # A cancel also went out for THIS statement: the 'E' can
+                    # be the late one or the answer. The 'Z' below decides.
+                    late_own = c.cancel_sent_seq == c.running ? String(strip(split(String(body), '\0')[1])) : nothing
+                    c.in_tx && (c.tx_failed = true; c.late_abort = true; late_aborted = true)
+                    continue
+                elseif r == 'Z' && late_e_seen
+                    late_skip = false
+                    # The late pair is followed by the answer of this
+                    # statement. When nothing follows within 0.5 s and a
+                    # cancel went out for this statement, the pair was the
+                    # answer: the statement was cancelled.
+                    if late_own === nothing || data_within(c, LATE_E_SECONDS)
+                        continue
+                    end
+                    c.late_abort = false
+                    late_aborted = false
+                    saw_cancel = true
+                    c.server_err = late_own
+                    err = late_own
+                else
+                    late_skip = false
+                end
+            end
             if r == 'Z'     # ReadyForQuery: length (always 0) + empty body
                 done = true
+                # (#1067) The answer is complete: a held cancel is void. A
+                # cancel that went out and crossed the answer gets its late
+                # 'E' read here, so the next statement reads its own answer.
+                void_held!(c)
+                late = !saw_cancel && late_cancel!(c)
+                late && err !== nothing && (err = "$err; $LATE_CANCEL_MSG")
                 xabort && err === nothing && (err = XABORT_MSG)
                 # (#282 review N1) A "COMMIT ignored" notice after the COMMIT tag.
                 ignored !== nothing && last_head == "COMMIT" && err === nothing &&
@@ -2025,6 +2304,9 @@ function run_query(c::Connection, sql::String; sink=nothing)
                 # A statement with rows but no tag still counts (not seen live).
                 err === nothing && (!isempty(columns) || !isempty(rows)) &&
                     push!(results, Result(columns, rows, count))
+                # (#1067) The statement ended, but the late cancel aborted the
+                # transaction: its results are not committed.
+                late && err === nothing && throw(SmartWireError(LATE_CANCEL_MSG, Result[], "57014", nothing))
                 return (results, err)
             elseif r == 'I'
                 # (#237) EmptyQueryResponse. Live NPS 7.2 and 11.2 frame it like
@@ -2055,26 +2337,44 @@ function run_query(c::Connection, sql::String; sink=nothing)
                     present = (bm[(i-1)÷8 + 1] >> (7 - (i-1) % 8)) & 0x01
                     present == 0x01 || continue
                     incl = ntoh(reinterpret(Int32, body[p:p+3])[1]); p += 4
-                    # on our UTF-8 session every 'D'-format value is UTF-8
-                    row[i] = text_row_value(String(body[p:p+incl-5]), columns[i][2]); p += incl - 4
+                    # On our UTF-8 session every 'D'-format value is UTF-8.
+                    # (#1002) Strict: a value that is not UTF-8 is recorded
+                    # as decode_err, as in the dbos path below. The loop reads
+                    # the answer to 'Z' first and never sends a cancel.
+                    v = try
+                        # (#1063, 9.11) A JSON, JSONB or JSONPATH value has
+                        # the same rule in a text row as in a table row.
+                        columns[i][2] in JSON_OIDS ?
+                            decode_json(view(body, p:p+incl-5), c.json_enc, i, "a JSON") :
+                            strict_utf8(view(body, p:p+incl-5), i, "a text-format")
+                    catch de
+                        de isa CharDecodeError || rethrow()
+                        if decode_err === nothing
+                            decode_keep = length(results)
+                            decode_err = decode_error_text(de, columns, c.char_enc)
+                        end
+                        nothing
+                    end
+                    p += incl - 4
+                    v === nothing && (row = nothing; break)
+                    row[i] = text_row_value(v, columns[i][2])
                 end
-                # (#816) A stream hands each row on and keeps none.
-                sink === nothing ? push!(rows, row) : stream_row!(sink, row)
+                # (#816) A stream hands each row on and keeps none. (#1002)
+                # After a value that could not be decoded, drop every row.
+                if row !== nothing && decode_err === nothing
+                    sink === nothing ? push!(rows, row) : stream_row!(sink, row)
+                end
             elseif r == 'X' # dbos tuple descriptor (real-table scans)
                 dbos = dbos_parse(body)
             elseif r == 'Y' # dbos data tuple
                 dbos === nothing && throw(SmartWireError("'Y' before 'X'"))
                 row = try
-                    dbos_decode(dbos, body, length(columns), c.char_enc)
+                    dbos_decode(dbos, body, length(columns), c.char_enc, c.json_enc)
                 catch de
                     de isa CharDecodeError || rethrow()
                     if decode_err === nothing
-                        name = 1 <= de.col <= length(columns) ? columns[de.col][1] : ""
                         decode_keep = length(results)
-                        decode_err = "column $(de.col) ($name): the bytes of a CHAR or VARCHAR " *
-                            "value are not valid $(c.char_enc) ($(de.why)); set " *
-                            "char_varchar_encoding to the character set of the database. " *
-                            "The rows of this result set were not returned"
+                        decode_err = decode_error_text(de, columns, c.char_enc)
                     end
                     nothing
                 end
@@ -2116,6 +2416,12 @@ function run_query(c::Connection, sql::String; sink=nothing)
                     # The old code recorded the tag as a success. The tag
                     # has ended the transaction (note_tx_tag! above).
                     err === nothing && (err = COMMIT_ROLLBACK_MSG)
+                elseif head == "COMMIT" && late_aborted
+                    # (#1067, 9.10.1 rule 3) The late 'E' of a cancel came
+                    # before this answer: the server aborted the transaction,
+                    # so this COMMIT tag is a rollback, never a commit.
+                    err === nothing && (err = "the transaction was rolled back, not committed: " *
+                                              LATE_ABORT_NOTE * " (SQLSTATE 40000)")
                 elseif head == "COMMIT" && why_ignored !== nothing
                     # (#282) Live NPS 7.2 and 11.2: the COMMIT of a transaction
                     # that the server aborted gets the tag COMMIT and the notice
@@ -2145,6 +2451,7 @@ function run_query(c::Connection, sql::String; sink=nothing)
                 # fails, or the connection desyncs one message per statement.
                 # The loop does that.
                 emsg = strip(split(String(body), '\0')[1])
+                is_cancel_text(emsg) && (saw_cancel = true)    # (#1067)
                 # (#817) The first server text: its SQLSTATE goes on the error.
                 c.server_err === nothing && (c.server_err = String(emsg))
                 err === nothing && (err = String(emsg))
@@ -2159,6 +2466,7 @@ function run_query(c::Connection, sql::String; sink=nothing)
                 # next tag, with its text for the error.
                 t = strip(split(String(body), '\0')[1])
                 occursin("commit ignored", lowercase(t)) && (ignored = String(t))
+                note_notice!(c, t)     # (#986) SmartWire.notices(c)
             elseif r in ('P', 'L')         # portal / log: body read above
             # ---- external-table data channel (REMOTESOURCE 'odbc') ---------
             elseif r == 'u'
@@ -2173,7 +2481,13 @@ function run_query(c::Connection, sql::String; sink=nothing)
                     throw(SmartWireError(why))
                 end
             elseif r == 'l'
-                g = ext_load_file(c)
+                # (#1067) While the file goes out, a cancel goes out at once.
+                c.ext_sending = true
+                g = try
+                    ext_load_file(c)
+                finally
+                    c.ext_sending = false
+                end
                 g === nothing || (load_guard = g)
             elseif r == 'x'
                 read_n(c, 4)
@@ -2209,6 +2523,7 @@ function run_query(c::Connection, sql::String; sink=nothing)
             c.in_tx && (c.tx_failed = true)
             m = "the stream timeout passed while the driver waited for the server; " *
                 "the driver cancelled the statement (SQLSTATE 57014)"
+            m *= commit_verdict_note(c)
             c.closed && (m *= "; the connection is closed")
             throw(SmartWireError(m, Result[], "57014", nothing))
         end
@@ -2274,6 +2589,10 @@ function run_query(c::Connection, sql::String; sink=nothing)
         # As run_call does for a COMMIT: the caller must know that the
         # transaction this call opened is gone.
         rolled_back && (msg *= "; the transaction is rolled back")
+        # (9.10) A COMMIT that the cancel and drain ended, on a connection
+        # that stays open: say what the drain learned, never "committed"
+        # without a clean COMMIT tag.
+        !c.closed && err === nothing && pos_known && (msg *= commit_verdict_note(c))
         # (#253) The link is lost (the connection is closed) and the server
         # sent no error. When a COMMIT statement of this text has no tag yet,
         # the server may have committed or not: never claim a rollback. When
@@ -2417,29 +2736,194 @@ to the connected peer address and waits (at most 5 s) until the server closes
 that connection. It returns `false` and sends nothing when no statement runs.
 The running `query` then fails with the server error ("Query was cancelled."),
 and the connection stays usable.
+
+(#1067, contract 9.10.1) When the complete answer may already be in the
+client's buffers, the driver holds the cancel: a cancel that reaches NPS after
+the answer aborts an open transaction. It sends the held cancel only when the
+answer turns out to be incomplete (a read finds no byte within 5 ms, or 8 MiB
+or 1 s of reading, or 30 s pass). When the reader reads the end of the answer,
+the held cancel is dropped. `cancel` then returns `true` at once.
 """
-function cancel(c::Connection; only::Int=0)::Bool
-    go = lock(c.cancel_lock) do
+function cancel(c::Connection; only::Int=0, now::Bool=false, waits::Bool=false, run::Int=0)::Bool
+    # `run` (internal, contract 9.6.2): the cancel of the timeout timer of
+    # statement `run`. It does nothing when that statement has ended. Unlike
+    # `only`, it follows the hold rule of 9.10.1.
+    seq_sent = 0
+    action = lock(c.cancel_lock) do
         # `only` (internal): a cancel that the driver itself scheduled for
         # statement `only`. A timer can fire after that statement ended, so
         # the check runs under the lock, with the in-flight count: a cancel
         # for statement N must never stop statement N+1 (#265, #266).
         if c.running == 0 || (only != 0 && c.running != only) ||
+           (run != 0 && c.running != run) ||
            c.closed || c.peer === nothing || !c.has_key
-            false
-        else
+            :none
+        elseif c.held == c.running
+            :held          # one cancel for one statement: it is held already
+        elseif c.sending == c.running
+            :held          # (9.10.1 rule 5) only one cancel send runs for one statement
+        # (#1067) Send at once: a resend or a load watchdog (`only`), a
+        # caller that must close (`now`), an external-table load that sends
+        # its file, a cancel that already went out for this statement, or a
+        # query task that found no byte in a probe (`waits`, see recover!).
+        elseif now || only != 0 || c.ext_sending || c.cancel_sent_seq == c.running || waits
             c.inflight += 1
-            true
+            c.sending = c.running
+            c.cancel_sent_seq = c.running
+            seq_sent = c.running
+            run != 0 && (c.timeout_seq = run)
+            :send
+        else
+            seq = c.running
+            run != 0 && (c.timeout_seq = run)
+            c.held = seq
+            c.held_t0 = time()
+            c.held_read = 0.0
+            c.held_bytes = c.bytes_read
+            # The wall-clock bound: it fires also when the caller has stopped
+            # reading (a paused stream).
+            c.held_timer = Timer(_ -> (@async release_held!(c, seq)), HOLD_MAX_SECONDS[])
+            # The reader is inside a socket read now. That read is the probe:
+            # when it gets no byte within 5 ms, the reader waits on the
+            # server, and the cancel goes out. A byte that the kernel already
+            # holds wakes the read first, so a complete answer is never
+            # crossed. (fill_buf! starts this probe for every later read.)
+            if c.in_read
+                gen = c.read_gen
+                Timer(PROBE_SECONDS) do _
+                    c.in_read && c.read_gen == gen && (@async release_held!(c, seq))
+                end
+            end
+            :hold
         end
     end
-    go || return false
+    action === :none && return false
+    action === :send || return true
+    tracked_send(c, seq_sent)
+end
+
+# One cancel send for statement `seq`, with the bookkeeping of the in-flight
+# count. (Contract 9.9.3) When the send fails, the statement runs on, and the
+# "timeout fired" flag is cleared, so a later error of that statement is never
+# reported as a timeout. send_cancel logs the WARNING with the cause.
+function tracked_send(c::Connection, seq::Int)::Bool
+    sent = false
     try
-        return send_cancel(c)
+        sent = send_cancel(c)
+        return sent
     finally
         lock(c.cancel_lock) do
             c.inflight -= 1
+            c.sending = 0
+            sent || (c.timeout_seq == seq && (c.timeout_seq = 0))
         end
     end
+end
+
+# ---- #1067 (contract 9.10.1): the held cancel ------------------------------------
+
+"Bytes that the reader may read after a held cancel before it sends it."
+const HOLD_MAX_BYTES = 8 * 1024 * 1024
+"Seconds of socket reads after a held cancel before the driver sends it."
+const HOLD_READ_SECONDS = 1.0
+"A read that finds no byte within this time sends the held cancel."
+const PROBE_SECONDS = 0.005
+"The wall-clock bound of a held cancel (a test hook; default 30 s)."
+const HOLD_MAX_SECONDS = Ref(30.0)
+"The wait for a late 'E' after a cancel crossed a complete answer."
+const LATE_E_SECONDS = 0.5
+
+# Sends the held cancel of statement `seq`, if it is still held and the
+# statement still runs. Only one task sends it.
+function release_held!(c::Connection, seq::Int)
+    go = lock(c.cancel_lock) do
+        if c.held == seq && c.running == seq && !c.closed
+            c.held = 0
+            c.held_timer === nothing || (Base.close(c.held_timer); c.held_timer = nothing)
+            c.inflight += 1
+            c.sending = seq
+            c.cancel_sent_seq = seq
+            true
+        else
+            false
+        end
+    end
+    go || return false
+    tracked_send(c, seq)
+end
+
+# The reader read the 'Z': the answer is complete, so the held cancel is void.
+function void_held!(c::Connection)
+    lock(c.cancel_lock) do
+        c.held = 0
+        c.held_timer === nothing || (Base.close(c.held_timer); c.held_timer = nothing)
+    end
+    nothing
+end
+
+# A close before the 'Z' sends the held cancel first (9.10 step 4).
+function flush_held!(c::Connection)
+    h = c.held
+    h != 0 && h == c.running && release_held!(c, h)
+    nothing
+end
+
+# True when a byte of the next message arrives within `secs`. It takes no
+# byte: a reader reads it later, in order.
+function data_within(c::Connection, secs::Real)::Bool
+    buffered(c) > 0 && return true
+    c.closed && return false
+    if c.tls == C_NULL
+        bytesavailable(c.sock) > 0 && return true
+        secs <= 0 && return false
+        t = @async try eof(c.sock) catch; true end
+        timedwait(() -> istaskdone(t) || bytesavailable(c.sock) > 0, Float64(secs); pollint=0.005)
+        return bytesavailable(c.sock) > 0
+    end
+    (@ccall "libssl".SSL_pending(c.tls::Ptr{Cvoid})::Cint) > 0 && return true
+    c.tls_fd < 0 && return false
+    ev = poll_fd(RawFD(c.tls_fd), max(Float64(secs), 0.0); readable=true)
+    !ev.timedout
+end
+
+const LATE_CANCEL_MSG = "the cancel reached the server after the statement had ended, and the " *
+    "server aborted the open transaction (Query was cancelled.); the results of the " *
+    "statement are not committed: roll back (SQLSTATE 57014)"
+
+# (#1067, 9.10.1) A cancel went out for the statement that just read its 'Z',
+# and the answer had no cancel error: the cancel crossed the complete answer.
+# In a transaction the server then sends an extra 'E' and 'Z'. Wait for the
+# cancel send to end, then at most 0.5 s for that 'E', and read it with its
+# 'Z'. Returns true when a late 'E' was read (the transaction is then failed).
+# When nothing came, the next statement looks for it first (late_pending).
+function late_cancel!(c::Connection)::Bool
+    seq = c.running
+    (seq != 0 && c.cancel_sent_seq == seq && c.in_tx && !c.closed) || return false
+    t = time() + CANCEL_SECONDS
+    while c.inflight > 0 && time() < t
+        sleep(0.005)
+    end
+    if !data_within(c, LATE_E_SECONDS)
+        c.late_pending = true
+        return false
+    end
+    read_late_error!(c)
+end
+
+# Reads a late 'E' and its 'Z' within the cancel deadline. A failed read
+# closes the connection (drain_cancelled! closes the plain socket at the
+# deadline): the stream position is then unknown.
+function read_late_error!(c::Connection)::Bool
+    why = drain_cancelled!(c, CANCEL_SECONDS; resend=false)
+    if why !== nothing
+        close_now(c)
+        throw(SmartWireError("the server sent more after the end of the answer, and the " *
+            "driver could not read it: $why; the connection is closed"))
+    end
+    c.late_pending = false
+    c.drain_saw_cancel || return false
+    c.in_tx && (c.tx_failed = true; c.late_abort = true)
+    true
 end
 
 # The 16-byte CancelRequest in plaintext on a new socket. ONE 5 s deadline
@@ -2477,6 +2961,9 @@ function end_statement(c::Connection)
     lock(c.cancel_lock) do
         c.running = 0
         c.query_task = nothing
+        # (#1067) A cancel still held for this statement is void.
+        c.held = 0
+        c.held_timer === nothing || (Base.close(c.held_timer); c.held_timer = nothing)
     end
     # A cancel sent from another task must finish its EOF read before the
     # next statement starts, or it can stop that statement.
@@ -2501,9 +2988,9 @@ function note_tx_tag!(c::Connection, tag)
     w = split(t)
     isempty(w) && return
     if w[1] == "BEGIN"
-        c.in_tx = true; c.tx_failed = false
+        c.in_tx = true; c.tx_failed = false; c.late_abort = false
     elseif w[1] in ("COMMIT", "ROLLBACK")
-        c.in_tx = false; c.tx_failed = false
+        c.in_tx = false; c.tx_failed = false; c.late_abort = false
     end
     w[1] in ("BEGIN", "COMMIT", "ROLLBACK") && (c.tx_tag = String(w[1]))
 end
@@ -2516,14 +3003,30 @@ rollback_needed(c::Connection, sql::String) =
 
 # Returns true when it sent ROLLBACK and that ROLLBACK ended at 'Z'.
 function recover!(c::Connection, sql::String)::Bool
+    c.commit_verdict = :none
     c.draining = true
     c.noted_interrupt = false
     rolled_back = false
     try
         # A second Ctrl-C waits until the drain is over: Julia raises it then.
         disable_sigint() do
-            cancel(c)
+            # (#1067, 9.10.1) The query task itself asks for the cancel. A
+            # probe of 5 ms that takes no byte: with no byte the reader waits
+            # on the server and the cancel goes out at once. With a byte the
+            # answer may be complete, so the cancel is held and the drain
+            # below decides.
+            cancel(c; waits=!data_within(c, PROBE_SECONDS))
             why = drain_cancelled!(c, DRAIN_SECONDS[]; resend=true)
+            # (#1067) The cancel crossed the complete answer: read the late
+            # 'E' of the server, so that the next statement reads its own.
+            why === nothing && !c.drain_saw_cancel && late_cancel!(c)
+            # (9.10) The drain applies the verdict rules of the main loop to
+            # a COMMIT: the tag ROLLBACK or a "COMMIT ignored" notice is a
+            # rollback; only a clean COMMIT tag is a commit; all else is
+            # unknown. Read it before the ROLLBACK below changes tx_tag.
+            c.commit_verdict = !first_keyword_is(sql, "COMMIT") ? :none :
+                (c.drain_ignored !== nothing || c.tx_tag == "ROLLBACK") ? :rolled_back :
+                (why === nothing && c.tx_tag == "COMMIT") ? :committed : :unknown
             if why === nothing && rollback_needed(c, sql)
                 why = drain_cancelled!(c, CANCEL_SECONDS; resend=false, rollback=true)
                 rolled_back = why === nothing
@@ -2549,7 +3052,10 @@ function drain_cancelled!(c::Connection, secs::Real; resend::Bool, rollback::Boo
     c.deadline = time() + secs
     expired = Ref(false)
     # plaintext reads end when the socket closes; TLS waits obey c.deadline
-    timer = Timer(_ -> (expired[] = true; c.tls == C_NULL && Base.close(c.sock)), secs)
+    # (#1067) A held cancel goes out before the deadline close.
+    timer = Timer(_ -> (expired[] = true; flush_held!(c); c.tls == C_NULL && Base.close(c.sock)), secs)
+    c.drain_saw_cancel = false
+    c.drain_ignored = nothing
     # (#265) The resend is for THIS statement only. When the timer fires in the
     # same event-loop turn in which 'Z' arrives, the timer task runs first and
     # schedules the cancel task, the query task then ends the statement and
@@ -2570,7 +3076,15 @@ function drain_cancelled!(c::Connection, secs::Real; resend::Bool, rollback::Boo
             r == 'C' && note_tx_tag!(c, split(String(body), '\0')[1])
             # (#237) A cancelled statement inside a transaction aborts it.
             r == 'E' && c.in_tx && (c.tx_failed = true)
-            r == 'Z' && return nothing
+            r == 'E' && is_cancel_text(String(body)) && (c.drain_saw_cancel = true)
+            if r == 'N'
+                # The drain applies the rules of the main loop: a "COMMIT
+                # ignored" notice means that the server rolled back (#282).
+                t = strip(split(String(body), '\0')[1])
+                occursin("commit ignored", lowercase(t)) && (c.drain_ignored = String(t))
+                note_notice!(c, t)
+            end
+            r == 'Z' && (void_held!(c); return nothing)
         end
     catch e
         return expired[] || c.deadline <= time() ? "did not end within $(secs) s" :
@@ -2583,7 +3097,7 @@ function drain_cancelled!(c::Connection, secs::Real; resend::Bool, rollback::Boo
 end
 
 "DDL/DML helper: the affected-row count (0 when the tag carries none). For a text with several statements it is the total of the INSERT, UPDATE and DELETE counts (#635)."
-execute(c::Connection, sql::String) = max(query(c, sql).update_count, 0)
+execute(c::Connection, sql::String; timeout=nothing) = max(query(c, sql; timeout=timeout).update_count, 0)
 
 """
 Run a query with `?` placeholders bound by injection-safe client-side
@@ -2593,8 +3107,8 @@ a literal character, so quote-doubling is the complete defence.
 Placeholders inside string literals, quoted identifiers and comments in
 the template are untouched (#80).
 """
-query_params(c::Connection, sql::String, params::Vector)::Result =
-    query(c, render_params(sql, params))
+query_params(c::Connection, sql::String, params::Vector; timeout=nothing)::Result =
+    query(c, render_params(sql, params); timeout=timeout)
 
 """
 Byte indexes of each `?` outside '...' literals, "..." identifiers (both
@@ -3516,9 +4030,27 @@ latin9(bytes) = String([get(LATIN9, b, Char(b)) for b in bytes])
 struct CharDecodeError <: Exception
     col::Int
     why::String
+    # (#1002) The value kind for the message, for example "an NVARCHAR".
+    # "" is a CHAR or VARCHAR value of the char_varchar_encoding path.
+    what::String
 end
+CharDecodeError(col::Integer, why::AbstractString) = CharDecodeError(Int(col), String(why), "")
 Base.showerror(io::IO, e::CharDecodeError) =
     print(io, "CharDecodeError: column ", e.col, ": ", e.why)
+
+# (#1002) Strict UTF-8: the bytes as a String, or a CharDecodeError with the
+# first bad byte. Julia's String keeps invalid bytes without an error, so a
+# value that is not UTF-8 reached the caller in silence before. Overlong
+# forms and surrogates are invalid too (isvalid checks them).
+function strict_utf8(bytes::AbstractVector{UInt8}, col::Int, what::String)
+    s = String(copy(bytes))
+    isvalid(s) && return s
+    for (k, ch) in pairs(s)
+        isvalid(ch) || throw(CharDecodeError(col, "byte $k (0x" *
+            string(codeunit(s, k), base=16, pad=2) * ") is not valid UTF-8", what))
+    end
+    throw(CharDecodeError(col, "the bytes are not valid UTF-8", what))
+end
 
 # (#953) Decode CHAR, VARCHAR or VARFIXEDCHAR bytes with the encoding of the
 # connection. LATIN1 byte values are the first 256 Unicode code points. UTF-8
@@ -3528,13 +4060,65 @@ function decode_narrow(bytes::Vector{UInt8}, enc::Symbol, col::Int)
     enc === :latin9 && return latin9(bytes)
     enc === :latin1 && return String(Char.(bytes))
     enc === :utf8 || throw(ArgumentError("unknown CHAR/VARCHAR encoding $enc"))
+    strict_utf8(bytes, col, "")
+end
+
+# (#1063, contract 9.11) NPS 11.2 has no fixed wire encoding for JSON, JSONB
+# and JSONPATH: a value whose characters all exist in LATIN9 comes in LATIN9,
+# any other value in UTF-8, and the wire has no marker. :auto decodes as
+# UTF-8 and, when the bytes are not valid UTF-8, as LATIN9: it never throws.
+# :utf8 and :latin9 force one decoder; :utf8 is strict (SQLSTATE 22021).
+# Limit of the server: LATIN9 bytes that are also valid UTF-8 ("Ã©", c3 a9)
+# read as the UTF-8 character ("é") under :auto.
+function decode_json(bytes::AbstractVector{UInt8}, mode::Symbol, col::Int, what::String)
+    mode === :latin9 && return latin9(bytes)
+    mode === :utf8 && return strict_utf8(bytes, col, what)
     s = String(copy(bytes))
-    isvalid(s) && return s
-    for (k, ch) in pairs(s)
-        isvalid(ch) || throw(CharDecodeError(col, "byte $k (0x" *
-            string(codeunit(s, k), base=16, pad=2) * ") is not valid UTF-8"))
-    end
-    throw(CharDecodeError(col, "the bytes are not valid UTF-8"))
+    isvalid(s) ? s : latin9(bytes)
+end
+
+# The type OIDs of JSON, JSONB and JSONPATH in a row description (NPS 11.2).
+const JSON_OIDS = (Int32(2652), Int32(2653), Int32(2654))
+
+const JSON_ENCODINGS = Dict("auto" => :auto, "utf8" => :utf8, "utf-8" => :utf8,
+                            "latin9" => :latin9, "latin-9" => :latin9, "iso-8859-15" => :latin9)
+
+"""
+    parse_json_encoding(v) -> Symbol
+
+(#1063) The value of the connect option `json_encoding` as `:auto`, `:utf8`
+or `:latin9`. An unknown value throws before any I/O.
+"""
+function parse_json_encoding(v::AbstractString)
+    enc = get(JSON_ENCODINGS, lowercase(strip(v)), nothing)
+    enc === nothing && throw(SmartWireError("json_encoding $(repr(v)) is not valid: use auto " *
+        "(default: UTF-8, else LATIN9), utf8 or latin9; nothing was sent"))
+    enc
+end
+
+"""
+    SmartWire.json_encoding(c::Connection) -> String
+
+(#1063) The decoder of JSON, JSONB and JSONPATH values: "auto", "utf8" or "latin9".
+"""
+json_encoding(c::Connection) = String(c.json_enc)
+
+# (#1002) The names of the UTF-8 dbos types, for the decode error text.
+const WIDE_NAMES = Dict(T_NCHAR => "an NCHAR", T_NVARCHAR => "an NVARCHAR",
+                        T_JSON => "a JSON", T_JSONB => "a JSONB", T_JSONPATH => "a JSONPATH")
+
+# (#1002) The text of a decode error for run_query: the column, the value
+# kind and why. A CHAR or VARCHAR value gets the char_varchar_encoding hint;
+# an N-type, JSON or text-row value is always UTF-8, so the option cannot help.
+function decode_error_text(de::CharDecodeError, columns, enc::Symbol)
+    name = 1 <= de.col <= length(columns) ? columns[de.col][1] : ""
+    head = "column $(de.col) ($name): "
+    tail = ". The rows of this result set were not returned"
+    isempty(de.what) && return head * "the bytes of a CHAR or VARCHAR value are not " *
+        "valid $(enc) ($(de.why)); set char_varchar_encoding to the character set " *
+        "of the database" * tail
+    hint = startswith(de.what, "a JSON") ? "; json_encoding=utf8 is set: use auto or latin9" : ""
+    head * "the bytes of $(de.what) value are not valid UTF-8 ($(de.why))" * hint * tail
 end
 
 # (#667) The text row path (a query with no FROM) must give the value the table
@@ -3557,7 +4141,8 @@ end
 # the wrong number of blanks. The server field size is a character count.
 padchars(s::AbstractString, n::Integer) = length(s) >= n ? String(s) : String(s) * " "^(n - length(s))
 
-function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int, enc::Symbol=:latin9)
+function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int, enc::Symbol=:latin9,
+                     json_enc::Symbol=:auto)
     rec_len = be32(body, 0)
     rec = body[5:4+rec_len]
     row = Vector{Union{String,Missing}}(missing, cols)
@@ -3583,8 +4168,18 @@ function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int, enc::Symbol=:l
             elseif t == T_VARCHAR || t == T_VARFIXEDCHAR
                 s = decode_narrow(varying(rec, pos), enc, i)
                 t == T_VARFIXEDCHAR ? padchars(s, flen) : s
-            elseif t in (T_NCHAR, T_NVARCHAR, T_JSON, T_JSONB, T_JSONPATH)
-                s = String(varying(rec, pos))                    # UTF-8 on the wire
+            elseif t == T_UNKNOWN
+                # (#1002, coordinator rule) NPS sends an untyped literal as
+                # bytes of the database character set, like VARCHAR.
+                decode_narrow(varying(rec, pos), enc, i)
+            elseif t in (T_JSON, T_JSONB, T_JSONPATH)
+                # (#1063, contract 9.11) No fixed wire encoding: UTF-8, else
+                # LATIN9; the connect option json_encoding forces one.
+                decode_json(varying(rec, pos), json_enc, i, WIDE_NAMES[t])
+            elseif t in (T_NCHAR, T_NVARCHAR)
+                # UTF-8 on the wire. (#1002) Strict: bytes that are not
+                # UTF-8 throw, never reach the caller as a String.
+                s = strict_utf8(varying(rec, pos), i, WIDE_NAMES[t])
                 # (#456) Measured live on NPS 7.2 and 11.2: the size of NCHAR(n) is n
                 # characters, not 4 * n bytes. flen ÷ 4 padded NCHAR(6) to 1.
                 t == T_NCHAR ? padchars(s, flen) : s
@@ -3735,5 +4330,9 @@ function md5(data::Vector{UInt8})::Vector{UInt8}
     end
     collect(reinterpret(UInt8, [htol(a0), htol(b0), htol(c0), htol(d0)]))
 end
+
+include("dbapi.jl")
+include("session.jl")
+include("catalog.jl")
 
 end # module

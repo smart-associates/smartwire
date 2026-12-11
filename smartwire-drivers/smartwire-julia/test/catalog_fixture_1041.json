@@ -1,0 +1,933 @@
+{
+ "_about": "Recorded catalog rows and the output of the reference reader packaging/catalog_queries.py (#943) for them. test/catalog_1041_test.jl checks that the Julia reader gives the same SQL and the same DDL. Made by the reference reader; do not edit by hand.",
+ "builds": [
+  {
+   "key": "nps_version",
+   "version": "11.2.1.10",
+   "params": {},
+   "sql": "SELECT version() AS version",
+   "values": []
+  },
+  {
+   "key": "databases",
+   "version": "11.2.1.10",
+   "params": {},
+   "sql": "SELECT database, owner, objid, defschema, encoding FROM _v_database WHERE database LIKE ? ORDER BY database",
+   "values": [
+    "%"
+   ]
+  },
+  {
+   "key": "databases",
+   "version": "11.2.1.10",
+   "params": {
+    "database_pattern": "SW%"
+   },
+   "sql": "SELECT database, owner, objid, defschema, encoding FROM _v_database WHERE database LIKE ? ORDER BY database",
+   "values": [
+    "SW%"
+   ]
+  },
+  {
+   "key": "schemas",
+   "version": "11.2.1.10",
+   "params": {},
+   "sql": "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+   "values": [
+    "%",
+    200000
+   ]
+  },
+  {
+   "key": "schemas",
+   "version": "11.2.1.10",
+   "params": {
+    "database": "Other DB",
+    "schema_pattern": "A\\_%",
+    "min_schemaid": 0
+   },
+   "sql": "SELECT database, schema, owner, schemaid FROM \"Other DB\".._v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+   "values": [
+    "A\\_%",
+    0
+   ]
+  },
+  {
+   "key": "tables",
+   "version": "11.2.1.10",
+   "params": {
+    "database": "we\"ird",
+    "table_pattern": "I1041%"
+   },
+   "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"we\"\"ird\".._v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+   "values": [
+    "%",
+    "I1041%",
+    "%",
+    200000
+   ]
+  },
+  {
+   "key": "tables",
+   "version": "7.2.1.11",
+   "params": {
+    "schema_pattern": "x' OR '1'='1"
+   },
+   "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+   "values": [
+    "x' OR '1'='1",
+    "%",
+    "%",
+    200000
+   ]
+  },
+  {
+   "key": "table",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "relation": "T"
+   },
+   "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema = ? AND tablename = ? AND objid > ?",
+   "values": [
+    "ADMIN",
+    "T",
+    200000
+   ]
+  },
+  {
+   "key": "views",
+   "version": "11.2.1.10",
+   "params": {},
+   "sql": "SELECT database, schema, viewname, owner, description, objid FROM _v_view WHERE schema LIKE ? AND viewname LIKE ? AND objid > ? ORDER BY database, schema, viewname",
+   "values": [
+    "%",
+    "%",
+    200000
+   ]
+  },
+  {
+   "key": "view",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "view": "V"
+   },
+   "sql": "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = ? AND viewname = ?",
+   "values": [
+    "ADMIN",
+    "V"
+   ]
+  },
+  {
+   "key": "columns",
+   "version": "11.2.1.10",
+   "params": {
+    "database": "D2",
+    "schema": "ADMIN",
+    "relation": "T"
+   },
+   "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM \"D2\".._v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+   "values": [
+    "ADMIN",
+    "T"
+   ]
+  },
+  {
+   "key": "organize_columns",
+   "version": "11.2.1.10",
+   "params": {
+    "database": "D2",
+    "schema": "ADMIN",
+    "relation": "T"
+   },
+   "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM \"D2\".._v_table_organize_column o JOIN \"D2\".._v_table t ON t.objid = o.objid WHERE o.schema = ? AND o.tablename = ? ORDER BY o.orgseqno",
+   "values": [
+    "ADMIN",
+    "T"
+   ]
+  },
+  {
+   "key": "primary_key",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "S",
+    "relation": "T"
+   },
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = ? AND relation = ? ORDER BY conseq",
+   "values": [
+    "S",
+    "T"
+   ]
+  },
+  {
+   "key": "unique_keys",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "S",
+    "relation": "T"
+   },
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'u' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+   "values": [
+    "S",
+    "T"
+   ]
+  },
+  {
+   "key": "foreign_keys",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "S",
+    "relation": "T"
+   },
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+   "values": [
+    "S",
+    "T"
+   ]
+  },
+  {
+   "key": "referencing_keys",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "S",
+    "relation": "T"
+   },
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND pkschema = ? AND pkrelation = ? ORDER BY database, schema, relation, constraintname, conseq",
+   "values": [
+    "S",
+    "T"
+   ]
+  },
+  {
+   "key": "procedures",
+   "version": "11.2.1.10",
+   "params": {},
+   "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM _v_procedure WHERE schema LIKE ? AND procedure LIKE ? ORDER BY database, schema, procedure, proceduresignature",
+   "values": [
+    "%",
+    "%"
+   ]
+  },
+  {
+   "key": "procedure_definition",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "S",
+    "procedure": "P",
+    "arguments": "(INTEGER)"
+   },
+   "sql": "SELECT database, schema, procedure, proceduresignature, arguments, returns, varargs, executedasowner, owner, description, proceduresource FROM _v_procedure WHERE schema = ? AND procedure = ? AND arguments = ?",
+   "values": [
+    "S",
+    "P",
+    "(INTEGER)"
+   ]
+  },
+  {
+   "key": "synonyms",
+   "version": "11.2.1.10",
+   "params": {},
+   "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE ? AND synonym_name LIKE ? ORDER BY database, schema, synonym_name",
+   "values": [
+    "%",
+    "%"
+   ]
+  },
+  {
+   "key": "synonym",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "S",
+    "synonym": "SY"
+   },
+   "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM _v_synonym WHERE schema = ? AND synonym_name = ?",
+   "values": [
+    "S",
+    "SY"
+   ]
+  },
+  {
+   "key": "sequences",
+   "version": "11.2.1.10",
+   "params": {},
+   "sql": "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE ? AND seqname LIKE ? AND objid > ? ORDER BY database, schema, seqname",
+   "values": [
+    "%",
+    "%",
+    200000
+   ]
+  },
+  {
+   "key": "sequence_attributes",
+   "version": "11.2.1.10",
+   "params": {
+    "database": "DB",
+    "schema": "S",
+    "sequence": "Se\"q"
+   },
+   "sql": "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"DB\".\"S\".\"Se\"\"q\"",
+   "values": []
+  },
+  {
+   "key": "distribution_columns",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "S",
+    "relation": "T"
+   },
+   "sql": "SELECT database, schema, tablename, distseqno, attname FROM _v_table_dist_map WHERE schema = ? AND tablename = ? ORDER BY distseqno",
+   "values": [
+    "S",
+    "T"
+   ]
+  }
+ ],
+ "ddl": [
+  {
+   "title": "table, every clause",
+   "kind": "table",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "relation": "Order Lines"
+   },
+   "rows": {
+    "table": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "tablename": "Order Lines",
+      "objtype": "TABLE",
+      "owner": "ADMIN",
+      "description": "it's the lines",
+      "objid": 300001
+     }
+    ],
+    "columns": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "Order Lines",
+      "relation_type": "TABLE",
+      "attnum": 1,
+      "attname": "ID",
+      "format_type": "INTEGER",
+      "attnotnull": true,
+      "coldefault": null,
+      "description": null,
+      "atttypid": 23,
+      "attcolleng": 4
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "Order Lines",
+      "relation_type": "TABLE",
+      "attnum": 2,
+      "attname": "ORDER_ID",
+      "format_type": "BIGINT",
+      "attnotnull": true,
+      "coldefault": null,
+      "description": "the order",
+      "atttypid": 23,
+      "attcolleng": 4
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "Order Lines",
+      "relation_type": "TABLE",
+      "attnum": 3,
+      "attname": "Qty",
+      "format_type": "NUMERIC(12,3)",
+      "attnotnull": false,
+      "coldefault": "0",
+      "description": null,
+      "atttypid": 23,
+      "attcolleng": 4
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "Order Lines",
+      "relation_type": "TABLE",
+      "attnum": 4,
+      "attname": "NOTE",
+      "format_type": "CHARACTER VARYING(20)",
+      "attnotnull": false,
+      "coldefault": "'x'::\"NVARCHAR\"",
+      "description": "a 'quoted' note",
+      "atttypid": 23,
+      "attcolleng": 4
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "Order Lines",
+      "relation_type": "TABLE",
+      "attnum": 5,
+      "attname": "TS",
+      "format_type": "TIMESTAMP",
+      "attnotnull": false,
+      "coldefault": "NOW()",
+      "description": null,
+      "atttypid": 23,
+      "attcolleng": 4
+     }
+    ],
+    "primary_key": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "Order Lines",
+      "constraintname": "OL_PK",
+      "conseq": 1,
+      "attname": "ID",
+      "deferrable": "NOT DEFERRABLE",
+      "deferred": "INITIALLY IMMEDIATE"
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "Order Lines",
+      "constraintname": "OL_PK",
+      "conseq": 2,
+      "attname": "ORDER_ID",
+      "deferrable": "NOT DEFERRABLE",
+      "deferred": "INITIALLY IMMEDIATE"
+     }
+    ],
+    "unique_keys": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "Order Lines",
+      "constraintname": "U2",
+      "conseq": 1,
+      "attname": "Qty",
+      "deferrable": "NOT DEFERRABLE",
+      "deferred": "INITIALLY IMMEDIATE"
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "Order Lines",
+      "constraintname": "U1",
+      "conseq": 1,
+      "attname": "NOTE",
+      "deferrable": "NOT DEFERRABLE",
+      "deferred": "INITIALLY IMMEDIATE"
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "Order Lines",
+      "constraintname": "U2",
+      "conseq": 2,
+      "attname": "ID",
+      "deferrable": "NOT DEFERRABLE",
+      "deferred": "INITIALLY IMMEDIATE"
+     }
+    ],
+    "foreign_keys": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "Order Lines",
+      "constraintname": "OL_FK",
+      "conseq": 1,
+      "attname": "ORDER_ID",
+      "deferrable": "NOT DEFERRABLE",
+      "deferred": "INITIALLY IMMEDIATE",
+      "pkdatabase": "DB",
+      "pkschema": "ADMIN",
+      "pkrelation": "ORDERS",
+      "pkattname": "ID",
+      "pkconseq": 1,
+      "updt_type": "NO ACTION",
+      "del_type": "CASCADE",
+      "match_type": "UNSPECIFIED",
+      "refconstrname": "ORDERS_PK"
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "Order Lines",
+      "constraintname": "OL_FK",
+      "conseq": 2,
+      "attname": "ID",
+      "deferrable": "NOT DEFERRABLE",
+      "deferred": "INITIALLY IMMEDIATE",
+      "pkdatabase": "DB",
+      "pkschema": "ADMIN",
+      "pkrelation": "ORDERS",
+      "pkattname": "LINE",
+      "pkconseq": 2,
+      "updt_type": "NO ACTION",
+      "del_type": "CASCADE",
+      "match_type": "UNSPECIFIED",
+      "refconstrname": "ORDERS_PK"
+     }
+    ],
+    "distribution_columns": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "tablename": "Order Lines",
+      "distseqno": 1,
+      "attname": "ORDER_ID"
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "tablename": "Order Lines",
+      "distseqno": 2,
+      "attname": "ID"
+     }
+    ],
+    "organize_columns": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "tablename": "Order Lines",
+      "orgseqno": 1,
+      "attname": "TS"
+     }
+    ]
+   },
+   "statements": [
+    "CREATE TABLE \"ADMIN\".\"Order Lines\"\n(\n    \"ID\" INTEGER NOT NULL,\n    \"ORDER_ID\" BIGINT NOT NULL,\n    \"Qty\" NUMERIC(12,3) DEFAULT 0,\n    \"NOTE\" CHARACTER VARYING(20) DEFAULT 'x'::\"NVARCHAR\",\n    \"TS\" TIMESTAMP DEFAULT NOW(),\n    CONSTRAINT \"OL_PK\" PRIMARY KEY (\"ID\", \"ORDER_ID\"),\n    CONSTRAINT \"U2\" UNIQUE (\"Qty\", \"ID\"),\n    CONSTRAINT \"U1\" UNIQUE (\"NOTE\"),\n    CONSTRAINT \"OL_FK\" FOREIGN KEY (\"ORDER_ID\", \"ID\") REFERENCES \"ADMIN\".\"ORDERS\" (\"ID\", \"LINE\") ON UPDATE NO ACTION ON DELETE CASCADE\n)\nDISTRIBUTE ON (\"ORDER_ID\", \"ID\")\nORGANIZE ON (\"TS\");",
+    "COMMENT ON TABLE \"ADMIN\".\"Order Lines\" IS 'it''s the lines';",
+    "COMMENT ON COLUMN \"ADMIN\".\"Order Lines\".\"ORDER_ID\" IS 'the order';",
+    "COMMENT ON COLUMN \"ADMIN\".\"Order Lines\".\"NOTE\" IS 'a ''quoted'' note';"
+   ],
+   "error": null
+  },
+  {
+   "title": "table, random distribution, no keys",
+   "kind": "table",
+   "version": "7.2.1.11",
+   "params": {
+    "schema": "ADMIN",
+    "relation": "PLAIN"
+   },
+   "rows": {
+    "table": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "tablename": "PLAIN",
+      "objtype": "TABLE",
+      "owner": "ADMIN",
+      "description": null,
+      "objid": 300001
+     }
+    ],
+    "columns": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "PLAIN",
+      "relation_type": "TABLE",
+      "attnum": 1,
+      "attname": "A",
+      "format_type": "INTEGER",
+      "attnotnull": false,
+      "coldefault": null,
+      "description": null,
+      "atttypid": 23,
+      "attcolleng": 4
+     }
+    ],
+    "primary_key": [],
+    "unique_keys": [],
+    "foreign_keys": [],
+    "distribution_columns": [],
+    "organize_columns": []
+   },
+   "statements": [
+    "CREATE TABLE \"ADMIN\".\"PLAIN\"\n(\n    \"A\" INTEGER\n)\nDISTRIBUTE ON RANDOM;"
+   ],
+   "error": null
+  },
+  {
+   "title": "table, an external table is refused",
+   "kind": "table",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "relation": "X"
+   },
+   "rows": {
+    "table": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "tablename": "X",
+      "objtype": "EXTERNAL TABLE",
+      "owner": "ADMIN",
+      "description": "it's the lines",
+      "objid": 300001
+     }
+    ],
+    "columns": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "X",
+      "relation_type": "TABLE",
+      "attnum": 1,
+      "attname": "A",
+      "format_type": "INTEGER",
+      "attnotnull": false,
+      "coldefault": null,
+      "description": null,
+      "atttypid": 23,
+      "attcolleng": 4
+     }
+    ],
+    "primary_key": [],
+    "unique_keys": [],
+    "foreign_keys": [],
+    "distribution_columns": [],
+    "organize_columns": []
+   },
+   "statements": null,
+   "error": "table {'schema': 'ADMIN', 'relation': 'X'}: objtype is 'EXTERNAL TABLE': only a permanent table: an EXTERNAL TABLE or a TEMP TABLE needs other DDL"
+  },
+  {
+   "title": "table, no such table",
+   "kind": "table",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "relation": "NONE"
+   },
+   "rows": {
+    "table": [],
+    "columns": [],
+    "primary_key": [],
+    "unique_keys": [],
+    "foreign_keys": [],
+    "distribution_columns": [],
+    "organize_columns": []
+   },
+   "statements": null,
+   "error": "no table {'schema': 'ADMIN', 'relation': 'NONE'}: query 'table' found no row: no such object"
+  },
+  {
+   "title": "table, two object rows",
+   "kind": "table",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "relation": "PLAIN"
+   },
+   "rows": {
+    "table": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "tablename": "PLAIN",
+      "objtype": "TABLE",
+      "owner": "ADMIN",
+      "description": null,
+      "objid": 300001
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "tablename": "PLAIN",
+      "objtype": "TABLE",
+      "owner": "ADMIN",
+      "description": null,
+      "objid": 300001
+     }
+    ],
+    "columns": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "PLAIN",
+      "relation_type": "TABLE",
+      "attnum": 1,
+      "attname": "A",
+      "format_type": "INTEGER",
+      "attnotnull": false,
+      "coldefault": null,
+      "description": null,
+      "atttypid": 23,
+      "attcolleng": 4
+     }
+    ],
+    "primary_key": [],
+    "unique_keys": [],
+    "foreign_keys": [],
+    "distribution_columns": [],
+    "organize_columns": []
+   },
+   "statements": null,
+   "error": "table {'schema': 'ADMIN', 'relation': 'PLAIN'}: 2 object rows, not 1"
+  },
+  {
+   "title": "view",
+   "kind": "view",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "view": "V"
+   },
+   "rows": {
+    "view": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "viewname": "V",
+      "owner": "ADMIN",
+      "description": null,
+      "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+     }
+    ]
+   },
+   "statements": [
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+   ],
+   "error": null
+  },
+  {
+   "title": "view with a comment",
+   "kind": "view",
+   "version": "7.2.1.11",
+   "params": {
+    "schema": "ADMIN",
+    "view": "V"
+   },
+   "rows": {
+    "view": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "viewname": "V",
+      "owner": "ADMIN",
+      "description": "{schema:ident} is not a placeholder here",
+      "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+     }
+    ]
+   },
+   "statements": [
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+    "COMMENT ON VIEW \"ADMIN\".\"V\" IS '{schema:ident} is not a placeholder here';"
+   ],
+   "error": null
+  },
+  {
+   "title": "procedure",
+   "kind": "procedure",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "procedure": "P",
+    "arguments": "(INTEGER, CHARACTER VARYING(20))"
+   },
+   "rows": {
+    "procedure_definition": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "procedure": "P",
+      "proceduresignature": "P(INTEGER, CHARACTER VARYING(20))",
+      "arguments": "(INTEGER, CHARACTER VARYING(20))",
+      "returns": "INTEGER",
+      "varargs": false,
+      "executedasowner": true,
+      "owner": "ADMIN",
+      "description": "does $1 things",
+      "proceduresource": "\nBEGIN\n  RETURN $1 + 1; -- {arguments} \\0\nEND;\n"
+     }
+    ]
+   },
+   "statements": [
+    "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"P\"(INTEGER, CHARACTER VARYING(20))\nRETURNS INTEGER\nEXECUTE AS OWNER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\n  RETURN $1 + 1; -- {arguments} \\0\nEND;\nEND_PROC;",
+    "COMMENT ON PROCEDURE \"ADMIN\".\"P\"(INTEGER, CHARACTER VARYING(20)) IS 'does $1 things';"
+   ],
+   "error": null
+  },
+  {
+   "title": "procedure, varargs, caller",
+   "kind": "procedure",
+   "version": "7.2.1.11",
+   "params": {
+    "schema": "ADMIN",
+    "procedure": "P",
+    "arguments": "()"
+   },
+   "rows": {
+    "procedure_definition": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "procedure": "P",
+      "proceduresignature": "P(INTEGER, CHARACTER VARYING(20))",
+      "arguments": "()",
+      "returns": "INTEGER",
+      "varargs": true,
+      "executedasowner": false,
+      "owner": "ADMIN",
+      "description": null,
+      "proceduresource": "\nBEGIN\n  RETURN $1 + 1; -- {arguments} \\0\nEND;\n"
+     }
+    ]
+   },
+   "statements": [
+    "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"P\"(VARARGS)\nRETURNS INTEGER\nEXECUTE AS CALLER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\n  RETURN $1 + 1; -- {arguments} \\0\nEND;\nEND_PROC;"
+   ],
+   "error": null
+  },
+  {
+   "title": "synonym",
+   "kind": "synonym",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "synonym": "SY"
+   },
+   "rows": {
+    "synonym": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "synonym_name": "SY",
+      "refdatabase": "DB",
+      "refschema": "ADMIN",
+      "refobjname": "Order Lines",
+      "owner": "ADMIN",
+      "description": null
+     }
+    ]
+   },
+   "statements": [
+    "CREATE SYNONYM \"ADMIN\".\"SY\" FOR \"DB\".\"ADMIN\".\"Order Lines\";"
+   ],
+   "error": null
+  },
+  {
+   "title": "sequence",
+   "kind": "sequence",
+   "version": "11.2.1.10",
+   "params": {
+    "database": "DB",
+    "schema": "ADMIN",
+    "sequence": "SQ"
+   },
+   "rows": {
+    "sequence_attributes": [
+     {
+      "sequence_name": "SQ",
+      "data_type": "BIGINT",
+      "datatype": 20,
+      "last_value": 100,
+      "increment_by": 5,
+      "min_value": 1,
+      "max_value": 9223372036854775807,
+      "is_cycled": false,
+      "is_called": true,
+      "cache_value": 100000,
+      "start_with": 105
+     }
+    ]
+   },
+   "statements": [
+    "CREATE SEQUENCE \"ADMIN\".\"SQ\" AS BIGINT START WITH 105 INCREMENT BY 5 MINVALUE 1 MAXVALUE 9223372036854775807 NO CYCLE;"
+   ],
+   "error": null
+  },
+  {
+   "title": "sequence, cycle",
+   "kind": "sequence",
+   "version": "7.2.1.11",
+   "params": {
+    "database": "DB",
+    "schema": "ADMIN",
+    "sequence": "SQ"
+   },
+   "rows": {
+    "sequence_attributes": [
+     {
+      "sequence_name": "SQ",
+      "data_type": "INTEGER",
+      "datatype": 20,
+      "last_value": 100,
+      "increment_by": 5,
+      "min_value": 1,
+      "max_value": 9223372036854775807,
+      "is_cycled": true,
+      "is_called": true,
+      "cache_value": 100000,
+      "start_with": 105
+     }
+    ]
+   },
+   "statements": [
+    "CREATE SEQUENCE \"ADMIN\".\"SQ\" AS INTEGER START WITH 105 INCREMENT BY 5 MINVALUE 1 MAXVALUE 9223372036854775807 CYCLE;"
+   ],
+   "error": null
+  },
+  {
+   "title": "sequence, unknown data type",
+   "kind": "sequence",
+   "version": "11.2.1.10",
+   "params": {
+    "database": "DB",
+    "schema": "ADMIN",
+    "sequence": "SQ"
+   },
+   "rows": {
+    "sequence_attributes": [
+     {
+      "sequence_name": "SQ",
+      "data_type": null,
+      "datatype": 20,
+      "last_value": 100,
+      "increment_by": 5,
+      "min_value": 1,
+      "max_value": 9223372036854775807,
+      "is_cycled": false,
+      "is_called": true,
+      "cache_value": 100000,
+      "start_with": 105
+     }
+    ]
+   },
+   "statements": null,
+   "error": "sequence {'database': 'DB', 'schema': 'ADMIN', 'sequence': 'SQ'}: data_type is None: the sequence has a DATATYPE OID that sequence_attributes does not know"
+  }
+ ],
+ "versions": [
+  {
+   "text": "Release 7.2.1.11-P2 [Build 7]",
+   "version": [
+    7,
+    2,
+    1,
+    11
+   ]
+  },
+  {
+   "text": "Release 11.2.1.10 [Build 300]",
+   "version": [
+    11,
+    2,
+    1,
+    10
+   ]
+  },
+  {
+   "text": "11.2",
+   "version": [
+    11,
+    2
+   ]
+  }
+ ]
+}

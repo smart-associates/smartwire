@@ -4,7 +4,9 @@ defmodule SmartWire.Dbos.CharsetError do
   # char_varchar_encoding utf8. `index` is the 0-based column, `offset` the
   # byte offset of the first bad byte in the value. SmartWire turns it into
   # SmartWire.Error (SQLSTATE 22021) after it has read the whole answer.
-  defexception [:index, :byte, :offset, :message]
+  # (#1003) `what` names the value ("an NVARCHAR value"). `hint` is true when
+  # char_varchar_encoding decides the decode, so the error can name it.
+  defexception [:index, :byte, :offset, :message, what: "a CHAR or VARCHAR value", hint: true]
 end
 
 defmodule SmartWire.Dbos do
@@ -48,12 +50,17 @@ defmodule SmartWire.Dbos do
   @sw_int8 20
   @sw_varfixedchar 21
   @sw_geometry 22
+  @sw_unknown 18
   @sw_varbinary 23
   @sw_nchar 25
   @sw_nvarchar 26
   @sw_json 30
   @sw_jsonb 31
   @sw_jsonpath 32
+
+  # (#1003) The name of each strict UTF-8 type in a decode error.
+  @utf8_names %{25 => "an NCHAR value", 26 => "an NVARCHAR value", 30 => "a JSON value",
+                31 => "a JSONB value", 32 => "a JSONPATH value"}
 
   defstruct nulls_allowed: 0, fixed_fields_size: 0, num_fields: 0, fields: []
 
@@ -85,8 +92,8 @@ defmodule SmartWire.Dbos do
   (#954). Under `:utf8`, bytes that are not UTF-8 raise
   `SmartWire.Dbos.CharsetError`.
   """
-  def decode_tuple(%__MODULE__{} = d, body, cols, enc \\ :latin9)
-      when enc in [:latin9, :latin1, :utf8] do
+  def decode_tuple(%__MODULE__{} = d, body, cols, enc \\ :latin9, json \\ :auto)
+      when enc in [:latin9, :latin1, :utf8] and json in [:auto, :utf8, :latin9] do
     <<rec_len::signed-32, rec::binary-size(rec_len), _::binary>> = body
 
     d.fields
@@ -96,7 +103,7 @@ defmodule SmartWire.Dbos do
       null? =
         d.nulls_allowed != 0 and
           band(bsr(:binary.at(rec, 2 + div(f.phys, 8)), rem(f.phys, 8)), 1) == 1
-      if null?, do: nil, else: decode_field(d, rec, f, enc, i)
+      if null?, do: nil, else: decode_field(d, rec, f, enc, i, json)
     end)
   end
 
@@ -124,7 +131,7 @@ defmodule SmartWire.Dbos do
     walk_varying(rec, p + len, n - 1)
   end
 
-  defp decode_field(d, rec, f, enc, i) do
+  defp decode_field(d, rec, f, enc, i, json) do
     pos = field_pos(d, rec, f)
     flen = f.size
 
@@ -151,11 +158,20 @@ defmodule SmartWire.Dbos do
         if :binary.at(rec, pos) == 0, do: "false", else: "true"
       @sw_char ->
         char_text(:binary.part(rec, pos, flen), enc, i) # fixed width
-      t when t in [@sw_varchar, @sw_varfixedchar] ->
+      # (#1003) Type 18 is an untyped literal. Python reads it as VARCHAR, so
+      # it decodes with char_varchar_encoding too. Before, its raw bytes
+      # reached the caller with no decode and no check.
+      t when t in [@sw_varchar, @sw_varfixedchar, @sw_unknown] ->
         s = char_text(varying(rec, pos), enc, i)
         if t == @sw_varfixedchar, do: String.pad_trailing(s, flen), else: s
-      t when t in [@sw_nchar, @sw_nvarchar, @sw_json, @sw_jsonb, @sw_jsonpath] ->
-        s = varying(rec, pos) # UTF-8 on the wire
+      t when t in [@sw_json, @sw_jsonb, @sw_jsonpath] ->
+        json_text(varying(rec, pos), json, i, Map.fetch!(@utf8_names, t))
+
+      t when t in [@sw_nchar, @sw_nvarchar] ->
+        # (#1003) UTF-8 on the wire. Before, the bytes went to the caller with
+        # no check, so a bad byte became a binary that is not a String and
+        # failed far from the cause. Now a bad byte is SQLSTATE 22021.
+        s = strict_utf8(varying(rec, pos), i, Map.fetch!(@utf8_names, t))
         # (#457) Measured live on NPS 7.2 and 11.2: the size of NCHAR(n) is n
         # characters, not 4 * n bytes. div(flen, 4) padded NCHAR(6) to 1.
         if t == @sw_nchar, do: String.pad_trailing(s, flen), else: s
@@ -221,7 +237,33 @@ defmodule SmartWire.Dbos do
   defp char_text(bytes, :latin9, _i), do: latin9(bytes)
   defp char_text(bytes, :latin1, _i), do: :unicode.characters_to_binary(bytes, :latin1, :utf8)
 
-  defp char_text(bytes, :utf8, i) do
+  defp char_text(bytes, :utf8, i), do: utf8_check(bytes, i, "a CHAR or VARCHAR value", true)
+
+  @doc false
+  # (#1063, contract 9.11) A JSON, JSONB or JSONPATH value. NPS 11.2 has no
+  # fixed wire encoding for these types (measured in a LATIN9 database): when
+  # every character of the value exists in LATIN9, the server sends LATIN9
+  # bytes; else it sends the UTF-8 bytes of the whole value. The wire has no
+  # marker. So `:auto` decodes as UTF-8 and, when the bytes are not valid
+  # UTF-8, as LATIN9: never an error. `:utf8` and `:latin9` force one decode;
+  # under `:utf8` a bad byte is SQLSTATE 22021, as for NVARCHAR.
+  # Limit of the server: LATIN9 bytes that are also valid UTF-8 (such as c3
+  # a9) read as the UTF-8 character under `:auto`.
+  def json_text(bytes, :utf8, i, what), do: utf8_check(bytes, i, what, false)
+  def json_text(bytes, :latin9, _i, _what), do: latin9(bytes)
+
+  def json_text(bytes, :auto, _i, _what) do
+    if String.valid?(bytes), do: bytes, else: latin9(bytes)
+  end
+
+  @doc false
+  # (#1003) NCHAR, NVARCHAR and the text row values: UTF-8 always. The
+  # SmartWire module calls it for text rows too.
+  def strict_utf8(bytes, i, what), do: utf8_check(bytes, i, what, false)
+
+  # The bytes when they are valid UTF-8; else CharsetError with the column,
+  # the first bad byte and its offset. Never U+FFFD, never the raw bytes.
+  defp utf8_check(bytes, i, what, hint) do
     case :unicode.characters_to_binary(bytes, :utf8, :utf8) do
       ok when is_binary(ok) ->
         ok
@@ -231,7 +273,7 @@ defmodule SmartWire.Dbos do
         b = :binary.at(IO.iodata_to_binary(rest), 0)
 
         raise SmartWire.Dbos.CharsetError,
-          index: i, byte: b, offset: at,
+          index: i, byte: b, offset: at, what: what, hint: hint,
           message: "invalid UTF-8 byte 0x#{Integer.to_string(b, 16) |> String.pad_leading(2, "0")} " <>
                      "at byte offset #{at}"
     end

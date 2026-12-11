@@ -3,14 +3,21 @@ This project provides a native Go language database driver for IBM Performance S
 
 ## Install
 
-The module path `biz.smartassociates/smartwire-go/v12` is not on a public
-server, so `go get` fails with "no such host". Point your module at the
-`driver-src` folder of this repository with a `replace` directive. Run these
-commands in your own module:
+The module path is `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12`.
+It follows the folder of the module in this repository, so `go get` and the
+Go module proxy can find it. The tag form is
+`smartwire-drivers/smartwire-go/driver-src/vMAJOR.MINOR.PATCH`.
 
 ```bash
-go mod edit -require=biz.smartassociates/smartwire-go/v12@v12.0.12 \
-            -replace=biz.smartassociates/smartwire-go/v12=/path/to/smartwire-drivers/smartwire-go/driver-src
+go get github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12@latest
+```
+
+To build from a local clone before a release exists, use a `replace` directive.
+Run these commands in your own module:
+
+```bash
+go mod edit -require=github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12@v12.0.0 \
+            -replace=github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12=/path/to/smartwire-drivers/smartwire-go/driver-src
 go mod tidy
 ```
 
@@ -22,8 +29,7 @@ below. Or vendor the `driver-src` folder into your own tree.
 ## Docs
 
 For detailed documentation and basic usage examples, run `go doc -all
-biz.smartassociates/smartwire-go/v12` in a module that uses the driver. The
-module path has no public documentation page.
+github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12` in a module that uses the driver.
 
 ## Tests
 

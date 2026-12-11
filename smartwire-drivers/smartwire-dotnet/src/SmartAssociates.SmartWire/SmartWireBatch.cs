@@ -151,7 +151,7 @@ public sealed class SmartWireBatch : DbBatch
     }
 
     protected override Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken)
-        => Build().ExecuteReaderAsync(behavior, cancellationToken);
+        => ((DbCommand)Build()).ExecuteReaderAsync(behavior, cancellationToken);
 
     /// <summary>Check every command now (see <see cref="SmartWireCommand.Prepare"/>); nothing is sent.</summary>
     public override void Prepare()

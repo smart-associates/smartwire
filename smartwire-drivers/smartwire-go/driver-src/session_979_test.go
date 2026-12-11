@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"biz.smartassociates/smartwire-go/v12/oid"
+	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/oid"
 )
 
 // #979: the session settings of docs/session-settings.md, read from the

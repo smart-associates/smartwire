@@ -6,6 +6,9 @@
 # return a connection error that does not name the key.
 Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
+# (#1073) No session file of this machine can reach the test.
+System.put_env("SMARTWIRE_SESSION_MACHINE_FILE", "")
+System.put_env("SMARTWIRE_SESSION_USER_FILE", "")
 
 base = [host: "127.0.0.1", port: 1, database: "X", user: "U", password: "P"]
 

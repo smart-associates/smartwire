@@ -883,10 +883,10 @@ internal static class Wire155
             // be read up to 'Z', for any SQL that gets it.
             using var f = new Nps();
             using var c = Open(f);
-            T.Check(Time(() => NonQuery(c, "EMPTYQ")) == "0", "#155 A: 'I' answer reads as no result");
+            T.Check(Time(() => NonQuery(c, "EMPTYQ")) == "-1", "#155 A: 'I' answer reads as no result");
             T.Check(Time(() => Scalar(c, "SELECT 42")) == "42", "#155 A: after 'I', SELECT 42 gives 42");
             T.Check(Time(() => Scalar(c, "SELECT 43")) == "43", "#155 A: after 'I', SELECT 43 gives 43");
-            T.Check(Time(() => NonQuery(c, "-- only a comment")) == "0", "#155 A: comment-only SQL runs");
+            T.Check(Time(() => NonQuery(c, "-- only a comment")) == "-1", "#155 A: comment-only SQL runs");
             T.Check(Time(() => Scalar(c, "SELECT 44")) == "44", "#155 A: after comment-only SQL, SELECT 44 gives 44");
         }
     }
@@ -969,19 +969,19 @@ internal static class Wire155
         {
             string e = NonQuery(c, "ABORTED");
             T.Check(e.StartsWith("[25P02]"), $"#155 B: *ABORT STATE* is an error: {e}");
-            T.Check(NonQuery(c, "ROLLBACK") == "0", "#155 B: ROLLBACK SQL clears the aborted state");
+            T.Check(NonQuery(c, "ROLLBACK") == "-1", "#155 B: ROLLBACK SQL clears the aborted state");
         }
         // The transaction ended by SQL text.
         {
             var tx = c.BeginTransaction();
             NonQuery(c, "INSERT INTO T VALUES (30)");
-            T.Check(NonQuery(c, "COMMIT") == "0", "#155 B: COMMIT SQL inside an API transaction");
+            T.Check(NonQuery(c, "COMMIT") == "-1", "#155 B: COMMIT SQL inside an API transaction");
             T.Check(f.Table.Contains(30), "#155 B: COMMIT SQL commits");
             string r = Err(tx.Rollback);
             T.Check(r != "OK" && r.Contains("COMMIT"), $"#155 B: Rollback after COMMIT SQL must not read as success: {r}");
             tx.Dispose();
             var tx2 = c.BeginTransaction();
-            T.Check(NonQuery(c, "ROLLBACK") == "0", "#155 B: ROLLBACK SQL inside an API transaction");
+            T.Check(NonQuery(c, "ROLLBACK") == "-1", "#155 B: ROLLBACK SQL inside an API transaction");
             string cm = Err(tx2.Commit);
             T.Check(cm.StartsWith("[40000]"), $"#155 B: Commit after ROLLBACK SQL fails with 40000: {cm}");
             tx2.Dispose();
@@ -1002,12 +1002,12 @@ internal static class Wire155
     {
         using var f = new Nps();
         using var c = Open(f);
-        T.Check(NonQuery(c, "BEGIN") == "0", "#155 B: BEGIN SQL");
+        T.Check(NonQuery(c, "BEGIN") == "-1", "#155 B: BEGIN SQL");
         T.Check(NonQuery(c, "INSERT INTO T VALUES (1)") == "1", "#155 B: insert 1");
-        T.Check(NonQuery(c, "COMMIT") == "0", "#155 B: COMMIT SQL");
+        T.Check(NonQuery(c, "COMMIT") == "-1", "#155 B: COMMIT SQL");
         T.Check(f.Table.SequenceEqual(new[] { 1 }), "#155 B: COMMIT SQL commits");
-        T.Check(NonQuery(c, "BEGIN") == "0" && NonQuery(c, "INSERT INTO T VALUES (2)") == "1"
-                && NonQuery(c, "ROLLBACK") == "0", "#155 B: BEGIN, INSERT, ROLLBACK SQL");
+        T.Check(NonQuery(c, "BEGIN") == "-1" && NonQuery(c, "INSERT INTO T VALUES (2)") == "1"
+                && NonQuery(c, "ROLLBACK") == "-1", "#155 B: BEGIN, INSERT, ROLLBACK SQL");
         T.Check(f.Table.SequenceEqual(new[] { 1 }), "#155 B: ROLLBACK SQL rolls back");
         T.Check(Err(() => c.BeginTransaction().Commit()) == "OK", "#155 B: BeginTransaction after SQL text transactions");
         // the issue's sequence
@@ -1028,7 +1028,7 @@ internal static class Wire155
         string be = NonQuery(c, "BEGIN; SELECT 1/0");
         T.Check(be.Contains("Divide by 0"), "#155 B: BEGIN; error");
         T.Check(NonQuery(c, "INSERT INTO T VALUES (7)").StartsWith("[25P02]"), "#155 B: after 'BEGIN; error' the transaction is failed");
-        T.Check(NonQuery(c, "ROLLBACK") == "0", "#155 B: ROLLBACK SQL is allowed in a failed transaction");
+        T.Check(NonQuery(c, "ROLLBACK") == "-1", "#155 B: ROLLBACK SQL is allowed in a failed transaction");
         T.Check(Scalar(c, "SELECT 8") == "8", "#155 B: the connection works after ROLLBACK");
         // A nested BEGIN keeps the transaction; its notice is readable.
         using (var cmd = c.CreateCommand())

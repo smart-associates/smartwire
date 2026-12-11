@@ -828,6 +828,38 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       - run: julia --project=. test/char_varchar_encoding_953_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      # (#1002) invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows fails with 22021
+      - run: julia --project=. test/utf8_strict_1002_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#1024) SET CLIENT_VERSION = 'Release 12.0.5.0' is the first session statement
+      - run: julia --project=. test/client_version_1024_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#986) typed values, cursors, prepare, transaction do-block, notices, Tasks
+      - run: julia --project=. test/dbapi_986_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#1067) no cancel after the complete answer, and the late 'E' (contract 9.10.1)
+      - run: julia --project=. test/late_cancel_1067_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#1063) JSON, JSONB and JSONPATH: UTF-8, else LATIN9 (contract 9.11)
+      - run: julia --project=. test/json_encoding_1063_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#986) session settings from the shared catalog, with the catalog copy check
+      - run: julia --project=. test/session_settings_986_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#986) the query timeout of non-stream calls
+      - run: julia --project=. test/query_timeout_986_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#1041) the catalog API and the DDL reconstruction, with the catalog copy check
+      - run: julia --project=. test/catalog_1041_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#986) DBInterface.jl and Tables.jl: package extension and include mode.
+      # Only these tests need registry packages; the driver needs none.
+      - run: julia --project=test/interfaces -e 'using Pkg; Pkg.instantiate()'
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=test/interfaces test/interfaces/interfaces_986_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=test/interfaces test/interfaces/include_mode_986_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with: {otp-version: "26", elixir-version: "1.16"}
       - run: elixir test/literal_nul_test.exs
@@ -907,6 +939,33 @@ jobs:
       - run: elixir test/unload_cleanup_862_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       - run: elixir test/char_varchar_encoding_954_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#1003) invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows is SQLSTATE 22021
+      - run: elixir test/utf8_strict_1003_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#1024) SET CLIENT_VERSION = 'Release 12.0.5.0' is the first session statement
+      - run: elixir test/client_version_1024_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#987) the DBConnection layer: pool, transactions, session discard, streams, typed values
+      - run: elixir test/dbconnection_987_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#1068) no cancel reaches the server after a complete answer (contract 9.10.1)
+      - run: elixir test/late_cancel_1068_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#1063) JSON, JSONB and JSONPATH decode as UTF-8 and then LATIN9 (contract 9.11)
+      - run: elixir test/json_1063_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#1073) session settings from the catalog, the query timeout and the notices
+      - run: elixir test/session_1073_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+        env: {SMARTWIRE_SESSION_MACHINE_FILE: "", SMARTWIRE_SESSION_USER_FILE: ""}
+      # (#1072) Kerberos through the GSSAPI helper: mutual authentication, no password fallback
+      - run: elixir test/kerberos_1072_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: cc -O2 -Wall -Wextra -Werror -o /tmp/smartwire-gss-helper c_src/smartwire_gss_helper.c -ldl
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#1039) the catalog API and the DDL: the SQL and the DDL of the reference reader
+      - run: elixir test/catalog_1039_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
       # (#988) The R driver is a package: DBI, bit64, blob and hms are its
       # imports, testthat runs its tests in R CMD check.
