@@ -1705,12 +1705,25 @@ function Base.close(s::Stream)
         end
     end
     t === nothing || istaskdone(t) || wait(t)
+    # (#1002, decode-error rule) The caller ended the stream before it read
+    # the row that the client could not decode: a row never read never
+    # raises. The answer was read to 'Z', so the connection is in step. A
+    # server error is never dropped here: it has the SQLSTATE of its rule.
+    if client_decode_error(err)
+        @warn "smartwire: a row after the early end of the stream was not valid " *
+              "in its encoding; the caller did not read it" reason = err.msg
+        err = nothing
+    end
     if err !== nothing
         s.err = err
         throw(err)
     end
     nothing
 end
+
+# (#1002) The error of a value that the client could not decode, with no
+# server error: SQLSTATE 22021 and no rule of error-rules.json.
+client_decode_error(e) = e isa SmartWireError && e.sqlstate == "22021" && e.sqlstate_rule === nothing
 
 close(s::Stream) = Base.close(s)
 
@@ -2055,11 +2068,29 @@ function run_query(c::Connection, sql::String; sink=nothing)
                     present = (bm[(i-1)÷8 + 1] >> (7 - (i-1) % 8)) & 0x01
                     present == 0x01 || continue
                     incl = ntoh(reinterpret(Int32, body[p:p+3])[1]); p += 4
-                    # on our UTF-8 session every 'D'-format value is UTF-8
-                    row[i] = text_row_value(String(body[p:p+incl-5]), columns[i][2]); p += incl - 4
+                    # On our UTF-8 session every 'D'-format value is UTF-8.
+                    # (#1002) Strict: a value that is not UTF-8 is recorded
+                    # as decode_err, as in the dbos path below. The loop reads
+                    # the answer to 'Z' first and never sends a cancel.
+                    v = try
+                        strict_utf8(view(body, p:p+incl-5), i, "a text-format")
+                    catch de
+                        de isa CharDecodeError || rethrow()
+                        if decode_err === nothing
+                            decode_keep = length(results)
+                            decode_err = decode_error_text(de, columns, c.char_enc)
+                        end
+                        nothing
+                    end
+                    p += incl - 4
+                    v === nothing && (row = nothing; break)
+                    row[i] = text_row_value(v, columns[i][2])
                 end
-                # (#816) A stream hands each row on and keeps none.
-                sink === nothing ? push!(rows, row) : stream_row!(sink, row)
+                # (#816) A stream hands each row on and keeps none. (#1002)
+                # After a value that could not be decoded, drop every row.
+                if row !== nothing && decode_err === nothing
+                    sink === nothing ? push!(rows, row) : stream_row!(sink, row)
+                end
             elseif r == 'X' # dbos tuple descriptor (real-table scans)
                 dbos = dbos_parse(body)
             elseif r == 'Y' # dbos data tuple
@@ -2069,12 +2100,8 @@ function run_query(c::Connection, sql::String; sink=nothing)
                 catch de
                     de isa CharDecodeError || rethrow()
                     if decode_err === nothing
-                        name = 1 <= de.col <= length(columns) ? columns[de.col][1] : ""
                         decode_keep = length(results)
-                        decode_err = "column $(de.col) ($name): the bytes of a CHAR or VARCHAR " *
-                            "value are not valid $(c.char_enc) ($(de.why)); set " *
-                            "char_varchar_encoding to the character set of the database. " *
-                            "The rows of this result set were not returned"
+                        decode_err = decode_error_text(de, columns, c.char_enc)
                     end
                     nothing
                 end
@@ -3516,9 +3543,27 @@ latin9(bytes) = String([get(LATIN9, b, Char(b)) for b in bytes])
 struct CharDecodeError <: Exception
     col::Int
     why::String
+    # (#1002) The value kind for the message, for example "an NVARCHAR".
+    # "" is a CHAR or VARCHAR value of the char_varchar_encoding path.
+    what::String
 end
+CharDecodeError(col::Integer, why::AbstractString) = CharDecodeError(Int(col), String(why), "")
 Base.showerror(io::IO, e::CharDecodeError) =
     print(io, "CharDecodeError: column ", e.col, ": ", e.why)
+
+# (#1002) Strict UTF-8: the bytes as a String, or a CharDecodeError with the
+# first bad byte. Julia's String keeps invalid bytes without an error, so a
+# value that is not UTF-8 reached the caller in silence before. Overlong
+# forms and surrogates are invalid too (isvalid checks them).
+function strict_utf8(bytes::AbstractVector{UInt8}, col::Int, what::String)
+    s = String(copy(bytes))
+    isvalid(s) && return s
+    for (k, ch) in pairs(s)
+        isvalid(ch) || throw(CharDecodeError(col, "byte $k (0x" *
+            string(codeunit(s, k), base=16, pad=2) * ") is not valid UTF-8", what))
+    end
+    throw(CharDecodeError(col, "the bytes are not valid UTF-8", what))
+end
 
 # (#953) Decode CHAR, VARCHAR or VARFIXEDCHAR bytes with the encoding of the
 # connection. LATIN1 byte values are the first 256 Unicode code points. UTF-8
@@ -3528,13 +3573,24 @@ function decode_narrow(bytes::Vector{UInt8}, enc::Symbol, col::Int)
     enc === :latin9 && return latin9(bytes)
     enc === :latin1 && return String(Char.(bytes))
     enc === :utf8 || throw(ArgumentError("unknown CHAR/VARCHAR encoding $enc"))
-    s = String(copy(bytes))
-    isvalid(s) && return s
-    for (k, ch) in pairs(s)
-        isvalid(ch) || throw(CharDecodeError(col, "byte $k (0x" *
-            string(codeunit(s, k), base=16, pad=2) * ") is not valid UTF-8"))
-    end
-    throw(CharDecodeError(col, "the bytes are not valid UTF-8"))
+    strict_utf8(bytes, col, "")
+end
+
+# (#1002) The names of the UTF-8 dbos types, for the decode error text.
+const WIDE_NAMES = Dict(T_NCHAR => "an NCHAR", T_NVARCHAR => "an NVARCHAR",
+                        T_JSON => "a JSON", T_JSONB => "a JSONB", T_JSONPATH => "a JSONPATH")
+
+# (#1002) The text of a decode error for run_query: the column, the value
+# kind and why. A CHAR or VARCHAR value gets the char_varchar_encoding hint;
+# an N-type, JSON or text-row value is always UTF-8, so the option cannot help.
+function decode_error_text(de::CharDecodeError, columns, enc::Symbol)
+    name = 1 <= de.col <= length(columns) ? columns[de.col][1] : ""
+    head = "column $(de.col) ($name): "
+    tail = ". The rows of this result set were not returned"
+    isempty(de.what) && return head * "the bytes of a CHAR or VARCHAR value are not " *
+        "valid $(enc) ($(de.why)); set char_varchar_encoding to the character set " *
+        "of the database" * tail
+    head * "the bytes of $(de.what) value are not valid UTF-8 ($(de.why))" * tail
 end
 
 # (#667) The text row path (a query with no FROM) must give the value the table
@@ -3583,8 +3639,14 @@ function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int, enc::Symbol=:l
             elseif t == T_VARCHAR || t == T_VARFIXEDCHAR
                 s = decode_narrow(varying(rec, pos), enc, i)
                 t == T_VARFIXEDCHAR ? padchars(s, flen) : s
+            elseif t == T_UNKNOWN
+                # (#1002, coordinator rule) NPS sends an untyped literal as
+                # bytes of the database character set, like VARCHAR.
+                decode_narrow(varying(rec, pos), enc, i)
             elseif t in (T_NCHAR, T_NVARCHAR, T_JSON, T_JSONB, T_JSONPATH)
-                s = String(varying(rec, pos))                    # UTF-8 on the wire
+                # UTF-8 on the wire. (#1002) Strict: bytes that are not
+                # UTF-8 throw, never reach the caller as a String.
+                s = strict_utf8(varying(rec, pos), i, WIDE_NAMES[t])
                 # (#456) Measured live on NPS 7.2 and 11.2: the size of NCHAR(n) is n
                 # characters, not 4 * n bytes. flen ÷ 4 padded NCHAR(6) to 1.
                 t == T_NCHAR ? padchars(s, flen) : s
