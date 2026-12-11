@@ -7,7 +7,7 @@ import * as net from "node:net";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import * as tls from "node:tls";
-import { parseCharVarcharEncoding } from "./charenc";
+import { parseCharVarcharEncoding, parseJsonEncoding } from "./charenc";
 import { DbosDescriptor, parseDataRow, parseRowDescription } from "./decode";
 import { CommitOutcomeUnknownError, SmartWireError } from "./errors";
 import { checkExtOptions, ExtStatement, extHooks, MAX_EXT_NAME, type ExtOptions, type LoadFile, type Sink } from "./exttab";
@@ -18,7 +18,7 @@ import {
 } from "./sql";
 import { checkTlsOptions, forwardSecret, tlsConnectOptions, tlsError, type TlsChoice } from "./tlsopts";
 import type {
-  CharVarcharEncoding, Column, ConnectOptions, Logger, QueryOptions, Result, RowMode, StreamOptions, Value,
+  CharVarcharEncoding, Column, ConnectOptions, JsonEncoding, Logger, QueryOptions, Result, RowMode, StreamOptions, Value,
 } from "./types";
 import { WireReader } from "./wire";
 import { objectKeys, toObject } from "./rows";
@@ -188,6 +188,7 @@ export class Connection {
   private readonly reader = new WireReader();
   private log: Logger;
   private enc: CharVarcharEncoding = "latin9";
+  private jsonEnc: JsonEncoding = "auto";
   private rowMode: RowMode = "object";
   private drainTimeoutMs = 60_000;
   private defaultTimeoutMs = 0;
@@ -721,8 +722,9 @@ export class Connection {
   }
 
   /** @internal */
-  configure(o: { enc: CharVarcharEncoding; rowMode: RowMode; drainTimeoutMs: number; ext?: ExtOptions }): void {
+  configure(o: { enc: CharVarcharEncoding; jsonEnc?: JsonEncoding; rowMode: RowMode; drainTimeoutMs: number; ext?: ExtOptions }): void {
     if (o.ext !== undefined) this.extOpts = o.ext;
+    if (o.jsonEnc !== undefined) this.jsonEnc = o.jsonEnc;
     this.enc = o.enc;
     this.rowMode = o.rowMode;
     this.drainTimeoutMs = o.drainTimeoutMs;
@@ -1787,7 +1789,7 @@ export class Connection {
             break;
           case 0x44: { // 'D' text row
             let bad: { col: number; text: string } | undefined;
-            const row = this.parse(() => parseDataRow(body, res.columns, (col, text) => { bad ??= { col, text }; }));
+            const row = this.parse(() => parseDataRow(body, res.columns, (col, text) => { bad ??= { col, text }; }, this.jsonEnc));
             if (bad !== undefined) decodeError ??= columnText(res.columns, bad);
             if (decodeError !== undefined) break; // no value of a failed decode reaches the caller
             if (sink === undefined) res.rows.push(row);
@@ -1798,7 +1800,7 @@ export class Connection {
             break;
           }
           case 0x58: // 'X' DBOS tuple descriptor
-            dbos = this.parse(() => new DbosDescriptor(body, this.enc));
+            dbos = this.parse(() => new DbosDescriptor(body, this.enc, this.jsonEnc));
             break;
           case 0x59: { // 'Y' DBOS tuple
             if (dbos === undefined) this.malformed("'Y' before 'X'");
@@ -2013,6 +2015,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     if (level === 0) level = 2;
   }
   const enc = parseCharVarcharEncoding(o.charVarcharEncoding);
+  const jsonEnc = parseJsonEncoding(o.jsonEncoding);
   const rowMode = o.rowMode ?? "object";
   if (rowMode !== "object" && rowMode !== "array") throw new SmartWireError('rowMode must be "object" or "array"; no connection was opened');
   const connectTimeout = checkMs("connectTimeout", o.connectTimeout, 30_000);
@@ -2051,7 +2054,7 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
   sock.setNoDelay(true);
   if (keepAlive) sock.setKeepAlive(true, 60_000);
   const c = new Connection(sock, { host: o.host, port, database: o.database, user: o.user, log });
-  c.configure({ enc, rowMode, drainTimeoutMs: drainTimeout, ext });
+  c.configure({ enc, jsonEnc, rowMode, drainTimeoutMs: drainTimeout, ext });
   let timer: NodeJS.Timeout | undefined;
   try {
     // No statement runs during the login, so a close at the deadline is safe.

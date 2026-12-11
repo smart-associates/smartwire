@@ -43,6 +43,9 @@ export interface Result<R = Row> {
 /** The encoding of CHAR, VARCHAR and VARFIXEDCHAR bytes of a table row. */
 export type CharVarcharEncoding = "latin9" | "latin1" | "utf8";
 
+/** The decode of JSON, JSONB and JSONPATH bytes. */
+export type JsonEncoding = "auto" | "utf8" | "latin9";
+
 /** Certificate check of a TLS session. */
 export type SslVerify = "full" | "ca" | "none";
 
@@ -104,6 +107,13 @@ export interface ConnectOptions {
   requireForwardSecrecy?: boolean;
   /** The decode of CHAR and VARCHAR bytes. Default "latin9". */
   charVarcharEncoding?: string;
+  /**
+   * The decode of JSON, JSONB and JSONPATH values. NPS sends them in UTF-8
+   * or in LATIN9, with no marker. "auto" (the default): UTF-8, and LATIN9
+   * when the bytes are not valid UTF-8. "utf8" or "latin9" forces one
+   * decode; with "utf8", other bytes raise sqlstate 22021.
+   */
+  jsonEncoding?: string;
   /**
    * Session settings from session-settings.json, by name, for this
    * connection. They replace the values of the files and the environment.
