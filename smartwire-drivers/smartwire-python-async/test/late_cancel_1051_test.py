@@ -87,6 +87,7 @@ class FakeNps:
         self.writer = None
         self.cancel_delay = 0.0     # the server applies a cancel this late
         self.ignore_first = False   # the first cancel is lost
+        self.late_delay = 0.0       # the late 'E' arrives this long after the cancel socket closes
 
     def log(self, kind, detail=None):
         self.events.append((time.monotonic() - self.t0, kind, detail))
@@ -114,7 +115,11 @@ class FakeNps:
                         # a transaction aborts it and sends 'E' and 'Z'.
                         self.aborted = True
                         self.log("late E")
-                        self.writer.write(frame("E", CANCELLED) + z())
+                        if self.late_delay:
+                            asyncio.get_running_loop().call_later(
+                                self.late_delay, self.writer.write, frame("E", CANCELLED) + z())
+                        else:
+                            self.writer.write(frame("E", CANCELLED) + z())
                 return       # the server closes the cancel socket when it is done
             await reader.readexactly(4)
             self.writer = writer
@@ -183,6 +188,19 @@ class FakeNps:
                 i += 1
                 await writer.drain()
                 await asyncio.sleep(gap)
+            await self.cancelled_answer(writer)
+        elif u == "FLOWSTALL":
+            # A row every `gap` seconds for `secs` seconds, then silence
+            # until a cancel comes.
+            gap, end = float(words[1]), time.monotonic() + float(words[2])
+            writer.write(desc())
+            i = 0
+            while time.monotonic() < end and not self.cancel_now.is_set():
+                writer.write(rows(1, i))
+                i += 1
+                await writer.drain()
+                await asyncio.sleep(gap)
+            await self.cancel_now.wait()
             await self.cancelled_answer(writer)
         elif u == "TRICKLE":
             # n1 rows, one each ms, then n2 rows and the 'Z' at once.
@@ -502,6 +520,33 @@ async def t_late_error_read_before_next_statement(conn, nps):
 
 # ---- the wall-clock cap (the Go review) -------------------------------------
 
+async def t_late_error_still_on_the_network(conn, nps):
+    # A cancel went out, the statement ended without an error, and no path
+    # waited for the late answer (a send that failed after its write). The
+    # late 'E' arrives 0.1 s after the server closed the cancel socket. The
+    # next statement must wait for it: before, COMMIT went out at once, the
+    # server answered it for the aborted transaction, and the driver
+    # reported a commit that never happened.
+    nps.late_delay = 0.1
+    await conn.begin()
+    await conn.execute("INSERT 5")
+    await conn._send_cancel()          # reaches the session idle in the transaction
+    check(conn._late_unread, "the driver knows that a late answer can come")
+    try:
+        await conn.commit()
+        check(False, "commit() of the aborted transaction reported success")
+    except SmartWireError as e:
+        check(e.sqlstate == "40000", f"commit() raises 40000 (rolled back): {e.sqlstate} {e}")
+    check(nps.committed == [], f"nothing is committed: {nps.committed}")
+    check(not conn._closed, "the connection stays open")
+    check((await conn.query("SELECT 7")).rows == [["7"]], "the next statement reads its own answer")
+    # Outside a transaction NPS sends nothing: no wait at the next statement.
+    await conn._send_cancel()
+    t0 = time.monotonic()
+    check((await conn.query("SELECT 8")).rows == [["8"]], "a statement after a cancel outside a transaction")
+    check(time.monotonic() - t0 < 0.3, "no wait for a late answer outside a transaction")
+
+
 async def stream_open(conn, sql):
     st = conn.stream(sql, fetch_size=5, timeout=0.001)
     return st, st.__aiter__()
@@ -558,6 +603,28 @@ async def t_cap_idle_consumer(conn, nps):
     check(r.rows == [["2"]] and not conn._closed, f"the connection is usable: {r.rows}")
 
 
+async def t_held_cancel_goes_out_before_a_drain_close(conn, nps):
+    """The timeout of a stream holds a cancel. The caller then closes the
+    stream early, and the server goes silent: the drain ends at
+    drain_timeout and the socket closes. The held cancel must go out before
+    that close (a close mid-query restarts NPS 7.2)."""
+    conn._drain_timeout = 0.3
+    with always_probe(), Patch(_LATE_CANCEL_CAP=30.0, _LATE_CANCEL_MAX_READ=30.0,
+                               _LATE_CANCEL_MAX_BYTES=1 << 40):
+        st, it = await stream_open(conn, "FLOWSTALL 0.002 0.4")
+        for _ in range(30):
+            await it.__anext__()
+        check(conn._cap_timer is not None, "the timeout of the stream holds a cancel")
+        try:
+            await st.aclose()
+            check(False, "a drain that ends at drain_timeout must raise")
+        except SmartWireError as e:
+            check(e.sqlstate == "08006", f"the drain error: {e.sqlstate} {e}")
+    kinds = [e[1] for e in nps.events if e[1] in ("cancel", "eof")]
+    check(kinds[:1] == ["cancel"], f"the held cancel went out before the socket closed: {kinds}")
+    check(conn._closed, "the connection is closed, as the error says")
+
+
 async def t_cap_crosses_complete_answer(conn, nps, rows_after=3000, row_pause=0.0):
     """The cap cancel goes out while the complete answer waits in the
     buffers of an idle caller (in a transaction). The late 'E' makes it
@@ -601,7 +668,8 @@ TESTS = [t_timeout_complete_answer_no_cancel, t_task_cancel_complete_answer_no_c
          t_stream_complete_answer_no_cancel, t_reader_waits_sends_at_once,
          t_probe_finds_no_byte, t_bytes_bound, t_time_bound, t_second_cancel_at_once,
          t_ext_send_at_once, t_late_error_raises_57014,
-         t_late_error_read_before_next_statement, t_cap_slow_consumer, t_cap_idle_consumer,
+         t_late_error_read_before_next_statement, t_late_error_still_on_the_network, t_cap_slow_consumer, t_cap_idle_consumer,
+         t_held_cancel_goes_out_before_a_drain_close,
          t_cap_crosses_complete_answer, t_cap_crosses_reader_ahead]
 
 

@@ -837,6 +837,7 @@ class _StreamCore:
         self._progress = 0                # messages read, rows or not
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._drain_error: Optional[SmartWireError] = None
+        self._held_cancel = False      # #1051: see _begin_stop
         self.columns: List[Tuple[str, int]] = []
         self.column_info: List[Column] = []
         self.result: Optional[Result] = None
@@ -1056,7 +1057,10 @@ class _StreamCore:
         if not cancel:
             # #1051: an early close reads the rest with no cancel (owner
             # decision, #816). A held cancel of an earlier timeout must not
-            # go out at the cap during that drain.
+            # go out at the cap during that drain. Remember it: when the
+            # drain must end before the 'Z', the held cancel goes out before
+            # the socket closes (docs/session-settings.md 9.10.1, last rule).
+            self._held_cancel = c._cap_timer is not None
             c._stop_cancel_cap()
         self._finished = True
         self._release()
@@ -1092,6 +1096,20 @@ class _StreamCore:
                             _log.warning("smartwire_async: the server sent no message for %g s"
                                          " while the closed stream drained; closing the"
                                          " connection", limit)
+                            if self._held_cancel:
+                                # #1051: the timeout of this stream held a
+                                # cancel, and the early close stopped it. A
+                                # close while the statement runs restarts NPS
+                                # 7.2 (#188), so the held cancel goes out
+                                # first, and the answer gets the drain time.
+                                self._held_cancel = False
+                                if await c._try_cancel(work, held=True) is not None:
+                                    with contextlib.suppress(asyncio.TimeoutError, Exception):
+                                        await asyncio.wait_for(asyncio.shield(work), _DRAIN_SECONDS)
+                                if work.done() and not c._closed:
+                                    # The statement ended in step. The error
+                                    # below says "closed": keep that true.
+                                    c._abandon()
                             work.cancel()      # out of step: _run closes the connection
                             with contextlib.suppress(BaseException):
                                 await work
@@ -1386,6 +1404,9 @@ class Connection:
     _hold_bytes = 0
     _ext_sending = False
     _late_cancel_text: Optional[str] = None
+    # _late_unread: a cancel request went out and nothing has waited for its
+    #   late answer yet (see _absorb_late_cancel).
+    _late_unread = False
     # _cap_timer: the timer of the wall-clock cap; _cap_send: the task of
     # the cancel that the cap sent; _cap_fired: the cap sent the cancel of
     # the current statement (a stream then raises 57014).
@@ -1890,6 +1911,7 @@ class Connection:
         self._stmt_cancel_sent = self._stmt_sent = self._cap_fired = False
         self._hold_spent, self._hold_bytes = 0.0, 0
         self._late_cancel_text = None
+        self._late_unread = False
         self._tx_end_tags = {"COMMIT": 0, "ROLLBACK": 0}
         self._commit_ignored = False
         self._exec_seq += 1
@@ -1996,7 +2018,7 @@ class Connection:
         try:
             # #1051: from this write on, the server can apply the cancel.
             # A late answer of it can follow the 'Z' of the statement.
-            self._stmt_cancel_sent = True
+            self._stmt_cancel_sent = self._late_unread = True
             w.write(struct.pack(">iiii", 16, _CANCEL_REQUEST_CODE, pid, key))
             await w.drain()
             self.cancels_sent += 1
@@ -2208,6 +2230,7 @@ class Connection:
         if not (self._stmt_cancel_sent and self._in_tx and self._answer_read()
                 and not self._closed):
             return None
+        self._late_unread = False     # this call does the wait
         try:
             first = await asyncio.wait_for(self._read_n(1), _LATE_CANCEL_ERROR_WAIT)
         except asyncio.TimeoutError:
@@ -2233,6 +2256,16 @@ class Connection:
         # stream reader yet. Two loop steps poll the socket and feed them.
         for _ in range(2):
             await asyncio.sleep(0)
+        if (self._late_unread and self._in_tx and not self._tx_failed
+                and not getattr(self._r, "_buffer", None)):
+            # A cancel went out, the statement still ended without an error
+            # in a transaction, and no path has waited for the late answer
+            # (a send that failed after its write, or the cap timer during
+            # query_all()). The late 'E' can still be on the network. Without
+            # this wait, the next statement read it as its own answer, or a
+            # COMMIT of the aborted transaction read as committed.
+            await self._read_late_cancel()
+            return
         for _ in range(2):       # at most one late answer per cancel sent
             buf = getattr(self._r, "_buffer", None)
             if not buf or buf[:1] != b"E":
