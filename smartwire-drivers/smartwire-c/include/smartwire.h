@@ -269,6 +269,10 @@ typedef struct {
      * setting name, the server text and the source. No setting given means
      * no extra statement. query_timeout (seconds) is the default of
      * smartwire_set_query_timeout(), which replaces it.
+     *
+     * An older library ignores this field and connects with no setting.
+     * Before you rely on it, check that smartwire_libversion() (the
+     * library that is loaded, not this header) is 0.2.12 or later.
      */
     const char *const *session;
 } smartwire_opts;
