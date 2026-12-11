@@ -1,8 +1,8 @@
 """Offline: the char_varchar_encoding connect option (issue #945, part 3).
 
 The option selects how the driver decodes the bytes of CHAR, VARCHAR and
-VARFIXEDCHAR values: latin9 (the default), latin1 or utf8. NCHAR,
-NVARCHAR and JSON stay UTF-8. The rules:
+VARFIXEDCHAR values: latin9 (the default), latin1 or utf8. NCHAR and
+NVARCHAR stay UTF-8; JSON follows json_encoding (#1063). The rules:
   - every spelling that smartwire-python accepts for the three encodings
     works, in any case;
   - an unknown value raises SmartWireError before any network I/O;
