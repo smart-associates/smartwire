@@ -148,7 +148,9 @@ var cs = "Host=nps-host;Database=DEVELOPMENT;Username=admin;Password=secret;char
   session settings. `Close` and `Dispose` give a clean session back.
   An open or failed transaction is rolled back first. A session is
   closed, not pooled, when a data reader is open or a statement runs
-  (the driver drains it first, #188), or when a statement changed the
+  (the driver drains it first, #188), when a cancel request is still in
+  progress (it could reach the next statement on the session), or when a
+  statement changed the
   session (`SET`, `RESET`, `ALTER SESSION`, `CREATE TEMP TABLE`). NPS
   has no `RESET ALL`. A change that a stored procedure makes inside its
   body is not seen: do not pool such sessions. `MaxPoolSize` (default

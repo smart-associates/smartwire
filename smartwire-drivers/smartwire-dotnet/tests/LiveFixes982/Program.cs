@@ -154,10 +154,12 @@ foreach (var host in hosts.Split(','))
             using (var p2 = new SmartWireConnection(pcs))
             {
                 p2.Open(); pid2 = p2.Wire.BackendPid;
-                p2.BeginTransaction();
+                var tx2 = p2.BeginTransaction();
                 Exec(p2, "INSERT INTO I982_T (K) VALUES (50)");
                 p2.Close();
                 Check(p2.LastPoolOutcome == "returned", $"pool: the session with an open transaction is rolled back and returned: {p2.LastPoolOutcome}");
+                string tc = Err(tx2.Commit);
+                Check(tc.Contains("the connection closed") && tc.Contains("nothing was committed"), $"pool: Commit after the return says that the server rolled back: {tc}");
             }
             using (var p3 = new SmartWireConnection(pcs))
             {

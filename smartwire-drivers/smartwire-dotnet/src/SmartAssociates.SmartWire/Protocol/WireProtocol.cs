@@ -1434,6 +1434,12 @@ public sealed class WireProtocol : IDisposable
     private int _cancelsInFlight;
     private bool _cancelSent;
 
+    /// <summary>#982: a cancel request is still in progress. The statement
+    /// can have ended before the server applied the cancel; the cancel can
+    /// then reach the next statement on this session, so the connection
+    /// pool must not lend such a session to another connection.</summary>
+    internal bool CancelPending { get { lock (_runLock) return _cancelsInFlight > 0; } }
+
     /// <summary>True when the driver sent a CancelRequest during the last
     /// Query() call.</summary>
     internal bool LastCancelled { get { lock (_runLock) return _cancelSent; } }

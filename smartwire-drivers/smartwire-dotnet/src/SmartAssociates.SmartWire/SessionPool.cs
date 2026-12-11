@@ -90,8 +90,12 @@ internal sealed class SessionPool
     {
         int gen;
         lock (_idle) gen = _generation;
+        // A reader that claimed the session in the moment of its return
+        // would refuse every statement of the next connection, or read its
+        // rows: such a session is closed, never lent.
         return s.Generation == gen
             && DateTime.UtcNow - s.Since < IdleLifetime
+            && s.Wire.OpenReader is null
             && s.Wire.IdleAlive();
     }
 
@@ -136,6 +140,9 @@ internal sealed class SessionPool
         lock (Pools) all = Pools.Values.ToList();
         foreach (var p in all) p.Clear();
     }
+
+    /// <summary>The number of free slots (for tests and diagnostics).</summary>
+    internal int FreeSlots => _slots.CurrentCount;
 
     /// <summary>The number of idle sessions (for tests and diagnostics).</summary>
     internal int IdleCount { get { lock (_idle) return _idle.Count; } }

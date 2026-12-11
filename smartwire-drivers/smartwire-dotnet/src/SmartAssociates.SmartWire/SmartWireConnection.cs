@@ -128,6 +128,11 @@ public sealed class SmartWireConnection : DbConnection
     public override void Open()
     {
         if (State == ConnectionState.Open) return;
+        // #982: the server ended the pooled session (State shows Closed) and
+        // the application calls Open with no Close. The lease of the dead
+        // session still holds a pool slot: free it first, else each such
+        // Open loses one slot until the pool is exhausted.
+        if (_lease is not null) CloseCore(false);
         var p = Parse(_connectionString);
         try
         {
@@ -223,7 +228,10 @@ public sealed class SmartWireConnection : DbConnection
                 _lease = lease;
                 if (lease.Reused is { } idle)
                 {
-                    Wire = idle.Wire;
+                    // The session changes only under the lock of the old one,
+                    // so a statement that holds that lock never sees the change.
+                    var unconnected = Wire;
+                    lock (unconnected.IoLock) Wire = idle.Wire;
                     _serverVersion = idle.ServerVersion;
                     SessionQueryTimeout = session.QueryTimeout;
                     SessionQueryTimeoutSource = session.QueryTimeoutSource;
@@ -289,6 +297,20 @@ public sealed class SmartWireConnection : DbConnection
     /// connection ("returned", or "closed: reason").</summary>
     internal string? LastPoolOutcome;
 
+    /// <summary>Test seam: runs in Close after the checks of a pooled
+    /// session and before the pool takes it.</summary>
+    internal Action? BeforePoolReturnHook;
+
+    /// <summary>Test seam: runs after a statement or a Commit/Rollback
+    /// read the session and before it takes the session lock.</summary>
+    internal Action? BeforeLockHook;
+
+    private const string CancelInProgress = "a cancel request is in progress";
+
+    /// <summary>#982: a statement read the session of this connection, and
+    /// Close gave that session to the pool before the statement took its lock.</summary>
+    internal const string ReturnedToPool = "connection is closed: its session went back to the connection pool";
+
     private static string PoolKey(string cs, ResolvedSession session) =>
         cs + "\u0001" + session.QueryTimeout.ToString(System.Globalization.CultureInfo.InvariantCulture)
         + "\u0001" + string.Join("\u0001", session.SetRows.Select(v => v.Sql));
@@ -331,19 +353,31 @@ public sealed class SmartWireConnection : DbConnection
         {
             if (w.OpenReader is not null) return "a data reader is open";
             if (_sessionDirty) return "a statement changed the session";
+            // A cancel in progress can reach the next statement on this
+            // session, which would be the statement of another connection.
+            if (w.CancelPending) return CancelInProgress;
             if (_inTx)
             {
+                // The transaction object must say what happened: the session
+                // ended for this connection, and the server rolled back.
+                _apiTx?.Ended("CLOSED");
                 try { Tracked("ROLLBACK", s => w.QueryWithDeadline(s, CancelRollbackDeadline)); }
                 catch (Exception e) { return "the ROLLBACK of the open transaction failed: " + e.Message; }
                 if (_inTx) return "the ROLLBACK did not end the transaction";
+                // The deadline of the ROLLBACK can send a cancel too.
+                if (w.CancelPending) return CancelInProgress;
             }
             if (w.IsClosed || !w.IdleAlive()) return "the session is not idle";
+            // Let go of the session BEFORE the pool can lend it, and while
+            // the lock is held: a statement of this connection that starts
+            // now finds the unconnected wire, never the pooled session.
+            Wire = new WireProtocol();
+            ResetSessionState();
+            _state = ConnectionState.Closed;
         }
         finally { Monitor.Exit(w.IoLock); }
+        BeforePoolReturnHook?.Invoke();
         lease.Pool.Return(lease, w, _serverVersion);
-        Wire = new WireProtocol();
-        ResetSessionState();
-        _state = ConnectionState.Closed;
         return null;
     }
 
@@ -736,10 +770,17 @@ public sealed class SmartWireConnection : DbConnection
     internal T Tracked<T>(string sql, Func<string, T> send)
     {
         // #155 rule F: one statement at a time, refused before any state change.
-        Wire.CheckNoReader(); // #816
-        if (!Monitor.TryEnter(Wire.IoLock)) throw Wire.Busy();
+        // #982: read the session once. Lock and unlock the SAME session, and
+        // refuse it when Close gave it to the pool in the meantime. Else the
+        // lock of a pooled session stays held, and the next connection gets
+        // "connection busy" for ever.
+        var lockedWire = Wire;
+        lockedWire.CheckNoReader(); // #816
+        BeforeLockHook?.Invoke();
+        if (!Monitor.TryEnter(lockedWire.IoLock)) throw lockedWire.Busy();
         try
         {
+            if (!ReferenceEquals(lockedWire, Wire)) throw new SmartWireException(ReturnedToPool);
             _notices = Array.Empty<string>();
             string kw = FirstKeyword(sql);
             // #248: COMMIT, COMMIT WORK and END all end the transaction with a
@@ -816,7 +857,7 @@ public sealed class SmartWireConnection : DbConnection
                 throw new SmartWireException(RolledBackNotCommitted + ": " + rolledBack, "40000");
             return r;
         }
-        finally { Monitor.Exit(Wire.IoLock); }
+        finally { Monitor.Exit(lockedWire.IoLock); }
     }
 
     /// <summary>

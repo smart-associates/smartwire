@@ -20,6 +20,7 @@ internal static class Parity982
         Prepare();
         Numeric();
         Pool();
+        PoolRisk();
     }
 
     private static string Cs(Nps f, string extra = "") =>
@@ -442,6 +443,181 @@ internal static class Parity982
             T.Check(pool.IdleCount == 0, $"#982 an idle session older than ConnectionIdleLifetime leaves the pool: {pool.IdleCount}");
             Thread.Sleep(200);
             T.Check(f.EventList().Contains("eof"), "#982 the old idle session is closed");
+        }
+    }
+
+    // ---- the pool: risk review (transactions, cancel, races, slots) --------
+
+    private static SessionPool PoolOf(string cs) => SessionPool.FindByPrefix(cs + "\u0001").Single();
+
+    private static void PoolRisk()
+    {
+        // A cancel request that is still in progress when the statement ends
+        // can reach the next statement on the session. Such a session must
+        // not go to another connection.
+        using (var f = new Nps())
+        {
+            var c = new SmartWireConnection(Cs(f, ";Pooling=true"));
+            c.Open();
+            using var gate = new ManualResetEventSlim();
+            using var inSender = new ManualResetEventSlim();
+            c.Wire.CancelSender = (_, _, _) => { inSender.Set(); gate.Wait(10000); };
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "SLOW"; // the fake answers after 1.5 s
+            var run = Task.Run(() => Err(() => cmd.ExecuteScalar()));
+            Thread.Sleep(300);
+            var cancel = Task.Run(cmd.Cancel);
+            T.Check(inSender.Wait(5000), "#982 the cancel request is in progress");
+            T.Check(run.Wait(10000), $"#982 the cancelled statement ends: {(run.IsCompleted ? run.Result : "running")}");
+            c.Close();
+            T.Check(c.LastPoolOutcome == "closed: a cancel request is in progress",
+                $"#982 a session with a cancel in progress is not pooled: {c.LastPoolOutcome}");
+            gate.Set();
+            cancel.Wait(10000);
+        }
+
+        // Close returns the session. A statement that another thread starts
+        // at that moment must never run on the session that is now in the
+        // pool: the connection lets go of the session before the pool has it.
+        using (var f = new Nps())
+        {
+            var c = new SmartWireConnection(Cs(f, ";Pooling=true"));
+            c.Open();
+            string during = "the hook did not run";
+            int before = -1, after = -1;
+            c.BeforePoolReturnHook = () =>
+            {
+                before = f.Count;
+                during = Task.Run(() => { using var k = c.CreateCommand(); k.CommandText = "SELECT 9"; return Err(() => k.ExecuteScalar()); }).Result;
+                after = f.Count;
+            };
+            c.Close();
+            T.Check(c.LastPoolOutcome == "returned" && during != "OK" && after == before,
+                $"#982 a statement during the return never reaches the pooled session: {during}, sent {after - before}");
+        }
+
+        // A statement reads the session, then Close returns it before the
+        // statement takes the session lock. The statement must be refused
+        // and must release the lock that it took, so the next connection
+        // can use the session.
+        using (var f = new Nps())
+        {
+            string cs = Cs(f, ";Pooling=true");
+            var c = new SmartWireConnection(cs);
+            c.Open();
+            var w = c.Wire;
+            c.BeforeLockHook = () => { c.BeforeLockHook = null; c.Close(); };
+            int before = f.Count;
+            string e = Err(() => { using var k = c.CreateCommand(); k.CommandText = "SELECT 4"; k.ExecuteScalar(); });
+            T.Check(e.Contains("went back to the connection pool") && f.Count == before,
+                $"#982 a statement on a returned session is refused: {e}, sent {f.Count - before}");
+            bool free = Task.Run(() => { bool g = Monitor.TryEnter(w.IoLock); if (g) Monitor.Exit(w.IoLock); return g; }).Result;
+            T.Check(free, "#982 the refused statement released the session lock");
+            var c2 = new SmartWireConnection(cs);
+            T.Check(OpenWithin(c2, 5000), "#982 the next Open takes the session");
+            string s = Task.Run(() => Scalar(c2, "SELECT 5")).Result;
+            T.Check(s == "5", $"#982 the next connection can use the session: {s}");
+            // The same for Commit of a transaction object.
+            var tx = c2.BeginTransaction();
+            var w2 = c2.Wire;
+            c2.BeforeLockHook = () => { c2.BeforeLockHook = null; c2.Close(); };
+            string tc = Err(tx.Commit);
+            T.Check(tc.Contains("the connection closed") && tc.Contains("nothing was committed"),
+                $"#982 Commit after the return says that the server rolled back: {tc}");
+            free = Task.Run(() => { bool g = Monitor.TryEnter(w2.IoLock); if (g) Monitor.Exit(w2.IoLock); return g; }).Result;
+            T.Check(free, "#982 the refused Commit released the session lock");
+        }
+
+        // The server ends the session (the connection shows Closed), and the
+        // application calls Open again with no Close. The slot of the dead
+        // session must come free: with MaxPoolSize=1 the Open must not fail
+        // with "pool exhausted".
+        using (var f = new Nps())
+        {
+            string cs = Cs(f, ";Pooling=true;MaxPoolSize=1;PoolTimeout=0");
+            var c = new SmartWireConnection(cs);
+            c.Open();
+            var pool = PoolOf(cs);
+            Err(() => NonQuery(c, "DROPCONN"));
+            T.Check(c.State == ConnectionState.Closed, $"#982 the dropped session shows Closed: {c.State}");
+            // The fake takes one session only, so the new dial waits until
+            // the fake stops; the Open must fail then with a connect error.
+            var reopen = Task.Run(() => Err(c.Open));
+            bool quick = reopen.Wait(1500);
+            string first = quick ? reopen.Result : "dialing";
+            T.Check(!first.Contains("pool exhausted"), $"#982 Open after a dropped session frees the old slot: {first}");
+            f.Dispose();
+            reopen.Wait(15000);
+            Thread.Sleep(200);
+            T.Check(pool.FreeSlots == 1, $"#982 no slot leaks after the failed re-Open: {pool.FreeSlots} free");
+        }
+
+        // Open takes a pooled session only under the lock of the old,
+        // unconnected session. A statement that holds that lock (a late
+        // statement of the closed connection) never sees the session change.
+        using (var f = new Nps())
+        {
+            string cs = Cs(f, ";Pooling=true");
+            var c1 = new SmartWireConnection(cs);
+            c1.Open();
+            c1.Close();
+            var c = new SmartWireConnection(cs);
+            var unconnected = c.Wire;
+            Monitor.Enter(unconnected.IoLock);
+            Task<string> open;
+            try
+            {
+                open = Task.Run(() => Err(c.Open));
+                bool waited = !open.Wait(500);
+                T.Check(waited && ReferenceEquals(c.Wire, unconnected),
+                    $"#982 Open waits for the lock of the old session: {(open.IsCompleted ? open.Result : "waits")}");
+            }
+            finally { Monitor.Exit(unconnected.IoLock); }
+            T.Check(open.Wait(5000) && open.Result == "OK" && c.State == ConnectionState.Open,
+                "#982 Open takes the pooled session after the lock is free");
+            T.Check(Scalar(c, "SELECT 2") == "2", "#982 the session works after the wait");
+        }
+
+        // An idle session with an open reader (a reader that claimed the
+        // session in the moment of its return) is never lent.
+        using (var f = new Nps())
+        {
+            string cs = Cs(f, ";Pooling=true");
+            var c = new SmartWireConnection(cs);
+            c.Open();
+            var w = c.Wire;
+            c.Close();
+            w.ClaimReader(new RowStream(w));
+            var pool = PoolOf(cs);
+            var lease = pool.Rent(TimeSpan.Zero);
+            T.Check(lease.Reused is null, "#982 an idle session with an open reader is not lent");
+            pool.Release(lease);
+            Thread.Sleep(200);
+            T.Check(f.EventList().Contains("eof"), "#982 the idle session with an open reader is closed");
+        }
+
+        // Many threads share one session (MaxPoolSize=1): every Open waits
+        // for the slot, gets the one session, and gives it back.
+        using (var f = new Nps())
+        {
+            string cs = Cs(f, ";Pooling=true;MaxPoolSize=1;PoolTimeout=30");
+            int ok = 0; var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var threads = Enumerable.Range(0, 8).Select(i => new Thread(() =>
+            {
+                for (int k = 0; k < 25; k++)
+                {
+                    using var c = new SmartWireConnection(cs);
+                    string e = Err(c.Open);
+                    if (e != "OK") { errors.Enqueue(e); continue; }
+                    string s = Scalar(c, $"SELECT {i * 100 + k}");
+                    if (s == (i * 100 + k).ToString()) Interlocked.Increment(ref ok); else errors.Enqueue(s);
+                }
+            })).ToList();
+            threads.ForEach(t => t.Start());
+            bool ended = threads.All(t => t.Join(60000));
+            T.Check(ended && ok == 200 && errors.IsEmpty,
+                $"#982 200 parallel Open/Close on one pooled session: {ok} ok, first error {(errors.TryPeek(out var x) ? x : "none")}");
+            T.Check(PoolOf(cs).FreeSlots == 1 && PoolOf(cs).IdleCount == 1, $"#982 the slot and the session are back: {PoolOf(cs).FreeSlots} free, {PoolOf(cs).IdleCount} idle");
         }
     }
 }
