@@ -8994,6 +8994,13 @@ int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen)
     return rc ? -1 : 0;
 }
 
+int smartwire_cancel_signal(smartwire_conn *c)
+{
+    if (!c) return -1;
+    atomic_store(&c->cancel_req, 1);
+    return 0;
+}
+
 /* See smartwire.h — deliberately a function, not a macro, so it survives into
  * the built library and can be probed after installation. */
 const char *smartwire_libversion(void) { return SMARTWIRE_VERSION; }
