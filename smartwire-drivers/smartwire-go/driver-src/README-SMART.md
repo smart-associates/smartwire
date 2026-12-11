@@ -299,6 +299,10 @@ Verified live on NPS 7.2 and 11.2, both client types: the error in about
 - **BC TIMESTAMP text (#428).** NPS drops ":00" seconds in the text of a BC TIMESTAMP (`0044-03-15 12:30 BC`). The text row parser required the seconds and failed; it now accepts the value.
 - **Nullable (#428).** `ColumnType.Nullable()` still returns `ok=false`. The server sends no per-column nullability: the row description has none, and the DBOS descriptor has one flag for the whole table.
 
+## Unreleased — CHAR and VARCHAR encoding (#946)
+
+- **CHAR and VARCHAR encoding (#946).** The new connection key `char_varchar_encoding` selects the decode of `CHAR`, `VARCHAR` and `VARFIXEDCHAR` table columns (DBOS rows): `latin9` (the default, ISO 8859-15), `latin1` (ISO 8859-1) or `utf8`. The spellings are the same as in the Python driver, and case is ignored. An unknown value fails in `NewConnector` and in `Connector.Connect`, before any network I/O. Under `utf8`, bytes that are not valid UTF-8 give an error from `rows.Next` that names the column; the driver reads the whole row, so the connection stays usable. A discarded row (`rows.Close`) gives no error. `NCHAR`, `NVARCHAR` and `JSON` stay UTF-8. A text row carries the session encoding (UTF-8), and the key does not apply to it.
+
 ## smart.15 (December 2026, release 0.2.9) — unload files, SQLSTATE and connection fixes
 
 - **Unload to an existing file (#656).** **Behaviour change:** an unload refuses to replace an existing client file, and the statement fails with an error that names the file. Set `unloadoverwrite=true` to replace the file, or `unloadtimestamp=true` to write to a free name `NAME.YYYYMMDD-HHMMSS`. An unload never follows a final symlink, and a FIFO with no reader is refused at once. A load log, bad or stats file goes to a fresh name and a notice names it.
