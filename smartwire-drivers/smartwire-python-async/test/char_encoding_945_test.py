@@ -153,7 +153,7 @@ async def with_conn(fn, encoding=None):
     server = await asyncio.start_server(serve, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    conn = Connection(reader, writer, "127.0.0.1", "SWTEST", "u")
+    conn = Connection(reader, writer, "127.0.0.1", "testdb", "u")
     conn.port = port
     if encoding is not None:
         conn._char_varchar_encoding = encoding

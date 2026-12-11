@@ -1,7 +1,7 @@
 """Live: the char_varchar_encoding connect option (issue #945, part 3).
 
 Needs SMARTWIRE_TEST_HOSTS (comma list), SMARTWIRE_TEST_USER,
-SMARTWIRE_TEST_PASSWORD; SMARTWIRE_TEST_DB (SWTEST). Makes the table
+SMARTWIRE_TEST_PASSWORD and SMARTWIRE_TEST_DB. Makes the table
 i945_enc and drops it at the end. Small queries only (NPS 7.2 is fragile).
 Exit 0 ok, 1 fail, 2 no host.
 
@@ -34,7 +34,7 @@ SELECT_U = "SELECT u FROM i945_enc_u"
 
 
 async def conn(host, **kw):
-    return await sa.connect(host=host, database=os.environ.get("SMARTWIRE_TEST_DB", "SWTEST"),
+    return await sa.connect(host=host, database=os.environ["SMARTWIRE_TEST_DB"],
                             user=os.environ["SMARTWIRE_TEST_USER"],
                             password=os.environ["SMARTWIRE_TEST_PASSWORD"], **kw)
 
