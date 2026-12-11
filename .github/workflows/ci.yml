@@ -866,3 +866,6 @@ jobs:
       # (#862) a failed unload removes the file that it created
       - run: Rscript test/unload_cleanup_862_test.R
         working-directory: smartwire-drivers/smartwire-r
+      # (#1004) invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows is 22021
+      - run: Rscript test/utf8_strict_1004_test.R
+        working-directory: smartwire-drivers/smartwire-r

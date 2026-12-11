@@ -139,9 +139,16 @@ UTF-8.
 - The driver ignores the case of the value.
 - An unknown value stops `sw_connect()` with an error before any network I/O.
   The driver never uses LATIN9 in its place.
-- NCHAR, NVARCHAR and JSON are always UTF-8. The argument does not change them.
+- NCHAR, NVARCHAR, JSON, JSONB and JSONPATH are always UTF-8. The argument
+  does not change them.
 - A query with no FROM sends its values as text in the session encoding
   (UTF-8). The argument does not change them.
+- An untyped literal column (type code 18) decodes like VARCHAR, with this
+  argument: NPS sends it in the database encoding.
+- (#1004) Bytes that are not valid UTF-8 in an NCHAR, NVARCHAR, JSON, JSONB
+  or JSONPATH value, or in a value of a query with no FROM, raise a
+  `smartwire_error` with sqlstate `22021` under every value of the argument.
+  The rules of the next item apply.
 - Under `"utf8"`, bytes that are not valid UTF-8 raise a `smartwire_error`
   with sqlstate `22021`. The text names the column and the first bad byte.
   The driver reads the answer to its end before it raises, so the connection

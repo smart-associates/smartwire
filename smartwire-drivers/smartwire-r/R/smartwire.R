@@ -1626,8 +1626,10 @@ print.smartwire_result <- function(x, ...) {
         # failed in the middle of the answer.
         v <- if (incl > 4L) body[p:(p + incl - 5L)] else raw(0)
         p <- p + incl - 4L
-        # on our UTF-8 session every 'D'-format value is UTF-8
-        row[i] <- .sw_text_row_value(.r_utf8(v), st$oids[i])
+        # On our UTF-8 session every 'D'-format value is UTF-8. (#1004) Check
+        # it: before, invalid bytes reached the caller in silence.
+        row[i] <- .sw_text_row_value(
+          .sw_utf8_strict(v, i, st$cols[i], "a text-format value"), st$oids[i])
       }
     }
     row
@@ -2665,7 +2667,11 @@ sw_query_params <- function(con, sql, params) {
       } else if (t %in% c(.SW$T_NCHAR, .SW$T_NVARCHAR, .SW$T_JSON,
                           .SW$T_JSONB, .SW$T_JSONPATH)) {
         len <- .le16(rec, pos) - 2L                  # UTF-8 on the wire
-        s <- if (len > 0L) .r_utf8(rec[(pos + 3):(pos + 2 + len)]) else ""
+        # (#1004) These types are always UTF-8 on the wire, whatever
+        # char_varchar_encoding says. Bytes that are not valid UTF-8 are an
+        # error (22021) that names the column, never a silent bad string.
+        s <- if (len > 0L) .sw_utf8_strict(rec[(pos + 3):(pos + 2 + len)], i, names[i],
+                                            .SW_UTF8_TYPE_WHAT[[as.character(t)]]) else ""
         if (t == .SW$T_NCHAR) {                      # pad in CHARS (size = n chars)
           # (#455) Measured live on NPS 7.2 and 11.2: the size of NCHAR(n) is n
           # characters, not 4 * n bytes. flen %/% 4 padded NCHAR(6) to 1.
@@ -2719,9 +2725,17 @@ sw_query_params <- function(con, sql, params) {
         }
         s <- .big_from_words(ws)
         .fmt_decimal(s, scale, neg)
-      } else {                                        # unknown: varying text
+      } else if (t == .SW$T_UNKNOWN) {
+        # (#1004) An untyped literal (type 18). NPS sends it like VARCHAR, in
+        # the database encoding (measured 2026-12-11), so it decodes through
+        # char_varchar_encoding as the Python driver does.
         len <- max(.le16(rec, pos) - 2L, 0L)
-        if (len > 0L) .r_utf8(rec[(pos + 3):(pos + 2 + len)]) else ""
+        if (len > 0L) .sw_char_decode(rec[(pos + 3):(pos + 2 + len)], enc, i, names[i]) else ""
+      } else {                                        # another type code: varying text
+        # (#1004) Strict UTF-8: invalid bytes must never reach the caller.
+        len <- max(.le16(rec, pos) - 2L, 0L)
+        if (len > 0L) .sw_utf8_strict(rec[(pos + 3):(pos + 2 + len)], i, names[i],
+                                      sprintf("a value of type code %d", t)) else ""
       }
   }
   row
@@ -2854,16 +2868,31 @@ sw_query_params <- function(con, sql, params) {
   if (identical(enc, "latin1")) return(.latin9(bytes, .LATIN1_HIGH))
   if (!identical(enc, "utf8"))
     stop("smartwire: internal error: unknown CHAR/VARCHAR encoding ", enc, call. = FALSE)
+  .sw_utf8_strict(bytes, col, name, "a CHAR or VARCHAR value",
+                  "; set char_varchar_encoding to the encoding of the database")
+}
+
+# (#1004) The words for the value in the error text of each UTF-8 type.
+.SW_UTF8_TYPE_WHAT <- list("25" = "an NCHAR value", "26" = "an NVARCHAR value",
+                           "30" = "a JSON value", "31" = "a JSONB value",
+                           "32" = "a JSONPATH value")
+
+# (#955, #1004) The bytes of one value as an R string marked UTF-8. Bytes that
+# are not valid UTF-8 stop with a "smartwire_decode_error" (SQLSTATE 22021)
+# that names the column, the kind of value and the first bad offset, never the
+# bytes (values can be personal data). An R string with such bytes would print
+# as escapes or turn into U+FFFD later, and the caller would not see the
+# fault. The caller (.sw_decode_guard) reads the answer to 'Z' before it
+# raises, and the error does not mark the transaction failed.
+.sw_utf8_strict <- function(bytes, col = NA_integer_, name = NULL, what = "a value", hint = "") {
   s <- rawToChar(bytes)
   if (!validUTF8(s)) {
     at <- .sw_utf8_bad_at(bytes)
     if (is.na(at)) at <- 0L
-    what <- if (is.null(name) || is.na(name)) sprintf("column %d", col)
-            else sprintf("column %d (%s)", col, name)
-    msg <- sprintf(paste0("%s: the bytes of a CHAR or VARCHAR value are not valid UTF-8 ",
-                          "(byte 0x%02X at byte offset %d); set char_varchar_encoding ",
-                          "to the encoding of the database (SQLSTATE 22021)"),
-                   what, as.integer(bytes[at + 1L]), at)
+    where <- if (is.null(name) || is.na(name)) sprintf("column %d", col)
+             else sprintf("column %d (%s)", col, name)
+    msg <- sprintf("%s: the bytes of %s are not valid UTF-8 (byte 0x%02X at byte offset %d)%s (SQLSTATE 22021)",
+                   where, what, as.integer(bytes[at + 1L]), at, hint)
     stop(structure(class = c("smartwire_decode_error", "error", "condition"),
                    list(message = msg, call = NULL, sqlstate = "22021")))
   }
