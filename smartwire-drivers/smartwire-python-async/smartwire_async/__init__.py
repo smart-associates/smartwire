@@ -4530,6 +4530,12 @@ class Pool:
                 else:
                     await asyncio.wait_for(fut, max(deadline - loop.time(), 0))
             except asyncio.TimeoutError:
+                # Review S1: since Python 3.12, wait_for raises TimeoutError
+                # also when a release woke this waiter in the same loop step.
+                # Give that wake-up to the next waiter, or it waits in vain
+                # while a connection is idle.
+                if fut.done() and not fut.cancelled():
+                    self._wake()
                 raise SmartWireError(
                     f"the pool has no connection free within {timeout:g} s (max_size {self._max},"
                     f" {len(self._in_use)} in use); release connections or raise max_size") from None
@@ -4571,6 +4577,10 @@ class Pool:
         if ok and not self._closed:
             self._idle.append((conn, asyncio.get_running_loop().time()))
             self._wake()
+        elif self._closed:
+            # Review N2: the pool is closed, so the caller waits for the
+            # close: after release() returns, the connection is closed.
+            await asyncio.shield(self._drop(conn))
         else:
             self._drop(conn)
 
@@ -4615,14 +4625,16 @@ class Pool:
                 fut.set_result(None)
                 return
 
-    def _drop(self, conn: Connection) -> None:
+    def _drop(self, conn: Connection) -> asyncio.Future:
         """Take a connection out of the pool and close it in the
-        background: close() cancels and drains a running statement first."""
+        background: close() cancels and drains a running statement first.
+        Returns the close task."""
         self._size -= 1
         task = asyncio.ensure_future(self._close_quietly(conn))
         self._closing.add(task)
         task.add_done_callback(self._closing.discard)
         self._wake()
+        return task
 
     @staticmethod
     async def _close_quietly(conn: Connection) -> None:

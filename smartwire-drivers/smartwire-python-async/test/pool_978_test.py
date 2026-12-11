@@ -71,19 +71,29 @@ class FakeNps:
         self.eof = 0
         self.sql = []           # (session number, sql)
         self.kill = set()
+        self.cancels = 0
+        self.slow = {}          # sql -> seconds before the answer
 
     async def serve(self, reader, writer):
         self.accepted += 1
         me = self.accepted
         in_tx = aborted = False
         try:
-            await reader.readexactly(5)
+            head5 = await reader.readexactly(5)
+            if head5[:4] == b"\0\0\0\x10":       # a CancelRequest: obeyed by no one
+                await reader.readexactly(11)
+                self.cancels += 1
+                self.accepted -= 1          # not a session
+                self.eof -= 1
+                return
             while True:
                 sql = (await reader.readuntil(b"\0"))[:-1].decode()
                 if me in self.kill:
                     break
                 self.sql.append((me, sql))
                 head = sql.split()[0].upper()
+                if sql in self.slow:
+                    await asyncio.sleep(self.slow[sql])
                 if head == "BEGIN":
                     in_tx, aborted = True, False
                     out = tag("BEGIN")
@@ -276,8 +286,9 @@ async def t_close(nps, kw):
     check(nps.eof == 1, f"close() closes the idle connection at once: {nps.eof}")
     check(not busy._closed, "the connection in use stays open")
     await pool.release(busy)
+    check(busy._closed, "review N2: release() after close() returns after the close")
     await asyncio.sleep(0.1)
-    check(busy._closed and nps.eof == 2, "it closes when it is released")
+    check(nps.eof == 2, "it closes when it is released")
     try:
         await pool.acquire()
         check(False, "acquire after close must raise")
@@ -301,10 +312,253 @@ async def t_connect_failure(nps, kw):
             check((await c.query("SELECT 2")).rows == [[2]], "the next acquire works")
 
 
+async def t_release_while_busy(nps, kw):
+    """Review S5: a connection released while a statement of another task
+    still runs on it is closed (cancel and drain), never given to the next
+    caller: else two tasks share one connection."""
+    nps.slow["SELECT 77"] = 0.6
+    async with sa.create_pool(**kw, min_size=0, max_size=2, health_check_after=None) as pool:
+        c = await pool.acquire()
+        other = asyncio.ensure_future(c.query("SELECT 77"))
+        await asyncio.sleep(0.1)
+        await pool.release(c)
+        check(pool.idle == 0 and pool.size == 0, f"the busy connection is dropped: idle {pool.idle}"
+                                                 f" size {pool.size}")
+        c2 = await pool.acquire()
+        check(c2 is not c, "the next caller gets another connection")
+        r = await asyncio.wait_for(other, 5)
+        check(r.rows == [[77]], f"the running statement read its answer to the end: {r.rows}")
+        await pool.release(c2)
+    check(c._closed and nps.cancels >= 1, f"closed after a cancel and a drain: {nps.cancels}")
+
+
+def release_by_hand(pool, conn):
+    """release() with no await: the wake-up lands in this loop step."""
+    pool._in_use.discard(conn)
+    pool._idle.append((conn, asyncio.get_running_loop().time()))
+    pool._wake()
+
+
+async def t_waiter_cancel_hands_on_wakeup(nps, kw):
+    """Review S5: a waiter that is cancelled in the step that woke it gives
+    the wake-up to the next waiter."""
+    async with sa.create_pool(**kw, min_size=0, max_size=1, acquire_timeout=None,
+                              health_check_after=None) as pool:
+        a = await pool.acquire()
+        w1 = asyncio.ensure_future(pool.acquire())
+        await asyncio.sleep(0.05)
+        w2 = asyncio.ensure_future(pool.acquire(timeout=1.0))
+        await asyncio.sleep(0.05)
+        release_by_hand(pool, a)
+        w1.cancel()
+        try:
+            await w1
+            check(False, "w1 is cancelled")
+        except asyncio.CancelledError:
+            pass
+        try:
+            got = await w2
+        except SmartWireError as e:
+            check(False, f"w2 waited in vain while a connection was idle: {e}")
+        check(got is a, "w2 gets the connection")
+        await pool.release(got)
+
+
+async def t_lost_wakeup_wait_for_312(nps, kw):
+    """Review S1: since Python 3.12, wait_for raises TimeoutError even when
+    the future got its result in the same loop step. The waiter must then
+    give the wake-up to the next waiter. On Python 3.11 this test models
+    the 3.12 wait_for with asyncio.timeout; on 3.12 and later the real
+    wait_for runs too (see t_lost_wakeup_real)."""
+    if not hasattr(asyncio, "timeout"):
+        print("  skip t_lost_wakeup_wait_for_312 (no asyncio.timeout before Python 3.11)")
+        return
+    cms = {}
+    real_wf = asyncio.wait_for
+
+    async def wait_for_312(aw, timeout):
+        async with asyncio.timeout(timeout) as cm:
+            cms[asyncio.current_task()] = cm
+            return await aw
+
+    async with sa.create_pool(**kw, min_size=0, max_size=1, health_check_after=None) as pool:
+        a = await pool.acquire()
+        asyncio.wait_for = wait_for_312
+        try:
+            w1 = asyncio.ensure_future(pool.acquire(timeout=100))
+            await asyncio.sleep(0.05)
+            w2 = asyncio.ensure_future(pool.acquire(timeout=1.0))
+            await asyncio.sleep(0.05)
+            release_by_hand(pool, a)
+            cms[w1]._on_timeout()       # w1's timeout fires in this loop step too
+            try:
+                await w1
+                got1 = True
+            except SmartWireError:
+                got1 = False
+            if got1:
+                check(False, "the model did not reproduce the 3.12 race (w1 got the connection)")
+            try:
+                got = await w2
+            except SmartWireError as e:
+                check(False, f"w2 waited in vain while a connection was idle: {e}")
+            check(got is a, "w2 gets the connection")
+        finally:
+            asyncio.wait_for = real_wf
+        await pool.release(a)
+
+
+async def t_lost_wakeup_real(nps, kw):
+    """Review S1 with the real wait_for of Python 3.12 and later: a release
+    and the timeout of a waiter in one loop step."""
+    if sys.version_info < (3, 12):
+        print("  skip t_lost_wakeup_real (Python 3.12 or later only)")
+        return
+    async with sa.create_pool(**kw, min_size=0, max_size=1, health_check_after=None) as pool:
+        a = await pool.acquire()
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        w1 = asyncio.ensure_future(pool.acquire(timeout=0.2))
+        await asyncio.sleep(0)
+        w2 = asyncio.ensure_future(pool.acquire(timeout=1.5))
+
+        def block():
+            # Hold the loop past w1's deadline (about t0 + 0.2), with the
+            # release due before it. The next loop step then runs the
+            # release and w1's timeout, in that order, before w1 resumes.
+            import time
+            time.sleep(0.15)
+            loop.call_at(t0 + 0.16, release_by_hand, pool, a)
+        loop.call_at(t0 + 0.15, block)
+        try:
+            await w1
+            got1 = True
+        except SmartWireError:
+            got1 = False
+        if not got1:
+            try:
+                got = await w2
+            except SmartWireError as e:
+                check(False, f"w2 waited in vain while a connection was idle: {e}")
+            check(got is a, "w2 gets the connection")
+            await pool.release(got)
+        else:
+            w2.cancel()
+            await pool.release(a)
+            print("  note t_lost_wakeup_real: w1 won the race; no lost wake-up to test")
+
+
+async def t_rollback_keeps_transaction(nps, kw):
+    """Review S5: a ROLLBACK on release that leaves the transaction open
+    closes the connection; the next caller never gets an open transaction."""
+    async with sa.create_pool(**kw, min_size=0, max_size=1, health_check_after=None) as pool:
+        c = await pool.acquire()
+        await c.begin()
+
+        async def no_rollback():
+            return None                 # a ROLLBACK that did not end the transaction
+        c.rollback = no_rollback
+        await pool.release(c)
+        check(pool.idle == 0 and pool.size == 0, f"dropped: idle {pool.idle} size {pool.size}")
+        c2 = await pool.acquire()
+        check(c2 is not c and not c2.in_transaction, "the next caller gets a clean connection")
+        await pool.release(c2)
+
+
+async def t_health_check_cancelled(nps, kw):
+    """Review S5: a cancel during the health check drops the connection and
+    leaks no slot."""
+    nps.slow["SELECT 1"] = 0.5
+    async with sa.create_pool(**kw, min_size=1, max_size=1, health_check_after=0) as pool:
+        task = asyncio.ensure_future(pool.acquire())
+        await asyncio.sleep(0.1)
+        task.cancel()
+        try:
+            await task
+            check(False, "the acquire is cancelled")
+        except asyncio.CancelledError:
+            pass
+        check(pool.in_use == 0 and pool.size == 0 and pool.idle == 0,
+              f"no slot leaked: size {pool.size} in use {pool.in_use} idle {pool.idle}")
+        nps.slow.clear()
+        async with pool.acquire() as c:
+            check((await c.query("SELECT 3")).rows == [[3]], "the next acquire works")
+
+
+async def t_release_cancelled(nps, kw):
+    """Review S5: a cancel of release() during the ROLLBACK drops the
+    connection; the slot is free again."""
+    nps.slow["ROLLBACK"] = 0.5
+    async with sa.create_pool(**kw, min_size=0, max_size=1, health_check_after=None) as pool:
+        c = await pool.acquire()
+        await c.begin()
+        task = asyncio.ensure_future(pool.release(c))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        try:
+            await task
+            check(False, "the release is cancelled")
+        except asyncio.CancelledError:
+            pass
+        check(pool.size == 0 and pool.idle == 0 and pool.in_use == 0,
+              f"dropped, no slot leaked: size {pool.size} idle {pool.idle}")
+        nps.slow.clear()
+        c2 = await pool.acquire(timeout=5)
+        check(c2 is not c and not c2.in_transaction, "the next caller gets a clean connection")
+        await pool.release(c2)
+
+
+async def t_stream_drain_failure_drops(nps, kw):
+    """Review S5: when the open stream of a released connection does not
+    drain, the pool closes the connection."""
+    async with sa.create_pool(**kw, min_size=0, max_size=1, health_check_after=None) as pool:
+        c = await pool.acquire()
+        st = c.stream("MANY", fetch_size=10)
+        async for _ in st:
+            break
+        real = c._stream.aclose
+
+        async def failed_drain():
+            await real()
+            raise SmartWireError("the drain failed (test)")
+        c._stream.aclose = failed_drain
+        await pool.release(c)
+        check(pool.idle == 0 and pool.size == 0, f"dropped: idle {pool.idle} size {pool.size}")
+
+
+async def t_closed_while_connecting(nps, kw):
+    """Review S5: a pool closed while acquire() opens a connection closes
+    that connection and raises; it never hands it out."""
+    real = sa._login
+
+    async def slow_login(c, reader, writer, **k):
+        await asyncio.sleep(0.3)
+        await real(c, reader, writer, **k)
+    sa._login = slow_login
+    try:
+        pool = await sa.create_pool(**kw, min_size=0, max_size=1)
+        task = asyncio.ensure_future(pool.acquire())
+        await asyncio.sleep(0.1)
+        await pool.close()
+        try:
+            conn = await task
+            check(False, f"acquire after close must raise, not give {conn}")
+        except SmartWireError as e:
+            check("closed" in str(e), str(e))
+        check(pool.size == 0, f"no slot: {pool.size}")
+        await asyncio.sleep(0.1)
+        check(nps.eof == nps.accepted == 1, f"the new connection was closed: {nps.eof}")
+    finally:
+        sa._login = real
+
+
 async def amain():
     for fn in (t_bad_options, t_min_size_and_reuse, t_max_size_waits, t_reset_transaction,
                t_reset_stream_and_timeout, t_closed_connection_dropped, t_health_check, t_close,
-               t_connect_failure):
+               t_connect_failure, t_release_while_busy, t_waiter_cancel_hands_on_wakeup,
+               t_lost_wakeup_wait_for_312, t_lost_wakeup_real, t_rollback_keeps_transaction,
+               t_health_check_cancelled, t_release_cancelled, t_stream_drain_failure_drops,
+               t_closed_while_connecting):
         await with_server(fn)
 
 
