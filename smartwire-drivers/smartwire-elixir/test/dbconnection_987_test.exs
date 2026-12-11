@@ -17,6 +17,9 @@
 Mix.install([{:db_connection, "~> 2.7"}, {:decimal, ">= 3.2.1 and < 4.0.0"}], consolidate_protocols: false)
 Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
+# (#1073) No session file of this machine can reach the test.
+System.put_env("SMARTWIRE_SESSION_MACHINE_FILE", "")
+System.put_env("SMARTWIRE_SESSION_USER_FILE", "")
 Code.require_file("../lib/smart_wire/types.ex", __DIR__)
 Code.require_file("../lib/smart_wire/db_connection.ex", __DIR__)
 Code.require_file("support/scripted_nps.exs", __DIR__)
@@ -75,6 +78,8 @@ defmodule DBConnection987Test do
      end}
   end
 
+  def script("SELECT qt"), do: {:delay, 4_000, select1("1")}
+  def script("CALL noisy()"), do: {:send, notice("first") <> notice("second") <> ctag("CALL")}
   def script(_), do: {:send, ctag("SELECT")}
 
   def logins(st), do: Enum.count(log(st), &String.starts_with?(&1, "set client_version"))
@@ -192,6 +197,43 @@ defmodule DBConnection987Test do
     {:ok, _} = DB.query(pool, "SELECT 1")
     {:ok, _} = DB.query(pool, "SELECT 1")
     check("plain queries keep the session", logins(st) == l0, inspect({l0, logins(st)}))
+
+    # mark_session_dirty/1: the caller knows of a change that the driver cannot see.
+    l0 = logins(st)
+    clear(st)
+    {:ok, _} = DB.transaction(pool, fn c ->
+      DB.query!(c, "SELECT 1")
+      :ok = DB.mark_session_dirty(c)
+      DB.query!(c, "SELECT 1")
+    end)
+    check("mark_session_dirty/1 in a transaction sends nothing and keeps the session to the end",
+          logins(st) == l0 and seen(st) == ["BEGIN", "SELECT 1", "SELECT 1", "COMMIT"], inspect({l0, logins(st), seen(st)}))
+    {:ok, _} = DB.query(pool, "SELECT 1")
+    check("after that transaction the next query runs on a new session", logins(st) == l0 + 1, inspect({l0, logins(st)}))
+    l0 = logins(st)
+    :ok = DBConnection.run(pool, fn c -> DB.query!(c, "SELECT 1"); DB.mark_session_dirty(c) end)
+    {:ok, _} = DB.query(pool, "SELECT 1")
+    check("mark_session_dirty/1 outside a transaction: the next query runs on a new session",
+          logins(st) == l0 + 1, inspect({l0, logins(st)}))
+
+    # (#1073) The query timeout of one call, and the notices of a result.
+    clear(st)
+    t0 = System.monotonic_time(:millisecond)
+    r = DB.query(pool, "SELECT qt", [], query_timeout: 1)
+    took = System.monotonic_time(:millisecond) - t0
+    check("query_timeout: 1 of one call cancels the statement and names the query timeout",
+          match?({:error, %SmartWire.Error{}}, r) and elem(r, 1).message =~ "the query timeout expired" and
+            "CANCEL" in seen(st) and took < 15_000, inspect({r, seen(st), took}))
+    l0 = logins(st)
+    r = DB.query(pool, "SELECT 1")
+    check("after the query timeout the same session runs the next query, with no limit left over",
+          match?({:ok, %{rows: [[1]]}}, r) and logins(st) == l0, inspect({r, l0, logins(st)}))
+    clear(st)
+    r = DB.query(pool, "SELECT 1", [], query_timeout: -1)
+    check("a bad query_timeout is an error and nothing is sent",
+          match?({:error, %SmartWire.Error{}}, r) and seen(st) == [], inspect({r, seen(st)}))
+    {:ok, r} = DB.query(pool, "CALL noisy()")
+    check("a result carries the notices of its statement", r.notices == ["NOTICE:  first", "NOTICE:  second"], inspect(r))
 
     {:ok, apool} = DB.start_link(base ++ [after_connect: fn c -> DB.query!(c, "SET x = 1") end])
     Process.sleep(300)

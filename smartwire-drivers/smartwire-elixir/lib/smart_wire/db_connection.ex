@@ -6,7 +6,7 @@ defmodule SmartWire.Query do
   `SmartWire.query_params/3`: quotes doubled, a NUL byte refused before any
   byte is sent.
   """
-  defstruct statement: nil, name: ""
+  defstruct statement: nil, name: "", mark_dirty: false
 
   @type t :: %__MODULE__{statement: String.t(), name: String.t()}
 
@@ -18,6 +18,7 @@ end
 if Code.ensure_loaded?(DBConnection) do
   defimpl DBConnection.Query, for: SmartWire.Query do
     def parse(%{statement: s} = q, _opts) when is_binary(s), do: q
+    def parse(%{mark_dirty: true} = q, _opts), do: q
 
     def parse(q, _opts),
       do: raise(ArgumentError, "the statement of #{inspect(q)} must be a binary")
@@ -197,15 +198,33 @@ if Code.ensure_loaded?(DBConnection) do
     def handle_execute(_q, _p, _opts, %{discard: why} = s) when why != nil,
       do: {:disconnect_and_retry, discard_error(why), s}
 
-    def handle_execute(%Query{statement: sql} = q, params, _opts, s) do
+    # (#987) SmartWire.DB.mark_session_dirty/1: the caller knows that the
+    # session changed in a way that the driver cannot see (a function with a
+    # side effect on the session, for example). Nothing goes to the server.
+    def handle_execute(%Query{mark_dirty: true} = q, _params, _opts, s),
+      do: {:ok, q, %Result{}, mark_changed(s, true)}
+
+    def handle_execute(%Query{statement: sql} = q, params, opts, s) do
       with {:ok, text} <- bind(sql, params),
-           :ok <- refuse_tx_control(text) do
+           :ok <- refuse_tx_control(text),
+           {:ok, conn} <- with_query_timeout(s.conn, opts) do
         changes = SmartWire.changes_session?(text)
-        res = run(s, text)
+        res = run(%{s | conn: conn}, text)
         after_statement(q, text, res, changes, s)
       else
         {:error, e} -> {:error, e, s}
       end
+    end
+
+    # (#1073) The :query_timeout option of one call, in seconds, replaces the
+    # session value for that call only. 0 means no limit.
+    defp with_query_timeout(conn, opts) do
+      case Keyword.fetch(opts, :query_timeout) do
+        :error -> {:ok, conn}
+        {:ok, n} -> {:ok, SmartWire.put_query_timeout(conn, n)}
+      end
+    rescue
+      e in ArgumentError -> {:error, %Error{message: e.message <> ". Nothing was sent."}}
     end
 
     # (#987, brief rule 8) The checks after a statement, in this order: a
@@ -294,12 +313,13 @@ if Code.ensure_loaded?(DBConnection) do
     def handle_declare(%Query{statement: sql} = q, params, opts, s) do
       with {:ok, text} <- bind(sql, params),
            :ok <- refuse_tx_control(text),
-           :ok <- refuse_change(text) do
+           :ok <- refuse_change(text),
+           {:ok, conn} <- with_query_timeout(s.conn, opts) do
         try do
           # DBConnection keeps the cursor of the declare for every fetch, but
           # the stream state changes at each step: it lives in the process
           # dictionary of the process that holds the lease, under its ref.
-          cur = SmartWire.cursor_open(s.conn, text, batch_size: opts[:max_rows] || opts[:batch_size] || 1000)
+          cur = SmartWire.cursor_open(conn, text, batch_size: opts[:max_rows] || opts[:batch_size] || 1000)
           Process.put({__MODULE__, :cur, cur.ref}, {cur, nil})
           {:ok, q, cur.ref, s}
         rescue
@@ -431,7 +451,8 @@ if Code.ensure_loaded?(DBConnection) do
     `DBConnection` start option, `:statement_timeout` (ms; the `:timeout` of
     the core driver: after it the driver cancels the statement and drains
     the answer, default 30000) and `:types` (`:elixir`, the default, or
-    `:text`). An unknown option raises `ArgumentError` (#534).
+    `:text`). `query/4` and `stream/4` take `query_timeout: seconds` for one
+    call; it replaces the `query_timeout` session setting (#1073). An unknown option raises `ArgumentError` (#534).
 
     `DBConnection`'s own `:timeout` (default 15000 ms) bounds the whole call.
     Set it above `:statement_timeout` plus 20 s, so that the cancel and drain
@@ -476,6 +497,24 @@ if Code.ensure_loaded?(DBConnection) do
       case query(conn, sql, params, opts) do
         {:ok, r} -> r
         {:error, e} -> raise e
+      end
+    end
+
+    @doc """
+    Tell the driver that the session changed in a way that it cannot see: a
+    function or a procedure with a side effect on the session, for example.
+    The driver closes the session after the call, or at the end of its
+    `transaction/3`, and the pool opens a new one: the next borrower never
+    gets the changed session. Nothing goes to the server.
+
+    Call it on the connection of `transaction/3` or `DBConnection.run/3`,
+    after the statement that changed the session. A call on the pool itself
+    marks any one idle session, which is not useful.
+    """
+    def mark_session_dirty(conn, opts \\ []) do
+      case DBConnection.execute(conn, %Query{mark_dirty: true}, [], opts) do
+        {:ok, _q, _r} -> :ok
+        {:error, _} = e -> e
       end
     end
 
