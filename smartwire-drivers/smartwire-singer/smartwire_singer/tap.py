@@ -371,17 +371,14 @@ async def _run(cfg: Dict[str, Any], discover: bool,
                     "metadata": [{"breadcrumb": [], "metadata": meta}],
                 })
                 continue
-            if params:
-                # #991: conn.stream() takes SQL text only. This is the
-                # rendering of query_params (quotes doubled), so the bound
-                # bookmark stays a literal.
-                sql = smartwire_async._render_params(sql, params)
             # #991: the rows come as the tap reads them, and each RECORD goes
             # out before the next row is read: memory does not grow with the
             # table. An early end (an error here) drains the rest of the
             # answer with no cancel request (#816 owner rule).
             last_key = None
-            async with conn.stream(sql) as rows:
+            # smartwire_async 0.3.27 (#978): stream() binds the bookmark
+            # as query_params does (quotes doubled).
+            async with conn.stream(sql, params or None) as rows:
                 head = None
                 async for row in rows:
                     if head is None:

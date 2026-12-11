@@ -47,7 +47,9 @@ class _Conn:
         rows.sort(key=lambda r: (r[1] is not None, r[1] or ""))
         return _Res([("ID", 23), ("TS", 1184)], [list(r) for r in rows])
 
-    def stream(self, sql, fetch_size=1000, timeout=None):
+    def stream(self, sql, params=None, fetch_size=1000, timeout=None):
+        if params is not None:   # as smartwire_async 0.3.27 stream(sql, params)
+            sql = smartwire_async._render_params(sql, params)
         # #991: the tap streams; the bookmark arrives as a rendered literal.
         m = re.search(r" WHERE TS >= '([^']*)'", sql)
         res = self._result(sql.replace(m.group(0), " WHERE TS >= ?") if m else sql,

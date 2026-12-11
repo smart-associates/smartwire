@@ -36,7 +36,9 @@ class _Conn:
     async def query_params(self, sql, params):
         return _Res()
 
-    def stream(self, sql, fetch_size=1000, timeout=None):
+    def stream(self, sql, params=None, fetch_size=1000, timeout=None):
+        if params is not None:   # as smartwire_async 0.3.27 stream(sql, params)
+            sql = smartwire_async._render_params(sql, params)
         return FakeRowStream(_Res.columns, _Res.rows, column_info=_Res.column_info)
 
     async def close(self):

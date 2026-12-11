@@ -38,7 +38,9 @@ class _Conn:
                      ["2", "2026-12-08 23:17", "-043-03-15", "Infinity"],
                      ["4", None, "2020-01-01", "1.5"]])
 
-    def stream(self, sql, fetch_size=1000, timeout=None):
+    def stream(self, sql, params=None, fetch_size=1000, timeout=None):
+        if params is not None:   # as smartwire_async 0.3.27 stream(sql, params)
+            sql = smartwire_async._render_params(sql, params)
         res = self._result(sql, [])
         return FakeRowStream(res.columns, res.rows)
 
