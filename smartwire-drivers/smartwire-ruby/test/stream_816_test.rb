@@ -260,5 +260,56 @@ err = begin; SmartWire::Client.connect(host: '127.0.0.1', port: slow.port, datab
 check(err.is_a?(SmartWire::Error) && err.message.include?('drain_seconds'), "drain_seconds 0 must be refused, got #{err.inspect}")
 slow.close
 
+# ---- #1026: the cancel and drain after a timeout or an interrupt ---------------------------------
+SmartWire::Client.drain_seconds = 1
+cx = FakeNps.new do |sql, c, f|
+  case sql
+  when 'LONG' then sleep 2.5; c.write(row_desc + data_row(1) + done + ready) # ignores every cancel
+  when 'NEVER' # answers only after a cancel
+    f.wait_cancel(8) ? c.write(CANCELLED) : c.write(row_desc + data_row(0) + done + ready)
+  else c.write(row_desc + data_row(42) + done + ready)
+  end
+end
+mono = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+failing_cancel = lambda do |conn, fail_first|
+  n = 0
+  conn.define_singleton_method(:send_cancel_request) do
+    n += 1
+    next super() if n > fail_first
+
+    warn 'stub: the cancel send failed'
+    false
+  end
+end
+
+# M6. A cancel that cannot be sent (9.9.3, 9.10.3): no deadline starts, the
+# statement runs on, and the driver never reports "cancelled". Before, the
+# driver drained for drain_seconds, closed the socket mid-query and raised
+# 57014 for a statement that the server still ran.
+c6 = connect(cx)
+failing_cancel.(c6, 99)
+c6.query_timeout = 0.2
+t0 = mono.()
+r = begin; c6.query('LONG'); rescue StandardError => e; e; end
+check(r.is_a?(SmartWire::Result) && r.rows == [['1']], "M6 timeout, failed cancel: the statement ran on and gave its rows: #{r.inspect}")
+check(mono.() - t0 > 2.3 && !c6.closed? && !cx.main_eof, "M6: the socket stayed open until the answer: #{(mono.() - t0).round(2)} s")
+c6.query_timeout = 0
+# The interrupt path: the exception stays, but only after the answer is read.
+t0 = mono.()
+err = begin; Timeout.timeout(0.2) { c6.query('LONG') }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+check(err.is_a?(Timeout::Error) && mono.() - t0 > 2.3 && !c6.closed? && ok42?(c6),
+      "M6 interrupt, failed cancel: read to the end, then Timeout::Error: #{err.inspect} #{(mono.() - t0).round(2)} s")
+# A first send that fails, a later one that goes out: the deadline starts at
+# the real send, and the drain ends with the server's answer.
+c6b = connect(cx)
+failing_cancel.(c6b, 1)
+c0 = cx.cancels.size
+err = begin; Timeout.timeout(0.2) { c6b.query('NEVER') }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+check(err.is_a?(Timeout::Error) && cx.cancels.size == c0 + 1 && !c6b.closed? && ok42?(c6b),
+      "M6 retry: the second send went out and the drain ended: #{err.inspect}, cancels #{cx.cancels.size - c0}")
+[c6, c6b].each(&:close)
+
+SmartWire::Client.drain_seconds = 4
+cx.close
 fake.close
 finish!

@@ -1962,10 +1962,20 @@ module SmartWire
       # raise 57014. The connection stays usable.
       done = true
       @wait_budget = nil
+      @budget_on = false
+      # (#1026, 9.9.3) A cancel that cannot be sent: the statement runs on.
+      # No drain deadline starts, nothing reports a timeout, and the driver
+      # reads the answer as normal. Before, it closed the socket after
+      # drain_seconds, under a statement that still ran, and said 57014.
+      unless @backend_pid && @backend_key && @peer && send_cancel_request
+        warn 'smartwire: WARNING - the query timeout expired, but the cancel request could not be sent; ' \
+             'the statement runs on and the driver reads its answer'
+        retry
+      end
       # (#983) Tell run_query that a timeout ended the statement, so that a
       # COMMIT among it gets its outcome (40000 or 08007), as for #298.
       @interrupted = $!
-      Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql) }
+      Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql, sent: true) }
       raise
     rescue *DRIVER_ERRORS
       # Only the driver's own errors (and transport errors) skip the drain.
@@ -2266,13 +2276,27 @@ module SmartWire
     # lost: sent before the query started, or ignored); 3. roll back a
     # transaction that the cancelled BEGIN or COMMIT left open; 4. close the
     # connection only if 2 or 3 fails.
-    def cancel_and_drain(sql)
+    # (#1026, 9.10.3) Only a cancel that really went out (EOF read) starts
+    # the deadline. When the send fails, the statement runs on: the driver
+    # warns, reads on with no deadline, and sends the cancel again every
+    # half deadline until one goes out. Before, a failed send still started
+    # the deadline, and the driver closed the socket under a running query.
+    # sent: true when the caller sent the first cancel already.
+    def cancel_and_drain(sql, sent: false)
+      @cancel_deadline = @resend_at = nil
       can = @backend_pid && @backend_key && @peer
-      send_cancel_request if can
-      start = mono
-      @resend_at = can ? start + (self.class.drain_seconds / 2.0) : nil
-      ok = drain_until(start + self.class.drain_seconds)
-      @resend_at = nil
+      if sent || (can && send_cancel_request)
+        cancel_went_out
+      elsif can
+        warn 'smartwire: WARNING - the cancel request could not be sent; the statement runs on, and the driver ' \
+             "reads its answer and sends the cancel again every #{self.class.drain_seconds / 2.0} s"
+        @resend_at = mono + (self.class.drain_seconds / 2.0)
+      else
+        warn 'smartwire: WARNING - the server sent no cancel key, so the driver cannot cancel the statement; ' \
+             'it reads the answer to its end'
+      end
+      ok = drain_until(:cancel)
+      @cancel_deadline = @resend_at = nil
       if ok && rollback_needed?(sql)
         @s.write("P\xFF\xFF\xFF\xFFROLLBACK\0".b)
         @s.flush
@@ -2288,6 +2312,27 @@ module SmartWire
       close_quietly
     end
 
+    # (#1026) The first cancel that really went out: the drain deadline
+    # starts now, and the cancel goes once more at half of it.
+    def cancel_went_out
+      now = mono
+      @cancel_deadline = now + self.class.drain_seconds
+      @resend_at = now + (self.class.drain_seconds / 2.0)
+    end
+
+    # (#1026) The time to send the cancel again has come. Before the first
+    # real send: try again, and again at each half deadline until one goes
+    # out. After it: this is the one extra send of step 3.
+    def cancel_tick
+      @resend_at = nil
+      first = @cancel_deadline.nil?
+      if send_cancel_request
+        cancel_went_out if first
+      elsif first
+        @resend_at = mono + (self.class.drain_seconds / 2.0)
+      end
+    end
+
     # A transaction is open after the drain when this statement opened it
     # (tag BEGIN, no COMMIT or ROLLBACK after it), or when it was a COMMIT
     # that did not complete: the transaction is then aborted but still open.
@@ -2301,7 +2346,9 @@ module SmartWire
 
     # Read standard messages ([type][4-byte marker][int32 length][body]) to
     # ReadyForQuery. True at 'Z'; false at the deadline, at EOF, or at a
-    # message whose framing is not standard (external table).
+    # message whose framing is not standard (external table). deadline
+    # :cancel is the cancel deadline, which starts at the first cancel that
+    # went out (nil until then: no limit, #1026).
     def drain_until(deadline, idle: nil)
       loop do
         deadline = mono + idle if idle # (#816) a per-message deadline
@@ -2328,15 +2375,13 @@ module SmartWire
 
     def read_n_until(n, deadline)
       while @rbuf.bytesize - @rpos < n
-        if @resend_at && mono >= @resend_at
-          @resend_at = nil
-          send_cancel_request
-        end
-        left = deadline - mono
-        return nil if left <= 0
+        cancel_tick if @resend_at && mono >= @resend_at
+        dl = deadline == :cancel ? @cancel_deadline : deadline
+        left = dl && dl - mono
+        return nil if left && left <= 0
 
-        left = [left, @resend_at - mono].min if @resend_at
-        left = 0 if left.negative?
+        left = [left, @resend_at - mono].compact.min if @resend_at
+        left = 0 if left&.negative?
 
         case (chunk = @s.read_nonblock(n - (@rbuf.bytesize - @rpos), exception: false))
         when :wait_readable then SmartWire.wait_ready(@s, :read, left)
