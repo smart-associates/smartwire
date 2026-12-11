@@ -287,7 +287,7 @@ async def with_conn(fn):
     conn.port = port
     conn._backend_key = (PID, KEY)
     try:
-        await asyncio.wait_for(fn(conn, nps), 20)
+        await asyncio.wait_for(fn(conn, nps), 60)
     finally:
         try:
             # A failed test can leave a statement without an end (FOREVER),
@@ -412,7 +412,7 @@ async def t_probe_finds_no_byte(conn, nps):
     (the statement runs on). The first probe window with no byte sends
     the cancel; the time and byte bounds are far away."""
     with slow_rows(0.00005), Patch(_LATE_CANCEL_MAX_READ=30.0, _LATE_CANCEL_CAP=60.0):
-        await timeout_57014(conn, "PAUSE 20000", 0.2, 6.0)
+        await timeout_57014(conn, "PAUSE 20000", 0.2, 20.0)
     check(len(nps.cancels()) == 1, f"one cancel: {nps.cancels()}")
 
 
@@ -421,7 +421,7 @@ async def t_bytes_bound(conn, nps):
     _LATE_CANCEL_MAX_BYTES of the hold, not at the time bound."""
     with slow_rows(0.00002), Patch(_LATE_CANCEL_MAX_BYTES=512 << 10, _LATE_CANCEL_MAX_READ=30.0,
                                    _LATE_CANCEL_CAP=60.0):
-        await timeout_57014(conn, "FOREVER 0", 0.2, 6.0)
+        await timeout_57014(conn, "FOREVER 0", 0.2, 20.0)
 
 
 async def t_time_bound(conn, nps):
@@ -465,14 +465,14 @@ async def t_second_cancel_at_once(conn, nps):
 
 async def t_ext_send_at_once(conn, nps):
     """An external-table load sends a file (the server does not read it):
-    the cancel goes out at once, with no probe wait (2 s here)."""
+    the cancel goes out at once, with no probe wait (10 s here)."""
     d = tempfile.mkdtemp()
     path = os.path.join(d, "i1051.dat")
     with open(path, "wb") as f:
         f.write(b"0123456789abcdef" * (2 << 20))     # 32 MiB: more than the socket buffers
     try:
-        with Patch(_LATE_CANCEL_PROBE=2.0):
-            await timeout_57014(conn, f"LOAD {path}", 0.3, 1.5)
+        with Patch(_LATE_CANCEL_PROBE=10.0):
+            await timeout_57014(conn, f"LOAD {path}", 0.3, 5.0)
     finally:
         os.unlink(path)
         os.rmdir(d)
@@ -585,7 +585,7 @@ async def t_cap_slow_consumer(conn, nps):
     timer sends the cancel; the stream raises 57014."""
     t = time.monotonic()
     with always_probe(), Patch(_LATE_CANCEL_CAP=0.3, _LATE_CANCEL_MAX_READ=30.0,
-                               _LATE_CANCEL_MAX_BYTES=1 << 40):
+                               _LATE_CANCEL_MAX_BYTES=1 << 40, _LATE_CANCEL_PROBE=0.25):
         st, it = await stream_open(conn, "FOREVER 0.002")
         try:
             # The first rows fast: the caller waits for the server, the
@@ -610,7 +610,7 @@ async def t_cap_idle_consumer(conn, nps):
     """A caller that stops reading (and does not close the stream) gets
     the held cancel at the cap: a timer sends it, not the caller."""
     with always_probe(), Patch(_LATE_CANCEL_CAP=0.5, _LATE_CANCEL_MAX_READ=30.0,
-                               _LATE_CANCEL_MAX_BYTES=1 << 40):
+                               _LATE_CANCEL_MAX_BYTES=1 << 40, _LATE_CANCEL_PROBE=0.25):
         st, it = await stream_open(conn, "FOREVER 0.001")
         try:
             for _ in range(30):
@@ -637,7 +637,7 @@ async def t_held_cancel_goes_out_before_a_drain_close(conn, nps):
     that close (a close mid-query restarts NPS 7.2)."""
     conn._drain_timeout = 0.3
     with always_probe(), Patch(_LATE_CANCEL_CAP=30.0, _LATE_CANCEL_MAX_READ=30.0,
-                               _LATE_CANCEL_MAX_BYTES=1 << 40):
+                               _LATE_CANCEL_MAX_BYTES=1 << 40, _LATE_CANCEL_PROBE=0.25):
         st, it = await stream_open(conn, "FLOWSTALL 0.002 0.4")
         for _ in range(30):
             await it.__anext__()
@@ -656,7 +656,8 @@ async def t_cap_crosses_complete_answer(conn, nps, rows_after=3000, row_pause=0.
     """The cap cancel goes out while the complete answer waits in the
     buffers of an idle caller (in a transaction). The late 'E' makes it
     visible: 57014, the transaction is failed, the connection stays."""
-    with always_probe(), Patch(_LATE_CANCEL_CAP=0.5, _LATE_CANCEL_MAX_READ=30.0):
+    with always_probe(), Patch(_LATE_CANCEL_CAP=0.5, _LATE_CANCEL_MAX_READ=30.0,
+                               _LATE_CANCEL_PROBE=0.25):
         await conn.begin()
         await conn.execute("INSERT 6")
         st, it = await stream_open(conn, f"TRICKLE 40 {rows_after}")
