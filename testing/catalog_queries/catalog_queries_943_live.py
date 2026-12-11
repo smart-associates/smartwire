@@ -5,7 +5,8 @@ NPS appliances with the smartwire-python driver of this repository:
 
 1. Make the test objects (names I943_*): two tables with keys, DISTRIBUTE ON
    and ORGANIZE ON, NOT NULL and DEFAULT, a RANDOM table, a view, a procedure,
-   a sequence, and a synonym when the user may make one.
+   a sequence, a synonym, and quoted names (mixed case, a reserved word, an
+   embedded double quote) with a foreign key of two columns.
 2. Run each query; check the result columns against the file and the values
    against the objects. Run each {FROM} query also as "<database>"..view and
    check the same rows. Check that each xdb_view exists (a "Permission
@@ -41,6 +42,15 @@ SETUP = [
     " CONSTRAINT I943_T_UQ UNIQUE (AMT, CREATED), CONSTRAINT I943_T_FK FOREIGN KEY (PID)"
     " REFERENCES I943_PARENT (ID) ON DELETE CASCADE) DISTRIBUTE ON (CUST, ID) ORGANIZE ON (CREATED, AMT)",
     "CREATE TABLE I943_R (X INTEGER) DISTRIBUTE ON RANDOM",
+    # Quoted names: mixed case, a reserved word, a space and a hyphen, and a
+    # foreign key of two columns. NPS refuses a double quote inside a name
+    # ("invalid character", 7.2 and 11.2), so no test name holds one.
+    'CREATE TABLE "I943_Mixed" ("select" INTEGER NOT NULL, "Col Q-x" VARCHAR(20) NOT NULL, "lower_c" INTEGER,'
+    ' CONSTRAINT "i943_mixed_fk" FOREIGN KEY ("select", "Col Q-x") REFERENCES I943_T (ID, CUST))'
+    ' DISTRIBUTE ON ("Col Q-x") ORGANIZE ON ("lower_c")',
+    'CREATE TABLE "I943 Q-T" ("A b" INTEGER) DISTRIBUTE ON RANDOM',
+    'CREATE VIEW "I943_vMixed" AS SELECT "select", "Col Q-x" FROM "I943_Mixed"',
+    "CREATE SYNONYM I943_S FOR I943_T",
     "COMMENT ON TABLE I943_T IS 'issue 943 table'",
     "COMMENT ON COLUMN I943_T.CUST IS 'customer''s name'",
     "CREATE VIEW I943_V AS SELECT ID, CUST FROM I943_T WHERE AMT > 0",
@@ -50,10 +60,11 @@ SETUP = [
     " LANGUAGE NZPLSQL AS\nBEGIN_PROC\nDECLARE\n  n ALIAS FOR $1;\nBEGIN\n  RETURN n + 1;\nEND;\nEND_PROC",
     "COMMENT ON PROCEDURE I943_P(INTEGER, VARCHAR(20)) IS 'issue 943 procedure'",
 ]
-SYNONYM = "CREATE SYNONYM I943_S FOR I943_T"
 # Dependants first.
-DROPS = ["DROP SYNONYM I943_S", "DROP VIEW I943_V", "DROP PROCEDURE I943_P(INTEGER, VARCHAR(20))",
-         "DROP SEQUENCE I943_SEQ", "DROP TABLE I943_T", "DROP TABLE I943_PARENT", "DROP TABLE I943_R"]
+DROPS = ["DROP SYNONYM I943_S", "DROP VIEW I943_V", 'DROP VIEW "I943_vMixed"',
+         "DROP PROCEDURE I943_P(INTEGER, VARCHAR(20))", "DROP SEQUENCE I943_SEQ", 'DROP TABLE "I943_Mixed"',
+         'DROP TABLE "I943 Q-T"', "DROP TABLE I943_T", "DROP TABLE I943_PARENT", "DROP TABLE I943_R"]
+TABLES = ["I943_PARENT", "I943_R", "I943_T", "I943_Mixed", "I943 Q-T"]
 # A re-create changes the object ids. PROCEDURESIGNATURE keeps the name as the
 # CREATE wrote it: the rendered DDL quotes it, so "I943_P"(...) follows I943_P(...).
 VOLATILE = {"objid", "createdate", "schemaid", "proceduresignature"}
@@ -82,11 +93,13 @@ class Runner:
 def snapshot(r, db, schema):
     """The catalog rows of every test object, without the values that a re-create changes."""
     out = {}
-    calls = [("table", "relation", n) for n in ("I943_PARENT", "I943_R", "I943_T")]
+    calls = [("table", "relation", n) for n in TABLES]
     calls += [(k, "relation", n) for k in ("columns", "distribution_columns", "organize_columns", "primary_key",
                                           "unique_keys", "foreign_keys", "referencing_keys")
-              for n in ("I943_PARENT", "I943_R", "I943_T")]
+              for n in TABLES]
     calls += [("columns", "relation", "I943_V"), ("view", "view", "I943_V"),
+              ("columns", "relation", "I943_vMixed"), ("view", "view", "I943_vMixed"),
+              ("synonym", "synonym", "I943_S"),
               ("procedure_definition", "procedure", "I943_P")]
     extra = {"procedure_definition": {"arguments": "(INTEGER, CHARACTER VARYING(20))"}}
     for key, pname, name in calls:
@@ -124,15 +137,10 @@ def run(label, host, db):
         drop_all()
         for q in SETUP:
             cur.execute(q)
-        try:
-            cur.execute(SYNONYM)
-            have_synonym = True
-        except smartwire.Error as exc:
-            have_synonym = False
-            print("note %s CREATE SYNONYM refused: %s" % (label, str(exc).splitlines()[0][:90]))
         cur.execute("SELECT current_schema")
         schema = cur.fetchall()[0][0]
-        query_checks(label, r, doc, version, db, schema, have_synonym)
+        query_checks(label, r, doc, version, db, schema)
+        quoted_name_checks(label, r, db, schema)
         ddl_round_trip(label, r, doc, version, db, schema)
     finally:
         drop_all()
@@ -142,7 +150,7 @@ def run(label, host, db):
         conn.close()
 
 
-def query_checks(label, r, doc, version, db, schema, have_synonym):
+def query_checks(label, r, doc, version, db, schema):
     s = {"schema": schema}
     sig = "I943_P(INTEGER, CHARACTER VARYING(20))"
     calls = {
@@ -172,9 +180,10 @@ def query_checks(label, r, doc, version, db, schema, have_synonym):
         "nps_version": lambda rows: rows[0]["version"].startswith("Release"),
         "databases": lambda rows: col(rows, "database") == [db],
         "schemas": lambda rows: col(rows, "schema") == [schema],
-        "tables": lambda rows: col(rows, "tablename") == ["I943_PARENT", "I943_R", "I943_T"],
+        "tables": lambda rows: sorted(col(rows, "tablename")) == sorted(TABLES),
         "table": lambda rows: len(rows) == 1 and rows[0]["description"] == "issue 943 table",
-        "views": lambda rows: col(rows, "viewname") == ["I943_V"] and rows[0]["description"] == "issue 943 view",
+        "views": lambda rows: sorted(col(rows, "viewname")) == ["I943_V", "I943_vMixed"]
+        and [x["description"] for x in rows if x["viewname"] == "I943_V"] == ["issue 943 view"],
         "view": lambda rows: len(rows) == 1 and "I943_T" in rows[0]["definition"],
         "columns": lambda rows: col(rows, "attname") == ["ID", "CUST", "AMT", "CREATED", "PID", "NOTE"]
         and [cq.is_true(x) for x in col(rows, "attnotnull")] == [True, True, False, False, False, False]
@@ -191,8 +200,9 @@ def query_checks(label, r, doc, version, db, schema, have_synonym):
         "procedures": lambda rows: col(rows, "proceduresignature") == [sig]
         and not cq.is_true(rows[0]["executedasowner"]),
         "procedure_definition": lambda rows: len(rows) == 1 and "RETURN n + 1;" in rows[0]["proceduresource"],
-        "synonyms": lambda rows: col(rows, "refobjname") == (["I943_T"] if have_synonym else []),
-        "synonym": lambda rows: col(rows, "refobjname") == (["I943_T"] if have_synonym else []),
+        "synonyms": lambda rows: col(rows, "refobjname") == ["I943_T"],
+        "synonym": lambda rows: [(x["refdatabase"], x["refschema"], x["refobjname"]) for x in rows]
+        == [(db, schema, "I943_T")],
         "sequences": lambda rows: col(rows, "seqname") == ["I943_SEQ"],
         "sequence_attributes": lambda rows: [(x["data_type"], x["start_with"], x["increment_by"], x["min_value"],
                                               x["max_value"], cq.is_true(x["is_cycled"])) for x in rows]
@@ -233,19 +243,49 @@ def query_checks(label, r, doc, version, db, schema, have_synonym):
             check(label, "%s exists" % row["xdb_view"], state in ("readable", "Permission denied"), state)
 
 
+def quoted_name_checks(label, r, db, schema):
+    s = {"schema": schema}
+    cols = r.fetch("columns", dict(s, relation="I943_Mixed"))
+    check(label, "columns of a mixed-case quoted table", [x["attname"] for x in cols] == ["select", "Col Q-x", "lower_c"],
+          str([x["attname"] for x in cols]))
+    fk = r.fetch("foreign_keys", dict(s, relation="I943_Mixed"))
+    got = [(x["constraintname"], x["conseq"], x["attname"], x["pkrelation"], x["pkattname"]) for x in fk]
+    check(label, "foreign key of two columns", got == [("i943_mixed_fk", 1, "select", "I943_T", "ID"),
+                                                       ("i943_mixed_fk", 2, "Col Q-x", "I943_T", "CUST")], str(got))
+    dist = [x["attname"] for x in r.fetch("distribution_columns", dict(s, relation="I943_Mixed"))]
+    check(label, "DISTRIBUTE ON a quoted column", dist == ["Col Q-x"], str(dist))
+    one = r.fetch("table", dict(s, relation="I943 Q-T"))
+    check(label, "table with a space and a hyphen in its name", [x["tablename"] for x in one] == ["I943 Q-T"])
+    # The LIKE escape of parameter_contract: an escaped '_' matches only '_'.
+    # "I943 Q-T": an unescaped '_' matches the space and the hyphen.
+    plain = [x["tablename"] for x in r.fetch("tables", {"schema_pattern": schema, "table_pattern": "I943_Q_T"})]
+    lit = [x["tablename"] for x in r.fetch("tables", {"schema_pattern": schema, "table_pattern": "I943\\_Q\\_T"})]
+    check(label, "LIKE escape: \\_ matches only '_'", plain == ["I943 Q-T"] and lit == [], "%s %s" % (plain, lit))
+    # None means the default, not a NULL bind (review of #966).
+    anyschema = [x["tablename"] for x in r.fetch("tables", {"schema_pattern": None, "table_pattern": "I943%",
+                                                            "min_objid": None})]
+    check(label, "None takes the default", sorted(anyschema) == sorted(TABLES), str(anyschema))
+    # The table DDL rule refuses an object that is not there.
+    try:
+        cq.render_ddl(r.doc, "table", r.version, dict(s, database=db, relation="I943_NONE"), r.fetch)
+        check(label, "DDL refuses a missing table", False, "rendered")
+    except cq.CatalogError as exc:
+        check(label, "DDL refuses a missing table", True, str(exc)[:60])
+
+
 def ddl_round_trip(label, r, doc, version, db, schema):
     base = {"database": db, "schema": schema}
-    plan = [("table", dict(base, relation="I943_PARENT")), ("table", dict(base, relation="I943_R")),
-            ("table", dict(base, relation="I943_T")), ("view", dict(base, view="I943_V")),
+    plan = [("table", dict(base, relation=n)) for n in TABLES]
+    plan += [("view", dict(base, view="I943_V")), ("view", dict(base, view="I943_vMixed")),
             ("procedure", dict(base, procedure="I943_P", arguments="(INTEGER, CHARACTER VARYING(20))")),
-            ("sequence", dict(base, sequence="I943_SEQ"))]
+            ("sequence", dict(base, sequence="I943_SEQ")), ("synonym", dict(base, synonym="I943_S"))]
     before = snapshot(r, db, schema)
     scripts = []
     for obj, params in plan:
         stmts = cq.render_ddl(doc, obj, version, params, r.fetch)
         scripts.append((obj, params, stmts))
     print("---- %s rendered DDL\n%s\n----" % (label, "\n".join(s for _, _, st in scripts for s in st)))
-    for q in DROPS[1:]:
+    for q in DROPS:
         r.cur.execute(q)
     for obj, params, stmts in scripts:
         try:
