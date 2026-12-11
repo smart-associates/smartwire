@@ -116,10 +116,21 @@ the answer ends there. The cancel goes out at the first of these events:
   answer did not end. A pause of 10 ms or more between two reads is the
   time of your code with a row, and it does not count.
 - The connection cannot set a read deadline.
+- 30 s passed since the context ended. This is a hard cap: the held cancel
+  goes out whether your code reads rows or not.
 
 A cancel goes out at once when the driver waits for the server, or when an
-external-table load sends a file. A server that keeps sending does not
-extend the timeout.
+external-table load sends a file. A held cancel goes out at the latest 30 s
+after the timeout. After the cancel, the next `Next` reads the rest of the
+answer at once and returns the error (SQLSTATE 57014). The 10 s read limit
+starts at that read, so code that comes back late keeps its connection.
+
+A cancel at the cap can reach the server after a complete answer. Outside
+a transaction NPS ignores it. In a transaction NPS aborts the transaction
+and sends an error. The driver reads that error before your next
+statement. The statement fails with SQLSTATE 57014 and does not run.
+COMMIT rolls back and fails with SQLSTATE 40000: nothing was committed.
+The connection stays open. Roll back and run the transaction again.
 
 ## Kerberos
 

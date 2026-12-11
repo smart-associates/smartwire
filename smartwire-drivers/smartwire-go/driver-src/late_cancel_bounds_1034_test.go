@@ -436,7 +436,7 @@ func TestOneCancelPerStatement1034(t *testing.T) {
 	if run, wake := cn.cancelNowOrWait(); !run || wake == nil {
 		t.Fatalf("first watcher: run=%v wake=%v", run, wake)
 	}
-	if !cn.claimCancel() {
+	if _, ok := cn.claimCancel(); !ok {
 		t.Fatal("the first watcher may not send the cancel")
 	}
 	if cn.cancelWake != nil {
@@ -445,12 +445,12 @@ func TestOneCancelPerStatement1034(t *testing.T) {
 	if run, wake := cn.cancelNowOrWait(); !run || wake != nil {
 		t.Fatalf("second watcher: run=%v wake=%v, want no wait", run, wake)
 	}
-	if cn.claimCancel() {
+	if _, ok := cn.claimCancel(); ok {
 		t.Fatal("a second cancel for the same statement")
 	}
 	cn.setRespOpen(false)
 	cn.setRespOpen(true)
-	if !cn.claimCancel() {
+	if _, ok := cn.claimCancel(); !ok {
 		t.Fatal("the next statement may not send its cancel")
 	}
 }
@@ -493,20 +493,20 @@ func TestLateCancelByteBound1034(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(400 * time.Millisecond)
-	end := time.Now().Add(3 * time.Second)
-	for time.Now().Before(end) && cancels.Load() == 0 {
-		if err := r.Next(dest); err != nil {
-			t.Fatalf("next: %v", err)
-		}
-	}
-	if cancels.Load() != 1 {
-		t.Fatalf("no cancel after 3 s of a stream past the 64 KiB bound")
-	}
+	// Review 3: after the cancel went out, Next reads the rest to 'Z' and
+	// ends the rows with the error.
 	var nerr error
-	for nerr == nil {
+	end := time.Now().Add(3 * time.Second)
+	for time.Now().Before(end) && nerr == nil {
 		nerr = r.Next(dest)
+	}
+	if nerr == nil {
+		t.Fatalf("no cancel after 3 s of a stream past the 64 KiB bound")
 	}
 	if !strings.Contains(nerr.Error(), "session setting query_timeout") {
 		t.Fatalf("error: %v", nerr)
+	}
+	if n := cancels.Load(); n != 1 {
+		t.Fatalf("cancel requests: %d, want 1", n)
 	}
 }

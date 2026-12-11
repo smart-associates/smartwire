@@ -237,40 +237,61 @@ func (cn *conn) watchCancel(ctx context.Context) func() {
 					// not wait for the server now. The whole answer can be
 					// here already, and a late cancel aborts an idle
 					// transaction on NPS. Send the cancel only when the
-					// reader must wait for the server.
+					// reader must wait for the server. Review 3: or at the
+					// latest lateCancelHardCap after the context ended. A
+					// caller that takes long with each row, or stops to
+					// read and does not close the rows, never makes the
+					// reader wait, so only this timer ends the statement.
+					hardCap := time.NewTimer(lateCancelHardCap)
 					select {
 					case <-wake:
+					case <-hardCap.C:
+						elog.Infoln(chopPath(funName()), "the answer did not reach 'Z' within", lateCancelHardCap, "after the context ended: sending the cancel request")
 					case <-finished:
 						// The answer reached 'Z', or the rows were closed,
 						// with no wait for the server: no cancel, no
 						// deadline, the connection stays in step.
+						hardCap.Stop()
 						cn.dropCancelWake(wake)
 						return
 					}
+					hardCap.Stop()
 				}
-				if !cn.claimCancel() {
+				gen, claimed := cn.claimCancel()
+				if !claimed {
 					// The statement ended, or the other watcher of this
 					// statement (transaction and statement context) sent
 					// the cancel: no second cancel (review 2 S1).
 					finished <- struct{}{}
 					return
 				}
-				cn.setSockDeadline(time.Now().Add(cancelDrainTimeout))
+				// claimCancel started the drain deadline, or the next
+				// socket read of the reader starts it (review 3).
 				cn.sendCancel()
+				cn.cancelDone()
 				// F2 addendum 4: a cancel can be lost (sent before the
 				// backend starts the query, or ignored). If 'Z' has not
 				// come at half the drain deadline, send it once more.
 				// The connection closes only at the full deadline.
 				retry := time.NewTimer(cancelDrainTimeout / 2)
 				defer retry.Stop()
-				select {
-				case finished <- struct{}{}:
-					return
-				case <-retry.C:
-				}
-				if cn.stmtRunning.Load() {
-					elog.Infoln(chopPath(funName()), "no answer at half the drain deadline: sending the cancel request again")
-					cn.sendCancel()
+				for {
+					select {
+					case finished <- struct{}{}:
+						return
+					case <-retry.C:
+					}
+					wait, again := cn.cancelRetryDue(gen)
+					if wait > 0 {
+						retry.Reset(wait)
+						continue
+					}
+					if again {
+						elog.Infoln(chopPath(funName()), "no answer at half the drain deadline: sending the cancel request again")
+						cn.sendCancel()
+						cn.cancelDone()
+					}
+					break
 				}
 				finished <- struct{}{}
 			case <-finished:

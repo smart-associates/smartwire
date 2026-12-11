@@ -608,6 +608,26 @@ type conn struct {
 	lateLast     time.Time
 	sockDeadline time.Time
 	extLoading   bool
+	// Review 3 of PR #1034 (late_cancel.go). cancelGen counts the
+	// statements, so that a watcher never sends a second cancel to a later
+	// statement. cancelsSent counts the cancel requests of the running
+	// statement, and cancelInFlight the requests that are not sent to the
+	// end yet (cancelIdle signals when it falls to 0). drainPending: the
+	// drain deadline starts at the next socket read of the reader (a
+	// caller that does not read keeps its connection); drainFrom is the
+	// start of the drain deadline. cancelMu guards them all.
+	cancelGen      uint64
+	cancelsSent    int
+	cancelInFlight int
+	cancelIdle     *sync.Cond
+	drainPending   bool
+	drainFrom      time.Time
+	// lateAnswers is the number of unsolicited answers (an 'E' and a 'Z')
+	// that late cancels of the last statement can still send in the open
+	// transaction. Only the statement reader uses it and the peek fields.
+	lateAnswers int
+	peeked      bool
+	peekByte    byte
 	// #741: sockDead is true after a read on the socket failed with EOF, a
 	// reset or a closed socket. No answer to 'Z' can arrive then, so Close
 	// must not cancel and drain: the drain only held the pool slot for
@@ -2341,6 +2361,12 @@ func isDriverSetting(key string) bool {
 }
 
 func (cn *conn) recvSingleByte() (t byte, err error) {
+	if cn.peeked {
+		// Review 3 of PR #1034: the probe for a late answer read its first
+		// byte (readLateAnswers).
+		cn.peeked = false
+		return cn.peekByte, nil
+	}
 	for {
 		data := make([]byte, 1)
 		nread, err := cn.readSock(data[:])
@@ -2748,6 +2774,22 @@ func (res *rows) next1(dest []driver.Value) (err error) {
 		return driver.ErrBadConn
 	}
 	defer cn.errRecover(&err)
+
+	if cn.cancelWentOut() {
+		// Review 3 of PR #1034: the context ended and the cancel went out.
+		// Read the rest of the answer to 'Z' now, at the speed of the
+		// driver, and end the rows. A slow caller would otherwise take
+		// each row of a full socket buffer, miss the drain deadline and
+		// lose the connection.
+		res.done = true
+		if serr := cn.drainResponse(); serr != nil {
+			return serr
+		}
+		if cn.bad {
+			return driver.ErrBadConn
+		}
+		return errCancelledRows()
+	}
 
 	for {
 		typ, body, tag, err := cn.nextRespMsg()
