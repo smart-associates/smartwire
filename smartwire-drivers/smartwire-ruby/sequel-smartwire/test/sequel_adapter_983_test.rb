@@ -52,7 +52,7 @@ fake = FakeNps.new do |sql, c, _f|
   else c.write(desc(['X', 23]) + text_row('1') + done + ready)
   end
 end
-sent = -> { fake.seen.reject { |q| q.start_with?('set nz_encoding', 'set DateStyle') } }
+sent = -> { fake.seen.reject { |q| q.start_with?('set client_version', 'set nz_encoding', 'set DateStyle') } }
 
 db = Sequel.connect("smartwire://u:p@127.0.0.1:#{fake.port}/D", max_connections: 1, char_varchar_encoding: 'latin1')
 check(db.database_type == :netezza && db.adapter_scheme == :smartwire, 'adapter scheme')

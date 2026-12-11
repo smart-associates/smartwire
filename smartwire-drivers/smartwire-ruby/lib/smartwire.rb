@@ -919,6 +919,8 @@ module SmartWire
     # #188: the NPS CancelRequest code (PostgreSQL CancelRequest), the deadline
     # of the cancel connection, and the deadline of the drain after a cancel.
     CANCEL_REQUEST_CODE = 80_877_102
+    # (#1024) The client version that the driver announces at login.
+    CLIENT_VERSION = 'Release 12.0.5.0'
     CANCEL_SECONDS = 5
 
     class << self
@@ -3160,6 +3162,11 @@ module SmartWire
       # keep the stored encoding — see decode paths) + ISO dates. (#271) These
       # are statements: the #188 rules apply, not the handshake deadline.
       @io_deadline = nil
+      # (#1024, owner decision 2026-12-11) Announce the client version first.
+      # NPS 11.2 refuses JSON, JSONB and JSONPATH to a client that does not
+      # announce Release 11.2 or later (live: "Client does not support JSON
+      # datatype"). The Go driver sends the same text; NPS 7.2 accepts it.
+      execute("set client_version = '#{CLIENT_VERSION}'")
       query("set nz_encoding to 'utf8'")
       execute("set DateStyle to 'ISO'") # (#488) the driver's own SET passes
       self

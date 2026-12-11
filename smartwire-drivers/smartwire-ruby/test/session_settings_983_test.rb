@@ -232,7 +232,7 @@ fake = FakeNps.new do |sql, c, f|
   end
 end
 ENV.update(BASE_ENV)
-user_sql = -> { fake.seen.reject { |q| q.start_with?('set nz_encoding', 'set DateStyle') } }
+user_sql = -> { fake.seen.reject { |q| q.start_with?('set client_version', 'set nz_encoding', 'set DateStyle') } }
 n = user_sql.call.size
 c = connect(fake)
 check(user_sql.call.size == n, 'no setting: no extra statement')
@@ -326,5 +326,16 @@ rescue SmartWire::Error => e
   check(e.message.include?('query_timeout'), e.message)
 end
 c.close
+
+# (#1024, owner decision) The first statement of every session announces the
+# client version. NPS 11.2 refuses JSON, JSONB and JSONPATH to a client that
+# does not announce Release 11.2 or later ("Client does not support JSON
+# datatype"). NPS 7.2 accepts the statement.
+n = fake.seen.size
+cv = connect(fake)
+check(fake.seen[n] == "set client_version = 'Release 12.0.5.0'",
+      "the first statement after the login sets CLIENT_VERSION: #{fake.seen[n].inspect}")
+check(!cv.session_changed?, 'the CLIENT_VERSION of the connect is not a session change')
+cv.close
 fake.close
 finish!
