@@ -49,9 +49,9 @@ class _Conn:
             PATHS.append(load_path(sql))
             if MODE["rejects"]:
                 d = os.path.dirname(PATHS[-1])
-                with open(os.path.join(d, "SWTEST.nzlog"), "w") as fh:
+                with open(os.path.join(d, "TESTDB.nzlog"), "w") as fh:
                     fh.write(NZLOG)
-                with open(os.path.join(d, "SWTEST.nzbad"), "w") as fh:
+                with open(os.path.join(d, "TESTDB.nzbad"), "w") as fh:
                     fh.write("2|" + SECRET + "\n")
             if MODE["fail"]:
                 raise smartwire_async.SmartWireError(MODE["fail"])
