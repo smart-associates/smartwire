@@ -210,6 +210,12 @@ class SmartWireStatement implements Statement {
             // #473: the driver cancelled and drained after an OutOfMemoryError; the session is in step.
             if (e instanceof SmartWireConnection.OutOfMemoryRecovered)
                 throw new SQLException(failPrefix + e.getMessage(), "53200", e);
+            // #956: char_varchar_encoding refused the bytes of a CHAR or VARCHAR
+            // value. The driver read the answer to its 'Z', so the session is in
+            // step. 22021: character not in repertoire. No ranBefore(): the server
+            // completed every statement of the text, and the message says so.
+            if (e instanceof WireConnection.CharDecodeFailure)
+                throw new java.sql.SQLDataException(failPrefix + e.getMessage(), "22021", e);
             if (e instanceof SmartWireConnection.InternalWireError)
                 throw new SQLNonTransientConnectionException(failPrefix + e.getMessage(), "08006", e);
             // #249: the connection failed during a COMMIT or END of the text.

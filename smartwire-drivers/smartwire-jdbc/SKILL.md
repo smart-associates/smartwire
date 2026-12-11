@@ -71,6 +71,9 @@ because today they force a manual `nzjdbc.jar` download from IBM.
     (LE words MSW-first two's complement → BigDecimal), bool, date/time/
     timestamp/interval/timetz, char/varchar (LATIN9 — STORED encoding,
     session nz_encoding does not apply to dbos), nchar/nvarchar/json (UTF-8).
+    #956: the property `char_varchar_encoding` (latin9 default, latin1, utf8;
+    smartwire-python spellings) sets the decode of dbos CHAR/VARCHAR bytes;
+    utf8 refuses bytes that are not UTF-8 with 22021. 'D' rows stay UTF-8.
   - **External tables** (`REMOTESOURCE 'jdbc'`) both directions incl. log
     files; NUL-in-path gotcha fixed. Unload+reload round-trip with
     international data, both gens.

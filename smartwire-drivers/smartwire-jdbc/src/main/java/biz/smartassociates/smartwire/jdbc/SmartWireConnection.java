@@ -147,6 +147,16 @@ final class SmartWireConnection implements Connection {
         w.tcpKeepAliveCount = p.tcpKeepAliveCount;
     }
 
+    /** #956: the wire value of a canonical char_varchar_encoding (parse() checked it). */
+    static WireConnection.CharEncoding charEncoding(String canonical) {
+        switch (canonical) {
+            case "latin1": return WireConnection.CharEncoding.LATIN1;
+            case "utf8": return WireConnection.CharEncoding.UTF8;
+            case "latin9": return WireConnection.CharEncoding.LATIN9;
+            default: throw new IllegalArgumentException("char_varchar_encoding: no wire value for " + canonical);
+        }
+    }
+
     /** #473: the result did not fit in the heap; the driver cancelled the statement and the session is in step. */
     static final class OutOfMemoryRecovered extends IOException {
         OutOfMemoryRecovered(String msg, Throwable cause) { super(msg, cause); }
@@ -226,6 +236,7 @@ final class SmartWireConnection implements Connection {
         this.wire.kerberos = p.kerberos;
         this.wire.requireForwardSecrecy = p.requireForwardSecrecy;
         this.wire.remoteSourceRewrite = p.remoteSourceRewrite;
+        this.wire.charVarcharEncoding = charEncoding(p.charVarcharEncoding);   // #956
         applyKeepAlive(p, this.wire);   // #257
         this.batchExternalTable = p.batchExternalTable;
         this.wire.winSsoHelper = p.winSsoHelper;
@@ -1031,9 +1042,14 @@ final class SmartWireConnection implements Connection {
         try {
             r = sender.send(sql);
         } catch (IOException e) {
-            if (inTx) txFailed = true;
-            track();   // "BEGIN; bad" ends with the BEGIN applied
-            if (inTx) txFailed = true;
+            // #956 (coordinator decision): a char_varchar_encoding decode error
+            // is the driver's own read error. The server ran the text with no
+            // error, so the transaction stays usable (no 25P02 after it).
+            boolean serverFailed = !(e instanceof WireConnection.CharDecodeFailure);
+            if (inTx && serverFailed) txFailed = true;
+            boolean ignored = track();   // "BEGIN; bad" ends with the BEGIN applied
+            if (inTx && serverFailed) txFailed = true;
+            if (!serverFailed && ignored) txFailed = true;   // the tags say the server ignored a statement
             // Rule F: a closed session has no transaction (the server rolls it back).
             if (!sender.open()) { inTx = false; txFailed = false; }
             throw e;
@@ -1105,9 +1121,12 @@ final class SmartWireConnection implements Connection {
                 if (err != null) {
                     r.failure = err;
                     // As tracked0: the server ended the answer with an error.
-                    if (inTx) txFailed = true;
-                    track();
-                    if (inTx) txFailed = true;
+                    // #956: a decode error alone leaves the transaction usable.
+                    boolean serverFailed = !(err instanceof WireConnection.CharDecodeFailure);
+                    if (inTx && serverFailed) txFailed = true;
+                    boolean ignored = track();
+                    if (inTx && serverFailed) txFailed = true;
+                    if (!serverFailed && ignored) txFailed = true;
                     if (!sender.open()) { inTx = false; txFailed = false; }
                     if (asRun) awaitCancels();
                     boolean cancelled = (asRun && wasCancelled(id)) || r.cancelSent;
@@ -1159,6 +1178,8 @@ final class SmartWireConnection implements Connection {
         if (cancelled && SmartWireStatement.cancelText(m))
             return new SQLException("Query failed: the statement was cancelled (server: " + m + ")", "57014", e);
         if (e instanceof OutOfMemoryRecovered) return new SQLException("Query failed: " + m, "53200", e);
+        // #956: CHAR or VARCHAR bytes that char_varchar_encoding refused; the session is in step.
+        if (e instanceof WireConnection.CharDecodeFailure) return new java.sql.SQLDataException("Query failed: " + m, "22021", e);
         if (e instanceof InternalWireError || isClosed())
             return new SQLNonTransientConnectionException("Query failed: " + m
                 + (m.contains("the connection is closed") ? "" : "; the connection is closed"), "08006", e);

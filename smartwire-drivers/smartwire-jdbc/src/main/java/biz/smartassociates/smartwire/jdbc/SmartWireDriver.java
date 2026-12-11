@@ -114,6 +114,8 @@ public class SmartWireDriver implements Driver {
         public int loginTimeoutSeconds;
         /** #828: drainTimeout in seconds, the no-data limit of a close drain. */
         public int drainTimeoutSeconds = 60;
+        /** #956: char_varchar_encoding, canonical: latin9 (default), latin1 or utf8. */
+        public String charVarcharEncoding = "latin9";
     }
 
     /** Parse {@code jdbc:smartwire://host:port/db?k=v&...} merged with props. */
@@ -233,6 +235,51 @@ public class SmartWireDriver implements Driver {
             + "checks the hostname and needs a certificate with a correct SAN.");
     }
 
+    /**
+     * #956: the spellings of char_varchar_encoding. They are the Python codec
+     * names and aliases that smartwire-python accepts for these three
+     * encodings (encodings.aliases), so one value works in both drivers. A
+     * key is the spelling after {@link #pythonCodecKey}; the value is the
+     * canonical name.
+     */
+    static final java.util.Map<String, String> CHAR_ENCODING_SPELLINGS;
+    static {
+        java.util.Map<String, String> m = new java.util.HashMap<>();
+        for (String s : new String[] {"latin9", "l9", "iso8859_15", "iso_8859_15"}) m.put(s, "latin9");
+        for (String s : new String[] {"latin1", "latin_1", "latin", "l1", "iso8859_1", "iso_8859_1", "iso8859", "8859",
+                "cp819", "ibm819", "csisolatin1", "iso_8859_1_1987", "iso_ir_100"}) m.put(s, "latin1");
+        for (String s : new String[] {"utf8", "utf_8", "u8", "utf", "cp65001", "utf8_ucs2", "utf8_ucs4"}) m.put(s, "utf8");
+        CHAR_ENCODING_SPELLINGS = java.util.Collections.unmodifiableMap(m);
+    }
+
+    /** #956: the codec name as Python normalises it: lower case, and each run
+     *  of characters other than letters, digits and '.' becomes one '_'
+     *  (none at the start or the end). So "ISO-8859-15" is "iso_8859_15". */
+    static String pythonCodecKey(String v) {
+        StringBuilder b = new StringBuilder();
+        boolean punct = false;
+        for (char c : v.toLowerCase(java.util.Locale.ROOT).toCharArray()) {
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.') {
+                if (punct && b.length() > 0) b.append('_');
+                b.append(c);
+                punct = false;
+            } else punct = true;
+        }
+        return b.toString();
+    }
+
+    /** #956: the canonical char_varchar_encoding, or an error before any network I/O. */
+    static String normaliseCharEncoding(String v) {
+        // #463 rule: an empty value (a tool template) is "not set".
+        if (v == null || v.trim().isEmpty()) return "latin9";
+        String c = CHAR_ENCODING_SPELLINGS.get(pythonCodecKey(v));
+        if (c != null) return c;
+        // #381: never echo the value: a password in the wrong key must not reach a log.
+        throw new IllegalArgumentException("char_varchar_encoding must be latin9 (the default), latin1 or utf8,"
+            + " or a smartwire-python spelling of one of them such as ISO-8859-15, latin or UTF-8"
+            + " (the given value is not shown)");
+    }
+
     /** #348: one documented connection property. The table below is the
      *  single list of keys: apply() accepts only these names (and aliases),
      *  and getPropertyInfo() reports them to tools such as DBeaver. */
@@ -281,7 +328,11 @@ public class SmartWireDriver implements Driver {
         new Prop("drainTimeout", "60", null,
             "Seconds with no data from the server while a close reads the rest of an open result set (1..2147483)."
             + " The limit restarts at each read. After it the driver closes the socket and the close throws 08006."),
-        new Prop("ApplicationName", null, null, "Alias of session.client_application_name."));
+        new Prop("ApplicationName", null, null, "Alias of session.client_application_name."),
+        // #956: the same key and spellings as smartwire-python.
+        new Prop("char_varchar_encoding", "latin9", new String[] {"latin9", "latin1", "utf8"},
+            "Decode of the stored bytes of a CHAR or VARCHAR table value: latin9 (NPS storage), latin1, or utf8 (bytes"
+            + " that a loader stored as UTF-8; other bytes fail with 22021). Rows with no table are always UTF-8."));
 
     /** Lower-case name or alias to the canonical name. */
     private static final java.util.Map<String, String> CANON = new java.util.HashMap<>();
@@ -468,6 +519,7 @@ public class SmartWireDriver implements Driver {
             case "winSsoHelperPath": p.winSsoHelperPath = v; break;
             case "loginTimeout": p.loginTimeoutSeconds = intIn(k, v, 0, 2147483); break;
             case "drainTimeout": p.drainTimeoutSeconds = intIn(k, v, 1, 2147483); break;
+            case "char_varchar_encoding": p.charVarcharEncoding = normaliseCharEncoding(v); break;   // #956
             // #381: socketTimeout maps to query_timeout, NOT to a socket read
             // timeout. A read timeout closes the socket mid-query, and that can
             // restart NPS 7.2 (#188). query_timeout cancels and drains instead.
