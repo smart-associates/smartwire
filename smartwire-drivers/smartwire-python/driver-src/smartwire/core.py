@@ -2917,7 +2917,8 @@ NzTypeLastEntry = 34
 #  KEEP THIS ENTRY LAST - used internally to size an array
 
 #  this is version of smartwire driver
-smartwire_client_version = "Release 11.3.1.3"
+# #1024 (owner decision): the CLIENT_VERSION that the driver announces.
+smartwire_client_version = "Release 12.0.5.0"
 
 # #972: the type name in a decode error of the char_varchar_encoding path.
 _CHAR_VALUE_NAMES = {
