@@ -92,7 +92,7 @@ defmodule SmartWire do
 
   defstruct [:transport, :sock, :host, :database, :user, :local_data_dir,
              :unload_overwrite, :unload_timestamp, :port, :peer, :backend, :state, timeout: 30_000,
-             drain_timeout: 60_000]
+             drain_timeout: 60_000, char_varchar_encoding: :latin9]
 
   # ---- HSV2 handshake opcodes / auth codes / the master key ----------------
 
@@ -147,7 +147,7 @@ defmodule SmartWire do
                  :require_forward_secrecy, :local_data_dir, :unload_overwrite, :unload_timestamp, :timeout,
                  :drain_timeout, :tcp_keepalive, :tcp_keepalive_idle, :tcp_keepalive_interval,
                  :tcp_keepalive_count,
-                 :ssl_verify, :ssl_root_cert]
+                 :ssl_verify, :ssl_root_cert, :char_varchar_encoding]
 
   @doc false
   def unknown_option_error(opts) do
@@ -221,6 +221,20 @@ defmodule SmartWire do
   file name) to a location inside that directory; anything else is refused,
   nothing is read or written, and the statement fails with `{:error, message}`
   once the server is ready again. The directory must exist.
+
+  `:char_varchar_encoding` (#954) selects how the driver decodes CHAR,
+  VARCHAR and VARFIXEDCHAR values of a table row: `"latin9"` (default,
+  ISO-8859-15), `"latin1"` (ISO-8859-1) or `"utf8"`. The spellings `latin9`,
+  `latin-9`, `iso-8859-15`, `latin1`, `latin`, `iso-8859-1`, `utf8` and
+  `utf-8` are accepted as a string or an atom, case ignored. Any other value
+  returns `{:error, message}` before any network I/O. NCHAR, NVARCHAR and
+  JSON are always UTF-8. A row of a query with no FROM comes as text in the
+  session encoding (UTF-8), and the option does not apply to it. Under
+  `utf8`, bytes that are not valid UTF-8 make the call return
+  `{:error, message}` (SQLSTATE 22021) that names the column. The driver
+  first reads the rest of the answer and sends no cancel request, so the
+  connection stays open. The server ran the whole SQL text, and an open
+  transaction stays open.
   """
   @fs_needs_tls "require_forward_secrecy needs a TLS session, but the server declined TLS " <>
                   "(or the security level allows cleartext); the connection was closed before authentication."
@@ -228,7 +242,35 @@ defmodule SmartWire do
   def connect(opts) do
     with :ok <- unknown_option_error(opts),
          :ok <- unload_overwrite_error(opts),
-         do: connect_checked(opts)
+         {:ok, enc} <- char_varchar_encoding(opts),
+         do: connect_checked(Keyword.put(opts, :char_varchar_encoding, enc))
+  end
+
+  # (#954) The spellings of the Python driver, case ignored. An unknown value
+  # is an error before any network I/O: a silent fall back to LATIN9 would
+  # give wrong characters with no sign.
+  @char_encodings %{"latin9" => :latin9, "latin-9" => :latin9, "iso-8859-15" => :latin9,
+                    "latin1" => :latin1, "latin" => :latin1, "iso-8859-1" => :latin1,
+                    "utf8" => :utf8, "utf-8" => :utf8}
+
+  defp char_varchar_encoding(opts) do
+    case Keyword.fetch(opts, :char_varchar_encoding) do
+      :error ->
+        {:ok, :latin9}
+
+      {:ok, v} ->
+        name = if is_binary(v) or (is_atom(v) and v != nil), do: String.downcase(to_string(v))
+
+        case Map.fetch(@char_encodings, name) do
+          {:ok, enc} ->
+            {:ok, enc}
+
+          :error ->
+            {:error,
+             "invalid char_varchar_encoding #{inspect(v)}; allowed values: latin9 (default), " <>
+               "latin-9, iso-8859-15, latin1, latin, iso-8859-1, utf8, utf-8; nothing was sent"}
+        end
+    end
   end
 
   # (#656) Only a boolean is accepted. A string such as "true" read as false
@@ -317,6 +359,8 @@ defmodule SmartWire do
                          # (#816, owner 2026-12-09) the no-data limit of the drain
                          # after an early end of a stream, in ms
                          drain_timeout: Keyword.get(opts, :drain_timeout, 60_000),
+                         # (#954) checked in connect/1: :latin9, :latin1 or :utf8
+                         char_varchar_encoding: Keyword.fetch!(opts, :char_varchar_encoding),
                          # running statement number, cancels in flight, statement counter,
                          # and (#237) the transaction state: open (1/0), failed (1/0);
                          # (#816) stream open, close asked by another process,
@@ -758,6 +802,9 @@ defmodule SmartWire do
       n == 0 or not is_list(kws) or c.commit_err != nil or c.count_bad -> msg
       n >= length(kws) or Enum.any?(kws, &(String.upcase(&1) in @batch_control)) -> msg
       String.contains?(msg, "SQLSTATE 40000") or String.contains?(msg, "the connection is closed") -> msg
+      # (#954) A decode error of the client: the server ran every statement
+      # of the text, so "statement k failed" would hide the later ones.
+      String.contains?(msg, "(SQLSTATE 22021)") -> msg
       true ->
         open = tx_open?(conn)
         failed = tx_failed?(conn)
@@ -2719,7 +2766,43 @@ defmodule SmartWire do
     body = read_body(conn)
     res || recover_at_boundary(conn, "'Y' before 'T'")
     dbos || recover_at_boundary(conn, "'Y' before 'X'")
-    whole_frame(conn, "Y", fn -> SmartWire.Dbos.decode_tuple(dbos, body, length(res.columns)) end)
+    enc = conn.char_varchar_encoding
+
+    # (#954) A charset error comes back as a value: a raise inside
+    # whole_frame/3 would go to recover_at_boundary/2, which sends a cancel.
+    case whole_frame(conn, "Y", fn ->
+           try do
+             {:row, SmartWire.Dbos.decode_tuple(dbos, body, length(res.columns), enc)}
+           rescue
+             e in SmartWire.Dbos.CharsetError -> {:charset, e}
+           end
+         end) do
+      {:row, row} -> row
+      {:charset, e} -> charset_error(conn, res, e)
+    end
+  end
+
+  # (#954) Under char_varchar_encoding utf8, CHAR or VARCHAR bytes that are
+  # not UTF-8. The statement ended well on the server, so the stream is in
+  # step: read the rest of the answer to 'Z' and send NO cancel (a close in
+  # the middle of an answer restarts NPS 7.2, #188). Then fail the call, so
+  # the bad value never becomes a row, nil or U+FFFD. The connection stays
+  # open, and the transaction state does not change.
+  defp charset_error(conn, res, e) do
+    name = case Enum.at(res.columns, e.index) do {n, _} -> " (#{n})"; _ -> "" end
+
+    msg =
+      "column #{e.index + 1}#{name}: the bytes of a CHAR or VARCHAR value are not valid UTF-8 " <>
+        "(#{e.message}); set char_varchar_encoding to the encoding of the database; " <>
+        "the server ran the whole SQL text (SQLSTATE 22021)"
+
+    try do
+      drain_to_ready(conn)
+    rescue
+      e2 in Error -> raise Error, message: "#{msg}; then the read of the rest of the answer failed: #{e2.message}"
+    end
+
+    raise Error, message: msg
   end
 
   # (#668) The text row path (a query with no FROM) must give the value the

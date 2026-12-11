@@ -209,6 +209,7 @@ network I/O, with a "did you mean" hint when a known key is close.
 | `:tcp_keepalive_idle` | integer 1..32767, s | `60` | Idle time before the first probe. |
 | `:tcp_keepalive_interval` | integer 1..32767, s | `15` | Time between probes. |
 | `:tcp_keepalive_count` | integer 1..127 | `4` | Failed probes before the drop. |
+| `:char_varchar_encoding` | string or atom | `"latin9"` | Decode of CHAR, VARCHAR and VARFIXEDCHAR: `latin9`, `latin1` or `utf8`. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-954). |
 
 `:unload_overwrite` and `:unload_timestamp` accept only `true` or `false`.
 Another value returns `{:error, message}`. `:ssl_verify` or `:ssl_root_cert`
@@ -367,6 +368,40 @@ end
 A query with no FROM clause gives the same value as the table path: BOOLEAN
 is `"true"` or `"false"`, VARBINARY is a binary of the raw bytes. A VARBINARY
 text that is not `X'<hex>'` is an error.
+
+## CHAR and VARCHAR encoding (#954)
+
+NPS stores CHAR, VARCHAR and VARFIXEDCHAR in one byte per character,
+normally LATIN9. Some databases hold LATIN1 or raw UTF-8 bytes in these
+types. The connect option `:char_varchar_encoding` tells the driver how to
+decode them.
+
+| Value | Decode |
+|---|---|
+| `latin9`, `latin-9`, `iso-8859-15` (default) | ISO-8859-15 |
+| `latin1`, `latin`, `iso-8859-1` | ISO-8859-1 |
+| `utf8`, `utf-8` | UTF-8 |
+
+- The value is a string or an atom, case ignored (`"UTF-8"`, `:utf8`).
+- Any other value returns `{:error, message}` before any network I/O. The
+  driver never falls back to LATIN9.
+- NCHAR, NVARCHAR and JSON are always UTF-8.
+- A query with no FROM sends its rows as text in the session encoding
+  (UTF-8). The option does not apply to these rows.
+- Under `utf8`, bytes that are not valid UTF-8 make the call return
+  `{:error, message}`. The message names the column, and
+  `query!/2` raises `SmartWire.Error` with `sqlstate` `"22021"`. The
+  driver first reads the rest of the answer and sends no cancel request,
+  so the connection stays open. The value never becomes `nil`, an empty
+  string or a replacement character.
+- The server ran the whole SQL text, and an open transaction stays open.
+
+```elixir
+{:ok, conn} = SmartWire.connect(host: "nps-host", database: "DEV",
+                                user: "admin", password: "secret",
+                                char_varchar_encoding: "utf8")
+conn.char_varchar_encoding  # :utf8
+```
 
 ## Kerberos
 
