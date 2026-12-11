@@ -4,7 +4,9 @@
 // bytes are not UTF-8); the connection then stays usable. An unknown value
 // fails at Open. Uses SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER,
 // SMARTWIRE_TEST_PASSWORD and SMARTWIRE_TEST_DB (required). Makes only
-// I949_ENC (one row) and drops it.
+// I949_ENC (one row) and drops it. It also makes I949_UTF8 (one row): the
+// UTF-8 bytes of 'café ż €' built with chr(), so a LATIN9 database holds valid
+// UTF-8; utf8 reads the exact text, latin1 shows the raw bytes.
 using SmartAssociates.SmartWire;
 
 string? hosts = Environment.GetEnvironmentVariable("SMARTWIRE_TEST_HOSTS");
@@ -68,6 +70,40 @@ foreach (var host in hosts.Split(','))
         try { using var c = new SmartWireConnection(cs + ";char_varchar_encoding=latin2"); c.Open(); bad = "OPENED"; }
         catch (SmartWireException e) { bad = e.Message; }
         Check(bad.Contains("char_varchar_encoding must be"), $"unknown value refused at Open -> {bad}");
+
+        // Valid non-ASCII UTF-8 bytes in a VARCHAR. chr(n) gives the byte n
+        // in the LATIN9 database, so the row holds C3 A9, C5 BC and E2 82 AC.
+        using (var c = new SmartWireConnection(cs))
+        {
+            c.Open();
+            try { Exec(c, "DROP TABLE I949_UTF8"); } catch (SmartWireException) { }
+            Exec(c, "CREATE TABLE I949_UTF8 (V VARCHAR(20)) DISTRIBUTE ON RANDOM");
+            Exec(c, "INSERT INTO I949_UTF8 VALUES ('caf' || chr(195) || chr(169) || ' ' || chr(197) || chr(188) || ' ' || chr(226) || chr(130) || chr(172))");
+        }
+        try
+        {
+            const string Utf8Text = "café ż €", Utf8AsLatin1 = "cafÃ© Å¼ â¬";
+            using (var c = new SmartWireConnection(cs + ";char_varchar_encoding=latin1"))
+            {
+                c.Open();
+                var (v, ev) = Read(c, "SELECT V FROM I949_UTF8");
+                Check(ev == "OK" && v.Count == 1 && v[0] == Utf8AsLatin1,
+                    $"latin1 shows the stored UTF-8 bytes -> [{string.Join("|", v.Select(x => string.Join(" ", x.Select(ch => ((int)ch).ToString("X2")))))}] {ev}");
+            }
+            using (var c = new SmartWireConnection(cs + ";char_varchar_encoding=utf8"))
+            {
+                c.Open();
+                var (v, ev) = Read(c, "SELECT V FROM I949_UTF8");
+                Check(ev == "OK" && v.Count == 1 && v[0] == Utf8Text, $"utf8 reads valid UTF-8 bytes -> [{string.Join("|", v)}] {ev}");
+            }
+        }
+        finally
+        {
+            using var c = new SmartWireConnection(cs);
+            c.Open();
+            Exec(c, "DROP TABLE I949_UTF8");
+            Console.WriteLine($"host {hostNo}: I949_UTF8 dropped");
+        }
     }
     finally
     {
