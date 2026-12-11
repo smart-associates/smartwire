@@ -48,7 +48,7 @@ fake = FakeNps.new do |sql, c, _f|
   when /\AUPDATE "ITEMS"/ then c.write(done('UPDATE 2') + ready)
   when /\ADELETE FROM "ITEMS"/ then c.write(done('DELETE 1') + ready)
   when /\A(CREATE|DROP) TABLE/ then c.write(done(up.split[0..1].join(' ')) + ready)
-  when /MISSING/ then c.write(server_error('ERROR:  relation does not exist SWTEST.ADMIN.MISSING'))
+  when /MISSING/ then c.write(server_error('ERROR:  relation does not exist D.ADMIN.MISSING'))
   else c.write(desc(['X', 23]) + text_row('1') + done + ready)
   end
 end
