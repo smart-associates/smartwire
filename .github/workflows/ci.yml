@@ -260,6 +260,8 @@ jobs:
           python smartwire-singer/test/inclusive_bookmark_811_test.py
           python smartwire-singer/test/binary_810_test.py
           python smartwire-singer/test/encoding_959_test.py
+          python smartwire-singer/test/stream_991_test.py
+          python smartwire-singer/test/target_bulk_991_test.py
           python smartwire-airbyte/test/numeric_ps_577_test.py
           python smartwire-airbyte/test/binary_809_test.py
           python smartwire-airbyte/test/encoding_960_test.py

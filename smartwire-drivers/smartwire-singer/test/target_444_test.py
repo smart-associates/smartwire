@@ -13,14 +13,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "smartwire-python-async"))
 import smartwire_async  # noqa: E402
+sys.path.insert(0, HERE)
+from _fake_load import read_rows  # noqa: E402  (#991: the target loads a file)
 
 LOG = []
+LOADS = []
 EXISTING = set()
 
 
 class _Res:
-    def __init__(self, rows):
-        self.columns, self.rows = [], rows
+    def __init__(self, rows, count=-1):
+        self.columns, self.rows, self.update_count = [], rows, count
 
 
 class _Conn:
@@ -29,6 +32,14 @@ class _Conn:
 
     async def query(self, sql):
         LOG.append(sql)
+        if " FROM EXTERNAL " in sql:
+            # #991: the rows of the load file, as NPS reads them.
+            LOADS.append((sql.split()[2], read_rows(sql)))
+            return _Res([], len(LOADS[-1][1]))
+        if sql.startswith("INSERT INTO") and "SW_SINGER_STAGE" in sql:
+            rows = LOADS[-1][1]
+            LOADS.append((sql.split()[2], rows))
+            return _Res([], len(rows))
         return _Res([])
 
     async def query_params(self, sql, params):
@@ -51,6 +62,7 @@ from smartwire_singer import target  # noqa: E402
 
 def run(lines):
     LOG.clear()
+    LOADS.clear()
     buf = io.StringIO()
     err = None
     with redirect_stdout(buf):
@@ -72,11 +84,14 @@ def rec(r, stream="s1"):
 
 
 def creates():
-    return [x for x in LOG if isinstance(x, str) and x.startswith("CREATE")]
+    # #991: the temp stage table of a keyed load is not a target table.
+    return [x for x in LOG if isinstance(x, str) and x.startswith("CREATE")
+            and not x.startswith("CREATE TEMP")]
 
 
 def inserts():
-    return [x[1] for x in LOG if isinstance(x, tuple) and x[0].startswith("INSERT")]
+    # #991: the rows that reached the target table through the load file.
+    return [r for table, rows in LOADS if table != "SW_SINGER_STAGE" for r in rows]
 
 
 S = {"type": ["string", "null"]}
@@ -101,7 +116,7 @@ assert inserts() == [["2020-02-29 12:00:00.5", "0044-03-15 BC"],
 
 # 8: no silent loss; exact NUMERIC digits pass through.
 assert run([schema({"n": NUM}), '{"type":"RECORD","stream":"s1","record":{"n":1234567890123456789012345678.1234567890}}']) is None
-assert str(inserts()[0][0]) == "1234567890123456789012345678.1234567890", inserts()
+assert inserts()[0][0] == "1234567890123456789012345678.1234567890", inserts()
 e = run([schema({"n": NUM}), rec({"n": 1.23e-12})])
 assert e and "decimal places" in str(e) and "ROLLBACK" in LOG and "COMMIT" not in LOG, (e, LOG)
 
@@ -111,8 +126,11 @@ assert run([schema({"id": {"type": ["integer"]}, "a": S}, keys=["id"]),
             rec({"id": 1, "a": "x"}), rec({"id": 1, "a": "y"})]) is None
 assert not creates(), LOG
 assert 'SELECT "ID", "A" FROM s1 LIMIT 0' in LOG, LOG
-dels = [x for x in LOG if isinstance(x, tuple) and x[0].startswith("DELETE")]
-assert dels == [('DELETE FROM s1 WHERE "ID" = ?', [1])] * 2, dels
+# #991: one load; the last record of a key wins, as with DELETE + INSERT.
+dels = [x for x in LOG if isinstance(x, str) and x.startswith("DELETE")]
+assert dels == ['DELETE FROM s1 WHERE EXISTS (SELECT 1 FROM SW_SINGER_STAGE WHERE '
+                'SW_SINGER_STAGE.X1 = s1."ID")'], dels
+assert inserts() == [["1", "y"]], inserts()
 assert LOG[-1] == "COMMIT"
 EXISTING.clear()
 

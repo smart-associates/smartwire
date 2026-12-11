@@ -6,14 +6,15 @@
 # tap (tap-salesforce, tap-stripe, tap-postgres, ...) or Meltano.
 #
 # For each SCHEMA it CREATE TABLE IF NOT EXISTS with columns inferred from
-# the JSON-Schema types; RECORDs are buffered and flushed in batches via
-# multi-value-free single-row INSERTs (safe on NPS 7 which lacks multi-row
-# VALUES) using injection-safe parameter binding. A production high-volume
-# target would stage to an external table; batched INSERT is the portable
-# default and what this reference implementation ships.
+# the JSON-Schema types; RECORDs are buffered, and each batch is loaded with
+# ONE transient external table statement (#991): the target writes the batch
+# to a file in a private temp directory and NPS reads it through
+# REMOTESOURCE 'odbc'. A stream with key_properties loads into a temp stage
+# table first and replaces the rows with the same key.
 #
 # Config (JSON via --config): host, database, user, password. Optional:
-# port, security_level, schema (target schema/prefix), batch_size.
+# port, security_level, schema (target schema/prefix), batch_size,
+# local_data_dir (the temp directory goes below it).
 #
 #   tap-smartwire --config tap.json | target-smartwire --config target.json
 #
@@ -24,8 +25,11 @@ import asyncio
 import datetime as _dt
 import decimal as _decimal
 import json
+import os
 import re
+import shutil
 import sys
+import tempfile
 from typing import Any, Dict, List, Optional
 
 try:
@@ -189,6 +193,62 @@ def _bind(col: str, typ: str, v: Any) -> Any:
     return v
 
 
+# #991: the text width of the external-table field of each non-text column
+# type. The server casts the text to the column type, as it cast the INSERT
+# literal before.
+_FIELD_WIDTH = {"bigint": 64, "boolean": 16, "date": 64, "timestamp": 64}
+_NUMERIC_WIDTH = 120
+_NULL_TOKEN = "NULL"
+
+
+def _field_text(col: str, v: Any) -> str:
+    """#991: one value as its field of the load file, in the text that the
+    INSERT literal held before. NPS reads '\\' before '|', '\\', LF and CR
+    as the character itself, and the NULL token without regard to case, so
+    a string equal to it gets a '\\' in front (measured on NPS 7.2 and 11.2)."""
+    if v is None:
+        return _NULL_TOKEN
+    if isinstance(v, bool):
+        s = "true" if v else "false"
+    elif isinstance(v, int):
+        s = int.__repr__(v)
+    elif isinstance(v, float):
+        if v != v or v in (float("inf"), float("-inf")):
+            raise ValueError(f"column {col}: {v!r} is not a finite number")
+        s = float.__repr__(v)
+    elif isinstance(v, (dict, list)):
+        s = json.dumps(v, ensure_ascii=False, allow_nan=False)
+    elif isinstance(v, _decimal.Decimal):
+        if not v.is_finite():
+            # NaN and Infinity have no NPS NUMERIC form: fail before the load.
+            raise ValueError(f"column {col}: {v} is not a finite number")
+        s = str(v)
+    elif isinstance(v, (str, _dt.date, _dt.time)):
+        s = str(v)
+    else:
+        raise ValueError(f"column {col}: unsupported value type {type(v).__name__}")
+    if "\0" in s:
+        # NPS cannot store a NUL character; the INSERT path refused it too.
+        raise ValueError(f"column {col}: value contains a NUL character")
+    if s.upper() == _NULL_TOKEN:
+        return "\\" + s
+    return (s.replace("\\", "\\\\").replace("|", "\\|")
+            .replace("\n", "\\\n").replace("\r", "\\\r"))
+
+
+def _field_type(typ: str) -> str:
+    """#991: the external-table column type that carries a column's text."""
+    if typ.startswith("nvarchar("):
+        return typ
+    if typ.startswith("numeric("):
+        return "varchar(%d)" % _NUMERIC_WIDTH
+    return "varchar(%d)" % _FIELD_WIDTH[typ]
+
+
+def _sql_text(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
 class _Stream:
     """Per-stream loading state: column order, types, keys, pending batch."""
     __slots__ = ("table", "cols", "types", "keys", "batch")
@@ -222,12 +282,16 @@ class Target:
     RECORDs are appended, and a second run of the same input adds the rows
     again (documented in the README)."""
 
-    def __init__(self, conn, schema_prefix: str = "", batch_size: int = _DEFAULT_BATCH):
+    def __init__(self, conn, schema_prefix: str = "", batch_size: int = _DEFAULT_BATCH,
+                 work_dir: Optional[str] = None):
         self._conn = conn
         self._prefix = schema_prefix
         self._batch_size = batch_size
         self._streams: Dict[str, _Stream] = {}
         self._in_tx = False
+        # #991: the load files go below work_dir, one directory per batch.
+        # The connection must accept files there (local_data_dir).
+        self._work = work_dir
 
     def _qualified(self, name: str) -> str:
         # Netezza folds unquoted identifiers to upper case; keep tables
@@ -304,25 +368,84 @@ class Target:
         if not st.batch:
             return
         await self._begin()
-        collist = ", ".join(_col(c) for c in st.cols)
-        placeholders = ", ".join("?" for _ in st.cols)
-        sql = f"INSERT INTO {st.table} ({collist}) VALUES ({placeholders})"
-        delete = None
+        recs = st.batch
         if st.keys:
-            where = " AND ".join(f"{_col(k)} = ?" for k in st.keys)
-            delete = f"DELETE FROM {st.table} WHERE {where}"
-        for rec in st.batch:
-            if delete:
-                kv = [_bind(k, st.types[k], rec.get(k)) for k in st.keys]
+            # The old path ran DELETE and INSERT for each record, so the last
+            # record of a key won. One load must do the same: keep the last.
+            last: Dict[Any, Dict[str, Any]] = {}
+            for rec in recs:
+                kv = tuple(_bind(k, st.types[k], rec.get(k)) for k in st.keys)
                 if any(v is None for v in kv):
                     raise ValueError(f"stream {st.table}: RECORD has no value "
                                      f"for a key property")
-                await self._conn.query_params(delete, kv)
-            # bind by column order; missing keys -> NULL. query_params does
-            # the injection-safe quoting.
-            params = [_bind(c, st.types[c], rec.get(c)) for c in st.cols]
-            await self._conn.query_params(sql, params)
+                last.pop(kv, None)
+                last[kv] = rec
+            recs = list(last.values())
+        # bind by column order; missing keys -> NULL. _bind checks each value.
+        rows = [[_bind(c, st.types[c], rec.get(c)) for c in st.cols] for rec in recs]
+        await self._load(st, rows)
         st.batch = []
+
+    async def _load(self, st: _Stream, rows: List[List[Any]]) -> None:
+        """#991: load the rows with ONE external-table statement (two more
+        for a keyed stream). The row count that the server reports must
+        equal len(rows): a lost row raises, never reads as a good load."""
+        if self._work is None:
+            raise RuntimeError("target-smartwire: no work directory for the load files")
+        batch_dir = tempfile.mkdtemp(prefix="batch_", dir=self._work)
+        try:
+            path = os.path.join(batch_dir, "rows.dat")
+            fields = [(f"X{i + 1}", _field_type(st.types[c])) for i, c in enumerate(st.cols)]
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                for row in rows:
+                    texts = []
+                    for (name, ftype), c, v in zip(fields, st.cols, row):
+                        t = _field_text(c, v)
+                        if ftype.startswith("varchar(") and len(t) > int(ftype[8:-1]):
+                            raise ValueError(f"column {c}: value of {len(t)} characters is "
+                                             f"too long for {st.types[c]}")
+                        texts.append(t)
+                    fh.write("|".join(texts) + "\n")
+            ext = ("EXTERNAL %s (%s) USING (REMOTESOURCE 'odbc' DELIMITER '|' ESCAPECHAR '\\'"
+                   " NULLVALUE '%s' MAXERRORS 1 LOGDIR %s)"
+                   % (_sql_text(path), ", ".join(f"{n} {t}" for n, t in fields), _NULL_TOKEN,
+                      _sql_text(batch_dir)))
+            collist = ", ".join(_col(c) for c in st.cols)
+            if not st.keys:
+                await self._count(f"INSERT INTO {st.table} ({collist}) SELECT * FROM {ext}",
+                                  len(rows), st, batch_dir)
+                return
+            stage = "SW_SINGER_STAGE"
+            await self._conn.execute(
+                f"CREATE TEMP TABLE {stage} ("
+                + ", ".join(f"{n} {st.types[c]}" for (n, _), c in zip(fields, st.cols)) + ")")
+            try:
+                await self._count(f"INSERT INTO {stage} SELECT * FROM {ext}", len(rows), st,
+                                  batch_dir)
+                xs = {c: n for (n, _), c in zip(fields, st.cols)}
+                match = " AND ".join(f"{stage}.{xs[k]} = {st.table}.{_col(k)}" for k in st.keys)
+                await self._conn.execute(
+                    f"DELETE FROM {st.table} WHERE EXISTS (SELECT 1 FROM {stage} WHERE {match})")
+                await self._count(f"INSERT INTO {st.table} ({collist}) SELECT "
+                                  + ", ".join(n for n, _ in fields) + f" FROM {stage}",
+                                  len(rows), st, batch_dir)
+            finally:
+                if not getattr(self._conn, "_tx_failed", False):
+                    await self._conn.execute(f"DROP TABLE {stage}")
+        finally:
+            shutil.rmtree(batch_dir, ignore_errors=True)
+
+    async def _count(self, sql: str, want: int, st: _Stream, batch_dir: str) -> None:
+        res = await self._conn.query(sql)
+        got = getattr(res, "update_count", -1)
+        if got != want:
+            bad = ""
+            for name in sorted(os.listdir(batch_dir)):
+                if name.endswith(".nzbad"):
+                    with open(os.path.join(batch_dir, name), "rb") as fh:
+                        bad = "; first bad row: %r" % fh.read(200)
+                    break
+            raise RuntimeError(f"stream {st.table}: the load wrote {got} rows, not {want}{bad}")
 
     async def flush_all(self) -> None:
         for st in self._streams.values():
@@ -330,6 +453,18 @@ class Target:
 
 
 async def _run(cfg: Dict[str, Any], stream) -> None:
+    # #991: the load files go to a private temp directory, removed at the
+    # end. Without local_data_dir in the config, the driver gets this
+    # directory as local_data_dir, so the server can name no other file.
+    base = cfg.get("local_data_dir")
+    work = tempfile.mkdtemp(prefix="smartwire_singer_", dir=base)
+    try:
+        await _run_in(cfg, stream, work, base or work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+async def _run_in(cfg: Dict[str, Any], stream, work: str, data_dir: str) -> None:
     conn = await smartwire_async.connect(
         host=cfg["host"], database=cfg["database"], user=cfg["user"],
         # password is optional when "kerberos": true -- see tap.py's _run.
@@ -340,13 +475,13 @@ async def _run(cfg: Dict[str, Any], stream) -> None:
         # options through; omitting them silently meant "no verification".
         ssl_verify=cfg.get("ssl_verify", "none"),
         ssl_root_cert=cfg.get("ssl_root_cert"),
-        local_data_dir=cfg.get("local_data_dir"),
+        local_data_dir=data_dir,
         # #453: smartwire_async gives typed values since 0.3.9. This
         # connector parses the server's text by type OID, and that text
         # keeps BC dates and the exact bookmark text, which typed values
         # cannot hold. So it asks for the text form.
         text_values=True)
-    target = Target(conn, cfg.get("schema", ""), cfg.get("batch_size", _DEFAULT_BATCH))
+    target = Target(conn, cfg.get("schema", ""), cfg.get("batch_size", _DEFAULT_BATCH), work)
     try:
         for line in stream:
             line = line.strip()

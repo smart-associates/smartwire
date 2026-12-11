@@ -249,6 +249,26 @@ def _plan(cfg: Dict[str, Any], catalog: Optional[Dict[str, Any]]) -> List[Dict[s
     return out
 
 
+def _stream_head(name: str, p: Dict[str, Any], rows, rkey: Optional[str]):
+    """#991: emit the SCHEMA message of a stream from the columns of its
+    RowStream, and return (column names, type OIDs, index of the
+    replication key or None)."""
+    schema = {"type": "object", "properties": _schema_props(rows)}
+    cols = [c[0] for c in rows.columns]
+    oids = [c[1] for c in rows.columns]
+    kidx = None
+    if rkey:
+        up = [c.upper() for c in cols]
+        if rkey.upper() not in up:
+            raise ValueError("replication_key %r is not a column of stream %r"
+                             % (rkey, name))
+        kidx = up.index(rkey.upper())
+    _emit({"type": "SCHEMA", "stream": name, "schema": schema,
+           "key_properties": p["key_properties"],
+           **({"bookmark_properties": [rkey]} if rkey else {})})
+    return cols, oids, kidx
+
+
 async def _run(cfg: Dict[str, Any], discover: bool,
                catalog: Optional[Dict[str, Any]] = None,
                state: Optional[Dict[str, Any]] = None) -> None:
@@ -300,11 +320,12 @@ async def _run(cfg: Dict[str, Any], discover: bool,
                     sql += f" WHERE {rk} >= ?"
                     params.append(bm["replication_key_value"])
                 sql += f" ORDER BY {rk}"
-            res = await (conn.query_params(sql, params) if params
-                         else conn.query(sql))
-            props = _schema_props(res)
-            schema = {"type": "object", "properties": props}
             if discover:
+                # #991: the catalog needs the columns, not the rows. The
+                # full query read every row of the table into memory.
+                body = sql.strip().rstrip(";")
+                res = await conn.query(f"SELECT * FROM ({body}) _sw_disc LIMIT 0")
+                schema = {"type": "object", "properties": _schema_props(res)}
                 meta = {"selected-by-default": True,
                         "table-key-properties": p["key_properties"],
                         "forced-replication-method":
@@ -317,29 +338,38 @@ async def _run(cfg: Dict[str, Any], discover: bool,
                     "metadata": [{"breadcrumb": [], "metadata": meta}],
                 })
                 continue
-            _emit({"type": "SCHEMA", "stream": name, "schema": schema,
-                   "key_properties": p["key_properties"],
-                   **({"bookmark_properties": [rkey]} if rkey else {})})
-            cols = [c[0] for c in res.columns]
-            oids = [c[1] for c in res.columns]
-            kidx = None
-            if rkey:
-                up = [c.upper() for c in cols]
-                if rkey.upper() not in up:
-                    raise ValueError("replication_key %r is not a column of stream %r"
-                                     % (rkey, name))
-                kidx = up.index(rkey.upper())
-            for row in res.rows:
-                rec = {cols[i]: _record_value(oids[i], row[i])
-                       for i in range(len(cols))}
-                _emit({"type": "RECORD", "stream": name, "record": rec})
+            if params:
+                # #991: conn.stream() takes SQL text only. This is the
+                # rendering of query_params (quotes doubled), so the bound
+                # bookmark stays a literal.
+                sql = smartwire_async._render_params(sql, params)
+            # #991: the rows come as the tap reads them, and each RECORD goes
+            # out before the next row is read: memory does not grow with the
+            # table. An early end (an error here) drains the rest of the
+            # answer with no cancel request (#816 owner rule).
+            last_key = None
+            async with conn.stream(sql) as rows:
+                head = None
+                async for row in rows:
+                    if head is None:
+                        head = _stream_head(name, p, rows, rkey)
+                    cols, oids, kidx = head
+                    rec = {cols[i]: _record_value(oids[i], row[i])
+                           for i in range(len(cols))}
+                    _emit({"type": "RECORD", "stream": name, "record": rec})
+                    if kidx is not None:
+                        last_key = row[kidx]
+                if head is None:
+                    # No row: the driver knows the columns at the end.
+                    head = _stream_head(name, p, rows, rkey)
             if rkey:
                 # The bookmark is the raw NPS text of the last key, which
-                # NPS reads back in the WHERE above. A run with no new rows
-                # keeps the old bookmark.
-                if res.rows and res.rows[-1][kidx] is not None:
+                # NPS reads back in the WHERE above. NPS sorts NULL first,
+                # so the last row has the largest key. A run with no new
+                # rows keeps the old bookmark.
+                if last_key is not None:
                     bookmarks[name] = {"replication_key": rkey,
-                                       "replication_key_value": res.rows[-1][kidx]}
+                                       "replication_key_value": last_key}
                 _emit({"type": "STATE", "value": {"bookmarks": bookmarks}})
         if discover:
             _emit(out_catalog)
