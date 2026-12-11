@@ -19,12 +19,13 @@ no compiler, no CPAN build chain):
   live E2E on the first run.
 - **CPAN publication is GATED** — nothing outside our GitHub until the user
   explicitly says. The blog says "coming soon".
-- **Kerberos honestly unavailable** (2026-07-29 audit): core Perl has no
-  FFI mechanism to call `gss_init_sec_context()` in libgssapi; the only
-  path is the non-core CPAN module `FFI::Platypus`, which would add
-  exactly the CPAN/compiler dependency this driver is built to avoid. See
-  README.md's "Kerberos" section for the two workarounds (password auth;
-  a Kerberos-capable driver).
+- **Kerberos through the CPAN module GSSAPI, loaded only on request** (#984,
+  2026-12-11; replaces the 2026-07-29 decision "Kerberos unavailable"). RHEL
+  ships it as perl-GSSAPI and Debian/Ubuntu as libgssapi-perl, so no compiler
+  is needed on the common systems. `kerberos => 1` loads it; a password login
+  still needs only core Perl. Exchange: legacy krb5_sendauth (code 2), as the
+  Python and C drivers; mutual authentication is required. Code in
+  `lib/Smart/Wire/Kerberos.pm`.
 
 ## Status — COMPLETE & live-tested (2026-07-22)
 All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 lab appliance (NPS 11.2, SHA-256):
