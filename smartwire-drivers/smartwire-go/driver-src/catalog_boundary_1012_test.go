@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"biz.smartassociates/smartwire-go/v12/catalog"
 )
 
 func TestCatalogSQLThroughTheLiteralCode1012(t *testing.T) {
@@ -64,5 +66,31 @@ func TestCatalogSQLThroughTheLiteralCode1012(t *testing.T) {
 	}
 	if built < 40 || !weird {
 		t.Fatalf("%d SQL texts built, the special name seen: %v", built, weird)
+	}
+}
+
+// The check of a raw catalog value in the DDL renderer (catalog.
+// CheckFragment) must read SQL text as the lexer of the driver does. A
+// text that the check accepts has no ';' that the driver lexer sees and no
+// lexer error; a text with such a ';' or error is refused.
+func TestCatalogFragmentCheckAgreesWithTheDriverLexer1012(t *testing.T) {
+	pieces := []string{"0", " ", ";", "'", "''", `"`, "--", "\n", "\r", "/*", "*/", "a;b", "\\", "'x;'", `"y;"`, "-- c;\n", "/* ; */", "\r;"}
+	n := 0
+	for _, a := range pieces {
+		for _, b := range pieces {
+			for _, c := range pieces {
+				text := a + b + c
+				n++
+				semis := 0
+				lexErr := scanSQLOutside(text, ';', func(int) error { semis++; return nil })
+				err := catalog.CheckFragment(text, false)
+				if err == nil && (lexErr != nil || semis > 0) {
+					t.Errorf("%q: the check accepts it, the driver lexer gives %d ';' and the error %v", text, semis, lexErr)
+				}
+			}
+		}
+	}
+	if n < 4000 {
+		t.Fatalf("only %d texts", n)
 	}
 }

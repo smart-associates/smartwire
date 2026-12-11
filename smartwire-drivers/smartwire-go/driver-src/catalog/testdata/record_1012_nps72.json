@@ -1093,6 +1093,186 @@
    "rows": []
   },
   {
+   "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"I1012DB\".._v_table WHERE schema = ? AND tablename = ? AND objid > ?",
+   "args": [
+    "ADMIN",
+    "I1012_D",
+    200000
+   ],
+   "columns": [
+    "DATABASE",
+    "SCHEMA",
+    "TABLENAME",
+    "OBJTYPE",
+    "OWNER",
+    "DESCRIPTION",
+    "OBJID"
+   ],
+   "rows": [
+    [
+     "I1012DB",
+     "ADMIN",
+     "I1012_D",
+     "TABLE",
+     "I1012USER",
+     null,
+     "200001"
+    ]
+   ]
+  },
+  {
+   "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM \"I1012DB\".._v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+   "args": [
+    "ADMIN",
+    "I1012_D"
+   ],
+   "columns": [
+    "DATABASE",
+    "SCHEMA",
+    "RELATION",
+    "RELATION_TYPE",
+    "ATTNUM",
+    "ATTNAME",
+    "FORMAT_TYPE",
+    "ATTNOTNULL",
+    "COLDEFAULT",
+    "DESCRIPTION",
+    "ATTTYPID",
+    "ATTCOLLENG"
+   ],
+   "rows": [
+    [
+     "I1012DB",
+     "ADMIN",
+     "I1012_D",
+     "TABLE",
+     1,
+     "ID",
+     "INTEGER",
+     false,
+     null,
+     null,
+     "23",
+     4
+    ],
+    [
+     "I1012DB",
+     "ADMIN",
+     "I1012_D",
+     "TABLE",
+     2,
+     "V",
+     "CHARACTER VARYING(20)",
+     false,
+     "'it''s \\ ; x'::\"NVARCHAR\"",
+     null,
+     "1043",
+     20
+    ]
+   ]
+  },
+  {
+   "sql": "SELECT database, schema, tablename, distseqno, attname FROM \"I1012DB\".._v_table_dist_map WHERE schema = ? AND tablename = ? ORDER BY distseqno",
+   "args": [
+    "ADMIN",
+    "I1012_D"
+   ],
+   "columns": [
+    "DATABASE",
+    "SCHEMA",
+    "TABLENAME",
+    "DISTSEQNO",
+    "ATTNAME"
+   ],
+   "rows": [
+    [
+     "I1012DB",
+     "ADMIN",
+     "I1012_D",
+     1,
+     "ID"
+    ]
+   ]
+  },
+  {
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM \"I1012DB\".._v_relation_keydata WHERE contype = 'f' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+   "args": [
+    "ADMIN",
+    "I1012_D"
+   ],
+   "columns": [
+    "DATABASE",
+    "SCHEMA",
+    "RELATION",
+    "CONSTRAINTNAME",
+    "CONSEQ",
+    "ATTNAME",
+    "PKDATABASE",
+    "PKSCHEMA",
+    "PKRELATION",
+    "PKATTNAME",
+    "PKCONSEQ",
+    "UPDT_TYPE",
+    "DEL_TYPE",
+    "MATCH_TYPE",
+    "DEFERRABLE",
+    "DEFERRED",
+    "REFCONSTRNAME"
+   ],
+   "rows": []
+  },
+  {
+   "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM \"I1012DB\".._v_table_organize_column o JOIN \"I1012DB\".._v_table t ON t.objid = o.objid WHERE o.schema = ? AND o.tablename = ? ORDER BY o.orgseqno",
+   "args": [
+    "ADMIN",
+    "I1012_D"
+   ],
+   "columns": [
+    "DATABASE",
+    "SCHEMA",
+    "TABLENAME",
+    "ORGSEQNO",
+    "ATTNAME"
+   ],
+   "rows": []
+  },
+  {
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM \"I1012DB\".._v_relation_keydata WHERE contype = 'p' AND schema = ? AND relation = ? ORDER BY conseq",
+   "args": [
+    "ADMIN",
+    "I1012_D"
+   ],
+   "columns": [
+    "DATABASE",
+    "SCHEMA",
+    "RELATION",
+    "CONSTRAINTNAME",
+    "CONSEQ",
+    "ATTNAME",
+    "DEFERRABLE",
+    "DEFERRED"
+   ],
+   "rows": []
+  },
+  {
+   "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM \"I1012DB\".._v_relation_keydata WHERE contype = 'u' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+   "args": [
+    "ADMIN",
+    "I1012_D"
+   ],
+   "columns": [
+    "DATABASE",
+    "SCHEMA",
+    "RELATION",
+    "CONSTRAINTNAME",
+    "CONSEQ",
+    "ATTNAME",
+    "DEFERRABLE",
+    "DEFERRED"
+   ],
+   "rows": []
+  },
+  {
    "sql": "SELECT database, schema, viewname, owner, description, definition FROM \"I1012DB\".._v_view WHERE schema = ? AND viewname = ?",
    "args": [
     "ADMIN",
@@ -1139,6 +1319,31 @@
      "I1012USER",
      null,
      "SELECT \"I1012_Mixed\".\"select\", \"I1012_Mixed\".\"Col Q-x\" FROM ADMIN.\"I1012_Mixed\";"
+    ]
+   ]
+  },
+  {
+   "sql": "SELECT database, schema, viewname, owner, description, definition FROM \"I1012DB\".._v_view WHERE schema = ? AND viewname = ?",
+   "args": [
+    "ADMIN",
+    "I1012_VL"
+   ],
+   "columns": [
+    "DATABASE",
+    "SCHEMA",
+    "VIEWNAME",
+    "OWNER",
+    "DESCRIPTION",
+    "DEFINITION"
+   ],
+   "rows": [
+    [
+     "I1012DB",
+     "ADMIN",
+     "I1012_VL",
+     "I1012USER",
+     null,
+     "SELECT ('it''s \\ ; x'::\"VARCHAR\")::VARCHAR(20) AS C, I1012_R.X FROM ADMIN.I1012_R;"
     ]
    ]
   },
@@ -1299,6 +1504,17 @@
    ]
   },
   {
+   "object": "table",
+   "params": {
+    "database": "I1012DB",
+    "relation": "I1012_D",
+    "schema": "ADMIN"
+   },
+   "statements": [
+    "CREATE TABLE \"ADMIN\".\"I1012_D\"\n(\n    \"ID\" INTEGER,\n    \"V\" CHARACTER VARYING(20) DEFAULT 'it''s \\ ; x'::\"NVARCHAR\"\n)\nDISTRIBUTE ON (\"ID\");"
+   ]
+  },
+  {
    "object": "view",
    "params": {
     "database": "I1012DB",
@@ -1319,6 +1535,17 @@
    },
    "statements": [
     "CREATE OR REPLACE VIEW \"ADMIN\".\"I1012_vMixed\" AS\nSELECT \"I1012_Mixed\".\"select\", \"I1012_Mixed\".\"Col Q-x\" FROM ADMIN.\"I1012_Mixed\";"
+   ]
+  },
+  {
+   "object": "view",
+   "params": {
+    "database": "I1012DB",
+    "schema": "ADMIN",
+    "view": "I1012_VL"
+   },
+   "statements": [
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"I1012_VL\" AS\nSELECT ('it''s \\ ; x'::\"VARCHAR\")::VARCHAR(20) AS C, I1012_R.X FROM ADMIN.I1012_R;"
    ]
   },
   {

@@ -148,6 +148,29 @@ func streamUntilCancel1034(stop <-chan struct{}) func(s net.Conn, queries <-chan
 	}
 }
 
+// rowsThenWait1034 sends three rows and then waits, as a server whose
+// query still runs. At a cancel request it sends the 'E' and 'Z' of a
+// cancelled query and then answers each query. It never fills the socket
+// buffer: a test that keeps the caller idle for seconds must not depend
+// on the time that TCP takes to open a closed receive window again (that
+// time made a full-buffer form of the test fail about one run in 50).
+func rowsThenWait1034(stop <-chan struct{}) func(s net.Conn, queries <-chan string, cancelled <-chan struct{}) {
+	return func(s net.Conn, queries <-chan string, cancelled <-chan struct{}) {
+		<-queries
+		row := wireDataRow("1234567890")
+		s.Write(wireJoin(wirePortal(), wireRowDesc("A"), row, row, row))
+		select {
+		case <-cancelled:
+		case <-stop:
+			return
+		}
+		s.Write(wireJoin(wireError("ERROR:  Query was cancelled.\n"), wireReady()))
+		for q := range queries {
+			answer1034(s, q)
+		}
+	}
+}
+
 // selectOne1034 runs SELECT 1 on cn and checks the answer: the connection
 // is in step after the cancel.
 func selectOne1034(t *testing.T, cn *conn) {
@@ -213,7 +236,11 @@ func TestLateCancelHardCapSlowCaller1034(t *testing.T) {
 	if n := cancels.Load(); n != 1 {
 		t.Fatalf("cancel requests: %d, want 1", n)
 	}
-	if limit := 200*time.Millisecond + 600*time.Millisecond + 2*time.Second; took > limit {
+	// 6 s of margin: the fake server fills a small socket buffer, and TCP
+	// on loopback can then take seconds to open the receive window again
+	// (the sender waits for its next zero-window probe; measured with no
+	// driver code). The drain deadline of 10 s covers that wait.
+	if limit := 200*time.Millisecond + 600*time.Millisecond + 6*time.Second; took > limit {
 		t.Fatalf("the error came after %v, more than %v", took, limit)
 	}
 	if cn.bad {
@@ -239,7 +266,7 @@ func TestLateCancelHardCapIdleCaller1034(t *testing.T) {
 	t.Cleanup(func() { cancelDrainTimeout = oldDrain })
 	stop := make(chan struct{})
 	defer close(stop)
-	cn, cancels, _ := capConn1034(t, streamUntilCancel1034(stop))
+	cn, cancels, _ := capConn1034(t, rowsThenWait1034(stop))
 	cn.queryTimeout = 100 * time.Millisecond
 	r, err := cn.QueryContext(context.Background(), "SELECT A FROM T", nil)
 	if err != nil {
@@ -264,9 +291,7 @@ func TestLateCancelHardCapIdleCaller1034(t *testing.T) {
 		t.Fatal("a caller that stopped to read got no cancel in 3 s")
 	}
 	// Idle for 2 times the drain deadline: no second cancel, and the
-	// deadline must not run while the caller does not read. The drain
-	// deadline is 1.5 s, because the race detector makes the drain of the
-	// full socket buffers slow.
+	// deadline must not run while the caller does not read.
 	time.Sleep(2 * cancelDrainTimeout)
 	back := time.Now()
 	defer func() { t.Logf("the drain after the caller came back took %v", time.Since(back)) }()

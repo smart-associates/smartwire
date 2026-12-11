@@ -265,6 +265,16 @@ ddl, err := cat.TableDDL(ctx, "", "ADMIN", "ORDERS") // []string, one statement 
   the function then reads each database in turn. If one database refuses
   the read, the call fails: a part of the answer is never returned as the
   answer.
+- **Review the DDL of objects that another user owns.** A column default,
+  a view definition, a type text and a procedure body come from the
+  catalog as text that the owner of the object wrote. The package refuses
+  an object when such a value could end its place in the DDL text: a `;`
+  outside literals, a literal, quoted name or comment with no end, or the
+  text `END_PROC` inside a procedure body. The error wraps
+  `catalog.ErrUnsafeDDL`. These checks do not make the DDL safe to run. A
+  default expression, a view query and a procedure body still run with
+  your rights when you run the DDL or use the object. Read the DDL of an
+  object that you do not own before you run it.
 - **Limits.** The table rule refuses an external table and a temporary
   table. A view text is the text that NPS keeps after it rewrites the
   view. `CREATE SEQUENCE` starts at the next value of the sequence. A table

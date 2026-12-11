@@ -81,31 +81,53 @@ var placeholderRe = regexp.MustCompile(`\{([a-z_][a-z0-9_]*)(?::(ident|literal))
 // never scanned again. {f} is the raw text, {f:ident} a quoted identifier
 // and {f:literal} a string literal. A NULL has no identifier and no
 // literal form: that is an error, never the text of a wrong name.
-func format(template string, get lookup) (string, error) {
-	var ferr error
-	out := placeholderRe.ReplaceAllStringFunc(template, func(m string) string {
-		if ferr != nil {
-			return ""
+//
+// A raw value is checked before it goes in (fragment.go). A value between
+// BEGIN_PROC and END_PROC is a procedure body. Each other raw value is SQL
+// text; ends is true when the template ends a statement, and then the
+// value at the end of the template may end with one ';'. The text of a
+// part ('parts' of the clause) was checked when the part was made.
+func format(template string, get lookup, parts map[string]part, ends bool) (string, error) {
+	var out strings.Builder
+	last := 0
+	for _, m := range placeholderRe.FindAllStringSubmatchIndex(template, -1) {
+		name := template[m[2]:m[3]]
+		kind := ""
+		if m[4] >= 0 {
+			kind = template[m[4]:m[5]]
 		}
-		sub := placeholderRe.FindStringSubmatch(m)
-		v, err := get(sub[1])
+		v, err := get(name)
 		if err != nil {
-			ferr = err
-			return ""
+			return "", err
 		}
-		if sub[2] != "" && v == nil {
-			ferr = fmt.Errorf("catalog: the DDL field %q is NULL, so it has no %s form", sub[1], sub[2])
-			return ""
+		if kind != "" && v == nil {
+			return "", fmt.Errorf("catalog: the DDL field %q is NULL, so it has no %s form", name, kind)
 		}
-		switch sub[2] {
+		out.WriteString(template[last:m[0]])
+		last = m[1]
+		switch kind {
 		case "ident":
-			return QuoteIdent(text(v))
+			out.WriteString(QuoteIdent(text(v)))
 		case "literal":
-			return QuoteLiteral(text(v))
+			out.WriteString(QuoteLiteral(text(v)))
+		default:
+			raw := text(v)
+			if _, isPart := parts[name]; !isPart {
+				var cerr error
+				if strings.HasSuffix(template[:m[0]], bodyOpen) && strings.HasPrefix(template[m[1]:], bodyClose) {
+					cerr = checkBody(raw)
+				} else {
+					cerr = CheckFragment(raw, ends && m[1] == len(template))
+				}
+				if cerr != nil {
+					return "", fmt.Errorf("catalog: the catalog value %q is refused: %v: %w", name, cerr, ErrUnsafeDDL)
+				}
+			}
+			out.WriteString(raw)
 		}
-		return text(v)
-	})
-	return out, ferr
+	}
+	out.WriteString(template[last:])
+	return out.String(), nil
 }
 
 // fieldLookup finds a field in the list values of a group, the parts of
@@ -126,7 +148,7 @@ func fieldLookup(c clause, row, objRow Row, params Params, extra map[string]stri
 			if ok {
 				t = p.Then
 			}
-			return format(t, get)
+			return format(t, get, c.Parts, false)
 		}
 		if v, ok := row[name]; ok {
 			return v, nil
@@ -145,7 +167,10 @@ func fieldLookup(c clause, row, objRow Row, params Params, extra map[string]stri
 // DDL returns the statements that make the object again, in order, each
 // with its terminator. object is an object name of the file: "table",
 // "view", "procedure", "synonym" or "sequence". An object that does not
-// exist is an error that wraps ErrNotFound, never empty DDL.
+// exist is an error that wraps ErrNotFound, never empty DDL. An object
+// with a catalog value that could end its place in the DDL text is an
+// error that wraps ErrUnsafeDDL. Review the DDL of an object that another
+// user owns before you run it (see the package text).
 func (c *Catalog) DDL(ctx context.Context, object string, params Params) ([]string, error) {
 	obj, err := c.file.object(object, c.version)
 	if err != nil {
@@ -212,7 +237,7 @@ func (c *Catalog) DDL(ctx context.Context, object string, params Params) ([]stri
 	}
 	var statements []string
 	current := -1
-	for _, cname := range obj.ClauseOrder {
+	for ci, cname := range obj.ClauseOrder {
 		cl := obj.Clauses[cname]
 		src := []Row{objRow}
 		if cl.Source != "" {
@@ -258,7 +283,7 @@ func (c *Catalog) DDL(ctx context.Context, object string, params Params) ([]stri
 					}
 					extra[listName] = strings.Join(idents, ", ")
 				}
-				item, err := format(cl.Template, fieldLookup(cl, grp[0], objRow, params, extra))
+				item, err := format(cl.Template, fieldLookup(cl, grp[0], objRow, params, extra), listParts(cl, extra), false)
 				if err != nil {
 					return nil, err
 				}
@@ -266,7 +291,10 @@ func (c *Catalog) DDL(ctx context.Context, object string, params Params) ([]stri
 			}
 		} else {
 			for _, r := range kept {
-				item, err := format(cl.Template, fieldLookup(cl, r, objRow, params, nil))
+				// A template ends a statement when its clause makes one
+				// statement for each row, or when it is the last clause
+				// before the next statement.
+				item, err := format(cl.Template, fieldLookup(cl, r, objRow, params, nil), cl.Parts, endsStatement(obj, ci))
 				if err != nil {
 					return nil, err
 				}
@@ -320,4 +348,29 @@ func describe(params Params) string {
 		parts[i] = fmt.Sprintf("%s=%q", name, text(params[name]))
 	}
 	return "(" + strings.Join(parts, ", ") + ")"
+}
+
+// listParts returns the names whose text the renderer made itself: the
+// parts of the clause and the identifier lists of a group.
+func listParts(cl clause, extra map[string]string) map[string]part {
+	out := map[string]part{}
+	for name, p := range cl.Parts {
+		out[name] = p
+	}
+	for name := range extra {
+		out[name] = part{}
+	}
+	return out
+}
+
+// endsStatement tells whether the template of clause ci is the end of a
+// statement. That is so when the clause makes one statement for each row,
+// or when it renders the object row only and the next clause starts a new
+// statement. Rows that a separator joins do not end a statement.
+func endsStatement(obj *ddlObject, ci int) bool {
+	cl := obj.Clauses[obj.ClauseOrder[ci]]
+	if cl.Source != "" {
+		return cl.NewStatement
+	}
+	return ci+1 >= len(obj.ClauseOrder) || obj.Clauses[obj.ClauseOrder[ci+1]].NewStatement
 }

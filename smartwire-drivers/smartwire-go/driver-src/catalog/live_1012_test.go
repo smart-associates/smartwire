@@ -34,7 +34,10 @@ type liveObjects struct {
 	Setup  []string `json:"setup"`
 	Drops  []string `json:"drops"`
 	Tables []string `json:"tables"`
-	Plan   []struct {
+	// Literal is the text of the default of I1012_D.V and of the column C
+	// of the view I1012_VL.
+	Literal string `json:"literal"`
+	Plan    []struct {
 		Object string            `json:"object"`
 		Params map[string]string `json:"params"`
 	} `json:"plan"`
@@ -191,6 +194,25 @@ func TestLive1012CatalogAndDDL(t *testing.T) {
 				}
 			}
 			t.Logf("round trip: %d catalog reads are equal before and after", len(keys))
+			// The default and the view literal with ', \ and ; are data
+			// after the round trip: no part of them ran as SQL.
+			if _, err := db.ExecContext(ctx, "INSERT INTO I1012_R VALUES (1)"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, "INSERT INTO I1012_D (ID) VALUES (1)"); err != nil {
+				t.Fatal(err)
+			}
+			var fromDefault, fromView string
+			if err := db.QueryRowContext(ctx, "SELECT V FROM I1012_D").Scan(&fromDefault); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.QueryRowContext(ctx, "SELECT C FROM I1012_VL").Scan(&fromView); err != nil {
+				t.Fatal(err)
+			}
+			if fromDefault != objects.Literal || fromView != objects.Literal {
+				t.Errorf("after the round trip the default gives %q and the view gives %q, want %q", fromDefault, fromView, objects.Literal)
+			}
+			t.Logf("after the round trip: default %q, view literal %q", fromDefault, fromView)
 		})
 	}
 }
@@ -286,7 +308,7 @@ func liveLists(t *testing.T, ctx context.Context, cat *catalog.Catalog, database
 			t.Errorf("tables (database %q): %v, want %v", db, got, wantTables)
 		}
 		rows = must("views")(cat.Views(ctx, db, "", "I1012%"))
-		if got := names(rows, "viewname"); !reflect.DeepEqual(got, []string{"I1012_V", "I1012_vMixed"}) {
+		if got := names(rows, "viewname"); !reflect.DeepEqual(got, []string{"I1012_V", "I1012_VL", "I1012_vMixed"}) {
 			t.Errorf("views (database %q): %v", db, got)
 		}
 		rows = must("procedures")(cat.Procedures(ctx, db, "", "I1012%"))

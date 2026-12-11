@@ -19,6 +19,16 @@
 //
 // A failed catalog read is an error. It is never an empty list. A lookup
 // of one object that finds no row gives an error that wraps ErrNotFound.
+//
+// # DDL of objects that another user owns
+//
+// A column default, a view definition, a type text and a procedure body
+// are text that the owner of the object wrote. DDL refuses an object when
+// such a value could end its place in the statement (ErrUnsafeDDL, see
+// CheckFragment). That does not make the DDL safe to run: a default
+// expression, a view query and a procedure body still run with the rights
+// of the user who runs the DDL or uses the object. Read the DDL of an
+// object that you do not own before you run it.
 package catalog
 
 import (
