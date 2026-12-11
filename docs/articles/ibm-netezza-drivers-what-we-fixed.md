@@ -1588,6 +1588,8 @@ fails on the old code. The fixes are in public pull requests in the
 [SmartWire repository](https://github.com/smart-associates/smartwire), and the
 changelog of each fork lists every change with its issue number.
 
+This article lists defects. The other half of the work, what we tested and where the tests and the live transcripts are, is in [What we tested](../what-we-tested.md).
+
 Some of these defects are now IBM issues that have stayed open for years.
 nzpyida has had no upstream commit since November 2023. If you run any of
 these four libraries against a Netezza appliance in production, check your

@@ -50,6 +50,16 @@ See [`smartwire-drivers/TLS-CERTIFICATES.md`](smartwire-drivers/TLS-CERTIFICATES
 When you want the stronger guarantee, see
 [`smartwire-drivers/TLS-CERTIFICATES.md`](smartwire-drivers/TLS-CERTIFICATES.md).
 
+## What we tested
+
+Each driver has offline tests that CI runs on each change, and live tests that
+we run on NPS 7.2 and NPS 11.2. [`docs/what-we-tested.md`](docs/what-we-tested.md)
+says what we checked and where the evidence is: login and Kerberos, TLS, values
+bound into SQL, the cancel rule that keeps NPS 7.2 from restarting, memory
+during large reads, the data types in our differential test, encodings,
+external-table load and unload, catalog and metadata calls, the installers and
+reproducible builds. It also shows how to run the tests yourself.
+
 ## Licence
 
 MIT for the code Smart Associates authored (see [`LICENSE`](LICENSE)).
