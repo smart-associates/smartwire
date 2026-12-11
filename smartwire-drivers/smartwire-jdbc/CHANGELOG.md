@@ -1,5 +1,41 @@
 # smartwire-jdbc changelog
 
+## 0.2.13 (December 2026)
+
+- **Fixed: a cancel request could reach the server after the end of the
+  statement (#1064).** In a transaction NPS then aborts the transaction, and
+  NPS 11.2 sends a late error. The driver read that error as the answer of
+  the next statement, so each later statement read the answer of the
+  statement before it. The query timeout and `cancel()` now hold the cancel
+  request while the driver reads bytes that are already here; the end of
+  the answer voids it. The driver sends a held cancel after a read that
+  finds no byte for 5 ms, after 8 MiB or 1 s of reads, or after 30 s. When
+  a cancel still crosses the end of the answer, the driver reads the late
+  error (it waits at most 0.5 s), fails the call with 57014, marks the
+  transaction failed and keeps the connection. `commit()` then throws
+  40000. A timeout between the BEGIN of the driver and the statement sends
+  no cancel request, and the statement is not sent.
+- **Fixed: `close()` could close the socket under a metadata query
+  (#1076).** Metadata calls, `commit()`, `rollback()`, `getSchema()` and
+  the other connection-level queries are now runs, as a statement is.
+  `close()` and `abort()` from another thread, the close of a pooled
+  connection and the close of a pooled handle send a cancel request and
+  read the answer before they go on. NPS 7.2 restarts when a client closes
+  its socket under a running query.
+- **Changed: JSON, JSONB and JSONPATH values decode as UTF-8, else LATIN9
+  (#1063).** NPS 11.2 sends these values in LATIN9 when every character
+  exists in LATIN9, and in UTF-8 otherwise. Before, a LATIN9 value with an
+  accent failed with 22021. The new connection property `json_encoding`
+  (`auto`, `utf8`, `latin9`) forces one decode. With `auto`, a LATIN9 value
+  whose bytes are also valid UTF-8 reads as the UTF-8 text.
+- **Added: DDL reconstruction (#956).**
+  `connection.unwrap(SmartWireCatalog.class)` gives `getDdl`,
+  `getDdlStatements` and `getDdlKinds` for a table, view, procedure, synonym
+  and sequence. The queries and the DDL rules come from the shipped copy of
+  `catalog-queries.json`, the file that every SmartWire driver uses.
+- **Changed: the contact address** in the blog pages of the driver folder
+  is `smartwire-support@smart.associates` (#936).
+
 ## 0.2.12 (December 2026)
 
 - **Changed: the Maven name and description.** They now name the two
