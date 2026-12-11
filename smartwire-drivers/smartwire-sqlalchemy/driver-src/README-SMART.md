@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`0.2.12`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`0.2.13`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -74,8 +74,8 @@ nzpy driver) via both entry points and `registry.register`, so
 ```bash
 pip install smartwire-sqlalchemy        # from PyPI, from 0.2.12; installs smartwire too
 # or the wheel files: the driver first
-pip install smartwire-0.2.12-py3-none-any.whl
-pip install smartwire_sqlalchemy-0.2.12-py3-none-any.whl
+pip install smartwire-0.2.13-py3-none-any.whl
+pip install smartwire_sqlalchemy-0.2.13-py3-none-any.whl
 ```
 
 ```python
@@ -191,6 +191,15 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   indexes. They stay in `CREATE TABLE`. A `UNIQUE` `Index(...)` is skipped
   with a louder WARNING, because it no longer keeps uniqueness. NPS does not
   enforce `UNIQUE` in any case.
+
+## 0.2.13 (December 2026) - the catalog queries come from the shared catalog file (#1019)
+
+- #1019: every reflection method of the dialect reads the catalog through `smartwire.catalog`, which takes each query from the file `catalog-queries.json` that all SmartWire drivers share. Before, each method held its own SQL text. The dependency is now `smartwire>=0.2.13`.
+- New: `Inspector.get_sequence_names()`, and on the SmartWire inspector `get_procedure_names()`, `get_procedures()`, `get_ddl(kind, name, schema=None, **more)` and `get_ddl_statements(...)` for a table, a view, a procedure, a sequence or a synonym.
+- `get_view_definition()` of a view that is not there raises `NoSuchTableError`. Before, it returned `None`.
+- `has_table()` is also true for a view, as SQLAlchemy 2.0 defines it.
+- `Inspector.get_foreign_table_names()` returns the external tables. Before, its query read a column that `_v_table` does not have, so every call failed.
+- A URL option `?json_encoding=auto|utf8|latin9` reaches the driver (#1063).
 
 ## 0.2.12 (December 2026) - on PyPI, the driver dependency is `smartwire` (#941)
 
