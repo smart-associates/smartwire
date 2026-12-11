@@ -42,6 +42,8 @@ export interface ExtOptions {
   localDataDir: string | undefined;
   unloadOverwrite: boolean;
   unloadTimestamp: boolean;
+  /** The identity of localDataDir at connect(): its device and inode. */
+  rootId?: { dev: bigint; ino: bigint };
 }
 
 /** Test hooks: a test replaces these to make a step fail. */
@@ -111,7 +113,10 @@ export class Sink {
 
 /** The checked file of a load. */
 export interface LoadFile {
-  /** Open with O_NONBLOCK: read it directly only when it is not a FIFO. */
+  /**
+   * Open with O_NONBLOCK. A read of a FIFO gives 0 bytes before a writer
+   * opens it, so the caller waits for the writer first (a blocking open).
+   */
   fd: number;
   target: string;
   fifo: boolean;
@@ -206,6 +211,24 @@ export class ExtStatement {
   }
 
   /**
+   * True when a directory above the canonical path `real` IS localDataDir:
+   * the same device and inode as at connect(). A path string can pass the
+   * compare and still be elsewhere: when the directory was replaced after
+   * connect(), or on a file system that folds names. The identity cannot.
+   */
+  private belowRoot(root: string, real: string): boolean {
+    const id = this.o.rootId ?? fs.statSync(root, { bigint: true });
+    let d = path.dirname(real);
+    for (;;) {
+      const st = fs.statSync(d, { bigint: true });
+      if (st.dev === id.dev && st.ino === id.ino) return true;
+      const up = path.dirname(d);
+      if (up === d) return false;
+      d = up;
+    }
+  }
+
+  /**
    * The canonical path of a file that the server names, or undefined when
    * localDataDir refuses it. Without localDataDir the name is used as it is.
    * The file often does not exist yet, so the PARENT is resolved and the
@@ -287,7 +310,10 @@ export class ExtStatement {
         if (now.dev !== st.dev || now.ino !== st.ino) why = "the file changed between the check and the open";
       }
       if (why === undefined && !inside(root, real)) why = `the opened file is ${JSON.stringify(real)}, outside localDataDir`;
-      else if (why === undefined && before !== undefined && (before.dev !== st.dev || before.ino !== st.ino)) {
+      else if (why === undefined && !this.belowRoot(root, real)) {
+        why = `the opened file is ${JSON.stringify(real)}, and no directory above it is the localDataDir of connect() ` +
+          "(the directory was replaced)";
+      } else if (why === undefined && before !== undefined && (before.dev !== st.dev || before.ino !== st.ino)) {
         why = "the file changed between the check and the open";
       } else if (why === undefined && st.isFIFO()) {
         // A FIFO passes.
@@ -557,6 +583,7 @@ export class ExtStatement {
 /** Check the external-table options of connect(), before any network I/O. */
 export function checkExtOptions(o: { localDataDir?: unknown; unloadOverwrite?: unknown; unloadTimestamp?: unknown }): ExtOptions {
   const dir = o.localDataDir;
+  let rootId: ExtOptions["rootId"];
   if (dir !== undefined) {
     if (typeof dir !== "string" || dir === "") {
       throw new SmartWireError("localDataDir must be a non-empty directory path; no connection was opened");
@@ -568,6 +595,8 @@ export function checkExtOptions(o: { localDataDir?: unknown; unloadOverwrite?: u
       throw new SmartWireError(`localDataDir ${JSON.stringify(dir)} cannot be read: ${(e as Error).message}; no connection was opened`, { cause: e });
     }
     if (!st.isDirectory()) throw new SmartWireError(`localDataDir ${JSON.stringify(dir)} is not a directory; no connection was opened`);
+    const id = fs.statSync(dir, { bigint: true });
+    rootId = { dev: id.dev, ino: id.ino };
   }
   for (const k of ["unloadOverwrite", "unloadTimestamp"] as const) {
     if (o[k] !== undefined && typeof o[k] !== "boolean") throw new SmartWireError(`${k} must be true or false; no connection was opened`);
@@ -576,5 +605,6 @@ export function checkExtOptions(o: { localDataDir?: unknown; unloadOverwrite?: u
     localDataDir: dir as string | undefined,
     unloadOverwrite: (o.unloadOverwrite as boolean | undefined) ?? false,
     unloadTimestamp: (o.unloadTimestamp as boolean | undefined) ?? false,
+    rootId,
   };
 }

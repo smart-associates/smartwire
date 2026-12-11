@@ -532,6 +532,31 @@ describe("FIFOs", { skip: process.platform === "win32" }, () => {
     }
   });
 
+  it("stalled FIFO loads never hold a thread of the pool: file I/O still works after five of them", async () => {
+    // The pool has 4 threads. A blocking read of a silent FIFO would hold one
+    // for each load, and the fifth would stop every fs call and DNS lookup.
+    let n = 0;
+    const conn = await open({}, async (_sql, s) => {
+      const p = fifo(`in${n++}.fifo`);
+      sh("exec > \"$1\"; sleep 30", p);
+      s.write(l(p));
+      s.write(i32(0, 65536));
+      await readLoad(s);
+      s.write(Buffer.concat([x(), E("ERROR:  Query was cancelled."), Z()]));
+    });
+    for (let k = 0; k < 5; k++) {
+      await assert.rejects(conn.query("load", undefined, { timeout: 500 }), (err: SmartWireError) => err.sqlstate === "57014");
+    }
+    const probe = path.join(dir, "probe.txt");
+    fs.writeFileSync(probe, "ok");
+    const read = await Promise.race([
+      fs.promises.readFile(probe, "utf8"),
+      new Promise<string>((r) => setTimeout(() => r("the thread pool is blocked"), 2000)),
+    ]);
+    assert.equal(read, "ok");
+    await usable(conn);
+  });
+
   it("a FIFO swapped between the check and the blocking open is refused", async () => {
     const p = fifo("in.fifo");
     extHooks.beforeFifoOpen = (t) => {
@@ -613,6 +638,24 @@ describe("review items", () => {
     } finally {
       fs.rmSync(outside, { recursive: true, force: true });
     }
+  });
+
+  it("localDataDir replaced after connect(): the same path is another directory, and the driver refuses it", async () => {
+    const root = path.join(dir, "root");
+    const moved = path.join(dir, "root.moved");
+    fs.mkdirSync(root);
+    extHooks.beforeOpen = () => {
+      // The path string still passes; only the identity of the directory shows the swap.
+      if (!fs.existsSync(moved)) {
+        fs.renameSync(root, moved);
+        fs.mkdirSync(root);
+      }
+    };
+    const conn = await open({ localDataDir: root }, unloadAnswer("t.dat", [Buffer.from("A")]));
+    await assert.rejects(conn.query("unload"), /no directory above it is the localDataDir of connect\(\)/);
+    assert.deepEqual(fs.readdirSync(root), [], "nothing stays in the replaced directory");
+    assert.deepEqual(fs.readdirSync(moved), []);
+    await usable(conn);
   });
 
   it("the containment compare is exact: a directory that differs only in case is outside, on every platform", async () => {

@@ -1515,10 +1515,11 @@ export class Connection {
    * autocommit load would commit 0 rows. A cancel of the caller during the
    * load also sends the ERROR frame and stops the data.
    *
-   * The reads run in the thread pool (fs.read), never on the event loop:
-   * a FIFO with a slow or silent writer must not stop the timers of the
-   * query timeout, the cancel and the guard. Only a read of 0 bytes is the
-   * end of the file: a pipe gives short reads in the middle of its data.
+   * The reads run in the thread pool (fs.read), never on the event loop,
+   * and a FIFO is read non-blocking: a slow or silent writer must not stop
+   * the timers of the query timeout, the cancel and the guard, and must not
+   * hold a thread of the pool. Only a read of 0 bytes is the end of the
+   * file: a pipe gives short reads in the middle of its data.
    */
   private async extLoad(ext: ExtStatement): Promise<void> {
     // 9.10.1: the server waits for the file, so the answer is not complete:
@@ -1556,7 +1557,6 @@ export class Connection {
     const stop = this.stopWaiter();
     // A thread-pool open or read that a stop left behind: close its file when it ends.
     let pending: Promise<unknown> | undefined;
-    let fd = f.fd;
     const cancelled = (): void => {
       ext.loadError = `the statement stopped during the load: ${this.stopReason() ?? "stopped"}`;
       // The cancel request is on its way; the cancel drain bounds the wait.
@@ -1565,8 +1565,11 @@ export class Connection {
     try {
       if (f.fifo) {
         // The checked descriptor is non-blocking: a read of it gives 0 bytes
-        // before any writer opens. Open the FIFO again, blocking, in the
-        // thread pool, and require the same file.
+        // before any writer opens. Wait for the writer: open the FIFO again,
+        // blocking, in the thread pool, and require the same file. A stop
+        // ends that open (unblockFifo). The reads then use the checked,
+        // non-blocking descriptor, so a silent writer never holds a thread
+        // of the pool (four stalled loads would stop all file I/O and DNS).
         extHooks.beforeFifoOpen(f.target);
         const op = fsOpen(f.target, f.reopenFlags);
         const got = await Promise.race([op, stop.stopped]);
@@ -1576,16 +1579,21 @@ export class Connection {
           cancelled();
           return;
         }
-        const st = fs.fstatSync(got, { bigint: true });
-        if (!st.isFIFO() || st.dev !== f.dev || st.ino !== f.ino) {
+        let same: boolean;
+        try {
+          const st = fs.fstatSync(got, { bigint: true });
+          same = st.isFIFO() && st.dev === f.dev && st.ino === f.ino;
+        } finally {
           fs.closeSync(got);
+        }
+        if (!same) {
           ext.loadError = `load: ${name} changed between the check and the open`;
           this.extSendLoadError(true);
           return;
         }
-        fd = got; // the checked descriptor f.fd closes in the finally
       }
       const buf = Buffer.alloc(block);
+      let idle = 1; // the wait after a read that found no data in the FIFO (ms)
       for (;;) {
         if (this.stopReason() !== undefined) {
           cancelled();
@@ -1595,18 +1603,30 @@ export class Connection {
         let n = 0;
         let eof = false;
         while (n < block) {
-          const op = fsRead(fd, buf, n, block - n, null);
+          const op = fsRead(f.fd, buf, n, block - n, null);
           let got: { bytesRead: number } | typeof STOPPED;
           try {
             got = await Promise.race([op, stop.stopped]);
           } catch (e) {
+            if (f.fifo && (e as NodeJS.ErrnoException).code === "EAGAIN") {
+              // A writer has the FIFO open and is silent. Wait off the
+              // event loop queue, at most 50 ms a turn, until data or a stop.
+              let timer: NodeJS.Timeout | undefined;
+              const woke = await Promise.race([new Promise<void>((r) => { timer = setTimeout(r, idle); }), stop.stopped]);
+              clearTimeout(timer);
+              if (woke === STOPPED) {
+                cancelled();
+                return;
+              }
+              idle = Math.min(idle * 2, 50);
+              continue;
+            }
             ext.loadError = `load: cannot read ${name}: ${(e as Error).message}`;
             this.extSendLoadError(true);
             return;
           }
           if (got === STOPPED) {
             pending = op.catch(() => undefined);
-            if (f.fifo) this.unblockFifo(f.target);
             cancelled();
             return;
           }
@@ -1614,6 +1634,7 @@ export class Connection {
             eof = true;
             break;
           }
+          idle = 1;
           n += got.bytesRead;
         }
         if (n > 0) {
@@ -1629,18 +1650,15 @@ export class Connection {
       this.write(done);
     } finally {
       stop.dispose();
-      const close = fd;
+      const close = f.fd;
       if (pending !== undefined) void pending.finally(() => fs.close(close, () => undefined));
       else fs.closeSync(close);
-      if (f.fifo && fd !== f.fd) fs.closeSync(f.fd);
     }
   }
 
   /**
    * After a stop, a thread-pool open of a FIFO waits for a writer. Open the
    * FIFO for write (non-blocking) and close it: the waiting open then ends.
-   * A read that waits on a silent writer ends when that writer writes or
-   * closes; the driver closes the file then.
    */
   private unblockFifo(target: string): void {
     try {
