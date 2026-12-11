@@ -504,6 +504,32 @@ jobs:
       - run: dotnet run --project tests/TlsPinTest
         working-directory: smartwire-drivers/smartwire-dotnet
 
+  node:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' node ') }}
+    name: node driver (lint, type check, offline tests) on Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 18: the oldest Node.js that package.json allows; 24: the current LTS.
+        node: ["18", "24"]
+    defaults: {run: {working-directory: smartwire-drivers/smartwire-node}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: {node-version: "${{ matrix.node }}"}
+      - run: npm ci
+      # ESLint 10 needs Node.js 20 or later, so the lint runs on the current LTS only.
+      - name: lint
+        if: ${{ matrix.node == '24' }}
+        run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      # The fake-server suite (TLS tests make their certificate with openssl).
+      # The live run (test/live.ts) needs lab appliances and runs outside CI.
+      - run: npm test
+
   scripting:
     needs: changes
     if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' ruby ') || contains(needs.changes.outputs.list, ' perl ') || contains(needs.changes.outputs.list, ' php ') || contains(needs.changes.outputs.list, ' c ') }}
