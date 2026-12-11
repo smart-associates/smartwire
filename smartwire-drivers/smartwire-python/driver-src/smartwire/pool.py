@@ -44,6 +44,7 @@ session that fails it is closed and replaced. A session that was idle for
 max_idle seconds or more is closed. At max_size, acquire() waits for a
 return, and raises PoolTimeoutError after acquire_timeout seconds.
 """
+import contextlib
 import threading
 import time
 import weakref
@@ -328,7 +329,8 @@ class Pool(object):
         if reason is not None:
             conn.log.info("pool: the session is closed, not reused: %s",
                           reason)
-            self.discarded += 1
+            with self._cv:
+                self.discarded += 1     # review N3: one writer at a time
             self._drop(conn)
             return
         with self._cv:
@@ -385,7 +387,12 @@ class Pool(object):
                 lock.release()
             if conn._sock is None:
                 return "the open result could not be ended"
-        if conn._running is not None or conn._cancel_inflight > 0:
+        # Review N2: read the statement state under the cancel lock of the
+        # session, as the end of a run writes it.
+        lock = getattr(conn, "_cancel_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            busy = conn._running is not None or conn._cancel_inflight > 0
+        if busy:
             return "a statement or a cancel request still runs"
         for cur in list(lease.cursors):
             try:

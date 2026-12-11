@@ -212,7 +212,9 @@ def test_classifier():
              "create local temp table t (a int)", "select * into temp t "
              "from x", "with a as (select 1) select * into temp t from a",
              "SET/**/SCHEMA x", "select 1; set a = 1", "lock table t",
-             "select 1 /* /* */ */", "select 'x", b"SET x = 1", None)
+             "select 1 /* /* */ */", "select 'x", b"SET x = 1", None,
+             # Review N1: a bare CREATE or ALTER (as the .NET pool).
+             "CREATE", "alter", "create;", "select 1; ALTER")
     clean = ("select 1", "SELECT 'set x'", "create table t (a int)",
              "alter table t add column b int", "insert into t values "
              "('a;set')", "-- set\nselect 1", "drop table t", "begin",
@@ -352,6 +354,32 @@ def test_max_idle_closes_old_end():
     assert pool.idle == 1 and pool.size == 1, (pool.idle, pool.size)
     pool.close()
     print("ok   max_idle closes old idle sessions under a steady load")
+
+
+def test_reset_reads_running_under_lock():
+    """Review N2: the return reads the statement state of the session
+    under its cancel lock. A statement end that holds the lock (as the
+    end of a run does) is seen complete, so the session is reused."""
+    pool = _pool(max_size=1)
+    lease = pool.acquire()
+    conn = _real(lease)
+    holding = threading.Event()
+
+    def statement_end():
+        with conn._cancel_lock:
+            conn._running = 5
+            holding.set()
+            time.sleep(0.3)
+            conn._running = None
+    t = threading.Thread(target=statement_end)
+    t.start()
+    holding.wait(2)
+    lease.close()
+    t.join()
+    assert pool.discarded == 0 and conn._sock is not None, (
+        "the return read the statement state outside the lock")
+    pool.close()
+    print("ok   the return reads the statement state under the cancel lock")
 
 
 def test_close():

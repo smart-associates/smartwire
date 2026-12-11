@@ -2409,6 +2409,10 @@ def _changes_session(sql):
         if first not in _SESSION_CLEAN_KEYWORDS:
             return True
         second = words[1] if len(words) > 1 else ""
+        if first in ("CREATE", "ALTER") and not second:
+            # Review N1: a bare CREATE or ALTER says nothing about what it
+            # changes: fail closed (as the .NET pool).
+            return True
         if first == "CREATE" and second in _TEMP_WORDS:
             return True
         if first == "ALTER" and second == "SESSION":
