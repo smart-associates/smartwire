@@ -206,6 +206,56 @@ def _check_char_encoding(value) -> str:
     return codec
 
 
+# #1063 (docs/session-settings.md 9.11): NPS 11.2 has no fixed wire encoding
+# for JSON, JSONB and JSONPATH. When every character of a value exists in
+# LATIN9, the server sends LATIN9 bytes; else it sends the UTF-8 bytes of
+# the whole value (measured). The wire has no marker. So "auto" decodes as
+# UTF-8 and, when the bytes are not valid UTF-8, as LATIN9. "utf8" and
+# "latin9" force one decode for a site that knows what it stores.
+# Server limit: a LATIN9 value whose bytes are also valid UTF-8 ("Ã©",
+# bytes c3 a9) reads as the UTF-8 character ("é") with "auto".
+_JSON_ENCODINGS = {"auto": "auto", "utf-8": "utf8", "iso8859-15": "latin9"}
+_JSON_OIDS = {2652: "JSON", 2653: "JSONB", 2654: "JSONPATH"}   # the 'T' type OIDs
+
+
+def _check_json_encoding(value) -> str:
+    """#1063: "auto", "utf8" or "latin9" for the json_encoding option, or
+    raise SmartWireError before any network I/O. Case and the spellings
+    utf-8, latin-9 and iso-8859-15 do not matter. An unknown value never
+    falls back to "auto" in silence."""
+    mode = None
+    if isinstance(value, str) and value.strip():
+        name = value.strip().lower()
+        if name == "auto":
+            mode = "auto"
+        else:
+            try:
+                mode = _JSON_ENCODINGS.get(
+                    _codecs.lookup(_CHAR_ENCODING_SPELLINGS.get(name, name)).name)
+            except LookupError:
+                mode = None
+    if mode is None:
+        raise SmartWireError(
+            f"json_encoding must be auto, utf8 or latin9 (got {value!r});"
+            " no connection was opened")
+    return mode
+
+
+def _json_text(raw: bytes, mode: str) -> str:
+    """#1063: the text of a JSON, JSONB or JSONPATH value. "auto": UTF-8,
+    and LATIN9 when the bytes are not valid UTF-8 (LATIN9 has a character
+    for every byte, so this never fails). "utf8" raises UnicodeDecodeError
+    for bad bytes; the caller turns that into 22021 after the 'Z'."""
+    if mode == "latin9":
+        return str(raw, "iso8859-15")
+    try:
+        return str(raw, "utf-8")
+    except UnicodeDecodeError:
+        if mode == "utf8":
+            raise
+        return str(raw, "iso8859-15")
+
+
 class SmartWireError(Exception):
     """The server's error text (or a clear client-side message), verbatim.
 
@@ -369,13 +419,15 @@ class _Dbos:
     # codec cannot decode. The caller raises after the answer ends, as for
     # type_error, so the stream stays in step.
     char_error: Optional[Tuple[int, str]] = None
-    # #997: (field index, type name, reason) of the first NCHAR, NVARCHAR,
-    # JSON or unknown-type value that is not valid UTF-8. These types are
-    # always UTF-8, so char_varchar_encoding does not apply to them.
+    # #997: (field index, type name, reason) of the first NCHAR or NVARCHAR
+    # value that is not valid UTF-8 (always UTF-8, so char_varchar_encoding
+    # does not apply), or of a JSON value with json_encoding "utf8" (#1063).
     utf8_error: Optional[Tuple[int, str, str]] = None
+    json_encoding = "auto"              # #1063: see _json_text
 
     def __init__(self, body: bytes, text_values: bool = False,
-                 encoding: str = _DEFAULT_CHAR_ENCODING):
+                 encoding: str = _DEFAULT_CHAR_ENCODING, json_encoding: str = "auto"):
+        self.json_encoding = json_encoding
         # #453: False gives typed values; True gives the str form of 0.3.8.
         self.text_values = text_values
         self.encoding = encoding
@@ -458,8 +510,7 @@ class _Dbos:
             return bytes(raw)
 
     def _utf8(self, raw: bytes, i: int):
-        """#997: an NCHAR, NVARCHAR, JSON or unknown-type value. These are
-        always UTF-8. Before, errors="replace" turned bad bytes into U+FFFD
+        """#997: an NCHAR or NVARCHAR value. These are always UTF-8. Before, errors="replace" turned bad bytes into U+FFFD
         with no error, so damaged data read as good data. Now bad bytes
         record utf8_error and stay raw bytes in the row; the caller raises
         22021 after the 'Z', so the connection stays in step."""
@@ -468,6 +519,16 @@ class _Dbos:
         except UnicodeDecodeError as exc:
             if self.utf8_error is None:
                 self.utf8_error = (i, _DBOS_TYPE_NAMES.get(self.ftype[i], "text"), exc.reason)
+            return bytes(raw)
+
+    def _json(self, raw: bytes, i: int):
+        """#1063: a JSON, JSONB or JSONPATH value (see _json_text). Only
+        json_encoding "utf8" can fail; the error is reported as for _utf8."""
+        try:
+            return _json_text(raw, self.json_encoding)
+        except UnicodeDecodeError as exc:
+            if self.utf8_error is None:
+                self.utf8_error = (i, _DBOS_TYPE_NAMES.get(self.ftype[i], "JSON"), exc.reason)
             return bytes(raw)
 
     def _varying(self, rec: bytes, p: int) -> bytes:
@@ -501,7 +562,9 @@ class _Dbos:
         if t in (_T_VARCHAR, _T_VARFIXEDCHAR):
             s = self._char(self._varying(rec, p), i)
             return s.ljust(flen) if t == _T_VARFIXEDCHAR and isinstance(s, str) else s
-        if t in (_T_NCHAR, _T_NVARCHAR, _T_JSON, _T_JSONB, _T_JSONPATH):
+        if t in (_T_JSON, _T_JSONB, _T_JSONPATH):
+            return self._json(self._varying(rec, p), i)
+        if t in (_T_NCHAR, _T_NVARCHAR):
             s = self._utf8(self._varying(rec, p), i)
             # #453 (as sync #376): NCHAR(n) is fixed width, but the server
             # sends it without the trailing blanks. The field size is n
@@ -547,7 +610,12 @@ class _Dbos:
             if acc >= 1 << (32 * words - 1):   # sign
                 acc -= 1 << (32 * words)
             return _fmt_decimal(acc, scale)
-        # _T_UNKNOWN and anything unhandled: varying text (#997: strict)
+        if t == _T_UNKNOWN:
+            # #1063 (docs/session-settings.md 9.11): NPS sends an untyped
+            # literal in the database encoding, as a VARCHAR. Strict UTF-8
+            # raised 22021 for 'é'.
+            return self._char(self._varying(rec, p), i)
+        # anything unhandled: varying text (#997: strict)
         return self._utf8(self._varying(rec, p), i)
 
 
@@ -1312,6 +1380,7 @@ class Connection:
         # sets the checked value of char_varchar_encoding; LATIN9 is the
         # encoding that NPS stores.
         self._char_varchar_encoding = _DEFAULT_CHAR_ENCODING
+        self._json_encoding = "auto"      # #1063: checked by connect()
         # #656: False refuses an unload to a file that exists and keeps an
         # existing log file; connect(unload_overwrite=True) replaces them.
         self._unload_overwrite = False
@@ -2606,12 +2675,17 @@ class Connection:
                         # raise 22021 there.
                         raw = body[p:p + incl - 4]
                         p += incl - 4
+                        # #1063: a JSON, JSONB or JSONPATH value has the same
+                        # bytes here as on the table path: see _json_text.
+                        json_kind = _JSON_OIDS.get(res.columns[i][1])
                         try:
-                            row[i] = raw.decode()
+                            row[i] = (raw.decode() if json_kind is None
+                                      else _json_text(raw, self._json_encoding))
                         except UnicodeDecodeError as exc:
                             row[i] = bytes(raw)
                             if char_error is None:
-                                char_error = self._utf8_error_text(res, i, "text", exc.reason)
+                                char_error = self._utf8_error_text(res, i, json_kind or "text",
+                                                                   exc.reason)
                             continue
                         if res.columns[i][1] in _BINARY_TEXT_OIDS:
                             try:
@@ -2629,7 +2703,7 @@ class Connection:
                     await self._take_row(res, row, results, stream, type_error or char_error)
                 elif ch == "X":        # dbos tuple descriptor (real tables)
                     self._dbos = _Dbos(await self._read_body(), self._text_values,
-                                       self._char_varchar_encoding)
+                                       self._char_varchar_encoding, self._json_encoding)
                 elif ch == "Y":        # dbos data tuple
                     body = await self._read_body()
                     if self._dbos is None:
@@ -2760,8 +2834,10 @@ class Connection:
         name = f"{i + 1}"
         if i < len(res.columns):
             name += f" ({res.columns[i][0]})"
+        hint = ("; json_encoding is utf8: set it to auto or latin9 to read LATIN9 bytes"
+                if kind in _JSON_OIDS.values() else "")
         return (f"column {name}: the bytes of a {kind} value are not valid UTF-8 ({reason});"
-                " the value stays raw bytes in e.results")
+                " the value stays raw bytes in e.results" + hint)
 
     @staticmethod
     async def _take_row(res: Result, row: List[Any], results: List[Result],
@@ -4287,6 +4363,7 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                   tcp_keepalive_count: int = 4,
                   text_values: bool = False,
                   char_varchar_encoding: str = "latin9",
+                  json_encoding: str = "auto",
                   drain_timeout: float = 60.0,
                   unload_overwrite: bool = False,
                   unload_timestamp: bool = False,
@@ -4370,11 +4447,22 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     bytes of CHAR, VARCHAR and VARFIXEDCHAR values. "latin9" (ISO-8859-15,
     what NPS stores), "latin1" (ISO-8859-1) or "utf8", case-insensitive;
     the spellings "latin-9", "iso-8859-15", "latin", "iso-8859-1" and
-    "utf-8" work too. NCHAR, NVARCHAR and JSON stay UTF-8. Any other value
+    "utf-8" work too. NCHAR and NVARCHAR stay UTF-8. Any other value
     raises SmartWireError before any network I/O. With "utf8", bytes that
     are not valid UTF-8 raise SmartWireError (sqlstate 22021) after the
     end of the answer; the connection stays usable, and the bad value stays
-    raw bytes in e.results.
+    raw bytes in e.results. An untyped literal (the unknown type) decodes
+    with this encoding too.
+
+    json_encoding (#1063, default "auto"): the decode of JSON, JSONB and
+    JSONPATH values. NPS 11.2 sends LATIN9 bytes when every character of
+    the value exists in LATIN9, and UTF-8 bytes otherwise, with no marker.
+    "auto" decodes as UTF-8 and, when the bytes are not valid UTF-8, as
+    LATIN9; it never raises 22021. "utf8" is strict UTF-8 (bad bytes raise
+    22021 after the end of the answer). "latin9" always decodes as LATIN9.
+    Any other value raises SmartWireError before any network I/O. Server
+    limit: with "auto", a LATIN9 value whose bytes are also valid UTF-8
+    ("Ã©", bytes c3 a9) reads as the UTF-8 character ("é").
 
     drain_timeout (#816, default 60 s): after an early end of a stream
     (aclose(), the end of `async with`, conn.close(), a dropped stream), the
@@ -4428,6 +4516,7 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                              " no connection was opened")
     # #945: an unknown encoding fails here, never falls back to LATIN9.
     char_codec = _check_char_encoding(char_varchar_encoding)
+    json_mode = _check_json_encoding(json_encoding)     # #1063
     # #257: checked before any network I/O.
     # #450: a truth test made any non-empty string ("no", "off") turn
     # keepalive ON. Accept a bool or true/false/1/0/yes/no/on/off only.
@@ -4489,6 +4578,7 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         c.port = port
         c._text_values = text_values         # #453
         c._char_varchar_encoding = char_codec   # #945, checked above
+        c._json_encoding = json_mode            # #1063, checked above
         c._drain_timeout = float(drain_timeout)   # #816
         c._unload_overwrite = unload_overwrite   # #656, checked above
         c._unload_timestamp = unload_timestamp   # #656, checked above

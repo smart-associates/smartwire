@@ -144,6 +144,7 @@ jobs:
           python test/stream_params_978_test.py
           python test/client_version_1024_test.py
           python test/late_cancel_1051_test.py
+          python test/json_encoding_1063_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
