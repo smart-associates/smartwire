@@ -13,44 +13,47 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "smartwire-pyida"
 dynamic = ["version"]
-description = "Smart Associates Python interface to in-database analytics for IBM Netezza (NPS)."
+description = "Python interface to in-database analytics for IBM Netezza Performance Server (NPS) and IBM PureData System for Analytics."
 # Not upstream's README: it is written throughout as nzpyida, with IBM's
-# links. The fork README in the repository has the change log.
-readme = {content-type = "text/markdown", text = """\
-Smart Associates Python interface to in-database analytics for IBM Netezza
-(NPS): pandas-like data frames whose operations run as SQL inside the
-appliance, and wrappers for the INZA analytic procedures.
-
-Connects through `smartwire-python`, the Smart Associates driver -- no ODBC
-layer and no vendor client install. `pip install 'smartwire-pyida[odbc]'`
-adds an ODBC connection through pyodbc.
-
-Code written for upstream needs one changed line:
-`import smartwire_pyida as nzpyida`.
-
-Derived from IBM/nzpyida 1.2 (BSD-3-Clause). IBM and Netezza are trademarks
-or registered trademarks of International Business Machines Corporation.
-Smart Associates Limited is not affiliated with, endorsed by, or sponsored
-by IBM; these marks are used only to describe compatibility.
-"""}
+# links. #941: PYPI.md is the PyPI page, a complete user guide; it names the
+# IBM base release (nzpyida 1.2), because the version is our own release
+# number. scripts/ci/python_packages.py checks its product names, its last
+# line and its links. The fork README in the repository has the change log.
+readme = {file = "PYPI.md", content-type = "text/markdown"}
 license = "BSD-3-Clause"
 license-files = ["LICENSE.txt"]
-authors = [{name = "Smart Associates Limited", email = "info@smart-associates.biz"}]
+authors = [{name = "Smart Associates", email = "smartwire-support@smart.associates"}]
+maintainers = [{name = "Smart Associates", email = "smartwire-support@smart.associates"}]
 requires-python = ">=3.9"
-# smartwire-python, never upstream's driver: a name that resolved to IBM's
+# smartwire (the driver), never upstream's driver: a name that resolved to IBM's
 # package would bypass the driver fixes. pyodbc is the extra 'odbc' (it needs
 # the unixODBC library); pypyodbc was never imported and is not listed.
-dependencies = ["pandas", "numpy", "six", "lazy", "smartwire-python>=1.17.6"]
-keywords = ["netezza", "nps", "in-database analytics", "pandas", "machine learning"]
+# #941: the driver distribution is "smartwire" from 0.2.12. The old
+# "smartwire-python>=1.17.6" can never match the new version numbers.
+dependencies = ["pandas", "numpy", "six", "lazy", "smartwire>=0.2.12"]
+# #941: the search terms of every SmartWire package, plus the analytics terms.
+keywords = ["netezza", "ibm-netezza", "nps", "netezza-performance-server", "puredata",
+            "puredata-system-for-analytics", "ibm", "data-warehouse", "database", "driver",
+            "dbapi", "pep-249", "sql", "kerberos", "tls", "in-database-analytics", "ida",
+            "pandas", "machine-learning"]
+# #941: only valid trove classifiers (scripts/ci/python_packages.py checks
+# them), and only the Python versions that CI or the lab runs. 4 - Beta: the
+# Analytic Executable part needs server functions that are not shipped.
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: Implementation :: CPython",
     "Topic :: Database",
+    "Topic :: Database :: Front-Ends",
     "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 
 [project.optional-dependencies]
@@ -60,7 +63,11 @@ test = ["pytest", "flaky==3.8.1"]
 doc = ["sphinx", "ipython", "numpydoc", "sphinx_rtd_theme"]
 
 [project.urls]
-Source = "https://smart-associates.biz"
+Homepage = "https://smart-associates.biz"
+Source = "https://github.com/smart-associates/smartwire"
+Documentation = "https://github.com/smart-associates/smartwire/blob/main/smartwire-drivers/smartwire-pyida/README.md"
+Issues = "https://github.com/smart-associates/smartwire/issues"
+Changelog = "https://github.com/smart-associates/smartwire/blob/main/smartwire-drivers/smartwire-pyida/README.md#changes-from-upstream"
 
 [tool.setuptools.dynamic]
 version = {attr = "smartwire_pyida.__version__"}

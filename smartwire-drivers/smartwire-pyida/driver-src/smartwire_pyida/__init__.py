@@ -11,7 +11,10 @@
 
 # Smart Associates: upstream 1.2 plus the changes listed in the fork README
 # (smartwire-drivers/smartwire-pyida/README.md).
-__version__ = "1.2+smart.20"
+# #941: the SmartWire release number, the same for every SmartWire Python
+# package on PyPI (PyPI refuses a "+smart.N" local version). pyproject.toml
+# reads this line. The IBM base (nzpyida 1.2) is in the package description.
+__version__ = "0.2.12"
 
 from .base import IdaDataBase
 from .frame import IdaDataFrame

@@ -1,4 +1,9 @@
-# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.69`)
+# smartwire (smartwire-python) - Smart Associates build for IBM® Netezza® (`0.2.12`)
+
+The Python DB-API 2.0 driver for IBM Netezza Performance Server (NPS) and
+IBM PureData System for Analytics. Install it with `pip install smartwire`
+and import it as `smartwire`. The PyPI page of the package is
+[`driver-src/PYPI.md`](driver-src/PYPI.md).
 
 A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
 open-source Python DB-API driver for IBM Netezza (NPS), carrying many fixes
@@ -210,7 +215,25 @@ wire-level design (ported from, and verified consistent with, the
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.69-py3-none-any.whl
+pip install smartwire                                        # from PyPI, from 0.2.12
+pip install wheels/smartwire-0.2.12-py3-none-any.whl         # the wheel in this folder
+```
+
+`smartwire-python` on PyPI is an alias: it installs `smartwire` of the same
+version. From 0.2.12 the version is the SmartWire release number; before, it
+was `1.17.6+smart.N` and the wheel was `smartwire_python-1.17.6+smart.N`.
+That old wheel holds the same `smartwire` module: run
+`pip uninstall smartwire-python` before you install `smartwire`.
+
+```python
+import smartwire
+
+conn = smartwire.connect(host="nps-host", port=5480, database="MYDB",
+                         user="myuser", password="...")
+with conn.cursor() as cur:
+    cur.execute("SELECT CURRENT_TIMESTAMP")
+    print(cur.fetchone())
+conn.close()
 ```
 
 The `port` argument of `connect()` defaults to 5480, the NPS port. A SQLAlchemy
@@ -373,6 +396,84 @@ These changes alter what your code receives. Read them before you upgrade.
   `connect(executemany_bulk_rows=N)` sets the threshold; 0 turns the bulk
   path off. The driver deletes the temporary file after the load.
 
+## Authentication
+
+- **Password.** Give `user` and `password`. The driver answers the password,
+  MD5 or SHA-256 request that the server sends. A failed login raises
+  `OperationalError` with `sqlstate` 28P01.
+- **Kerberos.** See "Kerberos authentication" above. The driver loads the
+  system GSSAPI library on Linux and macOS. This driver has no Windows
+  single sign-on (SSPI): on Windows, use a password.
+
+## Session settings
+
+The driver applies NPS session settings to every new connection, after login.
+Give them per connection:
+
+```python
+conn = smartwire.connect(..., session={"time_zone": "Europe/Warsaw",
+                                       "query_timeout": 600})
+```
+
+Or set them once for all connections, from the lowest to the highest source:
+the machine file (`/etc/smartwire/session.conf`, on Windows
+`%ProgramData%\SmartWire\session.conf`), the user file
+(`~/.smartwire/session.conf`, on Windows `%APPDATA%\SmartWire\session.conf`),
+the environment variables `SMARTWIRE_SESSION_<NAME>`, and `session=`.
+The settings are: `time_zone`, `client_application_name`,
+`client_workstation_name`, `client_user_id`, `client_accounting_string`,
+`priority` (`LOW`, `NORMAL`, `HIGH`, `CRITICAL`), `query_timeout`,
+`inlist_threshold`, `show_deleted_records`, `serializable`,
+`max_query_restarts`, `enable_hashjoin`, `enable_mergejoin`,
+`enable_nestloop`, `enable_seqscan`, `enable_jit_stats`, `enable_jit_join`,
+`enable_factrel_planner` and `factrel_size_threshold`. An unknown name is an
+error at connect time. The file format and the rules are in
+[session-settings.md](https://github.com/smart-associates/smartwire/blob/main/docs/session-settings.md).
+
+
+## Type mapping
+
+| NPS type | Python type |
+|---|---|
+| BYTEINT, SMALLINT, INTEGER, BIGINT | `int` |
+| REAL, DOUBLE PRECISION | `float` |
+| NUMERIC | `decimal.Decimal` |
+| DATE, TIME, TIMESTAMP | `datetime.date`, `datetime.time`, `datetime.datetime` |
+| TIME WITH TIME ZONE | `str`, for example `23:59:59+00` |
+| INTERVAL | `str`, for example `-3 mons` |
+| BOOLEAN | `bool` |
+| CHAR, VARCHAR | `str`, decoded with `char_varchar_encoding` (default `'latin9'`) |
+| NCHAR, NVARCHAR | `str` (UTF-8). NCHAR(n) is padded to n characters. |
+| VARBINARY, ST_GEOMETRY | `bytes` |
+| NULL | `None` |
+
+`text_values=True` returns NUMERIC, DATE, TIME and TIMESTAMP as strings. A
+BC date raises `DateValueError` (`sqlstate` 22008), because Python cannot hold
+it. A timezone-aware `datetime` parameter raises `InterfaceError`, so the
+offset is never lost without notice.
+
+
+## Cancel and timeouts
+
+- `conn.cancel()` and `cursor.cancel()` send a cancel request for the
+  running statement. They are safe to call from another thread.
+- `conn.query_timeout` and `cursor.query_timeout` (seconds, 0 = no limit)
+  end a statement that runs too long with `QueryTimeoutError`. The
+  `query_timeout` session setting gives the start value.
+- `timeout` in `connect()` is the socket timeout in seconds.
+- TCP keepalive is on by default: a dead server of an idle connection is
+  found in about 2 minutes (`tcp_keepalive_idle=60`,
+  `tcp_keepalive_interval=15`, `tcp_keepalive_count=4`).
+
+
+## Links
+
+- PyPI: [smartwire](https://pypi.org/project/smartwire/), and the alias [smartwire-python](https://pypi.org/project/smartwire-python/)
+- Change log: [`driver-src/README-SMART.md`](driver-src/README-SMART.md)
+- SQLAlchemy dialect: [`../smartwire-sqlalchemy`](../smartwire-sqlalchemy/README.md)
+- In-database analytics: [`../smartwire-pyida`](../smartwire-pyida/README.md)
+- Issues: [github.com/smart-associates/smartwire/issues](https://github.com/smart-associates/smartwire/issues)
+
 ## API reference
 
 Everything below is read from `driver-src/smartwire` on `main`. The module is `smartwire` (`import smartwire`). The DB-API values are `apilevel = "2.0"`, `threadsafety = 1` (share the module, not a connection or a cursor) and `paramstyle = "qmark"` (`?` markers). This section lists names, signatures and defaults. The sections above explain the behaviour in detail.
@@ -508,7 +609,7 @@ Compared with IBM nzpy at fork point `76434bb`. Rows are verified against `git s
 
 | Kind | Item | IBM nzpy | This build |
 |---|---|---|---|
-| CHANGED | Module name | `import nzpy` | `import smartwire` (package `smartwire-python`) |
+| CHANGED | Module name | `import nzpy` | `import smartwire` (package `smartwire`; `smartwire-python` is an alias) |
 | CHANGED | `connect()` `port` | `5432` | `5480` |
 | CHANGED | `connect()` `char_varchar_encoding` | `'latin'` (Latin-1) | `'latin9'` (ISO 8859-15) |
 | CHANGED | `connect()` `logLevel` | `0` (DEBUG) | `-1` (no level; the application decides) |
@@ -548,7 +649,7 @@ Compared with IBM nzpy at fork point `76434bb`. Rows are verified against `git s
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire_python-1.17.6+smart.69.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire-0.2.12.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
 `setup.py`). Four files are new: `kerberos.py`, `session.py`,
@@ -556,8 +657,10 @@ attribution notices are unmodified. Six files differ from IBM master
 Every changed hunk is commented, and `README-SMART.md` documents each
 change in full.
 
-The `+smart.N` local version segment marks this as a modified build and
-keeps it distinguishable from any upstream release.
+Up to `1.17.6+smart.69`, the `+smart.N` local version segment marked this
+as a modified build. PyPI refuses a local version, so from 0.2.12 the version
+is the SmartWire release number, and the package description names the IBM
+base (nzpy 1.17.6, commit 76434bb).
 
 We would rather these fixes were upstream than carried here. See the
 Netezza community post for the contribution offer.

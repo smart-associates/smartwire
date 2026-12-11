@@ -1,4 +1,8 @@
-# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`11.1.1+smart.23`)
+# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`0.2.12`)
+
+The SQLAlchemy dialect for IBM Netezza Performance Server (NPS) and IBM
+PureData System for Analytics. Install it with `pip install smartwire-sqlalchemy`.
+The PyPI page of the package is [`driver-src/PYPI.md`](driver-src/PYPI.md).
 
 A maintained build of **[IBM/nzalchemy](https://github.com/IBM/nzalchemy)**,
 the open-source SQLAlchemy dialect for IBM Netezza, brought up to
@@ -27,13 +31,20 @@ SQLAlchemy 2.0 and 1.4, including a multilingual round-trip through the ORM.
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-*.whl
-pip install wheels/smartwire_sqlalchemy-11.1.1+smart.23-py3-none-any.whl
+pip install smartwire-sqlalchemy        # from PyPI, from 0.2.12; installs smartwire too
 ```
 
-The `wheels/` folder holds one smartwire-python wheel. The `*` in its name stands
-for the version of that wheel. If your shell does not expand `*` (Windows),
-write the full file name that `dir wheels` shows.
+Or install the two wheels in `wheels/`, the driver first:
+
+```bash
+pip install wheels/smartwire-0.2.12-py3-none-any.whl
+pip install wheels/smartwire_sqlalchemy-0.2.12-py3-none-any.whl
+```
+
+From 0.2.12 the version is the SmartWire release number (before:
+`11.1.1+smart.N`), and the driver dependency is `smartwire` (before:
+`smartwire-python`). Uninstall an old `smartwire-python` 1.17.6+smart.N
+first: it holds the same `smartwire` module.
 
 ```python
 from sqlalchemy import create_engine
@@ -123,6 +134,61 @@ cannot decode raises `DataError` at the read. It never gives wrong text in
 silence. `connect_args={"char_varchar_encoding": "utf8"}` has the same
 effect as the URL key.
 
+## TLS
+
+The TLS options of the driver work in the URL query or in `connect_args`:
+
+```python
+engine = create_engine(
+    "smartwire://myuser:pw@nps-host.example.com:5480/MYDB?securityLevel=3",
+    connect_args={"ssl": {"ssl_verify": "full", "ca_certs": "/etc/pki/nps-ca.pem"}})
+```
+
+`securityLevel` is 0 (prefer cleartext, the default), 1 (cleartext only),
+2 (prefer TLS) or 3 (TLS only). `ssl_verify` is `'none'`, `'ca'` or
+`'full'`. `require_forward_secrecy=true` refuses a TLS session without
+forward secrecy. The driver refuses TLS 1.0 and 1.1 and never falls back to
+cleartext after a failed handshake.
+
+
+## Session settings
+
+Driver session settings apply to every pooled connection:
+
+```python
+engine = create_engine("smartwire://myuser:pw@nps-host:5480/MYDB",
+                       connect_args={"session": {"time_zone": "Europe/Warsaw",
+                                                 "query_timeout": 600}})
+```
+
+The settings, the session files and the environment variables are in the
+[smartwire documentation](https://github.com/smart-associates/smartwire/blob/main/docs/session-settings.md).
+
+
+## Errors and transactions
+
+SQLAlchemy wraps the driver errors (`sqlalchemy.exc.DBAPIError`); the
+original driver error is in `.orig`, with its `sqlstate`. A failed
+transaction must be rolled back. A `TransactionRolledBackError` at commit is
+raised with the first statement error in its text. The pool drops a
+connection that the driver reports as lost.
+
+
+## Cancel and timeouts
+
+Set a statement time limit with the `query_timeout` session setting
+(seconds). A statement over the limit raises `QueryTimeoutError` (wrapped as
+`sqlalchemy.exc.OperationalError`). The `timeout` URL key is the socket
+timeout in seconds. TCP keepalive is on by default.
+
+
+## Links
+
+- PyPI: [smartwire-sqlalchemy](https://pypi.org/project/smartwire-sqlalchemy/)
+- Change log: [`driver-src/README-SMART.md`](driver-src/README-SMART.md)
+- Driver: [`../smartwire-python`](../smartwire-python/README.md)
+- Issues: [github.com/smart-associates/smartwire/issues](https://github.com/smart-associates/smartwire/issues)
+
 ## Behaviour changes in 0.2.9
 
 - A NULL in a NUMERIC column returns `None`. Before, it raised `TypeError`
@@ -143,13 +209,13 @@ operations, and for minimal-footprint deployments. Most estates use both.
 
 ## API reference
 
-Everything below is read from `driver-src/smartwire_sqlalchemy` on `main`. The package is `smartwire_sqlalchemy`. It needs SQLAlchemy 1.4 or 2.0 and `smartwire-python`.
+Everything below is read from `driver-src/smartwire_sqlalchemy` on `main`. The package is `smartwire_sqlalchemy`. It needs SQLAlchemy 1.4 or 2.0 and `smartwire`.
 
 ### URL schemes
 
 | URL | Dialect class | Driver |
 |---|---|---|
-| `smartwire://` | `NetezzaDialect_smartwire` | `smartwire` (smartwire-python) |
+| `smartwire://` | `NetezzaDialect_smartwire` | `smartwire` |
 | `smartwire+python://` | `NetezzaDialect_smartwire` | `smartwire` |
 | `smartwire+pyodbc://` | `NetezzaDialect_pyodbc` | `pyodbc`, needs the Netezza ODBC driver |
 
@@ -239,7 +305,7 @@ Compared with IBM nzalchemy at fork point `a844fbe`. The upstream files are `nza
 |---|---|---|---|
 | CHANGED | Package and import | `nzalchemy` | `smartwire_sqlalchemy` |
 | CHANGED | URL scheme | `netezza://`, `netezza+nzpy://`, `netezza+pyodbc://` | `smartwire://`, `smartwire+python://`, `smartwire+pyodbc://` |
-| CHANGED | DBAPI module | `nzpy` | `smartwire` (smartwire-python) |
+| CHANGED | DBAPI module | `nzpy` | `smartwire` (package `smartwire`) |
 | CHANGED | Dialect classes | `NetezzaDialect_nzpy`, `NetezzaExecutionContext_nzpy` (module `nzalchemy.nzpy`) | `NetezzaDialect_smartwire`, `NetezzaExecutionContext_smartwire` (module `smartwire_sqlalchemy.smartwire`) |
 | CHANGED | `Dialect.driver` | `'netezza'` | `'smartwire'` |
 | CHANGED | URL query values | Passed to `nzpy.connect()` as strings | Converted to bool, int or float by the type of the `connect()` default; a bad value raises `ArgumentError` |
@@ -265,7 +331,7 @@ Compared with IBM nzalchemy at fork point `a844fbe`. The upstream files are `nza
 | NEW | `smartwire.python` and bare `smartwire` registry names | None | Registered in code, so `create_engine` works on a source install |
 | NEW | `nzdbapi` registry name | None | Lets SQLAlchemy check `nzdbapi_*` table options |
 | NEW | `NetezzaImpl` for Alembic (`smartwire_sqlalchemy.alembic_impl`) | `KeyError: 'nzdbapi'` | Registered when Alembic is installed |
-| NEW | `__version__` | `"11.1.1"` | `"11.1.1+smart.22"` |
+| NEW | `__version__` | `"11.1.1"` | `"0.2.12"`, the SmartWire release number (`"11.1.1+smart.23"` before #941) |
 | REMOVED | `nzalchemy.base.getFileName()` and the import-time log file | A log file lock per process | None; the package opens no file at import |
 | REMOVED | URL schemes `netezza`, `netezza+nzpy`, `netezza+pyodbc` | Registered | Not registered (change the scheme) |
 

@@ -6,7 +6,7 @@ Executables (custom Python code that runs inside the database).
 
 ## Why this fork exists
 
-- Upstream requires the IBM `nzpy` driver. This fork uses `smartwire-python`,
+- Upstream requires the IBM `nzpy` driver. This fork uses `smartwire`,
   the Smart Associates build of that driver, through the same interface.
 - Upstream has had no commit since 2023-11-10.
 
@@ -16,29 +16,35 @@ Executables (custom Python code that runs inside the database).
 |---|---|
 | Fork point | IBM/nzpyida commit `3d889d0` (2023-11-10, version 1.2) |
 | Source | `driver-src/` |
-| Driver | `smartwire-python`, imported as `import smartwire as nzpy` |
+| Driver | `smartwire` (PyPI `smartwire`), imported as `import smartwire as nzpy` |
 | Sample data | upstream's `ae/datasets/` (15 MB of CSV files) is not in this fork |
-| Release | `smartwire-pyida` 1.2+smart.20: `wheels/smartwire_pyida-1.2+smart.20-py3-none-any.whl`, built from `driver-src/pyproject.toml`. Not on PyPI |
+| Release | `smartwire-pyida` 0.2.12: `wheels/smartwire_pyida-0.2.12-py3-none-any.whl`, built from `driver-src/pyproject.toml`. On PyPI as `smartwire-pyida` from 0.2.12 (#941). The code of 0.2.12 is the code of 1.2+smart.20 |
 | Python | 3.9 or later |
 
 ## Install
 
-Both wheels are in `wheels/`; neither is on PyPI, so install them from there
-(a package named `smartwire` on PyPI would be someone else's):
-
 ```bash
-pip install wheels/smartwire_python-*.whl \
-            wheels/smartwire_pyida-1.2+smart.20-py3-none-any.whl
+pip install smartwire-pyida             # from PyPI, from 0.2.12; installs smartwire too
 ```
 
-The `*` in the smartwire-python wheel name stands for its version. If your shell
-does not expand `*` (Windows), write the full file name that `dir wheels` shows.
+Or install the two wheels in `wheels/`:
 
-`pip install 'wheels/smartwire_pyida-1.2+smart.20-py3-none-any.whl[odbc]'` adds
-pyodbc for an ODBC connection. pandas, numpy, six and lazy come from PyPI.
+```bash
+pip install wheels/smartwire-0.2.12-py3-none-any.whl \
+            wheels/smartwire_pyida-0.2.12-py3-none-any.whl
+```
 
-`pip install 'wheels/smartwire_pyida-1.2+smart.20-py3-none-any.whl[jdbc]'` adds
-JayDeBeApi and JPype for a JDBC connection. Two jars work:
+From 0.2.12 the version is the SmartWire release number (before:
+`1.2+smart.N`), and the driver dependency is `smartwire` (before:
+`smartwire-python`). Uninstall an old `smartwire-python` 1.17.6+smart.N
+first: it holds the same `smartwire` module. The PyPI page of the package is
+[`driver-src/PYPI.md`](driver-src/PYPI.md).
+
+`pip install 'smartwire-pyida[odbc]'` adds pyodbc for an ODBC connection.
+pandas, numpy, six and lazy come from PyPI.
+
+`pip install 'smartwire-pyida[jdbc]'` adds JayDeBeApi and JPype for a JDBC
+connection. Two jars work:
 
 ```python
 # the smartwire JDBC jar (smartwirejdbc.jar, from the smartwire-jdbc installer)
@@ -97,13 +103,13 @@ Compared with IBM nzpyida at fork point `3d889d0`. This table lists API-visible 
 | CHANGED | `ae.NZFunTApply` column list | Joined the column names unquoted (`",".join(columns)`) | Each name quoted through `result_builder.compress_columns_string()` |
 | CHANGED | INZA calls (`ModelManager`, `train_test_split`, `cov()`, `corr()`, model wrappers) with a comma or double quote in a value | The value could add or replace a procedure parameter | `ValueError` before any CALL (`utils.inza_value()`) |
 | CHANGED | `ae` package name | Not checked | Checked by `ae.shaper.check_package_name()` |
-| CHANGED | Install requirements | `pandas`, `numpy`, `six`, `pypyodbc`, `pyodbc`, `lazy`, `nzpy` | `pandas`, `numpy`, `six`, `lazy`, `smartwire-python`; extras `odbc` (pyodbc) and `jdbc` (JayDeBeApi, JPype) |
+| CHANGED | Install requirements | `pandas`, `numpy`, `six`, `pypyodbc`, `pyodbc`, `lazy`, `nzpy` | `pandas`, `numpy`, `six`, `lazy`, `smartwire`; extras `odbc` (pyodbc) and `jdbc` (JayDeBeApi, JPype) |
 | CHANGED | ODBC connect probe | `select count(*) from _V_OBJECT` | `select count(*) from _v_dual` |
 | NEW | `jdbc:smartwire:` URL prefix | Raised `IdaDataBaseError` (only `jdbc:db2:` and `jdbc:netezza:`) | Accepted; `autocommit=False` raises `IdaDataBaseError` |
 | NEW | Dict `dsn` keys `ssl_verify`, `ssl_root_cert` | None | Merged into the `ssl` dict of the driver |
 | NEW | `utils.quote_identifier()`, `quote_names()`, `quote_string()`, `sql_literal()`, `inza_value()`, `inza_list_item()` | None | Quoting and value checks that every SQL builder uses |
 | NEW | `ae.result_builder.table_sql()`, `ae.shaper.check_package_name()` | None | Quoted table name; package name check |
-| NEW | `smartwire_pyida.__version__` | None | `"1.2+smart.19"` |
+| NEW | `smartwire_pyida.__version__` | None | `"0.2.12"`, the SmartWire release number (`"1.2+smart.20"` before #941) |
 | REMOVED | Dependency on `pypyodbc` | Required | Not required |
 | REMOVED | Effect of the `AUTOCOMMIT` environment variable | Decided the commit of every connection | None |
 | REMOVED | Sample data `ae/datasets/` (15 MB of CSV) and upstream test suites in the wheel | Shipped | Not in this fork |
@@ -112,7 +118,7 @@ Compared with IBM nzpyida at fork point `3d889d0`. This table lists API-visible 
 
 | Change | Reason |
 |---|---|
-| `import smartwire as nzpy` in `base.py`, `geo_frame.py`, `geo_series.py` and 2 test files; `smartwire-python` in `install_requires` | Upstream requires IBM `nzpy` |
+| `import smartwire as nzpy` in `base.py`, `geo_frame.py`, `geo_series.py` and 2 test files; `smartwire` in `install_requires` (`smartwire-python` before #941) | Upstream requires IBM `nzpy` |
 | The database name comes from `select CURRENT_CATALOG` | Upstream reads the system table `_T_OBJECT`. A least-privilege account has no right on it, and the connection failed with `Permission denied on "_T_OBJECT"` |
 | An uploaded value becomes SQL in one function, `_sql_literal` in `base.py` | Upstream stored each backslash as an apostrophe (`C:\temp` became `C:'temp`), wrote each value that was not a `str`, `bool` or `datetime` into the SQL unquoted (so its text ran as SQL), wrote `numpy.bool_` unquoted and `inf` as a column name |
 | The column type of a new table comes from `pandas.api.types`, in `_column_datatype` in `base.py` | Under pandas 3, text has the dtype `str` and dates can be `datetime64[us]`. Upstream compared dtypes by identity, made these columns `DOUBLE`, and every upload failed with `Bad float8 input format`. Also: `INT` is chosen only when the minimum fits too, and a primary key is kept on every column type |
@@ -131,6 +137,7 @@ Compared with IBM nzpyida at fork point `3d889d0`. This table lists API-visible 
 | The three notebooks in `smartwire_pyida/ae/client code examples/` have placeholders for the Watson Studio project id and project access token, and a first cell that says so | Upstream committed a real project id and access token (IBM's, public in the upstream repository). We cannot revoke it; we do not redistribute it. It remains in the history of this repository at the fork-point commit `fe1fae7` |
 | The distribution is `smartwire-pyida` and the import name `smartwire_pyida`; `pyproject.toml` replaces upstream's `setup.py`, `setup.cfg`, `MANIFEST.in` and `VERSION`; the wheel names Smart Associates Limited as author and declares `BSD-3-Clause` | Upstream's metadata named the package `nzpyida` and IBM Corp. (with two IBM engineers' addresses) as author of what is now our modified build. Release name decided by Huw (#13). The wheel leaves out upstream's test suites and example scripts |
 | An uploaded column name goes through `quote_identifier` in `utils.py` | A `"` in a DataFrame column name changed the DDL. NPS refuses a `"` in a name, so the upload now fails with the server's own message |
+| 0.2.12 (#941): the version is the SmartWire release number, the same for every SmartWire Python package; the driver dependency is `smartwire>=0.2.12`; the wheel names Smart Associates (smartwire-support@smart.associates) as author and maintainer; PYPI.md is the PyPI page | PyPI refuses a local version such as `1.2+smart.20`, and `smartwire-python>=1.17.6` can never match the new driver versions |
 | 1.2+smart.20 (#892): `IdaDataBase.__exit__(self, exc_type, exc, tb)` closes the connection and returns False, so `with IdaDataBase(...)` works and an error inside the block propagates | Upstream nzpyida 3d889d0 has `__exit__(self)` (base.py 1779): every with-block raised TypeError on exit, hid the real error and skipped the close. Offline proof: test/with_block_892_test.py |
 | 1.2+smart.19 (#681): `IdaSeries.min()` and `.max()` read the result with `.iloc[0]`, not `result[0]` | Upstream nzpyida 3d889d0 has `result[0]`: a FutureWarning on pandas 2 and a KeyError on pandas 3, because the result is indexed by the column name. Offline proof: test/series_iloc_681_test.py, on pandas 2 and pandas 3 |
 | 1.2+smart.18 (#636): an `IdaDataBase` on the nzpy path no longer passes `logLevel=0`, so the driver logger keeps the application's level (the driver default, #567). Before, pyida forced DEBUG and wrote SQL text to the application's log | Upstream has no logLevel default; the forced default came from the fork. Offline proof: test/log_default_636_test.py |
@@ -227,6 +234,46 @@ ALTER GROUP PYIDA_AE_USERS ADD USER some_user;
 ALTER GROUP PYIDA_AE_USERS DROP USER some_user;
 ```
 
+## Authentication
+
+- **Password.** `"user"` and `"password"` in the dict, or `uid` and `pwd`.
+- **Kerberos.** Get a ticket with `kinit`, then give `"kerberos": True` and
+  no password. The host must be the appliance host name as it is in its
+  keytab. Kerberos runs on Linux and macOS through the system GSSAPI
+  library. There is no Windows single sign-on (SSPI): on Windows, use a
+  password.
+
+
+## Session settings
+
+The `session` key gives NPS session settings, for example
+`"session": {"time_zone": "Europe/Warsaw", "query_timeout": 600}`. The
+session files and the environment variables of the driver also apply. The
+list is in the
+[smartwire documentation](https://github.com/smart-associates/smartwire/blob/main/docs/session-settings.md).
+
+
+## Errors and transactions
+
+A failed connection raises `IdaDataBaseError`. A server error from the
+driver keeps its `smartwire` class and `sqlstate`. Each `IdaDataBase` keeps
+its own `autocommit` mode (default `True`). With `autocommit=False`, call
+`idadb.commit()` or `idadb.rollback()`.
+
+
+## Cancel and timeouts
+
+Give a statement time limit with the `query_timeout` session setting
+(seconds). The driver raises `QueryTimeoutError` when a statement runs
+longer. `timeout` in the dict is the socket timeout in seconds.
+
+
+## Links
+
+- PyPI: [smartwire-pyida](https://pypi.org/project/smartwire-pyida/)
+- Driver: [`../smartwire-python`](../smartwire-python/README.md)
+- Issues: [github.com/smart-associates/smartwire/issues](https://github.com/smart-associates/smartwire/issues)
+
 ## API reference
 
 Everything below is read from `driver-src/smartwire_pyida` on `main`. The import name is `smartwire_pyida`. The package exports `IdaDataBase`, `IdaDataFrame`, `IdaSeries`, `IdaGeoDataFrame`, `IdaGeoSeries`, `concat` and `merge`, plus the sub-packages `analytics`, `ae` and `feature_selection`. Signatures and one-line purposes are taken from the source and its docstrings. The class and function names are IBM nzpyida's: the docstrings of upstream (which still name `ibmdbpy` or Db2 in places) apply. See "Changes from IBM nzpyida" for what this fork changes.
@@ -237,7 +284,7 @@ Everything below is read from `driver-src/smartwire_pyida` on `main`. The import
 
 | `dsn` | Type | Notes |
 |---|---|---|
-| a `dict` | `smartwire` (default path) | Keys are the parameters of `smartwire.connect()` (see the API reference of [`smartwire-python`](../smartwire-python/README.md#api-reference)), plus `ssl_verify` and `ssl_root_cert`. `host` and `database` default to `''`, `securityLevel` to `0`, and `port` to `5480` when it is missing or 0 or less. `user` and `password` may be given in the dict or as `uid` and `pwd` (not both). A key that `smartwire.connect()` does not accept raises `IdaDataBaseError`. See "TLS and file confinement with the connection dict". |
+| a `dict` | `smartwire` (default path) | Keys are the parameters of `smartwire.connect()` (see the API reference of [`smartwire`](../smartwire-python/README.md#api-reference)), plus `ssl_verify` and `ssl_root_cert`. `host` and `database` default to `''`, `securityLevel` to `0`, and `port` to `5480` when it is missing or 0 or less. `user` and `password` may be given in the dict or as `uid` and `pwd` (not both). A key that `smartwire.connect()` does not accept raises `IdaDataBaseError`. See "TLS and file confinement with the connection dict". |
 | `'jdbc:smartwire:...'` | JDBC | Uses the smartwire JDBC jar. `autocommit=False` raises `IdaDataBaseError`. |
 | `'jdbc:netezza:...'` | JDBC | IBM `nzjdbc3.jar`. `autocommit=False` adds `;autocommit=false` to the URL. |
 | `'jdbc:db2:...'` | JDBC | Db2. Any other `jdbc:` prefix raises `IdaDataBaseError`. |
