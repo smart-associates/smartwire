@@ -96,6 +96,16 @@ describe("values", () => {
     assert.equal(sql, "SET CLIENT_APPLICATION_NAME TO 'x''; DROP TABLE t; --'");
   });
 
+  // M1: String.prototype.replace reads "$'", "$`", "$&" and "$$" in a string
+  // replacement as patterns. A value with "$'" then copied the template text
+  // after {value} out of the quotes, and the SQL ended the literal early.
+  it("a value with $' $` $& $$ stays inside the literal, byte for byte", () => {
+    for (const v of ["x$'; DROP TABLE PAYROLL; --", "x$`; DROP TABLE PAYROLL; --", "x$&y", "x$$y", "$1$<n>"]) {
+      const sql = settingStatements(resolveSettings("h", 5480, "d", { client_user_id: v }, env()))[0].sql;
+      assert.equal(sql, "SET CLIENT_USER_ID TO '" + v.replace(/'/g, () => "''") + "'", v);
+    }
+  });
+
   it("number literals: integer digits below 1e15, else the shortest scientific form", () => {
     assert.equal(numberLiteral(1000), "1000");
     assert.equal(numberLiteral(1e15), "1e15");
@@ -156,6 +166,18 @@ describe("applied at connect", () => {
         session: { priority: "high", time_zone: "Europe/Warsaw", client_application_name: "ETL 'nightly'" } });
       assert.deepEqual(f.sessions[0].queries.slice(2), ["SET TIME ZONE 'Europe/Warsaw'",
         "SET CLIENT_APPLICATION_NAME TO 'ETL ''nightly'''", "ALTER SESSION SET PRIORITY TO HIGH"]);
+      await c.close();
+    } finally {
+      await f.stop();
+    }
+  });
+
+  it("M1: the wire text of a value with $' is the exact quoted literal", async () => {
+    const f = await new FakeNps({ onQuery: (_s, s) => s.write(Buffer.concat([C("SET VARIABLE"), Z()])) }).start();
+    try {
+      const c = await connect({ ...target(f), session: { client_user_id: "x$'; DROP TABLE PAYROLL; --" } });
+      const sets = f.sessions[0].queries.filter((q) => q.startsWith("SET CLIENT_USER_ID"));
+      assert.deepEqual(sets, ["SET CLIENT_USER_ID TO 'x$''; DROP TABLE PAYROLL; --'"]);
       await c.close();
     } finally {
       await f.stop();

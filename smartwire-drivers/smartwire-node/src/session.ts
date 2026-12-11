@@ -475,6 +475,10 @@ export function resolveSettings(host: string, port: number, database: string, se
 
 /** The SQL of each active 'set' row. */
 export function settingStatements(resolved: ResolvedSetting[]): { setting: ResolvedSetting; sql: string }[] {
+  // Split and join, never String.replace with a string: replace reads "$'",
+  // "$`" and "$&" in the literal as patterns, and a value such as "x$'; DROP
+  // TABLE t; --" then ends the quoted literal early (SQL injection). Split and
+  // join also fills every {value}, as the other drivers do.
   return resolved.filter((r) => r.row.apply === "set")
-    .map((r) => ({ setting: r, sql: (r.row.sql_template as string).replace("{value}", r.literal) }));
+    .map((r) => ({ setting: r, sql: (r.row.sql_template as string).split("{value}").join(r.literal) }));
 }
