@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -512,5 +513,61 @@ func TestQueryTimeoutKeepsAnEarlierDeadline979(t *testing.T) {
 	}
 	if e := cn.timeoutErr(got, context.DeadlineExceeded); strings.Contains(e.Error(), "query_timeout") {
 		t.Fatalf("a caller deadline is reported as query_timeout: %v", e)
+	}
+}
+
+// PR #1034 review S1: a site catalog row that gives query_timeout another
+// type than int fails at catalog load, like the other load rules. Before,
+// the row loaded and applySession panicked on the type assertion.
+func TestSessionClientSettingNeedsInt1034(t *testing.T) {
+	for _, typ := range []string{"number", "bool", "string", "enum", "timezone"} {
+		src := `{"settings":[{"rule_order":70,"name":"query_timeout","apply":"client","type":"` + typ + `","is_active":true,"min":0,"max":100}]}`
+		if _, err := parseSessionCatalog([]byte(src), "t"); err == nil || !strings.Contains(err.Error(), "apply=client needs type 'int'") {
+			t.Errorf("type %s: %v", typ, err)
+		}
+	}
+	src := `{"settings":[{"rule_order":70,"name":"query_timeout","apply":"client","type":"int","is_active":true,"min":0,"max":100}]}`
+	if _, err := parseSessionCatalog([]byte(src), "t"); err != nil {
+		t.Fatalf("type int: %v", err)
+	}
+}
+
+// The second line of defence: applySession returns an error, never a
+// panic, a negative duration or an overflow, for a bad checked value.
+func TestSessionQueryTimeoutApplyChecks1034(t *testing.T) {
+	name := "query_timeout"
+	row := &sessionRow{Name: &name, Apply: "client", Type: "int"}
+	for _, v := range []interface{}{float64(5), true, "5", int64(-1), int64(math.MaxInt64)} {
+		cn := &conn{}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%T %v: panic %v", v, v, r)
+				}
+			}()
+			err := cn.applySession([]sessionSetting{{row: row, checked: v, source: "test"}})
+			if err == nil || !strings.Contains(err.Error(), "is not a number of seconds") || cn.queryTimeout != 0 {
+				t.Errorf("%T %v: err=%v timeout=%v", v, v, err, cn.queryTimeout)
+			}
+		}()
+	}
+	cn := &conn{}
+	if err := cn.applySession([]sessionSetting{{row: row, checked: int64(5), source: "test"}}); err != nil || cn.queryTimeout != 5*time.Second {
+		t.Fatalf("5 s: err=%v timeout=%v", err, cn.queryTimeout)
+	}
+}
+
+// The end-to-end path of the review: a site catalog with a number row
+// fails in resolveSession, before any dial.
+func TestSessionSiteCatalogNumberQueryTimeout1034(t *testing.T) {
+	dir := t.TempDir()
+	cat := filepath.Join(dir, "cat.json")
+	if err := os.WriteFile(cat, []byte(`{"settings":[{"rule_order":70,"name":"query_timeout","apply":"client","type":"number","is_active":true,"min":0,"max":100}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sessionTestEnv(t, "SMARTWIRE_SESSION_CATALOG="+cat, "SMARTWIRE_SESSION_MACHINE_FILE=", "SMARTWIRE_SESSION_USER_FILE=")
+	_, err := resolveSession(values{"host": "h", "port": "5480", "dbname": "d", "session.query_timeout": "5"})
+	if err == nil || !strings.Contains(err.Error(), "apply=client needs type 'int'") {
+		t.Fatalf("resolveSession: %v", err)
 	}
 }

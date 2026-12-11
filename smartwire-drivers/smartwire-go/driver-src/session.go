@@ -50,8 +50,10 @@ const (
 var machineFileOwnerUID = 0
 
 // sessionClientSettings are the client settings that this driver
-// implements (docs section 9.1.2).
-var sessionClientSettings = map[string]bool{"query_timeout": true}
+// implements (docs section 9.1.2), with the catalog type that each must
+// have. PR #1034 review S1: the driver reads query_timeout as whole
+// seconds. A site catalog row with another type made applySession panic.
+var sessionClientSettings = map[string]string{"query_timeout": "int"}
 
 // sessionRow is one catalog row. The pointer fields are required.
 type sessionRow struct {
@@ -107,8 +109,14 @@ func parseSessionCatalog(src []byte, label string) ([]*sessionRow, error) {
 		bad := func(why string) error {
 			return fmterrorf("the session catalog %s: row '%s': %s", label, r.name(), why)
 		}
-		if r.Apply == "client" && !sessionClientSettings[normaliseSetting(r.name())] {
-			return nil, fmterrorf("session setting '%s': apply=client is not implemented by this driver (the session catalog %s)", r.name(), label)
+		if r.Apply == "client" {
+			want, ok := sessionClientSettings[normaliseSetting(r.name())]
+			if !ok {
+				return nil, fmterrorf("session setting '%s': apply=client is not implemented by this driver (the session catalog %s)", r.name(), label)
+			}
+			if r.Type != want {
+				return nil, bad(fmt.Sprintf("apply=client needs type '%s' for this setting, not '%s'", want, r.Type))
+			}
 		}
 		if r.Apply == "set" && (r.SQLTemplate != nil || *r.IsActive) {
 			if r.SQLTemplate == nil || strings.Count(*r.SQLTemplate, "{value}") != 1 {
@@ -694,7 +702,14 @@ func (cn *conn) applySession(settings []sessionSetting) error {
 		switch s.row.Apply {
 		case "client":
 			if normaliseSetting(s.row.name()) == "query_timeout" {
-				cn.queryTimeout = time.Duration(s.checked.(int64)) * time.Second
+				// The catalog load allows only type int here. Check again,
+				// so that a bad value is an error and never a panic, a
+				// negative duration (no limit) or an overflow.
+				n, ok := s.checked.(int64)
+				if !ok || n < 0 || n > int64(math.MaxInt64/time.Second) {
+					return fmterrorf("session setting '%s' (from %s): %v is not a number of seconds from 0 to %d", s.row.name(), s.source, s.checked, int64(math.MaxInt64/time.Second))
+				}
+				cn.queryTimeout = time.Duration(n) * time.Second
 				elog.Debugf(chopPath(funName()), "session setting %s = %v (from %s)", s.row.name(), s.checked, s.source)
 			}
 		case "set":
