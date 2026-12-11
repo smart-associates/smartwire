@@ -360,7 +360,8 @@ c2b = connect(lx)
 c2b.query_timeout = 0.2
 c2b.begin_transaction
 err = begin; c2b.query('ENDS'); nil; rescue StandardError => e; e; end
-check(!err.nil?, "S2: the statement in the transaction raised: #{err.inspect}")
+check(err.is_a?(SmartWire::QueryTimeoutError) && err.message.include?('aborted'),
+      "S2: the late cancel aborted the transaction: 57014 with a note: #{err.inspect}")
 check(c2b.in_transaction? && c2b.transaction_failed?, 'S2: the late cancel aborted the transaction: the driver says so')
 c2b.query_timeout = 0
 err = begin; c2b.query('SELECT 42'); nil; rescue StandardError => e; e; end
@@ -388,6 +389,50 @@ check(lx.cancels.size == c0, "S2: no cancel after the server's 'E': #{lx.cancels
 check(!c2d.closed? && ok42?(c2d), "S2: in step after the 'E': #{err.inspect}")
 c2d.close
 lx.close
+
+# S1. The statement completes during the drain after the timeout cancel
+# (the server ignored the cancel, for example in the commit phase): 'C'
+# and 'Z', no 'E'. It was NOT cancelled. Before, the driver said 57014
+# "cancelled", and a caller that retried stored the row twice. Now a
+# distinct error says that it completed and where its work is.
+SmartWire::Client.drain_seconds = 3
+s1tx = false
+s1 = FakeNps.new do |sql, c, f|
+  case sql
+  when 'BEGIN' then s1tx = true; c.write(done('BEGIN') + ready)
+  when 'ROLLBACK', 'COMMIT' then s1tx = false; c.write(done(sql) + ready)
+  when /\A(BEGIN; )?INSERT/
+    f.wait_cancel(2) # the cancel arrives in the commit phase; the server ignores it
+    s1tx = true if sql.start_with?('BEGIN')
+    c.write((sql.start_with?('BEGIN') ? done('BEGIN') : '') + done('INSERT 0 1') + ready)
+  else c.write(row_desc + data_row(42) + done + ready)
+  end
+end
+cs1 = connect(s1)
+cs1.query_timeout = 0.2
+err = begin; cs1.do('INSERT INTO t VALUES (1)'); nil; rescue StandardError => e; e; end
+check(err.is_a?(SmartWire::CompletedAfterTimeoutError) && !err.is_a?(SmartWire::QueryTimeoutError),
+      "S1 autocommit: a distinct error, never 57014: #{err.inspect}")
+check(err&.message.to_s.include?('INSERT 0 1') && err.message.include?('committed') && err.sqlstate != '57014',
+      "S1 autocommit: the error names the tag and the commit: #{err&.message}")
+check(!cs1.closed? && !cs1.in_transaction? && ok42?(cs1), 'S1 autocommit: in step')
+cs1.begin_transaction
+n = s1.seen.size
+err = begin; cs1.do('INSERT INTO t VALUES (2)'); nil; rescue StandardError => e; e; end
+check(err.is_a?(SmartWire::CompletedAfterTimeoutError) && err.message.include?('open transaction'),
+      "S1 in a transaction: the work is in the open transaction: #{err.inspect}")
+check(cs1.in_transaction? && !cs1.transaction_failed? && !s1.seen[n..].include?('ROLLBACK'),
+      "S1 in a transaction: the transaction stays open and usable: #{s1.seen[n..].inspect}")
+cs1.commit
+# A text that opens the transaction itself: the driver must not roll back a
+# statement that completed (the old rule rolled back after a cancelled BEGIN).
+n = s1.seen.size
+err = begin; cs1.query('BEGIN; INSERT INTO t VALUES (3)'); nil; rescue StandardError => e; e; end
+check(err.is_a?(SmartWire::CompletedAfterTimeoutError) && cs1.in_transaction? && !s1.seen[n..].include?('ROLLBACK'),
+      "S1 BEGIN in the text: no ROLLBACK of the completed work: #{err.inspect} #{s1.seen[n..].inspect}")
+cs1.rollback
+cs1.close
+s1.close
 
 SmartWire::Client.drain_seconds = 4
 cx.close

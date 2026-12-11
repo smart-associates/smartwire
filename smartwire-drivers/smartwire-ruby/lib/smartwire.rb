@@ -94,6 +94,17 @@ module SmartWire
     def sqlstate = '57014'
   end
 
+  # (#1026) The timeout expired and the driver sent a cancel, but the
+  # statement COMPLETED before the cancel took effect: the server sent its
+  # tags and 'Z' and no error. It was not cancelled: in autocommit its work
+  # is committed, in a transaction the work is in that transaction. The
+  # rows that came after the timeout were read and dropped. Not a
+  # QueryTimeoutError (57014): a caller that retries a "cancelled" INSERT
+  # would store the row twice. Error#results holds the results read before
+  # the timeout.
+  class CompletedAfterTimeoutError < Error
+  end
+
   # (#950) The bytes of a CHAR, VARCHAR or VARFIXEDCHAR value are not valid
   # in the char_varchar_encoding of the connection (only utf8 can fail).
   # The message names the column. The driver read the whole answer before
@@ -2008,7 +2019,8 @@ module SmartWire
       # (#983) Tell run_query that a timeout ended the statement, so that a
       # COMMIT among it gets its outcome (40000 or 08007), as for #298.
       @interrupted = $!
-      Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql, sent: sent) }
+      Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql, sent: sent, timeout: true) }
+      timeout_outcome!
       raise
     rescue *DRIVER_ERRORS
       # Only the driver's own errors (and transport errors) skip the drain.
@@ -2026,6 +2038,33 @@ module SmartWire
       # 'E'. The statement has ended, so a cancel could only hit the idle
       # session (and abort its transaction): read the 'Z' with no cancel.
       Thread.handle_interrupt(Object => :never) { cancel_and_drain(sql, sent: sql.nil? ? :ended : false) } unless done
+    end
+
+    # (#1026) After the drain of a timeout cancel: when the statement
+    # completed (S1), raise CompletedAfterTimeoutError and not 57014. When
+    # a late cancel aborted the transaction (S2), the QueryTimeoutError
+    # gets a note. Otherwise return, and the caller raises the 57014.
+    def timeout_outcome!
+      tags = @drain_tags || []
+      @drain_tags = nil
+      return unless @s && !@busy
+
+      if @late_abort
+        add_note_to($!, 'the statement completed, but the cancel reached the server after it and the server ' \
+                        'aborted the open transaction: roll back') if $!.is_a?(Error)
+        return
+      end
+      return unless @drain_completed
+
+      @interrupted = false # the outcome is known: no COMMIT guess (#298)
+      state = if @in_tx then 'its work is in the open transaction (not committed yet)'
+              elsif tags.any? { |t| t.casecmp?('COMMIT') } then 'the transaction is committed'
+              else 'no transaction is open: in autocommit its work is committed'
+              end
+      tag_text = tags.empty? ? '' : " (#{tags.join(', ')})"
+      raise CompletedAfterTimeoutError,
+            "the query timeout expired and the driver sent a cancel, but the statement completed#{tag_text} before " \
+            "the cancel took effect; it was NOT cancelled: #{state}. The rows after the timeout were not kept"
     end
 
     # #188: the statement has ended. Wait (at most 5 s) until every cancel
@@ -2321,8 +2360,10 @@ module SmartWire
     # half deadline until one goes out. Before, a failed send still started
     # the deadline, and the driver closed the socket under a running query.
     # sent: true when the caller sent the first cancel already.
-    def cancel_and_drain(sql, sent: false)
-      cancel_and_drain_body(sql, sent)
+    # timeout: true for the query timeout of the driver (S1 below), false
+    # for an interrupt of the caller (Timeout.timeout, Interrupt, Thread#raise).
+    def cancel_and_drain(sql, sent: false, timeout: false)
+      cancel_and_drain_body(sql, sent, timeout)
       raise_drain_exc
     end
 
@@ -2428,9 +2469,11 @@ module SmartWire
       nil
     end
 
-    def cancel_and_drain_body(sql, sent)
+    def cancel_and_drain_body(sql, sent, timeout)
       @cancel_deadline = @resend_at = nil
       @drain_e = false
+      @drain_tags = []
+      @drain_completed = @late_abort = false
       @cancels_sent ||= 0
       can = @backend_pid && @backend_key && @peer
       if sent == :ended || (sent != true && answer_end_buffered?)
@@ -2449,12 +2492,24 @@ module SmartWire
       end
       ok = drain_until(:cancel)
       @cancel_deadline = @resend_at = nil
+      # (#1026 S1) 'Z' and no 'E': the statement completed, the cancel did
+      # not stop it.
+      @drain_completed = ok && !@drain_e
       # (#1026 S2) A cancel that reached the server after the statement's 'Z'.
       # Live NPS 7.2 and 11.2: in a transaction the server then aborts it
       # and sends 'E' "Query was cancelled." and 'Z' (within 10 ms). Read
       # them here, or the NEXT statement reads them as its own answer.
-      ok = read_late_cancel_error if ok && @in_tx && @last_cancel_at && (!@drain_e || @cancels_sent > 1)
-      if ok && rollback_needed?(sql)
+      if ok && @in_tx && @last_cancel_at && (!@drain_e || @cancels_sent > 1)
+        failed_before = @tx_failed
+        ok = read_late_cancel_error
+        @late_abort = @tx_failed && !failed_before
+      end
+      # (#1026 S1) After the driver's own query timeout, a statement that
+      # completed left a known state, and CompletedAfterTimeoutError tells the
+      # caller that its work is in the open transaction: never roll it back.
+      # After an interrupt the caller abandons the call, so the #188 rule
+      # stays: a cancel that hit BEGIN or COMMIT ends with ROLLBACK.
+      if ok && rollback_needed?(sql) && !(timeout && @drain_completed && !@late_abort)
         @s.write("P\xFF\xFF\xFF\xFFROLLBACK\0".b)
         @s.flush
         ok = drain_until(mono + CANCEL_SECONDS)
@@ -2521,7 +2576,10 @@ module SmartWire
         return false if len.negative? || len > (1 << 30)
 
         body = read_n_until(len, deadline) or return false
-        note_tx_tag(body) if r == 'C'
+        if r == 'C'
+          note_tx_tag(body)
+          @drain_tags << body.split("\0").first.to_s.strip if @drain_tags # (#1026) for the S1 error
+        end
         add_notice(body.split("\0").first.to_s.strip, in_drain: true) if r == 'N' # (#983) also while a drain runs
         # (#237) The cancelled statement failed: inside a transaction, NPS
         # has aborted the transaction. Later statements must raise 25P02 and
