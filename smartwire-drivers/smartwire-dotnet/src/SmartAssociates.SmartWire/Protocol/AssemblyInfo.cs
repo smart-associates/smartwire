@@ -6,3 +6,4 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("AuthSecurityTest")]
 [assembly: InternalsVisibleTo("SessionSettingsTest")]
 [assembly: InternalsVisibleTo("LiveFixes292")]
+[assembly: InternalsVisibleTo("LiveFixes982")]

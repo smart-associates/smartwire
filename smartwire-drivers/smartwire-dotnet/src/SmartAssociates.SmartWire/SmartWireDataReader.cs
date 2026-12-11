@@ -1,7 +1,9 @@
 using System.Collections;
 using System.Data;
 using System.Data.Common;
+using System.Data.SqlTypes;
 using System.Globalization;
+using System.Numerics;
 using System.Runtime.ExceptionServices;
 using System.Threading.Channels;
 using SmartAssociates.SmartWire.Protocol;
@@ -303,7 +305,10 @@ public sealed class SmartWireDataReader : DbDataReader
         _closed = true;
         _s.Discard = true;
         // #816: arm the no-data limit of the drain (no cancel is sent).
-        _s.Wire?.StartIdleDrain();
+        // #982: only while this reader's statement runs. After its end, the
+        // session can be in a pool and run the statement of another
+        // connection, and the limit must not arm for that statement.
+        if (!_s.Finished.IsSet) _s.Wire?.StartIdleDrain();
         _peek = null;
         _cur = null;
         // Take the rest of the buffer, so a blocked producer sees the discard.
@@ -429,7 +434,54 @@ public sealed class SmartWireDataReader : DbDataReader
     {
         if (default(T) is null && Nullable.GetUnderlyingType(typeof(T)) is not null && IsDBNull(ordinal))
             return default!;
+        // #982: the exact paths of a NUMERIC(38) that System.Decimal cannot
+        // hold. GetValue gives a decimal, so the base method threw for these
+        // types (also for string, which every value has).
+        if (typeof(T) == typeof(string)) return (T)(object)GetString(ordinal);
+        if (typeof(T) == typeof(SqlDecimal)) return (T)(object)GetSqlDecimal(ordinal);
+        if (typeof(T) == typeof(BigInteger)) return (T)(object)GetBigInteger(ordinal);
         return base.GetFieldValue<T>(ordinal);
+    }
+
+    /// <summary>
+    /// #982: the exact value of a NUMERIC column, also NUMERIC(38,s) with
+    /// more digits than System.Decimal holds (28-29). SqlDecimal holds 38
+    /// digits, the NPS maximum, so no value is rounded. Also for an integer
+    /// column. A NULL throws, as GetDecimal does: check IsDBNull first.
+    /// </summary>
+    public SqlDecimal GetSqlDecimal(int ordinal)
+    {
+        string text = Required(ordinal);
+        int oid = _r.Columns[ordinal].Oid;
+        if (oid is not (1700 or 20 or 23 or 21 or 2500))
+            throw new InvalidCastException($"column {ordinal} is {GetDataTypeName(ordinal)}, not a NUMERIC or integer; GetSqlDecimal reads NUMERIC and integer columns only");
+        try { return SqlDecimal.Parse(text.Trim()); }
+        catch (Exception e) when (e is FormatException or OverflowException)
+        {
+            throw new SmartWireException($"the server text '{text}' is not a NUMERIC value that SqlDecimal holds (38 digits)", "22003", e);
+        }
+    }
+
+    /// <summary>#982: the exact value of a NUMERIC with no fraction (for
+    /// example NUMERIC(38,0)) or of an integer column. A value with a
+    /// fraction that is not zero throws InvalidCastException: the driver
+    /// never drops digits.</summary>
+    public BigInteger GetBigInteger(int ordinal)
+    {
+        string text = Required(ordinal).Trim();
+        int oid = _r.Columns[ordinal].Oid;
+        if (oid is not (1700 or 20 or 23 or 21 or 2500))
+            throw new InvalidCastException($"column {ordinal} is {GetDataTypeName(ordinal)}, not a NUMERIC or integer");
+        int dot = text.IndexOf('.');
+        if (dot >= 0)
+        {
+            if (text[(dot + 1)..].Any(c => c != '0'))
+                throw new InvalidCastException($"column {ordinal}: the value '{text}' has a fraction, which BigInteger cannot hold; use GetSqlDecimal");
+            text = text[..dot];
+        }
+        if (!BigInteger.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var v))
+            throw new SmartWireException($"the server text '{text}' is not a NUMERIC value", "22P02");
+        return v;
     }
     // #438: GetValue returned the text of every column, while GetFieldType
     // said Int32 or DateTime, so GetFieldValue<int> threw InvalidCastException.
@@ -460,10 +512,11 @@ public sealed class SmartWireDataReader : DbDataReader
                 _ => text,
             };
         }
-        catch (OverflowException)
+        catch (OverflowException e)
         {
             // A NUMERIC(38) can hold more digits than System.Decimal (28-29).
-            throw new SmartWireException($"the value '{text}' does not fit in {FieldType(oid).Name}; read it with GetString");
+            // #982: SQLSTATE 22003 (numeric value out of range), and the exact paths.
+            throw new SmartWireException(OverflowText(text, FieldType(oid).Name, oid == 1700), "22003", e);
         }
         catch (FormatException) when (text.EndsWith(" BC", StringComparison.Ordinal))
         {
@@ -527,11 +580,16 @@ public sealed class SmartWireDataReader : DbDataReader
     {
         string text = Required(ordinal);
         try { return ParseDecimalExact(text); }
-        catch (OverflowException)
+        catch (OverflowException e)
         {
-            throw new SmartWireException($"the value '{text}' does not fit in Decimal; read it with GetString");
+            throw new SmartWireException(OverflowText(text, "Decimal", true), "22003", e);
         }
     }
+
+    /// <summary>#982: the text of an overflow error, with the exact paths.</summary>
+    private static string OverflowText(string text, string type, bool numeric) => numeric
+        ? $"the value '{text}' does not fit in {type} (28-29 digits) and is never rounded; read it exactly with GetSqlDecimal, GetFieldValue<SqlDecimal>, GetFieldValue<BigInteger> (no fraction) or GetString"
+        : $"the value '{text}' does not fit in {type}; read it with GetString";
 
     /// <summary>Parses a NUMERIC text into a decimal and throws
     /// <see cref="OverflowException"/> when the decimal is not exact.</summary>

@@ -82,7 +82,11 @@ namespace SmartAssociates.SmartWire;
 /// </summary>
 public sealed class SmartWireConnection : DbConnection
 {
-    internal WireProtocol Wire { get; } = new();
+    /// <summary>The session. #982: with Pooling=true, Open takes a session
+    /// from the pool and Close gives it back; the connection then holds a
+    /// new, unconnected wire, so an old command of this connection can never
+    /// reach the session that another connection now uses.</summary>
+    internal WireProtocol Wire { get; private set; } = new();
 
     /// <summary>Which Kerberos auth code the appliance negotiated on this
     /// connection (2 = legacy KRB5 sendauth, 7 = GSS-API), or null if the
@@ -198,9 +202,37 @@ public sealed class SmartWireConnection : DbConnection
             if (!string.IsNullOrEmpty(sv) && sv.Trim().ToLowerInvariant() is not ("none" or "ca" or "full"))
                 throw new SmartWireException("connection string: SslVerify must be none, ca or full");
             string database = p.GetValueOrDefault("database") ?? throw new SmartWireException("connection string: Database is required");
+            // #982: the pool keys, checked before any I/O like the other keys.
+            bool pooling = ParseBoolKey(p, "pooling", "Pooling");
+            int maxPool = ParseIntKey(p, "maxpoolsize", "MaxPoolSize", 100, 1, 10000,
+                "MaxPoolSize must be a whole number from 1 to 10000");
+            int idleLife = ParseIntKey(p, "connectionidlelifetime", "ConnectionIdleLifetime", 300, 1, 86400,
+                "ConnectionIdleLifetime must be a whole number of seconds from 1 to 86400");
+            int poolWait = ParseIntKey(p, "pooltimeout", "PoolTimeout", 15, 0, 3600,
+                "PoolTimeout must be a whole number of seconds from 0 to 3600");
             // #102: resolve and check every session setting BEFORE the socket
             // opens, so a configuration error costs no connection.
             var session = SessionSettings.Resolve(host, port, database, p);
+            if (pooling)
+            {
+                // #982: the key holds the resolved session settings too: a
+                // changed environment or settings file gives another pool,
+                // so a lent session always has the settings of this Open.
+                var pool = SessionPool.For(PoolKey(_connectionString, session), maxPool, TimeSpan.FromSeconds(idleLife));
+                var lease = pool.Rent(TimeSpan.FromSeconds(poolWait));
+                _lease = lease;
+                if (lease.Reused is { } idle)
+                {
+                    Wire = idle.Wire;
+                    _serverVersion = idle.ServerVersion;
+                    SessionQueryTimeout = session.QueryTimeout;
+                    SessionQueryTimeoutSource = session.QueryTimeoutSource;
+                    ResetSessionState();
+                    _state = ConnectionState.Open;
+                    return;
+                }
+                ResetSessionState();
+            }
             Wire.Connect(
                 host,
                 port,
@@ -234,9 +266,130 @@ public sealed class SmartWireConnection : DbConnection
         }
         catch (Exception e) when (e is not SmartWireException)
         {
+            ReleaseFailedLease();
             throw new SmartWireException($"connect failed: {e.Message}", e);
         }
+        catch (SmartWireException)
+        {
+            ReleaseFailedLease();
+            throw;
+        }
     }
+
+    // ---- #982: connection pool -------------------------------------------------
+
+    /// <summary>The pool slot of this connection while it is open with Pooling=true.</summary>
+    private SessionPool.Lease? _lease;
+    /// <summary>A statement of this lease can have changed the session (SET,
+    /// RESET, ALTER SESSION, CREATE TEMP TABLE). NPS has no RESET ALL
+    /// (measured on 7.2 and 11.2), so such a session is closed, not pooled.</summary>
+    private bool _sessionDirty;
+
+    /// <summary>Test seam: the result of the last Close of a pooled
+    /// connection ("returned", or "closed: reason").</summary>
+    internal string? LastPoolOutcome;
+
+    private static string PoolKey(string cs, ResolvedSession session) =>
+        cs + "\u0001" + session.QueryTimeout.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        + "\u0001" + string.Join("\u0001", session.SetRows.Select(v => v.Sql));
+
+    private void ResetSessionState()
+    {
+        _sessionDirty = false;
+        _inTx = _txFailed = false;
+        _apiTx = null;
+        _notices = Array.Empty<string>();
+    }
+
+    /// <summary>Open failed after it took a pool slot: close what it opened
+    /// and free the slot.</summary>
+    private void ReleaseFailedLease()
+    {
+        if (_lease is not { } l) return;
+        _lease = null;
+        try { Wire.Dispose(); }
+        finally { l.Pool.Release(l); }
+    }
+
+    /// <summary>
+    /// #982: give the session back to the pool, or say why not. A session
+    /// goes back only when no statement runs on it, no data reader is open,
+    /// and no statement of the lease changed the session. An open or failed
+    /// transaction is rolled back first (with the deadline of the ROLLBACK
+    /// after a cancel); if that fails, the session is not pooled. The caller
+    /// closes a session that does not go back, with the normal close path,
+    /// which cancels and drains a running statement first (#188).
+    /// </summary>
+    private string? TryReturn(SessionPool.Lease lease)
+    {
+        var w = Wire;
+        if (_state != ConnectionState.Open || !w.IsOpen || w.IsClosed || w.ClosePending) return "the session is closed";
+        if (w.OpenReader is not null) return "a data reader is open";
+        // A statement on another thread holds the I/O lock until its 'Z'.
+        if (!Monitor.TryEnter(w.IoLock)) return "a statement runs";
+        try
+        {
+            if (w.OpenReader is not null) return "a data reader is open";
+            if (_sessionDirty) return "a statement changed the session";
+            if (_inTx)
+            {
+                try { Tracked("ROLLBACK", s => w.QueryWithDeadline(s, CancelRollbackDeadline)); }
+                catch (Exception e) { return "the ROLLBACK of the open transaction failed: " + e.Message; }
+                if (_inTx) return "the ROLLBACK did not end the transaction";
+            }
+            if (w.IsClosed || !w.IdleAlive()) return "the session is not idle";
+        }
+        finally { Monitor.Exit(w.IoLock); }
+        lease.Pool.Return(lease, w, _serverVersion);
+        Wire = new WireProtocol();
+        ResetSessionState();
+        _state = ConnectionState.Closed;
+        return null;
+    }
+
+    /// <summary>#982: true when a statement of the text can change the
+    /// session: SET (also SET CATALOG, SET SCHEMA, SET SESSION), RESET,
+    /// ALTER SESSION, or CREATE TEMP / TEMPORARY TABLE. A change that a
+    /// stored procedure makes inside its body is not seen.</summary>
+    internal static bool ChangesSession(string sql)
+    {
+        foreach (var part in StatementParts(sql))
+        {
+            string k = KeywordFrom(part, 0, out int e);
+            if (k is "SET" or "RESET") return true;
+            if (k == "ALTER" && KeywordFrom(part, e, out _) == "SESSION") return true;
+            if (k == "CREATE")
+            {
+                string k2 = KeywordFrom(part, e, out int e2);
+                if (k2 == "GLOBAL" || k2 == "LOCAL") k2 = KeywordFrom(part, e2, out _);
+                if (k2 is "TEMP" or "TEMPORARY") return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>#982: close every idle session of the pool of this
+    /// connection's connection string. A lent session is closed when it
+    /// comes back.</summary>
+    public static void ClearPool(SmartWireConnection connection)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        // The pool key also holds the session settings; clear every pool
+        // of this connection string.
+        foreach (var pool in SessionPool.FindByPrefix(connection._connectionString + "\u0001")) pool.Clear();
+    }
+
+    /// <summary>#982: close every idle session of every pool.</summary>
+    public static void ClearAllPools() => SessionPool.ClearAll();
+
+    private static bool ParseBoolKey(Dictionary<string, string> p, string key, string name)
+        => p.GetValueOrDefault(key)?.Trim().ToLowerInvariant() switch
+        {
+            null or "" => false,
+            "true" or "1" or "yes" or "on" => true,
+            "false" or "0" or "no" or "off" => false,
+            _ => throw new SmartWireException($"connection string: {name} must be true or false (true/false/1/0/yes/no/on/off)"),
+        };
 
     /// <summary>#816: the no-data limit, in seconds, of the drain after an
     /// early end of a data reader (connection-string key DrainTimeout).</summary>
@@ -284,6 +437,24 @@ public sealed class SmartWireConnection : DbConnection
 
     private void CloseCore(bool throwError)
     {
+        // #982: a pooled connection gives its session back when it is
+        // clean; else it closes it below and frees the pool slot.
+        if (_lease is { } lease)
+        {
+            _lease = null;
+            string? why = TryReturn(lease);
+            LastPoolOutcome = why is null ? "returned" : "closed: " + why;
+            if (why is null) return;
+            SessionSettings.Debug?.Invoke($"smartwire: the pooled session is closed, not returned: {why}");
+            try { CloseUnpooled(throwError); }
+            finally { lease.Pool.Release(lease); }
+            return;
+        }
+        CloseUnpooled(throwError);
+    }
+
+    private void CloseUnpooled(bool throwError)
+    {
         // F2 addendum 4: a statement on another thread is cancelled and
         // drained first; the socket is never closed under it at once.
         Wire.CloseAfterDrain();
@@ -314,6 +485,14 @@ public sealed class SmartWireConnection : DbConnection
 
     protected override DbCommand CreateDbCommand() => new SmartWireCommand(this);
 
+    /// <summary>#982: the factory of this provider (DbProviderFactories.GetFactory(connection)).</summary>
+    protected override DbProviderFactory DbProviderFactory => SmartWireFactory.Instance;
+
+    /// <summary>#982: a batch of commands that runs in one round trip.</summary>
+    public override bool CanCreateBatch => true;
+    protected override DbBatch CreateDbBatch() => new SmartWireBatch(this);
+    public new SmartWireBatch CreateBatch() => new SmartWireBatch(this);
+
     /// <summary>A command on this connection, typed, so that
     /// <see cref="SmartWireCommand.Notices"/> is in reach (#155).</summary>
     public new SmartWireCommand CreateCommand() => new SmartWireCommand(this);
@@ -339,6 +518,7 @@ public sealed class SmartWireConnection : DbConnection
         "RemoteSourceRewrite", "LocalDataDir", "UnloadOverwrite", "UnloadTimestamp",
         "TcpKeepalive", "TcpKeepaliveIdle", "TcpKeepaliveInterval", "TcpKeepaliveCount", "DrainTimeout",
         "char_varchar_encoding",
+        "Pooling", "MaxPoolSize", "ConnectionIdleLifetime", "PoolTimeout",
     };
 
     private static readonly HashSet<string> KnownKeySet =
@@ -570,6 +750,10 @@ public sealed class SmartWireConnection : DbConnection
             bool anyCommit = kws.Any(k => k is "COMMIT" or "END");
             bool anyBegin = kws.Any(k => k is "BEGIN" or "START");
             bool wasInTx = _inTx;
+            // #982: a pooled session that a statement can have changed is
+            // not given back to the pool. Marked before the send: a failed
+            // statement can have changed it too.
+            if (_lease is not null && !_sessionDirty && ChangesSession(sql)) _sessionDirty = true;
             if (_txFailed)
             {
                 if (commitText)
@@ -675,6 +859,14 @@ public sealed class SmartWireConnection : DbConnection
             kws.Add(FirstKeyword(p));
         }
         return kws;
+    }
+
+    /// <summary>#982: true when the text ends with ';' (blanks and comments
+    /// may follow it), so a batch adds no ';' after it.</summary>
+    internal static bool EndsWithSeparator(string sql)
+    {
+        var parts = StatementParts(sql);
+        return parts.Count > 1 && IsBlankOrComment(parts[^1]);
     }
 
     /// <summary>#488: the refusal text for a SQL SET DATESTYLE.</summary>

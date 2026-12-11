@@ -1,0 +1,447 @@
+using System.Data;
+using System.Data.Common;
+using System.Data.SqlTypes;
+using System.Globalization;
+using System.Numerics;
+using SmartAssociates.SmartWire;
+using static Wire155;
+
+// #982: ADO.NET parity of the .NET driver: the provider factory, DbBatch,
+// the data adapter, a real Prepare, exact NUMERIC(38) reads, and the
+// connection pool. Each guard has a check that fails when the guard is
+// removed. TLS 1.2 floor: TlsFloor982.cs.
+internal static class Parity982
+{
+    public static void Run()
+    {
+        Factory();
+        Batch();
+        Adapter();
+        Prepare();
+        Numeric();
+        Pool();
+    }
+
+    private static string Cs(Nps f, string extra = "") =>
+        $"Host=127.0.0.1;Port={f.Port};Database=SWTEST;Username=u;Password=p{extra}";
+
+    // ---- the provider factory ---------------------------------------------
+
+    private static void Factory()
+    {
+        var fac = SmartWireFactory.Instance;
+        using (var c0 = new SmartWireConnection())
+            T.Check(ReferenceEquals(DbProviderFactories.GetFactory(c0), fac), "#982 GetFactory(connection) gives SmartWireFactory.Instance");
+        SmartWireFactory.Register();
+        T.Check(DbProviderFactories.GetProviderInvariantNames().Contains(SmartWireFactory.InvariantName), "#982 the invariant name is registered");
+        var gen = DbProviderFactories.GetFactory("SmartAssociates.SmartWire");
+        T.Check(ReferenceEquals(gen, fac), "#982 GetFactory(invariant name) gives the instance");
+        T.Check(gen.CanCreateBatch && gen.CanCreateDataAdapter && !gen.CanCreateCommandBuilder, "#982 the factory says what it can make");
+        T.Check(gen.CreateCommand() is SmartWireCommand && gen.CreateParameter() is SmartWireParameter
+                && gen.CreateDataAdapter() is SmartWireDataAdapter && gen.CreateBatch() is SmartWireBatch
+                && gen.CreateBatchCommand() is SmartWireBatchCommand && gen.CreateCommandBuilder() is null,
+            "#982 the factory makes the driver's types");
+
+        // Generic code: the builder quotes a password with ';' and '"', and
+        // the driver's parser reads it back unchanged.
+        using var f = new Nps();
+        var b = gen.CreateConnectionStringBuilder()!;
+        b["Host"] = "127.0.0.1"; b["Port"] = f.Port; b["Database"] = "SWTEST"; b["Username"] = "u";
+        const string pw = "a;b\"c'd";
+        b["Password"] = pw;
+        string got = SmartWireConnection.Parse(b.ConnectionString).GetValueOrDefault("password") ?? "<none>";
+        T.Check(got == pw, $"#982 the generic builder's quoting is read back: [{got}]");
+        using DbConnection c = gen.CreateConnection()!;
+        c.ConnectionString = b.ConnectionString;
+        c.Open();
+        using DbCommand cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT @v";
+        var p = cmd.CreateParameter();
+        p.ParameterName = "@v"; p.Value = 42;
+        cmd.Parameters.Add(p);
+        T.Check(Convert.ToInt32(cmd.ExecuteScalar()) == 42, "#982 generic DbConnection/DbCommand/DbParameter code runs");
+    }
+
+    // ---- DbBatch ------------------------------------------------------------
+
+    private static void Batch()
+    {
+        using var f = new Nps();
+        f.Extra = st => st == "BAD" ? Frame('E', System.Text.Encoding.UTF8.GetBytes("ERROR:  bad statement\n\0")) : null;
+        using var c = Open(f);
+        T.Check(c.CanCreateBatch, "#982 CanCreateBatch");
+        using (var b = c.CreateBatch())
+        {
+            var b1 = new SmartWireBatchCommand("INSERT INTO T VALUES (@v); INSERT INTO T VALUES (2)");
+            b1.Parameters.AddWithValue("@v", 1);
+            var b2 = new SmartWireBatchCommand("INSERT INTO T VALUES (@v)");
+            b2.Parameters.AddWithValue("@v", 3);
+            var b3 = new SmartWireBatchCommand("SELECT 42 -- a trailing comment");
+            var b4 = new SmartWireBatchCommand("INSERT INTO T VALUES (4);");
+            foreach (var x in new[] { b1, b4, b2, b3 }) b.BatchCommands.Add(x);
+            int before = f.Count;
+            int n = b.ExecuteNonQuery();
+            T.Check(n == 4, $"#982 batch ExecuteNonQuery gives the total count: {n}");
+            T.Check(f.Count == before + 1, $"#982 the batch is one round trip: {f.Count - before} texts");
+            T.Check(b1.RecordsAffected == 2 && b2.RecordsAffected == 1 && b3.RecordsAffected == -1 && b4.RecordsAffected == 1,
+                $"#982 each batch command has its own count: {b1.RecordsAffected},{b2.RecordsAffected},{b3.RecordsAffected},{b4.RecordsAffected}");
+            T.Check(f.Table.SequenceEqual(new[] { 1, 2, 4, 3 }), $"#982 each command bound its own parameters: [{string.Join(",", f.Table)}]");
+            string sent = f.Seen()[^1];
+            T.Check(sent.Contains("-- a trailing comment\n;") && sent.Contains("VALUES (4);\nINSERT"),
+                $"#982 a trailing comment does not take the next command, and no empty statement is added: [{sent.Replace("\n", "\\n")}]");
+            T.Check(Convert.ToInt32(b.ExecuteScalar()) == 42, "#982 batch ExecuteScalar gives the first value");
+        }
+        // Guards: refused before anything is sent.
+        foreach (var (text, want) in new[]
+        {
+            ("SELECT 'open", "unterminated string literal"),
+            ("SELECT 1 /* open", "unterminated block comment"),
+            ("   ", "CommandText is empty"),
+            ("-- only a comment", "no SQL statement"),
+        })
+        {
+            using var b = c.CreateBatch();
+            b.BatchCommands.Add(new SmartWireBatchCommand(text));
+            b.BatchCommands.Add(new SmartWireBatchCommand("INSERT INTO T VALUES (9)"));
+            int before = f.Count;
+            string e = Err(() => b.ExecuteNonQuery());
+            T.Check(e.Contains(want) && f.Count == before && !f.Table.Contains(9), $"#982 batch refuses '{text}' before the send: {e}");
+        }
+        using (var b = new SmartWireBatch()) T.Check(Err(() => b.ExecuteNonQuery()).StartsWith("IOE"), "#982 a batch with no connection is refused");
+        using (var b = c.CreateBatch()) T.Check(Err(() => b.ExecuteNonQuery()).Contains("no commands"), "#982 an empty batch is refused");
+        // An error stops the batch; the counts stay unknown (-1), never 0.
+        using (var b = c.CreateBatch())
+        {
+            var a = new SmartWireBatchCommand("INSERT INTO T VALUES (5)");
+            var bad = new SmartWireBatchCommand("BAD");
+            var after = new SmartWireBatchCommand("INSERT INTO T VALUES (6)");
+            b.BatchCommands.Add(a); b.BatchCommands.Add(bad); b.BatchCommands.Add(after);
+            string e = Err(() => b.ExecuteNonQuery());
+            T.Check(e.Contains("bad statement"), $"#982 a failed batch throws the server error: {e}");
+            T.Check(a.RecordsAffected == -1 && after.RecordsAffected == -1, "#982 after an error each count is -1 (unknown)");
+        }
+        // The reader of a batch gives each result set.
+        using (var b = c.CreateBatch())
+        {
+            b.BatchCommands.Add(new SmartWireBatchCommand("SELECT 7"));
+            b.BatchCommands.Add(new SmartWireBatchCommand("SELECT 8"));
+            using var r = b.ExecuteReader();
+            var vals = new List<int>();
+            do { while (r.Read()) vals.Add(r.GetInt32(0)); } while (r.NextResult());
+            T.Check(vals.SequenceEqual(new[] { 7, 8 }), $"#982 batch ExecuteReader gives every set: [{string.Join(",", vals)}]");
+        }
+        // Async, in a transaction.
+        using (var tx = c.BeginTransaction())
+        using (var b = c.CreateBatch())
+        {
+            b.Transaction = tx;
+            b.BatchCommands.Add(new SmartWireBatchCommand("INSERT INTO T VALUES (10)"));
+            int n = b.ExecuteNonQueryAsync().GetAwaiter().GetResult();
+            T.Check(n == 1 && f.ServerInTx, $"#982 async batch in the transaction: {n}");
+            tx.Rollback();
+            T.Check(!f.Table.Contains(10), "#982 the rollback removes the batch row");
+        }
+    }
+
+    // ---- the data adapter ---------------------------------------------------
+
+    private static void Adapter()
+    {
+        using var f = new Nps();
+        int updates = 1;
+        f.Extra = st =>
+        {
+            if (st == "SELECT K, V FROM I982") return Cat(
+                Frame('T', Cat(new byte[] { 0, 2 }, System.Text.Encoding.UTF8.GetBytes("K\0"), BE(23), new byte[] { 0, 4 }, BE(-1), new byte[] { 0 },
+                    System.Text.Encoding.UTF8.GetBytes("V\0"), BE(1043), new byte[] { 0, 4 }, BE(-1), new byte[] { 0 })),
+                DRow("1", "one"), DRow("2", "two"), Tag("SELECT"));
+            if (st.StartsWith("UPDATE I982")) return Tag($"UPDATE {updates}");
+            if (st.StartsWith("INSERT INTO I982")) return Tag("INSERT 0 1");
+            if (st.StartsWith("DELETE FROM I982")) return Tag("DELETE 1");
+            return null;
+        };
+        using var c = Open(f);
+        var da = new SmartWireDataAdapter("SELECT K, V FROM I982", c);
+        var dt = new DataTable();
+        int filled = da.Fill(dt);
+        T.Check(filled == 2 && dt.Rows.Count == 2 && (int)dt.Rows[1]["K"] == 2 && (string)dt.Rows[1]["V"] == "two",
+            $"#982 Fill reads the rows with their types: {filled}");
+        da.UpdateCommand = new SmartWireCommand("UPDATE I982 SET V = @v WHERE K = @k", c);
+        da.UpdateCommand.Parameters.Add(new SmartWireParameter { ParameterName = "@v", SourceColumn = "V" });
+        da.UpdateCommand.Parameters.Add(new SmartWireParameter { ParameterName = "@k", SourceColumn = "K", SourceVersion = DataRowVersion.Original });
+        da.InsertCommand = new SmartWireCommand("INSERT INTO I982 VALUES (@k, @v)", c);
+        da.InsertCommand.Parameters.Add(new SmartWireParameter { ParameterName = "@k", SourceColumn = "K" });
+        da.InsertCommand.Parameters.Add(new SmartWireParameter { ParameterName = "@v", SourceColumn = "V" });
+        da.DeleteCommand = new SmartWireCommand("DELETE FROM I982 WHERE K = @k", c);
+        da.DeleteCommand.Parameters.Add(new SmartWireParameter { ParameterName = "@k", SourceColumn = "K", SourceVersion = DataRowVersion.Original });
+        dt.Rows[0]["V"] = "O'ne";
+        dt.Rows.Add(3, "three");
+        dt.Rows[1].Delete();
+        int before = f.Count;
+        int changed = da.Update(dt);
+        var sent = f.SeenAfter(before);
+        T.Check(changed == 3, $"#982 Update applies 3 changes: {changed}");
+        T.Check(sent.Contains("UPDATE I982 SET V = 'O''ne' WHERE K =  1") && sent.Contains("INSERT INTO I982 VALUES ( 3, 'three')")
+                && sent.Contains("DELETE FROM I982 WHERE K =  2"), $"#982 Update binds the row values: [{string.Join(" | ", sent)}]");
+        // A command that changes no row is a concurrency error, never a success.
+        updates = 0;
+        dt.Rows[0]["V"] = "again";
+        string e;
+        try { da.Update(dt); e = "OK"; } catch (DBConcurrencyException x) { e = "DBConcurrencyException " + x.Message; }
+        T.Check(e.StartsWith("DBConcurrencyException"), $"#982 an UPDATE of 0 rows is a concurrency error: {e}");
+    }
+
+    private static byte[] DRow(string a, string b)
+    {
+        var x = System.Text.Encoding.UTF8.GetBytes(a);
+        var y = System.Text.Encoding.UTF8.GetBytes(b);
+        return Frame('D', Cat(new byte[] { 0xC0 }, BE(x.Length + 4), x, BE(y.Length + 4), y));
+    }
+
+    // ---- Prepare ------------------------------------------------------------
+
+    private static void Prepare()
+    {
+        using var f = new Nps();
+        using var c = Open(f);
+        using (var closed = new SmartWireConnection(Cs(f)))
+        {
+            var cmd = new SmartWireCommand("SELECT 1", closed);
+            T.Check(Err(cmd.Prepare).StartsWith("IOE"), "#982 Prepare refuses a closed connection");
+        }
+        foreach (var (text, want) in new[]
+        {
+            ("SELECT 'open", "unterminated string literal"),
+            ("SELECT \"open", "unterminated quoted identifier"),
+            ("SELECT 1 /* open", "unterminated block comment"),
+            ("  ", "CommandText is empty"),
+            ("SET DATESTYLE TO 'SQL'", "SET DATESTYLE is refused"),
+        })
+        {
+            var cmd = new SmartWireCommand(text, c);
+            int before = f.Count;
+            string e = Err(cmd.Prepare);
+            T.Check(e.Contains(want) && f.Count == before, $"#982 Prepare refuses '{text}' (no parameters, nothing sent): {e}");
+        }
+        var bad = new SmartWireCommand("SELECT @x", c);
+        bad.Parameters.AddWithValue("@x", new object());
+        T.Check(Err(bad.Prepare).Contains("has no SQL literal"), "#982 Prepare refuses a parameter value with no SQL literal");
+
+        // The kept scan: the same text as an unprepared command, and no new scan.
+        var templates = new[]
+        {
+            "SELECT @a, '@a', \"@a\", @b -- @a\n, @missing, @ /* @a */ , 100-@a",
+            "INSERT INTO T VALUES (@a)",
+        };
+        foreach (var t in templates)
+        {
+            var prep = new SmartWireCommand(t, c);
+            var plain = new SmartWireCommand(t, c);
+            foreach (var cmd in new[] { prep, plain }) { cmd.Parameters.AddWithValue("@a", -1); cmd.Parameters.AddWithValue("@b", "x'y"); }
+            prep.Prepare();
+            int scans = SmartWireCommand.ScanCount;
+            for (int i = 0; i < 3; i++)
+            {
+                prep.Parameters[0].Value = i - 1;
+                plain.Parameters[0].Value = i - 1;
+                string a = prep.Render(), b = plain.Render();
+                T.Check(a == b, $"#982 a prepared command renders as before: [{a}] vs [{b}]");
+            }
+            int extra = SmartWireCommand.ScanCount - scans;
+            T.Check(extra == 3, $"#982 the prepared command scans no more (only the plain one did): {extra}");
+        }
+        var change = new SmartWireCommand("SELECT @a", c);
+        change.Parameters.AddWithValue("@a", 5);
+        change.Prepare();
+        change.CommandText = "SELECT @a + 1";
+        T.Check(change.Render() == "SELECT  5 + 1", $"#982 a new CommandText is scanned again: [{change.Render()}]");
+        T.Check(Convert.ToInt32(new SmartWireCommand("SELECT 9", c).ExecuteScalar()) == 9, "#982 the connection works after the refusals");
+    }
+
+    // ---- NUMERIC(38) --------------------------------------------------------
+
+    private const string Big0 = "12345678901234567890123456789012345678";
+    private const string Big10 = "1234567890123456789012345678.1234567890";
+    private const string NegBig10 = "-9999999999999999999999999999.9999999999";
+
+    private static void Numeric()
+    {
+        using var f = new Nps();
+        f.Extra = st => st == "NUMS"
+            ? Cat(RowDesc("N", 1700), Row(Big0), Row(Big10), Row(NegBig10), Row("-0.5000"), Tag("SELECT"))
+            : null;
+        using var c = Open(f);
+        var old = CultureInfo.CurrentCulture;
+        CultureInfo.CurrentCulture = new CultureInfo("de-DE");
+        try
+        {
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "NUMS";
+            using var r = cmd.ExecuteReader();
+            var want = new[] { Big0, Big10, NegBig10, "-0.5000" };
+            int i = 0;
+            while (r.Read())
+            {
+                string w = want[i++];
+                string sd = Err(() => { var v = r.GetSqlDecimal(0); if (v.ToString() != w) throw new Exception("got " + v); });
+                T.Check(sd == "OK", $"#982 GetSqlDecimal is exact for {w}: {sd}");
+                // In Err(): a regression must give a FAILED line, not end the run.
+                string fv = Err(() => { var v = r.GetFieldValue<SqlDecimal>(0); if (v.ToString() != w) throw new Exception("got " + v); });
+                T.Check(fv == "OK", $"#982 GetFieldValue<SqlDecimal> is exact for {w}: {fv}");
+                T.Check(r.GetFieldValue<string>(0) == w, $"#982 GetFieldValue<string> gives the text of {w}");
+                string dec = Err(() => r.GetDecimal(0));
+                if (w.Replace("-", "").Replace(".", "").TrimStart('0').Length > 28)
+                {
+                    T.Check(dec.StartsWith("[22003]") && dec.Contains("never rounded") && dec.Contains("GetSqlDecimal"),
+                        $"#982 GetDecimal of {w} is an overflow error with SQLSTATE 22003: {dec}");
+                    string gv = Err(() => r.GetValue(0));
+                    T.Check(gv.StartsWith("[22003]"), $"#982 GetValue of {w} is an overflow error: {gv}");
+                }
+                else T.Check(dec == "OK" && r.GetDecimal(0) == -0.5m, $"#982 GetDecimal of {w} works: {dec}");
+                string bi = Err(() => r.GetFieldValue<BigInteger>(0));
+                if (w == Big0)
+                    T.Check(bi == "OK" && r.GetFieldValue<BigInteger>(0).ToString(CultureInfo.InvariantCulture) == Big0, $"#982 GetFieldValue<BigInteger> of NUMERIC(38,0): {bi}");
+                else
+                    T.Check(bi.Contains("has a fraction"), $"#982 BigInteger refuses a fraction of {w}: {bi}");
+            }
+            T.Check(i == 4, $"#982 four NUMERIC rows: {i}");
+            // Binding: SqlDecimal and BigInteger have exact literals in any culture.
+            string lit = SmartWireCommand.Literal(SqlDecimal.Parse(Big10));
+            T.Check(lit == " " + Big10, $"#982 a SqlDecimal binds exactly under de-DE: [{lit}]");
+            T.Check(SmartWireCommand.Literal(SqlDecimal.Null) == "NULL", "#982 SqlDecimal.Null binds as NULL");
+            T.Check(SmartWireCommand.Literal(BigInteger.Parse(Big0, CultureInfo.InvariantCulture)) == " " + Big0, "#982 a BigInteger binds exactly");
+        }
+        finally { CultureInfo.CurrentCulture = old; }
+    }
+
+    // ---- the connection pool ------------------------------------------------
+
+    private static bool OpenWithin(SmartWireConnection c, int ms)
+    {
+        var t = Task.Run(c.Open);
+        if (!t.Wait(ms)) return false;
+        return true;
+    }
+
+    private static void Pool()
+    {
+        // Pooling is off by default: Close closes the session, as before.
+        using (var f = new Nps())
+        {
+            var c = Open(f);
+            c.Close();
+            T.Check(c.LastPoolOutcome is null, "#982 no pool without Pooling=true");
+            Thread.Sleep(200);
+            T.Check(f.EventList().Contains("eof"), "#982 without a pool Close closes the session");
+        }
+        // Bad pool keys fail before any I/O.
+        foreach (var bad in new[] { ";Pooling=maybe", ";MaxPoolSize=0", ";ConnectionIdleLifetime=0", ";PoolTimeout=-1" })
+        {
+            using var f = new Nps();
+            string e = Err(() => new SmartWireConnection(Cs(f, bad)).Open());
+            T.Check(e.Contains("connection string:") && !f.Accepted, $"#982 '{bad}' is refused before any I/O: {e}");
+        }
+
+        // The fake server takes ONE session: a second Open works only when
+        // it reuses the pooled session.
+        using (var f = new Nps())
+        {
+            string cs = Cs(f, ";Pooling=true");
+            var c1 = new SmartWireConnection(cs);
+            c1.Open();
+            var oldCmd = c1.CreateCommand();
+            oldCmd.CommandText = "SELECT 1";
+            c1.Close();
+            T.Check(c1.LastPoolOutcome == "returned", $"#982 a clean session goes back to the pool: {c1.LastPoolOutcome}");
+            var c2 = new SmartWireConnection(cs);
+            T.Check(OpenWithin(c2, 5000) && c2.State == ConnectionState.Open, "#982 the next Open takes the pooled session");
+            T.Check(Scalar(c2, "SELECT 5") == "5", "#982 the pooled session works");
+            T.Check(c2.ServerVersion.StartsWith("Release"), "#982 ServerVersion comes with the pooled session");
+            // An old command of the returned connection never reaches the
+            // session that another connection uses now.
+            int before = f.Count;
+            string old = Err(() => oldCmd.ExecuteScalar());
+            T.Check(old.Contains("closed") && f.Count == before, $"#982 a command of the returned connection is refused: {old}");
+
+            // Reset: an open transaction is rolled back before the return.
+            var tx = c2.BeginTransaction();
+            NonQuery(c2, "INSERT INTO T VALUES (7)");
+            c2.Close();
+            T.Check(c2.LastPoolOutcome == "returned" && f.Seen()[^1] == "ROLLBACK" && !f.ServerInTx && !f.Table.Contains(7),
+                $"#982 an open transaction is rolled back on return: {c2.LastPoolOutcome}, last [{f.Seen()[^1]}], in tx {f.ServerInTx}");
+            string tc = Err(tx.Commit);
+            T.Check(tc != "OK", $"#982 the old transaction object cannot commit after the return: {tc}");
+            // A failed transaction is rolled back too.
+            var c3 = new SmartWireConnection(cs);
+            T.Check(OpenWithin(c3, 5000), "#982 the session is reused again");
+            c3.BeginTransaction();
+            Err(() => NonQuery(c3, "SELECT 1/0"));
+            c3.Close();
+            T.Check(c3.LastPoolOutcome == "returned" && f.Seen()[^1] == "ROLLBACK" && !f.ServerInTx,
+                $"#982 a failed transaction is rolled back on return: {c3.LastPoolOutcome}");
+            var c4 = new SmartWireConnection(cs);
+            T.Check(OpenWithin(c4, 5000) && Scalar(c4, "SELECT 6") == "6" && !c4.InTransaction, "#982 the next lease starts with no transaction");
+            // A data reader that is open at Close: the session is drained
+            // and closed, never pooled.
+            var rcmd = c4.CreateCommand();
+            rcmd.CommandText = "SELECT 3";
+            var rdr = rcmd.ExecuteReader();
+            c4.Close();
+            T.Check(c4.LastPoolOutcome == "closed: a data reader is open", $"#982 an open reader closes the session: {c4.LastPoolOutcome}");
+            Thread.Sleep(200);
+            T.Check(f.EventList().Contains("eof"), "#982 the session with the open reader is closed");
+            rdr.Dispose();
+        }
+        // A statement that changes the session: the session is closed.
+        foreach (var sql in new[] { "SET TIME ZONE 'UTC'", "SELECT 1; set catalog OTHER", "CREATE TEMP TABLE X (A INT)", "ALTER SESSION SET PRIORITY TO LOW", "RESET TIME ZONE" })
+        {
+            using var f = new Nps();
+            var c = new SmartWireConnection(Cs(f, ";Pooling=true"));
+            c.Open();
+            NonQuery(c, sql);
+            c.Close();
+            T.Check(c.LastPoolOutcome == "closed: a statement changed the session", $"#982 '{sql}' is not pooled: {c.LastPoolOutcome}");
+            Thread.Sleep(200);
+            T.Check(f.EventList().Contains("eof"), $"#982 '{sql}': the changed session is closed");
+        }
+        T.Check(!SmartWireConnection.ChangesSession("SELECT 'SET x'; INSERT INTO T VALUES (1)"), "#982 a SET inside a literal is no session change");
+        // MaxPoolSize and PoolTimeout.
+        using (var f = new Nps())
+        {
+            string cs = Cs(f, ";Pooling=true;MaxPoolSize=1;PoolTimeout=1");
+            var c1 = new SmartWireConnection(cs);
+            c1.Open();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            // A bounded wait: with no pool limit, the second Open dials the
+            // fake, which takes one session only, and hangs. The check must
+            // then fail in seconds, not hang the run.
+            string e = "the second Open did not end within 5 s";
+            var second = Task.Run(() => Err(() => new SmartWireConnection(cs).Open()));
+            if (second.Wait(5000)) e = second.Result;
+            T.Check(e.Contains("connection pool exhausted") && sw.ElapsedMilliseconds >= 900, $"#982 MaxPoolSize=1 refuses a second session after PoolTimeout: {e}");
+            c1.Close();
+            var c2 = new SmartWireConnection(cs);
+            T.Check(OpenWithin(c2, 5000) && Scalar(c2, "SELECT 8") == "8", "#982 the returned session is lent again");
+            c2.Dispose();
+            T.Check(c2.LastPoolOutcome == "returned", "#982 Dispose returns the session too");
+            // ClearPool closes the idle session.
+            SmartWireConnection.ClearPool(c2);
+            Thread.Sleep(200);
+            T.Check(f.EventList().Contains("eof"), "#982 ClearPool closes the idle session");
+        }
+        // ConnectionIdleLifetime: an old idle session is closed.
+        using (var f = new Nps())
+        {
+            string cs = Cs(f, ";Pooling=true;ConnectionIdleLifetime=1");
+            var c = new SmartWireConnection(cs);
+            c.Open();
+            c.Close();
+            Thread.Sleep(1300);
+            var pool = SessionPool.FindByPrefix(cs + "\u0001").Single();
+            pool.Prune();
+            T.Check(pool.IdleCount == 0, $"#982 an idle session older than ConnectionIdleLifetime leaves the pool: {pool.IdleCount}");
+            Thread.Sleep(200);
+            T.Check(f.EventList().Contains("eof"), "#982 the old idle session is closed");
+        }
+    }
+}

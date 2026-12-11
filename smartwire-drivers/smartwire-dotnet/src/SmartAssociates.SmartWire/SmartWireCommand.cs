@@ -60,6 +60,11 @@ public sealed class SmartWireCommand : DbCommand
         set => _conn = (SmartWireConnection?)value;
     }
     protected override DbParameterCollection DbParameterCollection => _params;
+    /// <summary>#982: the typed parameters (AddWithValue), as other ADO.NET providers give.</summary>
+    public new SmartWireParameterCollection Parameters => _params;
+    /// <summary>#982: the typed reader (GetSqlDecimal, GetBigInteger, Notices).</summary>
+    public new SmartWireDataReader ExecuteReader() => (SmartWireDataReader)ExecuteDbDataReader(CommandBehavior.Default);
+    public new SmartWireDataReader ExecuteReader(CommandBehavior behavior) => (SmartWireDataReader)ExecuteDbDataReader(behavior);
     protected override DbTransaction? DbTransaction { get; set; }
 
     private SmartWireConnection Conn =>
@@ -80,14 +85,24 @@ public sealed class SmartWireCommand : DbCommand
 
     /// <summary>The first column of the first row of the first result set
     /// (#155: of the first, not the last, as ADO.NET defines it).</summary>
-    public override object? ExecuteScalar()
+    public override object? ExecuteScalar() => ScalarOf(Run(Render()));
+
+    /// <summary>The first column of the first row of the first result set.</summary>
+    internal static object? ScalarOf(List<Protocol.NpsStatementResult> results)
     {
-        var r = Run(Render()).Select(s => s.ResultSet).FirstOrDefault(s => s is not null);
+        var r = results.Select(s => s.ResultSet).FirstOrDefault(s => s is not null);
         // #438: a SQL NULL is DBNull.Value, as ADO.NET defines it; only "no
         // row" is null. Before, both were null, and every value was text.
         if (r is not { Rows.Count: > 0 } || r.Columns.Count == 0) return null;
         return r.Rows[0][0] is { } text ? SmartWireDataReader.Typed(text, r.Columns[0].Oid) : DBNull.Value;
     }
+
+    /// <summary>#982: run the rendered text and give the answer of every
+    /// statement (for <see cref="SmartWireBatch"/>).</summary>
+    internal List<Protocol.NpsStatementResult> RunAll() => Run(Render());
+
+    /// <summary>#982: RunAll on its own thread, with the token cancel of #743.</summary>
+    internal Task<List<Protocol.NpsStatementResult>> RunAllAsync(CancellationToken ct) => RunAsync(RunAll, ct);
 
     /// <summary>A reader over every result set of the text, in order
     /// (#155: NextResult). A text with no result set (INSERT, EXPLAIN,
@@ -136,7 +151,7 @@ public sealed class SmartWireCommand : DbCommand
     }
 
     /// <summary>Sum of the counts of the statements that have one, else -1.</summary>
-    private static long AffectedRows(List<Protocol.NpsStatementResult> results)
+    internal static long AffectedRows(List<Protocol.NpsStatementResult> results)
     {
         long sum = -1;
         foreach (var s in results)
@@ -384,7 +399,37 @@ public sealed class SmartWireCommand : DbCommand
             }
         }, ct, TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
     }
-    public override void Prepare() { /* client-side binding: nothing to prepare */ }
+    /// <summary>
+    /// #982: check the command now and keep the scan of its text. NPS has
+    /// no server-side prepare on this protocol (parameters bind as SQL
+    /// literals on the client), so Prepare does the client-side work early:
+    /// it refuses a closed connection, an empty text, SET DATESTYLE, an
+    /// unterminated literal, identifier or comment, and a parameter value
+    /// with no SQL literal. Each later run of the same CommandText uses the
+    /// kept scan. Before, Prepare did nothing, and each of these errors
+    /// came only at the first run.
+    /// </summary>
+    public override void Prepare()
+    {
+        if (_conn is null) throw new InvalidOperationException("Prepare: the command has no connection");
+        if (_conn.State != ConnectionState.Open) throw new InvalidOperationException("Prepare: the connection is not open");
+        if (string.IsNullOrWhiteSpace(CommandText))
+            throw new InvalidOperationException("Prepare: CommandText is empty: there is no SQL statement to prepare");
+        if (SmartWireConnection.SetsDatestyle(CommandText))
+            throw new SmartWireException(SmartWireConnection.DatestyleRefused);
+        var plan = Scan(CommandText);
+        foreach (SmartWireParameter p in _params) Literal(p.Value);
+        _plan = plan;
+    }
+
+    /// <summary>#982: the scan that Prepare kept, for its CommandText only.</summary>
+    private Plan? _plan;
+
+    /// <summary>#982: a scanned SQL text: text parts and @name parts.</summary>
+    internal sealed record Plan(string Text, List<(string Text, bool IsParam)> Parts);
+
+    /// <summary>#982 test seam: the number of scans made.</summary>
+    internal static int ScanCount;
     protected override DbParameter CreateDbParameter() => new SmartWireParameter();
 
     /// <summary>Substitute @name parameters for their SQL literals (GH #80).
@@ -396,8 +441,28 @@ public sealed class SmartWireCommand : DbCommand
     internal string Render()
     {
         if (_params.Count == 0) return CommandText;
-        var sql = CommandText;
-        var outp = new StringBuilder(sql.Length + 32);
+        // #982: the scan that Prepare kept, when the text is still the same.
+        var plan = _plan is { } kept && string.Equals(kept.Text, CommandText, StringComparison.Ordinal)
+            ? kept : Scan(CommandText);
+        var outp = new StringBuilder(CommandText.Length + 32);
+        foreach (var (text, isParam) in plan.Parts)
+        {
+            if (isParam && _params.Find(text) is { } p) outp.Append(Literal(p.Value));
+            else outp.Append(text);
+        }
+        return outp.ToString();
+    }
+
+    /// <summary>#982: split a SQL text into text parts and @name parts with
+    /// the rules of Render (GH #80). An @name part counts only outside
+    /// literals, identifiers and comments. Throws for an unterminated
+    /// literal, identifier or block comment.</summary>
+    internal static Plan Scan(string sql)
+    {
+        Interlocked.Increment(ref ScanCount);
+        var parts = new List<(string, bool)>();
+        var outp = new StringBuilder(sql.Length);
+        void Flush() { if (outp.Length > 0) { parts.Add((outp.ToString(), false)); outp.Clear(); } }
         int n = sql.Length;
         int i = 0;
         while (i < n)
@@ -452,17 +517,12 @@ public sealed class SmartWireCommand : DbCommand
             {
                 int j = i + 1;
                 while (j < n && (char.IsLetterOrDigit(sql[j]) || sql[j] == '_')) j++;
-                var p = _params.Find(sql[i..j]);
-                if (p is not null)
-                {
-                    outp.Append(Literal(p.Value));
-                    i = j;
-                }
-                else
-                {
-                    outp.Append(ch);
-                    i++;
-                }
+                // The part keeps the whole @name. Render puts the literal of
+                // the parameter with that name in its place, or keeps the
+                // text when no parameter has the name (as before #982).
+                Flush();
+                parts.Add((sql[i..j], true));
+                i = j;
             }
             else
             {
@@ -470,7 +530,8 @@ public sealed class SmartWireCommand : DbCommand
                 i++;
             }
         }
-        return outp.ToString();
+        Flush();
+        return new Plan(sql, parts);
     }
 
     /// <summary>One bound value → one SQL literal (the security boundary).</summary>
@@ -528,6 +589,10 @@ public sealed class SmartWireCommand : DbCommand
         char c => TextLiteral(c.ToString()),
         Guid g => TextLiteral(g.ToString("D", CultureInfo.InvariantCulture)),
         System.Numerics.BigInteger bi => " " + bi.ToString(CultureInfo.InvariantCulture),
+        // #982: a SqlDecimal holds 38 digits exactly, as NUMERIC(38) does.
+        // Its text has no culture: digits, '-' and '.'.
+        System.Data.SqlTypes.SqlDecimal { IsNull: true } => "NULL",
+        System.Data.SqlTypes.SqlDecimal sd => " " + sd.ToString(),
         // #439: an unknown type became ToString() of the thread culture, or
         // its type name. Refuse it: the caller must convert it.
         _ => throw new NotSupportedException(

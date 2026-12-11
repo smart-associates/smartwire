@@ -10,6 +10,9 @@ if (args.Length > 1 && args[0] == "--only")
 
 Literal46.Run();
 Culture439.Run();
+// #982: ADO.NET parity and the TLS 1.2 floor
+TlsFloor982.Run();
+Parity982.Run();
 Reader438.Run();
 Cancel440.Run();
 Async743.Run();
