@@ -554,6 +554,76 @@ def test_idle_bytes_without_cancel_still_close():
     print("ok   bytes after 'Z' with no cancel sent still close (#739)")
 
 
+def _interrupted_flood(srv, drain_one):
+    """Ctrl-C while the driver reads a running FLOOD stream; drain_one
+    replaces _drain_one, so the drain ends early. Returns the count of
+    cancel requests that the server had when the driver closed."""
+    c = _conn(srv, autocommit=True)
+    cur = c.cursor()
+    cur.fetch_size = 10
+    cur.execute("SELECT FLOOD")
+    cur.fetchone()
+    orig_row = c.handle_DATA_ROW
+    state = {"n": 0}
+
+    def row(data, cursor):
+        state["n"] += 1
+        if state["n"] == 50:
+            raise KeyboardInterrupt()
+        return orig_row(data, cursor)
+    c.handle_DATA_ROW = row
+    c._drain_one = lambda: drain_one(c)
+    at_close = []
+    orig_close = c._close_quietly
+
+    def close():
+        at_close.append(len(srv.cancels))
+        orig_close()
+    c._close_quietly = close
+    try:
+        while cur.fetchmany(1000):
+            pass
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("no KeyboardInterrupt")
+    assert c._sock is None, "the failed drain did not close"
+    return at_close
+
+
+def test_failed_drain_sends_held_cancel_before_close():
+    """Review M1: the Ctrl-C recovery holds its cancel until the reader
+    must wait. When the drain ends early (a frame with no fixed size, as
+    an external-table frame), the driver closes the socket. A close under
+    a running query restarts NPS 7.2 (#816), so the held cancel must go
+    out first."""
+    srv = Server()
+    at_close = _interrupted_flood(srv, lambda c: False)
+    assert at_close and at_close[0] == 1, (
+        "the socket closed under the running query with %r cancel "
+        "requests sent" % (at_close,))
+    srv.close()
+    print("ok   a drain that ends early sends the held cancel before the "
+          "close")
+
+
+def test_interrupted_drain_sends_held_cancel_before_close():
+    """Review M1: a second Ctrl-C inside a message of the drain (the
+    position is lost) also closes. The held cancel goes out first."""
+    srv = Server()
+
+    def broken(c):
+        c._pos_known = False
+        raise KeyboardInterrupt()
+    at_close = _interrupted_flood(srv, broken)
+    assert at_close and at_close[0] == 1, (
+        "the socket closed under the running query with %r cancel "
+        "requests sent" % (at_close,))
+    srv.close()
+    print("ok   a drain that a second Ctrl-C breaks sends the held cancel "
+          "before the close")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

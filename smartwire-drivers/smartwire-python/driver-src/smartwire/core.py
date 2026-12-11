@@ -5081,6 +5081,7 @@ class Connection():
         if self._sock is None:
             return None
         drained = False
+        held = False
         why = "the stream position is unknown"
         timed_out = isinstance(exc, socket.timeout)
         if _link_lost(exc) and not timed_out:
@@ -5114,24 +5115,52 @@ class Connection():
                     if resend is not None:
                         resend.cancel()
                         resend.join()
-                    # #1025: a drain that read 'Z' from the bytes that
-                    # were already here sent no cancel, and needs none.
-                    self._late_inline = None
                 why = "the drain to ReadyForQuery did not finish"
             except BaseException as drain_exc:
                 why = "the drain to ReadyForQuery failed (%r)" % (drain_exc,)
+            # #1025: a drain that read 'Z' from the bytes that were already
+            # here sent no cancel, and needs none. Review M1: a drain that
+            # ended early (or that an interrupt broke) still holds its
+            # cancel; the close below must send it first.
+            held = self._take_held_cancel()
         if drained:
             self.log.warning("statement interrupted by %r; the answer was "
                              "read to its end, the connection stays usable",
                              exc)
             self._rollback_interrupted_tx_control(query)
             return self._pending_interrupt
+        if held and not self._late_cancel_sent:
+            # Review M1 (#1025 with #188, #816): the drain held the cancel
+            # until the reader had to wait for the server, and the drain
+            # ended before that. The query can still run on the server,
+            # and NPS 7.2 restarts when a client closes its socket under a
+            # running query. So the cancel goes out now, and the send
+            # waits until the server applied it. Only then the close.
+            self.log.warning("the drain ended before its held cancel went "
+                             "out: the driver sends the cancel before it "
+                             "closes the connection")
+            self._cancel_for_drain(exc)
         self.log.warning("statement interrupted by %r and %s: the "
                          "connection is closed", exc, why)
         self._close_quietly()
         self.in_transaction = False
         self._tx_failed = False
         return self._pending_interrupt
+
+    def _take_held_cancel(self):
+        """#1025 review M1: clear the cancel that waits for the reader (the
+        recovery's own, or one of the timer or cancel()). Returns True when
+        one waited, so that it was never sent."""
+        lock = getattr(self, "_cancel_lock", None)
+        with self._cancel_cv() if lock is not None else _NO_LOCK:
+            held = (self._late_inline is not None
+                    or self._late_wake is not None)
+            self._late_inline = None
+            if self._late_wake is not None:
+                # The thread of a timer or cancel() wakes, and sends only
+                # when the statement still runs.
+                self._release_late_cancel()
+        return held
 
     def _resend_cancel(self, exc):
         self.log.warning("no ReadyForQuery at half the drain deadline (%s "
