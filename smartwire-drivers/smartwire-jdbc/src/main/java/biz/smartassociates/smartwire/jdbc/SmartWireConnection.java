@@ -1042,9 +1042,14 @@ final class SmartWireConnection implements Connection {
         try {
             r = sender.send(sql);
         } catch (IOException e) {
-            if (inTx) txFailed = true;
-            track();   // "BEGIN; bad" ends with the BEGIN applied
-            if (inTx) txFailed = true;
+            // #956 (coordinator decision): a char_varchar_encoding decode error
+            // is the driver's own read error. The server ran the text with no
+            // error, so the transaction stays usable (no 25P02 after it).
+            boolean serverFailed = !(e instanceof WireConnection.CharDecodeFailure);
+            if (inTx && serverFailed) txFailed = true;
+            boolean ignored = track();   // "BEGIN; bad" ends with the BEGIN applied
+            if (inTx && serverFailed) txFailed = true;
+            if (!serverFailed && ignored) txFailed = true;   // the tags say the server ignored a statement
             // Rule F: a closed session has no transaction (the server rolls it back).
             if (!sender.open()) { inTx = false; txFailed = false; }
             throw e;
@@ -1116,9 +1121,12 @@ final class SmartWireConnection implements Connection {
                 if (err != null) {
                     r.failure = err;
                     // As tracked0: the server ended the answer with an error.
-                    if (inTx) txFailed = true;
-                    track();
-                    if (inTx) txFailed = true;
+                    // #956: a decode error alone leaves the transaction usable.
+                    boolean serverFailed = !(err instanceof WireConnection.CharDecodeFailure);
+                    if (inTx && serverFailed) txFailed = true;
+                    boolean ignored = track();
+                    if (inTx && serverFailed) txFailed = true;
+                    if (!serverFailed && ignored) txFailed = true;
                     if (!sender.open()) { inTx = false; txFailed = false; }
                     if (asRun) awaitCancels();
                     boolean cancelled = (asRun && wasCancelled(id)) || r.cancelSent;

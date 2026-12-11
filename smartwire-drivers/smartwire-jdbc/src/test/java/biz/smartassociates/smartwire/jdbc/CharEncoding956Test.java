@@ -37,6 +37,7 @@ public class CharEncoding956Test {
         unknownFailsAtConnect();
         propertyInfo();
         decode();
+        transactions();
         System.out.println("[OK] CharEncoding956Test: " + checks + " checks passed");
     }
 
@@ -89,6 +90,132 @@ public class CharEncoding956Test {
         check(found != null && "latin9".equals(found.value) && found.choices != null
             && java.util.Arrays.asList(found.choices).equals(java.util.List.of("latin9", "latin1", "utf8")),
             "getPropertyInfo lists char_varchar_encoding with default latin9 and three choices");
+    }
+
+    // ---- #956 review: the transaction rule (coordinator decision) ----------
+
+    /** The answer of a table SELECT of VARCHAR V with these rows, to its 'Z'. */
+    static FakeWire rows(FakeWire f, byte[]... vals) throws Exception {
+        f.P().T(new String[]{"V"}, new int[]{1043}).msg('X', descX(NZ_VARCHAR, 40, false));
+        for (byte[] v : vals) f.msg('Y', rowY(v, false));
+        return f.C("SELECT");
+    }
+
+    static final byte[] OK = {'o', 'k'};
+
+    static SmartWireConnection utf8Conn(FakeWire f) throws Exception {
+        WireConnection w = f.wire();
+        w.charVarcharEncoding = CharEncoding.UTF8;
+        return new SmartWireConnection(SmartWireConnection.wireSender(w), w);
+    }
+
+    static void transactions() throws Exception {
+        // (1) 22021 inside a transaction: the server transaction is fine, so
+        // the next statement and commit() work (no 25P02).
+        {
+            FakeWire f = new FakeWire().C("BEGIN").Z();
+            rows(f, LATIN9).Z();
+            f.P().T("N").D("1").C("SELECT").Z().C("COMMIT").Z();
+            SmartWireConnection c = utf8Conn(f);
+            c.setAutoCommit(false);
+            try (Statement st = c.createStatement()) {
+                try { st.executeQuery("SELECT V FROM T"); check(false, "tx: 22021 expected"); }
+                catch (SQLDataException e) { check("22021".equals(e.getSQLState()), "tx: SQLSTATE 22021, got " + e.getSQLState()); }
+                check(c.inTransaction() && !c.transactionFailed(), "tx: a decode error does not mark the transaction failed");
+                try (ResultSet rs = st.executeQuery("SELECT 1")) { check(rs.next() && rs.getInt(1) == 1, "tx: the next statement runs"); }
+            }
+            c.commit();
+            check(!c.inTransaction() && f.queries().equals(java.util.List.of("BEGIN", "SELECT V FROM T", "SELECT 1", "COMMIT")),
+                "tx: commit() works after the decode error: " + f.queries());
+        }
+        // (1b) A server error after the decode error: the server SQLSTATE wins,
+        // and the transaction is failed (25P02 until rollback()).
+        {
+            FakeWire f = new FakeWire().C("BEGIN").Z();
+            rows(f, LATIN9).P().E("Divide by 0").Z();
+            f.C("ROLLBACK").Z();
+            SmartWireConnection c = utf8Conn(f);
+            c.setAutoCommit(false);
+            try (Statement st = c.createStatement()) {
+                try { st.execute("SELECT V FROM T; SELECT 1/0"); check(false, "tx+E: an error expected"); }
+                catch (SQLException e) { check("22012".equals(e.getSQLState()), "tx+E: the server SQLSTATE 22012 wins, got " + e.getSQLState()); }
+                check(c.transactionFailed(), "tx+E: a server error marks the transaction failed");
+                try { st.executeQuery("SELECT 1"); check(false, "tx+E: 25P02 expected"); }
+                catch (SQLException e) { check("25P02".equals(e.getSQLState()), "tx+E: next statement 25P02, got " + e.getSQLState()); }
+            }
+            c.rollback();
+            check(!c.inTransaction(), "tx+E: rollback() ends the transaction");
+        }
+        // (2) The reset of the decode error at each query: after
+        // "SELECT bad; SELECT 1/0" the next query reads its own clean answer.
+        {
+            FakeWire f = rows(new FakeWire(), LATIN9).P().E("Divide by 0").Z();
+            f.P().T("N").D("2").C("SELECT").Z();
+            WireConnection w = f.wire();
+            w.charVarcharEncoding = CharEncoding.UTF8;
+            try { w.query("SELECT V FROM T; SELECT 1/0"); check(false, "reset: an error expected"); }
+            catch (java.io.IOException e) {
+                check(!(e instanceof WireConnection.CharDecodeFailure) && String.valueOf(e.getMessage()).contains("Divide by 0"),
+                    "reset: the server error is reported: " + e);
+            }
+            check("2".equals(w.query("SELECT 2").rows.get(0)[0]), "reset: the next query has no old decode error");
+        }
+        // (3) MUST: an early close of a streamed set inside a transaction. The
+        // drain reads a bad row that the caller never read: no error, no 25P02.
+        {
+            FakeWire f = new FakeWire().C("BEGIN").Z();
+            rows(f, OK, OK, LATIN9, OK).Z();
+            f.P().T("N").D("3").C("SELECT").Z().C("COMMIT").Z();
+            SmartWireConnection c = utf8Conn(f);
+            c.setAutoCommit(false);
+            // The drain of a close logs an error of the rest of the set as a
+            // WARNING. The bad row was never read, so no warning may name it.
+            java.util.List<String> warnings = new java.util.ArrayList<>();
+            java.util.logging.Handler h = new java.util.logging.Handler() {
+                @Override public void publish(java.util.logging.LogRecord r) { warnings.add(r.getMessage()); }
+                @Override public void flush() { }
+                @Override public void close() { }
+            };
+            SmartWireConnection.LOG.addHandler(h);
+            try (Statement st = c.createStatement()) {
+                st.setFetchSize(1);
+                ResultSet rs = st.executeQuery("SELECT V FROM T");
+                check(rs.next() && "ok".equals(rs.getString(1)), "early close: the first row");
+                rs.close();   // must not throw: the bad row was never read
+                SmartWireConnection.LOG.removeHandler(h);
+                check(warnings.stream().noneMatch(m -> String.valueOf(m).contains("UTF-8")),
+                    "early close: the drain reports no decode error of a row never read: " + warnings);
+                check(!c.transactionFailed(), "early close: the transaction is not failed");
+                try (ResultSet r2 = st.executeQuery("SELECT 3")) { check(r2.next() && r2.getInt(1) == 3, "early close: the next statement runs"); }
+            }
+            c.commit();
+            check(!c.inTransaction(), "early close: commit() works");
+        }
+        // (4) A second query while a streamed set holds a bad row (RESUME_BUFFER):
+        // the driver buffers the rest, the new query runs, the transaction is
+        // not failed, and the old set gives 22021 when it reaches the bad row.
+        {
+            FakeWire f = new FakeWire().C("BEGIN").Z();
+            rows(f, OK, OK, LATIN9).Z();
+            f.P().T("N").D("4").C("SELECT").Z().C("COMMIT").Z();
+            SmartWireConnection c = utf8Conn(f);
+            c.setAutoCommit(false);
+            Statement s1 = c.createStatement();
+            s1.setFetchSize(1);
+            ResultSet rs = s1.executeQuery("SELECT V FROM T");
+            check(rs.next() && "ok".equals(rs.getString(1)), "buffer: the first row");
+            try (Statement s2 = c.createStatement(); ResultSet r2 = s2.executeQuery("SELECT 4")) {
+                check(r2.next() && r2.getInt(1) == 4, "buffer: the second query reads its own answer");
+            }
+            check(!c.transactionFailed(), "buffer: a decode error alone does not mark the transaction failed");
+            boolean threw = false;
+            try { while (rs.next()) { /* the good rows */ } }
+            catch (SQLDataException e) { threw = "22021".equals(e.getSQLState()); }
+            check(threw, "buffer: the old set gives 22021 at the bad row");
+            s1.close();
+            c.commit();
+            check(!c.inTransaction(), "buffer: commit() works");
+        }
     }
 
     // ---- the decode of a table row (dbos 'X' descriptor and 'Y' tuple) ----

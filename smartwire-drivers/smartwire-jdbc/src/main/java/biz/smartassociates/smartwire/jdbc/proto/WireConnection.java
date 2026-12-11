@@ -1969,6 +1969,10 @@ public final class WireConnection {
                 String[] tuple;
                 try { tuple=decodeDbosTuple(cur.cols()); }
                 catch(CharDecodeFailure e){
+                    // #956 review: the drain of an early close (#816) reads
+                    // rows that the caller never asked for. A value that the
+                    // caller never reads cannot fail its read.
+                    if(p.discard && cur==p.streamed) break;
                     int c=e.column;
                     String name=(c>=0 && c<cur.colNames.length) ? cur.colNames[c] : "?";
                     charFailure="column "+(c+1)+" ("+name+"): the bytes of a CHAR or VARCHAR value"

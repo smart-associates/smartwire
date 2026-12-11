@@ -10,7 +10,9 @@
   (LATIN9), and it sends a row with no table as UTF-8 (measured on NPS 7.2
   and 11.2). With `utf8`, bytes that are not valid UTF-8 fail the read with
   SQLSTATE 22021, and the connection stays open. An unknown value fails the
-  connect with HY024 before a socket opens. A CHAR that the server sends
+  connect with HY024 before a socket opens. Error 22021 does not mark the
+  transaction failed: the next statement and `commit()` work. An early close
+  of a result set drops the rest of the rows without a decode. A CHAR that the server sends
   without its trailing spaces is now padded in bytes to the declared width
   before the decode, so a UTF-8 value gets the correct number of spaces.
 

@@ -70,6 +70,7 @@ public class CharEncoding956E2E {
                     read(label, url, pwd, "latin1", latin1Of1, latin1Of1 + "  ", "ab   ", latin1Of2, null);
                     read(label, url, pwd, "utf8", null, null, "ab   ", TEXT, "\u20ac  ");
                     read(label, url, pwd, "UTF-8", null, null, "ab   ", TEXT, "\u20ac  ");
+                    transactions(label, url, pwd);
                     try (Connection bad = connect(url, pwd, "cp1252")) {
                         check(label, "char_varchar_encoding=cp1252 refused", false);
                     } catch (SQLException e) {
@@ -113,6 +114,63 @@ public class CharEncoding956E2E {
             }
             try (ResultSet rs = s.executeQuery("SELECT 1")) {
                 check(tag, "the connection runs the next statement", rs.next() && rs.getInt(1) == 1);
+            }
+        }
+    }
+
+    /**
+     * #956 review (coordinator decision): 22021 is a read error of the driver
+     * and leaves the transaction usable. Row 1 holds LATIN9 bytes, so utf8
+     * refuses it. Small answers only, each read to its end.
+     */
+    static void transactions(String label, String url, String pwd) throws SQLException {
+        String tag = label + " utf8 tx";
+        try (Connection c = connect(url, pwd, "utf8")) {
+            c.setAutoCommit(false);
+            try (Statement s = c.createStatement()) {
+                // 22021 in a transaction, then a write, the next statement and commit().
+                try (ResultSet rs = s.executeQuery("SELECT V FROM I956_ENC WHERE ID = 1")) {
+                    rs.next();
+                    check(tag, "row 1 must fail", false);
+                } catch (SQLDataException e) {
+                    check(tag, "row 1 -> " + e.getSQLState(), "22021".equals(e.getSQLState()));
+                }
+                s.executeUpdate("INSERT INTO I956_ENC VALUES (9, 'tx', 'x', 'x')");
+                try (ResultSet rs = s.executeQuery("SELECT COUNT(*) FROM I956_ENC WHERE ID = 9")) {
+                    check(tag, "the next statement runs after 22021 (no 25P02)", rs.next() && rs.getInt(1) == 1);
+                }
+                c.commit();
+                // Early close: read row 2 (good), close before row 1 (bad) of a
+                // streamed set; the transaction goes on and commits.
+                s.setFetchSize(1);
+                try (ResultSet rs = s.executeQuery("SELECT V FROM I956_ENC WHERE ID IN (1, 2) ORDER BY ID DESC")) {
+                    check(tag, "early close: the first row is row 2", rs.next() && TEXT.equals(rs.getString(1)));
+                }
+                s.setFetchSize(0);
+                s.executeUpdate("DELETE FROM I956_ENC WHERE ID = 9");
+                c.commit();
+                try (ResultSet rs = s.executeQuery("SELECT COUNT(*) FROM I956_ENC WHERE ID = 9")) {
+                    check(tag, "early close: the DELETE after it committed", rs.next() && rs.getInt(1) == 0);
+                }
+                c.commit();
+                // A server error after the decode error: the server SQLSTATE wins, 25P02 follows.
+                try {
+                    s.execute("SELECT V FROM I956_ENC WHERE ID = 1; SELECT 1/0");
+                    check(tag, "bad row then 1/0 must fail", false);
+                } catch (SQLException e) {
+                    check(tag, "bad row then 1/0 -> " + e.getSQLState() + " (server error wins)", !"22021".equals(e.getSQLState()));
+                }
+                try {
+                    s.executeQuery("SELECT 1").close();
+                    check(tag, "25P02 after the server error", false);
+                } catch (SQLException e) {
+                    check(tag, "after the server error -> " + e.getSQLState(), "25P02".equals(e.getSQLState()));
+                }
+                c.rollback();
+                try (ResultSet rs = s.executeQuery("SELECT 1")) {
+                    check(tag, "rollback() ends the failed transaction", rs.next() && rs.getInt(1) == 1);
+                }
+                c.commit();
             }
         }
     }

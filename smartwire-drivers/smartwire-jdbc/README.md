@@ -460,9 +460,14 @@ that a loader stores as they are can hold such a character, and only `utf8`
 reads them back.
 
 After error 22021 the server has completed the SQL text, and the driver has
-read the rest of the answer. The connection stays open. Inside a transaction
-the driver treats the error as a failed statement, as for every statement
-error: call `rollback()`.
+read the rest of the answer. The connection stays open. Error 22021 is a read
+error of the driver, not of the server, so it does not mark the transaction
+failed: inside a transaction, the next statement and `commit()` work, and no
+25P02 follows. When the server also sends an error in the same SQL text (for
+example `SELECT v FROM t; SELECT 1/0`), the driver reports the SQLSTATE of the
+server error, and the transaction is failed as for every server error. An
+early close of a result set (#816) reads the rest of the rows and drops them
+without a decode, so a bad value in a row that you never read gives no error.
 
 ## TCP keepalive (#257)
 
