@@ -283,8 +283,17 @@ async with smartwire_async.create_pool(host="nps-host", database="DEV", user="et
   waits for a cancel drain, rolls back an open or failed transaction, and
   puts `query_timeout` back to the session value. A connection that cannot
   be made clean is closed, never given to the next caller.
-- The pool does not undo `SET` statements or temporary tables. Use
-  `session=` for settings that every connection needs.
+- The pool cannot undo `SET` statements or temporary tables. So a
+  connection that ran `SET`, `ALTER SESSION`, `CALL`, `EXEC`, `EXECUTE`,
+  `CREATE TEMP TABLE`, `SELECT ... INTO TEMP` or a statement that the
+  driver does not know is closed at `release()`, and the next caller gets
+  a new connection (0.3.28). The rule fails closed: a statement is clean
+  only when the driver knows that it cannot change the session. After a
+  statement that changes the session in a way the driver cannot see (a
+  procedure called inside a `SELECT`), call `conn.mark_session_dirty()`.
+  Use `session=` for settings that every connection needs.
+- Do not use a connection after you released it: the pool gives the same
+  object to the next caller.
 - `close()` (the end of `async with`) closes the idle connections at
   once. A connection in use closes when you release it.
 

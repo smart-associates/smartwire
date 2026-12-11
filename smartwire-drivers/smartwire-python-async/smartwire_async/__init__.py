@@ -662,6 +662,90 @@ def _first_keyword(sql: str) -> str:
     return sql[i:j].upper()
 
 
+# The pool rule (as the .NET driver): the first keywords of the statements
+# that cannot change the session. CREATE, ALTER, SELECT and WITH have extra
+# checks in _changes_session.
+_SESSION_SAFE_KEYWORDS = frozenset((
+    "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "TRUNCATE",
+    "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT",
+    "SHOW", "EXPLAIN", "DROP", "GRANT", "REVOKE", "COMMENT", "GROOM", "GENERATE"))
+_TEMP_WORDS = ("TEMP", "TEMPORARY", "GLOBAL", "LOCAL")
+_SQL_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+
+
+def _code_only(sql: str) -> str:
+    """The SQL text with each literal, quoted identifier and comment
+    replaced by one blank. An unterminated one raises SmartWireError."""
+    out, i, n = [], 0, len(sql)
+    while i < n:
+        c = sql[i]
+        if c in "'\"":
+            j = i + 1
+            while True:
+                k = sql.find(c, j)
+                if k < 0:
+                    raise SmartWireError(f"unterminated quote at offset {i}")
+                if k + 1 < n and sql[k + 1] == c:
+                    j = k + 2
+                    continue
+                break
+            out.append(" ")
+            i = k + 1
+        elif sql.startswith("--", i):
+            e = sql.find("\n", i)
+            out.append(" ")
+            i = n if e < 0 else e
+        elif sql.startswith("/*", i):
+            e = sql.find("*/", i + 2)
+            if e < 0 or sql.find("/*", i + 2, e) >= 0:
+                # NPS nests comments and this scanner does not: not understood.
+                raise SmartWireError(f"unterminated or nested comment at offset {i}")
+            out.append(" ")
+            i = e + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _changes_session(sql: str) -> bool:
+    """True when a statement of the SQL text can change the session, so
+    that a pool must not give the connection to another caller.
+
+    This is an allowlist, and it fails closed. A statement is clean only
+    when its first keyword is in _SESSION_SAFE_KEYWORDS, or it is a CREATE
+    that is not CREATE TEMP, TEMPORARY, GLOBAL or LOCAL, or an ALTER that is
+    not ALTER SESSION. SELECT ... INTO TEMP makes a temporary table
+    (measured on NPS 7.2 and 11.2 for the .NET driver), so it is a change.
+    Every other statement (SET, RESET, CALL, EXEC, EXECUTE, an unknown
+    keyword, text that cannot be split) is a change. Why fail closed: a
+    false change costs one new connection, but a false "clean" gives the
+    next caller a changed session and wrong data with no error.
+    Limit: a procedure called inside a SELECT is not seen; call
+    Connection.mark_session_dirty() after such a statement."""
+    try:
+        code = _code_only(sql)
+    except SmartWireError:
+        return True
+    for part in code.split(";"):
+        words = [w.upper() for w in _SQL_WORD_RE.findall(part)]
+        if not words:
+            continue
+        first, second = words[0], words[1] if len(words) > 1 else ""
+        if first == "CREATE":
+            if second == "" or second in _TEMP_WORDS:
+                return True
+        elif first == "ALTER":
+            if second in ("", "SESSION"):
+                return True
+        elif first not in _SESSION_SAFE_KEYWORDS:
+            return True
+        elif first in ("SELECT", "WITH"):
+            if any(w == "INTO" and nxt in _TEMP_WORDS for w, nxt in zip(words, words[1:])):
+                return True
+    return False
+
+
 def _notice_text(body: bytes) -> str:
     """#156: a NoticeResponse body as text: no NUL, no "NOTICE:" prefix
     (as smartwire-python)."""
@@ -1493,6 +1577,11 @@ class Connection:
     # _late_unread: a cancel request went out and nothing has waited for its
     #   late answer yet (see _absorb_late_cancel).
     _late_unread = False
+    # The pool rule: _pooled is set by Pool for its connections;
+    # _session_dirty means that a statement changed the session (or
+    # mark_session_dirty() was called), so release() closes the connection.
+    _pooled = False
+    _session_dirty = False
     # _cap_timer: the timer of the wall-clock cap; _cap_send: the task of
     # the cancel that the cap sent; _cap_fired: the cap sent the cancel of
     # the current statement (a stream then raises 57014).
@@ -1990,6 +2079,10 @@ class Connection:
         # session after its 'Z'. Read that late answer first: it aborted an
         # open transaction, so the gate below must see the failed state
         # (commit() then rolls back and raises; it never reports a commit).
+        if self._pooled and not self._session_dirty and _changes_session(sql):
+            # Before the send: the statement can change the session also
+            # when the call is cancelled or its answer fails.
+            self._session_dirty = True
         await self._absorb_late_cancel()
         self._stmt_cancel_sent = self._stmt_sent = self._cap_fired = False
         self._hold_spent, self._hold_bytes = 0.0, 0
@@ -3166,6 +3259,19 @@ class Connection:
         if k is None and where.startswith("set"):
             where = "reading the parameter sets failed"
         e.args = (f"{e.args[0] if e.args else ''} [executemany: {where}; {fate}]",) + e.args[1:]
+
+    def mark_session_dirty(self) -> None:
+        """Tell the pool that this session is changed, so that release()
+        closes the connection and never gives it to another caller. The
+        driver sees a session change only in the first keywords of each
+        statement (SET, CALL, CREATE TEMP TABLE and so on). Call this after
+        a statement that changes the session in a way that the driver
+        cannot see, for example a procedure called inside a SELECT that
+        runs SET or makes a temporary table. On a connection that is not
+        from a pool, the call has no effect."""
+        if self._closed:
+            raise SmartWireError("mark_session_dirty(): the connection is closed")
+        self._session_dirty = True
 
     async def query_params(self, sql: str, params: Sequence) -> Result:
         """Injection-safe '?' binding by client-side interpolation (NPS's
@@ -4923,9 +5029,15 @@ class Pool:
     of another task, a ROLLBACK that fails) is closed, with a cancel and
     drain first when a statement still runs.
 
-    The pool does not undo other session state: SET statements and
-    temporary tables stay with the connection. Use connect(session=...)
-    through create_pool() for settings that every connection needs.
+    The pool cannot undo other session state. So a connection that ran
+    SET, ALTER SESSION, CALL, EXEC, EXECUTE, CREATE TEMP TABLE, SELECT ...
+    INTO TEMP or a statement that the driver does not know is closed at
+    release(), and the next caller gets a new connection (see
+    _changes_session; the rule fails closed). After a statement that
+    changes the session in a way the driver cannot see (a procedure called
+    inside a SELECT), call conn.mark_session_dirty(). Use
+    connect(session=...) through create_pool() for settings that every
+    connection needs.
 
     close() closes the idle connections at once. A connection in use
     closes when its caller releases it. acquire() after close() raises."""
@@ -4988,6 +5100,7 @@ class Pool:
                 except BaseException:
                     self._size -= 1
                     raise
+                conn._pooled = True      # after the connect statements: they are the base state
                 self._idle.append((conn, asyncio.get_running_loop().time()))
         except BaseException:
             await self.close()
@@ -5062,6 +5175,7 @@ class Pool:
                     self._size -= 1
                     await self._close_quietly(conn)
                     self._check_open()
+                conn._pooled = True      # after the connect statements: they are the base state
                 self._in_use.add(conn)
                 return conn
             fut = loop.create_future()
@@ -5143,6 +5257,13 @@ class Pool:
         if conn._busy:
             _log.warning("smartwire_async pool: a connection was released while a statement"
                          " of another task still runs on it; closing it (cancel and drain)")
+            return False
+        if conn._session_dirty:
+            # A statement changed the session (SET, CALL, a temporary
+            # table, ...). The next caller must not get that state, and the
+            # pool cannot undo it: close the connection. See _changes_session.
+            _log.info("smartwire_async pool: a statement changed the session of a released"
+                      " connection; closing it")
             return False
         if conn._in_tx:
             try:
