@@ -11,11 +11,11 @@
        Maven Central under the biz.smart-associates group. -->
   <groupId>biz.smart-associates</groupId>
   <artifactId>smartwire-jdbc</artifactId>
-  <version>0.2.11</version>
+  <version>0.2.12</version>
   <packaging>jar</packaging>
 
-  <name>SmartWire JDBC Driver (Smart Associates)</name>
-  <description>Pure-Java Type 4 JDBC driver for IBM Netezza (NPS) — no ODBC required.</description>
+  <name>SmartWire JDBC driver for IBM Netezza and PureData System for Analytics</name>
+  <description>Pure-Java Type 4 JDBC driver for IBM Netezza Performance Server (NPS) and IBM PureData System for Analytics. No ODBC driver or IBM client is needed. Supports TLS, Kerberos single sign-on and external-table bulk loads. Not affiliated with or endorsed by IBM.</description>
   <url>https://github.com/smart-associates/smartwire</url>
   <inceptionYear>2026</inceptionYear>
 
@@ -326,6 +326,16 @@
                 <java classname="biz.smartassociates.smartwire.jdbc.Central352Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.CharEncoding956Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.Utf8Strict996Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.CallableBatch989Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.DataSource989Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.CliHelpTest"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.Json1044Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
               </target>
             </configuration>

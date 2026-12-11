@@ -585,6 +585,39 @@ final class SmartWireConnection implements Connection {
     }
 
     /**
+     * #1031: a pooled handle closes while one of its statements (in sts) runs
+     * on another thread. The close must then wait for the query lock, so it
+     * first sends the cancel request (#188, as close() does) and waits for
+     * the end of the run within the cancel and drain deadlines. The drain
+     * deadline of the cancel ends a run that the server does not stop.
+     * Returns false when the run did not end in time (with no cancel key,
+     * the driver cannot cancel it): the caller must not wait for the lock.
+     */
+    boolean cancelForHandleClose(java.util.Collection<?> sts) {
+        SmartWireStatement st;
+        long id;
+        synchronized (cancelLock) {
+            st = running; id = runId;
+            if (id == 0 || runThread == Thread.currentThread() || st == null || !sts.contains(st)) return true;
+        }
+        try {
+            if (wire != null && wire.hasBackendKey()) cancelRunning(st);
+        } catch (SQLException | RuntimeException e) {
+            LOG.warning("pooled handle close: the cancel of the running statement failed: " + e.getMessage());
+        }
+        long until = System.nanoTime() + (WireConnection.cancelDeadlineMs + drainDeadlineMs) * 1_000_000L;
+        synchronized (cancelLock) {
+            while (runId == id) {
+                long left = (until - System.nanoTime()) / 1_000_000L;
+                if (left <= 0) return false;
+                try { cancelLock.wait(left); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+            }
+        }
+        return true;
+    }
+
+    /**
      * #686: the SQLSTATE of a connect failure. Pools (HikariCP) and Spring
      * classify on it; before, it was null. A server refusal maps by its text
      * (NPS sends no SQLSTATE in the handshake): 28P01 wrong password, 3D000
@@ -598,6 +631,9 @@ final class SmartWireConnection implements Connection {
             if (m.contains("database") && m.contains("does not exist")) return "3D000";
             return "28000";
         }
+        // #1038: NPS asks for Kerberos also for a user name that does not
+        // exist; that is an authentication failure, not a connection fault.
+        if (e instanceof biz.smartassociates.smartwire.jdbc.proto.WireConnection.AuthenticationFailedException) return "28000";
         return "08001";
     }
 
@@ -992,6 +1028,20 @@ final class SmartWireConnection implements Connection {
     /** True while a transaction is open on the server. */
     boolean inTransaction() { return inTx; }
 
+    /**
+     * #1031 (pooled handle close): switch auto-commit on, and send nothing.
+     * setAutoCommit(true) commits an open transaction (JDBC), and a pool
+     * must never commit the work of a borrower. So an open transaction here
+     * is an error, and the flag stays as it is. The caller holds queryLock,
+     * so no statement of another thread can open a transaction in between.
+     */
+    void autoCommitOnForPool() throws SQLException {
+        checkOpen();
+        if (inTx) throw new SQLException("auto-commit was not switched on: a transaction is still open on the pooled"
+            + " connection (it is never committed for the next borrower)", "25000");
+        autoCommit = true;
+    }
+
     /** #184: a statement failed in the open transaction (the server ignores the rest). */
     boolean transactionFailed() { return txFailed; }
 
@@ -1351,6 +1401,21 @@ final class SmartWireConnection implements Connection {
             return r.rows.isEmpty() ? null : r.rows.get(0)[0];
         } catch (IOException e) {
             throw SqlStates.exception("getSchema failed: " + e.getMessage(), e.getMessage(), e);
+        }
+    }
+    /**
+     * #1031: the database and the schema of the session, as the server names
+     * them, in one query. A pooled handle close restores both with SET
+     * CATALOG and SET SCHEMA. Null when the server sent no row.
+     */
+    String[] serverPlace() throws SQLException {
+        checkOpen();
+        try {
+            WireConnection.Result r = metaQuery("SELECT CURRENT_CATALOG, CURRENT_SCHEMA");
+            if (r.rows.isEmpty() || r.rows.get(0).length < 2) return null;
+            return new String[]{r.rows.get(0)[0], r.rows.get(0)[1]};
+        } catch (IOException e) {
+            throw SqlStates.exception("SELECT CURRENT_CATALOG, CURRENT_SCHEMA failed: " + e.getMessage(), e.getMessage(), e);
         }
     }
     @Override public void setSchema(String schema) throws SQLException {

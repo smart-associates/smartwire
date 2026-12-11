@@ -25,7 +25,9 @@ public class AuthCode2786Test {
                     must(t.contains("check the user name, or connect with kerberos=true"), "names both causes: " + t);
                     must(t.contains("'NOUSER786'") && t.contains("code " + code), "user and code: " + t);
                     must(!t.contains("secretpw786"), "no password in the text");
-                    checks += 3;
+                    // #1038: class 28 (a pool must not retry a login failure), not 08001.
+                    must("28000".equals(e.getSQLState()), "SQLSTATE 28000, got " + e.getSQLState());
+                    checks += 4;
                 } finally { DriverManager.setLoginTimeout(0); }
             }
         }

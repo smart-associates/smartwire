@@ -1,5 +1,6 @@
 package biz.smartassociates.smartwire.jdbc;
 
+import biz.smartassociates.smartwire.jdbc.proto.Wire;
 import biz.smartassociates.smartwire.jdbc.proto.WireConnection;
 
 import java.sql.ResultSetMetaData;
@@ -112,6 +113,10 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             // #792: ST_GEOMETRY is raw bytes: getObject gives byte[], and
             // getColumns already reports VARBINARY for it, so the two agree.
             case WireConnection.OID_GEOMETRY: return Types.VARBINARY;
+            // #1044: JSON, JSONB and JSONPATH values are Unicode text, and
+            // getObject gives a String. JDBC has no JSON type; OTHER made tools
+            // (Spark, #544) refuse the column, so they report LONGNVARCHAR.
+            case Wire.OID_JSON: case Wire.OID_JSONB: case Wire.OID_JSONPATH: return Types.LONGNVARCHAR;
             default: return Types.OTHER;
         }
     }
@@ -145,6 +150,9 @@ final class SmartWireResultSetMetaData implements ResultSetMetaData {
             case 25: return "TEXT";
             case 2568: return "BINARY VARYING";
             case WireConnection.OID_GEOMETRY: return "ST_GEOMETRY";     // #792: the DDL name
+            case Wire.OID_JSON: return "JSON";                          // #1044: the DDL names
+            case Wire.OID_JSONB: return "JSONB";
+            case Wire.OID_JSONPATH: return "JSONPATH";
             default: return "OTHER";
         }
     }

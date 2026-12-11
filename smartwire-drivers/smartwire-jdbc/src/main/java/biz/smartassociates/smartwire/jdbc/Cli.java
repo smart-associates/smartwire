@@ -15,7 +15,11 @@ import java.time.format.DateTimeFormatter;
 import java.util.List;
 
 /**
- * {@code java -jar smartwirejdbc.jar --install-dbeaver|--uninstall-dbeaver|--version|--help}
+ * {@code java -jar smartwirejdbc.jar [--help|--version|--install-dbeaver|--uninstall-dbeaver]}
+ *
+ * With no argument, or a help argument, it prints what the jar is and how
+ * to use it as a JDBC driver. With no argument and no console (a double-click
+ * on the jar), the help also shows in a dialog.
  *
  * WHY this lives on the driver jar itself rather than as a separate
  * download: the jar already contains the one thing DBeaver needs (the
@@ -33,26 +37,84 @@ public final class Cli {
 
     private Cli() {}
 
+    /** The documentation of the driver. */
+    static final String DOC_URL = "https://github.com/smart-associates/smartwire/tree/main/smartwire-drivers/smartwire-jdbc";
+
+    /** The arguments that ask for the help (exit 0). */
+    private static final List<String> HELP_ARGS = java.util.Arrays.asList("--help", "-h", "-?", "/?", "help");
+
     public static void main(String[] args) {
-        PrintStream out = System.out;
-        PrintStream err = System.err;
+        boolean console = System.console() != null;
+        int code = launch(args, System.out, System.err, console, headless(), Cli::showDialog);
+        // A dialog started the AWT threads; exit so that the JVM ends.
+        if (code != 0 || (args.length == 0 && !console)) System.exit(code);
+    }
+
+    /**
+     * The testable entry point of main. A double-click on the jar starts it
+     * with javaw: no argument and no console, so the printed help is lost.
+     * Then the same help also shows in a dialog. Never with an argument, and
+     * never on a headless JVM.
+     */
+    static int launch(String[] args, PrintStream out, PrintStream err, boolean console, boolean headless,
+                      java.util.function.Consumer<String> dialog) {
+        int code;
         try {
-            int code = run(args, out, err);
-            if (code != 0) System.exit(code);
+            code = run(args, out, err);
         } catch (Exception e) {
             err.println("error: " + e.getMessage());
-            System.exit(1);
+            return 1;
+        }
+        if (args.length == 0 && !console && !headless) dialog.accept(helpText());
+        return code;
+    }
+
+    /** True when the JVM has no display. A runtime with no java.desktop module counts as headless. */
+    private static boolean headless() {
+        try {
+            return java.awt.GraphicsEnvironment.isHeadless();
+        } catch (LinkageError | RuntimeException e) {
+            return true;
         }
     }
 
-    /** Testable entry point: returns an exit code instead of calling System.exit. */
+    private static void showDialog(String text) {
+        try {
+            javax.swing.JTextArea area = new javax.swing.JTextArea(text, 30, 80);
+            area.setEditable(false);
+            area.setFont(new java.awt.Font(java.awt.Font.MONOSPACED, java.awt.Font.PLAIN, 12));
+            area.setCaretPosition(0);
+            javax.swing.JOptionPane.showMessageDialog(null, new javax.swing.JScrollPane(area),
+                "SmartWire JDBC driver " + driverVersion(), javax.swing.JOptionPane.INFORMATION_MESSAGE);
+        } catch (LinkageError | RuntimeException e) {
+            System.err.println("the help dialog cannot open: " + e);
+        }
+    }
+
+    /**
+     * Testable entry point: returns an exit code instead of calling
+     * System.exit. 0: help, version or a done command. 1: a command failed.
+     * 2: an argument is not known (the error and the short usage go to err).
+     */
     static int run(String[] args, PrintStream out, PrintStream err) throws Exception {
-        if (args.length == 0 || has(args, "--help") || has(args, "-h")) {
+        if (args.length == 0) {
             printHelp(out);
-            return args.length == 0 ? 1 : 0;
+            return 0;
+        }
+        for (String a : args) {
+            if (HELP_ARGS.contains(a)) {
+                printHelp(out);
+                return 0;
+            }
+        }
+        String bad = unknownArgument(args);
+        if (bad != null) {
+            err.println("error: " + bad);
+            err.print(shortUsage());
+            return 2;
         }
         if (has(args, "--version")) {
-            out.println("smartwire-jdbc " + driverVersion());
+            out.print(versionText());
             return 0;
         }
 
@@ -64,10 +126,23 @@ public final class Cli {
         if (has(args, "--uninstall-dbeaver")) {
             return uninstall(override, out, err);
         }
+        err.println("error: --dbeaver-config needs --install-dbeaver or --uninstall-dbeaver");
+        err.print(shortUsage());
+        return 2;
+    }
 
-        err.println("error: unrecognised arguments: " + String.join(" ", args));
-        printHelp(err);
-        return 1;
+    /** The first argument that is not known, as an error text; null when all are known. */
+    private static String unknownArgument(String[] args) {
+        for (int i = 0; i < args.length; i++) {
+            String a = args[i];
+            if (a.equals("--dbeaver-config")) {
+                if (i + 1 >= args.length) return "--dbeaver-config needs a path";
+                i++;
+            } else if (!a.equals("--version") && !a.equals("--install-dbeaver") && !a.equals("--uninstall-dbeaver")) {
+                return "unknown argument: " + a;
+            }
+        }
+        return null;
     }
 
     private static boolean has(String[] args, String flag) {
@@ -82,34 +157,87 @@ public final class Cli {
         return null;
     }
 
-    private static void printHelp(PrintStream out) {
-        out.println("smartwire-jdbc -- Smart Associates SmartWire JDBC driver");
-        out.println();
-        out.println("Usage:");
-        out.println("  java -jar smartwirejdbc.jar --install-dbeaver [--dbeaver-config <path>]");
-        out.println("  java -jar smartwirejdbc.jar --uninstall-dbeaver [--dbeaver-config <path>]");
-        out.println("  java -jar smartwirejdbc.jar --version");
-        out.println("  java -jar smartwirejdbc.jar --help");
-        out.println();
-        out.println("--install-dbeaver / --uninstall-dbeaver configure DBeaver for the CURRENT");
-        out.println("operating-system user ONLY. They never write to another user's profile,");
-        out.println("never touch anything machine-wide, and never require administrator or");
-        out.println("root privileges. Paths are resolved from this user's own environment");
-        out.println("(user.home / %APPDATA% / %LOCALAPPDATA%) -- never a hardcoded or globbed");
-        out.println("C:\\Users\\* path.");
-        out.println();
-        out.println("DBeaver MUST be closed before running either command: DBeaver rewrites");
-        out.println("drivers.xml from its in-memory registry on exit, which silently discards");
-        out.println("any change made while it was still running.");
-        out.println();
-        out.println("--dbeaver-config <path> overrides auto-discovery of drivers.xml (mainly");
-        out.println("for testing); the path must still resolve inside this user's own home.");
+    static String shortUsage() {
+        return "Usage: java -jar smartwirejdbc.jar [--help | --version |\n"
+            + "         --install-dbeaver | --uninstall-dbeaver] [--dbeaver-config <path>]\n";
     }
 
-    private static String driverVersion() {
+    /** The default of a connection property, from the property table of the driver. */
+    private static String dflt(String name) {
+        for (SmartWireDriver.Prop p : SmartWireDriver.PROPS) if (p.name.equals(name)) return p.dflt;
+        throw new IllegalStateException("the help names a property that the driver does not have: " + name);
+    }
+
+    /** The full help. Lines have at most 79 characters, except the documentation link (CliHelpTest). */
+    static String helpText() {
+        String v = driverVersion();
+        StringBuilder b = new StringBuilder();
+        b.append("SmartWire JDBC driver ").append(v).append(" (Smart Associates)\n")
+         .append("A pure-Java Type 4 JDBC driver for IBM Netezza Performance Server\n")
+         .append("(NPS) and IBM PureData System for Analytics. It needs no ODBC driver\n")
+         .append("and no IBM client.\n\n")
+         .append("USE AS A JDBC DRIVER\n")
+         .append("  Put this jar on the class path of the application or the tool.\n")
+         .append("  Maven:        biz.smart-associates:smartwire-jdbc:").append(v).append('\n')
+         .append("  Driver class: biz.smartassociates.smartwire.jdbc.SmartWireDriver\n")
+         .append("  URL:          jdbc:smartwire://<host>[:5480]/<database>\n")
+         .append("  Example:      jdbc:smartwire://nps.example.com:5480/SALES\n")
+         .append("  Add a property to the URL (?key=value&key=value), or give it in\n")
+         .append("  the Properties of DriverManager.getConnection.\n\n")
+         .append("MOST-USED CONNECTION PROPERTIES\n")
+         .append("  user, password       The login (MD5 or SHA-256 password login).\n")
+         .append("  kerberos=true        Kerberos single sign-on (the ticket cache). The\n")
+         .append("                       driver requires the Kerberos login and checks\n")
+         .append("                       the server. With no user, the user is the\n")
+         .append("                       ticket principal before '@'.\n")
+         .append("  krb5Principal, krb5Keytab\n")
+         .append("                       Kerberos principal and keytab, for a service.\n")
+         .append("  winSsoHelper=true    Windows single sign-on (SSPI helper). Unset: the\n")
+         .append("                       driver tries it; false: never.\n")
+         .append("  securityLevel=0..3   0 prefer plain, 1 only plain, 2 prefer TLS,\n")
+         .append("                       3 only TLS. Default ").append(dflt("securityLevel")).append(".\n")
+         .append("  sslVerify=none|ca|full\n")
+         .append("                       The TLS certificate check. Default ").append(dflt("sslVerify")).append(".\n")
+         .append("  sslRootCert=<file>   PEM file of the appliance certificate or its CA.\n")
+         .append("  session.query_timeout=<seconds>\n")
+         .append("                       The driver cancels a longer statement. Default:\n")
+         .append("                       no limit. socketTimeout is the same setting.\n")
+         .append("  loginTimeout=<seconds>\n")
+         .append("                       Limit of the connect and the login. Default ").append(dflt("loginTimeout")).append("\n")
+         .append("                       (no limit).\n")
+         .append("  The driver refuses an unknown property name. The README lists all.\n\n")
+         .append("DBEAVER\n")
+         .append("  java -jar smartwirejdbc.jar --install-dbeaver\n")
+         .append("  java -jar smartwirejdbc.jar --uninstall-dbeaver\n")
+         .append("  These add or remove the SmartWire driver in DBeaver for the current\n")
+         .append("  user only. They need no administrator rights. Close DBeaver first:\n")
+         .append("  DBeaver writes its driver list again when it stops, and that removes\n")
+         .append("  a change made while it ran. --dbeaver-config <path> sets the\n")
+         .append("  drivers.xml file (it must be in the home directory of the user).\n\n")
+         .append("OTHER COMMANDS\n")
+         .append("  java -jar smartwirejdbc.jar --version   The versions.\n")
+         .append("  java -jar smartwirejdbc.jar --help      This help.\n\n")
+         .append("DOCUMENTATION\n")
+         // The link is longer than 79 characters; a break would make it unusable.
+         .append(DOC_URL).append('\n');
+        return b.toString();
+    }
+
+    private static void printHelp(PrintStream out) {
+        out.print(helpText());
+    }
+
+    static String versionText() {
+        return "SmartWire JDBC driver " + driverVersion() + "\n"
+            + "JDBC " + DriverVersion.JDBC_MAJOR + "." + DriverVersion.JDBC_MINOR + "\n"
+            + "Java " + System.getProperty("java.version") + " (" + System.getProperty("java.vendor") + ")\n";
+    }
+
+    /** The version in the jar manifest, else the version file of the build. */
+    static String driverVersion() {
         Package p = SmartWireDriver.class.getPackage();
         String v = (p != null) ? p.getImplementationVersion() : null;
-        return v != null ? v : "0.1.0-dev";
+        return v != null ? v : DriverVersion.VERSION;
     }
 
     // ---- install / uninstall ------------------------------------------------

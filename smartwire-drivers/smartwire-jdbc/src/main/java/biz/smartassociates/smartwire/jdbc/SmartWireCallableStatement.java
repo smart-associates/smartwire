@@ -147,14 +147,42 @@ final class SmartWireCallableStatement extends UnsupportedCallableStatement {
     /** Review L7: a call returns a row; executeUpdate of a call stays allowed. */
     @Override boolean rowsAllowedInUpdate() { return true; }
 
-    // Review L6: a procedure call returns a row (the return value or a
-    // REFTABLE), which a batch refuses, so a call batch is not supported.
-    // Refuse it before anything is added or sent.
     /** #816: capture() reads the return row with second cursors over the same rows, so the set never streams. */
     @Override boolean streams() { return false; }
 
-    @Override public void addBatch() throws SQLException { throw unsupported("CallableStatement.addBatch"); }
-    @Override public int[] executeBatch() throws SQLException { throw unsupported("CallableStatement.executeBatch"); }
+    /**
+     * #989: a batch of calls. JDBC allows no OUT parameter in a batch, and
+     * the return value of {@code {? = call ...}} is OUT parameter 1, so that
+     * form is refused before anything is added or sent. Use {@code {call ...}}.
+     */
+    @Override public void addBatch() throws SQLException {
+        if (hasReturn)
+            throw new SQLException("a batch cannot return the value of {? = call ...}: JDBC allows no OUT parameter"
+                + " in a batch; use {call p(...)} in the batch", "0A000");
+        super.addBatch();
+    }
+
+    @Override public int[] executeBatch() throws SQLException {
+        returnRow = null;
+        return super.executeBatch();
+    }
+
+    /**
+     * #989: every NPS procedure call returns one row of one column, its
+     * RETURN value (live on NPS 7.2 and 11.2). In a batch that row is the
+     * return value, not a result set, so the element counts as
+     * SUCCESS_NO_INFO: the call ran, and NPS gives no row count for it.
+     * Any other shape (a RETURNS REFTABLE procedure) is a real result set,
+     * which JDBC refuses in a batch (BatchUpdateException, 0A000).
+     */
+    @Override int batchCountOfRows() throws SQLException {
+        ResultSet rs = getResultSet();
+        if (!(rs instanceof SmartWireResultSet)) return REFUSE_ROWS;
+        SmartWireResultSet count = ((SmartWireResultSet) rs).newCursor();
+        int rows = 0;
+        while (rows < 2 && count.next()) rows++;
+        return count.getMetaData().getColumnCount() == 1 && rows == 1 ? Statement.SUCCESS_NO_INFO : REFUSE_ROWS;
+    }
 
     /**
      * Keep a separate cursor on the return row, so the caller's result set is
