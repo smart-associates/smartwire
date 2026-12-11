@@ -178,7 +178,20 @@ my $all = $c->query_multi('SELECT 1 AS a; SELECT 2 AS b');
 ```
 
 `query` of a text with several statements gives only the last result that
-has columns (DBI `execute` and `do` do the same). The row count of such a
+has columns. DBI `execute` gives every result set (#984): the first set with
+columns is current, and `$sth->more_results` moves to the next one:
+
+```perl
+my $sth = $dbh->prepare('SELECT 1 AS a; INSERT INTO t VALUES (1); SELECT 2 AS b, 3 AS c');
+$sth->execute;
+do {
+    while (my $row = $sth->fetchrow_arrayref) { print "@$row\n" }
+} while ($sth->more_results);
+```
+
+Before #984, DBI `execute` gave only the last set. `more_results` returns
+false when no set follows, and the handle is then no longer active. A text
+of one statement has one set. The row count of such a
 text (`do`, `last_update_count`, DBI `do` and `rows`) is the TOTAL of its
 INSERT, UPDATE and DELETE statements: `insert 3 rows; update 2 rows; select 1`
 gives 5. A text with none of them keeps the count of the last statement
@@ -187,6 +200,34 @@ that had one. Use `query_multi` to get
 every result. The server stops at the first failed statement, and
 `query_multi` then fails with "statement K of the text failed: ...". The
 statements before it ran, and outside a transaction they are committed.
+
+## Notices (#984)
+
+The server sends a NOTICE for `RAISE NOTICE` in a procedure and for some
+statements. The driver keeps the notices of each SQL text: at most the last
+100, and at most 1 MiB in all (the oldest go first). The text has no
+`NOTICE:` prefix.
+
+```perl
+$sth->execute;               # CALL my_procedure()
+my $n = $sth->{sw_notices};  # the notices of this execute: ['step 1 done', ...]
+my $m = $dbh->{sw_notices};  # the notices of the last statement of the connection
+my $k = $c->notices;         # Smart::Wire::Client: the notices of the last text
+```
+
+## Column types (#984)
+
+After `execute`, `$sth->{TYPE}` has the DBI SQL type of each column (for
+example `SQL_INTEGER`, `SQL_NUMERIC`, `SQL_WVARCHAR`, `SQL_TYPE_TIMESTAMP`),
+and `$sth->{PRECISION}` and `$sth->{SCALE}` have the declared size
+(`NUMERIC(12,3)` gives 12 and 3, `VARCHAR(20)` gives 20). An unknown size is
+`undef`. `$sth->{NULLABLE}` is 2 (not known), because the server does not
+send it. `$dbh->type_info($sql_type)` gives the NPS type for a DBI type.
+
+NPS adds a header to the size in its row descriptor: 12 on NPS 7.2, 16 on
+NPS 11.2. The driver measures it at connect, in the same round trip as `SET
+DateStyle` (a `VARCHAR(1)` probe), and never guesses it. When the probe
+fails, the driver warns and the sizes from the declaration are `undef`.
 
 ## BOOLEAN and VARBINARY with no FROM (#666)
 
@@ -215,6 +256,8 @@ my $c = Smart::Wire::Client->connect(host => 'nps-host', database => 'DEVELOPMEN
 - Every value gives Perl character strings.
 - Under `utf8`, bytes that are not valid UTF-8 fail the statement. The error names the column, the byte and its offset, and has SQLSTATE `22021` (`$dbh->state`, or `$@->sqlstate` from the client). The value never becomes NULL, an empty string or a replacement character. The driver reads the rest of the answer first and sends no cancel, so the connection stays usable. A streamed result gives the rows before the bad row, then the error.
 - A query with no FROM (for example `SELECT 'abc'`) returns text in the session encoding, UTF-8. The option does not apply there.
+- (#1001) NCHAR, NVARCHAR, JSON, JSONB, JSONPATH and every value of a text row (a query with no FROM) must be valid UTF-8 in every mode. Invalid bytes fail the statement with SQLSTATE `22021`, and the error names the column, the byte and its offset. The driver reads the rest of the answer first and sends no cancel.
+- A decode error (`22021`) does not mark a transaction failed: the next statement and `COMMIT` work. When the server also sends an error in the same answer, the server error wins and the transaction is failed. Rows that the caller never fetches (an early `finish`) never raise a decode error.
 
 ## A failed unload (#862)
 
@@ -236,9 +279,14 @@ the name between that `lstat` and the `unlink` can make the driver remove
 the new file. Only a process with write access to the directory can do
 this. Use a `local_data_dir` that only the driver user can write.
 
+## Changes in this version
+
+- **Behaviour change (#984): DBI `execute` of a text with several statements.** Before, the handle held only the LAST result set that had columns. Now the handle holds the FIRST set that has columns. Call `$sth->more_results` to move to the next set. Code that read the last set of such a text must call `more_results` until it returns false, or must send one statement for each `execute`. A text with one statement is not affected. `NAME`, `TYPE`, `PRECISION`, `SCALE` and `NUM_OF_FIELDS` follow the current set.
+- **Session start (#1024).** The first statement after login is `SET CLIENT_VERSION = 'Release 12.0.5.0'`. NPS 11.2 then returns JSON, JSONB and JSONPATH columns as text. Before, `SELECT *` on such a table failed on NPS 11.2.
+
 ## API reference
 
-There are two layers. `DBD::SmartWire` is the DBI driver (`lib/DBD/SmartWire.pm`). `Smart::Wire::Client` is the native client (`lib/Smart/Wire/Client.pm`) that the DBI driver uses. The behaviour of each area is in the [DBI](#dbi-recommended) and [Direct client](#direct-client) sections of this README. Kerberos is not supported (see [Kerberos](#kerberos)).
+There are two layers. `DBD::SmartWire` is the DBI driver (`lib/DBD/SmartWire.pm`). `Smart::Wire::Client` is the native client (`lib/Smart/Wire/Client.pm`) that the DBI driver uses. The behaviour of each area is in the [DBI](#dbi-recommended) and [Direct client](#direct-client) sections of this README. For Kerberos, see [Kerberos](#kerberos).
 
 ### Connection options
 
@@ -264,6 +312,8 @@ Each key marked "attribute" can also be given in the DBI connect attribute hash 
 | `tcp_keepalive_count` | `sw_tcp_keepalive_count` | integer | `4` | Unanswered probes before the OS drops the link. 1 to 127. |
 | `drain_timeout` | `sw_drain_timeout` | seconds, above 0 | `60` | No-data limit while a stream ends early. |
 | `char_varchar_encoding` | `sw_char_varchar_encoding` | `latin9`, `latin1`, `utf8` | `latin9` | Decode of CHAR, VARCHAR and VARFIXEDCHAR table columns. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-951). |
+| `kerberos` | `sw_kerberos` | boolean | off | Log in with the Kerberos ticket of the caller. Needs the Perl module GSSAPI. See [Kerberos](#kerberos). |
+| `krb_host` | `sw_krb_host` | string | the `host` value | The host part of the service principal `netezza/<host>`, when `host` is an address. |
 
 `Smart::Wire::Client->connect` takes every key above as a hash key, and also `user` and `password`. `DBD::SmartWire` passes the DBI user name and password to them.
 
@@ -293,6 +343,10 @@ my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT;'
 | `$sth->finish` | `1` | End the statement. An open stream is read to its end and dropped. It sends no cancel. |
 | `$sth->cancel` | `1`, `0` | Ask the server to stop the running statement. Call it from an alarm handler. The statement fails with `Query was cancelled.`. |
 | `$sth->{NAME}` | array reference | Column names after `execute`. |
+| `$sth->{TYPE}`, `{PRECISION}`, `{SCALE}`, `{NULLABLE}` | array reference | DBI SQL type, declared size and scale (`undef` when not known), and 2 (not known) for each column. See [Column types](#column-types-984). |
+| `$sth->more_results` | `1` or `''` | Move to the next result set of a text with several statements. |
+| `$sth->{sw_notices}` / `$dbh->{sw_notices}` | array reference | The NOTICE texts of the last execute of the handle, or of the last statement of the connection. |
+| `$dbh->type_info($sql_type)` | list of hashes | The NPS type for a DBI SQL type (DBI `type_info_all`). |
 
 Errors: `$h->err`, `$h->errstr` and `$h->state`. The state is the SQLSTATE that the driver maps from the server text. DBI gives `S1000` when no rule matches. See the SQLSTATE paragraph of [DBI](#dbi-recommended).
 
@@ -312,13 +366,15 @@ Create the client with `Smart::Wire::Client->connect(%opts)`. It croaks when the
 
 | Method | Returns | Purpose |
 |---|---|---|
-| `query($sql)` | `{ columns => [{name, oid}, ...], rows => [[...], ...], tag, update_count }`, or `undef` | Run SQL. For a text with several statements: the last result that has columns. `undef` when none has. A server error dies with a `Smart::Wire::Client::Error`. |
+| `query($sql)` | `{ columns => [{name, oid, typmod}, ...], rows => [[...], ...], tag, update_count }`, or `undef` | Run SQL. For a text with several statements: the last result that has columns. `undef` when none has. A server error dies with a `Smart::Wire::Client::Error`. |
 | `query_multi($sql)` | array reference, one result per statement | Every result, in order. A row-returning statement gives `{ columns, rows, tag, update_count }`. Any other gives `{ tag, update_count }`. When statement K fails: `statement K of the text failed: ...`. |
 | `query_params($sql, @params)` | as `query()` | Run SQL with `?` placeholders. A `{ value => $v, type => 'text' }` or `type => 'number'` hash forces the binding. `undef` is SQL NULL. Croaks when the count of parameters differs from the count of placeholders. |
 | `query_stream($sql)` | `Smart::Wire::Client::Stream` | Stream the rows of ONE statement with flat memory. Croaks for a text of more than one statement. |
 | `do($sql)` | integer | Run DDL or DML. Returns the affected rows, `0` when the tag has none. |
 | `last_update_count` | integer | Affected rows of the last call, `-1` when none. |
 | `transaction_status` | `'idle'`, `'active'` or `'failed'` | Transaction state, kept from command tags and errors. |
+| `notices` | array reference | The NOTICE texts of the last SQL text, also of an open stream. |
+| `typmod_header` | integer or `undef` | The size header of the row descriptor of this server (12 or 16), measured at connect. |
 | `closed_in_transaction` | `1` or `0` | `1` when the connection closed while a transaction was open. The server rolled it back. |
 | `cancel` | `1` or `0` | Send the cancel request. `1` when the server took it, `0` when no statement runs. Call it from a signal handler. |
 | `unload_overwrite([$on])` | `1` or `0` | Get or set the unload overwrite policy. |
@@ -371,27 +427,26 @@ eval { $c->query('SELECT * FROM no_such_table'); 1 }
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
 | TLS (`security_level` 2/3, incl. NPS 7 self-signed certs) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
-| Kerberos authentication | ❌ honestly refused - see "Kerberos" below |
+| Kerberos authentication (`kerberos=1`, needs the Perl module GSSAPI) | ✅ see "Kerberos" below |
 
 ## Kerberos
 
-**Not supported, on purpose.** Kerberos authentication requires calling
-into the system GSSAPI C library (`libgssapi_krb5.so`) to do the
-`gss_init_sec_context()` handshake. Core Perl has no FFI mechanism at all
-(no `dl`-style arbitrary-C-call in a modern, non-deprecated form) — the
-only way to call a C function from Perl without writing and compiling an
-XS/C extension is the CPAN module **`FFI::Platypus`**, which is not part
-of the core Perl distribution and would need to be installed (plus its own
-C compiler dependency to build, on most platforms). Adding it would break
-this driver's whole point: a locked-down box with a stock `perl` and
-nothing from CPAN can still `use lib '.../lib'` and connect today. That
-stops being true the moment Kerberos needs `FFI::Platypus`.
+The driver logs in with the Kerberos ticket of the caller (#984). Get a ticket with `kinit` first; the driver uses the ticket cache that `KRB5CCNAME` names, or the default cache.
 
-Two honest workarounds:
-1. **Password authentication** - fully supported today (MD5 and
-   SHA-256, negotiated automatically).
-2. **Use a driver that supports Kerberos** - the C, Python, JDBC, .NET,
-   or Rust smartwire drivers all implement it live against NPS.
+```perl
+my $dbh = DBI->connect('dbi:SmartWire:host=nps-host.example.com;database=DEVELOPMENT;kerberos=1',
+    'adam', undef, { RaiseError => 1 });
+my $c = Smart::Wire::Client->connect(host => 'nps-host.example.com',
+    database => 'DEVELOPMENT', user => 'adam', kerberos => 1);
+```
+
+- The driver needs the Perl module `GSSAPI` for Kerberos only (RHEL: `dnf install perl-GSSAPI`; Debian and Ubuntu: `apt install libgssapi-perl`; or `GSSAPI` from CPAN). A password login still needs only core Perl. Without the module, a Kerberos connect fails with the install hint.
+- The service principal is `netezza/<host>`. The host must be the appliance name in its keytab, not an IP address. When you connect to an address, give the name in `krb_host`.
+- NPS asks this driver (client type ODBC) for the legacy `krb5_sendauth` exchange (authentication code 2). The server must prove its identity with its AP-REP: the GSS context must complete with mutual authentication, or the connect fails. The driver also has the GSS token exchange (code 7). NPS 7.2 and 11.2 end that exchange with no server token, so the driver refuses it there.
+- With `kerberos`, the connect fails when the server answers with no Kerberos exchange or asks for a password. The driver never falls back to a password.
+- Without `kerberos`, a server that asks for Kerberos gives the error "the server asks for Kerberos login for this user". NPS sends the same request for a user name that does not exist.
+- The driver writes no ticket, token or key to a log or an error text.
+- TLS (`security_level`) works with Kerberos in the same way as with a password.
 
 External tables example (`REMOTESOURCE 'odbc'`):
 
