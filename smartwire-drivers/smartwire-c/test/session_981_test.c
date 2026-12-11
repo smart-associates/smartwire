@@ -284,6 +284,37 @@ static void part_a_sources(void)
     write_file(uf, "[default]\nclient_user_id = caf\xe9\n", 0600);
     CHECK(res(NULL) == -1 && strstr(err, "the text is not valid UTF-8"),
           "a file that is not UTF-8: refused (%s)", err);
+    /* (#1033 review) An empty section is skipped: it has no keys, and its
+     * NULL key array must not reach sw_ssource() (an offset on a NULL
+     * pointer, seen by UBSan). */
+    write_file(uf, "[default]\n[h1:5480/DB]\npriority = low\n", 0600);
+    CHECK(res(NULL) == 0 && strcmp(lit("priority"), "LOW") == 0,
+          "an empty [default] section and a target section (%s; %s)", lit("priority"), err);
+    /* (#1033 review) The rules of Python configparser (the Python driver
+     * reads the same files): a comment after the header, and an indented
+     * line continues the value of the key above it. */
+    write_file(uf, "[default]  # note\npriority = low\n", 0600);
+    CHECK(res(NULL) == 0 && strcmp(lit("priority"), "LOW") == 0,
+          "[default]  # note: a comment after the header (%s; %s)", lit("priority"), err);
+    write_file(uf, "[default] ; note\npriority = low\n", 0600);
+    CHECK(res(NULL) == 0 && strcmp(lit("priority"), "LOW") == 0,
+          "[default] ; note: a comment after the header (%s; %s)", lit("priority"), err);
+    write_file(uf, "[default] priority = low\n", 0600);
+    CHECK(res(NULL) == -1 && strstr(err, "line 1: text after the [section] header"),
+          "text after a header that is no comment: refused, not ignored (%s)", err);
+    write_file(uf, "[default]\npriority =\n  # c\n  low\n", 0600);
+    CHECK(res(NULL) == 0 && strcmp(lit("priority"), "LOW") == 0,
+          "an indented line continues an empty value: 'low' (%s; %s)", lit("priority"), err);
+    write_file(uf, "[default]\npriority = low\n  time_zone = UTC\n", 0600);
+    CHECK(res(NULL) == -1 && strstr(err, "session setting 'priority'") && strstr(err, "is not one of") &&
+          !pick("time_zone"),
+          "an indented key line continues the value above it, as in Python (%s)", err);
+    write_file(uf, "[default]\nclient_application_name = a\n\n  b\n", 0600);
+    CHECK(res(NULL) == -1 && strstr(err, "only printable ASCII"),
+          "a continued string value holds line breaks: refused (%s)", err);
+    write_file(uf, "  [default]\n  priority = low\n\ttime_zone = UTC\n", 0600);
+    CHECK(res(NULL) == 0 && strcmp(lit("priority"), "LOW") == 0 && strcmp(lit("time_zone"), "'UTC'") == 0,
+          "keys with the indent of the header are keys, not continuations (%s; %s)", lit("priority"), err);
     write_file(uf, "[default]\npriority = urgent\n", 0600);
     CHECK(res(NULL) == -1 && strstr(err, "session setting 'priority': 'urgent' is not one of") &&
           strstr(err, "(from user file ") && strstr(err, "[default])"),
@@ -360,6 +391,13 @@ static void part_a_site(void)
               "a site row adds a setting, first by rule_order 5 (%s)", err);
     }
     value_bad("i981_new", "10", "is more than the maximum");
+    /* (#1033 review) A site catalog that raises the max of query_timeout
+     * cannot overflow the int milliseconds of the connection. */
+    site("{\"rule_order\": 1, \"name\": \"query_timeout\", \"apply\": \"client\", \"type\": \"int\","
+         " \"min\": -5, \"max\": 1000000000000, \"is_active\": true}");
+    value_ok("query_timeout", "2147483", "2147483");
+    value_bad("query_timeout", "2147484", "seconds is outside 0 to 2147483");
+    value_bad("query_timeout", "-1", "seconds is outside 0 to 2147483");
     /* bad site rows fail at load time */
     struct { const char *row, *needle; } bad[] = {
         { "{\"rule_order\": 1, \"name\": \"i981_a\", \"apply\": \"set\", \"sql_template\": "

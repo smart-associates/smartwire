@@ -7245,24 +7245,67 @@ static int sw_sfile(sw_sres *s, const char *path, const char *kind, int machine_
     if (!text) return -1;
     sw_ini_sec *sec = NULL;
     int nsec = 0, rc = -1, lineno = 0;
+    /* (#1033 review) The Python driver reads these files with configparser,
+     * so this parser follows its rules: an indented line continues the
+     * value of the key above it (indent_level is the indent of the last
+     * key or header line; cur is the slot of that key's value, or NULL),
+     * and blank lines inside a value stay as line breaks. A continued
+     * value is a new string; owned keeps them for the free. */
+    size_t indent_level = (size_t)-1;
+    const char **cur = NULL;
+    int pend_blank = 0;
+    char **owned = NULL;
+    int nowned = 0;
     for (char *line = text; line; ) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = 0;
         char *next = nl ? nl + 1 : NULL;
         lineno++;
-        char *p = line;
+        char *start = line, *p = line;
         line = next;
         while (sw_is_blank(*p)) p++;
+        size_t indent = (size_t)(p - start);           /* configparser counts characters */
         size_t n = strlen(p);
         while (n && sw_is_blank(p[n - 1])) p[--n] = 0;
-        if (!*p || *p == '#' || *p == ';') continue;
+        if (*p == '#' || *p == ';') continue;          /* a comment changes nothing */
+        if (!*p) { if (cur) pend_blank++; continue; }  /* a line break, if a value goes on */
+        if (cur && indent > indent_level) {
+            /* configparser joins the lines of a value with '\n'. */
+            size_t ol = strlen(*cur);
+            char *jv = malloc(ol + (size_t)pend_blank + 1 + n + 1);
+            char **no = realloc(owned, sizeof *no * (size_t)(nowned + 1));
+            if (!jv || !no) { free(jv); if (no) owned = no; goto oom; }
+            owned = no;
+            memcpy(jv, *cur, ol);
+            memset(jv + ol, '\n', (size_t)pend_blank + 1);
+            memcpy(jv + ol + pend_blank + 1, p, n + 1);
+            owned[nowned++] = jv;
+            *cur = jv;
+            pend_blank = 0;
+            continue;
+        }
+        indent_level = indent;
+        cur = NULL;
+        pend_blank = 0;
         if (*p == '[') {
-            if (n < 3 || p[n - 1] != ']') {
+            /* configparser: the name ends at the first ']'. It ignores the
+             * text after it; this parser accepts only a comment there, so
+             * that "[default] priority = low" cannot lose its key. */
+            char *close_b = strchr(p, ']');
+            if (!close_b || close_b == p + 1) {
                 snprintf(err, errlen, "cannot parse the %s session file %s: line %d: a bad "
                          "[section] header", kind, path, lineno);
                 goto out;
             }
-            p[n - 1] = 0;
+            char *tail = close_b + 1;
+            while (sw_is_blank(*tail)) tail++;
+            if (*tail && *tail != '#' && *tail != ';') {
+                snprintf(err, errlen, "cannot parse the %s session file %s: line %d: text after "
+                         "the [section] header (only a '#' or ';' comment may follow it)",
+                         kind, path, lineno);
+                goto out;
+            }
+            *close_b = 0;
             for (int k = 0; k < nsec; k++)
                 if (strcmp(sec[k].name, p + 1) == 0) {
                     snprintf(err, errlen, "cannot parse the %s session file %s: line %d: section "
@@ -7308,6 +7351,7 @@ static int sw_sfile(sw_sres *s, const char *path, const char *kind, int machine_
         }
         cs->kv[2 * cs->nk] = p;
         cs->kv[2 * cs->nk + 1] = v;
+        cur = &cs->kv[2 * cs->nk + 1];
         cs->nk++;
     }
     int target = -1;
@@ -7327,6 +7371,9 @@ static int sw_sfile(sw_sres *s, const char *path, const char *kind, int machine_
             sw_norm_name(sec[k].name, nm, sizeof nm);
             int is_default = strcmp(nm, "default") == 0;
             if (pass == 0 ? !is_default : k != target) continue;
+            /* (#1033 review) An empty section has no key array (NULL):
+             * skip it, so that no offset is applied to a NULL pointer. */
+            if (!sec[k].nk) continue;
             size_t sl = strlen(kind) + strlen(path) + strlen(sec[k].name) + 16;
             char *source = malloc(sl);
             if (!source) goto oom;
@@ -7342,6 +7389,8 @@ oom:
 out:
     for (int k = 0; k < nsec; k++) free(sec[k].kv);
     free(sec);
+    for (int k = 0; k < nowned; k++) free(owned[k]);
+    free(owned);
     free(text);
     return rc;
 }
@@ -7455,6 +7504,15 @@ static int sw_session_resolve(const char *host, int port, const char *database,
         sw_spick *p = &s->picks[i];
         if (!(p->lit = sw_session_literal(p->row, p->value, p->source, &p->ival, err, errlen)))
             goto bad;
+        /* (#1033 review) The connection holds query_timeout in milliseconds
+         * in an int. A site catalog can raise the max of the row, and
+         * ival * 1000 would then overflow the int. */
+        if (p->row->client && (p->ival < 0 || p->ival > INT_MAX / 1000)) {
+            snprintf(err, errlen, "session setting '%s': %lld seconds is outside 0 to %d, the "
+                     "range that this library can hold (from %s)", p->row->name, p->ival,
+                     INT_MAX / 1000, p->source);
+            goto bad;
+        }
     }
     for (int i = 1; i < s->npicks; i++) {
         sw_spick t = s->picks[i];
