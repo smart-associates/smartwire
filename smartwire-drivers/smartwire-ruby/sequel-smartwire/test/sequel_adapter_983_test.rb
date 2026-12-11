@@ -76,6 +76,9 @@ check(sent.call.last == %(INSERT INTO "ITEMS" ("ID", "NAME", "FLAG", "DATA") VAL
 check(db[:items].where(id: [1, 2]).update(name: 'x') == 2, 'update count')
 check(db[:items].where(id: 1).delete == 1, 'delete count')
 
+n = sent.call.size
+db.run('SELECT 1')
+check(sent.call[n..] == ['SELECT 1'], 'Database#run (public Sequel API) sends the SQL')
 # ---- rows ----------------------------------------------------------------------
 rows = db[:items].all
 r = rows[0]

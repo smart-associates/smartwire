@@ -66,7 +66,7 @@ module Sequel
       # Run sql and give the SmartWire::Result (or nil) to the block.
       def execute(sql, opts = OPTS)
         synchronize(opts[:server]) do |conn|
-          res = run(conn, sql) { conn.query(sql) }
+          res = driver_call(conn, sql) { conn.query(sql) }
           yield res if defined?(yield)
           nil
         end
@@ -74,7 +74,7 @@ module Sequel
 
       # The affected rows of an INSERT, UPDATE or DELETE.
       def execute_dui(sql, opts = OPTS)
-        synchronize(opts[:server]) { |conn| run(conn, sql) { conn.do(sql) } }
+        synchronize(opts[:server]) { |conn| driver_call(conn, sql) { conn.do(sql) } }
       end
 
       # NPS has no RETURNING and no auto-increment key: nil.
@@ -85,7 +85,7 @@ module Sequel
 
       # Stream the rows of sql from the socket in bounded memory (Dataset#stream).
       def execute_stream(sql, opts = OPTS, &blk)
-        synchronize(opts[:server]) { |conn| run(conn, sql) { conn.each_row(sql, &blk) } }
+        synchronize(opts[:server]) { |conn| driver_call(conn, sql) { conn.each_row(sql, &blk) } }
       end
 
       def supports_savepoints? = false
@@ -100,7 +100,8 @@ module Sequel
 
       private
 
-      def run(conn, sql, &blk)
+      # Not named run: Sequel::Database#run is public API.
+      def driver_call(conn, sql, &blk)
         log_connection_yield(sql, conn, &blk)
       rescue ::SmartWire::Error => e
         raise_error(e, disconnect: e.is_a?(::SmartWire::ConnectionLostError) || conn.closed?)
@@ -109,15 +110,15 @@ module Sequel
       # The driver follows the transaction from the server tags and owns the
       # failed state (#237): use its methods, never bare SQL text.
       def begin_transaction(conn, opts = OPTS)
-        run(conn, begin_transaction_sql) { conn.begin_transaction }
+        driver_call(conn, begin_transaction_sql) { conn.begin_transaction }
       end
 
       def commit_transaction(conn, opts = OPTS)
-        run(conn, commit_transaction_sql) { conn.commit }
+        driver_call(conn, commit_transaction_sql) { conn.commit }
       end
 
       def rollback_transaction(conn, opts = OPTS)
-        run(conn, rollback_transaction_sql) { conn.rollback }
+        driver_call(conn, rollback_transaction_sql) { conn.rollback }
       end
 
       def connection_execute_method = :query
