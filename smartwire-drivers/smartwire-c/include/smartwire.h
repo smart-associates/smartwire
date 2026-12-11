@@ -44,7 +44,7 @@ extern "C" {
 
 #include <stddef.h>
 
-#define SMARTWIRE_VERSION "0.2.10"
+#define SMARTWIRE_VERSION "0.2.12"
 
 /*
  * The version compiled INTO the shared library. Package verification needs a
@@ -702,7 +702,8 @@ int smartwire_ncols(const smartwire_result *r);
 int smartwire_nrows(const smartwire_result *r);
 
 /* Column name / PG-style type OID (INT4=23, VARCHAR=1043, NVARCHAR=2530,
- * NUMERIC=1700, DATE=1082, TIME=1083, TIMESTAMP=1114, BOOL=16, ...).
+ * NUMERIC=1700, DATE=1082, TIME=1083, TIMESTAMP=1184 (NPS 7.2 and 11.2 send
+ * TIMESTAMP as 1184, measured 2026-12-11, #985), BOOL=16, ...).
  * (#275) A NULL result or a column out of range gives NULL / -1. */
 const char *smartwire_col_name(const smartwire_result *r, int col);
 int smartwire_col_oid(const smartwire_result *r, int col);
