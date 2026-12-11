@@ -16,9 +16,9 @@ require 'smartwire'
 hosts = ENV['SMARTWIRE_TEST_HOSTS'].to_s.split(',')
 user = ENV['SMARTWIRE_TEST_USER']
 password = ENV['SMARTWIRE_TEST_PASSWORD']
-db = ENV.fetch('SMARTWIRE_TEST_DB', 'SWTEST')
-if hosts.empty? || user.nil? || password.nil?
-  puts 'set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD'
+db = ENV['SMARTWIRE_TEST_DB']
+if hosts.empty? || user.nil? || password.nil? || db.nil?
+  puts 'set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD and SMARTWIRE_TEST_DB'
   exit 2
 end
 
