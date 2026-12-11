@@ -21,6 +21,12 @@ package DBD::SmartWire;
 # { sw_ssl_verify => 'full', sw_ssl_root_cert => '/etc/nz/ca.pem' }.
 # A DSN value wins over an attribute. An unknown DSN key fails the connect.
 #
+# char_varchar_encoding (#951) selects the decode of CHAR and VARCHAR table
+# columns: latin9 (default), latin1 or utf8. An unknown value fails the
+# connect. Under utf8, bytes that are not valid UTF-8 fail the statement
+# with state 22021:
+#   DBI->connect('dbi:SmartWire:host=nps;database=DEV;char_varchar_encoding=utf8', $u, $p);
+#
 #   DBI->connect('dbi:SmartWire:host=nps;database=DEV;security_level=3;'
 #              . 'ssl_verify=full;ssl_root_cert=/etc/nz/ca.pem', $u, $p);
 #
@@ -62,12 +68,12 @@ our $imp_data_size = 0;
 our %DSN_KEYS = map { $_ => 1 } qw(host port database db dbname
     security_level ssl_verify ssl_root_cert local_data_dir unload_overwrite unload_timestamp
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
-    tcp_keepalive_interval tcp_keepalive_count drain_timeout);
+    tcp_keepalive_interval tcp_keepalive_count drain_timeout char_varchar_encoding);
 # Security options that the connect attribute hash can also give, with the
 # driver prefix: { sw_ssl_verify => 'full', ... }. A DSN value wins.
 our @ATTR_KEYS = qw(security_level ssl_verify ssl_root_cert local_data_dir unload_overwrite unload_timestamp
     require_forward_secrecy tcp_keepalive tcp_keepalive_idle
-    tcp_keepalive_interval tcp_keepalive_count drain_timeout);
+    tcp_keepalive_interval tcp_keepalive_count drain_timeout char_varchar_encoding);
 
 sub connect {
     my ($drh, $dsn, $user, $auth, $attr) = @_;
@@ -107,6 +113,7 @@ sub connect {
             tcp_keepalive_interval => $p{tcp_keepalive_interval},
             tcp_keepalive_count    => $p{tcp_keepalive_count},
             drain_timeout          => $p{drain_timeout},
+            char_varchar_encoding  => $p{char_varchar_encoding},    # #951
         );
     };
     if (!$client) {

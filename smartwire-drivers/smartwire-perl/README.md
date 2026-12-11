@@ -194,6 +194,28 @@ A query with no FROM clause gives the same value as the table path: BOOLEAN
 is `true` or `false`, VARBINARY is a byte string of the raw bytes. A
 VARBINARY text that is not `X'<hex>'` dies.
 
+## CHAR and VARCHAR encoding (#951)
+
+NPS stores CHAR, VARCHAR and VARFIXEDCHAR in one byte per character. A table row carries these bytes unchanged. The connection option `char_varchar_encoding` tells the driver how to decode them. NCHAR, NVARCHAR and JSON are always UTF-8.
+
+| Value | Accepted spellings (case is ignored) | Use |
+|---|---|---|
+| `latin9` (default) | `latin9`, `latin-9`, `iso-8859-15` | The normal NPS database encoding. The byte `0xA4` is `€`. |
+| `latin1` | `latin1`, `latin`, `iso-8859-1` | A database that holds ISO 8859-1 text. The byte `0xA4` is `¤`. |
+| `utf8` | `utf8`, `utf-8` | A database where applications store raw UTF-8 bytes in CHAR and VARCHAR. |
+
+```perl
+my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT;'
+    . 'char_varchar_encoding=utf8', 'admin', 'secret', { RaiseError => 1 });
+my $c = Smart::Wire::Client->connect(host => 'nps-host', database => 'DEVELOPMENT',
+    user => 'admin', password => 'secret', char_varchar_encoding => 'latin1');
+```
+
+- An unknown or empty value fails the connect before any network I/O. The driver never falls back to `latin9` in silence.
+- Every value gives Perl character strings.
+- Under `utf8`, bytes that are not valid UTF-8 fail the statement. The error names the column, the byte and its offset, and has SQLSTATE `22021` (`$dbh->state`, or `$@->sqlstate` from the client). The value never becomes NULL, an empty string or a replacement character. The driver reads the rest of the answer first and sends no cancel, so the connection stays usable. A streamed result gives the rows before the bad row, then the error.
+- A query with no FROM (for example `SELECT 'abc'`) returns text in the session encoding, UTF-8. The option does not apply there.
+
 ## A failed unload (#862)
 
 When an unload fails, the driver removes the file that it created in that
@@ -241,6 +263,7 @@ Each key marked "attribute" can also be given in the DBI connect attribute hash 
 | `tcp_keepalive_interval` | `sw_tcp_keepalive_interval` | integer | `15` | Seconds between probes. 1 to 32767. |
 | `tcp_keepalive_count` | `sw_tcp_keepalive_count` | integer | `4` | Unanswered probes before the OS drops the link. 1 to 127. |
 | `drain_timeout` | `sw_drain_timeout` | seconds, above 0 | `60` | No-data limit while a stream ends early. |
+| `char_varchar_encoding` | `sw_char_varchar_encoding` | `latin9`, `latin1`, `utf8` | `latin9` | Decode of CHAR, VARCHAR and VARFIXEDCHAR table columns. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-951). |
 
 `Smart::Wire::Client->connect` takes every key above as a hash key, and also `user` and `password`. `DBD::SmartWire` passes the DBI user name and password to them.
 
