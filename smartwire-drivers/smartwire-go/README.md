@@ -213,6 +213,63 @@ The scope of `query_timeout`:
 - `ExecBatch` sends the sets in round trips of up to 1000 sets. The
   timeout applies to each round trip, not to the whole batch.
 
+## Catalog and DDL
+
+The package `biz.smartassociates/smartwire-go/v12/catalog` lists the objects
+of a database and returns the DDL text that makes an object again (#1012).
+
+```go
+import "biz.smartassociates/smartwire-go/v12/catalog"
+
+cat, err := catalog.Open(ctx, db) // *sql.DB, *sql.Conn or *sql.Tx
+tables, err := cat.Tables(ctx, "", "ADMIN", "ORD%")
+for _, t := range tables {
+    fmt.Println(t.String("tablename"), t.String("objtype"))
+}
+ddl, err := cat.TableDDL(ctx, "", "ADMIN", "ORDERS") // []string, one statement each
+```
+
+- **Lists:** `Databases`, `Schemas`, `Tables`, `Table`, `Views`, `Columns`,
+  `Procedures`, `Synonyms`, `Sequences`, `PrimaryKey`, `UniqueKeys`,
+  `ForeignKeys`, `ReferencingKeys`, `Keys`, `DistributionColumns` and
+  `OrganizeColumns`. Each row is a `catalog.Row`: a map from the column
+  name in lower case to the value, with the helpers `String`, `Bool` and
+  `Int64`.
+- **DDL:** `TableDDL` (columns, types, `NOT NULL`, `DEFAULT`, constraints,
+  `DISTRIBUTE ON`, `ORGANIZE ON`, comments), `ViewDDL`, `ProcedureDDL`,
+  `SynonymDDL` and `SequenceDDL`. Each returns the statements in order,
+  each with its `;`. `SequenceDDL` needs the database name.
+- **Names.** A name is the name as NPS stores it: an unquoted name is upper
+  case, and a quoted name keeps its case. The package does not fold the
+  case. A database `""` means the database of the connection. A pattern is
+  a `LIKE` pattern, and `""` means every name. In a pattern `_` matches one
+  character: `catalog.EscapeLike(name)` gives the pattern of one exact
+  name.
+- **Errors.** A failed catalog read is an error. It is never an empty
+  list. A lookup of one object that finds no row gives an error for which
+  `errors.Is(err, catalog.ErrNotFound)` is true. A list with no row gives
+  an empty list and no error.
+- **The queries are data.** Every catalog query and every DDL rule comes
+  from `catalog-queries.json`, the file that all SmartWire drivers share.
+  The package has no catalog SQL of its own. It reads the release of the
+  server once and picks the rows for that release. `Query(ctx, key,
+  params)` and `DDL(ctx, object, params)` run a row of the file by its
+  name. `catalog.Load` and `catalog.OpenFile` use another file, for a site
+  that must change a query before the next release.
+- **Values and identifiers.** A value goes to the server as a `?`
+  parameter of the driver. A database, schema or sequence name that
+  becomes an identifier is quoted, and a double quote in it is doubled. A
+  name with a NUL byte is refused before anything is sent.
+- **Every database.** `QueryAllDatabases(ctx, "tables", params)` reads the
+  cross-database view. NPS refuses that view to a user without the right;
+  the function then reads each database in turn. If one database refuses
+  the read, the call fails: a part of the answer is never returned as the
+  answer.
+- **Limits.** The table rule refuses an external table and a temporary
+  table. A view text is the text that NPS keeps after it rewrites the
+  view. `CREATE SEQUENCE` starts at the next value of the sequence. A table
+  with a foreign key needs the referred table first.
+
 ## Behaviour changes in 0.2.9
 
 These changes alter what your code receives. Read them before you upgrade.
@@ -244,7 +301,7 @@ These changes alter what your code receives. Read them before you upgrade.
 
 ## API reference
 
-Everything below is read from `driver-src` on `main` (`go doc -all`). The package is `smartwire`, in the module `biz.smartassociates/smartwire-go/v12`. Most programs use only `database/sql`: import the package for its side effect and call `sql.Open("smartwire", dsn)`. See "Use" above. The sub-packages are `smartwire/hstore` (type `Hstore`, a `sql.Scanner` and `driver.Valuer` for `hstore`) and `smartwire/oid` (type `Oid` and the `T_*` constants of the type OIDs, and `TypeName`).
+Everything below is read from `driver-src` on `main` (`go doc -all`). The package is `smartwire`, in the module `biz.smartassociates/smartwire-go/v12`. Most programs use only `database/sql`: import the package for its side effect and call `sql.Open("smartwire", dsn)`. See "Use" above. The sub-packages are `smartwire/catalog` (see "Catalog and DDL"), `smartwire/hstore` (type `Hstore`, a `sql.Scanner` and `driver.Valuer` for `hstore`) and `smartwire/oid` (type `Oid` and the `T_*` constants of the type OIDs, and `TypeName`).
 
 ### Connection string
 
@@ -427,6 +484,7 @@ Compared with IBM nzgo at fork point `8c25d58` (tag v12.0.12). Rows are verified
 | NEW | `SecurityWarnings` | None | Logger of security warnings |
 | NEW | `AnnouncedClientType`, `NPSCLIENT_TYPE_ODBC`, `SmartVersion` | None | See above |
 | NEW | Connection methods `IsValid()`, `ResetSession()` | None | `driver.Validator` and `driver.SessionResetter` |
+| NEW | Package `catalog` | None | Catalog lists and DDL text from the shared file `catalog-queries.json` (see "Catalog and DDL") |
 | REMOVED | `Sock_clear_socket()` method of the connection type (reachable only through an interface assertion) | Present | Gone. No exported package-level name of upstream is removed |
 
 ## Licence and attribution

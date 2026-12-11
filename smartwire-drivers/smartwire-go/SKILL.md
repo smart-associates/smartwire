@@ -92,6 +92,18 @@ ticket cache (`krb5ccache`, `KRB5CCNAME`) or a keytab. It verifies the
 AP-REP of auth code 2 and refuses auth code 7, which ends with no AP-REP on
 NPS 7.2 and 11.2. See README.md, section "Kerberos".
 
+## Catalog and DDL (#1012)
+Package `driver-src/catalog`. It embeds `catalog/catalog-queries.json`, a
+byte copy of `smartwire-drivers/catalog-queries.json` (the gate
+`packaging/tests/test_catalog_queries_943.py` fails when they differ). The
+package has no catalog SQL: change a row of the shared file, copy it, and
+run `python3 catalog/testdata/gen_reference_1012.py`. See README.md,
+section "Catalog and DDL".
+
+## JSON decode (#1063)
+`driver-src/jsonenc.go`: JSON, JSONB and JSONPATH decode as UTF-8, else
+LATIN9; the key `json_encoding` forces one decode.
+
 ## Session settings (#979)
 The driver embeds `driver-src/session-settings.json`, a byte copy of
 `smartwire-drivers/session-settings.json`; `TestSessionCatalogCopyIsTheSharedFile979`
