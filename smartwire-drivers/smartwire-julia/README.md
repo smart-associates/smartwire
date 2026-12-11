@@ -160,6 +160,7 @@ before any network I/O.
 | `tcp_keepalive_interval` | `Integer` | `15` | Seconds between probes (Linux and macOS only). |
 | `tcp_keepalive_count` | `Integer` | `4` | Failed probes before the drop (Linux and macOS only). |
 | `drain_timeout` | positive finite `Real` | `60` | Seconds of no data that the drain after an early stream end waits for each message. |
+| `char_varchar_encoding` | `AbstractString` | `"latin9"` | Decoder of CHAR, VARCHAR and VARFIXEDCHAR bytes: `latin9`, `latin1` or `utf8`. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-953). |
 
 The three `tcp_keepalive_*` values must be integers from 1 to 2147483647.
 `ssl_verify` or `ssl_root_cert` with `security_level=1` throws.
@@ -184,6 +185,7 @@ conn = SmartWire.connect(host="nps-host", database="DEV", user="admin",
 | `SmartWire.close(c::Connection)` | none | Close the connection. It cancels and drains a running statement first. |
 | `SmartWire.close(s::Stream)` | `nothing` | End a stream. It reads the rest of the answer and drops it. |
 | `SmartWire.sqlstate_for(server_text[, rules])` | `String` or `nothing` | The SQLSTATE that `error-rules.json` gives for a server error text. |
+| `SmartWire.char_varchar_encoding(c::Connection)` | `String` | The CHAR and VARCHAR decoder of the connection: `"latin9"`, `"latin1"` or `"utf8"`. |
 
 Notes:
 
@@ -316,6 +318,32 @@ sync Python driver) whose `match` text is in the server message (any case).
 No match, and a client-side error, give `nothing`. `sqlstate_rule` names the
 row. The message stays the server text. Example: "relation does not exist"
 gives `42P01`, "Query was cancelled" gives `57014`.
+
+## CHAR and VARCHAR encoding (#953)
+
+NPS sends the bytes of a CHAR, VARCHAR or VARFIXEDCHAR value in the character
+set of the database, whatever the session encoding is. The connect keyword
+`char_varchar_encoding` selects the decoder:
+
+| Value (any case) | Decoder |
+|---|---|
+| `latin9` (default), `latin-9`, `iso-8859-15` | ISO-8859-15. |
+| `latin1`, `latin`, `iso-8859-1` | ISO-8859-1. |
+| `utf8`, `utf-8` | UTF-8, strict. |
+
+- NCHAR, NVARCHAR and JSON are always UTF-8.
+- Another value throws `SmartWireError` before any network I/O.
+- With `utf8`, a value that is not valid UTF-8 throws `SmartWireError` with
+  `sqlstate == "22021"`. The message names the column. The driver reads the
+  whole answer first, so the connection stays open and usable. The call
+  returns no rows: a value never becomes `missing`, an empty string or a
+  replacement character.
+- `SmartWire.char_varchar_encoding(conn)` gives the value in use.
+
+```julia
+conn = SmartWire.connect(host="nps-host", database="DEV", user="admin",
+                         password="secret", char_varchar_encoding="utf8")
+```
 
 ## BOOLEAN and VARBINARY with no FROM (#667)
 

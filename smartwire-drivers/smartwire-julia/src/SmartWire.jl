@@ -336,12 +336,17 @@ mutable struct Connection
     # ONE statement: the CommandComplete tag clears it, so an error of a later
     # statement of the same SQL text never removes it.
     unl_created::Any
+    # (#953) The decoder of CHAR, VARCHAR and VARFIXEDCHAR bytes: :latin9
+    # (the default), :latin1 or :utf8. The connect option
+    # char_varchar_encoding sets it. NCHAR, NVARCHAR and JSON stay UTF-8.
+    char_enc::Symbol
 
     Connection(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed) =
         new(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed,
             nothing, false, Int32(0), Int32(0), ReentrantLock(), 0, 0, 0, nothing,
             false, false, false, nothing, 0.0, Cint(-1), false, UInt8[], 1, false, false,
-            nothing, nothing, 0, Inf, false, nothing, nothing, 0, 60.0, 0.0, false, false, nothing)
+            nothing, nothing, 0, Inf, false, nothing, nothing, 0, 60.0, 0.0, false, false, nothing,
+            :latin9)
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -817,6 +822,36 @@ function parse_keepalive(v::AbstractString)
         "on/off), got $(repr(v)); nothing was sent"))
 end
 
+# (#953) The spellings of char_varchar_encoding, as the sync Python driver
+# accepts them (core.py _char_varchar_encoding), in any case.
+const CHAR_ENCODINGS = Dict(
+    "latin9" => :latin9, "latin-9" => :latin9, "iso-8859-15" => :latin9,
+    "latin1" => :latin1, "latin" => :latin1, "iso-8859-1" => :latin1,
+    "utf8" => :utf8, "utf-8" => :utf8)
+
+"""
+    parse_char_encoding(v) -> Symbol
+
+(#953) The value of the connect option `char_varchar_encoding` as `:latin9`,
+`:latin1` or `:utf8`. Case and blanks around the value do not count. An
+unknown value throws: a silent fall-back to LATIN9 would change the text of
+every row.
+"""
+function parse_char_encoding(v::AbstractString)
+    enc = get(CHAR_ENCODINGS, lowercase(strip(v)), nothing)
+    enc === nothing && throw(SmartWireError("char_varchar_encoding $(repr(v)) is not valid: " *
+        "use latin9 (default, ISO-8859-15), latin1 (ISO-8859-1) or utf8; nothing was sent"))
+    enc
+end
+
+"""
+    SmartWire.char_varchar_encoding(c::Connection) -> String
+
+(#953) The decoder of CHAR, VARCHAR and VARFIXEDCHAR values of the connection:
+"latin9", "latin1" or "utf8".
+"""
+char_varchar_encoding(c::Connection) = String(c.char_enc)
+
 function connect(; host::String, database::String, user::String,
                  password::Union{String,Nothing}=nothing, port::Integer=5480,
                  security_level::Integer=0, kerberos::Bool=false,
@@ -826,7 +861,9 @@ function connect(; host::String, database::String, user::String,
                  unload_timestamp::Bool=false,
                  tcp_keepalive::Union{Bool,AbstractString}=true, tcp_keepalive_idle::Integer=60,
                  tcp_keepalive_interval::Integer=15, tcp_keepalive_count::Integer=4,
-                 drain_timeout=60)
+                 drain_timeout=60, char_varchar_encoding::AbstractString="latin9")
+    # (#953) An unknown encoding fails here, before any I/O.
+    char_enc = parse_char_encoding(char_varchar_encoding)
     # (#816) The drain limit after an early end of a stream. Checked before
     # any I/O.
     (drain_timeout isa Bool || !(drain_timeout isa Real) || !isfinite(drain_timeout) ||
@@ -881,6 +918,7 @@ function connect(; host::String, database::String, user::String,
     c.unload_overwrite = unload_overwrite  # #656: replace an existing unload file only on request
     c.unload_timestamp = unload_timestamp  # #656: a taken unload name gets a time stamp
     c.drain_timeout = Float64(drain_timeout)
+    c.char_enc = char_enc
     c.peer = Sockets.getpeername(sock)   # #188: the CancelRequest dials this address
     try
         connect_session!(c, user, password, security_level, kerberos, ssl_verify,
@@ -1936,6 +1974,11 @@ function run_query(c::Connection, sql::String; sink=nothing)
     ignored = nothing
     last_head = ""
     load_guard = nothing    # (#266) the watchdog of a failed load (load_watchdog)
+    # (#953) The first CHAR/VARCHAR value that the client could not decode, as
+    # the error text. The loop still reads the answer to 'Z': a cancel or a
+    # close under a running query can restart NPS 7.2.
+    decode_err = nothing
+    decode_keep = 0         # the number of complete results before that value
 
     try
         while true
@@ -1965,7 +2008,19 @@ function run_query(c::Connection, sql::String; sink=nothing)
                 if c.ext_refused !== nothing
                     why = c.ext_refused
                     c.ext_refused = nothing
+                    decode_err === nothing || (why *= "; the client also could not decode a value: $decode_err")
                     throw(SmartWireError(err === nothing ? why : "$why; the server answered: $err"))
+                end
+                # (#953) The answer is read in full, so the connection is in
+                # step. A value that could not be decoded fails the call with
+                # SQLSTATE 22021 (character not in repertoire) and no result.
+                # A server error stays the main error and keeps its SQLSTATE.
+                if decode_err !== nothing
+                    err === nothing && throw(SmartWireError(decode_err, Result[], "22021", nothing))
+                    err = "$err (the client also could not decode a value: $decode_err)"
+                    # The incomplete result set and the later ones are not
+                    # results: an error never carries rows that are missing.
+                    resize!(results, decode_keep)
                 end
                 # A statement with rows but no tag still counts (not seen live).
                 err === nothing && (!isempty(columns) || !isempty(rows)) &&
@@ -2009,8 +2064,25 @@ function run_query(c::Connection, sql::String; sink=nothing)
                 dbos = dbos_parse(body)
             elseif r == 'Y' # dbos data tuple
                 dbos === nothing && throw(SmartWireError("'Y' before 'X'"))
-                row = dbos_decode(dbos, body, length(columns))
-                sink === nothing ? push!(rows, row) : stream_row!(sink, row)
+                row = try
+                    dbos_decode(dbos, body, length(columns), c.char_enc)
+                catch de
+                    de isa CharDecodeError || rethrow()
+                    if decode_err === nothing
+                        name = 1 <= de.col <= length(columns) ? columns[de.col][1] : ""
+                        decode_keep = length(results)
+                        decode_err = "column $(de.col) ($name): the bytes of a CHAR or VARCHAR " *
+                            "value are not valid $(c.char_enc) ($(de.why)); set " *
+                            "char_varchar_encoding to the character set of the database. " *
+                            "The rows of this result set were not returned"
+                    end
+                    nothing
+                end
+                # (#953) After a value that could not be decoded, the rows of
+                # this call are incomplete: drop them all, never return a part.
+                if row !== nothing && decode_err === nothing
+                    sink === nothing ? push!(rows, row) : stream_row!(sink, row)
+                end
             elseif r == 'C' # CommandComplete: tag like "INSERT 0 5"
                 unl_drop!(c)   # (#862) this statement is complete: its file is a result
                 tag = split(String(body), '\0')[1]
@@ -2173,6 +2245,9 @@ function run_query(c::Connection, sql::String; sink=nothing)
             @warn "smartwire: after the server error, the answer broke off" exception = e
             msg = err
         end
+        # (#953) A value that could not be decoded earlier in this call
+        # belongs to this error, never to the next call.
+        decode_err === nothing || (msg *= " (the client also could not decode a value: $decode_err)")
         # (#266 review) A failed load recorded its local reason: report it with
         # the protocol error, and clear it, so a later call cannot throw it.
         if c.ext_refused !== nothing
@@ -3369,8 +3444,9 @@ end
 # fixed_fields_size, each prefixed with a little-endian u16 that INCLUDES
 # its own two bytes, padded to even length. Null bitmap at record offset 2,
 # bit k = PHYSICAL field k, LSB-first per byte. CHAR/VARCHAR carry the
-# STORED encoding (LATIN9) regardless of session nz_encoding; N-types and
-# JSON are UTF-8.
+# STORED encoding (usually LATIN9) regardless of session nz_encoding; the
+# connect option char_varchar_encoding selects the decoder (#953). N-types
+# and JSON are UTF-8.
 
 struct DbosDesc
     nulls_allowed::Int32
@@ -3434,6 +3510,33 @@ const LATIN9 = Dict{UInt8,Char}(0xA4=>'€', 0xA6=>'Š', 0xA8=>'š', 0xB4=>'Ž',
                                 0xB8=>'ž', 0xBC=>'Œ', 0xBD=>'œ', 0xBE=>'Ÿ')
 latin9(bytes) = String([get(LATIN9, b, Char(b)) for b in bytes])
 
+# (#953) A CHAR or VARCHAR value whose bytes are not valid in the encoding of
+# the connection. dbos_decode throws it with the column number; run_query
+# keeps the first one, reads the answer to 'Z', then fails the call.
+struct CharDecodeError <: Exception
+    col::Int
+    why::String
+end
+Base.showerror(io::IO, e::CharDecodeError) =
+    print(io, "CharDecodeError: column ", e.col, ": ", e.why)
+
+# (#953) Decode CHAR, VARCHAR or VARFIXEDCHAR bytes with the encoding of the
+# connection. LATIN1 byte values are the first 256 Unicode code points. UTF-8
+# is strict: bytes that are not UTF-8 throw, and never become a replacement
+# character, NULL or an empty string in silence.
+function decode_narrow(bytes::Vector{UInt8}, enc::Symbol, col::Int)
+    enc === :latin9 && return latin9(bytes)
+    enc === :latin1 && return String(Char.(bytes))
+    enc === :utf8 || throw(ArgumentError("unknown CHAR/VARCHAR encoding $enc"))
+    s = String(copy(bytes))
+    isvalid(s) && return s
+    for (k, ch) in pairs(s)
+        isvalid(ch) || throw(CharDecodeError(col, "byte $k (0x" *
+            string(codeunit(s, k), base=16, pad=2) * ") is not valid UTF-8"))
+    end
+    throw(CharDecodeError(col, "the bytes are not valid UTF-8"))
+end
+
 # (#667) The text row path (a query with no FROM) must give the value the table
 # path gives for the same type. NPS sends BOOLEAN as t/f and VARBINARY (OID
 # 2568, and 2569 for a hex literal) as the text X'00FF'. A VARBINARY text in
@@ -3454,7 +3557,7 @@ end
 # the wrong number of blanks. The server field size is a character count.
 padchars(s::AbstractString, n::Integer) = length(s) >= n ? String(s) : String(s) * " "^(n - length(s))
 
-function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int)
+function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int, enc::Symbol=:latin9)
     rec_len = be32(body, 0)
     rec = body[5:4+rec_len]
     row = Vector{Union{String,Missing}}(missing, cols)
@@ -3474,9 +3577,11 @@ function dbos_decode(d::DbosDesc, body::Vector{UInt8}, cols::Int)
             elseif t == T_DOUBLE; trim_float(ltoh(reinterpret(Float64, rec[pos+1:pos+8])[1]))
             elseif t == T_FLOAT;  trim_float(ltoh(reinterpret(Float32, rec[pos+1:pos+4])[1]))
             elseif t == T_BOOL;   rec[pos+1] == 0x00 ? "false" : "true"
-            elseif t == T_CHAR;   latin9(rec[pos+1:pos+flen])   # fixed width, LATIN9
+            # (#953) CHAR, VARCHAR and VARFIXEDCHAR carry the bytes of the
+            # database character set: the connection option decides.
+            elseif t == T_CHAR;   decode_narrow(rec[pos+1:pos+flen], enc, i)   # fixed width
             elseif t == T_VARCHAR || t == T_VARFIXEDCHAR
-                s = latin9(varying(rec, pos))
+                s = decode_narrow(varying(rec, pos), enc, i)
                 t == T_VARFIXEDCHAR ? padchars(s, flen) : s
             elseif t in (T_NCHAR, T_NVARCHAR, T_JSON, T_JSONB, T_JSONPATH)
                 s = String(varying(rec, pos))                    # UTF-8 on the wire
