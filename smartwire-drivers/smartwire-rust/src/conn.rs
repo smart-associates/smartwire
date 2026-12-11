@@ -40,6 +40,13 @@ const CP_VERSION_5: u16 = 5;
 /// difference. This driver announces ODBC (2) and uses `REMOTESOURCE 'odbc'`.
 const CLIENT_TYPE_ODBC: u16 = 2;
 
+/// (#1024, owner decision 2026-12-11) The client version that every
+/// SmartWire driver announces. NPS 11.2 decides from this version which
+/// data types the client can read: below 11.0.10 it refuses JSON ("Client
+/// does not support JSON datatype"), JSONB needs 11.1 and JSONPATH 11.2.
+/// NPS 7.2 accepts the statement. All drivers send the same value.
+pub const CLIENT_VERSION: &str = "Release 12.0.5.0";
+
 const AUTH_REQ_OK: i32 = 0;
 const AUTH_REQ_PASSWORD: i32 = 3;
 const AUTH_REQ_MD5: i32 = 5;
@@ -1690,8 +1697,13 @@ impl Connection {
             }
         }
 
-        // 6. session bootstrap: UTF-8 for all frontend-computed text (dbos
-        // tuples keep the stored encoding — see decode paths) + ISO dates.
+        // 6. session bootstrap. (#1024) The client version goes first, so
+        // that every later statement of the session, also a session
+        // setting, runs with the data types of this version (JSON, JSONB
+        // and JSONPATH on NPS 11.2). Then UTF-8 for all frontend-computed
+        // text (dbos tuples keep the stored encoding, see the decode paths)
+        // and ISO dates.
+        c.run(&format!("SET CLIENT_VERSION = '{CLIENT_VERSION}'"))?;
         c.query("set nz_encoding to 'utf8'")?;
         c.run("set DateStyle to 'ISO'")?;   // (#488) the only DateStyle the guard lets pass
         // (#188) From now on every read goes through the deadline stream.
@@ -4506,11 +4518,22 @@ mod tests {
         port
     }
 
+    /// The count of session statements that `connect` sends after the
+    /// login: CLIENT_VERSION (#1024), nz_encoding and DateStyle.
+    const SESSION_STATEMENTS: usize = 3;
+
     /// A server that completes the whole login ('R' AUTH_OK, 'Z') and the
-    /// two session `set` queries, then waits. It returns the port.
-    fn serve_login_with_set_answers() -> u16 {
+    /// session `set` queries, then waits. It returns the port.
+    fn serve_login_with_set_answers() -> u16 { serve_login_recording(SESSION_STATEMENTS, Vec::new()).0 }
+
+    /// A server that completes the login, answers the first `n` queries
+    /// with `answers[i]` (default: tag SET), and gives each query text on
+    /// the channel in the order it came.
+    fn serve_login_recording(n: usize, answers: Vec<Vec<u8>>)
+        -> (u16, std::sync::mpsc::Receiver<String>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
             for _ in 0..7 { read_frame(&mut s).unwrap(); s.write_all(b"N").unwrap(); }
@@ -4520,18 +4543,39 @@ mod tests {
             t.push(b'Z');
             t.extend_from_slice(&[0u8; 8]);
             s.write_all(&t).unwrap();
-            for _ in 0..2 { read_p_tcp(&mut s); s.write_all(&answer(&["SET"])).unwrap(); }
+            for i in 0..n {
+                let Some(q) = read_p_text(&mut s) else { return; };
+                let _ = tx.send(q);
+                let a = answers.get(i).cloned().unwrap_or_else(|| answer(&["SET"]));
+                s.write_all(&a).unwrap();
+            }
             s.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
             let mut sink = Vec::new();
             let _ = s.read_to_end(&mut sink);
         });
-        port
+        (port, rx)
     }
-    fn read_p_tcp(s: &mut std::net::TcpStream) {
+    fn read_p_text(s: &mut std::net::TcpStream) -> Option<String> {
         let mut head = [0u8; 5];
-        s.read_exact(&mut head).unwrap();
+        s.read_exact(&mut head).ok()?;
         let mut b = [0u8; 1];
-        loop { s.read_exact(&mut b).unwrap(); if b[0] == 0 { break; } }
+        let mut q = Vec::new();
+        loop { s.read_exact(&mut b).ok()?; if b[0] == 0 { break; } q.push(b[0]); }
+        Some(String::from_utf8_lossy(&q).into_owned())
+    }
+
+    /// (#1024) SET CLIENT_VERSION is the first statement after the login,
+    /// with the value that every driver sends. Without it NPS 11.2 refuses
+    /// JSON, JSONB and JSONPATH values.
+    #[test]
+    fn client_version_is_the_first_session_statement_1024() {
+        let (port, rx) = serve_login_recording(SESSION_STATEMENTS, Vec::new());
+        let c = Connection::connect(&opts_for(port)).expect("connect");
+        let sent: Vec<String> = rx.try_iter().collect();
+        assert_eq!(sent.first().map(String::as_str), Some("SET CLIENT_VERSION = 'Release 12.0.5.0'"),
+                   "statements: {sent:?}");
+        assert_eq!(CLIENT_VERSION, "Release 12.0.5.0");
+        drop(c);
     }
 
     /// (#257) The real connect path turns keepalive on with the defaults
@@ -7124,7 +7168,7 @@ mod tests {
         tail.extend_from_slice(&[b'K', 0, 0, 0, 0]); tail.extend_from_slice(&8i32.to_be_bytes());
         tail.extend_from_slice(&1234i32.to_be_bytes()); tail.extend_from_slice(&987654i32.to_be_bytes());
         tail.extend_from_slice(&[b'Z', 0, 0, 0, 0]); tail.extend_from_slice(&0i32.to_be_bytes());
-        for _ in 0..2 { tail.extend(answer(&["SET VARIABLE"])); }               // the session bootstrap
+        for _ in 0..SESSION_STATEMENTS { tail.extend(answer(&["SET VARIABLE"])); } // the session bootstrap
         let port = serve_auth(tail);
         let c = Connection::connect(&opts_for(port)).expect("connect");
         let t = c.cancel_target.expect("BackendKeyData kept");

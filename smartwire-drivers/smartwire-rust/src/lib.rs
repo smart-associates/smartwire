@@ -66,4 +66,4 @@ mod sqlstate;
 mod tls;
 
 pub use cancel::{CancelHandle, DEFAULT_DRAIN_TIMEOUT};
-pub use conn::{Column, ConnectOpts, Connection, Error, QueryIter, Result, Rows, StatementResult, TlsInfo, Transaction, Value, MAX_NOTICES, MAX_NOTICE_BYTES};
+pub use conn::{Column, CLIENT_VERSION, ConnectOpts, Connection, Error, QueryIter, Result, Rows, StatementResult, TlsInfo, Transaction, Value, MAX_NOTICES, MAX_NOTICE_BYTES};
