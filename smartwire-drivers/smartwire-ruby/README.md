@@ -80,6 +80,52 @@ s.next; s.first(10); s.close
 - A SQL text that gives two row sets raises `SmartWire::Error` at the second
   one. Use `query_multi`.
 
+## Transactions, notices, batch, pool and typed values (#983)
+
+```ruby
+c.transaction { |t| t.do('INSERT ...'); t.do('UPDATE ...') }  # COMMIT; an error or an early exit: ROLLBACK
+c.begin_transaction; c.do('INSERT ...'); c.commit             # or c.rollback
+c.autocommit = false      # the driver sends BEGIN before the next statement; commit or rollback ends it
+c.in_transaction?; c.transaction_failed?
+
+c.on_notice { |text| log(text) }   # each NOTICE as it arrives
+c.notices                          # the notices of the last call (at most 100)
+
+st = c.prepare('INSERT INTO t VALUES (?, ?)')   # checks the template once
+st.do(1, "O'Brien")
+c.execute_batch('INSERT INTO t VALUES (?, ?)', [[1, 'a'], [2, 'b']])  # => [1, 1]
+
+pool = SmartWire::Pool.new(size: 5, checkout_timeout: 5, host: 'nps-host', database: 'DB', user: 'u', password: 'p')
+pool.with { |conn| conn.query('SELECT 1') }
+
+c = SmartWire::Client.connect(..., typed: true)  # Integer, BigDecimal, Float, true/false, Date, Time
+```
+
+- **Transactions.** `begin_transaction` raises when a transaction is open: NPS has no nested transactions and no SAVEPOINT. `commit` and `rollback` send nothing when no transaction is open. `commit` of a failed transaction sends `ROLLBACK` and raises `TransactionRolledBackError` (40000). `transaction { }` rolls back when the block raises or leaves early (`break`, `return`, `throw`): an early exit is never a commit. `autocommit = true` while a transaction is open commits it. The connect option `autocommit:` sets the start value (only `true` or `false`).
+- **Notices.** `on_notice` (also the connect option `on_notice:`) gets each notice as a String such as `"NOTICE:  ..."`. An error in the handler is logged as a WARNING and the statement goes on. `notices` keeps the last 100 notices (at most 1 MiB) of the last call.
+- **Batch.** `execute_batch(sql, sets)` binds each Array of values with the rules of `query_params` and returns one count per set. Under autocommit, a batch of two or more INSERT, UPDATE or DELETE sets runs in ONE transaction and commits once: a failed set rolls back every set, and the error says "set k of n failed; ... no set is committed". In an open transaction the driver opens none, and a failed set fails that transaction. The template must be one statement. The sets go in chunks of up to 1000 statements (about 1 MiB) in one SQL text.
+- **Prepare.** NPS has no server-side prepare on this channel. `prepare(sql)` gives a `SmartWire::Statement` with `query`, `query_multi`, `do`, `each_row`, `execute_batch` and `render`.
+- **Pool.** `SmartWire::Pool` is thread-safe and holds at most `size` connections. A checkout waits `checkout_timeout` seconds, then raises `SmartWire::PoolTimeoutError`. Checkin reads an open `RowStream` to its end, rolls back an open transaction, and puts back `autocommit`, `typed`, `on_notice` and `query_timeout`. A closed connection, or one whose reset fails, is closed and dropped. Every other keyword goes to `Client.connect`.
+- **Typed values.** `typed: false` (the default) keeps every value a String. `typed: true` (connect option or `c.typed = true`) gives Integer (BYTEINT to BIGINT), BigDecimal (NUMERIC, every digit), Float (REAL, DOUBLE, also NaN and Infinity), true/false, Date and Time for DATE and TIMESTAMP. Both use the proleptic Gregorian calendar, as NPS does, and year 0 is 1 BC. A TIMESTAMP has no zone: the Time is UTC with the same wall clock. TIME, TIMETZ, INTERVAL and text stay Strings; VARBINARY is a binary String. Text that does not parse raises `SmartWire::ValueDecodeError` (22P02) after the answer is read. Bind a `Date` (BC too), a `Time` and `SmartWire::Blob.new(bytes)` (sent as `X'..'`).
+- **Fiber scheduler.** Every wait for the server uses `IO#wait_readable` or `#wait_writable`, so under a Fiber scheduler (Ruby 3.0 and later) the wait yields to the other fibers. `IO.select` does not call the scheduler on Ruby 3.0.
+- **Sequel.** The adapter is in `sequel-smartwire/` (its own README).
+
+## Session settings (#983, contract #102)
+
+The driver applies NPS session settings from the shared catalog `lib/smartwire/session-settings.json` (an exact copy of `smartwire-drivers/session-settings.json`; a test fails when they differ). The contract is `docs/session-settings.md`. The sources, from low to high: the machine file (`/etc/smartwire/session.conf`), the user file (`~/.smartwire/session.conf`), the variables `SMARTWIRE_SESSION_<NAME>`, and the connect option `session:`.
+
+```ruby
+c = SmartWire::Client.connect(..., session: { 'time_zone' => 'Europe/Warsaw', 'client_application_name' => 'ETL',
+                                              'priority' => 'low', 'query_timeout' => 600 })
+c.session_settings   # [[name, value, source], ...]
+c.query_timeout      # 600; c.query_timeout = 0 switches it off
+```
+
+- A bad name, value or file raises `SmartWire::Session::SettingError` before any network I/O. A `SET` that the server refuses fails the connect and closes the connection.
+- `query_timeout` counts the time that the driver waits for the server during a statement. Then the driver cancels the statement, reads the answer to its end and raises `QueryTimeoutError` (57014). The connection stays usable. A timeout during a `COMMIT` raises 40000 or 08007, as an interrupt does (#298). The `timeout:` of `each_row` replaces it for that call; `0` is no limit.
+- `time_zone` accepts only an IANA zone name that the client knows (the `tzinfo` gem, or the system zone folder), never an offset: NPS falls back to UTC in silence for an unknown name.
+- File trust on Linux and macOS: the machine file and the site catalog (`SMARTWIRE_SESSION_CATALOG`) must belong to root, the user file to the current user or root; none may be group- or world-writable or a link. On Windows the driver cannot read a file ACL yet: it refuses an existing session file with an error and never reads it unchecked. Use the variables or `session:`, or switch the file off with `SMARTWIRE_SESSION_MACHINE_FILE=` and `SMARTWIRE_SESSION_USER_FILE=`.
+
 ## SQLSTATE of a server error (#817)
 
 NPS sends no SQLSTATE. `SmartWire::Error#sqlstate` comes from the first
@@ -132,7 +178,8 @@ SmartWire::Client.connect(host:, database:, user:, password: nil, port: 5480,
   local_data_dir: nil, require_forward_secrecy: false, unload_overwrite: false,
   unload_timestamp: false, connect_timeout: 30, tcp_keepalive: true,
   tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
-  drain_seconds: 60, char_varchar_encoding: 'latin9') # => SmartWire::Client
+  drain_seconds: 60, char_varchar_encoding: 'latin9', autocommit: true,
+  on_notice: nil, typed: false, session: nil) # => SmartWire::Client
 ```
 
 | Keyword | Type | Default | Meaning |
@@ -156,6 +203,10 @@ SmartWire::Client.connect(host:, database:, user:, password: nil, port: 5480,
 | `tcp_keepalive_interval:` | Integer | `15` | Seconds between probes. 1 to 32767. |
 | `tcp_keepalive_count:` | Integer | `4` | Unanswered probes before the OS drops the link. 1 to 127. |
 | `drain_seconds:` | positive Numeric | `60` | No-data limit while a stream ends early. |
+| `autocommit:` | true or false | `true` | `false`: the driver sends BEGIN before a statement (#983). |
+| `on_notice:` | a Proc or nil | `nil` | Gets each NOTICE text (#983). |
+| `typed:` | true or false | `false` | `true`: Ruby values in place of Strings (#983). |
+| `session:` | Hash or nil | `nil` | Session settings (#983, #102). See [Session settings](#session-settings-983-contract-102). |
 | `char_varchar_encoding:` | String or Symbol | `'latin9'` | The encoding of the stored bytes of `CHAR`, `VARCHAR` and `VARFIXEDCHAR` columns. See [Encoding of CHAR and VARCHAR](#encoding-of-char-and-varchar-950). An unknown value raises `Error` before any network I/O. |
 
 See [Large results: stream the rows](#large-results-stream-the-rows-816).
@@ -177,6 +228,15 @@ c = SmartWire::Client.connect(host: 'nps-host', database: 'DEVELOPMENT',
 | `do(sql)` | Integer | Run DDL or DML. Returns the affected rows, `0` when the tag has none. |
 | `each_row(sql, timeout: nil) { \|row\| ... }` | Integer (rows), or a `RowStream` without a block | Stream the rows with flat memory. `timeout:` is positive seconds that the driver waits for the server, or `nil`. Raises `QueryTimeoutError` when it passes. |
 | `stream_columns` | Array of `SmartWire::Column`, or `nil` | Columns of the open or last stream. |
+| `transaction { \|c\| }`, `begin_transaction`, `commit`, `rollback` | block value, `nil` | Transactions (#983). |
+| `autocommit`, `autocommit=` | true or false | `false`: the driver sends BEGIN before a statement. |
+| `in_transaction?`, `transaction_failed?`, `closed?` | true or false | The state of the connection. |
+| `notices`, `on_notice { \|text\| }` | Array of String | The notices of the last call; a handler for each notice. |
+| `prepare(sql)` | `SmartWire::Statement` | A checked template with `?` placeholders. |
+| `execute_batch(sql, sets)` | Array of Integer | One count per set; one transaction under autocommit. |
+| `typed`, `typed=` | true or false | `true`: Ruby values in place of Strings. |
+| `query_timeout`, `query_timeout=` | Numeric | Seconds of server wait per statement; `0` is no limit. |
+| `session_settings` | Array | The applied session settings with their sources. |
 | `cancel` | `true` or `false` | Ask the server to stop the running statement. Safe from another thread. `false` when no statement runs. The statement raises `Query was cancelled.`. |
 | `close` | `nil` | Close the connection. Drains an open `RowStream` first. Raises `Error` inside an `each_row` block. |
 | `render_params(sql, params)` | String | The SQL text with the parameters bound. It sends nothing. Raises `Error` when the counts differ. |
@@ -187,7 +247,7 @@ c = SmartWire::Client.connect(host: 'nps-host', database: 'DEVELOPMENT',
 | `drain_seconds` | Numeric | The drain timeout of this connection. |
 | `SmartWire::Client.drain_seconds` (class setting) | Numeric, default `10` | Seconds that the driver reads the answer of a cancelled statement before it closes the connection. A different limit from `drain_seconds:`. |
 
-A transaction has no method: send `BEGIN`, `COMMIT` and `ROLLBACK` as SQL. After a statement fails in a transaction, the driver refuses every statement but `ROLLBACK` with `TransactionAbortedError`. A Timeout from `Timeout.timeout` during a statement cancels it, and the connection stays usable. `query()` and `query_multi()` refuse `SET DATESTYLE`.
+Transactions have methods (#983, see [Transactions, notices, batch, pool](#transactions-notices-batch-pool-and-typed-values-983)). `BEGIN`, `COMMIT` and `ROLLBACK` as SQL also work: the driver follows the server tags. After a statement fails in a transaction, the driver refuses every statement but `ROLLBACK` with `TransactionAbortedError`. A Timeout from `Timeout.timeout` during a statement cancels it, and the connection stays usable. `query()` and `query_multi()` refuse `SET DATESTYLE`.
 
 ```ruby
 res = c.query('SELECT id, name FROM customers')
