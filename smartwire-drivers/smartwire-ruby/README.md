@@ -95,6 +95,29 @@ A query with no FROM clause gives the same value as the table path: BOOLEAN
 is `"true"` or `"false"`, VARBINARY is a binary String of the raw bytes. A
 VARBINARY text that is not `X'<hex>'` raises `SmartWire::Error`.
 
+## Encoding of CHAR and VARCHAR (#950)
+
+NPS stores `CHAR`, `VARCHAR` and `VARFIXEDCHAR` values as bytes in the encoding of the database, and does not convert them for the session. The connect option `char_varchar_encoding:` tells the driver how to decode these bytes. `NCHAR`, `NVARCHAR` and `JSON` are always UTF-8.
+
+| Value | Accepted spellings (any case, String or Symbol) | Decode |
+|---|---|---|
+| `latin9` (default) | `latin9`, `latin-9`, `iso-8859-15` | ISO-8859-15. The NPS default database encoding. |
+| `latin1` | `latin1`, `latin`, `iso-8859-1` | ISO-8859-1. |
+| `utf8` | `utf8`, `utf-8` | UTF-8. Use it when the application stores UTF-8 bytes in `CHAR` and `VARCHAR`. |
+
+- Every returned String has the encoding `UTF-8`.
+- Any other value raises `SmartWire::Error` at connect, before any network I/O. The driver never falls back to `latin9` in silence.
+- With `utf8`, bytes that are not valid UTF-8 raise `SmartWire::CharDecodeError` (SQLSTATE `22021`). The message names the column, the byte and its offset. The value never becomes `nil`, an empty String or U+FFFD in silence. The driver reads the rest of the answer before it raises, so the connection stays usable. `each_row` gives the rows before the bad row, then raises.
+- `Client#char_varchar_encoding` gives the canonical name of the connection: `'latin9'`, `'latin1'` or `'utf8'`.
+- The option applies to table columns (the rows that NPS sends in its internal row format). A value that the server computes with no table (for example `SELECT 'abc'`) arrives as UTF-8 text of the session and does not use the option.
+
+```ruby
+c = SmartWire::Client.connect(host: 'nps-host', database: 'DEVELOPMENT', user: 'admin',
+      password: 'secret', char_varchar_encoding: 'utf8')
+c.query('SELECT name FROM customers').rows # => UTF-8 Strings, or CharDecodeError
+c.char_varchar_encoding                     # => "utf8"
+```
+
 ## API reference
 
 The source is `lib/smartwire.rb`. Everything is in the module `SmartWire`. Result values are Strings. A Ruby `nil` is SQL NULL. The behaviour of each area is in the linked sections of this README.
@@ -109,7 +132,7 @@ SmartWire::Client.connect(host:, database:, user:, password: nil, port: 5480,
   local_data_dir: nil, require_forward_secrecy: false, unload_overwrite: false,
   unload_timestamp: false, connect_timeout: 30, tcp_keepalive: true,
   tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
-  drain_seconds: 60) # => SmartWire::Client
+  drain_seconds: 60, char_varchar_encoding: 'latin9') # => SmartWire::Client
 ```
 
 | Keyword | Type | Default | Meaning |
@@ -133,6 +156,7 @@ SmartWire::Client.connect(host:, database:, user:, password: nil, port: 5480,
 | `tcp_keepalive_interval:` | Integer | `15` | Seconds between probes. 1 to 32767. |
 | `tcp_keepalive_count:` | Integer | `4` | Unanswered probes before the OS drops the link. 1 to 127. |
 | `drain_seconds:` | positive Numeric | `60` | No-data limit while a stream ends early. |
+| `char_varchar_encoding:` | String or Symbol | `'latin9'` | The encoding of the stored bytes of `CHAR`, `VARCHAR` and `VARFIXEDCHAR` columns. See [Encoding of CHAR and VARCHAR](#encoding-of-char-and-varchar-950). An unknown value raises `Error` before any network I/O. |
 
 See [Large results: stream the rows](#large-results-stream-the-rows-816).
 
@@ -216,6 +240,7 @@ All driver errors are `SmartWire::Error` (a `StandardError`) or a subclass.
 | `SmartWire::ConnectionLostError` | none | The server closed the connection, or a stream lost it. |
 | `SmartWire::ConnectTimeoutError` | none | The `connect_timeout:` deadline ended the handshake. |
 | `SmartWire::QueryTimeoutError` | `57014` | The `timeout:` of `each_row` ended the statement. |
+| `SmartWire::CharDecodeError` | `22021` | With `char_varchar_encoding: 'utf8'`, the bytes of a `CHAR` or `VARCHAR` value are not valid UTF-8. The connection stays usable. |
 | `SmartWire::Kerberos::Unavailable` | none | No usable GSSAPI library is installed. Inherits `StandardError`. |
 | `SmartWire::Kerberos::Error` | none | A GSSAPI call or the Kerberos exchange failed. Inherits `StandardError`. |
 
