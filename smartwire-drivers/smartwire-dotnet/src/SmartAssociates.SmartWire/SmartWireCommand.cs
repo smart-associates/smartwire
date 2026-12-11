@@ -76,12 +76,13 @@ public sealed class SmartWireCommand : DbCommand
 
     /// <summary>The sum of the INSERT, UPDATE and DELETE counts of every
     /// statement in the text (#155: "INSERT ...; SELECT ..." keeps the
-    /// INSERT count); 0 when no statement has a count.</summary>
-    public override int ExecuteNonQuery()
-    {
-        long n = AffectedRows(Run(Render()));
-        return (int)Math.Min(Math.Max(n, 0), int.MaxValue);
-    }
+    /// INSERT count); -1 when no statement has a count.</summary>
+    public override int ExecuteNonQuery() => NonQueryCount(AffectedRows(Run(Render())));
+
+    /// <summary>#1043: ADO.NET gives -1 when no statement has a count (a
+    /// SELECT, DDL, BEGIN), as SmartWireBatch does. Before, the command gave
+    /// 0, which says "no row changed" and is a different fact.</summary>
+    internal static int NonQueryCount(long n) => n < 0 ? -1 : (int)Math.Min(n, int.MaxValue);
 
     /// <summary>The first column of the first row of the first result set
     /// (#155: of the first, not the last, as ADO.NET defines it).</summary>

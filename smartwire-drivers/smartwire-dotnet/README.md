@@ -203,6 +203,13 @@ NPS 7.2 accepts the statement. The values read as text.
 - A TLS handshake that fails before the server certificate (no shared
   protocol version or cipher suite) now says so. Only a rejected
   certificate gives "certificate verification failed".
+- A rejected certificate names the cause (#1043). With `SslVerify=full`,
+  a host-name mismatch names the host name that the driver checked and
+  the DNS names and IP addresses in the certificate's subjectAltName. A
+  chain that is not trusted asks for `SslRootCert`. The text says that a
+  stock appliance certificate cannot pass `full` only when the
+  certificate has no subjectAltName, and it gives the end date only when
+  the certificate is expired.
 - TLS 1.2 is the floor on every OS (#179, #982): the driver offers TLS
   1.2 and TLS 1.3 only, also on Windows and macOS, where the OS policy
   chose the versions before. An NPS 7 rack that speaks only TLS 1.0 or
@@ -288,7 +295,8 @@ NPS 7.2 accepts the statement. The values read as text.
   a reader with `FieldCount` 0.
 - `SELECT 1; SELECT 2` gives two result sets: call `NextResult()`.
   `ExecuteNonQuery` and `RecordsAffected` add up the INSERT, UPDATE and
-  DELETE counts of all statements. An error in any statement throws.
+  DELETE counts of all statements. Both give -1 when no statement has a
+  count. An error in any statement throws.
 - An empty or blank `CommandText` throws, and nothing goes to the server.
 - `cmd.Transaction` is not checked, as in Npgsql. NPS has one session per
   connection, so every command on a connection runs in that connection's
@@ -619,7 +627,7 @@ conn.Open();
 | `CommandType` | `CommandType` | Default `Text`. |
 | `Connection`, `Transaction`, `Parameters` | base properties | The connection, the transaction and the `SmartWireParameterCollection` of the command. |
 | `Notices` | `IReadOnlyList<string>` | Notices of the last execution, at most 100. |
-| `ExecuteNonQuery()` | `int` | The total of the INSERT, UPDATE and DELETE counts of all statements. `0` when none has a count. |
+| `ExecuteNonQuery()` | `int` | The total of the INSERT, UPDATE and DELETE counts of all statements. `-1` when no statement has a count (only SELECT, DDL, BEGIN, COMMIT or ROLLBACK), as the other ADO.NET providers do. `0` means that a statement with a count changed no row. |
 | `ExecuteScalar()` | `object?` | The first column of the first row. `DBNull.Value` for SQL NULL, `null` when no row. |
 | `ExecuteReader()`, `ExecuteReader(CommandBehavior)` | `SmartWireDataReader` via `DbDataReader` | Returns at the first result set and streams the rest. `CommandBehavior.CloseConnection` closes the connection when the reader closes. |
 | `ExecuteNonQueryAsync(CancellationToken)`, `ExecuteScalarAsync(CancellationToken)`, `ExecuteReaderAsync(...)` | `Task` | Each runs the sync path on its own dedicated thread, so the call returns at once. A cancelled token cancels the statement on the server. |

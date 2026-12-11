@@ -383,6 +383,7 @@ public sealed class WireProtocol : IDisposable
         // far as the certificate, so it tells a certificate failure from a
         // handshake failure (no shared protocol or cipher suite).
         bool certSeen = false, certRejected = false;
+        string? rejectDetail = null;
         SslStream ssl;
         if (SslVerify == "none")
         {
@@ -398,7 +399,7 @@ public sealed class WireProtocol : IDisposable
             ssl = new SslStream(_s!, leaveInnerStreamOpen: false, (_, cert, chain, errors) =>
             {
                 certSeen = true;
-                bool ok = ValidateCertificate(host, cert, errors);
+                bool ok = ValidateCertificate(host, cert, errors, out rejectDetail);
                 certRejected = !ok;
                 return ok;
             });
@@ -424,13 +425,13 @@ public sealed class WireProtocol : IDisposable
         }
         catch (System.Security.Authentication.AuthenticationException e)
         {
+            // #1043: state the real cause. Before, every rejection said that a
+            // stock appliance certificate has no subjectAltName and is long
+            // expired, also for a current certificate with a subjectAltName
+            // that only names another host.
             throw new SmartWireException(
                 $"TLS certificate verification failed for {host} (SslVerify={SslVerify}): "
-              + e.Message + ". Appliances ship certificates that no system trust store "
-              + "contains — pass SslRootCert=<pem> pointing at the appliance certificate "
-              + "(copy it from <data-dir>/security/server-cert.pem). Note that a stock "
-              + "appliance certificate has no subjectAltName and is long expired, so "
-              + "neither ca nor full can pass against one until it is rotated.", e);
+              + (rejectDetail ?? e.Message), e);
         }
         CheckForwardSecrecy(ssl, host);
         return ssl;
@@ -569,18 +570,22 @@ public sealed class WireProtocol : IDisposable
     /// <summary>Chain + optional hostname validation against either a pinned
     /// PEM or the OS trust store.</summary>
     private bool ValidateCertificate(string host, X509Certificate? cert,
-                                     System.Net.Security.SslPolicyErrors errors)
+                                     System.Net.Security.SslPolicyErrors errors, out string? detail)
     {
-        if (cert is null) return false;
+        detail = null;
+        if (cert is null) { detail = "the server sent no certificate"; return false; }
 
         // Hostname is a separate concern from the chain: "ca" deliberately does
         // NOT check it, because a stock appliance certificate cannot satisfy it.
         if (SslVerify != "full")
             errors &= ~System.Net.Security.SslPolicyErrors.RemoteCertificateNameMismatch;
-        if ((errors & ~System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors) != 0)
-            return false;
-
         using var leaf = new X509Certificate2(cert);
+        if ((errors & ~System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors) != 0)
+        {
+            detail = CertRejectDetail(host, SslVerify, leaf, errors);
+            return false;
+        }
+
         using var chain = new X509Chain();
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
         X509Certificate2? pinned = null;
@@ -601,12 +606,60 @@ public sealed class WireProtocol : IDisposable
         try
         {
             chain.Build(leaf);
-            return ChainAcceptable(chain, pinned);
+            if (ChainAcceptable(chain, pinned)) return true;
+            string status = string.Join(", ", chain.ChainStatus
+                .Where(st => st.Status != X509ChainStatusFlags.NoError)
+                .Select(st => st.Status.ToString()).Distinct());
+            detail = CertRejectDetail(host, SslVerify, leaf, System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors)
+                   + (status.Length > 0 ? $" Chain status: {status}." : "");
+            return false;
         }
         finally
         {
             pinned?.Dispose();
         }
+    }
+
+    /// <summary>#1043: the cause of a certificate rejection, from the facts
+    /// of the certificate. A host-name mismatch names the names in the
+    /// certificate and the name that the driver checked. The stock-appliance
+    /// hint comes only when the certificate has no subjectAltName or is
+    /// expired, because only then is it true.</summary>
+    internal static string CertRejectDetail(string host, string sslVerify, X509Certificate2 leaf,
+                                            System.Net.Security.SslPolicyErrors errors)
+    {
+        var names = new List<string>();
+        bool hasSan = false;
+        foreach (var ext in leaf.Extensions)
+        {
+            if (ext is not X509SubjectAlternativeNameExtension san) continue;
+            hasSan = true;
+            names.AddRange(san.EnumerateDnsNames().Select(n => "DNS:" + n));
+            names.AddRange(san.EnumerateIPAddresses().Select(a => "IP:" + a));
+        }
+        string cn = leaf.GetNameInfo(X509NameType.SimpleName, false);
+        var now = DateTime.Now;
+        bool expired = leaf.NotAfter < now, notYet = leaf.NotBefore > now;
+        var sb = new StringBuilder();
+        if ((errors & System.Net.Security.SslPolicyErrors.RemoteCertificateNotAvailable) != 0)
+            sb.Append("the server sent no certificate.");
+        else if ((errors & System.Net.Security.SslPolicyErrors.RemoteCertificateNameMismatch) != 0)
+        {
+            sb.Append($"the host name \"{host}\" that the driver checked does not match the certificate. ");
+            sb.Append(hasSan
+                ? $"The certificate names {(names.Count > 0 ? string.Join(", ", names) : "no DNS name or IP address")} in its subjectAltName"
+                : "The certificate has no subjectAltName");
+            sb.Append($" (subject CN={cn}). ");
+            sb.Append("Connect with a name that the certificate holds, or use SslVerify=ca with SslRootCert, which checks the chain only.");
+        }
+        else
+            sb.Append($"the certificate chain of CN={cn} is not trusted. Pass SslRootCert=<pem> with the appliance "
+                    + "certificate or its issuer (copy it from <data-dir>/security/server-cert.pem).");
+        if (expired) sb.Append($" The certificate expired on {leaf.NotAfter:yyyy-MM-dd}.");
+        if (notYet) sb.Append($" The certificate is not valid before {leaf.NotBefore:yyyy-MM-dd}.");
+        if (sslVerify == "full" && !hasSan)
+            sb.Append(" A stock appliance certificate has no subjectAltName, so SslVerify=full cannot pass against it until it is rotated.");
+        return sb.ToString();
     }
 
     /// <summary>The pin decision, separated so the offline test suite can drive
