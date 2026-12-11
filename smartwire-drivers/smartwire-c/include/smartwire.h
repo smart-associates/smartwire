@@ -817,6 +817,9 @@ smartwire_stream *smartwire_stmt_stream(smartwire_conn *c, const smartwire_stmt 
  * must be ONE INSERT, UPDATE or DELETE (a final ';' is allowed).
  * The library sends many sets in one message (at most 1000 sets or 64 KiB
  * of SQL text), so a batch takes one round trip per message, not per set.
+ * NPS still runs each set as its own statement: 1200 one-row INSERT sets
+ * took 15 s on NPS 11.2 and 57 s on NPS 7.2 (measured 2026-12-11). For a
+ * bulk load, use an external table.
  *   - No transaction open: the library sends BEGIN first and COMMIT at the
  *     end. A failure rolls back every set (all or nothing).
  *   - A transaction open: the sets run in it. A failed set fails the
