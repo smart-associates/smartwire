@@ -188,6 +188,42 @@ c.query('SELECT doc FROM events').rows   # '{"a":"é"}' and '{"a":"é ż"}' both
 c.json_encoding                          # => "auto"
 ```
 
+## Catalog API and DDL reconstruction (#1017)
+
+`client.catalog` reads the NPS catalog and writes the `CREATE` statement of an object. Every query and every DDL rule is a row of `lib/smartwire/catalog-queries.json`, an exact copy of the shared file `smartwire-drivers/catalog-queries.json` (a gate fails when they differ). The driver code holds no catalog SQL.
+
+```ruby
+cat = c.catalog
+cat.databases                                   # => [{database: "DEVELOPMENT", owner: "ADMIN", ...}, ...]
+cat.schemas                                     # the schemas of the current database
+cat.tables(schema: 'ADMIN')                     # one Hash per table
+cat.tables('ORD%', schema: 'ADMIN', type: 'TABLE')
+cat.views(schema: 'ADMIN')
+cat.columns('ORDERS', schema: 'ADMIN')          # attname, format_type, attnotnull, coldefault, description, ...
+cat.keys('ORDERS', schema: 'ADMIN')             # {primary_key: [...], unique_keys: [...], foreign_keys: [...], referencing_keys: [...]}
+cat.procedures(schema: 'ADMIN')
+cat.synonyms(schema: 'ADMIN')
+cat.sequences(schema: 'ADMIN')
+
+puts cat.ddl(:table, 'ORDERS', schema: 'ADMIN') # CREATE TABLE ... DISTRIBUTE ON ... ORGANIZE ON ...; COMMENT ON ...
+cat.ddl(:view, 'V', schema: 'ADMIN')
+cat.ddl(:procedure, 'P', schema: 'ADMIN', arguments: '(INTEGER, CHARACTER VARYING(20))')
+cat.ddl(:synonym, 'S', schema: 'ADMIN')
+cat.ddl(:sequence, 'SEQ', schema: 'ADMIN', database: 'DEVELOPMENT')
+cat.ddl_statements(:table, 'ORDERS', schema: 'ADMIN')  # => Array, one statement per element
+```
+
+- **Rows.** Each reader gives an Array of Hash. The keys are the column names of the catalog row, as Symbols. The values are what `Client#query` gives: Strings, or Ruby values with `typed: true`.
+- **Names.** A name is the name exactly as NPS stores it: an unquoted name is upper case (`'ORDERS'`), a quoted name keeps its case. The driver does not fold the case. The schema is a required argument of `columns`, `keys` and `ddl`: the catalog file has no query for the current schema.
+- **Patterns.** The first argument of `tables`, `views`, `procedures`, `synonyms`, `sequences`, `schemas` and `databases`, and `schema:` of these readers, are `LIKE` patterns: `%` and `_` are wildcards, and `nil` means every name. `SmartWire::Catalog.like_exact('I943_T')` gives a pattern that matches the name as such.
+- **Another database.** `database: 'OTHER'` reads the catalog view of that database (`"OTHER".._v_table`). `all_databases: true` reads the cross-database view (`tables`, `views`, `schemas`, `synonyms`, `sequences`). When NPS refuses that view (`Permission denied`), the driver reads the view of each database. A database that it cannot read raises: the driver never gives a partial list.
+- **Safety.** A value goes to the server through the `?` parameters of the driver. An identifier is quoted (`"` doubled); an empty name and a NUL byte raise.
+- **Errors.** A failed read raises the server error. `SmartWire::CatalogError` (a `SmartWire::Error`) is raised for an object that does not exist (`columns`, `keys`, `ddl`), a missing or unknown parameter, an answer whose columns are not the columns of the catalog row, and a DDL rule that refuses the object (an `EXTERNAL TABLE` or a `TEMP TABLE`). A reader never gives an empty list for a failed read. An empty list is a true answer only for a list (`tables`) and for keys.
+- **DDL.** `ddl` gives the statements joined with a newline. A table gives `CREATE TABLE` with the columns, types, `DEFAULT`, `NOT NULL`, the primary, unique and foreign keys, `DISTRIBUTE ON` and `ORGANIZE ON`, then one `COMMENT ON` statement for each comment. NPS keeps a view as the text after its rewrite and a `DEFAULT 'x'` as `'x'::"NVARCHAR"`: the DDL holds that text. `CREATE SEQUENCE` has no `CACHE` clause on NPS. A table with a foreign key needs the referred table first.
+- **Data, not code.** `cat.query('tables', schema_pattern: 'ADMIN')` runs any key of the file with its parameters by name, and `cat.query_keys` and `cat.ddl_kinds` list what the file holds. A row picks its server by `min_nps`, `max_nps`, `is_active` and `rule_order` (`cat.server_version`). `SmartWire::Catalog.new(client, file: path)` reads another file.
+- **Pool.** `lease.catalog` reads through the lease and refuses after the checkin.
+- **Sequel.** The adapter uses this API for `DB.tables`, `DB.views`, `DB.schema` and `DB.foreign_key_list` (see `sequel-smartwire/README.md`).
+
 ## API reference
 
 The source is `lib/smartwire.rb`. Everything is in the module `SmartWire`. Result values are Strings. A Ruby `nil` is SQL NULL. The behaviour of each area is in the linked sections of this README.
@@ -327,6 +363,7 @@ All driver errors are `SmartWire::Error` (a `StandardError`) or a subclass.
 | `SmartWire::QueryTimeoutError` | `57014` | The `timeout:` of `each_row` ended the statement. |
 | `SmartWire::CompletedAfterTimeoutError` | 01000 | The timeout expired, but the statement completed before the cancel took effect. It was not cancelled. |
 | `SmartWire::CharDecodeError` | `22021` | The bytes of a value are not valid UTF-8: a `CHAR` or `VARCHAR` value with `char_varchar_encoding: 'utf8'`, a JSON value with `json_encoding: 'utf8'`, an `NCHAR` or `NVARCHAR` value, or a text-row value. The connection stays usable. |
+| `SmartWire::CatalogError` | none | A catalog read cannot give a true answer: no such object, a wrong parameter, or a DDL rule that refuses the object. See [Catalog API and DDL reconstruction](#catalog-api-and-ddl-reconstruction-1017). |
 | `SmartWire::Kerberos::Unavailable` | none | No usable GSSAPI library is installed. Inherits `StandardError`. |
 | `SmartWire::Kerberos::Error` | none | A GSSAPI call or the Kerberos exchange failed. Inherits `StandardError`. |
 
@@ -347,6 +384,8 @@ end
 | Connect + authenticate (MD5 / SHA-256, negotiated) | ✅ |
 | Full type decoding incl. real-table scans (dbos tuples) | ✅ |
 | Injection-safe `?` parameters | ✅ |
+| Catalog API and DDL reconstruction (`client.catalog`, #1017) | ✅ |
+| JSON, JSONB and JSONPATH: UTF-8, else LATIN9 (`json_encoding:`, #1063; NPS 11.2) | ✅ |
 | Affected-row counts | ✅ |
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
 | TLS (`security_level:` 2/3, incl. NPS 7 self-signed certs) | ✅ |

@@ -604,9 +604,11 @@ jobs:
       - run: ruby smartwire-ruby/test/review2_1026_test.rb
       - run: ruby smartwire-ruby/test/cancel_hold_983_test.rb
       - run: ruby smartwire-ruby/test/json_decode_1063_test.rb
+      - run: ruby smartwire-ruby/test/catalog_1017_test.rb
       # (#983) the Sequel adapter (sequel-smartwire) against the fake appliance
       - run: sudo gem install --no-document --conservative sequel -v 5.86.0
       - run: ruby smartwire-ruby/sequel-smartwire/test/sequel_adapter_983_test.rb
+      - run: ruby smartwire-ruby/sequel-smartwire/test/sequel_schema_1017_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl

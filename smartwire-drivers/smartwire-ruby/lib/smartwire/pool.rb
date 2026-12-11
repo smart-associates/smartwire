@@ -53,6 +53,10 @@ module SmartWire
         live_client.public_send(name, *args, **kw, &blk).then { |r| r.equal?(@client) ? self : r }
       end
 
+      # (#1017) The Catalog of a lease reads through the lease, never through
+      # the Client: after the checkin it refuses, as every object of a lease.
+      def catalog = (@catalog ||= Catalog.new(self))
+
       # (#1026 S-B) The block gets the lease, never the Client: a Client kept
       # from the block would work on after the checkin, on the connection of
       # the next caller.

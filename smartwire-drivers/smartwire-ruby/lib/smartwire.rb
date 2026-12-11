@@ -1013,6 +1013,11 @@ module SmartWire
     # connection: 'latin9', 'latin1' or 'utf8'.
     def char_varchar_encoding = (@char_enc || CHAR_VARCHAR_ENCODINGS['latin9']).name
 
+    # (#1017) The catalog API and the DDL reconstruction on this connection:
+    # client.catalog.tables(schema: 'ADMIN'), client.catalog.ddl(:table, ...).
+    # See SmartWire::Catalog. Every query comes from catalog-queries.json.
+    def catalog = (@catalog ||= Catalog.new(self))
+
     # (#1063) The json_encoding of this connection: 'auto', 'utf8' or 'latin9'.
     def json_encoding = (@json_enc || :auto).to_s
     # Ruby 3.0 raises Errno::ETIMEDOUT for a TCP connect_timeout; Ruby 3.2
@@ -5299,3 +5304,4 @@ end
 
 require_relative 'smartwire/pool' # (#983)
 require_relative 'smartwire/session' # (#983)
+require_relative 'smartwire/catalog' # (#1017)
