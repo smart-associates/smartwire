@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?eclipse version="3.2"?>
+<!--
+  SmartWire (Netezza) driver entry for DBeaver (Issue #1042).
+
+  This bundle adds its own data source provider with parent="generic".
+  DBeaver 26.3 reads drivers only from a <datasource> element:
+  a <datasourcePatch> element carries tree injections and no drivers
+  (DataSourceProviderDescriptor.patchConfigurationFrom). The in-tree
+  model is plugins/org.jkiss.dbeaver.ext.db2.i/plugin.xml.
+
+  The entry does not replace the built-in Netezza driver (no <replace>),
+  so existing connections keep their driver. The provider and driver ids
+  differ from the "generic:smartwire" custom driver that the SmartWire
+  installer writes into drivers.xml, so the two entries do not clash.
+
+  Copyright 2026 Smart Associates Limited. MIT licence.
+-->
+<plugin>
+
+    <extension point="org.jkiss.dbeaver.dataSourceProvider">
+        <dataSourceType
+            id="smartwire"
+            label="SmartWire (Netezza)"
+            description="SmartWire JDBC driver for IBM Netezza"
+            dataSourceInformation="Pure Java driver for IBM Netezza (NPS)"
+            icon="icons/smartwire_icon.png"
+            iconBig="icons/smartwire_icon_big.png"/>
+
+        <!-- The class must be concrete: GenericDataSourceProvider is abstract in 26.3. -->
+        <datasource
+            class="org.jkiss.dbeaver.ext.generic.GenericDataSourceProviderBasic"
+            description="SmartWire JDBC driver for IBM Netezza"
+            id="smartwire"
+            dataSourceType="smartwire"
+            parent="generic"
+            label="SmartWire (Netezza)"
+            icon="icons/smartwire_icon.png"
+            dialect="netezza">
+            <drivers managable="true">
+                <driver
+                    id="smartwire_jdbc"
+                    label="SmartWire (Netezza)"
+                    icon="icons/smartwire_icon.png"
+                    iconBig="icons/smartwire_icon_big.png"
+                    class="biz.smartassociates.smartwire.jdbc.SmartWireDriver"
+                    sampleURL="jdbc:smartwire://{host}:{port}/{database}"
+                    defaultPort="5480"
+                    description="SmartWire JDBC driver for IBM Netezza"
+                    webURL="https://github.com/smart-associates/smartwire"
+                    supportedConfigurationTypes="MANUAL,URL"
+                    allowsEmptyPassword="true"
+                    categories="sql,analytic">
+                    <!-- DBeaver resolves RELEASE from maven-metadata.xml on Maven Central. -->
+                    <file type="jar" path="maven:/biz.smart-associates:smartwire-jdbc:RELEASE"/>
+                    <!-- The Netezza meta model matches the IBM driver class only, so name it here. -->
+                    <parameter name="meta-model" value="netezza"/>
+                </driver>
+            </drivers>
+        </datasource>
+    </extension>
+
+</plugin>
