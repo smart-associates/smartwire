@@ -596,6 +596,18 @@ type conn struct {
 	cancelMu    sync.Mutex
 	sockWaiting bool
 	cancelWake  chan struct{}
+	// Review 2 of PR #1034: cancelSent is true after a watcher sent the
+	// cancel of the running statement. lateBytes and lateRead count what
+	// the reader read while a cancel waits (lateLast: the end of its last
+	// read). sockDeadline is the deadline
+	// in force, which a probe read puts back. extLoading is true while an
+	// external-table load sends a file. cancelMu guards them all.
+	cancelSent   bool
+	lateBytes    int64
+	lateRead     time.Duration
+	lateLast     time.Time
+	sockDeadline time.Time
+	extLoading   bool
 	// #741: sockDead is true after a read on the socket failed with EOF, a
 	// reset or a closed socket. No answer to 'Z' can arrive then, so Close
 	// must not cancel and drain: the drain only held the pool slot for
@@ -1291,9 +1303,9 @@ func (cn *conn) rollback() (err error) {
 
 // rollbackWithin sends ROLLBACK with a deadline of d on the socket.
 func (cn *conn) rollbackWithin(d time.Duration) error {
-	_ = cn.c.SetDeadline(time.Now().Add(d))
+	cn.setSockDeadline(time.Now().Add(d))
 	err := cn.rollback()
-	_ = cn.c.SetDeadline(time.Time{})
+	cn.setSockDeadline(time.Time{})
 	return err
 }
 
@@ -1529,6 +1541,11 @@ func (cn *conn) xferTable() error {
 	}
 	defer filehandle.Close()
 	elog.Debugln(chopPath(funName()), "Successfully opened External file to read: ", filehandle.Name())
+	// PR #1034 review 2 M2: the driver only writes while it sends the
+	// file, so a cancel that waits for a socket read would wait for the
+	// whole file. While the file goes out, a cancel goes out at once.
+	cn.setExtLoading(true)
+	defer cn.setExtLoading(false)
 	for blockSize == byteread {
 		data := make([]byte, blockSize)
 		var rerr error

@@ -104,10 +104,22 @@ driver then reads the answer to the end for 10 s at most and keeps the
 connection. It
 closes the connection only when that read fails.
 
-The driver sends the cancel only when it must wait for the server. When a
-context ends after the server sent the whole answer, while your code still
-reads the rows, no cancel goes out. On NPS a cancel that comes after the
-answer aborts an open transaction.
+When a context ends while your code still reads the rows, the driver
+first reads what the server already sent. On NPS a cancel that comes after
+the whole answer aborts an open transaction, so no cancel goes out when
+the answer ends there. The cancel goes out at the first of these events:
+
+- A read finds no byte within 5 ms: the driver must wait for the server.
+- The driver read 8 MiB after the context ended, and the answer did not
+  end.
+- The driver was busy reading for 1 s after the context ended, and the
+  answer did not end. A pause of 10 ms or more between two reads is the
+  time of your code with a row, and it does not count.
+- The connection cannot set a read deadline.
+
+A cancel goes out at once when the driver waits for the server, or when an
+external-table load sends a file. A server that keeps sending does not
+extend the timeout.
 
 ## Kerberos
 
@@ -182,11 +194,11 @@ The scope of `query_timeout`:
 - It applies to each call of `Query`, `Exec` and a prepared statement.
 - For `Query`, the timer runs until `rows.Close`, so it also covers the
   time that your code takes to fetch the rows.
-- When the timer expires, the driver sends the cancel only when it must
-  wait for more of the answer from the server. When the server already
-  sent the whole answer, the driver sends no cancel, and you can read the
-  rest of the rows with no error. A late cancel would abort an open
-  transaction on NPS, and the next statement or `COMMIT` would fail.
+- When the timer expires, the driver applies the rules of the "Cancel"
+  section. When the server already sent the whole answer, the driver
+  sends no cancel, and you can read the rest of the rows with no error. A
+  late cancel would abort an open transaction on NPS, and the next
+  statement or `COMMIT` would fail.
 - `ExecBatch` sends the sets in round trips of up to 1000 sets. The
   timeout applies to each round trip, not to the whole batch.
 

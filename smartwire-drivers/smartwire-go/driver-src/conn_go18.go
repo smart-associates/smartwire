@@ -248,7 +248,14 @@ func (cn *conn) watchCancel(ctx context.Context) func() {
 						return
 					}
 				}
-				_ = cn.c.SetDeadline(time.Now().Add(cancelDrainTimeout))
+				if !cn.claimCancel() {
+					// The statement ended, or the other watcher of this
+					// statement (transaction and statement context) sent
+					// the cancel: no second cancel (review 2 S1).
+					finished <- struct{}{}
+					return
+				}
+				cn.setSockDeadline(time.Now().Add(cancelDrainTimeout))
 				cn.sendCancel()
 				// F2 addendum 4: a cancel can be lost (sent before the
 				// backend starts the query, or ignored). If 'Z' has not
@@ -282,7 +289,7 @@ func (cn *conn) watchCancel(ctx context.Context) func() {
 					cn.txnStatus = txnStatusIdle
 					_ = cn.c.Close()
 				} else {
-					_ = cn.c.SetDeadline(time.Time{})
+					cn.setSockDeadline(time.Time{})
 				}
 			case finished <- struct{}{}:
 			}

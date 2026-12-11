@@ -308,9 +308,10 @@ func (cn *conn) setRespOpen(open bool) {
 	// waits for the next socket read is void: the statement has ended.
 	cn.cancelMu.Lock()
 	cn.stmtRunning.Store(open)
-	if !open {
-		cn.cancelWake = nil
-	}
+	// A new statement, or the end of one, starts with no cancel sent and
+	// none waiting.
+	cn.cancelWake = nil
+	cn.cancelSent = false
 	cn.cancelMu.Unlock()
 }
 
