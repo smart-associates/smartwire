@@ -257,6 +257,16 @@ public final class WireConnection {
     }
 
     /**
+     * #1038: the login failed at authentication with no server error frame:
+     * NPS asked for Kerberos (code 2 or 7), which it also does for a user
+     * name that does not exist, and the caller did not ask for Kerberos.
+     * The SQLSTATE is 28000 (class 28: a pool must not retry), not 08001.
+     */
+    public static final class AuthenticationFailedException extends IOException {
+        public AuthenticationFailedException(String text, Throwable cause){ super(text, cause); }
+    }
+
+    /**
      * #871: a local-file refusal or error of an external-table load or unload.
      * stepsBefore is the count of statements of the SQL text that were
      * complete when the refused frame came: the tag of the refused statement
@@ -984,7 +994,7 @@ public final class WireConnection {
             catch(LoginRejectedException e){ throw e; }
             catch(IOException e){
                 if(kerberosRequested()) throw e;
-                throw new IOException("the server asks for Kerberos login for user '"+user+"'"
+                throw new AuthenticationFailedException("the server asks for Kerberos login for user '"+user+"'"
                     +" (authentication code "+code+"). NPS sends this code also when the user name"
                     +" does not exist: check the user name, or connect with kerberos=true to use"
                     +" Kerberos. The Kerberos step failed: "+e.getMessage(), e);

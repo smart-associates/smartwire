@@ -631,6 +631,9 @@ final class SmartWireConnection implements Connection {
             if (m.contains("database") && m.contains("does not exist")) return "3D000";
             return "28000";
         }
+        // #1038: NPS asks for Kerberos also for a user name that does not
+        // exist; that is an authentication failure, not a connection fault.
+        if (e instanceof biz.smartassociates.smartwire.jdbc.proto.WireConnection.AuthenticationFailedException) return "28000";
         return "08001";
     }
 
