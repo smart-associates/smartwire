@@ -579,7 +579,7 @@ func checkErr(expErr bool, err error, t *testing.T) {
 	} else {
 		return
 	}
-	t.Fatalf(string(debug.Stack()))
+	t.Fatalf("%s", string(debug.Stack()))
 }
 
 func query(db *sql.DB, sqlStatement string, expErr bool, t *testing.T) (error, *sql.Rows) {

@@ -3,14 +3,13 @@
 
 PR #1034 review M2. The CVE sweep (Grype) matches go.sum by module version,
 so it reports every advisory of golang.org/x/crypto and golang.org/x/net,
-also for packages that the Go driver never links. .grype.yaml ignores those
-module-level matches for the exact versions. This gate is the other half:
+also for packages that the Go driver never links. This gate is the other half:
 govulncheck reads the call graph, and a finding with a function in its
 trace means that the driver calls the vulnerable code. Such a finding in a
 module other than the standard library fails the build.
 
 Standard library findings do not fail it: they belong to the Go toolchain
-of the CI runner (Go 1.22), not to the driver's dependencies.
+of the CI runner, not to the driver's dependencies.
 
 Usage:
 

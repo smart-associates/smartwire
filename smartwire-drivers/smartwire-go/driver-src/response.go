@@ -313,7 +313,7 @@ func (cn *conn) sendQuery(query string) error {
 	elog.Debugln(chopPath(funName()), "Buffer sent to nps: ", buffer.buf)
 	if _, err := cn.c.Write(buffer.buf); err != nil {
 		cn.bad = true
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 	cn.setRespOpen(true)
@@ -582,7 +582,7 @@ func (cn *conn) unloadInit() error {
 	exclusive := !cn.unloadOverwrite()
 	fh, used, err := cn.openExtTabSink(unloadTarget, exclusive)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 	if exclusive && used != os.DevNull {
