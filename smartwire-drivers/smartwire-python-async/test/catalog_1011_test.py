@@ -404,11 +404,151 @@ def t_the_file():
     print("  ok t_the_file")
 
 
+# ---- the catalog extension (CATALOG-AND-LOAD.md sections 3 to 5) --------------
+
+def row_of(key, **values):
+    row = {c: None for c in cq.query(DOC, key, VERSION)["columns"]}
+    row.update(values)
+    return row
+
+
+def put(nps, key, params, rows):
+    nps.answers[sql_of(key, params)] = (cq.query(DOC, key, VERSION)["columns"], rows)
+
+
+async def t_extension_list_functions(conn, nps):
+    cases = [
+        ("table_sizes", lambda: catalog.table_sizes(conn, "T%", schema_pattern=SCHEMA),
+         {"schema_pattern": SCHEMA, "table_pattern": "T%"}),
+        ("sessions", lambda: catalog.sessions(conn, user_pattern="U1"), {"user_pattern": "U1"}),
+        ("running_queries", lambda: catalog.running_queries(conn), {}),
+        ("query_history", lambda: catalog.query_history(conn, user_pattern="U1", database_pattern="D1"),
+         {"user_pattern": "U1", "database_pattern": "D1"}),
+        ("users", lambda: catalog.users(conn, "U%"), {"user_pattern": "U%"}),
+        ("groups", lambda: catalog.groups(conn), {}),
+        ("group_members", lambda: catalog.group_members(conn, "G1", "U1"),
+         {"group_pattern": "G1", "user_pattern": "U1"}),
+        ("functions", lambda: catalog.functions(conn, "F%", include_system=True),
+         {"function_pattern": "F%", "min_objid": 0}),
+        ("aggregates", lambda: catalog.aggregates(conn, "A%", database=DB),
+         {"aggregate_pattern": "A%", "database": DB}),
+        ("objects", lambda: catalog.objects(conn, "O%", objtype_pattern="VIEW"),
+         {"object_pattern": "O%", "objtype_pattern": "VIEW"}),
+        ("external_table", lambda: catalog.external_table(conn, "E1", SCHEMA),
+         {"schema": SCHEMA, "relation": "E1"}),
+    ]
+    for key, call, params in cases:
+        rows = [row_of(key)]
+        put(nps, key, params, rows)
+        check(await call() == rows, f"{key}() gives the rows of the file SQL")
+        check(sql_of(key, params) in nps.sql, f"{key}() sent the SQL of the file")
+    # No such external table: not found, never an empty list.
+    put(nps, "external_table", {"schema": SCHEMA, "relation": "NONE"}, [])
+    await raises(catalog.ObjectNotFoundError, catalog.external_table(conn, "NONE", SCHEMA),
+                 "an unknown external table")
+    # An empty answer of a list query is a valid answer.
+    put(nps, "running_queries", {}, [])
+    check(await catalog.running_queries(conn) == [], "running_queries() may be empty")
+    # A failed read raises: no answer for this SQL text means a server error.
+    await raises(SmartWireError, catalog.users(conn, "NOANSWER"), "a failed read")
+
+
+EXT = dict(database=DB, schema=SCHEMA, tablename="E1", description="ext", dataobject="/tmp/e1.dat",
+           delim="\t", nullvalue="", nullvalue_given=True, maxerrors=0, datedelim="",
+           timestyle="24HOUR", timedelim=":", datetimedelim=" ", meridiandelim=" ",
+           datestyle="YMD", boolstyle="1_0", logdir="/tmp", socketbufsize=8388608, escape="\\\\",
+           quotedvalue="NO", encoding="INTERNAL", fillrecord=True, recorddelim="\\r\\n", recorddelim_given=True,
+           format="TEXT", compress="FALSE", other_options="NONE", dataobject_quote="NO")
+
+
+def put_ext(nps, schema=SCHEMA, name="E1", database=None, **change):
+    params = {"schema": schema, "relation": name}
+    if database:
+        params["database"] = database
+    put(nps, "external_table", params, [row_of("external_table", **dict(EXT, schema=schema, tablename=name, **change))])
+    put(nps, "columns", params, [row_of("columns", attnum=1, attname="ID", format_type="INTEGER",
+                                        attnotnull=True)])
+    return params
+
+
+async def t_extension_external_table_ddl(conn, nps):
+    params = put_ext(nps)
+    got = await catalog.ddl_statements(conn, "external_table", "E1", SCHEMA)
+    rows = {"external_table": nps.answers[sql_of("external_table", params)][1],
+            "columns": nps.answers[sql_of("columns", params)][1]}
+    ref = cq.render_ddl(DOC, "external_table", VERSION, params, lambda k, p: rows[k])
+    check(got == ref, f"the external table DDL equals the gate reader: {got!r} vs {ref!r}")
+    for part in ("DATAOBJECT ('/tmp/e1.dat')", "NULLVALUE ''", "MAXERRORS 0", "FILLRECORD TRUE"):
+        check(part in got[0], f"{part} is in the DDL: {got[0]}")
+    check("TRUNCSTRING" not in got[0], "a NULL option is left out")
+    check("external_table" in catalog.DDL_KINDS, "external_table is a DDL kind")
+    for change, text in (({"format": "FIXED"}, "format is 'FIXED'"), ({"compress": "TRUE"}, "compress is 'TRUE'")):
+        put_ext(nps, **change)
+        await raises(catalog.CatalogError, catalog.ddl_statements(conn, "external_table", "E1", SCHEMA),
+                     "a guard of the external table rule", text)
+
+
+async def t_extension_export_ddl(conn, nps):
+    S = "MY_S"
+    esc = "MY\\_S"
+
+    def listing(order):
+        put(nps, "schemas", {"schema_pattern": esc, "min_schemaid": 0}, [row_of("schemas", schema=S)])
+        put(nps, "views", {"schema_pattern": esc},
+            [row_of("views", database=DB, schema=S, viewname=n, objid=o) for n, o in order])
+        for n, src in (("VA", "VB"), ("VB", "T")):
+            put(nps, "view", {"database": DB, "schema": S, "view": n},
+                [row_of("view", database=DB, schema=S, viewname=n, definition="SELECT ID FROM %s;" % src)])
+    listing((("VA", 12), ("VB", 11)))
+    got = await catalog.export_ddl(conn, S, objects=["View"])      # case folds
+    check(got == ['CREATE OR REPLACE VIEW "MY_S"."VB" AS\nSELECT ID FROM T;',
+                  'CREATE OR REPLACE VIEW "MY_S"."VA" AS\nSELECT ID FROM VB;'], f"views in OBJID order: {got!r}")
+    rows = {("view", "VA"): nps.answers[sql_of("view", {"database": DB, "schema": S, "view": "VA"})][1],
+            ("view", "VB"): nps.answers[sql_of("view", {"database": DB, "schema": S, "view": "VB"})][1],
+            ("views", None): nps.answers[sql_of("views", {"schema_pattern": esc})][1]}
+    ref = cq.export_ddl(DOC, VERSION, S, lambda k, p: rows[(k, p.get("view"))], objects=["view"])
+    check(got == ref, "export_ddl equals the gate reader")
+    # Input errors
+    await raises(catalog.CatalogError, catalog.export_ddl(conn, ""), "an empty schema", "schema")
+    await raises(catalog.CatalogError, catalog.export_ddl(conn, S, objects="view"), "a string filter", "list")
+    await raises(catalog.CatalogError, catalog.export_ddl(conn, S, objects=[]), "an empty filter", "empty")
+    await raises(catalog.CatalogError, catalog.export_ddl(conn, S, objects=["view", "index"]), "an unknown kind", "index")
+    # A schema that does not exist is an error, never an empty export.
+    put(nps, "schemas", {"schema_pattern": "NOPE", "min_schemaid": 0}, [])
+    await raises(catalog.ObjectNotFoundError, catalog.export_ddl(conn, "NOPE", objects=["view"]), "no such schema", "NOPE")
+    # A view that is gone between the list and its DDL stops the export and names the view.
+    put(nps, "view", {"database": DB, "schema": S, "view": "VA"}, [])
+    await raises(catalog.ObjectNotFoundError, catalog.export_ddl(conn, S, objects=["view"]), "a vanished view", "view='VA'")
+    # A guard stops the export and names the object.
+    listing((("VA", 12), ("VB", 11)))
+    put_ext(nps, schema=S, database=DB, format="FIXED")
+    put(nps, "tables", {"schema_pattern": esc, "objtype_pattern": "EXTERNAL TABLE"},
+        [row_of("tables", database=DB, schema=S, tablename="E1", objtype="EXTERNAL TABLE", objid=8)])
+    await raises(catalog.CatalogError, catalog.export_ddl(conn, S, objects=["external_table"]),
+                 "a refused external table", "DDL export of external_table")
+
+
+def t_extension_export_order_is_data():
+    import copy
+    doc = copy.deepcopy(DOC)
+    for r in doc["ddl"]["export"]["order"]:
+        r["rule_order"] = -r["rule_order"]           # reverse the order in the data
+    check([r["object"] for r in catalog._export_rows(DOC, VERSION, None)] ==
+          ["sequence", "table", "external_table", "view", "procedure", "synonym"], "the file order")
+    check([r["object"] for r in catalog._export_rows(doc, VERSION, None)] ==
+          ["synonym", "procedure", "view", "external_table", "table", "sequence"], "a changed row changes the order")
+    doc["ddl"]["export"]["order"][0]["is_active"] = False     # the sequence row
+    check("sequence" not in [r["object"] for r in catalog._export_rows(doc, VERSION, None)], "is_active off")
+    print("  ok t_extension_export_order_is_data")
+
+
 async def amain():
     t_the_file()
     for t in (t_lists_give_the_recorded_rows, t_ddl_is_the_text_of_the_gate_reader,
-              t_values_and_identifiers_are_safe, t_a_failed_read_raises, t_ddl_guards):
+              t_values_and_identifiers_are_safe, t_a_failed_read_raises, t_ddl_guards,
+              t_extension_list_functions, t_extension_external_table_ddl, t_extension_export_ddl):
         await with_conn(t)
+    t_extension_export_order_is_data()
 
 
 def main():

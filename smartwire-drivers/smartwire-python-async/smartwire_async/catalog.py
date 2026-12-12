@@ -48,6 +48,9 @@ import smartwire_async as _sa
 __all__ = [
     "CatalogError", "ObjectNotFoundError", "databases", "schemas", "tables",
     "views", "columns", "procedures", "synonyms", "sequences", "keys", "ddl",
+    "table_sizes", "sessions", "running_queries", "query_history", "users",
+    "groups", "group_members", "functions", "aggregates", "objects",
+    "external_table", "export_ddl",
     "ddl_statements", "query", "build", "server_version", "escape_like",
     "quote_identifier", "document", "DDL_KINDS", "FILE_NAME",
     "SUPPORTED_FILE_VERSION",
@@ -513,6 +516,89 @@ async def sequences(conn, pattern=None, schema_pattern=None, database=None,
              sequence_pattern=pattern), "min_objid", include_system))
 
 
+async def table_sizes(conn, pattern=None, schema_pattern=None, database=None,
+                      include_system=False):
+    """The storage of each table and external table: ALLOCATED_BYTES,
+    USED_BYTES and SKEW. They are NULL for a table with no data on disk:
+    NULL means "no storage", never 0."""
+    return await query(conn, "table_sizes", **_system(
+        dict(database=database, schema_pattern=schema_pattern,
+             table_pattern=pattern), "min_objid", include_system))
+
+
+async def sessions(conn, user_pattern=None, database_pattern=None):
+    """The sessions. A user without the ADMIN privilege sees only its own
+    sessions: a short list is a valid answer, not an error."""
+    return await query(conn, "sessions", user_pattern=user_pattern,
+                       database_pattern=database_pattern)
+
+
+async def running_queries(conn):
+    """The queries that run now. An empty list is a valid answer."""
+    return await query(conn, "running_queries")
+
+
+async def query_history(conn, user_pattern=None, database_pattern=None):
+    """The recent queries, newest first. NPS keeps only the recent ones.
+    For a user without the ADMIN privilege, NPS gives the rows of other
+    users with QH_USER, QH_DATABASE and QH_SQL NULL; a pattern skips
+    them."""
+    return await query(conn, "query_history", user_pattern=user_pattern,
+                       database_pattern=database_pattern)
+
+
+async def users(conn, pattern=None):
+    """The users. Without the ADMIN privilege: only the own user."""
+    return await query(conn, "users", user_pattern=pattern)
+
+
+async def groups(conn, pattern=None):
+    """The groups that the user may see."""
+    return await query(conn, "groups", group_pattern=pattern)
+
+
+async def group_members(conn, group_pattern=None, user_pattern=None):
+    """The (GROUPNAME, USERNAME) pairs of the groups."""
+    return await query(conn, "group_members", group_pattern=group_pattern,
+                       user_pattern=user_pattern)
+
+
+async def functions(conn, pattern=None, schema_pattern=None, database=None,
+                    include_system=False):
+    """The user-defined functions, one row for each signature.
+    include_system=True also lists the built-in functions."""
+    return await query(conn, "functions", **_system(
+        dict(database=database, schema_pattern=schema_pattern,
+             function_pattern=pattern), "min_objid", include_system))
+
+
+async def aggregates(conn, pattern=None, schema_pattern=None, database=None,
+                     include_system=False):
+    """The user-defined aggregates, one row for each signature.
+    include_system=True also lists the built-in aggregates."""
+    return await query(conn, "aggregates", **_system(
+        dict(database=database, schema_pattern=schema_pattern,
+             aggregate_pattern=pattern), "min_objid", include_system))
+
+
+async def objects(conn, pattern=None, schema_pattern=None, objtype_pattern=None,
+                  database=None, include_system=False):
+    """A search across the object types of a database: tables, external
+    tables, views, sequences, synonyms, procedures and more (OBJTYPE)."""
+    return await query(conn, "objects", **_system(
+        dict(database=database, schema_pattern=schema_pattern,
+             object_pattern=pattern, objtype_pattern=objtype_pattern),
+        "min_objid", include_system))
+
+
+async def external_table(conn, relation, schema, database=None):
+    """The options of one external table: a list with one row (DATAOBJECT
+    and each option of the USING clause). No such external table raises
+    ObjectNotFoundError."""
+    return await query(conn, "external_table", database=database,
+                       schema=schema, relation=relation)
+
+
 _KEY_QUERIES = ("primary_key", "unique_keys", "foreign_keys",
                 "referencing_keys")
 
@@ -688,14 +774,14 @@ async def ddl_statements(conn, kind, name, schema, database=None, **more):
     """The DDL of one object as a list of statements, in the order in
     which they must run. Each statement ends with ';'.
 
-    kind is 'table', 'view', 'procedure', 'synonym' or 'sequence' (see
+    kind is 'table', 'external_table', 'view', 'procedure', 'synonym' or 'sequence' (see
     DDL_KINDS). name and schema are the names as NPS stores them. A
     procedure also needs arguments=, the ARGUMENTS text of
     procedures(), for example '(INTEGER)'. A sequence needs database=.
 
     The object is not found: ObjectNotFoundError. The rules of the file
-    refuse the object (an external table, for example): CatalogError with
-    the reason. The call never returns empty or partial DDL."""
+    refuse the object (a TEMP TABLE, or a fixed-length external table, for
+    example): CatalogError with the reason. The call never returns empty or partial DDL."""
     doc, version = document(), await server_version(conn)
     if not isinstance(kind, str):
         raise CatalogError("kind must be text, one of: %s"
@@ -720,3 +806,102 @@ async def ddl(conn, kind, name, schema, database=None, **more):
     holds ';' characters."""
     return "\n".join(await ddl_statements(conn, kind, name, schema,
                                           database=database, **more))
+
+
+# ---------------------------------------------------------------- DDL export
+
+def _export_rows(doc, version, kinds):
+    """The rows of ddl.export.order for the server version, in rule_order.
+    A kind in `kinds` with no row is an error: the export must not leave a
+    kind out in silence."""
+    export = doc["ddl"].get("export")
+    if not isinstance(export, dict) or not isinstance(export.get("order"),
+                                                      list):
+        raise CatalogError("the catalog file has no ddl.export order")
+    rows = [r for r in sorted(export["order"], key=lambda r: r["rule_order"])
+            if r["is_active"] and _in_range(r, version)]
+    if kinds is None:
+        return rows
+    if isinstance(kinds, str) or not all(isinstance(k, str) for k in kinds):
+        raise CatalogError("objects must be a list of DDL kinds, for "
+                           "example ['table', 'view']")
+    if not kinds:
+        # An empty filter must not read as "export nothing" or "export all".
+        raise CatalogError("objects must not be an empty list: give the "
+                           "DDL kinds, or None for all of them")
+    kinds = [k.lower() for k in kinds]
+    missing = sorted(set(kinds) - {r["object"] for r in rows})
+    if missing:
+        raise CatalogError("the DDL export has no active row for %s on NPS "
+                           "%s" % (", ".join(missing),
+                                   ".".join(map(str, version))))
+    return [r for r in rows if r["object"] in kinds]
+
+
+async def _export(doc, version, schema, database, kinds, fetch):
+    """The export algorithm of ddl.export, on the rows that fetch(key,
+    params) gives. The same algorithm as packaging/catalog_queries.py."""
+    if not isinstance(schema, str) or not schema:
+        raise CatalogError("the DDL export needs a schema name")
+    args = {"schema": schema, "database": database}
+    # Validate the kinds before any query, so a wrong filter costs nothing.
+    plan = _export_rows(doc, version, kinds)
+    # A schema that does not exist must be an error: an empty list would
+    # read as "a schema with no object".
+    found = await fetch("schemas", {"schema_pattern": escape_like(schema),
+                                    "database": database,
+                                    "min_schemaid": 0})
+    if not any(r["schema"] == schema for r in found):
+        raise ObjectNotFoundError("DDL export: no schema %s"
+                                  % _describe({"schema": schema,
+                                               "database": database}))
+    statements = []
+    for row in plan:
+        kinds_of = {p["name"]: p["kind"]
+                    for p in _query_row(doc, row["list_query"],
+                                        version)["params"]}
+        params = dict(row.get("list_values") or {})
+        for pname, arg in (row.get("list_args") or {}).items():
+            value = args[arg]
+            if value is None:
+                continue
+            # The schema goes to a LIKE parameter: escape it, so that the
+            # schema MY_S does not also list the objects of MYXS.
+            params[pname] = escape_like(value) \
+                if kinds_of[pname] == "like" else value
+        listed = await fetch(row["list_query"], params)
+        if row.get("sort_field"):
+            # sorted() is stable: equal values keep the order of the list.
+            listed = sorted(listed, key=lambda r: r[row["sort_field"]])
+        for item in listed:
+            ddl_params = {p: item[f] for p, f in row["ddl_params"].items()}
+            try:
+                statements.extend(await _render(doc, row["object"], version,
+                                                ddl_params, fetch))
+            except CatalogError as exc:
+                # A refused or vanished object stops the export and names
+                # the object: a skip would give a schema with a hole.
+                raise type(exc)("DDL export of %s %s: %s" % (
+                    row["object"], _describe(ddl_params), exc)) from None
+    return statements
+
+
+async def export_ddl(conn, schema, database=None, objects=None):
+    """The DDL of every object of one schema, as a list of statements in
+    the order in which they must run (the 'ddl.export' order of the file:
+    sequences, tables, external tables, views, procedures, synonyms).
+
+    schema is the name as NPS stores it. database None is the current
+    database. objects limits the kinds, for example ['table', 'view'].
+    A rule that refuses an object, or an object that is gone, raises an
+    error that names the object: the call never returns a partial
+    export. A schema with no object gives an empty list; a schema that does
+    not exist raises ObjectNotFoundError. The export covers these six kinds
+    only: functions, aggregates, libraries and materialized views are not
+    exported."""
+    doc, version = document(), await server_version(conn)
+
+    async def fetch(key, query_params):
+        return await _fetch(conn, doc, key, version, query_params)
+
+    return await _export(doc, version, schema, database, objects, fetch)

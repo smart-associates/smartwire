@@ -72,3 +72,21 @@ python3 test/tls_e2e.py    # 4 TLS combos concurrently
 ---
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
+
+## Catalog extension and DDL export (CATALOG-AND-LOAD.md)
+
+`smartwire_async.catalog` has these new coroutines. README.md, "Catalog
+extension", has one example each.
+
+- Lists: `table_sizes()`, `sessions()`, `running_queries()`,
+  `query_history()`, `users()`, `groups()`, `group_members()`,
+  `functions()`, `aggregates()`, `objects()`, `external_table()`.
+- DDL of one object: `ddl_statements(conn, "external_table", name, schema)`.
+- DDL of one schema: `await export_ddl(conn, schema, database=None,
+  objects=None)`. It covers sequences, tables, external tables, views,
+  procedures and synonyms only. It does not export functions, aggregates,
+  libraries or materialized views.
+- A schema that does not exist, an empty `objects` list and a refused object
+  raise an error. No call returns an empty or partial answer for a failure.
+- A user without ADMIN sees only some rows of the session, user and query
+  history lists. That is a valid answer.

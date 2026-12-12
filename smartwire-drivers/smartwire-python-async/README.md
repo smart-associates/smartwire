@@ -514,7 +514,7 @@ print(await catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
 | `synonyms(conn, pattern=None, schema_pattern=None, database=None)` | The synonyms. |
 | `sequences(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The sequences. |
 | `keys(conn, relation, schema, database=None)` | A dict with the lists `primary_key`, `unique_keys`, `foreign_keys` and `referencing_keys`. |
-| `ddl(conn, kind, name, schema, database=None, **more)` | The DDL text of a `table`, `view`, `procedure`, `synonym` or `sequence`. |
+| `ddl(conn, kind, name, schema, database=None, **more)` | The DDL text of a `table`, `external_table`, `view`, `procedure`, `synonym` or `sequence`. |
 | `ddl_statements(...)` | The same DDL as a list of statements, in run order. |
 | `query(conn, key, **params)` | The rows of any query row of the file. |
 | `server_version(conn)` | The NPS version as a tuple, for example `(11, 2, 1, 10)`. |
@@ -531,8 +531,9 @@ print(await catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
   not exist raises `catalog.ObjectNotFoundError`. A call never returns an
   empty list for a failed read.
 - The table DDL has the columns, types, NOT NULL, DEFAULT, the constraints,
-  `DISTRIBUTE ON` and `ORGANIZE ON`, then the comments. The rules refuse an
-  external table and a temporary table with `catalog.CatalogError`.
+  `DISTRIBUTE ON` and `ORGANIZE ON`, then the comments. The rules refuse a
+  temporary table with `catalog.CatalogError`. The `external_table` kind
+  refuses a fixed-length or compressed external table in the same way.
 - A procedure needs `arguments=`, the ARGUMENTS text of `procedures()`, for
   example `"(INTEGER, CHARACTER VARYING(20))"`. A sequence needs
   `database=`.
@@ -540,6 +541,45 @@ print(await catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
   body of a procedure holds `;` characters.
 - A catalog call runs its queries one after the other on your connection.
   Do not use that connection in another task at the same time.
+
+### Catalog extension: monitoring lists and DDL export (CATALOG-AND-LOAD.md)
+
+New coroutines in `smartwire_async.catalog`. Each runs one query row of
+`catalog-queries.json` and gives a list of `dict` rows.
+
+```python
+await catalog.table_sizes(conn, "ORD%", schema_pattern="ADMIN")   # ALLOCATED_BYTES, USED_BYTES, SKEW
+await catalog.sessions(conn, user_pattern="ADM%")
+await catalog.running_queries(conn)
+await catalog.query_history(conn, user_pattern="ADM%")             # newest first
+await catalog.users(conn)
+await catalog.groups(conn)
+await catalog.group_members(conn, group_pattern="ANALYSTS")
+await catalog.functions(conn, "F%", schema_pattern="ADMIN")        # user-defined functions
+await catalog.aggregates(conn, "A%", schema_pattern="ADMIN")
+await catalog.objects(conn, "ORD%", objtype_pattern="VIEW")        # a search over all object types
+await catalog.external_table(conn, "EXT1", "ADMIN")                # the options of one external table
+print(await catalog.ddl(conn, "external_table", "EXT1", "ADMIN"))
+statements = await catalog.export_ddl(conn, "ADMIN", objects=["table", "view"])
+```
+
+- `external_table()` raises `ObjectNotFoundError` when there is no such
+  external table. The other lists may give an empty list.
+- A user without the ADMIN privilege sees only some rows of the session,
+  user and query history lists. That is a valid answer, not an error.
+- `export_ddl(conn, schema, database=None, objects=None)` gives the DDL of
+  one schema as a list of statements, in run order. The order comes from the
+  `ddl.export` rows of the file, not from the code.
+- `export_ddl` first reads the schema. A schema that does not exist raises
+  `ObjectNotFoundError`. An empty `objects` list, or a text instead of a
+  list, raises `CatalogError`. `objects` matches the kinds in any letter
+  case.
+- A rule that refuses an object (for example a fixed-length external table)
+  stops the export with an error that names the object. The export never
+  skips an object.
+- `export_ddl` covers six kinds: `sequence`, `table`, `external_table`,
+  `view`, `procedure` and `synonym`. It does not export functions,
+  aggregates, libraries or materialized views.
 
 ## Column sizes (0.3.14, #577)
 
