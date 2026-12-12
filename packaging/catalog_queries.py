@@ -309,15 +309,22 @@ def escape_like(doc, name):
 def export_rows(doc, version, objects=None):
     """The rows of ddl.export.order that apply on the server version, in rule_order.
 
-    objects limits the object kinds; a kind with no row is an error, never an
-    export that leaves the kind out in silence."""
+    objects limits the object kinds, folded to lower case. A plain string, a
+    value that is not text and an empty list are caller errors; a kind with no
+    row is an error, never an export that leaves the kind out in silence."""
     if isinstance(version, str):
         version = parse_version(version)
     rows = [r for r in sorted(doc["ddl"]["export"]["order"], key=lambda r: r["rule_order"])
             if r["is_active"] and _in_range(r, version)]
     if objects is None:
         return rows
-    wanted = list(objects)
+    # A string is iterable: "view" would ask for the kinds v, i, e and w.
+    if isinstance(objects, str) or not all(isinstance(k, str) for k in objects):
+        raise CatalogError("objects must be a list of DDL kinds, for example ['table', 'view']")
+    wanted = [k.lower() for k in objects]
+    if not wanted:
+        # An empty filter exports nothing: that is a caller error, not an empty schema.
+        raise CatalogError("objects is empty: give at least one DDL kind, or None for every kind")
     missing = sorted(set(wanted) - {r["object"] for r in rows})
     if missing:
         raise CatalogError("the DDL export has no active row for %s on NPS %s"
@@ -325,26 +332,45 @@ def export_rows(doc, version, objects=None):
     return [r for r in rows if r["object"] in wanted]
 
 
-def export_ddl(doc, version, schema, fetch, database=None, objects=None):
-    """The DDL of every object of one schema, as statements in the order of ddl.export.
+def _list_params(doc, version, row, args):
+    """The parameters of the list query of an export row (or of schema_check)."""
+    lq = query(doc, row["list_query"], version)
+    kinds = {p["name"]: p["kind"] for p in lq["params"]}
+    params = dict(row.get("list_values") or {})
+    for pname, arg in (row.get("list_args") or {}).items():
+        v = args[arg]
+        if v is None:
+            continue
+        # The schema goes to a LIKE parameter: escape it, so MY_S does not also match MYXS.
+        params[pname] = escape_like(doc, v) if kinds[pname] == "like" else v
+    return params
 
-    fetch(key, params) runs a catalog query (as for render_ddl). A guard that
-    refuses an object, or an object that is not found, is an error that names
-    the object: the export never skips one."""
-    if not schema:
+
+def export_ddl(doc, version, schema, fetch, database=None, objects=None):
+    """The DDL of the objects of one schema, as statements in the order of ddl.export.
+
+    The export holds six kinds: sequence, table, external_table, view,
+    procedure and synonym. It does not export functions, aggregates,
+    libraries or materialized views, and a schema that holds them is not an
+    error. fetch(key, params) runs a catalog query (as for render_ddl). A
+    schema that does not exist (or a name in the wrong case) is an error. A
+    guard that refuses a listed object, or a listed object that is not found,
+    is an error that names the object: the export never skips one."""
+    if not isinstance(schema, str) or not schema:
         raise CatalogError("the DDL export needs a schema")
     args = {"schema": schema, "database": database}
+    rows = export_rows(doc, version, objects)
+    check = doc["ddl"]["export"]["schema_check"]
+    found = fetch(check["list_query"], _list_params(doc, version, check, args))
+    # The list query matches with LIKE; the check needs the exact name, so an
+    # empty list never stands for a schema that is not there.
+    if not any(r[check["match_field"]] == schema for r in found):
+        raise CatalogError("the DDL export found no schema %r%s: no such schema (NPS keeps names in upper "
+                           "case unless they were quoted)" % (schema, "" if database is None else
+                                                              " in database %r" % database))
     statements = []
-    for row in export_rows(doc, version, objects):
-        lq = query(doc, row["list_query"], version)
-        kinds = {p["name"]: p["kind"] for p in lq["params"]}
-        params = dict(row.get("list_values") or {})
-        for pname, arg in (row.get("list_args") or {}).items():
-            v = args[arg]
-            if v is None:
-                continue
-            # The schema goes to a LIKE parameter: escape it, so MY_S does not also match MYXS.
-            params[pname] = escape_like(doc, v) if kinds[pname] == "like" else v
+    for row in rows:
+        params = _list_params(doc, version, row, args)
         listed = fetch(row["list_query"], params)
         if row.get("sort_field"):
             listed = sorted(listed, key=lambda r: r[row["sort_field"]])  # a stable sort keeps the list order
@@ -505,6 +531,52 @@ def validate(doc):
     return errors
 
 
+def _check_list(where, row, queries, errors):
+    """list_query, list_args and list_values of an export row or of schema_check.
+    Gives the columns that every row of the list query has, or None."""
+    lrows = queries.get(row.get("list_query"))
+    if not lrows:
+        errors.append("%s: list_query names the unknown query %r" % (where, row.get("list_query")))
+        return None
+    # Every row of the key must take the parameters and give the columns: the reader picks one by version.
+    lparams = set.intersection(*[{p["name"] for p in r.get("params") or [] if isinstance(p, dict)}
+                                 for r in lrows])
+    lcols = set.intersection(*[set(r.get("columns") or []) for r in lrows])
+    largs, lvals = row.get("list_args"), row.get("list_values")
+    if not isinstance(largs, dict) or not isinstance(lvals, dict):
+        errors.append("%s: list_args and list_values must be objects" % where)
+        return None
+    for pname, arg in largs.items():
+        if pname not in lparams:
+            errors.append("%s: list_args names %r, which is not a param of %s" % (where, pname, row["list_query"]))
+        if arg not in EXPORT_ARGS:
+            errors.append("%s: list_args %r must give one of %s" % (where, pname, sorted(EXPORT_ARGS)))
+    if "schema" not in largs.values():
+        errors.append("%s: list_args must pass the schema" % where)
+    for pname, v in lvals.items():
+        if pname not in lparams:
+            errors.append("%s: list_values names %r, which is not a param of %s" % (where, pname, row["list_query"]))
+        if not isinstance(v, (str, int)) or isinstance(v, bool):
+            errors.append("%s: list_values %r must be text or an integer" % (where, pname))
+    for pname in sorted(set(largs) & set(lvals)):
+        errors.append("%s: %r is in list_args and in list_values" % (where, pname))
+    return lcols
+
+
+def _validate_schema_check(export, queries, errors):
+    """ddl.export.schema_check: the query that proves the schema exists before the export lists it."""
+    check = export.get("schema_check")
+    where = "ddl.export.schema_check"
+    if not isinstance(check, dict):
+        errors.append("%s must be an object: without it an export of a missing schema gives an empty list"
+                      % where)
+        return
+    lcols = _check_list(where, check, queries, errors)
+    if lcols is not None and check.get("match_field") not in lcols:
+        errors.append("%s: match_field %r is not a column of %s"
+                      % (where, check.get("match_field"), check.get("list_query")))
+
+
 def _validate_export(doc, errors):
     """ddl.export: the order of a schema export (CATALOG-AND-LOAD.md section 5)."""
     export = doc["ddl"].get("export")
@@ -516,6 +588,7 @@ def _validate_export(doc, errors):
     for r in doc["queries"]:
         if isinstance(r, dict) and isinstance(r.get("key"), str):
             queries.setdefault(r["key"], []).append(r)
+    _validate_schema_check(export, queries, errors)
     objects = {}
     for o in doc["ddl"]["objects"]:
         objects.setdefault(o.get("object"), []).append(o)
@@ -535,32 +608,9 @@ def _validate_export(doc, errors):
         seen_object.add(obj)
         if not any(o.get("is_active") for o in objects.get(obj, [])):
             errors.append("%s: object must name an active DDL object" % where)
-        lrows = queries.get(row.get("list_query"))
-        if not lrows:
-            errors.append("%s: list_query names the unknown query %r" % (where, row.get("list_query")))
+        lcols = _check_list(where, row, queries, errors)
+        if lcols is None:
             continue
-        # Every row of the key must take the parameters and give the columns: the reader picks one by version.
-        lparams = set.intersection(*[{p["name"] for p in r.get("params") or [] if isinstance(p, dict)}
-                                     for r in lrows])
-        lcols = set.intersection(*[set(r.get("columns") or []) for r in lrows])
-        largs, lvals = row.get("list_args"), row.get("list_values")
-        if not isinstance(largs, dict) or not isinstance(lvals, dict):
-            errors.append("%s: list_args and list_values must be objects" % where)
-            continue
-        for pname, arg in largs.items():
-            if pname not in lparams:
-                errors.append("%s: list_args names %r, which is not a param of %s" % (where, pname, row["list_query"]))
-            if arg not in EXPORT_ARGS:
-                errors.append("%s: list_args %r must give one of %s" % (where, pname, sorted(EXPORT_ARGS)))
-        if "schema" not in largs.values():
-            errors.append("%s: list_args must pass the schema" % where)
-        for pname, v in lvals.items():
-            if pname not in lparams:
-                errors.append("%s: list_values names %r, which is not a param of %s" % (where, pname, row["list_query"]))
-            if not isinstance(v, (str, int)) or isinstance(v, bool):
-                errors.append("%s: list_values %r must be text or an integer" % (where, pname))
-        for pname in sorted(set(largs) & set(lvals)):
-            errors.append("%s: %r is in list_args and in list_values" % (where, pname))
         dparams = row.get("ddl_params")
         if not isinstance(dparams, dict) or not dparams:
             errors.append("%s: ddl_params must be a non-empty object" % where)

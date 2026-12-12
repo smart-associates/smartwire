@@ -269,6 +269,23 @@ def test_row_selection_by_version_and_rule_order():
           "version wins; no row is an error")
 
 
+def test_every_nps_11_release_takes_the_row_of_11_2():
+    # Owner rule: NPS 11.0 to 11.3 are one version. A row that names a minor
+    # release would refuse an 11.x server with "no active row".
+    doc = catalog.document()
+    v112 = (11, 2, 1, 10)
+    for v in ((11, 0, 0), (11, 1, 0, 0), (11, 3, 0), (11, 3, 2, 1)):
+        for key in sorted({r["key"] for r in doc["queries"]}):
+            assert catalog._query_row(doc, key, v) \
+                is catalog._query_row(doc, key, v112), (key, v)
+        for kind in sorted({o["object"] for o in doc["ddl"]["objects"]}):
+            assert catalog._ddl_object(doc, kind, v) \
+                is catalog._ddl_object(doc, kind, v112), (kind, v)
+    assert catalog._query_row(doc, "external_table", (11, 0, 0))["min_nps"] == "11"
+    print("ok   catalog: NPS 11.0, 11.1 and 11.3 take the row of 11.2 for "
+          "every query and DDL object")
+
+
 # ---------------------------------------------------------------- reading
 
 def test_list_functions_replay():
@@ -684,6 +701,9 @@ def test_new_list_functions_run_the_file_sql():
          {"object_pattern": "O%", "objtype_pattern": "VIEW"}),
         ("external_table", lambda c: catalog.external_table(c, "E1", S),
          {"schema": S, "relation": "E1"}),
+        ("plain_views", lambda c: catalog.plain_views(c, "V%",
+                                                      schema_pattern=S),
+         {"view_pattern": "V%", "schema_pattern": S}),
     ]
     for key, call, params in cases:
         rows = [_row_of(key)]
@@ -700,7 +720,7 @@ def test_new_list_functions_run_the_file_sql():
     # An empty answer of a list is a valid answer.
     conn = _replay([{"key": "running_queries", "params": {}, "rows": []}])
     assert catalog.running_queries(conn) == []
-    print("ok   catalog extension: the 10 list functions and external_table "
+    print("ok   catalog extension: the 11 list functions and external_table "
           "run the SQL of the file and give its rows")
 
 
@@ -758,10 +778,21 @@ def test_external_table_guards_refuse():
           "refuses (fixed, compressed, unrendered option, quote in path)")
 
 
+def _schema_call(name="MY_S", found="MY_S"):
+    """The schema_check call of the export; found None gives no row."""
+    return {"key": "schemas",
+            "params": {"schema_pattern": name.replace("_", "\\_"),
+                       "min_schemaid": 0},
+            "rows": [] if found is None else
+            [_row_of("schemas", database="DB1", schema=found)]}
+
+
 def _view_export_calls():
-    lst = [_row_of("views", database="DB1", schema="MY_S", viewname=n,
-                   objid=o) for n, o in (("VA", 12), ("VB", 11))]
-    calls = [{"key": "views", "params": {"schema_pattern": "MY\\_S"},
+    lst = [_row_of("plain_views", database="DB1", schema="MY_S", viewname=n,
+                   objtype="VIEW", objid=o)
+           for n, o in (("VA", 12), ("VB", 11))]
+    calls = [_schema_call(),
+             {"key": "plain_views", "params": {"schema_pattern": "MY\\_S"},
               "rows": lst}]
     for n, src in (("VA", "VB"), ("VB", "T")):
         calls.append({"key": "view",
@@ -794,10 +825,31 @@ def test_export_ddl():
            "list")
     expect(E, lambda: catalog.export_ddl(conn, "MY_S",
                                          objects=["view", "index"]), "index")
+    # An empty filter is a caller error, not an empty schema.
+    expect(E, lambda: catalog.export_ddl(conn, "MY_S", objects=[]),
+           "objects is empty")
+    # Kinds fold to lower case.
+    assert catalog.export_ddl(_replay(_view_export_calls()), "MY_S",
+                              objects=["VIEW"]) == got
+    # A schema that does not exist raises ObjectNotFoundError, never [].
+    missing = _replay([_schema_call("NO_S", None)])
+    expect(catalog.ObjectNotFoundError,
+           lambda: catalog.export_ddl(missing, "NO_S"), "no such schema")
+    assert len(missing.executed) == 1, missing.executed
+    # A name in the wrong case: a LIKE that ignored case would give MY_S,
+    # and the exact compare still refuses.
+    expect(catalog.ObjectNotFoundError,
+           lambda: catalog.export_ddl(_replay([_schema_call("my_s")]),
+                                      "my_s"), "no such schema")
+    # An existing schema with no view is an empty export.
+    empty = _replay([_schema_call(),
+                     {"key": "plain_views",
+                      "params": {"schema_pattern": "MY\\_S"}, "rows": []}])
+    assert catalog.export_ddl(empty, "MY_S", objects=["view"]) == []
     # A view that is gone between the list and its DDL stops the export and
     # names the view: a skip would give a schema with a hole.
     calls = _view_export_calls()
-    calls[1]["rows"] = []
+    calls[2]["rows"] = []
     expect(catalog.ObjectNotFoundError,
            lambda: catalog.export_ddl(_replay(calls), "MY_S",
                                       objects=["view"]), "view='VA'")
@@ -805,6 +857,7 @@ def test_export_ddl():
     ext = _ext_calls(format="FIXED")
     for c in ext:
         c["params"] = dict(c["params"], schema="MY_S")
+    ext.append(_schema_call())
     ext.append({"key": "tables",
                 "params": {"schema_pattern": "MY\\_S",
                            "objtype_pattern": "EXTERNAL TABLE"},
