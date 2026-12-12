@@ -1,7 +1,7 @@
 # smartwire.rb - pure-Ruby driver for IBM® Netezza®
 
-Connect Ruby to IBM Netezza (NPS) with **zero gems**: the NPS wire protocol
-implemented on the Ruby standard library alone (socket, digest, openssl).
+Connect Ruby to IBM Netezza (NPS) with **no third-party gem**: the NPS wire
+protocol implemented on the Ruby standard library alone (socket, digest, openssl).
 No ODBC, no native client packages, nothing to compile.
 
 Verified live against classic **NPS 7.2** (MD5 auth) and current
@@ -9,8 +9,24 @@ Verified live against classic **NPS 7.2** (MD5 auth) and current
 
 ## Install
 
-There is no gem. Put the `lib` folder of this driver on the Ruby load path.
-Without it, `require 'smartwire'` fails with `cannot load such file -- smartwire`.
+From RubyGems (the gem `smartwire` is available after its first release):
+
+```bash
+gem install smartwire
+# or, in a Gemfile:
+gem 'smartwire'
+```
+
+The gem needs Ruby 3.0 or later. It declares one dependency, `bigdecimal`
+(a default gem before Ruby 3.4, a bundled gem after). `bigdecimal` is a C
+extension: when `gem install` installs a new release of it, the host needs a
+C compiler and the Ruby headers. Kerberos login also needs the gem `fiddle`.
+It is a default gem before Ruby 3.5. On a later Ruby under Bundler, add
+`gem 'fiddle'` to the Gemfile.
+
+From the source tree: put the `lib` folder of this driver on the Ruby load
+path. Without it, `require 'smartwire'` fails with
+`cannot load such file -- smartwire`.
 
 ```bash
 ruby -I /path/to/smartwire-drivers/smartwire-ruby/lib your_script.rb
@@ -507,6 +523,6 @@ RubyGems publication coming soon. Until then: add `lib/` to your load path.
 Built by [Smart Associates](https://smart-associates.biz) - two decades of
 IBM Netezza engineering. Part of our native-drivers programme.
 
-*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
+*IBM®, Netezza® and PureData® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates Limited is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
 
 After a Timeout or an Interrupt (Ctrl-C) during COMMIT, `client.last_commit_outcome` is `:rolled_back`, `:unknown` or `:committed`. A Timeout also raises 40000 or 08007; an Interrupt stays an Interrupt (#298).
