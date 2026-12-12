@@ -1,0 +1,2 @@
+PKG_CPPFLAGS =@cppflags@
+PKG_LIBS =@libs@

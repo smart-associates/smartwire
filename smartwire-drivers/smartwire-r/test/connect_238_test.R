@@ -20,12 +20,20 @@ local({
     stopifnot(grepl("security_level must be one whole number 0..3",
                     conditionMessage(e), fixed = TRUE))
   }
-  # 2 and 3 are valid levels that this driver cannot give (no TLS in base R).
+  # (#988) 2 and 3 ask for TLS, which needs the compiled code of the installed
+  # package. This script uses source(), so there is none: the driver refuses
+  # before any I/O, and never gives an unsecured session instead. The same
+  # for a Kerberos login.
   for (lvl in list(2L, 3)) {
     e <- fake_err(sw_connect("127.0.0.1", "DB", "u", "p", port = 1L,
                              security_level = lvl))
-    stopifnot(grepl("cannot do TLS", conditionMessage(e), fixed = TRUE))
+    stopifnot(grepl("asks for TLS", conditionMessage(e), fixed = TRUE),
+              grepl("without its compiled code", conditionMessage(e), fixed = TRUE),
+              grepl("no connection was opened", conditionMessage(e), fixed = TRUE))
   }
+  e <- fake_err(sw_connect("127.0.0.1", "DB", "u", port = 1L, kerberos = TRUE))
+  stopifnot(grepl("kerberos = TRUE asks for Kerberos login", conditionMessage(e), fixed = TRUE),
+            grepl("without its compiled code", conditionMessage(e), fixed = TRUE))
   cat("ok invalid_security_level_refused_before_io\n")
 })
 

@@ -18,9 +18,15 @@ vectors. `source()` one file and query.
   (NA = SQL NULL, `attr(df,"oids")` for type coercion),
   `sw_query_params(con, sql, list(...))` (injection-safe `?`),
   `sw_execute(con, sql)` (count), `sw_close(con)`.
-- **TLS honestly unavailable**: base R sockets cannot do TLS —
-  security_level 2/3 stops with a clear message (suggest stunnel/ssh
-  tunnel). NOT silently downgraded.
+- **TLS (#988)**: compiled code (`src/smartwire.c`, OpenSSL). Levels 0..3,
+  `ssl_verify` none / ca / full, `ssl_root_cert`, TLS 1.2 floor,
+  `require_forward_secrecy`. A connection that can become TLS does all its
+  socket I/O in C; every other one stays on the base R socket. All I/O goes
+  through `.sw_sel()`, `.sw_rd()`, `.sw_wr()`, `.sw_sock_close()`. A build
+  without OpenSSL, Windows and `source()` alone REFUSE TLS before any I/O.
+  NEVER fall back to an unsecured session. The socket pointer has NO C
+  finalizer on purpose: only the R close path (cancel, drain, close) may
+  close a socket (NPS 7.2 restarts on a close under a running statement).
 - INT8/NUMERIC(38) rendered EXACTLY via digit-vector arithmetic (R has no
   int64; doubles hold 53 bits). GOTCHA: the multiply-by-2^32 step limits
   the digit base to 1e4 — base 1e7 overflows 2^53 and corrupts digits
@@ -29,14 +35,13 @@ vectors. `source()` one file and query.
   0x00 BEFORE rawToChar (`.raw_str`), never `sub("\0...")`.
 - **Publication (CRAN or r-universe) is GATED** — nothing outside our
   GitHub until the user explicitly says. The blog says "coming soon".
-- **Kerberos honestly unavailable** (2026-07-29 audit): base R's `.C`/
-  `.Call`/`dyn.load` load a compiled shared object exporting R-callable
-  entry points; they cannot call an arbitrary existing C function (like
-  `gss_init_sec_context`, which takes struct-by-pointer arguments) without
-  first writing and compiling a C/Rcpp glue layer — a build-time
-  dependency this driver exists to avoid. See README.md's "Kerberos"
-  section for the two workarounds (password auth; a Kerberos-capable
-  driver).
+- **Kerberos (#988)**: `kerberos = TRUE`, compiled code with the krb5
+  GSS-API library (Linux, macOS). The driver announces ODBC and gets
+  authentication code 2 (krb5_sendauth), which passes strict mutual
+  authentication on NPS 7.2 and 11.2. Code 7 (GSS) gets NO AP-REP from NPS
+  and fails closed. No password fallback. The wire exchange is R
+  (`.sw_krb_sendauth()`, `.sw_krb_gss()`); the tests give it a false GSS
+  object.
 
 ## Status — COMPLETE & live-tested (2026-07-22)
 All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 lab appliance (NPS 11.2, SHA-256): both result formats (PG 'D' + dbos full
@@ -48,9 +53,13 @@ tables both directions + log files.
 ```bash
 Rscript test/unit_tests.R   # offline: hash vectors, dates, decimals, int64
 Rscript test/live_e2e.R     # full live matrix, both gens
+Rscript test/tls_988_test.R             # offline TLS (builds the package, fake TLS appliance)
+Rscript test/kerberos_988_test.R        # offline Kerberos exchange and guards
+Rscript test/build_features_988_test.R  # a build without OpenSSL and krb5 refuses both
+Rscript test/tls_kerberos_988_live.R    # live TLS and Kerberos, both gens
 ```
 
-## Acceptance bar (met, except TLS which base R cannot do)
+## Acceptance bar (met)
 Connect + query + params on NPS 7.2 AND 11.2; multilingual round-trip incl.
 LATIN9; external tables both gens; injection-safe params. Lab: the NPS 7.2 lab appliance / the NPS 11.2 lab appliance, DEVELOPMENT, the lab admin login (local config only); clean up
 r_* test tables after E2E.

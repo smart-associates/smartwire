@@ -967,7 +967,9 @@ jobs:
         working-directory: smartwire-drivers/smartwire-elixir
       # (#988) The R driver is a package: DBI, bit64, blob and hms are its
       # imports, testthat runs its tests in R CMD check.
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core r-cran-dbi r-cran-bit64 r-cran-blob r-cran-hms r-cran-testthat
+      # (#988) TLS and Kerberos are compiled code: the package links to
+      # OpenSSL and to the krb5 GSS-API library, found with pkg-config.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core r-cran-dbi r-cran-bit64 r-cran-blob r-cran-hms r-cran-testthat gcc make pkg-config libssl-dev libkrb5-dev openssl python3
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/logfile_524_test.R
@@ -1029,11 +1031,27 @@ jobs:
       # (#1018) catalog reader and DDL reconstruction
       - run: Rscript test/catalog_1018_test.R
         working-directory: smartwire-drivers/smartwire-r
+      # (#988) TLS: levels 0..3, ssl_verify none / ca / full, the wrong CA and
+      # the wrong host name are refused, the TLS 1.2 floor, forward secrecy,
+      # timeout and late cancel over TLS. The test builds the package and
+      # runs it against test/fake_tls_nps.py.
+      - run: Rscript test/tls_988_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#988) Kerberos: both exchanges, mutual authentication is required,
+      # no password fallback, no ticket
+      - run: Rscript test/kerberos_988_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#988) a build without OpenSSL and krb5 refuses TLS and Kerberos
+      # before any I/O, and never gives an unsecured session instead
+      - run: Rscript test/build_features_988_test.R
+        working-directory: smartwire-drivers/smartwire-r
       # (#988) the package: build, then R CMD check with the testthat tests
       # (the DBI backend offline; the DBItest live suite skips with no lab
-      # variables). A WARNING fails the step, as an ERROR does.
+      # variables). A WARNING fails the step, as an ERROR does. The two
+      # REQUIRE variables stop the build when TLS or Kerberos is not built.
       - name: R package build and check
         working-directory: smartwire-drivers/smartwire-r
+        env: {SMARTWIRE_R_REQUIRE_TLS: "1", SMARTWIRE_R_REQUIRE_KERBEROS: "1"}
         run: |
           R CMD build --no-build-vignettes .
           _R_CHECK_FORCE_SUGGESTS_=false R CMD check --no-manual smartwire_*.tar.gz

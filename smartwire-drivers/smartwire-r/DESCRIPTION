@@ -1,6 +1,6 @@
 Package: smartwire
 Type: Package
-Title: Pure R Driver and 'DBI' Backend for IBM Netezza (NPS)
+Title: Native Driver and 'DBI' Backend for IBM Netezza (NPS)
 Version: 0.2.11.9000
 Authors@R: person("Smart Associates Limited", role = c("aut", "cre", "cph"),
     email = "smartwire-support@smart.associates")
@@ -8,9 +8,16 @@ Description: Connects R to IBM Netezza (NPS) appliances over the native wire
     protocol, with no ODBC or Java layer. Implements the 'DBI' interface:
     typed result columns, streamed fetch in chunks, parameter binding,
     transactions, table helpers and quoting. The low-level 'sw_*' functions
-    work with base R alone.
+    work with base R alone. TLS (with certificate verification) and Kerberos
+    login use compiled code that links to 'OpenSSL' and the 'krb5' GSS-API
+    library; a build without them refuses these two features.
 License: MIT + file LICENSE
 Encoding: UTF-8
+NeedsCompilation: yes
+SystemRequirements: OpenSSL >= 1.1.1 (optional, for TLS: libssl-dev on
+    Debian and Ubuntu, openssl-devel on RHEL and Fedora, openssl on Homebrew),
+    MIT Kerberos GSS-API (optional, for Kerberos login: libkrb5-dev,
+    krb5-devel, krb5)
 Depends: R (>= 4.0.0)
 Imports:
     DBI (>= 1.2.0),

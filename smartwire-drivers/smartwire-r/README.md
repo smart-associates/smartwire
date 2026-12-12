@@ -8,6 +8,11 @@ raw-bytes digest and enterprise networks often cannot reach CRAN.
 Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth) from the same code path.
 
+TLS and Kerberos login (#988) are the exception to "base R only": base R has
+no TLS socket and no GSS-API. The installed package has a small C file that
+links to OpenSSL and to the krb5 GSS-API library. See
+[TLS](#tls-988) and [Kerberos](#kerberos-988).
+
 ## Install
 
 The driver is an R package (#988): the DBI backend plus the low-level
@@ -19,10 +24,43 @@ R CMD INSTALL smartwire-drivers/smartwire-r
 
 or, from R, `install.packages("smartwire-drivers/smartwire-r", repos = NULL,
 type = "source")`. The package needs the CRAN packages DBI, bit64, blob and
-hms. It has no compiled code.
+hms.
+
+The package has compiled code (`src/smartwire.c`), so the install needs a C
+compiler. For TLS and Kerberos it also needs the development files of two
+system libraries:
+
+| Feature | Debian, Ubuntu | RHEL, Fedora | macOS (Homebrew) |
+|---|---|---|---|
+| TLS (OpenSSL 1.1.1 or later) | `libssl-dev` | `openssl-devel` | `openssl` |
+| Kerberos (krb5 GSS-API) | `libkrb5-dev` | `krb5-devel` | `krb5`, or the GSS framework of the system |
+
+The `configure` script finds them with `pkg-config` (then `krb5-config`,
+then a compile test) and prints one line with the result:
+
+```
+smartwire configure: TLS (OpenSSL): yes; Kerberos (GSS-API): yes
+```
+
+A library that is not found does not stop the install. The package then
+builds without that feature and prints a note. `sw_connect()` refuses the
+feature with a clear error before it opens a connection. It never gives an
+unsecured session to a caller who asked for TLS. Password login over an
+unsecured session needs no system library.
+
+| Environment variable at install time | Effect |
+|---|---|
+| `OPENSSL_CFLAGS`, `OPENSSL_LIBS` | Replace the detection of OpenSSL. |
+| `KRB5_CFLAGS`, `KRB5_LIBS` | Replace the detection of the GSS-API library. |
+| `SMARTWIRE_R_WITHOUT_TLS=1`, `SMARTWIRE_R_WITHOUT_KERBEROS=1` | Build without the feature. |
+| `SMARTWIRE_R_REQUIRE_TLS=1`, `SMARTWIRE_R_REQUIRE_KERBEROS=1` | Stop the install when the feature cannot be built. Use these in an automated build that must have the feature. |
+
+On Windows the package builds without TLS and without Kerberos: the compiled
+transport uses POSIX sockets. Use Linux or macOS for these two features.
 
 Where no package can be installed, the driver still works with base R and
-one `source()` line. It gives the `sw_*` functions only (no DBI). Keep the
+one `source()` line. It gives the `sw_*` functions only (no DBI, no TLS, no
+Kerberos: these stop with a clear error). Keep the
 folders `R/` and `inst/` together: `R/smartwire.R` loads `R/session.R` (the
 session settings), which reads `inst/session-settings.json`. For the catalog
 functions, also run `source()` on `R/catalog.R`:
@@ -130,12 +168,14 @@ For streaming, see [Streamed results](#streamed-results-816).
 ### `sw_connect()`
 
 ```r
-sw_connect(host, database, user, password,
+sw_connect(host, database, user, password = NULL,
            port = 5480L, security_level = 0L,
            local_data_dir = NULL, query_timeout = NULL,
            unload_overwrite = FALSE, unload_timestamp = FALSE,
            drain_seconds = NULL, char_varchar_encoding = "latin9",
-           json_encoding = "auto", session = NULL)
+           json_encoding = "auto", session = NULL,
+           ssl_verify = NULL, ssl_root_cert = NULL,
+           require_forward_secrecy = FALSE, kerberos = FALSE)
 ```
 
 Returns the connection, an environment. A bad argument stops with an error
@@ -146,9 +186,9 @@ before any network I/O.
 | `host` | character | required | Netezza host name. The driver resolves it once. |
 | `database` | character | required | Database name. |
 | `user` | character | required | User name. |
-| `password` | character | required | Password. |
+| `password` | character or `NULL` | `NULL` | Password. Not used with `kerberos = TRUE`. When the server asks for a password and there is none, the connect stops with an error. |
 | `port` | integer | `5480L` | Appliance port. |
-| `security_level` | whole number 0..3 | `0L` | `0` prefer unsecured, `1` only unsecured. `2` and `3` stop with an error, because base R sockets cannot do TLS. |
+| `security_level` | whole number 0..3 | `0L` | `0` prefer unsecured, `1` only unsecured, `2` prefer TLS, `3` require TLS. See [TLS](#tls-988). |
 | `local_data_dir` | character or `NULL` | `NULL` | Confines external-table file access to this directory. |
 | `query_timeout` | positive number (s) or `NULL` | `NULL` | Longest run of a statement. `NULL` waits as long as the socket lives. At the limit the driver cancels and raises an error with sqlstate `57014`. |
 | `unload_overwrite` | logical | `FALSE` | Replace an existing unload file. Only `TRUE` counts. |
@@ -157,6 +197,10 @@ before any network I/O.
 | `char_varchar_encoding` | character | `"latin9"` | Encoding of the bytes of CHAR, VARCHAR and VARFIXEDCHAR columns: `"latin9"`, `"latin1"` or `"utf8"`. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-955). |
 | `json_encoding` | character | `"auto"` | Decode of JSON, JSONB and JSONPATH values: `"auto"`, `"utf8"` or `"latin9"`. See [JSON, JSONB and JSONPATH](#json-jsonb-and-jsonpath-1063). |
 | `session` | named list or `NULL` | `NULL` | NPS session settings for this connection. See [Session settings](#session-settings-988). |
+| `ssl_verify` | `"none"`, `"ca"`, `"full"` or `NULL` | `NULL` | The check of the server certificate. `NULL` means `"none"`, or `"ca"` when `ssl_root_cert` is set. See [TLS](#tls-988). |
+| `ssl_root_cert` | character or `NULL` | `NULL` | Path of a PEM file with the appliance certificate or its CA. |
+| `require_forward_secrecy` | logical | `FALSE` | `TRUE` refuses a TLS session without forward secrecy, and an unsecured session. |
+| `kerberos` | logical | `FALSE` | `TRUE` logs in with the Kerberos ticket of the caller. See [Kerberos](#kerberos-988). |
 
 ```r
 con <- sw_connect("nps-host", "DEV", "admin", "secret", query_timeout = 300)
@@ -361,8 +405,8 @@ cat(sw_ddl(con, "table", "ORDERS", schema = "ADMIN"))
 | Session settings, catalog functions and DDL reconstruction | ✅ |
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
-| TLS | ❌ honestly refused - base R sockets cannot do TLS; front with stunnel/ssh if you need an encrypted hop |
-| Kerberos authentication | ❌ honestly refused - see "Kerberos" below |
+| TLS: security levels 0..3, `ssl_verify` none / ca / full, TLS 1.2 floor, forward-secrecy option | ✅ with the installed package on Linux and macOS (OpenSSL); see "TLS" below |
+| Kerberos authentication (mutual authentication required) | ✅ with the installed package on Linux and macOS (krb5); see "Kerberos" below |
 
 ## Unload to an existing file (#656)
 
@@ -490,7 +534,9 @@ sw_clear_result(res)
 - `sw_connect(..., query_timeout = 30)` stops a statement after 30 s. The
   driver sends the NPS cancel request (with the key of the session), reads
   the answer to its end, and fails with SQLSTATE 57014. The connection stays
-  usable. An interrupt (Ctrl-C) does the same. A second Ctrl-C does not
+  usable. An interrupt (Ctrl-C) does the same, on a cleartext connection
+  and on a TLS connection: the driver sees it within the wait for the
+  answer, not only when the answer comes. A second Ctrl-C does not
   stop this drain: the driver reads to the end of the answer, or to the
   drain deadline (`getOption("smartwire.drain_seconds", 10)` s; the cancel
   request goes once more at half of it). Only at the deadline does it close
@@ -547,29 +593,105 @@ socket keeps the operating system default: no keepalive probe at all.
 - Keep a firewall or NAT idle timeout above your longest gap between
   statements. After a long gap, open a new connection.
 
-## Kerberos
+## TLS (#988)
 
-**Not supported, on purpose.** Kerberos authentication requires calling
-into the system GSSAPI C library (`libgssapi_krb5.so`) to do the
-`gss_init_sec_context()` handshake - there is no pure-R way to do this.
-Base R's dynamic-loading primitives (`dyn.load`, `.C`, `.Call`) load a
-*compiled shared object that already exports R-callable entry points* -
-they cannot call an arbitrary existing C function (like `gss_init_sec_context`,
-which takes several struct-by-pointer arguments) without first writing and
-**compiling** a small C (or C++/Rcpp) glue layer that marshals R values
-into those structs. That compile step is exactly the dependency this
-driver is built to avoid (a C toolchain, `R CMD SHLIB`, a per-platform
-build artifact) - the opposite of "one `.R` file, `source()` it, works
-anywhere." Julia's `ccall` and Ruby's `fiddle` can call `gss_init_sec_context`
-directly with no compile step because calling an arbitrary C function
-by address is a language/stdlib feature in those runtimes; it is not one
-in base R.
+TLS needs the installed package, built with OpenSSL (see [Install](#install)).
+The rules are those of the other SmartWire drivers.
 
-Two honest workarounds:
-1. **Password authentication** - fully supported today (MD5 and
-   SHA-256, negotiated automatically).
-2. **Use a driver that supports Kerberos** - the C, Python, JDBC, .NET,
-   or Rust smartwire drivers all implement it live against NPS.
+| `security_level` | Meaning | Result when the server has no TLS |
+|---|---|---|
+| `0` (default) | Prefer an unsecured session. | Unsecured session. |
+| `1` | Only an unsecured session. | Unsecured session. |
+| `2` | Prefer TLS. | Unsecured session. |
+| `3` | Require TLS. | Error. Nothing of the login is sent. |
+
+```r
+# TLS with a certificate check: the usual choice for an appliance
+con <- sw_connect("nps-host", "DEV", "admin", "secret", security_level = 3,
+                  ssl_verify = "ca", ssl_root_cert = "/etc/smartwire/nps-host.pem")
+sw_tls_info(con)   # list(protocol, cipher, forward_secret, peer_cert_pem, min_protocol)
+```
+
+- **`ssl_verify = "none"`** (the default): TLS encrypts the session, and the
+  driver does not check the certificate. An active attacker on the network
+  can then take the place of the server. The driver prints one notice for
+  each R session.
+- **`ssl_verify = "ca"`**: the certificate of the server must chain to
+  `ssl_root_cert`. Without `ssl_root_cert` the driver uses the trust store of
+  the system. An appliance has a self-signed certificate that no system trust
+  store contains: copy it from `<data-dir>/security/server-cert.pem` on the
+  appliance, and give its path as `ssl_root_cert`. The pinned certificate
+  itself is a trust anchor.
+- **`ssl_verify = "full"`**: as `"ca"`, and the certificate must name the
+  `host` of `sw_connect()` in its subjectAltName (a DNS name, or the IP
+  address when you connect by address). A stock appliance certificate has
+  `CN=dashDB` and no subjectAltName, so `"full"` cannot pass against it.
+- `ssl_root_cert` alone means `ssl_verify = "ca"`.
+- `ssl_verify` (other than `"none"`), `ssl_root_cert` and
+  `require_forward_secrecy = TRUE` each demand TLS. With `security_level = 0`
+  the driver then asks the server as with `2`; `security_level = 1` is an
+  error. When the server answers that it has no TLS, the connect stops: the
+  answer comes in cleartext, and an attacker could have changed it.
+- **Protocol floor:** TLS 1.2. A server that offers only TLS 1.0 or 1.1 is
+  refused (NPS 7.x: set `enable_tls_v12 = true` in `postgresql.conf`).
+- **Forward secrecy:** NPS 7.2 picks a static-RSA cipher (`AES256-SHA256`).
+  Who gets the RSA key of the server later can decrypt a recorded session.
+  The driver prints a notice for each such connection.
+  `require_forward_secrecy = TRUE` refuses the session before the login.
+- After a failed TLS handshake or certificate check there is no fallback to
+  an unsecured session, at any level.
+- A server that requires TLS answers so also at level 0. The driver then
+  connects once more and uses TLS (without a certificate check, unless you
+  set one).
+- **Cancel on a TLS session:** the cancel request (a `query_timeout`,
+  `sw_cancel()`, the close of a busy connection) goes on a second connection
+  in plaintext, because NPS accepts no TLS there. An observer on the network
+  can learn the cancel key of the session and cancel its statements. The
+  observer cannot read data. The driver gives a warning once for each
+  connection.
+- The notices of the driver are R messages (`suppressMessages()` hides them).
+
+Design: a connection that can become TLS (level 2 or 3, or a server that
+requires TLS) does all its socket I/O in the compiled code. Every other
+connection stays on the base R socket, as before. The timeout, cancel, drain
+and close rules are one R code path for both.
+
+## Kerberos (#988)
+
+Kerberos login needs the installed package, built with the krb5 GSS-API
+library (see [Install](#install)), on Linux or macOS. On Windows, and with
+`source()` alone, `kerberos = TRUE` stops with a clear error.
+
+```r
+# after kinit
+con <- sw_connect("nps-host.example.com", "DEV", "jane", kerberos = TRUE)
+con <- DBI::dbConnect(smartwire::Smartwire(), host = "nps-host.example.com",
+                      dbname = "DEV", user = "jane", kerberos = TRUE)
+```
+
+- The driver uses the ticket cache of the caller (`KRB5CCNAME`, else the
+  default cache). Run `kinit` first. With no ticket, or an expired one, the
+  connect stops with a text that says so, and nothing of the Kerberos
+  exchange goes to the server.
+- `host` must be the name in the service principal of the appliance:
+  `netezza/<host>@REALM`. An IP address or another alias gives "SPN
+  netezza/<host> is not in the KDC".
+- **Mutual authentication is required.** The server must prove with its
+  AP-REP that it holds the key of the service. A server that sends "login
+  OK" without that proof is refused.
+- **No password fallback.** With `kerberos = TRUE` the driver never sends a
+  password, also when you gave one. A user that the appliance authenticates
+  with a password gets an error.
+- Without `kerberos = TRUE`, a user that the appliance maps to Kerberos gets
+  an error that names the option. NPS asks for Kerberos also when the user
+  name does not exist, so check the name first.
+- NPS offers two Kerberos exchanges. The driver announces the ODBC client
+  type and gets authentication code 2 (`krb5_sendauth`), which passes
+  mutual authentication on NPS 7.2 and 11.2. Code 7 (GSS-API) is
+  implemented too; NPS sends no AP-REP on that path, so a login there fails
+  closed.
+- Kerberos works with every `security_level`. Use it with TLS and
+  `ssl_verify` when the network is not trusted.
 
 External tables (`REMOTESOURCE 'odbc'`):
 

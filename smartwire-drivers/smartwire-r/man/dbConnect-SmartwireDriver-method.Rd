@@ -105,7 +105,9 @@
 
 \item{...}{Passed to \code{sw_connect()} (see \link{smartwire-package}): \code{security_level}, \code{local_data_dir},
 \code{query_timeout}, \code{unload_overwrite}, \code{unload_timestamp}, \code{drain_seconds},
-\code{char_varchar_encoding}, \code{json_encoding}, \code{session}.}
+\code{char_varchar_encoding}, \code{json_encoding}, \code{session}, and the TLS and
+Kerberos options \code{ssl_verify}, \code{ssl_root_cert}, \code{require_forward_secrecy}
+and \code{kerberos}. With \code{kerberos = TRUE} no \code{password} is needed.}
 
 \item{bigint}{The R type of BIGINT columns: \code{"integer64"} (the default,
 exact, from the bit64 package), \code{"numeric"} (exact only below 2^53),

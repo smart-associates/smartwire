@@ -25,7 +25,7 @@ project name is used as the identity of anything shipped.
 | **Perl** | `smartwire-perl` | Clean-room | `Smart::Wire::Client` + `DBD::SmartWire` (DBI), pure Perl | ✅ both gens |
 | **Ruby** | `smartwire-ruby` | Clean-room | Single-file stdlib-only driver | ✅ both gens |
 | **Elixir** (`:smart_wire`) | `smartwire-elixir` | Clean-room | OTP-stdlib driver, binary pattern matching | ✅ both gens |
-| **R** | `smartwire-r` | Clean-room | One file of base R, zero CRAN packages; exact BIGINT/NUMERIC(38) | ✅ both gens (TLS honestly N/A in base R) |
+| **R** | `smartwire-r` | Clean-room | R package with a DBI backend; the `sw_*` functions need base R only; TLS and Kerberos through a small C file (OpenSSL, krb5); exact BIGINT/NUMERIC(38) | ✅ both gens |
 | **Julia** (`SmartWire.jl`) | `smartwire-julia` | Clean-room | Stdlib + in-file MD5; TLS via libssl ccall; Int128 numerics | ✅ both gens |
 | **C** (`libsmartwire`) | `smartwire-c` | Clean-room | The "libpq of Netezza": one .c/.h pair, `-DSMARTWIRE_NO_TLS` = zero deps; FFI foundation | ✅ both gens |
 | **PHP** (`smart-associates/smartwire`) | `smartwire-php` | Clean-room | FFI binding over libnz (no PDO_ODBC bridge) | ✅ both gens |
@@ -60,7 +60,7 @@ or ✗ is a real gap, stated rather than rounded up. Installers live in
 | Julia | `smartwire-julia` | ✅ | ✅ | ✅ | ✗ | — | — | — | ✅ |
 | Ruby | `smartwire-ruby` | ✅ | ✅ | ✅ | ✗ | — | — | — | ✅ |
 | Go | `smartwire-go` | ✅ | ✅ | ✗ ⁶ | ✗ | — | — | — | ✅ |
-| R | `smartwire-r` | ✅ | ✅ | ✗ ⁶ | ✗ | — | — | — | ✅ |
+| R | `smartwire-r` | ✅ | ✅ | ✅ | ✗ | — | — | — | ✅ |
 | Perl | `smartwire-perl` | ✅ | ✅ | ✗ ⁶ | ✗ | — | — | — | ✅ |
 | Elixir | `smartwire-elixir` | ✅ | ✅ | ✗ ⁶ | ✗ | — | — | — | ✅ |
 
@@ -110,7 +110,8 @@ was tested.
 ⁶ **Kerberos deliberately unsupported**, with the reason documented in each
 driver's README: reaching GSSAPI would mean adding a dependency or a C compile
 step to a driver whose entire value is having neither. Base R cannot call a C
-function taking struct-by-pointer arguments without compiled glue; core Perl has
+function taking struct-by-pointer arguments without compiled glue (the R driver
+has that glue and Kerberos since #988); core Perl has
 no FFI; Elixir needs a NIF or Port; Go needs cgo, which would force a C toolchain
 on every consumer and break the static cross-compile. An honest "unsupported"
 beats four drivers claiming Kerberos that do not deliver it.
@@ -121,12 +122,11 @@ beats four drivers claiming Kerberos that do not deliver it.
 the Windows and macOS builds of the C library because neither platform ships a
 linkable OpenSSL; and certificate verification (`ssl_verify` = none|ca|full,
 audited driver by driver in the 2026-09 security review) is implemented in
-**C, Rust, Go (`sslmode`), JDBC, .NET, smartwire_async, Ruby, Perl, Elixir and
-Julia**. It is NOT available in: **smartwire-python** (the nzpy-derived fork —
+**C, Rust, Go (`sslmode`), JDBC, .NET, smartwire_async, Ruby, Perl, Elixir,
+Julia and R** (R: the installed package on Linux and macOS). It is NOT available in: **smartwire-python** (the nzpy-derived fork —
 use `ssl.ca_certs` for chain pinning; no hostname check) and therefore
 **smartwire-sqlalchemy**; **PHP** (the FFI binding does not yet expose the C
-API's `smartwire_connect_opts`); **R** (base R has no TLS at all — the driver
-refuses `security_level >= 2` rather than pretend); and the **arrow / singer /
+API's `smartwire_connect_opts`); and the **arrow / singer /
 airbyte** integrations do not yet plumb it through
 ([#13](https://github.com/smart-associates/smartwire/issues/13)). Where it is
 missing, treat the transport as at best encrypted but unauthenticated.

@@ -1,0 +1,7 @@
+src/Makevars
+src/*.o
+src/*.so
+src/*.dylib
+src/*.dll
+*.Rcheck/
+smartwire_*.tar.gz
