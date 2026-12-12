@@ -27,7 +27,10 @@ adds only the Arrow typing layer. No ODBC.
 - **The full native DuckDB C++ scanner extension remains roadmap** — this
   delivers the same practical outcome (query Netezza in DuckDB) via
   Arrow registration, which is testable and dependency-light.
-- **PyPI publication is GATED** — nothing outside our GitHub until told.
+- PyPI publication: the tag `py-vasync-X.Y.Z` publishes smartwire-async,
+  smartwire-arrow and smartwire-singer together through
+  `.github/workflows/pypi-publish.yml`, after the owner approves. The
+  three packages have one version.
 
 ## Status — COMPLETE & live-tested (2026-07-22)
 Both the NPS 7.2 lab appliance (NPS 7.2) and the NPS 11.2 lab appliance (NPS 11.2): typed

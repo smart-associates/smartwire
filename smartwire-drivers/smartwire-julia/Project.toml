@@ -1,7 +1,7 @@
 name = "SmartWire"
 uuid = "b1f9a1e0-6c2a-4e6e-9b3a-8f2f6f0e7a01"
 authors = ["Smart Associates Limited <smartwire-support@smart.associates>"]
-version = "0.2.11"
+version = "0.2.13"
 
 [deps]
 Base64 = "2a0f44e3-6c83-55bd-87e4-b1978d98bd5f"
@@ -18,7 +18,25 @@ Tables = "bd369af6-aec1-5ad0-b16a-f7cc5008161c"
 [extensions]
 SmartWireInterfacesExt = ["DBInterface", "Tables"]
 
+# The General registry AutoMerge needs an upper-bounded compat entry for julia
+# and for each registry dependency. The floor is the Julia LTS, 1.10. Julia 1.8
+# and older cannot load the driver: Base.Filesystem.JL_O_NONBLOCK starts in
+# Julia 1.9, and the DBInterface/Tables extension also needs Julia 1.9.
+# The stdlib entries are optional today. SHA is version 0.7 in Julia 1.10 and
+# version 1 in later Julia releases, so its entry allows both.
 [compat]
+Base64 = "1"
 DBInterface = "2.5"
+Dates = "1"
+FileWatching = "1"
+Libdl = "1"
+SHA = "0.7, 1"
+Sockets = "1"
 Tables = "1"
-julia = "1.6"
+julia = "1.10"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]
