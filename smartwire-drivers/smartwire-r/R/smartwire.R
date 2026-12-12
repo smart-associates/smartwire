@@ -322,9 +322,9 @@ sw_connect <- function(host, database, user, password = NULL,
 # code on both transports.
 #
 # A build with no OpenSSL or no krb5 (see the configure script), the Windows
-# build for Kerberos, and a source()d file have no such feature. The driver then refuses it here,
-# before any network I/O. It never gives an unsecured session to a caller
-# who asked for a secured one.
+# build for Kerberos, and a source()d file have no such feature. The driver
+# then refuses it here, before any network I/O. It never gives an unsecured
+# session to a caller who asked for a secured one.
 
 # What the compiled code of this build can do.
 .sw_caps <- function() {

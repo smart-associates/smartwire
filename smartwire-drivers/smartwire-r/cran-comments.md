@@ -18,7 +18,8 @@ appliance directly, so it needs no 'ODBC' or 'Java' layer.
 
 ## R CMD check results
 
-0 errors | 0 warnings | 1 note
+Windows and macOS: 0 errors | 0 warnings | 1 note.
+Linux: 0 errors | 0 warnings | 2 notes (the second note is explained below).
 
 * checking CRAN incoming feasibility ... NOTE
   Maintainer: 'Adam Matusewicz <smartwire-support@smart.associates>'
