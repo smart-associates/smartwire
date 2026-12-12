@@ -74,8 +74,12 @@ The driver finds the library in this order:
 When no file is found, `connect()` throws `SmartWireException` with the text
 `libnz not found` and the list of paths. The first connect of a PHP process
 loads the library. Later connects of the same process use that library and
-ignore `libPath`. A library older than 0.2.12 fails the first connect with
-an error that names its version and the minimum version.
+ignore `libPath`. The driver binds every C function that it uses when it
+loads the library. If the library has no such function, the first connect
+throws `SmartWireException`. The text names the library path, the version
+that the library reports (or "an unknown version"), the missing function and
+the minimum version 0.2.12. The driver does not compare version numbers: an
+older library that has every function loads.
 
 ## Quick start
 
