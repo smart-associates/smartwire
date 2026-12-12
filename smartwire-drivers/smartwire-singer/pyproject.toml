@@ -1,17 +1,61 @@
 [build-system]
-requires = ["setuptools>=61"]
+# 77 or later: the SPDX licence expression and license-files below.
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "smartwire-singer"
-version = "0.2.0"
-description = "Singer tap and target for IBM Netezza — code-first ELT (Meltano) extract/load with no ODBC."
-readme = "README.md"
-license = {text = "MIT"}
-authors = [{name = "Smart Associates Limited", email = "smartwire-support@smart.associates"}]
+# One place for the version: smartwire_singer.__version__. It equals the
+# version of smartwire-async (release group "async").
+dynamic = ["version"]
+description = "Singer tap and target for IBM Netezza Performance Server (NPS) and IBM PureData System for Analytics: code-first ELT (Meltano) extract and load, with no ODBC."
+# PYPI.md is the PyPI page. The README of the repository is the full guide.
+readme = {file = "PYPI.md", content-type = "text/markdown"}
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Smart Associates", email = "smartwire-support@smart.associates"}]
+maintainers = [{name = "Smart Associates", email = "smartwire-support@smart.associates"}]
 requires-python = ">=3.9"
-dependencies = []
+# The tap and the target import smartwire_async at run time, so pip must
+# install it. The lower bound is the version of this release (the group
+# "async" releases the three packages together). scripts/ci/python_packages.py
+# checks it.
+dependencies = ["smartwire-async>=0.3.29"]
+# The search terms of every SmartWire package, plus the Singer terms.
+keywords = ["netezza", "ibm-netezza", "nps", "netezza-performance-server", "puredata",
+            "puredata-system-for-analytics", "ibm", "data-warehouse", "database", "driver",
+            "dbapi", "pep-249", "sql", "kerberos", "tls", "singer", "singer-tap",
+            "singer-target", "meltano", "elt"]
+# Only valid trove classifiers (scripts/ci/python_packages.py checks them),
+# and only the Python versions that CI or the lab runs. 4 - Beta: the first
+# release on PyPI.
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Database",
+    "Topic :: Database :: Front-Ends",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 
 [project.scripts]
 tap-smartwire = "smartwire_singer.tap:main"
 target-smartwire = "smartwire_singer.target:main"
+
+[project.urls]
+Homepage = "https://smart-associates.biz"
+Source = "https://github.com/smart-associates/smartwire"
+Documentation = "https://github.com/smart-associates/smartwire/blob/main/smartwire-drivers/smartwire-singer/README.md"
+Issues = "https://github.com/smart-associates/smartwire/issues"
+
+[tool.setuptools]
+packages = ["smartwire_singer"]
+
+[tool.setuptools.dynamic]
+version = {attr = "smartwire_singer.__version__"}

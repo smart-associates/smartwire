@@ -10,8 +10,25 @@ Verified live against classic **NPS 7.2** (MD5 auth) and current
 
 ## Install
 
-There is no registry package. The driver needs no registry package either:
-it uses only the standard library. Use one of two forms.
+The driver needs Julia 1.10 (the LTS) or later. It uses only the standard
+library, so it needs no other registry package.
+
+From the Julia General registry, after the registration is complete:
+
+```julia
+using Pkg
+Pkg.add("SmartWire")
+```
+
+From GitHub, before the registration is complete:
+
+```julia
+using Pkg
+Pkg.add(url="https://github.com/smart-associates/smartwire",
+        subdir="smartwire-drivers/smartwire-julia")
+```
+
+Without a package manager, use one of two forms.
 
 Include mode: load the source file with `include`, and give the full path to
 it when your script is in another folder:
@@ -332,8 +349,10 @@ SmartWire.execute(conn, "CREATE EXTERNAL TABLE '/data/out.dat' " *
     "USING (REMOTESOURCE 'odbc' DELIMITER '|') AS SELECT * FROM t")
 ```
 
-Registry publication coming soon. Until then: `include` the source file, or
-`Pkg.develop(path=...)` this directory.
+Install: `Pkg.add("SmartWire")` from the Julia General registry, or
+`include` the source file, or `Pkg.develop(path=...)` this directory.
+
+Tests: `Pkg.test("SmartWire")` runs the offline tests. They need no NPS host.
 
 ---
 Built by [Smart Associates](https://smart-associates.biz) - two decades of

@@ -1,17 +1,61 @@
 [build-system]
-requires = ["setuptools>=61"]
+# 77 or later: the SPDX licence expression and license-files below.
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "smartwire-arrow"
-version = "0.2.0"
-description = "Apache Arrow / Polars / DuckDB integration for IBM Netezza — pull query results straight into columnar memory, no row-by-row tax."
-readme = "README.md"
-license = {text = "MIT"}
-authors = [{name = "Smart Associates Limited", email = "smartwire-support@smart.associates"}]
+# One place for the version: smartwire_arrow.__version__. It equals the
+# version of smartwire-async (release group "async").
+dynamic = ["version"]
+description = "Apache Arrow, Polars and DuckDB for IBM Netezza Performance Server (NPS) and IBM PureData System for Analytics: query results go straight into typed columnar memory, with no ODBC."
+# PYPI.md is the PyPI page. The README of the repository is the full guide.
+readme = {file = "PYPI.md", content-type = "text/markdown"}
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Smart Associates", email = "smartwire-support@smart.associates"}]
+maintainers = [{name = "Smart Associates", email = "smartwire-support@smart.associates"}]
 requires-python = ">=3.9"
-dependencies = ["pyarrow>=10"]
+# smartwire_arrow imports smartwire_async at run time, so pip must install it.
+# The lower bound is the version of this release (the group "async" releases
+# the three packages together). scripts/ci/python_packages.py checks it.
+dependencies = ["pyarrow>=10", "smartwire-async>=0.3.29"]
+# The search terms of every SmartWire package, plus the Arrow terms.
+keywords = ["netezza", "ibm-netezza", "nps", "netezza-performance-server", "puredata",
+            "puredata-system-for-analytics", "ibm", "data-warehouse", "database", "driver",
+            "dbapi", "pep-249", "sql", "kerberos", "tls", "arrow", "apache-arrow", "pyarrow",
+            "polars", "duckdb"]
+# Only valid trove classifiers (scripts/ci/python_packages.py checks them),
+# and only the Python versions that CI or the lab runs. 4 - Beta: the first
+# release on PyPI.
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Database",
+    "Topic :: Database :: Front-Ends",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 
 [project.optional-dependencies]
 polars = ["polars>=0.20"]
 duckdb = ["duckdb>=0.9"]
+
+[project.urls]
+Homepage = "https://smart-associates.biz"
+Source = "https://github.com/smart-associates/smartwire"
+Documentation = "https://github.com/smart-associates/smartwire/blob/main/smartwire-drivers/smartwire-arrow/README.md"
+Issues = "https://github.com/smart-associates/smartwire/issues"
+
+[tool.setuptools]
+packages = ["smartwire_arrow"]
+
+[tool.setuptools.dynamic]
+version = {attr = "smartwire_arrow.__version__"}

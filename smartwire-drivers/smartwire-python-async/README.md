@@ -12,12 +12,19 @@ event loop, because that is the point.
 
 ## Install
 
-`smartwire_async` is not on PyPI. Install it from the folder of this driver.
-It has no dependencies.
+Install it from PyPI. It has no dependencies.
 
 ```bash
-pip install /path/to/smartwire-drivers/smartwire-python-async
+pip install smartwire-async
 ```
+
+The PyPI project is `smartwire-async`. The import name is `smartwire_async`.
+To install the source of a checkout instead, run
+`pip install /path/to/smartwire-drivers/smartwire-python-async`.
+
+The first PyPI release is 0.3.29. Before, the driver was only in the
+repository: a source install shows a version from 0.2.0 to 0.3.28. Each
+section below names the version that brought its feature.
 
 ## Quick start
 
@@ -406,7 +413,7 @@ a silent fallback.
 | Session settings and `query_timeout` | ✅ shared catalog, as smartwire-python |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
 
-PyPI publication coming soon. Until then add this directory to your path.
+PyPI: [smartwire-async](https://pypi.org/project/smartwire-async/).
 
 ---
 Built by [Smart Associates](https://smart-associates.biz) - two decades of
