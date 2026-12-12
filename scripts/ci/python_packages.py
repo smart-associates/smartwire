@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """Check the SmartWire Python packages before CI passes and before PyPI (#941).
 
-One table (PACKAGES) names the four PyPI packages, their source folder and
-their GitHub environment. ci.yml and pypi-publish.yml both use this script,
-so the two workflows apply the same rules.
+One table (PACKAGES) names the PyPI packages, their source folder, their
+release group and their GitHub environment. ci.yml and pypi-publish.yml both
+use this script, so the two workflows apply the same rules.
+
+A release group is a set of packages that one tag publishes together, with
+one version (GROUPS). The tag of the group "core" is py-vX.Y.Z, and the tag
+of the group "async" is py-vasync-X.Y.Z. Both start with "py-v", because
+the GitHub environments allow only tags py-v*. A tag publishes only the
+packages of its own group: PyPI refuses a version that it already has, so a
+tag of one group must not upload the unchanged packages of the other group.
 
 Usage:
 
@@ -20,8 +27,12 @@ Usage:
         Check that two builds hold the same files with the same bytes.
     python_packages.py check DIST_DIR [--tag TAG] [--sdist]
         Check the built wheels (and with --sdist the sdists) in DIST_DIR:
-        one version for all packages, a plain release number, the PyPI
-        metadata rules, and with --tag that TAG is "py-v<version>".
+        one version for each release group, a plain release number, the PyPI
+        metadata rules, and with --tag that TAG is the tag of one group and
+        has the version of that group.
+    python_packages.py group (--tag TAG | --name NAME)
+        Print the release group that TAG publishes, or NAME if it is a
+        group. Exit 1 when TAG belongs to no group or NAME is no group.
     python_packages.py match DIST_DIR
         Check that every committed wheel under smartwire-drivers/*/wheels/
         has the same code and Requires-Dist as its rebuild in DIST_DIR.
@@ -53,33 +64,51 @@ KEYWORDS = ("netezza", "ibm-netezza", "nps", "netezza-performance-server",
             "data-warehouse", "database", "driver", "dbapi", "pep-249", "sql",
             "kerberos", "tls")
 
-# The four PyPI packages. "committed": the repository ships its wheel under
-# <src>/../wheels/. "requires": a dependency rule (see _check_requires).
-# "keywords": the package terms in addition to KEYWORDS. "environment": the
-# GitHub environment that publishes it. PyPI accepts one trusted publisher
-# (owner, repository, workflow, environment) for one project only, so each
-# package has its own environment.
+# The PyPI packages. "group": the release group (GROUPS). "committed": the
+# repository ships its wheel under <src>/../wheels/. "requires": a dependency
+# rule (see _check_requires). "keywords": the package terms in addition to
+# KEYWORDS. "environment": the GitHub environment that publishes it. PyPI
+# accepts one trusted publisher (owner, repository, workflow, environment)
+# for one project only, so each package has its own environment.
 PACKAGES = [
-    {"name": "smartwire",
+    {"name": "smartwire", "group": "core",
      "src": "smartwire-drivers/smartwire-python/driver-src",
      "committed": True, "requires": None, "keywords": (),
      "environment": "pypi"},
-    {"name": "smartwire-python",
+    {"name": "smartwire-python", "group": "core",
      "src": "smartwire-drivers/smartwire-python/alias-src",
      "committed": False, "requires": "exact", "keywords": (),
      "environment": "pypi-python"},
-    {"name": "smartwire-sqlalchemy",
+    {"name": "smartwire-sqlalchemy", "group": "core",
      "src": "smartwire-drivers/smartwire-sqlalchemy/driver-src",
      "committed": True, "requires": "driver",
      "keywords": ("sqlalchemy", "sqlalchemy-dialect", "orm"),
      "environment": "pypi-sqlalchemy"},
-    {"name": "smartwire-pyida",
+    {"name": "smartwire-pyida", "group": "core",
      "src": "smartwire-drivers/smartwire-pyida/driver-src",
      "committed": True, "requires": "driver",
      "keywords": ("in-database-analytics", "ida", "pandas", "machine-learning"),
      "environment": "pypi-pyida"},
+    # smartwire-async has its own implementation of the wire protocol and no
+    # dependency. smartwire-arrow and smartwire-singer import smartwire_async
+    # at run time, so they must declare it (rule "async").
+    {"name": "smartwire-async", "group": "async",
+     "src": "smartwire-drivers/smartwire-python-async",
+     "committed": False, "requires": "none", "keywords": ("asyncio", "async"),
+     "environment": "pypi-async"},
+    {"name": "smartwire-arrow", "group": "async",
+     "src": "smartwire-drivers/smartwire-arrow",
+     "committed": False, "requires": "async",
+     "keywords": ("arrow", "apache-arrow", "pyarrow", "polars", "duckdb"),
+     "environment": "pypi-arrow"},
+    {"name": "smartwire-singer", "group": "async",
+     "src": "smartwire-drivers/smartwire-singer",
+     "committed": False, "requires": "async",
+     "keywords": ("singer", "singer-tap", "singer-target", "meltano", "elt"),
+     "environment": "pypi-singer"},
 ]
 DRIVER = "smartwire"
+ASYNC_DRIVER = "smartwire-async"
 # PyPI refuses a local version ("+smart.69"); the owner chose plain release
 # numbers over ".postN" (2026-12-11). Pre-releases are not in use.
 RELEASE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
@@ -98,6 +127,17 @@ DISCLAIMER = "Not affiliated with or endorsed by IBM."
 # version: pip sorts X.Y.Z below 1.17.6+smart.N.
 UPGRADE_COMMANDS = ("pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida",
                     "pip install --force-reinstall --no-deps smartwire")
+# The release groups. "tag": the tag prefix; the tag is the prefix plus the
+# version X.Y.Z of the group. "upgrade": the upgrade commands that each page
+# of the group must show (the group "async" never had a repository wheel).
+GROUPS = {
+    "core": {"tag": "py-v", "upgrade": UPGRADE_COMMANDS},
+    "async": {"tag": "py-vasync-", "upgrade": ()},
+}
+# The trademark notice at the end of every PyPI page. It ends with DISCLAIMER.
+NOTICE = ("IBM, Netezza and PureData are trademarks or registered trademarks of "
+          "International Business Machines Corporation. The names are used only to "
+          "describe compatibility. " + DISCLAIMER)
 # A link in Markdown, or a bare URL. PyPI renders a relative link badly.
 MD_LINK = re.compile(r"\]\(([^)\s]+)\)")
 BARE_URL = re.compile(r"\b(?:https?|ftp)://[^\s)>\]`\"']+")
@@ -152,6 +192,15 @@ def _one(dist_dir, name, suffix):
     return found
 
 
+def tag_group(tag):
+    """The release group that the tag publishes, or None."""
+    for group, rules in GROUPS.items():
+        prefix = rules["tag"]
+        if tag.startswith(prefix) and RELEASE.match(tag[len(prefix):]):
+            return group
+    return None
+
+
 def _check_requires(pkg, version, requires, bad):
     names = {}
     for line in requires:
@@ -170,6 +219,19 @@ def _check_requires(pkg, version, requires, bad):
                        % (pkg["name"], DRIVER, version, requires))
     elif pkg["requires"] == "driver" and DRIVER not in names:
         bad.append("%s: no Requires-Dist on %s" % (pkg["name"], DRIVER))
+    elif pkg["requires"] == "async":
+        # The package imports smartwire_async at run time. Without the
+        # Requires-Dist, pip installs it and the import fails. The lower
+        # bound is the version of the group, because the group releases the
+        # three packages together and tests them together; an older
+        # smartwire-async lacks the features of this release.
+        want = [">=" + version]
+        if names.get(ASYNC_DRIVER) != want:
+            bad.append("%s: Requires-Dist must have %s>=%s, got %s"
+                       % (pkg["name"], ASYNC_DRIVER, version, requires))
+    elif pkg["requires"] == "none" and names:
+        # smartwire-async has no dependency by design (standard library only).
+        bad.append("%s: must have no Requires-Dist, got %s" % (pkg["name"], requires))
 
 
 def _first_paragraph(description):
@@ -180,8 +242,12 @@ def _first_paragraph(description):
     return ""
 
 
-def _check_upgrade(name, version, description, bad):
-    for cmd in UPGRADE_COMMANDS + ('pip install "%s==%s"' % (name, version),):
+def _check_upgrade(pkg, version, description, bad):
+    commands = GROUPS[pkg["group"]]["upgrade"]
+    if not commands:
+        return
+    name = pkg["name"]
+    for cmd in commands + ('pip install "%s==%s"' % (name, version),):
         if cmd not in description:
             bad.append("%s: the long description lacks the upgrade command %r"
                        % (name, cmd))
@@ -198,6 +264,9 @@ def _check_texts(name, meta, description, bad):
                        "not name %r" % (name, term))
     if not " ".join(description.split()).endswith(DISCLAIMER):
         bad.append("%s: the long description must end with %r" % (name, DISCLAIMER))
+    elif not " ".join(description.split()).endswith(NOTICE):
+        bad.append("%s: the long description must end with the trademark notice %r"
+                   % (name, NOTICE))
     if meta.get("description-content-type", [""])[0].split(";")[0] != "text/markdown":
         bad.append("%s: Description-Content-Type must be text/markdown" % name)
 
@@ -259,6 +328,7 @@ def _check_classifiers(name, meta, bad):
 def check(dist_dir, tag=None, sdist=False):
     bad = []
     versions = {}
+    groups = {}
     for pkg in PACKAGES:
         name = pkg["name"]
         wheels = _one(dist_dir, name, ".whl")
@@ -269,10 +339,13 @@ def check(dist_dir, tag=None, sdist=False):
             bad.append("%s: local version in the file name" % wheels[0])
         meta, description = wheel_metadata(wheels[0])
         got_name = meta.get("name", [""])[0]
-        if got_name.lower().replace("_", "-") != name:
+        # The exact PyPI project name: PyPI normalises "smartwire_async" to
+        # the same project, but the page then shows the other spelling.
+        if got_name != name:
             bad.append("%s: Name is %r, want %r" % (wheels[0], got_name, name))
         version = meta.get("version", [""])[0]
         versions[name] = version
+        groups.setdefault(pkg["group"], {})[name] = version
         if not RELEASE.match(version):
             bad.append("%s: version %r is not a plain release number X.Y.Z "
                        "(PyPI refuses +local; no .postN by owner decision)"
@@ -291,17 +364,25 @@ def check(dist_dir, tag=None, sdist=False):
             if EMAIL not in got:
                 bad.append("%s: %s must be %s, got %r" % (name, field, EMAIL, got))
         _check_texts(name, meta, description, bad)
-        _check_upgrade(name, version, description, bad)
+        _check_upgrade(pkg, version, description, bad)
         _check_urls(name, meta, description, bad)
         _check_keywords(pkg, meta, bad)
         _check_classifiers(name, meta, bad)
         _check_requires(pkg, version, meta.get("requires-dist", []), bad)
-    if len(set(versions.values())) > 1:
-        bad.append("the packages have different versions: %s" % versions)
+    for group, found in sorted(groups.items()):
+        if len(set(found.values())) > 1:
+            bad.append("the packages of the group %s have different versions: %s"
+                       % (group, found))
     if tag is not None and versions:
-        want = "py-v" + versions.get(DRIVER, "?")
-        if tag != want:
-            bad.append("tag %s does not match the package version: want %s" % (tag, want))
+        group = tag_group(tag)
+        if group is None:
+            bad.append("tag %s is not the tag of a release group: want %s"
+                       % (tag, " or ".join(r["tag"] + "X.Y.Z" for r in GROUPS.values())))
+        else:
+            first = [p["name"] for p in PACKAGES if p["group"] == group][0]
+            want = GROUPS[group]["tag"] + versions.get(first, "?")
+            if tag != want:
+                bad.append("tag %s does not match the package version: want %s" % (tag, want))
     return bad, versions
 
 
@@ -533,6 +614,10 @@ def main(argv=None):
     sm.add_argument("dir_b")
     u = sub.add_parser("urls")
     u.add_argument("dist_dir")
+    g = sub.add_parser("group")
+    one = g.add_mutually_exclusive_group(required=True)
+    one.add_argument("--tag")
+    one.add_argument("--name")
     args = ap.parse_args(argv)
     if args.cmd == "sources":
         for pkg in PACKAGES:
@@ -551,6 +636,17 @@ def main(argv=None):
         print("python packages: %s, metadata rules pass%s"
               % (", ".join("%s %s" % kv for kv in sorted(versions.items())),
                  ", tag %s matches" % args.tag if args.tag else ""))
+        return 0
+    if args.cmd == "group":
+        group = tag_group(args.tag) if args.tag is not None else (
+            args.name if args.name in GROUPS else None)
+        if group is None:
+            print("no release group for %s; the groups are %s"
+                  % (args.tag if args.tag is not None else repr(args.name),
+                     ", ".join("%s (tag %sX.Y.Z)" % (k, v["tag"]) for k, v in GROUPS.items())),
+                  file=sys.stderr)
+            return 1
+        print(group)
         return 0
     if args.cmd == "same":
         bad, count = same(args.dir_a, args.dir_b)
