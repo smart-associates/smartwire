@@ -780,8 +780,9 @@ def _drop_created(conn, sql, qualified, label):
 
 def _load(conn, label, table, schema, create, max_errors, given, names,
           pass1, pass2, conflict_kind, line_of):
-    """The common load. pass1() yields (row label, values) for the
-    statistics; pass2(cols, out) writes the records and returns the count.
+    """The common load. pass1(cols) collects the statistics of every value
+    and returns the number of rows; pass2(cols, writer, out) writes the
+    records and returns the count.
     Returns LoadResult."""
     doc = document()
     version = catalog.server_version(conn)
@@ -796,7 +797,17 @@ def _load(conn, label, table, schema, create, max_errors, given, names,
     if existing is None:
         if any(c.sql_type is None for c in cols):
             # Every value of the file or of the rows, never a sample.
-            pass1(cols)
+            seen = pass1(cols)
+            for col in cols:
+                if col.sql_type is None and not seen:
+                    # Review of PR #1110 (N5): the load has no row, so no
+                    # rule can choose the type. Before, the null_kind rule
+                    # made an NVARCHAR(1) column in silence.
+                    raise core.ProgrammingError(
+                        "%s: the load has no row, so column %s has no value "
+                        "to take its type from; give its type in columns, "
+                        "for example (%r, 'INTEGER')"
+                        % (label, col.name, col.name))
             for col in cols:
                 if col.sql_type is None:
                     kind = _merge_kind(doc, version, col, conflict_kind, label)
@@ -1006,11 +1017,13 @@ def load_rows(conn, table, rows, columns=None, schema=None,
             raise _row_error(label, "row %d" % k, col.name, exc) from None
 
     def pass1(cols):
+        k = 0
         for k, row in enumerate(rows, 1):
             for col, value in zip(cols, values_of(k, row, cols)):
                 kind = kind_of(k, col, value)
                 if kind is not None:
                     col.observe(kind, value)
+        return k
 
     def pass2(cols, writer, out):
         n = 0
@@ -1100,7 +1113,9 @@ def load_csv(conn, table, path, header=True, delimiter=",", quote='"',
         if not text_rules:
             text_rules.append(_TextRules(doc, catalog.server_version(conn)))
         reader = text_rules[0]
+        n = 0
         for line, fields in records():
+            n += 1
             for col, text in zip(cols, checked(line, fields, cols)):
                 if text is not None:
                     kind = reader.kind(text)
@@ -1108,6 +1123,7 @@ def load_csv(conn, table, path, header=True, delimiter=",", quote='"',
                              decimal.Decimal(text) if kind == "decimal" else
                              text)
                     col.observe(kind, value, csv_text=text)
+        return n
 
     def pass2(cols, writer, out):
         n = 0

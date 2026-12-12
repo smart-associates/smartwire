@@ -276,6 +276,36 @@ def test_statusmessage_timing():
           "earlier tag")
 
 
+# N5: an empty load gives no value to take a column type from.
+
+def test_empty_load_needs_the_types():
+    srv, c = _conn()
+    exc = _raises(core.ProgrammingError, load.load_rows, c, "ICX_EMPTY", [],
+                  columns=["A", ("B", "INTEGER")])
+    assert "column A" in str(exc) and "B" not in str(exc).split("column")[1], exc
+    assert ("ADMIN", "ICX_EMPTY") not in srv.tables and not srv.created_sql
+    # load_csv with a header and no row: the same.
+    path = os.path.join(bl.tempfile.mkdtemp(), "e.csv")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("A,B\n")
+        exc = _raises(core.ProgrammingError, load.load_csv, c, "ICX_EMPTY",
+                      path)
+        assert "column A" in str(exc), exc
+        assert not srv.created_sql
+    finally:
+        bl.shutil.rmtree(os.path.dirname(path))
+    # With every type given, the empty load creates the table.
+    res = load.load_rows(c, "ICX_EMPTY", [], columns=[("A", "NVARCHAR(5)"),
+                                                      ("B", "INTEGER")])
+    assert res.created and (res.sent, res.inserted) == (0, 0), res
+    # Rows whose values are all NULL still take the null_kind rule.
+    res = load.load_rows(c, "ICX_NULLS", [(None,)], columns=["A"])
+    assert res.created and res.inserted == 1, res
+    print("ok   N5: an empty load that must create a table refuses a column "
+          "with no type and no value")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]
