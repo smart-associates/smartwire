@@ -9,7 +9,7 @@
       "min_nps": "7.2", "max_nps": null,
       "sql": "SELECT CURRENT_SCHEMA",
       "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null,
-      "notes": "Gives the schema of the session (ADMIN for the lab user SWPW on both appliances) when the caller gives no schema. The first column of the one row is the schema name as NPS stores it."
+      "notes": "Gives the schema of the session (ADMIN for the lab password-login user on both appliances) when the caller gives no schema. The first column of the one row is the schema name as NPS stores it."
     },
     {
       "key": "create_table", "rule_order": 10, "is_active": true, "status": "enabled",
@@ -33,8 +33,8 @@
       "notes": "Only for a table that the helper created in the caller's transaction, when the load failed on the client side and the transaction is not aborted. Under autocommit the helper runs CREATE TABLE and the INSERT in one transaction of its own, and a failure rolls both back."
     }
   ],
-  "target_relation_types": ["TABLE"],
-  "target_relation_types_about": "The RELATION_TYPE values of the catalog 'columns' query that the helper loads into. A view or a sequence is an error.",
+  "target_relation_types": ["TABLE", "TEMP TABLE"],
+  "target_relation_types_about": "The RELATION_TYPE values of the catalog 'columns' query that the helper loads into (live 7.2 and 11.2: a temporary table of the session gives 'TEMP TABLE'). A view or a sequence is an error.",
   "using_options": [
     {"rule_order": 10, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "REMOTESOURCE", "value": "'odbc'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "The file is on the client. Each driver rewrites the value to what the server accepts from its announced client type (the REMOTESOURCE handling of the driver); 'odbc' is the value for the default ODBC client type on 7.2 and 11.2."},
     {"rule_order": 20, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "DELIMITER", "value": "'|'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "Must equal escape_rules.delimiter."},

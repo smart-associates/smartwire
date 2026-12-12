@@ -1,0 +1,1105 @@
+"""Bulk load for NPS: load_rows() and load_csv() (CATALOG-AND-LOAD.md
+section 7, the reference version for every port).
+
+    import smartwire
+    from smartwire import load
+
+    conn = smartwire.connect(...)
+    res = load.load_rows(conn, "ORDERS", [(1, "a"), (2, "b")],
+                         columns=["ID", "NAME"])
+    res.inserted, res.rejected
+    load.load_csv(conn, "ORDERS", "/data/orders.csv")
+
+Both functions load through ONE external-table statement
+``INSERT INTO t SELECT * FROM EXTERNAL '<file>' (...) USING (...)`` from a
+private temporary client file, with the driver's REMOTESOURCE handling, so
+the load works on NPS 7.2 and NPS 11.2.
+
+Every rule is DATA: the file ``bulk-load.json`` in this package, a
+byte-equal copy of ``smartwire-drivers/bulk-load.json``. The SQL text, the
+USING options, the type of a new column, the CSV reading of a value, the
+encoding of a column and the escaping of a value come from the file. The
+only list in this module is the map from a Python value to a kind
+(value_kind()).
+
+Rules:
+
+* A name is the name as NPS stores it: an unquoted name is upper case. The
+  helper does not fold the case and quotes every name.
+* ``inserted`` comes from the command tag of the INSERT, never from the
+  number of rows sent. ``rejected`` is sent - inserted, and ``bad_rows``
+  lists the bad rows that the server logged.
+* ``max_errors=0`` (the default): one bad row fails the whole load and
+  nothing is inserted. ``max_errors=n``: up to n bad rows are left out, and
+  the result counts and names them. A row is never dropped in silence.
+* The load runs in the caller's transaction. With autocommit off the helper
+  never commits. Under autocommit the helper runs CREATE TABLE and the
+  INSERT in one transaction of its own. A table that the helper created
+  does not stay after a failed load.
+* The temporary directory (mode 0700) and file (mode 0600) are deleted in
+  every case. With local_data_dir set they are inside it. During the load
+  statement the driver serves exactly that file and refuses every other
+  file that the server names.
+"""
+import collections.abc
+import contextlib
+import datetime
+import decimal
+import json
+import numbers
+import os
+import re
+import shutil
+import tempfile
+import threading
+from array import array
+
+from smartwire import catalog, core
+
+__all__ = ["load_rows", "load_csv", "LoadResult", "BadRowsError",
+           "LoadRulesError", "document", "value_kind", "FILE_NAME",
+           "SUPPORTED_FILE_VERSION"]
+
+FILE_NAME = "bulk-load.json"
+# The 'version' of the file layout that this reader knows.
+SUPPORTED_FILE_VERSION = 1
+_CREATE_VALUES = ("if_missing", "never")
+# The Python codec of each encoding name of column_encodings.
+_CODECS = {"latin9": "iso8859_15", "utf-8": "utf-8", "ascii": "ascii"}
+# A column type that a caller gives in `columns` goes into the SQL text:
+# words, and an optional (n) or (n,m). Nothing else.
+_SQL_TYPE_RE = re.compile(
+    r"\A[A-Za-z][A-Za-z0-9_]*(?: [A-Za-z][A-Za-z0-9_]*)*"
+    r"(?:\(\s*[0-9]+\s*(?:,\s*[0-9]+\s*)?\))?\Z")
+_TAG_RE = re.compile(r"\AINSERT [0-9]+ ([0-9]+)\Z")
+_PLACEHOLDER_RE = re.compile(r"\{([a-z_]+)\}")
+
+
+class LoadRulesError(core.Error):
+    """The bulk-load.json file is not usable, or it has no rule for a case
+    (for example no type rule for the values of a new column)."""
+
+
+class BadRowsError(core.DataError):
+    """The server refused rows of the load. With max_errors=0 one bad row
+    fails the load; nothing is inserted. bad_rows lists the rows that the
+    server logged: dicts with row, line (CSV only), column, type and
+    reason. sent is the number of rows that the helper sent."""
+
+    def __init__(self, message, bad_rows=(), sent=0):
+        core.DataError.__init__(self, message)
+        self.bad_rows = list(bad_rows)
+        self.sent = sent
+
+
+class LoadResult(object):
+    """The result of a load. table is "SCHEMA"."TABLE"; sent is the number
+    of rows written to the file; inserted comes from the INSERT command
+    tag; rejected = sent - inserted; created is True when the helper
+    created the table; bad_rows lists the rows that the server logged as
+    bad (see BadRowsError)."""
+
+    __slots__ = ("table", "sent", "inserted", "rejected", "created",
+                 "bad_rows")
+
+    def __init__(self, table, sent, inserted, created, bad_rows):
+        self.table = table
+        self.sent = sent
+        self.inserted = inserted
+        self.rejected = sent - inserted
+        self.created = created
+        self.bad_rows = list(bad_rows)
+
+    def __repr__(self):
+        return ("<LoadResult %s sent=%d inserted=%d rejected=%d created=%s>"
+                % (self.table, self.sent, self.inserted, self.rejected,
+                   self.created))
+
+
+# ---------------------------------------------------------------- the file
+
+_doc_lock = threading.Lock()
+_doc_cache = {}
+
+
+def _file_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), FILE_NAME)
+
+
+def _check_document(doc, path):
+    """The structure that this reader relies on. The full validation is
+    the packaging gate packaging/bulk_load.py; this check makes a damaged
+    or newer file an error at load time, not a KeyError in a load."""
+    if not isinstance(doc, dict) or doc.get("version") != SUPPORTED_FILE_VERSION:
+        raise LoadRulesError("%s: file version %r is not supported (this "
+                             "driver reads version %d)"
+                             % (path, isinstance(doc, dict) and doc.get("version"),
+                                SUPPORTED_FILE_VERSION))
+    for name in ("statements", "using_options", "kind_merge", "type_rules",
+                 "text_rules", "column_encodings", "float_text_rules",
+                 "value_refusals", "target_relation_types"):
+        if not isinstance(doc.get(name), list):
+            raise LoadRulesError("%s: %r must be a list" % (path, name))
+    for name in ("escape_rules", "csv_rules"):
+        if not isinstance(doc.get(name), dict):
+            raise LoadRulesError("%s: %r must be an object" % (path, name))
+    return doc
+
+
+def document(path=None):
+    """The parsed bulk-load file. The shipped file loads once per
+    process. A file that cannot be read or parsed raises LoadRulesError."""
+    shipped = path is None
+    path = _file_path() if shipped else path
+    with _doc_lock:
+        if shipped and path in _doc_cache:
+            return _doc_cache[path]
+        try:
+            with open(path, encoding="utf-8") as handle:
+                doc = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise LoadRulesError("cannot read %s: %s" % (path, exc)) from None
+        _check_document(doc, path)
+        if shipped:
+            _doc_cache[path] = doc
+        return doc
+
+
+def _in_range(row, version):
+    # A bound compares on as many numbers as it has: max_nps "7.2" holds
+    # 7.2.1.11. A row with no bounds holds every version.
+    lo, hi = row.get("min_nps"), row.get("max_nps")
+    if lo is not None:
+        bound = catalog.parse_version(lo)
+        if version[:len(bound)] < bound:
+            return False
+    if hi is not None:
+        bound = catalog.parse_version(hi)
+        if version[:len(bound)] > bound:
+            return False
+    return True
+
+
+def _active(rows, version):
+    """The active rows in the version range, in rule_order."""
+    return [r for r in sorted(rows, key=lambda r: r["rule_order"])
+            if r["is_active"] and _in_range(r, version)]
+
+
+def _statement(doc, key, version, values):
+    for row in _active(doc["statements"], version):
+        if row["key"] == key:
+            def fill(m):
+                try:
+                    return values[m.group(1)]
+                except KeyError:
+                    raise LoadRulesError("statement %r: unknown placeholder "
+                                         "{%s}" % (key, m.group(1))) from None
+            return _PLACEHOLDER_RE.sub(fill, row["sql"])
+    raise LoadRulesError("bulk-load.json has no active statement %r for NPS "
+                         "%s" % (key, ".".join(map(str, version))))
+
+
+def _first_match(rows, version, field, text, what):
+    for row in _active(rows, version):
+        if re.match(row[field], text, re.S):
+            return row
+    raise LoadRulesError("bulk-load.json has no active %s row for %r"
+                         % (what, text))
+
+
+# ---------------------------------------------------------------- names and SQL
+
+def _check_name(what, name):
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise core.ProgrammingError(
+            "%s must be a non-empty name with no NUL character (got %r)"
+            % (what, name))
+    return name
+
+
+def _ident(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _literal(text):
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _parse_columns(columns):
+    """None, or [(name, TYPE or None)] from names and (name, type) pairs."""
+    if columns is None:
+        return None
+    if isinstance(columns, (str, bytes)) or not isinstance(
+            columns, collections.abc.Iterable):
+        raise core.ProgrammingError(
+            "columns must be a list of names or (name, type) pairs")
+    out, seen = [], set()
+    for item in columns:
+        if isinstance(item, str):
+            name, sql_type = item, None
+        elif (isinstance(item, (list, tuple)) and len(item) == 2
+              and (item[1] is None or isinstance(item[1], str))):
+            name, sql_type = item
+        else:
+            raise core.ProgrammingError(
+                "columns: %r is not a name or a (name, type) pair" % (item,))
+        _check_name("a column name", name)
+        if sql_type is not None:
+            sql_type = " ".join(sql_type.split())
+            if not _SQL_TYPE_RE.match(sql_type):
+                raise core.ProgrammingError(
+                    "columns: %r is not a column type such as INTEGER, "
+                    "NUMERIC(12,2) or NVARCHAR(40)" % (sql_type,))
+            sql_type = sql_type.upper()
+        if name in seen:
+            raise core.ProgrammingError("columns: %r is given twice" % name)
+        seen.add(name)
+        out.append((name, sql_type))
+    if not out:
+        raise core.ProgrammingError("columns must not be empty")
+    return out
+
+
+# ---------------------------------------------------------------- value kinds
+
+def value_kind(value):
+    """The kind of a Python value (bulk-load.json value_kinds), or None for
+    None. The only list of types in this module. A value of another type
+    raises ProgrammingError."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, numbers.Integral):
+        return "integer"
+    if isinstance(value, decimal.Decimal):
+        return "decimal"
+    if isinstance(value, numbers.Real):
+        return "float"
+    if isinstance(value, datetime.datetime):
+        return "timestamp"
+    if isinstance(value, datetime.date):
+        return "date"
+    if isinstance(value, datetime.time):
+        return "time"
+    if isinstance(value, str):
+        return "text"
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "bytes"
+    raise core.ProgrammingError("a %s value cannot load; give int, float, "
+                                "Decimal, bool, date, datetime, time, str or "
+                                "bytes" % type(value).__name__)
+
+
+def _python_text(value, kind, float_form):
+    """The text form of a Python value (bulk-load.json value_kinds), or
+    bytes for the kind bytes. ValueError says why a value cannot load."""
+    if kind == "boolean":
+        return "1" if value else "0"
+    if kind == "integer":
+        return str(int(value))
+    if kind == "decimal":
+        if not value.is_finite():
+            raise ValueError("a NaN or infinite Decimal cannot load")
+        return format(value, "f")
+    if kind == "float":
+        f = float(value)
+        if float_form == "positional":
+            if f != f or f in (float("inf"), float("-inf")):
+                raise ValueError("NaN or infinity cannot load into a NUMERIC "
+                                 "column")
+            return format(decimal.Decimal(repr(f)), "f")
+        return repr(f)
+    if kind == "timestamp":
+        if value.tzinfo is not None:
+            raise ValueError("a datetime with a time zone: NPS TIMESTAMP has "
+                             "none; give a naive datetime")
+        if getattr(value, "nanosecond", 0):
+            raise ValueError("a timestamp with nanoseconds: NPS keeps "
+                             "microseconds")
+        return value.isoformat(sep=" ")
+    if kind == "date":
+        return value.isoformat()
+    if kind == "time":
+        if value.tzinfo is not None:
+            raise ValueError("a time with a time zone; give a naive time")
+        return value.isoformat()
+    if kind == "bytes":
+        return bytes(value)
+    return value
+
+
+def _strptime(fmt_plain, fmt_fraction):
+    def parse(text):
+        return datetime.datetime.strptime(
+            text, fmt_fraction if "." in text else fmt_plain)
+    return parse
+
+
+# CSV: after a text_rules pattern matches, the value must also convert to
+# its kind; otherwise the next rule is tried ("2024-13-45" is text).
+_TEXT_CHECKS = {
+    "integer": int,
+    "decimal": decimal.Decimal,
+    "float": float,
+    "boolean": lambda t: {"1": 1, "0": 0}[t],
+    "date": _strptime("%Y-%m-%d", "%Y-%m-%d"),
+    "timestamp": _strptime("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"),
+    "time": _strptime("%H:%M:%S", "%H:%M:%S.%f"),
+    "text": str,
+}
+
+
+class _TextRules(object):
+    def __init__(self, doc, version):
+        self.rules = []
+        for row in _active(doc["text_rules"], version):
+            if row["kind"] not in _TEXT_CHECKS:
+                raise LoadRulesError("text_rules: the kind %r cannot come "
+                                     "from CSV text" % row["kind"])
+            self.rules.append((re.compile(row["pattern"], re.S), row["kind"]))
+
+    def kind(self, text):
+        for pattern, kind in self.rules:
+            if pattern.fullmatch(text):
+                try:
+                    _TEXT_CHECKS[kind](text)
+                except (ValueError, ArithmeticError, KeyError):
+                    continue
+                return kind
+        raise LoadRulesError("text_rules: no rule reads the value %r" % text)
+
+
+# ---------------------------------------------------------------- columns
+
+class _Col(object):
+    """One loaded column: its name, its SQL type, how its values are
+    written, and (for a new column) the statistics of its values."""
+
+    def __init__(self, name, sql_type):
+        self.name = name
+        self.sql_type = sql_type
+        self.kinds = set()
+        self.min_value = self.max_value = None
+        self.int_digits = 0
+        self.scale = 0
+        self.max_chars = 0
+        self.max_bytes = 0
+        self.encoding = self.float_form = None
+        self.refusals = ()
+
+    def observe(self, kind, value, csv_text=None):
+        """Collect the kind and the statistics of one value (pass 1)."""
+        self.kinds.add(kind)
+        if csv_text is not None:
+            # load_csv: a conflict of kinds makes the column text, so the
+            # length of every value counts.
+            self.max_chars = max(self.max_chars, len(csv_text))
+        if kind == "integer":
+            v = int(value)
+            self.min_value = v if self.min_value is None else min(self.min_value, v)
+            self.max_value = v if self.max_value is None else max(self.max_value, v)
+            self.int_digits = max(self.int_digits, len(str(abs(v))))
+        elif kind == "decimal":
+            whole, _dot, frac = format(abs(value), "f").partition(".")
+            self.int_digits = max(self.int_digits, len(whole.lstrip("0")))
+            self.scale = max(self.scale, len(frac))
+        elif kind == "text":
+            self.max_chars = max(self.max_chars, len(value))
+        elif kind == "bytes":
+            self.max_bytes = max(self.max_bytes, len(value))
+
+    def stats(self):
+        return {"min_value": self.min_value, "max_value": self.max_value,
+                "precision": max(1, self.int_digits + self.scale),
+                "scale": self.scale, "max_chars": max(1, self.max_chars),
+                "max_bytes": max(1, self.max_bytes)}
+
+    def bind_rules(self, doc, version):
+        """The write rules of the column type (column_encodings,
+        float_text_rules, value_refusals)."""
+        t = self.sql_type.upper()
+        self.encoding = _first_match(doc["column_encodings"], version,
+                                     "format_type_pattern", t,
+                                     "column_encodings")["encoding"]
+        self.float_form = _first_match(doc["float_text_rules"], version,
+                                       "format_type_pattern", t,
+                                       "float_text_rules")["form"]
+        self.refusals = [
+            (re.compile(r["text_pattern"],
+                        re.S | (re.I if r["ignore_case"] else 0)), r["reason"])
+            for r in _active(doc["value_refusals"], version)
+            if re.match(r["format_type_pattern"], t, re.S)]
+
+
+def _merge_kind(doc, version, col, conflict_kind, label):
+    kinds = sorted(col.kinds - {None})
+    if not kinds:
+        return doc["null_kind"]
+    kind = kinds[0]
+    for other in kinds[1:]:
+        merged = None
+        for row in _active(doc["kind_merge"], version):
+            if set(row["kinds"]) == {kind, other}:
+                merged = row["result"]
+                break
+        if merged is None:
+            if conflict_kind is None:
+                raise core.ProgrammingError(
+                    "%s: column %s holds %s and %s values; give its type in "
+                    "columns" % (label, col.name, kind, other))
+            return conflict_kind
+        kind = merged
+    return kind
+
+
+def _type_for(doc, version, col, kind, label):
+    stats = col.stats()
+    for row in _active(doc["type_rules"], version):
+        if row["kind"] != kind:
+            continue
+        ok = True
+        for lim in row["limits"]:
+            value = stats.get(lim["stat"])
+            if value is None or ("min" in lim and value < lim["min"]) or \
+                    ("max" in lim and value > lim["max"]):
+                ok = False
+                break
+        if ok:
+            return _PLACEHOLDER_RE.sub(lambda m: str(stats[m.group(1)]),
+                                       row["template"])
+    raise LoadRulesError(
+        "%s: no type rule of bulk-load.json fits the %s values of column %s "
+        "(%s); give its type in columns"
+        % (label, kind, col.name, ", ".join(
+            "%s=%s" % kv for kv in sorted(stats.items()))))
+
+
+# ---------------------------------------------------------------- the writer
+
+class _Writer(object):
+    """Escapes and encodes the fields of one record (escape_rules)."""
+
+    def __init__(self, rules):
+        self.null = rules["null_marker"].encode("ascii")
+        self.delim = rules["delimiter"].encode("ascii")
+        self.end = rules["record_end"].encode("ascii")
+        escape = rules["escape"]
+        chars = "".join(re.escape(c) for c in rules["escaped_characters"])
+        self.text_re = re.compile("[" + chars + "]")
+        self.text_sub = lambda s: self.text_re.sub(lambda m: escape + m.group(0), s)
+        bchars = b"".join(re.escape(c.encode("ascii"))
+                          for c in rules["escaped_characters"])
+        self.bytes_re = re.compile(b"[" + bchars + b"]")
+        bescape = escape.encode("ascii")
+        self.bytes_sub = lambda b: self.bytes_re.sub(lambda m: bescape + m.group(0), b)
+        self.refused = rules["refused_characters"]
+        self.refused_bytes = [c.encode("latin-1") for c in self.refused]
+
+    def field(self, col, value):
+        """The bytes of one field. value is None, str or bytes. ValueError
+        says why the value cannot load."""
+        if value is None:
+            return self.null
+        if col.encoding == "binary":
+            if not isinstance(value, bytes):
+                raise ValueError("the column type %s takes bytes, not text"
+                                 % col.sql_type)
+            for c in self.refused_bytes:
+                if c in value:
+                    raise ValueError("the byte 0x%02x cannot load (the "
+                                     "server refuses it)" % ord(c))
+            return self.bytes_sub(value)
+        if isinstance(value, bytes):
+            raise ValueError("bytes cannot load into the column type %s"
+                             % col.sql_type)
+        for c in self.refused:
+            if c in value:
+                raise ValueError("the character U+%04X cannot load (the "
+                                 "server refuses it)" % ord(c))
+        for pattern, reason in col.refusals:
+            if pattern.fullmatch(value):
+                raise ValueError("%r cannot load into %s: %s"
+                                 % (value, col.sql_type, reason))
+        text = self.text_sub(value)
+        try:
+            return text.encode(_CODECS[col.encoding])
+        except UnicodeEncodeError as exc:
+            # Never replace a character: the caller must see the value.
+            bad = exc.object[exc.start:exc.end]
+            raise ValueError(
+                "%s cannot hold the character %s (U+%04X)"
+                % (col.encoding.upper(), bad[:1], ord(bad[:1])
+                   if bad else 0)) from None
+
+
+# ---------------------------------------------------------------- CSV reader
+
+def _csv_records(path, delimiter, quote, rules):
+    """Yield (line number, [field]) of a CSV file (csv_rules). A field is
+    None for an unquoted empty field and '' for a quoted empty field."""
+    start_field, unquoted, quoted, after_quote = 0, 1, 2, 3
+    try:
+        handle = open(path, encoding=rules["encoding"], newline="")
+    except OSError as exc:
+        raise core.ClientFileError("load_csv: cannot open %r: %s"
+                                   % (path, exc), exc) from exc
+    with handle:
+        fields, buf, state, rec_line, line_no = [], [], start_field, 0, 0
+        was_quoted = False
+        try:
+            for line in handle:
+                line_no += 1
+                if line_no == 1 and rules["strip_bom"] and line.startswith("﻿"):
+                    line = line[1:]
+                if state == start_field and not fields:
+                    rec_line = line_no
+                    if rules["skip_empty_lines"] and line in ("\n", "\r", "\r\n", ""):
+                        continue
+                    if quote is None or quote not in line:
+                        # The fast path: a record on one line with no quote.
+                        yield rec_line, [f if f != "" else None for f in
+                                         line.rstrip("\r\n").split(delimiter)]
+                        continue
+                i, n = 0, len(line)
+                while i < n:
+                    ch = line[i]
+                    i += 1
+                    if state == quoted:
+                        if ch == quote:
+                            state = after_quote
+                        else:
+                            buf.append(ch)
+                        continue
+                    if state == after_quote and ch == quote:
+                        buf.append(ch)          # "" inside a quoted field
+                        state = quoted
+                        continue
+                    if ch == delimiter or ch in "\r\n":
+                        value = "".join(buf)
+                        fields.append(value if (value or was_quoted) else None)
+                        buf, was_quoted, state = [], False, start_field
+                        if ch != delimiter:
+                            yield rec_line, fields
+                            fields = []
+                            if ch == "\r" and i < n and line[i] == "\n":
+                                i += 1
+                            rec_line = line_no + 1
+                        continue
+                    if state == after_quote:
+                        raise core.ProgrammingError(
+                            "load_csv: line %d: the character %r follows a "
+                            "closing quote" % (line_no, ch))
+                    if state == start_field and ch == quote:
+                        state, was_quoted = quoted, True
+                        continue
+                    state = unquoted
+                    buf.append(ch)
+        except UnicodeDecodeError as exc:
+            raise core.DataError("load_csv: line %d of %r is not %s: %s"
+                                 % (line_no + 1, path, rules["encoding"],
+                                    exc)) from None
+        if state == quoted:
+            raise core.ProgrammingError(
+                "load_csv: the quoted field that starts on line %d has no "
+                "closing quote" % rec_line)
+        if buf or fields or was_quoted:
+            value = "".join(buf)
+            fields.append(value if (value or was_quoted) else None)
+            yield rec_line, fields
+
+
+# ---------------------------------------------------------------- the load
+
+def _check_common(table, schema, create, max_errors):
+    _check_name("table", table)
+    if schema is not None:
+        _check_name("schema", schema)
+    if create not in _CREATE_VALUES:
+        raise core.ProgrammingError("create must be one of %s (got %r)"
+                                    % (", ".join(_CREATE_VALUES), create))
+    if isinstance(max_errors, bool) or not isinstance(max_errors, int) \
+            or max_errors < 0:
+        raise core.ProgrammingError("max_errors must be an integer of 0 or "
+                                    "more (got %r)" % (max_errors,))
+
+
+def _resolve(conn, doc, version, table, schema):
+    """(schema, [(name, FORMAT_TYPE)] or None when the table does not
+    exist). The columns come from the catalog 'columns' query."""
+    if schema is None:
+        cur = conn.cursor()
+        try:
+            cur.execute(_statement(doc, "current_schema", version, {}))
+            row = cur.fetchone()
+        finally:
+            cur.close()
+        if not row or not isinstance(row[0], str) or not row[0]:
+            raise core.OperationalError("load: the server gave no current "
+                                        "schema (%r)" % (row,))
+        schema = row[0]
+    try:
+        rows = catalog.query(conn, "columns", schema=schema, relation=table)
+    except catalog.ObjectNotFoundError:
+        return schema, None
+    kind = rows[0]["relation_type"]
+    if kind not in doc["target_relation_types"]:
+        raise core.ProgrammingError("load: %s.%s is a %s, not a table"
+                                    % (schema, table, kind))
+    return schema, [(r["attname"], r["format_type"].upper()) for r in rows]
+
+
+def _plan(label, names, given, existing, schema, table):
+    """The _Col list in load order. names is None when only the table or
+    `columns` can give them."""
+    given_types = dict(given) if given else {}
+    if given:
+        names = [n for n, _t in given]
+    if existing is not None:
+        by_name = dict(existing)
+        if names is None:
+            names = [n for n, _t in existing]
+        cols = []
+        for n in names:
+            if n not in by_name:
+                raise core.ProgrammingError(
+                    "%s: %s.%s has no column %r (names are as NPS stores "
+                    "them; the columns are %s)"
+                    % (label, schema, table, n,
+                       ", ".join(c for c, _t in existing)))
+            # The type of the table decides, also when columns gives one.
+            cols.append(_Col(n, by_name[n]))
+        return cols
+    if names is None:
+        raise core.ProgrammingError(
+            "%s: %s.%s does not exist, and the rows give no column names: "
+            "pass columns" % (label, schema, table))
+    seen = set()
+    for n in names:
+        _check_name("a column name", n)
+        if n in seen:
+            raise core.ProgrammingError("%s: the column %r is given twice"
+                                        % (label, n))
+        seen.add(n)
+    return [_Col(n, given_types.get(n)) for n in names]
+
+
+def _set_expected(conn, path):
+    conn._ext_expected_load = path
+    conn._ext_expected_served = False
+
+
+def _clear_expected(conn):
+    served = bool(getattr(conn, "_ext_expected_served", False))
+    conn._ext_expected_load = None
+    conn._ext_expected_served = False
+    return served
+
+
+def _bad_rows(work, cols, line_of):
+    """The bad rows that the server logged in the .nzlog file of the load
+    ("Found bad records"): row is the 1-based record of the file."""
+    bad = []
+    try:
+        names = sorted(os.listdir(work))
+    except OSError:
+        return bad
+    for name in names:
+        if not name.endswith(".nzlog") and ".nzlog." not in name:
+            continue
+        with open(os.path.join(work, name), encoding="utf-8",
+                  errors="replace") as handle:
+            for line in handle:
+                hit = core._BULK_BAD_RE.match(line)
+                if hit:
+                    row, colno = int(hit.group(1)), int(hit.group(2))
+                    item = {"row": row,
+                            "column": (cols[colno - 1].name
+                                       if 0 < colno <= len(cols) else colno),
+                            "type": hit.group(3).strip(),
+                            "reason": hit.group(4).strip()}
+                    if line_of is not None and 0 < row <= len(line_of):
+                        item["line"] = line_of[row - 1]
+                    bad.append(item)
+    return bad
+
+
+def _describe_bad(bad):
+    shown = "; ".join(
+        "row %d%s (column %s, %s): %s" % (
+            b["row"], " line %d" % b["line"] if "line" in b else "",
+            b["column"], b["type"], b["reason"]) for b in bad[:10])
+    return shown + ("; and %d more" % (len(bad) - 10) if len(bad) > 10 else "")
+
+
+def _drop_created(conn, sql, qualified, label):
+    """A table that the helper created in the caller's transaction must
+    not stay after a failed load."""
+    if getattr(conn, "_sock", None) is None:
+        return  # the server rolls back the transaction of a closed session
+    if conn._tx_failed:
+        conn.log.warning("%s: the load failed and the transaction is "
+                         "aborted; rollback() removes the table %s that the "
+                         "load created (it cannot commit)", label, qualified)
+        return
+    if not conn.in_transaction:
+        return
+    cur = conn.cursor()
+    try:
+        cur.execute(sql)
+    except Exception as exc:
+        conn.log.warning("%s: DROP TABLE %s after the failed load failed: "
+                         "%s; rollback() removes it", label, qualified, exc)
+    finally:
+        cur.close()
+
+
+def _load(conn, label, table, schema, create, max_errors, given, names,
+          pass1, pass2, conflict_kind, line_of):
+    """The common load. pass1() yields (row label, values) for the
+    statistics; pass2(cols, out) writes the records and returns the count.
+    Returns LoadResult."""
+    doc = document()
+    version = catalog.server_version(conn)
+    schema, existing = _resolve(conn, doc, version, table, schema)
+    if existing is None and create == "never":
+        raise catalog.ObjectNotFoundError(
+            "%s: the table %s.%s does not exist and create='never'"
+            % (label, schema, table))
+    cols = _plan(label, names, given, existing, schema, table)
+    qualified = _ident(schema) + "." + _ident(table)
+    create_sql = None
+    if existing is None:
+        if any(c.sql_type is None for c in cols):
+            # Every value of the file or of the rows, never a sample.
+            pass1(cols)
+            for col in cols:
+                if col.sql_type is None:
+                    kind = _merge_kind(doc, version, col, conflict_kind, label)
+                    col.sql_type = _type_for(doc, version, col, kind, label)
+        create_sql = _statement(doc, "create_table", version, {
+            "table": qualified,
+            "columns": ", ".join(_ident(c.name) + " " + c.sql_type
+                                 for c in cols)})
+    for col in cols:
+        col.bind_rules(doc, version)
+    writer = _Writer(doc["escape_rules"])
+
+    root = getattr(conn, "_local_data_dir", None)
+    try:
+        # A private directory (mode 0700), inside local_data_dir when it
+        # is set, so that the driver's containment checks pass unchanged.
+        work = tempfile.mkdtemp(prefix="smartwire-load-",
+                                dir=os.path.realpath(root) if root else None)
+    except OSError as exc:
+        raise core.ClientFileError("%s: cannot create the temporary "
+                                   "directory: %s" % (label, exc), exc) from exc
+    try:
+        data = os.path.join(os.path.realpath(work), "rows.txt")
+        try:
+            fd = os.open(data, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                         getattr(os, "O_NOFOLLOW", 0) |
+                         getattr(os, "O_CLOEXEC", 0) |
+                         getattr(os, "O_BINARY", 0), 0o600)
+        except OSError as exc:
+            raise core.ClientFileError("%s: cannot create the data file: %s"
+                                       % (label, exc), exc) from exc
+        with os.fdopen(fd, "wb") as out:
+            sent = pass2(cols, writer, out)
+        result = _execute(conn, doc, version, label, qualified, cols,
+                          create_sql, data, work, sent, max_errors, line_of)
+    finally:
+        try:
+            shutil.rmtree(work)
+        except OSError as exc:
+            conn.log.warning("%s: cannot remove the temporary directory %r: "
+                             "%s", label, work, exc)
+    return result
+
+
+def _execute(conn, doc, version, label, qualified, cols, create_sql, data,
+             work, sent, max_errors, line_of):
+    insert_sql = _statement(doc, "insert", version, {
+        "table": qualified,
+        "target_columns": ", ".join(_ident(c.name) for c in cols),
+        "file": _literal(data),
+        "external_columns": ", ".join(_ident(c.name) + " " + c.sql_type
+                                      for c in cols),
+        "options": " ".join(
+            "%s %s" % (r["option"], _PLACEHOLDER_RE.sub(
+                lambda m: {"maxerrors": str(max_errors + 1),
+                           "logdir": _literal(os.path.realpath(work))}[m.group(1)],
+                r["value"]))
+            for r in _first_per_option(doc["using_options"], version)),
+    })
+    # Under autocommit the helper owns one transaction for CREATE TABLE and
+    # the INSERT, so that a failure leaves neither a table nor rows. With
+    # autocommit off it runs in the caller's transaction and never commits.
+    own_tx = bool(conn.autocommit)
+    created = False
+    bad = []
+    try:
+        with conn.transaction() if own_tx else contextlib.nullcontext():
+            cur = conn.cursor()
+            try:
+                if create_sql is not None:
+                    cur.execute(create_sql)
+                    created = True
+                if sent == 0:
+                    inserted = 0
+                else:
+                    _set_expected(conn, data)
+                    try:
+                        cur.execute(insert_sql)
+                    except core.DatabaseError as exc:
+                        bad = _bad_rows(work, cols, line_of)
+                        if bad:
+                            raise BadRowsError(
+                                "%s: the server refused %d of %d rows, and "
+                                "max_errors is %d, so nothing is loaded: %s"
+                                % (label, len(bad), sent, max_errors,
+                                   _describe_bad(bad)), bad, sent) from exc
+                        raise
+                    finally:
+                        served = _clear_expected(conn)
+                    if not served:
+                        # A count from a file that the driver did not send
+                        # is no proof of a load.
+                        raise core.OperationalError(
+                            "%s: the server did not read the client file of "
+                            "the load; nothing is loaded" % label)
+                    tag = cur.statusmessage or ""
+                    m = _TAG_RE.match(tag)
+                    if m is None:
+                        raise core.OperationalError(
+                            "%s: the INSERT gave the command tag %r, not "
+                            "'INSERT 0 <rows>'" % (label, tag))
+                    inserted = int(m.group(1))
+                    if inserted > sent:
+                        raise core.OperationalError(
+                            "%s: the server inserted %d rows, but %d were "
+                            "sent" % (label, inserted, sent))
+                    bad = _bad_rows(work, cols, line_of)
+                    if sent - inserted > max_errors:
+                        # MAXERRORS should have failed the statement; a
+                        # load never drops a row in silence.
+                        raise BadRowsError(
+                            "%s: the server inserted %d of %d rows, and "
+                            "max_errors is %d: %s%s" % (
+                                label, inserted, sent, max_errors,
+                                _describe_bad(bad) or "no bad row is logged",
+                                "; the load is rolled back" if own_tx else
+                                "; the inserted rows are in your open "
+                                "transaction: call rollback()"),
+                            bad, sent)
+            finally:
+                cur.close()
+    except BaseException:
+        if created and not own_tx:
+            _drop_created(conn, _statement(doc, "drop_table", version,
+                                           {"table": qualified}),
+                          qualified, label)
+        raise
+    result = LoadResult(qualified, sent, inserted, created, bad)
+    conn.log.info("%s: %s: %d rows sent, %d inserted, %d rejected", label,
+                  qualified, sent, inserted, result.rejected)
+    if result.rejected:
+        conn.log.warning("%s: %s: %d rows rejected (max_errors %d): %s",
+                         label, qualified, result.rejected, max_errors,
+                         _describe_bad(bad) or "no bad row is logged")
+    return result
+
+
+def _first_per_option(rows, version):
+    seen, out = set(), []
+    for row in _active(rows, version):
+        if row["option"] not in seen:
+            seen.add(row["option"])
+            out.append(row)
+    return out
+
+
+def _row_error(label, where, col, exc):
+    return core.DataError("%s: %s, column %s: %s" % (label, where, col, exc))
+
+
+# ---------------------------------------------------------------- load_rows
+
+def load_rows(conn, table, rows, columns=None, schema=None,
+              create="if_missing", max_errors=0):
+    """Load rows from memory into a table (CATALOG-AND-LOAD.md 7.1).
+
+    rows: sequences (lists, tuples) or mappings (dicts). With mappings the
+    column names are the keys of the first row, and every row must have
+    exactly these keys. columns: names, or (name, type) pairs; for a new
+    table a pair gives the type, a bare name takes the type from the type
+    rules of bulk-load.json (every value counts). For an existing table
+    the table's types decide. schema None is the current schema.
+    create: 'if_missing' (the default) or 'never'. max_errors: the number
+    of bad rows that the load may leave out (default 0: one bad row fails
+    the load). Returns LoadResult."""
+    label = "load_rows"
+    _check_common(table, schema, create, max_errors)
+    given = _parse_columns(columns)
+    if rows is None or isinstance(rows, (str, bytes, bytearray)) or \
+            isinstance(rows, collections.abc.Mapping) or \
+            not isinstance(rows, collections.abc.Iterable):
+        raise core.ProgrammingError("load_rows: rows must be a list of rows")
+    if not isinstance(rows, (list, tuple)):
+        rows = list(rows)
+    mapping = bool(rows) and isinstance(rows[0], collections.abc.Mapping)
+    names = None
+    if mapping and not given:
+        names = list(rows[0].keys())
+
+    def values_of(k, row, cols):
+        if mapping:
+            if not isinstance(row, collections.abc.Mapping):
+                raise core.ProgrammingError("load_rows: row %d is not a "
+                                            "mapping like row 1" % k)
+            if set(row.keys()) != set(c.name for c in cols):
+                # An extra key would be a value that the load drops.
+                raise core.ProgrammingError(
+                    "load_rows: row %d has the keys %s, and the loaded "
+                    "columns are %s" % (k, sorted(row.keys()),
+                                        [c.name for c in cols]))
+            return [row[c.name] for c in cols]
+        if isinstance(row, (str, bytes, bytearray)) or \
+                isinstance(row, collections.abc.Mapping) or \
+                not isinstance(row, collections.abc.Sequence):
+            raise core.ProgrammingError("load_rows: row %d is not a list "
+                                        "or a tuple" % k)
+        if len(row) != len(cols):
+            raise core.ProgrammingError(
+                "load_rows: row %d has %d values, and %d columns are loaded"
+                % (k, len(row), len(cols)))
+        return row
+
+    def kind_of(k, col, value):
+        try:
+            return value_kind(value)
+        except core.ProgrammingError as exc:
+            raise _row_error(label, "row %d" % k, col.name, exc) from None
+
+    def pass1(cols):
+        for k, row in enumerate(rows, 1):
+            for col, value in zip(cols, values_of(k, row, cols)):
+                kind = kind_of(k, col, value)
+                if kind is not None:
+                    col.observe(kind, value)
+
+    def pass2(cols, writer, out):
+        n = 0
+        for k, row in enumerate(rows, 1):
+            fields = []
+            for col, value in zip(cols, values_of(k, row, cols)):
+                kind = kind_of(k, col, value)
+                try:
+                    text = None if kind is None else _python_text(
+                        value, kind, col.float_form)
+                    fields.append(writer.field(col, text))
+                except ValueError as exc:
+                    raise _row_error(label, "row %d" % k, col.name,
+                                     exc) from None
+            out.write(writer.delim.join(fields) + writer.end)
+            n += 1
+        return n
+
+    return _load(conn, label, table, schema, create, max_errors, given,
+                 names, pass1, pass2, None, None)
+
+
+# ---------------------------------------------------------------- load_csv
+
+def load_csv(conn, table, path, header=True, delimiter=",", quote='"',
+             columns=None, schema=None, create="if_missing", max_errors=0):
+    """Load a CSV file into a table (CATALOG-AND-LOAD.md 7.1).
+
+    The file is UTF-8 (csv_rules of bulk-load.json). header=True: the
+    first record names the columns; `columns` (names, or (name, type)
+    pairs) replaces those names. An unquoted empty field is NULL and a
+    quoted empty field ("") is the empty string. For a new table the type
+    of each column comes from the text rules and the type rules: the
+    helper reads EVERY row of the file before it decides. The values go
+    to the server as their CSV text. Returns LoadResult; a bad row names
+    its CSV line."""
+    label = "load_csv"
+    _check_common(table, schema, create, max_errors)
+    given = _parse_columns(columns)
+    path = os.fspath(path)
+    for what, ch, may_be_none in (("delimiter", delimiter, False),
+                                  ("quote", quote, True)):
+        if ch is None and may_be_none:
+            continue
+        if not isinstance(ch, str) or len(ch) != 1 or ch in "\r\n":
+            raise core.ProgrammingError("load_csv: %s must be one character, "
+                                        "not CR or LF (got %r)" % (what, ch))
+    if quote == delimiter:
+        raise core.ProgrammingError("load_csv: the quote and the delimiter "
+                                    "must differ")
+    doc = document()
+    rules = doc["csv_rules"]
+
+    def records():
+        it = _csv_records(path, delimiter, quote, rules)
+        if header:
+            first = next(it, None)
+            if first is None:
+                raise core.ProgrammingError("load_csv: %r has no header line"
+                                            % path)
+        return it
+
+    names = None
+    if header:
+        first = next(_csv_records(path, delimiter, quote, rules), None)
+        if first is None:
+            raise core.ProgrammingError("load_csv: %r has no header line"
+                                        % path)
+        if not given:
+            names = list(first[1])
+            for n in names:
+                if n is None or n == "":
+                    raise core.ProgrammingError("load_csv: the header on line "
+                                                "%d has an empty name"
+                                                % first[0])
+    line_of = array("q")
+    text_rules = []
+
+    def checked(line, fields, cols):
+        if len(fields) != len(cols):
+            raise core.ProgrammingError(
+                "load_csv: line %d has %d fields, and %d columns are loaded"
+                % (line, len(fields), len(cols)))
+        return fields
+
+    def pass1(cols):
+        if not text_rules:
+            text_rules.append(_TextRules(doc, catalog.server_version(conn)))
+        reader = text_rules[0]
+        for line, fields in records():
+            for col, text in zip(cols, checked(line, fields, cols)):
+                if text is not None:
+                    kind = reader.kind(text)
+                    value = (int(text) if kind == "integer" else
+                             decimal.Decimal(text) if kind == "decimal" else
+                             text)
+                    col.observe(kind, value, csv_text=text)
+
+    def pass2(cols, writer, out):
+        n = 0
+        for line, fields in records():
+            row = []
+            for col, text in zip(cols, checked(line, fields, cols)):
+                try:
+                    row.append(writer.field(col, text))
+                except ValueError as exc:
+                    raise _row_error(label, "row %d (line %d)" % (n + 1, line),
+                                     col.name, exc) from None
+            out.write(writer.delim.join(row) + writer.end)
+            line_of.append(line)
+            n += 1
+        return n
+
+    return _load(conn, label, table, schema, create, max_errors, given,
+                 names, pass1, pass2, rules["conflict_kind"], line_of)

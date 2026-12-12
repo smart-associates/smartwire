@@ -351,6 +351,9 @@ ROWID = DBAPITypeObject("ROWID", 26)
 # #977: the connection pool.
 from smartwire.pool import (Pool, PooledConnection,  # noqa: E402
                             PoolTimeoutError, create_pool)
+# CATALOG-AND-LOAD.md section 7: the bulk-load helper.
+from smartwire.load import (load_rows, load_csv, LoadResult,  # noqa: E402
+                            BadRowsError)
 
 # #614: __all__ must hold names (str). It held the objects, so
 # `from smartwire import *` raised TypeError.
@@ -370,7 +373,8 @@ __all__ = [
     "PGEnum", "PGJson", "PGJsonb", "PGTsvector", "PGText", "PGVarchar",
     "LogOptions", "STRING", "NUMBER", "DATETIME", "BINARY", "ROWID",
     "apilevel", "threadsafety", "paramstyle",
-    "Pool", "PooledConnection", "PoolTimeoutError", "create_pool"]
+    "Pool", "PooledConnection", "PoolTimeoutError", "create_pool",
+    "load_rows", "load_csv", "LoadResult", "BadRowsError"]
 
 """Version string for smartwire.
     .. versionadded:: 1.9.11

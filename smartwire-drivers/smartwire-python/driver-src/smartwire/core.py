@@ -3262,6 +3262,11 @@ class Connection():
     # #739: the server sent an external-table parser abort ('x').
     _extab_parser_abort = False
     _extab_file_error = None
+    # CATALOG-AND-LOAD.md section 7: during a load statement of
+    # smartwire.load, the canonical path of its own temporary file. The
+    # server may then read that file and no other.
+    _ext_expected_load = None
+    _ext_expected_served = False
     # #342: the typed table results; connect(text_values=True) sets it.
     _text_values = False
     # #656: False (the default) refuses an unload to a file that exists;
@@ -7533,6 +7538,18 @@ class Connection():
                       "Host version=%d ", format,
                       blockSize, hostversion)
 
+        expected = self._ext_expected_load
+        if expected is not None and os.path.realpath(filename) != expected:
+            # CATALOG-AND-LOAD.md section 7: the load helper wrote exactly
+            # one file for this statement. Any other file that the server
+            # names is refused, also when local_data_dir is not set: a
+            # server must not read other client files through the helper.
+            self._ext_refuse(
+                "external-table path refused: the load helper sent the file "
+                "%r, and the server asked for %r" % (expected, filename))
+            self._send_load_error()
+            return
+
         load_from = self._checked_ext_path(filename)
         if load_from is not None and self._local_data_dir:
             # The parent check above does not follow a symlink at the final
@@ -7633,6 +7650,9 @@ class Connection():
         self._write(val)
         self._flush()
         self.log.info("sent EXTAB_SOCK_DONE to reader")
+        if expected is not None:
+            # The load helper checks that the server read its file.
+            self._ext_expected_served = True
 
     def _load_failed(self, e, filename, filehandle):
         """#29, #292: a client file that does not open, or a read error

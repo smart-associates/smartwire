@@ -282,8 +282,9 @@ def validate(doc):
     xrules = _rows(doc, "text_rules", errors)
     _unique_orders(xrules, None, errors, "text_rules")
     for where, row in xrules:
-        if row.get("kind") not in KINDS:
-            errors.append("%s: kind must be a kind" % where)
+        if row.get("kind") not in KINDS or row.get("kind") == "bytes":
+            # CSV text cannot carry bytes.
+            errors.append("%s: kind must be a kind other than bytes" % where)
         _compiles(row.get("pattern"), where, errors)
     active = _last_catches_all(xrules, "text_rules", errors)
     if active and (active[-1].get("kind") != "text" or active[-1].get("pattern") != "^.*$"):
