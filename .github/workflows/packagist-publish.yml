@@ -20,7 +20,10 @@
 #    the files a Composer user gets): the file list, the composer.json rules
 #    and the README. test/composer_smoke.sh installs the split with Composer
 #    from a local repository and uses every class through
-#    vendor/autoload.php. The job uploads a git bundle of the split history.
+#    vendor/autoload.php. Then the job reads the public mirror: its branch
+#    main must be an ancestor of the split commit, or the publish job cannot
+#    push a fast-forward. An empty mirror passes, and so does a rerun of an
+#    older release (see 2a). The job uploads a git bundle of the split history.
 # 2. The publish job runs in the environment "packagist". An admin creates
 #    that environment: it allows only the tags php-v*, and it needs the
 #    owner's approval. The job runs no code of the repository.
@@ -29,7 +32,9 @@
 #       push with the deploy key PHP_MIRROR_DEPLOY_KEY. It never forces: a
 #       push that is not a fast-forward fails the job. A tag vX.Y.Z on the
 #       same commit is a success; on another commit the job fails before any
-#       push. ssh trusts only the host keys of github.com that GitHub
+#       push. A rerun of an older release (its tag on the split commit, and
+#       main of the mirror holds that commit) pushes nothing. Then it reads
+#       the tag and main back from the mirror. ssh trusts only the host keys of github.com that GitHub
 #       publishes (https://api.github.com/meta, "ssh_keys"). The key file is
 #       0600 and the step deletes it at the end.
 #    b. It asks Packagist to read the mirror
@@ -153,6 +158,37 @@ jobs:
           git bundle create "$RUNNER_TEMP/mirror/php-mirror.bundle" refs/heads/php-mirror
           echo "$split" > "$RUNNER_TEMP/mirror/split-commit"
           bash smartwire-drivers/smartwire-php/test/composer_smoke.sh "$RUNNER_TEMP/mirror/php-mirror.bundle" "$version" smartwire-drivers/smartwire-c/build/libsmartwire.so
+      - name: The mirror can take the split commit
+        # The mirror is public, so this check needs no secret. It finds a
+        # push that is not a fast-forward before the approval, not after.
+        working-directory: .
+        env:
+          MIRROR_HTTPS: https://github.com/smart-associates/smartwire-php
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          split=$(cat "$RUNNER_TEMP/mirror/split-commit")
+          export GIT_TERMINAL_PROMPT=0
+          git ls-remote "$MIRROR_HTTPS" > "$RUNNER_TEMP/mirror-refs"
+          main=$(awk '$2 == "refs/heads/main" {print $1}' "$RUNNER_TEMP/mirror-refs")
+          if [ -z "$main" ]; then
+            echo "The mirror has no branch main: the publish job creates it"
+            exit 0
+          fi
+          git fetch -q --no-tags "$MIRROR_HTTPS" refs/heads/main
+          if git merge-base --is-ancestor FETCH_HEAD "$split"; then
+            echo "The branch main of the mirror ($main) is an ancestor of the split commit $split"
+            exit 0
+          fi
+          # A rerun of an older release: the tag of this release is on the
+          # split commit, and main of the mirror holds that commit already.
+          tag="v${GITHUB_REF_NAME#php-v}"
+          have=$(awk -v t="refs/tags/$tag" '$2 == t "^{}" {peeled = $1} $2 == t {plain = $1} END {print (peeled != "" ? peeled : plain)}' "$RUNNER_TEMP/mirror-refs")
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$have" = "$split" ] && git merge-base --is-ancestor "$split" FETCH_HEAD; then
+            echo "The mirror has $tag on $split, and main ($main) holds it: the publish job pushes nothing"
+            exit 0
+          fi
+          fail "The branch main of the mirror ($main) is not an ancestor of the split commit $split, so the push cannot be a fast-forward. Do not force the mirror. The owner decides the repair."
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {name: php-mirror, path: "${{ runner.temp }}/mirror/", if-no-files-found: error}
 
@@ -190,38 +226,69 @@ jobs:
           # The key file goes with the folder, also after a failure.
           trap 'rm -rf "$work"' EXIT
           (umask 077 && printf '%s\n' "$PHP_MIRROR_DEPLOY_KEY" > "$work/key")
+          # No child process (git, ssh) gets the key in its environment.
+          unset PHP_MIRROR_DEPLOY_KEY
           printf '%s' "$GITHUB_HOST_KEYS" > "$work/known_hosts"
           export GIT_SSH_COMMAND="ssh -i $work/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$work/known_hosts -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes"
           git init -q --bare "$work/repo.git"
           git -C "$work/repo.git" fetch -q "$PWD/mirror/php-mirror.bundle" refs/heads/php-mirror:refs/heads/php-mirror
           [ "$(git -C "$work/repo.git" rev-parse refs/heads/php-mirror)" = "$split" ] || fail "The bundle does not hold the split commit $split"
 
-          # The tag of the mirror: absent, on the split commit, or on another
-          # commit (an error, before any push). read_tag runs in this shell,
-          # not in $( ), so a failed ls-remote stops the step.
-          read_tag() {
-            git -C "$work/repo.git" ls-remote --tags "$MIRROR_URL" > "$work/tags"
-            have=$(awk -v t="refs/tags/$tag" '$2 == t "^{}" {peeled = $1} $2 == t {plain = $1} END {print (peeled != "" ? peeled : plain)}' "$work/tags")
+          # The refs of the mirror: "have" is the commit of the tag (empty
+          # when absent), "main" the commit of main (empty when absent), and
+          # "holds" is yes when main holds the split commit. read_refs runs
+          # in this shell, not in $( ), so a failed git command stops the step.
+          read_refs() {
+            git -C "$work/repo.git" ls-remote "$MIRROR_URL" > "$work/refs"
+            have=$(awk -v t="refs/tags/$tag" '$2 == t "^{}" {peeled = $1} $2 == t {plain = $1} END {print (peeled != "" ? peeled : plain)}' "$work/refs")
+            main=$(awk '$2 == "refs/heads/main" {print $1}' "$work/refs")
+            holds=no
+            if [ -n "$main" ]; then
+              git -C "$work/repo.git" fetch -q --no-tags "$MIRROR_URL" refs/heads/main
+              if git -C "$work/repo.git" merge-base --is-ancestor "$split" FETCH_HEAD; then
+                holds=yes
+              fi
+            fi
           }
-          read_tag
-          refs=("$split:refs/heads/main")
+          read_refs
+          # The tag is absent: push main and the tag. The tag is on the split
+          # commit: push main only when main does not hold the split commit
+          # (a rerun of an older release pushes nothing). The tag is on
+          # another commit: fail before any push.
           if [ -z "$have" ]; then
-            refs+=("$split:refs/tags/$tag")
+            refs=("$split:refs/heads/main" "$split:refs/tags/$tag")
           elif [ "$have" = "$split" ]; then
             echo "The mirror has the tag $tag on $split already"
+            if [ "$holds" = yes ]; then
+              refs=()
+            else
+              refs=("$split:refs/heads/main")
+            fi
           else
             fail "The mirror has the tag $tag on $have, not on the split commit $split"
           fi
-          # No "+" and no --force: a push that is not a fast-forward fails.
-          # --atomic: the branch and the tag both change, or neither does.
-          git -C "$work/repo.git" push --atomic "$MIRROR_URL" "${refs[@]}"
+          if [ "${#refs[@]}" -gt 0 ]; then
+            # No "+" and no --force: a push that is not a fast-forward fails.
+            # --atomic: the branch and the tag both change, or neither does.
+            git -C "$work/repo.git" push --atomic "$MIRROR_URL" "${refs[@]}"
+          else
+            echo "The branch main of the mirror ($main) holds $split: nothing to push"
+          fi
 
-          # Read the result back from the mirror.
-          main=$(git -C "$work/repo.git" ls-remote --heads "$MIRROR_URL" refs/heads/main | awk '{print $1}')
-          [ "$main" = "$split" ] || fail "The branch main of the mirror is ${main:-absent}, not $split"
-          read_tag
+          # Read the result back from the mirror. After a push of main, main
+          # is the split commit. Else main holds it.
+          pushed_main=no
+          for ref in "${refs[@]}"; do
+            [ "$ref" != "$split:refs/heads/main" ] || pushed_main=yes
+          done
+          read_refs
           [ "$have" = "$split" ] || fail "The tag $tag of the mirror is on ${have:-nothing}, not on $split"
-          echo "The mirror has main and $tag on $split"
+          if [ "$pushed_main" = yes ]; then
+            [ "$main" = "$split" ] || fail "The branch main of the mirror is ${main:-absent}, not $split"
+          else
+            [ "$holds" = yes ] || fail "The branch main of the mirror (${main:-absent}) does not hold $split"
+          fi
+          echo "The mirror has $tag on $split, and main ($main) holds it"
       - name: Ask Packagist to read the mirror
         shell: bash
         env:
@@ -239,6 +306,8 @@ jobs:
           # curl reads the header from a 0600 file and the body from stdin,
           # so the token is not in the process list.
           (umask 077 && printf 'Authorization: Bearer %s:%s\n' "$PACKAGIST_USERNAME" "$PACKAGIST_API_TOKEN" > "$work/auth")
+          # No child process (jq, curl) gets the token in its environment.
+          unset PACKAGIST_API_TOKEN
           code=$(jq -cn --arg url "$MIRROR_REPOSITORY" '{repository: $url}' | curl -sS --max-time 60 -o "$work/answer" -w '%{http_code}' -X POST "$PACKAGIST_UPDATE_URL" -H "Content-Type: application/json" -H "User-Agent: smartwire-packagist-publish" -H "@$work/auth" --data-binary @-) || fail "No answer from packagist.org"
           body=$(tr -d '\r\n' < "$work/answer")
           case "$code" in

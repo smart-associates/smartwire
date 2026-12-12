@@ -9,7 +9,10 @@ and asks Packagist to read it. Four parts:
    accident.
 2. The real push step runs against a local "mirror" behind a fake ssh: it
    pushes main and the tag, a second run changes nothing, and it never
-   forces. The fake ssh checks the key file and the host key options.
+   forces. The fake ssh checks the key file and the host key options. A
+   hook on the mirror changes the refs after the push, and the read-back
+   fails. The real fast-forward step of the check job runs against a local
+   "public mirror".
 3. The real Packagist step runs against a local HTTP server: it sends the
    documented request, and it fails closed on each bad answer.
 4. scripts/ci/registry_packages.py composer refuses a bad dist archive, and
@@ -64,6 +67,9 @@ PACKAGIST_ENV = {"PACKAGIST_USERNAME": "${{ vars.PACKAGIST_USERNAME }}",
 SPLIT = 'git subtree split -q --prefix=smartwire-drivers/smartwire-php "$GITHUB_SHA"'
 TREE = '"$GITHUB_SHA:smartwire-drivers/smartwire-php"'
 PUSH = 'git -C "$work/repo.git" push --atomic "$MIRROR_URL" "${refs[@]}"'
+FF_ENV = {"MIRROR_HTTPS": "https://github.com/smart-associates/smartwire-php"}
+FF_FAIL = ('fail "The branch main of the mirror ($main) is not an ancestor of the split commit $split, so the push '
+           'cannot be a fast-forward. Do not force the mirror. The owner decides the repair."')
 
 
 def _ci_php_runs():
@@ -119,7 +125,7 @@ def problems(text, ci_runs):
             and steps[0].get("with") == {"persist-credentials": False, "fetch-depth": 0}):
         bad.append("check: the first step is not a full checkout without credentials")
     runs = [st for st in steps if "run" in st]
-    anc = [st for st in runs if "merge-base --is-ancestor" in st["run"]]
+    anc = [st for st in runs if "merge-base --is-ancestor" in st["run"] and "origin/main" in st["run"]]
     if not (len(anc) == 1 and runs[0] is anc[0] and anc[0].get("if") == "github.event_name == 'push'"
             and '"$GITHUB_SHA" origin/main' in anc[0]["run"] and "exit 1" in anc[0]["run"]):
         bad.append("check: the first command does not refuse a tag off origin/main")
@@ -155,6 +161,22 @@ def problems(text, ci_runs):
             bad.append("check: no Composer install of the split")
         if 'git bundle create "$RUNNER_TEMP/mirror/php-mirror.bundle" refs/heads/php-mirror' not in body:
             bad.append("check: no bundle of the split history")
+    ff = [st for st in steps if st.get("name") == "The mirror can take the split commit"]
+    if not (len(ff) == 1 and len(steps) > 1 and steps[-2] is ff[0] and ff[0].get("env") == FF_ENV
+            and ff[0].get("working-directory") == "."):
+        bad.append("check: no fast-forward check of the public mirror before the upload")
+    else:
+        body = ff[0]["run"]
+        for need, sentence in (
+                ("set -euo pipefail\n", "the fast-forward step does not start with set -euo pipefail"),
+                ('git ls-remote "$MIRROR_HTTPS" > "$RUNNER_TEMP/mirror-refs"', "the mirror refs are not read"),
+                ('git fetch -q --no-tags "$MIRROR_HTTPS" refs/heads/main', "main of the mirror is not fetched"),
+                ('if git merge-base --is-ancestor FETCH_HEAD "$split"; then', "main is not compared with the split"),
+                ('if [ "$GITHUB_EVENT_NAME" = push ] && [ "$have" = "$split" ] && '
+                 'git merge-base --is-ancestor "$split" FETCH_HEAD; then', "the rerun rule is not exact"),
+                (FF_FAIL, "a mirror that is not an ancestor does not fail")):
+            if need not in body:
+                bad.append("check: " + sentence)
     upload = [st for st in steps if st.get("uses", "").startswith("actions/upload-artifact@")]
     if not (len(upload) == 1 and steps[-1] is upload[0]
             and upload[0].get("with") == {"name": "php-mirror", "path": "${{ runner.temp }}/mirror/",
@@ -198,7 +220,11 @@ def problems(text, ci_runs):
             ('fail "The mirror has the tag $tag on $have, not on the split commit $split"',
              "a tag on another commit does not fail"),
             ('[ "$main" = "$split" ] || fail', "the step does not read the branch back"),
-            ('[ "$have" = "$split" ] || fail', "the step does not read the tag back")):
+            ('[ "$holds" = yes ] || fail', "the step does not read back that main holds the split"),
+            ('[ "$have" = "$split" ] || fail', "the step does not read the tag back"),
+            ('  if [ "$holds" = yes ]; then\n    refs=()\n', "a rerun of an older release does not skip the push"),
+            ('> "$work/key")\n# No child process (git, ssh) gets the key in its environment.\nunset PHP_MIRROR_DEPLOY_KEY\n',
+             "the deploy key stays in the environment")):
         if need not in body:
             bad.append("publish: " + sentence)
     if re.search(r"StrictHostKeyChecking=(no|accept-new|off)", code):
@@ -209,7 +235,9 @@ def problems(text, ci_runs):
             ('[ -n "$PACKAGIST_API_TOKEN" ] || fail', "an empty token does not fail"),
             ('-H "@$work/auth"', "the token is not sent from a file"),
             ('2??) ;;', "a status other than 2xx does not fail"),
-            ('[ "$status" = success ] || fail', "an answer without status success does not fail")):
+            ('[ "$status" = success ] || fail', "an answer without status success does not fail"),
+            ('> "$work/auth")\n# No child process (jq, curl) gets the token in its environment.\nunset PACKAGIST_API_TOKEN\n',
+             "the token stays in the environment")):
         if need not in body:
             bad.append("publish: " + sentence)
     if "Re-run failed jobs" not in text:
@@ -297,6 +325,19 @@ MUTATIONS = [
     ("      - run: php --version", "      - run: echo ${{ secrets.PACKAGIST_API_TOKEN }}\n      - run: php --version",
      "check: reads a secret"),
     ("Re-run failed jobs", "Run it again", "how to recover"),
+    ("      - name: The mirror can take the split commit\n", "      - name: Fast-forward\n", "no fast-forward check"),
+    ("          MIRROR_HTTPS: https://github.com/smart-associates/smartwire-php\n",
+     "          MIRROR_HTTPS: https://github.com/smart-associates/smartwire\n", "no fast-forward check"),
+    ('if git merge-base --is-ancestor FETCH_HEAD "$split"; then', 'if true; then', "main is not compared"),
+    ('[ "$have" = "$split" ] && git merge-base', '[ -n "$have" ] && git merge-base', "rerun rule is not exact"),
+    ('[ "$GITHUB_EVENT_NAME" = push ] && [ "$have"', '[ -n "$GITHUB_EVENT_NAME" ] && [ "$have"', "rerun rule"),
+    ("          fail \"The branch main of the mirror ($main) is not an ancestor",
+     "          echo \"The branch main of the mirror ($main) is not an ancestor", "not an ancestor does not fail"),
+    ('[ "$holds" = yes ] || fail', '[ -n "$holds" ] || fail', "main holds the split"),
+    ("            if [ \"$holds\" = yes ]; then\n              refs=()\n",
+     "            if [ \"$holds\" = maybe ]; then\n              refs=()\n", "does not skip the push"),
+    ("          unset PHP_MIRROR_DEPLOY_KEY\n", "", "deploy key stays in the environment"),
+    ("          unset PACKAGIST_API_TOKEN\n", "", "token stays in the environment"),
 ]
 
 
@@ -323,7 +364,8 @@ mode = stat.S_IMODE(os.stat(key).st_mode)
 known = [o.split("=", 1)[1] for o in opts if o.startswith("UserKnownHostsFile=")][0]
 with open(log, "a") as f:
     f.write(json.dumps({"opts": opts, "key_mode": mode, "key": open(key).read(), "key_path": key,
-                        "known_hosts": open(known).read(), "host": args[-2]}) + "\n")
+                        "known_hosts": open(known).read(), "host": args[-2],
+                        "key_in_env": "PHP_MIRROR_DEPLOY_KEY" in os.environ}) + "\n")
 os.chdir(os.environ["FAKE_GITHUB"])
 sys.exit(subprocess.call(["sh", "-c", args[-1]]))
 '''
@@ -359,12 +401,17 @@ def split(tmp_path):
     return repo, first, second
 
 
-def _mirror(tmp_path):
-    """The fake GitHub: an empty bare repository at the path of the mirror."""
+def _mirror(tmp_path, hook=None):
+    """The fake GitHub: an empty bare repository at the path of the mirror.
+    hook: shell commands for its post-receive hook (they run after each push)."""
     root = tmp_path / "github"
     bare = root / "smart-associates/smartwire-php.git"
     bare.parent.mkdir(parents=True)
     _git(tmp_path, "init", "-q", "--bare", str(bare))
+    if hook:
+        path = bare / "hooks/post-receive"
+        path.write_text("#!/bin/sh\n" + hook + "\n")
+        path.chmod(0o755)
     return root, bare
 
 
@@ -410,7 +457,7 @@ def test_the_push_fills_an_empty_mirror_and_a_second_run_changes_nothing(tmp_pat
     run, records, left = _push(tmp_path, repo, second)
     assert run.returncode == 0, run.stdout + run.stderr
     assert _refs(bare) == {"refs/heads/main": second, "refs/tags/v0.2.12": second}
-    assert "The mirror has main and v0.2.12 on " + second in run.stdout
+    assert "The mirror has v0.2.12 on %s, and main (%s) holds it" % (second, second) in run.stdout
     # ssh got the deploy key in a 0600 file, and only the published host keys.
     assert records and all(r["host"] == "git@github.com" for r in records)
     for r in records:
@@ -419,6 +466,7 @@ def test_the_push_fills_an_empty_mirror_and_a_second_run_changes_nothing(tmp_pat
         assert {"StrictHostKeyChecking=yes", "IdentitiesOnly=yes", "GlobalKnownHostsFile=/dev/null",
                 "BatchMode=yes"} <= set(r["opts"])
         assert not os.path.exists(r["key_path"]), "the key file stays on the runner"
+        assert r["key_in_env"] is False, "ssh got the deploy key in its environment"
     assert left == [], "the step leaves files in TMPDIR"
     assert DEPLOY_KEY not in run.stdout + run.stderr
     # The second run of the same tag: success, and nothing changes.
@@ -472,6 +520,83 @@ def test_a_tag_on_another_commit_fails_before_any_push(tmp_path, split):
     assert _refs(bare) == {"refs/tags/v0.2.12": first}, "the step pushed main before it failed"
 
 
+def test_a_rerun_of_an_older_release_pushes_nothing(tmp_path, split):
+    """The tag is on the split commit and main holds it: success, no push."""
+    repo, first, second = split
+    root, bare = _mirror(tmp_path)
+    assert _push(tmp_path, repo, first, ref="php-v0.2.11")[0].returncode == 0
+    assert _push(tmp_path, repo, second, ref="php-v0.2.12")[0].returncode == 0
+    run, _, _ = _push(tmp_path, repo, first, ref="php-v0.2.11")
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "The branch main of the mirror (%s) holds %s: nothing to push" % (second, first) in run.stdout
+    assert "The mirror has v0.2.11 on %s, and main (%s) holds it" % (first, second) in run.stdout
+    assert _refs(bare) == {"refs/heads/main": second, "refs/tags/v0.2.11": first, "refs/tags/v0.2.12": second}
+
+
+def test_a_tag_on_the_split_with_main_behind_pushes_main_only(tmp_path, split):
+    """The tag is on the split commit, but main does not hold it: push main."""
+    repo, first, second = split
+    root, bare = _mirror(tmp_path)
+    _git(repo, "push", "-q", str(bare), "%s:refs/heads/main" % first, "%s:refs/tags/v0.2.12" % second)
+    run, _, _ = _push(tmp_path, repo, second)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "The mirror has the tag v0.2.12 on %s already" % second in run.stdout
+    assert _refs(bare) == {"refs/heads/main": second, "refs/tags/v0.2.12": second}
+
+
+@pytest.mark.parametrize("hook, expect", [
+    # The mirror moves main back after the push.
+    ("git update-ref refs/heads/main $(git rev-parse refs/heads/main~1)", "The branch main of the mirror is "),
+    # The mirror drops the tag after the push.
+    ("git update-ref -d refs/tags/v0.2.12", "The tag v0.2.12 of the mirror is on nothing"),
+])
+def test_the_read_back_finds_a_push_that_did_not_land(tmp_path, split, hook, expect):
+    repo, first, second = split
+    root, bare = _mirror(tmp_path, hook=hook)
+    run, _, left = _push(tmp_path, repo, second)
+    assert run.returncode != 0
+    assert "::error::" + expect in run.stdout, run.stdout + run.stderr
+    assert left == []
+
+
+def test_the_read_back_finds_a_main_that_lost_the_split_after_a_rerun(tmp_path, split):
+    """A rerun pushes nothing, then main must still hold the split commit.
+    No push means no hook, so the fake ssh moves main: on its third call
+    (the ls-remote of the read-back) main goes to a foreign commit."""
+    repo, first, second = split
+    root, bare = _mirror(tmp_path)
+    assert _push(tmp_path, repo, first, ref="php-v0.2.11")[0].returncode == 0
+    assert _push(tmp_path, repo, second, ref="php-v0.2.12")[0].returncode == 0
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q", "-b", "main")
+    foreign = _commit(other, "foreign.txt")
+    # The first read sees main = second. Before the read-back, main moves to
+    # a commit that does not hold the split commit.
+    counter = tmp_path / "reads"
+    (tmp_path / "github" / "move.sh").write_text(
+        "n=$(cat %s 2>/dev/null || echo 0); n=$((n+1)); echo $n > %s\n"
+        "if [ $n -eq 3 ]; then git -C %s fetch -q %s main && git -C %s update-ref refs/heads/main %s; fi\n"
+        % (counter, counter, bare, other, bare, foreign))
+    run, _, _ = _push_with_move(tmp_path, repo, first, ref="php-v0.2.11")
+    assert run.returncode != 0
+    assert "::error::The branch main of the mirror (%s) does not hold %s" % (foreign, first) in run.stdout, \
+        run.stdout + run.stderr
+
+
+def _push_with_move(tmp_path, repo, commit, ref):
+    """_push, with a fake ssh that runs github/move.sh before each command."""
+    global FAKE_SSH
+    saved = FAKE_SSH
+    FAKE_SSH = saved.replace('os.chdir(os.environ["FAKE_GITHUB"])',
+                             'subprocess.call(["sh", os.path.join(os.environ["FAKE_GITHUB"], "move.sh")])\n'
+                             'os.chdir(os.environ["FAKE_GITHUB"])')
+    try:
+        return _push(tmp_path, repo, commit, ref=ref)
+    finally:
+        FAKE_SSH = saved
+
+
 @pytest.mark.parametrize("change, expect", [
     ({"key": ""}, "The secret PHP_MIRROR_DEPLOY_KEY of the environment packagist is empty"),
     ({"ref": "php-v0.2"}, "The tag php-v0.2 is not php-vX.Y.Z"),
@@ -496,8 +621,100 @@ def test_a_failed_ssh_fails_the_step(tmp_path, split):
     repo, first, second = split
     run, records, left = _push(tmp_path, repo, second)  # no fake GitHub folder
     assert run.returncode != 0
-    assert "The mirror has main" not in run.stdout
+    assert "holds it" not in run.stdout
     assert left == []
+
+
+def _check_ff(tmp_path, repo, commit, mirror, event="push", ref="php-v0.2.12"):
+    """Run the real fast-forward step of the check job. repo holds the split
+    commit (as the checkout does); mirror is the path of the public mirror."""
+    doc = yaml.safe_load(WORKFLOW.read_text())
+    [step] = [st for st in doc["jobs"]["check"]["steps"] if st.get("name") == "The mirror can take the split commit"]
+    runner = tmp_path / "runner"
+    shutil.rmtree(runner, ignore_errors=True)
+    (runner / "mirror").mkdir(parents=True)
+    (runner / "mirror/split-commit").write_text(commit + "\n")
+    env = _git_env()
+    env.update({"HOME": str(tmp_path), "RUNNER_TEMP": str(runner), "GITHUB_REF_NAME": ref,
+                "GITHUB_EVENT_NAME": event, "MIRROR_HTTPS": str(mirror)})
+    return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]], cwd=str(repo),
+                          env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                          timeout=120)
+
+
+def test_the_check_job_passes_an_empty_mirror(tmp_path, split):
+    repo, first, second = split
+    root, bare = _mirror(tmp_path)
+    run = _check_ff(tmp_path, repo, second, bare)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "The mirror has no branch main" in run.stdout
+
+
+def test_the_check_job_passes_a_fast_forward(tmp_path, split):
+    repo, first, second = split
+    root, bare = _mirror(tmp_path)
+    _git(repo, "push", "-q", str(bare), "%s:refs/heads/main" % first)
+    run = _check_ff(tmp_path, repo, second, bare, event="workflow_dispatch")
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "is an ancestor of the split commit" in run.stdout
+
+
+def test_the_check_job_refuses_a_diverged_mirror(tmp_path, split):
+    repo, first, second = split
+    root, bare = _mirror(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q", "-b", "main")
+    foreign = _commit(other, "foreign.txt")
+    _git(other, "push", "-q", str(bare), "main")
+    run = _check_ff(tmp_path, repo, second, bare)
+    assert run.returncode != 0
+    assert "::error::The branch main of the mirror (%s) is not an ancestor of the split commit %s" % (foreign, second) \
+        in run.stdout, run.stdout + run.stderr
+
+
+@pytest.mark.parametrize("event, tag_on, ok", [
+    ("push", "first", True),               # a rerun of the older release
+    ("push", None, False),                 # an older release that was never published
+    ("push", "second", False),             # the tag is on another commit
+    ("workflow_dispatch", "first", False),  # a manual run on an older commit
+])
+def test_the_check_job_and_an_older_release(tmp_path, split, event, tag_on, ok):
+    repo, first, second = split
+    root, bare = _mirror(tmp_path)
+    _git(repo, "push", "-q", str(bare), "%s:refs/heads/main" % second)
+    if tag_on:
+        _git(repo, "push", "-q", str(bare), "%s:refs/tags/v0.2.11" % {"first": first, "second": second}[tag_on])
+    run = _check_ff(tmp_path, repo, first, bare, event=event, ref="php-v0.2.11")
+    assert (run.returncode == 0) is ok, run.stdout + run.stderr
+    if ok:
+        assert "the publish job pushes nothing" in run.stdout
+    else:
+        assert "::error::The branch main of the mirror (%s) is not an ancestor" % second in run.stdout
+
+
+def test_the_check_job_refuses_a_tag_on_the_split_with_a_diverged_main(tmp_path, split):
+    """The tag is on the split commit, but main does not hold it: the
+    rerun rule does not apply, and the push of main cannot work."""
+    repo, first, second = split
+    root, bare = _mirror(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q", "-b", "main")
+    foreign = _commit(other, "foreign.txt")
+    _git(other, "push", "-q", str(bare), "main")
+    _git(repo, "push", "-q", str(bare), "%s:refs/tags/v0.2.12" % second)
+    run = _check_ff(tmp_path, repo, second, bare)
+    assert run.returncode != 0
+    assert "::error::The branch main of the mirror (%s) is not an ancestor" % foreign in run.stdout, \
+        run.stdout + run.stderr
+
+
+def test_the_check_job_fails_when_the_mirror_cannot_be_read(tmp_path, split):
+    repo, first, second = split
+    run = _check_ff(tmp_path, repo, second, tmp_path / "no-such-mirror.git")
+    assert run.returncode != 0
+    assert "The mirror has no branch main" not in run.stdout
 
 
 # ---- part 3: the Packagist step, against a local server ----------------------------
@@ -539,7 +756,15 @@ def _packagist(tmp_path, answer=GOOD, user="smartuser", token=TOKEN, down=False)
         server.server_close()
     temp = tmp_path / "tmp"
     temp.mkdir()
-    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "TMPDIR": str(temp), "NO_PROXY": "127.0.0.1",
+    # A curl in front of the real one: it records whether it got the token
+    # in its environment.
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "curl").write_text("#!/bin/sh\n[ -z \"${PACKAGIST_API_TOKEN+x}\" ] || echo token > %s\nexec %s \"$@\"\n"
+                                % (tmp_path / "curl-env", shutil.which("curl")))
+    (tools / "curl").chmod(0o755)
+    env = {"PATH": "%s:%s" % (tools, os.environ["PATH"]), "HOME": str(tmp_path), "TMPDIR": str(temp),
+           "NO_PROXY": "127.0.0.1",
            "PACKAGIST_USERNAME": user, "PACKAGIST_API_TOKEN": token,
            "PACKAGIST_UPDATE_URL": base + "/api/update-package",
            "MIRROR_REPOSITORY": step["env"]["MIRROR_REPOSITORY"]}
@@ -566,6 +791,7 @@ def test_packagist_gets_the_documented_request(tmp_path, answer):
     assert "packagist.org answered HTTP %d" % answer[0] in run.stdout
     assert TOKEN not in run.stdout + run.stderr
     assert left == [], "the header file with the token stays on the runner"
+    assert not (tmp_path / "curl-env").exists(), "curl got the token in its environment"
 
 
 @pytest.mark.parametrize("change, expect", [
