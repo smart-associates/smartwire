@@ -20,6 +20,8 @@ for mod in ("smartwire_singer.tap", "smartwire_singer.target"):
     except ImportError as exc:
         text = str(exc)
         assert "smartwire_async" in text and "pip install" in text, text
+        # smartwire-async is on PyPI: the command must install it from there.
+        assert "pip install smartwire-async" in text, text
         assert exc.__suppress_context__, "the chained traceback must be hidden"
     else:
         raise AssertionError("%s must fail when smartwire_async is missing" % mod)

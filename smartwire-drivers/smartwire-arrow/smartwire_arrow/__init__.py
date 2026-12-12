@@ -49,16 +49,17 @@ except ImportError:  # pragma: no cover - dev-checkout convenience
     try:
         import smartwire_async
     except ImportError:
-        # #785: smartwire_async is not on PyPI, so pip cannot fetch it as a
-        # dependency. Name the package and the install command, and drop the
-        # chained traceback, which hides the fix.
+        # #785: name the package and the install command, and drop the
+        # chained traceback, which hides the fix. smartwire-async is on PyPI
+        # and smartwire-arrow declares it, so pip installs it. This
+        # error comes only when someone removed it or copied this package
+        # without pip.
         raise ImportError(
             "smartwire-arrow needs the smartwire_async package, which is not installed. "
-            "It is not on PyPI. Install it from the smartwire repository: "
-            "pip install /path/to/smartwire-drivers/smartwire-python-async"
+            "Install it with: pip install smartwire-async"
         ) from None
 
-__version__ = "0.2.0"
+__version__ = "0.3.29"
 __all__ = ["to_arrow", "to_polars", "register_duckdb", "query_duckdb",
            "connect", "fetch_arrow", "unload_arrow", "unload_arrow_async",
            "unload_parquet", "unload_parquet_async", "stream_arrow",

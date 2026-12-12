@@ -27,8 +27,12 @@ These packages are published. Each row was checked by an install from the regist
 | .NET | [NuGet](https://www.nuget.org/packages/SmartAssociates.SmartWire) | `SmartAssociates.SmartWire` | `dotnet add package SmartAssociates.SmartWire` |
 | Node.js | [npm](https://www.npmjs.com/package/smartwire) | `smartwire` | `npm install smartwire` |
 | Ruby | [RubyGems](https://rubygems.org/gems/smartwire) | `smartwire` | `gem install smartwire` |
+| R | [r-universe](https://smart-associates.r-universe.dev/smartwire) | `smartwire` | `install.packages("smartwire", repos = c("https://smart-associates.r-universe.dev", "https://cloud.r-project.org"))` |
+| PHP | [Packagist](https://packagist.org/packages/smart-associates/smartwire) | `smart-associates/smartwire` | `composer require smart-associates/smartwire` |
 
 `smartwire-python` on [PyPI](https://pypi.org/project/smartwire-python/) is an alias that installs `smartwire`.
+
+The PHP package needs `ext-ffi` and libsmartwire 0.2.12 or later. Composer installs PHP code only: get libsmartwire from the `smartwire` package in the [installers](installers/README.md).
 
 The other drivers install from the [installers](installers/README.md) or from their folder in [`smartwire-drivers/`](smartwire-drivers/). This table gets a row when a driver reaches its registry.
 
@@ -95,7 +99,9 @@ server — or an on-path attacker — answers that TLS is unavailable. Kerberos
 driver's README.
 
 **TLS in release 0.2.8:** every driver that supports TLS offers TLS 1.2 or
-later only, and none uses OpenSSL security level 0. The R driver has no TLS.
+later only, and none uses OpenSSL security level 0. The R driver gets TLS
+from compiled code that links OpenSSL; a build without OpenSSL refuses every
+TLS setting.
 NPS 7.x needs `enable_tls_v12 = true` in `postgresql.conf`. NPS 7.2 sessions
 have no forward secrecy: each driver with TLS logs one warning, and `require_forward_secrecy` refuses them. The JDBC driver on a
 JDK that disables `TLS_RSA_*` needs a security-properties file for NPS 7.x.

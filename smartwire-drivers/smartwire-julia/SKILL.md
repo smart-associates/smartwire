@@ -27,8 +27,10 @@ networks. No build step.
   SSL_CTX_set_security_level(0) accepts NPS 7's weak self-signed certs.
 - Julia parse gotcha: a `?:` ternary cannot span lines with a comment
   before the `:` — use if/else.
-- **Registry publication is GATED** — nothing outside our GitHub until the
-  user explicitly says. The blog says "coming soon".
+- Registry publication: the package is ready for the Julia General registry
+  (registration with subdir=smartwire-drivers/smartwire-julia). Only the
+  coordinator posts the JuliaRegistrator comment. Never change the uuid in
+  Project.toml: General keys the package by that uuid.
 
 ## Status — COMPLETE & live-tested (2026-07-22)
 All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 lab appliance (NPS 11.2, SHA-256): both result formats (PG 'D' + dbos full

@@ -297,7 +297,11 @@ jobs:
           python smartwire-arrow/test/encoding_958_test.py
           python smartwire-arrow/test/unload_990_test.py
           python smartwire-arrow/test/stream_990_test.py
-      - name: rebuild the four Python packages from source
+          # The ImportError when smartwire_async is missing names the PyPI
+          # install command of smartwire-async.
+          python smartwire-arrow/test/missing_async_785_test.py
+          python smartwire-singer/test/missing_async_785_test.py
+      - name: rebuild the Python packages from source
         # #941: the same build as .github/workflows/pypi-publish.yml: each
         # wheel is built from its sdist, so a file missing from an sdist
         # fails here and not at release time. PIP_CONSTRAINT pins the build

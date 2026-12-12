@@ -52,8 +52,10 @@ Kerberos claim for NPS 11.2 (lab user there isn't Kerberos-mapped).
   (same trade asyncpg makes for COPY).
 - Ported from the debugged reference drivers — passed the full live E2E on
   the first run, with both generations exercised CONCURRENTLY via gather.
-- **PyPI publication is GATED** — nothing outside our GitHub until the
-  user explicitly says. The blog says "coming soon".
+- PyPI publication: the tag `py-vasync-X.Y.Z` publishes smartwire-async,
+  smartwire-arrow and smartwire-singer together through
+  `.github/workflows/pypi-publish.yml`, after the owner approves. The
+  three packages have one version.
 
 ## Status — COMPLETE & live-tested (2026-07-22)
 Both the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 lab appliance (NPS 11.2,

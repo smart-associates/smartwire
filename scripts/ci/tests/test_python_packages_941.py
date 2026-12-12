@@ -42,8 +42,7 @@ pip install --force-reinstall --no-deps smartwire
 
 - [Docs](https://github.com/smart-associates/smartwire/blob/main/README.md)
 
-IBM is a trademark. Not affiliated with or endorsed by IBM.
-"""
+""" + pp.NOTICE + "\n"
 CLASSIFIERS = ["Development Status :: 5 - Production/Stable",
                "Programming Language :: Python :: 3"]
 
@@ -58,8 +57,12 @@ def fake_trove(monkeypatch):
 
 
 def _fields(pkg, **change):
-    deps = {None: ["scramp>=1.4.5"], "exact": ["smartwire==" + V],
-            "driver": ["SQLAlchemy>=1.4", "smartwire>=" + V]}[pkg["requires"]]
+    version = change.get("Version", V)
+    deps = {None: ["scramp>=1.4.5"], "exact": ["smartwire==" + version],
+            "driver": ["SQLAlchemy>=1.4", "smartwire>=" + V],
+            "none": [],
+            "async": ["pyarrow>=10", "smartwire-async>=" + version,
+                      'polars>=0.20; extra == "polars"']}[pkg["requires"]]
     f = {
         "Name": pkg["name"], "Version": V,
         "Summary": "Driver for IBM Netezza Performance Server (NPS) and IBM PureData System for Analytics.",
@@ -126,6 +129,20 @@ def test_the_good_set_passes(tmp_path):
     ("smartwire", {"Classifier": ["Framework :: SQLAlchemy"]}, "not a valid trove classifier"),
     ("smartwire", {"Classifier": CLASSIFIERS + ["License :: OSI Approved :: MIT License"]}, "PEP 639 forbids both"),
     ("smartwire", {"Description-Content-Type": "text/x-rst"}, "text/markdown"),
+    # PyPI normalises smartwire_async to the project smartwire-async, but
+    # the page then shows the other spelling. The name must be exact.
+    ("smartwire-async", {"Name": "smartwire_async"}, "Name is 'smartwire_async'"),
+    # smartwire_arrow and smartwire_singer import smartwire_async: without
+    # the Requires-Dist, the package installs and the import fails.
+    ("smartwire-arrow", {"Requires-Dist": ["pyarrow>=10"]}, "must have smartwire-async>="),
+    ("smartwire-singer", {"Requires-Dist": []}, "must have smartwire-async>="),
+    ("smartwire-singer", {"Requires-Dist": ["smartwire-async"]}, "must have smartwire-async>="),
+    # A lower bound below the release lets pip keep an older smartwire-async.
+    ("smartwire-arrow", {"Requires-Dist": ["pyarrow>=10", "smartwire-async>=0.2.0"]},
+     "must have smartwire-async>="),
+    ("smartwire-async", {"Requires-Dist": ["scramp>=1.4.5"]}, "must have no Requires-Dist"),
+    ("smartwire-async", {"Keywords": ",".join(pp.KEYWORDS)}, "'asyncio'"),
+    ("smartwire-singer", {"Keywords": "netezza"}, "the keywords lack"),
 ])
 def test_a_broken_rule_is_refused(tmp_path, name, change, expect):
     _good_set(tmp_path, **{name: change})
@@ -137,6 +154,94 @@ def test_the_tag_must_equal_the_version(tmp_path):
     _good_set(tmp_path)
     bad, _ = pp.check(str(tmp_path), tag="py-v0.2.11")
     assert any("tag py-v0.2.11 does not match" in b for b in bad), bad
+
+
+@pytest.mark.parametrize("tag,group", [
+    ("py-v0.2.13", "core"), ("py-v1.0.0", "core"),
+    ("py-vasync-0.3.29", "async"), ("py-vasync-10.20.30", "async"),
+    ("py-v-async-0.3.29", None), ("py-vasync0.3.29", None),
+    ("py-v0.2.13-async", None), ("py-vasync-0.3", None),
+    ("py-vasync-0.3.29.post1", None), ("py-v0.2.13+smart.1", None),
+    ("py-async-v0.3.29", None), ("v0.2.13", None), ("", None),
+])
+def test_each_tag_belongs_to_at_most_one_group(tag, group):
+    assert pp.tag_group(tag) == group
+    # Every tag of a group starts with "py-v": the environments allow only
+    # tags py-v*, so a tag of another form can never publish.
+    if group is not None:
+        assert tag.startswith("py-v")
+
+
+def test_every_group_tag_starts_with_py_v():
+    assert all(rules["tag"].startswith("py-v") for rules in pp.GROUPS.values())
+    assert {p["group"] for p in pp.PACKAGES} == set(pp.GROUPS)
+
+
+def _two_groups(tmp_path, core, other, **change_for):
+    """A good set with the version core for the group core and the version
+    other for the group async."""
+    for pkg in pp.PACKAGES:
+        change = {"Version": core if pkg["group"] == "core" else other}
+        change.update(change_for.get(pkg["name"], {}))
+        _write_wheel(tmp_path, pkg, version=change["Version"], **change)
+
+
+def test_a_tag_checks_only_the_version_of_its_group(tmp_path):
+    _two_groups(tmp_path, "0.2.14", "0.3.29")
+    assert pp.check(str(tmp_path), tag="py-v0.2.14")[0] == []
+    assert pp.check(str(tmp_path), tag="py-vasync-0.3.29")[0] == []
+
+
+@pytest.mark.parametrize("tag,expect", [
+    # The async group did not change its version: its tag must not publish.
+    ("py-vasync-0.2.14", "tag py-vasync-0.2.14 does not match the package version: want py-vasync-0.3.29"),
+    ("py-v0.3.29", "tag py-v0.3.29 does not match the package version: want py-v0.2.14"),
+    ("py-v-async-0.3.29", "is not the tag of a release group"),
+    ("py-vasync-0.3.29.post1", "is not the tag of a release group"),
+])
+def test_a_tag_of_an_unchanged_group_is_refused(tmp_path, tag, expect):
+    _two_groups(tmp_path, "0.2.14", "0.3.29")
+    bad, _ = pp.check(str(tmp_path), tag=tag)
+    assert any(expect in b for b in bad), bad
+
+
+def test_one_group_has_one_version(tmp_path):
+    # smartwire-arrow kept its old version: the tag of the group must not
+    # publish smartwire-async and smartwire-singer without it.
+    _two_groups(tmp_path, V, "0.3.29", **{"smartwire-arrow": {"Version": "0.3.28"}})
+    bad, _ = pp.check(str(tmp_path), tag="py-vasync-0.3.29")
+    assert any("the packages of the group async have different versions" in b for b in bad), bad
+
+
+def test_the_group_async_needs_no_upgrade_commands(tmp_path):
+    """The upgrade steps from a repository wheel concern the group core
+    only: the group async never had a repository wheel."""
+    plain = DESCRIPTION.split("## Upgrade")[0] + "## Links\n\n" + pp.NOTICE + "\n"
+    for pkg in pp.PACKAGES:
+        _write_wheel(tmp_path, pkg, body=plain if pkg["group"] == "async" else DESCRIPTION)
+    assert pp.check(str(tmp_path))[0] == []
+    for f in tmp_path.iterdir():
+        f.unlink()
+    for pkg in pp.PACKAGES:
+        _write_wheel(tmp_path, pkg, body=plain)
+    bad, _ = pp.check(str(tmp_path))
+    core = {p["name"] for p in pp.PACKAGES if p["group"] == "core"}
+    assert {b.split(":")[0] for b in bad if "lacks the upgrade command" in b} == core, bad
+
+
+def test_the_group_command(capsys):
+    assert pp.main(["group", "--tag", "py-vasync-0.3.29"]) == 0
+    assert capsys.readouterr().out == "async\n"
+    assert pp.main(["group", "--tag", "py-v0.2.14"]) == 0
+    assert capsys.readouterr().out == "core\n"
+    assert pp.main(["group", "--name", "async"]) == 0
+    assert capsys.readouterr().out == "async\n"
+    # A tag of no group, or an unknown name, prints nothing on stdout: the
+    # workflow step then fails and writes no group output.
+    for args in (["--tag", "py-v-async-0.3.29"], ["--name", "smartwire-arrow"], ["--name", ""]):
+        assert pp.main(["group"] + args) == 1, args
+        out = capsys.readouterr()
+        assert out.out == "" and "no release group" in out.err, args
 
 
 def test_a_missing_package_is_refused(tmp_path):
@@ -159,6 +264,9 @@ def test_a_missing_package_is_refused(tmp_path):
      "lacks the upgrade command 'pip install --force-reinstall"),
     (DESCRIPTION.replace('"{pin}"', '"smartwire==0.2.11"'),
      "lacks the upgrade command 'pip install \"smartwire==0.2.12\"'"),
+    # Every PyPI page carries the full trademark notice of the family, not
+    # only its last sentence.
+    (DESCRIPTION.replace(pp.NOTICE, "IBM is a trademark. " + pp.DISCLAIMER), "the trademark notice"),
 ])
 def test_a_broken_long_description_is_refused(tmp_path, body, expect):
     for pkg in pp.PACKAGES:
@@ -258,24 +366,97 @@ def test_the_workflow_runs_on_py_tags_and_dispatch_only():
     assert on["workflow_dispatch"]["inputs"]["index"]["options"] == ["testpypi"]
 
 
+# The publish jobs of each release group: (first job, its package, the job
+# of the other packages). The first package is the one that the others need
+# at install time.
+GROUP_JOBS = {"core": ("publish-smartwire", "smartwire", "publish-others"),
+              "async": ("publish-async", "smartwire-async", "publish-async-others")}
+
+
 def test_each_package_publishes_from_its_own_environment():
     doc, _ = _wf()
     jobs = doc["jobs"]
-    first = jobs["publish-smartwire"]
-    assert "'pypi'" in first["environment"]["name"]
-    assert "'testpypi'" in first["environment"]["name"]
-    assert first["needs"] == "build"
-    others = jobs["publish-others"]
-    assert others["needs"] == "publish-smartwire", "smartwire must be on the index first"
-    table = {m["package"]: m["environment"] for m in others["strategy"]["matrix"]["include"]}
-    want = {p["name"]: p["environment"] for p in pp.PACKAGES if p["name"] != "smartwire"}
-    assert table == want
+    assert set(GROUP_JOBS) == set(pp.GROUPS)
+    assert {n for n in jobs if n.startswith("publish-")} == {
+        n for first, _, others in GROUP_JOBS.values() for n in (first, others)}
+    published = {}
+    for group, (first_name, package, others_name) in GROUP_JOBS.items():
+        first, others = jobs[first_name], jobs[others_name]
+        env = next(p["environment"] for p in pp.PACKAGES if p["name"] == package)
+        assert "'%s'" % env in first["environment"]["name"]
+        assert "'test%s'" % env in first["environment"]["name"]
+        assert first["needs"] == "build"
+        assert others["needs"] == first_name, "%s must be on the index first" % package
+        table = {m["package"]: m["environment"] for m in others["strategy"]["matrix"]["include"]}
+        want = {p["name"]: p["environment"] for p in pp.PACKAGES
+                if p["group"] == group and p["name"] != package}
+        assert table == want
+        published[package] = group
+        published.update((name, group) for name in table)
+        # Each job downloads only the artifact of its own package.
+        for job, name in ((first, "dist-" + package), (others, "dist-${{ matrix.package }}")):
+            dl = [s for s in job["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
+            assert [s["with"]["name"] for s in dl] == [name]
+    # Every package publishes from exactly one job of its own group.
+    assert published == {p["name"]: p["group"] for p in pp.PACKAGES}
     assert {p["environment"] for p in pp.PACKAGES if p["name"] == "smartwire"} == {"pypi"}
     assert len({p["environment"] for p in pp.PACKAGES}) == len(pp.PACKAGES)
-    # Each job downloads only the artifact of its own package.
-    for job, name in ((first, "dist-smartwire"), (others, "dist-${{ matrix.package }}")):
-        dl = [s for s in job["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
-        assert [s["with"]["name"] for s in dl] == [name]
+
+
+def test_the_owner_registered_environments():
+    """PyPI refuses an upload whose environment differs from the pending
+    publisher that the owner registered (2026-12-12)."""
+    env = {p["name"]: p["environment"] for p in pp.PACKAGES}
+    assert env["smartwire-async"] == "pypi-async"
+    assert env["smartwire-arrow"] == "pypi-arrow"
+    assert env["smartwire-singer"] == "pypi-singer"
+    # The header table of the workflow names the same environment and
+    # PyPI project, so a reader sees what PyPI expects.
+    import re
+    for name in ("smartwire-async", "smartwire-arrow", "smartwire-singer"):
+        row = r"^#\s+%s\s+%s\s+%s$" % (re.escape(name), re.escape(env[name]), re.escape(name))
+        assert re.search(row, WORKFLOW.read_text(), re.M), name
+
+
+def test_a_tag_publishes_only_its_own_group():
+    """PyPI refuses a version that it already has. A tag of one group must
+    not run the publish jobs of the other group."""
+    doc, _ = _wf()
+    jobs = doc["jobs"]
+    build = jobs["build"]
+    assert build["outputs"]["group"] == "${{ steps.group.outputs.group }}"
+    step = [st for st in build["steps"] if st.get("id") == "group"]
+    assert len(step) == 1
+    run = step[0]["run"]
+    assert 'python_packages.py group --tag "$TAG"' in run
+    assert 'python_packages.py group --name "$INPUT_GROUP"' in run
+    assert '"group=$group" >> "$GITHUB_OUTPUT"' in run
+    # The group step runs before the build and before every upload.
+    steps = build["steps"]
+    assert steps.index(step[0]) < min(i for i, st in enumerate(steps)
+                                      if "python_packages.py build" in st.get("run", ""))
+    for group, (first_name, _, others_name) in GROUP_JOBS.items():
+        assert jobs[first_name]["if"] == "needs.build.outputs.group == '%s'" % group
+        # A dependent job with its own "if" (for example always()) could run
+        # when the first job of the group was skipped. GitHub skips a job
+        # whose need was skipped only when the job has no such condition.
+        assert "if" not in jobs[others_name], others_name
+
+
+def test_a_manual_run_picks_one_group():
+    _, on = _wf()
+    group = on["workflow_dispatch"]["inputs"]["group"]
+    assert group["type"] == "choice"
+    assert group["options"] == list(pp.GROUPS)
+
+
+def test_the_split_step_names_every_package():
+    doc, _ = _wf()
+    split = [st for st in doc["jobs"]["build"]["steps"] if st.get("name") == "Split the files by package"]
+    assert len(split) == 1
+    words = split[0]["run"].replace(";", " ").split()
+    for pkg in pp.PACKAGES:
+        assert pp.wheel_prefix(pkg["name"]).rstrip("-") in words, pkg["name"]
 
 
 def test_only_the_publish_jobs_get_the_oidc_token():
@@ -290,7 +471,9 @@ def test_only_the_publish_jobs_get_the_oidc_token():
 
 def test_a_manual_run_never_publishes_to_pypi():
     doc, _ = _wf()
-    for name in ("publish-smartwire", "publish-others"):
+    names = [n for n in doc["jobs"] if n.startswith("publish-")]
+    assert len(names) == 2 * len(pp.GROUPS)
+    for name in names:
         job = doc["jobs"][name]
         pub = [s for s in job["steps"] if s.get("uses", "").startswith("pypa/gh-action-pypi-publish@")]
         assert len(pub) == 1
@@ -336,7 +519,7 @@ def test_the_build_tools_come_from_the_constraints_file():
     assert doc["jobs"]["build"]["env"]["PIP_CONSTRAINT"] == want
     ci = yaml.safe_load(CI.read_text())
     steps = {st.get("name"): st for st in ci["jobs"]["python"]["steps"]}
-    for name in ("rebuild the four Python packages from source",
+    for name in ("rebuild the Python packages from source",
                  "python packages build byte-reproducibly (#941)"):
         assert steps[name]["env"]["PIP_CONSTRAINT"] == want, name
     for text in (WORKFLOW.read_text(), CI.read_text()):
@@ -419,3 +602,35 @@ def test_same_names_every_difference(tmp_path):
     empty = tmp_path / "e"
     empty.mkdir()
     assert any("no files" in m for m in pp.same(str(empty), str(empty))[0])
+
+
+# --- the source of the group async ----------------------------------------
+
+def test_the_source_of_the_group_async_declares_what_it_imports():
+    """The real pyproject.toml files, before any build: a package that
+    imports smartwire_async at run time must declare smartwire-async with
+    its own version as the lower bound, or pip installs it and the import
+    fails. The name must be the PyPI project name, and the wheel must carry
+    the MIT licence text of the registry packages."""
+    import re
+    import tomllib
+    group = [p for p in pp.PACKAGES if p["group"] == "async"]
+    assert [p["name"] for p in group] == ["smartwire-async", "smartwire-arrow", "smartwire-singer"]
+    mit = (ROOT / "smartwire-drivers/smartwire-node/LICENSE").read_text()
+    for pkg in group:
+        src = ROOT / pkg["src"]
+        project = tomllib.loads((src / "pyproject.toml").read_text())["project"]
+        assert project["name"] == pkg["name"]
+        assert project["license"] == "MIT" and project["license-files"] == ["LICENSE"]
+        assert (src / "LICENSE").read_text() == mit, pkg["name"]
+        mod = src / pkg["name"].replace("-", "_")
+        init = (mod / "__init__.py").read_text()
+        version = re.search(r'^__version__ = "([^"]+)"$', init, re.M).group(1)
+        code = "\n".join(f.read_text() for f in sorted(mod.glob("*.py")))
+        uses_async = re.search(r"^\s*(?:import|from) smartwire_async\b", code, re.M)
+        deps = project.get("dependencies", [])
+        if pkg["name"] == "smartwire-async":
+            assert deps == [], "smartwire-async uses the standard library only"
+        else:
+            assert uses_async, pkg["name"]
+            assert "smartwire-async>=" + version in deps, (pkg["name"], deps)
