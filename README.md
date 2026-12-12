@@ -25,6 +25,7 @@ These packages are published. Each row was checked by an install from the regist
 | Go | [pkg.go.dev](https://pkg.go.dev/github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12) | `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12` | `go get github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12` |
 | Rust | [crates.io](https://crates.io/crates/smartwire) | `smartwire` | `cargo add smartwire` |
 | .NET | [NuGet](https://www.nuget.org/packages/SmartAssociates.SmartWire) | `SmartAssociates.SmartWire` | `dotnet add package SmartAssociates.SmartWire` |
+| Node.js | [npm](https://www.npmjs.com/package/smartwire) | `smartwire` | `npm install smartwire` |
 
 `smartwire-python` on [PyPI](https://pypi.org/project/smartwire-python/) is an alias that installs `smartwire`.
 
