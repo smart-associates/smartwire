@@ -191,6 +191,9 @@ public class CatalogExtE2E {
         r = rows(cat.getObjects(null, schema, "ICX\\_JDBC\\_EXT1", null, false));
         check(label, "getObjects: ICX_JDBC_EXT1 is an EXTERNAL TABLE", r.size() == 1 && "EXTERNAL TABLE".equals(r.get(0).get("objtype")),
             r.isEmpty() ? "no row" : r.get(0).get("objtype"));
+        r = rows(cat.getPlainViews(null, schema, "ICX\\_JDBC\\_V%"));
+        check(label, "getPlainViews: ICX_JDBC_VA and ICX_JDBC_VB", r.size() == 2 && has(r, "viewname", "ICX_JDBC_VA") && has(r, "objtype", "VIEW"),
+            r.size() + " rows");
         r = rows(cat.getExternalTable(null, schema, "ICX_JDBC_EXT1"));
         check(label, "getExternalTable: dataobject and options", r.size() == 1 && "/tmp/icx_jdbc_ext1.dat".equals(r.get(0).get("dataobject"))
             && ";".equals(r.get(0).get("delim")), r.isEmpty() ? "no row" : r.get(0).get("dataobject"));

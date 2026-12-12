@@ -155,7 +155,7 @@ public class CatalogExtTest {
             listRows.put("EXTERNAL TABLE", rows(row("database", "DB1", "schema", "MY_S", "tablename", "EXT_E1", "objtype", "EXTERNAL TABLE",
                 "owner", "U", "description", null, "objid", "8")));
             // objid 11 and 12 sort as numbers; as text "11" < "9" would also hold, so add VIEW_C with objid 100.
-            listRows.put("views", rows(view("VIEW_A", "12"), view("VIEW_C", "100"), view("VIEW_B", "11")));
+            listRows.put("plain_views", rows(view("VIEW_A", "12"), view("VIEW_C", "100"), view("VIEW_B", "11")));
             listRows.put("procedures", rows(row("database", "DB1", "schema", "MY_S", "procedure", "PROC_P", "arguments", "(INTEGER)", "objid", "13")));
             listRows.put("synonyms", rows(row("database", "DB1", "schema", "MY_S", "synonym_name", "SYN_S", "refdatabase", "DB1",
                 "refschema", "MY_S", "refobjname", "PARENT_T", "objid", "14")));
@@ -181,7 +181,7 @@ public class CatalogExtTest {
             return row("database", "DB1", "schema", "MY_S", "tablename", n, "objtype", "TABLE", "owner", "U", "description", null, "objid", objid);
         }
         static Map<String, String> view(String n, String objid) {
-            return row("database", "DB1", "schema", "MY_S", "viewname", n, "owner", "U", "description", null, "objid", objid);
+            return row("database", "DB1", "schema", "MY_S", "viewname", n, "objtype", "VIEW", "owner", "U", "description", null, "objid", objid);
         }
         @SafeVarargs static List<Map<String, String>> rows(Map<String, String>... r) { return new ArrayList<>(Arrays.asList(r)); }
 
@@ -328,6 +328,14 @@ public class CatalogExtTest {
         refused("a function is not exported", "0A000", "no active row for function", () -> CatalogQueries.exportDdl(doc, V112, "MY_S", null, List.of("function"), new ExportCatalog()));
         Map<String, Object> noExport = deepCopy(doc);
         ((Map<?, ?>) noExport.get("ddl")).remove("export");
+        Map<String, Object> noCheck = deepCopy(doc);
+        ((Map<?, ?>) ((Map<?, ?>) noCheck.get("ddl")).get("export")).remove("schema_check");
+        refused("a file with no schema_check", "XX000", "no ddl.export schema_check", () -> CatalogQueries.exportDdl(noCheck, V112, "MY_S", null, null, new ExportCatalog()));
+        // The schema check is data: its match_field decides which column must equal the name.
+        Map<String, Object> otherField = deepCopy(doc);
+        @SuppressWarnings("unchecked") Map<String, Object> sc = (Map<String, Object>) ((Map<?, ?>) ((Map<?, ?>) otherField.get("ddl")).get("export")).get("schema_check");
+        sc.put("match_field", "owner");
+        refused("match_field owner: the owner U is not MY_S", "42704", "no schema", () -> CatalogQueries.exportDdl(otherField, V112, "MY_S", null, null, new ExportCatalog()));
         refused("a file with no ddl.export", "XX000", "no ddl.export", () -> CatalogQueries.exportDdl(noExport, V112, "MY_S", null, null, new ExportCatalog()));
         check(CatalogQueries.escapeLike(doc, "A_B%C\\D").equals("A\\_B\\%C\\\\D"), "escapeLike puts the escape before '_', '%' and the escape");
     }
@@ -390,6 +398,8 @@ public class CatalogExtTest {
         check(s.contains("objid >  0"), "aggregates: includeSystem: " + s);
         s = listCall("objects", c -> c.getObjects(null, "S", "O%", "EXTERNAL TABLE", false), "_v_objects");
         check(s.contains("LIKE 'O%'") && s.contains("LIKE 'EXTERNAL TABLE'"), "objects: the object and objtype patterns: " + s);
+        s = listCall("plain_views", c -> c.getPlainViews(null, "ADMIN", "V%"), "_v_view");
+        check(s.contains("LIKE 'V%'") && s.contains("'VIEW'"), "plain_views: the pattern, and plain views only: " + s);
         s = listCall("external_table", c -> c.getExternalTable(null, "ADMIN", "E1"), "_v_external");
         check(s.contains("'ADMIN'") && s.contains("'E1'"), "external_table: the exact names: " + s);
         // The generic entry point: a key of the file and its named parameters.

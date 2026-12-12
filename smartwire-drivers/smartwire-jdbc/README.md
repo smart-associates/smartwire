@@ -703,6 +703,7 @@ ResultSet mem   = cat.getGroupMembers("PUBLIC", null);               // groupnam
 ResultSet fns   = cat.getFunctions(null, "ADMIN", null, false);      // one row for each signature
 ResultSet aggs  = cat.getAggregates(null, "ADMIN", null, false);
 ResultSet objs  = cat.getObjects(null, "ADMIN", "ORD%", "VIEW", false);   // search across object types
+ResultSet views = cat.getPlainViews(null, "ADMIN", null);           // plain views only, no materialized view
 ResultSet ext   = cat.getExternalTable(null, "ADMIN", "ORDERS_EXT"); // one row: dataobject and each option
 ResultSet any   = cat.catalogQuery("users", Map.of("user_pattern", "A%"));   // any query key of the file
 ```

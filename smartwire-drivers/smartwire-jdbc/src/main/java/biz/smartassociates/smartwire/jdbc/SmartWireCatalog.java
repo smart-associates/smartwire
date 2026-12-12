@@ -159,6 +159,14 @@ public interface SmartWireCatalog {
     }
 
     /**
+     * The plain views only (objtype VIEW): never a materialized, system or
+     * management view. exportDdl lists the views with this query.
+     */
+    default ResultSet getPlainViews(String database, String schemaPattern, String viewPattern) throws SQLException {
+        return catalogQuery("plain_views", params("database", database, "schema_pattern", schemaPattern, "view_pattern", viewPattern));
+    }
+
+    /**
      * The options of one external table: one row with dataobject and each
      * option of the USING clause. No such external table is an error
      * (42704). schema and name are exact names, not patterns.

@@ -471,6 +471,36 @@ final class CatalogQueries {
     }
 
     /**
+     * The parameters of the list query of an export row or of the
+     * schema_check: list_values as they are, then each list_args entry
+     * {param: "schema" or "database"}. A null argument is not given. An
+     * argument that goes to a LIKE parameter is escaped, so it matches only
+     * that name.
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> listParams(Map<String, Object> doc, Map<String, Object> listQuery, Map<String, Object> row,
+                                                  Map<String, String> args) throws SQLException {
+        Map<String, String> kindOf = new LinkedHashMap<>();
+        for (Object o : (List<?>) listQuery.get("params")) {
+            Map<String, Object> p = (Map<String, Object>) o;
+            kindOf.put(String.valueOf(p.get("name")), String.valueOf(p.get("kind")));
+        }
+        Map<String, Object> params = new LinkedHashMap<>();
+        if (row.get("list_values") instanceof Map) params.putAll((Map<String, Object>) row.get("list_values"));
+        if (row.get("list_args") instanceof Map)
+            for (Map.Entry<String, Object> a : ((Map<String, Object>) row.get("list_args")).entrySet()) {
+                String arg = String.valueOf(a.getValue());
+                if (!args.containsKey(arg)) throw new SQLException("ddl.export: the list argument '" + arg + "' is not schema or database", "XX000");
+                String value = args.get(arg);
+                if (value == null) continue;
+                if (!kindOf.containsKey(a.getKey()))
+                    throw new SQLException("ddl.export: '" + a.getKey() + "' is not a parameter of the query '" + listQuery.get("key") + "'", "XX000");
+                params.put(a.getKey(), "like".equals(kindOf.get(a.getKey())) ? escapeLike(doc, value) : value);
+            }
+        return params;
+    }
+
+    /**
      * The DDL of every object of one schema, in the order of ddl.export (the
      * same algorithm as packaging/catalog_queries.py). The schema must
      * exist: the schemas query with the exact name gives no row, and that
@@ -484,45 +514,30 @@ final class CatalogQueries {
         if (schema == null || schema.isEmpty()) throw new SQLException("exportDdl: the DDL export needs a schema name", "HY024");
         if (database != null && database.isEmpty()) throw new SQLException("exportDdl: the database name is empty; give null for the current database", "HY024");
         List<Map<String, Object>> rows = exportRows(doc, version, kinds);
-        // The schema must exist. A wrong name (an unquoted name is upper case
-        // in the catalog) would else give an empty export, and an empty
-        // export reads as "the schema has no objects".
-        Map<String, Object> sq = query(doc, "schemas", version);
-        Map<String, Object> sp = new LinkedHashMap<>();
-        sp.put("database", database);
-        sp.put("schema_pattern", escapeLike(doc, schema));
-        sp.put("min_schemaid", 0);   // also a system schema: the check is "does it exist", not "is it listed"
-        List<Map<String, String>> found = fetch.rows(sq, build(sq, sp));
-        if (found == null) throw new SQLException("the catalog query 'schemas' gave no result", "XX000");
-        boolean exists = false;
-        for (Map<String, String> r : found) exists |= schema.equals(r.get("schema"));
-        if (!exists)
-            throw new SQLException("exportDdl: no schema " + quoteIdent(schema) + (database == null ? "" : " in the database " + quoteIdent(database))
-                + " (no such object; a name is the name as NPS stores it, so an unquoted name is upper case)", "42704");
         Map<String, String> args = new LinkedHashMap<>();
         args.put("schema", schema);
         args.put("database", database);
+        // The schema must exist (ddl.export.schema_check). A wrong name (an
+        // unquoted name is upper case in the catalog) would else give an
+        // empty export, and an empty export reads as "the schema has no objects".
+        Object export = ((Map<String, Object>) doc.get("ddl")).get("export");
+        Object check = ((Map<String, Object>) export).get("schema_check");
+        if (!(check instanceof Map)) throw new SQLException("catalog-queries.json has no ddl.export schema_check", "XX000");
+        Map<String, Object> sc = (Map<String, Object>) check;
+        Map<String, Object> sq = query(doc, String.valueOf(sc.get("list_query")), version);
+        List<Map<String, String>> found = fetch.rows(sq, build(sq, listParams(doc, sq, sc, args)));
+        if (found == null) throw new SQLException("the catalog query '" + sq.get("key") + "' gave no result", "XX000");
+        String matchField = String.valueOf(sc.get("match_field"));
+        boolean exists = false;
+        // The list query matches with LIKE; the check needs the exact name.
+        for (Map<String, String> r : found) exists |= schema.equals(r.get(matchField));
+        if (!exists)
+            throw new SQLException("exportDdl: no schema " + quoteIdent(schema) + (database == null ? "" : " in the database " + quoteIdent(database))
+                + " (no such object; a name is the name as NPS stores it, so an unquoted name is upper case)", "42704");
         List<String> statements = new ArrayList<>();
         for (Map<String, Object> row : rows) {
             Map<String, Object> listQuery = query(doc, String.valueOf(row.get("list_query")), version);
-            Map<String, String> kindOf = new LinkedHashMap<>();
-            for (Object o : (List<?>) listQuery.get("params")) {
-                Map<String, Object> p = (Map<String, Object>) o;
-                kindOf.put(String.valueOf(p.get("name")), String.valueOf(p.get("kind")));
-            }
-            Map<String, Object> params = new LinkedHashMap<>();
-            if (row.get("list_values") instanceof Map) params.putAll((Map<String, Object>) row.get("list_values"));
-            if (row.get("list_args") instanceof Map)
-                for (Map.Entry<String, Object> a : ((Map<String, Object>) row.get("list_args")).entrySet()) {
-                    String arg = String.valueOf(a.getValue());
-                    if (!args.containsKey(arg)) throw new SQLException("ddl.export: the list argument '" + arg + "' is not schema or database", "XX000");
-                    String value = args.get(arg);
-                    if (value == null) continue;
-                    if (!kindOf.containsKey(a.getKey()))
-                        throw new SQLException("ddl.export: '" + a.getKey() + "' is not a parameter of the query '" + listQuery.get("key") + "'", "XX000");
-                    // A LIKE parameter gets the name escaped, so it matches only that name.
-                    params.put(a.getKey(), "like".equals(kindOf.get(a.getKey())) ? escapeLike(doc, value) : value);
-                }
+            Map<String, Object> params = listParams(doc, listQuery, row, args);
             List<Map<String, String>> listed = fetch.rows(listQuery, build(listQuery, params));
             if (listed == null) throw new SQLException("the catalog query '" + listQuery.get("key") + "' gave no result", "XX000");
             Object sortField = row.get("sort_field");

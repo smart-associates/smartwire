@@ -100,7 +100,7 @@ because today they force a manual `nzjdbc.jar` download from IBM.
     Lists as in-memory `ResultSet`s with lower-case column names:
     `getTableSizes`, `getSessions`, `getRunningQueries`, `getQueryHistory`,
     `getUsers`, `getGroups`, `getGroupMembers`, `getFunctions`,
-    `getAggregates`, `getObjects`, `getExternalTable`, and the generic
+    `getAggregates`, `getObjects`, `getPlainViews`, `getExternalTable`, and the generic
     `catalogQuery(key, params)`. Example:
     `cat.getTableSizes(null, "ADMIN", null, false)`. Offline test:
     `CatalogExtTest`; reader: `CatalogQueries.java`.

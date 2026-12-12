@@ -9,7 +9,8 @@
   `catalog-queries.json`:
   `getTableSizes`, `getSessions`, `getRunningQueries`, `getQueryHistory`,
   `getUsers`, `getGroups`, `getGroupMembers`, `getFunctions`,
-  `getAggregates`, `getObjects` and `getExternalTable`, plus the generic
+  `getAggregates`, `getObjects`, `getPlainViews` and `getExternalTable`,
+  plus the generic
   `catalogQuery(key, params)`. Example:
   `cat.getQueryHistory("ETL%", null)`.
 - `getDdl("external_table", schema, name)` gives `CREATE EXTERNAL TABLE`
