@@ -83,7 +83,9 @@ setClass("SmartwireConnection", contains = "DBIConnection",
 #'   case, so plain SQL with the same name finds the object.
 #' @param ... Passed to `sw_connect()` (see [smartwire-package]): `security_level`, `local_data_dir`,
 #'   `query_timeout`, `unload_overwrite`, `unload_timestamp`, `drain_seconds`,
-#'   `char_varchar_encoding`, `json_encoding`, `session`.
+#'   `char_varchar_encoding`, `json_encoding`, `session`, and the TLS and
+#'   Kerberos options `ssl_verify`, `ssl_root_cert`, `require_forward_secrecy`
+#'   and `kerberos`. With `kerberos = TRUE` no `password` is needed.
 #' @return A `SmartwireConnection`.
 #' @export
 setMethod("dbConnect", "SmartwireDriver",
@@ -94,8 +96,10 @@ setMethod("dbConnect", "SmartwireDriver",
     if (!is.logical(fold_names) || length(fold_names) != 1L || is.na(fold_names))
       stop("smartwire: fold_names must be TRUE or FALSE", call. = FALSE)
     db <- if (!is.null(dbname)) dbname else database
-    for (a in list(list("host", host), list("dbname", db), list("user", user),
-                   list("password", password)))
+    # (#988) A Kerberos login (kerberos = TRUE) has no password.
+    need <- list(list("host", host), list("dbname", db), list("user", user))
+    if (!isTRUE(list(...)$kerberos)) need <- c(need, list(list("password", password)))
+    for (a in need)
       if (!is.character(a[[2]]) || length(a[[2]]) != 1L || is.na(a[[2]]) || !nzchar(a[[2]]))
         stop("smartwire: dbConnect() needs ", a[[1]], " as one non-empty string", call. = FALSE)
     con <- sw_connect(host, db, user, password, port = port, ...)

@@ -5,3 +5,4 @@
 ^README\.md$
 ^.*\.Rcheck$
 ^smartwire_.*\.tar\.gz$
+^\.gitignore$

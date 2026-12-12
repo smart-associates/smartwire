@@ -20,8 +20,9 @@
 \alias{sw_column_info}
 \alias{sw_notices}
 \alias{sw_session_settings}
+\alias{sw_tls_info}
 \alias{print.smartwire_result}
-\title{smartwire: a pure R driver and DBI backend for IBM Netezza (NPS)}
+\title{smartwire: a native driver and DBI backend for IBM Netezza (NPS)}
 \description{
 Two interfaces share one wire-protocol implementation:
 }
@@ -40,9 +41,16 @@ appliance prints the values; \code{attr(df, "oids")} holds the type OIDs.
 \section{The sw_* functions}{
 
 \itemize{
-\item \code{sw_connect(host, database, user, password, port = 5480L, security_level = 0L, local_data_dir = NULL, query_timeout = NULL, unload_overwrite = FALSE, unload_timestamp = FALSE, drain_seconds = NULL, char_varchar_encoding = "latin9", json_encoding = "auto", session = NULL)} opens a connection. \code{json_encoding}
+\item \code{sw_connect(host, database, user, password = NULL, port = 5480L, security_level = 0L, local_data_dir = NULL, query_timeout = NULL, unload_overwrite = FALSE, unload_timestamp = FALSE, drain_seconds = NULL, char_varchar_encoding = "latin9", json_encoding = "auto", session = NULL, ssl_verify = NULL, ssl_root_cert = NULL, require_forward_secrecy = FALSE, kerberos = FALSE)} opens a connection. \code{json_encoding}
 ("auto", "utf8" or "latin9") sets the decode of JSON, JSONB and JSONPATH
 values. \code{session} is a named list of NPS session settings.
+\item TLS: \code{security_level} 2 prefers TLS and 3 requires it. \code{ssl_verify} is
+"none", "ca" or "full"; \code{ssl_root_cert} is a PEM file with the appliance
+certificate or its CA; \code{require_forward_secrecy = TRUE} refuses a session
+without forward secrecy. \code{sw_tls_info(con)} gives the protocol, the cipher
+and the certificate of the server. \code{kerberos = TRUE} logs in with the
+Kerberos ticket of the caller. TLS and Kerberos need the compiled code of
+the package (OpenSSL, krb5); without it the driver refuses them.
 \item \code{sw_session_settings()} lists the session settings that the driver knows.
 \item \code{sw_close(con)} closes it. A busy connection is cancelled and drained first.
 \item \code{sw_query(con, sql)} gives the rows of the last row set as a data frame.

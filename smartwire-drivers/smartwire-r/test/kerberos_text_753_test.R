@@ -1,7 +1,8 @@
 # Regression test (#753, the R part). A Kerberos-mapped user: the server asks
-# for authentication code 2. The text must say Kerberos, say that this driver
-# does not support it and name the drivers that do. Another unknown code keeps
-# its old text.
+# for authentication code 2. Without kerberos = TRUE the driver stops, and
+# the text must say Kerberos, say that NPS sends this code also for a user
+# name that does not exist, and name the option (#988: the driver has
+# Kerberos login now). Another unknown code keeps its old text.
 # sw_connect() opens its own socket and R runs one thread, so the fake
 # appliance runs in a child Rscript. It plays the handshake answers (all 'N'),
 # sends the code, and then reads until the driver closes the socket.
@@ -37,12 +38,12 @@ local({
   m <- conditionMessage(connect_with_code(2L))
   stopifnot(grepl("Kerberos", m, fixed = TRUE),
             grepl("authentication code 2", m, fixed = TRUE),
-            grepl("does not support", m, fixed = TRUE),
+            grepl("kerberos = TRUE", m, fixed = TRUE),
             grepl("README", m, fixed = TRUE),
-            grepl("Rust", m, fixed = TRUE),
-            grepl("user does not exist", m, fixed = TRUE),
+            grepl("for user 'adam'", m, fixed = TRUE),
+            grepl("user name does not exist", m, fixed = TRUE),
             !grepl("^unsupported auth code", m))
-  cat("ok code_2_names_kerberos_the_readme_and_the_drivers_that_support_it\n")
+  cat("ok code_2_names_kerberos_the_option_and_the_unknown_user_cause\n")
   m <- conditionMessage(connect_with_code(99L))
   stopifnot(identical(m, "unsupported auth code 99"))
   cat("ok an_unknown_code_keeps_its_text\n")

@@ -1,4 +1,4 @@
-#' smartwire: a pure R driver and DBI backend for IBM Netezza (NPS)
+#' smartwire: a native driver and DBI backend for IBM Netezza (NPS)
 #'
 #' Two interfaces share one wire-protocol implementation:
 #'
@@ -12,12 +12,20 @@
 #'   appliance prints the values; `attr(df, "oids")` holds the type OIDs.
 #'
 #' @section The sw_* functions:
-#' * `sw_connect(host, database, user, password, port = 5480L, security_level = 0L,
+#' * `sw_connect(host, database, user, password = NULL, port = 5480L, security_level = 0L,
 #'   local_data_dir = NULL, query_timeout = NULL, unload_overwrite = FALSE,
 #'   unload_timestamp = FALSE, drain_seconds = NULL, char_varchar_encoding = "latin9",
-#'   json_encoding = "auto", session = NULL)` opens a connection. `json_encoding`
+#'   json_encoding = "auto", session = NULL, ssl_verify = NULL, ssl_root_cert = NULL,
+#'   require_forward_secrecy = FALSE, kerberos = FALSE)` opens a connection. `json_encoding`
 #'   ("auto", "utf8" or "latin9") sets the decode of JSON, JSONB and JSONPATH
 #'   values. `session` is a named list of NPS session settings.
+#' * TLS: `security_level` 2 prefers TLS and 3 requires it. `ssl_verify` is
+#'   "none", "ca" or "full"; `ssl_root_cert` is a PEM file with the appliance
+#'   certificate or its CA; `require_forward_secrecy = TRUE` refuses a session
+#'   without forward secrecy. `sw_tls_info(con)` gives the protocol, the cipher
+#'   and the certificate of the server. `kerberos = TRUE` logs in with the
+#'   Kerberos ticket of the caller. TLS and Kerberos need the compiled code of
+#'   the package (OpenSSL, krb5); without it the driver refuses them.
 #' * `sw_session_settings()` lists the session settings that the driver knows.
 #' * `sw_close(con)` closes it. A busy connection is cancelled and drained first.
 #' * `sw_query(con, sql)` gives the rows of the last row set as a data frame.
@@ -36,7 +44,8 @@
 #' See the README of the driver for every rule of these functions.
 #'
 #' @name smartwire-package
-#' @aliases smartwire sw_connect sw_close sw_query sw_query_multi sw_query_params sw_execute sw_update_count sw_transaction_status sw_send_query sw_fetch sw_has_completed sw_clear_result sw_cancel sw_column_info sw_notices sw_session_settings print.smartwire_result
+#' @aliases smartwire sw_connect sw_close sw_query sw_query_multi sw_query_params sw_execute sw_update_count sw_transaction_status sw_send_query sw_fetch sw_has_completed sw_clear_result sw_cancel sw_column_info sw_notices sw_session_settings sw_tls_info print.smartwire_result
 #' @rawNamespace exportPattern("^sw_")
+#' @useDynLib smartwire, .registration = TRUE, .fixes = "C_"
 #' @keywords internal
 "_PACKAGE"

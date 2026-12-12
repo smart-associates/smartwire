@@ -1,0 +1,145 @@
+#!/bin/sh
+# configure: find OpenSSL (TLS) and the krb5 GSS-API library (Kerberos) for
+# the compiled code in src/ (Issue #988). The pattern is that of the CRAN
+# packages which link to system libraries: pkg-config first, then the helper
+# of the library, then a compile-and-link test with the compiler of R.
+#
+# A library that is not found does not stop the build. The package then
+# builds without that feature, prints a note here, and sw_connect() refuses
+# the feature with a clear error before any network I/O. Password login over
+# an unsecured session needs no system library, and it must install on every
+# host.
+#
+# Environment variables (also through R CMD INSTALL --configure-vars):
+#   OPENSSL_CFLAGS, OPENSSL_LIBS    replace the detection of OpenSSL
+#   KRB5_CFLAGS, KRB5_LIBS          replace the detection of the GSS-API library
+#   SMARTWIRE_R_WITHOUT_TLS=1       build without TLS
+#   SMARTWIRE_R_WITHOUT_KERBEROS=1  build without Kerberos
+#   SMARTWIRE_R_REQUIRE_TLS=1       stop when TLS cannot be built
+#   SMARTWIRE_R_REQUIRE_KERBEROS=1  stop when Kerberos cannot be built
+
+: "${R_HOME:=$(R RHOME)}"
+CC=$("${R_HOME}/bin/R" CMD config CC)
+CFLAGS=$("${R_HOME}/bin/R" CMD config CFLAGS)
+CPPFLAGS=$("${R_HOME}/bin/R" CMD config CPPFLAGS)
+LDFLAGS=$("${R_HOME}/bin/R" CMD config LDFLAGS)
+
+tmp=$(mktemp -d 2>/dev/null || mktemp -d -t smartwire)
+trap 'rm -rf "$tmp"' EXIT
+
+# try_link "<cflags>" "<libs>" < program: 0 when the program compiles and links.
+try_link() {
+  cat > "$tmp/t.c"
+  # shellcheck disable=SC2086
+  ${CC} ${CPPFLAGS} ${CFLAGS} $1 "$tmp/t.c" -o "$tmp/t" ${LDFLAGS} $2 >"$tmp/t.log" 2>&1
+}
+
+have_pkg() { command -v pkg-config >/dev/null 2>&1 && pkg-config --exists "$1" 2>/dev/null; }
+
+PKG_CPPFLAGS=""
+PKG_LIBS=""
+
+# ---- OpenSSL -----------------------------------------------------------------
+tls=no
+tls_why="SMARTWIRE_R_WITHOUT_TLS is set"
+if [ -z "${SMARTWIRE_R_WITHOUT_TLS}" ]; then
+  if [ -n "${OPENSSL_LIBS}" ]; then
+    ssl_cflags="${OPENSSL_CFLAGS}"; ssl_libs="${OPENSSL_LIBS}"
+  elif have_pkg "openssl >= 1.1.0"; then
+    ssl_cflags=$(pkg-config --cflags openssl); ssl_libs=$(pkg-config --libs openssl)
+  else
+    ssl_cflags=""; ssl_libs="-lssl -lcrypto"
+    for d in /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3 /opt/homebrew/opt/openssl /usr/local/opt/openssl; do
+      if [ -f "$d/include/openssl/ssl.h" ]; then
+        ssl_cflags="-I$d/include"; ssl_libs="-L$d/lib -lssl -lcrypto"; break
+      fi
+    done
+  fi
+  if try_link "$ssl_cflags" "$ssl_libs" <<'PROG'
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+#error "OpenSSL 1.1.0 or later is required"
+#endif
+int main(void) {
+  SSL_CTX *c = SSL_CTX_new(TLS_client_method());
+  return c && SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION) ? 0 : 1;
+}
+PROG
+  then
+    tls=yes
+    PKG_CPPFLAGS="$PKG_CPPFLAGS -DSW_HAVE_TLS $ssl_cflags"
+    PKG_LIBS="$PKG_LIBS $ssl_libs"
+  else
+    tls_why="the OpenSSL development files (1.1.0 or later) were not found"
+  fi
+fi
+
+# ---- krb5 GSS-API -------------------------------------------------------------
+krb=no
+krb_why="SMARTWIRE_R_WITHOUT_KERBEROS is set"
+if [ -z "${SMARTWIRE_R_WITHOUT_KERBEROS}" ]; then
+  krb_def=""
+  if [ -n "${KRB5_LIBS}" ]; then
+    krb_cflags="${KRB5_CFLAGS}"; krb_libs="${KRB5_LIBS}"
+  elif have_pkg krb5-gssapi; then
+    krb_cflags=$(pkg-config --cflags krb5-gssapi); krb_libs=$(pkg-config --libs krb5-gssapi)
+  elif command -v krb5-config >/dev/null 2>&1 && krb5-config --libs gssapi >/dev/null 2>&1; then
+    krb_cflags=$(krb5-config --cflags gssapi); krb_libs=$(krb5-config --libs gssapi)
+  elif [ "$(uname -s)" = "Darwin" ]; then
+    # macOS has the GSS framework in the system.
+    krb_cflags=""; krb_libs="-framework GSS"; krb_def="-DSW_GSS_FRAMEWORK"
+  else
+    krb_cflags=""; krb_libs="-lgssapi_krb5"
+  fi
+  if try_link "$krb_cflags $krb_def" "$krb_libs" <<'PROG'
+#if defined(SW_GSS_FRAMEWORK)
+#include <GSS/GSS.h>
+#else
+#include <gssapi/gssapi.h>
+#endif
+int main(void) {
+  OM_uint32 min = 0;
+  gss_ctx_id_t ctx = GSS_C_NO_CONTEXT;
+  gss_name_t name = GSS_C_NO_NAME;
+  gss_buffer_desc out = GSS_C_EMPTY_BUFFER;
+  if (name != GSS_C_NO_NAME)
+    (void)gss_init_sec_context(&min, GSS_C_NO_CREDENTIAL, &ctx, name, GSS_C_NO_OID,
+                               GSS_C_MUTUAL_FLAG, 0, GSS_C_NO_CHANNEL_BINDINGS,
+                               GSS_C_NO_BUFFER, 0, &out, 0, 0);
+  return 0;
+}
+PROG
+  then
+    krb=yes
+    PKG_CPPFLAGS="$PKG_CPPFLAGS -DSW_HAVE_GSS $krb_def $krb_cflags"
+    PKG_LIBS="$PKG_LIBS $krb_libs"
+  else
+    krb_why="the krb5 GSS-API development files were not found"
+  fi
+fi
+
+echo "smartwire configure: TLS (OpenSSL): $tls; Kerberos (GSS-API): $krb"
+if [ "$tls" = no ]; then
+  echo "smartwire configure: NOTE: no TLS in this build ($tls_why)."
+  echo "  sw_connect() will refuse security_level 2 and 3, ssl_verify and ssl_root_cert."
+  echo "  For TLS install libssl-dev (Debian, Ubuntu), openssl-devel (RHEL, Fedora)"
+  echo "  or openssl (Homebrew), then install this package again."
+  if [ -n "${SMARTWIRE_R_REQUIRE_TLS}" ]; then
+    echo "smartwire configure: ERROR: SMARTWIRE_R_REQUIRE_TLS is set and TLS cannot be built." >&2
+    exit 1
+  fi
+fi
+if [ "$krb" = no ]; then
+  echo "smartwire configure: NOTE: no Kerberos in this build ($krb_why)."
+  echo "  sw_connect() will refuse kerberos = TRUE."
+  echo "  For Kerberos install libkrb5-dev (Debian, Ubuntu), krb5-devel (RHEL, Fedora)"
+  echo "  or krb5 (Homebrew), then install this package again."
+  if [ -n "${SMARTWIRE_R_REQUIRE_KERBEROS}" ]; then
+    echo "smartwire configure: ERROR: SMARTWIRE_R_REQUIRE_KERBEROS is set and Kerberos cannot be built." >&2
+    exit 1
+  fi
+fi
+
+sed -e "s|@cppflags@|$PKG_CPPFLAGS|" -e "s|@libs@|$PKG_LIBS|" src/Makevars.in > src/Makevars
+exit 0
