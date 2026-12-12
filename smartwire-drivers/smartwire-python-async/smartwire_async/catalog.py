@@ -650,19 +650,136 @@ def _passes(spec, get):
     return True
 
 
-def _format(template, lookup):
+def _all_code_positions(text):
+    """The indexes of the code characters of the SQL text: every non-blank
+    character outside comments. A literal or a quoted name counts once, at
+    its opening quote. An unterminated literal, name or block comment, and a
+    nested block comment, raise SmartWireError. The same rules as the sync
+    driver (smartwire.core._code_positions)."""
+    positions, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in ("'", '"'):
+            j = i + 1
+            while True:
+                k = text.find(c, j)
+                if k < 0:
+                    raise _sa.SmartWireError(
+                        "unterminated %s at offset %d in statement"
+                        % ("string literal" if c == "'" else
+                           "quoted identifier", i))
+                if k + 1 < n and text[k + 1] == c:
+                    j = k + 2
+                    continue
+                positions.append(i)
+                i = k + 1
+                break
+        elif c == "-" and text.startswith("--", i):
+            k = text.find("\n", i)
+            i = n if k < 0 else k + 1
+        elif c == "/" and text.startswith("/*", i):
+            k = text.find("*/", i + 2)
+            if k < 0:
+                raise _sa.SmartWireError(
+                    "unterminated /* comment at offset %d in statement" % i)
+            if text.find("/*", i + 2, k) >= 0:
+                # Nesting rules differ between lexers; refuse, never guess.
+                raise _sa.SmartWireError(
+                    "nested /* comment at offset %d in statement" % i)
+            i = k + 2
+        else:
+            if not c.isspace():
+                positions.append(i)
+            i += 1
+    return positions
+
+
+# The words that open and close a procedure body in NPS DDL. The server
+# reads the body as raw text up to the closing word.
+_BODY_OPEN, _BODY_CLOSE = "BEGIN_PROC", "END_PROC"
+
+
+def _check_body(name, text):
+    """A procedure body ({field} right after BEGIN_PROC in a template).
+
+    The body is raw catalog text, and the owner of the procedure wrote it.
+    The closing word inside the body would end the body early, and the
+    rest of the body would run as SQL of the person who runs the DDL. So
+    the word is refused in any letter case and in any place, also inside a
+    literal or a comment: the server does not lex the body."""
+    if "\x00" in text:
+        raise CatalogError("the DDL field %r holds a NUL character" % (name,))
+    if _BODY_CLOSE.lower() in text.lower():
+        raise CatalogError(
+            "the DDL field %r holds the word %s, which would close the "
+            "procedure body early: the driver does not render this DDL"
+            % (name, _BODY_CLOSE))
+    return text
+
+
+def _check_fragment(name, text, final):
+    """A raw SQL fragment of the catalog ({field} with no ':ident' and no
+    ':literal'): a column default, a view definition, a type text.
+
+    Another user can own the object, so the text is not trusted. It must
+    stay ONE piece of ONE statement: the SQL lexer must find no ';' outside
+    a literal, a quoted name or a comment, no literal, name or block comment
+    that does not end, and no '--' comment that runs to the end of the text
+    (it would take the rest of the DDL line with it). `final` is true for a
+    fragment that ends its statement (a view definition): the catalog text
+    may end with one ';'."""
+    if "\x00" in text:
+        raise CatalogError("the DDL field %r holds a NUL character" % (name,))
+    # The mark is a code character after the text. When it is not the last
+    # code position, a comment or a literal swallowed it.
+    probe = text + " \x01"
+    try:
+        code = _all_code_positions(probe)
+    except _sa.SmartWireError as exc:
+        raise CatalogError("the DDL field %r is not complete SQL text (%s): "
+                           "the driver does not render this DDL"
+                           % (name, exc)) from None
+    if not code or code[-1] != len(probe) - 1:
+        raise CatalogError("the DDL field %r ends inside a '--' comment: "
+                           "the driver does not render this DDL" % (name,))
+    code = code[:-1]
+    if final and code and probe[code[-1]] == ";":
+        code = code[:-1]
+    if any(probe[i] == ";" for i in code):
+        raise CatalogError(
+            "the DDL field %r holds a ';' outside a literal: it would start "
+            "a second statement, so the driver does not render this DDL"
+            % (name,))
+    return text
+
+
+def _format(template, lookup, composed=(), ends_statement=False):
+    """Fill the placeholders of a DDL template. A name in `composed` is
+    text that this module built from checked pieces (a part, a list).
+    `ends_statement` is true only for the template of a clause whose text
+    is the end of its statement: a raw fragment at the end of such a
+    template may end with one ';' (a view definition does)."""
     def sub(m):
-        value = lookup(m.group(1))
+        name = m.group(1)
+        value = lookup(name)
         if m.group(2) == "ident":
             return quote_identifier(value)
         if m.group(2) == "literal":
             return _quote_literal(value)
-        return "" if value is None else str(value)
+        text = "" if value is None else str(value)
+        if name in composed:
+            return text
+        if template[:m.start()].rstrip().upper().endswith(_BODY_OPEN):
+            return _check_body(name, text)
+        return _check_fragment(name, text,
+                               final=ends_statement
+                               and not template[m.end():].strip())
     return _DDL_PLACEHOLDER_RE.sub(sub, template)
 
 
 def _lookup(clause, row, obj_row, params, extra):
     parts = clause.get("parts") or {}
+    composed = set(extra) | set(parts)
 
     def get(name):
         if name in extra:
@@ -670,12 +787,13 @@ def _lookup(clause, row, obj_row, params, extra):
         if name in parts:
             part = parts[name]
             return _format(part["then"] if _passes(part, get)
-                           else part.get("else", ""), get)
+                           else part.get("else", ""), get, composed)
         for source in (row, obj_row, params):
             if source is not None and name in source:
                 return source[name]
         raise CatalogError("DDL field %r is not in the row, the object row "
                            "or the parameters" % (name,))
+    get.composed = composed
     return get
 
 
@@ -709,6 +827,10 @@ async def _render(doc, kind, version, params, fetch):
             else [obj_row]
         source_rows = [r for r in source_rows if _passes(clause, r.get)]
         items = []
+        # Only the text of a clause that starts a statement, with nothing
+        # put after it, can be the end of that statement.
+        ends = bool(clause.get("new_statement")) \
+            and not clause.get("suffix") and not clause.get("separator")
         group_by = clause.get("group_by")
         if group_by:
             groups = {}
@@ -720,12 +842,14 @@ async def _render(doc, kind, version, params, fetch):
                                               for r in group)
                          for list_name, field
                          in (clause.get("lists") or {}).items()}
-                items.append(_format(clause["template"], _lookup(
-                    clause, group[0], obj_row, params, extra)))
+                get = _lookup(clause, group[0], obj_row, params, extra)
+                items.append(_format(clause["template"], get, get.composed,
+                                     ends))
         else:
             for r in source_rows:
-                items.append(_format(clause["template"], _lookup(
-                    clause, r, obj_row, params, {})))
+                get = _lookup(clause, r, obj_row, params, {})
+                items.append(_format(clause["template"], get, get.composed,
+                                     ends))
         if items:
             if clause.get("source") and clause.get("new_statement"):
                 statements.extend(clause.get("prefix", "") + text
@@ -743,6 +867,12 @@ async def _render(doc, kind, version, params, fetch):
             statements.append(text)
             current = len(statements) - 1
         else:
+            if statements[current].rstrip().endswith(terminator):
+                # A fragment with a final ';' ended the statement (a view
+                # definition). Text after it would be a second statement.
+                raise CatalogError(
+                    "%s %s: the clause %r adds text after the end of a "
+                    "statement" % (kind, _describe(params), cname))
             statements[current] += text
     return [s if s.rstrip().endswith(terminator)
             else s.rstrip("\n") + terminator for s in statements]

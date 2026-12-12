@@ -20,6 +20,14 @@ from smartwire_async import catalog  # noqa: E402
 NAME = "ICX_PYASYNC_E1"
 
 
+async def quiet(conn, sql):
+    """Run a DROP that may find no object (NPS has no IF EXISTS for a view)."""
+    try:
+        await conn.query(sql)
+    except sa.SmartWireError as exc:
+        print("note:", sql, "->", str(exc).splitlines()[0][:80])
+
+
 async def one(host):
     conn = await sa.connect(host=host, database=os.environ["SMARTWIRE_TEST_DB"],
                             user=os.environ["SMARTWIRE_TEST_USER"],
@@ -31,6 +39,17 @@ async def one(host):
         await conn.query("CREATE EXTERNAL TABLE %s (ID INTEGER, TXT VARCHAR(20)) USING "
                          "(DATAOBJECT ('/tmp/icx_pyasync_e1.dat') DELIMITER '|' NULLVALUE '' "
                          "MAXERRORS 3 FILLRECORD TRUE)" % NAME)
+        await quiet(conn, "DROP VIEW ICX_PYASYNC_V")
+        await quiet(conn, "DROP PROCEDURE ICX_PYASYNC_P(INTEGER)")
+        await conn.query("CREATE VIEW ICX_PYASYNC_V AS SELECT 1 AS X")
+        await conn.query("CREATE OR REPLACE PROCEDURE ICX_PYASYNC_P(INTEGER) RETURNS INTEGER "
+                         "EXECUTE AS CALLER LANGUAGE NZPLSQL AS\nBEGIN_PROC\nDECLARE\n  n ALIAS FOR $1;\n"
+                         "BEGIN\n  RETURN n + 1;\nEND;\nEND_PROC")
+        # The hardened fragment checks accept the real text of a view and of a procedure.
+        vddl = await catalog.ddl_statements(conn, "view", "ICX_PYASYNC_V", schema)
+        pddl = await catalog.ddl_statements(conn, "procedure", "ICX_PYASYNC_P", schema, arguments="(INTEGER)")
+        assert "BEGIN_PROC" in pddl[0] and "SELECT" in vddl[0].upper()
+        print("ok view and procedure DDL render")
         calls = [("table_sizes", catalog.table_sizes(conn, NAME)),
                  ("sessions", catalog.sessions(conn)),
                  ("running_queries", catalog.running_queries(conn)),
@@ -70,6 +89,8 @@ async def one(host):
     finally:
         try:
             await conn.query("DROP TABLE %s IF EXISTS" % NAME)
+            await quiet(conn, "DROP VIEW ICX_PYASYNC_V")
+            await quiet(conn, "DROP PROCEDURE ICX_PYASYNC_P(INTEGER)")
         finally:
             await conn.close()
 

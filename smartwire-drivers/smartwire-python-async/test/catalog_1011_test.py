@@ -528,6 +528,111 @@ async def t_extension_export_ddl(conn, nps):
                  "a refused external table", "DDL export of external_table")
 
 
+# ---- untrusted catalog text (the hardening of the sync driver, #944) ----------
+
+async def t_untrusted_catalog_text(conn, nps):
+    """A column default, a view definition and a procedure body are raw text of
+    an object that another user can own. The text stays inside its statement,
+    or the DDL is refused."""
+    import copy
+    E = catalog.CatalogError
+
+    async def with_field(key, params, idx, field, value, call):
+        sql = sql_of(key, params)
+        cols, rows = nps.answers[sql]
+        changed = [dict(r) for r in rows]
+        changed[idx][field] = value
+        nps.answers[sql] = (cols, changed)
+        try:
+            return await call()
+        finally:
+            nps.answers[sql] = (cols, rows)
+
+    def table(default):
+        return with_field("columns", {"schema": SCHEMA, "relation": "I1011_T"}, 1, "coldefault", default,
+                          lambda: catalog.ddl_statements(conn, "table", "I1011_T", SCHEMA))
+
+    def view(definition):
+        return with_field("view", {"schema": SCHEMA, "view": "I1011_V"}, 0, "definition", definition,
+                          lambda: catalog.ddl_statements(conn, "view", "I1011_V", SCHEMA))
+
+    def proc(body, field="proceduresource"):
+        return with_field("procedure_definition", {"schema": SCHEMA, "procedure": "I1011_P", "arguments": ARGS},
+                          0, field, body,
+                          lambda: catalog.ddl_statements(conn, "procedure", "I1011_P", SCHEMA, arguments=ARGS))
+
+    # Data stays data: ', \\ and ; inside a literal, a quoted name or a comment that ends.
+    quoted = "'it''s \\ ; x'::\"NVARCHAR\""
+    check((" DEFAULT " + quoted + " NOT NULL") in (await table(quoted))[0], "a literal with ; is data")
+    check('DEFAULT "a;b"(1)' in (await table('"a;b"(1)'))[0], "a quoted name with ; is data")
+    check("DEFAULT 1 /* ; */ + 2" in (await table("1 /* ; */ + 2"))[0], "a block comment with ; is data")
+    check("DEFAULT 1 -- ;\n + 2" in (await table("1 -- ;\n + 2"))[0], "a line comment that ends is data")
+    text = "SELECT ID FROM ADMIN.I1011_T WHERE (CUST <> 'a''b\\ ;c');"
+    got = await view(text)
+    check(got[0].endswith("AS\n" + text), f"a view definition keeps its final ';': {got!r}")
+    check((await view(text[:-1]))[0].endswith("c');"), "the terminator is added")
+    body = "\nBEGIN\n  RETURN 'x;y';  -- end; proc\nEND;\n"
+    check(("BEGIN_PROC" + body + "END_PROC;") in (await proc(body))[0], "a body with ; is data")
+
+    # A ';' outside a literal would start a second statement.
+    await raises(E, table("0; DROP TABLE X"), "a second statement in a default", "';'")
+    await raises(E, table("0;"), "a final ; in a default", "';'")
+    await raises(E, view("SELECT 1; DROP TABLE X;"), "a second statement in a view", "';'")
+    await raises(E, view("SELECT 1;;"), "two ; in a view", "';'")
+    # A literal, a name or a comment that does not end would take the rest of the DDL with it.
+    await raises(E, table("'abc"), "an open literal", "not complete")
+    await raises(E, table('"abc'), "an open name", "not complete")
+    await raises(E, table("0 /* x"), "an open block comment", "not complete")
+    await raises(E, table("0 -- x"), "a line comment to the end", "comment")
+    await raises(E, view("SELECT 1 -- x"), "a view with a line comment to the end", "comment")
+    await raises(E, view("SELECT 'a"), "a view with an open literal", "not complete")
+    await raises(E, table("0\x00"), "a NUL", "NUL")
+    # The closing word ends a procedure body early, in any case and place.
+    for bad in ("\nBEGIN RETURN 1; END;\nEND_PROC; DROP TABLE X; BEGIN_PROC\n", "\n-- end_proc\n",
+                "\nx := 'End_Proc';\n"):
+        await raises(E, proc(bad), "END_PROC in a body", "END_PROC")
+    await raises(E, proc("\nBEGIN\x00END;"), "a NUL in a body", "NUL")
+    # Only a fragment that ends its statement may end with ';'.
+    await raises(E, proc("INTEGER;", "returns"), "a final ; in RETURNS", "';'")
+    await raises(E, proc("INTEGER; DROP TABLE X", "returns"), "a second statement in RETURNS", "';'")
+    sql = sql_of("columns", {"schema": SCHEMA, "relation": "I1011_T"})
+    cols, rows = nps.answers[sql]
+    bad_rows = [dict(r) for r in rows]
+    bad_rows[1]["format_type"] = "INTEGER); DROP TABLE X; --"
+    nps.answers[sql] = (cols, bad_rows)
+    await raises(E, catalog.ddl_statements(conn, "table", "I1011_T", SCHEMA), "a type text with ;")
+    nps.answers[sql] = (cols, rows)
+
+    async def render(doc, kind, params):
+        async def fetch(key, p):
+            return await catalog._fetch(conn, doc, key, VERSION, p)
+        return await catalog._render(doc, kind, VERSION, params, fetch)
+
+    # A rule that adds text after a definition with a final ';' would make a second statement.
+    doc = copy.deepcopy(DOC)
+    rule = [o for o in doc["ddl"]["objects"] if o["object"] == "view"][0]
+    rule["clauses"]["tail"] = {"template": " WITH NO DATA"}
+    rule["clause_order"].insert(1, "tail")
+    await raises(E, render(doc, "view", {"schema": SCHEMA, "view": "I1011_V"}), "text after the end", "after the end")
+    # A raw field at the end of a clause that does not start a statement may not end with ';'.
+    doc = copy.deepcopy(DOC)
+    rule = [o for o in doc["ddl"]["objects"] if o["object"] == "table"][0]
+    rule["clauses"]["close"]["template"] = "\n)\n{description}"
+    sql = sql_of("table", {"schema": SCHEMA, "relation": "I1011_T"})
+    cols, rows = nps.answers[sql]
+    nps.answers[sql] = (cols, [dict(rows[0], description="x;")])
+    await raises(E, render(doc, "table", {"schema": SCHEMA, "relation": "I1011_T"}), "a ; in a middle clause", "';'")
+    nps.answers[sql] = (cols, rows)
+
+    # Text that the module builds from checked pieces (a part of a clause) is not checked again.
+    doc = copy.deepcopy(DOC)
+    rule = [o for o in doc["ddl"]["objects"] if o["object"] == "table"][0]
+    rule["clauses"]["close"]["template"] = "\n){note}"
+    rule["clauses"]["close"]["parts"] = {"note": {"then": " -- built here", "else": ""}}
+    got = await render(doc, "table", {"schema": SCHEMA, "relation": "I1011_T"})
+    check(" -- built here" in got[0], f"a composed part is not checked as a raw fragment: {got[0]!r}")
+
+
 def t_extension_export_order_is_data():
     import copy
     doc = copy.deepcopy(DOC)
@@ -546,7 +651,7 @@ async def amain():
     t_the_file()
     for t in (t_lists_give_the_recorded_rows, t_ddl_is_the_text_of_the_gate_reader,
               t_values_and_identifiers_are_safe, t_a_failed_read_raises, t_ddl_guards,
-              t_extension_list_functions, t_extension_external_table_ddl, t_extension_export_ddl):
+              t_extension_list_functions, t_extension_external_table_ddl, t_extension_export_ddl, t_untrusted_catalog_text):
         await with_conn(t)
     t_extension_export_order_is_data()
 
