@@ -3263,9 +3263,12 @@ class Connection():
     _extab_parser_abort = False
     _extab_file_error = None
     # CATALOG-AND-LOAD.md section 7: during a load statement of
-    # smartwire.load, the canonical path of its own temporary file. The
-    # server may then read that file and no other.
+    # smartwire.load (or of the executemany bulk path), the canonical path
+    # of its own temporary file and of the private directory that holds
+    # it. The server may then read that file and no other, and write only
+    # its log files into that directory (review of PR #1110, N1).
     _ext_expected_load = None
+    _ext_expected_dir = None
     _ext_expected_served = False
     # #342: the typed table results; connect(text_values=True) sets it.
     _text_values = False
@@ -4638,6 +4641,25 @@ class Connection():
     def _check_open(self):
         if self._sock is None:
             raise ConnectionClosedError()
+
+    def _ext_expect(self, path):
+        """Before a load statement of the driver's own temporary file: the
+        server may read only this file, and write its log files only into
+        the directory of the file (CATALOG-AND-LOAD.md section 7; review
+        of PR #1110, N1 and N2). _ext_expect_end() ends it."""
+        real = os.path.realpath(path)
+        self._ext_expected_load = real
+        self._ext_expected_dir = os.path.dirname(real)
+        self._ext_expected_served = False
+
+    def _ext_expect_end(self):
+        """End _ext_expect(). True when the server read the file to its
+        end (the driver sent DONE)."""
+        served = bool(self._ext_expected_served)
+        self._ext_expected_load = None
+        self._ext_expected_dir = None
+        self._ext_expected_served = False
+        return served
 
     def _refuse_in_tx_block(self, what):
         # Inside conn.transaction() only the end of the block commits or
@@ -6286,8 +6308,18 @@ class Connection():
                 fname = str(fnameBuf, self._client_encoding)
                 # Refused (#37): keep the protocol, but write the data to
                 # os.devnull. execute raises the refusal after 'Z'.
-                checked = self._checked_ext_path(fname)
-                fname = checked if checked is not None else os.devnull
+                if self._ext_expected_load is not None:
+                    # Review of PR #1110 (N1): a load of the driver's own
+                    # file writes no client file. A server that asks for
+                    # an unload in that statement gets nothing written.
+                    self._ext_refuse(
+                        "unload refused: the server asked to write %r during "
+                        "a load from the driver's own temporary file; that "
+                        "statement writes no client file" % (fname,))
+                    fname = os.devnull
+                else:
+                    checked = self._checked_ext_path(fname)
+                    fname = checked if checked is not None else os.devnull
                 try:
                     is_fifo = stat.S_ISFIFO(os.stat(fname).st_mode) if os.path.exists(fname) else False
                     if is_fifo:
@@ -7818,6 +7850,18 @@ class Connection():
     #   Out      boolean - success or failure.
     #
     #################################################################
+    def _in_expected_dir(self, path):
+        """True when the file `path` is directly in the work directory of
+        _ext_expect(), after the directory part is resolved."""
+        base = os.path.basename(path)
+        if not base or base in (".", ".."):
+            return False
+        try:
+            parent = os.path.realpath(os.path.dirname(path) or ".")
+        except OSError:
+            return False
+        return parent == self._ext_expected_dir
+
     def getFileFromBE(self, logDir, filename, logType, cursor=None):
 
         status = True
@@ -7848,7 +7892,21 @@ class Connection():
                     if getattr(self, "autocommit", False) else
                     " (commit or roll back the open transaction)"), exc)
 
-        if self._local_data_dir:
+        expected_dir = self._ext_expected_dir
+        if expected_dir is not None and not self._in_expected_dir(fullpath):
+            # Review of PR #1110 (N1): during a load from the driver's own
+            # temporary file, the server writes its log files only into the
+            # private directory of that file (the LOGDIR of the statement).
+            # Another path is refused: the stream is read to nowhere and
+            # execute raises after 'Z', so the load fails and its
+            # transaction rolls back.
+            self._ext_refuse(
+                "external table: the server asked to write the log file %r "
+                "outside the work directory %r of the load; the driver "
+                "refuses it" % (fullpath, expected_dir))
+            fh = _DiscardFile()
+            status = False
+        elif self._local_data_dir:
             fh, fullpath = self._log_file(fullpath, cursor)
         else:
             try:

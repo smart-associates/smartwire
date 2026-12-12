@@ -134,6 +134,7 @@ class LoadNps(tx.FakeNps):
         self.honour_maxerrors = True
         self.read_file = True      # False: answer the INSERT with no 'l'
         self.extra_count = 0       # added to the count of the INSERT tag
+        self.log_dir_override = None  # write the .nzlog to another directory
         self.created_sql = []
         self.inserts = []
         self.files = []
@@ -307,7 +308,7 @@ class LoadNps(tx.FakeNps):
             log = "Found bad records\n\nbad #: input row #(byte offset)\n----\n"
             for n, (k, c, t, why) in enumerate(bad, 1):
                 log += '%d: %d(1) [%d, %s] %s, "x"[|]\n' % (n, k, c, t, why)
-            d = ext["logdir"].encode() + b"\x00"
+            d = (self.log_dir_override or ext["logdir"]).encode() + b"\x00"
             body = log.encode()
             self.out += (b"e" + MARK + i32(len(d)) + d + b"T.ADMIN.DB1.nzlog\x00"
                          + i32(1) + i32(len(body)) + body + i32(0))

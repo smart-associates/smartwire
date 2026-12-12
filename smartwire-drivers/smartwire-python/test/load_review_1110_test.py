@@ -13,6 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import bulk_load_test as bl  # noqa: E402
 from bulk_load_test import core, load, _conn, _raises  # noqa: E402
+import local_data_dir_test as ldd  # noqa: E402
 
 
 # B1: a name in another letter case must never create a second table.
@@ -79,6 +80,72 @@ def test_count_above_rows_sent_fails():
     assert [s.split()[0].lower() for s in srv.sent][-1] == "rollback", srv.sent
     assert c.autocommit and not c.in_transaction
     print("ok   S2: INSERT 0 <sent+1> fails the load and rolls it back")
+
+
+# N1: during a load of the helper, the server may write only into the
+# helper's private work directory: no log file elsewhere, no unload.
+
+def _expecting(tmp):
+    work = os.path.join(tmp, "work")
+    os.mkdir(work, 0o700)
+    data = os.path.join(work, "rows.txt")
+    with open(data, "wb") as f:
+        f.write(b"1\n")
+    return work, data
+
+
+def test_load_writes_only_into_its_work_directory():
+    with bl.tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        work, data = _expecting(tmp)
+        other = os.path.join(tmp, "other")
+        os.mkdir(other)
+        # A log file outside the work directory: refused, nothing written.
+        conn, _w, stream = ldd._conn(
+            ldd._e_frame(other, "T", b"LOG") + ldd.READY, None)
+        conn._ext_expect(data)
+        exc = ldd._run(conn)
+        assert exc is not None and "work directory" in str(exc), exc
+        assert os.listdir(other) == [], os.listdir(other)
+        assert stream.read() == b"", "the driver did not read to 'Z'"
+        # A relative name that leaves the work directory: refused.
+        conn, _w, stream = ldd._conn(
+            ldd._e_frame(work, "../T", b"LOG") + ldd.READY, None)
+        conn._ext_expect(data)
+        assert ldd._run(conn) is not None
+        assert sorted(os.listdir(tmp)) == ["other", "work"], os.listdir(tmp)
+        # The log file inside the work directory is written.
+        conn, _w, stream = ldd._conn(
+            ldd._e_frame(work, "T", b"LOG") + ldd.READY, None)
+        conn._ext_expect(data)
+        assert ldd._run(conn) is None
+        assert open(os.path.join(work, "T.nzlog"), "rb").read() == b"LOG"
+        # An unload during the load: refused, no file is created.
+        target = os.path.join(tmp, "unload.txt")
+        conn, _w, stream = ldd._conn(
+            ldd._u_frame(target, b"EVIL") + ldd.READY, None)
+        conn._ext_expect(data)
+        exc = ldd._run(conn)
+        assert exc is not None and "unload" in str(exc), exc
+        assert not os.path.exists(target), "the unload wrote a file"
+        assert stream.read() == b"", "the driver did not read to 'Z'"
+        # With no load of the helper, the old rules apply (no root set).
+        conn, _w, stream = ldd._conn(
+            ldd._e_frame(other, "T", b"LOG") + ldd.READY, None)
+        assert ldd._run(conn) is None and os.listdir(other) == ["T.nzlog"]
+    # End to end: the server writes the .nzlog of a bad row elsewhere.
+    with bl.tempfile.TemporaryDirectory() as other:
+        srv, c = _conn()
+        srv.log_dir_override = os.path.realpath(other)
+        srv.add_table("ADMIN", "ICX_E", [("I", "INTEGER"), ("T", "VARCHAR(1)")])
+        exc = _raises(core.ProgrammingError, load.load_rows, c, "ICX_E",
+                      [(1, "a"), (2, "toolong")], max_errors=1)
+        assert "work directory" in str(exc), exc
+        assert os.listdir(other) == [], os.listdir(other)
+        assert srv.data[("ADMIN", "ICX_E")] == [], "the load kept rows"
+        assert c._ext_expected_load is None and c._ext_expected_dir is None
+    print("ok   N1: during a load the server writes only into the work "
+          "directory: no log file elsewhere, no unload")
 
 
 if __name__ == "__main__":

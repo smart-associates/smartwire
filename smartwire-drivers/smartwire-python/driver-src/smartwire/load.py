@@ -711,15 +711,13 @@ def _plan(label, names, given, existing, schema, table):
 
 
 def _set_expected(conn, path):
-    conn._ext_expected_load = path
-    conn._ext_expected_served = False
+    # The connection serves only this file, and takes log files only into
+    # its directory (core.Connection._ext_expect).
+    conn._ext_expect(path)
 
 
 def _clear_expected(conn):
-    served = bool(getattr(conn, "_ext_expected_served", False))
-    conn._ext_expected_load = None
-    conn._ext_expected_served = False
-    return served
+    return conn._ext_expect_end()
 
 
 def _bad_rows(work, cols, line_of):
