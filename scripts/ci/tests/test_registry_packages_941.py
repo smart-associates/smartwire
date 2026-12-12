@@ -1,18 +1,18 @@
-"""#941: the upload rules for crates.io, npm and nuget.org.
+"""#941: the upload rules for crates.io, npm, nuget.org and rubygems.org.
 
 Four parts:
 1. The checks of scripts/ci/registry_packages.py fire (tag, crate file list,
-   npm file list, NuGet package).
-2. .github/workflows/crates-publish.yml, npm-publish.yml and
-   nuget-publish.yml keep their safety rules. problems() lists each broken rule of a workflow text. One test
+   npm file list, NuGet package, gem).
+2. .github/workflows/crates-publish.yml, npm-publish.yml, nuget-publish.yml
+   and rubygems-publish.yml keep their safety rules. problems() lists each broken rule of a workflow text. One test
    passes the real file. The mutation tests break one rule each in a copy of
    the real text and assert that problems() names it, so no rule passes by
    accident.
 3. The manifests obey the registry rules (versions, keywords, repository,
    file lists).
-4. The NuGet login of nuget-publish.yml runs here against a local HTTP server:
-   it pushes with the key of a good answer, and it pushes nothing after each
-   bad answer.
+4. The NuGet login of nuget-publish.yml and the RubyGems login of
+   rubygems-publish.yml run here against a local HTTP server: each pushes
+   with the key of a good answer, and pushes nothing after each bad answer.
 """
 import http.server
 import importlib.util
@@ -39,6 +39,7 @@ CI = WORKFLOWS / "ci.yml"
 RUST = ROOT / "smartwire-drivers/smartwire-rust"
 NODE = ROOT / "smartwire-drivers/smartwire-node"
 DOTNET = ROOT / "smartwire-drivers/smartwire-dotnet"
+RUBY = ROOT / "smartwire-drivers/smartwire-ruby"
 CSPROJ = DOTNET / "src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj"
 
 _spec = importlib.util.spec_from_file_location("registry_packages", ROOT / "scripts/ci/registry_packages.py")
@@ -182,18 +183,44 @@ SPECS = {
         "files": "registry_packages.py nupkg", "ci_job": "dotnet",
         "directory": "smartwire-drivers/smartwire-dotnet", "checkout_in_publish": False,
     },
+    # No stored secret: the last step gets a key for 15 minutes from
+    # rubygems.org. ci.yml runs the Ruby tests in the job "scripting" with the
+    # Perl and PHP tests; only the Ruby test commands count.
+    "rubygems-publish.yml": {
+        "tag": "ruby-v", "environment": "rubygems", "secret": None,
+        "publish": 'GEM_HOST_API_KEY="$key" gem push package/smartwire-*.gem --host "$RUBYGEMS_HOST"',
+        "upload": "gem push", "publish_permissions": {"id-token": "write"},
+        "files": "registry_packages.py gem", "ci_job": "scripting", "ci_prefix": "ruby smartwire-ruby/test/",
+        "directory": "smartwire-drivers", "checkout_in_publish": False,
+    },
 }
 NUGET_ENV = {"NUGET_USER": "${{ vars.NUGET_USER }}",
              "NUGET_TOKEN_URL": "https://www.nuget.org/api/v2/token",
              "NUGET_SOURCE": "https://api.nuget.org/v3/index.json"}
+# The owner is the immutable ID of the rubygems.org account of the pending
+# trusted publisher (not a secret). The audience and the URL are those of
+# rubygems/configure-rubygems-credentials v2.2.0.
+RUBYGEMS_ENV = {"RUBYGEMS_OWNER": "258233", "RUBYGEMS_AUDIENCE": "rubygems.org",
+                "RUBYGEMS_EXCHANGE_URL": "https://rubygems.org/api/v1/oidc/trusted_publisher/exchange_token",
+                "RUBYGEMS_HOST": "https://rubygems.org"}
+# The login settings of the last step, and the number of "${{ vars." in the file.
+LOGIN = {"nuget-publish.yml": (NUGET_ENV, 1), "rubygems-publish.yml": (RUBYGEMS_ENV, 0)}
+for _name, _spec in SPECS.items():
+    _spec["file"] = _name
 PINNED = re.compile(r"actions/[a-z-]+@[0-9a-f]{40}")
 
 
-def _ci_runs(job):
+def _ci_runs(job, prefix=None):
     """The run commands of one driver job in ci.yml: the source of truth for
-    the tests that a release must pass."""
+    the tests that a release must pass. prefix: only the commands that start
+    with it (a job that runs the tests of more than one driver)."""
     ci = yaml.safe_load(CI.read_text())
-    return [st["run"] for st in ci["jobs"][job]["steps"] if "run" in st]
+    runs = [st["run"] for st in ci["jobs"][job]["steps"] if "run" in st]
+    return [r for r in runs if prefix is None or r.startswith(prefix)]
+
+
+def _spec_ci_runs(spec):
+    return _ci_runs(spec["ci_job"], spec.get("ci_prefix"))
 
 
 def _norm(run):
@@ -284,9 +311,10 @@ def problems(text, spec, ci_runs):
         if text.count("secrets.") != 1:
             bad.append("a secret is used outside the last step")
     else:
-        if last.get("env") != NUGET_ENV or last.get("shell") != "bash" or "if" in last:
-            bad.append("publish: the last step does not have exactly the NuGet login settings")
-        if "secrets." in text or text.count("${{ vars.") != 1:
+        login_env, variables = LOGIN[spec["file"]]
+        if last.get("env") != login_env or last.get("shell") != "bash" or "if" in last:
+            bad.append("publish: the last step does not have exactly the login settings")
+        if "secrets." in text or text.count("${{ vars.") != variables:
             bad.append("a secret or one more variable is used")
         if "set -euo pipefail" not in last.get("run", "").splitlines()[:1]:
             bad.append("publish: the last step does not start with set -euo pipefail")
@@ -300,7 +328,7 @@ def problems(text, spec, ci_runs):
         if st.get("uses", "").startswith("actions/checkout@") and st.get("with") != {"persist-credentials": False}:
             bad.append("publish: the checkout keeps credentials or takes another ref")
     uploads = [line for line in text.splitlines()
-               if not line.lstrip().startswith("#") and re.search(r"\b(cargo publish|npm publish|nuget push)\b", line)
+               if not line.lstrip().startswith("#") and re.search(r"\b(cargo publish|npm publish|nuget push|gem push)\b", line)
                and "--dry-run" not in line]
     if len(uploads) != 1:
         bad.append("more than one upload command")
@@ -312,7 +340,7 @@ def problems(text, spec, ci_runs):
 @pytest.mark.parametrize("name", sorted(SPECS))
 def test_the_real_workflow_keeps_every_rule(name):
     spec = SPECS[name]
-    assert problems((WORKFLOWS / name).read_text(), spec, _ci_runs(spec["ci_job"])) == []
+    assert problems((WORKFLOWS / name).read_text(), spec, _spec_ci_runs(spec)) == []
 
 
 SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
@@ -372,15 +400,35 @@ MUTATIONS = [
     ("nuget-publish.yml", "    runs-on: ubuntu-latest\n    environment:", "    runs-on: [self-hosted, smartwire-lab]\n    environment:",
      "not on a GitHub-hosted runner"),
     ("nuget-publish.yml", "NUGET_TOKEN_URL: https://www.nuget.org/api/v2/token", "NUGET_TOKEN_URL: https://example.org/api/v2/token",
-     "exactly the NuGet login settings"),
-    ("nuget-publish.yml", "NUGET_USER: ${{ vars.NUGET_USER }}", "NUGET_USER: someone", "exactly the NuGet login settings"),
-    ("nuget-publish.yml", "NUGET_USER: ${{ vars.NUGET_USER }}", "NUGET_USER: ${{ secrets.NUGET_USER }}", "exactly the NuGet login settings"),
+     "exactly the login settings"),
+    ("nuget-publish.yml", "NUGET_USER: ${{ vars.NUGET_USER }}", "NUGET_USER: someone", "exactly the login settings"),
+    ("nuget-publish.yml", "NUGET_USER: ${{ vars.NUGET_USER }}", "NUGET_USER: ${{ secrets.NUGET_USER }}", "exactly the login settings"),
     ("nuget-publish.yml", "          set -euo pipefail\n", "", "set -euo pipefail"),
     ("nuget-publish.yml", '--api-key "$key" --source "$NUGET_SOURCE"', '--api-key "$key" --source "$NUGET_SOURCE" --skip-duplicate',
      "last step is not the upload command"),
     ("nuget-publish.yml", "    steps:\n      - uses: actions/download-artifact@",
      "    steps:\n      - uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841\n      - uses: actions/download-artifact@",
      "not an actions/* action"),
+    ("rubygems-publish.yml", "      name: rubygems\n", "      name: release\n", "environment is not rubygems"),
+    ("rubygems-publish.yml", '    tags: ["ruby-v*"]', '    tags: ["v*"]', "triggers"),
+    ("rubygems-publish.yml", "      - run: ruby smartwire-ruby/test/gem_deps_test.rb\n", "", "gem_deps_test.rb' is missing"),
+    ("rubygems-publish.yml", "      - run: ruby smartwire-ruby/test/connect_298_test.rb\n", "", "connect_298_test.rb' is missing"),
+    ("rubygems-publish.yml", "registry_packages.py gem", "registry_packages.py tag", "no file list check"),
+    ("rubygems-publish.yml", "    permissions:\n      id-token: write\n", "", "publish: the permissions"),
+    ("rubygems-publish.yml", "    runs-on: ubuntu-latest\n    environment:", "    runs-on: [self-hosted, smartwire-lab]\n    environment:",
+     "not on a GitHub-hosted runner"),
+    ("rubygems-publish.yml", 'RUBYGEMS_OWNER: "258233"', 'RUBYGEMS_OWNER: "1"', "exactly the login settings"),
+    ("rubygems-publish.yml", 'RUBYGEMS_OWNER: "258233"', "RUBYGEMS_OWNER: ${{ vars.RUBYGEMS_OWNER }}", "exactly the login settings"),
+    ("rubygems-publish.yml", "RUBYGEMS_AUDIENCE: rubygems.org", "RUBYGEMS_AUDIENCE: https://rubygems.org", "exactly the login settings"),
+    ("rubygems-publish.yml", "RUBYGEMS_EXCHANGE_URL: https://rubygems.org/", "RUBYGEMS_EXCHANGE_URL: https://example.org/",
+     "exactly the login settings"),
+    ("rubygems-publish.yml", "          set -euo pipefail\n", "", "set -euo pipefail"),
+    ("rubygems-publish.yml", ' --host "$RUBYGEMS_HOST"\n', "\n", "last step is not the upload command"),
+    ("rubygems-publish.yml", "    steps:\n      - uses: actions/download-artifact@",
+     "    steps:\n      - uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f\n"
+     "      - uses: actions/download-artifact@", "not an actions/* action"),
+    ("rubygems-publish.yml", "      - uses: actions/download-artifact@",
+     "      - run: gem push package/smartwire-*.gem\n      - uses: actions/download-artifact@", "more than one upload command"),
 ]
 CASES = [(name, old, new, expect) for only, old, new, expect in MUTATIONS
          for name in sorted(SPECS) if only in (None, name)]
@@ -392,7 +440,7 @@ def test_a_broken_workflow_rule_is_named(name, old, new, expect):
     text = (WORKFLOWS / name).read_text()
     assert old in text, "the mutation does not apply to %s any more" % name
     broken = text.replace(old, new)
-    bad = problems(broken, spec, _ci_runs(spec["ci_job"]))
+    bad = problems(broken, spec, _spec_ci_runs(spec))
     assert any(expect in line for line in bad), bad
 
 
@@ -725,5 +773,243 @@ def test_the_nuget_login_fails_closed(tmp_path, change, expect):
     assert "::error::" in run.stdout and expect in run.stdout, run.stdout + run.stderr
     assert KEY not in run.stdout + run.stderr
     if "user" in change or "packages" in change:
+        assert seen == [], "a request went out before the input checks"
+    assert left == []
+
+
+# ---- the gem (rubygems-publish.yml) ------------------------------------------------
+
+GEM_LIB = ["lib/smartwire.rb", "lib/smartwire/version.rb", "lib/smartwire/session-settings.json"]
+GEM_SPEC = {
+    "name": "smartwire", "version": "0.2.13", "platform": "ruby",
+    "authors": ["Smart Associates Limited"], "email": ["smartwire-support@smart.associates"],
+    "licenses": ["MIT"], "homepage": rp.REPOSITORY,
+    "metadata": {"source_code_uri": rp.REPOSITORY + "/tree/main/smartwire-drivers/smartwire-ruby",
+                 "rubygems_mfa_required": "true", "allowed_push_host": "https://rubygems.org"},
+    "summary": "x", "description": "A driver. Tested on NPS 7.2 and NPS 11.2. " + rp.NOTICE,
+    "required_ruby_version": ">= 3.0", "dependencies": [["bigdecimal", "runtime", ">= 0"]],
+    "executables": [], "extensions": [], "files": sorted(["LICENSE", "README.md"] + GEM_LIB),
+    "cert_chain": [], "signing_key": "",
+}
+
+
+def _gem(path, files=None, members=None, readme=None):
+    """A .gem file: an outer tar of three members; data.tar.gz holds the files."""
+    import tarfile
+    files = ["LICENSE", "README.md"] + GEM_LIB if files is None else files
+
+    def tar_bytes(entries, gz):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz" if gz else "w") as tar:
+            for name, data in entries.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        return buf.getvalue()
+
+    text = "# driver\n\n*%s*\n" % rp.NOTICE if readme is None else readme
+    data = {name: (text.encode() if name == "README.md" else b"x") for name in files}
+    outer = {"metadata.gz": b"m", "data.tar.gz": tar_bytes(data, True), "checksums.yaml.gz": b"c"}
+    for name in members or ():
+        outer[name] = b"s"
+    pathlib.Path(path).write_bytes(tar_bytes(outer, False))
+    return str(path)
+
+
+def test_the_good_gem_passes(tmp_path):
+    assert rp.check_gem(_gem(tmp_path / "g.gem"), "0.2.13", GEM_LIB, spec=dict(GEM_SPEC)) == []
+
+
+@pytest.mark.parametrize("key, value, expect", [
+    ("name", "smartwire-ruby", "the name is not smartwire"),
+    ("version", "0.2.12", "differs from 0.2.13"),
+    ("platform", "x86_64-linux", "the platform is not ruby"),
+    ("authors", ["Smart Associates"], "the authors are not"),
+    ("email", ["root@localhost"], "the email is not"),
+    ("licenses", ["Apache-2.0"], "the licence is not MIT"),
+    ("licenses", [], "the licence is not MIT"),
+    ("homepage", "https://example.org", "the homepage is not"),
+    ("metadata", {"rubygems_mfa_required": "true", "allowed_push_host": "https://rubygems.org"}, "source_code_uri"),
+    ("metadata", {"source_code_uri": rp.REPOSITORY + "/x", "allowed_push_host": "https://rubygems.org"},
+     "rubygems_mfa_required"),
+    ("metadata", {"source_code_uri": rp.REPOSITORY + "/x", "rubygems_mfa_required": "true"}, "allowed_push_host"),
+    ("description", "A driver. " + rp.NOTICE, "lacks 'Tested on NPS 7.2 and NPS 11.2'"),
+    ("description", "A driver. Tested on NPS 7.2 and NPS 11.2.", "lacks the trademark notice"),
+    ("required_ruby_version", ">= 0", "required Ruby version"),
+    ("dependencies", [], "the dependencies"),
+    ("dependencies", [["bigdecimal", "runtime", ">= 0"], ["base64", "runtime", ">= 0"]], "the dependencies"),
+    ("dependencies", [["bigdecimal", "runtime", ">= 0"], ["fiddle", "runtime", ">= 0"]], "the dependencies"),
+    ("dependencies", [["bigdecimal", "development", ">= 0"]], "the dependencies"),
+    ("executables", ["smartwire"], "has an executable"),
+    ("extensions", ["ext/extconf.rb"], "has a native extension"),
+    ("cert_chain", ["-----BEGIN CERTIFICATE-----"], "is signed"),
+    ("files", ["LICENSE"], "metadata file list differs"),
+])
+def test_a_bad_gemspec_is_refused(tmp_path, key, value, expect):
+    spec = dict(GEM_SPEC)
+    spec[key] = value
+    bad = rp.check_gem(_gem(tmp_path / "g.gem"), "0.2.13", GEM_LIB, spec=spec)
+    assert any(expect in line for line in bad), bad
+
+
+@pytest.mark.parametrize("change, expect", [
+    ({"files": ["LICENSE", "README.md"] + GEM_LIB + ["test/connect_238_test.rb"]}, "test/connect_238_test.rb must not be"),
+    ({"files": ["LICENSE", "README.md"] + GEM_LIB + ["blog.html"]}, "blog.html must not be"),
+    ({"files": ["LICENSE", "README.md"] + GEM_LIB + ["smartwire.gemspec"]}, "smartwire.gemspec must not be"),
+    ({"files": ["README.md"] + GEM_LIB}, "LICENSE is not in the package"),
+    ({"files": ["LICENSE", "README.md"] + GEM_LIB[:2]}, "session-settings.json is not in the package"),
+    ({"members": ["metadata.gz.sig"]}, "metadata.gz.sig must not be"),
+    ({"readme": "# driver for IBM Netezza\n"}, "README.md lacks the trademark notice"),
+])
+def test_a_bad_gem_is_refused(tmp_path, change, expect):
+    spec = dict(GEM_SPEC)
+    if "files" in change:
+        spec["files"] = sorted(change["files"])
+    bad = rp.check_gem(_gem(tmp_path / "g.gem", **change), "0.2.13", GEM_LIB, spec=spec)
+    assert any(expect in line for line in bad), bad
+
+
+def test_a_gem_without_lib_smartwire_rb_is_refused(tmp_path):
+    bad = rp.check_gem(_gem(tmp_path / "g.gem"), "0.2.13", GEM_LIB[1:], spec=dict(GEM_SPEC))
+    assert any("lib/smartwire.rb is not a tracked file" in line for line in bad), bad
+
+
+def _ruby_version():
+    out = subprocess.run(["ruby", "-e", 'load ARGV[0]; print SmartWire::VERSION',
+                          str(RUBY / "lib/smartwire/version.rb")], check=True, stdout=subprocess.PIPE)
+    return out.stdout.decode()
+
+
+def test_the_real_gem_builds_and_passes_the_check(tmp_path, monkeypatch):
+    """gem build of the real gemspec, then the check with the metadata that
+    RubyGems reads. The same commands run in rubygems-publish.yml."""
+    version = _ruby_version()
+    assert rp.VERSION.fullmatch(version)
+    out = tmp_path / ("smartwire-%s.gem" % version)
+    subprocess.run(["gem", "build", "smartwire.gemspec", "--output", str(out)], cwd=RUBY, check=True,
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    monkeypatch.chdir(RUBY)
+    assert rp.main(["gem", str(out), version]) == 0
+    assert rp.main(["gem", str(out), "9.9.9"]) == 1
+    # The data files that lib/ reads at run time are tracked below lib/, so the gem holds them.
+    lib = rp._tracked_src("lib")
+    for name in ("session-settings.json", "catalog-queries.json", "error-rules.json"):
+        assert "lib/smartwire/" + name in lib
+
+
+def test_the_ruby_driver_files_for_the_gem():
+    assert (RUBY / "LICENSE").read_text() == (NODE / "LICENSE").read_text()
+    readme = (RUBY / "README.md").read_text(encoding="utf-8")
+    assert rp.NOTICE in readme
+    assert "gem install smartwire" in readme
+    assert "ruby -I /path/to/smartwire-drivers/smartwire-ruby/lib" in readme, "keep the source-tree install text"
+    spec = (RUBY / "smartwire.gemspec").read_text(encoding="utf-8")
+    assert "s.version = SmartWire::VERSION" in spec
+    text = (WORKFLOWS / "rubygems-publish.yml").read_text()
+    assert "gem build smartwire.gemspec --output" in text and "bash test/gem_smoke.sh" in text
+    ci = CI.read_text()
+    assert "bash test/gem_smoke.sh" in ci and "registry_packages.py gem" in ci
+
+
+# ---- the RubyGems login of the publish step, against a local server ------------------
+
+GEM_JWT, GEM_KEY = "oidc-jwt-" + "g" * 24, "rubygems_" + "r" * 48
+GOOD_EXCHANGE = (201, json.dumps({"rubygems_api_key": GEM_KEY, "name": "GitHub smartwire 2026-12-12T11:00:00Z",
+                                  "scopes": ["push_rubygem"], "owner": "smartassociates",
+                                  "expires_at": "2026-12-12T11:15:00Z"}))
+
+
+def _gem_login(tmp_path, oidc=(200, json.dumps({"value": GEM_JWT})), exchange=GOOD_EXCHANGE, owner="258233",
+               gems=1, down=False):
+    """Run the real last step of rubygems-publish.yml. "gem" is a recorder."""
+    doc = yaml.safe_load((WORKFLOWS / "rubygems-publish.yml").read_text())
+    step = doc["jobs"]["publish"]["steps"][-1]
+    work, tools = tmp_path / "work", tmp_path / "bin"
+    (work / "package").mkdir(parents=True)
+    tools.mkdir()
+    for i in range(gems):
+        (work / "package" / ("smartwire-0.2.%d.gem" % (13 + i))).write_bytes(b"gem")
+    pushed = tmp_path / "pushed.json"
+    recorder = tools / "gem"
+    recorder.write_text("#!/usr/bin/env python3\nimport json, os, sys\n"
+                        "json.dump([sys.argv[1:], os.environ.get('GEM_HOST_API_KEY')], open(%r, 'w'))\n" % str(pushed))
+    recorder.chmod(0o755)
+    server = _Server(oidc, exchange)
+    base = "http://127.0.0.1:%d" % server.server_address[1]
+    if down:
+        server.shutdown()
+        server.server_close()
+    env = {"PATH": "%s:%s" % (tools, os.environ["PATH"]), "HOME": str(tmp_path), "NO_PROXY": "127.0.0.1",
+           "RUNNER_TEMP": str(tmp_path), "TMPDIR": str(tmp_path),
+           "ACTIONS_ID_TOKEN_REQUEST_URL": base + "/oidc?api-version=2", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token",
+           "RUBYGEMS_OWNER": owner, "RUBYGEMS_AUDIENCE": RUBYGEMS_ENV["RUBYGEMS_AUDIENCE"],
+           "RUBYGEMS_EXCHANGE_URL": base + "/api/v1/oidc/trusted_publisher/exchange_token",
+           "RUBYGEMS_HOST": RUBYGEMS_ENV["RUBYGEMS_HOST"]}
+    try:
+        run = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]], cwd=work, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+    finally:
+        if not down:
+            server.shutdown()
+            server.server_close()
+    record = json.loads(pushed.read_text()) if pushed.exists() else None
+    left = [p.name for p in tmp_path.iterdir() if p.name.startswith("tmp.")]
+    return run, record, server.seen, left
+
+
+def test_the_rubygems_login_pushes_with_the_key_of_rubygems_org(tmp_path):
+    run, record, seen, left = _gem_login(tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    args, key = record
+    assert args == ["push", "package/smartwire-0.2.13.gem", "--host", "https://rubygems.org"]
+    assert key == GEM_KEY
+    (m1, path1, head1, _), (m2, path2, head2, body2) = seen
+    assert (m1, path1) == ("GET", "/oidc?api-version=2&audience=rubygems.org")
+    assert head1["Authorization"] == "bearer request-token"
+    assert (m2, path2) == ("POST", "/api/v1/oidc/trusted_publisher/exchange_token")
+    assert head2["Content-Type"] == "application/json" and head2["Accept"] == "application/json"
+    assert "Authorization" not in head2
+    # The owner is a string, as the action sends it and the server requires.
+    assert json.loads(body2) == {"jwt": GEM_JWT, "owner": "258233"}
+    lines = run.stdout.splitlines()
+    assert "::add-mask::" + GEM_JWT in lines and "::add-mask::" + GEM_KEY in lines
+    for secret in (GEM_JWT, GEM_KEY, "request-token"):
+        shown = [line for line in lines + run.stderr.splitlines() if secret in line]
+        assert all(line.startswith("::add-mask::") for line in shown), shown
+    # The log shows the fields of the key without the key.
+    assert any('"scopes":["push_rubygem"]' in line for line in lines)
+    assert left == [], "the answer file stays on the runner"
+
+
+@pytest.mark.parametrize("change, expect", [
+    ({"oidc": (500, "down")}, "OIDC provider answered HTTP 500"),
+    ({"oidc": (200, "{}")}, "OIDC answer has no token"),
+    ({"oidc": (200, '{"value": ""}')}, "OIDC answer has no token"),
+    ({"oidc": (200, "<html>")}, "OIDC answer has no token"),
+    ({"exchange": (400, '{"error":"Unknown owner \\"258233\\""}')}, 'answered HTTP 400: {"error":"Unknown owner'),
+    ({"exchange": (404, '{"error":"Not Found"}')}, "answered HTTP 404"),
+    ({"exchange": (422, '{"errors":{"jti":["must be unique"]}}')}, "answered HTTP 422"),
+    ({"exchange": (500, "")}, "answered HTTP 500"),
+    # Only 201 is a good answer, also when the body has a key.
+    ({"exchange": (200, json.dumps({"rubygems_api_key": GEM_KEY}))}, "answered HTTP 200"),
+    ({"exchange": (201, "{}")}, "has no rubygems_api_key"),
+    ({"exchange": (201, '{"rubygems_api_key": ""}')}, "has no rubygems_api_key"),
+    ({"exchange": (201, '{"rubygems_api_key": null}')}, "has no rubygems_api_key"),
+    ({"exchange": (201, '{"rubygems_api_key": 5}')}, "has no rubygems_api_key"),
+    ({"exchange": (201, "not json")}, "has no rubygems_api_key"),
+    ({"owner": ""}, "RUBYGEMS_OWNER is not an account ID"),
+    ({"owner": "smartassociates"}, "RUBYGEMS_OWNER is not an account ID"),
+    ({"gems": 2}, "Not exactly one gem file"),
+    ({"gems": 0}, "Not exactly one gem file"),
+    ({"down": True}, "No answer from the GitHub OIDC provider"),
+])
+def test_the_rubygems_login_fails_closed(tmp_path, change, expect):
+    run, record, seen, left = _gem_login(tmp_path, **change)
+    assert run.returncode != 0
+    assert record is None, "the push ran after a failed login"
+    assert "::error::" in run.stdout and expect in run.stdout, run.stdout + run.stderr
+    assert GEM_KEY not in run.stdout + run.stderr
+    assert GEM_JWT not in run.stdout.replace("::add-mask::" + GEM_JWT, "") + run.stderr
+    if "owner" in change or "gems" in change:
         assert seen == [], "a request went out before the input checks"
     assert left == []

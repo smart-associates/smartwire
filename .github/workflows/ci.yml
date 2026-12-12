@@ -643,6 +643,18 @@ jobs:
       - run: ruby smartwire-ruby/test/cancel_hold_983_test.rb
       - run: ruby smartwire-ruby/test/json_decode_1063_test.rb
       - run: ruby smartwire-ruby/test/catalog_1017_test.rb
+      - run: ruby smartwire-ruby/test/gem_deps_test.rb
+      # The gem "smartwire": build it, check it as rubygems-publish.yml
+      # does, install it alone into an empty GEM_HOME and use it outside the
+      # repository.
+      - name: Build, check and install the gem smartwire
+        working-directory: smartwire-drivers/smartwire-ruby
+        run: |
+          version=$(ruby -e 'require_relative "lib/smartwire/version"; print SmartWire::VERSION')
+          mkdir "$RUNNER_TEMP/gem"
+          gem build smartwire.gemspec --output "$RUNNER_TEMP/gem/smartwire-$version.gem"
+          python3 ../../scripts/ci/registry_packages.py gem "$RUNNER_TEMP/gem/smartwire-$version.gem" "$version"
+          bash test/gem_smoke.sh "$RUNNER_TEMP/gem/smartwire-$version.gem" "$version"
       # (#983) the Sequel adapter (sequel-smartwire) against the fake appliance
       - run: sudo gem install --no-document --conservative sequel -v 5.86.0
       - run: ruby smartwire-ruby/sequel-smartwire/test/sequel_adapter_983_test.rb
