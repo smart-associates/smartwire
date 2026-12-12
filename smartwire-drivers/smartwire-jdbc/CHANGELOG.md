@@ -1,5 +1,10 @@
 # smartwire-jdbc changelog
 
+## 0.2.14 (December 2026)
+
+- No change of the driver code. The jar no longer holds a copy of `pom.xml` and `pom.properties` (`META-INF/maven`), so a change of a build plug-in version does not change the jar.
+- Build: maven-source-plugin 3.4.0, maven-javadoc-plugin 3.12.0, maven-gpg-plugin 3.2.8 (release profile only).
+
 ## 0.2.13 (December 2026)
 
 - **Fixed: a cancel request could reach the server after the end of the

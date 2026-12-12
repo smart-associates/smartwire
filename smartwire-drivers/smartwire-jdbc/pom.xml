@@ -11,7 +11,7 @@
        Maven Central under the biz.smart-associates group. -->
   <groupId>biz.smart-associates</groupId>
   <artifactId>smartwire-jdbc</artifactId>
-  <version>0.2.13</version>
+  <version>0.2.14</version>
   <packaging>jar</packaging>
 
   <name>SmartWire JDBC driver for IBM Netezza and PureData System for Analytics</name>
@@ -103,6 +103,13 @@
         <version>3.5.1</version>
         <configuration>
           <archive>
+            <!-- 0.2.14: the jar holds no copy of pom.xml and pom.properties
+                 (META-INF/maven). With the copy, each change of a build
+                 plug-in version in this file changed the committed jar, and
+                 with it the installers. Maven Central takes the pom as its
+                 own file, and the driver reads its version from the
+                 manifest. -->
+            <addMavenDescriptor>false</addMavenDescriptor>
             <manifest>
               <mainClass>biz.smartassociates.smartwire.jdbc.Cli</mainClass>
             </manifest>
@@ -394,7 +401,7 @@
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-source-plugin</artifactId>
-            <version>3.3.1</version>
+            <version>3.4.0</version>
             <executions>
               <execution>
                 <id>attach-sources</id>
@@ -405,7 +412,7 @@
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-javadoc-plugin</artifactId>
-            <version>3.11.2</version>
+            <version>3.12.0</version>
             <configuration>
               <release>11</release>
               <encoding>UTF-8</encoding>
@@ -425,7 +432,7 @@
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-gpg-plugin</artifactId>
-            <version>3.2.7</version>
+            <version>3.2.8</version>
             <executions>
               <execution>
                 <id>sign-artifacts</id>
