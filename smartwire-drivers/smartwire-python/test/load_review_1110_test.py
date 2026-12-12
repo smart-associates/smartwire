@@ -66,6 +66,21 @@ def test_json_columns_take_utf8():
     print("ok   S1: JSON, JSONB and JSONPATH values go as UTF-8 (a data row)")
 
 
+# S2: a count above the rows sent is no proof of a load.
+
+def test_count_above_rows_sent_fails():
+    srv, c = _conn()
+    srv.extra_count = 1
+    srv.add_table("ADMIN", "ICX_E", [("I", "INTEGER")])
+    exc = _raises(core.OperationalError, load.load_rows, c, "ICX_E",
+                  [(1,), (2,)])
+    assert "inserted 3 rows, but 2 were sent" in str(exc), exc
+    assert srv.data[("ADMIN", "ICX_E")] == [], "the own transaction kept rows"
+    assert [s.split()[0].lower() for s in srv.sent][-1] == "rollback", srv.sent
+    assert c.autocommit and not c.in_transaction
+    print("ok   S2: INSERT 0 <sent+1> fails the load and rolls it back")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

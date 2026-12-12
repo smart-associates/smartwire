@@ -133,6 +133,7 @@ class LoadNps(tx.FakeNps):
         self.ask_path = None       # ask for another file than the SQL names
         self.honour_maxerrors = True
         self.read_file = True      # False: answer the INSERT with no 'l'
+        self.extra_count = 0       # added to the count of the INSERT tag
         self.created_sql = []
         self.inserts = []
         self.files = []
@@ -316,7 +317,7 @@ class LoadNps(tx.FakeNps):
                        "maxerrors limit")
         else:
             self.data[ext["key"]].extend(good)
-            self._tag("INSERT 0 %d" % len(good))
+            self._tag("INSERT 0 %d" % (len(good) + self.extra_count))
         self.out += b"Z\x00\x00\x00\x00\x00\x00\x00\x00"
 
 
