@@ -25,8 +25,12 @@
 # Kerberos runtime at all still works; only an actual kerberos: true
 # connect attempt fails, with an actionable message.
 
-require 'fiddle'
-require 'fiddle/import'
+# fiddle is not a default gem from Ruby 3.5. Under Bundler it loads
+# only when the Gemfile names it. The gem smartwire does not declare it,
+# because "gem install" would then compile the newest fiddle (a C extension
+# that needs the libffi headers) for every user. So a missing fiddle must
+# not stop "require 'smartwire'": only a Kerberos login needs it, and load!
+# then raises Unavailable with the remedy.
 
 module SmartWire
   module Kerberos
@@ -47,8 +51,16 @@ module SmartWire
     OID_HOSTBASED_SERVICE =
       [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x01, 0x04].pack('C*').b
 
-    V = Fiddle::TYPE_VOIDP
-    I = Fiddle::TYPE_INT
+    # nil when fiddle loaded, else the LoadError (see the note at the top).
+    FIDDLE_LOAD_ERROR = begin
+      require 'fiddle'
+      require 'fiddle/import'
+      nil
+    rescue LoadError => e
+      e
+    end
+    V = defined?(::Fiddle::TYPE_VOIDP) ? Fiddle::TYPE_VOIDP : nil
+    I = defined?(::Fiddle::TYPE_INT) ? Fiddle::TYPE_INT : nil
 
     # ---- dynamic library resolution (once per process) ----------------------
     @handle = nil
@@ -79,6 +91,13 @@ module SmartWire
 
     def self.load!
       return @funcs if @funcs
+
+      if FIDDLE_LOAD_ERROR
+        raise Unavailable,
+              "Kerberos authentication needs the gem fiddle, which could not be loaded " \
+              "(#{FIDDLE_LOAD_ERROR.message}). Run \"gem install fiddle\", or add " \
+              "gem 'fiddle' to the Gemfile, or connect with a password instead."
+      end
 
       tried = []
       handle = nil

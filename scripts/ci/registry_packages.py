@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Checks before an upload to crates.io, npm or nuget.org (Issue #941).
+"""Checks before an upload to crates.io, npm, nuget.org or rubygems.org
+(Issue #941).
 
-.github/workflows/crates-publish.yml, npm-publish.yml and nuget-publish.yml
-call this file. An upload to these registries is permanent: a version number
+.github/workflows/crates-publish.yml, npm-publish.yml, nuget-publish.yml and
+rubygems-publish.yml call this file. An upload to these registries is permanent: a version number
 can never be used again. So each check fails closed, and a failed check stops
 the workflow before the publish job.
 
@@ -29,6 +30,14 @@ Commands (each one exits 1 and prints every failed rule):
       obey the rules of Issue #941, its version must equal VERSION, and its
       README.md must have the trademark notice and no relative link.
 
+  gem FILE VERSION
+      FILE is the output of "gem build". Run the command in the gem
+      directory. The gem must hold exactly README.md, LICENSE and the tracked
+      files below lib/. RubyGems itself reads the metadata (ruby must be on
+      PATH): it must obey the metadata rules of the other packages, its version must equal
+      VERSION, and its only dependency is bigdecimal. README.md must have
+      the trademark notice.
+
 scripts/ci/tests/test_registry_packages_941.py tests this file.
 """
 import json
@@ -36,6 +45,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tarfile
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -54,6 +64,28 @@ NUPKG_RANDOM = re.compile(r"package/services/metadata/core-properties/(?:[0-9a-f
 NUPKG_TAGS = ("netezza", "ibm-netezza", "nps", "netezza-performance-server", "puredata",
               "puredata-system-for-analytics")
 REPOSITORY = "https://github.com/smart-associates/smartwire"
+GEM_NAME = "smartwire"
+# "gem build" writes these three members. A signed gem has .sig members too:
+# the gem is not signed, so a .sig member is an error.
+GEM_MEMBERS = ("checksums.yaml.gz", "data.tar.gz", "metadata.gz")
+GEM_FILES = ("LICENSE", "README.md")
+# bigdecimal: lib/ decodes NUMERIC with it, and it left the default gems in
+# Ruby 3.4. Nothing else: see smartwire-drivers/smartwire-ruby/smartwire.gemspec.
+GEM_DEPENDENCIES = (("bigdecimal", "runtime", ">= 0"),)
+# RubyGems reads the metadata and checks the checksums of the members.
+GEM_SPEC_RUBY = r"""
+require "rubygems/package"
+require "json"
+s = Gem::Package.new(ARGV[0]).tap(&:verify).spec
+puts JSON.generate(
+  "name" => s.name, "version" => s.version.to_s, "platform" => s.platform.to_s,
+  "authors" => s.authors, "email" => Array(s.email), "licenses" => s.licenses,
+  "homepage" => s.homepage, "metadata" => s.metadata, "summary" => s.summary,
+  "description" => s.description, "required_ruby_version" => s.required_ruby_version.to_s,
+  "dependencies" => s.dependencies.map { |d| [d.name, d.type.to_s, d.requirement.to_s] },
+  "executables" => s.executables, "extensions" => s.extensions, "files" => s.files,
+  "cert_chain" => s.cert_chain, "signing_key" => s.signing_key.to_s)
+"""
 NOTICE = ("IBM®, Netezza® and PureData® are trademarks or registered trademarks of International "
           "Business Machines Corporation. Smart Associates Limited is not affiliated with, endorsed "
           "by, or sponsored by IBM. These marks are used only to describe compatibility.")
@@ -173,10 +205,76 @@ def check_nupkg(path, version):
     return bad
 
 
-def _tracked_src():
-    """The tracked files below ./src. A failed git call is an error, never an
-    empty list."""
-    out = subprocess.run(["git", "ls-files", "-z", "--", "src"], check=True,
+def check_gem_spec(spec, version):
+    """The failed metadata rules of a gem. spec: the JSON of GEM_SPEC_RUBY."""
+    bad = []
+
+    def rule(ok, sentence):
+        if not ok:
+            bad.append("gem: " + sentence)
+
+    meta = spec.get("metadata") or {}
+    rule(spec.get("name") == GEM_NAME, "the name is not %s" % GEM_NAME)
+    rule(VERSION.fullmatch(version) is not None, "the expected version %r is not X.Y.Z" % version)
+    rule(spec.get("version") == version, "the version %s differs from %s" % (spec.get("version"), version))
+    rule(spec.get("platform") == "ruby", "the platform is not ruby")
+    rule(spec.get("authors") == ["Smart Associates Limited"], "the authors are not Smart Associates Limited")
+    rule(spec.get("email") == ["smartwire-support@smart.associates"],
+         "the email is not smartwire-support@smart.associates")
+    rule(spec.get("licenses") == ["MIT"], "the licence is not MIT")
+    rule(spec.get("homepage") == REPOSITORY, "the homepage is not %s" % REPOSITORY)
+    rule((meta.get("source_code_uri") or "").startswith(REPOSITORY + "/"), "the source_code_uri is not in %s" % REPOSITORY)
+    rule(meta.get("rubygems_mfa_required") == "true", "rubygems_mfa_required is not \"true\"")
+    rule(meta.get("allowed_push_host") == "https://rubygems.org", "allowed_push_host is not https://rubygems.org")
+    description = spec.get("description") or ""
+    rule("Tested on NPS 7.2 and NPS 11.2" in description, "the description lacks 'Tested on NPS 7.2 and NPS 11.2'")
+    rule(NOTICE in description, "the description lacks the trademark notice")
+    rule(spec.get("required_ruby_version") == ">= 3.0", "the required Ruby version is not >= 3.0")
+    deps = [tuple(d) for d in spec.get("dependencies") or []]
+    rule(deps == list(GEM_DEPENDENCIES), "the dependencies %s are not %s" % (deps, list(GEM_DEPENDENCIES)))
+    rule(not spec.get("executables"), "the gem has an executable")
+    rule(not spec.get("extensions"), "the gem has a native extension")
+    rule(not spec.get("cert_chain") and not spec.get("signing_key"), "the gem is signed")
+    return bad
+
+
+def _gem_spec(path):
+    """The metadata of a .gem file, read by RubyGems. A failed read is an
+    error, never an empty result."""
+    out = subprocess.run(["ruby", "-e", GEM_SPEC_RUBY, str(path)], check=True, stdout=subprocess.PIPE)
+    return json.loads(out.stdout.decode("utf-8"))
+
+
+def check_gem(path, version, tracked_lib, spec=None):
+    """The failed rules of a .gem file: members, file list, metadata, README.
+    tracked_lib: the tracked files below lib/, relative to the gem directory.
+    spec: the metadata (default: read by RubyGems from the file)."""
+    tracked_lib = list(tracked_lib)
+    bad = []
+    if "lib/smartwire.rb" not in tracked_lib:
+        bad.append("gem: lib/smartwire.rb is not a tracked file")
+    with tarfile.open(path) as outer:
+        members = outer.getnames()
+        bad += _compare(members, GEM_MEMBERS, "gem member")
+        if bad:
+            return bad
+        data = tarfile.open(fileobj=outer.extractfile("data.tar.gz"), mode="r:gz")
+        names = [m.name for m in data.getmembers() if not m.isdir()]
+        bad += _compare(names, set(GEM_FILES) | set(tracked_lib), "gem")
+        readme = data.extractfile("README.md").read().decode("utf-8") if "README.md" in names else ""
+    spec = _gem_spec(path) if spec is None else spec
+    bad += check_gem_spec(spec, version)
+    if sorted(spec.get("files") or []) != sorted(names):
+        bad.append("gem: the metadata file list differs from the files in the gem")
+    if NOTICE not in readme:
+        bad.append("gem: README.md lacks the trademark notice")
+    return bad
+
+
+def _tracked_src(folder="src"):
+    """The tracked files below ./FOLDER. A failed git call is an error, never
+    an empty list."""
+    out = subprocess.run(["git", "ls-files", "-z", "--", folder], check=True,
                          stdout=subprocess.PIPE).stdout.decode("utf-8")
     return [p for p in out.split("\0") if p]
 
@@ -200,6 +298,8 @@ def main(argv):
         bad = check_npm_files(_npm_packed(text), _tracked_src())
     elif len(argv) == 3 and argv[0] == "nupkg":
         bad = check_nupkg(argv[1], argv[2])
+    elif len(argv) == 3 and argv[0] == "gem":
+        bad = check_gem(argv[1], argv[2], _tracked_src("lib"))
     else:
         sys.stderr.write(__doc__)
         return 2

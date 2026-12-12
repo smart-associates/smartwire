@@ -21,11 +21,11 @@ require 'socket'
 require 'timeout'
 require 'date' # (#487) DateTime parameters in literal
 require 'digest'
-require 'base64'
 require 'openssl'
 require 'fiber' # (#816) Fiber.current on Ruby before 3.1
 require 'fcntl' # (#656) clear O_NONBLOCK after a FIFO open
 require 'io/wait' # (#983) IO#wait_readable: a wait that a Fiber scheduler sees
+require_relative 'smartwire/version' # SmartWire::VERSION, the gem version
 require_relative 'smartwire/kerberos'
 
 module SmartWire
@@ -293,6 +293,14 @@ module SmartWire
     end
     # LATIN9 maps every byte to one character: this cannot fail.
     bytes.dup.force_encoding(Encoding::ISO_8859_15).encode(Encoding::UTF_8)
+  end
+
+  # The password token of NPS MD5 and SHA-256 login: base64 of the
+  # digest with no '=' padding. Array#pack('m0') is core Ruby and gives the
+  # same text as Base64.strict_encode64. The base64 gem is not a default gem
+  # from Ruby 3.4, and the gem smartwire must not need it.
+  def self.password_token(digest)
+    [digest].pack('m0').delete('=')
   end
 
   # (#817) The rows of error-rules.json: a copy of the table of the sync
@@ -3815,7 +3823,7 @@ module SmartWire
         salt = read_n(2)
         digest = code == AUTH_REQ_MD5 ? Digest::MD5.digest(salt + password) \
                                       : Digest::SHA256.digest(salt + password)
-        send_msg(Base64.strict_encode64(digest).delete('=') + "\0")
+        send_msg(SmartWire.password_token(digest) + "\0")
       else
         raise Error, "unsupported auth code #{code}"
       end
