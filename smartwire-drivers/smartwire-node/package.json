@@ -1,6 +1,6 @@
 {
   "name": "smartwire",
-  "version": "0.2.13",
+  "version": "0.2.14",
   "description": "Smart Associates pure-JavaScript driver for IBM Netezza (NPS): the NPS wire protocol over node:net and node:tls, with no native module and no runtime dependencies. Tested on NPS 7.2 and NPS 11.2.",
   "license": "MIT",
   "author": "Smart Associates Limited <smartwire-support@smart.associates>",
