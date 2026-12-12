@@ -89,6 +89,21 @@ because today they force a manual `nzjdbc.jar` download from IBM.
     _v_database/_v_schema/_v_table/_v_view/_v_relation_column/
     _v_relation_keydata — DBeaver can browse the tree. Also real
     executeUpdate counts from command tags ("INSERT 0 5"/"UPDATE 3").
+  - **SmartWireCatalog** (`conn.unwrap(SmartWireCatalog.class)`, also on a
+    pooled handle): the queries and the DDL rules come from the shipped
+    copy of `catalog-queries.json` (data, byte-equal in every driver).
+    `getDdl(kind, schema, name)` for table, view, procedure, synonym,
+    sequence and external_table. `exportDdl(schema, database, objects)`
+    gives a whole schema in the `ddl.export` order of the file (six kinds;
+    no functions, aggregates, libraries or materialized views); a missing
+    schema is 42704, a refused object stops the export and is named.
+    Lists as in-memory `ResultSet`s with lower-case column names:
+    `getTableSizes`, `getSessions`, `getRunningQueries`, `getQueryHistory`,
+    `getUsers`, `getGroups`, `getGroupMembers`, `getFunctions`,
+    `getAggregates`, `getObjects`, `getExternalTable`, and the generic
+    `catalogQuery(key, params)`. Example:
+    `cat.getTableSizes(null, "ADMIN", null, false)`. Offline test:
+    `CatalogExtTest`; reader: `CatalogQueries.java`.
   - **Error-drain fix**: on server 'E' consume to ReadyForQuery before
     throwing — otherwise every later statement on the connection reads the
     previous statement's responses (one-off desync found live).

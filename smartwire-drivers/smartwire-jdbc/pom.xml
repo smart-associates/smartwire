@@ -351,6 +351,9 @@
                 <!-- #956: the reader of catalog-queries.json and the DDL reconstruction -->
                 <java classname="biz.smartassociates.smartwire.jdbc.Ddl956Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- CATALOG-AND-LOAD.md sections 3 to 5: catalog lists, external-table DDL, exportDdl -->
+                <java classname="biz.smartassociates.smartwire.jdbc.CatalogExtTest"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <!-- #1063: JSON, JSONB and JSONPATH read as UTF-8, else LATIN9 (9.11) -->
                 <java classname="biz.smartassociates.smartwire.jdbc.Json1063Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>

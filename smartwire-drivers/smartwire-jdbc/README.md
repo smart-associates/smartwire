@@ -63,6 +63,7 @@ all parameters.
 | External tables (bulk load and unload) + `.nzlog`/`.nzbad` retrieval | Yes, both directions |
 | TLS (`securityLevel` 2/3), including old self-signed appliance certificates | Yes |
 | `DatabaseMetaData` catalogue browsing | Yes: databases, schemas, tables, views, columns, types, nullability, primary keys |
+| `SmartWireCatalog`: DDL, schema export, catalog lists | Yes: DDL of tables, views, procedures, synonyms, sequences and external tables; `exportDdl` of a schema; table sizes, sessions, queries, users, groups, functions, aggregates, objects |
 | JDBC 4.0 auto-discovery | Yes |
 | `DataSource` and `ConnectionPoolDataSource` | Yes (#989) |
 | Batches on `Statement`, `PreparedStatement` and `CallableStatement` | Yes (`CallableStatement` since #989) |
@@ -621,7 +622,8 @@ the catalog. A pooled handle gives it too.
 SmartWireCatalog cat = conn.unwrap(SmartWireCatalog.class);
 String ddl = cat.getDdl("table", "ADMIN", "ORDERS");          // one text, statements end with ';'
 List<String> stmts = cat.getDdlStatements("procedure", null, "ADMIN", "LOAD_DAY", "(DATE)");
-List<String> kinds = cat.getDdlKinds();                       // table, view, procedure, synonym, sequence
+String ext = cat.getDdl("external_table", "ADMIN", "ORDERS_EXT");   // CREATE EXTERNAL TABLE ... USING (...)
+List<String> kinds = cat.getDdlKinds();   // table, view, procedure, synonym, sequence, external_table
 ```
 
 - The catalog queries and the DDL rules are data. The jar holds a byte-equal
@@ -638,16 +640,83 @@ List<String> kinds = cat.getDdlKinds();                       // table, view, pr
   one `COMMENT ON` statement for each comment.
 - The calls open no transaction. Inside a failed transaction they throw
   25P02, as a metadata call does.
+- An external table gives `CREATE EXTERNAL TABLE` with the columns and
+  `USING (DATAOBJECT (...) ...)` with every option that the catalog holds,
+  then the comments. A fixed-length or compressed external table, an option
+  that the rule does not render (for example LAYOUT or a cloud connection
+  string), and a `DATAOBJECT` path with a single quote are 0A000: the
+  catalog does not hold enough to rebuild them.
 - An object that does not exist is SQLSTATE 42704. An object that the rules
-  cannot rebuild (an external table, a temporary table) is 0A000. A failed
-  catalog read is the error of the server. The methods never return empty
-  DDL.
+  cannot rebuild (a temporary table, a fixed-length external table) is
+  0A000. A failed catalog read is the error of the server. The methods
+  never return empty DDL.
 - The driver puts each value into the SQL as a literal with the rules of
   `PreparedStatement` (a quote is doubled, a NUL character is refused), and
   each identifier in double quotes.
 
 `DatabaseMetaData` stays the JDBC interface for lists (tables, columns,
 `getPrimaryKeys`, `getImportedKeys`, `getExportedKeys`).
+
+### DDL export of a schema
+
+`exportDdl(schema, database, objects)` gives the DDL of every object of one
+schema, as statements in the order to run them.
+
+```java
+List<String> all = cat.exportDdl("ADMIN", null, null);                    // every kind
+List<String> some = cat.exportDdl("ADMIN", "SALES", List.of("table", "view"));
+```
+
+- The order is data (`ddl.export` in `catalog-queries.json`): sequences,
+  tables, external tables, views, procedures, synonyms. Tables and views
+  follow their creation order, so a view that reads another view comes
+  after it.
+- The export covers these six kinds only. Functions, aggregates, libraries
+  and materialized views are not exported.
+- A schema that does not exist is 42704. The driver checks the exact name
+  first, so a wrong name never gives an empty export. An existing schema
+  with no object gives an empty list.
+- `objects`: `null` for every kind, or a list of kinds in any case. An empty
+  list, and a kind with no export rule (for example `function`), are errors.
+- An object that a rule refuses, or that is gone between the list and its
+  DDL, stops the export. The error names the object. The call never returns
+  a partial export.
+
+## Catalog lists
+
+The same interface gives lists that `DatabaseMetaData` has no method for.
+Each list is a `ResultSet` in memory, as `DatabaseMetaData` gives. The
+column names are the lower-case names of `catalog-queries.json`, and each
+column has the type of the server. A `...Pattern` argument is a `LIKE`
+pattern, and `null` matches every name. `database` `null` is the current
+database. `includeSystem` also lists the built-in objects. An empty list is
+a valid answer. A failed read is an error, never an empty list.
+
+```java
+ResultSet sizes = cat.getTableSizes(null, "ADMIN", "ORD%", false);   // allocated_bytes, used_bytes, skew
+ResultSet sess  = cat.getSessions(null, "SALES");                    // user pattern, database pattern
+ResultSet run   = cat.getRunningQueries();                           // qs_sql, qs_state, qs_tstart ...
+ResultSet hist  = cat.getQueryHistory("ETL%", null);                 // newest first (qh_tsubmit)
+ResultSet users = cat.getUsers(null);
+ResultSet grps  = cat.getGroups("PUB%");
+ResultSet mem   = cat.getGroupMembers("PUBLIC", null);               // groupname, username
+ResultSet fns   = cat.getFunctions(null, "ADMIN", null, false);      // one row for each signature
+ResultSet aggs  = cat.getAggregates(null, "ADMIN", null, false);
+ResultSet objs  = cat.getObjects(null, "ADMIN", "ORD%", "VIEW", false);   // search across object types
+ResultSet ext   = cat.getExternalTable(null, "ADMIN", "ORDERS_EXT"); // one row: dataobject and each option
+ResultSet any   = cat.catalogQuery("users", Map.of("user_pattern", "A%"));   // any query key of the file
+```
+
+- `allocated_bytes`, `used_bytes` and `skew` are NULL for a table with no
+  data on disk. NULL means "no storage", never 0.
+- A user without the ADMIN privilege sees only some rows of the sessions,
+  the users and the query history. That is a valid answer, not an error.
+  NPS gives the history rows of other users with `qh_user`, `qh_database`
+  and `qh_sql` NULL. A user or database pattern skips those rows.
+- `getExternalTable` takes exact names, not patterns. No such external
+  table is 42704.
+- `catalogQuery(key, params)` runs any query of the file with its named
+  parameters. A `null` value takes the default of the file.
 
 ## Query timeout and cancel: no cancel after the complete answer (#1064)
 

@@ -1659,16 +1659,8 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
      * of the query row, so a changed view never gives a value under a wrong name.
      */
     private java.util.List<java.util.Map<String, String>> catalogRows(java.util.Map<String, Object> queryRow, String sql) throws SQLException {
-        WireConnection.Result r;
-        try { r = metaQuery(sql); }
-        catch (IOException e) {
-            String m = String.valueOf(e.getMessage());
-            if (serverAnswered(e)) throw SqlStates.exception("catalog query '" + queryRow.get("key") + "' failed: " + m, m, e);
-            throw new SQLException("catalog query '" + queryRow.get("key") + "' failed: " + m, isClosed() ? "08006" : null, e);
-        }
+        WireConnection.Result r = catalogResult(queryRow, sql);
         java.util.List<?> cols = (java.util.List<?>) queryRow.get("columns");
-        if (r == null) throw new SQLException("catalog query '" + queryRow.get("key") + "' gave no row set", "XX000");
-        if (r.more) throw new SQLException("catalog query '" + queryRow.get("key") + "': the row set is not complete", "XX000");
         java.util.List<java.util.Map<String, String>> out = new java.util.ArrayList<>();
         for (String[] row : r.rows) {
             if (row.length != cols.size())
@@ -1679,6 +1671,63 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
             out.add(m);
         }
         return out;
+    }
+
+    /** #956: the complete row set of one catalog query; a failed read is an error, never an empty set. */
+    private WireConnection.Result catalogResult(java.util.Map<String, Object> queryRow, String sql) throws SQLException {
+        WireConnection.Result r;
+        try { r = metaQuery(sql); }
+        catch (IOException e) {
+            String m = String.valueOf(e.getMessage());
+            if (serverAnswered(e)) throw SqlStates.exception("catalog query '" + queryRow.get("key") + "' failed: " + m, m, e);
+            throw new SQLException("catalog query '" + queryRow.get("key") + "' failed: " + m, isClosed() ? "08006" : null, e);
+        }
+        if (r == null) throw new SQLException("catalog query '" + queryRow.get("key") + "' gave no row set", "XX000");
+        if (r.more) throw new SQLException("catalog query '" + queryRow.get("key") + "': the row set is not complete", "XX000");
+        return r;
+    }
+
+    // ---- CATALOG-AND-LOAD.md sections 3 to 5: the catalog lists and the DDL export ----
+
+    /**
+     * The generic catalog query: the rows as a client-side result set, as
+     * DatabaseMetaData gives them. The columns carry the names of the file
+     * and the types of the server. The server must give exactly the columns
+     * of the file (names and count): a view of another NPS release with
+     * other columns must never put a value under a wrong name.
+     */
+    @Override public ResultSet catalogQuery(String key, java.util.Map<String, ?> params) throws SQLException {
+        checkOpen();
+        if (key == null || key.trim().isEmpty()) throw new SQLException("catalogQuery: the query key is empty", "HY024");
+        java.util.Map<String, Object> doc = CatalogQueries.shipped();
+        java.util.Map<String, Object> row = CatalogQueries.query(doc, key.trim(), catalogVersion());
+        // build(): a null value takes the default of the file (parameter_contract.null_means_default).
+        WireConnection.Result r = catalogResult(row, CatalogQueries.build(row,
+            params == null ? java.util.Collections.<String, Object>emptyMap() : params));
+        java.util.List<?> cols = (java.util.List<?>) row.get("columns");
+        String[] names = new String[cols.size()];
+        for (int i = 0; i < names.length; i++) names[i] = cols.get(i).toString().toLowerCase(java.util.Locale.ROOT);
+        boolean same = r.cols() == names.length;
+        for (int i = 0; same && i < names.length; i++) same = names[i].equals(String.valueOf(r.colNames[i]).toLowerCase(java.util.Locale.ROOT));
+        if (!same)
+            throw new SQLException("catalog query '" + key + "': the server gave the columns " + String.join(", ", r.colNames)
+                + ", and catalog-queries.json names " + String.join(", ", names), "XX000");
+        if (r.rows.isEmpty() && "not_found".equals(row.get("empty_means")))
+            throw new SQLException("catalog query '" + key + "' found no row: no such object (a name is the name as NPS stores it,"
+                + " so an unquoted name is upper case)", "42704");
+        WireConnection.Result out = new WireConnection.Result(names, r.oids, r.typmods, r.typmodHeader);
+        out.rows.addAll(r.rows);
+        return new SmartWireResultSet(null, out);
+    }
+
+    @Override public java.util.List<String> exportDdl(String schema, String database, java.util.List<String> objects) throws SQLException {
+        checkOpen();
+        java.util.Map<String, Object> doc = CatalogQueries.shipped();
+        int[] version = catalogVersion();
+        // One lock for all the queries of the export, as getDdl does.
+        synchronized (queryLock) {
+            return CatalogQueries.exportDdl(doc, version, schema, database, objects, this::catalogRows);
+        }
     }
 
     @Override public java.util.List<String> getDdlKinds() throws SQLException {

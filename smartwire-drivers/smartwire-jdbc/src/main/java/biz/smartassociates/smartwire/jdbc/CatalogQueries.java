@@ -399,6 +399,159 @@ final class CatalogQueries {
         return b.toString();
     }
 
+    // ---- DDL export (CATALOG-AND-LOAD.md section 5) -------------------------------
+
+    /**
+     * A LIKE pattern that matches the name and nothing else: the escape
+     * character of the file (parameter_contract.like_escape) before each
+     * '_', '%' and escape character. So the schema MY_S does not also give
+     * the objects of the schema MYXS.
+     */
+    @SuppressWarnings("unchecked")
+    static String escapeLike(Map<String, Object> doc, String name) throws SQLException {
+        Object pc = doc.get("parameter_contract");
+        Object esc = pc instanceof Map ? ((Map<String, Object>) pc).get("like_escape") : null;
+        if (esc == null || esc.toString().isEmpty()) throw new SQLException("catalog-queries.json has no parameter_contract.like_escape", "XX000");
+        String e = esc.toString();
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < name.length(); i++) {
+            String ch = name.substring(i, i + 1);
+            if (ch.equals("_") || ch.equals("%") || ch.equals(e)) b.append(e);
+            b.append(ch);
+        }
+        return b.toString();
+    }
+
+    /**
+     * The rows of ddl.export.order for the version: active, in the range,
+     * in rule_order. kinds null gives every row. A kind of the filter with no
+     * such row is an error: the export must not leave a kind out in silence.
+     */
+    @SuppressWarnings("unchecked")
+    static List<Map<String, Object>> exportRows(Map<String, Object> doc, int[] version, List<String> kinds) throws SQLException {
+        Object export = ((Map<String, Object>) doc.get("ddl")).get("export");
+        if (!(export instanceof Map) || !(((Map<String, Object>) export).get("order") instanceof List))
+            throw new SQLException("catalog-queries.json has no ddl.export order", "XX000");
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (Object o : (List<?>) ((Map<String, Object>) export).get("order")) {
+            Map<String, Object> r = (Map<String, Object>) o;
+            if (Boolean.TRUE.equals(r.get("is_active")) && inRange(r, version)) rows.add(r);
+        }
+        rows.sort((x, y) -> Long.compare(order(x), order(y)));
+        if (kinds == null) return rows;
+        // An empty filter would export nothing and read as "the schema is empty".
+        if (kinds.isEmpty()) throw new SQLException("exportDdl: the object kind list is empty; give null for every kind", "HY024");
+        List<String> wanted = new ArrayList<>();
+        for (String k : kinds) {
+            if (k == null || k.trim().isEmpty()) throw new SQLException("exportDdl: an object kind is empty", "HY024");
+            wanted.add(k.trim().toLowerCase(Locale.ROOT));   // the kinds of the file are lower case
+        }
+        List<String> missing = new ArrayList<>();
+        for (String k : wanted) {
+            boolean has = false;
+            for (Map<String, Object> r : rows) has |= k.equals(r.get("object"));
+            if (!has && !missing.contains(k)) missing.add(k);
+        }
+        if (!missing.isEmpty()) {
+            java.util.Collections.sort(missing);
+            StringBuilder v = new StringBuilder();
+            for (int n : version) v.append(v.length() == 0 ? "" : ".").append(n);
+            throw new SQLException("the DDL export has no active row for " + String.join(", ", missing) + " on NPS " + v, "0A000");
+        }
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> r : rows) if (wanted.contains(String.valueOf(r.get("object")))) out.add(r);
+        return out;
+    }
+
+    /** Sorts on the number when both values are numbers (objid "9" before "11"), else on the text. */
+    private static int compareField(String a, String b) {
+        if (a == null || b == null) return a == null ? (b == null ? 0 : -1) : 1;
+        try { return new java.math.BigDecimal(a.trim()).compareTo(new java.math.BigDecimal(b.trim())); }
+        catch (NumberFormatException e) { return a.compareTo(b); }
+    }
+
+    /**
+     * The DDL of every object of one schema, in the order of ddl.export (the
+     * same algorithm as packaging/catalog_queries.py). The schema must
+     * exist: the schemas query with the exact name gives no row, and that
+     * is an error (42704), never an empty export. A rule that refuses an
+     * object, or an object that is gone, stops the export with an error
+     * that names the object: the result is never a schema with a hole.
+     */
+    @SuppressWarnings("unchecked")
+    static List<String> exportDdl(Map<String, Object> doc, int[] version, String schema, String database, List<String> kinds, Fetch fetch)
+            throws SQLException {
+        if (schema == null || schema.isEmpty()) throw new SQLException("exportDdl: the DDL export needs a schema name", "HY024");
+        if (database != null && database.isEmpty()) throw new SQLException("exportDdl: the database name is empty; give null for the current database", "HY024");
+        List<Map<String, Object>> rows = exportRows(doc, version, kinds);
+        // The schema must exist. A wrong name (an unquoted name is upper case
+        // in the catalog) would else give an empty export, and an empty
+        // export reads as "the schema has no objects".
+        Map<String, Object> sq = query(doc, "schemas", version);
+        Map<String, Object> sp = new LinkedHashMap<>();
+        sp.put("database", database);
+        sp.put("schema_pattern", escapeLike(doc, schema));
+        sp.put("min_schemaid", 0);   // also a system schema: the check is "does it exist", not "is it listed"
+        List<Map<String, String>> found = fetch.rows(sq, build(sq, sp));
+        if (found == null) throw new SQLException("the catalog query 'schemas' gave no result", "XX000");
+        boolean exists = false;
+        for (Map<String, String> r : found) exists |= schema.equals(r.get("schema"));
+        if (!exists)
+            throw new SQLException("exportDdl: no schema " + quoteIdent(schema) + (database == null ? "" : " in the database " + quoteIdent(database))
+                + " (no such object; a name is the name as NPS stores it, so an unquoted name is upper case)", "42704");
+        Map<String, String> args = new LinkedHashMap<>();
+        args.put("schema", schema);
+        args.put("database", database);
+        List<String> statements = new ArrayList<>();
+        for (Map<String, Object> row : rows) {
+            Map<String, Object> listQuery = query(doc, String.valueOf(row.get("list_query")), version);
+            Map<String, String> kindOf = new LinkedHashMap<>();
+            for (Object o : (List<?>) listQuery.get("params")) {
+                Map<String, Object> p = (Map<String, Object>) o;
+                kindOf.put(String.valueOf(p.get("name")), String.valueOf(p.get("kind")));
+            }
+            Map<String, Object> params = new LinkedHashMap<>();
+            if (row.get("list_values") instanceof Map) params.putAll((Map<String, Object>) row.get("list_values"));
+            if (row.get("list_args") instanceof Map)
+                for (Map.Entry<String, Object> a : ((Map<String, Object>) row.get("list_args")).entrySet()) {
+                    String arg = String.valueOf(a.getValue());
+                    if (!args.containsKey(arg)) throw new SQLException("ddl.export: the list argument '" + arg + "' is not schema or database", "XX000");
+                    String value = args.get(arg);
+                    if (value == null) continue;
+                    if (!kindOf.containsKey(a.getKey()))
+                        throw new SQLException("ddl.export: '" + a.getKey() + "' is not a parameter of the query '" + listQuery.get("key") + "'", "XX000");
+                    // A LIKE parameter gets the name escaped, so it matches only that name.
+                    params.put(a.getKey(), "like".equals(kindOf.get(a.getKey())) ? escapeLike(doc, value) : value);
+                }
+            List<Map<String, String>> listed = fetch.rows(listQuery, build(listQuery, params));
+            if (listed == null) throw new SQLException("the catalog query '" + listQuery.get("key") + "' gave no result", "XX000");
+            Object sortField = row.get("sort_field");
+            if (isSet(sortField)) {
+                String f = sortField.toString();
+                listed = new ArrayList<>(listed);
+                listed.sort((x, y) -> compareField(x.get(f), y.get(f)));   // List.sort is stable: equal values keep the list order
+            }
+            String object = String.valueOf(row.get("object"));
+            for (Map<String, String> item : listed) {
+                Map<String, Object> ddlParams = new LinkedHashMap<>();
+                for (Map.Entry<String, Object> d : ((Map<String, Object>) row.get("ddl_params")).entrySet()) {
+                    String col = String.valueOf(d.getValue());
+                    if (!item.containsKey(col))
+                        throw new SQLException("ddl.export: the column '" + col + "' is not in the rows of '" + listQuery.get("key") + "'", "XX000");
+                    ddlParams.put(d.getKey(), item.get(col));
+                }
+                try {
+                    statements.addAll(renderDdl(doc, object, version, ddlParams, fetch));
+                } catch (SQLException e) {
+                    // A refused or vanished object stops the export and names the
+                    // object: a skip would give a schema with a hole.
+                    throw new SQLException("DDL export of " + object + " " + describe(ddlParams) + ": " + e.getMessage(), e.getSQLState(), e);
+                }
+            }
+        }
+        return statements;
+    }
+
     /**
      * The parameters of the DDL rule of kind from the JDBC arguments: the
      * rule names its own object parameter ('relation', 'view', ...). A rule

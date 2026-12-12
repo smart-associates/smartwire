@@ -1,5 +1,33 @@
 # smartwire-jdbc changelog
 
+## Unreleased
+
+- **Added: catalog lists, external-table DDL and the DDL export
+  (CATALOG-AND-LOAD.md sections 3 to 5).** `SmartWireCatalog` (from
+  `conn.unwrap(SmartWireCatalog.class)`) has new methods. Each list is an
+  in-memory `ResultSet` with the lower-case column names of
+  `catalog-queries.json`:
+  `getTableSizes`, `getSessions`, `getRunningQueries`, `getQueryHistory`,
+  `getUsers`, `getGroups`, `getGroupMembers`, `getFunctions`,
+  `getAggregates`, `getObjects` and `getExternalTable`, plus the generic
+  `catalogQuery(key, params)`. Example:
+  `cat.getQueryHistory("ETL%", null)`.
+- `getDdl("external_table", schema, name)` gives `CREATE EXTERNAL TABLE`
+  with every option of the catalog. A fixed-length or compressed external
+  table is 0A000.
+- `exportDdl(schema, database, objects)` gives the DDL of a whole schema in
+  the order of the file: sequences, tables, external tables, views,
+  procedures, synonyms. Functions, aggregates, libraries and materialized
+  views are not exported. A schema that does not exist is 42704. An
+  object that a rule refuses stops the export, and the error names it.
+  Example: `cat.exportDdl("ADMIN", null, List.of("table", "view"))`.
+- **Fixed: the close of a pooled handle gave HYT00 or no error at random
+  when `abort()` came during a failed cleanup.** Both sent the one
+  `connectionErrorOccurred` event, and `close()` threw only when its own
+  event went out first. Now `close()` always throws the error of its own
+  failed cleanup. It does not throw only when the connection was broken
+  before the close started. The event stays once only.
+
 ## 0.2.14 (December 2026)
 
 - No change of the driver code. The jar no longer holds a copy of `pom.xml` and `pom.properties` (`META-INF/maven`), so a change of a build plug-in version does not change the jar.
