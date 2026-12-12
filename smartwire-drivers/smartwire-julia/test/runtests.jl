@@ -19,9 +19,16 @@ const PROJECT = dirname(TEST_DIR)
 const OFFLINE_TESTS = sort!(vcat(["unit_tests.jl"],
     filter(f -> endswith(f, "_test.jl"), readdir(TEST_DIR))))
 
+# Pkg.test sets JULIA_LOAD_PATH to its temporary test environment only, with
+# no @stdlib entry. A child process inherits it, so `using Logging` in a test
+# file then fails with "Package Logging not found". The child gets the same
+# load path as a CI step: the project, then the standard library.
+const CHILD_LOAD_PATH = join(["@", "@stdlib"], Sys.iswindows() ? ";" : ":")
+
 @testset "SmartWire offline tests" begin
     for file in OFFLINE_TESTS
-        cmd = `$(Base.julia_cmd()) --startup-file=no --project=$PROJECT $(joinpath(TEST_DIR, file))`
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$PROJECT $(joinpath(TEST_DIR, file))`,
+                     "JULIA_LOAD_PATH" => CHILD_LOAD_PATH)
         # Run from the package folder, as CI does, because some tests use
         # paths that are relative to it.
         ok = success(pipeline(Cmd(cmd; dir=PROJECT); stdout=stdout, stderr=stderr))
