@@ -45,6 +45,27 @@ def test_other_case_name_is_refused():
           "names the stored name; no second table")
 
 
+# S1: JSON, JSONB and JSONPATH take UTF-8 (a data row of bulk-load.json).
+
+def test_json_columns_take_utf8():
+    srv, c = _conn()
+    vals = ['{"a":"é€"}', '{"a":"你好"}', '{"a":"😀"}', '{"a":"x\\\\y|z"}']
+    for typ in ("JSON", "JSONB", "JSONPATH"):
+        t = "ICX_" + typ
+        srv.add_table("ADMIN", t, [("ID", "INTEGER"), ("J", typ)])
+        res = load.load_rows(c, t, [(k, v) for k, v in enumerate(vals)])
+        assert res.inserted == len(vals), res
+        assert sorted(srv.data[("ADMIN", t)]) == list(enumerate(vals)), \
+            srv.data[("ADMIN", t)]
+        assert "€".encode("utf-8") in srv.files[-1], srv.files[-1]
+    # No code list: the rule is a row of the file.
+    rows = [r for r in load.document()["column_encodings"]
+            if r["is_active"] and r["encoding"] == "utf-8"
+            and bl.re.match(r["format_type_pattern"], "JSONB")]
+    assert rows, "no column_encodings row maps JSONB to utf-8"
+    print("ok   S1: JSON, JSONB and JSONPATH values go as UTF-8 (a data row)")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

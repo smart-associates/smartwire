@@ -106,6 +106,7 @@
   },
   "column_encodings": [
     {"rule_order": 10, "is_active": true, "format_type_pattern": "^(NATIONAL CHARACTER|NCHAR|NVARCHAR)", "encoding": "utf-8", "notes": "NCHAR and NVARCHAR take UTF-8."},
+    {"rule_order": 15, "is_active": true, "format_type_pattern": "^(JSON|JSONB|JSONPATH)$", "encoding": "utf-8", "notes": "JSON, JSONB and JSONPATH (NPS 11.2; NPS 7.2 has no JSON type) take UTF-8 under ENCODING 'internal'. Live run 2026-12-13 on NPS 11.2.1.10: e acute, euro, CJK, an emoji, a backslash and the delimiter round-trip in each type; LATIN9 bytes give the bad row 'invalid UTF-8 sequence'. JSONB stores its own text form (a space after the colon), as a bound INSERT does. Review of PR #1110 (S1): before this row, JSON matched the ascii row and a non-ASCII value was refused."},
     {"rule_order": 20, "is_active": true, "format_type_pattern": "^(CHARACTER|CHAR|VARCHAR)", "encoding": "latin9", "notes": "CHAR and VARCHAR take LATIN9. A character that LATIN9 cannot hold is an error that names the row and the column; the helper never replaces a character."},
     {"rule_order": 30, "is_active": true, "format_type_pattern": "^(BINARY VARYING|VARBINARY|ST_GEOMETRY)", "encoding": "binary", "notes": "Only a bytes value; a text value is an error."},
     {"rule_order": 1000, "is_active": true, "format_type_pattern": "^.*$", "encoding": "ascii", "notes": "Numbers, dates, times and booleans: ASCII text. A non-ASCII character is an error that names the row and the column."}

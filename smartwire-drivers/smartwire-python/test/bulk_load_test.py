@@ -103,7 +103,9 @@ def check_value(sql_type, raw):
             return {b"1": True, b"0": False}[raw], None
         if t.startswith(("VARCHAR", "CHARACTER VARYING", "CHAR")):
             v = raw.decode("iso8859_15")
-        elif t.startswith(("NVARCHAR", "NATIONAL")):
+        elif t.startswith(("NVARCHAR", "NATIONAL")) or \
+                t in ("JSON", "JSONB", "JSONPATH"):
+            # NPS 11.2 reads JSON, JSONB and JSONPATH as UTF-8 (live).
             v = raw.decode("utf-8")
         elif t.startswith(("VARBINARY", "BINARY")):
             v = bytes(raw)
