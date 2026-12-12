@@ -3305,6 +3305,9 @@ class Connection():
     # its log files into that directory (review of PR #1110, N1).
     _ext_expected_load = None
     _ext_expected_dir = None
+    # The identifier_case of the session ('UPPERCASE' on default NPS), read
+    # at the login; None when the login did not read it.
+    _identifier_case = None
     _ext_expected_served = False
     # #342: the typed table results; connect(text_values=True) sets it.
     _text_values = False
@@ -3957,6 +3960,10 @@ class Connection():
                 results = self._cursor.fetchall()
                 for c1, c2, c3 in results:
                     self.log.debug("c1 = %s, c2 = %s, c3 = %s" % (c1, c2, c3))
+                    # Review of PR #1110 (owner rule): smartwire.load folds
+                    # a plain name to this case (UPPERCASE on default NPS).
+                    if isinstance(c1, str) and c1.strip():
+                        self._identifier_case = c1.strip()
 
             return True
 

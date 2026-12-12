@@ -24,8 +24,11 @@ only list in this module is the map from a Python value to a kind
 
 Rules:
 
-* A name is the name as NPS stores it: an unquoted name is upper case. The
-  helper does not fold the case and quotes every name.
+* Names follow the SQL identifier rules (owner rule): a plain table,
+  schema or column name folds to the identifier_case of the server (upper
+  case on default NPS), so "orders" loads ORDERS. A name in double quotes
+  ('"orders"') keeps its case; "" inside it is one double quote. The SQL
+  quotes every resolved name.
 * ``inserted`` comes from the command tag of the INSERT, never from the
   number of rows sent. ``rejected`` is sent - inserted, and ``bad_rows``
   lists the bad rows that the server logged.
@@ -218,6 +221,62 @@ def _check_name(what, name):
     return name
 
 
+_QUOTED_NAME_RE = re.compile(r'\A"((?:[^"]|"")+)"\Z', re.S)
+_FOLDS = {"upper": str.upper, "lower": str.lower}
+
+
+def _identifier_fold(conn, doc, version):
+    """The fold of a plain name (owner rule, review of PR #1110): the
+    identifier_folds row of the identifier_case of the session. The
+    driver reads identifier_case at the login; else the helper reads it
+    once with the statement identifier_case and keeps it."""
+    case = getattr(conn, "_identifier_case", None)
+    if not isinstance(case, str) or not case.strip():
+        cur = conn.cursor()
+        try:
+            cur.execute(_statement(doc, "identifier_case", version, {}))
+            row = cur.fetchone()
+        finally:
+            cur.close()
+        if not row or not isinstance(row[0], str) or not row[0].strip():
+            raise core.OperationalError("load: the server gave no "
+                                        "identifier_case (%r)" % (row,))
+        case = row[0].strip()
+        conn._identifier_case = case
+    wanted = case.strip().upper()
+    for row in _active(doc["identifier_folds"], version):
+        if row["identifier_case"].strip().upper() == wanted:
+            fold = _FOLDS.get(row["fold"])
+            if fold is None:
+                raise LoadRulesError("bulk-load.json: identifier_folds has "
+                                     "the unknown fold %r" % (row["fold"],))
+            return fold
+    raise LoadRulesError(
+        "bulk-load.json has no identifier_folds row for the identifier_case "
+        "%r of the server; the helper does not guess the case of a name"
+        % case)
+
+
+def _resolve_name(what, name, fold):
+    """The name as NPS stores it. A plain name folds to the case of the
+    server; a name in double quotes keeps its case, and "" inside it is one
+    double quote. The SQL then quotes the result with _ident()."""
+    _check_name(what, name)
+    if name.startswith('"') or name.endswith('"'):
+        m = _QUOTED_NAME_RE.match(name)
+        if m is None:
+            raise core.ProgrammingError(
+                "%s %r: a quoted name must start and end with a double "
+                "quote, with \"\" for a double quote inside" % (what, name))
+        return m.group(1).replace('""', '"')
+    if '"' in name:
+        raise core.ProgrammingError(
+            "%s %r: a plain name must not hold a double quote; write the "
+            "name in double quotes, with \"\" for a double quote inside"
+            % (what, name))
+    return fold(name)
+
+
 def _ident(name):
     return '"' + name.replace('"', '""') + '"'
 
@@ -379,6 +438,8 @@ class _Col(object):
 
     def __init__(self, name, sql_type):
         self.name = name
+        # The name that the caller gave (a key of a mapping row).
+        self.key = name
         self.sql_type = sql_type
         self.kinds = set()
         self.min_value = self.max_value = None
@@ -642,37 +703,12 @@ def _resolve(conn, doc, version, table, schema):
     try:
         rows = catalog.query(conn, "columns", schema=schema, relation=table)
     except catalog.ObjectNotFoundError:
-        _refuse_other_case(conn, schema, table)
         return schema, None
     kind = rows[0]["relation_type"]
     if kind not in doc["target_relation_types"]:
         raise core.ProgrammingError("load: %s.%s is a %s, not a table"
                                     % (schema, table, kind))
     return schema, [(r["attname"], r["format_type"].upper()) for r in rows]
-
-
-def _refuse_other_case(conn, schema, table):
-    """Review of PR #1110 (B1): the exact name is not in the catalog. When a
-    table of the schema has the same name in another letter case, refuse:
-    load_rows(conn, "orders", ...) for the table ORDERS created a second
-    table "orders", loaded the rows there and returned success, and ORDERS
-    got no row (proven on NPS 7.2 and 11.2). The caller must pass the name
-    as NPS stores it. The catalog 'tables' query lists the tables of the
-    schema; both sides are compared with str.casefold()."""
-    folded = table.casefold()
-    rows = catalog.tables(conn, schema_pattern=catalog.escape_like(schema))
-    others = sorted({r["tablename"] for r in rows
-                     if isinstance(r.get("tablename"), str)
-                     and r["tablename"] != table
-                     and r["tablename"].casefold() == folded})
-    if others:
-        raise core.ProgrammingError(
-            "load: there is no table %s in the schema %s, but the table %s "
-            "has the same name in another letter case. Names are as NPS "
-            "stores them (an unquoted name is upper case): pass %s; the "
-            "load creates no second table"
-            % (_ident(table), schema, ", ".join(_ident(o) for o in others),
-               _ident(others[0])))
 
 
 def _plan(label, names, given, existing, schema, table):
@@ -689,8 +725,8 @@ def _plan(label, names, given, existing, schema, table):
         for n in names:
             if n not in by_name:
                 raise core.ProgrammingError(
-                    "%s: %s.%s has no column %r (names are as NPS stores "
-                    "them; the columns are %s)"
+                    "%s: %s.%s has no column %r (a plain name folds to the "
+                    "case of the server; the columns are %s)"
                     % (label, schema, table, n,
                        ", ".join(c for c, _t in existing)))
             # The type of the table decides, also when columns gives one.
@@ -786,12 +822,34 @@ def _load(conn, label, table, schema, create, max_errors, given, names,
     Returns LoadResult."""
     doc = document()
     version = catalog.server_version(conn)
+    # Owner rule (review of PR #1110): names follow the SQL identifier
+    # rules. Every name is resolved before any statement of the load.
+    fold = _identifier_fold(conn, doc, version)
+    table = _resolve_name("table", table, fold)
+    if schema is not None:
+        schema = _resolve_name("schema", schema, fold)
+    given_by = {}
+
+    def column(n):
+        r = _resolve_name("a column name", n, fold)
+        if given_by.get(r, n) != n:
+            raise core.ProgrammingError(
+                "%s: the column names %r and %r are the same name %s"
+                % (label, given_by[r], n, _ident(r)))
+        given_by[r] = n
+        return r
+    if given:
+        given = [(column(n), t) for n, t in given]
+    elif names is not None:
+        names = [column(n) for n in names]
     schema, existing = _resolve(conn, doc, version, table, schema)
     if existing is None and create == "never":
         raise catalog.ObjectNotFoundError(
             "%s: the table %s.%s does not exist and create='never'"
             % (label, schema, table))
     cols = _plan(label, names, given, existing, schema, table)
+    for col in cols:
+        col.key = given_by.get(col.name, col.name)
     qualified = _ident(schema) + "." + _ident(table)
     create_sql = None
     if existing is None:
@@ -992,13 +1050,13 @@ def load_rows(conn, table, rows, columns=None, schema=None,
             if not isinstance(row, collections.abc.Mapping):
                 raise core.ProgrammingError("load_rows: row %d is not a "
                                             "mapping like row 1" % k)
-            if set(row.keys()) != set(c.name for c in cols):
+            if set(row.keys()) != set(c.key for c in cols):
                 # An extra key would be a value that the load drops.
                 raise core.ProgrammingError(
                     "load_rows: row %d has the keys %s, and the loaded "
                     "columns are %s" % (k, sorted(row.keys()),
-                                        [c.name for c in cols]))
-            return [row[c.name] for c in cols]
+                                        [c.key for c in cols]))
+            return [row[c.key] for c in cols]
         if isinstance(row, (str, bytes, bytearray)) or \
                 isinstance(row, collections.abc.Mapping) or \
                 not isinstance(row, collections.abc.Sequence):

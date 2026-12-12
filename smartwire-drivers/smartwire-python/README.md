@@ -57,6 +57,8 @@ with conn.transaction():
   owns the end of the transaction.
 - When the `ROLLBACK` after an exception fails, the driver logs a WARNING
   and raises the exception of the block.
+- On a pooled connection, `with lease.transaction() as conn` gives the
+  lease, so the cursors of the block end with the lease.
 
 - With no open transaction, `commit()` and `rollback()` send nothing.
 - After a statement fails inside a transaction, NPS ignores every later
@@ -729,7 +731,7 @@ for bad in res.bad_rows:      # rows that the server left out
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `table`, `schema` | `schema=None` | The target. Names are as NPS stores them: an unquoted name is upper case. The helper quotes every name and does not fold the case. `None` is the current schema. |
+| `table`, `schema` | `schema=None` | The target. Names follow the SQL identifier rules: a plain name folds to the server's identifier case (upper case on default NPS), so `"orders"` loads `ORDERS`. A name written in double quotes, for example `'"orders"'`, keeps its case; `""` inside it is one double quote. Column names, dict keys and CSV header names follow the same rule. `None` is the current schema. |
 | `rows` (`load_rows`) | required | A list of sequences, or a list of dicts. Every dict must have exactly the keys of the first row. |
 | `path` (`load_csv`) | required | A UTF-8 CSV file. `header=True` reads the column names from the first record. `delimiter=","` and `quote='"'` set the dialect. |
 | `columns` | `None` | Names, or `(name, type)` pairs. A pair gives the type of a new column. |
@@ -764,7 +766,13 @@ The result is a `LoadResult` with `table`, `sent`, `inserted`, `rejected`
 - The temporary directory (mode 0700) and file (mode 0600) are deleted in
   every case. With `local_data_dir` set, they are inside that directory.
   During the load statement the driver serves exactly that file and
-  refuses every other file that the server names.
+  refuses every other file that the server names. The server may write
+  its log files only into that directory, and an unload request in the
+  statement is refused. The `executemany` bulk path uses the same guard.
+- `VARCHAR` and `CHAR` values go as LATIN9; `NVARCHAR`, `NCHAR`, `JSON`,
+  `JSONB` and `JSONPATH` values go as UTF-8.
+- A load with no row into a new table needs the type of each column in
+  `columns`: no value can choose it.
 
 Every rule is data: the file `bulk-load.json` in the package, a byte-equal
 copy of `smartwire-drivers/bulk-load.json`. It holds the SQL text, the

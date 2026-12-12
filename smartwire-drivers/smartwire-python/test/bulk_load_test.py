@@ -135,6 +135,7 @@ class LoadNps(tx.FakeNps):
         self.read_file = True      # False: answer the INSERT with no 'l'
         self.extra_count = 0       # added to the count of the INSERT tag
         self.log_dir_override = None  # write the .nzlog to another directory
+        self.identifier_case = "UPPERCASE"  # 'LOWERCASE' on a lower-case server
         self.created_sql = []
         self.inserts = []
         self.files = []
@@ -200,6 +201,9 @@ class LoadNps(tx.FakeNps):
         if low == "select version() as version":
             self._rows(["VERSION"], [[self.version]])
             return True
+        if low == "select identifier_case":
+            self._rows(["IDENTIFIER_CASE"], [[self.identifier_case]])
+            return True
         if low == "select current_schema":
             self._rows(["CURRENT_SCHEMA"], [["ADMIN"]])
             return True
@@ -213,17 +217,6 @@ class LoadNps(tx.FakeNps):
                 rows.append(["DB1", key[0], key[1], self.kinds[key], k, n,
                              t, "f", None, None, 0, 0])
             self._rows(COLUMN_NAMES, rows)
-            return True
-        # The catalog 'tables' query (the case check of the target name).
-        m = re.match(r"(?is)select database, schema, tablename, objtype.*"
-                     r"from _v_table where schema like \s*" + LIT, stmt)
-        if m:
-            schema = _unlit(m.group(1)).replace("\\", "")
-            rows = [["DB1", s, t, "TABLE", "ADMIN", None, 200001 + k]
-                    for k, (s, t) in enumerate(sorted(self.tables))
-                    if s == schema and self.kinds[(s, t)] != "VIEW"]
-            self._rows(["DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER",
-                        "DESCRIPTION", "OBJID"], rows)
             return True
         m = re.match(r"(?s)CREATE TABLE " + IDENT + r"\." + IDENT +
                      r" \((.*)\) DISTRIBUTE ON RANDOM$", stmt)

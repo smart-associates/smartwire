@@ -64,10 +64,11 @@ def _exists(cur, name):
 
 def _drop_all(conn):
     cur = conn.cursor()
-    cur.execute("SELECT tablename FROM _v_table WHERE tablename LIKE "
+    # UPPER(): a quoted lower-case name of the name-rule check too.
+    cur.execute("SELECT tablename FROM _v_table WHERE UPPER(tablename) LIKE "
                 "'ICX\\_LOAD\\_%'")
     for (name,) in cur.fetchall():
-        cur.execute('DROP TABLE "%s"' % name)
+        cur.execute('DROP TABLE "%s"' % name.replace('"', '""'))
     cur.execute("SELECT procedure FROM _v_procedure WHERE procedure LIKE "
                 "'ICX\\_LOAD\\_%'")
     for (name,) in cur.fetchall():
@@ -265,6 +266,64 @@ def run_load(label, host):
                       "ICX_LOAD_VIEW", [(1,)])
         check(label, "a view is refused", "not a table" in str(exc), str(exc)[:100])
         cur.execute('DROP VIEW "ICX_LOAD_VIEW"')
+
+        # 8. Review of PR #1110. The owner name rule: a plain name folds to
+        # identifier_case, a quoted name keeps its case.
+        cur.execute('CREATE TABLE "ICX_LOAD_CASE" (ID INTEGER, NAME '
+                    'VARCHAR(10)) DISTRIBUTE ON RANDOM')
+        check(label, "the login read identifier_case",
+              conn._identifier_case == "UPPERCASE", conn._identifier_case)
+        conn._identifier_case = None     # also prove the helper's own read
+        res = load.load_rows(conn, "icx_load_case", [(1, "a")],
+                             columns=["id", "name"], schema="admin")
+        cur.execute("SELECT tablename FROM _v_table WHERE "
+                    "UPPER(tablename) = 'ICX_LOAD_CASE'")
+        tables = sorted(r[0] for r in cur.fetchall())
+        check(label, "name rule: plain lower-case name loads ICX_LOAD_CASE",
+              not res.created and res.inserted == 1
+              and _rows(cur, "ICX_LOAD_CASE") == [(1, "a")]
+              and tables == ["ICX_LOAD_CASE"],
+              "%r %r %s" % (res, tables, conn._identifier_case))
+        res = load.load_rows(conn, '"icx_load_case"', [(2,)], columns=['"id"'])
+        cur.execute("SELECT tablename FROM _v_table WHERE "
+                    "UPPER(tablename) = 'ICX_LOAD_CASE'")
+        tables = sorted(r[0] for r in cur.fetchall())
+        check(label, "name rule: a quoted name keeps its case",
+              res.created and tables == ["ICX_LOAD_CASE", "icx_load_case"]
+              and _types(conn, "icx_load_case")[0][0] == "id", tables)
+        # NPS refuses a double quote in a name, so '"ICX_LOAD_Q""T"' reaches
+        # the server as the one name ICX_LOAD_Q"T and the server refuses it.
+        exc = _raises(smartwire.DatabaseError, load.load_rows, conn,
+                      '"ICX_LOAD_Q""T"', [(3,)], columns=["A"])
+        check(label, 'name rule: "" is one quote; NPS refuses it, no table',
+              'ICX_LOAD_Q"T' in str(exc) and "invalid" in str(exc)
+              and not _exists(cur, 'ICX_LOAD_Q"T'), str(exc)[:90])
+        # max_errors=2 with 2 bad rows of 4: 2 inserted, 2 rejected.
+        cur.execute('CREATE TABLE "ICX_LOAD_M" (ID INTEGER) DISTRIBUTE ON RANDOM')
+        res = load.load_rows(conn, "ICX_LOAD_M", [(1,), ("x",), ("y",), (4,)],
+                             max_errors=2)
+        check(label, "max_errors=2: 2 of 4 bad rows rejected and named",
+              (res.inserted, res.rejected) == (2, 2)
+              and [b["row"] for b in res.bad_rows] == [2, 3]
+              and _rows(cur, "ICX_LOAD_M") == [(1,), (4,)], repr(res))
+        # An empty load that must choose a type refuses.
+        exc = _raises(smartwire.ProgrammingError, load.load_rows, conn,
+                      "ICX_LOAD_EMPTY", [], columns=["A"])
+        check(label, "empty load with no type refuses, no table",
+              "column A" in str(exc) and not _exists(cur, "ICX_LOAD_EMPTY"),
+              str(exc)[:90])
+        # JSON, JSONB and JSONPATH take UTF-8 (NPS 11.2; 7.2 has no JSON).
+        if " 7." not in label:
+            for typ, val in (("JSON", '{"a":"é€你😀|\\\\"}'),
+                             ("JSONB", '{"a": "é€你😀"}'),
+                             ("JSONPATH", '$."é€你😀"')):
+                t = "ICX_LOAD_" + typ
+                cur.execute('CREATE TABLE "%s" (ID INTEGER, J %s) '
+                            'DISTRIBUTE ON RANDOM' % (t, typ))
+                res = load.load_rows(conn, t, [(1, val)])
+                got = _rows(cur, t)
+                check(label, "%s: a non-ASCII value round-trips" % typ,
+                      res.inserted == 1 and got == [(1, val)], got)
     finally:
         conn.rollback() if not conn.autocommit else None
         conn.autocommit = True
@@ -348,8 +407,29 @@ def run_api(label, host):
         lease.close()
         check(label, "Pool.stats(): idle 1 after the return",
               pool.stats()["idle"] == 1, pool.stats())
+        # Review of PR #1110 (N3): the block of a lease gives the lease.
+        lease = pool.acquire()
+        with lease.transaction() as tconn:
+            same = tconn is lease
+            tcur = tconn.cursor()
+            tcur.execute("SELECT 1")
+        lease.close()
+        exc = _raises(smartwire.InterfaceError, tcur.execute, "SELECT 1")
+        check(label, "pooled transaction() gives the lease", same and
+              exc is not None)
     finally:
         pool.close()
+    # Review of PR #1110 (N6): NPS nests block comments; so does the driver.
+    c4 = _conn(host)
+    try:
+        with c4.transaction():
+            cur4 = c4.cursor()
+            cur4.execute("SELECT 1 /* a /* nested */ abort */")
+            nested = cur4.fetchall()
+        check(label, "nested comment: no false ROLLBACK refusal",
+              [list(r) for r in nested] == [[1]], nested)
+    finally:
+        c4.close()
 
 
 def _nested(conn):

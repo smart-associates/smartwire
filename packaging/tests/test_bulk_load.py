@@ -90,6 +90,18 @@ def _breaks(doc, change, expect):
     assert any(expect in e for e in errors), errors
 
 
+def test_validator_fires_on_identifier_folds(doc):
+    # Owner rule (review of PR #1110): the fold of a plain name is data.
+    _breaks(doc, lambda d: _row(d, "identifier_folds",
+                                identifier_case="UPPERCASE").update(fold="title"),
+            "fold must be 'upper' or 'lower'")
+    _breaks(doc, lambda d: d.pop("identifier_folds"),
+            "identifier_folds must be a non-empty list")
+    _breaks(doc, lambda d: _row(d, "identifier_folds",
+                                identifier_case="LOWERCASE").pop("source"),
+            "source must be text")
+
+
 def test_validator_fires(doc):
     # MAXERRORS 0 means NO limit on NPS: the value must come from max_errors.
     _breaks(doc, lambda d: _row(d, "using_options", option="MAXERRORS").update(value="0"),

@@ -16,34 +16,61 @@ from bulk_load_test import core, load, _conn, _raises  # noqa: E402
 import local_data_dir_test as ldd  # noqa: E402
 
 
-# B1: a name in another letter case must never create a second table.
+# B1 (owner rule): names follow the SQL identifier rules. A plain name
+# folds to the server's identifier_case; a name in double quotes keeps its
+# case ("" is a quote inside). The SQL quotes the resolved name.
 
-def test_other_case_name_is_refused():
+def test_names_follow_identifier_rules():
     srv, c = _conn()
     srv.add_table("ADMIN", "ICX_T", [("ID", "INTEGER"), ("NAME", "VARCHAR(10)")])
-    exc = _raises(core.ProgrammingError, load.load_rows, c, "icx_t",
-                  [(1, "a")], columns=["ID", "NAME"])
-    assert '"ICX_T"' in str(exc) and "icx_t" in str(exc), exc
-    assert ("ADMIN", "icx_t") not in srv.tables, "a second table was created"
-    assert not srv.created_sql and not srv.inserts, srv.sent
-    # create='never' names the stored name too.
-    exc = _raises(core.ProgrammingError, load.load_rows, c, "Icx_T",
-                  [(1, "a")], columns=["ID", "NAME"], create="never")
-    assert '"ICX_T"' in str(exc), exc
-    # load_csv uses the same lookup.
+    # A plain lower-case name loads the upper-case table: no second table.
+    res = load.load_rows(c, "icx_t", [(1, "a")], columns=["id", "name"],
+                         schema="admin")
+    assert not res.created and res.inserted == 1, res
+    assert res.table == '"ADMIN"."ICX_T"', res.table
+    assert srv.data[("ADMIN", "ICX_T")] == [(1, "a")]
+    assert not srv.created_sql and ("ADMIN", "icx_t") not in srv.tables
+    # Mapping keys and a CSV header fold too.
+    load.load_rows(c, "Icx_T", [{"id": 2, "Name": "b"}])
     path = os.path.join(bl.tempfile.mkdtemp(), "t.csv")
     try:
         with open(path, "w", encoding="utf-8") as f:
-            f.write("ID,NAME\n1,a\n")
-        _raises(core.ProgrammingError, load.load_csv, c, "icx_t", path)
+            f.write("id,name\n3,c\n")
+        assert load.load_csv(c, "icx_t", path).inserted == 1
     finally:
         bl.shutil.rmtree(os.path.dirname(path))
-    # The exact name still loads, and a new name in any case is created.
-    assert load.load_rows(c, "ICX_T", [(1, "a")]).inserted == 1
-    res = load.load_rows(c, "icx_new", [(1,)], columns=["ID"])
-    assert res.created and ("ADMIN", "icx_new") in srv.tables
-    print("ok   B1: a table name in another letter case is refused and "
-          "names the stored name; no second table")
+    assert sorted(srv.data[("ADMIN", "ICX_T")]) == [(1, "a"), (2, "b"), (3, "c")]
+    # A quoted name keeps its case: a new table "icx_t" with column "id".
+    res = load.load_rows(c, '"icx_t"', [(4,)], columns=['"id"'])
+    assert res.created and ("ADMIN", "icx_t") in srv.tables, srv.tables.keys()
+    assert srv.tables[("ADMIN", "icx_t")][0][0] == "id", srv.tables
+    # "" inside a quoted name is one double quote; the SQL doubles it.
+    res = load.load_rows(c, '"we""ird"', [(5,)], columns=["A"])
+    assert ("ADMIN", 'we"ird') in srv.tables and res.table == '"ADMIN"."we""ird"'
+    assert '"ADMIN"."we""ird"' in srv.created_sql[-1], srv.created_sql[-1]
+    # Bad names are refused before any statement.
+    sent = len(srv.sent)
+    for bad in ('a"b', '"abc', '""', '"a"b"', 'abc"'):
+        _raises(core.ProgrammingError, load.load_rows, c, bad, [(1,)],
+                columns=["A"])
+    _raises(core.ProgrammingError, load.load_rows, c, "ICX_T", [(1, 2)],
+            columns=["id", "ID"])
+    assert len(srv.sent) == sent, srv.sent[sent:]
+    # The connection keeps the identifier_case it read once.
+    assert [s for s in srv.sent if s.lower() == "select identifier_case"] == \
+        ["SELECT IDENTIFIER_CASE"], srv.sent
+    # A lower-case server folds to lower case.
+    srv2, c2 = _conn()
+    srv2.identifier_case = "LOWERCASE"
+    res = load.load_rows(c2, "Mixed", [(1,)], columns=["Id"])
+    assert res.created and ("ADMIN", "mixed") in srv2.tables, srv2.tables
+    assert srv2.tables[("ADMIN", "mixed")][0][0] == "id"
+    # An identifier_case that no rule of the file knows is an error.
+    srv3, c3 = _conn()
+    srv3.identifier_case = "MIXEDCASE"
+    _raises(load.LoadRulesError, load.load_rows, c3, "t", [(1,)], columns=["A"])
+    print("ok   B1: a plain name folds to identifier_case, a quoted name "
+          "keeps its case, \"\" is a quote; bad names are refused")
 
 
 # S1: JSON, JSONB and JSONPATH take UTF-8 (a data row of bulk-load.json).

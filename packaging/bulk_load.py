@@ -35,6 +35,7 @@ FLOAT_FORMS = {"positional", "shortest"}
 # The placeholders of each statement: every one is required, no other one
 # is allowed.
 STATEMENT_PLACEHOLDERS = {
+    "identifier_case": set(),
     "current_schema": set(),
     "create_table": {"table", "columns"},
     "insert": {"table", "target_columns", "file", "external_columns",
@@ -143,8 +144,17 @@ def validate(doc):
         return ["the file must hold a JSON object"]
     if doc.get("version") != SUPPORTED_VERSION:
         errors.append("version must be %d" % SUPPORTED_VERSION)
-    if doc.get("identifier_case") != "stored":
-        errors.append("identifier_case must be 'stored'")
+    # identifier_folds (owner rule, review of PR #1110): the fold of a
+    # plain name for each identifier_case value of the server.
+    folds = _rows(doc, "identifier_folds", errors)
+    _unique_orders(folds, None, errors, "identifier_folds")
+    for where, row in folds:
+        _check_provenance(where, row, errors)
+        if not isinstance(row.get("identifier_case"), str) or \
+                not row["identifier_case"].strip():
+            errors.append("%s: identifier_case must be text" % where)
+        if row.get("fold") not in ("upper", "lower"):
+            errors.append("%s: fold must be 'upper' or 'lower'" % where)
 
     # statements
     stmts = _rows(doc, "statements", errors)
