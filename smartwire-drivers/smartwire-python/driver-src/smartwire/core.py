@@ -1384,10 +1384,16 @@ class Cursor():
 
     @property
     def statusmessage(self):
-        """The last command tag of the last execute(), for example
-        'INSERT 0 5', or None. A query result gives its tag only after the
-        caller has read it to the end, because NPS sends the tag after the
-        rows. A statement that failed leaves None."""
+        """The command tag of the last statement of the last execute()
+        that completed, for example 'INSERT 0 5', or None. NPS sends the
+        tag of a query after its rows, and the tag is 'SELECT' with no
+        count. When the whole result came in execute() (no more rows than
+        cursor.fetch_size), the tag is there at once. A result that
+        streams gives its tag when the caller has read the last row; until
+        then the value is None. When a later statement of a SQL text
+        fails, the value keeps the tag of the last statement that
+        completed before it. When the first statement fails, it is None
+        (review of PR #1110, N4; checked live on NPS 7.2 and 11.2)."""
         return self._status_message
 
     def callproc(self, procname, parameters=None):

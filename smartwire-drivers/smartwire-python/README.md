@@ -929,7 +929,7 @@ with conn.cursor() as cur:
 | `description` | property | `None`, or a tuple of 7-item tuples `(name, type_code, None, None, None, None, None)`. |
 | `rowcount` | property, int | Rows produced or affected. -1 when unknown. |
 | `rownumber` | property, int or `None` | The 0-based index of the next row of the result set. `None` when the cursor has no result set. |
-| `statusmessage` | property, str or `None` | The command tag of the last statement, for example `'INSERT 0 3'`. `None` before the first statement. |
+| `statusmessage` | property, str or `None` | The command tag of the last statement that completed, for example `'INSERT 0 3'`. A query gives `'SELECT'` with no count. A whole result (no more rows than `fetch_size`) has its tag at once; a streamed result has it after the last row is read. When a later statement of a SQL text fails, the tag of the statement before it stays. `None` before the first statement and when the first statement fails. |
 | `arraysize` | int, default `1` | Default size of `fetchmany()`. |
 | `fetch_size` | int, default `1000` | Rows per read of an open result. 0 reads all. A value that is not an integer of 0 or more raises `ProgrammingError`. See "Large results stream (#408)". |
 | `query_timeout` | number or `None` | Per-cursor limit in seconds. `None` uses the connection value. 0 means no limit. |

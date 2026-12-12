@@ -237,6 +237,45 @@ def test_pooled_transaction_yields_the_lease():
           "with the lease")
 
 
+# N4: statusmessage as NPS gives it (the docstring says the same).
+
+def test_statusmessage_timing():
+    import api_items_test as api
+    import stream_408_test as st
+    # A result that came whole in execute(): the tag is there at once.
+    srv, c = api._conn()
+    cur = c.cursor()
+    cur.execute("select 5")
+    assert cur.statusmessage == "SELECT 1", cur.statusmessage
+    # A streamed result: None until the last row is read.
+    srv2 = st.StreamNps()
+    c2 = st.base._connection(srv2)
+    cur2 = c2.cursor()
+    cur2.fetch_size = 10
+    cur2.execute("SELECT GEN 50")
+    assert cur2.statusmessage is None, cur2.statusmessage
+    cur2.fetchall()
+    assert cur2.statusmessage == "SELECT", cur2.statusmessage
+    # A failed later statement of a SQL text keeps the earlier tag.
+    try:
+        cur.execute("insert into t values (3); select 1/0")
+    except core.DatabaseError:
+        pass
+    assert cur.statusmessage == "INSERT 0 1", cur.statusmessage
+    # A failed single statement leaves None.
+    try:
+        cur.execute("select 1/0")
+    except core.DatabaseError:
+        pass
+    assert cur.statusmessage is None, cur.statusmessage
+    doc = core.Cursor.statusmessage.__doc__
+    assert "only after the caller has read it to the end" not in doc, doc
+    assert "keeps the tag" in doc and "fetch_size" in doc, doc
+    print("ok   N4: statusmessage: at once for a whole result, after the "
+          "last row of a streamed one; a failed later statement keeps the "
+          "earlier tag")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]
