@@ -1,4 +1,4 @@
-# smartwire — Smart Associates build of IBM/nzpy (`0.2.13`)
+# smartwire — Smart Associates build of IBM/nzpy (`0.2.14`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -49,7 +49,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 
 ```bash
 pip install smartwire                                    # from PyPI, from 0.2.12
-pip install /path/to/smartwire-0.2.13-py3-none-any.whl  # the wheel file
+pip install /path/to/smartwire-0.2.14-py3-none-any.whl  # the wheel file
 ```
 
 ## Verified E2E (July 2026)
@@ -62,6 +62,11 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## 0.2.14 (December 2026) — bulk load (`load_rows`, `load_csv`) and the API items of the catalog-and-load contract
+
+- Contract section 7 (`smartwire-drivers/smartwire-drivers-program/CATALOG-AND-LOAD.md`): new module `smartwire.load` with `load_rows(conn, table, rows, ...)` and `load_csv(conn, table, path, ...)`, also as `smartwire.load_rows` and `smartwire.load_csv` (see README.md, "Bulk load"). Each call loads through ONE external-table INSERT from a private temporary file (mode 0600 in a 0700 directory, inside `local_data_dir` when it is set). During the load statement the driver serves only that file and refuses every other file that the server names. `inserted` comes from the INSERT command tag. `max_errors=0` (the default) fails the whole load on one bad row; more bad rows than `max_errors` raise `BadRowsError` with the bad rows that the server logged. The load runs in the caller's transaction and never commits it; under autocommit the helper owns one transaction. A table that the helper created does not stay after a failed load. Every rule is data in the package file `bulk-load.json`, a byte-equal copy of `smartwire-drivers/bulk-load.json`: the SQL text, the USING options, the type rules, the CSV text rules and the escape rule. The escape rule, proven live on NPS 7.2 and NPS 11.2: delimiter `|`, escape `\`, NULL is the bare `\N`, and `\`, `|`, CR and LF get a `\` before them, so NULL, the empty string, the text `\N`, a backslash, the delimiter, CR and LF round-trip. A value that the column cannot hold (a character outside LATIN9 for VARCHAR, NUL, infinity for REAL) raises before the load and names its row and column.
+- Contract section 6: `Connection.transaction()` (a `with` block: COMMIT at the end, ROLLBACK on an exception; it refuses nesting, an open transaction, and `commit()`, `rollback()`, an `autocommit` change or COMMIT or ROLLBACK text inside the block), `Cursor.callproc(procname, parameters)` (`CALL name(?, ...)` with bound values and a checked name), `Cursor.rownumber`, `Cursor.statusmessage` (the last command tag), `connect(..., on_connect=callable)` (runs after the login; a failure closes the connection; a transaction left open is refused) and `Pool.stats()` (one dict read under the pool lock, with the new counters `waits` and `timeouts`).
 
 ## 0.2.13 (December 2026) — catalog API and DDL reconstruction (#944), JSON decode rule (#1063), no cancel request after the complete answer (#1025), a connection pool (#977)
 

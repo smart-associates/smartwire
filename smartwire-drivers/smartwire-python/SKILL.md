@@ -10,7 +10,7 @@ Any Python project connecting to Netezza with smartwire-python, on any NPS gener
 cannot do client-side external tables on NPS 7.x, and legacy SQL written
 with `REMOTESOURCE 'odbc'` breaks on NPS 11.x.
 
-## Canonical version: `0.2.13`
+## Canonical version: `0.2.14`
 This is THE Python build to use in every Smart Associates project until a
 newer SmartWire release supersedes it. Never `pip install nzpy` from PyPI.
 From 0.2.12 (#941) the distribution is `smartwire` (`pip install smartwire`)
@@ -22,7 +22,7 @@ wrong order pip removes the module and reports success; repair it with
 `pip install --force-reinstall --no-deps smartwire`.
 
 ## Where to get it
-- **This skill ships it**: `wheels/smartwire-0.2.13-py3-none-any.whl`
+- **This skill ships it**: `wheels/smartwire-0.2.14-py3-none-any.whl`
   (alongside this SKILL.md) — copy into any project.
 - Fork source: the out-of-tree fork repo `smartwire-python-smart`, branch
   `smart/remotesource-nps7`. The wheel above is what that repo's `dist/`
@@ -222,6 +222,30 @@ customer value story without internal test detail.
 ## Large results stream (#408, smart.37)
 
 `execute()` returns after the first `cursor.fetch_size` rows (default 1000; 0 reads all in `execute()`). Each fetch reads the next batch. `cursor.rowcount` is -1 after a SELECT in every mode, also with `fetch_size = 0` and after the last row: NPS sends no row count for a SELECT (as before #408). INSERT, UPDATE and DELETE give their count. `commit()`, `rollback()` and `close()` may run on another thread (for example a SQLAlchemy pool reset) when the owner thread does not read at that time.
+
+## Bulk load and the small API items (0.2.14, CATALOG-AND-LOAD.md sections 6 and 7)
+
+```python
+res = smartwire.load_rows(conn, "ORDERS", [(1, "a"), (2, None)], columns=["ID", "NAME"])
+res = smartwire.load_csv(conn, "ORDERS", "/data/orders.csv", max_errors=10)
+res.sent, res.inserted, res.rejected, res.created, res.bad_rows
+
+with conn.transaction():          # COMMIT at the end, ROLLBACK on an exception
+    cur.execute("INSERT INTO t VALUES (?)", [1])
+
+cur.callproc("MYPROC", [1, "x"])  # CALL MYPROC(?, ?) with bound values
+cur.rownumber, cur.statusmessage  # next-row index; last command tag ('INSERT 0 3')
+conn = smartwire.connect(..., on_connect=lambda c: c.cursor().execute("SET ..."))
+pool.stats()                      # size, idle, in_use, min/max_size, waits, timeouts, discarded, closed
+```
+
+- One external-table INSERT from a private temp file (0600 in a 0700 dir, inside `local_data_dir` when set). The driver serves only that file during the load.
+- `inserted` is the INSERT command tag. `max_errors=0` (default): one bad row fails the load, nothing inserted. More bad rows than `max_errors` raise `BadRowsError`.
+- Runs in the caller's transaction and never commits it; under autocommit the helper owns one transaction. A table it created does not stay after a failure.
+- Names are as stored (upper case for unquoted names), quoted, never folded.
+- Every rule (SQL, USING options, type rules, CSV text rules, escape rule) is data in `bulk-load.json`, a byte-equal copy of `smartwire-drivers/bulk-load.json`.
+- Escape rule (live on 7.2 and 11.2): delimiter `|`, escape `\`, NULL is `\N`; `\`, `|`, CR and LF get a `\` before them. NUL is refused.
+- `transaction()` refuses nesting (no savepoints), an open transaction, and commit/rollback/autocommit changes or COMMIT/ROLLBACK text inside the block.
 
 ## Check a lost session (#258, smart.56)
 
