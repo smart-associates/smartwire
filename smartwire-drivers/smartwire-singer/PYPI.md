@@ -63,6 +63,4 @@ Both tools also take `port` (default 5480), `security_level`, `kerberos`,
 
 MIT. The full licence text is in the wheel.
 
-IBM, Netezza and PureData are trademarks or registered trademarks of
-International Business Machines Corporation. The names are used only to
-describe compatibility. Not affiliated with or endorsed by IBM.
+IBM, Netezza and PureData are trademarks or registered trademarks of International Business Machines Corporation. The names are used only to describe compatibility. Not affiliated with or endorsed by IBM.
