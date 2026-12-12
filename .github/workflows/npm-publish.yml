@@ -1,5 +1,4 @@
-# Publish the SmartWire Node.js driver (package "smartwire") to npm
-# (Issue #941).
+# Publish the SmartWire Node.js driver (package "smartwire") to npm.
 #
 # A tag "node-vX.Y.Z" starts it. A version on npm can never be used again,
 # also after an unpublish. So every check runs before the publish job, and
@@ -14,35 +13,30 @@
 #    catalogs, and dist/NAME.js plus dist/NAME.d.ts for each src/NAME.ts.
 #    The job uploads that one file as an artifact.
 # 2. The publish job runs in the environment "npm". An admin creates that
-#    environment: it allows only the tags node-v*, it needs the owner's
-#    approval, and it holds the secret NPM_TOKEN (a granular access token of
-#    npmjs.com with write access). The job runs no code of the repository and
+#    environment: it allows only the tags node-v* and it needs the owner's
+#    approval. It holds no secret. The job runs no code of the repository and
 #    installs no dependency: it publishes the file that the check job
-#    checked. Only the last step gets the secret.
+#    checked.
+#
+# Login: Trusted Publishing (https://docs.npmjs.com/trusted-publishers). On
+# npmjs.com, the package smartwire has a trusted publisher for GitHub
+# Actions: organisation smart-associates, repository smartwire, workflow
+# file npm-publish.yml, environment npm, allowed action "npm publish". With
+# the permission id-token: write, npm exchanges the GitHub OIDC token for a
+# short publish key. No npm token is stored anywhere. This needs npm 11.5.1
+# or later and Node.js 22.14.0 or later; the last step refuses an older npm.
+# A new trusted publisher expires if its first publish does not succeed
+# within 2 days.
 #
 # Provenance: "npm publish --provenance" signs a statement that links the
 # package to this repository, this workflow and the commit. It needs a
 # GitHub-hosted runner, a public repository, the permission id-token: write
 # and a "repository" in package.json that matches this repository
-# (https://docs.npmjs.com/generating-provenance-statements). It works with
-# a token.
+# (https://docs.npmjs.com/generating-provenance-statements).
 #
 # workflow_dispatch runs the check job only. Use it for a trial before the
 # tag. A manual run never publishes.
 #
-# Trusted Publishing (https://docs.npmjs.com/trusted-publishers) replaces the
-# token after the first upload, because the setting is in the package
-# settings on npmjs.com:
-#   1. On npmjs.com, package smartwire, Settings, Trusted Publisher, GitHub
-#      Actions: organisation smart-associates, repository smartwire, workflow
-#      file npm-publish.yml, environment npm, allowed action "npm publish".
-#      The first publish must follow within 2 days.
-#   2. In this file, remove the NODE_AUTH_TOKEN line of the last step. Keep
-#      id-token: write. npm 11.5.1 or later with Node.js 22.14.0 or later
-#      then logs in with OIDC and makes the provenance statement by default.
-#   3. Delete the secret NPM_TOKEN, revoke the token on npmjs.com, and set
-#      "Require two-factor authentication and disallow tokens" in the
-#      publishing access of the package.
 # Do not rename this file: the trusted publisher names npm-publish.yml.
 #
 # After a failed publish job, use "Re-run failed jobs" only. npm refuses a
@@ -111,18 +105,22 @@ jobs:
     environment:
       name: npm
       url: https://www.npmjs.com/package/smartwire
-    # The OIDC token for the provenance statement, in this job only.
+    # The OIDC token for the npm login and the provenance statement, in this
+    # job only.
     permissions:
       id-token: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: npm-package, path: package}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        # registry-url writes the .npmrc that reads NODE_AUTH_TOKEN.
         with: {node-version: "24", registry-url: "https://registry.npmjs.org", package-manager-cache: false}
       - name: Publish (permanent)
+        shell: bash
         run: |
-          test "$(ls package/smartwire-*.tgz | wc -l)" = 1
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          # An older npm cannot log in with OIDC and fails with a vague 404.
+          v=$(npm --version)
+          [ "$(printf '%s\n' 11.5.1 "$v" | sort -V | head -n 1)" = 11.5.1 ] || fail "npm $v is older than 11.5.1: the OIDC login needs 11.5.1"
+          [ "$(ls package/smartwire-*.tgz | wc -l)" = 1 ] || fail "Not exactly one package file"
           npm publish ./package/smartwire-*.tgz --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
