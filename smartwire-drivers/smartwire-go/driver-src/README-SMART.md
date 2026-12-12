@@ -79,13 +79,13 @@ unchanged (the server parses it and requires the `Release X.Y` form). The
 fork build is identified by `smartwire.SmartVersion`.
 
 ```go
-import ( "database/sql"; _ "biz.smartassociates/smartwire-go/v12" )
+import ( "database/sql"; _ "github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12" )
 db, _ := sql.Open("smartwire", "host=HOST port=5480 user=U password=P dbname=DB sslmode=disable")
 ```
 
-Consume it via a Go module `replace` directive pointing at this tree, or
-vendor it. The module path is `biz.smartassociates/smartwire-go/v12` — a
-Smart Associates path, never upstream's (which also sidesteps upstream's
+Consume it with `go get` (from the first release tag), a Go module `replace` directive pointing at this tree, or
+vendor it. The module path is `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12` — the
+path of this folder in the GitHub repository, never upstream's (which also sidesteps upstream's
 phantom v13/v14 tags without go.mod that break `go get`, IBM #57).
 
 ## Verified E2E (July 2026)
@@ -165,7 +165,7 @@ release tag; none changes wire behaviour.
 Also in smart.4 — the naming change: everything identity-bearing is now
 Smart Associates', because neither upstream licence grants any right to
 upstream's names. Module path `github.com/IBM/nzgo/v12` →
-`biz.smartassociates/smartwire-go/v12`; registered database/sql driver name
+`github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12`; registered database/sql driver name
 `"nzgo"` → `"smartwire"`; Go package identifier `package nzgo` → `package
 smartwire`; source directory `nzgo-src/` → `driver-src/`; the log file the
 driver writes is now `smartwire_go_<pid>.log` (was `nzgolang_nz<pid>.log`). BREAKING for
@@ -302,6 +302,19 @@ Verified live on NPS 7.2 and 11.2, both client types: the error in about
 ## Unreleased — CHAR and VARCHAR encoding (#946)
 
 - **CHAR and VARCHAR encoding (#946).** The new connection key `char_varchar_encoding` selects the decode of `CHAR`, `VARCHAR` and `VARFIXEDCHAR` table columns (DBOS rows): `latin9` (the default, ISO 8859-15), `latin1` (ISO 8859-1) or `utf8`. The spellings are the same as in the Python driver, and case is ignored. An unknown value fails in `NewConnector` and in `Connector.Connect`, before any network I/O. Under `utf8`, bytes that are not valid UTF-8 give an error from `rows.Next` that names the column; the driver reads the whole row, so the connection stays usable. A discarded row (`rows.Close`) gives no error. `NCHAR`, `NVARCHAR` and `JSON` stay UTF-8. A text row carries the session encoding (UTF-8), and the key does not apply to it.
+
+## Unreleased — Kerberos, session settings, batch (#979) and strict UTF-8 (#999)
+
+- **Catalog and DDL (#1012).** The new package `catalog` lists databases, schemas, tables, views, columns, procedures, synonyms, sequences and keys, and returns the `CREATE` text of a table, a view, a procedure, a synonym and a sequence. It reads every query and DDL rule from its copy of the shared file `catalog-queries.json`. A failed read is an error, never an empty list.
+- **JSON decode (#1063).** **Behaviour change:** a `JSON`, `JSONB` or `JSONPATH` value decodes as UTF-8, and as LATIN9 when its bytes are not valid UTF-8. NPS sends such a value in LATIN9 when all its characters exist in LATIN9. Before, the strict UTF-8 decode of #999 refused such a value with SQLSTATE 22021. The new connection key `json_encoding` (`auto`, `utf8`, `latin9`) forces one decode.
+- **Go 1.26 floor.** **Behaviour change:** `go.mod` says `go 1.26.0`, and the module needs `golang.org/x/crypto` v0.61.0, `golang.org/x/net` v0.65.0 and `golang.org/x/sys` v0.51.0. Before, it said `go 1.21`, and the fixed versions of those modules could not be used. An application on Go 1.21 to 1.25 stays on v12.1.0.
+- **Error text with a percent sign.** The internal logger call `Fatalf` got the error text as its format string in 98 places, so a server message with `%` came out damaged (for example `%!d(MISSING)`). The calls now pass the text as a value.
+- **Late cancel bounds (#979).** A cancel that the driver holds while the caller reads buffered rows goes out at the latest 30 s after the timeout. After the cancel, `Next` reads the rest of the answer and returns SQLSTATE 57014. A cancel that reaches an idle transaction makes NPS abort it: the driver reads that late error before the next statement, which fails with 57014; `COMMIT` fails with 40000. The connection stays open.
+- **Strict UTF-8 (#999).** `NCHAR`, `NVARCHAR`, `JSON`, `JSONB` and `JSONPATH` values of a table row, and every text value of an expression row, must be valid UTF-8. Before, the driver converted the bytes with no check, and invalid bytes reached the caller in silence. Now `rows.Next` returns a `*smartwire.Error` with SQLSTATE `22021` that names the column and the first bad byte; `errors.Is(err, ...)` still sees the cause. The `char_varchar_encoding=utf8` error of #946 has SQLSTATE `22021` now too. The driver reads the server answer to its end before it returns the error, so the connection stays usable. A server error in the rest of the answer wins. The decode error does not fail an open transaction: the next statement and `COMMIT` work. Rows that the caller never fetched (discarded by `rows.Close`) are not decoded and give no error.
+- **Batch API (#979).** `smartwire.ExecBatch(ctx, conn, query, sets)` runs one `INSERT`, `UPDATE` or `DELETE` statement for many parameter sets. Before, database/sql gave one `Exec` per set: one round trip and, in autocommit mode, one commit per set. The driver joins up to 1000 sets (256 KB of text) into one simple query, and opens one transaction for the batch when the caller has none (all or nothing). The SQL text of each set comes from the same literal code as a prepared statement, so a value can never end its literal. A `;` outside literals and comments, another statement kind, or a bad value in any set is refused before anything is sent.
+- **Streaming check (#979).** `Rows.Next` reads one server message for each row and keeps no rows. A test streams a 40 MB answer and checks that the heap stays below 16 MB and that the first row comes before the driver reads ahead. No change was needed.
+- **Session settings (#979).** The driver applies the shared session settings catalog (`session-settings.json`, embedded, with a test that compares it with the shared file). It reads the machine file, the user file, `SMARTWIRE_SESSION_*` and the new `session.<name>=value` connection keys, checks each value, and runs one `SET` for each setting after the login. A bad name, value or file fails before the dial; a failed `SET` fails the connection. `query_timeout` cancels a statement that runs longer. Prepared statements now take the context: before, database/sql checked the context only before the call, so a cancel or deadline did not stop a prepared statement.
+- **Kerberos login (#979).** **Behaviour change:** the connection key `kerberos=true` now logs in with the caller's Kerberos ticket. Before, auth code 2 always failed with "the smartwire Go driver does not support" Kerberos. The driver uses the pure-Go library `github.com/jcmturner/gokrb5/v8` v8.4.4 (Apache-2.0; its dependencies are Apache-2.0, BSD-3-Clause and MPL-2.0), so there is no cgo. It follows the C, Python and JDBC drivers: auth code 2 is the KRB5 sendauth exchange (two strings, one ack byte, the bare AP-REQ with mutual-required, the status word, the bare AP-REP); auth code 7 is the GSS exchange. The driver verifies the AP-REP (it must decrypt with the session key and echo the authenticator time) and refuses the connection when it does not. With `kerberos=true` a password request or a bare AUTH_OK is refused before any password goes out. Every Kerberos step that can fail runs before the first byte goes to the server. New keys: `kerberos`, `krb5ccache`, `krb5keytab`, `krb5principal`. `golang.org/x/crypto` is now a dependency (v0.33.0, the last release that builds with Go 1.21).
 
 ## smart.15 (December 2026, release 0.2.9) — unload files, SQLSTATE and connection fixes
 

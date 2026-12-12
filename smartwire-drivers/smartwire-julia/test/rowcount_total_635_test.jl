@@ -41,7 +41,7 @@ function answer(f::Fake, sql::String)
     sql == "ddl; sel" && return vcat(tagf("CREATE TABLE"), sel5(), frame('Z'))
     sql == "upd" && return vcat(tagf("UPDATE 2"), frame('Z'))
     sql == "ins; err" && return vcat(tagf("INSERT 0 1"), errz("Divide by 0"))
-    startswith(sql, "set ") && return vcat(tagf("SET VARIABLE"), frame('Z'))
+    startswith(lowercase(sql), "set ") && return vcat(tagf("SET VARIABLE"), frame('Z'))
     vcat(tagf("OK"), frame('Z'))
 end
 

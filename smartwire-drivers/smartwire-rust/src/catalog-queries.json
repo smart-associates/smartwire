@@ -1,0 +1,1412 @@
+{
+  "_about": "Catalog queries and DDL rules that the SmartWire drivers share (#943). Rows are data: add or change a row, not code. A reader picks, for a key, the first row in rule_order with is_active=true whose version range holds the server version; min_nps and max_nps compare on as many numbers as they have, so max_nps '7.2' holds 7.2.1.11 and null means no limit. SQL placeholders: :name is a bound value of the 'params' list (a driver binds it in its own style); {FROM} is the 'view' of the row and {FROM:_v_x} names another view, each as \"<database>\"..view when the database parameter is set; {IDENT:name} is the parameter as a quoted identifier. Param kinds: 'value' (exact, as NPS stores the name: unquoted names are upper case), 'like' (a LIKE pattern, default '%'), 'int', 'identifier'. 'columns' lists the result columns in order. 'xdb_view' is the cross-database form of 'view' (one query for all databases) when it exists; NPS refuses it to a user without the right ('Permission denied'), so a reader falls back to the view of each database. Each driver ships a byte-equal copy of this file; the gate packaging/tests/test_catalog_queries_943.py fails when a copy differs. packaging/catalog_queries.py is the reference reader and validator.",
+  "version": 1,
+  "parameter_contract": {
+    "_about": "How a driver passes parameters. Read it as data; a driver must not guess.",
+    "identifier_case": "stored",
+    "identifier_case_about": "A 'value' or 'identifier' parameter is the name exactly as NPS stores it: an unquoted name is upper case, a quoted name keeps its case, spaces and hyphens. The driver must not fold the case and must not add quotes: the reader quotes an 'identifier' itself and binds a 'value' as text. An empty identifier is an error. NPS refuses a double quote inside a name (\"invalid character\", live 7.2 and 11.2); the reader still doubles one.",
+    "null_means_default": true,
+    "null_means_default_about": "A parameter that is absent or NULL takes its 'default' (for a 'like' pattern '%', which matches every name). A required parameter with no value is an error, never a NULL bind.",
+    "like_escape": "\\",
+    "like_escape_about": "NPS LIKE takes backslash as the escape character with no ESCAPE clause (live 7.2 and 11.2). To match a name that holds '_' or '%' as such, put a backslash before each '_', '%' and backslash: I943\\_T matches I943_T and not I943XT.",
+    "empty_means": [
+      "not_found",
+      "empty"
+    ],
+    "empty_means_about": "Per query: 'not_found' means no row is an error (no such object); 'empty' means no row is a valid answer (no keys, RANDOM distribution).",
+    "xdb_view_about": "Only a query with no 'value' parameter may have an xdb_view. An exact lookup reads the view of one database: the _xdb view would give the rows of every database with the same schema and name."
+  },
+  "queries": [
+    {
+      "key": "nps_version",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": null,
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT version() AS version",
+      "params": [],
+      "columns": [
+        "version"
+      ],
+      "used_by": [
+        "sqlalchemy _get_server_version_info"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "Gives 'Release 7.2.1.11-P2 [Build 7]' or 'Release 11.2.1.10 [Build 300]'. A reader takes the numbers after 'Release' and compares them with min_nps and max_nps."
+    },
+    {
+      "key": "databases",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": null,
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, owner, objid, defschema, encoding FROM _v_database WHERE database LIKE :database_pattern ORDER BY database",
+      "params": [
+        {
+          "name": "database_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        }
+      ],
+      "columns": [
+        "database",
+        "owner",
+        "objid",
+        "defschema",
+        "encoding"
+      ],
+      "used_by": [
+        "jdbc getCatalogs"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "_v_database is global: it has no per-database or _xdb form."
+    },
+    {
+      "key": "schemas",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_schema",
+      "xdb_view": "_v_schema_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, owner, schemaid FROM {FROM} WHERE schema LIKE :schema_pattern AND schemaid > :min_schemaid ORDER BY database, schema",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_schemaid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "owner",
+        "schemaid"
+      ],
+      "used_by": [
+        "jdbc getSchemas",
+        "sqlalchemy get_schema_names"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "min_schemaid (default 200000, as SQLAlchemy uses) hides the system schemas such as DEFINITION_SCHEMA and INFORMATION_SCHEMA; min_schemaid=0 lists them. The lab test database had no schema below 200000. The lab users get 'Permission denied' on the _xdb view."
+    },
+    {
+      "key": "tables",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_table",
+      "xdb_view": "_v_table_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND tablename LIKE :table_pattern AND objtype LIKE :objtype_pattern AND objid > :min_objid ORDER BY database, schema, tablename",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "table_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "objtype_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "tablename",
+        "objtype",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [
+        "jdbc getTables",
+        "sqlalchemy get_table_names",
+        "pyida ida_tables (reads _v_objects)"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "OBJTYPE is 'TABLE', 'EXTERNAL TABLE' or 'TEMP TABLE'. In a LIKE pattern '_' matches any one character: use the exact key 'table' for one table."
+    },
+    {
+      "key": "table",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_table",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM {FROM} WHERE schema = :schema AND tablename = :relation AND objid > :min_objid",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "tablename",
+        "objtype",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [
+        "sqlalchemy get_table_oid",
+        "sqlalchemy has_table"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "One table, by the names as NPS stores them (unquoted names are upper case). No row means no such table. OBJTYPE can be 'EXTERNAL TABLE' or 'TEMP TABLE': the table DDL rule refuses both."
+    },
+    {
+      "key": "views",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_view",
+      "xdb_view": "_v_view_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, viewname, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND viewname LIKE :view_pattern AND objid > :min_objid ORDER BY database, schema, viewname",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "view_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "viewname",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [
+        "jdbc getTables",
+        "sqlalchemy get_view_names"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "Every database also shows about 310 built-in system views (objid < 200000; 309 on 7.2, 311 on 11.2). min_objid=0 lists them too."
+    },
+    {
+      "key": "view",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_view",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, viewname, owner, description, definition FROM {FROM} WHERE schema = :schema AND viewname = :view",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "view",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "viewname",
+        "owner",
+        "description",
+        "definition"
+      ],
+      "used_by": [
+        "sqlalchemy get_view_definition"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "DEFINITION is the text that NPS keeps after it rewrites the view, with a ';' at the end, for example: SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC); The same on 7.2 and 11.2."
+    },
+    {
+      "key": "columns",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_column",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM {FROM} WHERE schema = :schema AND name = :relation ORDER BY attnum",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "relation_type",
+        "attnum",
+        "attname",
+        "format_type",
+        "attnotnull",
+        "coldefault",
+        "description",
+        "atttypid",
+        "attcolleng"
+      ],
+      "used_by": [
+        "jdbc getColumns",
+        "sqlalchemy get_columns"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "Works for a table, a view and a sequence (RELATION_TYPE TABLE, VIEW, SEQUENCE). FORMAT_TYPE carries the size: CHARACTER VARYING(20), NUMERIC(12,3), NATIONAL CHARACTER VARYING(30). COLDEFAULT is the catalog text: 'x'::\"NVARCHAR\" for a VARCHAR column with DEFAULT 'x', 0, NOW(). ATTNOTNULL is BOOLEAN."
+    },
+    {
+      "key": "distribution_columns",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_table_dist_map",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, tablename, distseqno, attname FROM {FROM} WHERE schema = :schema AND tablename = :relation ORDER BY distseqno",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "tablename",
+        "distseqno",
+        "attname"
+      ],
+      "used_by": [
+        "sqlalchemy get_table_options"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "No row means DISTRIBUTE ON RANDOM. DISTSEQNO keeps the order of DISTRIBUTE ON (CUST, ID)."
+    },
+    {
+      "key": "organize_columns",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_table_organize_column",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM {FROM} o JOIN {FROM:_v_table} t ON t.objid = o.objid WHERE o.schema = :schema AND o.tablename = :relation ORDER BY o.orgseqno",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "tablename",
+        "orgseqno",
+        "attname"
+      ],
+      "used_by": [
+        "sqlalchemy get_table_options"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "This view has no DATABASE and no OWNER column (7.2 and 11.2), so the query takes DATABASE from _v_table of the same database. No row means no ORGANIZE ON."
+    },
+    {
+      "key": "primary_key",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_keydata",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM {FROM} WHERE contype = 'p' AND schema = :schema AND relation = :relation ORDER BY conseq",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "constraintname",
+        "conseq",
+        "attname",
+        "deferrable",
+        "deferred"
+      ],
+      "used_by": [
+        "jdbc getPrimaryKeys",
+        "sqlalchemy get_pk_constraint"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "One row per key column. NPS records the key but does not enforce it. DEFERRABLE is 'NOT DEFERRABLE' and DEFERRED is 'INITIALLY IMMEDIATE' by default."
+    },
+    {
+      "key": "unique_keys",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_keydata",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM {FROM} WHERE contype = 'u' AND schema = :schema AND relation = :relation ORDER BY constraintname, conseq",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "constraintname",
+        "conseq",
+        "attname",
+        "deferrable",
+        "deferred"
+      ],
+      "used_by": [
+        "jdbc getIndexInfo",
+        "sqlalchemy get_unique_constraints"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "One row per key column, grouped by CONSTRAINTNAME."
+    },
+    {
+      "key": "foreign_keys",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_keydata",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM {FROM} WHERE contype = 'f' AND schema = :schema AND relation = :relation ORDER BY constraintname, conseq",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "constraintname",
+        "conseq",
+        "attname",
+        "pkdatabase",
+        "pkschema",
+        "pkrelation",
+        "pkattname",
+        "pkconseq",
+        "updt_type",
+        "del_type",
+        "match_type",
+        "deferrable",
+        "deferred",
+        "refconstrname"
+      ],
+      "used_by": [
+        "jdbc getImportedKeys",
+        "sqlalchemy get_foreign_keys"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "The keys of this table that refer to other tables. UPDT_TYPE and DEL_TYPE are 'NO ACTION', 'CASCADE' and so on. MATCH_TYPE is 'UNSPECIFIED'. REFCONSTRNAME is the referred key; it is '' (not NULL) on a primary or unique key row."
+    },
+    {
+      "key": "referencing_keys",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_relation_keydata",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM {FROM} WHERE contype = 'f' AND pkschema = :schema AND pkrelation = :relation ORDER BY database, schema, relation, constraintname, conseq",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "relation",
+        "constraintname",
+        "conseq",
+        "attname",
+        "pkdatabase",
+        "pkschema",
+        "pkrelation",
+        "pkattname",
+        "pkconseq",
+        "updt_type",
+        "del_type",
+        "match_type",
+        "deferrable",
+        "deferred",
+        "refconstrname"
+      ],
+      "used_by": [
+        "jdbc getExportedKeys"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "The foreign keys of other tables that refer to this table. NPS keeps a foreign key in the catalog of the database of the referring table."
+    },
+    {
+      "key": "procedures",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_procedure",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND procedure LIKE :procedure_pattern ORDER BY database, schema, procedure, proceduresignature",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "procedure_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "procedure",
+        "proceduresignature",
+        "arguments",
+        "numargs",
+        "returns",
+        "varargs",
+        "executedasowner",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [
+        "jdbc getProcedures",
+        "jdbc getProcedureColumns"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "_v_procedure has no _xdb form: read it in each database. ARGUMENTS is '(INTEGER, CHARACTER VARYING(20))'; a VARARGS procedure has '()' and VARARGS true. EXECUTEDASOWNER is BOOLEAN: false means EXECUTE AS CALLER."
+    },
+    {
+      "key": "procedure_definition",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_procedure",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, procedure, proceduresignature, arguments, returns, varargs, executedasowner, owner, description, proceduresource FROM {FROM} WHERE schema = :schema AND procedure = :procedure AND arguments = :arguments",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "procedure",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "arguments",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "procedure",
+        "proceduresignature",
+        "arguments",
+        "returns",
+        "varargs",
+        "executedasowner",
+        "owner",
+        "description",
+        "proceduresource"
+      ],
+      "used_by": [],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "One overload, by the name and ARGUMENTS as NPS stores them: P and (INTEGER, CHARACTER VARYING(20)). Do not look it up by PROCEDURESIGNATURE: NPS keeps the name there as the CREATE wrote it, so a quoted CREATE gives \"P\"(INTEGER) and an unquoted one P(INTEGER) (live 7.2). PROCEDURESOURCE is the text between BEGIN_PROC and END_PROC, with its newlines."
+    },
+    {
+      "key": "synonyms",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_synonym",
+      "xdb_view": "_v_synonym_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND synonym_name LIKE :synonym_pattern ORDER BY database, schema, synonym_name",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "synonym_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "synonym_name",
+        "refdatabase",
+        "refschema",
+        "refobjname",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "REFDATABASE, REFSCHEMA and REFOBJNAME name the object as the CREATE SYNONYM gave it."
+    },
+    {
+      "key": "synonym",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_synonym",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM {FROM} WHERE schema = :schema AND synonym_name = :synonym",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "synonym",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "synonym_name",
+        "refdatabase",
+        "refschema",
+        "refobjname",
+        "owner",
+        "description"
+      ],
+      "used_by": [],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": ""
+    },
+    {
+      "key": "sequences",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_sequence",
+      "xdb_view": "_v_sequence_xdb",
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, seqname, owner, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND seqname LIKE :sequence_pattern AND objid > :min_objid ORDER BY database, schema, seqname",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "sequence_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "seqname",
+        "owner",
+        "objid"
+      ],
+      "used_by": [
+        "sqlalchemy has_sequence"
+      ],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "_v_sequence has no START, INCREMENT or limits: see 'sequence_attributes'."
+    },
+    {
+      "key": "sequence_attributes",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": null,
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM {IDENT:database}.{IDENT:schema}.{IDENT:sequence}",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "identifier",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "sequence",
+          "kind": "identifier",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "sequence_name",
+        "data_type",
+        "datatype",
+        "last_value",
+        "increment_by",
+        "min_value",
+        "max_value",
+        "is_cycled",
+        "is_called",
+        "cache_value",
+        "start_with"
+      ],
+      "used_by": [],
+      "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+      "first_seen": "2026-12-11",
+      "last_confirmed": "2026-12-11",
+      "reason_excluded": null,
+      "notes": "A sequence reads as a one-row relation. The lab users get 'Permission denied' on _vt_sequence. DATATYPE is the type OID: 20 BIGINT, 23 INTEGER, 21 SMALLINT, 2500 BYTEINT (live, 7.2 and 11.2); another OID gives a NULL DATA_TYPE, and the sequence DDL rule refuses it. START_WITH is LAST_VALUE before the first NEXT VALUE, else the next value; NPS hands out values from a cache, so a new sequence that starts there gives no value twice. Version difference: CACHE_VALUE of a default INTEGER sequence is 10000 on 7.2 and 100000 on 11.2. CREATE SEQUENCE has no CACHE clause, so the DDL omits it."
+    }
+  ],
+  "ddl": {
+    "_about": "DDL reconstruction rules as data (#943). A renderer picks the first active object row for the server version, in rule_order, as for the queries. It runs each query of 'sources' with the object parameters; the first row of 'object_source' is the object row. Each source keeps the 'empty_means' of its query: no row where it is 'not_found' is an error, never empty DDL, and more than one object row is an error too. Each guard of 'guards' must hold on the object row ({field, in: [values]} or {field, set: true}), else the renderer refuses with the guard reason. It then renders the clauses in 'clause_order'. A clause with 'new_statement' starts a new statement; with a 'source', each rendered row or group is a statement of its own. A clause without 'new_statement' adds its text to the current statement. The renderer gives the statements in order and adds 'statement_terminator' to each one that does not already end with it. Clause fields: 'source' (a source name; none means the object row only); 'if' (a field: render only a row where it is true); 'if_set' (a field: render only a row where it is not NULL and not ''); 'group_by' (a field: render once for each group of rows with the same value, in the order of the first row; '*' makes one group of all rows); 'lists' ({name: field}: in a group, the field of each row as a quoted identifier, joined with ', '); 'template'; 'separator' (between rendered rows or groups); 'prefix' and 'suffix' (around the joined text when it is not empty); 'if_empty' (the text when the source has no row); 'parts' ({name: {if or if_set, then, else}}: a template chosen by a field). Placeholders: {field} the raw text, {field:ident} a quoted identifier (\" doubled), {field:literal} a string literal (' doubled). A field comes from the current row, then the object row, then the parameters. A field is true when it is boolean true, a number other than 0, or a text other than '', 'f', 'false', '0', 'no' (any case); NULL is false. Use 'if' only for a BOOLEAN column and 'if_set' for a value: with 'if', a DEFAULT 0 reads as false (the live round trip lost one). The live run renders each active object, drops the object, runs the DDL and compares the catalog rows before and after.",
+    "statement_terminator": ";",
+    "objects": [
+      {
+        "object": "table",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": false,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "relation",
+            "kind": "value",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "table": "table",
+          "columns": "columns",
+          "primary_key": "primary_key",
+          "unique_keys": "unique_keys",
+          "foreign_keys": "foreign_keys",
+          "distribution_columns": "distribution_columns",
+          "organize_columns": "organize_columns"
+        },
+        "object_source": "table",
+        "guards": [
+          {
+            "field": "objtype",
+            "in": [
+              "TABLE"
+            ],
+            "reason": "only a permanent table: an EXTERNAL TABLE or a TEMP TABLE needs other DDL"
+          }
+        ],
+        "clause_order": [
+          "create",
+          "columns",
+          "primary_key",
+          "unique_keys",
+          "foreign_keys",
+          "close",
+          "distribute",
+          "organize",
+          "table_comment",
+          "column_comments"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE TABLE {schema:ident}.{tablename:ident}\n(\n"
+          },
+          "columns": {
+            "source": "columns",
+            "template": "    {attname:ident} {format_type}{default}{not_null}",
+            "separator": ",\n",
+            "parts": {
+              "default": {
+                "if_set": "coldefault",
+                "then": " DEFAULT {coldefault}",
+                "else": ""
+              },
+              "not_null": {
+                "if": "attnotnull",
+                "then": " NOT NULL",
+                "else": ""
+              }
+            }
+          },
+          "primary_key": {
+            "source": "primary_key",
+            "group_by": "constraintname",
+            "lists": {
+              "columns": "attname"
+            },
+            "template": ",\n    CONSTRAINT {constraintname:ident} PRIMARY KEY ({columns})"
+          },
+          "unique_keys": {
+            "source": "unique_keys",
+            "group_by": "constraintname",
+            "lists": {
+              "columns": "attname"
+            },
+            "template": ",\n    CONSTRAINT {constraintname:ident} UNIQUE ({columns})"
+          },
+          "foreign_keys": {
+            "source": "foreign_keys",
+            "group_by": "constraintname",
+            "lists": {
+              "columns": "attname",
+              "pk_columns": "pkattname"
+            },
+            "template": ",\n    CONSTRAINT {constraintname:ident} FOREIGN KEY ({columns}) REFERENCES {pkschema:ident}.{pkrelation:ident} ({pk_columns}) ON UPDATE {updt_type} ON DELETE {del_type}"
+          },
+          "close": {
+            "template": "\n)\n"
+          },
+          "distribute": {
+            "source": "distribution_columns",
+            "group_by": "*",
+            "lists": {
+              "columns": "attname"
+            },
+            "template": "DISTRIBUTE ON ({columns})",
+            "if_empty": "DISTRIBUTE ON RANDOM"
+          },
+          "organize": {
+            "source": "organize_columns",
+            "group_by": "*",
+            "lists": {
+              "columns": "attname"
+            },
+            "template": "\nORGANIZE ON ({columns})"
+          },
+          "table_comment": {
+            "if_set": "description",
+            "new_statement": true,
+            "template": "COMMENT ON TABLE {schema:ident}.{tablename:ident} IS {description:literal}"
+          },
+          "column_comments": {
+            "source": "columns",
+            "if_set": "description",
+            "new_statement": true,
+            "template": "COMMENT ON COLUMN {schema:ident}.{tablename:ident}.{attname:ident} IS {description:literal}"
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": "Clause order of NPS CREATE TABLE: columns, table constraints, DISTRIBUTE ON, ORGANIZE ON. A table with a foreign key needs the referred table first."
+      },
+      {
+        "object": "view",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": false,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "view",
+            "kind": "value",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "view": "view"
+        },
+        "object_source": "view",
+        "guards": [],
+        "clause_order": [
+          "create",
+          "comment"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE OR REPLACE VIEW {schema:ident}.{viewname:ident} AS\n{definition}"
+          },
+          "comment": {
+            "if_set": "description",
+            "new_statement": true,
+            "template": "COMMENT ON VIEW {schema:ident}.{viewname:ident} IS {description:literal}"
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": "DEFINITION already ends with ';', so the renderer adds no second terminator."
+      },
+      {
+        "object": "procedure",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": false,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "procedure",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "arguments",
+            "kind": "value",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "procedure": "procedure_definition"
+        },
+        "object_source": "procedure",
+        "guards": [],
+        "clause_order": [
+          "create",
+          "comment"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE OR REPLACE PROCEDURE {schema:ident}.{procedure:ident}{argument_list}\nRETURNS {returns}\n{execute_as}\nLANGUAGE NZPLSQL AS\nBEGIN_PROC{proceduresource}END_PROC",
+            "parts": {
+              "argument_list": {
+                "if": "varargs",
+                "then": "(VARARGS)",
+                "else": "{arguments}"
+              },
+              "execute_as": {
+                "if": "executedasowner",
+                "then": "EXECUTE AS OWNER",
+                "else": "EXECUTE AS CALLER"
+              }
+            }
+          },
+          "comment": {
+            "if_set": "description",
+            "new_statement": true,
+            "template": "COMMENT ON PROCEDURE {schema:ident}.{procedure:ident}{arguments} IS {description:literal}"
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": ""
+      },
+      {
+        "object": "synonym",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": false,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "synonym",
+            "kind": "value",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "synonym": "synonym"
+        },
+        "object_source": "synonym",
+        "guards": [],
+        "clause_order": [
+          "create"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE SYNONYM {schema:ident}.{synonym_name:ident} FOR {refdatabase:ident}.{refschema:ident}.{refobjname:ident}"
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": "A schema-qualified synonym name works on 7.2 and 11.2."
+      },
+      {
+        "object": "sequence",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "identifier",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "sequence",
+            "kind": "identifier",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "sequence": "sequence_attributes"
+        },
+        "object_source": "sequence",
+        "guards": [
+          {
+            "field": "data_type",
+            "set": true,
+            "reason": "the sequence has a DATATYPE OID that sequence_attributes does not know"
+          }
+        ],
+        "clause_order": [
+          "create"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE SEQUENCE {schema:ident}.{sequence:ident} AS {data_type} START WITH {start_with} INCREMENT BY {increment_by} MINVALUE {min_value} MAXVALUE {max_value} {cycle}",
+            "parts": {
+              "cycle": {
+                "if": "is_cycled",
+                "then": "CYCLE",
+                "else": "NO CYCLE"
+              }
+            }
+          }
+        },
+        "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
+        "first_seen": "2026-12-11",
+        "last_confirmed": "2026-12-11",
+        "reason_excluded": null,
+        "notes": "CREATE SEQUENCE on NPS has no CACHE clause; NPS sets the cache itself, and the default differs by version (see 'sequence_attributes')."
+      }
+    ]
+  }
+}

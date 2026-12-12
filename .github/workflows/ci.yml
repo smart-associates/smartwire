@@ -65,6 +65,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.11"}
+      # The reproducible-jar test (#108) builds the JDBC jar with Maven. This
+      # hosted runner starts with an empty ~/.m2, so without the cache every
+      # run downloads from Maven Central and gets HTTP 429 (#1021).
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: {distribution: temurin, java-version: "17", cache: maven}
       - run: pip install -r packaging/requirements-dev.txt
       - run: python -m pytest tests -q
         working-directory: packaging
@@ -131,6 +136,17 @@ jobs:
           python test/sqlstate_817_test.py
           python test/stream_816_test.py
           python test/char_encoding_945_test.py
+          python test/session_settings_978_test.py
+          python test/executemany_978_test.py
+          python test/pool_978_test.py
+          python test/notices_978_test.py
+          python test/utf8_strict_997_test.py
+          python test/stream_params_978_test.py
+          python test/client_version_1024_test.py
+          python test/late_cancel_1051_test.py
+          python test/json_encoding_1063_test.py
+          python test/catalog_1011_test.py
+          python test/pool_session_dirty_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -208,13 +224,20 @@ jobs:
           python test/unload_failed_cleanup_862_test.py
           python test/tls_level_868_test.py
           python test/lone_surrogate_882_test.py
+          python test/decode_tx_972_test.py
+          python test/late_cancel_1025_test.py
+          python test/pool_977_test.py
+          python test/stream_memory_977_test.py
+          python test/client_version_1024_test.py
+          python test/json_encoding_1063_test.py
+          python test/catalog_944_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
         # The package imports smartwire at load time: install the shipped wheel.
         working-directory: smartwire-drivers/smartwire-pyida
         run: |
-          pip install ../smartwire-python/wheels/smartwire_python-*.whl
+          pip install ../smartwire-python/wheels/smartwire-[0-9]*.whl
           pip install "pandas>=3" numpy six lazy
           python test/upload_test.py
           python test/quoting_test.py
@@ -260,79 +283,59 @@ jobs:
           python smartwire-singer/test/inclusive_bookmark_811_test.py
           python smartwire-singer/test/binary_810_test.py
           python smartwire-singer/test/encoding_959_test.py
+          python smartwire-singer/test/stream_991_test.py
+          python smartwire-singer/test/target_bulk_991_test.py
           python smartwire-airbyte/test/numeric_ps_577_test.py
           python smartwire-airbyte/test/binary_809_test.py
           python smartwire-airbyte/test/encoding_960_test.py
+          python smartwire-airbyte/test/incremental_992_test.py
+          python smartwire-airbyte/test/destination_bulk_992_test.py
           python smartwire-arrow/test/numeric_ps_577_test.py
           python smartwire-arrow/test/binary_byteint_808_test.py
           python smartwire-arrow/test/encoding_958_test.py
-      - name: rebuild the three wheels from driver-src
+          python smartwire-arrow/test/unload_990_test.py
+          python smartwire-arrow/test/stream_990_test.py
+      - name: rebuild the four Python packages from source
+        # #941: the same build as .github/workflows/pypi-publish.yml: each
+        # wheel is built from its sdist, so a file missing from an sdist
+        # fails here and not at release time. PIP_CONSTRAINT pins the build
+        # tools, also inside the isolated build environment.
+        env:
+          PIP_CONSTRAINT: ${{ github.workspace }}/.github/python-build-constraints.txt
         run: |
-          pip install --upgrade setuptools wheel
-          for d in smartwire-drivers/smartwire-python/driver-src \
-                   smartwire-drivers/smartwire-sqlalchemy/driver-src; do
-            (cd "$d" && rm -rf dist build ./*.egg-info && python setup.py -q bdist_wheel)
-          done
-          # smartwire-pyida has a pyproject.toml and no setup.py.
-          (cd smartwire-drivers/smartwire-pyida/driver-src && rm -rf dist build ./*.egg-info \
-             && python -m pip wheel -q --no-deps -w dist .)
+          pip install -c .github/python-build-constraints.txt build twine trove-classifiers
+          rm -rf build-dist
+          python scripts/ci/python_packages.py build build-dist
+          ls -l build-dist
+      - name: python packages build byte-reproducibly (#941)
+        # PyPI refuses a file name that it already has with other bytes. A
+        # second build of the same commit, from another folder and with
+        # another umask, must give the same bytes.
+        env:
+          PIP_CONSTRAINT: ${{ github.workspace }}/.github/python-build-constraints.txt
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/copy" HEAD
+          (umask 002 && python "$RUNNER_TEMP/copy/scripts/ci/python_packages.py" build "$RUNNER_TEMP/build2")
+          python scripts/ci/python_packages.py same build-dist "$RUNNER_TEMP/build2"
+          git worktree remove --force "$RUNNER_TEMP/copy"
       - name: shipped wheels must match the driver-src rebuild
         # The wheel under wheels/ is the artifact customers install; this is
         # the gate against the stale-wheel failure mode (a fix present in the
         # source but absent from what actually shipped). dist-info metadata is
-        # excluded (setuptools stamps its own version there); every code
-        # member must be byte-identical.
+        # excluded; every code member and Requires-Dist must be the same.
+        # scripts/ci/python_packages.py holds the rule (#941).
+        run: python scripts/ci/python_packages.py match build-dist
+      - name: python packages have one version and the PyPI metadata (#941)
         run: |
-          python - <<'EOF'
-          import glob, hashlib, os, sys, zipfile
-          bad = []
-          checked = 0
-          # Each wheel can have copies in the wheels/ of other drivers that
-          # depend on it (#12): every copy must be the rebuild too.
-          shipped_all = glob.glob("smartwire-drivers/*/wheels/*.whl")
-          for src in ["smartwire-drivers/smartwire-python/driver-src/dist",
-                      "smartwire-drivers/smartwire-sqlalchemy/driver-src/dist",
-                      "smartwire-drivers/smartwire-pyida/driver-src/dist"]:
-              built_list = glob.glob(src + "/*.whl")
-              if len(built_list) != 1:
-                  bad.append("%s: %d wheels built, want exactly 1" % (src, len(built_list)))
-                  continue
-              built = built_list[0]
-              name = os.path.basename(built)
-              dist = name.split("-")[0]
-              copies = [w for w in shipped_all if os.path.basename(w).split("-")[0] == dist]
-              own = os.path.join(os.path.dirname(os.path.dirname(src)), "wheels", name)
-              if not os.path.exists(own):
-                  bad.append("%s: missing, the rebuild is %s" % (own, name))
-              for shipped in copies:
-                  if os.path.basename(shipped) != name:
-                      bad.append("%s: stale copy, the rebuild is %s" % (shipped, name))
-                      continue
-                  checked += 1
-                  a, b = zipfile.ZipFile(built), zipfile.ZipFile(shipped)
-                  code = lambda z: {n for n in z.namelist() if ".dist-info/" not in n}
-                  if code(a) != code(b):
-                      bad.append("%s: member list differs from rebuild" % shipped)
-                      continue
-                  for n in sorted(code(a)):
-                      if (hashlib.sha256(a.read(n)).digest()
-                              != hashlib.sha256(b.read(n)).digest()):
-                          bad.append("%s: %s differs from driver-src rebuild" % (shipped, n))
-                  # #139: a pin change in pyproject.toml/setup.py changes only
-                  # dist-info, so compare the declared dependencies too.
-                  def requires(z):
-                      meta = [n for n in z.namelist() if n.endswith(".dist-info/METADATA")]
-                      text = z.read(meta[0]).decode("utf-8") if meta else ""
-                      return sorted(l for l in text.splitlines() if l.startswith("Requires-Dist:"))
-                  ra, rb = requires(a), requires(b)
-                  if ra != rb:
-                      bad.append("%s: Requires-Dist differs from rebuild: shipped %s, rebuilt %s"
-                                 % (shipped, sorted(set(rb) - set(ra)), sorted(set(ra) - set(rb))))
-          if bad:
-              print("STALE WHEELS:\n  " + "\n  ".join(bad))
-              sys.exit(1)
-          print("shipped wheels match their driver-src rebuild (%d copies)" % checked)
-          EOF
+          python scripts/ci/python_packages.py check build-dist --sdist
+          python -m twine check --strict build-dist/*
+      - name: smartwire-python alias over an old wheel, documented recovery (#941)
+        # The PyPI pages tell users how to upgrade from a repository wheel
+        # smartwire-python 1.17.6+smart.N. This runs the hazard, the
+        # recovery and the safe order in new venvs with no package index.
+        run: |
+          pip download -q --only-binary=:all: -d "$RUNNER_TEMP/wheelhouse" scramp looseversion
+          python smartwire-drivers/smartwire-python/test/alias_upgrade_941_test.py build-dist "$RUNNER_TEMP/wheelhouse"
       - name: renamed dialect resolves, old namespace gone
         run: |
           pip install sqlalchemy scramp looseversion alembic
@@ -348,8 +351,9 @@ jobs:
               pass
           else:
               raise SystemExit("the netezza:// dialect namespace must not be registered")
-          import smartwire
-          assert "+smart" in smartwire.__version__
+          import importlib.metadata, smartwire
+          # #941: the module and the installed wheel name one version.
+          assert smartwire.__version__ == importlib.metadata.version("smartwire"), smartwire.__version__
           print("dialect smartwire:// ->", d.__name__, "| driver", smartwire.__version__)
           EOF
           python smartwire-drivers/smartwire-sqlalchemy/test/transactions_157_test.py
@@ -372,13 +376,15 @@ jobs:
           python smartwire-drivers/smartwire-sqlalchemy/test/index_skip_850_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/string_length_851_test.py
           python smartwire-drivers/smartwire-sqlalchemy/test/star_import_891_test.py
+          python smartwire-drivers/smartwire-sqlalchemy/test/catalog_1019_test.py
       - name: smartwire-pyida wheel imports under its own name only
         run: |
           pip install --no-deps smartwire-drivers/smartwire-pyida/wheels/smartwire_pyida-*.whl
           python - <<'EOF'
-          import importlib.util
+          import importlib.metadata, importlib.util
           import smartwire_pyida
-          assert "+smart" in smartwire_pyida.__version__, smartwire_pyida.__version__
+          # #941: the module and the installed wheel name one version.
+          assert smartwire_pyida.__version__ == importlib.metadata.version("smartwire-pyida"), smartwire_pyida.__version__
           assert importlib.util.find_spec("nzpyida") is None, "an nzpyida module is installed"
           print("smartwire_pyida", smartwire_pyida.__version__, "from", smartwire_pyida.__file__)
           EOF
@@ -403,9 +409,25 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with: {go-version: "1.22", cache: false}  # 8 self-hosted runners share ~/go/pkg/mod; a cache restore fails with "File exists"
+        with: {go-version: "1.26", cache: false}  # 8 self-hosted runners share ~/go/pkg/mod; a cache restore fails with "File exists"
       - run: go build ./... && go vet ./... && go test ./...
         working-directory: smartwire-drivers/smartwire-go/driver-src
+      - name: govulncheck - no call into a vulnerable symbol outside the standard library
+        # PR #1034 review M2: this step reads the call graph and fails when
+        # the driver calls a vulnerable symbol of a module. Standard library
+        # findings belong to the Go toolchain of this job and do not fail
+        # it. govulncheck v1.11.0 builds with Go 1.26.
+        # The scan runs for linux, windows and darwin (review 2 N3, review 3
+        # NIT 3): the files of each platform call other packages. cve-sweep.yml runs the same
+        # scan each week.
+        working-directory: smartwire-drivers/smartwire-go/driver-src
+        run: |
+          GOBIN="$RUNNER_TEMP/govulncheck-bin" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          for os in linux windows darwin; do
+            GOOS=$os "$RUNNER_TEMP/govulncheck-bin/govulncheck" -format json ./... > "$RUNNER_TEMP/govulncheck-$os.json"
+            echo "GOOS=$os:"
+            python3 ../../../scripts/ci/govulncheck_gate.py "$RUNNER_TEMP/govulncheck-$os.json"
+          done
       - name: gofmt must be clean
         run: test -z "$(gofmt -l driver-src driver-src/hstore driver-src/oid)"
       - name: cross-compile linux/darwin/windows
@@ -442,6 +464,17 @@ jobs:
       - run: cargo test
         working-directory: smartwire-drivers/smartwire-rust
       - run: cargo test --features tls
+        working-directory: smartwire-drivers/smartwire-rust
+      # (#1014) The async client (tokio), the pool adapters (r2d2, bb8,
+      # deadpool) and the log feature; the default build has no dependency.
+      - run: cargo test --all-features
+        working-directory: smartwire-drivers/smartwire-rust
+      # (#1014) The sync pool adapter alone: it must not need the async code.
+      - run: cargo test --features r2d2
+        working-directory: smartwire-drivers/smartwire-rust
+      # (#1054) The Windows session-file check (advapi32) compiles only for
+      # Windows. A check for that target needs no linker.
+      - run: rustup target add x86_64-pc-windows-gnu && cargo check --target x86_64-pc-windows-gnu
         working-directory: smartwire-drivers/smartwire-rust
 
   jvm:
@@ -508,6 +541,32 @@ jobs:
       - run: dotnet run --project tests/TlsPinTest
         working-directory: smartwire-drivers/smartwire-dotnet
 
+  node:
+    needs: changes
+    if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' node ') }}
+    name: node driver (lint, type check, offline tests) on Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 18: the oldest Node.js that package.json allows; 24: the current LTS.
+        node: ["18", "24"]
+    defaults: {run: {working-directory: smartwire-drivers/smartwire-node}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: {node-version: "${{ matrix.node }}"}
+      - run: npm ci
+      # ESLint 10 needs Node.js 20 or later, so the lint runs on the current LTS only.
+      - name: lint
+        if: ${{ matrix.node == '24' }}
+        run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      # The fake-server suite (TLS tests make their certificate with openssl).
+      # The live run (test/live.ts) needs lab appliances and runs outside CI.
+      - run: npm test
+
   scripting:
     needs: changes
     if: ${{ needs.changes.outputs.all == '1' || contains(needs.changes.outputs.list, ' ruby ') || contains(needs.changes.outputs.list, ' perl ') || contains(needs.changes.outputs.list, ' php ') || contains(needs.changes.outputs.list, ' c ') }}
@@ -565,6 +624,29 @@ jobs:
       # (#816) each_row streams; early end drains, never closes mid-answer; timeout counts only the server wait
       - run: ruby smartwire-ruby/test/stream_816_test.rb
       - run: ruby smartwire-ruby/test/char_encoding_950_test.rb
+      # (#1000) invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows raises 22021
+      - run: ruby smartwire-ruby/test/utf8_check_1000_test.rb
+      # (#983) transaction API, autocommit, the failed state, notices
+      - run: ruby smartwire-ruby/test/tx_api_983_test.rb
+      # (#983) typed: true values; Date, BC and Blob binds
+      - run: ruby smartwire-ruby/test/typed_values_983_test.rb
+      # (#983) prepare and execute_batch: one transaction, chunks, split check
+      - run: ruby smartwire-ruby/test/batch_prepare_983_test.rb
+      # (#983) SmartWire::Pool: limit, timeout, reset at checkin, threads
+      - run: ruby smartwire-ruby/test/pool_983_test.rb
+      # (#983) server waits yield to other fibers under a Fiber scheduler
+      - run: ruby smartwire-ruby/test/fiber_io_983_test.rb
+      # (#983) session settings (#102): catalog copy gate, types, files, trust, query_timeout
+      - run: ruby smartwire-ruby/test/session_settings_983_test.rb
+      # (#983) second review of PR #1026: COMMIT outcome after a timeout, claims, leases, session allowlist, drain exits
+      - run: ruby smartwire-ruby/test/review2_1026_test.rb
+      - run: ruby smartwire-ruby/test/cancel_hold_983_test.rb
+      - run: ruby smartwire-ruby/test/json_decode_1063_test.rb
+      - run: ruby smartwire-ruby/test/catalog_1017_test.rb
+      # (#983) the Sequel adapter (sequel-smartwire) against the fake appliance
+      - run: sudo gem install --no-document --conservative sequel -v 5.86.0
+      - run: ruby smartwire-ruby/sequel-smartwire/test/sequel_adapter_983_test.rb
+      - run: ruby smartwire-ruby/sequel-smartwire/test/sequel_schema_1017_test.rb
       - run: perl smartwire-perl/test/literal_nul_test.pl
       - run: perl smartwire-perl/test/block_size_test.pl
       - run: perl smartwire-perl/test/numeric_literal_test.pl
@@ -598,6 +680,13 @@ jobs:
       - run: perl smartwire-perl/test/string_param_484_test.pl
       # (#485) NCHAR padding, BC dates, INTERVAL sign, REAL, Infinity
       - run: perl smartwire-perl/test/decode_485_test.pl
+      - run: perl smartwire-perl/test/char_encoding_951_test.pl
+      - run: perl smartwire-perl/test/utf8_check_1001_test.pl
+      - run: perl smartwire-perl/test/kerberos_984_test.pl
+      - run: sudo apt-get install -y libgssapi-perl
+      - run: perl smartwire-perl/test/kerberos_gssapi_984_test.pl
+      - run: perl smartwire-perl/test/dbi_parity_984_test.pl
+      - run: perl smartwire-perl/test/session_1024_984_test.pl
       # (#533) DOUBLE read and bound with all digits
       - run: perl smartwire-perl/test/double_533_test.pl
       - run: perl smartwire-perl/test/float_bind_677_test.pl
@@ -621,6 +710,14 @@ jobs:
       - run: perl smartwire-perl/test/sqlstate_817_test.pl
       # (#816) DBI fetch reads rows from the socket as the caller asks
       - run: perl smartwire-perl/test/stream_816_test.pl
+      # (#1066) a cancel is held while received bytes are read; void at the end of the answer
+      - run: perl smartwire-perl/test/late_cancel_1066_test.pl
+      # (#1063) JSON, JSONB and JSONPATH read as UTF-8 or LATIN9; the option json_encoding
+      - run: perl smartwire-perl/test/json_encoding_1063_test.pl
+      # (#666) text rows by type; ST_GEOMETRY text X'..' gives bytes
+      - run: perl smartwire-perl/test/text_row_types_666_test.pl
+      # (#1020) catalog API and DDL from catalog-queries.json, equal to the reference reader
+      - run: perl smartwire-perl/test/catalog_1020_test.pl
       - run: make -C smartwire-c all
       # (#1033) every PHP connect reads the session files: the PHP steps
       # below run with both files switched off (an empty path)
@@ -750,6 +847,40 @@ jobs:
       # (#816) the row stream: flat memory, timeout, early end with no cancel
       - run: julia --project=. test/stream_816_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/char_varchar_encoding_953_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#1002) invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows fails with 22021
+      - run: julia --project=. test/utf8_strict_1002_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#1024) SET CLIENT_VERSION = 'Release 12.0.5.0' is the first session statement
+      - run: julia --project=. test/client_version_1024_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#986) typed values, cursors, prepare, transaction do-block, notices, Tasks
+      - run: julia --project=. test/dbapi_986_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#1067) no cancel after the complete answer, and the late 'E' (contract 9.10.1)
+      - run: julia --project=. test/late_cancel_1067_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#1063) JSON, JSONB and JSONPATH: UTF-8, else LATIN9 (contract 9.11)
+      - run: julia --project=. test/json_encoding_1063_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#986) session settings from the shared catalog, with the catalog copy check
+      - run: julia --project=. test/session_settings_986_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#986) the query timeout of non-stream calls
+      - run: julia --project=. test/query_timeout_986_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#1041) the catalog API and the DDL reconstruction, with the catalog copy check
+      - run: julia --project=. test/catalog_1041_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#986) DBInterface.jl and Tables.jl: package extension and include mode.
+      # Only these tests need registry packages; the driver needs none.
+      - run: julia --project=test/interfaces -e 'using Pkg; Pkg.instantiate()'
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=test/interfaces test/interfaces/interfaces_986_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=test/interfaces test/interfaces/include_mode_986_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with: {otp-version: "26", elixir-version: "1.16"}
       - run: elixir test/literal_nul_test.exs
@@ -828,7 +959,40 @@ jobs:
       # (#862) a failed unload removes the file that it created
       - run: elixir test/unload_cleanup_862_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core
+      - run: elixir test/char_varchar_encoding_954_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#1003) invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows is SQLSTATE 22021
+      - run: elixir test/utf8_strict_1003_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#1024) SET CLIENT_VERSION = 'Release 12.0.5.0' is the first session statement
+      - run: elixir test/client_version_1024_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#987) the DBConnection layer: pool, transactions, session discard, streams, typed values
+      - run: elixir test/dbconnection_987_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#1068) no cancel reaches the server after a complete answer (contract 9.10.1)
+      - run: elixir test/late_cancel_1068_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#1063) JSON, JSONB and JSONPATH decode as UTF-8 and then LATIN9 (contract 9.11)
+      - run: elixir test/json_1063_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#1073) session settings from the catalog, the query timeout and the notices
+      - run: elixir test/session_1073_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+        env: {SMARTWIRE_SESSION_MACHINE_FILE: "", SMARTWIRE_SESSION_USER_FILE: ""}
+      # (#1072) Kerberos through the GSSAPI helper: mutual authentication, no password fallback
+      - run: elixir test/kerberos_1072_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: cc -O2 -Wall -Wextra -Werror -o /tmp/smartwire-gss-helper c_src/smartwire_gss_helper.c -ldl
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#1039) the catalog API and the DDL: the SQL and the DDL of the reference reader
+      - run: elixir test/catalog_1039_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (#988) The R driver is a package: DBI, bit64, blob and hms are its
+      # imports, testthat runs its tests in R CMD check.
+      # (#988) TLS and Kerberos are compiled code: the package links to
+      # OpenSSL and to the krb5 GSS-API library, found with pkg-config.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core r-cran-dbi r-cran-bit64 r-cran-blob r-cran-hms r-cran-testthat gcc make pkg-config libssl-dev libkrb5-dev openssl python3
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/logfile_524_test.R
@@ -869,3 +1033,49 @@ jobs:
       # (#862) a failed unload removes the file that it created
       - run: Rscript test/unload_cleanup_862_test.R
         working-directory: smartwire-drivers/smartwire-r
+      # (#1004) invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows is 22021
+      - run: Rscript test/utf8_strict_1004_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#1024) SET CLIENT_VERSION is the first session statement
+      - run: Rscript test/client_version_1024_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#988) NOTICE texts reach the caller (sw_notices)
+      - run: Rscript test/notices_988_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#1069) no cancel after the complete answer; a late 'E' is read first
+      - run: Rscript test/late_cancel_1069_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#1063) JSON, JSONB, JSONPATH: UTF-8, else LATIN9; json_encoding
+      - run: Rscript test/json_encoding_1063_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#988) session settings from the shared session-settings.json
+      - run: Rscript test/session_settings_988_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#1018) catalog reader and DDL reconstruction
+      - run: Rscript test/catalog_1018_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#988) TLS: levels 0..3, ssl_verify none / ca / full, the wrong CA and
+      # the wrong host name are refused, the TLS 1.2 floor, forward secrecy,
+      # timeout and late cancel over TLS. The test builds the package and
+      # runs it against test/fake_tls_nps.py.
+      - run: Rscript test/tls_988_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#988) Kerberos: both exchanges, mutual authentication is required,
+      # no password fallback, no ticket
+      - run: Rscript test/kerberos_988_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#988) a build without OpenSSL and krb5 refuses TLS and Kerberos
+      # before any I/O, and never gives an unsecured session instead
+      - run: Rscript test/build_features_988_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (#988) the package: build, then R CMD check with the testthat tests
+      # (the DBI backend offline; the DBItest live suite skips with no lab
+      # variables). A WARNING fails the step, as an ERROR does. The two
+      # REQUIRE variables stop the build when TLS or Kerberos is not built.
+      - name: R package build and check
+        working-directory: smartwire-drivers/smartwire-r
+        env: {SMARTWIRE_R_REQUIRE_TLS: "1", SMARTWIRE_R_REQUIRE_KERBEROS: "1"}
+        run: |
+          R CMD build --no-build-vignettes .
+          _R_CHECK_FORCE_SUGGESTS_=false R CMD check --no-manual smartwire_*.tar.gz
+          if grep -E "^Status:.*(ERROR|WARNING)" smartwire.Rcheck/00check.log; then exit 1; fi

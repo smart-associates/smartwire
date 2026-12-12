@@ -11,10 +11,16 @@ auth) and current **NPS 11.2** (SHA-256 auth), from the same code path.
 
 ## Quick start
 
-The crate is not on crates.io. Use a path dependency on this folder. The
-package name is `smartwire`; the library name, which you import in Rust, is
-`smartwire_rs`. A path dependency takes the version from `Cargo.toml`, so it
-needs no version number here.
+The package name on crates.io is `smartwire`. The library name, which you
+import in Rust, is `smartwire_rs`.
+
+```bash
+cargo add smartwire
+```
+
+The source is in the folder `smartwire-drivers/smartwire-rust` of the
+repository <https://github.com/smart-associates/smartwire>. A checkout of
+the repository works as a path dependency:
 
 ```toml
 [dependencies]
@@ -170,7 +176,7 @@ selects the decoder. Set it to the character set of the database.
 | `latin1`, `latin`, `iso-8859-1` | ISO 8859-1 |
 | `utf8`, `utf-8` | UTF-8, strict |
 
-- NCHAR, NVARCHAR and JSON are always UTF-8.
+- NCHAR and NVARCHAR are always UTF-8. JSON, JSONB and JSONPATH have their own rule: see [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063).
 - `Connection::connect` refuses any other value before any network I/O.
 - With `utf8`, a value that is not valid UTF-8 fails the call with SQLSTATE
   `22021`. The error names the column. The driver never gives NULL, an empty
@@ -186,11 +192,134 @@ opts.char_varchar_encoding = "utf8".into();
 let mut conn = Connection::connect(&opts)?;
 ```
 
+## JSON, JSONB and JSONPATH encoding (#1063)
+
+NPS 11.2 has no fixed wire encoding for JSON, JSONB and JSONPATH values. Measured in a LATIN9 database: when every character of a value exists in LATIN9, the server sends LATIN9 bytes (`é` is `e9`). When one character does not exist in LATIN9, the server sends the UTF-8 bytes of the whole value. `ConnectOpts::json_encoding` selects the decoder. The rule is the same for a table column and for an expression with no FROM.
+
+| Value (case-insensitive) | Decoder |
+|---|---|
+| `auto` (default) | UTF-8. When the bytes are not valid UTF-8: LATIN9. It never fails. |
+| `utf8`, `utf-8` | UTF-8, strict. A value that is not valid UTF-8 fails the call with SQLSTATE `22021`. |
+| `latin9`, `latin-9`, `iso-8859-15` | ISO 8859-15 for every value. |
+
+- Limit of the server: a LATIN9 value whose bytes are also valid UTF-8 reads as the UTF-8 text with `auto`. Example: the stored text `Ã©` has the bytes `c3 a9` and reads as `é`. The bytes cannot show this case. Use `latin9` if your data holds such values and no character outside LATIN9.
+- `Connection::connect` refuses any other value before any network I/O.
+- A `22021` error never fails an open transaction.
+- NPS 7.2 has no JSON types.
+
+```rust
+let mut opts = ConnectOpts::new("nps-host", "DEVELOPMENT", "admin", "password");
+opts.json_encoding = "utf8".into();
+```
+
+## Catalog and DDL (#1013)
+
+`Connection::catalog()` gives the catalog API. Every catalog query and every DDL rule comes from the shared file `catalog-queries.json`, which the crate embeds. The driver holds no catalog SQL in its code.
+
+```rust
+let mut cat = conn.catalog();
+for t in cat.tables(None, Some("ADMIN"), None)?.iter() {
+    println!("{:?} {:?}", t.get("schema"), t.get("tablename"));
+}
+let cols = cat.columns(None, "ADMIN", "CUSTOMERS")?;      // attname, format_type, attnotnull, coldefault ...
+let keys = cat.keys(None, "ADMIN", "CUSTOMERS")?;         // primary, unique, foreign, referencing
+for statement in cat.ddl_table(None, "ADMIN", "CUSTOMERS")? {
+    println!("{statement}");
+}
+```
+
+| Method of `Catalog` | Result |
+|---|---|
+| `nps_version()` | The version numbers of the server, for example `[11, 2, 1, 10]`. |
+| `databases(pattern)` | The databases. |
+| `schemas(database, schema_pattern)` | The schemas. |
+| `tables(database, schema_pattern, table_pattern)` | The tables of every table type. |
+| `views(database, schema_pattern, view_pattern)` | The views. |
+| `columns(database, schema, relation)` | The columns of one table or view. |
+| `procedures(database, schema_pattern, procedure_pattern)` | The stored procedures. |
+| `synonyms(database, schema_pattern, synonym_pattern)` | The synonyms. |
+| `sequences(database, schema_pattern, sequence_pattern)` | The sequences. |
+| `keys(database, schema, relation)` | `Keys`: the primary key, the unique keys, the foreign keys, and the foreign keys that refer to the table. |
+| `ddl_table`, `ddl_view`, `ddl_procedure`, `ddl_synonym`, `ddl_sequence` | The CREATE statements of one object, and its COMMENT statements, each with its terminator. |
+| `ddl(kind, params)` | The same for a rule of the file, by name. |
+| `query(key, params)` | Any query of the file, by key, for example `distribution_columns`. |
+| `query_all_databases(key, params)` | A list query for all databases. When NPS refuses the cross-database view, the driver reads each database in turn. |
+
+- `database: None` reads the current database. A pattern is a LIKE pattern; `None` matches every name. `_` and `%` are wildcards: use `catalog::escape_like(name)` to match a name as such.
+- Give each name as NPS stores it: an unquoted name is upper case.
+- A value is a bound parameter. A database, schema or sequence name that becomes an identifier is quoted, with `"` doubled. An empty identifier and a NUL byte are refused before anything is sent.
+- The rows are `CatalogRows`. The column names are those of the `columns` list of the query in the file. `row.get("name")` gives `None` for SQL NULL.
+- A failed read is an error, never an empty list. A lookup of one object that finds no row is an error (`no such object`). A list with no match is an empty list.
+- `ddl_table` renders a permanent table: columns, types, NOT NULL, DEFAULT, constraints, `DISTRIBUTE ON` and `ORGANIZE ON`. It refuses an external table and a temporary table.
+- NPS keeps the text of a procedure signature as the CREATE statement wrote it. The rendered DDL quotes the name, so the `proceduresignature` column of a recreated procedure holds the quotes.
+
+**Review the DDL of objects that another user owns.** A column default, a
+view definition, a type text and a procedure body come from the catalog as
+text that the owner of the object wrote. The driver refuses an object when
+such a value could end its place in the DDL text: a `;` outside literals, a
+literal, quoted name or comment with no end, or the text `END_PROC` inside a
+procedure body. The error message contains `catalog::UNSAFE_DDL`. These
+checks do not make the DDL safe to run. A default expression, a view query
+and a procedure body still run with your rights when you run the DDL or use
+the object. Read the DDL of an object that you do not own before you run it.
+
+## Connection pool (#1014)
+
+The feature `r2d2` adds `pool::R2d2Manager` for the `r2d2` pool:
+
+```rust
+use smartwire_rs::{ConnectOpts, pool::R2d2Manager};
+let pool = r2d2::Pool::builder().max_size(8)
+    .build(R2d2Manager::new(ConnectOpts::new("nps-host", "DEV", "admin", "pw")))?;
+let mut conn = pool.get()?;
+conn.query("SELECT 1")?;
+```
+
+A pooled session goes to the next borrower only when it is the session that a new connect gives:
+
+1. At checkin the driver rolls back an open transaction. When the ROLLBACK fails, the driver closes the connection.
+2. A session that a statement can have changed is discarded, not reused. The check is an allowlist and it fails closed: `SET`, `RESET`, `ALTER SESSION`, `CALL`, `EXEC`, `EXECUTE`, `CREATE TEMP TABLE`, `SELECT ... INTO TEMP`, an unknown keyword and text that the driver cannot read all mark the session. `pool::changes_session(sql)` is the check.
+3. The driver cannot see a change inside a procedure that a SELECT calls. Call `conn.mark_session_dirty()` after such a statement.
+4. The query timeout and the drain timeout go back to the values of the connect.
+5. At checkout the pool runs `Connection::ping()` (r2d2 `test_on_check_out`, on by default).
+
+For another pool library, call `Connection::recycle()` at checkin and discard the connection when it gives an error.
+
+## Session settings (#980)
+
+The driver applies NPS session settings (time zone, client name, priority, optimizer switches, query timeout and more) to every new connection. The settings come from the shared catalog `session-settings.json`, which the crate embeds. The contract is `docs/session-settings.md` in the repository. The driver reads four sources. A higher source replaces the value of a lower source, setting by setting:
+
+1. The machine file `/etc/smartwire/session.conf`. It must be owned by root.
+2. The user file `~/.smartwire/session.conf`. It must be owned by you or by root.
+3. The environment variables `SMARTWIRE_SESSION_<NAME>`, for example `SMARTWIRE_SESSION_TIME_ZONE=Europe/Warsaw`.
+4. `ConnectOpts::session`.
+
+```rust
+let mut opts = ConnectOpts::new("nps-host", "DEVELOPMENT", "admin", "password");
+opts.session = vec![("time_zone".into(), "Europe/Warsaw".into()),
+                    ("client_application_name".into(), "Finance ETL".into()),
+                    ("query_timeout".into(), "600".into())];
+let mut conn = Connection::connect(&opts)?;
+```
+
+The files are INI files with a `[default]` section and an optional `[host:port/database]` section, which wins over `[default]`. The driver refuses a file that is a symbolic link, that is group-writable or world-writable, or that has the wrong owner. `SMARTWIRE_SESSION_MACHINE_FILE` and `SMARTWIRE_SESSION_USER_FILE` replace the two paths; an empty value switches that file off. `SMARTWIRE_SESSION_CATALOG` names a site catalog that can switch a row off or add a `SET` row.
+
+`connect()` checks every name and value of every source before it opens the socket. An unknown name, a value out of range, an offset as a time zone, or a bad file is an error, and no connection opens. After the login, the driver runs one `SET` statement for each setting, in the `rule_order` of the catalog. If a statement fails, `connect()` closes the connection and the error names the setting, the server text and the source. `query_timeout` (seconds, 0 = no limit) becomes the default of `set_query_timeout()`. A query timeout with no cancel key from the server fails each statement before the driver sends it.
+
+On Windows the driver cannot check the file security without a dependency, so it refuses a machine file, user file or site catalog that exists. Use the environment variables or `ConnectOpts::session` there.
+
 ## API reference
 
-The package is `smartwire`. The library you import is `smartwire_rs`. Everything below is exported from the crate root: `Connection`, `ConnectOpts`, `Value`, `Rows`, `Column`, `StatementResult`, `QueryIter`, `Transaction`, `TlsInfo`, `CancelHandle`, `Error`, `Result`, `MAX_NOTICES`, `MAX_NOTICE_BYTES` and `DEFAULT_DRAIN_TIMEOUT`. The source is `src/conn.rs` and `src/cancel.rs`. For the behaviour of each area, see the linked sections of this README.
+The package is `smartwire`. The library you import is `smartwire_rs`. Everything below is exported from the crate root: `Connection`, `ConnectOpts`, `Value`, `Rows`, `Row`, `FromSql`, `ColumnIndex`, `Numeric`, `Date`, `Time`, `Timestamp`, `TimeTz`, `Interval`, the `params!` macro, `CLIENT_VERSION`, `Column`, `StatementResult`, `QueryIter`, `Transaction`, `TlsInfo`, `CancelHandle`, `Error`, `Result`, `MAX_NOTICES`, `MAX_NOTICE_BYTES` and `DEFAULT_DRAIN_TIMEOUT`. The source is `src/conn.rs` and `src/cancel.rs`. For the behaviour of each area, see the linked sections of this README.
 
-The crate has one cargo feature, `tls`. It is off by default and links the system OpenSSL. Without it, `security_level` 2 or 3 fails with an error and does not downgrade.
+The default build has no dependency. Each cargo feature is off by default:
+
+| Feature | What it adds | Dependency |
+|---|---|---|
+| `tls` | TLS (`security_level` 2 or 3). Without it, such a connect fails with an error and does not downgrade. | the system OpenSSL |
+| `r2d2` | `pool::R2d2Manager`, a pool of sync connections. See [Connection pool](#connection-pool-1014). | `r2d2` |
+| `log` | One DEBUG line for each applied session setting, through the `log` facade. | `log` |
+| `tokio`, `bb8`, `deadpool` | `AsyncConnection`, `RowStream` and two async pool adapters. They run the sync client on one thread per connection. They are extras: the sync client is the supported interface. | `tokio` (channels only), `futures-core`, `bb8`, `deadpool` |
 
 ### ConnectOpts
 
@@ -223,6 +352,8 @@ The crate has one cargo feature, `tls`. It is off by default and links the syste
 | `tcp_keepalive_count` | `u32` | `4` | Unanswered probes before the OS drops the link. Valid 1 to 127. |
 | `drain_timeout` | `std::time::Duration` | `DEFAULT_DRAIN_TIMEOUT` (60 s) | No-data limit while a `query_iter()` stream ends early. Must be greater than 0. |
 | `char_varchar_encoding` | `String` | `"latin9"` | Decoder of CHAR, VARCHAR and VARFIXEDCHAR values. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-947). |
+| `json_encoding` | `String` | `"auto"` | Decoder of JSON, JSONB and JSONPATH values. See [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063). |
+| `session` | `Vec<(String, String)>` | empty | Session settings of this connection, for example `("time_zone", "Europe/Warsaw")`. See [Session settings](#session-settings-980). |
 
 See [TLS](#tls), [TLS 1.2 floor](#tls-12-floor-179), [TCP keepalive](#tcp-keepalive-257) and [CHAR and VARCHAR encoding](#char-and-varchar-encoding-947).
 
@@ -244,6 +375,8 @@ let mut conn = Connection::connect(&opts)?;
 | `last_update_count` (public field) | `i64` | Affected rows of the last call. For a multi-statement text, the total of the INSERT, UPDATE and DELETE counts. |
 | `query(&mut self, sql: &str)` | `Result<Option<Rows>>` | Run SQL. `Some(Rows)` for a statement that returns rows, `None` for DDL and DML. An error when the text gives two or more result sets: use `query_all()`. |
 | `query_params(&mut self, sql: &str, params: &[Value])` | `Result<Option<Rows>>` | Run SQL with `?` placeholders. The driver quotes each value on the client. Placeholders in string literals, double-quoted identifiers and comments are not changed. |
+| `execute_params(&mut self, sql: &str, params: &[Value])` | `Result<i64>` | `execute` with `?` placeholders (#980). |
+| `execute_batch<P: AsRef<[Value]>>(&mut self, sql: &str, param_sets: &[P])` | `Result<Vec<i64>>` | One statement for each parameter set, in one transaction for a DML batch. See [Batch execution](#batch-execution-980). |
 | `execute(&mut self, sql: &str)` | `Result<i64>` | Run DDL or DML. Returns the affected rows, `0` when the tag has none. |
 | `query_all(&mut self, sql: &str)` | `Result<Vec<StatementResult>>` | One result per statement, in order. When a statement fails, the earlier results are in `take_partial_results()`. |
 | `take_partial_results(&mut self)` | `Vec<StatementResult>` | Results of the statements before a failure. Each call takes them out. |
@@ -261,6 +394,13 @@ let mut conn = Connection::connect(&opts)?;
 | `set_drain_timeout(&mut self, d: Duration)` | `Result<()>` | Set the drain timeout. Zero is an error. |
 | `drain_timeout(&self)` | `Duration` | The current drain timeout. |
 | `char_varchar_encoding(&self)` | `&'static str` | The CHAR and VARCHAR decoder: `"latin9"`, `"latin1"` or `"utf8"`. |
+| `json_encoding(&self)` | `&'static str` | The JSON decoder: `"auto"`, `"utf8"` or `"latin9"`. |
+| `catalog(&mut self)` | `Catalog<'_>` | The catalog API and the DDL reconstruction. See [Catalog and DDL](#catalog-and-ddl-1013). |
+| `recycle(&mut self)` | `Result<()>` | The checkin of a pool: rollback, reset, idle check. An error means: discard the connection. |
+| `ping(&mut self)` | `Result<()>` | The health check of a pool checkout: one `SELECT 1` round trip. |
+| `session_changed(&self)` | `bool` | True when a statement can have changed the session. |
+| `mark_session_dirty(&mut self)` | `()` | Mark the session as changed, so that a pool discards the connection. |
+| `is_closed(&self)` | `bool` | True when the connection is closed. |
 | `cancel_handle(&self)` | `Option<CancelHandle>` | A handle that cancels the running query from another thread. `None` when the server sent no cancel key. |
 
 `query()` and `execute()` refuse `SET DATESTYLE` before anything is sent, because the driver reads ISO dates only.
@@ -291,6 +431,45 @@ let all = conn.query_all("SELECT 1; SELECT 2")?;
 | `Value::Int(i64)` | the number |
 | `Value::Float(f64)` | a `DOUBLE PRECISION` cast of the shortest text that reads back equal. NaN and infinity are an error. |
 | `Value::Text(String)` | a single-quoted string with each quote doubled. A NUL byte is an error. |
+| `Value::Numeric(Numeric)` | the exact decimal, for example ` -12.50` (#980) |
+| `Value::Date(Date)` | `CAST('2024-02-29' AS DATE)`; a BC date keeps ` BC` |
+| `Value::Time(Time)` | `CAST('12:34:56.5' AS TIME)` |
+| `Value::Timestamp(Timestamp)` | `CAST('2024-01-02 03:04:05.000006' AS TIMESTAMP)` |
+| `Value::TimeTz(TimeTz)` | `CAST('12:00:00-05:30' AS TIME WITH TIME ZONE)` |
+| `Value::Interval(Interval)` | `CAST('1 year 2 mons -01:00:00' AS INTERVAL)` |
+| `Value::Bytes(Vec<u8>)` | `hex_to_binary('C3A9')` (BINARY and VARBINARY) |
+
+Every variant has a `From` conversion: `bool`, the integer types up to `i64` and `u32`, `f32`, `f64`, `&str`, `String`, `&[u8]`, `Vec<u8>`, the typed values below, and `Option<T>` (`None` is `NULL`). The `params!` macro builds a list: `conn.query_params("SELECT * FROM t WHERE id = ? AND d > ?", params![42, Date::new(2024, 1, 1).unwrap()])`. `execute_params(sql, params)` returns the affected-row count.
+
+### Typed values (#980)
+
+`Rows::get::<T, _>(row, column)` reads one value as `T`, by position or by name. `Rows::iter()` gives each row as a `Row`, and `Row::get::<T, _>(column)` reads from it. Wrap a `QueryIter` item with `Row::new(iter.columns(), &values)`. SQL NULL needs `Option<T>`; a NULL read as `T`, a value that does not fit `T` (for example `128` as `i8`, `1.5` as `i64`) and an unknown column are errors.
+
+| Rust type | NPS types |
+|---|---|
+| `i8` to `i128`, `u8` to `u64` | BYTEINT, SMALLINT, INTEGER, BIGINT, NUMERIC with scale 0 |
+| `f32`, `f64` | REAL, DOUBLE PRECISION (`NaN`, `Infinity`, `-Infinity` included) |
+| `Numeric` | NUMERIC, exact: `unscaled()`, `scale()`, `to_string()`, `to_f64()` |
+| `bool` | BOOLEAN |
+| `String` | every type, as its text |
+| `Vec<u8>` | BINARY, VARBINARY |
+| `Date`, `Time`, `Timestamp`, `TimeTz`, `Interval` | DATE, TIME, TIMESTAMP, TIME WITH TIME ZONE, INTERVAL |
+
+`Date` uses the astronomical year (year 0 is 1 BC). `TimeTz::offset_seconds()` is east of UTC. `Interval` holds months and microseconds, as NPS stores it. Each type converts to and from the text that the server prints. Implement `FromSql` for your own type to read a column into it.
+
+```rust
+use smartwire_rs::{Date, Numeric};
+let rows = conn.query("SELECT id, amount, booked FROM payments")?.unwrap();
+for r in rows.iter() {
+    let id: i64 = r.get("ID")?;
+    let amount: Numeric = r.get("AMOUNT")?;
+    let booked: Option<Date> = r.get(2)?;
+}
+```
+
+### Batch execution (#980)
+
+`execute_batch(sql, &[params![..], params![..]])` runs one statement once for each parameter set and returns the affected-row count of each set. The driver renders every set first, so a bad value fails the call before any statement is sent. A batch of two or more INSERT, UPDATE or DELETE sets, with no transaction open and no `;` in the SQL, runs in one transaction that the driver opens and commits. If a set fails, the driver rolls back, so no set is committed, and the error names the set. In a transaction that you opened, the sets run in your transaction.
 
 ### Result types
 
@@ -298,6 +477,8 @@ let all = conn.query_all("SELECT 1; SELECT 2")?;
 |---|---|---|
 | `Rows` | `columns: Vec<Column>`, `rows: Vec<Vec<Option<String>>>` | A fully fetched result. `None` is SQL NULL. |
 | `Rows` | `column_index(&self, name: &str) -> Option<usize>` | Index of a column, case-insensitive. |
+| `Rows` | `get<T: FromSql, I: ColumnIndex>(&self, row: usize, col: I) -> Result<T>` | A typed value (#980). See [Typed values](#typed-values-980). |
+| `Rows` | `row(&self, row: usize) -> Option<Row<'_>>`, `iter(&self)` | The rows as `Row`, for typed reads. |
 | `Rows` | `get_bytes(&self, row: usize, col: usize) -> Result<Option<Vec<u8>>>` | Bytes of a BINARY or VARBINARY value. `Ok(None)` is SQL NULL. An error for a bad index or a value that is not in the `X'...'` form. |
 | `Column` | `name: String`, `oid: i32` | Column name and PG-style type OID. |
 | `StatementResult` | `rows: Option<Rows>` | The result set, for a statement that returns rows. |
@@ -451,6 +632,31 @@ dropped half-way, so cancel it from another thread with the `CancelHandle`.
 statement runs. The end of each call waits for a cancel request in flight,
 so a cancel never stops the next statement.
 
+### No cancel after the complete answer (#1070)
+
+A cancel request that reaches NPS after the complete answer, while the
+session is idle in a transaction, aborts that transaction. NPS 11.2 then
+sends one more error after the answer. So the driver sends a cancel only
+when the answer cannot be complete:
+
+- When the reader waits on the server, the cancel goes out at once, and
+  `cancel()` waits until the server confirms it.
+- When bytes of the answer are already received, the driver holds the
+  cancel and reads on. `cancel()` then returns `Ok(true)` at once. At the
+  end of the answer the held cancel is void, and nothing is sent.
+- The driver sends a held cancel when a 5 ms look at the socket finds no
+  byte, after 8 MiB or 1 s of reading, or 30 s after the request. The 30 s
+  limit also applies when the caller has stopped reading a row iterator. A
+  held cancel that cannot be sent is a WARNING on stderr.
+
+A cancel can still cross a complete answer. In a transaction the driver
+then reads the late error of the server (it waits at most 0.5 s). The call
+fails with SQLSTATE `57014`, the transaction is failed, and the connection
+stays usable: roll back. When the late error comes later, the next
+statement reads it first and fails with `57014`; it is never read as the
+answer of that statement. A COMMIT after such an abort fails with `40000`
+(rolled back), never as committed.
+
 ### Forward secrecy (#134)
 
 After the TLS handshake the driver reads the negotiated protocol and cipher.
@@ -484,4 +690,4 @@ Built and maintained by [Smart Associates](https://smart-associates.biz) -
 two decades of IBM Netezza engineering. Part of our native-drivers programme
 (Python, Go, Java/JDBC, Rust, and more).
 
-*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
+*IBM®, Netezza® and PureData® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates Limited is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*

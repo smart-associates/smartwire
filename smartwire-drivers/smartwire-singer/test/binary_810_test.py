@@ -15,6 +15,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "smartwire-python-async"))
 import smartwire_async  # noqa: E402
+sys.path.insert(0, HERE)
+from _fake_stream import FakeRowStream  # noqa: E402  (#991: the tap streams)
 
 RAW = b"\x00\xff\x10abc"
 
@@ -33,6 +35,11 @@ class _Conn:
 
     async def query_params(self, sql, params):
         return _Res()
+
+    def stream(self, sql, params=None, fetch_size=1000, timeout=None):
+        if params is not None:   # as smartwire_async 0.3.27 stream(sql, params)
+            sql = smartwire_async._render_params(sql, params)
+        return FakeRowStream(_Res.columns, _Res.rows, column_info=_Res.column_info)
 
     async def close(self):
         pass

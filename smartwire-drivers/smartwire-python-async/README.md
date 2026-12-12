@@ -108,6 +108,16 @@ async with conn.stream("SELECT id, name FROM big_table", timeout=60) as rows:
 print(rows.result.command_tag)
 ```
 
+To bind values, give them as the second argument (0.3.27, #978). The
+binding is the one of `query_params()`: a string is quoted with every quote
+doubled, and a bad value raises before anything is sent.
+
+```python
+async with conn.stream("SELECT id, name FROM big_table WHERE id >= ?", [last_id]) as rows:
+    async for row in rows:
+        handle(row)
+```
+
 - `stream()` runs ONE statement. A text with more statements raises.
 - While a stream is open, the connection is busy: another call raises
   "connection busy". Read the stream to its end, or close it.
@@ -131,6 +141,9 @@ print(rows.result.command_tag)
 - `timeout` counts only the time that you wait for the server. Your own
   time between two rows does not count. When it expires, the driver
   cancels the statement and raises `SmartWireError` with sqlstate `57014`.
+  When the cancel request cannot be sent, the stream reads on with no
+  limit. Without a cancel key from the server, a stream with a timeout is
+  refused before the send.
 - A `break` out of a plain `async for` drops the stream: the driver reads
   the rest when Python collects it, and logs a warning. `async with` or
   `aclose()` is the clear way.
@@ -151,8 +164,15 @@ caller at once. The driver then does these steps in a background task:
 1. It sends the NPS cancel request for the running statement (a new
    plaintext connection to the same port, with the session key from the
    login). NPS ends the statement with `Query was cancelled.`
-2. It reads the rest of the answer, for at most 10 s.
+2. It reads the rest of the answer, for at most 10 s from the start of
+   the cancel request. When no answer has come at 5 s, it sends the cancel
+   request once more.
 3. It closes the connection only if step 2 fails.
+
+When no cancel request goes out (the server sent no cancel key, or the
+cancel connection fails at the start and again at 5 s), no time limit
+applies: the driver reads the answer to its end, however long the
+statement runs. It never closes the socket mid-query.
 
 The connection stays busy until these steps end. The next call on it waits
 for them and then runs. If a `transaction()` block was cancelled, the driver
@@ -162,11 +182,120 @@ statement also cancels and drains first.
 The reason: NPS 7.2 aborts the backend and restarts the whole system when a
 client closes its socket while a query runs.
 
+### No cancel after the complete answer (0.3.28, #1051)
+
+A cancel request that reaches NPS after the end of the statement finds an
+idle session. Inside a transaction, NPS 11.2 then aborts the transaction
+(measured). So the driver does not send the cancel request of a timeout or
+a task cancel while the answer can already be complete in its buffers:
+
+- The cancel request goes out at once when the driver waits for the
+  server, when a cancel request already went out for the statement, or
+  while an external-table load sends its file.
+- Otherwise the driver holds the cancel request and reads the bytes that
+  are already received. When it reads the end of the answer, it sends
+  nothing: `query()` returns the rows, and the transaction stays good.
+- The held cancel request goes out when 5 ms bring no new byte, after
+  8 MiB or 1 s of reads with no end of the answer, or 30 s after the
+  timeout (a timer, also when the caller of a stream stopped reading).
+
+A cancel request and the end of the answer can still cross. Inside a
+transaction the driver then reads the late error of the server, marks the
+transaction failed and raises sqlstate `57014`; `e.results` holds the
+rows. The connection stays open. `commit()` of such a transaction raises
+sqlstate `40000` (rolled back), never a commit. Call `rollback()`.
+
 Run `await conn.close()` before the event loop ends. At the end of
 `asyncio.run()` the loop cancels every task that still runs, also a drain.
 The driver must then close the socket while a query may still run, and it
 logs a WARNING. A protocol or decode error
 still closes the connection at once, because the stream position is unknown.
+
+## Session settings and query_timeout (0.3.27, #978)
+
+The driver reads the shared catalog `session-settings.json` with the same
+rules as smartwire-python (`docs/session-settings.md`): the machine file,
+the user file, the `SMARTWIRE_SESSION_*` environment variables and
+`connect(session=...)`, in that order of precedence.
+
+```python
+conn = await smartwire_async.connect(..., session={
+    "time_zone": "Europe/Warsaw", "client_application_name": "etl",
+    "priority": "normal", "query_timeout": 300})
+```
+
+- A bad name, value or file raises `SmartWireError` before any network I/O.
+- After login the driver first sends `SET CLIENT_VERSION = 'Release 12.0.5.0'`,
+  the value of every smartwire driver (#1024). Without it, NPS 11.2 refuses
+  JSON, JSONB and JSONPATH values ("Client does not support JSON
+  datatype"). With it, they come as text, with their own type names.
+- Then the driver runs one `SET` for each setting, in catalog order.
+  A failed `SET` fails `connect()`, and the driver closes the socket.
+- `query_timeout` (seconds, 0 = no limit) is a client setting. It becomes
+  `conn.query_timeout`, which you can also set. The limit applies to the
+  SQL text of one call as a whole: for text with more than one statement,
+  all statements together. A call that runs longer is cancelled with the
+  NPS cancel request and drained to its end (as in
+  [Cancel and timeout](#cancel-and-timeout)). Then the call raises
+  `SmartWireError` with sqlstate `57014`, and the connection stays usable.
+  When the cancel request cannot be sent, the driver logs a WARNING and the
+  statement runs on: the call gives its result, or raises its own error,
+  never `57014`.
+  It applies to `query()`, `query_all()`, `execute()`, `query_params()` and
+  each set of `executemany()`. It is the default `timeout` of `stream()`.
+  SQL text with BEGIN, COMMIT, ROLLBACK, ABORT, END or START is never timed
+  out: a cancel there leaves the outcome of the transaction unknown.
+  Without a cancel key from the server, a statement or a `stream()` with a
+  timeout is refused before the send.
+
+## Batches: executemany() (0.3.27, #978)
+
+```python
+n = await conn.executemany("INSERT INTO t VALUES (?, ?)", rows)
+```
+
+`rows` is any iterable of lists or tuples, read lazily. Each set goes
+through the same quoting as `query_params()`. Two or more INSERT, UPDATE or
+DELETE sets in autocommit run in ONE transaction with one COMMIT (a commit
+per row is slow on NPS). A failure at set k then rolls back every set. In a
+transaction that you opened, the sets run in it, and you decide the
+COMMIT. The error names the failed set and states what is committed;
+`e.executemany_failed_set` and `e.executemany_rowcount` carry the same
+facts. `conn.notices` holds the notices of every set.
+
+## Connection pool (0.3.27, #978)
+
+```python
+async with smartwire_async.create_pool(host="nps-host", database="DEV", user="etl",
+                                       password=pw, min_size=1, max_size=10) as pool:
+    async with pool.acquire() as conn:
+        rows = (await conn.query("SELECT 1")).rows
+```
+
+- The other keyword arguments of `create_pool()` go to `connect()`.
+- `acquire()` gives the most recently released idle connection, or opens
+  a new one up to `max_size`. At `max_size` it waits; after
+  `acquire_timeout` (default 60 s) it raises `SmartWireError`.
+- A connection that was idle for `health_check_after` seconds (default 30;
+  `None` = never) gets `SELECT 1` first. A failed check closes it, and the
+  pool takes another one.
+- `release()` (the end of `async with`) reads an open stream to its end,
+  waits for a cancel drain, rolls back an open or failed transaction, and
+  puts `query_timeout` back to the session value. A connection that cannot
+  be made clean is closed, never given to the next caller.
+- The pool cannot undo `SET` statements or temporary tables. So a
+  connection that ran `SET`, `ALTER SESSION`, `CALL`, `EXEC`, `EXECUTE`,
+  `CREATE TEMP TABLE`, `SELECT ... INTO TEMP` or a statement that the
+  driver does not know is closed at `release()`, and the next caller gets
+  a new connection (0.3.28). The rule fails closed: a statement is clean
+  only when the driver knows that it cannot change the session. After a
+  statement that changes the session in a way the driver cannot see (a
+  procedure called inside a `SELECT`), call `conn.mark_session_dirty()`.
+  Use `session=` for settings that every connection needs.
+- Do not use a connection after you released it: the pool gives the same
+  object to the next caller.
+- `close()` (the end of `async with`) closes the idle connections at
+  once. A connection in use closes when you release it.
 
 ## TLS version floor
 
@@ -272,7 +401,9 @@ a silent fallback.
 | Affected-row counts | ✅ |
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
 | TLS (`security_level=` 2/3, incl. NPS 7 self-signed certs) | ✅ mid-stream start_tls |
-| Concurrency | ✅ pure asyncio, zero threads |
+| Concurrency | ✅ pure asyncio, zero threads; connection pool (`create_pool`) |
+| Batches (`executemany`) | ✅ one transaction per DML batch |
+| Session settings and `query_timeout` | ✅ shared catalog, as smartwire-python |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
 
 PyPI publication coming soon. Until then add this directory to your path.
@@ -310,13 +441,98 @@ conn = await smartwire_async.connect(host="nps-host", database="DEVELOPMENT",
 - `latin1` (also `latin`, `iso-8859-1`): ISO-8859-1. The same bytes read back as `¤uro ¦ ¸ ½ ¾`.
 - `utf8` (also `utf-8`): UTF-8.
 
-Case does not matter. NCHAR, NVARCHAR and JSON stay UTF-8. Any other
+Case does not matter. NCHAR and NVARCHAR stay UTF-8. An untyped literal
+(`select 'é'` from a table) decodes with this encoding too. Any other
 value raises `SmartWireError` before any network I/O; the driver never
 falls back to LATIN9. With `utf8`, bytes that are not valid UTF-8 raise
 `SmartWireError` (sqlstate 22021) after the end of the answer. The message
 names the column. The connection stays usable, and `e.results` keeps the
 bad value as raw `bytes`. The driver never returns NULL, an empty string
 or a replacement character for such a value.
+
+NCHAR and NVARCHAR values, and the values of a query with no FROM (text
+rows) other than the JSON types, are always UTF-8 (#997, 0.3.25). Bytes
+that are not valid UTF-8 there raise `SmartWireError` (sqlstate 22021) in
+the same way: after the end of the answer, with the column in the
+message, the raw `bytes` in `e.results` and the connection usable. Before
+0.3.25 such bytes became U+FFFD with no error. A 22021 is a client-side
+read error: it does not mark an open transaction failed. A stream that you
+close before it reaches the bad value does not raise.
+
+### JSON, JSONB and JSONPATH (0.3.28, #1063)
+
+NPS 11.2 has no fixed encoding for these types. When every character of a
+value exists in LATIN9, the server sends LATIN9 bytes (`é` is `e9`). When
+one character does not exist in LATIN9, the server sends the UTF-8 bytes of
+the whole value. The answer has no marker for the encoding. The option
+`json_encoding` in `connect()` selects the decode:
+
+- `auto` (default): decode as UTF-8; when the bytes are not valid UTF-8,
+  decode as LATIN9. This never raises 22021.
+- `utf8` (also `utf-8`): strict UTF-8. Bytes that are not valid UTF-8 raise
+  sqlstate 22021, as for NVARCHAR.
+- `latin9` (also `latin-9`, `iso-8859-15`): always LATIN9.
+
+Any other value raises `SmartWireError` before any network I/O.
+
+Limit of the server: a LATIN9 value whose bytes are also valid UTF-8 reads
+as the UTF-8 text with `auto`. Example: the stored text `Ã©` (bytes
+`c3 a9`) reads as `é`. The bytes cannot show this case. When your site
+stores only LATIN9 text in the JSON types, set `json_encoding="latin9"`.
+NPS 7.2 has no JSON types.
+
+## Catalog and DDL (0.3.28, #1011)
+
+`smartwire_async.catalog` lists the objects of a database and writes the
+CREATE statement of an object. Every query and every DDL rule comes from
+the file `catalog-queries.json` in the package; the module holds no SQL.
+
+```python
+from smartwire_async import catalog
+
+tables = await catalog.tables(conn, schema_pattern="ADMIN")       # a list of dict rows
+cols = await catalog.columns(conn, "ORDERS", schema="ADMIN")
+keys = await catalog.keys(conn, "ORDERS", schema="ADMIN")
+print(await catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
+```
+
+| Function | Result |
+|---|---|
+| `databases(conn, pattern=None)` | The databases. |
+| `schemas(conn, pattern=None, database=None, include_system=False)` | The schemas of a database. |
+| `tables(conn, pattern=None, schema_pattern=None, database=None, objtype_pattern=None, include_system=False)` | The tables. |
+| `views(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The views. |
+| `columns(conn, relation, schema, database=None)` | The columns of one table or view, in column order. |
+| `procedures(conn, pattern=None, schema_pattern=None, database=None)` | The stored procedures, one row for each overload. |
+| `synonyms(conn, pattern=None, schema_pattern=None, database=None)` | The synonyms. |
+| `sequences(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The sequences. |
+| `keys(conn, relation, schema, database=None)` | A dict with the lists `primary_key`, `unique_keys`, `foreign_keys` and `referencing_keys`. |
+| `ddl(conn, kind, name, schema, database=None, **more)` | The DDL text of a `table`, `view`, `procedure`, `synonym` or `sequence`. |
+| `ddl_statements(...)` | The same DDL as a list of statements, in run order. |
+| `query(conn, key, **params)` | The rows of any query row of the file. |
+| `server_version(conn)` | The NPS version as a tuple, for example `(11, 2, 1, 10)`. |
+
+- All functions are coroutines. Each row is a `dict`; its keys are the
+  lower-case column names of the query row in the file.
+- A name is the name as NPS stores it: an unquoted name is upper case, and
+  a quoted name keeps its case. The module does not fold the case.
+- A pattern is a LIKE pattern, and `None` matches every name.
+  `catalog.escape_like(name)` gives the pattern that matches one name.
+- A value goes through the literal rules of `query_params()`. The module
+  checks and quotes a database name that becomes an identifier.
+- A failed read raises `SmartWireError`. A lookup of an object that does
+  not exist raises `catalog.ObjectNotFoundError`. A call never returns an
+  empty list for a failed read.
+- The table DDL has the columns, types, NOT NULL, DEFAULT, the constraints,
+  `DISTRIBUTE ON` and `ORGANIZE ON`, then the comments. The rules refuse an
+  external table and a temporary table with `catalog.CatalogError`.
+- A procedure needs `arguments=`, the ARGUMENTS text of `procedures()`, for
+  example `"(INTEGER, CHARACTER VARYING(20))"`. A sequence needs
+  `database=`.
+- To run the DDL, send each statement of `ddl_statements()` on its own: the
+  body of a procedure holds `;` characters.
+- A catalog call runs its queries one after the other on your connection.
+  Do not use that connection in another task at the same time.
 
 ## Column sizes (0.3.14, #577)
 
@@ -327,7 +543,7 @@ NCHAR, NVARCHAR, VARBINARY). A size the server did not send is `None`.
 
 ## API reference
 
-The package exports `connect`, `Connection`, `Result`, `Column` and `SmartWireError` (`__all__`). `RowStream`, `CommitOutcomeUnknownError` and `ERROR_RULES` are public names of the module too. For the rules of each topic, follow the links to the sections above.
+The package exports `connect`, `create_pool`, `Pool`, `Connection`, `Result`, `Column` and `SmartWireError` (`__all__`). `RowStream`, `CommitOutcomeUnknownError` and `ERROR_RULES` are public names of the module too. For the rules of each topic, follow the links to the sections above.
 
 ### connect()
 
@@ -357,9 +573,11 @@ All arguments are keyword-only. `connect()` returns a `Connection`. It raises `S
 | `tcp_keepalive_count` | `int` | `4` | Number of lost probes before the connection counts as dead. |
 | `text_values` | `bool` | `False` | `True` returns every value as `str` in the text format of the appliance (the form of 0.3.8 and older). See [Typed values](#typed-values-039-453). A non-`bool` raises. |
 | `char_varchar_encoding` | `str` | `"latin9"` | Encoding of CHAR, VARCHAR and VARFIXEDCHAR bytes: `"latin9"`, `"latin1"` or `"utf8"`. Other values raise. See [Text encoding](#text-encoding-of-char-and-varchar-945). |
+| `json_encoding` | `str` | `"auto"` | Decode of JSON, JSONB and JSONPATH values: `"auto"` (UTF-8, else LATIN9), `"utf8"` or `"latin9"`. Other values raise. See [JSON, JSONB and JSONPATH](#json-jsonb-and-jsonpath-0328-1063). |
 | `drain_timeout` | `float` | `60.0` | Seconds without a server message before an early stream end closes the connection. See [Large results](#large-results-stream-0324-816). |
 | `unload_overwrite` | `bool` | `False` | `True` replaces an existing client file of an unload. See [Client files](#client-files-of-an-unload-or-a-load-log-656). |
 | `unload_timestamp` | `bool` | `False` | `True` writes an unload whose file exists to `NAME.YYYYMMDD-HHMMSS`. `unload_overwrite` wins. |
+| `session` | `dict` | `None` | NPS session settings from the shared catalog. See [Session settings](#session-settings-and-query_timeout-0327-978). |
 
 ### Connection
 
@@ -377,7 +595,9 @@ A `Connection` runs one statement at a time. A second call from another task rai
 | `await query_all(sql)` | `-> List[Result]` | Runs one or more statements, one `Result` each. Comment-only SQL gives `[]`. |
 | `await query_params(sql, params)` | `-> Result` | Binds `?` placeholders by client-side quoting. Placeholders in literals, quoted identifiers and comments stay unchanged. |
 | `await execute(sql)` | `-> int` | Affected-row count. For several statements: total of INSERT, UPDATE and DELETE. |
-| `stream(sql, *, fetch_size=1000, timeout=None)` | `-> RowStream` | Runs ONE SELECT and gives rows as you read them. Not a coroutine: use `async for` or `async with`. |
+| `await executemany(sql, param_sets)` | `-> int` | Runs a `?` statement once per set; total row count. See [Batches](#batches-executemany-0327-978). |
+| `query_timeout` | property, `float` | Seconds per call (the whole SQL text), 0 = no limit. See [Session settings](#session-settings-and-query_timeout-0327-978). |
+| `stream(sql, params=None, *, fetch_size=1000, timeout=None)` | `-> RowStream` | Runs ONE SELECT and gives rows as you read them. Not a coroutine: use `async for` or `async with`. `params` binds `?` placeholders as `query_params()` does. |
 | `await begin()` | `-> None` | Opens a transaction. Raises with sqlstate `25001` when one is open. |
 | `await commit()` | `-> None` | Commits. Raises with sqlstate `40000` when the server rolled back, and `CommitOutcomeUnknownError` (`08007`) when the link broke during COMMIT. No open transaction: no-op. |
 | `await rollback()` | `-> None` | Rolls back. No open transaction: no-op. |
@@ -435,7 +655,7 @@ async with conn.stream("SELECT * FROM big_table", fetch_size=5000, timeout=300) 
 | Attribute | Type | Meaning |
 |---|---|---|
 | `results` | `List[Result]` | Results of the statements that completed before the error. |
-| `sqlstate` | `Optional[str]` | Set for driver transaction errors (`25P02`, `40000`, `25001`), for value errors (`22008` a BC date, `22021` CHAR or VARCHAR bytes that the encoding cannot decode) and for server errors that a row of `error-rules.json` matches. `None` when no rule matches, because NPS sends no SQLSTATE. |
+| `sqlstate` | `Optional[str]` | Set for driver transaction errors (`25P02`, `40000`, `25001`), for value errors (`22008` a BC date, `22021` CHAR or VARCHAR bytes that the encoding cannot decode, or NCHAR, NVARCHAR, JSON or text-row bytes that are not valid UTF-8) and for server errors that a row of `error-rules.json` matches. `None` when no rule matches, because NPS sends no SQLSTATE. |
 | `sqlstate_source` | `Optional[str]` | `"rule"` when a rule gave `sqlstate`. |
 | `rule` | `Optional[int]` | The `rule_order` of that rule. |
 

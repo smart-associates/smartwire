@@ -13,6 +13,7 @@ import sys
 import warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "driver-src"))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "smartwire-python", "driver-src"))
 warnings.simplefilter("ignore")
@@ -21,6 +22,7 @@ import sqlalchemy as sa  # noqa: E402
 import smartwire_sqlalchemy  # noqa: E402,F401
 from smartwire_sqlalchemy.base import CreateTableAs  # noqa: E402
 from smartwire_sqlalchemy.smartwire import NetezzaDialect_smartwire  # noqa: E402
+from catalog_replay import ReplayConn  # noqa: E402
 
 d = NetezzaDialect_smartwire()
 
@@ -42,27 +44,14 @@ assert "DISTRIBUTE" not in ddl(sa.Table("n", m, sa.Column("k", sa.Integer)))
 
 
 # get_table_options reads the catalog, in key order, normalised.
-class Result:
-    def __init__(self, rows):
-        self.rows = rows
-
-    def fetchall(self):
-        return self.rows
-
-
-class Conn:
-    def execute(self, stmt, params=None):
-        s = str(stmt).lower()
-        if "_v_table_dist_map" in s:
-            return Result([("K", 1), ("MIXED", 2)])
-        if "_v_table_organize_column" in s:
-            return Result([("C", 1)])
-        raise AssertionError(s)
-
-
-d.get_table_oid = lambda *a, **k: 42
+T = dict(schema="ADMIN", relation="T")
+conn = ReplayConn([
+    ("table", T, [{"tablename": "T", "objid": 42}]),
+    ("distribution_columns", T, [{"attname": "K", "distseqno": 1},
+                                 {"attname": "MIXED", "distseqno": 2}]),
+    ("organize_columns", T, [{"attname": "C", "orgseqno": 1}])])
 d.is_system_in_lowercase = lambda: False
-opts = d.get_table_options(Conn(), "t")
+opts = d.get_table_options(conn, "t")
 assert opts == {"nzdbapi_distribute_on": ["k", "mixed"], "nzdbapi_organize_on": ["c"]}, opts
 
 # CreateTableAs keeps a bound value as a parameter.

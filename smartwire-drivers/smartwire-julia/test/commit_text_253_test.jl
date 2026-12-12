@@ -77,7 +77,7 @@ function main_conn(f::Fake, s, h)
             write(s, vcat(tagf("ROLLBACK"), frame('Z')))
         elseif startswith(sql, "INSERT")
             write(s, vcat(tagf("INSERT 0 1"), frame('Z')))
-        elseif startswith(sql, "set ")
+        elseif startswith(lowercase(sql), "set ")
             write(s, vcat(tagf("SET VARIABLE"), frame('Z')))
         else
             write(s, vcat(tagf("OK"), frame('Z')))

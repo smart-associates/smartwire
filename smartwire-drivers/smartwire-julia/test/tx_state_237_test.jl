@@ -139,7 +139,7 @@ end
 conn(f) = SmartWire.connect(host="127.0.0.1", port=f.port, database="D", user="u", password="p")
 err(thunk) = try thunk(); nothing catch e; e end
 emsg(e) = e isa SmartWire.SmartWireError ? e.msg : string(e)
-user_seen(f) = filter(s -> !startswith(s, "set "), f.seen)
+user_seen(f) = filter(s -> !startswith(lowercase(s), "set "), f.seen)
 
 @async (sleep(60); println(stderr, "FAILED: watchdog"); exit(1))
 

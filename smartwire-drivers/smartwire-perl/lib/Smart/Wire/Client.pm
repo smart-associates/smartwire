@@ -11,7 +11,8 @@ package Smart::Wire::Client;
 #
 # Only core modules (+ IO::Socket::SSL for TLS, present on every distro):
 # no CPAN build chain required, which matters in the locked-down enterprise
-# environments Netezza actually lives in.
+# environments Netezza actually lives in. A Kerberos login (#984) also needs
+# the module GSSAPI (a distro package); the driver loads it only then.
 
 use strict;
 use warnings;
@@ -32,6 +33,17 @@ our $VERSION = '0.2.11';
 
 # Seconds the driver waits for the end of a cancelled statement or a failed load (#188, #292).
 our $DRAIN_SECONDS = 10;
+
+# #1066 (docs/session-settings.md 9.10.1): the bounds of a held cancel. A
+# cancel that reaches NPS after the 'Z' of the statement aborts an open
+# transaction, so the driver holds the cancel while the reader still takes
+# bytes that are already received. The cancel goes out when a probe read
+# finds no byte in $HOLD_PROBE seconds, after $HOLD_MAX_BYTES bytes or
+# $HOLD_MAX_READ seconds of reading with no 'Z', or $HOLD_HARD_CAP seconds
+# after the cancel moment. $LATE_ERROR_WAIT is the wait for the late 'E' of
+# a cancel that crossed the complete answer inside a transaction.
+our ($HOLD_PROBE, $HOLD_MAX_BYTES, $HOLD_MAX_READ, $HOLD_HARD_CAP, $LATE_ERROR_WAIT)
+    = (0.005, 8 << 20, 1, 30, 0.5);
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
 
@@ -67,6 +79,8 @@ use constant {
     CLIENT_TYPE_ODBC   => 2,
 
     AUTH_REQ_OK        => 0,
+    AUTH_REQ_KRB5      => 2,    # legacy krb5_sendauth (#984)
+    AUTH_REQ_GSS       => 7,    # GSS token exchange (#984)
     AUTH_REQ_PASSWORD  => 3,
     AUTH_REQ_MD5       => 5,
     AUTH_REQ_SHA256    => 6,
@@ -107,6 +121,8 @@ sub _warn_unverified_tls_once {
        . "man-in-the-middle. Fix: ssl_verify => 'ca' with ssl_root_cert => <pem>, "
        . "pinning the appliance certificate from <data-dir>/security/server-cert.pem.\n";
 }
+
+use constant CLIENT_VERSION => 'Release 12.0.5.0';    # #1024: the release that the driver announces
 
 use constant TLS_VERSIONS => 'SSLv23:!SSLv2:!SSLv3:!TLSv1:!TLSv1_1';    # TLS 1.2 and later
 use constant TLS_CIPHERS  => 'DEFAULT:AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA256:'
@@ -226,10 +242,66 @@ sub _set_tcp_keepalive {
     return @missing;
 }
 
+# ---- char_varchar_encoding (#951) ---------------------------------------------
+# NPS stores CHAR, VARCHAR and VARFIXEDCHAR in one byte per character, and a
+# table row carries these bytes unchanged. Most databases use LATIN9. Some
+# sites store LATIN1 or raw UTF-8 bytes in them, and a LATIN9 decode then
+# gives wrong characters with no sign. The option selects the decode. The
+# spellings are the ones that the Python driver accepts; case is ignored.
+our %CHAR_VARCHAR_ENCODINGS = (
+    'latin9' => 'latin9', 'latin-9' => 'latin9', 'iso-8859-15' => 'latin9',
+    'latin1' => 'latin1', 'latin'   => 'latin1', 'iso-8859-1'  => 'latin1',
+    'utf8'   => 'utf8',   'utf-8'   => 'utf8',
+);
+
+# The canonical name of a char_varchar_encoding value; undef gives latin9.
+# An unknown or empty value croaks: a silent fall back to LATIN9 would give
+# wrong characters with no sign.
+sub _char_varchar_encoding {
+    my $v = shift;
+    return 'latin9' unless defined $v;
+    (my $k = lc $v) =~ s/^\s+|\s+$//g;
+    return $CHAR_VARCHAR_ENCODINGS{$k} if !ref $v && $CHAR_VARCHAR_ENCODINGS{$k};
+    Carp::croak("invalid char_varchar_encoding '$v'; allowed values: latin9 (default), "
+        . 'latin-9, iso-8859-15, latin1, latin, iso-8859-1, utf8, utf-8; no connection was opened');
+}
+
+# ---- json_encoding (#1063, docs/session-settings.md 9.11) ---------------------
+# NPS 11.2 has no fixed wire encoding for JSON, JSONB and JSONPATH. Measured
+# on NPS 11.2 in a LATIN9 database: when every character of a value exists in
+# LATIN9, the server sends LATIN9 bytes; otherwise it sends the UTF-8 bytes of
+# the whole value. The table path and the text-row path are the same, and
+# the wire has no marker. So 'auto' (the default) decodes UTF-8 first and
+# LATIN9 when the bytes are not valid UTF-8; it never raises 22021. 'utf8'
+# and 'latin9' force one decode.
+our %JSON_ENCODINGS = (
+    'auto'   => 'auto',
+    'utf8'   => 'utf8',   'utf-8'   => 'utf8',
+    'latin9' => 'latin9', 'latin-9' => 'latin9', 'iso-8859-15' => 'latin9',
+);
+
+# The canonical name of a json_encoding value; undef gives auto. An unknown
+# or empty value croaks: a silent default would hide a misspelt option.
+sub _json_encoding {
+    my $v = shift;
+    return 'auto' unless defined $v;
+    (my $k = lc $v) =~ s/^\s+|\s+$//g;
+    return $JSON_ENCODINGS{$k} if !ref $v && $JSON_ENCODINGS{$k};
+    Carp::croak("invalid json_encoding '$v'; allowed values: auto (default), utf8, utf-8, "
+        . 'latin9, latin-9, iso-8859-15; no connection was opened');
+}
+
 sub connect {
     my ($class, %o) = @_;
+    # #951: checked before any I/O, so an unknown value never opens a session.
+    my $cv_enc = _char_varchar_encoding($o{char_varchar_encoding});
+    my $json_enc = _json_encoding($o{json_encoding});    # #1063: the same
     my $keepalive = _keepalive_options(%o);    # #257: checked before any I/O
     my $require_fs = _bool_option('require_forward_secrecy', $o{require_forward_secrecy});
+    # #984: Kerberos login from the ticket cache of the caller (KRB5CCNAME).
+    # It is an explicit choice: without it a server that asks for Kerberos
+    # gets an error, never a silent ticket login in place of the password.
+    my $kerberos = _bool_option('kerberos', $o{kerberos});
     my $lvl = $o{security_level} // 0;
     # #238: the level goes on the wire as an unsigned 32-bit number, so -1
     # went out as 4294967295 and 4 reached the server, which answered with an
@@ -279,6 +351,8 @@ sub connect {
     }
     my $self = bless {
         drain_timeout => $drain_timeout,
+        char_varchar_encoding => $cv_enc,    # #951
+        json_encoding => $json_enc,          # #1063
         host     => $o{host},
         database => $o{database},
         user     => $o{user},
@@ -473,7 +547,34 @@ sub connect {
     Carp::croak('authentication failed: ' . $self->_handshake_error_text) if $t eq 'E';
     Carp::croak("auth: expected 'R' got '$t'") unless $t eq 'R';
     my $code = unpack('N', $self->_read(4));
-    if ($code == AUTH_REQ_PASSWORD) {
+    if ($kerberos) {
+        # #984 (#42): with kerberos the server must prove its identity in a
+        # Kerberos exchange. A bare AUTH_OK or a password request proves
+        # nothing, and the driver has no password to fall back to.
+        Carp::croak('kerberos was requested but the server sent AUTH_OK with no Kerberos '
+            . 'exchange; the server is not authenticated, so the driver refuses to continue')
+            if $code == AUTH_REQ_OK;
+        Carp::croak("kerberos was requested but the server offered authentication code $code "
+            . "(not Kerberos 5); the user '$o{user}' is not Kerberos-mapped on this appliance")
+            unless $code == AUTH_REQ_KRB5 || $code == AUTH_REQ_GSS;
+        require Smart::Wire::Kerberos;
+        my $s = $self->{s};
+        my %io = (
+            write => sub {
+                local $SIG{PIPE} = 'IGNORE';
+                (print {$s} $_[0]) && $s->flush or Carp::croak("Kerberos: write: $!");
+            },
+            read        => sub { $self->_read($_[0]) },
+            read_i32    => sub { $self->_i32 },
+            send_framed => sub { $self->_send($_[0]) },
+        );
+        # The SPN host is krb_host when given, else host: the name in the
+        # appliance keytab, never an IP address.
+        my $spn_host = $o{krb_host} // $o{host};
+        if ($code == AUTH_REQ_KRB5) { Smart::Wire::Kerberos::sendauth(\%io, $spn_host) }
+        else                        { Smart::Wire::Kerberos::gss(\%io, $spn_host) }
+    }
+    elsif ($code == AUTH_REQ_PASSWORD) {
         $self->_send($o{password} . "\0");
     }
     elsif ($code == AUTH_REQ_MD5 || $code == AUTH_REQ_SHA256) {
@@ -484,15 +585,13 @@ sub connect {
         (my $b64 = MIME::Base64::encode_base64($digest, '')) =~ s/=+$//;
         $self->_send($b64 . "\0");
     }
-    elsif ($code == 1 || $code == 2) {
-        # #753: NPS asks for Kerberos (code 1 Kerberos 4, code 2 Kerberos 5)
-        # for a Kerberos-mapped user, and also for a user that does not exist.
-        # The text "unsupported auth code 2" named neither cause. Say what the
-        # server asks for, that this driver lacks it, and who supports it.
-        Carp::croak("the server asks for Kerberos (GSS) login (authentication code $code), "
-            . "which this driver does not support (see the Kerberos section of the Perl README); "
-            . "use the C, Python, Python-async, JDBC, .NET, Rust, Ruby, Julia or PHP driver for "
-            . "Kerberos. NPS also asks for it when the user does not exist on the server");
+    elsif ($code == 1 || $code == AUTH_REQ_KRB5 || $code == AUTH_REQ_GSS) {
+        # #753, #984: NPS asks for Kerberos for a Kerberos-mapped user, and
+        # also for a user that does not exist. Name both causes, so that a
+        # mistyped user name does not send the caller to Kerberos only.
+        Carp::croak("the server asks for Kerberos login for this user (authentication code "
+            . "$code). NPS sends this code also when the user name does not exist: check the "
+            . 'user name, or connect with kerberos => 1 (DSN key kerberos=1) to use Kerberos');
     }
     elsif ($code != AUTH_REQ_OK) {
         Carp::croak("unsupported auth code $code");
@@ -513,14 +612,54 @@ sub connect {
 
     # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples
     # keep the stored encoding — see decode paths) + ISO dates.
+    # #1024 (owner decision): announce the client release first. NPS 11.2
+    # returns JSON, JSONB and JSONPATH natively only to a client of release
+    # 11.2 or later; with no CLIENT_VERSION, SELECT * on such a column
+    # fails. NPS 7.2 accepts the statement.
+    $self->query("SET CLIENT_VERSION = '" . CLIENT_VERSION . "'");
     $self->query("set nz_encoding to 'utf8'");
     {
         # #488: the only DateStyle statement the driver itself may send.
         local $self->{datestyle_own} = 1;
-        $self->query("set DateStyle to 'ISO'");
+        # #984 (as JDBC #281): the same round trip measures the typmod
+        # header. NPS adds a header to the length of CHAR and VARCHAR and to
+        # the precision and scale of NUMERIC in the row descriptor: 16 on
+        # NPS 11.2, 12 on NPS 7.2. A VARCHAR(1) column gives the header of
+        # THIS server. DBI PRECISION and SCALE need it.
+        my $all = eval {
+            $self->_query("set DateStyle to 'ISO'; SELECT CAST('' AS VARCHAR(1)) AS SW_TYPMOD_PROBE");
+        };
+        if (!$all) {
+            my $e = $@;
+            # The server refused the text but answered: the session is in
+            # step, so the probe must not cost the connection. Send SET
+            # DateStyle alone, as before; a broken link fails here as before.
+            die $e unless $self->{s} && $self->{server_error};
+            warn "smartwire: WARNING - the typmod probe failed; DBI PRECISION and SCALE are "
+               . 'undef (not known) for this session: ' . _strip_at($e) . "\n";
+            $self->query("set DateStyle to 'ISO'");
+        }
+        $self->{typmod_header} = _typmod_header_of($all);
     }
     return $self;
 }
+
+# #984: the typmod header from the probe results (a VARCHAR(1) column):
+# typmod - 1, or undef when the probe gave no usable value. Then DBI
+# PRECISION and SCALE are undef ("not known"), never a guess.
+sub _typmod_header_of {
+    my $all = shift;
+    return undef unless ref $all eq 'ARRAY';
+    my ($res) = grep { $_->{columns} } @$all;
+    return undef unless $res && @{ $res->{columns} } == 1;
+    my $m = $res->{columns}[0]{typmod};
+    return undef unless defined $m;
+    my $h = $m - 1;
+    return $h >= 0 && $h <= 64 ? $h : undef;
+}
+
+# #984: the typmod header of this session, or undef when not known.
+sub typmod_header { $_[0]{typmod_header} }
 
 # disconnect while a statement runs (#188, F2 addendum 4): this driver has no
 # other thread, so this is a call from a signal handler (an alarm). Closing
@@ -538,13 +677,13 @@ sub disconnect {
     }
     if ($self->{running} && $self->{s}) {
         $self->{close_pending} = 1;
-        $self->_send_cancel if defined $self->{backend_pid};
+        # #1066: no cancel after the complete answer; see cancel().
+        $self->_cancel_or_hold if defined $self->{backend_pid} && $self->{busy};
         return 1;
     }
-    close delete $self->{s} if $self->{s};
-    # #237: the server rolls back an open transaction; record that one was open.
-    $self->{closed_in_tx} = 1 if $self->{in_tx};
-    @$self{qw(in_tx tx_failed)} = (0, 0);
+    # #1066: _close_quietly sends a held cancel before the close, and
+    # records an open transaction (#237).
+    $self->_close_quietly;
     1;
 }
 
@@ -590,6 +729,14 @@ sub _fill {
         # read, as in _fill_until. Only for sysread: the buffered read() of
         # the other path waits until it has ALL the bytes it asks for.
         my $ask = defined $fd && $fd >= 0 && $want < 65536 ? 65536 : $want;
+        # #1066: a cancel is held. Take the bytes that are already received
+        # with probe reads; the cancel goes out at the first miss or bound.
+        if ($self->{hold} && defined $fd && $fd >= 0) {
+            next if $self->_hold_read;
+            $self->{link_lost} = 1;    # EOF or a socket error
+            Carp::croak(length($self->{rbuf}) == $self->{rpos}
+                ? 'connection closed by server' : 'connection closed mid-message');
+        }
         $self->_load_guard_wait if $self->{load_guard} && defined $fd && $fd >= 0;
         $self->_deadline_wait if $self->{wait_idle} && defined $fd && $fd >= 0;
         my $got = defined $fd && $fd >= 0
@@ -682,6 +829,7 @@ use constant MAX_MESSAGE    => 1 << 30;
 # its end, before any of it is parsed. Returns the type byte (consumed).
 sub _next_type {
     my $self = shift;
+    $self->_hold_deadline if $self->{hold};    # #1066: the 30 s bound
     $self->{resync} = $self->{rpos};      # at a boundary
     $self->_fill(1);
     my $t = substr($self->{rbuf}, $self->{rpos}, 1);
@@ -834,6 +982,11 @@ use constant COMMIT_UNKNOWN_MSG => 'commit outcome unknown: the connection was l
                                  . 'the server answered COMMIT, so the transaction can be '
                                  . 'committed or rolled back (SQLSTATE 08007): ';
 
+# #1066: a timeout or an interrupt ended the wait for the answer to COMMIT.
+use constant COMMIT_CANCELLED_MSG => 'commit outcome unknown: the statement was interrupted '
+                                   . 'before the server answered COMMIT, so the transaction '
+                                   . 'can be committed or rolled back (SQLSTATE 08007): ';
+
 # #256: the upper-case first keyword of each statement of a SQL text, in
 # order ('' when a statement does not start with a keyword). Returns undef
 # when the text is not certain to split the way the server splits it, so
@@ -977,6 +1130,7 @@ sub query_stream {
             $self->{link_lost} = 1;
             Carp::croak("write: $!");
         }
+        $self->{resync} = $self->{rpos};    # #1066: see _run_query
         $self->{rq} = { results => [], res => undef, unload_fh => undef };
         $q->{results} = $self->{rq}{results};
         $self->{last_update_count} = -1;
@@ -1002,7 +1156,12 @@ sub _query_start {
     # the old way read the rest of the stream into memory first, so the
     # common loop "while (fetch) { do(INSERT) }" held every row. Memory must
     # stay flat; the caller finishes the stream or uses a second connection.
-    Carp::croak(BUSY_MSG) if $self->{stream};
+    if ($self->{stream}) {
+        # #1066: this call is a moment at which the driver runs, so it
+        # applies the 30 s bound of a held cancel of the open stream.
+        $self->_hold_deadline if $self->{hold};
+        Carp::croak(BUSY_MSG);
+    }
     $self->{failed_statement} = undef;
     $self->{unload_created} = [];    # #862: the files that this text creates
     Carp::croak('connection is closed') unless $self->{s};
@@ -1016,6 +1175,11 @@ sub _query_start {
     # After another DateStyle the reads give wrong values or text. Refuse
     # SET DATESTYLE here, before anything is sent.
     Carp::croak(DATESTYLE_REFUSED) if !$self->{datestyle_own} && _sets_datestyle($sql);
+    # #1066: a cancel went out for the statement before this one. Its late
+    # answer ('E' and 'Z') can wait in the socket. Read it now, or this
+    # statement would read it as its own answer, and each later statement
+    # would get the answer of the statement before it.
+    $self->_absorb_late_cancel if $self->{cancel_sent};
     # #237: in a failed transaction the server ignores every statement but
     # still answers with a tag, and it answers COMMIT with "COMMIT" while it
     # rolls back. So refuse the statement here and send nothing, and make
@@ -1032,9 +1196,16 @@ sub _query_start {
     $self->{close_pending} = 0;
     $self->{server_error} = 0;
     $self->{link_lost} = 0;
+    # #1066: the cancel state belongs to one statement.
+    @$self{qw(cancel_sent user_cancel drain_error)} = (0, 0, 0);
+    delete $self->{hold};
     # #292: the connection stays open after a failed load, so a reason or a
     # guard from an earlier statement must never reach this one.
     delete @$self{qw(load_fail load_guard)};
+    delete $self->{char_err};    # #951: a decode error belongs to one text
+    # #984: the notices of this text. A new array, so that a DBI statement
+    # handle keeps the notices of its own execute.
+    $self->{notices} = [];
     $self->{q} = { heads => _statement_heads($sql), aligned => 1, ntags => 0 };
     return $sql;    # the encoded text: the caller sends this one
 }
@@ -1064,6 +1235,8 @@ sub _query_end {
     # Review of PR #295: read these now. The #237 ROLLBACK below runs a
     # nested query that sets them again for its own text.
     my ($lost, $srv_err) = @$self{qw(link_lost server_error)};
+    # #984: the notices of this text; a nested ROLLBACK below must not drop them.
+    my $notices = $self->{notices};
     my $open_at_loss = $self->{in_tx};
     my ($old_alarm, $t0, @noted) = (0, 0);
     # #256: the socket is dead (EOF, reset or a failed write). Nothing more
@@ -1072,12 +1245,23 @@ sub _query_end {
     # after a TLS error or a reset from a middlebox the server can still run
     # the statement.
     if ($err && $lost) {
+        delete $self->{hold};    # #1066: the cancel goes out now, once
         $self->_send_cancel if $self->{busy} && defined $self->{backend_pid} && !$self->{early_end};
         $self->_close_quietly;
     }
+    my $recovered = 0;
     if ($err && $self->{busy} && $self->{s}) {
         $t0 = Time::HiRes::time();
+        $recovered = 1;
         ($old_alarm, @noted) = $self->_recover($sql);
+    }
+    # #1066: the statement ended with no error, but a cancel went out for
+    # it. When the cancel came after the 'Z', NPS aborts the open
+    # transaction and sends a late 'E' and 'Z'. Wait a short time for them.
+    # The statement then fails: the work of the transaction is lost.
+    if (!$err && $self->{cancel_sent} && $self->{in_tx} && $self->{s}) {
+        my $late = eval { $self->_late_cancel_error };
+        $err = defined $late ? $late : ($@ || '');
     }
     $self->{running} = 0;
     if ($self->{close_pending}) {    # disconnect() during the statement
@@ -1123,6 +1307,13 @@ sub _query_end {
         @$self{qw(in_tx tx_failed closed_in_tx)} = (0, 0, 0);
         $commit_err = COMMIT_UNKNOWN_MSG . _strip_at($err) . "\n";
     }
+    # #1066 (9.10): a timeout or an interrupt hit a COMMIT, and the drain
+    # gave no COMMIT or ROLLBACK tag for it. The server can have done either,
+    # so the error must say that the outcome is not known (08007).
+    elsif ($err && $recovered && !$srv_err && $q->{sent} && _commit_unanswered($q, $sql)) {
+        @$self{qw(in_tx tx_failed closed_in_tx)} = (0, 0, 0);
+        $commit_err = COMMIT_CANCELLED_MSG . _strip_at($err) . "\n";
+    }
     elsif ($err && $lost && !$srv_err && !$open_at_loss && $q->{heads} && $q->{aligned}
            && $q->{ntags} == @{ $q->{heads} } && $q->{heads}[-1] eq 'COMMIT') {
         # Every statement got its tag, the last one is COMMIT, and no
@@ -1135,6 +1326,7 @@ sub _query_end {
         $err = '';
         @res = ($q->{results});
     }
+    $self->{notices} = $notices;    # #984
     if ($commit_err) {
         $self->{failed_statement} = undef;    # query_multi: the whole text
         $err = $commit_err;
@@ -1198,6 +1390,11 @@ sub _run_query {
         $self->{link_lost} = 1;
         Carp::croak("write: $!");
     }
+    # #1066: the whole text is written, and the answer has not started: the
+    # stream is at a message boundary. Before, a die between the write and
+    # the first read ("position not known") closed the connection under the
+    # running query.
+    $self->{resync} = $self->{rpos};
 
     # #237: one result per statement, in order
     $self->{rq} = { results => [], res => undef, unload_fh => undef };
@@ -1225,6 +1422,7 @@ sub _step {
     $q->{after_commit} = 0 if $r !~ /[NLC]/;
     if ($r eq 'Z') {      # ReadyForQuery: length (always 0) + empty body
         $self->{busy} = 0;
+        delete $self->{hold};          # #1066: the answer is complete, so a held cancel is void
         delete $self->{load_guard};    # #292: the answer to the failed load ended
         # #282: a "COMMIT ignored" notice after the last tag of the text
         # can only belong to that COMMIT.
@@ -1249,6 +1447,12 @@ sub _step {
             $self->{failed_statement} = @{ $rq->{results} } + 1;
             Carp::croak(_load_fail_text($lf, undef));
         }
+        # #951: a CHAR or VARCHAR value that char_varchar_encoding cannot
+        # decode. The answer has ended here, so the connection is in step
+        # and needs no cancel. The error never becomes NULL or empty text.
+        if (defined(my $ce = delete $self->{char_err})) {
+            die Smart::Wire::Client::Error->new($ce);
+        }
         push @{ $rq->{results} }, $rq->{res} if $rq->{res};    # rows but no tag (not seen live)
         Carp::croak('the server ignored the statement: ' . ABORTED_MSG) if $q->{abort_state};
         return $rq->{results};
@@ -1270,8 +1474,11 @@ sub _step {
             my $z = index($body, "\0", $pos);
             my $name = substr($body, $pos, $z - $pos); $pos = $z + 1;
             my $oid = unpack('l>', substr($body, $pos, 4)); $pos += 4;
+            # #984: atttypmod gives the declared size for DBI PRECISION and
+            # SCALE (with the session header, see _typmod_header_of).
+            my $typmod = unpack('l>', substr($body, $pos + 2, 4));
             $pos += 2 + 4 + 1;           # typlen, atttypmod, format
-            push @cols, { name => $name, oid => $oid };
+            push @cols, { name => $name, oid => $oid, typmod => $typmod };
         }
         $rq->{res} = { columns => \@cols, rows => [] };
         return 'T';
@@ -1279,6 +1486,10 @@ sub _step {
     elsif ($r eq 'D') {   # PG-style row: null bitmap (MSB first) + len-prefixed values
         my $body = $self->_body;
         Carp::croak("'D' before 'T'") unless $rq->{res};
+        # #1001: after a decode error, and in an early end of a stream, read
+        # and drop the rest of the rows, as the 'Y' path does (#951). A row
+        # that the caller never fetches must never raise a decode error.
+        return '' if defined $self->{char_err} || $self->{discard_rows};
         my $n  = @{ $rq->{res}{columns} };
         my $bm = substr($body, 0, int(($n + 7) / 8));
         my $pos = length $bm;
@@ -1296,17 +1507,37 @@ sub _step {
                 $v = 'true'  if $v eq 't';
                 $v = 'false' if $v eq 'f';
             }
-            elsif ($oid == 2568 || $oid == 2569) {
+            elsif ($oid == 2568 || $oid == 2569 || $oid == 2552) {
                 # (#666) VARBINARY (2569: a hex literal) comes as the text
                 # X'00FF'. The table path gives the raw bytes. A text in
                 # another form dies: wrong bytes must never look like data.
-                Carp::croak("VARBINARY text is not X'..': $v")
+                # ST_GEOMETRY (2552) comes in the same form (measured live on
+                # NPS 7.2 and 11.2: CAST(X'0102FF' AS ST_GEOMETRY(20)) is
+                # the text X'0102FF'). Before, the caller got that text,
+                # while a table row gave the 3 bytes.
+                Carp::croak(($oid == 2552 ? 'ST_GEOMETRY' : 'VARBINARY') . " text is not X'..': $v")
                     unless $v =~ /\A[Xx]'((?:[0-9A-Fa-f]{2})*)'\z/;
                 push @row, pack('H*', $1);
                 next;
             }
-            utf8::decode($v);    # UTF-8 session: every 'D' value is UTF-8
-            push @row, $v;
+            # #1063: JSON (2652), JSONB (2653) and JSONPATH (2654) have no
+            # fixed encoding, also in a text row (measured live): see
+            # _json_decode. Every other 'D' value is UTF-8.
+            my $json = $oid == 2652 || $oid == 2653 || $oid == 2654;
+            # UTF-8 session: every 'D' value is UTF-8. #1001: utf8::decode
+            # left invalid bytes in the value with no error. The strict check
+            # records the error; it goes to the caller at 'Z' (SQLSTATE 22021).
+            my $u = eval {
+                $json ? _json_decode($self->{json_encoding}, $v, $i)
+                      : _utf8_strict($v, $i, 'a text-format');
+            };
+            if (!defined $u) {
+                my $e = $@;
+                die $e unless ref $e eq 'HASH';
+                $self->{char_err} = $self->_decode_err_text($e);
+                return '';
+            }
+            push @row, $u;
         }
         push @{ $rq->{res}{rows} }, \@row;
         return 'row';
@@ -1318,8 +1549,26 @@ sub _step {
         my $body = $self->_body;
         Carp::croak("'Y' before 'T'") unless $rq->{res};
         Carp::croak("'Y' before 'X'") unless $self->{dbos};
-        push @{ $rq->{res}{rows} },
-            _dbos_decode($self->{dbos}, $body, scalar @{ $rq->{res}{columns} });
+        # #951: after a CHAR or VARCHAR decode error, read and drop the rest
+        # of the rows. The error goes to the caller at 'Z'. A die here would
+        # end the read mid-answer, and the recovery sends a cancel; a close
+        # mid-answer restarts NPS 7.2 (#188).
+        return '' if defined $self->{char_err};
+        # #951: an early end of a stream drops the rest of the rows unread,
+        # so they are not decoded: a row that the caller never fetches must
+        # never raise a decode error (coordinator rule).
+        return '' if $self->{discard_rows};
+        my $row = eval {
+            _dbos_decode($self->{dbos}, $body, scalar @{ $rq->{res}{columns} },
+                $self->{char_varchar_encoding}, $self->{json_encoding});
+        };
+        if (!$row) {
+            my $e = $@;
+            die $e unless ref $e eq 'HASH' && defined $e->{col};    # a malformed row
+            $self->{char_err} = $self->_decode_err_text($e);
+            return '';
+        }
+        push @{ $rq->{res}{rows} }, $row;
         return 'row';
     }
     elsif ($r eq 'C') {   # CommandComplete: tag like "INSERT 0 5"
@@ -1384,6 +1633,7 @@ sub _step {
         # #282: NPS answers the COMMIT of a transaction that the server
         # aborted with this notice and the tag COMMIT, and rolls back.
         (my $n = $self->_body) =~ s/\0.*$//s;
+        $self->_add_notice($n);    # #984
         if ($n =~ /COMMIT ignored/i) {
             $n =~ s/^\s*NOTICE:\s*//;
             $n =~ s/^\s+|\s+$//g;
@@ -1414,6 +1664,60 @@ sub _step {
     return '';
 }
 
+# #951, #1001: the text of a decode error ({ col, byte, at, kind }) of the
+# current result. It names the column (number and name), the byte and its
+# offset, and carries SQLSTATE 22021. Only a CHAR or VARCHAR error (no kind)
+# names the char_varchar_encoding option: the other types are always UTF-8.
+sub _decode_err_text {
+    my ($self, $e) = @_;
+    my $name = $self->{rq}{res}{columns}[ $e->{col} ]{name} // '';
+    my $kind = $e->{kind} // 'a CHAR or VARCHAR';
+    return sprintf('column %d (%s): the bytes of %s value are not valid UTF-8 '
+        . '(invalid byte 0x%02x at byte offset %d)%s (SQLSTATE 22021)',
+        $e->{col} + 1, $name, $kind, $e->{byte}, $e->{at},
+        defined $e->{hint} ? "; $e->{hint}"
+        : defined $e->{kind} ? '' : '; set char_varchar_encoding to the encoding of the database');
+}
+
+# #984: keep a NOTICE of the server for the caller (notices()). The rule of
+# docs/session-settings.md 9.7 and of the Python driver: at most the last 100
+# notices of one SQL text, at most MAX_NOTICE_BYTES in all (the oldest go
+# first); the text without "NOTICE:", the NUL and the outer white space.
+use constant { MAX_NOTICES => 100, MAX_NOTICE_BYTES => 1 << 20 };
+sub _add_notice {
+    my ($self, $n) = @_;
+    $n =~ s/\A\s*NOTICE:\s*//;
+    $n =~ s/^\s+|\s+$//g;
+    # Notice text is diagnostic, so invalid UTF-8 never raises 22021. Decode
+    # with replacement: each invalid byte becomes U+FFFD, and no raw byte
+    # reaches the caller.
+    require Encode;
+    $n = Encode::decode('UTF-8', $n, Encode::FB_DEFAULT());
+    my $list = $self->{notices} //= [];
+    push @$list, _tail_bytes($n, MAX_NOTICE_BYTES);
+    splice(@$list, 0, @$list - MAX_NOTICES) if @$list > MAX_NOTICES;
+    # The limit counts bytes of UTF-8, not characters.
+    my $total = 0;
+    $total += _utf8_len($_) for @$list;
+    $total -= _utf8_len(shift @$list) while $total > MAX_NOTICE_BYTES && @$list > 1;
+}
+
+sub _utf8_len { my $b = Encode::encode('UTF-8', $_[0]); return length $b }
+
+# The last $max bytes of the UTF-8 form of $s, cut at a character boundary.
+sub _tail_bytes {
+    my ($s, $max) = @_;
+    my $b = Encode::encode('UTF-8', $s);
+    return $s if length $b <= $max;
+    $b = substr($b, -$max);
+    $b =~ s/\A[\x80-\xBF]+//;    # drop the rest of a cut character
+    return Encode::decode('UTF-8', $b);
+}
+
+# #984: the NOTICE texts of the last SQL text (also of an open stream), in
+# order, as a new array reference.
+sub notices { return [ @{ $_[0]{notices} // [] } ] }
+
 # After a server error: consume the stream up to ReadyForQuery so the
 # connection stays usable for the next statement.
 sub _drain_to_ready {
@@ -1422,7 +1726,7 @@ sub _drain_to_ready {
         my $r = $self->_next_type;
         $self->_read(4);
         $self->_body;    # #237: 'I' has a length and a body too
-        if ($r eq 'Z') { $self->{busy} = 0; delete $self->{load_guard}; return }
+        if ($r eq 'Z') { $self->{busy} = 0; delete @$self{qw(load_guard hold)}; return }
     }
 }
 
@@ -1437,14 +1741,207 @@ sub _drain_to_ready {
 # fails with "Query was cancelled." (or "Current transaction block is
 # aborted ..." inside an NZPLSQL procedure). Returns 1 when the server took
 # the request. When no statement runs it sends nothing and returns 0.
+#
+# #1066 (docs/session-settings.md 9.10.1): a cancel that reaches NPS after
+# the 'Z' of the statement aborts an open transaction. So cancel() sends
+# the request at once only when the reader waits on the server: no byte in
+# the driver buffer, and a probe read of 5 ms finds none. Otherwise it HOLDS
+# the cancel and returns 1: the reader takes the bytes that are already
+# received, and the driver sends the cancel at the first probe miss or
+# bound (see $HOLD_PROBE). At the 'Z' the held cancel is void, the driver
+# sends nothing, and the statement ends as normal.
+# Limit of Perl: the driver has no thread and no timer of its own (the
+# alarm belongs to the caller). So the 30 s bound of a held cancel is
+# checked each time the driver runs: at each message read, at each fetch,
+# at finish, at disconnect, at ping and at the next statement. While the
+# caller does not call the driver, a held cancel stays held.
 sub cancel {
     my $self = shift;
-    return 0 unless $self->{running} && defined $self->{backend_pid};
-    return $self->_send_cancel;
+    return 0 unless $self->{running} && $self->{busy} && $self->{s}
+                 && defined $self->{backend_pid};
+    $self->{user_cancel} = 1;
+    return $self->_cancel_or_hold;
+}
+
+# #1066: send the cancel now, or hold it (rules of 9.10.1). Returns 1 when
+# the request went out or is held, 0 when the send failed.
+sub _cancel_or_hold {
+    my $self = shift;
+    return 1 if $self->{hold};    # held already: one cancel for one statement
+    # A cancel for this statement went out already, or an external-table
+    # load sends its file (the server reads, it sends no answer): at once.
+    return $self->_send_cancel if $self->{cancel_sent} || $self->{ext_sending};
+    if (length($self->{rbuf} // '') - ($self->{rpos} // 0) <= 0) {
+        # No buffered byte. The probe read appends to the buffer, so it
+        # loses no byte. A miss means that the reader waits on the server.
+        my $got = $self->_probe_read($HOLD_PROBE);
+        return $self->_send_cancel unless defined $got && $got > 0;
+    }
+    $self->{hold} = { t0 => Time::HiRes::time(), bytes => 0, spent => 0 };
+    return 1;
+}
+
+# #1066: one non-blocking read into the buffer, with a wait of at most
+# $wait seconds for the first byte. Returns the byte count (above 0), 0 at
+# EOF, -1 when no byte came in time, undef at a socket error. The bytes are
+# appended in place, so no byte is lost or reordered, also when a signal
+# handler dies here. The guard object restores the blocking mode of the
+# socket on every way out. On TLS a readable socket can hold no data byte
+# (a partial record), so the probe is a real read, never only a select.
+sub _probe_read {
+    my ($self, $wait) = @_;
+    my $s = $self->{s} or return undef;
+    my $fd = fileno $s;
+    return undef unless defined $fd && $fd >= 0;    # an in-memory handle (tests)
+    $self->{rbuf} //= '';
+    my $end = Time::HiRes::time() + $wait;
+    my $guard = Smart::Wire::Client::NonBlocking->new($s);
+    while (1) {
+        my $got = $s->sysread($self->{rbuf}, 65536, length $self->{rbuf});
+        return $got if defined $got;
+        next if $!{EINTR};
+        return undef unless $!{EAGAIN} || $!{EWOULDBLOCK};
+        my $left = $end - Time::HiRes::time();
+        return -1 if $left <= 0;
+        my $rin = '';
+        vec($rin, $fd, 1) = 1;
+        select($rin, undef, undef, $left);    # a signal ends it early: read again
+    }
+}
+
+# #1066: the reader needs bytes from the socket while a cancel is held.
+# Send the cancel when a bound has passed or the probe finds no byte.
+# Returns 1 to go on (bytes arrived, or the cancel went out), 0 at EOF or a
+# socket error.
+sub _hold_read {
+    my $self = shift;
+    my $h = $self->{hold} or return 1;
+    my $now = Time::HiRes::time();
+    if ($h->{bytes} >= $HOLD_MAX_BYTES || $h->{spent} >= $HOLD_MAX_READ
+        || $now - $h->{t0} >= $HOLD_HARD_CAP) {
+        $self->_release_hold;
+        return 1;
+    }
+    my $got = $self->_probe_read($HOLD_PROBE);
+    $h->{spent} += Time::HiRes::time() - $now;
+    return 0 unless defined $got && $got != 0;
+    if ($got > 0) {
+        $h->{bytes} += $got;
+        $self->{last_data} = Time::HiRes::time() if defined $self->{last_data};
+        return 1;
+    }
+    $self->_release_hold;    # a miss: the reader waits on the server
+    return 1;
+}
+
+# #1066: the wall-clock bound of a held cancel. The driver has no timer, so
+# each entry of the driver checks it (see cancel()).
+sub _hold_deadline {
+    my $self = shift;
+    my $h = $self->{hold} or return;
+    $self->_release_hold if Time::HiRes::time() - $h->{t0} >= $HOLD_HARD_CAP;
+}
+
+# #1066: public form of the check, for a caller that pauses a streamed
+# fetch for a long time: it sends a cancel that is held for 30 s or more.
+sub check_held_cancel { $_[0]->_hold_deadline; return $_[0]{hold} ? 1 : 0 }
+
+# #1066: the held cancel goes out now. Inside the drain of an interrupted
+# statement the send starts the drain deadline (9.10: only a cancel that was
+# really sent starts it).
+sub _release_hold {
+    my $self = shift;
+    delete $self->{hold} or return 0;
+    my $ok = $self->_send_cancel;
+    if ($self->{in_recover}) {
+        my $now = Time::HiRes::time();
+        $self->{drain_deadline} = $now + $DRAIN_SECONDS;
+        $self->{resend_at}      = $now + $DRAIN_SECONDS / 2;
+    }
+    return $ok;
+}
+
+# #1066: the next unread byte of the answer stream, or '' when none comes
+# within $wait seconds. It reads nothing out of the buffer.
+sub _peek_byte {
+    my ($self, $wait) = @_;
+    my $have = sub { length($self->{rbuf} // '') - ($self->{rpos} // 0) };
+    $self->_probe_read($wait) if $have->() <= 0;
+    return $have->() > 0 ? substr($self->{rbuf}, $self->{rpos}, 1) : '';
+}
+
+# #1066: read the late answer of a cancel: 'E' then 'Z' (measured on NPS
+# 11.2: the server sends both when the cancel reaches a session that is idle
+# in a transaction). Returns the server text. An 'E' with no 'Z' after it
+# leaves the stream position unknown: close and raise.
+sub _take_late_error {
+    my $self = shift;
+    my $deadline = Time::HiRes::time() + CANCEL_SECONDS;
+    local @$self{qw(drain_deadline resend_at early_end)} = (undef, undef, 0);
+    my $guard = Smart::Wire::Client::NonBlocking->new($self->{s});
+    my $text;
+    for my $want ('E', 'Z') {
+        my $ok = $self->_fill_until(9, $deadline)
+              && substr($self->{rbuf}, $self->{rpos}, 1) eq $want;
+        my $len = $ok ? unpack('l>', substr($self->{rbuf}, $self->{rpos} + 5, 4)) : -1;
+        $ok &&= $len >= 0 && $len <= MAX_MESSAGE && $self->_fill_until(9 + $len, $deadline);
+        unless ($ok) {
+            undef $guard;
+            $self->_close_quietly;
+            Carp::croak("malformed server message: a late cancel error without ReadyForQuery; "
+                . 'the connection is closed');
+        }
+        $self->_take(9);
+        my $body = $self->_take($len);
+        $text = $body if $want eq 'E';
+    }
+    $text =~ s/\0.*$//s;
+    $text =~ s/^\s+|\s+$//g;
+    return $text;
+}
+
+# #1066: the late cancel aborted the transaction on the server. Mark it
+# failed, so that commit raises 40000 and reports no commit that the server
+# did not do.
+sub _late_cancel_marks_tx {
+    my ($self, $text) = @_;
+    warn "smartwire: WARNING - a cancel request reached the server after the statement had "
+       . "ended; server: $text" . ($self->{in_tx} ? '; the open transaction is aborted' : '') . "\n";
+    $self->{tx_failed} = 1 if $self->{in_tx};
+}
+
+# #1066: between statements: read a late cancel answer that is already
+# here. It looks without a wait. The connection stays open.
+sub _absorb_late_cancel {
+    my $self = shift;
+    return unless $self->{cancel_sent} && $self->{s} && !$self->{busy};
+    for (1 .. 2) {    # at most the first cancel and its one repeat
+        last unless $self->_peek_byte(0) eq 'E';
+        $self->_late_cancel_marks_tx($self->_take_late_error);
+    }
+    $self->{cancel_sent} = 0;
+}
+
+# #1066: after the 'Z' of a statement that ended with no error, inside a
+# transaction, with a cancel sent: wait at most $LATE_ERROR_WAIT for the
+# late 'E'. Returns the error to raise, or undef when no late answer came.
+sub _late_cancel_error {
+    my $self = shift;
+    return undef unless $self->_peek_byte($LATE_ERROR_WAIT) eq 'E';
+    my $text = $self->_take_late_error;
+    $self->{cancel_sent} = 0;
+    $self->_late_cancel_marks_tx($text);
+    return Smart::Wire::Client::Error->new('the statement ended, but its cancel request '
+        . 'reached the server after the end: the server aborted the open transaction; roll '
+        . "back; server: $text (SQLSTATE 57014)\n");
 }
 
 sub _send_cancel {
     my $self = shift;
+    # #1066: only one cancel send runs at one time (a signal handler can
+    # call cancel() while a send waits for its EOF).
+    return 1 if $self->{cancel_sending};
+    local $self->{cancel_sending} = 1;
     local $SIG{PIPE} = 'IGNORE';    # a closed peer gives EPIPE, not a dead process
     my $deadline = Time::HiRes::time() + CANCEL_SECONDS;
     my $c = IO::Socket::INET->new(PeerAddr => $self->{peer_ip} // $self->{host},
@@ -1452,8 +1949,11 @@ sub _send_cancel {
                                   Proto => 'tcp', Timeout => CANCEL_SECONDS);
     unless ($c) { warn "smartwire: WARNING - the cancel request failed: $!\n"; return 0 }
     my $ok = 0;
-    if (syswrite($c, pack('l> l> l> l>', 16, CANCEL_REQUEST_CODE,
-                          $self->{backend_pid}, $self->{backend_key})) == 16) {
+    if ((syswrite($c, pack('l> l> l> l>', 16, CANCEL_REQUEST_CODE,
+                           $self->{backend_pid}, $self->{backend_key})) // 0) == 16) {
+        # #1066: from here the server can have the request, so its late
+        # answer is possible until the next statement has looked for it.
+        $self->{cancel_sent} = 1;
         # Read to EOF: the server closes this connection after it has applied
         # the cancel. Without this wait a late cancel can stop the NEXT
         # statement of this session.
@@ -1488,30 +1988,69 @@ sub _recover {
 
 sub _recover_drain {
     my ($self, $sql) = @_;
-    if (!defined $self->{resync}) {
-        warn "smartwire: WARNING - interrupted where the stream position is not known; "
-           . "closing the connection\n";
-        $self->_close_quietly;
-        return;
-    }
-    $self->{rpos} = $self->{resync};      # skip the rest of a framed message
     # Owner rule (#816, review of PR #827): an early end of a stream never
     # sends a cancel, also after an error that is not a timeout (a decode
     # error). It only drains to 'Z', and closes after the deadline.
     my $cancel = defined $self->{backend_pid} && !$self->{early_end};
-    $self->_send_cancel if $cancel;
+    if (!defined $self->{resync}) {
+        warn "smartwire: WARNING - interrupted where the stream position is not known; "
+           . "closing the connection\n";
+        # #1066: the statement still runs on the server, and NPS 7.2
+        # restarts when a client closes under a running query (#188). So
+        # the cancel goes out first; the send waits until the server has
+        # applied it.
+        delete $self->{hold};
+        $self->_send_cancel if $cancel;
+        $self->_close_quietly;
+        return;
+    }
+    $self->{rpos} = $self->{resync};      # skip the rest of a framed message
+    my $start = Time::HiRes::time();
+    local $self->{in_recover} = 1;
+    local $self->{drain_q} = $self->{q};    # the drain applies the verdict rules to this text
     # At half the deadline, send the cancel once more: a first cancel can be
     # lost (sent before the query started, or ignored). Close only at the end.
-    my $start = Time::HiRes::time();
-    local $self->{resend_at} = $cancel ? $start + $DRAIN_SECONDS / 2 : undef;
+    local @$self{qw(drain_deadline resend_at)} = ($start + $DRAIN_SECONDS, undef);
+    if ($cancel && $self->{cancel_sent}) {
+        # A cancel for this statement went out already: send at once (9.10.1).
+        delete $self->{hold};
+        $self->_send_cancel;
+        $self->{resend_at} = $start + $DRAIN_SECONDS / 2;
+    }
+    elsif ($cancel) {
+        # #1066: the complete answer can be here already (in the driver
+        # buffer or in the socket). A cancel sent now would reach the
+        # server after the 'Z' and abort an open transaction. So hold the
+        # cancel: the drain takes the bytes that are already received, and
+        # the cancel goes out at the first probe miss or bound
+        # (_hold_read). Only that send starts the drain deadline.
+        $self->{hold} //= { t0 => $start, bytes => 0, spent => 0 };
+        $self->{drain_deadline} = undef;
+    }
     my $ok = eval { $self->_drain_until($start + $DRAIN_SECONDS) };
     $self->{resend_at} = undef;
+    $self->{drain_q} = undef;    # the tags below are not tags of the text
+    # #1066: the cancel crossed the complete answer. Inside a transaction
+    # the server then sends a late 'E' and 'Z': read them, or the ROLLBACK
+    # below (or the next statement) reads them as its own answer.
+    if ($ok && $self->{cancel_sent} && $self->{in_tx} && !$self->{drain_error}) {
+        $ok = eval {
+            if ($self->_peek_byte($LATE_ERROR_WAIT) eq 'E') {
+                $self->_late_cancel_marks_tx($self->_take_late_error);
+                $self->{cancel_sent} = 0;
+            }
+            1;
+        };
+    }
     if ($ok && $self->_rollback_needed($sql)) {
         my $s = $self->{s};
-        $ok = (print {$s} "P\xff\xff\xff\xffROLLBACK\0") && $s->flush
-           && eval { $self->_drain_until(Time::HiRes::time() + CANCEL_SECONDS) };
+        $self->{drain_deadline} = Time::HiRes::time() + CANCEL_SECONDS;
+        $ok = eval { $self->_absorb_late_cancel; 1 }
+           && (print {$s} "P\xff\xff\xff\xffROLLBACK\0") && $s->flush
+           && eval { $self->_drain_until($self->{drain_deadline}) };
     }
     return if $ok;
+    return unless $self->{s};    # closed already, with its own error
     warn "smartwire: WARNING - the cancelled statement did not end within $DRAIN_SECONDS s; "
        . "closing the connection\n";
     $self->_close_quietly;
@@ -1584,10 +2123,45 @@ sub _drain_until {
             $self->_fill_until(9 + $len, $deadline) or return 0;
             $self->_take(9);
             my $body = $self->_take($len);
-            if ($t eq 'C') { (my $tag = $body) =~ s/\0.*$//s; $self->_note_tx_tag($tag) }
-            # #237: a cancelled statement inside a transaction aborts it.
-            $self->{tx_failed} = 1 if $t eq 'E' && $self->{in_tx};
-            if ($t eq 'Z') { $self->{busy} = 0; return 1 }
+            # #1066: the drain applies the verdict rules of the main loop
+            # (_step) to the text that it drains: the statement count, a
+            # COMMIT that the server answered with ROLLBACK (#256) and the
+            # "COMMIT ignored" notice (#282). Without them a drained COMMIT
+            # that rolled back was not reported as rolled back (40000).
+            my $q = $self->{drain_q};
+            $q->{after_commit} = 0 if $q && $t !~ /[NLC]/;
+            if ($t eq 'C') {
+                (my $tag = $body) =~ s/\0.*$//s;
+                $self->_note_tx_tag($tag);
+                if ($q) {
+                    my ($th) = split ' ', uc $tag;
+                    $self->_commit_notice($q, $th // '');
+                    $self->_check_commit_tag($q, $tag);
+                    $q->{after_commit} = ($th // '') eq 'COMMIT' ? 1 : 0;
+                }
+            }
+            elsif ($t eq 'N' && $q) {
+                (my $n = $body) =~ s/\0.*$//s;
+                $self->_add_notice($n);
+                if ($n =~ /COMMIT ignored/i) {
+                    $n =~ s/^\s*NOTICE:\s*//;
+                    $n =~ s/^\s+|\s+$//g;
+                    $q->{notice} = $n;
+                    $q->{after_notice} = $n if $q->{after_commit};
+                }
+            }
+            elsif ($t eq 'E') {
+                # #237: a cancelled statement inside a transaction aborts it.
+                $self->{tx_failed} = 1 if $self->{in_tx};
+                $self->{drain_error} = 1;
+                $self->_commit_notice($q, '') if $q;
+            }
+            if ($t eq 'Z') {
+                $self->{busy} = 0;
+                delete $self->{hold};    # #1066: complete answer: the held cancel is void
+                $q->{ignored} //= delete $q->{after_notice} if $q && defined $q->{after_notice};
+                return 1;
+            }
         }
     };
     $s->blocking($was_blocking) if $self->{s};
@@ -1599,6 +2173,13 @@ sub _fill_until {
     my $s = $self->{s};
     my $sel = IO::Select->new($s);
     while (length($self->{rbuf}) - $self->{rpos} < $n) {
+        # #1066: a cancel is held: take the bytes that are already here.
+        # No deadline runs yet; the send of the cancel starts it.
+        if ($self->{hold}) {
+            $self->_hold_read or return 0;
+            next;
+        }
+        $deadline = $self->{drain_deadline} if defined $self->{drain_deadline};
         # #816 (review of PR #827): in an early end of a stream only silence
         # counts. Each read moves the deadline, so a long rest of rows is read
         # to its end and the socket never closes mid-answer (#188).
@@ -1637,6 +2218,13 @@ sub _fill_until {
 
 sub _close_quietly {
     my $self = shift;
+    # #1066 (9.10.1): a close that comes before the 'Z' sends a held cancel
+    # first. The statement can still run on the server, and NPS 7.2 restarts
+    # when a client closes under a running query (#188).
+    if (delete $self->{hold} and $self->{s} && !$self->{link_lost}
+        && defined $self->{backend_pid}) {
+        $self->_send_cancel;
+    }
     my $s = delete $self->{s};
     close $s if $s;
     $self->{busy} = 0;
@@ -2310,6 +2898,9 @@ sub _ext_load_file {
         return $self->_ext_load_fail($name, $why);
     }
     local $SIG{PIPE} = 'IGNORE';    # a closed peer gives EPIPE, not a dead process
+    # #1066: while the file goes to the server, the server sends no answer:
+    # a cancel goes out at once (9.10.1 rule 1).
+    local $self->{ext_sending} = 1;
     while (1) {
         my $data = '';
         my $got  = read($fh, $data, $block_size);
@@ -2456,8 +3047,9 @@ sub _ext_receive_log_file {
 # fixed_fields_size, each prefixed with a little-endian u16 that INCLUDES
 # its own two bytes, padded to even length. Null bitmap at record offset 2,
 # bit k = PHYSICAL field k, LSB-first within each byte. CHAR/VARCHAR carry
-# the STORED encoding (LATIN9) regardless of session nz_encoding; N-types
-# and JSON are UTF-8.
+# the STORED bytes regardless of session nz_encoding: the connection option
+# char_varchar_encoding selects their decode (#951; LATIN9 by default).
+# N-types are UTF-8. JSON types have no fixed encoding (#1063, json_encoding).
 
 sub _dbos_parse {
     my $body = shift;
@@ -2512,8 +3104,12 @@ sub _dbos_field_pos {
     return $p;
 }
 
+# $enc is the char_varchar_encoding (#951); undef means latin9. Under utf8,
+# CHAR or VARCHAR bytes that are not valid UTF-8 die with the hash
+# { col => index, byte => value, at => offset }; the caller names the column.
 sub _dbos_decode {
-    my ($d, $body, $cols) = @_;
+    my ($d, $body, $cols, $enc, $json_enc) = @_;
+    $enc //= 'latin9';
     my $rec_len = unpack('l>', substr($body, 0, 4));
     my $rec     = substr($body, 4, $rec_len);
     my @row;
@@ -2536,17 +3132,27 @@ sub _dbos_decode {
         elsif ($t == SW_DOUBLE) { $v = _fmt_double(unpack('d<', substr($rec, $pos, 8))) }
         elsif ($t == SW_FLOAT)  { $v = _fmt_real(unpack('f<', substr($rec, $pos, 4))) }
         elsif ($t == SW_BOOL)  { $v = ord(substr($rec, $pos, 1)) ? 'true' : 'false' }
-        elsif ($t == SW_CHAR)  { $v = _latin9(substr($rec, $pos, $flen)) }
+        elsif ($t == SW_CHAR)  { $v = _char_decode($enc, substr($rec, $pos, $flen), $i) }
         elsif ($t == SW_VARCHAR || $t == SW_VARFIXEDCHAR) {
             my $len = unpack('v', substr($rec, $pos, 2)) - 2;    # includes itself
-            $v = _latin9(substr($rec, $pos + 2, $len));
-            $v .= ' ' x ($flen - length($v)) if $t == SW_VARFIXEDCHAR && length($v) < $flen;
+            my $raw = substr($rec, $pos + 2, $len);
+            # #951: the size of a VARFIXEDCHAR is in stored bytes, so pad the
+            # bytes before the decode. A UTF-8 value has fewer characters
+            # than bytes; a pad after the decode would add too many spaces.
+            $raw .= ' ' x ($flen - length($raw)) if $t == SW_VARFIXEDCHAR && length($raw) < $flen;
+            $v = _char_decode($enc, $raw, $i);
         }
-        elsif ($t == SW_NCHAR || $t == SW_NVARCHAR
-            || $t == SW_JSON || $t == SW_JSONB || $t == SW_JSONPATH) {
+        elsif ($t == SW_JSON || $t == SW_JSONB || $t == SW_JSONPATH) {
+            # #1063: no fixed encoding; UTF-8 first, else LATIN9 (9.11).
             my $len = unpack('v', substr($rec, $pos, 2)) - 2;
-            $v = substr($rec, $pos + 2, $len);
-            utf8::decode($v);
+            $v = _json_decode($json_enc, substr($rec, $pos + 2, $len), $i);
+        }
+        elsif ($t == SW_NCHAR || $t == SW_NVARCHAR) {
+            my $len = unpack('v', substr($rec, $pos, 2)) - 2;
+            # #1001: NPS stores these types as UTF-8. utf8::decode left
+            # invalid bytes in the value with no error, so they reached the
+            # caller as data. The strict check dies with the column instead.
+            $v = _utf8_strict(substr($rec, $pos + 2, $len), $i, 'an NCHAR or NVARCHAR');
             # #485: the dbos size of NCHAR(n) is n, the character count (not
             # bytes), so pad to $flen characters, as the server text does.
             $v .= ' ' x ($flen - length($v)) if $t == SW_NCHAR && length($v) < $flen;
@@ -2610,12 +3216,80 @@ sub _dbos_decode {
         else {             # SW_UNKNOWN and anything unhandled: varying text
             my $len = unpack('v', substr($rec, $pos, 2)) - 2;
             $len = 0 if $len < 0;
-            $v = substr($rec, $pos + 2, $len);
-            utf8::decode($v);
+            # #1001: the same strict check as NVARCHAR: never invalid bytes as data.
+            $v = _utf8_strict(substr($rec, $pos + 2, $len), $i, 'a text');
         }
         push @row, $v;
     }
     return \@row;
+}
+
+# #951: the bytes of one CHAR or VARCHAR value (column index $i) as a Perl
+# character string, in the char_varchar_encoding $enc.
+sub _char_decode {
+    my ($enc, $b, $i) = @_;
+    return _latin9($b) if $enc eq 'latin9';
+    if ($enc eq 'latin1') {
+        # Each LATIN1 byte is the code point of the same value. The upgrade
+        # sets the utf8 flag and does not change the characters.
+        utf8::upgrade($b);
+        return $b;
+    }
+    # utf8: only well-formed UTF-8 (RFC 3629). utf8::decode alone is not
+    # enough: it accepts surrogates and code points above U+10FFFF, and it
+    # leaves invalid bytes as LATIN1 characters with no error. Bytes that are
+    # not valid must raise; they never become NULL, empty text or U+FFFD.
+    # Older Perl stops a quantified group after 32766 repeats, so the loop
+    # matches in steps of at most 30000 characters from the last position.
+    pos($b) = 0;
+    1 while $b =~ /\G(?:[\x00-\x7F]+
+                     | [\xC2-\xDF][\x80-\xBF]
+                     | \xE0[\xA0-\xBF][\x80-\xBF]
+                     | [\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}
+                     | \xED[\x80-\x9F][\x80-\xBF]
+                     | \xF0[\x90-\xBF][\x80-\xBF]{2}
+                     | [\xF1-\xF3][\x80-\xBF]{3}
+                     | \xF4[\x80-\x8F][\x80-\xBF]{2}){1,30000}/gcx;
+    my $at = pos($b) // 0;
+    die { col => $i, byte => ord(substr($b, $at, 1)), at => $at } if $at < length $b;
+    utf8::decode($b);
+    utf8::upgrade($b);    # an ASCII-only value gets the utf8 flag too
+    return $b;
+}
+
+# #1001: the bytes of an NCHAR, NVARCHAR, JSON or text value (column index
+# $i) as a Perl character string. The session is UTF-8 (nz_encoding utf8), so
+# these bytes must be well-formed UTF-8 in every char_varchar_encoding mode.
+# Invalid bytes die with { col, byte, at, kind }; the caller names the column
+# and raises SQLSTATE 22021 after the end of the answer.
+sub _utf8_strict {
+    my ($b, $i, $kind) = @_;
+    my $v = eval { _char_decode('utf8', $b, $i) };
+    return $v if defined $v;
+    my $e = $@;
+    $e->{kind} = $kind if ref $e eq 'HASH';
+    die $e;
+}
+
+# #1063 (docs/session-settings.md 9.11): the bytes of one JSON, JSONB or
+# JSONPATH value (column index $i) as a Perl character string. $mode is the
+# json_encoding: 'auto' (undef too) decodes UTF-8, and LATIN9 when the bytes
+# are not valid UTF-8, so it never raises; 'latin9' always decodes LATIN9;
+# 'utf8' is strict and dies with { col, byte, at, kind, hint } (22021).
+# Limit of the server: a LATIN9 value whose bytes are also valid UTF-8 (for
+# example the two characters of bytes c3 a9) reads as the UTF-8 character.
+sub _json_decode {
+    my ($mode, $b, $i) = @_;
+    $mode //= 'auto';
+    return _latin9($b) if $mode eq 'latin9';
+    my $v = eval { _char_decode('utf8', $b, $i) };
+    return $v if defined $v;
+    my $e = $@;
+    die $e unless ref $e eq 'HASH';
+    return _latin9($b) if $mode ne 'utf8';
+    @$e{qw(kind hint)} = ('a JSON, JSONB or JSONPATH',
+        'json_encoding=utf8 forces UTF-8; set json_encoding to auto or latin9');
+    die $e;
 }
 
 # LATIN9 (ISO 8859-15) → Perl string. LATIN9 == LATIN1 except 8 positions.
@@ -2809,6 +3483,7 @@ sub finish {
     local $c->{wait_idle}    = $c->{drain_timeout};
     local $c->{deadline_hit} = 0;
     local $c->{early_end}    = 1;    # _recover_drain: no cancel (owner rule)
+    local $c->{discard_rows} = 1;    # #951: no decode, so no error, for dropped rows
     local $c->{last_data}    = Time::HiRes::time();    # _fill_until: idle deadline
     my $end;
     my $ok = eval {
@@ -2861,6 +3536,21 @@ sub new {
 sub sqlstate { $_[0]{sqlstate} }
 sub message  { $_[0]{message} }
 
+# #1066: sets a socket non-blocking for the life of the object. DESTROY
+# restores the mode that was in force, also when a die unwinds the scope.
+package Smart::Wire::Client::NonBlocking;
+sub new {
+    my ($class, $s) = @_;
+    my $was = $s->blocking;
+    $s->blocking(0);
+    return bless { s => $s, was => $was }, $class;
+}
+sub DESTROY {
+    my $g = shift;
+    local ($@, $!);
+    eval { $g->{s}->blocking($g->{was}) if $g->{s} && defined fileno $g->{s} };
+}
+
 package Smart::Wire::Client;
 
 1;
@@ -2896,6 +3586,6 @@ and NPS 11.2. See DBD::SmartWire for the DBI interface.
 
 =head1 AUTHOR
 
-Smart Associates Limited, E<lt>info@smart-associates.bizE<gt>
+Smart Associates Limited, E<lt>smartwire-support@smart.associatesE<gt>
 
 =cut

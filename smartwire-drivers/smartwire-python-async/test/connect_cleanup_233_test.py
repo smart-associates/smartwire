@@ -60,6 +60,7 @@ class Scripted:
 
     async def serve(self, reader, writer):
         self.connections += 1
+        self.writer = writer
         try:
             k = 0
             while True:
@@ -162,7 +163,10 @@ async def t_security_level():
 async def t_cancel_in_bootstrap():
     """#188 rule: a cancel during the session bootstrap statement (set
     nz_encoding) must not close the socket at once, because the server may
-    still run the statement. The drain task closes it when it ends."""
+    still run the statement. The drain task closes it when it ends.
+    #978 review M1 (docs/session-settings.md 9.10 step 3): this fake sends
+    no cancel key, so no cancel goes out, and no drain deadline runs: the
+    socket stays open after the drain time until the answer ends."""
     sw._DRAIN_SECONDS, saved = 1.0, sw._DRAIN_SECONDS
     # Login OK, then ReadyForQuery ('Z' and 8 bytes); the server then stays
     # silent on the first statement. The fake reads the 'P' message as a
@@ -182,10 +186,10 @@ async def t_cancel_in_bootstrap():
             pass
         await asyncio.sleep(0.2)
         check(not srv.eof.is_set(), "bootstrap cancel: the socket stays open while the drain runs")
-        try:
-            await asyncio.wait_for(srv.eof.wait(), 3)
-        except asyncio.TimeoutError:
-            check(False, "bootstrap cancel: the drain did not close the socket")
+        await asyncio.sleep(1.2)          # past the drain time of 1.0 s
+        check(not srv.eof.is_set(), "bootstrap cancel with no cancel sent: no close mid-query")
+        srv.writer.close()                # the server ends the session
+        await asyncio.sleep(0.1)
     finally:
         sw._DRAIN_SECONDS = saved
         server.close()

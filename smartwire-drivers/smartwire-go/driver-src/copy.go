@@ -282,7 +282,7 @@ func (ci *copyin) Close() (err error) {
 	// Avoid touching the scratch buffer as resploop could be using it.
 	err = ci.cn.sendSimpleMessage('c')
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 
@@ -291,7 +291,7 @@ func (ci *copyin) Close() (err error) {
 
 	if ci.isErrorSet() {
 		err = ci.err
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 	return nil

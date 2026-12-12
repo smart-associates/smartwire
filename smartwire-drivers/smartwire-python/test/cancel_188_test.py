@@ -431,8 +431,11 @@ def test_drain_watchdog_after_z_does_not_break_socket():
     c._read = f.read
     srv = FakeNps()
     srv.out = bytearray()
-    srv._row_desc(b"t", 25)
-    srv._data_row(b"\xff")
+    # #972: a decode error no longer drains (the reader reads on to 'Z').
+    # An INTEGER text that int() refuses (ValueError) still takes the
+    # rule F drain.
+    srv._row_desc(b"x", 23)
+    srv._data_row(b"zz")
     srv._tag("SELECT 1")
     answer = bytes(srv.out) + b"Z\x00\x00\x00\x00\x00\x00\x00\x00"
     srv.out = bytearray()
@@ -471,7 +474,7 @@ def test_drain_watchdog_after_z_does_not_break_socket():
     try:
         try:
             c.cursor().execute("SELECT bad")
-        except UnicodeDecodeError:
+        except ValueError:
             pass
     finally:
         core.threading.Timer = saved

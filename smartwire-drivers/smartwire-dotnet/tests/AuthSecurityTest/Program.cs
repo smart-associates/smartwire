@@ -10,6 +10,9 @@ if (args.Length > 1 && args[0] == "--only")
 
 Literal46.Run();
 Culture439.Run();
+// #982: ADO.NET parity and the TLS 1.2 floor
+TlsFloor982.Run();
+Parity982.Run();
 Reader438.Run();
 Cancel440.Run();
 Async743.Run();
@@ -50,6 +53,17 @@ SqlState817.Run();
 Stream816.Run();
 Reader880.Run();
 Enc949.Run();
+Utf995.Run();
+// #1043: -1 with no count; the name-mismatch error names the real cause
+Fix1043.Run();
+// #1016: real async methods
+Async1016.Run();
+// 9.10.1 (no cancel after the complete answer) and the PR #1055 review
+Late1055.Run();
+// #1063: JSON, JSONB and JSONPATH decode as UTF-8, else LATIN9
+Json1063.Run();
+// #1015: the catalog API, GetSchema and the DDL reconstruction
+Catalog1015.Run();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;

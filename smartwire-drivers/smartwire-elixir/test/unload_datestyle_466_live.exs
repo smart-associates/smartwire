@@ -3,11 +3,25 @@
 # tcp_keepalive "no" connects.
 #
 # Variables: SMARTWIRE_TEST_HOSTS (comma-separated host names; required),
-# SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD, SMARTWIRE_TEST_DB (default
-# SWTEST). The test makes only SW466_EX and drops it.
+# SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD, SMARTWIRE_TEST_DB
+# (required). The test makes only SW466_EX and drops it.
 # Run: elixir test/unload_datestyle_466_live.exs
 Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
+
+# (#1074) The test database comes only from SMARTWIRE_TEST_DB: no default.
+defmodule LiveTestDb do
+  def fetch! do
+    case System.get_env("SMARTWIRE_TEST_DB") do
+      v when v in [nil, ""] ->
+        IO.puts("set SMARTWIRE_TEST_DB to the test database: this test has no default database")
+        System.halt(2)
+
+      v ->
+        v
+    end
+  end
+end
 
 defmodule Live466 do
   @t "SW466_EX"
@@ -23,7 +37,7 @@ defmodule Live466 do
 
     {:ok, c} =
       SmartWire.connect(
-        host: host, database: System.get_env("SMARTWIRE_TEST_DB", "SWTEST"),
+        host: host, database: LiveTestDb.fetch!(),
         user: System.fetch_env!("SMARTWIRE_TEST_USER"),
         password: System.fetch_env!("SMARTWIRE_TEST_PASSWORD"), timeout: 30_000,
         local_data_dir: dir, tcp_keepalive: "no")

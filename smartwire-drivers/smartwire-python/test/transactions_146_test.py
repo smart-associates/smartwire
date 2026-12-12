@@ -828,17 +828,20 @@ def test_interrupt_between_messages_drains_to_z():
 
 
 def test_bad_utf8_in_row_drains_to_z():
+    """#972: invalid UTF-8 raises DataError (sqlstate 22021, not a raw
+    UnicodeDecodeError); the answer is read to 'Z'."""
     srv = FakeNps()
     c = _connection(srv)
     try:
         c.cursor().execute("SELECT bad")
-    except UnicodeDecodeError:
-        pass
+    except core.DataError as exc:
+        assert exc.sqlstate == "22021", exc
     else:
         raise AssertionError("invalid UTF-8 did not raise")
     assert c._sock is not None
     assert _select(c, 8) == [[8]]
-    print("ok   invalid UTF-8 in a row: drained, the next query is in step")
+    print("ok   invalid UTF-8 in a row: DataError, read to Z, the next "
+          "query is in step")
 
 
 def test_timeout_inside_message_closes():
@@ -1095,7 +1098,9 @@ def test_interrupt_inside_message_closes_without_drain():
 
 def _trickle_connection():
     """A connection on a real socket pair whose server answers 'T', a 'D'
-    with invalid UTF-8, then trickles the 'C' frame at 1 byte per 0.5 s."""
+    with an INTEGER text that int() refuses, then trickles the 'C' frame
+    at 1 byte per 0.5 s. (#972: a decode error no longer drains; a
+    ValueError of a complete row still takes the rule F drain.)"""
     ours, theirs = socket.socketpair()
     c = _connection(FakeNps())
     f = core._ExactFile(ours.makefile(mode="rwb"))
@@ -1104,8 +1109,8 @@ def _trickle_connection():
     c.status = None  # no length word of an earlier 'Z' is pending
     srv = FakeNps()
     srv.out = bytearray()
-    srv._row_desc(b"t", 25)
-    srv._data_row(b"\xff")
+    srv._row_desc(b"x", 23)
+    srv._data_row(b"zz")
     head = bytes(srv.out)
     srv.out = bytearray()
     srv._tag("SELECT 1" + " " * 40)
@@ -1138,10 +1143,10 @@ def test_drain_has_one_absolute_deadline():
         t0 = time.monotonic()
         try:
             c.cursor().execute("SELECT bad")
-        except UnicodeDecodeError:
+        except ValueError:
             pass
         else:
-            raise AssertionError("invalid UTF-8 did not raise")
+            raise AssertionError("the bad INTEGER text did not raise")
         took = time.monotonic() - t0
     finally:
         core.DRAIN_SECONDS = saved

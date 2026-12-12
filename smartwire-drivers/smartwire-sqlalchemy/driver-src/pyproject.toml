@@ -1,0 +1,5 @@
+# #941: only the build backend. setup.py holds the metadata. setuptools 77 or
+# later writes the PEP 639 License-Expression field (license_expression).
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"

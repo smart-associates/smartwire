@@ -1,4 +1,9 @@
-# smartwire-python - Smart Associates build for IBM® Netezza® (`1.17.6+smart.68`)
+# smartwire (smartwire-python) - Smart Associates build for IBM® Netezza® (`0.2.13`)
+
+The Python DB-API 2.0 driver for IBM Netezza Performance Server (NPS) and
+IBM PureData System for Analytics. Install it with `pip install smartwire`
+and import it as `smartwire`. The PyPI page of the package is
+[`driver-src/PYPI.md`](driver-src/PYPI.md).
 
 A maintained build of **[IBM/nzpy](https://github.com/IBM/nzpy)**, the
 open-source Python DB-API driver for IBM Netezza (NPS), carrying many fixes
@@ -43,6 +48,21 @@ when your SQL text sends them.
 - `COMMIT` or `COMMIT WORK` as SQL text that the server answers with
   the tag ROLLBACK raises `TransactionRolledBackError`, as `commit()` does
   (#243). This also applies to a COMMIT inside multi-statement text.
+- A row value that the driver cannot read raises a `ClientReadError` (a
+  `DataError`, `sqlstate_source` "client"). `CharacterDecodeError`
+  (`sqlstate` 22021) is for CHAR or VARCHAR bytes that
+  `char_varchar_encoding` cannot decode, and for NCHAR, NVARCHAR or
+  text-row bytes that are not valid UTF-8. A JSON, JSONB or JSONPATH
+  value raises it only with `json_encoding='utf8'`. `DateValueError` (`sqlstate`
+  22008) is for a BC date in typed mode. The driver reads the answer to
+  its end with no cancel. The error does not fail the transaction: the
+  next statement, `commit()` and `rollback()` work. When the server also
+  sent an error, the server error is raised and the transaction is
+  failed. Unfetched rows that a `close()` or a new `execute()` discards
+  raise nothing (#972).
+- The statements of a SQL text after the one with the bad row still run
+  on the server. The error text says how many ran, and whether they are
+  committed (autocommit) or in the open transaction.
 - A COMMIT that NPS answers with the notice "COMMIT ignored" (the server
   aborted the transaction) raises `TransactionRolledBackError` with the
   notice text, for `commit()` and for COMMIT as SQL text (#282).
@@ -82,6 +102,40 @@ the connection reads the rest of an open result first. The rows of another
 cursor stay readable, in memory. An error after rows raises at the fetch
 that meets it. One thread at a time may use the connection, also while a
 result is open. `cursor.rowcount` is -1 after a SELECT in every mode, also with `fetch_size = 0` and after the last row: NPS sends no row count for a SELECT (as before #408). INSERT, UPDATE and DELETE give their count. `commit()`, `rollback()` and `close()` may run on another thread (for example a SQLAlchemy pool reset) when the owner thread does not read at that time.
+
+## Connection pool (#977)
+
+`smartwire.create_pool()` keeps NPS sessions for reuse. It is thread-safe.
+The keyword arguments of `smartwire.connect()` go to each new session.
+
+```python
+import smartwire
+
+pool = smartwire.create_pool(max_size=8, host="nps", database="DB",
+                             user="u", password="p")
+with pool.acquire() as conn:          # a lease: one checkout
+    cur = conn.cursor()
+    cur.execute("SELECT 1")
+pool.close()
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `min_size` | 0 | Sessions that `create_pool()` opens at the start. |
+| `max_size` | 10 | The most sessions. At the limit, `acquire()` waits. |
+| `acquire_timeout` | 60 s | `acquire()` raises `PoolTimeoutError` (an `OperationalError`) after this wait. `acquire(timeout=...)` sets it for one call. |
+| `health_check_after` | 30 s | A session idle this long runs `SELECT 1` at `acquire()`. A session that fails is closed and replaced. `None` turns the check off. |
+| `max_idle` | 600 s | A session idle this long is closed at `acquire()`. |
+
+- A lease ends with the `with` block, `conn.close()` or `pool.release(conn)`. After that, the lease and every cursor that it made raise `InterfaceError`.
+- At the return the pool rolls back an open or failed transaction, and puts `autocommit` and `query_timeout` back to their values at the login.
+- An open result is read to its end when its answer is already complete. When the server still works on it, the driver cancels it and reads the answer to ReadyForQuery, and the pool closes the session (#188, #1025).
+- The pool closes, and never reuses, a session that ran SQL that can change the session: any first keyword outside SELECT, WITH, INSERT, UPDATE, DELETE, TRUNCATE, BEGIN, START, COMMIT, END, ROLLBACK, ABORT, SHOW, EXPLAIN, DROP, GRANT, REVOKE, COMMENT, GROOM, GENERATE, CREATE and ALTER. So SET, RESET, CALL, EXEC, EXECUTE and LOCK close the session. So do `ALTER SESSION`, `CREATE TEMP` (also TEMPORARY, GLOBAL, LOCAL) and `SELECT ... INTO TEMP`. SQL text that the driver cannot split counts as a change.
+- A procedure that runs SET inside `SELECT my_proc()` is not visible to the driver. Call `conn.mark_session_dirty()` after it.
+- The pool also closes a session with a cancel request in flight, or one that sent a cancel during its last statement.
+- `pool.size`, `pool.idle`, `pool.in_use` and `pool.discarded` show the state.
+
+SQLAlchemy has its own pool; use it with the `smartwire-sqlalchemy` dialect.
 
 ## Multi-statement SQL and `nextset()`
 
@@ -196,7 +250,25 @@ wire-level design (ported from, and verified consistent with, the
 ## Install
 
 ```bash
-pip install wheels/smartwire_python-1.17.6+smart.68-py3-none-any.whl
+pip install smartwire                                        # from PyPI, from 0.2.12
+pip install wheels/smartwire-0.2.13-py3-none-any.whl         # the wheel in this folder
+```
+
+`smartwire-python` on PyPI is an alias: it installs `smartwire` of the same
+version. From 0.2.12 the version is the SmartWire release number; before, it
+was `1.17.6+smart.N` and the wheel was `smartwire_python-1.17.6+smart.N`.
+That old wheel holds the same `smartwire` module: read "Upgrade from a
+repository wheel" below before you install `smartwire`.
+
+```python
+import smartwire
+
+conn = smartwire.connect(host="nps-host", port=5480, database="MYDB",
+                         user="myuser", password="...")
+with conn.cursor() as cur:
+    cur.execute("SELECT CURRENT_TIMESTAMP")
+    print(cur.fetchone())
+conn.close()
 ```
 
 The `port` argument of `connect()` defaults to 5480, the NPS port. A SQLAlchemy
@@ -216,6 +288,47 @@ import smartwire        # was: import nzpy
 ```
 
 Nothing else in calling code changes.
+
+### Upgrade from a repository wheel
+
+Before 0.2.12, the SmartWire repository shipped the wheels
+`smartwire_python-1.17.6+smart.N`, `smartwire_sqlalchemy-11.1.1+smart.N` and
+`smartwire_pyida-1.2+smart.N`. The old `smartwire-python` and the new
+`smartwire` hold the same `smartwire` module files.
+
+**Warning:** if you install `smartwire-python` 0.2.13 while the old
+`smartwire-python` is installed, pip removes the `smartwire` module and
+reports success. The same occurs if you install `smartwire` and then remove
+the old `smartwire-python`. After that, `import smartwire` fails with
+`ModuleNotFoundError`.
+
+Do these steps once, in this order:
+
+1. Remove all the old distributions:
+
+   ```
+   pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida
+   ```
+
+2. Install the package with the version pinned. pip sorts 0.2.13 below the
+   old version numbers, so `pip install --upgrade` keeps an old wheel:
+
+   ```
+   pip install "smartwire==0.2.13"
+   ```
+
+3. Make sure that the import works:
+
+   ```
+   python -c "import smartwire; print(smartwire.__version__)"
+   ```
+
+If `import smartwire` fails after an upgrade in another order, install the
+module files again:
+
+```
+pip install --force-reinstall --no-deps smartwire
+```
 
 ## External tables (the reason most people want this build)
 
@@ -312,7 +425,7 @@ These changes alter what your code receives. Read them before you upgrade.
   `text_values=True` to get the old strings. `cursor.description` has seven
   items. NCHAR(n) is padded to n characters in every mode (#376).
 - **BC dates (#340).** A DATE or TIMESTAMP keeps a four-digit year and the
-  ` BC` marker. A BC value in typed mode raises `DataError`, not a wrong AD
+  ` BC` marker. A BC value in typed mode raises `DateValueError` (a `DataError`, `sqlstate` 22008), not a wrong AD
   date. The years 1 to 99 come back as real dates.
 - **VARBINARY and ST_GEOMETRY return `bytes` (#341).** All 256 byte values
   stay intact. Before, the driver decoded them as text.
@@ -359,6 +472,203 @@ These changes alter what your code receives. Read them before you upgrade.
   `connect(executemany_bulk_rows=N)` sets the threshold; 0 turns the bulk
   path off. The driver deletes the temporary file after the load.
 
+## Authentication
+
+- **Password.** Give `user` and `password`. The driver answers the password,
+  MD5 or SHA-256 request that the server sends. A failed login raises
+  `OperationalError` with `sqlstate` 28P01.
+- **Kerberos.** See "Kerberos authentication" above. The driver loads the
+  system GSSAPI library on Linux and macOS. This driver has no Windows
+  single sign-on (SSPI): on Windows, use a password.
+
+## Session settings
+
+The driver applies NPS session settings to every new connection, after login.
+Give them per connection:
+
+```python
+conn = smartwire.connect(..., session={"time_zone": "Europe/Warsaw",
+                                       "query_timeout": 600})
+```
+
+Or set them once for all connections, from the lowest to the highest source:
+the machine file (`/etc/smartwire/session.conf`, on Windows
+`%ProgramData%\SmartWire\session.conf`), the user file
+(`~/.smartwire/session.conf`, on Windows `%APPDATA%\SmartWire\session.conf`),
+the environment variables `SMARTWIRE_SESSION_<NAME>`, and `session=`.
+The settings are: `time_zone`, `client_application_name`,
+`client_workstation_name`, `client_user_id`, `client_accounting_string`,
+`priority` (`LOW`, `NORMAL`, `HIGH`, `CRITICAL`), `query_timeout`,
+`inlist_threshold`, `show_deleted_records`, `serializable`,
+`max_query_restarts`, `enable_hashjoin`, `enable_mergejoin`,
+`enable_nestloop`, `enable_seqscan`, `enable_jit_stats`, `enable_jit_join`,
+`enable_factrel_planner` and `factrel_size_threshold`. An unknown name is an
+error at connect time. The file format and the rules are in
+[session-settings.md](https://github.com/smart-associates/smartwire/blob/main/docs/session-settings.md).
+
+
+## Type mapping
+
+| NPS type | Python type |
+|---|---|
+| BYTEINT, SMALLINT, INTEGER, BIGINT | `int` |
+| REAL, DOUBLE PRECISION | `float` |
+| NUMERIC | `decimal.Decimal` |
+| DATE, TIME, TIMESTAMP | `datetime.date`, `datetime.time`, `datetime.datetime` |
+| TIME WITH TIME ZONE | `str`, for example `23:59:59+00` |
+| INTERVAL | `str`, for example `-3 mons` |
+| BOOLEAN | `bool` |
+| CHAR, VARCHAR | `str`, decoded with `char_varchar_encoding` (default `'latin9'`) |
+| JSON, JSONB, JSONPATH (NPS 11.2) | `str`: the JSON text, decoded as UTF-8, or as LATIN9 when the bytes are not valid UTF-8 (`json_encoding`) |
+| NCHAR, NVARCHAR | `str` (UTF-8). NCHAR(n) is padded to n characters. |
+| VARBINARY, ST_GEOMETRY | `bytes` |
+| NULL | `None` |
+
+`text_values=True` returns NUMERIC, DATE, TIME and TIMESTAMP as strings. A
+BC date raises `DateValueError` (`sqlstate` 22008), because Python cannot hold
+it. A timezone-aware `datetime` parameter raises `InterfaceError`, so the
+offset is never lost without notice.
+
+
+## Catalog API and DDL reconstruction (#944)
+
+`smartwire.catalog` reads the NPS catalog and reconstructs DDL on an open
+connection. It works on NPS 7.2 and NPS 11.2.
+
+```python
+import smartwire
+from smartwire import catalog
+
+conn = smartwire.connect(...)
+catalog.tables(conn, "ORD%", schema_pattern="ADMIN")   # a list of dict rows
+catalog.columns(conn, "ORDERS", schema="ADMIN")
+catalog.keys(conn, "ORDERS", schema="ADMIN")["primary_key"]
+print(catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
+```
+
+| Function | Result |
+|---|---|
+| `databases(conn, pattern=None)` | The databases. |
+| `schemas(conn, pattern=None, database=None, include_system=False)` | The schemas of a database. |
+| `tables(conn, pattern=None, schema_pattern=None, database=None, objtype_pattern=None, include_system=False)` | The tables. `objtype` is `TABLE`, `EXTERNAL TABLE` or `TEMP TABLE`. |
+| `views(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The views. |
+| `columns(conn, relation, schema, database=None)` | The columns of one table, view or sequence, in column order. |
+| `keys(conn, relation, schema, database=None)` | A dict with the lists `primary_key`, `unique_keys`, `foreign_keys` and `referencing_keys`. One row for each key column. |
+| `procedures(conn, pattern=None, schema_pattern=None, database=None)` | The stored procedures, one row for each overload. |
+| `synonyms(conn, pattern=None, schema_pattern=None, database=None)` | The synonyms. |
+| `sequences(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The sequences. |
+| `ddl(conn, kind, name, schema, database=None, **more)` | The DDL as one text. `kind` is `table`, `view`, `procedure`, `synonym` or `sequence`. |
+| `ddl_statements(conn, kind, name, schema, database=None, **more)` | The same DDL as a list of statements, in the order to run them. |
+| `query(conn, key, **params)` | Any query row of the file by its key, for example `query(conn, "distribution_columns", schema="ADMIN", relation="ORDERS")`. |
+| `server_version(conn)` | The NPS version as a tuple, for example `(11, 2, 1, 10)`. |
+| `escape_like(name)` | A LIKE pattern that matches the name exactly. |
+
+Rules:
+
+- Each row is a dict. The keys are the lower-case column names of the query.
+- A name is the name as NPS stores it. An unquoted name is upper case. A
+  quoted name keeps its case. The module does not fold the case.
+- A pattern is a LIKE pattern: `_` matches one character and `%` matches
+  any text. `None` matches every name. Use `escape_like()` for an exact
+  name: `catalog.tables(conn, catalog.escape_like("MY_TABLE"))`.
+- `database=None` reads the catalog of the current database.
+- `include_system=True` also lists the system objects (object id below
+  200000).
+- A failed read raises the driver error (for example
+  `ServerProgrammingError`). It never returns an empty list.
+- `columns()`, `keys()`, `ddl()` and `ddl_statements()` raise
+  `catalog.ObjectNotFoundError` when the object is not there. A table with
+  no key gives four empty lists.
+- Values go to the server as bound parameters. The module checks and
+  quotes each identifier.
+
+DDL:
+
+- A procedure needs `arguments=`, the `arguments` text of `procedures()`,
+  for example `arguments="(INTEGER, CHARACTER VARYING(20))"`.
+- A sequence needs `database=`.
+- To run the DDL, execute each statement of `ddl_statements()` on its own.
+  The body of a procedure holds `;` characters, so do not split the text
+  of `ddl()`.
+- The table rule renders a permanent table only. For an external table or
+  a temporary table the call raises `catalog.CatalogError` with the reason.
+- The sequence DDL starts at the next value of the sequence. NPS has no
+  CACHE clause.
+- A table with a foreign key needs the referred table first.
+
+**Warning: review reconstructed DDL before you run it, if another user
+owns the object or can change it.** A column default, a view definition
+and a procedure body are text that the owner of the object wrote. The DDL
+contains that text, and it runs with your rights when you run the DDL.
+Read the DDL of each such object before you execute it.
+
+The module limits what this text can do, but it cannot judge its meaning:
+
+- A name and a comment are always a quoted identifier or a quoted literal.
+- A column default, a view definition and every other SQL fragment of the
+  catalog must be one piece of one statement. The SQL lexer of the driver
+  checks it. A `;` outside a literal, a literal or a comment that does not
+  end, and a `--` comment at the end of the text are refused. A view
+  definition may end with one `;`.
+- A procedure body with the word `END_PROC` in it is refused, in any
+  letter case and in any place. The word would close the body early.
+- A refused object raises `catalog.CatalogError`. The call gives no DDL
+  for it.
+
+Every query and every DDL rule is data: the file `catalog-queries.json` in
+the package, a copy of `smartwire-drivers/catalog-queries.json`. The file
+holds one row for each query, with the NPS versions that it applies to.
+The first active row in `rule_order` for the server version wins.
+
+## JSON values (#1063)
+
+NPS 11.2 sends a JSON, JSONB or JSONPATH value with no fixed encoding.
+When every character of the value exists in LATIN9, the bytes are LATIN9
+(`é` is `e9`). When one character does not, the bytes are the UTF-8 form
+of the whole value. The wire has no marker.
+
+The driver decodes such a value as UTF-8. If the bytes are not valid
+UTF-8, it decodes them as LATIN9. It never raises `CharacterDecodeError`
+for these types in this mode. The value is the JSON text as `str`; use
+`json.loads(value)` to parse it.
+
+`connect(json_encoding=...)` forces one decode:
+
+| Value | Decode |
+|---|---|
+| `'auto'` (default) | UTF-8, then LATIN9 when the bytes are not valid UTF-8 |
+| `'utf8'` | UTF-8 only. Invalid bytes raise `CharacterDecodeError` (22021). |
+| `'latin9'` | LATIN9 only |
+
+Known limit of the server: a LATIN9 value whose bytes are also valid
+UTF-8 reads as the UTF-8 text. Example: `Ã©` (bytes `c3 a9`) reads as
+`é`. The bytes cannot show this case. If all your JSON text is LATIN9,
+set `json_encoding='latin9'`.
+
+NCHAR and NVARCHAR stay strict UTF-8. CHAR and VARCHAR use
+`char_varchar_encoding`. NPS 7.2 has no JSON types.
+
+## Cancel and timeouts
+
+- `conn.cancel()` and `cursor.cancel()` send a cancel request for the
+  running statement. They are safe to call from another thread.
+- `conn.query_timeout` and `cursor.query_timeout` (seconds, 0 = no limit)
+  end a statement that runs too long with `QueryTimeoutError`. The
+  `query_timeout` session setting gives the start value.
+- `timeout` in `connect()` is the socket timeout in seconds.
+- TCP keepalive is on by default: a dead server of an idle connection is
+  found in about 2 minutes (`tcp_keepalive_idle=60`,
+  `tcp_keepalive_interval=15`, `tcp_keepalive_count=4`).
+
+
+## Links
+
+- PyPI: [smartwire](https://pypi.org/project/smartwire/), and the alias [smartwire-python](https://pypi.org/project/smartwire-python/)
+- Change log: [`driver-src/README-SMART.md`](driver-src/README-SMART.md)
+- SQLAlchemy dialect: [`../smartwire-sqlalchemy`](../smartwire-sqlalchemy/README.md)
+- In-database analytics: [`../smartwire-pyida`](../smartwire-pyida/README.md)
+- Issues: [github.com/smart-associates/smartwire/issues](https://github.com/smart-associates/smartwire/issues)
+
 ## API reference
 
 Everything below is read from `driver-src/smartwire` on `main`. The module is `smartwire` (`import smartwire`). The DB-API values are `apilevel = "2.0"`, `threadsafety = 1` (share the module, not a connection or a cursor) and `paramstyle = "qmark"` (`?` markers). This section lists names, signatures and defaults. The sections above explain the behaviour in detail.
@@ -390,7 +700,8 @@ conn = smartwire.connect(user="alice", host="nps-host.example.com",
 | `datestyle` | str | `'ISO'` | `'ISO'` is the only value the driver reads. See "Dates and `connect()` options". |
 | `logLevel` | int or None | `-1` | `-1` or `None` sets no level (the application's logging decides). 0 DEBUG, 1 INFO, 2 WARNING, or a `logging` level. |
 | `tcp_keepalive` | bool | `True` | TCP keepalive. See "TCP keepalive (#257)". |
-| `char_varchar_encoding` | str | `'latin9'` | Python codec for CHAR and VARCHAR. An unknown codec raises before a socket opens. |
+| `char_varchar_encoding` | str | `'latin9'` | Python codec for CHAR and VARCHAR, in any case; `latin-9` is also accepted. An unknown codec raises before a socket opens. |
+| `json_encoding` | str | `'auto'` | Decode of JSON, JSONB and JSONPATH values: `'auto'`, `'utf8'` or `'latin9'`. See "JSON values (#1063)". Another value raises before a socket opens. |
 | `logOptions` | `LogOptions` | `LogOptions.Inherit` | `Inherit` follows the application's logging. `Logfile` also writes a log file. |
 | `pgOptions` | str | `None` | Sent to the server in the startup message. |
 | `kerberos` | bool | `False` | Authenticate from the Kerberos ticket cache. See "Kerberos authentication". |
@@ -424,11 +735,11 @@ check = smartwire.session_state(conn.session_id, user="alice", host="nps-host.ex
 | `commit()` | `-> None` | Commits the open transaction. With none open, it sends nothing. Raises `TransactionRolledBackError` for a failed transaction and `CommitOutcomeUnknownError` when the link breaks during the COMMIT. |
 | `rollback()` | `-> None` | Rolls back the open transaction. With none open, it sends nothing. |
 | `close()` | `-> None` | Closes the connection. An open transaction is rolled back by the server. Raises `ConnectionClosedError` when already closed. |
-| `cancel()` | `-> bool` | Sends a cancel request for the running statement. Safe to call from another thread. Returns `False` when no statement runs. |
+| `cancel()` | `-> bool` | Sends a cancel request for the running statement. Safe to call from another thread. Returns `False` when no statement runs. When the answer may be complete already (an open stream), the request goes out only when the driver must wait for the server, so that a cancel never aborts an idle transaction (#1025). |
 | `autocommit` | property, bool, default `True` | `False` starts a transaction with `BEGIN` before the first statement. Setting `True` with an open transaction commits it. |
 | `in_transaction` | bool, read it | `True` while a transaction is open. |
 | `session_id` | property, int or `None` | Server session id (`_V_SESSION.PID`). It stays readable after the connection is lost. |
-| `query_timeout` | number, seconds | Per-statement limit. It starts from the `query_timeout` session setting. 0 means no limit. A statement over the limit raises `QueryTimeoutError`. |
+| `query_timeout` | number, seconds | Per-statement limit. It starts from the `query_timeout` session setting. 0 means no limit. A statement over the limit raises `QueryTimeoutError`. The cancel goes out only while the server still works on the statement: never after the complete answer is here (#1025). |
 | `executemany_bulk_rows` | int | The value of the connect option. |
 | `with` | context manager | `__exit__` calls `close()` and ignores `ConnectionClosedError`. |
 
@@ -474,6 +785,9 @@ All classes are in the `smartwire` namespace and derive from PEP 249: `Warning`,
 | `TransactionRolledBackError` | `OperationalError` | `commit()` ended in a rollback (`sqlstate` 40000). |
 | `CommitOutcomeUnknownError` | `OperationalError` | The link broke during COMMIT (`sqlstate` 08007). |
 | `ClientFileError` | `OperationalError`, `ProgrammingError` | An external-table client file failed locally. |
+| `ClientReadError` | `DataError` | The client cannot read a value of a row (`sqlstate_source` "client"). The transaction stays usable. |
+| `CharacterDecodeError` | `ClientReadError` | A text value of a row does not decode (`sqlstate` 22021). |
+| `DateValueError` | `ClientReadError` | A BC DATE or TIMESTAMP in typed mode (`sqlstate` 22008). |
 | `ConnectionClosedError` | `InterfaceError` | The connection is closed (`smartwire.core`). |
 
 A server error is raised as `ServerProgrammingError`, `ServerIntegrityError`, `ServerDataError` or `ServerOperationalError` (in `smartwire.core`). Each has `sqlstate`, `sqlstate_source` and `rule` attributes. The mapping is in `error-rules.json`.
@@ -491,7 +805,7 @@ Compared with IBM nzpy at fork point `76434bb`. Rows are verified against `git s
 
 | Kind | Item | IBM nzpy | This build |
 |---|---|---|---|
-| CHANGED | Module name | `import nzpy` | `import smartwire` (package `smartwire-python`) |
+| CHANGED | Module name | `import nzpy` | `import smartwire` (package `smartwire`; `smartwire-python` is an alias) |
 | CHANGED | `connect()` `port` | `5432` | `5480` |
 | CHANGED | `connect()` `char_varchar_encoding` | `'latin'` (Latin-1) | `'latin9'` (ISO 8859-15) |
 | CHANGED | `connect()` `logLevel` | `0` (DEBUG) | `-1` (no level; the application decides) |
@@ -521,7 +835,7 @@ Compared with IBM nzpy at fork point `76434bb`. Rows are verified against `git s
 | NEW | `Connection.session_id`, `Connection.query_timeout`, `Connection.executemany_bulk_rows` | | Session id, time limit, bulk threshold |
 | NEW | `Cursor.nextset()` | | Multi-statement results |
 | NEW | `Cursor.fetch_size`, `Cursor.query_timeout` | | Streaming read size and time limit |
-| NEW | `QueryTimeoutError`, `TransactionAbortedError`, `TransactionRolledBackError`, `CommitOutcomeUnknownError`, `ClientFileError` | | Typed errors |
+| NEW | `QueryTimeoutError`, `TransactionAbortedError`, `TransactionRolledBackError`, `CommitOutcomeUnknownError`, `ClientFileError`, `ClientReadError`, `CharacterDecodeError`, `DateValueError` | | Typed errors |
 | NEW | `ServerProgrammingError`, `ServerIntegrityError`, `ServerDataError`, `ServerOperationalError` | | Server errors with `sqlstate`, `sqlstate_source`, `rule` |
 | NEW | `ssl` keys `ssl_verify`, `ciphers` | | Certificate check level and cipher list |
 | REMOVED | `nzpy.core.interval2tm`, `nzpy.core.EncodeTimeSpan` | Module functions (not in `__all__`) | Gone; the driver formats intervals with `IntervalToText` |
@@ -531,7 +845,7 @@ Compared with IBM nzpy at fork point `76434bb`. Rows are verified against `git s
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire_python-1.17.6+smart.68.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire-0.2.13.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
 `setup.py`). Four files are new: `kerberos.py`, `session.py`,
@@ -539,8 +853,10 @@ attribution notices are unmodified. Six files differ from IBM master
 Every changed hunk is commented, and `README-SMART.md` documents each
 change in full.
 
-The `+smart.N` local version segment marks this as a modified build and
-keeps it distinguishable from any upstream release.
+Up to `1.17.6+smart.69`, the `+smart.N` local version segment marked this
+as a modified build. PyPI refuses a local version, so from 0.2.12 the version
+is the SmartWire release number, and the package description names the IBM
+base (nzpy 1.17.6, commit 76434bb).
 
 We would rather these fixes were upstream than carried here. See the
 Netezza community post for the contribution offer.

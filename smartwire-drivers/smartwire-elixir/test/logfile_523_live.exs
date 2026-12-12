@@ -1,10 +1,24 @@
 # Live #523: with local_data_dir set, a good load loads its rows and the
 # server's log file lands inside the folder; an unload to a path outside the
 # folder is still refused (#44/#48). Variables: SMARTWIRE_TEST_HOSTS,
-# SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD, SMARTWIRE_TEST_DB (SWTEST).
+# SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD, SMARTWIRE_TEST_DB (required).
 # Makes only SW523_T and drops it. Run: elixir test/logfile_523_live.exs
 Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
+
+# (#1074) The test database comes only from SMARTWIRE_TEST_DB: no default.
+defmodule LiveTestDb do
+  def fetch! do
+    case System.get_env("SMARTWIRE_TEST_DB") do
+      v when v in [nil, ""] ->
+        IO.puts("set SMARTWIRE_TEST_DB to the test database: this test has no default database")
+        System.halt(2)
+
+      v ->
+        v
+    end
+  end
+end
 
 hosts = System.fetch_env!("SMARTWIRE_TEST_HOSTS") |> String.split(",", trim: true)
 check = fn host, what, ok, detail ->
@@ -21,7 +35,7 @@ for host <- hosts do
   File.write!(dir <> "/good.dat", "1\n2\n3\n")
 
   {:ok, c} =
-    SmartWire.connect(host: host, database: System.get_env("SMARTWIRE_TEST_DB", "SWTEST"),
+    SmartWire.connect(host: host, database: LiveTestDb.fetch!(),
       user: System.fetch_env!("SMARTWIRE_TEST_USER"), password: System.fetch_env!("SMARTWIRE_TEST_PASSWORD"),
       timeout: 30_000, local_data_dir: dir)
 

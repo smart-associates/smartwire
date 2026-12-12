@@ -24,12 +24,16 @@ smartwire-drivers/smartwire-jdbc/setup/sso-helper/*.exe
 # tracked; it is the dependency declaration, not the lockfile.)
 smartwire-drivers/smartwire-julia/Manifest.toml
 
-# Python wheel builds. The driver-src/ trees are built with `python3 setup.py
-# bdist_wheel`; the wheel that ships is the copy under wheels/, so the build
-# scratch must never be tracked.
+# Python wheel builds. The driver-src/ trees (and the smartwire-python
+# alias-src/, #941) are built with `python -m build`; the wheel that ships is
+# the copy under wheels/, so the build scratch must never be tracked.
 smartwire-drivers/*/driver-src/build/
 smartwire-drivers/*/driver-src/dist/
 smartwire-drivers/*/driver-src/*.egg-info/
+smartwire-drivers/smartwire-python/alias-src/build/
+smartwire-drivers/smartwire-python/alias-src/dist/
+smartwire-drivers/smartwire-python/alias-src/*.egg-info/
+/build-dist/
 
 # `go build ./...` in the Go e2e harness dir emits a binary named after its
 # module (smartwire-go-e2e). The harnesses are //go:build ignore and meant to

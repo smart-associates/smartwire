@@ -260,5 +260,198 @@ err = begin; SmartWire::Client.connect(host: '127.0.0.1', port: slow.port, datab
 check(err.is_a?(SmartWire::Error) && err.message.include?('drain_seconds'), "drain_seconds 0 must be refused, got #{err.inspect}")
 slow.close
 
+# ---- #1026: the cancel and drain after a timeout or an interrupt ---------------------------------
+SmartWire::Client.drain_seconds = 1
+cx = FakeNps.new do |sql, c, f|
+  case sql
+  when 'LONG' then sleep 2.5; c.write(row_desc + data_row(1) + done + ready) # ignores every cancel
+  when 'NEVER' # answers only after a cancel
+    f.wait_cancel(8) ? c.write(CANCELLED) : c.write(row_desc + data_row(0) + done + ready)
+  else c.write(row_desc + data_row(42) + done + ready)
+  end
+end
+mono = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+failing_cancel = lambda do |conn, fail_first|
+  n = 0
+  conn.define_singleton_method(:send_cancel_request) do
+    n += 1
+    next super() if n > fail_first
+
+    warn 'stub: the cancel send failed'
+    false
+  end
+end
+
+# M6. A cancel that cannot be sent (9.9.3, 9.10.3): no deadline starts, the
+# statement runs on, and the driver never reports "cancelled". Before, the
+# driver drained for drain_seconds, closed the socket mid-query and raised
+# 57014 for a statement that the server still ran.
+c6 = connect(cx)
+failing_cancel.(c6, 99)
+c6.query_timeout = 0.2
+t0 = mono.()
+r = begin; c6.query('LONG'); rescue StandardError => e; e; end
+check(r.is_a?(SmartWire::Result) && r.rows == [['1']], "M6 timeout, failed cancel: the statement ran on and gave its rows: #{r.inspect}")
+check(mono.() - t0 > 2.3 && !c6.closed? && !cx.main_eof, "M6: the socket stayed open until the answer: #{(mono.() - t0).round(2)} s")
+c6.query_timeout = 0
+# The interrupt path: the exception stays, but only after the answer is read.
+t0 = mono.()
+err = begin; Timeout.timeout(0.2) { c6.query('LONG') }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+check(err.is_a?(Timeout::Error) && mono.() - t0 > 2.3 && !c6.closed? && ok42?(c6),
+      "M6 interrupt, failed cancel: read to the end, then Timeout::Error: #{err.inspect} #{(mono.() - t0).round(2)} s")
+# A first send that fails, a later one that goes out: the deadline starts at
+# the real send, and the drain ends with the server's answer.
+c6b = connect(cx)
+failing_cancel.(c6b, 1)
+c0 = cx.cancels.size
+err = begin; Timeout.timeout(0.2) { c6b.query('NEVER') }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+check(err.is_a?(Timeout::Error) && cx.cancels.size == c0 + 1 && !c6b.closed? && ok42?(c6b),
+      "M6 retry: the second send went out and the drain ended: #{err.inspect}, cancels #{cx.cancels.size - c0}")
+[c6, c6b].each(&:close)
+
+# S2 (#1025 class). A cancel that reaches NPS after the 'Z' of the
+# statement hits the session while it is idle. Live NPS 7.2 and 11.2
+# (2026-12-11): in a transaction the server then aborts the transaction
+# and sends 'E' "Query was cancelled." and 'Z' (within 10 ms); outside a
+# transaction it sends nothing. This fake does the same.
+late_tx = false
+lx = FakeNps.new do |sql, c, f|
+  case sql
+  when 'BEGIN' then late_tx = true; c.write(done('BEGIN') + ready)
+  when 'ROLLBACK' then late_tx = false; c.write(done('ROLLBACK') + ready)
+  when 'QUICK' then sleep 0.1; c.write(row_desc + data_row(7) + done + ready)
+  when 'ENDS' # completes after the timeout; a cancel that comes after the 'Z' aborts the transaction
+    sleep 0.4
+    c.write(row_desc + data_row(8) + done + ready)
+    c.write(CANCELLED) if late_tx && f.wait_cancel(1)
+  when 'DEAF' # ignores the first cancel; ends at 1.1 s
+    f.wait_cancel(3)
+    sleep 0.2
+    c.write(row_desc + data_row(9) + done + ready)
+  when 'ESPLIT' then c.write(msg('E', "ERROR:  bad\n\0")); c.flush; sleep 1.0; c.write(ready)
+  else c.write(row_desc + data_row(42) + done + ready)
+  end
+end
+# 1. The time runs out while the answer lands: the wait says "not ready",
+# but the 'Z' is on the socket. No cancel, and the statement's result.
+orig_wait = SmartWire.method(:wait_ready)
+stub_wait = lambda do |pred|
+  SmartWire.define_singleton_method(:wait_ready) do |io, dir, t|
+    next orig_wait.call(io, dir, t) unless pred.call(t)
+
+    sleep(t ? [t, 0.4].max : 0.4) # the timer fires late: the data landed meanwhile
+    nil
+  end
+end
+c2a = connect(lx)
+c2a.query_timeout = 0.05
+once = true
+stub_wait.(->(_t) { once && !(once = false) })
+c0 = lx.cancels.size
+r = begin; c2a.query('QUICK'); rescue StandardError => e; e; ensure SmartWire.define_singleton_method(:wait_ready, orig_wait); end
+check(r.is_a?(SmartWire::Result) && r.rows == [['7']], "S2: the answer was in: its result, not 57014: #{r.inspect}")
+check(lx.cancels.size == c0, "S2: no cancel after the 'Z' arrived: #{lx.cancels.size - c0}")
+c2a.close
+# 2. The cancel went out while the statement ran, and the statement still
+# completed. In a transaction the late 'E' and 'Z' follow: the driver reads
+# them and marks the transaction failed. Before, they stayed on the socket
+# and the NEXT statement read them as its own answer.
+c2b = connect(lx)
+c2b.query_timeout = 0.2
+c2b.begin_transaction
+err = begin; c2b.query('ENDS'); nil; rescue StandardError => e; e; end
+check(err.is_a?(SmartWire::QueryTimeoutError) && err.message.include?('aborted'),
+      "S2: the late cancel aborted the transaction: 57014 with a note: #{err.inspect}")
+check(c2b.in_transaction? && c2b.transaction_failed?, 'S2: the late cancel aborted the transaction: the driver says so')
+c2b.query_timeout = 0
+err = begin; c2b.query('SELECT 42'); nil; rescue StandardError => e; e; end
+check(err.is_a?(SmartWire::TransactionAbortedError), "S2: the next statement is refused (25P02), not fed the late 'E': #{err.inspect}")
+c2b.rollback
+check(!c2b.closed? && ok42?(c2b), "S2: after ROLLBACK the connection is in step")
+c2b.close
+# 3. (#1026 note) The second cancel at half the deadline: when the 'Z' is
+# in already, it is not sent.
+SmartWire::Client.drain_seconds = 2 # the second cancel is due 1 s after the first
+c2c = connect(lx)
+stub_wait.(->(t) { t && t > 0.7 && t <= 1.0 }) # the wait that ends at the time of the second cancel
+c0 = lx.cancels.size
+err = begin; Timeout.timeout(0.1) { c2c.query('DEAF') }; nil; rescue Exception => e; e; ensure SmartWire.define_singleton_method(:wait_ready, orig_wait); end # rubocop:disable Lint/RescueException
+check(err.is_a?(Timeout::Error) && !c2c.closed? && ok42?(c2c), "S2 resend: drained: #{err.inspect}")
+check(lx.cancels.size == c0 + 1, "S2 resend: no second cancel after the 'Z' arrived: #{lx.cancels.size - c0}")
+c2c.close
+SmartWire::Client.drain_seconds = 1
+# 5. Client#cancel from another thread, just as the statement ends inside a
+# transaction: the cancel reaches the server after the 'Z'. The driver
+# reads the late 'E' and 'Z' before the call returns.
+c2e = connect(lx)
+c2e.begin_transaction
+Thread.new { sleep 0.25; c2e.cancel } # 'ENDS' answers at 0.4 s; the server applies the cancel after it
+r = begin; c2e.query('ENDS'); rescue StandardError => e; e; end
+# (docs/session-settings.md 9.10.1) The statement completed, but the cancel
+# crossed it and the server aborted the transaction: 57014, connection open.
+check(r.is_a?(SmartWire::Error) && r.sqlstate == '57014' && r.message.include?('aborted'),
+      "S2 cancel(): the late cancel raises 57014 (9.10.1): #{r.inspect}")
+check(c2e.transaction_failed?, 'S2 cancel(): the late cancel aborted the transaction, and the driver says so')
+err = begin; c2e.query('SELECT 42'); nil; rescue StandardError => e; e; end
+check(err.is_a?(SmartWire::TransactionAbortedError), "S2 cancel(): the next statement is not fed the late 'E': #{err.inspect}")
+c2e.rollback
+check(!c2e.closed? && ok42?(c2e), 'S2 cancel(): in step after ROLLBACK')
+c2e.close
+# 4. An interrupt after the server's 'E' (the read of its 'Z'): the
+# statement has ended, so no cancel.
+c2d = connect(lx)
+c0 = lx.cancels.size
+err = begin; Timeout.timeout(0.3) { c2d.query('ESPLIT') }; nil; rescue Exception => e; e; end # rubocop:disable Lint/RescueException
+check(lx.cancels.size == c0, "S2: no cancel after the server's 'E': #{lx.cancels.size - c0}")
+check(!c2d.closed? && ok42?(c2d), "S2: in step after the 'E': #{err.inspect}")
+c2d.close
+lx.close
+
+# S1. The statement completes during the drain after the timeout cancel
+# (the server ignored the cancel, for example in the commit phase): 'C'
+# and 'Z', no 'E'. It was NOT cancelled. Before, the driver said 57014
+# "cancelled", and a caller that retried stored the row twice. Now a
+# distinct error says that it completed and where its work is.
+SmartWire::Client.drain_seconds = 3
+s1tx = false
+s1 = FakeNps.new do |sql, c, f|
+  case sql
+  when 'BEGIN' then s1tx = true; c.write(done('BEGIN') + ready)
+  when 'ROLLBACK', 'COMMIT' then s1tx = false; c.write(done(sql) + ready)
+  when /\A(BEGIN; )?INSERT/
+    f.wait_cancel(2) # the cancel arrives in the commit phase; the server ignores it
+    s1tx = true if sql.start_with?('BEGIN')
+    c.write((sql.start_with?('BEGIN') ? done('BEGIN') : '') + done('INSERT 0 1') + ready)
+  else c.write(row_desc + data_row(42) + done + ready)
+  end
+end
+cs1 = connect(s1)
+cs1.query_timeout = 0.2
+err = begin; cs1.do('INSERT INTO t VALUES (1)'); nil; rescue StandardError => e; e; end
+check(err.is_a?(SmartWire::CompletedAfterTimeoutError) && !err.is_a?(SmartWire::QueryTimeoutError),
+      "S1 autocommit: a distinct error, never 57014: #{err.inspect}")
+check(err&.message.to_s.include?('INSERT 0 1') && err.message.include?('committed') && err.sqlstate != '57014',
+      "S1 autocommit: the error names the tag and the commit: #{err&.message}")
+check(!cs1.closed? && !cs1.in_transaction? && ok42?(cs1), 'S1 autocommit: in step')
+cs1.begin_transaction
+n = s1.seen.size
+err = begin; cs1.do('INSERT INTO t VALUES (2)'); nil; rescue StandardError => e; e; end
+check(err.is_a?(SmartWire::CompletedAfterTimeoutError) && err.message.include?('open transaction'),
+      "S1 in a transaction: the work is in the open transaction: #{err.inspect}")
+check(cs1.in_transaction? && !cs1.transaction_failed? && !s1.seen[n..].include?('ROLLBACK'),
+      "S1 in a transaction: the transaction stays open and usable: #{s1.seen[n..].inspect}")
+cs1.commit
+# A text that opens the transaction itself: the driver must not roll back a
+# statement that completed (the old rule rolled back after a cancelled BEGIN).
+n = s1.seen.size
+err = begin; cs1.query('BEGIN; INSERT INTO t VALUES (3)'); nil; rescue StandardError => e; e; end
+check(err.is_a?(SmartWire::CompletedAfterTimeoutError) && cs1.in_transaction? && !s1.seen[n..].include?('ROLLBACK'),
+      "S1 BEGIN in the text: no ROLLBACK of the completed work: #{err.inspect} #{s1.seen[n..].inspect}")
+cs1.rollback
+cs1.close
+s1.close
+
+SmartWire::Client.drain_seconds = 4
+cx.close
 fake.close
 finish!

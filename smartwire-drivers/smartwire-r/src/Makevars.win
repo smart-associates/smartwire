@@ -1,0 +1,5 @@
+# Windows: the compiled transport uses POSIX sockets, and the driver has no
+# Kerberos on Windows. The package builds without TLS and without Kerberos
+# there; sw_connect() refuses both with a clear error (Issue #988).
+PKG_CPPFLAGS =
+PKG_LIBS =

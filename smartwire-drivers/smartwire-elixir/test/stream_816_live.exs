@@ -3,14 +3,28 @@
 # Run "big" only on NPS 11.2. Never closes a client in the middle of a query.
 #
 #   SMARTWIRE_TEST_HOSTS=host SMARTWIRE_TEST_USER=... SMARTWIRE_TEST_PASSWORD=... \
-#   SMARTWIRE_TEST_DB=SWTEST SMARTWIRE_816_MODE=small|big|bigquery \
+#   SMARTWIRE_TEST_DB=.. SMARTWIRE_816_MODE=small|big|bigquery \
 #     elixir test/stream_816_live.exs
 Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
 
+# (#1074) The test database comes only from SMARTWIRE_TEST_DB: no default.
+defmodule LiveTestDb do
+  def fetch! do
+    case System.get_env("SMARTWIRE_TEST_DB") do
+      v when v in [nil, ""] ->
+        IO.puts("set SMARTWIRE_TEST_DB to the test database: this test has no default database")
+        System.halt(2)
+
+      v ->
+        v
+    end
+  end
+end
+
 env = fn k -> System.get_env(k) || "" end
 [host | _] = env.("SMARTWIRE_TEST_HOSTS") |> String.split(",", trim: true)
-db = case env.("SMARTWIRE_TEST_DB") do "" -> "SWTEST"; d -> d end
+db = LiveTestDb.fetch!()
 mode = case env.("SMARTWIRE_816_MODE") do "" -> "small"; m -> m end
 
 conn = fn extra ->

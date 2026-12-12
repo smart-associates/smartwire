@@ -13,6 +13,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "smartwire-python-async"))
 import smartwire_async  # noqa: E402
+sys.path.insert(0, HERE)
+from _fake_stream import FakeRowStream  # noqa: E402  (#991: the tap streams)
 
 SQL = []
 
@@ -27,11 +29,20 @@ class _Conn:
         return await self.query_params(sql, [])
 
     async def query_params(self, sql, params):
+        return self._result(sql, params)
+
+    def _result(self, sql, params):
         SQL.append((sql, params))
         return _Res([("ID", 23), ("TS", 1184), ("D", 1082), ("F", 701)],
                     [["1", "2020-02-29 12:00:00.5", "0044-03-15 BC", "NaN"],
                      ["2", "2026-12-08 23:17", "-043-03-15", "Infinity"],
                      ["4", None, "2020-01-01", "1.5"]])
+
+    def stream(self, sql, params=None, fetch_size=1000, timeout=None):
+        if params is not None:   # as smartwire_async 0.3.27 stream(sql, params)
+            sql = smartwire_async._render_params(sql, params)
+        res = self._result(sql, [])
+        return FakeRowStream(res.columns, res.rows)
 
     async def close(self):
         pass
@@ -89,7 +100,9 @@ CAT = put("cat.json", {"streams": [
     {"tap_stream_id": "x2", "metadata": [{"breadcrumb": [], "metadata": {"selected": False}}]}]})
 msgs = run("--config", CFG, "--catalog", CAT, "--state", STATE)
 assert {m["stream"] for m in msgs if m["type"] == "SCHEMA"} == {"x1"}, msgs
-assert SQL == [("SELECT * FROM (SELECT * FROM t) _sw_inc WHERE ID >= ? ORDER BY ID", ["4"])], SQL
+# #991: the tap streams the rows; the bookmark is rendered as a literal.
+assert SQL == [("SELECT * FROM (SELECT * FROM t\n) _sw_probe LIMIT 0", []),
+               ("SELECT * FROM (SELECT * FROM t\n) _sw_inc WHERE ID >= '4' ORDER BY ID", [])], SQL
 BAD = put("bad.json", {"streams": [{"tap_stream_id": "nope", "selected": True}]})
 try:
     run("--config", CFG, "--catalog", BAD)

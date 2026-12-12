@@ -37,7 +37,7 @@ We built this for the Netezza community rather than as a product of our own. If 
 
 ---
 
-**Running Netezza? Let's talk.** Smart Associates has been engineering on IBM® Netezza® for two decades: disaster recovery, migrations, performance, and the deep platform work in between. [info@smart-associates.biz](mailto:info@smart-associates.biz) · [smart-associates.biz](https://smart-associates.biz) · +44 (208) 133 6008
+**Running Netezza? Let's talk.** Smart Associates has been engineering on IBM® Netezza® for two decades: disaster recovery, migrations, performance, and the deep platform work in between. [smartwire-support@smart.associates](mailto:smartwire-support@smart.associates) · [smart-associates.biz](https://smart-associates.biz) · +44 (208) 133 6008
 
 *© 2026 Smart Associates Limited*
 

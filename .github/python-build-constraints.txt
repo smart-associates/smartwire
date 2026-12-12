@@ -1,0 +1,11 @@
+# The Python build tools of the SmartWire Python packages (#941).
+# ci.yml and pypi-publish.yml set PIP_CONSTRAINT to this file. pip then
+# applies it also inside the isolated build environment of `python -m build`,
+# so a tag build uses the setuptools that CI proved. scripts/ci/
+# python_packages.py build depends on these versions for byte-identical
+# rebuilds. Change a version here only together with a green CI run.
+build==1.4.4
+setuptools==84.2.1
+wheel==0.48.0
+twine==6.2.0
+trove-classifiers==2026.9.21.13

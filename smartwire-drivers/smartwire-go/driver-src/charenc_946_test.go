@@ -40,7 +40,9 @@ func readRow946(t *testing.T, typ int, val []byte, enc charEncoding, dest []driv
 		rec = binary.LittleEndian.AppendUint16(rec, uint16(len(val)+2))
 		rec = append(rec, val...)
 	}
-	cn := &conn{c: newFeedConn(dbosRow(rec)), respOpen: true, charVarcharEnc: enc}
+	// #999: a decode error reads the answer to its 'Z', so the feed holds
+	// the end of the answer too.
+	cn := &conn{c: newFeedConn(wireJoin(dbosRow(rec), wireTag("SELECT"), wireReady())), respOpen: true, charVarcharEnc: enc}
 	res := &rows{cn: cn, dbosTupleDescriptor: d}
 	return cn, guarded(t, "946", cn, func() error { return res.Next(dest) })
 }

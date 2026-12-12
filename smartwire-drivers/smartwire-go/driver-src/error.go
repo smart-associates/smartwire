@@ -46,7 +46,14 @@ type Error struct {
 	// (#817); Error() returns it without the "pq: " prefix, as before.
 	raw    string
 	hasRaw bool
+	// cause is the client-side reason of an error that the driver makes
+	// itself, for example a value that is not valid UTF-8 (#999). Unwrap
+	// gives it, so errors.Is sees the reason.
+	cause error
 }
+
+// Unwrap returns the client-side reason of a driver-made error, or nil.
+func (err *Error) Unwrap() error { return err.cause }
 
 // ErrorCode is a five-character error code.
 type ErrorCode string

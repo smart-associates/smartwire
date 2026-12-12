@@ -70,6 +70,11 @@ from sqlalchemy.types import DATE
 from sqlalchemy.types import VARBINARY
 from sqlalchemy.types import TEXT
 
+# #1019: the catalog queries and the DDL rules come from the driver package
+# (the shared file catalog-queries.json), for the smartwire and the pyodbc
+# connector alike.
+from smartwire import catalog as _catalog
+
 # Logging (Smart Associates fork): the upstream module called
 # logging.basicConfig(filename='smartwire_sqlalchemy.log') AT IMPORT TIME, writing to the
 # process CWD. Two processes importing smartwire_sqlalchemy then contend on the same file
@@ -767,6 +772,74 @@ class NetezzaTypeCompiler(compiler.GenericTypeCompiler):
 class NetezzaIdentifierPreparer(compiler.IdentifierPreparer):
     reserved_words = RESERVED_WORDS
 
+# #1019: the key of Connection.info that keeps the NPS version of the
+# DBAPI connection, so the catalog module reads it once.
+_CATALOG_VERSION_KEY = "smartwire_catalog_nps_version"
+
+
+def _catalog_true(value):
+    """A BOOLEAN catalog value. An ODBC driver can give 't' / 'f' text."""
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "f", "false", "0", "no")
+    return bool(value)
+
+
+class _CatalogCursor(object):
+    """The cursor that smartwire.catalog uses on a SQLAlchemy connection."""
+
+    def __init__(self, connection):
+        self._connection = connection
+        self.description = None
+        self._rows = []
+
+    def execute(self, statement, parameters=None):
+        # exec_driver_sql sends the text as it is, with '?' placeholders,
+        # and wraps a driver error in the SQLAlchemy error classes.
+        if parameters:
+            result = self._connection.exec_driver_sql(statement,
+                                                      tuple(parameters))
+        else:
+            result = self._connection.exec_driver_sql(statement)
+        self.description = [(name,) for name in result.keys()]
+        self._rows = [tuple(row) for row in result.fetchall()]
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def close(self):
+        self._rows = []
+
+
+class _CatalogConnection(object):
+    """#1019: lets smartwire.catalog run its statements through a
+    SQLAlchemy Connection. The NPS version stays in Connection.info, which
+    lives as long as the DBAPI connection."""
+
+    def __init__(self, connection):
+        self._connection = connection
+        version = self._info().get(_CATALOG_VERSION_KEY)
+        if version is not None:
+            setattr(self, _catalog.VERSION_ATTRIBUTE, version)
+
+    def _info(self):
+        try:
+            return self._connection.info
+        except NotImplementedError:
+            # The connection of Dialect.initialize() (the first connect)
+            # has no info. SQLAlchemy reads a NotImplementedError of
+            # _get_server_version_info as "no version", so it must not
+            # leave this class: the version is then read again later.
+            return {}
+
+    def cursor(self):
+        return _CatalogCursor(self._connection)
+
+    def keep_version(self):
+        version = getattr(self, _catalog.VERSION_ATTRIBUTE, None)
+        if version is not None:
+            self._info()[_CATALOG_VERSION_KEY] = version
+
+
 class NetezzaInspector(reflection.Inspector):
     def __init__(self, conn):
         log.debug("-->")
@@ -817,6 +890,33 @@ class NetezzaInspector(reflection.Inspector):
             return self.dialect.get_view_names(
                 conn, schema, info_cache=self.info_cache, include=include
             )
+
+    def get_procedure_names(self, schema=None):
+        """#1019: the names of the stored procedures in `schema`."""
+        with self._operation_context() as conn:
+            return self.dialect.get_procedure_names(
+                conn, schema, info_cache=self.info_cache)
+
+    def get_procedures(self, schema=None):
+        """#1019: one dict for each procedure overload, with the keys
+        name, arguments, returns, signature and comment."""
+        with self._operation_context() as conn:
+            return self.dialect.get_procedures(
+                conn, schema, info_cache=self.info_cache)
+
+    def get_ddl_statements(self, kind, name, schema=None, **more):
+        """#1019: the DDL of one object as a list of statements, in the
+        order to run them. kind is 'table', 'view', 'procedure', 'synonym'
+        or 'sequence'. A procedure needs arguments=, the 'arguments' text
+        of get_procedures()."""
+        with self._operation_context() as conn:
+            return self.dialect.get_ddl_statements(
+                conn, kind, name, schema, **more)
+
+    def get_ddl(self, kind, name, schema=None, **more):
+        """#1019: the DDL of one object as one text. To run it, execute
+        each statement of get_ddl_statements() on its own."""
+        return "\n".join(self.get_ddl_statements(kind, name, schema, **more))
 
 class NetezzaExecutionContext(default.DefaultExecutionContext):
     #referenced
@@ -1021,260 +1121,267 @@ class NetezzaDialect(default.DefaultDialect):
         log.debug("-->")
         return True if self.system_case == "lowercase" else False
 
+    # ---------------------------------------------------------- catalog
+    # #1019: every catalog query of the reflection methods comes from
+    # smartwire.catalog, which reads the shared file catalog-queries.json.
+    # Before, each method held its own SQL text, so the dialect and the
+    # other drivers could read the catalog in different ways.
+
+    def _catalog_rows(self, connection, key, **params):
+        """The rows (dicts) of the catalog query `key`. The statement runs
+        through the SQLAlchemy connection, so events, logging and the
+        error classes of SQLAlchemy apply. A failed read raises."""
+        adapter = _CatalogConnection(connection)
+        try:
+            return _catalog.query(adapter, key, **params)
+        finally:
+            adapter.keep_version()
+
+    def _catalog_names(self, connection, table_name, schema):
+        """(schema, name) as NPS stores them."""
+        if schema is None:
+            schema = self._get_current_schema_name(connection)
+        if not self.is_system_in_lowercase():
+            table_name = self.denormalize_name(table_name)
+            schema = self.denormalize_name(schema)
+        return str(schema), str(table_name)
+
+    def _catalog_schema(self, connection, schema):
+        if schema is None:
+            schema = self._get_current_schema_name(connection)
+        if not self.is_system_in_lowercase():
+            schema = self.denormalize_name(schema)
+        return str(schema)
+
+    def _catalog_one(self, connection, key, **params):
+        """The rows of an exact lookup, or None when the object is not
+        there. Every other failure raises."""
+        try:
+            return self._catalog_rows(connection, key, **params)
+        except _catalog.ObjectNotFoundError:
+            return None
+
     #referenced
     def has_table(self, connection, table_name, schema=None, **kw):
         log.debug("-->")
-        if schema is None:
-            schema = self._get_current_schema_name(connection)
-        log.debug("has_table_details : " + schema + "-" + table_name)
-        if not self.is_system_in_lowercase(): 
-            table_name=self.denormalize_name(table_name)
-            schema=self.denormalize_name(schema)
-        log.debug("has_table_details after denormalize : " + schema + "-" + table_name)
-        cursor = connection.execute(
-            sql.text( 'select count(*) from _v_table where objid > 200000 and tablename = :name and schema = :schema'
-            ).bindparams(
-                sql.bindparam( "name", str(table_name), type_ = sqltypes.Unicode ),
-                sql.bindparam( "schema", str(schema), type_ = sqltypes.Unicode )
-                )
-        )
-        resultList = cursor.first()
-        val = bool(resultList[0])
-        log.debug(resultList)
-        log.debug(val)
-        if val:
-            log.info("Already Exist"  )
-        return val 
+        schema, table_name = self._catalog_names(connection, table_name, schema)
+        if self._catalog_one(connection, "table", schema=schema,
+                             relation=table_name) is not None:
+            return True
+        # SQLAlchemy 2.0: has_table() is also true for a view. A CREATE
+        # TABLE with the name of a view fails on NPS.
+        return self._catalog_one(connection, "view", schema=schema,
+                                 view=table_name) is not None
 
     #referenced
     def has_sequence(self, connection, sequence_name, schema=None, **kw):
         log.debug("-->")
-        if schema is None:
-            schema = self._get_current_schema_name(connection)
-        if not self.is_system_in_lowercase():
-            sequence_name=self.denormalize_name(sequence_name)
-            schema=self.denormalize_name(schema)
-
-        cursor = connection.execute(
-            sql.text( 'select count(*) from _v_sequence where objid > 200000 and seqname = :name and schema = :schema'
-            ).bindparams(
-                sql.bindparam( "name", str(sequence_name), type_ = sqltypes.Unicode ),
-                sql.bindparam( "schema", str(schema), type_ = sqltypes.Unicode )
-                )
-        )
-        resultList = cursor.first()
-        val = bool(resultList[0])
-        log.debug(resultList)
-        log.debug(val)
-        if val:
-            log.info("Already Exist"  )
-        return val 
+        schema, sequence_name = self._catalog_names(
+            connection, sequence_name, schema)
+        return bool(self._catalog_rows(
+            connection, "sequences",
+            schema_pattern=_catalog.escape_like(schema),
+            sequence_pattern=_catalog.escape_like(sequence_name)))
 
     #QueryChange
     def _get_server_version_info(self, connection):
         log.debug("-->")
-        v = connection.execute(text("select version()")).scalar()
-        m = re.match(
-            r".*(?:Release) "
-            r"(\d+)\.?(\d+)?(?:\.(\d+))?(?:\.\d+)?(?:devel|beta)?",
-            v,
-        )
-        if not m:
-            raise AssertionError(
-                "Could not determine version from string '%s'" % v
-            )
-        return tuple([int(x) for x in m.group(1, 2, 3) if x is not None])
+        adapter = _CatalogConnection(connection)
+        try:
+            # (11, 2, 1): the first three numbers, as before.
+            return tuple(_catalog.server_version(adapter)[:3])
+        finally:
+            adapter.keep_version()
 
     @reflection.cache
     def get_table_oid(self, connection, table_name, schema=None, **kw):
+        """Fetch the object id for table_name (a table, a view, a sequence
+        or a synonym). No such object raises NoSuchTableError."""
         log.debug("-->")
-        """Fetch the oid for table_name.
+        schema, name = self._catalog_names(connection, table_name, schema)
+        rows = self._catalog_one(connection, "table", schema=schema,
+                                 relation=name)
+        if rows:
+            return rows[0]["objid"]
+        like = _catalog.escape_like
+        for key, pattern in (("views", "view_pattern"),
+                             ("sequences", "sequence_pattern"),
+                             ("synonyms", "synonym_pattern")):
+            rows = self._catalog_rows(connection, key,
+                                      schema_pattern=like(schema),
+                                      **{pattern: like(name)})
+            if rows:
+                return rows[0]["objid"]
+        raise exc.NoSuchTableError(table_name)
 
-        Several reflection methods require the table oid.  The idea for using
-        this method is that it can be fetched one time and cached for
-        subsequent calls.
-        """
-        table_oid = None
-        if schema is None:
-            schema = self._get_current_schema_name(connection)
-        if not self.is_system_in_lowercase():
-            table_name=self.denormalize_name(table_name)
-            schema=self.denormalize_name(schema)
-
-        cursor = connection.execute(
-            sql.text( 'select objid from _v_table where objid > 200000 and tablename = :name and schema = :schema'
-            ).bindparams(
-                sql.bindparam( "name", str(table_name), type_ = sqltypes.Unicode ),
-                sql.bindparam( "schema", str(schema), type_ = sqltypes.Unicode )
-                )
-        )        
-        table_oid = cursor.scalar()
-        if table_oid is None:
-            cursor = connection.execute(
-                sql.text( 'select objid from _v_object_data where objid > 200000 and objname = :name and schema = :schema'
-                ).bindparams(
-                    sql.bindparam( "name", str(table_name), type_ = sqltypes.Unicode ),
-                    sql.bindparam( "schema", str(schema), type_ = sqltypes.Unicode )
-                )
-            )
-            table_oid = cursor.scalar()
-        if table_oid is None:
-            raise exc.NoSuchTableError(table_name)
-        return table_oid
+    def _require_relation(self, connection, table_name, schema, **kw):
+        """Raise NoSuchTableError when the relation is not there. The key
+        queries give no row for a table with no key and for a table that
+        does not exist; this lookup tells the two cases apart."""
+        self.get_table_oid(connection, table_name, schema,
+                           info_cache=kw.get("info_cache"))
 
     @reflection.cache
     def get_schema_names(self, connection, **kw):
         log.debug("-->")
-        result = connection.execute(
-                text("SELECT schema FROM _v_schema "
-                     "WHERE schemaid > 200000 "
-                     "ORDER BY schema"))
-        schema_name = [name[0] for name in result]
-        return schema_name
+        return [r["schema"] for r in self._catalog_rows(connection, "schemas")]
+
+    def _table_names(self, connection, schema, objtype=None):
+        params = {}
+        if schema is not None:
+            params["schema_pattern"] = _catalog.escape_like(schema)
+        if objtype is not None:
+            params["objtype_pattern"] = _catalog.escape_like(objtype)
+        # get_columns normalises the names (#339). The table names must use
+        # the same case, or SQLAlchemy cannot find a reflected table (#432).
+        return [self.normalize_name(r["tablename"])
+                for r in self._catalog_rows(connection, "tables", **params)]
 
     @reflection.cache
     def get_table_names(self, connection, schema=None, **kw):
         log.debug("-->")
-        if schema is None:
-            schema = self._get_current_schema_name(connection)
-        if not self.is_system_in_lowercase():
-            schema=self.denormalize_name(schema)
-
-        result = connection.execute(
-            sql.text( 'select tablename as name from _v_table where objid > 200000 and schema = :schema'
-            ).bindparams(
-                sql.bindparam( "schema", str(schema), type_ = sqltypes.Unicode )
-                )
-        )
-        # get_columns normalises the names (#339). The table names must use
-        # the same case, or SQLAlchemy cannot find a reflected table (#432).
-        table_names = [self.normalize_name(r[0]) for r in result]
-        return table_names
+        return self._table_names(connection,
+                                 self._catalog_schema(connection, schema))
 
     @reflection.cache
     def _get_foreign_table_names(self, connection, schema=None, **kw):
         log.debug("-->")
-        if schema is None:
-            schema = self._get_current_schema_name(connection)
-        if not self.is_system_in_lowercase():
-            schema=self.denormalize_name(schema)
-
-        result = connection.execute(
-            sql.text( "select tablename as name from _v_table where objid > 200000 and schema = :schema and relkind = 'f' "
-            ).bindparams(
-                sql.bindparam( "schema", str(schema), type_ = sqltypes.Unicode )
-                )
-        )
-        table_names = [self.normalize_name(r[0]) for r in result]
-        return table_names
+        # #1019: the old query read a column RELKIND, which _v_table does
+        # not have, so the call always failed. The foreign tables of NPS
+        # are the external tables.
+        return self._table_names(connection,
+                                 self._catalog_schema(connection, schema),
+                                 "EXTERNAL TABLE")
 
     @reflection.cache
     def get_temp_table_names(self, connection, **kw):
-        literal = 'TEMP TABLE'
-        if self.is_system_in_lowercase():
-            literal = 'temp table'
-        result = connection.execute(
-            sql.text( "select tablename as name from _v_table where objid > 200000 and objtype = :literal "
-            ).bindparams(
-                sql.bindparam( "literal", str(literal), type_ = sqltypes.Unicode )
-                )
-        )
-        temp_table = [self.normalize_name(row[0]) for row in result]
-        return temp_table
+        return self._table_names(connection, None, "TEMP TABLE")
 
     @reflection.cache
     def get_view_names(
         self, connection, schema=None, include=("plain", "materialized"), **kw
     ):
         log.debug("-->")
-        if schema is None:
-            schema = self._get_current_schema_name(connection)
-        if not self.is_system_in_lowercase():
-            schema=self.denormalize_name(schema)
+        schema = self._catalog_schema(connection, schema)
+        return [self.normalize_name(r["viewname"]) for r in self._catalog_rows(
+            connection, "views", schema_pattern=_catalog.escape_like(schema))]
 
-        result = connection.execute(
-            sql.text(
-            "select viewname as name from _v_view where objid > 200000 and schema = :schema" 
-            ).columns(viewname=sqltypes.Unicode),
-            {"schema": schema if schema is not None else self.default_schema_name},
-        )
-        view_name = [self.normalize_name(r[0]) for r in result]
-        return view_name
+    @reflection.cache
+    def get_sequence_names(self, connection, schema=None, **kw):
+        """#1019: the sequences of a schema (Inspector.get_sequence_names)."""
+        log.debug("-->")
+        schema = self._catalog_schema(connection, schema)
+        return [self.normalize_name(r["seqname"]) for r in self._catalog_rows(
+            connection, "sequences",
+            schema_pattern=_catalog.escape_like(schema))]
+
+    @reflection.cache
+    def get_procedure_names(self, connection, schema=None, **kw):
+        """#1019: the stored procedures of a schema, each name once. An
+        overloaded procedure has several rows in get_procedures()."""
+        log.debug("-->")
+        names = []
+        for row in self.get_procedures(connection, schema,
+                                       info_cache=kw.get("info_cache")):
+            if row["name"] not in names:
+                names.append(row["name"])
+        return names
+
+    @reflection.cache
+    def get_procedures(self, connection, schema=None, **kw):
+        """#1019: one dict for each procedure overload: name, arguments
+        (the text that get_ddl needs), returns, signature and comment."""
+        log.debug("-->")
+        schema = self._catalog_schema(connection, schema)
+        return [{"name": self.normalize_name(r["procedure"]),
+                 "arguments": r["arguments"], "returns": r["returns"],
+                 "signature": r["proceduresignature"],
+                 "comment": r["description"]}
+                for r in self._catalog_rows(
+                    connection, "procedures",
+                    schema_pattern=_catalog.escape_like(schema))]
+
+    def get_ddl_statements(self, connection, kind, name, schema=None, **more):
+        """#1019: the DDL of one object as a list of statements, from the
+        rules of the shared catalog file. kind is 'table', 'view',
+        'procedure', 'synonym' or 'sequence'. A procedure needs
+        arguments=, the 'arguments' text of get_procedures(). No such
+        object raises NoSuchTableError."""
+        log.debug("-->")
+        schema, name = self._catalog_names(connection, name, schema)
+        if str(kind).lower() == "sequence" and more.get("database") is None:
+            # The sequence rule needs the database name as NPS stores it.
+            rows = self._catalog_rows(
+                connection, "sequences",
+                schema_pattern=_catalog.escape_like(schema),
+                sequence_pattern=_catalog.escape_like(name))
+            if not rows:
+                raise exc.NoSuchTableError(name)
+            more["database"] = rows[0]["database"]
+        adapter = _CatalogConnection(connection)
+        try:
+            return _catalog.ddl_statements(adapter, kind, name, schema, **more)
+        except _catalog.ObjectNotFoundError:
+            raise exc.NoSuchTableError(name) from None
+        finally:
+            adapter.keep_version()
 
     @reflection.cache
     def get_view_definition(self, connection, view_name, schema=None, **kw):
         log.debug("-->")
-        if schema is None:
-            schema = self._get_current_schema_name(connection)
-
-        if not self.is_system_in_lowercase():
-            view_name=self.denormalize_name(view_name)
-            schema=self.denormalize_name(schema)
-
-
-        definition = connection.scalar(
-            sql.text(
-                "select definition from _v_view where viewname = :view_name and schema = :schema"
-            ).columns(definition=sqltypes.Unicode),
-            {"schema": schema if schema is not None else self.default_schema_name,
-             "view_name": view_name},
-        )
-        return definition
+        schema, name = self._catalog_names(connection, view_name, schema)
+        rows = self._catalog_one(connection, "view", schema=schema, view=name)
+        if rows is None:
+            # Before, a view that is not there gave None, which reads as
+            # "a view with no definition".
+            raise exc.NoSuchTableError(view_name)
+        return rows[0]["definition"]
 
     @reflection.cache
     def get_columns(self, connection, table_name, schema=None, **kw):
         log.debug("-->")
-        table_oid = self.get_table_oid(
-            connection, table_name, schema, info_cache=kw.get("info_cache")
-        )
-        s = sql.text("SELECT CAST(a.attname AS VARCHAR(128)) as name, a.atttypid as typeid, "
-                "coldefault as defaultval,not a.attnotnull as nullable, a.attcolleng as length, a.format_type, "
-                "description FROM _v_relation_column a WHERE a.objid = :table_oid ORDER BY a.attnum ").columns(table_oid=sqltypes.Unicode)
-                
-        c = connection.execute(s, {"table_oid": table_oid})
-        rows = c.fetchall()
+        schema, name = self._catalog_names(connection, table_name, schema)
+        rows = self._catalog_one(connection, "columns", schema=schema,
+                                 relation=name)
+        if rows is None:
+            raise exc.NoSuchTableError(table_name)
         # format columns
         columns = []
-        for name, typeid, defaultval, nullable, length, format_type,description in rows:
+        for row in rows:
+            typeid, format_type = row["atttypid"], row["format_type"]
             coltype_class, has_length = oid_datatype_map[typeid]
             if coltype_class is sqltypes.Numeric:
-                if self.is_system_in_lowercase():               
-                    precision, scale = re.match(r'numeric\((\d+),(\d+)\)', format_type).groups()
-                else:
-                    precision, scale = re.match(r'NUMERIC\((\d+),(\d+)\)', format_type).groups()
-
+                precision, scale = re.match(
+                    r'numeric\((\d+),(\d+)\)', format_type, re.I).groups()
                 coltype = coltype_class(int(precision), int(scale))
             elif has_length:
-                coltype = coltype_class(length)
+                coltype = coltype_class(row["attcolleng"])
             else:
                 coltype = coltype_class()
             columns.append({
                 # The dialect sets requires_name_normalize, so SQLAlchemy
                 # expects lower case for a case-insensitive name (#339).
-                'name': self.normalize_name(name),
+                'name': self.normalize_name(row["attname"]),
                 'type': coltype,
-                'nullable': nullable,
-                'default': defaultval,
-                'comment': description,
+                'nullable': not _catalog_true(row["attnotnull"]),
+                'default': row["coldefault"],
+                'comment': row["description"],
             })
         return columns
 
     @reflection.cache
     def get_pk_constraint(self, connection, table_name, schema=None, **kw):
         log.debug("-->")
-        table_oid = self.get_table_oid(
-            connection, table_name, schema, info_cache=kw.get("info_cache")
-        )
+        self._require_relation(connection, table_name, schema, **kw)
+        schema, name = self._catalog_names(connection, table_name, schema)
         # Use the same case as get_columns, or SQLAlchemy matches no column
-        # and the reflected table has no primary key. ORDER BY conseq keeps
-        # the key order of the constraint (#432).
-        PK_SQL = ("select attname, constraintname from _v_relation_keydata "
-                  "where objid = :table_oid and contype = 'p' order by conseq")
-        c = connection.execute(sql.text(PK_SQL), {"table_oid": table_oid})
-        rows = c.fetchall()
-        cols = [self.normalize_name(r[0]) for r in rows]
-        name = self.normalize_name(rows[0][1]) if rows else None
-        return {"constrained_columns": cols, "name": name}        
+        # and the reflected table has no primary key. The query keeps the
+        # key order of the constraint (#432).
+        rows = self._catalog_rows(connection, "primary_key", schema=schema,
+                                  relation=name)
+        cols = [self.normalize_name(r["attname"]) for r in rows]
+        name = self.normalize_name(rows[0]["constraintname"]) if rows else None
+        return {"constrained_columns": cols, "name": name}
 
     @reflection.cache
     def get_foreign_keys(
@@ -1286,43 +1393,36 @@ class NetezzaDialect(default.DefaultDialect):
         **kw
     ):
         log.debug("-->")
-        table_oid = self.get_table_oid(
-            connection, table_name, schema, info_cache=kw.get("info_cache")
-        )
-        if schema is not None:
-            if not self.is_system_in_lowercase():
-                schema=self.denormalize_name(schema)
-
-
+        self._require_relation(connection, table_name, schema, **kw)
+        named_schema = schema
+        schema, name = self._catalog_names(connection, table_name, schema)
         # One catalog row per key column. Group the rows by constraint, in
         # key order, so a composite foreign key is ONE constraint. Normalise
         # the names like get_columns, or SQLAlchemy matches no column (#432).
-        FK_SQL = ("select constraintname, attname, pkschema, pkrelation, pkattname, conseq "
-                  "from _v_relation_keydata where objid = :table_oid and contype = 'f' "
-                  "and schema = :schemaname order by constraintname, conseq")
-        c = connection.execute(
-            sql.text(FK_SQL),
-            {"table_oid": table_oid,
-             "schemaname": schema if schema is not None else self.default_schema_name},
-        )
         fkeys = {}
-        for conname, attname, pkschema, pkrelation, pkattname, _seq in c.fetchall():
-            if schema is not None and (schema == pkschema or schema == pkschema.lower()):
+        for row in self._catalog_rows(connection, "foreign_keys",
+                                      schema=schema, relation=name):
+            pkschema = row["pkschema"]
+            if named_schema is not None and (
+                    schema == pkschema or schema == pkschema.lower()):
                 # The referred table is in the schema that the caller named.
                 pkschema = self.normalize_name(pkschema)
             else:
                 pkschema = None
+            conname = row["constraintname"]
             fkey_d = fkeys.get(conname)
             if fkey_d is None:
                 fkey_d = fkeys[conname] = {
                     "name": self.normalize_name(conname),
                     "constrained_columns": [],
                     "referred_schema": pkschema,
-                    "referred_table": self.normalize_name(pkrelation),
+                    "referred_table": self.normalize_name(row["pkrelation"]),
                     "referred_columns": [],
                 }
-            fkey_d["constrained_columns"].append(self.normalize_name(attname))
-            fkey_d["referred_columns"].append(self.normalize_name(pkattname))
+            fkey_d["constrained_columns"].append(
+                self.normalize_name(row["attname"]))
+            fkey_d["referred_columns"].append(
+                self.normalize_name(row["pkattname"]))
         return list(fkeys.values())
 
     @reflection.cache
@@ -1336,36 +1436,35 @@ class NetezzaDialect(default.DefaultDialect):
         self, connection, table_name, schema=None, **kw
     ):
         log.debug("-->")
-        table_oid = self.get_table_oid(
-            connection, table_name, schema, info_cache=kw.get("info_cache")
-        )
-        UNIQUE_SQL = "select constraintname as name, attname as col_name, conseq as col_num from _v_relation_keydata where objid = :table_oid and contype = 'u' order by conseq ASC"
-        t = sql.text(UNIQUE_SQL).columns(col_name=sqltypes.Unicode)
-        c = connection.execute(t, {"table_oid": table_oid})
-        uniques = defaultdict(lambda: defaultdict(dict))
-        for name, col_name, col_num in c.fetchall():
-            name = name
-            uc = uniques[name]
-            uc["cols"][col_num] = col_name
+        self._require_relation(connection, table_name, schema, **kw)
+        schema, name = self._catalog_names(connection, table_name, schema)
+        uniques = {}
+        # The query orders the rows by constraint and key position.
+        for row in self._catalog_rows(connection, "unique_keys",
+                                      schema=schema, relation=name):
+            uniques.setdefault(row["constraintname"], []).append(
+                row["attname"])
         # Normalise like get_columns, or SQLAlchemy matches no column (#432).
         return [
-            {"name": self.normalize_name(name),
-             "column_names": [self.normalize_name(uc["cols"][i]) for i in sorted(uc["cols"])]}
-            for name, uc in uniques.items()
+            {"name": self.normalize_name(conname),
+             "column_names": [self.normalize_name(c) for c in cols]}
+            for conname, cols in uniques.items()
         ]
 
     @reflection.cache
     def get_table_comment(self, connection, table_name, schema=None, **kw):
         log.debug("-->")
-        table_oid = self.get_table_oid(
-            connection, table_name, schema, info_cache=kw.get("info_cache")
-        )
-        # _t_description is a system table. NPS refuses it to a normal user,
-        # so reflection failed. _v_object_data is a user view that holds the
-        # same table comment (#339).
-        COMMENT_SQL = "select description from _v_object_data where objid = :table_oid"
-        c = connection.execute(sql.text(COMMENT_SQL), {"table_oid": table_oid})        
-        return {"text": c.scalar()}
+        schema, name = self._catalog_names(connection, table_name, schema)
+        # The user views hold the comment; the system table _t_description
+        # is refused to a normal user (#339).
+        rows = self._catalog_one(connection, "table", schema=schema,
+                                 relation=name)
+        if rows is None:
+            rows = self._catalog_one(connection, "view", schema=schema,
+                                     view=name)
+        if rows is None:
+            raise exc.NoSuchTableError(table_name)
+        return {"text": rows[0]["description"]}
 
     @reflection.cache
     def get_table_options(self, connection, table_name, schema=None, **kw):
@@ -1373,20 +1472,15 @@ class NetezzaDialect(default.DefaultDialect):
         # Return the distribution and organize keys, so a table made from
         # reflected metadata keeps them (#500). A RANDOM table has no rows
         # in _v_table_dist_map, and RANDOM is the default of CREATE TABLE.
-        table_oid = self.get_table_oid(
-            connection, table_name, schema, info_cache=kw.get("info_cache")
-        )
+        self._require_relation(connection, table_name, schema, **kw)
+        schema, name = self._catalog_names(connection, table_name, schema)
         options = {}
-        c = connection.execute(sql.text(
-            "select attname, distseqno from _v_table_dist_map "
-            "where objid = :table_oid order by distseqno"), {"table_oid": table_oid})
-        dist = [self.normalize_name(r[0]) for r in c.fetchall()]
+        dist = [self.normalize_name(r["attname"]) for r in self._catalog_rows(
+            connection, "distribution_columns", schema=schema, relation=name)]
         if dist:
             options["nzdbapi_distribute_on"] = dist
-        c = connection.execute(sql.text(
-            "select attname, orgseqno from _v_table_organize_column "
-            "where objid = :table_oid order by orgseqno"), {"table_oid": table_oid})
-        org = [self.normalize_name(r[0]) for r in c.fetchall()]
+        org = [self.normalize_name(r["attname"]) for r in self._catalog_rows(
+            connection, "organize_columns", schema=schema, relation=name)]
         if org:
             options["nzdbapi_organize_on"] = org
         return options

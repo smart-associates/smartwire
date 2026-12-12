@@ -11,15 +11,18 @@ from contextlib import redirect_stdout
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "smartwire-python-async"))
+sys.path.insert(0, HERE)
+from _fake_load import read_rows  # noqa: E402  (#992: the load file)
 from smartwire_airbyte import connector  # noqa: E402
 
 LOG = []
+LOADS = []
 EXISTING = set()
 
 
 class _Res:
-    def __init__(self, rows):
-        self.columns, self.rows = [], rows
+    def __init__(self, rows, count=-1):
+        self.columns, self.rows, self.update_count = [], rows, count
 
 
 class _Conn:
@@ -28,6 +31,10 @@ class _Conn:
 
     async def query(self, sql):
         LOG.append(sql)
+        if " FROM EXTERNAL " in sql:
+            # #992: the rows of the load file, as NPS reads them.
+            LOADS.append(read_rows(sql))
+            return _Res([], len(LOADS[-1]))
         return _Res([])
 
     async def query_params(self, sql, params):
@@ -49,6 +56,7 @@ connector._connect = _fake_connect
 
 def write(props, records, mode="overwrite"):
     LOG.clear()
+    LOADS.clear()
     cat = {"streams": [{"stream": {"name": "s1", "json_schema": {"properties": props}},
                         "destination_sync_mode": mode}]}
     lines = io.StringIO("\n".join(json.dumps(r) if isinstance(r, dict) else r
@@ -64,7 +72,8 @@ def rec(data, stream="s1"):
 
 
 def inserts():
-    return [p for x in LOG if isinstance(x, tuple) and x[0].startswith("INSERT") for p in [x[1]]]
+    # #992: the rows that reached the table through the load files.
+    return [r for rows in LOADS for r in rows]
 
 
 S = {"type": ["null", "string"]}
@@ -84,7 +93,7 @@ assert inserts() == [["2020-02-29 12:00:00.5"], ["2020-02-29 10:00:00"]], insert
 # 9. A number that NUMERIC(38,10) cannot hold fails loudly; exact digits kept.
 NP = {"n": {"type": ["null", "number"]}}
 rc, msgs = write(NP, ['{"type":"RECORD","record":{"stream":"s1","data":{"n":1234567890123456789012345678.1234567890}}}'])
-assert rc == 0 and str(inserts()[0][0]) == "1234567890123456789012345678.1234567890", (inserts(), msgs)
+assert rc == 0 and inserts()[0][0] == "1234567890123456789012345678.1234567890", (inserts(), msgs)
 rc, msgs = write(NP, [rec({"n": 1.23456789012345678e-12})])
 assert rc == 1 and msgs[-1]["type"] == "TRACE" and "decimal places" in msgs[-1]["trace"]["error"]["message"]
 assert "ROLLBACK" in LOG and "COMMIT" not in LOG

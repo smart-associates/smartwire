@@ -18,6 +18,8 @@ namespace SmartAssociates.SmartWire;
 /// network I/O (#227). The known keys are in <see cref="KnownKeys"/>.
 /// <c>char_varchar_encoding</c> (#949): <c>latin9</c> (default),
 /// <c>latin1</c> or <c>utf8</c>, the decoder of CHAR and VARCHAR bytes.
+/// <c>json_encoding</c> (#1063): <c>auto</c> (default: UTF-8, else LATIN9),
+/// <c>utf8</c> or <c>latin9</c>, the decoder of JSON, JSONB and JSONPATH bytes.
 ///
 /// Kerberos: triggers automatically the moment the appliance's hba rule asks
 /// for it (auth code KRB5=2 or GSS=7 — see WireProtocol.DoGssApiAuth) — no
@@ -82,7 +84,11 @@ namespace SmartAssociates.SmartWire;
 /// </summary>
 public sealed class SmartWireConnection : DbConnection
 {
-    internal WireProtocol Wire { get; } = new();
+    /// <summary>The session. #982: with Pooling=true, Open takes a session
+    /// from the pool and Close gives it back; the connection then holds a
+    /// new, unconnected wire, so an old command of this connection can never
+    /// reach the session that another connection now uses.</summary>
+    internal WireProtocol Wire { get; private set; } = new();
 
     /// <summary>Which Kerberos auth code the appliance negotiated on this
     /// connection (2 = legacy KRB5 sendauth, 7 = GSS-API), or null if the
@@ -103,8 +109,12 @@ public sealed class SmartWireConnection : DbConnection
         set => _connectionString = value ?? "";
     }
 
-    public override string Database => Wire.Database;
-    public override string DataSource => Wire.Host;
+    // Review N3: a pooled Close gives the session away and the connection
+    // holds a new, unconnected wire. Database and DataSource keep the
+    // values of the last Open then, as after an unpooled Close.
+    public override string Database => Wire.Database is { Length: > 0 } d ? d : _lastDatabase;
+    public override string DataSource => Wire.Host is { Length: > 0 } h ? h : _lastDataSource;
+    private string _lastDatabase = "", _lastDataSource = "";
     /// <summary>The server's version() text, read once at Open (#155: so it
     /// works also in a failed transaction).</summary>
     public override string ServerVersion
@@ -121,9 +131,24 @@ public sealed class SmartWireConnection : DbConnection
     // (#29) the server can end the session (a load error), so ask the wire too
     public override ConnectionState State => _state == ConnectionState.Open && !Wire.IsOpen ? ConnectionState.Closed : _state;
 
-    public override void Open()
+    public override void Open() => OpenA(false, default).GetAwaiter().GetResult();
+
+    /// <summary>#1016: Open with real async socket I/O: the pool wait, the
+    /// TCP dial, the TLS handshake, the login and the session statements.
+    /// The token stops the pool wait, the dial and the TLS handshake. The
+    /// Kerberos exchange stays sync (the GSS library call is sync).</summary>
+    public override Task OpenAsync(CancellationToken cancellationToken)
+        => OpenA(true, cancellationToken).AsTask();
+
+    private async ValueTask OpenA(bool async, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         if (State == ConnectionState.Open) return;
+        // #982: the server ended the pooled session (State shows Closed) and
+        // the application calls Open with no Close. The lease of the dead
+        // session still holds a pool slot: free it first, else each such
+        // Open loses one slot until the pool is exhausted.
+        if (_lease is not null) CloseCore(false);
         var p = Parse(_connectionString);
         try
         {
@@ -184,6 +209,9 @@ public sealed class SmartWireConnection : DbConnection
             // unknown or empty value fails here, before any I/O: a silent
             // fallback would decode a UTF-8 database wrong with no error.
             Wire.CharVarcharEncoding = CharVarchar.Parse(p.GetValueOrDefault("char_varchar_encoding"));
+            // #1063: the decoder of JSON, JSONB and JSONPATH (default auto:
+            // UTF-8, else LATIN9). A bad value fails here, before any I/O.
+            Wire.JsonEncoding = CharVarchar.ParseJson(p.GetValueOrDefault("json_encoding"));
             string host = p.GetValueOrDefault("host") ?? throw new SmartWireException("connection string: Host is required");
             // #227: check the numbers before any I/O. SecurityLevel=9 was sent
             // to the server as is, and the driver then blamed the answer
@@ -198,10 +226,44 @@ public sealed class SmartWireConnection : DbConnection
             if (!string.IsNullOrEmpty(sv) && sv.Trim().ToLowerInvariant() is not ("none" or "ca" or "full"))
                 throw new SmartWireException("connection string: SslVerify must be none, ca or full");
             string database = p.GetValueOrDefault("database") ?? throw new SmartWireException("connection string: Database is required");
+            // #982: the pool keys, checked before any I/O like the other keys.
+            bool pooling = ParseBoolKey(p, "pooling", "Pooling");
+            int maxPool = ParseIntKey(p, "maxpoolsize", "MaxPoolSize", 100, 1, 10000,
+                "MaxPoolSize must be a whole number from 1 to 10000");
+            int idleLife = ParseIntKey(p, "connectionidlelifetime", "ConnectionIdleLifetime", 300, 1, 86400,
+                "ConnectionIdleLifetime must be a whole number of seconds from 1 to 86400");
+            int poolWait = ParseIntKey(p, "pooltimeout", "PoolTimeout", 15, 0, 3600,
+                "PoolTimeout must be a whole number of seconds from 0 to 3600");
             // #102: resolve and check every session setting BEFORE the socket
             // opens, so a configuration error costs no connection.
             var session = SessionSettings.Resolve(host, port, database, p);
-            Wire.Connect(
+            if (pooling)
+            {
+                // #982: the key holds the resolved session settings too: a
+                // changed environment or settings file gives another pool,
+                // so a lent session always has the settings of this Open.
+                var pool = SessionPool.For(PoolKey(_connectionString, session), maxPool, TimeSpan.FromSeconds(idleLife));
+                var lease = async ? await pool.RentAsync(TimeSpan.FromSeconds(poolWait), ct).ConfigureAwait(false)
+                                  : pool.Rent(TimeSpan.FromSeconds(poolWait));
+                _lease = lease;
+                if (lease.Reused is { } idle)
+                {
+                    // The session changes only under the lock of the old one,
+                    // so a statement that holds that lock never sees the change.
+                    var unconnected = Wire;
+                    unconnected.Gate.TryEnter(false, Timeout.InfiniteTimeSpan);
+                    try { Wire = idle.Wire; }
+                    finally { unconnected.Gate.Exit(); }
+                    _serverVersion = idle.ServerVersion;
+                    SessionQueryTimeout = session.QueryTimeout;
+                    SessionQueryTimeoutSource = session.QueryTimeoutSource;
+                    ResetSessionState();
+                    _state = ConnectionState.Open;
+                    return;
+                }
+                ResetSessionState();
+            }
+            await Wire.ConnectA(
                 host,
                 port,
                 database,
@@ -213,16 +275,16 @@ public sealed class SmartWireConnection : DbConnection
                 p.GetValueOrDefault("kerberospassword"),
                 p.GetValueOrDefault("kerberosdomain"),
                 p.GetValueOrDefault("sslverify"),
-                p.GetValueOrDefault("sslrootcert"));
+                p.GetValueOrDefault("sslrootcert"), async, ct).ConfigureAwait(false);
             // GH #5: external-table local path allowlist. Unset = unchanged.
             Wire.LocalDataDir = p.GetValueOrDefault("localdatadir");
-            ApplySession(session);
+            await ApplySessionA(session, async).ConfigureAwait(false);
             // #155: read once here, so ServerVersion works in a failed transaction.
             // A reply with no row leaves it null; ServerVersion then asks again.
             // The connection is Open only after this succeeds.
             try
             {
-                var v = Tracked("SELECT version()", Wire.Query);
+                var v = await TrackedA("SELECT version()", s => async ? Wire.QueryAsync(s) : new ValueTask<NpsResult?>(Wire.Query(s)), async).ConfigureAwait(false);
                 _serverVersion = v is { Rows.Count: > 0 } ? v.Rows[0][0] ?? "" : null;
             }
             catch
@@ -232,11 +294,277 @@ public sealed class SmartWireConnection : DbConnection
             }
             _state = ConnectionState.Open;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // #1016: a token cancel of OpenAsync stays a cancellation.
+            ReleaseFailedLease();
+            throw;
+        }
         catch (Exception e) when (e is not SmartWireException)
         {
+            ReleaseFailedLease();
             throw new SmartWireException($"connect failed: {e.Message}", e);
         }
+        catch (SmartWireException)
+        {
+            ReleaseFailedLease();
+            throw;
+        }
     }
+
+    // ---- #982: connection pool -------------------------------------------------
+
+    /// <summary>The pool slot of this connection while it is open with Pooling=true.</summary>
+    private SessionPool.Lease? _lease;
+    /// <summary>A statement of this lease can have changed the session (SET,
+    /// RESET, ALTER SESSION, CREATE TEMP TABLE). NPS has no RESET ALL
+    /// (measured on 7.2 and 11.2), so such a session is closed, not pooled.</summary>
+    private bool _sessionDirty;
+
+    /// <summary>Test seam: the result of the last Close of a pooled
+    /// connection ("returned", or "closed: reason").</summary>
+    internal string? LastPoolOutcome;
+
+    /// <summary>Test seam: runs in Close after the checks of a pooled
+    /// session and before the pool takes it.</summary>
+    internal Action? BeforePoolReturnHook;
+
+    /// <summary>Test seam: runs after a statement or a Commit/Rollback
+    /// read the session and before it takes the session lock.</summary>
+    internal Action? BeforeLockHook;
+
+    private const string CancelInProgress = "a cancel request is in progress";
+
+    /// <summary>#982: a statement read the session of this connection, and
+    /// Close gave that session to the pool before the statement took its lock.</summary>
+    internal const string ReturnedToPool = "connection is closed: its session went back to the connection pool";
+
+    /// <summary>#982: the pool key: the connection string, the OS identity
+    /// and the resolved session settings. Review N5: with Kerberos and no
+    /// password in the connection string, the server login comes from the
+    /// OS identity (the Windows logon or impersonated user, or the ticket
+    /// cache on POSIX). Two OS identities in one process (a service that
+    /// impersonates its callers, or a KRB5CCNAME change) must never share
+    /// a session: the key holds the identity too.</summary>
+    internal static string PoolKey(string cs, ResolvedSession session) =>
+        cs + "\u0001" + OsIdentity() + "\u0001" + session.QueryTimeout.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        + "\u0001" + string.Join("\u0001", session.SetRows.Select(v => v.Sql));
+
+    /// <summary>Review N5: the OS identity that ambient Kerberos uses. On
+    /// Windows, Environment.UserName gives the impersonated user of the
+    /// thread when there is one. On POSIX, the ticket cache is KRB5CCNAME,
+    /// else the default cache of the user.</summary>
+    internal static string OsIdentity()
+    {
+        string user = OperatingSystem.IsWindows()
+            ? Environment.UserDomainName + "\\" + Environment.UserName
+            : Environment.UserName;
+        string cache = Environment.GetEnvironmentVariable("KRB5CCNAME") ?? "";
+        return user + "|" + cache;
+    }
+
+    private void ResetSessionState()
+    {
+        _sessionDirty = false;
+        _inTx = _txFailed = false;
+        _lateAbort = null;
+        _apiTx = null;
+        _notices = Array.Empty<string>();
+    }
+
+    /// <summary>Open failed after it took a pool slot: close what it opened
+    /// and free the slot.</summary>
+    private void ReleaseFailedLease()
+    {
+        if (_lease is not { } l) return;
+        _lease = null;
+        try { Wire.Dispose(); }
+        finally { l.Pool.Release(l); }
+    }
+
+    /// <summary>
+    /// #982: give the session back to the pool, or say why not. A session
+    /// goes back only when no statement runs on it, no data reader is open,
+    /// and no statement of the lease changed the session. An open or failed
+    /// transaction is rolled back first (with the deadline of the ROLLBACK
+    /// after a cancel); if that fails, the session is not pooled. The caller
+    /// closes a session that does not go back, with the normal close path,
+    /// which cancels and drains a running statement first (#188).
+    /// </summary>
+    private async ValueTask<string?> TryReturnA(SessionPool.Lease lease, bool async)
+    {
+        var w = Wire;
+        if (_state != ConnectionState.Open || !w.IsOpen || w.IsClosed || w.ClosePending) return "the session is closed";
+        if (w.OpenReader is not null) return "a data reader is open";
+        // A statement on another thread holds the I/O lock until its 'Z'.
+        if (!w.Gate.TryEnter(async)) return "a statement runs";
+        try
+        {
+            if (w.OpenReader is not null) return "a data reader is open";
+            // A cancel in progress can reach the next statement on this
+            // session, which would be the statement of another connection.
+            // Checked before the session change, so the reason names it.
+            if (w.CancelPending) return CancelInProgress;
+            if (_sessionDirty) return "a statement changed the session";
+            if (_inTx)
+            {
+                // The transaction object must say what happened: the session
+                // ended for this connection, and the server rolled back.
+                _apiTx?.Ended("CLOSED");
+                try { await TrackedA("ROLLBACK", s => w.QueryWithDeadlineA(s, CancelRollbackDeadline, async), async).ConfigureAwait(false); }
+                catch (Exception e) { return "the ROLLBACK of the open transaction failed: " + e.Message; }
+                if (_inTx) return "the ROLLBACK did not end the transaction";
+                // The deadline of the ROLLBACK can send a cancel too.
+                if (w.CancelPending) return CancelInProgress;
+            }
+            if (w.IsClosed || !w.IdleAlive()) return "the session is not idle";
+            // Let go of the session BEFORE the pool can lend it, and while
+            // the lock is held: a statement of this connection that starts
+            // now finds the unconnected wire, never the pooled session.
+            _lastDatabase = w.Database;
+            _lastDataSource = w.Host;
+            Wire = new WireProtocol();
+            ResetSessionState();
+            _state = ConnectionState.Closed;
+        }
+        finally { w.Gate.Exit(); }
+        BeforePoolReturnHook?.Invoke();
+        lease.Pool.Return(lease, w, _serverVersion);
+        return null;
+    }
+
+    /// <summary>#982 review S2: the first keywords of the statements that
+    /// cannot change the session. CREATE and ALTER have extra checks in
+    /// <see cref="ChangesSession"/>.</summary>
+    private static readonly HashSet<string> SessionSafeKeywords = new(StringComparer.Ordinal)
+    {
+        "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "TRUNCATE",
+        "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT",
+        "SHOW", "EXPLAIN", "DROP", "GRANT", "REVOKE", "COMMENT", "GROOM", "GENERATE",
+    };
+
+    /// <summary>
+    /// #982 review S2: true when a statement of the text can change the
+    /// session. This is an allowlist and it fails closed: a statement is
+    /// clean only when its first keyword is in <see cref="SessionSafeKeywords"/>,
+    /// or it is a CREATE that is not CREATE TEMP / TEMPORARY / GLOBAL /
+    /// LOCAL, or an ALTER that is not ALTER SESSION. Every other statement
+    /// (SET, RESET, CALL, EXEC, EXECUTE, an unknown or a new keyword) is a
+    /// change. Why fail closed: a false change costs one new session, but
+    /// a false "clean" gives the next borrower a changed session and wrong
+    /// data with no error. Limit: a procedure called in a SELECT
+    /// (SELECT proc()) is not seen; the application calls
+    /// <see cref="MarkSessionDirty"/> after such a call.
+    /// </summary>
+    internal static bool ChangesSession(string sql)
+    {
+        foreach (var part in StatementParts(sql))
+        {
+            if (IsBlankOrComment(part)) continue;
+            string k = KeywordFrom(part, 0, out int e);
+            if (k == "CREATE")
+            {
+                // CREATE GLOBAL TEMPORARY TABLE and CREATE LOCAL TEMP TABLE
+                // make a session object too. A CREATE with no second word
+                // is not understood, so it is a change.
+                string k2 = KeywordFrom(part, e, out _);
+                if (k2 is "" or "TEMP" or "TEMPORARY" or "GLOBAL" or "LOCAL") return true;
+                continue;
+            }
+            if (k == "ALTER")
+            {
+                string k2 = KeywordFrom(part, e, out _);
+                if (k2 is "" or "SESSION") return true;
+                continue;
+            }
+            if (!SessionSafeKeywords.Contains(k)) return true;
+            // Measured on NPS 7.2 and 11.2: SELECT ... INTO TEMP [TABLE] t
+            // makes a temp table, so a SELECT or WITH with INTO TEMP,
+            // TEMPORARY, GLOBAL or LOCAL is a change.
+            if (k is "SELECT" or "WITH" && HasIntoTemp(part)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>#982 review S2: true when the statement has the word INTO,
+    /// outside quotes and comments, followed by TEMP, TEMPORARY, GLOBAL or
+    /// LOCAL.</summary>
+    private static bool HasIntoTemp(string part)
+    {
+        int i = 0, n = part.Length;
+        while (i < n)
+        {
+            char ch = part[i];
+            if (char.IsLetter(ch) || ch == '_')
+            {
+                int e = i + 1;
+                while (e < n && (char.IsLetterOrDigit(part[e]) || part[e] == '_')) e++;
+                if (e - i == 4 && string.Compare(part, i, "INTO", 0, 4, StringComparison.OrdinalIgnoreCase) == 0
+                    && KeywordFrom(part, e, out _) is "TEMP" or "TEMPORARY" or "GLOBAL" or "LOCAL")
+                    return true;
+                i = e;
+            }
+            else if (ch is '\'' or '"')
+            {
+                int e = i + 1;
+                while (e < n && !(part[e] == ch && (e + 1 >= n || part[e + 1] != ch))) e += part[e] == ch ? 2 : 1;
+                i = e + 1;
+            }
+            else if (string.CompareOrdinal(part, i, "--", 0, 2) == 0)
+            {
+                int e = part.IndexOf('\n', i);
+                i = e < 0 ? n : e + 1;
+            }
+            else if (string.CompareOrdinal(part, i, "/*", 0, 2) == 0)
+            {
+                int e = SkipBlockComment(part, i);
+                i = e < 0 ? n : e;
+            }
+            else i++;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// #982 review S2: mark the session of this connection as changed, so
+    /// that Close closes it and never gives it back to the connection pool
+    /// (Pooling=true). The driver finds a session change only in the first
+    /// keyword of each statement. Call this method after a statement that
+    /// changes the session in a way that the driver cannot see, for example
+    /// a procedure called in a SELECT (SELECT my_proc()) that runs SET or
+    /// CREATE TEMP TABLE. Without Pooling=true, Close always closes the
+    /// session, and this method has no effect.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The connection is not open.</exception>
+    public void MarkSessionDirty()
+    {
+        if (State != ConnectionState.Open)
+            throw new InvalidOperationException("MarkSessionDirty: the connection is not open");
+        _sessionDirty = true;
+    }
+
+    /// <summary>#982: close every idle session of the pool of this
+    /// connection's connection string. A lent session is closed when it
+    /// comes back.</summary>
+    public static void ClearPool(SmartWireConnection connection)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        // The pool key also holds the session settings; clear every pool
+        // of this connection string.
+        foreach (var pool in SessionPool.FindByPrefix(connection._connectionString + "\u0001")) pool.Clear();
+    }
+
+    /// <summary>#982: close every idle session of every pool.</summary>
+    public static void ClearAllPools() => SessionPool.ClearAll();
+
+    private static bool ParseBoolKey(Dictionary<string, string> p, string key, string name)
+        => p.GetValueOrDefault(key)?.Trim().ToLowerInvariant() switch
+        {
+            null or "" => false,
+            "true" or "1" or "yes" or "on" => true,
+            "false" or "0" or "no" or "off" => false,
+            _ => throw new SmartWireException($"connection string: {name} must be true or false (true/false/1/0/yes/no/on/off)"),
+        };
 
     /// <summary>#816: the no-data limit, in seconds, of the drain after an
     /// early end of a data reader (connection-string key DrainTimeout).</summary>
@@ -258,7 +586,7 @@ public sealed class SmartWireConnection : DbConnection
     /// <summary>#102: run the active SET rows in rule_order, one statement
     /// each. A failure closes the connection; a failed statement is never
     /// skipped. No setting = no extra round trip.</summary>
-    private void ApplySession(ResolvedSession session)
+    private async ValueTask ApplySessionA(ResolvedSession session, bool async)
     {
         SessionQueryTimeout = session.QueryTimeout;
         SessionQueryTimeoutSource = session.QueryTimeoutSource;
@@ -266,7 +594,7 @@ public sealed class SmartWireConnection : DbConnection
             SessionSettings.Debug?.Invoke($"session setting query_timeout = {session.QueryTimeout} (client side, from {session.QueryTimeoutSource})");
         foreach (var v in session.SetRows)
         {
-            try { Wire.Query(v.Sql!); }
+            try { if (async) await Wire.QueryAsync(v.Sql!).ConfigureAwait(false); else Wire.Query(v.Sql!); }
             catch (SmartWireException e)
             {
                 Close();
@@ -282,11 +610,44 @@ public sealed class SmartWireConnection : DbConnection
     /// writes that error to stderr as a WARNING and never throws.</summary>
     public override void Close() => CloseCore(true);
 
-    private void CloseCore(bool throwError)
+    private void CloseCore(bool throwError) => CloseCoreA(throwError, false).GetAwaiter().GetResult();
+
+    /// <summary>#1016: Close that waits for a running statement's drain,
+    /// and sends the ROLLBACK of a pooled session, with no thread.</summary>
+    public override Task CloseAsync() => CloseCoreA(true, true).AsTask();
+
+    /// <summary>#1016: Dispose with async I/O. It never throws, as Dispose.</summary>
+    public override async ValueTask DisposeAsync()
+    {
+        await CloseCoreA(false, true).ConfigureAwait(false);
+        base.Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    private async ValueTask CloseCoreA(bool throwError, bool async)
+    {
+        // #982: a pooled connection gives its session back when it is
+        // clean; else it closes it below and frees the pool slot.
+        if (_lease is { } lease)
+        {
+            _lease = null;
+            string? why = await TryReturnA(lease, async).ConfigureAwait(false);
+            LastPoolOutcome = why is null ? "returned" : "closed: " + why;
+            if (why is null) return;
+            SessionSettings.Debug?.Invoke($"smartwire: the pooled session is closed, not returned: {why}");
+            try { await CloseUnpooledA(throwError, async).ConfigureAwait(false); }
+            finally { lease.Pool.Release(lease); }
+            return;
+        }
+        await CloseUnpooledA(throwError, async).ConfigureAwait(false);
+    }
+
+    private async ValueTask CloseUnpooledA(bool throwError, bool async)
     {
         // F2 addendum 4: a statement on another thread is cancelled and
         // drained first; the socket is never closed under it at once.
-        Wire.CloseAfterDrain();
+        if (async) await Wire.CloseAfterDrainAsync().ConfigureAwait(false);
+        else Wire.CloseAfterDrain();
         // #816: an open reader of the closed session holds nothing any more.
         // PR #821 review: the reader refuses use, so its buffered rows never
         // read as a complete result.
@@ -314,9 +675,39 @@ public sealed class SmartWireConnection : DbConnection
 
     protected override DbCommand CreateDbCommand() => new SmartWireCommand(this);
 
+    /// <summary>#982: the factory of this provider (DbProviderFactories.GetFactory(connection)).</summary>
+    protected override DbProviderFactory DbProviderFactory => SmartWireFactory.Instance;
+
+    /// <summary>#982: a batch of commands that runs in one round trip.</summary>
+    public override bool CanCreateBatch => true;
+    protected override DbBatch CreateDbBatch() => new SmartWireBatch(this);
+    public new SmartWireBatch CreateBatch() => new SmartWireBatch(this);
+
     /// <summary>A command on this connection, typed, so that
     /// <see cref="SmartWireCommand.Notices"/> is in reach (#155).</summary>
     public new SmartWireCommand CreateCommand() => new SmartWireCommand(this);
+
+    /// <summary>#1015: the catalog API and the DDL reconstruction of this
+    /// connection: lists of databases, schemas, tables, views, columns,
+    /// procedures, synonyms, sequences and keys, and the CREATE text of a
+    /// table, view, procedure, synonym or sequence.</summary>
+    public SmartWireCatalog Catalog => new(this);
+
+    /// <summary>#1015: the ADO.NET schema collections. With no name: the
+    /// list of the collections (MetaDataCollections). The collections are
+    /// MetaDataCollections, Restrictions, DataSourceInformation, Databases,
+    /// Schemas, Tables, Views, Columns, Procedures, Synonyms, Sequences,
+    /// PrimaryKeys, UniqueKeys, ForeignKeys and ReferencingKeys. The
+    /// restrictions of a collection are the parameters of its query in
+    /// catalog-queries.json (see the Restrictions collection); a null
+    /// restriction takes the default. A failed read throws.</summary>
+    public override DataTable GetSchema() => GetSchema(DbMetaDataCollectionNames.MetaDataCollections, Array.Empty<string?>());
+    public override DataTable GetSchema(string collectionName) => GetSchema(collectionName, Array.Empty<string?>());
+    public override DataTable GetSchema(string collectionName, string?[] restrictionValues)
+    {
+        if (State != ConnectionState.Open) throw new InvalidOperationException("GetSchema: the connection is not open");
+        return Catalog.GetSchema(collectionName, restrictionValues);
+    }
 
     /// <summary>#656: UnloadOverwrite. Unset is false: an unload never
     /// replaces a client file that exists.</summary>
@@ -338,7 +729,8 @@ public sealed class SmartWireConnection : DbConnection
         "Kerberos", "KerberosUsername", "KerberosPassword", "KerberosDomain",
         "RemoteSourceRewrite", "LocalDataDir", "UnloadOverwrite", "UnloadTimestamp",
         "TcpKeepalive", "TcpKeepaliveIdle", "TcpKeepaliveInterval", "TcpKeepaliveCount", "DrainTimeout",
-        "char_varchar_encoding",
+        "char_varchar_encoding", "json_encoding",
+        "Pooling", "MaxPoolSize", "ConnectionIdleLifetime", "PoolTimeout",
     };
 
     private static readonly HashSet<string> KnownKeySet =
@@ -527,6 +919,16 @@ public sealed class SmartWireConnection : DbConnection
     /// <summary>A statement of the open transaction failed: the server
     /// ignores every statement until ROLLBACK.</summary>
     private bool _txFailed;
+    /// <summary>9.10.1: the server text of a late cancel that aborted the
+    /// open transaction after its statement had ended, else null.</summary>
+    private string? _lateAbort;
+
+    private string FailedTxText() => _lateAbort is { } t
+        ? $"the transaction was rolled back, not committed: a cancel request reached the server after a statement had ended and aborted the transaction (server: {t})"
+        : "the transaction was rolled back, not committed: a statement in it failed";
+
+    private string LateAbortSuffix() => _lateAbort is { } t
+        ? $" (a cancel request reached the server after a statement had ended; server: {t})" : "";
     /// <summary>The transaction that BeginTransaction opened, while open.</summary>
     private SmartWireTransaction? _apiTx;
 
@@ -554,12 +956,25 @@ public sealed class SmartWireConnection : DbConnection
     /// this check those statements read as success.
     /// </summary>
     internal T Tracked<T>(string sql, Func<string, T> send)
+        => TrackedA(sql, s => new ValueTask<T>(send(s)), false).GetAwaiter().GetResult();
+
+    /// <summary>#1016: Tracked for one code path. With async=true the send
+    /// and every statement that Tracked adds (the ROLLBACK of a failed
+    /// transaction or after a cancel) use real async socket I/O.</summary>
+    internal async ValueTask<T> TrackedA<T>(string sql, Func<string, ValueTask<T>> send, bool async)
     {
         // #155 rule F: one statement at a time, refused before any state change.
-        Wire.CheckNoReader(); // #816
-        if (!Monitor.TryEnter(Wire.IoLock)) throw Wire.Busy();
+        // #982: read the session once. Lock and unlock the SAME session, and
+        // refuse it when Close gave it to the pool in the meantime. Else the
+        // lock of a pooled session stays held, and the next connection gets
+        // "connection busy" for ever.
+        var lockedWire = Wire;
+        lockedWire.CheckNoReader(); // #816
+        BeforeLockHook?.Invoke();
+        if (!lockedWire.Gate.TryEnter(async)) throw lockedWire.Busy();
         try
         {
+            if (!ReferenceEquals(lockedWire, Wire)) throw new SmartWireException(ReturnedToPool);
             _notices = Array.Empty<string>();
             string kw = FirstKeyword(sql);
             // #248: COMMIT, COMMIT WORK and END all end the transaction with a
@@ -570,23 +985,48 @@ public sealed class SmartWireConnection : DbConnection
             bool anyCommit = kws.Any(k => k is "COMMIT" or "END");
             bool anyBegin = kws.Any(k => k is "BEGIN" or "START");
             bool wasInTx = _inTx;
+            // #982: a pooled session that a statement can have changed is
+            // not given back to the pool. Marked before the send: a failed
+            // statement can have changed it too.
+            if (_lease is not null && !_sessionDirty && ChangesSession(sql)) _sessionDirty = true;
+            // 9.10.1 rule 2: a cancel of the statement before reached the
+            // session after its answer and aborted the transaction. Read
+            // that late 'E' first; it is never the answer of this statement.
+            string? lateErr;
+            try { lateErr = await Wire.ConsumeLateA(async).ConfigureAwait(false); }
+            catch (Exception) when (Wire.IsClosed)
+            {
+                // The session sent other data after the answer: the wire
+                // closed it. The connection must say so too.
+                WireClosed();
+                throw;
+            }
+            if (lateErr is not null)
+            {
+                string w = "smartwire: WARNING - a cancel request reached the session after the statement before had ended; the server answered: " + lateErr;
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+                if (_inTx) { _txFailed = true; _lateAbort = lateErr; }
+            }
             if (_txFailed)
             {
                 if (commitText)
                 {
                     // A COMMIT of a failed transaction rolls back on the server.
                     // Say so: send ROLLBACK and fail, so nothing reads as committed.
-                    Tracked("ROLLBACK", TxSend);
-                    throw new SmartWireException(
-                        "the transaction was rolled back, not committed: a statement in it failed", "40000");
+                    // The text first: the ROLLBACK clears the late-cancel record.
+                    string failedText = FailedTxText();
+                    await TrackedA("ROLLBACK", s => TxSendA(s, async), async).ConfigureAwait(false);
+                    throw new SmartWireException(failedText, "40000");
                 }
-                if (kw != "ROLLBACK") throw new SmartWireException(AbortedText, "25P02");
+                if (kw != "ROLLBACK") throw new SmartWireException(AbortedText + LateAbortSuffix(), "25P02");
             }
             T r;
             Wire.ClearLastSent();
+            Wire.TxOpenBefore = _inTx; // 9.10.1: the wire waits for a late 'E' only in a transaction
             try
             {
-                r = send(sql);
+                r = await send(sql).ConfigureAwait(false);
             }
             catch (Exception e) when (Wire.LastSent)
             {
@@ -608,9 +1048,11 @@ public sealed class SmartWireConnection : DbConnection
                     MarkRolledBackCommits(kws);
                     Track();
                     if (_inTx) _txFailed = true;
+                    // 9.10.1: the answer was complete, and a late cancel aborted the transaction.
+                    if (_inTx && Wire.LateCancelAbort) _lateAbort = Wire.LateCancelText ?? e.Message;
                 }
                 PublishNotices();
-                RollbackAfterCancel(sql);
+                await RollbackAfterCancelA(sql, async).ConfigureAwait(false);
                 if (commitLost) throw CommitOutcomeUnknown(e);
                 // #282: "COMMIT ignored; ...; error": the COMMIT also failed.
                 if (!Wire.IsClosed && Wire.LastIgnoredCommits.Count > 0)
@@ -632,7 +1074,7 @@ public sealed class SmartWireConnection : DbConnection
                 throw new SmartWireException(RolledBackNotCommitted + ": " + rolledBack, "40000");
             return r;
         }
-        finally { Monitor.Exit(Wire.IoLock); }
+        finally { lockedWire.Gate.Exit(); }
     }
 
     /// <summary>
@@ -675,6 +1117,14 @@ public sealed class SmartWireConnection : DbConnection
             kws.Add(FirstKeyword(p));
         }
         return kws;
+    }
+
+    /// <summary>#982: true when the text ends with ';' (blanks and comments
+    /// may follow it), so a batch adds no ';' after it.</summary>
+    internal static bool EndsWithSeparator(string sql)
+    {
+        var parts = StatementParts(sql);
+        return parts.Count > 1 && IsBlankOrComment(parts[^1]);
     }
 
     /// <summary>#488: the refusal text for a SQL SET DATESTYLE.</summary>
@@ -801,7 +1251,7 @@ public sealed class SmartWireConnection : DbConnection
     /// cancelled COMMIT leaves the transaction open). Roll back, with a
     /// deadline, so the connection is in autocommit again.
     /// </summary>
-    private void RollbackAfterCancel(string sql)
+    private async ValueTask RollbackAfterCancelA(string sql, bool async)
     {
         // PR #194 review: a pending Close ends the session, and the server
         // rolls back then; a ROLLBACK here would only delay the close.
@@ -812,7 +1262,7 @@ public sealed class SmartWireConnection : DbConnection
         string w = $"smartwire: WARNING - a cancel landed during {kw}; the driver sends ROLLBACK, so no transaction stays open";
         Console.Error.WriteLine(w);
         SessionSettings.Debug?.Invoke(w);
-        try { Tracked("ROLLBACK", s => Wire.QueryWithDeadline(s, CancelRollbackDeadline)); }
+        try { await TrackedA("ROLLBACK", s => Wire.QueryWithDeadlineA(s, CancelRollbackDeadline, async), async).ConfigureAwait(false); }
         catch (Exception e)
         {
             string w2 = $"smartwire: WARNING - the ROLLBACK after the cancelled {kw} failed: {e.Message}";
@@ -828,6 +1278,7 @@ public sealed class SmartWireConnection : DbConnection
         _apiTx?.Ended("CLOSED");
         _apiTx = null;
         _inTx = _txFailed = false;
+        _lateAbort = null;
         _state = ConnectionState.Closed;
     }
 
@@ -842,12 +1293,14 @@ public sealed class SmartWireConnection : DbConnection
                 // A nested BEGIN only gets a NOTICE: the transaction stays.
                 _inTx = true;
                 _txFailed = false;
+                _lateAbort = null;
             }
             else if (tag == "COMMIT" || tag == "ROLLBACK")
             {
                 if (_inTx) { _apiTx?.Ended(tag); _apiTx = null; }
                 _inTx = false;
                 _txFailed = false;
+                _lateAbort = null;
             }
         }
         return Wire.SawAbortState;
@@ -860,6 +1313,13 @@ public sealed class SmartWireConnection : DbConnection
     {
         _notices = Wire.LastNotices.ToArray();
         if (_notices.Count == 0 || InfoMessage is null) return;
+        // PR #1055 review: the handler runs inside the session lock. An async
+        // owner holds the lock by its call flow (IoGate), and a task that the
+        // handler starts would inherit that flow and pass the lock while the
+        // owner holds it. With the flow suppressed, such a task starts with
+        // no owner mark and gets "connection busy", as for a sync owner.
+        bool suppress = !ExecutionContext.IsFlowSuppressed();
+        AsyncFlowControl flow = suppress ? ExecutionContext.SuppressFlow() : default;
         try { InfoMessage(this, new SmartWireNoticeEventArgs(_notices)); }
         catch (Exception e)
         {
@@ -867,6 +1327,7 @@ public sealed class SmartWireConnection : DbConnection
             Console.Error.WriteLine(w);
             SessionSettings.Debug?.Invoke(w);
         }
+        finally { if (suppress) flow.Undo(); }
     }
 
     /// <summary>The first keyword after blanks and comments, upper case.</summary>
@@ -909,7 +1370,20 @@ public sealed class SmartWireConnection : DbConnection
     /// the transaction reports Serializable (a stricter level than asked for
     /// is allowed). Chaos is refused: NPS cannot give it.
     /// </summary>
-    protected override DbTransaction BeginDbTransaction(IsolationLevel il)
+    protected override DbTransaction BeginDbTransaction(IsolationLevel il) => BeginA(il, false).GetAwaiter().GetResult();
+
+    /// <summary>#1016: BEGIN with real async socket I/O.</summary>
+    protected override async ValueTask<DbTransaction> BeginDbTransactionAsync(IsolationLevel il, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return await BeginA(il, true).ConfigureAwait(false);
+    }
+
+    /// <summary>#1016: the typed async BeginTransaction.</summary>
+    public new async ValueTask<SmartWireTransaction> BeginTransactionAsync(CancellationToken cancellationToken = default)
+        => (SmartWireTransaction)await BeginDbTransactionAsync(IsolationLevel.Unspecified, cancellationToken).ConfigureAwait(false);
+
+    private async ValueTask<DbTransaction> BeginA(IsolationLevel il, bool async)
     {
         if (State != ConnectionState.Open)
             throw new InvalidOperationException("BeginTransaction: the connection is not open");
@@ -918,7 +1392,7 @@ public sealed class SmartWireConnection : DbConnection
         if (_inTx)
             throw new InvalidOperationException(
                 "BeginTransaction: a transaction is already in progress on this connection, and NPS has no nested transactions; commit or roll it back first");
-        Tracked("BEGIN", TxSend);
+        await TrackedA("BEGIN", s => TxSendA(s, async), async).ConfigureAwait(false);
         if (!_inTx)
             throw new SmartWireException($"BEGIN did not open a transaction (tags: {string.Join(", ", Wire.LastTags)})");
         return _apiTx = new SmartWireTransaction(this);
@@ -928,25 +1402,28 @@ public sealed class SmartWireConnection : DbConnection
     /// the transaction code sends; a test throws from it.</summary>
     internal Action<string>? TxSendHook;
 
-    private NpsResult? TxSend(string sql)
+    private ValueTask<NpsResult?> TxSendA(string sql, bool async)
     {
         TxSendHook?.Invoke(sql);
-        return Wire.Query(sql);
+        return async ? Wire.QueryAsync(sql) : new ValueTask<NpsResult?>(Wire.Query(sql));
     }
 
-    internal void CommitTransaction()
+    internal void CommitTransaction() => CommitTransactionA(false).GetAwaiter().GetResult();
+
+    internal async ValueTask CommitTransactionA(bool async)
     {
         if (!_inTx)
             throw new SmartWireException("Commit: no transaction is open on the server; nothing was committed", "40000");
         if (_txFailed)
         {
-            Tracked("ROLLBACK", TxSend);
-            throw new SmartWireException(
-                "the transaction was rolled back, not committed: a statement in it failed", "40000");
+            // The text first: the ROLLBACK clears the late-cancel record.
+            string failedText = FailedTxText();
+            await TrackedA("ROLLBACK", s => TxSendA(s, async), async).ConfigureAwait(false);
+            throw new SmartWireException(failedText, "40000");
         }
         try
         {
-            Tracked("COMMIT", TxSend);
+            await TrackedA("COMMIT", s => TxSendA(s, async), async).ConfigureAwait(false);
         }
         catch (SmartWireException e) when (WireProtocol.IsBusy(e) || e.SqlState == "08007"
                                            || (e.SqlState == "40000" && !_inTx))
@@ -971,7 +1448,7 @@ public sealed class SmartWireConnection : DbConnection
             // the next statement starts clean, and never report a commit.
             if (_inTx && !Wire.IsClosed)
             {
-                try { Tracked("ROLLBACK", TxSend); }
+                try { await TrackedA("ROLLBACK", s => TxSendA(s, async), async).ConfigureAwait(false); }
                 catch (Exception re)
                 {
                     string w = $"smartwire: WARNING - ROLLBACK after a failed COMMIT failed: {re.Message}";
@@ -986,10 +1463,12 @@ public sealed class SmartWireConnection : DbConnection
                 $"COMMIT did not end the transaction (tags: {string.Join(", ", Wire.LastTags)})", "40000");
     }
 
-    internal void RollbackTransaction()
+    internal void RollbackTransaction() => RollbackTransactionA(false).GetAwaiter().GetResult();
+
+    internal async ValueTask RollbackTransactionA(bool async)
     {
         if (!_inTx) return;
-        Tracked("ROLLBACK", TxSend);
+        await TrackedA("ROLLBACK", s => TxSendA(s, async), async).ConfigureAwait(false);
         if (_inTx)
             throw new SmartWireException($"ROLLBACK did not end the transaction (tags: {string.Join(", ", Wire.LastTags)})");
     }

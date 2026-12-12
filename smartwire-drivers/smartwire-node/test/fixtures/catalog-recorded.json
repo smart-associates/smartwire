@@ -1,0 +1,3659 @@
+[
+ {
+  "calls": [
+   {
+    "columns": [
+     "VERSION"
+    ],
+    "rows": [
+     [
+      "Release 11.2.1.10 [Build 300]"
+     ]
+    ],
+    "sql": "SELECT version() AS version",
+    "values": []
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "OWNER",
+     "OBJID",
+     "DEFSCHEMA",
+     "ENCODING"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "5255557",
+      "ADMIN",
+      0
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "5251083",
+      "ADMIN",
+      0
+     ],
+     [
+      "SYSTEM",
+      "ADMIN",
+      "1",
+      "ADMIN",
+      0
+     ]
+    ],
+    "sql": "SELECT database, owner, objid, defschema, encoding FROM _v_database WHERE database LIKE ? ORDER BY database",
+    "values": [
+     "%"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "OWNER",
+     "SCHEMAID"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "ADMIN",
+      "5251082"
+     ]
+    ],
+    "sql": "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+    "values": [
+     "%",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "OBJTYPE",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_P",
+      "TABLE",
+      "OWNER3",
+      null,
+      "5279891"
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      "OWNER3",
+      "issue 970 catalog table",
+      "5279897"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+    "values": [
+     "ADMIN",
+     "I970C\\_%",
+     "%",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "VIEWNAME",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_V",
+      "OWNER3",
+      null,
+      "5279907"
+     ]
+    ],
+    "sql": "SELECT database, schema, viewname, owner, description, objid FROM _v_view WHERE schema LIKE ? AND viewname LIKE ? AND objid > ? ORDER BY database, schema, viewname",
+    "values": [
+     "ADMIN",
+     "I970C%",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "RELATION_TYPE",
+     "ATTNUM",
+     "ATTNAME",
+     "FORMAT_TYPE",
+     "ATTNOTNULL",
+     "COLDEFAULT",
+     "DESCRIPTION",
+     "ATTTYPID",
+     "ATTCOLLENG"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      1,
+      "ID",
+      "INTEGER",
+      true,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      2,
+      "NAME",
+      "CHARACTER VARYING(40)",
+      false,
+      "'none'::\"NVARCHAR\"",
+      null,
+      "1043",
+      40
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      3,
+      "AMT",
+      "NUMERIC(12,3)",
+      false,
+      null,
+      null,
+      "1700",
+      19
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      4,
+      "D",
+      "DATE",
+      false,
+      null,
+      null,
+      "1082",
+      4
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      5,
+      "N",
+      "NATIONAL CHARACTER VARYING(10)",
+      false,
+      null,
+      null,
+      "2530",
+      10
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      6,
+      "PID",
+      "INTEGER",
+      false,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      7,
+      "Mixed Col",
+      "BIGINT",
+      false,
+      null,
+      null,
+      "20",
+      8
+     ]
+    ],
+    "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "I970C_T_PK",
+      1,
+      "ID",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = ? AND relation = ? ORDER BY conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'u' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "I970C_T_FK",
+      1,
+      "PID",
+      "DB2",
+      "ADMIN",
+      "I970C_P",
+      "PID",
+      1,
+      "NO ACTION",
+      "NO ACTION",
+      "UNSPECIFIED",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE",
+      "I970C_P_PK"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND pkschema = ? AND pkrelation = ? ORDER BY database, schema, relation, constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_P",
+      "I970C_P_PK",
+      1,
+      "PID",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = ? AND relation = ? ORDER BY conseq",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_P",
+      "I970C_P_UQ",
+      1,
+      "CODE",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'u' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "I970C_T_FK",
+      1,
+      "PID",
+      "DB2",
+      "ADMIN",
+      "I970C_P",
+      "PID",
+      1,
+      "NO ACTION",
+      "NO ACTION",
+      "UNSPECIFIED",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE",
+      "I970C_P_PK"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND pkschema = ? AND pkrelation = ? ORDER BY database, schema, relation, constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "DISTSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      1,
+      "ID"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, distseqno, attname FROM _v_table_dist_map WHERE schema = ? AND tablename = ? ORDER BY distseqno",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "ORGSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      1,
+      "D"
+     ]
+    ],
+    "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM _v_table_organize_column o JOIN _v_table t ON t.objid = o.objid WHERE o.schema = ? AND o.tablename = ? ORDER BY o.orgseqno",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "SEQNAME",
+     "OWNER",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_Q",
+      "OWNER3",
+      "5279909"
+     ]
+    ],
+    "sql": "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE ? AND seqname LIKE ? AND objid > ? ORDER BY database, schema, seqname",
+    "values": [
+     "ADMIN",
+     "I970C%",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "SYNONYM_NAME",
+     "REFDATABASE",
+     "REFSCHEMA",
+     "REFOBJNAME",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_S",
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "OWNER3",
+      null,
+      "5279912"
+     ]
+    ],
+    "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE ? AND synonym_name LIKE ? ORDER BY database, schema, synonym_name",
+    "values": [
+     "ADMIN",
+     "I970C%"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "PROCEDURE",
+     "PROCEDURESIGNATURE",
+     "ARGUMENTS",
+     "NUMARGS",
+     "RETURNS",
+     "VARARGS",
+     "EXECUTEDASOWNER",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM _v_procedure WHERE schema LIKE ? AND procedure LIKE ? ORDER BY database, schema, procedure, proceduresignature",
+    "values": [
+     "ADMIN",
+     "I970C%"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "RELATION_TYPE",
+     "ATTNUM",
+     "ATTNAME",
+     "FORMAT_TYPE",
+     "ATTNOTNULL",
+     "COLDEFAULT",
+     "DESCRIPTION",
+     "ATTTYPID",
+     "ATTCOLLENG"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+    "values": [
+     "ADMIN",
+     "I970C_NO_SUCH"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "OBJTYPE",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema = ? AND tablename = ? AND objid > ?",
+    "values": [
+     "ADMIN",
+     "I970C_NO_SUCH",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "OBJTYPE",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_P",
+      "TABLE",
+      "OWNER3",
+      null,
+      "5279891"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema = ? AND tablename = ? AND objid > ?",
+    "values": [
+     "ADMIN",
+     "I970C_P",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "RELATION_TYPE",
+     "ATTNUM",
+     "ATTNAME",
+     "FORMAT_TYPE",
+     "ATTNOTNULL",
+     "COLDEFAULT",
+     "DESCRIPTION",
+     "ATTTYPID",
+     "ATTCOLLENG"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_P",
+      "TABLE",
+      1,
+      "PID",
+      "INTEGER",
+      true,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_P",
+      "TABLE",
+      2,
+      "CODE",
+      "CHARACTER(3)",
+      true,
+      null,
+      null,
+      "1042",
+      3
+     ]
+    ],
+    "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_P",
+      "I970C_P_PK",
+      1,
+      "PID",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = ? AND relation = ? ORDER BY conseq",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_P",
+      "I970C_P_UQ",
+      1,
+      "CODE",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'u' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "DISTSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_P",
+      1,
+      "PID"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, distseqno, attname FROM _v_table_dist_map WHERE schema = ? AND tablename = ? ORDER BY distseqno",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "ORGSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [],
+    "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM _v_table_organize_column o JOIN _v_table t ON t.objid = o.objid WHERE o.schema = ? AND o.tablename = ? ORDER BY o.orgseqno",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "OBJTYPE",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      "OWNER3",
+      "issue 970 catalog table",
+      "5279897"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"DB2\".._v_table WHERE schema = ? AND tablename = ? AND objid > ?",
+    "values": [
+     "ADMIN",
+     "I970C_T",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "RELATION_TYPE",
+     "ATTNUM",
+     "ATTNAME",
+     "FORMAT_TYPE",
+     "ATTNOTNULL",
+     "COLDEFAULT",
+     "DESCRIPTION",
+     "ATTTYPID",
+     "ATTCOLLENG"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      1,
+      "ID",
+      "INTEGER",
+      true,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      2,
+      "NAME",
+      "CHARACTER VARYING(40)",
+      false,
+      "'none'::\"NVARCHAR\"",
+      null,
+      "1043",
+      40
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      3,
+      "AMT",
+      "NUMERIC(12,3)",
+      false,
+      null,
+      null,
+      "1700",
+      19
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      4,
+      "D",
+      "DATE",
+      false,
+      null,
+      null,
+      "1082",
+      4
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      5,
+      "N",
+      "NATIONAL CHARACTER VARYING(10)",
+      false,
+      null,
+      null,
+      "2530",
+      10
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      6,
+      "PID",
+      "INTEGER",
+      false,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      7,
+      "Mixed Col",
+      "BIGINT",
+      false,
+      null,
+      null,
+      "20",
+      8
+     ]
+    ],
+    "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM \"DB2\".._v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "I970C_T_PK",
+      1,
+      "ID",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM \"DB2\".._v_relation_keydata WHERE contype = 'p' AND schema = ? AND relation = ? ORDER BY conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM \"DB2\".._v_relation_keydata WHERE contype = 'u' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "I970C_T_FK",
+      1,
+      "PID",
+      "DB2",
+      "ADMIN",
+      "I970C_P",
+      "PID",
+      1,
+      "NO ACTION",
+      "NO ACTION",
+      "UNSPECIFIED",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE",
+      "I970C_P_PK"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM \"DB2\".._v_relation_keydata WHERE contype = 'f' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "DISTSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      1,
+      "ID"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, distseqno, attname FROM \"DB2\".._v_table_dist_map WHERE schema = ? AND tablename = ? ORDER BY distseqno",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "ORGSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      1,
+      "D"
+     ]
+    ],
+    "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM \"DB2\".._v_table_organize_column o JOIN \"DB2\".._v_table t ON t.objid = o.objid WHERE o.schema = ? AND o.tablename = ? ORDER BY o.orgseqno",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "RELATION_TYPE",
+     "ATTNUM",
+     "ATTNAME",
+     "FORMAT_TYPE",
+     "ATTNOTNULL",
+     "COLDEFAULT",
+     "DESCRIPTION",
+     "ATTTYPID",
+     "ATTCOLLENG"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      1,
+      "ID",
+      "INTEGER",
+      true,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      2,
+      "NAME",
+      "CHARACTER VARYING(40)",
+      false,
+      "'none'::\"NVARCHAR\"",
+      null,
+      "1043",
+      40
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      3,
+      "AMT",
+      "NUMERIC(12,3)",
+      false,
+      null,
+      null,
+      "1700",
+      19
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      4,
+      "D",
+      "DATE",
+      false,
+      null,
+      null,
+      "1082",
+      4
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      5,
+      "N",
+      "NATIONAL CHARACTER VARYING(10)",
+      false,
+      null,
+      null,
+      "2530",
+      10
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      6,
+      "PID",
+      "INTEGER",
+      false,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      7,
+      "Mixed Col",
+      "BIGINT",
+      false,
+      null,
+      null,
+      "20",
+      8
+     ]
+    ],
+    "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+    "values": [
+     "ADMIN",
+     "I970C_T2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T2",
+      "I970C_T2_PK",
+      1,
+      "ID",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = ? AND relation = ? ORDER BY conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'u' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T2",
+      "I970C_T2_FK",
+      1,
+      "PID",
+      "DB2",
+      "ADMIN",
+      "I970C_P2",
+      "PID",
+      1,
+      "NO ACTION",
+      "NO ACTION",
+      "UNSPECIFIED",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE",
+      "I970C_P2_PK"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND pkschema = ? AND pkrelation = ? ORDER BY database, schema, relation, constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "DISTSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T2",
+      1,
+      "ID"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, distseqno, attname FROM _v_table_dist_map WHERE schema = ? AND tablename = ? ORDER BY distseqno",
+    "values": [
+     "ADMIN",
+     "I970C_T2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "ORGSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T2",
+      1,
+      "D"
+     ]
+    ],
+    "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM _v_table_organize_column o JOIN _v_table t ON t.objid = o.objid WHERE o.schema = ? AND o.tablename = ? ORDER BY o.orgseqno",
+    "values": [
+     "ADMIN",
+     "I970C_T2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "OBJTYPE",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      "OWNER3",
+      "issue 970 catalog table",
+      "5279919"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+    "values": [
+     "ADMIN",
+     "I970C\\_T2",
+     "%",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "VIEWNAME",
+     "OWNER",
+     "DESCRIPTION",
+     "DEFINITION"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_V",
+      "OWNER3",
+      null,
+      "SELECT I970C_T.\"ID\", I970C_T.\"NAME\" FROM ADMIN.I970C_T WHERE (I970C_T.AMT > '0'::NUMERIC);"
+     ]
+    ],
+    "sql": "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = ? AND viewname = ?",
+    "values": [
+     "ADMIN",
+     "I970C_V"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "RELATION_TYPE",
+     "ATTNUM",
+     "ATTNAME",
+     "FORMAT_TYPE",
+     "ATTNOTNULL",
+     "COLDEFAULT",
+     "DESCRIPTION",
+     "ATTTYPID",
+     "ATTCOLLENG"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_V2",
+      "VIEW",
+      1,
+      "ID",
+      "INTEGER",
+      true,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_V2",
+      "VIEW",
+      2,
+      "NAME",
+      "CHARACTER VARYING(40)",
+      false,
+      null,
+      null,
+      "1043",
+      40
+     ]
+    ],
+    "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+    "values": [
+     "ADMIN",
+     "I970C_V2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "RELATION_TYPE",
+     "ATTNUM",
+     "ATTNAME",
+     "FORMAT_TYPE",
+     "ATTNOTNULL",
+     "COLDEFAULT",
+     "DESCRIPTION",
+     "ATTTYPID",
+     "ATTCOLLENG"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_V",
+      "VIEW",
+      1,
+      "ID",
+      "INTEGER",
+      true,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_V",
+      "VIEW",
+      2,
+      "NAME",
+      "CHARACTER VARYING(40)",
+      false,
+      null,
+      null,
+      "1043",
+      40
+     ]
+    ],
+    "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+    "values": [
+     "ADMIN",
+     "I970C_V"
+    ]
+   },
+   {
+    "columns": [
+     "SEQUENCE_NAME",
+     "DATA_TYPE",
+     "DATATYPE",
+     "LAST_VALUE",
+     "INCREMENT_BY",
+     "MIN_VALUE",
+     "MAX_VALUE",
+     "IS_CYCLED",
+     "IS_CALLED",
+     "CACHE_VALUE",
+     "START_WITH"
+    ],
+    "rows": [
+     [
+      "I970C_Q",
+      "BIGINT",
+      20,
+      5,
+      3,
+      1,
+      1000,
+      false,
+      false,
+      1,
+      5
+     ]
+    ],
+    "sql": "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"DB2\".\"ADMIN\".\"I970C_Q\"",
+    "values": []
+   },
+   {
+    "columns": [
+     "SEQUENCE_NAME",
+     "DATA_TYPE",
+     "DATATYPE",
+     "LAST_VALUE",
+     "INCREMENT_BY",
+     "MIN_VALUE",
+     "MAX_VALUE",
+     "IS_CYCLED",
+     "IS_CALLED",
+     "CACHE_VALUE",
+     "START_WITH"
+    ],
+    "rows": [
+     [
+      "I970C_Q2",
+      "BIGINT",
+      20,
+      5,
+      3,
+      1,
+      1000,
+      false,
+      false,
+      1,
+      5
+     ]
+    ],
+    "sql": "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"DB2\".\"ADMIN\".\"I970C_Q2\"",
+    "values": []
+   },
+   {
+    "columns": [
+     "SEQUENCE_NAME",
+     "DATA_TYPE",
+     "DATATYPE",
+     "LAST_VALUE",
+     "INCREMENT_BY",
+     "MIN_VALUE",
+     "MAX_VALUE",
+     "IS_CYCLED",
+     "IS_CALLED",
+     "CACHE_VALUE",
+     "START_WITH"
+    ],
+    "rows": [
+     [
+      "I970C_Q",
+      "BIGINT",
+      20,
+      5,
+      3,
+      1,
+      1000,
+      false,
+      false,
+      1,
+      5
+     ]
+    ],
+    "sql": "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"DB2\".\"ADMIN\".\"I970C_Q\"",
+    "values": []
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "SYNONYM_NAME",
+     "REFDATABASE",
+     "REFSCHEMA",
+     "REFOBJNAME",
+     "OWNER",
+     "DESCRIPTION"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_S",
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "OWNER3",
+      null
+     ]
+    ],
+    "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM _v_synonym WHERE schema = ? AND synonym_name = ?",
+    "values": [
+     "ADMIN",
+     "I970C_S"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "SYNONYM_NAME",
+     "REFDATABASE",
+     "REFSCHEMA",
+     "REFOBJNAME",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_S",
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "OWNER3",
+      null,
+      "5279912"
+     ],
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_S2",
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "OWNER3",
+      null,
+      "5279934"
+     ]
+    ],
+    "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE ? AND synonym_name LIKE ? ORDER BY database, schema, synonym_name",
+    "values": [
+     "ADMIN",
+     "I970C%"
+    ]
+   }
+  ],
+  "ddl": [
+   {
+    "kind": "table",
+    "params": {
+     "relation": "I970C_P",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I970C_P\"\n(\n    \"PID\" INTEGER NOT NULL,\n    \"CODE\" CHARACTER(3) NOT NULL,\n    CONSTRAINT \"I970C_P_PK\" PRIMARY KEY (\"PID\"),\n    CONSTRAINT \"I970C_P_UQ\" UNIQUE (\"CODE\")\n)\nDISTRIBUTE ON (\"PID\");"
+    ]
+   },
+   {
+    "kind": "table",
+    "params": {
+     "database": "DB2",
+     "relation": "I970C_T",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I970C_T\"\n(\n    \"ID\" INTEGER NOT NULL,\n    \"NAME\" CHARACTER VARYING(40) DEFAULT 'none'::\"NVARCHAR\",\n    \"AMT\" NUMERIC(12,3),\n    \"D\" DATE,\n    \"N\" NATIONAL CHARACTER VARYING(10),\n    \"PID\" INTEGER,\n    \"Mixed Col\" BIGINT,\n    CONSTRAINT \"I970C_T_PK\" PRIMARY KEY (\"ID\"),\n    CONSTRAINT \"I970C_T_FK\" FOREIGN KEY (\"PID\") REFERENCES \"ADMIN\".\"I970C_P\" (\"PID\") ON UPDATE NO ACTION ON DELETE NO ACTION\n)\nDISTRIBUTE ON (\"ID\")\nORGANIZE ON (\"D\");",
+     "COMMENT ON TABLE \"ADMIN\".\"I970C_T\" IS 'issue 970 catalog table';"
+    ]
+   },
+   {
+    "kind": "view",
+    "params": {
+     "schema": "ADMIN",
+     "view": "I970C_V"
+    },
+    "statements": [
+     "CREATE OR REPLACE VIEW \"ADMIN\".\"I970C_V\" AS\nSELECT I970C_T.\"ID\", I970C_T.\"NAME\" FROM ADMIN.I970C_T WHERE (I970C_T.AMT > '0'::NUMERIC);"
+    ]
+   },
+   {
+    "kind": "sequence",
+    "params": {
+     "database": "DB2",
+     "schema": "ADMIN",
+     "sequence": "I970C_Q"
+    },
+    "statements": [
+     "CREATE SEQUENCE \"ADMIN\".\"I970C_Q\" AS BIGINT START WITH 5 INCREMENT BY 3 MINVALUE 1 MAXVALUE 1000 NO CYCLE;"
+    ]
+   },
+   {
+    "kind": "synonym",
+    "params": {
+     "schema": "ADMIN",
+     "synonym": "I970C_S"
+    },
+    "statements": [
+     "CREATE SYNONYM \"ADMIN\".\"I970C_S\" FOR \"DB2\".\"ADMIN\".\"I970C_T\";"
+    ]
+   }
+  ],
+  "version": "Release 11.2.1.10 [Build 300]"
+ },
+ {
+  "calls": [
+   {
+    "columns": [
+     "VERSION"
+    ],
+    "rows": [
+     [
+      "Release 7.2.1.11-P2 [Build 7]"
+     ]
+    ],
+    "sql": "SELECT version() AS version",
+    "values": []
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "OWNER",
+     "OBJID",
+     "DEFSCHEMA",
+     "ENCODING"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "242996915",
+      "ADMIN",
+      0
+     ],
+     [
+      "SYSTEM",
+      "ADMIN",
+      "1",
+      "ADMIN",
+      0
+     ]
+    ],
+    "sql": "SELECT database, owner, objid, defschema, encoding FROM _v_database WHERE database LIKE ? ORDER BY database",
+    "values": [
+     "%"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "OWNER",
+     "SCHEMAID"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "ADMIN",
+      "242996914"
+     ]
+    ],
+    "sql": "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+    "values": [
+     "%",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "OBJTYPE",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_P",
+      "TABLE",
+      "OWNER2",
+      null,
+      "243113786"
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      "OWNER2",
+      "issue 970 catalog table",
+      "243113792"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+    "values": [
+     "ADMIN",
+     "I970C\\_%",
+     "%",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "VIEWNAME",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_V",
+      "OWNER2",
+      null,
+      "243113802"
+     ]
+    ],
+    "sql": "SELECT database, schema, viewname, owner, description, objid FROM _v_view WHERE schema LIKE ? AND viewname LIKE ? AND objid > ? ORDER BY database, schema, viewname",
+    "values": [
+     "ADMIN",
+     "I970C%",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "RELATION_TYPE",
+     "ATTNUM",
+     "ATTNAME",
+     "FORMAT_TYPE",
+     "ATTNOTNULL",
+     "COLDEFAULT",
+     "DESCRIPTION",
+     "ATTTYPID",
+     "ATTCOLLENG"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      1,
+      "ID",
+      "INTEGER",
+      true,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      2,
+      "NAME",
+      "CHARACTER VARYING(40)",
+      false,
+      "'none'::\"NVARCHAR\"",
+      null,
+      "1043",
+      40
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      3,
+      "AMT",
+      "NUMERIC(12,3)",
+      false,
+      null,
+      null,
+      "1700",
+      19
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      4,
+      "D",
+      "DATE",
+      false,
+      null,
+      null,
+      "1082",
+      4
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      5,
+      "N",
+      "NATIONAL CHARACTER VARYING(10)",
+      false,
+      null,
+      null,
+      "2530",
+      10
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      6,
+      "PID",
+      "INTEGER",
+      false,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      7,
+      "Mixed Col",
+      "BIGINT",
+      false,
+      null,
+      null,
+      "20",
+      8
+     ]
+    ],
+    "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "I970C_T_PK",
+      1,
+      "ID",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = ? AND relation = ? ORDER BY conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'u' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "I970C_T_FK",
+      1,
+      "PID",
+      "DB1",
+      "ADMIN",
+      "I970C_P",
+      "PID",
+      1,
+      "NO ACTION",
+      "NO ACTION",
+      "UNSPECIFIED",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE",
+      "I970C_P_PK"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND pkschema = ? AND pkrelation = ? ORDER BY database, schema, relation, constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_P",
+      "I970C_P_PK",
+      1,
+      "PID",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = ? AND relation = ? ORDER BY conseq",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_P",
+      "I970C_P_UQ",
+      1,
+      "CODE",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'u' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "I970C_T_FK",
+      1,
+      "PID",
+      "DB1",
+      "ADMIN",
+      "I970C_P",
+      "PID",
+      1,
+      "NO ACTION",
+      "NO ACTION",
+      "UNSPECIFIED",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE",
+      "I970C_P_PK"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND pkschema = ? AND pkrelation = ? ORDER BY database, schema, relation, constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "DISTSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      1,
+      "ID"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, distseqno, attname FROM _v_table_dist_map WHERE schema = ? AND tablename = ? ORDER BY distseqno",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "ORGSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      1,
+      "D"
+     ]
+    ],
+    "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM _v_table_organize_column o JOIN _v_table t ON t.objid = o.objid WHERE o.schema = ? AND o.tablename = ? ORDER BY o.orgseqno",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "SEQNAME",
+     "OWNER",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_Q",
+      "OWNER2",
+      "243113804"
+     ]
+    ],
+    "sql": "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE ? AND seqname LIKE ? AND objid > ? ORDER BY database, schema, seqname",
+    "values": [
+     "ADMIN",
+     "I970C%",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "SYNONYM_NAME",
+     "REFDATABASE",
+     "REFSCHEMA",
+     "REFOBJNAME",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_S",
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "OWNER2",
+      null,
+      "243113806"
+     ]
+    ],
+    "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE ? AND synonym_name LIKE ? ORDER BY database, schema, synonym_name",
+    "values": [
+     "ADMIN",
+     "I970C%"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "PROCEDURE",
+     "PROCEDURESIGNATURE",
+     "ARGUMENTS",
+     "NUMARGS",
+     "RETURNS",
+     "VARARGS",
+     "EXECUTEDASOWNER",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM _v_procedure WHERE schema LIKE ? AND procedure LIKE ? ORDER BY database, schema, procedure, proceduresignature",
+    "values": [
+     "ADMIN",
+     "I970C%"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "RELATION_TYPE",
+     "ATTNUM",
+     "ATTNAME",
+     "FORMAT_TYPE",
+     "ATTNOTNULL",
+     "COLDEFAULT",
+     "DESCRIPTION",
+     "ATTTYPID",
+     "ATTCOLLENG"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+    "values": [
+     "ADMIN",
+     "I970C_NO_SUCH"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "OBJTYPE",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema = ? AND tablename = ? AND objid > ?",
+    "values": [
+     "ADMIN",
+     "I970C_NO_SUCH",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "OBJTYPE",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_P",
+      "TABLE",
+      "OWNER2",
+      null,
+      "243113786"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema = ? AND tablename = ? AND objid > ?",
+    "values": [
+     "ADMIN",
+     "I970C_P",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "RELATION_TYPE",
+     "ATTNUM",
+     "ATTNAME",
+     "FORMAT_TYPE",
+     "ATTNOTNULL",
+     "COLDEFAULT",
+     "DESCRIPTION",
+     "ATTTYPID",
+     "ATTCOLLENG"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_P",
+      "TABLE",
+      1,
+      "PID",
+      "INTEGER",
+      true,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_P",
+      "TABLE",
+      2,
+      "CODE",
+      "CHARACTER(3)",
+      true,
+      null,
+      null,
+      "1042",
+      3
+     ]
+    ],
+    "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_P",
+      "I970C_P_PK",
+      1,
+      "PID",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = ? AND relation = ? ORDER BY conseq",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_P",
+      "I970C_P_UQ",
+      1,
+      "CODE",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'u' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "DISTSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_P",
+      1,
+      "PID"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, distseqno, attname FROM _v_table_dist_map WHERE schema = ? AND tablename = ? ORDER BY distseqno",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "ORGSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [],
+    "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM _v_table_organize_column o JOIN _v_table t ON t.objid = o.objid WHERE o.schema = ? AND o.tablename = ? ORDER BY o.orgseqno",
+    "values": [
+     "ADMIN",
+     "I970C_P"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "OBJTYPE",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      "OWNER2",
+      "issue 970 catalog table",
+      "243113792"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"DB1\".._v_table WHERE schema = ? AND tablename = ? AND objid > ?",
+    "values": [
+     "ADMIN",
+     "I970C_T",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "RELATION_TYPE",
+     "ATTNUM",
+     "ATTNAME",
+     "FORMAT_TYPE",
+     "ATTNOTNULL",
+     "COLDEFAULT",
+     "DESCRIPTION",
+     "ATTTYPID",
+     "ATTCOLLENG"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      1,
+      "ID",
+      "INTEGER",
+      true,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      2,
+      "NAME",
+      "CHARACTER VARYING(40)",
+      false,
+      "'none'::\"NVARCHAR\"",
+      null,
+      "1043",
+      40
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      3,
+      "AMT",
+      "NUMERIC(12,3)",
+      false,
+      null,
+      null,
+      "1700",
+      19
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      4,
+      "D",
+      "DATE",
+      false,
+      null,
+      null,
+      "1082",
+      4
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      5,
+      "N",
+      "NATIONAL CHARACTER VARYING(10)",
+      false,
+      null,
+      null,
+      "2530",
+      10
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      6,
+      "PID",
+      "INTEGER",
+      false,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      7,
+      "Mixed Col",
+      "BIGINT",
+      false,
+      null,
+      null,
+      "20",
+      8
+     ]
+    ],
+    "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM \"DB1\".._v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "I970C_T_PK",
+      1,
+      "ID",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM \"DB1\".._v_relation_keydata WHERE contype = 'p' AND schema = ? AND relation = ? ORDER BY conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM \"DB1\".._v_relation_keydata WHERE contype = 'u' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "I970C_T_FK",
+      1,
+      "PID",
+      "DB1",
+      "ADMIN",
+      "I970C_P",
+      "PID",
+      1,
+      "NO ACTION",
+      "NO ACTION",
+      "UNSPECIFIED",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE",
+      "I970C_P_PK"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM \"DB1\".._v_relation_keydata WHERE contype = 'f' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "DISTSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      1,
+      "ID"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, distseqno, attname FROM \"DB1\".._v_table_dist_map WHERE schema = ? AND tablename = ? ORDER BY distseqno",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "ORGSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      1,
+      "D"
+     ]
+    ],
+    "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM \"DB1\".._v_table_organize_column o JOIN \"DB1\".._v_table t ON t.objid = o.objid WHERE o.schema = ? AND o.tablename = ? ORDER BY o.orgseqno",
+    "values": [
+     "ADMIN",
+     "I970C_T"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "RELATION_TYPE",
+     "ATTNUM",
+     "ATTNAME",
+     "FORMAT_TYPE",
+     "ATTNOTNULL",
+     "COLDEFAULT",
+     "DESCRIPTION",
+     "ATTTYPID",
+     "ATTCOLLENG"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      1,
+      "ID",
+      "INTEGER",
+      true,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      2,
+      "NAME",
+      "CHARACTER VARYING(40)",
+      false,
+      "'none'::\"NVARCHAR\"",
+      null,
+      "1043",
+      40
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      3,
+      "AMT",
+      "NUMERIC(12,3)",
+      false,
+      null,
+      null,
+      "1700",
+      19
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      4,
+      "D",
+      "DATE",
+      false,
+      null,
+      null,
+      "1082",
+      4
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      5,
+      "N",
+      "NATIONAL CHARACTER VARYING(10)",
+      false,
+      null,
+      null,
+      "2530",
+      10
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      6,
+      "PID",
+      "INTEGER",
+      false,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      7,
+      "Mixed Col",
+      "BIGINT",
+      false,
+      null,
+      null,
+      "20",
+      8
+     ]
+    ],
+    "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+    "values": [
+     "ADMIN",
+     "I970C_T2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T2",
+      "I970C_T2_PK",
+      1,
+      "ID",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'p' AND schema = ? AND relation = ? ORDER BY conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "DEFERRABLE",
+     "DEFERRED"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM _v_relation_keydata WHERE contype = 'u' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T2",
+      "I970C_T2_FK",
+      1,
+      "PID",
+      "DB1",
+      "ADMIN",
+      "I970C_P2",
+      "PID",
+      1,
+      "NO ACTION",
+      "NO ACTION",
+      "UNSPECIFIED",
+      "NOT DEFERRABLE",
+      "INITIALLY IMMEDIATE",
+      "I970C_P2_PK"
+     ]
+    ],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND schema = ? AND relation = ? ORDER BY constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "CONSTRAINTNAME",
+     "CONSEQ",
+     "ATTNAME",
+     "PKDATABASE",
+     "PKSCHEMA",
+     "PKRELATION",
+     "PKATTNAME",
+     "PKCONSEQ",
+     "UPDT_TYPE",
+     "DEL_TYPE",
+     "MATCH_TYPE",
+     "DEFERRABLE",
+     "DEFERRED",
+     "REFCONSTRNAME"
+    ],
+    "rows": [],
+    "sql": "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM _v_relation_keydata WHERE contype = 'f' AND pkschema = ? AND pkrelation = ? ORDER BY database, schema, relation, constraintname, conseq",
+    "values": [
+     "ADMIN",
+     "I970C_T2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "DISTSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T2",
+      1,
+      "ID"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, distseqno, attname FROM _v_table_dist_map WHERE schema = ? AND tablename = ? ORDER BY distseqno",
+    "values": [
+     "ADMIN",
+     "I970C_T2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "ORGSEQNO",
+     "ATTNAME"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T2",
+      1,
+      "D"
+     ]
+    ],
+    "sql": "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM _v_table_organize_column o JOIN _v_table t ON t.objid = o.objid WHERE o.schema = ? AND o.tablename = ? ORDER BY o.orgseqno",
+    "values": [
+     "ADMIN",
+     "I970C_T2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "OBJTYPE",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T2",
+      "TABLE",
+      "OWNER2",
+      "issue 970 catalog table",
+      "243113813"
+     ]
+    ],
+    "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+    "values": [
+     "ADMIN",
+     "I970C\\_T2",
+     "%",
+     200000
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "VIEWNAME",
+     "OWNER",
+     "DESCRIPTION",
+     "DEFINITION"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_V",
+      "OWNER2",
+      null,
+      "SELECT I970C_T.\"ID\", I970C_T.\"NAME\" FROM ADMIN.I970C_T WHERE (I970C_T.AMT > '0'::NUMERIC);"
+     ]
+    ],
+    "sql": "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = ? AND viewname = ?",
+    "values": [
+     "ADMIN",
+     "I970C_V"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "RELATION_TYPE",
+     "ATTNUM",
+     "ATTNAME",
+     "FORMAT_TYPE",
+     "ATTNOTNULL",
+     "COLDEFAULT",
+     "DESCRIPTION",
+     "ATTTYPID",
+     "ATTCOLLENG"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_V2",
+      "VIEW",
+      1,
+      "ID",
+      "INTEGER",
+      true,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_V2",
+      "VIEW",
+      2,
+      "NAME",
+      "CHARACTER VARYING(40)",
+      false,
+      null,
+      null,
+      "1043",
+      40
+     ]
+    ],
+    "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+    "values": [
+     "ADMIN",
+     "I970C_V2"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "RELATION",
+     "RELATION_TYPE",
+     "ATTNUM",
+     "ATTNAME",
+     "FORMAT_TYPE",
+     "ATTNOTNULL",
+     "COLDEFAULT",
+     "DESCRIPTION",
+     "ATTTYPID",
+     "ATTCOLLENG"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_V",
+      "VIEW",
+      1,
+      "ID",
+      "INTEGER",
+      true,
+      null,
+      null,
+      "23",
+      4
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_V",
+      "VIEW",
+      2,
+      "NAME",
+      "CHARACTER VARYING(40)",
+      false,
+      null,
+      null,
+      "1043",
+      40
+     ]
+    ],
+    "sql": "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = ? AND name = ? ORDER BY attnum",
+    "values": [
+     "ADMIN",
+     "I970C_V"
+    ]
+   },
+   {
+    "columns": [
+     "SEQUENCE_NAME",
+     "DATA_TYPE",
+     "DATATYPE",
+     "LAST_VALUE",
+     "INCREMENT_BY",
+     "MIN_VALUE",
+     "MAX_VALUE",
+     "IS_CYCLED",
+     "IS_CALLED",
+     "CACHE_VALUE",
+     "START_WITH"
+    ],
+    "rows": [
+     [
+      "I970C_Q",
+      "BIGINT",
+      20,
+      5,
+      3,
+      1,
+      1000,
+      false,
+      false,
+      1,
+      5
+     ]
+    ],
+    "sql": "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"DB1\".\"ADMIN\".\"I970C_Q\"",
+    "values": []
+   },
+   {
+    "columns": [
+     "SEQUENCE_NAME",
+     "DATA_TYPE",
+     "DATATYPE",
+     "LAST_VALUE",
+     "INCREMENT_BY",
+     "MIN_VALUE",
+     "MAX_VALUE",
+     "IS_CYCLED",
+     "IS_CALLED",
+     "CACHE_VALUE",
+     "START_WITH"
+    ],
+    "rows": [
+     [
+      "I970C_Q2",
+      "BIGINT",
+      20,
+      5,
+      3,
+      1,
+      1000,
+      false,
+      false,
+      1,
+      5
+     ]
+    ],
+    "sql": "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"DB1\".\"ADMIN\".\"I970C_Q2\"",
+    "values": []
+   },
+   {
+    "columns": [
+     "SEQUENCE_NAME",
+     "DATA_TYPE",
+     "DATATYPE",
+     "LAST_VALUE",
+     "INCREMENT_BY",
+     "MIN_VALUE",
+     "MAX_VALUE",
+     "IS_CYCLED",
+     "IS_CALLED",
+     "CACHE_VALUE",
+     "START_WITH"
+    ],
+    "rows": [
+     [
+      "I970C_Q",
+      "BIGINT",
+      20,
+      5,
+      3,
+      1,
+      1000,
+      false,
+      false,
+      1,
+      5
+     ]
+    ],
+    "sql": "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"DB1\".\"ADMIN\".\"I970C_Q\"",
+    "values": []
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "SYNONYM_NAME",
+     "REFDATABASE",
+     "REFSCHEMA",
+     "REFOBJNAME",
+     "OWNER",
+     "DESCRIPTION"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_S",
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "OWNER2",
+      null
+     ]
+    ],
+    "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM _v_synonym WHERE schema = ? AND synonym_name = ?",
+    "values": [
+     "ADMIN",
+     "I970C_S"
+    ]
+   },
+   {
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "SYNONYM_NAME",
+     "REFDATABASE",
+     "REFSCHEMA",
+     "REFOBJNAME",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_S",
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "OWNER2",
+      null,
+      "243113806"
+     ],
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_S2",
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "OWNER2",
+      null,
+      "243113827"
+     ]
+    ],
+    "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE ? AND synonym_name LIKE ? ORDER BY database, schema, synonym_name",
+    "values": [
+     "ADMIN",
+     "I970C%"
+    ]
+   }
+  ],
+  "ddl": [
+   {
+    "kind": "table",
+    "params": {
+     "relation": "I970C_P",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I970C_P\"\n(\n    \"PID\" INTEGER NOT NULL,\n    \"CODE\" CHARACTER(3) NOT NULL,\n    CONSTRAINT \"I970C_P_PK\" PRIMARY KEY (\"PID\"),\n    CONSTRAINT \"I970C_P_UQ\" UNIQUE (\"CODE\")\n)\nDISTRIBUTE ON (\"PID\");"
+    ]
+   },
+   {
+    "kind": "table",
+    "params": {
+     "database": "DB1",
+     "relation": "I970C_T",
+     "schema": "ADMIN"
+    },
+    "statements": [
+     "CREATE TABLE \"ADMIN\".\"I970C_T\"\n(\n    \"ID\" INTEGER NOT NULL,\n    \"NAME\" CHARACTER VARYING(40) DEFAULT 'none'::\"NVARCHAR\",\n    \"AMT\" NUMERIC(12,3),\n    \"D\" DATE,\n    \"N\" NATIONAL CHARACTER VARYING(10),\n    \"PID\" INTEGER,\n    \"Mixed Col\" BIGINT,\n    CONSTRAINT \"I970C_T_PK\" PRIMARY KEY (\"ID\"),\n    CONSTRAINT \"I970C_T_FK\" FOREIGN KEY (\"PID\") REFERENCES \"ADMIN\".\"I970C_P\" (\"PID\") ON UPDATE NO ACTION ON DELETE NO ACTION\n)\nDISTRIBUTE ON (\"ID\")\nORGANIZE ON (\"D\");",
+     "COMMENT ON TABLE \"ADMIN\".\"I970C_T\" IS 'issue 970 catalog table';"
+    ]
+   },
+   {
+    "kind": "view",
+    "params": {
+     "schema": "ADMIN",
+     "view": "I970C_V"
+    },
+    "statements": [
+     "CREATE OR REPLACE VIEW \"ADMIN\".\"I970C_V\" AS\nSELECT I970C_T.\"ID\", I970C_T.\"NAME\" FROM ADMIN.I970C_T WHERE (I970C_T.AMT > '0'::NUMERIC);"
+    ]
+   },
+   {
+    "kind": "sequence",
+    "params": {
+     "database": "DB1",
+     "schema": "ADMIN",
+     "sequence": "I970C_Q"
+    },
+    "statements": [
+     "CREATE SEQUENCE \"ADMIN\".\"I970C_Q\" AS BIGINT START WITH 5 INCREMENT BY 3 MINVALUE 1 MAXVALUE 1000 NO CYCLE;"
+    ]
+   },
+   {
+    "kind": "synonym",
+    "params": {
+     "schema": "ADMIN",
+     "synonym": "I970C_S"
+    },
+    "statements": [
+     "CREATE SYNONYM \"ADMIN\".\"I970C_S\" FOR \"DB1\".\"ADMIN\".\"I970C_T\";"
+    ]
+   }
+  ],
+  "version": "Release 7.2.1.11-P2 [Build 7]"
+ }
+]

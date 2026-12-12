@@ -110,7 +110,7 @@ internal static class Enc949
         T.Check(vf == "é   ", $"#949 utf8 VARFIXEDCHAR(4) is padded to 4: [{vf}]");
         string vf1 = Decode(CharVarcharEncoding.Latin1, NZ_VARFIXEDCHAR, 3, new byte[] { 0xA4 }, false);
         T.Check(vf1 == "¤  ", $"#949 latin1 VARFIXEDCHAR(3): [{vf1}]");
-        // NCHAR, NVARCHAR and JSON stay UTF-8 whatever the option says.
+        // NCHAR and NVARCHAR stay UTF-8 whatever the option says (JSON: see Json1063).
         string nc = Decode(CharVarcharEncoding.Latin1, NZ_NCHAR, 2, Encoding.UTF8.GetBytes("€"), false);
         T.Check(nc == "€ ", $"#949 NCHAR stays UTF-8 under latin1: [{nc}]");
         // The guard: invalid UTF-8 is an error, never U+FFFD, NULL or empty.

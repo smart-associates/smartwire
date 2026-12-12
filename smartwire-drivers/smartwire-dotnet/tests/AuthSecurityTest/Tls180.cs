@@ -33,19 +33,28 @@ internal static class Tls180
         public string ServerError = "";
         public int Port => ((IPEndPoint)_l.LocalEndpoint).Port;
 
-        public TlsNps(Mode mode)
+        /// <summary>#1043: the certificate that the server sends.</summary>
+        public X509Certificate2 Certificate => _cert;
+
+        public TlsNps(Mode mode, string? san = null)
         {
             _mode = mode;
-            _cert = Cert();
+            _cert = Cert(san);
             _l = new TcpListener(IPAddress.Loopback, 0);
             _l.Start();
             Task.Run(Session);
         }
 
-        private static X509Certificate2 Cert()
+        private static X509Certificate2 Cert(string? san)
         {
             using var key = RSA.Create(2048);
             var req = new CertificateRequest("CN=fake-nps", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            if (san is not null)
+            {
+                var b = new SubjectAlternativeNameBuilder();
+                b.AddDnsName(san);
+                req.CertificateExtensions.Add(b.Build());
+            }
             using var c = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(1));
             // A round trip through PKCS#12 gives a key that SslStream can use as a server.
             return new X509Certificate2(c.Export(X509ContentType.Pkcs12));
@@ -159,7 +168,7 @@ internal static class Tls180
     private static string Level3(string extra) =>
         extra.Contains("SecurityLevel=", StringComparison.OrdinalIgnoreCase) ? "" : ";SecurityLevel=3";
 
-    private static string Open(TlsNps f, string extra, List<string>? log = null)
+    internal static string Open(TlsNps f, string extra, List<string>? log = null)
     {
         var old = SmartWireConnection.DebugLog;
         if (log is not null) SmartWireConnection.DebugLog = s => { lock (log) log.Add(s); };

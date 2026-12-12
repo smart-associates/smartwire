@@ -93,7 +93,7 @@ sealed class Live
         using (var c = Open())
         {
             NonQuery(c, "DROP TABLE SWN_155_TX IF EXISTS");
-            Check(NonQuery(c, "CREATE TABLE SWN_155_TX (a INTEGER) DISTRIBUTE ON (a)") == "0", "create SWN_155_TX");
+            Check(NonQuery(c, "CREATE TABLE SWN_155_TX (a INTEGER) DISTRIBUTE ON (a)") == "-1", "create SWN_155_TX");
         }
         Console.WriteLine($"[{_host}] section EmptySql");
         EmptySql();
@@ -119,7 +119,7 @@ sealed class Live
         var tx = c.BeginTransaction();
         NonQuery(c, "INSERT INTO SWN_155_TX VALUES (7)");
         string e = NonQuery(c, "EXPLAIN SELECT 1; SELECT 1/0");
-        Check(!e.Contains("handler boom") && e != "0", $"G: the server error stays the thrown error: {e}");
+        Check(!e.Contains("handler boom") && e != "-1", $"G: the server error stays the thrown error: {e}");
         string i8 = NonQuery(c, "INSERT INTO SWN_155_TX VALUES (8)");
         Check(i8.StartsWith("[25P02]"), $"G: next statement gives 25P02: {i8}");
         // ServerVersion works in a failed transaction (read at Open).
@@ -128,7 +128,7 @@ sealed class Live
         Check(ve == "OK" && v.Contains("Release"), $"ServerVersion in a failed transaction: {ve} {v}");
         Check(Err(tx.Commit).StartsWith("[40000]"), "G: Commit gives 40000");
         Check(Committed() == "", $"G: nothing committed: {Committed()}");
-        Check(NonQuery(c, "BEGIN; EXPLAIN SELECT 1") == "0" && c.InTransaction, "G: 'BEGIN; EXPLAIN' keeps the transaction open");
+        Check(NonQuery(c, "BEGIN; EXPLAIN SELECT 1") == "-1" && c.InTransaction, "G: 'BEGIN; EXPLAIN' keeps the transaction open");
         NonQuery(c, "SELECT 1/0");
         Check(NonQuery(c, "COMMIT").StartsWith("[40000]"), "G: COMMIT SQL after the error gives 40000");
         // F: a second call while one runs fails fast; nothing interleaves.
@@ -171,13 +171,13 @@ sealed class Live
             Check(Scalar(c, "SELECT 42") == "42", "A: SELECT 42 after blank SQL gives 42");
             Check(Scalar(c, "SELECT 43") == "43", "A: SELECT 43 after blank SQL gives 43");
         }
-        Check(NonQuery(c, "-- c") == "0", "A: comment-only SQL runs");
+        Check(NonQuery(c, "-- c") == "-1", "A: comment-only SQL runs");
         Check(Scalar(c, "SELECT 44") == "44", "A: SELECT 44 after comment-only SQL");
         // the corpus steps 86-91 on one connection
         NonQuery(c, "");
         NonQuery(c, "-- only a comment");
         NonQuery(c, "DROP TABLE SWN_155_U8 IF EXISTS");
-        Check(NonQuery(c, "CREATE TABLE SWN_155_U8 (n NVARCHAR(20))") == "0", "A: corpus 88 CREATE");
+        Check(NonQuery(c, "CREATE TABLE SWN_155_U8 (n NVARCHAR(20))") == "-1", "A: corpus 88 CREATE");
         Check(NonQuery(c, "INSERT INTO SWN_155_U8 VALUES ('Zażółć ćma €')") == "1", "A: corpus 89 INSERT gives 1");
         using (var cmd = c.CreateCommand())
         {
@@ -186,7 +186,7 @@ sealed class Live
             string e = Err(() => { using var r = cmd.ExecuteReader(); if (r.Read()) got = r.GetString(0) + "|" + r.GetString(1); });
             Check(e == "OK" && got == "Zażółć ćma €|12", $"A: corpus 90 SELECT gives the row: {e} {got}");
         }
-        Check(NonQuery(c, "DROP TABLE SWN_155_U8") == "0", "A: corpus 91 DROP");
+        Check(NonQuery(c, "DROP TABLE SWN_155_U8") == "-1", "A: corpus 91 DROP");
     }
 
     // ---- B: the DbTransaction API ----------------------------------------
@@ -240,7 +240,7 @@ sealed class Live
         {
             var tx = c.BeginTransaction();
             string g = NonQuery(c, "GROOM TABLE SWN_155_TX");
-            Check(g != "0" && !g.StartsWith("["), $"B: GROOM in a transaction gives the server error: {g}");
+            Check(g != "-1" && !g.StartsWith("["), $"B: GROOM in a transaction gives the server error: {g}");
             Check(Err(tx.Rollback) == "OK", "B: Rollback after the GROOM error");
             Check(Scalar(c, "SELECT 7") == "7", "B: the connection works after the rollback");
         }
@@ -260,15 +260,15 @@ sealed class Live
     {
         using var c = Open();
         NonQuery(c, "DELETE FROM SWN_155_TX");
-        Check(NonQuery(c, "BEGIN") == "0" && NonQuery(c, "INSERT INTO SWN_155_TX VALUES (1)") == "1"
-              && NonQuery(c, "COMMIT") == "0", "B: BEGIN, INSERT, COMMIT SQL");
-        Check(NonQuery(c, "BEGIN WORK") == "0" && NonQuery(c, "INSERT INTO SWN_155_TX VALUES (2)") == "1"
-              && NonQuery(c, "ROLLBACK WORK") == "0", "B: BEGIN WORK, INSERT, ROLLBACK WORK SQL");
+        Check(NonQuery(c, "BEGIN") == "-1" && NonQuery(c, "INSERT INTO SWN_155_TX VALUES (1)") == "1"
+              && NonQuery(c, "COMMIT") == "-1", "B: BEGIN, INSERT, COMMIT SQL");
+        Check(NonQuery(c, "BEGIN WORK") == "-1" && NonQuery(c, "INSERT INTO SWN_155_TX VALUES (2)") == "1"
+              && NonQuery(c, "ROLLBACK WORK") == "-1", "B: BEGIN WORK, INSERT, ROLLBACK WORK SQL");
         Check(Committed() == "1", $"B: SQL text commit and rollback: {Committed()}");
         NonQuery(c, "BEGIN");
         NonQuery(c, "INSERT INTO SWN_155_TX VALUES (3)");
         string e = NonQuery(c, "SELECT 1/0");
-        Check(!e.StartsWith("[") && e != "0", $"B: the error reaches the caller: {e}");
+        Check(e.StartsWith("[22012]"), $"B: the error reaches the caller: {e}");
         string i4 = NonQuery(c, "INSERT INTO SWN_155_TX VALUES (4)");
         Check(i4.StartsWith("[25P02]"), $"B: INSERT after the error fails with 25P02: {i4}");
         string cm = NonQuery(c, "COMMIT");
@@ -284,13 +284,13 @@ sealed class Live
             Check(cmd.Notices.Any(n => n.Contains("already a transaction in progress")), $"B: nested BEGIN notice: {string.Join("|", cmd.Notices)}");
         }
         NonQuery(c, "INSERT INTO SWN_155_TX VALUES (7)");
-        Check(NonQuery(c, "ROLLBACK") == "0" && Committed() == "1,6", $"B: one ROLLBACK ends the nested BEGIN: {Committed()}");
+        Check(NonQuery(c, "ROLLBACK") == "-1" && Committed() == "1,6", $"B: one ROLLBACK ends the nested BEGIN: {Committed()}");
         Check(Err(() => c.BeginTransaction().Commit()) == "OK", "B: BeginTransaction after SQL text transactions");
         // the server's own answer when the driver did not see the error:
         // "BEGIN; SELECT 1/0" in one text
         NonQuery(c, "BEGIN; SELECT 1/0");
         Check(NonQuery(c, "INSERT INTO SWN_155_TX VALUES (8)").StartsWith("[25P02]"), "B: after 'BEGIN; error' the transaction is failed");
-        Check(NonQuery(c, "ROLLBACK") == "0" && Scalar(c, "SELECT 9") == "9", "B: ROLLBACK SQL ends the failed transaction");
+        Check(NonQuery(c, "ROLLBACK") == "-1" && Scalar(c, "SELECT 9") == "9", "B: ROLLBACK SQL ends the failed transaction");
     }
 
     // ---- C ---------------------------------------------------------------
@@ -309,7 +309,7 @@ sealed class Live
             Check(e == "OK" && fc == 0, $"C: ExecuteReader of {sql}: {e}, FieldCount {fc}");
             Check(rn.Count > 0 && cmd.Notices.Count > 0, $"C: {sql} notices on the reader and the command: {rn.Count}");
             events.Clear();
-            Check(NonQuery(c, sql) == "0", $"C: ExecuteNonQuery of {sql}");
+            Check(NonQuery(c, sql) == "-1", $"C: ExecuteNonQuery of {sql}");
             Check(c.Notices.Count > 0 && events.Count == 1, $"C: {sql} through ExecuteNonQuery: Connection.Notices and InfoMessage");
             Console.WriteLine($"[{_host}] {sql} -> {string.Join(" / ", c.Notices).Replace("\n", " ")[..Math.Min(120, string.Join(" / ", c.Notices).Length)]}");
         }
@@ -351,7 +351,7 @@ sealed class Live
         }
         Check(Scalar(c, "SELECT 1; SELECT 2") == "1", "D: ExecuteScalar gives the first set");
         string e = NonQuery(c, "SELECT 1; SELECT 1/0; SELECT 3");
-        Check(!e.StartsWith("[") && e != "0", $"D: an error in statement 2 is raised: {e}");
+        Check(e.StartsWith("[22012]"), $"D: an error in statement 2 is raised: {e}");
         Check(Scalar(c, "SELECT 42") == "42", "D: the connection stays in step");
     }
 }

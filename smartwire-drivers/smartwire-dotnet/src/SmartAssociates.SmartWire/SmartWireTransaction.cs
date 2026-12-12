@@ -38,25 +38,44 @@ public sealed class SmartWireTransaction : DbTransaction
 
     /// <summary>Take the connection for one Commit or Rollback. #155: a
     /// busy connection (another thread runs a statement) is refused BEFORE
-    /// any state change: nothing is sent, and the transaction stays usable.</summary>
-    private void Use(string op)
+    /// any state change: nothing is sent, and the transaction stays usable.
+    /// Returns the lock to release.</summary>
+    private Protocol.IoGate Use(string op, bool async = false)
     {
         if (_done)
             throw new InvalidOperationException($"{op}: this transaction has already ended; begin a new one");
-        _conn.Wire.CheckNoReader(); // #816
-        if (!Monitor.TryEnter(_conn.Wire.IoLock))
-            throw _conn.Wire.Busy();
+        // #982: read the session once, and unlock the same one. A pooled
+        // Close can give the session to the pool between the read and the
+        // lock; a second read would then unlock the new, unconnected
+        // session, and the lock of the pooled session would stay held.
+        // Commit then refuses: the pooled Close marked this transaction
+        // "CLOSED" before its ROLLBACK.
+        var wire = _conn.Wire;
+        wire.CheckNoReader(); // #816
+        _conn.BeforeLockHook?.Invoke();
+        if (!wire.Gate.TryEnter(async))
+            throw wire.Busy();
         _done = true;
+        return wire.Gate;
     }
 
     public override void Commit()
     {
-        Use("Commit");
-        try { CommitCore(); }
-        finally { Monitor.Exit(_conn.Wire.IoLock); }
+        var held = Use("Commit");
+        try { CommitCore(false).GetAwaiter().GetResult(); }
+        finally { held.Exit(); }
     }
 
-    private void CommitCore()
+    /// <summary>#1016: COMMIT with real async socket I/O.</summary>
+    public override async Task CommitAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var held = Use("Commit", true);
+        try { await CommitCore(true).ConfigureAwait(false); }
+        finally { held.Exit(); }
+    }
+
+    private async ValueTask CommitCore(bool async)
     {
         switch (_endedBy)
         {
@@ -70,7 +89,7 @@ public sealed class SmartWireTransaction : DbTransaction
             case "COMMIT-UNKNOWN":
                 throw UnknownEnd("Commit");
         }
-        _conn.CommitTransaction();
+        await _conn.CommitTransactionA(async).ConfigureAwait(false);
     }
 
     /// <summary>#248: COMMIT SQL text lost the connection; the COMMIT can
@@ -81,12 +100,21 @@ public sealed class SmartWireTransaction : DbTransaction
 
     public override void Rollback()
     {
-        Use("Rollback");
-        try { RollbackCore(); }
-        finally { Monitor.Exit(_conn.Wire.IoLock); }
+        var held = Use("Rollback");
+        try { RollbackCore(false).GetAwaiter().GetResult(); }
+        finally { held.Exit(); }
     }
 
-    private void RollbackCore()
+    /// <summary>#1016: ROLLBACK with real async socket I/O.</summary>
+    public override async Task RollbackAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var held = Use("Rollback", true);
+        try { await RollbackCore(true).ConfigureAwait(false); }
+        finally { held.Exit(); }
+    }
+
+    private async ValueTask RollbackCore(bool async)
     {
         switch (_endedBy)
         {
@@ -96,10 +124,19 @@ public sealed class SmartWireTransaction : DbTransaction
                 throw new SmartWireException(
                     "Rollback: COMMIT SQL text already committed the transaction; it cannot be rolled back");
         }
-        _conn.RollbackTransaction();
+        await _conn.RollbackTransactionA(async).ConfigureAwait(false);
     }
 
-    protected override void Dispose(bool disposing)
+    protected override void Dispose(bool disposing) => DisposeA(disposing, false).GetAwaiter().GetResult();
+
+    /// <summary>#1016: an async dispose rolls back with real async socket I/O.</summary>
+    public override async ValueTask DisposeAsync()
+    {
+        await DisposeA(true, true).ConfigureAwait(false);
+        GC.SuppressFinalize(this);
+    }
+
+    private async ValueTask DisposeA(bool disposing, bool async)
     {
         // A transaction that SQL text or Close already ended has nothing to
         // roll back.
@@ -107,7 +144,7 @@ public sealed class SmartWireTransaction : DbTransaction
         {
             // ADO.NET: a transaction disposed without Commit rolls back.
             // Dispose must not throw, so a failure goes to stderr.
-            try { Rollback(); }
+            try { if (async) await RollbackAsync().ConfigureAwait(false); else Rollback(); }
             catch (SmartWireException e) when (Protocol.WireProtocol.IsBusy(e))
             {
                 // Another thread runs a statement: nothing is sent, and the

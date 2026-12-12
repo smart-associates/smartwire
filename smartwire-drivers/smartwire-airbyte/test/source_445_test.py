@@ -11,6 +11,7 @@ from contextlib import redirect_stdout
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "smartwire-python-async"))
+sys.path.insert(0, HERE)
 from smartwire_airbyte import connector  # noqa: E402
 
 N38 = "12345678901234567890123456789012345678"
@@ -25,12 +26,24 @@ class _Res:
 
 class _Conn:
     async def query(self, sql):
+        return self._result(sql)
+
+    def _result(self, sql):
         SEEN_SQL.append(sql)
         if "missing_t" in sql:
             raise RuntimeError("Relation 'MISSING_T' does not exist")
         return _Res([("TS", 1184), ("N", 1700), ("M", 1700), ("F", 701)],
                     [["2020-02-29 12:00:00.5", N38, N3810, "NaN"],
                      [None, "-.5", "0", "Infinity"]])
+
+    def stream(self, sql, params=None, fetch_size=1000, timeout=None):
+        if params is not None:   # as smartwire_async 0.3.27 stream(sql, params)
+            import smartwire_async
+            sql = smartwire_async._render_params(sql, params)
+        # #992: the read streams its rows.
+        from _fake_stream import FakeRowStream
+        r = self._result(sql)
+        return FakeRowStream(r.columns, r.rows)
 
     async def close(self):
         pass
@@ -57,7 +70,7 @@ rc, msgs, _ = run(connector.cmd_discover, CFG)
 assert rc == 0, msgs
 props = msgs[0]["catalog"]["streams"][0]["json_schema"]["properties"]
 assert props["TS"].get("format") == "date-time", props["TS"]
-assert SEEN_SQL[-1] == "SELECT * FROM (select * from t order by id limit 2) _sw_probe LIMIT 1", SEEN_SQL[-1]
+assert SEEN_SQL[-1] == "SELECT * FROM (select * from t order by id limit 2\n) _sw_probe LIMIT 1", SEEN_SQL[-1]
 
 # 2 + 5: NUMERIC exact, NaN/Infinity as null, output is strict JSON.
 rc, msgs, text = run(connector.cmd_read, CFG, {"streams": [{"stream": {"name": "s1"}}]}, 1)

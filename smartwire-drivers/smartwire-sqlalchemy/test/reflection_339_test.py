@@ -1,8 +1,7 @@
 """Offline: reflection for a normal user (issue #339).
 
 1. get_table_comment read _t_description, a system table NPS refuses to a
-   normal user, so autoload_with failed. It must read the user view
-   _v_object_data.
+   normal user, so autoload_with failed. It must read a user view.
 2. get_columns returned upper-case names although the dialect sets
    requires_name_normalize. It must pass each name through normalize_name.
 
@@ -13,50 +12,40 @@ import sys
 import warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "driver-src"))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "smartwire-python", "driver-src"))
 warnings.simplefilter("ignore")
 
 import smartwire_sqlalchemy  # noqa: E402,F401
 from smartwire_sqlalchemy.base import NetezzaDialect  # noqa: E402
-from sqlalchemy.sql import sqltypes  # noqa: E402
 
 
-class Result:
-    def __init__(self, rows):
-        self.rows = rows
-
-    def scalar(self):
-        return self.rows[0][0] if self.rows else None
-
-    def fetchall(self):
-        return self.rows
-
-
-class Conn:
-    def __init__(self, rows):
-        self.rows = rows
-        self.sql = []
-
-    def execute(self, stmt, params=None):
-        text = str(stmt)
-        self.sql.append(text)
-        if "_t_description" in text.lower():
-            raise AssertionError("normal user cannot read _t_description")
-        return Result(self.rows)
-
+from catalog_replay import ReplayConn  # noqa: E402
 
 d = NetezzaDialect()
-d.get_table_oid = lambda *a, **k: 42
 d.is_system_in_lowercase = lambda: False
+T = dict(schema="ADMIN", relation="T")
 
-conn = Conn([("hello",)])
+# 1. The comment comes from the user view of the 'table' query (#1019: the
+# shared catalog file), never from the system table _t_description.
+conn = ReplayConn([("table", T, [{"tablename": "T", "objid": 42,
+                                  "description": "hello"}])])
 assert d.get_table_comment(conn, "t") == {"text": "hello"}
-assert any("_v_object_data" in s.lower() for s in conn.sql), conn.sql
+assert all("_t_description" not in s.lower() for s, _ in conn.sql), conn.sql
+assert any("_v_table" in s.lower() for s, _ in conn.sql), conn.sql
 
-conn = Conn([("ID", 23, None, True, 4, "INTEGER", None),
-             ("AMT", 1700, None, True, 8, "NUMERIC(12,3)", None),
-             ("MixedCase", 23, None, True, 4, "INTEGER", None)])
-names = [c["name"] for c in d.get_columns(conn, "t")]
+# 2. Column names are normalised.
+conn = ReplayConn([("columns", T, [
+    {"attname": "ID", "atttypid": 23, "attnotnull": False, "attcolleng": 4,
+     "format_type": "INTEGER"},
+    {"attname": "AMT", "atttypid": 1700, "attnotnull": True, "attcolleng": 8,
+     "format_type": "NUMERIC(12,3)"},
+    {"attname": "MixedCase", "atttypid": 23, "attnotnull": False,
+     "attcolleng": 4, "format_type": "INTEGER"}])])
+cols = d.get_columns(conn, "t")
+names = [c["name"] for c in cols]
 assert names == ["id", "amt", "MixedCase"], names
+assert [c["nullable"] for c in cols] == [True, False, True], cols
+assert (cols[1]["type"].precision, cols[1]["type"].scale) == (12, 3)
 print("ok")

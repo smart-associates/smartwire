@@ -23,10 +23,10 @@ where an entry says that a proof is still owed.
 
 | Our fork | IBM upstream | Fork point |
 |---|---|---|
-| `smartwire-python` 1.17.6+smart.68 | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
+| `smartwire` 0.2.12 (before: `smartwire-python` 1.17.6+smart.69) | [IBM/nzpy](https://github.com/IBM/nzpy) | master `76434bb` (v1.17.6) |
 | `smartwire-go` 12.0.12+smart.15 | [IBM/nzgo](https://github.com/IBM/nzgo) | master `8c25d58` (v12.0.12) |
-| `smartwire-sqlalchemy` 11.1.1+smart.23 | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
-| `smartwire-pyida` 1.2+smart.20 | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
+| `smartwire-sqlalchemy` 0.2.12 (before: 11.1.1+smart.23) | [IBM/nzalchemy](https://github.com/IBM/nzalchemy) | master `a844fbe` |
+| `smartwire-pyida` 0.2.12 (before: 1.2+smart.20) | [IBM/nzpyida](https://github.com/IBM/nzpyida) | `3d889d0` (1.2, the last upstream commit, November 2023) |
 
 We checked the nzgo defects against every IBM release tag from v11.0.0 to
 v12.0.12. Each one is present in all of them, except where an entry says
@@ -1587,6 +1587,8 @@ reproduced in a sandbox or against a fake server, fixed, and given a test that
 fails on the old code. The fixes are in public pull requests in the
 [SmartWire repository](https://github.com/smart-associates/smartwire), and the
 changelog of each fork lists every change with its issue number.
+
+This article lists defects. The other half of the work, what we tested and where the tests and the live transcripts are, is in [What we tested](../what-we-tested.md).
 
 Some of these defects are now IBM issues that have stayed open for years.
 nzpyida has had no upstream commit since November 2023. If you run any of

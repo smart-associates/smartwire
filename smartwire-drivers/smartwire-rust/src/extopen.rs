@@ -42,7 +42,7 @@ pub enum OpenFail {
 }
 
 #[cfg(unix)]
-mod flags {
+pub(crate) mod flags {
     // No libc crate: the value of O_NOFOLLOW depends on the OS and, on Linux,
     // on the CPU architecture. Source: each kernel/libc's fcntl.h.
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd",

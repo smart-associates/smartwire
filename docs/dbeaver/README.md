@@ -5,7 +5,7 @@ These files are drafts for owner review. Nothing here goes to DBeaver yet.
 | File | Content |
 |---|---|
 | `issue-draft.md` | Text for the DBeaver feature request |
-| `plugin.xml.fragment` | `dataSourceType` and driver entry with `maven:/biz.smart-associates:smartwire-jdbc:RELEASE` |
+| `plugin.xml.fragment` | `dataSourceType` and driver entry with `maven:/biz.smart-associates:smartwire-jdbc:RELEASE`, checked against DBeaver 26.3.0 |
 
 ## Icons
 

@@ -9,7 +9,8 @@ our smartwire_async driver (no ODBC), acting as BOTH source and destination:
 - `spec` → ConnectorSpecification (config form)
 - `check --config` → CONNECTION_STATUS
 - `discover --config` → CATALOG (streams + json_schema)
-- `read --config --catalog` → RECORD/STATE stream (source)
+- `read --config --catalog [--state]` → RECORD/STATE stream (source);
+  full_refresh or incremental with a cursor_field and per-stream STATE (#992)
 - `write --config --catalog` (RECORDs on stdin) → CREATE TABLE + load
   (destination), honouring destination_sync_mode overwrite/append.
 
@@ -19,7 +20,9 @@ Netezza anywhere, with zero code.
 
 ## Design decisions (locked)
 - Protocol is stdio-JSON like Singer; the connector reuses the same OID↔
-  JSON-Schema mapping and injection-safe batched load as smartwire-singer.
+  JSON-Schema mapping as smartwire-singer. The source streams rows with
+  `conn.stream()`; the destination loads batches of `batch_size` records
+  through a transient external table (#992), as smartwire-singer (#991).
 - password marked `airbyte_secret`. Numeric round-trips at the target's
   default scale (Airbyte/JSON `number` is scale-less) — documented.
 - **Publication to Airbyte's registry / Docker Hub is GATED** — nothing

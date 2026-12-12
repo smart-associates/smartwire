@@ -29,7 +29,7 @@ the NPS 11.2 lab appliance (NPS 11.2, CP_VERSION 5, SHA-256):
 - `query()` — both result formats: PG-style 'D' rows AND dbos 'X'/'Y' tuples
   (full type matrix: int1/2/4/8, float4/8, numeric ≤38 digits via i128,
   bool, date/time/timestamp/interval/timetz, char/varchar LATIN9 (or LATIN1/UTF-8 via char_varchar_encoding, #947),
-  nchar/nvarchar/json UTF-8); error-drain on 'E' (connection stays usable).
+  nchar/nvarchar UTF-8, json/jsonb/jsonpath UTF-8 else LATIN9 (json_encoding, #1063)); error-drain on 'E' (connection stays usable).
 - `execute()` — affected-row counts from command tags.
 - `query_params()` — injection-safe `?` binding (quote doubling; hostile
   input round-trips as inert data; placeholders inside literals untouched).

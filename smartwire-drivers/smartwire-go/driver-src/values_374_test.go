@@ -10,7 +10,7 @@ import (
 	"math"
 	"testing"
 
-	"biz.smartassociates/smartwire-go/v12/oid"
+	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/oid"
 )
 
 // fixedRow reads one fixed-size field of type typ that holds data.

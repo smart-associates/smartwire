@@ -88,7 +88,7 @@ end
 
 function answer(f::Fake, s, sql)
     push!(f.report, "seen $sql")
-    if startswith(sql, "set ")
+    if startswith(lowercase(sql), "set ")
         write(s, tag("SET VARIABLE"))
     elseif sql in ("SLOW", "BEGIN", "TRICKLE", "LATE", "DEAF", "NEVER")
         f.pending = sql

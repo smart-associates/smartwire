@@ -6,6 +6,7 @@ Run (from smartwire-singer): python3 test/connect_options_55_test.py
 import asyncio
 import os
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
@@ -25,9 +26,12 @@ async def _record(**kw):
 
 
 smartwire_async.connect = _record
+# #991: the target makes its load directory below local_data_dir before it
+# connects, so the directory must exist.
+DATA = tempfile.mkdtemp()
 CFG = dict(host="h", database="d", user="u", password="p", security_level=2,
-           ssl_verify="full", ssl_root_cert="/pin.pem", local_data_dir="/data")
-WANT = {"ssl_verify": "full", "ssl_root_cert": "/pin.pem", "local_data_dir": "/data",
+           ssl_verify="full", ssl_root_cert="/pin.pem", local_data_dir=DATA)
+WANT = {"ssl_verify": "full", "ssl_root_cert": "/pin.pem", "local_data_dir": DATA,
         # #453: the connector parses text; it must ask for the text form.
         "text_values": True}
 
@@ -47,3 +51,5 @@ def check(label, coro):
 from smartwire_singer import tap, target  # noqa: E402
 check("tap", tap._run(CFG, True))
 check("target", target._run(CFG, iter([])))
+assert os.listdir(DATA) == [], "#991: the target left files below local_data_dir"
+os.rmdir(DATA)

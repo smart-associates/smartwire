@@ -5,10 +5,24 @@
 Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
 
+# (#1074) The test database comes only from SMARTWIRE_TEST_DB: no default.
+defmodule LiveTestDb do
+  def fetch! do
+    case System.get_env("SMARTWIRE_TEST_DB") do
+      v when v in [nil, ""] ->
+        IO.puts("set SMARTWIRE_TEST_DB to the test database: this test has no default database")
+        System.halt(2)
+
+      v ->
+        v
+    end
+  end
+end
+
 hosts = (System.get_env("SMARTWIRE_TEST_HOSTS") || "") |> String.split(",", trim: true)
 user = System.get_env("SMARTWIRE_TEST_USER")
 pw = System.get_env("SMARTWIRE_TEST_PASSWORD")
-db = System.get_env("SMARTWIRE_TEST_DB") || "SWTEST"
+db = LiveTestDb.fetch!()
 
 if hosts == [] or is_nil(user) or is_nil(pw) do
   IO.puts("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD")

@@ -264,7 +264,9 @@ local({
   con$s <- s; con$host <- "127.0.0.1"; con$port <- port
   con$backend_pid <- 1L; con$backend_key <- 2L
   con$busy <- TRUE; con$framing_ok <- TRUE
-  writeBin(c(fC("SELECT"), fZ()), ss); flush(ss)
+  # (#1069) The answer is not complete (no 'Z'), so the close must cancel.
+  # With the 'Z' received, the driver sends no cancel at all.
+  writeBin(fC("SELECT"), ss); flush(ss)
   msgs <- character(0)
   r <- withCallingHandlers(tryCatch({ sw_close(con); "ok" }, error = function(e) conditionMessage(e)),
                            message = function(m) { msgs <<- c(msgs, conditionMessage(m))

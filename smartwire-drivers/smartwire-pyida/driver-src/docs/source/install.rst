@@ -1,5 +1,6 @@
 .. Modified by Smart Associates Limited, 2026: the connection libraries are
-   smartwire-python, and pyodbc and jaydebeapi as extras.
+   smartwire, and pyodbc and jaydebeapi as extras. The package on PyPI is
+   smartwire-pyida (#941).
 
 Install
 *******
@@ -7,16 +8,16 @@ Install
 Installing
 ----------
 
-Install nzpyida from pip3 by issuing this statement::
+Install smartwire-pyida from pip3 by issuing this statement::
 
-	> pip3 install nzpyida
+	> pip3 install smartwire-pyida
 
 Updating
 --------
 
-To update your nzpyida installation, issue this statement::
+To update your smartwire-pyida installation, issue this statement::
 
-	> pip3 install nzpyida --upgrade --no-deps
+	> pip3 install smartwire-pyida --upgrade --no-deps
 
 Ensure you have INZA version 11.2.1.0 or later installed in your Netezza database.
 
@@ -54,9 +55,9 @@ nzpyida uses data structures and methods from two common Python libraries - Pand
 
 In addition, for establishing connection to Netezza database one of the following libraries is needed:
 
-	* smartwire-python - for a connection with a dict (always installed)
-	* pyodbc - for ODBC connectivity: ``pip install 'nzpyida[odbc]'``
-	* jaydebeapi - for JDBC connectivity: ``pip install 'nzpyida[jdbc]'``
+	* smartwire - for a connection with a dict (always installed)
+	* pyodbc - for ODBC connectivity: ``pip install 'smartwire-pyida[odbc]'``
+	* jaydebeapi - for JDBC connectivity: ``pip install 'smartwire-pyida[jdbc]'``
 
 Optional dependencies
 ---------------------

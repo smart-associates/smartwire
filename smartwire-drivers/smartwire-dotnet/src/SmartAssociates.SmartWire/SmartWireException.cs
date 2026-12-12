@@ -31,4 +31,9 @@ public sealed class SmartWireException : DbException
     /// client-side transaction error has its own code (25P02, 40000, 08007);
     /// a cancel or a query timeout gives 57014.</summary>
     public override string? SqlState => _sqlState;
+
+    /// <summary>#995: a value of the answer was not valid in its encoding
+    /// (SQLSTATE 22021) and the server statement did not fail. A data
+    /// reader that was closed before the row does not throw this error.</summary>
+    internal bool DecodeOnly { get; init; }
 }

@@ -20,7 +20,8 @@ fn main() {
     for (n, host) in hosts.split(',').enumerate() {
         println!("-- host {}", n + 1);
         let mut check = |ok: bool, what: &str| { if !ok { fails += 1; } println!("{} {what}", if ok { "ok  " } else { "FAIL" }); };
-        let opts = ConnectOpts { drain_timeout: Duration::from_secs(5), ..ConnectOpts::new(host, &db, &user, &pwd) };
+        let mut opts = ConnectOpts::new(host, &db, &user, &pwd);
+        opts.drain_timeout = Duration::from_secs(5);
         let mut c = match Connection::connect(&opts) { Ok(c) => c, Err(e) => { check(false, &format!("connect: {}", e.message())); continue; } };
         check(c.drain_timeout() == Duration::from_secs(5), "drain_timeout from ConnectOpts");
         let _ = c.execute("DROP TABLE T816D_RS");

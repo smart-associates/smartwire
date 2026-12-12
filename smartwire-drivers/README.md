@@ -15,17 +15,17 @@ project name is used as the identity of anything shipped.
 
 | Deliverable | Directory | Origin | What it is | Live E2E |
 |---|---|---|---|---|
-| **Python** — `smartwire-python`, `import smartwire` (1.17.6+smart.22) | `smartwire-python` | Fork of IBM/nzpy (Apache-2.0) | Python DB-API driver — exttab on NPS7, charset, params, injection fix | ✅ both gens |
-| **SQLAlchemy** — `smartwire-sqlalchemy`, `smartwire://` (11.1.1+smart.5) | `smartwire-sqlalchemy` | Fork of IBM/nzalchemy (Apache-2.0) | SQLAlchemy 2.0 dialect | ✅ both gens |
-| **Go** — `biz.smartassociates/smartwire-go/v12`, `sql.Open("smartwire", …)` (12.0.12+smart.15) | `smartwire-go` | Fork of IBM/nzgo (MIT/BSD) | Go database/sql driver | ✅ both gens |
-| **In-database analytics** — `smartwire-pyida`, `import smartwire_pyida` (1.2+smart.20) | `smartwire-pyida` | Fork of IBM/nzpyida (BSD-3-Clause) | pandas-like data frames run as SQL in the appliance, INZA wrappers; on smartwire-python | ✅ both gens (INZA analytics on 7.2 only: the 11.2 lab has no INZA; Analytic Executables not supported, see its README) |
+| **Python** — `smartwire` (alias `smartwire-python`), `import smartwire` (0.2.12) | `smartwire-python` | Fork of IBM/nzpy (Apache-2.0) | Python DB-API driver — exttab on NPS7, charset, params, injection fix | ✅ both gens |
+| **SQLAlchemy** — `smartwire-sqlalchemy`, `smartwire://` (0.2.12) | `smartwire-sqlalchemy` | Fork of IBM/nzalchemy (Apache-2.0) | SQLAlchemy 2.0 dialect | ✅ both gens |
+| **Go** — `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12`, `sql.Open("smartwire", …)` (12.0.12+smart.15) | `smartwire-go` | Fork of IBM/nzgo (MIT/BSD) | Go database/sql driver | ✅ both gens |
+| **In-database analytics** — `smartwire-pyida`, `import smartwire_pyida` (0.2.12) | `smartwire-pyida` | Fork of IBM/nzpyida (BSD-3-Clause) | pandas-like data frames run as SQL in the appliance, INZA wrappers; on smartwire | ✅ both gens (INZA analytics on 7.2 only: the 11.2 lab has no INZA; Analytic Executables not supported, see its README) |
 | **JDBC** (`smartwirejdbc.jar`) | `smartwire-jdbc` | Clean-room | Pure-Java Type-4 driver; DBeaver auto-discovery, DatabaseMetaData, PreparedStatement, exttab, TLS | ✅ both gens |
 | **Rust** (crate `smartwire`, lib `smartwire_rs`) | crate only, no installer package | Clean-room | Zero-dep crate; in-crate MD5/SHA256; TLS via OpenSSL FFI feature | ✅ both gens |
 | **.NET** (`SmartAssociates.SmartWire`) | `smartwire-dotnet` | Clean-room | Pure managed ADO.NET provider | ✅ both gens |
 | **Perl** | `smartwire-perl` | Clean-room | `Smart::Wire::Client` + `DBD::SmartWire` (DBI), pure Perl | ✅ both gens |
 | **Ruby** | `smartwire-ruby` | Clean-room | Single-file stdlib-only driver | ✅ both gens |
 | **Elixir** (`:smart_wire`) | `smartwire-elixir` | Clean-room | OTP-stdlib driver, binary pattern matching | ✅ both gens |
-| **R** | `smartwire-r` | Clean-room | One file of base R, zero CRAN packages; exact BIGINT/NUMERIC(38) | ✅ both gens (TLS honestly N/A in base R) |
+| **R** | `smartwire-r` | Clean-room | R package with a DBI backend; the `sw_*` functions need base R only; TLS and Kerberos through a small C file (OpenSSL, krb5); exact BIGINT/NUMERIC(38) | ✅ both gens |
 | **Julia** (`SmartWire.jl`) | `smartwire-julia` | Clean-room | Stdlib + in-file MD5; TLS via libssl ccall; Int128 numerics | ✅ both gens |
 | **C** (`libsmartwire`) | `smartwire-c` | Clean-room | The "libpq of Netezza": one .c/.h pair, `-DSMARTWIRE_NO_TLS` = zero deps; FFI foundation | ✅ both gens |
 | **PHP** (`smart-associates/smartwire`) | `smartwire-php` | Clean-room | FFI binding over libnz (no PDO_ODBC bridge) | ✅ both gens |
@@ -60,7 +60,7 @@ or ✗ is a real gap, stated rather than rounded up. Installers live in
 | Julia | `smartwire-julia` | ✅ | ✅ | ✅ | ✗ | — | — | — | ✅ |
 | Ruby | `smartwire-ruby` | ✅ | ✅ | ✅ | ✗ | — | — | — | ✅ |
 | Go | `smartwire-go` | ✅ | ✅ | ✗ ⁶ | ✗ | — | — | — | ✅ |
-| R | `smartwire-r` | ✅ | ✅ | ✗ ⁶ | ✗ | — | — | — | ✅ |
+| R | `smartwire-r` | ✅ | ✅ | ✅ | ✗ | — | — | — | ✅ |
 | Perl | `smartwire-perl` | ✅ | ✅ | ✗ ⁶ | ✗ | — | — | — | ✅ |
 | Elixir | `smartwire-elixir` | ✅ | ✅ | ✗ ⁶ | ✗ | — | — | — | ✅ |
 
@@ -110,7 +110,8 @@ was tested.
 ⁶ **Kerberos deliberately unsupported**, with the reason documented in each
 driver's README: reaching GSSAPI would mean adding a dependency or a C compile
 step to a driver whose entire value is having neither. Base R cannot call a C
-function taking struct-by-pointer arguments without compiled glue; core Perl has
+function taking struct-by-pointer arguments without compiled glue (the R driver
+has that glue and Kerberos since #988); core Perl has
 no FFI; Elixir needs a NIF or Port; Go needs cgo, which would force a C toolchain
 on every consumer and break the static cross-compile. An honest "unsupported"
 beats four drivers claiming Kerberos that do not deliver it.
@@ -121,12 +122,11 @@ beats four drivers claiming Kerberos that do not deliver it.
 the Windows and macOS builds of the C library because neither platform ships a
 linkable OpenSSL; and certificate verification (`ssl_verify` = none|ca|full,
 audited driver by driver in the 2026-09 security review) is implemented in
-**C, Rust, Go (`sslmode`), JDBC, .NET, smartwire_async, Ruby, Perl, Elixir and
-Julia**. It is NOT available in: **smartwire-python** (the nzpy-derived fork —
+**C, Rust, Go (`sslmode`), JDBC, .NET, smartwire_async, Ruby, Perl, Elixir,
+Julia and R** (R: the installed package on Linux and macOS). It is NOT available in: **smartwire-python** (the nzpy-derived fork —
 use `ssl.ca_certs` for chain pinning; no hostname check) and therefore
 **smartwire-sqlalchemy**; **PHP** (the FFI binding does not yet expose the C
-API's `smartwire_connect_opts`); **R** (base R has no TLS at all — the driver
-refuses `security_level >= 2` rather than pretend); and the **arrow / singer /
+API's `smartwire_connect_opts`); and the **arrow / singer /
 airbyte** integrations do not yet plumb it through
 ([#13](https://github.com/smart-associates/smartwire/issues/13)). Where it is
 missing, treat the transport as at best encrypted but unauthenticated.
@@ -178,6 +178,14 @@ platform has none, the driver refuses that write; a file directly in
 | Elixir | refused on every platform (Erlang has no `openat`) |
 | R | not contained against a swapped directory; accepted limit ([#51](https://github.com/smart-associates/smartwire/issues/51)) |
 
+## What we tested
+
+[`../docs/what-we-tested.md`](../docs/what-we-tested.md) is the overview of what
+we checked across the drivers, area by area, with the test files and the live
+transcripts that back each statement, and the commands to run the tests
+yourself. The posts in [`../docs/articles/`](../docs/articles/) go into detail
+for the Python, JDBC, Go, SQLAlchemy and pyida drivers.
+
 ## Release 0.2.8
 
 Release 0.2.8 changes these things for customers.
@@ -222,11 +230,16 @@ Release 0.2.8 changes these things for customers.
 
 **Python packages**
 
-| Package | Version |
-|---|---|
-| `smartwire-python` | 1.17.6+smart.22 |
-| `smartwire-sqlalchemy` | 11.1.1+smart.5 |
-| `smartwire-pyida` | 1.2+smart.20 |
+| Package (PyPI) | Version | IBM base |
+|---|---|---|
+| `smartwire` | 0.2.12 | nzpy 1.17.6 (commit 76434bb) |
+| `smartwire-python` (alias of `smartwire`) | 0.2.12 | none, no code |
+| `smartwire-sqlalchemy` | 0.2.12 | nzalchemy master a844fbe (after 11.1.1) |
+| `smartwire-pyida` | 0.2.12 | nzpyida 1.2 (commit 3d889d0) |
+
+From 0.2.12 (#941) the Python packages carry the SmartWire release number;
+before, they had `+smart.N` local versions, which PyPI refuses. The code of
+0.2.12 is the code of `1.17.6+smart.69`, `11.1.1+smart.23` and `1.2+smart.20`.
 
 ## Blog links (share format)
 
@@ -264,7 +277,7 @@ dev lab (or, for R2DBC, is a project-sized effort) — build when the runtime
 is available rather than shipping untested code.
 
 ---
-Smart Associates Limited · info@smart-associates.biz · smart-associates.biz
+Smart Associates Limited · smartwire-support@smart.associates · smart-associates.biz
 
 ---
 

@@ -16,6 +16,8 @@ use crate::hash;
 use crate::kerberos;
 use crate::keepalive;
 use crate::latin9;
+use crate::session;
+use crate::types::{ColumnIndex, Date, FromSql, Interval, Numeric, Row, Time, TimeTz, Timestamp};
 
 // ---- wire constants (HSV2 handshake opcodes, auth codes, client types) ----
 
@@ -39,6 +41,13 @@ const CP_VERSION_5: u16 = 5;
 /// handshake, not the ODBC product stack; there is no wire or performance
 /// difference. This driver announces ODBC (2) and uses `REMOTESOURCE 'odbc'`.
 const CLIENT_TYPE_ODBC: u16 = 2;
+
+/// (#1024, owner decision 2026-12-11) The client version that every
+/// SmartWire driver announces. NPS 11.2 decides from this version which
+/// data types the client can read: below 11.0.10 it refuses JSON ("Client
+/// does not support JSON datatype"), JSONB needs 11.1 and JSONPATH 11.2.
+/// NPS 7.2 accepts the statement. All drivers send the same value.
+pub const CLIENT_VERSION: &str = "Release 12.0.5.0";
 
 const AUTH_REQ_OK: i32 = 0;
 const AUTH_REQ_PASSWORD: i32 = 3;
@@ -80,6 +89,10 @@ const NZ_NVARCHAR: i32 = 26;
 const NZ_JSON: i32 = 30;
 const NZ_JSONB: i32 = 31;
 const NZ_JSONPATH: i32 = 32;
+/// (#1063) The type OIDs of the JSON types in a row description ('T').
+const OID_JSON: i32 = 2652;
+const OID_JSONB: i32 = 2653;
+const OID_JSONPATH: i32 = 2654;
 
 // external-table block protocol statuses
 const EXTAB_SOCK_DATA: i32 = 1;
@@ -184,8 +197,29 @@ impl Rows {
 
     /// Column index by case-insensitive name (unquoted identifiers fold to
     /// upper case on NPS, so case-insensitive lookup is what users expect).
+    /// (#1054) When two columns have the name, this gives the first;
+    /// [`Rows::get`] refuses such a name.
     pub fn column_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
+    /// (#980) The value at `row` and `col` (a position or a name) as `T`,
+    /// for example `rows.get::<i64, _>(0, "ID")`. SQL NULL needs
+    /// `Option<T>`. A value that does not fit `T` is an error, never a
+    /// default.
+    pub fn get<T: FromSql, I: ColumnIndex>(&self, row: usize, col: I) -> Result<T> {
+        self.row(row).ok_or_else(|| Error::new(format!("no row {row} ({} rows)", self.rows.len())))?.get(col)
+    }
+
+    /// (#980) One row, for typed reads; `None` past the last row.
+    pub fn row(&self, row: usize) -> Option<Row<'_>> {
+        self.rows.get(row).map(|v| Row::new(&self.columns, v))
+    }
+
+    /// (#980) The rows, for typed reads:
+    /// `for r in rows.iter() { let id: i64 = r.get("ID")?; }`.
+    pub fn iter(&self) -> impl Iterator<Item = Row<'_>> + '_ {
+        self.rows.iter().map(move |v| Row::new(&self.columns, v))
     }
 }
 
@@ -207,7 +241,7 @@ pub struct TlsInfo {
 struct RunCall {
     was_closed: bool,
     call: u64,
-    timer: Option<std::rc::Rc<std::cell::RefCell<cancel::TimerState>>>,
+    timer: Option<cancel::SharedTimer>,
 }
 
 /// (#816) The read state of one answer, kept between messages so that a
@@ -394,13 +428,64 @@ impl Drop for Transaction<'_> {
 
 /// A parameter value for [`Connection::query_params`]. Rendering to a SQL
 /// literal is the injection-safety boundary — see `Value::literal`.
-#[derive(Debug, Clone)]
+///
+/// (#980) Every variant has a `From` conversion, so `5.into()`,
+/// `"x".into()`, `None::<i64>.into()` or the [`crate::params!`] macro build
+/// the list. The typed variants render only from checked values: digits,
+/// `-`, `:`, `.`, `+`, a space and `BC`, so no text of the caller reaches
+/// the SQL.
+///
+/// (#1054) The enum is `#[non_exhaustive]`: a later release can add a
+/// variant, so a `match` on `Value` outside the crate needs a `_` arm:
+///
+/// ```compile_fail,E0004
+/// # use smartwire_rs::Value;
+/// fn kind(v: &Value) -> &str {
+///     match v {
+///         Value::Null => "null", Value::Bool(_) => "bool", Value::Int(_) => "int",
+///         Value::Float(_) => "float", Value::Text(_) => "text", Value::Numeric(_) => "numeric",
+///         Value::Date(_) => "date", Value::Time(_) => "time", Value::Timestamp(_) => "timestamp",
+///         Value::TimeTz(_) => "timetz", Value::Interval(_) => "interval", Value::Bytes(_) => "bytes",
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Value {
     Null,
     Bool(bool),
     Int(i64),
     Float(f64),
     Text(String),
+    /// An exact NUMERIC, sent as a bare decimal (the server reads it as
+    /// NUMERIC with all its digits; trailing zeros of the scale may go).
+    Numeric(Numeric),
+    /// `CAST('2024-02-29' AS DATE)`; a BC date keeps its " BC".
+    Date(Date),
+    /// `CAST('12:34:56.5' AS TIME)`.
+    Time(Time),
+    /// `CAST('2024-01-02 03:04:05.123456' AS TIMESTAMP)`.
+    Timestamp(Timestamp),
+    /// `CAST('12:00:00-05:30' AS TIME WITH TIME ZONE)`.
+    TimeTz(TimeTz),
+    /// `CAST('1 year 2 mons 3 days 04:05:06' AS INTERVAL)`.
+    Interval(Interval),
+    /// BINARY or VARBINARY: `hex_to_binary('C3A9')`, which works on NPS
+    /// 7.2 and 11.2.
+    Bytes(Vec<u8>),
+}
+
+macro_rules! value_from {
+    ($($t:ty => $v:ident $(as $cast:ty)?),* $(,)?) => {$(
+        impl From<$t> for Value { fn from(x: $t) -> Value { Value::$v((x $(as $cast)?).into()) } }
+    )*};
+}
+value_from!(bool => Bool, i8 => Int as i64, i16 => Int as i64, i32 => Int as i64, i64 => Int, u8 => Int as i64,
+            u16 => Int as i64, u32 => Int as i64, f32 => Float as f64, f64 => Float, String => Text, &str => Text,
+            Numeric => Numeric, Date => Date, Time => Time, Timestamp => Timestamp, TimeTz => TimeTz,
+            Interval => Interval, Vec<u8> => Bytes, &[u8] => Bytes);
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(x: Option<T>) -> Value { x.map_or(Value::Null, Into::into) }
 }
 
 impl Value {
@@ -442,6 +527,28 @@ impl Value {
                 }
                 Ok(format!("'{}'", s.replace('\'', "''")))
             }
+            // (#980) The typed values print only digits, signs, ':', '.',
+            // ' ' and "BC" (see their Display), so no quote can appear.
+            // The leading space keeps a '-' away from a '-' of the SQL (#46).
+            // (#1054) A scale-0 value ends with '.', because NPS reads a
+            // bare "5" as INTEGER (so "? / 2" gave 2) and "5." as NUMERIC
+            // (2.500000; measured on NPS 7.2 and 11.2).
+            Value::Numeric(n) => {
+                let t = n.to_string();
+                Ok(if t.contains('.') { format!(" {t}") } else { format!(" {t}.") })
+            }
+            Value::Date(d) => Ok(format!(" CAST('{d}' AS DATE)")),
+            Value::Time(t) => Ok(format!(" CAST('{t}' AS TIME)")),
+            Value::Timestamp(t) => Ok(format!(" CAST('{t}' AS TIMESTAMP)")),
+            Value::TimeTz(t) => Ok(format!(" CAST('{t}' AS TIME WITH TIME ZONE)")),
+            Value::Interval(i) => Ok(format!(" CAST('{i}' AS INTERVAL)")),
+            Value::Bytes(b) => {
+                let mut h = String::with_capacity(b.len() * 2 + 18);
+                h.push_str(" hex_to_binary('");
+                for x in b { h.push_str(&format!("{x:02X}")); }
+                h.push_str("')");
+                Ok(h)
+            }
         }
     }
 }
@@ -462,13 +569,32 @@ impl KrbCtx for kerberos::GssContext {
 }
 
 /// The stream the protocol runs over: plain TCP, or TLS when upgraded.
-trait Stream: Read + Write {}
-impl<T: Read + Write> Stream for T {}
+trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
 
 /// Connection options. `security_level`: 0 prefer unsecured (default),
 /// 1 only unsecured, 2 prefer secured (TLS), 3 only secured (TLS). (#234)
 /// [`Connection::connect`] refuses any other value before any network I/O.
-#[derive(Debug, Clone)]
+///
+/// (#1054) The struct is `#[non_exhaustive]`: a later release can add a
+/// field and your code still compiles. Start from [`ConnectOpts::new`],
+/// [`ConnectOpts::new_kerberos`] or `Default`, then set the fields:
+///
+/// ```
+/// # use smartwire_rs::ConnectOpts;
+/// let mut o = ConnectOpts::new("nps-host", "DEV", "admin", "pw");
+/// o.port = 5481;
+/// o.drain_timeout = std::time::Duration::from_secs(5);
+/// ```
+///
+/// A struct literal does not compile outside the crate:
+///
+/// ```compile_fail,E0639
+/// # use smartwire_rs::ConnectOpts;
+/// let o = ConnectOpts { port: 5481, ..Default::default() };
+/// ```
+#[derive(Clone)]
+#[non_exhaustive]
 pub struct ConnectOpts {
     pub host: String,
     pub port: u16,
@@ -551,18 +677,59 @@ pub struct ConnectOpts {
     /// "latin9" (default, ISO-8859-15), "latin1" (ISO-8859-1) or "utf8".
     /// Also accepted, case-insensitive: "latin-9", "iso-8859-15", "latin",
     /// "iso-8859-1" and "utf-8". Set it to the character set of the
-    /// database. NCHAR, NVARCHAR and JSON are always UTF-8: (#964) a value
+    /// database. NCHAR and NVARCHAR are always UTF-8: (#964) a value
     /// of these types that is not valid UTF-8 fails the query with SQLSTATE
     /// 22021, whatever this option is. [`Connection::connect`] refuses an unknown value before any network
     /// I/O. With "utf8", a value that is not valid UTF-8 fails the query
     /// with SQLSTATE 22021; the driver never replaces the bytes.
     pub char_varchar_encoding: String,
+    /// (#1063, contract 9.11) The decoder of JSON, JSONB and JSONPATH
+    /// values: "auto" (default), "utf8" or "latin9" (case-insensitive).
+    /// NPS 11.2 has no fixed encoding for these types: in a LATIN9 database
+    /// it sends LATIN9 bytes when every character of the value exists in
+    /// LATIN9, and the UTF-8 bytes of the whole value otherwise. "auto"
+    /// decodes UTF-8 and, when the bytes are not valid UTF-8, LATIN9; it
+    /// never fails. Limit of the server: a LATIN9 value whose bytes are
+    /// also valid UTF-8 (`Ã©`, bytes `c3 a9`) reads as the UTF-8 character
+    /// (`é`); the bytes cannot show this case. "utf8" is strict (a value
+    /// that is not UTF-8 fails with SQLSTATE 22021), and "latin9" decodes
+    /// every value as LATIN9. [`Connection::connect`] refuses an unknown
+    /// value before any network I/O.
+    pub json_encoding: String,
+    /// (#980) Session settings of this connection: (name, value) pairs of
+    /// the shared catalog `session-settings.json`, for example
+    /// `("time_zone", "Europe/Warsaw")` or `("query_timeout", "600")`.
+    /// They win over the machine file, the user file and the environment
+    /// variables `SMARTWIRE_SESSION_<NAME>` (see `docs/session-settings.md`).
+    /// [`Connection::connect`] checks every name and value of every source
+    /// before any network I/O, and runs the `SET` statements after the
+    /// login. A statement that fails closes the connection.
+    pub session: Vec<(String, String)>,
 }
 
 /// (#134 review) The same defaults as [`ConnectOpts::new`] with empty host,
-/// database, user and password. Build options with
-/// `ConnectOpts { host: ..., ..Default::default() }` (or `new()`), so a
-/// field added in a later release does not break your code.
+/// database, user and password. (#1054) Set the fields on the value; see
+/// [`ConnectOpts`].
+/// The password never shows in a `{:?}` print: a pool, a logger or a panic
+/// message that prints the options must not leak it.
+impl std::fmt::Debug for ConnectOpts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectOpts")
+            .field("host", &self.host).field("port", &self.port).field("database", &self.database)
+            .field("user", &self.user).field("password", &"<redacted>")
+            .field("security_level", &self.security_level).field("ssl_verify", &self.ssl_verify)
+            .field("ssl_root_cert", &self.ssl_root_cert).field("local_data_dir", &self.local_data_dir)
+            .field("unload_overwrite", &self.unload_overwrite).field("unload_timestamp", &self.unload_timestamp)
+            .field("kerberos", &self.kerberos).field("require_forward_secrecy", &self.require_forward_secrecy)
+            .field("tcp_keepalive", &self.tcp_keepalive).field("tcp_keepalive_idle", &self.tcp_keepalive_idle)
+            .field("tcp_keepalive_interval", &self.tcp_keepalive_interval)
+            .field("tcp_keepalive_count", &self.tcp_keepalive_count).field("drain_timeout", &self.drain_timeout)
+            .field("char_varchar_encoding", &self.char_varchar_encoding).field("json_encoding", &self.json_encoding)
+            .field("session", &self.session)
+            .finish()
+    }
+}
+
 impl Default for ConnectOpts {
     fn default() -> Self { ConnectOpts::new("", "", "", "") }
 }
@@ -589,6 +756,8 @@ impl ConnectOpts {
             tcp_keepalive_count: 4,
             drain_timeout: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
             char_varchar_encoding: "latin9".into(),
+            json_encoding: "auto".into(),
+            session: Vec::new(),
         }
     }
 
@@ -618,6 +787,8 @@ impl ConnectOpts {
             tcp_keepalive_count: 4,
             drain_timeout: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
             char_varchar_encoding: "latin9".into(),
+            json_encoding: "auto".into(),
+            session: Vec::new(),
         }
     }
 }
@@ -671,6 +842,10 @@ pub struct Connection {
     ext_load_error: Option<String>,
     /// (#947) ConnectOpts::char_varchar_encoding.
     char_enc: latin9::CharEncoding,
+    /// (#1063) ConnectOpts::json_encoding.
+    json_enc: latin9::JsonEncoding,
+    /// (#1013) The version numbers of the server, read once by the catalog.
+    pub(crate) nps_version: Option<Vec<u32>>,
     /// (#947, #964) The first value of this call that the driver could not
     /// decode (CHAR or VARCHAR with `char_enc`; NCHAR, NVARCHAR, JSON or a
     /// text row as UTF-8), and the count of results kept before its result
@@ -698,7 +873,7 @@ pub struct Connection {
     pub(crate) cancel_target: Option<CancelTarget>,
     /// (#188) The deadline state that the query stream ([`cancel::Timed`])
     /// shares. `None` before the login ends and after the close.
-    pub(crate) timer: Option<std::rc::Rc<std::cell::RefCell<cancel::TimerState>>>,
+    pub(crate) timer: Option<cancel::SharedTimer>,
     /// (#188) The query timeout of every call; `None` = no limit.
     query_timeout: Option<std::time::Duration>,
     /// (#188) The running call, shared with every [`CancelHandle`].
@@ -723,6 +898,21 @@ pub struct Connection {
     /// (#273) A handle on the socket for the receive timeout of the
     /// handshake error reader. `Some` only while `connect` runs.
     hs_ctl: Option<Box<dyn cancel::SockCtl>>,
+    /// (#1014) A statement of this connection can have changed the session
+    /// (see [`crate::pool::changes_session`]), or the caller said so with
+    /// [`Connection::mark_session_dirty`]. A pool never reuses it.
+    session_dirty: bool,
+    /// (#1014) The query timeout and the drain limit that connect set up.
+    /// [`Connection::recycle`] restores them for the next borrower.
+    base_query_timeout: Option<std::time::Duration>,
+    base_drain: std::time::Duration,
+    /// (#1070) The TLS pending probe, for the deadline stream.
+    tls_pending: Option<Box<dyn Fn() -> usize + Send>>,
+    /// (#1070, 9.10.1) A cancel of the last call crossed its complete
+    /// answer in an open transaction, and its late 'E' has not come yet.
+    late_cancel: bool,
+    /// (#1070) This call read a late 'E' of an earlier cancel.
+    late_hit: bool,
 }
 
 /// (#29) The stream of a connection the server ended: every call fails.
@@ -850,7 +1040,13 @@ fn sets_datestyle(sql: &str) -> bool {
             i = skip(i);
             if i >= b.len() { return false; }
             start = false;
-            let (w, j) = word(i);
+            let (w, mut j) = word(i);
+            // (#1054) ALTER SESSION SET DATESTYLE is the same change as SET
+            // DATESTYLE: read past "ALTER SESSION" and check the SET.
+            let w = if w == "ALTER" {
+                let (w2, j2) = word(j);
+                if w2 == "SESSION" { let (w3, j3) = word(j2); j = j3; w3 } else { w }
+            } else { w };
             if w == "SET" {
                 let (mut w, j) = word(j);
                 if w == "SESSION" || w == "LOCAL" { w = word(j).0; }
@@ -881,6 +1077,16 @@ fn sets_datestyle(sql: &str) -> bool {
     }
     false
 }
+
+/// (#1054, contract section 6) One DEBUG line per applied session setting,
+/// with its source and value, through the `log` facade. Without the `log`
+/// feature the crate has no logger, and this does nothing.
+#[cfg(feature = "log")]
+fn log_applied_setting(s: &session::Resolved) {
+    log::debug!(target: "smartwire", "session setting {} = {:?} applied (from {})", s.name, s.value, s.source);
+}
+#[cfg(not(feature = "log"))]
+fn log_applied_setting(_s: &session::Resolved) {}
 
 /// (#158) True when the first keyword of `sql`, after blanks and comments,
 /// is `kw` (ASCII, any case).
@@ -1444,6 +1650,8 @@ impl Connection {
         // (#947) An unknown encoding fails here. A silent fall-back to
         // LATIN9 would give wrong text in every row with no error.
         let char_enc = latin9::CharEncoding::parse(&opts.char_varchar_encoding).map_err(Error::new)?;
+        // (#1063) The same for the decoder of the JSON types.
+        let json_enc = latin9::JsonEncoding::parse(&opts.json_encoding).map_err(Error::new)?;
         // (#816) A zero drain_timeout would fail every early end at once.
         if opts.drain_timeout.is_zero() {
             return Err(Error::new(
@@ -1462,6 +1670,11 @@ impl Connection {
                               only cleartext; use security_level 2 or 3, or remove the certificate \
                               setting (no connection was opened)"));
         }
+        // (#980) Session settings: every name, value and file is checked
+        // here, before any network I/O. A bad one never reaches the server.
+        let settings = session::Env::process()
+            .and_then(|env| session::resolve(&opts.host, opts.port, &opts.database, &opts.session, &env))
+            .map_err(|e| Error::new(format!("{e}; no connection was opened")))?;
         // (#257) Bad keepalive values fail before any socket opens.
         if opts.tcp_keepalive {
             keepalive::validate(opts.tcp_keepalive_idle, opts.tcp_keepalive_interval, opts.tcp_keepalive_count)
@@ -1516,11 +1729,13 @@ impl Connection {
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
             local_data_dir: opts.local_data_dir.clone(), unload_overwrite: opts.unload_overwrite, unload_timestamp: opts.unload_timestamp, unl_created: None, ext_refused: None,
-            ext_load_error: None, char_enc, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, char_enc, json_enc, nps_version: None, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
             run_state: Default::default(), commit_answer: None, commit_ignored: None, hs_ctl,
+            session_dirty: false, base_query_timeout: None, base_drain: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
+            tls_pending: None, late_cancel: false, late_hit: false,
         };
 
         // 1. version negotiation: propose 6, walk down on 'M' + ASCII digit.
@@ -1690,16 +1905,64 @@ impl Connection {
             }
         }
 
-        // 6. session bootstrap: UTF-8 for all frontend-computed text (dbos
-        // tuples keep the stored encoding — see decode paths) + ISO dates.
+        // 6. session bootstrap. (#1024) The client version goes first, so
+        // that every later statement of the session, also a session
+        // setting, runs with the data types of this version (JSON, JSONB
+        // and JSONPATH on NPS 11.2). Then UTF-8 for all frontend-computed
+        // text (dbos tuples keep the stored encoding, see the decode paths)
+        // and ISO dates.
+        c.run(&format!("SET CLIENT_VERSION = '{CLIENT_VERSION}'"))?;
         c.query("set nz_encoding to 'utf8'")?;
         c.run("set DateStyle to 'ISO'")?;   // (#488) the only DateStyle the guard lets pass
         // (#188) From now on every read goes through the deadline stream.
         c.hs_ctl = None;
         c.install_timer(Some(Box::new(ctl)));
         c.set_drain_timeout(opts.drain_timeout)?;
+        c.apply_session_settings(&settings)?;
+        // (#1014) The bootstrap and the session settings ARE the session of
+        // a fresh connect: they do not make it dirty. Keep the client
+        // settings that a pool restores at each checkin.
+        c.session_dirty = false;
+        c.base_query_timeout = c.query_timeout;
+        c.base_drain = opts.drain_timeout;
         guard.0 = None;   // connected: the connection owns the socket now
         Ok(c)
+    }
+
+    /// (#980) Run the `SET` statements of the session settings in
+    /// `rule_order`, and take the client setting `query_timeout`. A failed
+    /// statement is never skipped: the driver closes the connection and
+    /// the error names the setting, the server text and the source.
+    fn apply_session_settings(&mut self, settings: &[session::Resolved]) -> Result<()> {
+        // The timeout limits the statements of the caller; it is taken
+        // after the SET statements, so they run as the bootstrap does.
+        let mut timeout = None;
+        for s in settings {
+            match &s.sql {
+                Some(sql) => {
+                    // (#488) A site row that sets DateStyle would break the
+                    // date decoding: the same guard as query().
+                    let r = refuse_set_datestyle(sql).and_then(|_| self.run(sql));
+                    if let Err(e) = r {
+                        self.close_stream();
+                        return Err(Error::with_sqlstate(format!(
+                            "session setting '{}' failed: {} (from {}); the connection is closed",
+                            s.name, e.message(), s.source), e.sqlstate()));
+                    }
+                    log_applied_setting(s);
+                }
+                None if s.name == "query_timeout" => {
+                    let secs: u64 = s.value.parse().map_err(|_| Error::new(format!(
+                        "session setting 'query_timeout': {:?} is not a number of seconds (from {})", s.value, s.source)))?;
+                    timeout = Some(std::time::Duration::from_secs(secs));
+                    log_applied_setting(s);
+                }
+                None => return Err(Error::new(format!(
+                    "session setting '{}': apply=client is not implemented by this driver (from {})", s.name, s.source))),
+            }
+        }
+        if timeout.is_some() { self.set_query_timeout(timeout); }
+        Ok(())
     }
 
     /// Placeholder that the `tls` feature replaces; without it, refuse
@@ -1731,6 +1994,7 @@ impl Connection {
         let tls = crate::tls::SslStream::connect_verified(
             self.fd, host, Box::new(BoxKeeper(plain)), &mode, root, require_fs)?;
         self.tls_info = Some(tls.info.clone());
+        self.tls_pending = Some(tls.pending_probe());
         self.s = Box::new(tls);
         Ok(())
     }
@@ -1918,6 +2182,8 @@ impl Connection {
         // (review of #289) After a lost link, say so: "no transaction is
         // open" (25000) would hide that the connection is gone.
         if self.closed { return Err(Error::new("connection closed")); }
+        // (#1070) A late cancel aborted the transaction: 40000 below.
+        let _ = self.take_late_error();
         if !self.in_tx {
             return Err(Error::new("[25000] commit: no transaction is open; nothing was sent"));
         }
@@ -1985,6 +2251,17 @@ impl Connection {
         // (#158) Notices belong to one call: clear them before any refusal,
         // or a refused call shows the notices of the call before it.
         self.notices.clear();
+        // (#1014) Mark before the send: a statement that fails half-way can
+        // still have changed the session. A false mark costs one reconnect.
+        if !self.session_dirty && crate::pool::changes_session(sql) { self.session_dirty = true; }
+        // (#1070, 9.10.1) A late 'E' of the last call's cancel that waits on
+        // the socket is read first, never as the answer of this statement.
+        if let Some(e) = self.take_late_error() {
+            if !first_keyword_is(sql, "ROLLBACK") {
+                self.results.clear();
+                return Err(e);
+            }
+        }
         if self.tx_failed && !self.closed && !first_keyword_is(sql, "ROLLBACK") {
             self.results.clear();
             if first_keyword_is(sql, "COMMIT") {
@@ -2000,6 +2277,14 @@ impl Connection {
         // (#247) Only a link lost IN this call makes a COMMIT outcome unknown.
         // On a connection closed before, nothing is sent.
         let was_closed = self.closed;
+        // (#980, contract 9.6.1) A query timeout that the driver cannot
+        // enforce is an error before the statement is sent, never a
+        // statement that runs without its limit.
+        if self.query_timeout.is_some() && self.cancel_target.is_none() && !self.closed {
+            self.results.clear();
+            return Err(Error::new("query_timeout is set but the server sent no cancel key, so the driver \
+                                   cannot enforce it"));
+        }
         // (#188) A CancelHandle sends only while this call runs.
         let call = self.run_state.begin();
         // A local handle: a close inside the call drops self.timer.
@@ -2017,7 +2302,11 @@ impl Connection {
             None => (false, false, None),
         };
         // end() waits for a cancel in flight, so it cannot hit the next call.
-        let handle_hit = self.run_state.end(call);
+        let (handle_hit, watch_timeout) = self.run_state.end(call);
+        // (#1070) The watch sent the held timeout cancel (the reader had
+        // stopped): the call still timed out.
+        let timed_out = timed_out || watch_timeout;
+        let cancel_sent = cancel_sent || watch_timeout;
         // Only a cancel request that was really sent counts.
         let cancelled = cancel_sent || handle_hit;
         // (#234) What the cancel did, for the error text. The transaction
@@ -2060,6 +2349,51 @@ impl Connection {
         // (empty SQL) sent nothing, and a refused external-table path with no
         // server error left the server statement successful.
         if self.server_error && self.in_tx { self.tx_failed = true; }
+        // (#1070, 9.10.1) This call read the late 'E' of an earlier cancel
+        // first: the transaction was aborted before this statement. A COMMIT
+        // then rolled back, whatever its tag says.
+        if std::mem::take(&mut self.late_hit) {
+            if first_keyword_is(sql, "COMMIT") {
+                self.in_tx = false;
+                self.tx_failed = false;
+                self.results.clear();
+                return Err(Error::new("[40000] the transaction was rolled back, not committed: a late cancel \
+                                       request aborted it before the COMMIT"));
+            }
+            // Any other statement ran in the aborted transaction. An answer
+            // with no error must not read as success.
+            if result.is_ok() && self.in_tx && !first_keyword_is(sql, "ROLLBACK") {
+                self.tx_failed = true;
+                self.results.clear();
+                return Err(Error::new("[57014] a cancel request of the last call reached the server after its \
+                    complete answer and aborted the open transaction before this statement; roll it back"));
+            }
+        }
+        // (#1070, 9.10.1) A cancel went out but the statement ended without
+        // a server error: the cancel crossed the complete answer. In a
+        // transaction NPS then aborts it and sends a late 'E' and 'Z'. Wait
+        // 0.5 s for them; if they do not come, the next call reads them.
+        if cancelled && result.is_ok() && self.in_tx && !self.closed {
+            let ready = timer.as_ref().is_some_and(|t| t.borrow().input_ready(cancel::LATE_WAIT));
+            if !ready {
+                self.late_cancel = true;
+            } else {
+                if let Err(e) = self.absorb_late_error() { return Err(e); }
+                self.results.clear();
+                let head = if timed_out {
+                    format!("[57014] query timeout after {:?}: ", self.query_timeout.unwrap_or_default())
+                } else { "[57014] ".to_string() };
+                return Err(Error::new(format!("{head}the cancel request reached the server after the complete \
+                    answer and aborted the open transaction; roll it back; the connection is usable")));
+            }
+        }
+        // (#1070) The statement failed and a cancel went out: the cancel can
+        // have ended the statement (the usual case, nothing more comes), or
+        // it crossed the complete answer of a statement that failed for
+        // another reason. Then a late 'E' can still come. The driver does
+        // not wait for it (0.5 s on every cancelled statement), but the
+        // next call reads it first, never as its own answer.
+        if cancelled && result.is_err() && self.in_tx && !self.closed { self.late_cancel = true; }
         // (#188) The cancel hit this call after its BEGIN, or hit a COMMIT:
         // a transaction is open that the caller did not keep. Roll it back
         // within the SAME drain deadline: the ROLLBACK, its cancel and its
@@ -2100,6 +2434,44 @@ impl Connection {
             return Err(Error::new(format!("[25P02] the server ignored the statement: {}", &TX_ABORTED[8..])));
         }
         result
+    }
+
+    /// (#1070, 9.10.1) When a late 'E' of an earlier cancel waits on the
+    /// socket now, read it with its 'Z', mark the transaction failed, and
+    /// give the error. `None` when nothing waits (or no late 'E' can come).
+    fn take_late_error(&mut self) -> Option<Error> {
+        if !self.late_cancel { return None; }
+        if !self.in_tx || self.closed { self.late_cancel = false; return None; }
+        let ready = self.timer.as_ref().is_some_and(|t| t.borrow().input_ready(std::time::Duration::ZERO));
+        if !ready { return None; }
+        Some(match self.absorb_late_error() {
+            Ok(()) => Error::new("[57014] a cancel request of the last call reached the server after its complete \
+                                  answer and aborted the open transaction; nothing was sent; roll it back"),
+            Err(e) => e,
+        })
+    }
+
+    /// (#1070) Read the late answer of a cancel: 'E' (and notices) up to its
+    /// 'Z'. The open transaction is failed after it. Any other message is a
+    /// protocol error, and the connection closes.
+    fn absorb_late_error(&mut self) -> Result<()> {
+        self.late_cancel = false;
+        let r = (|| -> Result<()> {
+            loop {
+                let t = self.read_byte()?;
+                self.read_n(4)?;
+                let body = self.read_body()?;
+                match t {
+                    b'Z' => return Ok(()),
+                    b'E' | b'N' => self.push_notice(String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string()),
+                    other => return Err(malformed(format!("message 0x{other:02x} after the complete answer"))),
+                }
+            }
+        })();
+        match r {
+            Ok(()) => { if self.in_tx { self.tx_failed = true; } Ok(()) }
+            Err(e) => { self.close_stream(); Err(e) }
+        }
     }
 
     /// (#247) The link was lost while a text that starts with COMMIT ran.
@@ -2212,6 +2584,13 @@ impl Connection {
     /// "connection closed". The server rolls back an open transaction when
     /// the socket closes, so the transaction state is cleared too.
     fn close_stream(&mut self) {
+        // (#1070, #188) A cancel that is still held goes out before the
+        // socket closes under a running statement: NPS 7.2 restarts when a
+        // client closes mid-query, and the cancel ends the query first.
+        let held = self.run_state.held_call();
+        if held != 0 && !self.closed {
+            if let Some(h) = self.cancel_handle() { h.send_held(held); }
+        }
         self.closed = true;
         self.s = Box::new(ClosedStream);
         // (#188) The timer holds a clone of the socket: drop it too, or the
@@ -2272,12 +2651,119 @@ impl Connection {
         self.timer.as_ref().map_or(crate::cancel::DEFAULT_DRAIN_TIMEOUT, |t| t.borrow().drain_idle)
     }
 
+    /// (#1014) True when the connection is closed: the server ended it,
+    /// the link was lost, or the driver closed it after an error. Every
+    /// later call fails with "connection closed".
+    pub fn is_closed(&self) -> bool { self.closed }
+
+    /// (#1014) True when a statement since the connect can have changed
+    /// the session (SET, ALTER SESSION, CALL, EXEC, CREATE TEMP, SELECT
+    /// ... INTO TEMP, an unknown statement; see
+    /// [`crate::pool::changes_session`]), or after
+    /// [`Connection::mark_session_dirty`]. A pool discards such a
+    /// connection at checkin and never gives it to another borrower.
+    pub fn session_changed(&self) -> bool { self.session_dirty }
+
+    /// (#1014) Mark the session as changed, so that a pool discards this
+    /// connection at checkin. The driver sees a change only in the first
+    /// keyword of each statement. Call this after a statement that changes
+    /// the session in a way the driver cannot see, for example a procedure
+    /// called in a SELECT (`SELECT my_proc()`) that runs SET or CREATE TEMP
+    /// TABLE. Without a pool it has no effect.
+    pub fn mark_session_dirty(&mut self) { self.session_dirty = true; }
+
+    /// (#1014) The pool checkin. `Ok` when the next borrower can get this
+    /// connection as a fresh connect gives it; `Err` with the reason when
+    /// the pool must discard it. The steps, in this order:
+    ///
+    /// 1. A closed connection is discarded.
+    /// 2. A changed session ([`Connection::session_changed`]) is discarded.
+    /// 3. The query timeout and the drain limit go back to the values of
+    ///    the connect; the notices and the partial results are cleared.
+    /// 4. An open or failed transaction is rolled back. The ROLLBACK must
+    ///    end within the drain deadline (10 s, a cancel included). When it
+    ///    fails, the driver closes the connection, so the server rolls
+    ///    back, and the connection is discarded.
+    /// 5. The socket must be idle: no EOF and no unexpected byte from the
+    ///    server. This never blocks.
+    ///
+    /// A discarded connection closes when the pool drops it. No statement
+    /// runs then, so the close is safe on NPS 7.2.
+    pub fn recycle(&mut self) -> Result<()> {
+        if self.closed { return Err(Error::new("the connection is closed")); }
+        if self.session_dirty {
+            return Err(Error::new("a statement changed the session (SET, ALTER SESSION, CALL, CREATE TEMP, \
+                                   or mark_session_dirty), so the session is not reused"));
+        }
+        // The timeout of the borrower must not apply to the ROLLBACK below,
+        // and must not reach the next borrower.
+        self.query_timeout = self.base_query_timeout;
+        if let Some(t) = &self.timer { t.borrow_mut().drain_idle = self.base_drain; }
+        self.notices.clear();
+        self.results.clear();
+        self.last_update_count = -1;
+        if self.in_tx {
+            if let Some(t) = &self.timer { t.borrow_mut().cap_next_call(); }
+            if let Err(e) = self.run("ROLLBACK") {
+                self.close_stream();
+                return Err(Error::new(format!("the ROLLBACK of the open transaction failed, so the driver closed \
+                                               the connection: {}", e.message())));
+            }
+            if self.in_tx {
+                self.close_stream();
+                return Err(Error::new("the ROLLBACK did not end the transaction, so the driver closed the connection"));
+            }
+        }
+        self.idle_check()
+    }
+
+    /// (#1014) Close an idle connection that a pool discards. The caller
+    /// runs no statement (it holds `&mut self`), so the close is safe on
+    /// NPS 7.2. Every later call fails with "connection closed".
+    #[cfg(feature = "tokio")]
+    pub(crate) fn close_for_pool(&mut self) { self.close_stream(); }
+
+    /// (#1014) The health check of a pool checkout: the connection is
+    /// open, its socket is idle, and one `SELECT 1` round trip works.
+    pub fn ping(&mut self) -> Result<()> {
+        if self.closed { return Err(Error::new("the connection is closed")); }
+        self.idle_check()?;
+        match self.query("SELECT 1")? {
+            Some(r) if r.rows.len() == 1 => Ok(()),
+            _ => Err(Error::new("the health check SELECT 1 gave no row")),
+        }
+    }
+
+    /// (#1014) Step 5 of `recycle`: an idle session has nothing to read.
+    /// EOF or a byte means that the server ended the session (or sent an
+    /// error while idle): the driver closes its side.
+    fn idle_check(&mut self) -> Result<()> {
+        let r = self.timer.as_ref().and_then(|t| t.borrow().idle_ok());
+        match r {
+            Some(Ok(true)) | None => Ok(()),
+            Some(Ok(false)) => {
+                self.close_stream();
+                Err(Error::new("the server ended the session or sent data while it was idle; \
+                                the driver closed the connection"))
+            }
+            Some(Err(e)) => {
+                self.close_stream();
+                Err(Error::new(format!("the idle check of the socket failed: {e}; the driver closed the connection")))
+            }
+        }
+    }
+
     /// (#188) The query timeout; see [`Connection::set_query_timeout`].
     pub fn query_timeout(&self) -> Option<std::time::Duration> { self.query_timeout }
 
     /// (#947) The canonical name of the CHAR and VARCHAR decoder: "latin9",
     /// "latin1" or "utf8"; see [`ConnectOpts::char_varchar_encoding`].
     pub fn char_varchar_encoding(&self) -> &'static str { self.char_enc.name() }
+
+    /// (#1063) The canonical name of the decoder of JSON, JSONB and
+    /// JSONPATH values: "auto", "utf8" or "latin9"; see
+    /// [`ConnectOpts::json_encoding`].
+    pub fn json_encoding(&self) -> &'static str { self.json_enc.name() }
 
     /// (#188) A handle that cancels the running query from another thread;
     /// see [`CancelHandle`]. `None` when the server sent no BackendKeyData.
@@ -2287,7 +2773,10 @@ impl Connection {
 
     /// (#188) Put the deadline stream around the query stream.
     pub(crate) fn install_timer(&mut self, ctl: Option<Box<dyn cancel::SockCtl>>) {
-        let st = std::rc::Rc::new(std::cell::RefCell::new(cancel::TimerState::new(self.cancel_target, ctl)));
+        let mut ts = cancel::TimerState::new(self.cancel_target, ctl);
+        ts.run = Some(self.run_state.clone());
+        ts.pending = self.tls_pending.take();
+        let st = cancel::SharedTimer::new(ts);
         let inner = std::mem::replace(&mut self.s, Box::new(ClosedStream));
         self.s = Box::new(cancel::Timed { inner: Box::new(inner), st: st.clone() });
         self.timer = Some(st);
@@ -2359,6 +2848,12 @@ impl Connection {
                 b'Z' => { // ReadyForQuery: length (always 0) + empty body
                     self.read_body()?;
                     self.reached_ready = true;
+                    // (#1070) A late 'E' can only be the first message after
+                    // the crossed cancel. This answer is complete without it.
+                    self.late_cancel = false;
+                    // (#1014) The answer is complete: a cancel from now on
+                    // would hit an idle session (#1025 class). Stop new ones.
+                    self.run_state.answer_complete();
                     if let Some(t) = st.dml_total { self.last_update_count = t; }
                     // Rows with no 'C' tag still belong to the caller.
                     if let Some(rs) = st.rows.take() {
@@ -2459,7 +2954,16 @@ impl Connection {
                         // UTF-8. (#964) Strict: the lossy decode gave U+FFFD in
                         // silence. Read the rest of the row, so that a
                         // malformed message still fails at once.
-                        let mut text = match latin9::utf8(v) {
+                        // (#1063, contract 9.11) A JSON, JSONB or JSONPATH
+                        // value has the same bytes here as on the table
+                        // path: UTF-8, else LATIN9.
+                        let is_json = matches!(rs.columns[i].oid, OID_JSON | OID_JSONB | OID_JSONPATH);
+                        let decoded = if is_json { self.json_enc.decode(v) } else {
+                            latin9::utf8(v).map_err(|why| format!(
+                                "the bytes of a text-format value are not valid UTF-8 ({why}); \
+                                 the session encoding is UTF-8"))
+                        };
+                        let mut text = match decoded {
                             Ok(t) => t,
                             Err(why) => {
                                 if bad.is_none() { bad = Some((i, why)); }
@@ -2479,9 +2983,7 @@ impl Connection {
                     }
                     if let Some((col, why)) = bad {
                         let name = rs.columns.get(col).map(|c| c.name.clone()).unwrap_or_default();
-                        self.note_decode_error(col, &name, &format!(
-                            "the bytes of a text-format value are not valid UTF-8 ({why}); \
-                             the session encoding is UTF-8"));
+                        self.note_decode_error(col, &name, &why);
                     }
                     // (#947, #964) After a value that could not be decoded,
                     // the rows of this call are incomplete: drop the later
@@ -2502,7 +3004,7 @@ impl Connection {
                     // (#947) After a value that could not be decoded, the
                     // rows of this call are incomplete: drop the later rows,
                     // but still check that each message is well formed.
-                    match d.decode_tuple(&body, rs.columns.len(), self.char_enc)? {
+                    match d.decode_tuple(&body, rs.columns.len(), self.char_enc, self.json_enc)? {
                         Ok(_) if self.decode_error.is_some() => {}
                         Ok(row) => {
                             if st.stream { return Ok(st.yield_row(row)); }
@@ -2557,6 +3059,30 @@ impl Connection {
                           // per statement (found live on the JDBC port).
                     let body = self.read_body()?;
                     let mut msg = String::from_utf8_lossy(&body).trim_matches('\0').trim().to_string();
+                    // (#1070, 9.10.1) The first message of this call is the
+                    // late 'E' of a cancel of the LAST call: read its 'Z' and
+                    // go on to the real answer of this statement.
+                    if self.late_cancel && st.sets == 0 && st.rows.is_none() && self.results.is_empty()
+                        && msg.to_ascii_lowercase().contains("query was cancel")
+                        && !self.run_state.sent_this_call()
+                        && !self.timer.as_ref().is_some_and(|t| t.borrow().cancel_sent) {
+                        loop {
+                            let t = self.read_byte()?;
+                            self.read_n(4)?;
+                            let b = self.read_body()?;
+                            match t {
+                                b'Z' => break,
+                                b'N' => self.push_notice(String::from_utf8_lossy(&b).trim_matches('\0').trim().to_string()),
+                                other => return Err(malformed(format!("message 0x{other:02x} after a late cancel error"))),
+                            }
+                        }
+                        self.late_cancel = false;
+                        self.late_hit = true;
+                        if self.in_tx { self.tx_failed = true; }
+                        self.push_notice(format!("WARNING: a late cancel request of the last call aborted the open \
+                                                  transaction: {msg}"));
+                        return Ok(Step::More);
+                    }
                     // (#817) NPS sends no SQLSTATE field. Map the server text
                     // with error-rules.json and keep the code beside the text,
                     // not in it: the text stays as the server sent it.
@@ -2689,6 +3215,77 @@ impl Connection {
         self.query(&out)
     }
 
+    /// (#980) [`Connection::execute`] with `?` placeholders; returns the
+    /// affected-row count.
+    pub fn execute_params(&mut self, sql: &str, params: &[Value]) -> Result<i64> {
+        let out = render_params(sql, params)?;
+        self.execute(&out)
+    }
+
+    /// (#980) Run one statement once for each parameter set (executemany)
+    /// and return the affected-row count of each set.
+    ///
+    /// The driver renders every set first: a bad value fails the call
+    /// before any statement is sent. An INSERT, UPDATE or DELETE batch of
+    /// two or more sets, with no transaction open and no `;` in the SQL,
+    /// runs in ONE transaction that the driver opens and commits: NPS
+    /// commits each statement on its own otherwise, which is slow, and a
+    /// failure in the middle would leave half of the sets committed. If a
+    /// set fails, the driver rolls back, so no set is committed, and the
+    /// error names the set. Inside a transaction of the caller, the sets
+    /// run in that transaction; a failed set fails it as usual.
+    ///
+    /// ```no_run
+    /// # use smartwire_rs::{Connection, ConnectOpts, params};
+    /// # let mut conn = Connection::connect(&ConnectOpts::new("h","d","u","p")).unwrap();
+    /// let counts = conn.execute_batch("INSERT INTO t VALUES (?, ?)",
+    ///                                 &[params![1, "a"], params![2, None::<String>]])?;
+    /// # Ok::<(), smartwire_rs::Error>(())
+    /// ```
+    pub fn execute_batch<P: AsRef<[Value]>>(&mut self, sql: &str, param_sets: &[P]) -> Result<Vec<i64>> {
+        let n = param_sets.len();
+        let mut rendered = Vec::with_capacity(n);
+        for (k, p) in param_sets.iter().enumerate() {
+            rendered.push(render_params(sql, p.as_ref()).map_err(|e| Error::with_sqlstate(format!(
+                "execute_batch: parameter set {} of {n}: {}; no statement was sent", k + 1, e.message()), e.sqlstate()))?);
+        }
+        let batch_tx = n > 1 && !self.in_tx && !self.closed
+            && ["INSERT", "UPDATE", "DELETE"].iter().any(|kw| first_keyword_is(sql, kw))
+            && !has_statement_separator(sql);
+        if batch_tx { self.begin()?; }
+        let mut counts = Vec::with_capacity(n);
+        for (k, q) in rendered.iter().enumerate() {
+            match self.execute(q) {
+                Ok(c) => counts.push(c),
+                Err(e) => {
+                    let state = if batch_tx {
+                        // A cancel can have rolled back already (#188).
+                        if !self.in_tx || (!self.closed && self.rollback().is_ok()) {
+                            "all sets are rolled back: execute_batch ran them in one transaction, none is committed".to_string()
+                        } else {
+                            self.close_stream();
+                            "the ROLLBACK was not confirmed, so the driver closed the connection; the server rolls \
+                             back the transaction of a closed session, so no set is committed".to_string()
+                        }
+                    } else if k == 0 {
+                        "no set ran before it".to_string()
+                    } else if self.in_tx {
+                        format!("the {k} sets before it ran in your open transaction")
+                    } else {
+                        format!("the {k} sets before it are committed")
+                    };
+                    return Err(Error::with_sqlstate(format!(
+                        "execute_batch: set {} of {n} failed: {}; {state}", k + 1, e.message()), e.sqlstate()));
+                }
+            }
+        }
+        if batch_tx {
+            self.commit().map_err(|e| Error::with_sqlstate(format!(
+                "execute_batch: the COMMIT of the batch transaction failed: {}", e.message()), e.sqlstate()))?;
+        }
+        Ok(counts)
+    }
+
     // ---- external tables ---------------------------------------------------
     // The appliance streams table data over THIS socket; the client
     // reads/writes the local file named in the SQL's DATAOBJECT clause.
@@ -2811,6 +3408,9 @@ impl Connection {
             Err(OpenFail::Io(e)) => return self.ext_load_failed(format!("load: cannot open {load_from}: {e}")),
         };
         let mut buf = vec![0u8; block_size];
+        // (#1070, 9.10.1) While the file goes up, the server cannot have
+        // answered: a cancel goes out at once. end() clears the flag too.
+        self.run_state.set_load_sending(true);
         loop {
             // fill the block as far as the file allows
             let mut off = 0;
@@ -2831,6 +3431,7 @@ impl Connection {
         }
         self.s.write_all(&EXTAB_SOCK_DONE.to_be_bytes())?;
         self.s.flush()?;
+        self.run_state.set_load_sending(false);
         Ok(())
     }
 
@@ -3026,7 +3627,7 @@ impl DbosDesc {
     /// stream position is lost. (#947, #964) The inner error is a value that
     /// the driver cannot decode: the column index and the reason. The
     /// message itself is whole, so the caller can read on to 'Z'.
-    fn decode_tuple(&self, body: &[u8], cols: usize, enc: latin9::CharEncoding)
+    fn decode_tuple(&self, body: &[u8], cols: usize, enc: latin9::CharEncoding, json: latin9::JsonEncoding)
         -> Result<std::result::Result<Vec<Option<String>>, (usize, String)>> {
         let mut p = Cursor::new(body);
         let rec_len = p.i32()?;
@@ -3052,7 +3653,13 @@ impl DbosDesc {
                     Ok(s) => s,
                     Err(why) => return Ok(Err((i, char_reason(enc, &why)))),
                 },
-                NZ_VARCHAR | NZ_VARFIXEDCHAR => {
+                // (#980) NZ_UNKNOWN (18) is an untyped value. Measured on
+                // 2026-12-11: NPS sends an untyped literal as VARCHAR in the
+                // database encoding, and no query gave type 18. If the
+                // server sends 18, its bytes are in the same encoding as
+                // VARCHAR, so it decodes the same way. Strict UTF-8 refused
+                // a LATIN9 value such as the euro sign.
+                NZ_VARCHAR | NZ_VARFIXEDCHAR | NZ_UNKNOWN => {
                     let n = vlen(le_u16(rec, pos)?)?; // length includes itself
                     let mut s = match enc.decode(sl(rec, pos + 2, n)?) {
                         Ok(s) => s,
@@ -3063,7 +3670,17 @@ impl DbosDesc {
                     }
                     s
                 }
-                NZ_NCHAR | NZ_NVARCHAR | NZ_JSON | NZ_JSONB | NZ_JSONPATH => {
+                // (#1063, contract 9.11) The JSON types have no fixed wire
+                // encoding: UTF-8, else LATIN9 (json_encoding auto). Strict
+                // UTF-8 refused a LATIN9 value such as {"a":"é"}.
+                NZ_JSON | NZ_JSONB | NZ_JSONPATH => {
+                    let n = vlen(le_u16(rec, pos)?)?;
+                    match json.decode(sl(rec, pos + 2, n)?) {
+                        Ok(s) => s,
+                        Err(why) => return Ok(Err((i, why))),
+                    }
+                }
+                NZ_NCHAR | NZ_NVARCHAR => {
                     let n = vlen(le_u16(rec, pos)?)?;
                     // (#964) Strict UTF-8: bytes that are not UTF-8 fail the
                     // call with the column. The lossy decode gave U+FFFD, and
@@ -3071,7 +3688,7 @@ impl DbosDesc {
                     let mut s = match latin9::utf8(sl(rec, pos + 2, n)?) {
                         Ok(s) => s,
                         Err(why) => return Ok(Err((i, format!(
-                            "the bytes of an NCHAR, NVARCHAR or JSON value are not valid UTF-8 ({why}); \
+                            "the bytes of an NCHAR or NVARCHAR value are not valid UTF-8 ({why}); \
                              the server always sends these types as UTF-8")))),
                     };
                     if self.ftype[i] == NZ_NCHAR {
@@ -3110,20 +3727,12 @@ impl DbosDesc {
                     format!("{ys:04}-{m:02}-{d:02} {}{bc}", fmt_time(rem))
                 }
                 NZ_INTERVAL => { // int64 µs + int32 months
-                    let us = le_i64(rec, pos)?;
-                    let months = le_i32(rec, pos + 8)?;
-                    let mut s = String::new();
-                    if months != 0 {
-                        s.push_str(&format!("{} years {} mons ", months / 12, months % 12));
-                    }
-                    let days = us / 86_400_000_000;
-                    let rem = us % 86_400_000_000;
-                    if days != 0 { s.push_str(&format!("{days} days ")); }
-                    // (#482) The time part carries its own sign ("-01:00:00"). Only
-                    // the absolute value was printed, so -1 hour read as 01:00:00.
-                    if rem < 0 { s.push('-'); }
-                    s.push_str(&fmt_time(rem.abs()));
-                    s
+                    // (#482) The time part carries its own sign ("-01:00:00").
+                    // (#980) The rest follows the server text too: "1 year
+                    // 2 mons", "1 day", no "0 years", and no "00:00:00" after
+                    // a part that is not zero. The old text "0 years 1 mons
+                    // 1 days 00:00:00" differed from the server's "1 mon 1 day".
+                    crate::types::fmt_interval(le_i32(rec, pos + 8)?, le_i64(rec, pos)?)
                 }
                 NZ_TIMETZ => { // int64 µs + int32 zone seconds (west positive)
                     let us = le_i64(rec, pos)?;
@@ -3151,7 +3760,7 @@ impl DbosDesc {
                     }
                     format_decimal(acc, scale)
                 }
-                NZ_UNKNOWN | _ => { // untyped literal / unhandled: varying-text decode
+                _ => { // a type this decoder does not know: varying-text decode
                     let n = (le_u16(rec, pos)? as usize).saturating_sub(2);
                     // (#964) Strict UTF-8, as for NVARCHAR: never U+FFFD.
                     match latin9::utf8(sl(rec, pos + 2, n)?) {
@@ -3190,7 +3799,7 @@ fn year_bc(y: i64) -> (i64, &'static str) {
 }
 
 /// (#482) Parse `X'C3A9FF00'` back into bytes.
-fn parse_binary(t: &str) -> Result<Vec<u8>> {
+pub(crate) fn parse_binary(t: &str) -> Result<Vec<u8>> {
     let h = t.strip_prefix("X'").and_then(|r| r.strip_suffix('\''))
         .filter(|h| h.len() % 2 == 0 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| Error::new(format!("not a binary value: {t:?}")))?;
@@ -3288,6 +3897,37 @@ fn j2date(jd: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
+/// (#980) True when the SQL text holds a `;` outside literals, quoted
+/// identifiers and comments, other than at its end: it is more than one
+/// statement, and its own COMMIT or ROLLBACK could end a batch transaction.
+fn has_statement_separator(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let mut i = 0usize;
+    let mut last_semicolon = None;
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"') => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == q { if b.get(i + 1) == Some(&q) { i += 2; continue; } break; }
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => { while i < b.len() && b[i] != b'\n' { i += 1; } }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) { i += 1; }
+                i += 2;
+            }
+            b';' => { last_semicolon = Some(i); i += 1; }
+            c if !c.is_ascii_whitespace() => { if last_semicolon.is_some() { return true; } i += 1; }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 /// GH #80: render `?` placeholders with a lexer that agrees with the
 /// server about what is outside SQL text. It skips `--` line comments,
 /// block comments (nesting refused), `"..."` identifiers (`""` escape) and `'...'`
@@ -3370,7 +4010,7 @@ mod tests {
         fn one(d: &DbosDesc, rec: Vec<u8>) -> Vec<Option<String>> {
             let mut body = (rec.len() as i32).to_be_bytes().to_vec();
             body.extend(rec);
-            d.decode_tuple(&body, d.num_fields, Default::default()).unwrap().unwrap()
+            d.decode_tuple(&body, d.num_fields, Default::default(), Default::default()).unwrap().unwrap()
         }
         let iv = |us: i64, months: i32| {
             let d = desc(vec![NZ_INTERVAL], vec![12], vec![0], vec![true], 12);
@@ -3703,11 +4343,13 @@ mod tests {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
             local_data_dir: None, unload_overwrite: false, unload_timestamp: false, unl_created: None, ext_refused: None,
-            ext_load_error: None, char_enc: Default::default(), decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, char_enc: Default::default(), json_enc: Default::default(), nps_version: None, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
             run_state: Default::default(), commit_answer: None, commit_ignored: None, hs_ctl: None,
+            session_dirty: false, base_query_timeout: None, base_drain: crate::cancel::DEFAULT_DRAIN_TIMEOUT,
+            tls_pending: None, late_cancel: false, late_hit: false,
         }
     }
 
@@ -4324,13 +4966,16 @@ mod tests {
         for q in ["SET DATESTYLE TO 'GERMAN'", "set datestyle='SQL, DMY'",
                   "  /* c */ Set  DateStyle = ISO", "select 1; SET DATESTYLE TO SQL",
                   "SET SESSION DATESTYLE TO 'SQL'", "-- x\nset datestyle to german",
-                  "select 1 /* a */; set datestyle to sql"] {
+                  "select 1 /* a */; set datestyle to sql",
+                  "ALTER SESSION SET DATESTYLE TO 'SQL'", "alter /* c */ session set datestyle = german",
+                  "select 1; Alter Session Set DateStyle TO ISO"] {
             assert!(sets_datestyle(q), "not detected: {q}");
         }
         for q in ["select 'SET DATESTYLE TO SQL'", "-- SET DATESTYLE TO SQL\nselect 1",
                   "SET TIME ZONE 'UTC'", "select datestyle from t",
                   "select 1 as \"x;set datestyle\"", "SHOW DATESTYLE",
-                  "select ';'; select 'set datestyle'"] {
+                  "select ';'; select 'set datestyle'",
+                  "ALTER SESSION SET PRIORITY TO LOW", "ALTER TABLE t SET datestyle"] {
             assert!(!sets_datestyle(q), "false refusal: {q}");
         }
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -4506,11 +5151,22 @@ mod tests {
         port
     }
 
+    /// The count of session statements that `connect` sends after the
+    /// login: CLIENT_VERSION (#1024), nz_encoding and DateStyle.
+    const SESSION_STATEMENTS: usize = 3;
+
     /// A server that completes the whole login ('R' AUTH_OK, 'Z') and the
-    /// two session `set` queries, then waits. It returns the port.
-    fn serve_login_with_set_answers() -> u16 {
+    /// session `set` queries, then waits. It returns the port.
+    fn serve_login_with_set_answers() -> u16 { serve_login_recording(SESSION_STATEMENTS, Vec::new()).0 }
+
+    /// A server that completes the login, answers the first `n` queries
+    /// with `answers[i]` (default: tag SET), and gives each query text on
+    /// the channel in the order it came.
+    fn serve_login_recording(n: usize, answers: Vec<Vec<u8>>)
+        -> (u16, std::sync::mpsc::Receiver<String>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
             for _ in 0..7 { read_frame(&mut s).unwrap(); s.write_all(b"N").unwrap(); }
@@ -4520,18 +5176,312 @@ mod tests {
             t.push(b'Z');
             t.extend_from_slice(&[0u8; 8]);
             s.write_all(&t).unwrap();
-            for _ in 0..2 { read_p_tcp(&mut s); s.write_all(&answer(&["SET"])).unwrap(); }
+            for i in 0..n {
+                let Some(q) = read_p_text(&mut s) else { return; };
+                let _ = tx.send(q);
+                let a = answers.get(i).cloned().unwrap_or_else(|| answer(&["SET"]));
+                s.write_all(&a).unwrap();
+            }
             s.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
             let mut sink = Vec::new();
-            let _ = s.read_to_end(&mut sink);
+            // "<EOF>": the client closed the socket; "<OPEN>": it did not.
+            let _ = tx.send(if s.read_to_end(&mut sink).is_ok() { "<EOF>".into() } else { "<OPEN>".into() });
         });
-        port
+        (port, rx)
     }
-    fn read_p_tcp(s: &mut std::net::TcpStream) {
+
+    /// (#980) The session settings run after the bootstrap, in rule_order,
+    /// and query_timeout becomes the timeout of every call.
+    #[test]
+    fn session_settings_run_after_the_bootstrap_980() {
+        let (port, rx) = serve_login_recording(SESSION_STATEMENTS + 2, Vec::new());
+        let mut o = opts_for(port);
+        o.session = vec![("serializable".into(), "on".into()), ("client_name".into(), "it's me".into()),
+                         ("query_timeout".into(), "45".into())];
+        let c = Connection::connect(&o).expect("connect");
+        let sent: Vec<String> = rx.try_iter().collect();
+        assert_eq!(&sent[SESSION_STATEMENTS..], ["SET CLIENT_APPLICATION_NAME TO 'it''s me'", "SET SERIALIZABLE TO TRUE"],
+                   "{sent:?}");
+        assert_eq!(c.query_timeout(), Some(std::time::Duration::from_secs(45)));
+    }
+
+    /// (#1054, contract section 6) With the `log` feature, each applied
+    /// setting gives one DEBUG line with its name, value and source.
+    #[cfg(feature = "log")]
+    #[test]
+    fn applied_settings_are_logged_at_debug_1054() {
+        static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        struct Cap;
+        impl log::Log for Cap {
+            fn enabled(&self, _m: &log::Metadata) -> bool { true }
+            fn log(&self, r: &log::Record) {
+                if r.target() == "smartwire" { LINES.lock().unwrap().push(format!("{} {}", r.level(), r.args())); }
+            }
+            fn flush(&self) {}
+        }
+        let _ = log::set_logger(&Cap);
+        log::set_max_level(log::LevelFilter::Debug);
+        let (port, _rx) = serve_login_recording(SESSION_STATEMENTS + 1, Vec::new());
+        let mut o = opts_for(port);
+        o.session = vec![("client_name".into(), "app1054".into()), ("query_timeout".into(), "45".into())];
+        let _c = Connection::connect(&o).expect("connect");
+        let lines = LINES.lock().unwrap().clone();
+        for want in ["DEBUG session setting client_application_name = \"app1054\" applied (from ConnectOpts::session)",
+                     "DEBUG session setting query_timeout = \"45\" applied (from ConnectOpts::session)"] {
+            assert!(lines.iter().any(|l| l == want), "missing {want:?} in {lines:?}");
+        }
+    }
+
+    /// (#980) A failed SET fails the connect, names the setting, the server
+    /// text and the source, and closes the socket.
+    #[test]
+    fn failed_session_setting_closes_the_connection_980() {
+        let mut answers = vec![answer(&["SET"]); SESSION_STATEMENTS];
+        answers.push(failed_answer("ERROR:  bad priority"));
+        let (port, rx) = serve_login_recording(SESSION_STATEMENTS + 1, answers);
+        let mut o = opts_for(port);
+        o.session = vec![("priority".into(), "low".into())];
+        let e = Connection::connect(&o).err().expect("the connect must fail");
+        assert!(e.message().starts_with("session setting 'priority' failed: ERROR:  bad priority (from ConnectOpts::session)"),
+                "{}", e.message());
+        let rest: Vec<String> = rx.iter().take(SESSION_STATEMENTS + 2).collect();
+        assert_eq!(rest[SESSION_STATEMENTS], "ALTER SESSION SET PRIORITY TO LOW");
+        assert_eq!(rest.last().map(String::as_str), Some("<EOF>"), "the socket must be closed: {rest:?}");
+    }
+
+    /// (#980, #488) A site catalog row that sets DateStyle is refused and
+    /// not sent: the date decoding needs ISO.
+    #[test]
+    fn session_setting_of_datestyle_is_refused_980() {
+        let (server, mut c) = scripted(&[]);
+        let r = session::Resolved { name: "ds".into(), apply: "set".into(), sql: Some("SET DATESTYLE TO SQL".into()),
+                                    value: "SQL".into(), source: "test".into(), rule_order: 1 };
+        let e = c.apply_session_settings(&[r]).unwrap_err();
+        assert!(e.message().starts_with("session setting 'ds' failed: ") && e.message().contains("DateStyle"), "{}", e.message());
+        assert!(c.closed);
+        assert!(sent_queries(server, c).is_empty(), "nothing may be sent");
+    }
+
+    /// (#980) An interval read from a table has the server's text: "1 year
+    /// 2 mons 2 days", "1 mon", "-1 day", "00:00:00" (measured on NPS 7.2
+    /// and 11.2). The old text was "1 years 2 mons 2 days 00:00:00".
+    #[test]
+    fn interval_from_a_table_has_the_server_text_980() {
+        let day = 86_400_000_000i64;
+        for (months, us, want) in [(14, 2 * day, "1 year 2 mons 2 days"), (1, 0, "1 mon"), (0, -day, "-1 day"),
+                                   (0, 0, "00:00:00"), (-14, 0, "-1 year -2 mons"), (0, -3_600_000_000, "-01:00:00"),
+                                   (24, day + 1_500_000, "2 years 1 day 00:00:01.5")] {
+            let mut t = 1i16.to_be_bytes().to_vec();
+            t.extend_from_slice(b"IV\0");
+            t.extend_from_slice(&1186i32.to_be_bytes());
+            t.extend_from_slice(&12i16.to_be_bytes());
+            t.extend_from_slice(&(-1i32).to_be_bytes());
+            t.push(0);
+            let mut f = frame(b'T', &t);
+            f.extend(dbos_desc(1, &[[NZ_INTERVAL, 12, 12, 0, 0, 0, 0, 1, 0]]));
+            let mut rec = us.to_le_bytes().to_vec();
+            rec.extend_from_slice(&(months as i32).to_le_bytes());
+            let mut body = (rec.len() as i32).to_be_bytes().to_vec();
+            body.extend(rec);
+            f.extend(frame(b'Y', &body));
+            f.extend(tag("SELECT"));
+            f.extend(ready());
+            let (_s, mut c) = scripted(&f);
+            let rows = c.query("SELECT IV FROM T").unwrap().unwrap();
+            assert_eq!(rows.rows[0][0].as_deref(), Some(want));
+            let iv: Interval = rows.get(0, "iv").unwrap();
+            assert_eq!((iv.months(), iv.micros()), (months, us), "typed read of {want}");
+        }
+    }
+
+    /// (#980) Each typed parameter renders one literal from its checked
+    /// value; the SQL around it stays as it was.
+    #[test]
+    fn typed_parameters_render_checked_literals_980() {
+        use std::str::FromStr;
+        let p = crate::params![Numeric::from_str("-12.50").unwrap(), Date::new(-43, 3, 15).unwrap(),
+                               Time::new(12, 34, 56, 500_000).unwrap(),
+                               Timestamp::new(Date::new(2024, 2, 29).unwrap(), Time::new(3, 4, 5, 6).unwrap()),
+                               TimeTz::new(Time::new(12, 0, 0, 0).unwrap(), -19_800).unwrap(),
+                               Interval::new(14, -3_600_000_000), vec![0xC3u8, 0xA9, 0x27], None::<i64>, 7u8, "it's"];
+        let sql = render_params("SELECT 1-?, ?, ?, ?, ?, ?, ?, ?, ?, ?", p).unwrap();
+        assert_eq!(sql, "SELECT 1- -12.50,  CAST('0044-03-15 BC' AS DATE),  CAST('12:34:56.5' AS TIME),  \
+                         CAST('2024-02-29 03:04:05.000006' AS TIMESTAMP),  CAST('12:00:00-05:30' AS TIME WITH TIME ZONE),  \
+                         CAST('1 year 2 mons -01:00:00' AS INTERVAL),  hex_to_binary('C3A927'), NULL,  7, 'it''s'");
+        assert_eq!(Value::from(Some(1.5f32)), Value::Float(1.5));
+        // (#1054) Scale 0 stays NUMERIC on the server: "5." and never "5".
+        let p = crate::params![Numeric::from_str("5").unwrap(), Numeric::from_str("-12345678901234567890123").unwrap()];
+        assert_eq!(render_params("SELECT ? / 2, ?", p).unwrap(), "SELECT  5. / 2,  -12345678901234567890123.");
+        assert_eq!(Value::from(&b"ab"[..]), Value::Bytes(b"ab".to_vec()));
+        assert!(crate::params![].is_empty());
+    }
+
+    /// (#980) A DML batch of two or more sets runs in one transaction:
+    /// BEGIN, each set, COMMIT; the counts are per set.
+    #[test]
+    fn execute_batch_runs_in_one_transaction_980() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["INSERT 0 1"]));
+        input.extend(answer(&["INSERT 0 2"]));
+        input.extend(answer(&["COMMIT"]));
+        let (server, mut c) = scripted(&input);
+        let counts = c.execute_batch("INSERT INTO t VALUES (?, ?)", &[crate::params![1, "a"], crate::params![2, None::<&str>]]).unwrap();
+        assert_eq!(counts, vec![1, 2]);
+        assert!(!c.in_transaction());
+        assert_eq!(sent_queries(server, c), ["BEGIN", "INSERT INTO t VALUES ( 1, 'a')", "INSERT INTO t VALUES ( 2, NULL)", "COMMIT"]);
+    }
+
+    /// (#980) A failed set rolls the batch back; no later set and no COMMIT
+    /// is sent, and the error names the set and the outcome.
+    #[test]
+    fn execute_batch_failure_rolls_back_every_set_980() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["INSERT 0 1"]));
+        input.extend(failed_answer("ERROR:  Relation does not exist X"));
+        input.extend(answer(&["ROLLBACK"]));
+        let (server, mut c) = scripted(&input);
+        let sets = vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]];
+        let e = c.execute_batch("INSERT INTO t VALUES (?)", &sets).unwrap_err();
+        assert!(e.message().starts_with("execute_batch: set 2 of 3 failed: ERROR:  Relation does not exist X; all sets are \
+                                         rolled back"), "{}", e.message());
+        assert_eq!(e.sqlstate(), Some("42P01"));
+        assert!(!c.in_transaction() && !c.transaction_failed() && !c.closed);
+        assert_eq!(sent_queries(server, c), ["BEGIN", "INSERT INTO t VALUES ( 1)", "INSERT INTO t VALUES ( 2)", "ROLLBACK"]);
+    }
+
+    /// (#1054) The link is lost in set 2: the driver closed the connection,
+    /// and that cleared the batch transaction. The error says that no set
+    /// is committed, and the driver sends no ROLLBACK on the dead link.
+    #[test]
+    fn execute_batch_lost_link_sends_no_rollback_1054() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["INSERT 0 1"]));
+        let (server, mut c) = scripted(&input);   // then EOF: the link is lost
+        let sets = vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]];
+        let e = c.execute_batch("INSERT INTO t VALUES (?)", &sets).unwrap_err();
+        assert!(e.message().starts_with("execute_batch: set 2 of 3 failed: ") && e.message().contains("all sets are \
+                                         rolled back: execute_batch ran them in one transaction"), "{}", e.message());
+        assert!(c.closed && !c.in_transaction());
+        assert_eq!(sent_queries(server, c), ["BEGIN", "INSERT INTO t VALUES ( 1)", "INSERT INTO t VALUES ( 2)"]);
+    }
+
+    /// (#1054) Set 2 fails and the ROLLBACK after it fails too: the driver
+    /// closes the connection, so the server rolls back, and no later
+    /// statement can run in a transaction of unknown state.
+    #[test]
+    fn execute_batch_failed_rollback_closes_the_connection_1054() {
+        let mut input = answer(&["BEGIN"]);
+        input.extend(answer(&["INSERT 0 1"]));
+        input.extend(failed_answer("ERROR:  boom"));
+        input.extend(failed_answer("ERROR:  rollback refused"));
+        let (server, mut c) = scripted(&input);
+        let sets = vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]];
+        let e = c.execute_batch("INSERT INTO t VALUES (?)", &sets).unwrap_err();
+        assert!(e.message().contains("set 2 of 3 failed: ERROR:  boom; the ROLLBACK was not confirmed, so the driver \
+                                      closed the connection"), "{}", e.message());
+        assert!(c.closed && !c.in_transaction() && !c.transaction_failed());
+        assert!(c.query("SELECT 1").unwrap_err().message().contains("connection closed"));
+        assert_eq!(sent_queries(server, c), ["BEGIN", "INSERT INTO t VALUES ( 1)", "INSERT INTO t VALUES ( 2)", "ROLLBACK"]);
+    }
+
+    /// (#980) A bad value in any set fails the call before anything is sent.
+    #[test]
+    fn execute_batch_checks_every_set_first_980() {
+        let (server, mut c) = scripted(&[]);
+        let e = c.execute_batch("INSERT INTO t VALUES (?)", &[crate::params![1], crate::params!["a\0b"]]).unwrap_err();
+        assert!(e.message().contains("parameter set 2 of 2") && e.message().contains("no statement was sent"), "{}", e.message());
+        let e = c.execute_batch("INSERT INTO t VALUES (?)", &[crate::params![1, 2]]).unwrap_err();
+        assert!(e.message().contains("parameter set 1 of 1"), "{}", e.message());
+        assert_eq!(c.execute_batch::<Vec<Value>>("INSERT INTO t VALUES (?)", &[]).unwrap(), Vec::<i64>::new());
+        assert!(sent_queries(server, c).is_empty());
+    }
+
+    /// (#980) No batch transaction: one set, a transaction of the caller,
+    /// a statement that is not DML, or SQL with its own `;`.
+    #[test]
+    fn execute_batch_without_its_own_transaction_980() {
+        let mut input = answer(&["INSERT 0 1"]);                         // one set
+        input.extend(answer(&["BEGIN"]));                                // the caller's BEGIN
+        input.extend(answer(&["UPDATE 3"]));
+        input.extend(answer(&["UPDATE 4"]));
+        input.extend(answer(&["COMMIT"]));                               // the caller's COMMIT
+        input.extend(answer(&["SET VARIABLE"]));
+        input.extend(answer(&["SET VARIABLE"]));
+        input.extend(answer(&["INSERT 0 1", "COMMIT"]));
+        input.extend(failed_answer("ERROR:  boom"));
+        let (server, mut c) = scripted(&input);
+        assert_eq!(c.execute_batch("INSERT INTO t VALUES (?)", &[crate::params![1]]).unwrap(), vec![1]);
+        c.begin().unwrap();
+        assert_eq!(c.execute_batch("UPDATE t SET a = ?", &[crate::params![1], crate::params![2]]).unwrap(), vec![3, 4]);
+        assert!(c.in_transaction(), "the caller's transaction stays open");
+        c.commit().unwrap();
+        c.execute_batch("SET x = ?", &[crate::params![1], crate::params![2]]).unwrap();
+        let e = c.execute_batch("INSERT INTO t VALUES (?); COMMIT", &[crate::params![1], crate::params![2]]).unwrap_err();
+        assert!(e.message().contains("set 2 of 2 failed") && e.message().contains("the 1 sets before it are committed"), "{}", e.message());
+        let sent = sent_queries(server, c);
+        assert_eq!(sent.iter().filter(|q| q.as_str() == "BEGIN").count(), 1, "{sent:?}");
+    }
+
+    #[test]
+    fn statement_separator_detection_980() {
+        for (sql, want) in [("INSERT INTO t VALUES (?)", false), ("INSERT INTO t VALUES (?);", false),
+                            ("INSERT INTO t VALUES (?); -- done", false), ("INSERT INTO t VALUES (';x')", false),
+                            ("INSERT INTO \"a;b\" VALUES (?) /* ; */", false), ("INSERT INTO t VALUES (?); COMMIT", true),
+                            ("DELETE FROM t;\nDELETE FROM u", true)] {
+            assert_eq!(has_statement_separator(sql), want, "{sql}");
+        }
+    }
+
+    /// (#980) A bad name or value fails before any network I/O.
+    #[test]
+    fn bad_session_setting_is_refused_before_any_io_980() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        for (n, v, want) in [("no_such", "1", "unknown session setting 'no_such'"),
+                             ("priority", "urgent", "is not one of"),
+                             ("time_zone", "+05:30", "is an offset")] {
+            let mut o = opts_for(l.local_addr().unwrap().port());
+            o.session = vec![(n.into(), v.into())];
+            let e = Connection::connect(&o).err().expect("refused");
+            assert!(e.message().contains(want) && e.message().contains("no connection was opened"), "{}", e.message());
+            assert!(l.accept().is_err(), "{n}: no connection was opened");
+        }
+    }
+
+    /// (#980, contract 9.6.1) A query timeout without a cancel key fails
+    /// the statement before it is sent.
+    #[test]
+    fn query_timeout_without_a_cancel_key_is_refused_980() {
+        let (server, mut c) = scripted(&select_answer("1"));
+        assert!(c.cancel_target.is_none());
+        c.set_query_timeout(Some(std::time::Duration::from_secs(5)));
+        let e = c.query("SELECT 1").unwrap_err();
+        assert!(e.message().contains("no cancel key"), "{}", e.message());
+        c.set_query_timeout(None);
+        assert_eq!(first_value(c.query("SELECT 1")), "1");
+        assert_eq!(sent_queries(server, c), vec!["SELECT 1".to_string()], "the refused statement was not sent");
+    }
+    fn read_p_text(s: &mut std::net::TcpStream) -> Option<String> {
         let mut head = [0u8; 5];
-        s.read_exact(&mut head).unwrap();
+        s.read_exact(&mut head).ok()?;
         let mut b = [0u8; 1];
-        loop { s.read_exact(&mut b).unwrap(); if b[0] == 0 { break; } }
+        let mut q = Vec::new();
+        loop { s.read_exact(&mut b).ok()?; if b[0] == 0 { break; } q.push(b[0]); }
+        Some(String::from_utf8_lossy(&q).into_owned())
+    }
+
+    /// (#1024) SET CLIENT_VERSION is the first statement after the login,
+    /// with the value that every driver sends. Without it NPS 11.2 refuses
+    /// JSON, JSONB and JSONPATH values.
+    #[test]
+    fn client_version_is_the_first_session_statement_1024() {
+        let (port, rx) = serve_login_recording(SESSION_STATEMENTS, Vec::new());
+        let c = Connection::connect(&opts_for(port)).expect("connect");
+        let sent: Vec<String> = rx.try_iter().collect();
+        assert_eq!(sent.first().map(String::as_str), Some("SET CLIENT_VERSION = 'Release 12.0.5.0'"),
+                   "statements: {sent:?}");
+        assert_eq!(CLIENT_VERSION, "Release 12.0.5.0");
+        drop(c);
     }
 
     /// (#257) The real connect path turns keepalive on with the defaults
@@ -7104,16 +8054,164 @@ mod tests {
         assert!(!h.join().unwrap(), "no ROLLBACK may be sent for a cancel that was not sent");
     }
 
-    /// (F2 addendum 4) A close or drop of the connection cannot happen while
-    /// a query runs on another thread: a call holds `&mut Connection`, and
-    /// the connection is not `Send`. This fails to compile if `Connection`
-    /// becomes `Send`; that change must add cancel-and-drain on close first.
+    /// (#1014) The connection is `Send`, so a pool (r2d2) can move it to
+    /// another thread between two calls. It is NOT `Sync`: no two threads
+    /// share one `&Connection`. A close or drop still cannot happen while
+    /// a query runs (F2 addendum 4): every call holds `&mut Connection`,
+    /// so the borrow checker refuses a drop until the call returned and
+    /// the answer was read to 'Z'. This fails to compile if `Connection`
+    /// stops being `Send` or becomes `Sync`.
     #[test]
-    fn connection_is_not_send() {
-        trait AmbiguousIfSend<A> { fn check() {} }
-        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
-        impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
-        <Connection as AmbiguousIfSend<_>>::check();
+    fn connection_is_send_and_not_sync_1014() {
+        fn send<T: Send>() {}
+        send::<Connection>();
+        trait AmbiguousIfSync<A> { fn check() {} }
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+        <Connection as AmbiguousIfSync<_>>::check();
+    }
+
+    /// (#1014, #1025 class) A CancelHandle request that starts after the
+    /// driver read 'Z' sends nothing: the session is idle (here in an open
+    /// transaction), and a cancel would abort that transaction.
+    #[test]
+    fn no_cancel_after_ready_for_query_1014() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        l.set_nonblocking(true).unwrap();
+        let (server, mut c) = scripted(&[answer(&["BEGIN"]), answer(&["INSERT 0 1"])].concat());
+        c.cancel_target = Some(CancelTarget { addr, pid: 1, key: 2 });
+        let h = c.cancel_handle().unwrap();
+        c.begin().unwrap();
+        // Accept and close every cancel socket on another thread, so that a
+        // request that the guard lets through returns at once.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop2, seen) = (stop.clone(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let seen2 = seen.clone();
+        let acceptor = std::thread::spawn(move || while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Ok((s, _)) = l.accept() { seen2.fetch_add(1, std::sync::atomic::Ordering::SeqCst); drop(s); }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        });
+        let got = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let got2 = got.clone();
+        crate::cancel::test_hook::AFTER_READY.with(|f| *f.borrow_mut() = Some(Box::new(move || {
+            *got2.lock().unwrap() = Some(h.cancel().map_err(|e| e.message().to_string()));
+        })));
+        assert_eq!(c.execute("INSERT INTO t VALUES (1)").unwrap(), 1);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        acceptor.join().unwrap();
+        assert_eq!(*got.lock().unwrap(), Some(Ok(false)), "the late cancel must send nothing");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "no cancel socket may open");
+        assert!(c.in_transaction() && !c.transaction_failed());
+        drop(server);
+    }
+
+    // ---- (#1014) pool checkin and checkout ----------------------------------
+
+    /// A connection on one end of a socket pair with the deadline stream
+    /// (so the idle check has a socket handle). The test writes the answers.
+    /// A server that answers each query with the next answer, only after
+    /// the query came, so the socket is quiet between two calls. It then
+    /// keeps the socket open until the test ends. Gives the queries.
+    fn respond(mut server: std::os::unix::net::UnixStream, answers: Vec<Vec<u8>>)
+        -> std::thread::JoinHandle<Vec<String>> {
+        std::thread::spawn(move || {
+            let mut got = Vec::new();
+            for a in answers {
+                got.push(read_p(&mut server));
+                server.write_all(&a).unwrap();
+            }
+            let mut rest = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut server, &mut rest);
+            got
+        })
+    }
+    fn pooled_pair() -> (std::os::unix::net::UnixStream, Connection) {
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let ctl = client.try_clone().unwrap();
+        let mut c = fake_conn(client);
+        c.install_timer(Some(Box::new(ctl)));
+        (server, c)
+    }
+
+    /// (#1014) A statement that can change the session marks the
+    /// connection, and recycle() then refuses the reuse. A clean statement
+    /// leaves it reusable. mark_session_dirty() marks it too.
+    #[test]
+    fn session_change_blocks_the_reuse_1014() {
+        let (server, mut c) = pooled_pair();
+        let _h = respond(server, vec![answer(&["INSERT 0 1"]), answer(&["SET VARIABLE"])]);
+        c.execute("INSERT INTO t VALUES (1)").unwrap();
+        assert!(!c.session_changed());
+        c.recycle().expect("a clean session is reused");
+        c.execute("SET TIME ZONE 'UTC'").unwrap();
+        assert!(c.session_changed());
+        let e = c.recycle().unwrap_err();
+        assert!(e.message().contains("changed the session"), "{}", e.message());
+        let (_server2, mut c2) = pooled_pair();
+        c2.mark_session_dirty();
+        assert!(c2.recycle().is_err());
+    }
+
+    /// (#1014) recycle() rolls back an open transaction and restores the
+    /// query timeout of the connect for the next borrower.
+    #[test]
+    fn recycle_rolls_back_and_restores_the_settings_1014() {
+        let (server, mut c) = pooled_pair();
+        let h = respond(server, vec![answer(&["BEGIN"]), answer(&["INSERT 0 1"]), answer(&["ROLLBACK"])]);
+        c.begin().unwrap();
+        c.execute("INSERT INTO t VALUES (1)").unwrap();
+        c.set_query_timeout(Some(std::time::Duration::from_secs(5)));
+        c.set_drain_timeout(std::time::Duration::from_secs(3)).unwrap();
+        c.recycle().expect("recycle");
+        assert!(!c.in_transaction() && !c.is_closed());
+        assert_eq!((c.query_timeout(), c.drain_timeout()), (None, crate::cancel::DEFAULT_DRAIN_TIMEOUT));
+        drop(c);
+        assert_eq!(h.join().unwrap(), ["BEGIN", "INSERT INTO t VALUES (1)", "ROLLBACK"]);
+    }
+
+    /// (#1014) A ROLLBACK that fails at checkin closes the connection, so
+    /// the server rolls back and no borrower gets a transaction of unknown
+    /// state.
+    #[test]
+    fn failed_rollback_at_checkin_closes_1014() {
+        let (server, mut c) = pooled_pair();
+        let _h = respond(server, vec![answer(&["BEGIN"]), failed_answer("ERROR:  no")]);
+        c.begin().unwrap();
+        let e = c.recycle().unwrap_err();
+        assert!(e.message().contains("the ROLLBACK of the open transaction failed"), "{}", e.message());
+        assert!(c.is_closed() && !c.in_transaction());
+    }
+
+    /// (#1014) The idle check: a session with a byte to read, or at EOF, is
+    /// not reused, and the driver closes it. A quiet socket passes.
+    #[test]
+    fn idle_check_finds_a_dead_session_1014() {
+        let (server, mut c) = pooled_pair();
+        c.recycle().expect("a quiet session passes");
+        drop(server);   // the server ended the session
+        assert!(c.recycle().unwrap_err().message().contains("ended the session"));
+        assert!(c.is_closed());
+        let (mut server, mut c) = pooled_pair();
+        server.write_all(&error("FATAL:  terminating connection")).unwrap();
+        assert!(c.ping().unwrap_err().message().contains("ended the session"));
+        assert!(c.is_closed());
+        let (server, mut c) = pooled_pair();
+        let h = respond(server, vec![select_answer("1")]);
+        c.ping().expect("ping");
+        drop(c);
+        assert_eq!(h.join().unwrap(), ["SELECT 1"]);
+    }
+
+    /// (#1014) The bootstrap and the session settings of the connect do not
+    /// mark the session: a fresh connection is reusable.
+    #[test]
+    fn a_fresh_connect_is_clean_1014() {
+        let (port, _rx) = serve_login_recording(SESSION_STATEMENTS + 1, Vec::new());
+        let mut o = opts_for(port);
+        o.session = vec![("client_name".into(), "app".into())];
+        let c = Connection::connect(&o).expect("connect");
+        assert!(!c.session_changed());
     }
 
     /// The pid and key of BackendKeyData 'K' are kept at connect.
@@ -7124,7 +8222,7 @@ mod tests {
         tail.extend_from_slice(&[b'K', 0, 0, 0, 0]); tail.extend_from_slice(&8i32.to_be_bytes());
         tail.extend_from_slice(&1234i32.to_be_bytes()); tail.extend_from_slice(&987654i32.to_be_bytes());
         tail.extend_from_slice(&[b'Z', 0, 0, 0, 0]); tail.extend_from_slice(&0i32.to_be_bytes());
-        for _ in 0..2 { tail.extend(answer(&["SET VARIABLE"])); }               // the session bootstrap
+        for _ in 0..SESSION_STATEMENTS { tail.extend(answer(&["SET VARIABLE"])); } // the session bootstrap
         let port = serve_auth(tail);
         let c = Connection::connect(&opts_for(port)).expect("connect");
         let t = c.cancel_target.expect("BackendKeyData kept");
@@ -7452,6 +8550,31 @@ END_PROC;";
         assert_eq!(first_value(c.query("SELECT V FROM T")), "€uro Š ž œ Ÿ");
     }
 
+    /// (#980) The untyped type 18 decodes like VARCHAR through
+    /// char_varchar_encoding: LATIN9 bytes read as LATIN9 text, and only
+    /// the "utf8" option refuses bytes that are not UTF-8, with the
+    /// option named in the error. A type the decoder does not know (99)
+    /// keeps strict UTF-8.
+    #[test]
+    fn unknown_type_18_decodes_like_varchar_980() {
+        for (enc, want) in [("latin9", "€uro Š ž œ Ÿ"), ("latin1", "¤uro ¦ ¸ ½ ¾")] {
+            let (_s, mut c) = conn_with(enc, &dbos_text_answer(NZ_UNKNOWN, 20, &[EURO_L9]));
+            assert_eq!(first_value(c.query("SELECT V")), want, "{enc}");
+        }
+        let (_s, mut c) = conn_with("utf8", &dbos_text_answer(NZ_UNKNOWN, 20, &["café".as_bytes()]));
+        assert_eq!(first_value(c.query("SELECT V")), "café");
+        let mut input = dbos_text_answer(NZ_UNKNOWN, 3, &[b"\xc3(x"]);
+        input.extend(select_answer("42"));
+        let (_s, mut c) = conn_with("utf8", &input);
+        let e = c.query("SELECT V").expect_err("not UTF-8 under utf8");
+        assert_eq!(e.sqlstate(), Some("22021"), "{}", e.message());
+        assert!(e.message().contains("char_varchar_encoding"), "{}", e.message());
+        assert!(!c.closed && !c.transaction_failed());
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        let (_s, mut c) = scripted(&dbos_text_answer(99, 20, &[EURO_L9]));
+        assert_eq!(c.query("SELECT V").unwrap_err().sqlstate(), Some("22021"));
+    }
+
     /// (#947) An unknown value is refused before any network I/O. A silent
     /// fall-back to LATIN9 would give wrong text in every row.
     #[test]
@@ -7569,7 +8692,7 @@ END_PROC;";
     #[test]
     fn valid_utf8_national_values_read_unchanged_964() {
         for text in ["€uro Š ž œ Ÿ", "café ż €"] {
-            for ftype in [NZ_NVARCHAR, NZ_JSON, NZ_UNKNOWN] {
+            for ftype in [NZ_NVARCHAR, NZ_JSON, 99] {
                 let b = text.as_bytes();
                 let (_s, mut c) = scripted(&dbos_text_answer(ftype, 40, &[b]));
                 assert_eq!(first_value(c.query("SELECT V FROM T")), text, "type {ftype}");
@@ -7577,7 +8700,7 @@ END_PROC;";
         }
     }
 
-    /// (#964) Bytes that are not UTF-8 in an NCHAR, NVARCHAR, JSON or
+    /// (#964) Bytes that are not UTF-8 in an NCHAR, NVARCHAR or
     /// unknown-type value fail the query with 22021 and the column, for
     /// every char_varchar_encoding: the server sends these types as UTF-8.
     /// No replacement character comes back. The driver reads the answer to
@@ -7585,7 +8708,8 @@ END_PROC;";
     #[test]
     fn invalid_utf8_in_nvarchar_json_fails_the_query_964() {
         for enc in ["latin9", "latin1", "utf8"] {
-            for ftype in [NZ_NVARCHAR, NZ_NCHAR, NZ_JSON, NZ_JSONB, NZ_JSONPATH, NZ_UNKNOWN] {
+            // (#1063) The JSON types left this list: contract 9.11.
+            for ftype in [NZ_NVARCHAR, NZ_NCHAR, 99] {
                 let mut input = dbos_text_answer(ftype, 3, &[b"ok ", b"\xc3(x", b"ok "]);
                 input.extend(select_answer("42"));
                 let (_s, mut c) = conn_with(enc, &input);
@@ -7653,6 +8777,13 @@ END_PROC;";
         assert!(!c.closed);
         assert_eq!(first_value(c.query("SELECT 42")), "42");
     }
+
+    /// (#1070) The late-cancel rules of contract 9.10.1.
+    mod late_cancel_1070;
+    /// (#1063) The decode of JSON, JSONB and JSONPATH, contract 9.11.
+    mod json_1063;
+    /// (#1013) The catalog reader and the DDL renderer.
+    mod catalog_1013;
 }
 
 /// Adapter that lets the TLS layer own the pre-upgrade stream box (keeping

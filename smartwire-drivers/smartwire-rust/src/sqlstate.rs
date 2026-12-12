@@ -53,13 +53,13 @@ pub(crate) fn parse_rules(src: &str) -> Result<Vec<Rule>, String> {
 
 /// A minimal JSON reader: the crate has no dependencies by design.
 #[derive(Debug, Clone, PartialEq)]
-enum Json { Null, Bool(bool), Num(f64), Str(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>) }
+pub(crate) enum Json { Null, Bool(bool), Num(f64), Str(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>) }
 
 impl Json {
-    fn get(&self, k: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, k: &str) -> Option<&Json> {
         match self { Json::Obj(m) => m.iter().find(|(n, _)| n == k).map(|(_, v)| v), _ => None }
     }
-    fn parse(s: &str) -> Result<Json, String> {
+    pub(crate) fn parse(s: &str) -> Result<Json, String> {
         let b = s.as_bytes();
         let mut p = 0;
         let v = value(b, &mut p)?;

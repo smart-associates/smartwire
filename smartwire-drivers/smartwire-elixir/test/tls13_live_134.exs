@@ -3,20 +3,34 @@
 # negotiated. NPS 7.2 and 11.2 answer with TLS 1.2 today.
 #
 #   SMARTWIRE_TEST_HOSTS="hostA,hostB" SMARTWIRE_TEST_USER=... \
-#   SMARTWIRE_TEST_PASSWORD=... SMARTWIRE_TEST_DB=SWTEST \
+#   SMARTWIRE_TEST_PASSWORD=... SMARTWIRE_TEST_DB=.. \
 #     elixir test/tls13_live_134.exs
 Code.require_file("../lib/smart_wire/dbos.ex", __DIR__)
 Code.require_file("../lib/smart_wire.ex", __DIR__)
+
+# (#1074) The test database comes only from SMARTWIRE_TEST_DB: no default.
+defmodule LiveTestDb do
+  def fetch! do
+    case System.get_env("SMARTWIRE_TEST_DB") do
+      v when v in [nil, ""] ->
+        IO.puts("set SMARTWIRE_TEST_DB to the test database: this test has no default database")
+        System.halt(2)
+
+      v ->
+        v
+    end
+  end
+end
 
 env = fn k -> System.get_env(k) || "" end
 hosts = env.("SMARTWIRE_TEST_HOSTS") |> String.split(",", trim: true)
 
 if hosts == [] or env.("SMARTWIRE_TEST_USER") == "" or env.("SMARTWIRE_TEST_PASSWORD") == "" do
-  IO.puts("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD (and SMARTWIRE_TEST_DB)")
+  IO.puts("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD and SMARTWIRE_TEST_DB")
   System.halt(2)
 end
 
-db = case env.("SMARTWIRE_TEST_DB") do "" -> "SWTEST"; d -> d end
+db = LiveTestDb.fetch!()
 
 failed =
   for {host, i} <- Enum.with_index(hosts, 1), lvl <- [2, 3], reduce: 0 do

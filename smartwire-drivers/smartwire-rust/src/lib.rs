@@ -55,15 +55,39 @@
 //! honestly instead of silently downgrading.
 
 mod cancel;
+pub mod catalog;
 mod conn;
 mod extopen;
 mod hash;
 mod keepalive;
 mod kerberos;
 mod latin9;
+pub mod pool;
+#[cfg(feature = "tokio")]
+pub mod aio;
+mod session;
+// (#1054) The verdict is tested on every system; only Windows calls it.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod winsec;
+mod types;
 mod sqlstate;
 #[cfg(feature = "tls")]
 mod tls;
+#[cfg(test)]
+mod testsrv;
 
 pub use cancel::{CancelHandle, DEFAULT_DRAIN_TIMEOUT};
-pub use conn::{Column, ConnectOpts, Connection, Error, QueryIter, Result, Rows, StatementResult, TlsInfo, Transaction, Value, MAX_NOTICES, MAX_NOTICE_BYTES};
+pub use catalog::{Catalog, CatalogRow, CatalogRows, Keys};
+pub use types::{ColumnIndex, Date, FromSql, Interval, Numeric, Row, Time, TimeTz, Timestamp};
+
+/// (#980) A parameter list for [`Connection::query_params`] from plain
+/// Rust values: `params![42, "O'Brien", None::<i64>, Numeric::from_str("1.5")?]`.
+/// Each value goes through `Value::from`.
+#[macro_export]
+macro_rules! params {
+    () => { &[] as &[$crate::Value] };
+    ($($v:expr),+ $(,)?) => { &[$($crate::Value::from($v)),+] as &[$crate::Value] };
+}
+pub use conn::{Column, CLIENT_VERSION, ConnectOpts, Connection, Error, QueryIter, Result, Rows, StatementResult, TlsInfo, Transaction, Value, MAX_NOTICES, MAX_NOTICE_BYTES};
+#[cfg(feature = "tokio")]
+pub use aio::{AsyncConnection, RowStream, STREAM_BUFFER_ROWS};

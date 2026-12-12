@@ -6,7 +6,7 @@ package smartwire
 import (
 	"testing"
 
-	"biz.smartassociates/smartwire-go/v12/oid"
+	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/oid"
 )
 
 // The values of the issue: the raw typmods of the live row descriptors.

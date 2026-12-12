@@ -155,6 +155,12 @@ This is not a hypothetical caution. Writing the tests this way is how we found t
 real bugs in our own implementation, one of which made a rejected path look
 accepted.
 
+## What we tested
+
+We ran that negative case ourselves. After replacing the factory certificates on an NPS 7.2.1.11 and an NPS 11.2.1.10 appliance, we ran nine of our drivers against both: .NET, Elixir, Go, JDBC, Julia, Perl, async Python, Ruby and Rust. Each run connects with verification off, connects with the new certificate pinned, and must be refused when verification is on and no certificate is trusted. The Go and Elixir runs also pin an unrelated certificate, which must be refused too. The C library ran against the untouched factory certificates on both, where the right answer is a refusal even with the certificate pinned, because it has expired. The output of every run is in [`packaging/proof/transcripts`](../../packaging/proof/transcripts), in the files named `*-tls-verify*.log`, with the appliance addresses replaced.
+
+Two things changed in the drivers after this article first appeared. Every driver that has TLS now offers TLS 1.2 or later only. And because NPS 7.2 negotiates a cipher without forward secrecy, each of those drivers logs one warning for such a connection, and the option `require_forward_secrecy` refuses it. Both rules have an offline test in each driver that fails if the rule is removed. The wider list of what we checked is in [What we tested](../what-we-tested.md).
+
 ---
 
 *Smart Associates builds native drivers for IBM Netezza — no ODBC layer, no

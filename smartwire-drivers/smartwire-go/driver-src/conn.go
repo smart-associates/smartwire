@@ -23,11 +23,12 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
 
-	"biz.smartassociates/smartwire-go/v12/oid"
+	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/oid"
 )
 
 // remoteSourceRe matches the REMOTESOURCE option of an external table
@@ -277,6 +278,9 @@ const (
 	AUTH_REQ_CRYPT
 	AUTH_REQ_MD5
 	AUTH_REQ_SHA256
+	// #979: the GSS-API exchange (code 7) and its continuation (code 8).
+	AUTH_REQ_GSS
+	AUTH_REQ_GSS_CONT
 )
 
 /*
@@ -554,6 +558,7 @@ type conn struct {
 	// #946: the decode of CHAR, VARCHAR and VARFIXEDCHAR table columns.
 	// The zero value is LATIN9.
 	charVarcharEnc          charEncoding
+	jsonEnc                 jsonEncoding // #1063, jsonenc.go
 	protocol1               int
 	protocol2               int
 	commandNumber           int
@@ -585,6 +590,45 @@ type conn struct {
 	// so that a cancel request goes out only while a statement runs.
 	haveCancelKey bool
 	stmtRunning   atomic.Bool
+	// PR #1034 review M1 (late_cancel.go): cancelMu guards sockWaiting and
+	// cancelWake. sockWaiting is true while the statement reader waits in
+	// a socket read. cancelWake is set while an ended context waits for
+	// the reader to need the server before it sends the cancel.
+	cancelMu    sync.Mutex
+	sockWaiting bool
+	cancelWake  chan struct{}
+	// Review 2 of PR #1034: cancelSent is true after a watcher sent the
+	// cancel of the running statement. lateBytes and lateRead count what
+	// the reader read while a cancel waits (lateLast: the end of its last
+	// read). sockDeadline is the deadline
+	// in force, which a probe read puts back. extLoading is true while an
+	// external-table load sends a file. cancelMu guards them all.
+	cancelSent   bool
+	lateBytes    int64
+	lateRead     time.Duration
+	lateLast     time.Time
+	sockDeadline time.Time
+	extLoading   bool
+	// Review 3 of PR #1034 (late_cancel.go). cancelGen counts the
+	// statements, so that a watcher never sends a second cancel to a later
+	// statement. cancelsSent counts the cancel requests of the running
+	// statement, and cancelInFlight the requests that are not sent to the
+	// end yet (cancelIdle signals when it falls to 0). drainPending: the
+	// drain deadline starts at the next socket read of the reader (a
+	// caller that does not read keeps its connection); drainFrom is the
+	// start of the drain deadline. cancelMu guards them all.
+	cancelGen      uint64
+	cancelsSent    int
+	cancelInFlight int
+	cancelIdle     *sync.Cond
+	drainPending   bool
+	drainFrom      time.Time
+	// lateAnswers is the number of unsolicited answers (an 'E' and a 'Z')
+	// that late cancels of the last statement can still send in the open
+	// transaction. Only the statement reader uses it and the peek fields.
+	lateAnswers int
+	peeked      bool
+	peekByte    byte
 	// #741: sockDead is true after a read on the socket failed with EOF, a
 	// reset or a closed socket. No answer to 'Z' can arrive then, so Close
 	// must not cancel and drain: the drain only held the pool slot for
@@ -602,6 +646,9 @@ type conn struct {
 	// unloadCreated lists the unload files that the open statement created
 	// by an exclusive create (#862); a failed statement removes them.
 	unloadCreated []unloadCreated
+	// queryTimeout is the session setting query_timeout (#979): the driver
+	// cancels a statement that runs longer. Zero means no limit.
+	queryTimeout time.Duration
 }
 
 // Handle driver-side settings in parsed connection string.
@@ -621,7 +668,7 @@ func (cn *conn) handleDriverSettings(o values) (err error) {
 
 	err = boolSetting("disable_prepared_binary_result", &cn.disablePreparedBinaryResult)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 	return boolSetting("binary_parameters", &cn.binaryParameters)
@@ -750,7 +797,7 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 
 	err = cn.handleDriverSettings(o)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return nil, err
 	}
 	cn.handlePgpass(o)
@@ -758,22 +805,35 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 	// #134: a bad require_forward_secrecy value, or the option with a
 	// security level that never attempts TLS, fails before any network I/O.
 	if err = checkForwardSecrecyConfig(o); err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return nil, err
 	}
 	// #226: NewConnector checks this too; a Connector made in another way
 	// must not reach the dial with an unknown key, an invalid sslmode or
 	// securityLevel, or a root certificate that does not exist.
-	for _, check := range []func(values) error{checkConnKeys, checkSecurityConfig, checkConnValues, checkRootCert} {
+	for _, check := range []func(values) error{checkConnKeys, checkSecurityConfig, checkConnValues, checkRootCert, checkKerberosConfig} {
 		if err = check(o); err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 	}
 	// #946: an unknown char_varchar_encoding fails here, before the dial.
 	// A silent fall back to LATIN9 would give wrong characters.
 	if cn.charVarcharEnc, err = charEncodingFromOpts(o); err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
+		return nil, err
+	}
+	// #1063: the decode of JSON, JSONB and JSONPATH values (jsonenc.go).
+	if cn.jsonEnc, err = jsonEncodingFromOpts(o); err != nil {
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
+		return nil, err
+	}
+
+	// #979: resolve the session settings before the dial. A bad name,
+	// value or file fails here, with no network I/O.
+	settings, err := resolveSession(o)
+	if err != nil {
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return nil, err
 	}
 
@@ -782,7 +842,7 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 		if cn.c != nil {
 			cn.c.Close()
 		}
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return nil, err
 	}
 
@@ -801,9 +861,13 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 	if timeout, ok := o["connect_timeout"]; ok && timeout != "0" {
 		err = cn.c.SetDeadline(time.Time{})
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return cn, err
 		}
+	}
+
+	if err = cn.startSession(settings); err != nil {
+		return nil, err
 	}
 
 	return cn, nil
@@ -850,12 +914,12 @@ func dial0(ctx context.Context, d Dialer, o values) (net.Conn, error) {
 			conn, err = d.DialTimeout(network, address, duration)
 		}
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 		err = conn.SetDeadline(deadline)
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 		return conn, nil
@@ -1011,7 +1075,7 @@ func parseOpts(name string, o values) error {
 		// stores it. The end-of-text branch below stored it as a key, and
 		// the unknown-key error showed it (security review of PR #272).
 		key := string(keyRunes)
-		if afterBarePassword && !connKeys[key] {
+		if afterBarePassword && !isConnKey(key) {
 			return errBarePassword()
 		}
 
@@ -1120,7 +1184,7 @@ func (cn *conn) begin(readOnly bool) (_ driver.Tx, err error) {
 	}
 	_, commandTag, err := cn.simpleExec("BEGIN")
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return nil, err
 	}
 	cn.txnStatus = txnStatusIdleInTransaction
@@ -1187,7 +1251,7 @@ func (cn *conn) Commit() (err error) {
 	// transaction, so it's also the least surprising thing to do here.
 	if cn.txnStatus == txnStatusInFailedTransaction {
 		if err := cn.rollback(); err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return err
 		}
 		// GH #152: SQLSTATE 40000; errors.Is(err, ErrInFailedTransaction)
@@ -1208,7 +1272,7 @@ func (cn *conn) Commit() (err error) {
 		} else if cn.isInTransaction() {
 			cn.bad = true
 		}
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 	cn.txnStatus = txnStatusIdle
@@ -1220,7 +1284,7 @@ func (cn *conn) Commit() (err error) {
 	}
 	err = cn.checkIsInTransaction(false)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 	return nil
@@ -1248,7 +1312,7 @@ func (cn *conn) rollback() (err error) {
 		if cn.isInTransaction() {
 			cn.bad = true
 		}
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 	cn.txnStatus = txnStatusIdle
@@ -1257,7 +1321,7 @@ func (cn *conn) rollback() (err error) {
 	}
 	err = cn.checkIsInTransaction(false)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 	return nil
@@ -1265,9 +1329,9 @@ func (cn *conn) rollback() (err error) {
 
 // rollbackWithin sends ROLLBACK with a deadline of d on the socket.
 func (cn *conn) rollbackWithin(d time.Duration) error {
-	_ = cn.c.SetDeadline(time.Now().Add(d))
+	cn.setSockDeadline(time.Now().Add(d))
 	err := cn.rollback()
-	_ = cn.c.SetDeadline(time.Time{})
+	cn.setSockDeadline(time.Time{})
 	return err
 }
 
@@ -1297,7 +1361,7 @@ func (cn *conn) simpleExec(query string) (res driver.Result, commandTag string, 
 		typ, _, tag, err := cn.nextRespMsg()
 		if err != nil {
 			err = cn.batchFailure(err, sets, total.sum)
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return emptyRows, commandTag, err
 		}
 		switch typ {
@@ -1369,7 +1433,7 @@ func (cn *conn) receiveAndWriteDatatoExternal(filename string, file *os.File) er
 			// GH #152 review: the stream position is unknown, so the
 			// connection is closed; nothing is thrown away to "resync".
 			file.Close()
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return err
 		}
 		code := status.int32()
@@ -1503,6 +1567,11 @@ func (cn *conn) xferTable() error {
 	}
 	defer filehandle.Close()
 	elog.Debugln(chopPath(funName()), "Successfully opened External file to read: ", filehandle.Name())
+	// PR #1034 review 2 M2: the driver only writes while it sends the
+	// file, so a cancel that waits for a socket read would wait for the
+	// whole file. While the file goes out, a cancel goes out at once.
+	cn.setExtLoading(true)
+	defer cn.setExtLoading(false)
 	for blockSize == byteread {
 		data := make([]byte, blockSize)
 		var rerr error
@@ -1673,7 +1742,7 @@ func (cn *conn) simpleQuery(query string) (res *rows, err error) {
 	for {
 		typ, body, tag, err := cn.nextRespMsg()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 		switch typ {
@@ -1854,7 +1923,7 @@ func (cn *conn) prepareTo(query, stmtName string) (_ *stmt, err error) {
 	_, err = cn.c.Write(buffer.buf)
 	if err != nil {
 		cn.bad = true
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return nil, err
 	}
 	cn.setRespOpen(true)
@@ -1862,7 +1931,7 @@ func (cn *conn) prepareTo(query, stmtName string) (_ *stmt, err error) {
 	for {
 		typ, body, _, err := cn.nextRespMsg()
 		if err != nil {
-			return st, elog.Fatalf(chopPath(funName()), err.Error())
+			return st, elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		}
 		switch typ {
 		case 'T':
@@ -1887,7 +1956,7 @@ func (cn *conn) Prepare(q string) (_ driver.Stmt, err error) {
 			cn.inCopy = true
 		}
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return s, err
 		}
 		return s, nil
@@ -1948,35 +2017,35 @@ func (cn *conn) query(query string, args []driver.Value) (_ *rows, err error) {
 	if cn.binaryParameters {
 		err = cn.sendBinaryModeQuery(query, args)
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 		err = cn.readParseResponse()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 		err = cn.readBindResponse()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 		rows := &rows{cn: cn}
 		rows.rowsHeader, err = cn.readPortalDescribeResponse()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 		err = cn.postExecuteWorkaround()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 		return rows, nil
 	}
 	st, err := cn.prepareTo(query, "")
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return nil, err
 	}
 	// Smart Associates fork: use the rows execQuery actually produced (they
@@ -1987,7 +2056,7 @@ func (cn *conn) query(query string, args []driver.Value) (_ *rows, err error) {
 	// every generation.
 	r, err := st.execQuery(args)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return nil, err
 	}
 	if rws, ok := r.(*rows); ok {
@@ -2011,7 +2080,7 @@ func (cn *conn) Exec(query string, args []driver.Value) (res driver.Result, err 
 		// ignore commandTag, our caller doesn't care
 		r, _, err := cn.simpleExec(query)
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return r, err
 		}
 		return r, nil
@@ -2020,32 +2089,32 @@ func (cn *conn) Exec(query string, args []driver.Value) (res driver.Result, err 
 	if cn.binaryParameters {
 		err = cn.sendBinaryModeQuery(query, args)
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 		err = cn.readParseResponse()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 		err = cn.readBindResponse()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 		_, err = cn.readPortalDescribeResponse()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 		err = cn.postExecuteWorkaround()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 		res, _, err = cn.readExecuteResponse("Execute")
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return nil, err
 		}
 		return res, nil
@@ -2055,12 +2124,12 @@ func (cn *conn) Exec(query string, args []driver.Value) (res driver.Result, err 
 	// used.
 	st, err := cn.prepareTo(query, "")
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return nil, err
 	}
 	r, err := st.Exec(args)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return nil, err
 	}
 	return r, nil
@@ -2083,7 +2152,7 @@ func (cn *conn) write(m *writeBuf) error {
 	_, err := cn.c.Write(m.wrap())
 	if err != nil {
 		elog.Infoln(chopPath(funName()), "Error : ", err)
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 	return nil
@@ -2092,7 +2161,7 @@ func (cn *conn) write(m *writeBuf) error {
 func (cn *conn) sendStartupPacket(m *writeBuf) error {
 	_, err := cn.c.Write((m.wrap())[1:])
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 	return nil
@@ -2104,7 +2173,7 @@ func (cn *conn) sendStartupPacket(m *writeBuf) error {
 func (cn *conn) sendSimpleMessage(typ byte) (err error) {
 	_, err = cn.c.Write([]byte{typ, '\x00', '\x00', '\x00', '\x04'})
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 	return nil
@@ -2139,7 +2208,7 @@ func (cn *conn) recvMessage(r *readBuf) (byte, error) {
 	x := cn.scratch[:7]
 	_, err := io.ReadFull(cn.buf, x)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return 0, err
 	}
 
@@ -2164,7 +2233,7 @@ func (cn *conn) recvMessage(r *readBuf) (byte, error) {
 		}
 	}
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return 0, err
 	}
 	*r = y
@@ -2181,7 +2250,7 @@ func (cn *conn) recv() (t byte, r *readBuf, err error) {
 		r = &readBuf{}
 		t, err = cn.recvMessage(r)
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return t, r, err
 		}
 
@@ -2228,7 +2297,7 @@ func (cn *conn) recv1() (t byte, r *readBuf) {
 func (cn *conn) ssl(o values) error {
 	upgrade, err := ssl(o)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 
@@ -2240,14 +2309,14 @@ func (cn *conn) ssl(o values) error {
 	w := cn.writeBuf(0)
 	w.int32(80877103)
 	if err = cn.sendStartupPacket(w); err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 
 	b := cn.scratch[:1]
 	_, err = io.ReadFull(cn.c, b)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 
@@ -2257,7 +2326,7 @@ func (cn *conn) ssl(o values) error {
 
 	cn.c, err = upgrade(cn.c)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 	return nil
@@ -2267,6 +2336,9 @@ func (cn *conn) ssl(o values) error {
 // driver's options and should not be sent to the server in the connection
 // startup packet.
 func isDriverSetting(key string) bool {
+	if strings.HasPrefix(key, dsnSessionPrefix) { // #979: session settings
+		return true
+	}
 	switch key {
 	case "host", "port":
 		return true
@@ -2284,7 +2356,9 @@ func isDriverSetting(key string) bool {
 		return true
 	case "binary_parameters":
 		return true
-	case "char_varchar_encoding":
+	case "char_varchar_encoding", "json_encoding":
+		return true
+	case "kerberos", "krb5ccache", "krb5keytab", "krb5principal": // #979
 		return true
 
 	default:
@@ -2293,9 +2367,15 @@ func isDriverSetting(key string) bool {
 }
 
 func (cn *conn) recvSingleByte() (t byte, err error) {
+	if cn.peeked {
+		// Review 3 of PR #1034: the probe for a late answer read its first
+		// byte (readLateAnswers).
+		cn.peeked = false
+		return cn.peekByte, nil
+	}
 	for {
 		data := make([]byte, 1)
-		nread, err := cn.c.Read(data[:])
+		nread, err := cn.readSock(data[:])
 		// #526: the error comes first. A read of 0 bytes with io.EOF is a
 		// closed connection; the old order tested nread first and lost it.
 		if nread == 1 {
@@ -2323,7 +2403,7 @@ func (cn *conn) recv_n_bytes(n int) (r readBuf, err error) {
 		var totalRead int = 0
 		data := make([]byte, n)
 		for totalRead < n {
-			nread, err := cn.c.Read(data[totalRead:]) // it reads max 1024bytes in one go. Which also has handhsake data. If large data read is getting processed this is very imp
+			nread, err := cn.readSock(data[totalRead:]) // it reads max 1024bytes in one go. Which also has handhsake data. If large data read is getting processed this is very imp
 			if err != nil {
 				cn.markDeadOnReadError(err)
 				// #526: keep the cause (io.EOF, a reset) for the caller.
@@ -2347,7 +2427,7 @@ func (cn *conn) startup(o values) (err error) {
 		if e == nil {
 			e = fmt.Errorf("smartwire: connection setup failed at %s", step)
 		}
-		elog.Fatalf(chopPath(funName()), e.Error())
+		elog.Fatalf(chopPath(funName()), "%s", e.Error())
 		return e
 	}
 	// Send the backend the name of the database we want to connect to, and the
@@ -2611,7 +2691,7 @@ func (cn *conn) Conn_send_query() error {
 
 	rows.Close()
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 	return nil
@@ -2655,9 +2735,19 @@ func (rs *rows) readTuples(body readBuf, dest []driver.Value) (err error) {
 			continue
 		}
 		length := body.int32() - 4
-		dest[i], err = decode(&rs.cn.parameterStatus, body.next(length), rs.colTyps[i].OID, rs.colFmts[i])
+		if isJSONOid(rs.colTyps[i].OID) && rs.colFmts[i] == formatText {
+			// #1063: UTF-8, else LATIN9, or what json_encoding forces.
+			dest[i], err = rs.cn.jsonEnc.decode(body.next(length), typeNameOf(rs.colTyps[i].OID))
+		} else {
+			dest[i], err = decode(&rs.cn.parameterStatus, body.next(length), rs.colTyps[i].OID, rs.colFmts[i])
+		}
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
+			if errors.Is(err, errInvalidUTF8) {
+				// #999: SQLSTATE 22021 and the column. The message was
+				// read in full, so the connection is in step.
+				return newDecodeError(i+1, rs.colNames[i], err)
+			}
 			return err
 		}
 		elog.Debugln(chopPath(funName()), rs.rowsHeader.colNames[i], ":", dest[i])
@@ -2677,7 +2767,7 @@ func (res *rows) stale() bool {
 // true) or to the end of the response. A server error in any statement of
 // the query is returned, also after the rows of earlier statements (GH #152).
 func (res *rows) Next(dest []driver.Value) error {
-	return withCtxErr(res.ctx, res.next1(dest))
+	return res.cn.timeoutErr(res.ctx, withCtxErr(res.ctx, res.next1(dest)))
 }
 
 func (res *rows) next1(dest []driver.Value) (err error) {
@@ -2696,6 +2786,22 @@ func (res *rows) next1(dest []driver.Value) (err error) {
 	}
 	defer cn.errRecover(&err)
 
+	if cn.cancelWentOut() {
+		// Review 3 of PR #1034: the context ended and the cancel went out.
+		// Read the rest of the answer to 'Z' now, at the speed of the
+		// driver, and end the rows. A slow caller would otherwise take
+		// each row of a full socket buffer, miss the drain deadline and
+		// lose the connection.
+		res.done = true
+		if serr := cn.drainResponse(); serr != nil {
+			return serr
+		}
+		if cn.bad {
+			return driver.ErrBadConn
+		}
+		return errCancelledRows()
+	}
+
 	for {
 		typ, body, tag, err := cn.nextRespMsg()
 		if err != nil {
@@ -2704,7 +2810,7 @@ func (res *rows) next1(dest []driver.Value) (err error) {
 		}
 		switch typ {
 		case 'D':
-			return res.readTuples(body, dest)
+			return res.decodeFailure(res.readTuples(body, dest))
 		case 'X': // the DBOS tuple descriptor of a table scan
 			res.Res_get_dbos_column_descriptions(&body)
 			res.dbosTuple = true
@@ -2713,8 +2819,8 @@ func (res *rows) next1(dest []driver.Value) (err error) {
 			// #946: a CHAR or VARCHAR value that char_varchar_encoding
 			// cannot decode is an error of this row. The message is read
 			// in full, so the connection stays usable; rows.Close reads
-			// the rest of the response.
-			return res.Res_read_dbos_tuple(body, dest)
+			// the rest of the response. #999: see decodeFailure.
+			return res.decodeFailure(res.Res_read_dbos_tuple(body, dest))
 		case 'C':
 			r, t, perr := cn.parseComplete(tag)
 			if perr != nil {
@@ -2733,6 +2839,24 @@ func (res *rows) next1(dest []driver.Value) (err error) {
 			return io.EOF
 		}
 	}
+}
+
+// decodeFailure handles the error of a row (#999). A value that the driver
+// cannot decode is a client-side read error: the driver reads the server
+// answer to its 'Z' first, so the connection stays in step, and then
+// returns the decode error (SQLSTATE 22021). When the rest of the answer
+// holds a server error, that error wins. The decode error never changes the
+// transaction state: only a server error fails a transaction, so the next
+// statement and COMMIT still work. Any other error passes through.
+func (res *rows) decodeFailure(err error) error {
+	if err == nil || !isDecodeError(err) {
+		return err
+	}
+	res.done = true
+	if serr := res.cn.drainResponse(); serr != nil {
+		return serr
+	}
+	return err
 }
 
 // endSet reads past the end of a result set to the next row description or
@@ -3284,15 +3408,33 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 	// #946: decode a CHAR or VARCHAR value with char_varchar_encoding.
 	// The first failure is kept, and the rest of the row is still read.
 	enc := res.cn.charVarcharEnc
-	decodeChar := func(b []byte) string {
-		s, err := enc.decode(b)
+	// #999: the first decode failure of the row is an error with SQLSTATE
+	// 22021 that names the column. The rest of the row is still read.
+	keepDecodeErr := func(err error) {
 		if err != nil && decodeErr == nil {
 			name := ""
 			if field_lf < len(res.colNames) {
-				name = fmt.Sprintf(" (%s)", res.colNames[field_lf])
+				name = res.colNames[field_lf]
 			}
-			decodeErr = fmt.Errorf("smartwire: column %d%s: %w", field_lf+1, name, err)
+			decodeErr = newDecodeError(field_lf+1, name, err)
 		}
+	}
+	decodeChar := func(b []byte) string {
+		s, err := enc.decode(b)
+		keepDecodeErr(err)
+		return s
+	}
+	// #999: NCHAR and NVARCHAR are UTF-8 on the wire.
+	decodeUTF8 := func(b []byte, typeName string) string {
+		s, err := utf8String(b, typeName)
+		keepDecodeErr(err)
+		return s
+	}
+	// #1063: the JSON types have no fixed encoding (jsonenc.go).
+	jsonEnc := res.cn.jsonEnc
+	decodeJSON := func(b []byte, typeName string) string {
+		s, err := jsonEnc.decode(b, typeName)
+		keepDecodeErr(err)
 		return s
 	}
 	for i := 0; i < numFields; i++ {
@@ -3454,7 +3596,7 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 					cps++
 				}
 			}
-			decoded := string(byteBuf)
+			decoded := decodeUTF8(byteBuf, "NCHAR")
 			// #376: measured on NPS 7.2 and 11.2, the DBOS size of NCHAR(n)
 			// is n CHARACTERS, and the server strips the blanks on the wire.
 			// The old fldlen/4 padded NCHAR(4) to 1 character.
@@ -3481,7 +3623,7 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			// path. It shared the VARBINARY block and came back as []byte.
 			cursize := int(binary.LittleEndian.Uint16(fieldDataP)) - 2
 			fieldDataP.next(2)
-			dest[field_lf] = string(fieldDataP.next(cursize))
+			dest[field_lf] = decodeUTF8(fieldDataP.next(cursize), "NVARCHAR")
 			fldlen = cursize
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=NVARCHAR, len=%d ", cur_field+1, fldlen)
 
@@ -3509,7 +3651,13 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			dest[field_lf] = ""
 			byteBuf := append([]byte(nil), fieldDataP.next(cursize)...) //make a copy
 
-			dest[field_lf] = string(byteBuf)
+			switch fldtype {
+			case NzTypeJson, NzTypeJsonb, NzTypeJsonpath:
+				// #1063: UTF-8, else LATIN9, or what json_encoding forces.
+				dest[field_lf] = decodeJSON(byteBuf, dataType[fldtype])
+			default:
+				dest[field_lf] = string(byteBuf)
+			}
 			fldlen = cursize
 			elog.Debugf(chopPath(funName()), "field=%d, datatype=%s, value=%s, len=%d ", cur_field+1, dataType[fldtype], dest[field_lf], fldlen)
 
@@ -3840,7 +3988,21 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 	}
 
 	res := true
-	switch code := x.int32(); code {
+	code := x.int32()
+	// #979: with kerberos=true, Kerberos is required. A password code is a
+	// downgrade: refuse it before the password or its digest goes out. A
+	// bare AUTH_OK proves nothing about the server: any peer can send it.
+	if kerberosRequested(o) {
+		switch code {
+		case AUTH_REQ_OK:
+			cn.bad = true
+			return false, elog.Fatalf(chopPath(funName()), "kerberos=true was requested, but the server sent AUTH_OK with no Kerberos exchange; the server is not authenticated, so the driver refuses the connection")
+		case AUTH_REQ_PASSWORD, AUTH_REQ_CRYPT, AUTH_REQ_MD5, AUTH_REQ_SHA256:
+			cn.bad = true
+			return false, elog.Fatalf(chopPath(funName()), "kerberos=true was requested, but the server asks for a password (authentication code %d); this user does not use Kerberos on the server. The driver sent no password", code)
+		}
+	}
+	switch code {
 	case AUTH_REQ_OK:
 		// OK
 		//return result as true
@@ -3854,7 +4016,7 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 		elog.Debugf(chopPath(funName()), "Password  (redacted)\n")
 		err = cn.sendSecret(w)
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return false, err
 		}
 
@@ -3885,7 +4047,7 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 		w.string(sFinal)
 		err = cn.sendSecret(w) //send md5 encoded hash
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return false, err
 		}
 
@@ -3922,25 +4084,38 @@ func (cn *conn) Conn_authenticate(o values) (status bool, err error) {
 		w.string(sFinal)
 		err = cn.sendSecret(w) //send md5 encoded hash
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return false, err
 		}
 		res, err = cn.Conn_processAuthResponse() //process server response
 
-	case AUTH_REQ_KRB4, AUTH_REQ_KRB5:
-		// #531: the text was "Unknown authentication response: 2". NPS asks
-		// for Kerberos for a Kerberos user, and also for a user that does
-		// not exist, so the text names both causes.
-		err = elog.Fatalf(chopPath(funName()), "the server asks for Kerberos login (authentication code %d), "+
-			"which the smartwire Go driver does not support (see the Kerberos section of the smartwire-go README); "+
-			"NPS also asks for it when the user does not exist on the server", code)
+	case AUTH_REQ_KRB5, AUTH_REQ_GSS:
+		// #531, #786: NPS asks for Kerberos for a Kerberos user, and also
+		// for a user that does not exist, so the text names both causes.
+		// #979: Kerberos is opt in. A caller who gave a password must not
+		// get a Kerberos login in silence.
+		if !kerberosRequested(o) {
+			err = elog.Fatalf(chopPath(funName()), "the server asks for Kerberos login for this user (authentication code %d). "+
+				"NPS sends this code also when the user name does not exist: check the user name, "+
+				"or connect with kerberos=true to use Kerberos", code)
+			res = false
+			break
+		}
+		if err = cn.krbLogin(o, code); err != nil {
+			cn.bad = true
+			res = false
+			break
+		}
+		res, err = cn.Conn_processAuthResponse()
+	case AUTH_REQ_KRB4:
+		err = elog.Fatalf(chopPath(funName()), "the server asks for Kerberos 4 login (authentication code 1), which no smartwire driver supports")
 		res = false
 	default:
 		err = elog.Fatalf(chopPath(funName()), "unsupported authentication method (code %d) requested by the server", code)
 		res = false
 	}
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return res, err
 	}
 	return res, nil
@@ -3959,7 +4134,7 @@ func (cn *conn) Conn_send_database(o values) (bool, error) {
 	b.string(message.payload)
 	err := cn.send(b)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return false, err
 	}
 
@@ -4041,7 +4216,7 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 
 		err = cn.send(b)
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return false, err
 		}
 		if information == HSV2_SSL_CONNECT {
@@ -4099,7 +4274,7 @@ func (cn *conn) Conn_secure_session() (bool, error) {
 					information = HSV2_SSL_CONNECT
 
 				} else {
-					return false, elog.Fatalf(chopPath(funName()), err.Error())
+					return false, elog.Fatalf(chopPath(funName()), "%s", err.Error())
 					/* We failed to initialize SSL_context*/
 				}
 			case 'N':
@@ -4272,7 +4447,7 @@ func (cn *conn) Conn_send_handshake_version2(o values) (status bool, err error) 
 
 		err = cn.send(b)
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return false, err
 		}
 		if information != 0 {
@@ -4428,7 +4603,7 @@ func (cn *conn) Conn_send_handshake_version4(o values) (status bool, err error) 
 
 		err = cn.send(b)
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return false, err
 		}
 		if information != 0 {
@@ -4457,13 +4632,13 @@ func (cn *conn) auth(r *readBuf, o values) (err error) {
 		w.string(o["password"])
 		err = cn.sendSecret(w)
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return err
 		}
 
 		t, r, err := cn.recv()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return err
 		}
 
@@ -4480,12 +4655,12 @@ func (cn *conn) auth(r *readBuf, o values) (err error) {
 		w.string("md5" + md5s(md5s(o["password"]+o["user"])+s))
 		err = cn.sendSecret(w)
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return err
 		}
 		t, r, err := cn.recv()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return err
 		}
 
@@ -4545,7 +4720,7 @@ func (st *stmt) Query(v []driver.Value) (r driver.Rows, err error) {
 	defer st.cn.errRecover(&err)
 	r, err = st.execQuery(v)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return r, err
 	}
 	return r, nil
@@ -4559,7 +4734,7 @@ func (st *stmt) Exec(v []driver.Value) (res driver.Result, err error) {
 
 	res, _, err = st.exec(v)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return res, err
 	}
 	return res, nil
@@ -4667,6 +4842,13 @@ func nzInterpolate(query string, arg []driver.Value) (string, error) {
 // (GH #80). An unterminated literal, identifier or block comment is an
 // error: a guess there is how a bound value becomes SQL.
 func scanSQLPlaceholders(query string, fn func(i int) error) error {
+	return scanSQLOutside(query, '?', fn)
+}
+
+// scanSQLOutside calls fn with the byte offset of each byte want that is
+// outside all literals, quoted identifiers and comments. ExecBatch (#979)
+// uses it to find a ';' with the same lexer as the placeholder scan.
+func scanSQLOutside(query string, want byte, fn func(i int) error) error {
 	n := len(query)
 	for i := 0; i < n; {
 		ch := query[i]
@@ -4691,7 +4873,11 @@ func scanSQLPlaceholders(query string, fn func(i int) error) error {
 				i++
 			}
 		case ch == '-' && i+1 < n && query[i+1] == '-':
-			for i < n && query[i] != '\n' {
+			// PR #1034 review N1: NPS 7.2 and 11.2 end a -- comment at
+			// '\r' too (measured: "SELECT 1 -- c\r, 2" gives 2 columns).
+			// A lexer that ends it only at '\n' missed a ';' after a lone
+			// '\r', and ExecBatch then sent a second statement.
+			for i < n && query[i] != '\n' && query[i] != '\r' {
 				i++
 			}
 		case ch == '/' && i+1 < n && query[i+1] == '*':
@@ -4716,7 +4902,7 @@ func scanSQLPlaceholders(query string, fn func(i int) error) error {
 					i++
 				}
 			}
-		case ch == '?':
+		case ch == want:
 			if err := fn(i); err != nil {
 				return err
 			}
@@ -4734,7 +4920,7 @@ func (st *stmt) execQuery(arg []driver.Value) (r driver.Rows, err error) {
 	}
 	query, err := nzInterpolate(st.query, arg)
 	if err != nil {
-		return nil, elog.Fatalf(chopPath(funName()), err.Error())
+		return nil, elog.Fatalf(chopPath(funName()), "%s", err.Error())
 	}
 	return st.cn.simpleQuery(query)
 }
@@ -4745,7 +4931,7 @@ func (st *stmt) exec(arg []driver.Value) (res driver.Result, commandTag string, 
 	}
 	query, err := nzInterpolate(st.query, arg)
 	if err != nil {
-		return nil, "?", elog.Fatalf(chopPath(funName()), err.Error())
+		return nil, "?", elog.Fatalf(chopPath(funName()), "%s", err.Error())
 	}
 	return st.cn.simpleExec(query)
 }
@@ -5003,7 +5189,7 @@ func (cn *conn) sendBinaryModeQuery(query string, args []driver.Value) error {
 	b.next('S')
 	err := cn.send(b)
 	if err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		return err
 	}
 
@@ -5069,7 +5255,7 @@ func (cn *conn) readParseResponse() error {
 		err := parseError(r)
 		cn.readReadyForQuery()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return err
 		}
 		return nil
@@ -5098,7 +5284,7 @@ func (cn *conn) readStatementDescribeResponse() (paramTyps []oid.Oid, colNames [
 			err := parseError(r)
 			cn.readReadyForQuery()
 			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
+				elog.Fatalf(chopPath(funName()), "%s", err.Error())
 				return nil, nil, nil, err
 			}
 			return nil, nil, nil, nil
@@ -5120,7 +5306,7 @@ func (cn *conn) readPortalDescribeResponse() (rowsHeader, error) {
 		err := parseError(r)
 		cn.readReadyForQuery()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return rowsHeader{}, err
 		}
 		return rowsHeader{}, nil
@@ -5139,7 +5325,7 @@ func (cn *conn) readBindResponse() error {
 		err := parseError(r)
 		cn.readReadyForQuery()
 		if err != nil {
-			elog.Fatalf(chopPath(funName()), err.Error())
+			elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			return err
 		}
 		return nil
@@ -5167,7 +5353,7 @@ func (cn *conn) postExecuteWorkaround() error {
 			err := parseError(r)
 			cn.readReadyForQuery()
 			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
+				elog.Fatalf(chopPath(funName()), "%s", err.Error())
 				return err
 			}
 			return nil
@@ -5175,7 +5361,7 @@ func (cn *conn) postExecuteWorkaround() error {
 			// the query didn't fail, but we can't process this message
 			err := cn.saveMessage(t, r)
 			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
+				elog.Fatalf(chopPath(funName()), "%s", err.Error())
 				return err
 			}
 			return nil
@@ -5207,7 +5393,7 @@ func (cn *conn) readExecuteResponse(protocolState string) (res driver.Result, co
 				err = errUnexpectedReady
 			}
 			if err != nil {
-				elog.Fatalf(chopPath(funName()), err.Error())
+				elog.Fatalf(chopPath(funName()), "%s", err.Error())
 				return res, commandTag, err
 			}
 			return res, commandTag, nil

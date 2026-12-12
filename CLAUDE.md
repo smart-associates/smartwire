@@ -15,7 +15,7 @@ We work with one coordinator session and background agents. The method is in the
 
 ## Modules
 
-`module:<name>` matches the directory `smartwire-drivers/smartwire-<name>` (python, python-async, go, rust, c, dotnet, ruby, perl, php, julia, elixir, r, jdbc, pyida, sqlalchemy, airbyte, singer, arrow). `module:packaging` is `packaging/` and the installers. `module:shared` is `.github/`, `smartwire-drivers/session-settings.json` and anything that more than one driver reads.
+`module:<name>` matches the directory `smartwire-drivers/smartwire-<name>` (python, python-async, go, rust, c, dotnet, ruby, perl, php, julia, elixir, r, jdbc, pyida, sqlalchemy, airbyte, singer, arrow, node). `module:packaging` is `packaging/` and the installers. `module:shared` is `.github/`, `smartwire-drivers/session-settings.json` and anything that more than one driver reads.
 
 ## Tests
 

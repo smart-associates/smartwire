@@ -10,7 +10,7 @@ import (
 	"bytes"
 	"testing"
 
-	"biz.smartassociates/smartwire-go/v12/oid"
+	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/oid"
 )
 
 func TestNoFromTypesMatchTablePath673(t *testing.T) {

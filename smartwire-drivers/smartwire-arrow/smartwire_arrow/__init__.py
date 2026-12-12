@@ -24,6 +24,10 @@
 #                         host="nps", database="DEV", user="admin",
 #                         password="secret",
 #                         source="SELECT region, amt FROM sales")
+#
+# For a large result, unload_arrow and unload_parquet (#990) let the
+# appliance write the rows through a transient external table, and pyarrow
+# parses the file in C++ (see _unload.py).
 
 import asyncio
 import datetime as _dt
@@ -54,9 +58,11 @@ except ImportError:  # pragma: no cover - dev-checkout convenience
             "pip install /path/to/smartwire-drivers/smartwire-python-async"
         ) from None
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"
 __all__ = ["to_arrow", "to_polars", "register_duckdb", "query_duckdb",
-           "connect", "fetch_arrow"]
+           "connect", "fetch_arrow", "unload_arrow", "unload_arrow_async",
+           "unload_parquet", "unload_parquet_async", "stream_arrow",
+           "stream_arrow_async", "ArrowBatchStream"]
 
 # PG-style type OIDs (from the row descriptor / Wire.py) → Arrow types and a
 # parser turning the appliance's text rendering into the native value.
@@ -165,6 +171,18 @@ def _epoch_micros(text: str) -> int:
     return ((days * 86400 + h * 3600 + mi * 60 + sec) * 1_000_000) + micros
 
 
+def _parses(oid: int, v: Optional[str]) -> bool:
+    try:
+        _parse(oid, v)
+        return True
+    except ValueError:
+        return False
+
+
+class _FormError(ValueError):
+    """A parse error whose text holds no value (#990)."""
+
+
 def _parse(oid: int, v: Optional[str]) -> Any:
     """Parse one text value (None = SQL NULL) into the Arrow-native value.
     DATE and TIMESTAMP give an int (days or microseconds since the epoch),
@@ -180,7 +198,8 @@ def _parse(oid: int, v: Optional[str]) -> Any:
         if len(v) >= 3 and v[:2] in ("X'", "x'") and v[-1] == "'":
             return bytes.fromhex(v[2:-1])
         # Wrong bytes must never look like data: fail and name the column.
-        raise ValueError("VARBINARY text is not X'..': %r" % (v[:40],))
+        # No value in the text: it can be personal data (#990).
+        raise _FormError("VARBINARY text does not have the form X'..'")
     if oid in (_OID_FLOAT4, _OID_FLOAT8):
         return float(v)
     if oid == _OID_NUMERIC:
@@ -248,8 +267,14 @@ def _to_table(columns, rows) -> pa.Table:
             col = [_parse(oid, row[c]) for row in rows]
         except ValueError as e:
             # A value we cannot parse must fail loudly and name the column.
-            raise ValueError("smartwire_arrow: column %r (type OID %d): %s"
-                             % (name, oid, e)) from e
+            # #990: the text of a Python parse error quotes the value
+            # ("invalid literal for int(): 'x'"), and a value can be
+            # personal data. So the error gives the row, not the value,
+            # and it is not chained.
+            r = next(i for i, row in enumerate(rows) if not _parses(oid, row[c]))
+            why = str(e) if isinstance(e, _FormError) else "the value does not have its form"
+            raise ValueError("smartwire_arrow: column %r (type OID %d), row %d: %s"
+                             % (name, oid, r + 1, why)) from None
         if typ in (pa.date32(), pa.timestamp("us")):
             # Day and microsecond counts: build the int array, then cast.
             base = pa.int32() if typ == pa.date32() else pa.int64()
@@ -262,8 +287,9 @@ def _to_table(columns, rows) -> pa.Table:
             if exact:
                 # #577: the declared type holds every value; a failure here
                 # is a defect, never a silent string column.
-                raise ValueError("smartwire_arrow: column %r NUMERIC(%d,%d): %s"
-                                 % (name, column[2], column[3], e)) from e
+                # #990: no pyarrow text: it can quote the value.
+                raise ValueError("smartwire_arrow: column %r NUMERIC(%d,%d): a value does"
+                                 " not fit this type" % (name, column[2], column[3])) from None
             # No declared size (a driver before #577): a value that does not
             # fit decimal128(38,10) gives a string column, not a lost query.
             arrays.append(pa.array([None if v is None else str(v) for v in col],
@@ -342,3 +368,11 @@ async def connect(**kwargs):
     """Passthrough to smartwire_async.connect() for callers that want the raw
     async driver alongside the Arrow helpers."""
     return await smartwire_async.connect(**kwargs)
+
+
+# #990: the fast unload through a transient external table. Imported last:
+# _unload reads the type map above.
+from ._unload import (unload_arrow, unload_arrow_async, unload_parquet,  # noqa: E402
+                      unload_parquet_async)
+# #990: the result as record batches over conn.stream(), in bounded memory.
+from ._stream import ArrowBatchStream, stream_arrow, stream_arrow_async  # noqa: E402

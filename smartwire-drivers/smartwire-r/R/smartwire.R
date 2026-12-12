@@ -1,11 +1,15 @@
 # smartwire.R — Smart Associates pure-R driver for IBM Netezza (NPS).
 #
-# Implements the NPS wire protocol over base R's socketConnection using ONLY
-# base R — no CRAN packages, no ODBC, no Java, nothing to compile. That
+# Implements the NPS wire protocol over base R's socketConnection. The
+# sw_* functions need base R only: no CRAN package, no ODBC, no Java. That
 # includes MD5/SHA-256 for the login handshake (base R has no raw-bytes
 # digest) and base64: both are implemented below, self-tested against the
 # official specification vectors. They hash ~20 bytes once per connection,
 # so pure-R speed is irrelevant.
+#
+# TLS and Kerberos (#988) are the exception: base R has neither, so they use
+# the compiled code of the installed package (src/smartwire.c, with OpenSSL
+# and krb5). See "TLS and Kerberos" below.
 #
 # Ported from Smart Associates' fully-debugged JDBC/Rust/.NET/Perl/Ruby/
 # Elixir drivers and verified live against NPS 7.2 (CP_VERSION 3, MD5 auth)
@@ -23,10 +27,9 @@
 # appliance's text format) with NA for SQL NULL; attr(df, "oids") carries
 # the column type OIDs for callers that want to coerce.
 #
-# HONEST LIMITATION: base R sockets cannot do TLS, so security_level 2/3
-# is refused with a clear error rather than silently downgraded. R normally
-# connects from analyst workstations inside the network perimeter; if you
-# need an encrypted hop, use an stunnel/ssh tunnel in front of port 5480.
+# With source() alone (no installed package) there is no compiled code:
+# security_level 2/3 and kerberos = TRUE then stop with a clear error, and
+# the driver never falls back to an unsecured session.
 
 # ---- wire constants ----------------------------------------------------------
 
@@ -44,7 +47,15 @@
 # This driver announces ODBC (2); use REMOTESOURCE 'odbc' in SQL.
 .SW$CLIENT_TYPE_ODBC <- 2L
 
-.SW$AUTH_OK <- 0L; .SW$AUTH_PASSWORD <- 3L; .SW$AUTH_MD5 <- 5L; .SW$AUTH_SHA256 <- 6L
+# (#1024, owner decision 2026-12-11) The client version that the driver sets
+# as the first session statement. NPS 11.2 refuses the JSON, JSONB and
+# JSONPATH types to a client with no version or an old one ("Client does not
+# support JSON datatype"); from this version on it sends them as their real
+# types. NPS 7.2 accepts the statement. Every driver sends the same value.
+.SW$CLIENT_VERSION <- "Release 12.0.5.0"
+
+.SW$AUTH_OK <- 0L; .SW$AUTH_KRB5 <- 2L; .SW$AUTH_GSS <- 7L; .SW$AUTH_GSS_CONTINUE <- 8L
+.SW$AUTH_PASSWORD <- 3L; .SW$AUTH_MD5 <- 5L; .SW$AUTH_SHA256 <- 6L
 .SW$EXTAB_DATA <- 1L; .SW$EXTAB_ERROR <- 2L; .SW$EXTAB_DONE <- 3L
 .SW$EXT_MAX_BLOCK_SIZE <- 16L * 1024L * 1024L   # largest accepted load block (#44)
 
@@ -61,15 +72,23 @@
 # ---- public API --------------------------------------------------------------
 
 # Open a connection. security_level 0 = prefer unsecured (default),
-# 1 = only unsecured; 2/3 (TLS) are refused honestly — see header note.
+# 1 = only unsecured, 2 = prefer TLS, 3 = require TLS.
+# ssl_verify (#988): "none" (the default: TLS without a certificate check),
+# "ca" (the certificate must chain to ssl_root_cert, else to the system trust
+# store) or "full" ("ca" and the certificate must name the host).
+# ssl_root_cert: the path of a PEM file with the appliance certificate or its
+# CA; alone it means ssl_verify = "ca". require_forward_secrecy = TRUE
+# refuses a TLS session without forward secrecy, and cleartext. Each of these
+# options asks for TLS, so level 0 becomes 2 and level 1 is an error.
+# kerberos = TRUE (#988): Kerberos login with the ticket of the caller; the
+# password is not used. The host must be the name in the SPN netezza/<host>.
 # local_data_dir (GH #5): confine external-table local file I/O to this
 # directory. NULL (the default) leaves behaviour unchanged. Honest threat model:
 # the path arrives in the appliance's external-table handshake, echoed from the
 # caller's OWN DATAOBJECT clause, so under the normal trust model it is not
 # attacker-controlled and this is NOT a live vulnerability. It is defence-in-depth
-# against a COMPROMISED OR SPOOFED appliance -- which for this driver is the more
-# relevant case, since base R cannot do TLS at all and the channel is therefore
-# never authenticated.
+# against a COMPROMISED OR SPOOFED appliance: without ssl_verify the channel
+# is not authenticated.
 # query_timeout (#263): NULL (the default) waits for the answer of a statement
 # as long as the socket is alive: a long INSERT ... SELECT or CTAS sends nothing
 # for minutes, and that is not a failure. A number of seconds stops a statement
@@ -78,17 +97,33 @@
 # char_varchar_encoding (#955): the decode of CHAR, VARCHAR and VARFIXEDCHAR
 # table columns: "latin9" (the default, ISO 8859-15), "latin1" (ISO 8859-1)
 # or "utf8". Also accepted, case ignored: latin-9, iso-8859-15, latin,
-# iso-8859-1, utf-8. NCHAR, NVARCHAR and JSON are always UTF-8. Under utf8,
+# iso-8859-1, utf-8. NCHAR and NVARCHAR are always UTF-8. Under utf8,
 # bytes that are not valid UTF-8 raise an error with sqlstate 22021 that
 # names the column.
-sw_connect <- function(host, database, user, password,
+# json_encoding (#1063, rule 9.11 of docs/session-settings.md): the decode of
+# JSON, JSONB and JSONPATH values. NPS 11.2 sends such a value in LATIN9 when
+# every character of it exists in LATIN9, else in UTF-8, with no marker.
+# "auto" (the default) decodes UTF-8 and, when the bytes are not valid UTF-8,
+# LATIN9: it never raises 22021. "utf8" and "latin9" force one decode; under
+# "utf8", bytes that are not valid UTF-8 raise 22021. LIMIT of "auto": a
+# LATIN9 value whose bytes are also valid UTF-8 (A with tilde then the
+# copyright sign, bytes c3 a9) reads as the UTF-8 character (e with acute).
+# session (#988): NPS session settings for this connection, as a named list
+# (time_zone = "Europe/Warsaw", priority = "LOW"). See R/session.R and
+# sw_session_settings(). The settings files and the SMARTWIRE_SESSION_*
+# variables apply too; this argument wins over them.
+sw_connect <- function(host, database, user, password = NULL,
                        port = 5480L, security_level = 0L,
                        local_data_dir = NULL, query_timeout = NULL,
                        unload_overwrite = FALSE, unload_timestamp = FALSE,
-                       drain_seconds = NULL, char_varchar_encoding = "latin9") {
+                       drain_seconds = NULL, char_varchar_encoding = "latin9",
+                       json_encoding = "auto", session = NULL,
+                       ssl_verify = NULL, ssl_root_cert = NULL,
+                       require_forward_secrecy = FALSE, kerberos = FALSE) {
   # (#955) Check the encoding first: an unknown value must stop before any
   # network I/O, and never fall back to LATIN9 in silence.
   char_enc <- .sw_char_encoding(char_varchar_encoding)
+  json_enc <- .sw_json_encoding(json_encoding)   # (#1063) the same rule
   if (!is.null(drain_seconds) &&
       (!is.numeric(drain_seconds) || length(drain_seconds) != 1L ||
        is.na(drain_seconds) || drain_seconds <= 0))
@@ -107,16 +142,28 @@ sw_connect <- function(host, database, user, password,
     stop("smartwire: security_level must be one whole number 0..3 (got ",
          paste(deparse(security_level), collapse = " "), ")", call. = FALSE)
   security_level <- as.integer(security_level)
-  if (security_level >= 2L)
-    stop("smartwire: base R sockets cannot do TLS; security_level 2/3 ",
-         "unavailable (front the appliance with stunnel/ssh if needed)")
+  # (#988) The TLS and Kerberos options: every check runs before any network
+  # I/O, and the level that goes to the server can rise from 0 to 2.
+  tls <- .sw_tls_options(security_level, ssl_verify, ssl_root_cert,
+                         require_forward_secrecy, kerberos)
+  security_level <- tls$level
   # (#263) Resolve the host name once. The session socket and the cancel
   # request both use this address, so a cancel cannot reach another server
   # of a round-robin name, and needs no second lookup.
+  # (#988) Session settings (R/session.R): resolve and check them before any
+  # network I/O. A bad name, value or settings file stops the connect here.
+  # The settings must never be skipped in silence, so a missing R/session.R
+  # (a script that sourced only this file) is an error too.
+  if (!exists(".sw_session_resolve", mode = "function"))
+    stop("smartwire: R/session.R is not loaded; install the package, or source ",
+         "R/session.R after R/smartwire.R", call. = FALSE)
+  sess <- .sw_session_resolve(session, host, port, database)
+  # The query_timeout argument wins over the session setting of that name.
+  if (is.null(query_timeout) && !is.null(sess$query_timeout) && sess$query_timeout > 0)
+    query_timeout <- sess$query_timeout
   addr <- .sw_resolve(host)
-  s <- socketConnection(addr, port, open = "r+b", blocking = TRUE, timeout = 60)
   con <- new.env(parent = emptyenv())
-  con$s <- s; con$host <- host; con$addr <- addr; con$database <- database; con$user <- user
+  con$host <- host; con$addr <- addr; con$database <- database; con$user <- user
   con$update_count <- -1L
   con$local_data_dir <- local_data_dir     # GH #5; NULL = unrestricted
   # (#656, owner decision) An unload never replaces an existing file unless the
@@ -137,36 +184,21 @@ sw_connect <- function(host, database, user, password,
   con$query_timeout <- 60
   con$drain_seconds <- drain_seconds       # (#816) see .sw_early_drain_seconds()
   con$char_enc <- char_enc                 # (#955) see .sw_char_decode()
+  con$json_enc <- json_enc                 # (#1063) see .sw_json_decode()
 
+  # No statement runs before the end of the login, so a close is safe here.
   ok <- FALSE
-  on.exit(if (!ok) try(close(s), silent = TRUE), add = TRUE)
+  on.exit(if (!ok) .sw_sock_close(con), add = TRUE)
 
-  # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
-  version <- 6L
-  .sw_send(con, c(.pack_i16(.SW$HSV2_CLIENT_BEGIN), .pack_i16(version)))
-  hs_version <- repeat_break <- NULL
-  repeat {
-    r <- .sw_byte(con)
-    if (r == 0x4E) { hs_version <- version; break }          # 'N'
-    else if (r == 0x4D) {                                    # 'M'
-      version <- .sw_byte(con) - 0x30
-      .sw_send(con, c(.pack_i16(.SW$HSV2_CLIENT_BEGIN), .pack_i16(version)))
-    } else stop(sprintf("version negotiation: byte 0x%02x", r))
-  }
-
-  # 2. database (string payloads are NUL-terminated)
-  .sw_send(con, c(.pack_i16(.SW$HSV2_DB), charToRaw(database), as.raw(0)))
-  .sw_expect_n(con, "send_database")
-
-  # 3. secure session (we only ever request an unsecured one — see above).
-  # Base R has no TLS at all, so a caller demanding a secured session (2/3)
-  # must be refused up front rather than silently connected in cleartext.
-  if (security_level >= 2)
-    stop("security_level >= 2 requests TLS, which this base-R driver honestly does not implement; use a TLS-capable driver")
-  .sw_send(con, c(.pack_i16(.SW$HSV2_SSL_NEGOTIATE), .pack_i32(security_level)))
-  sec <- .sw_byte(con)
-  if (sec != 0x4E)                                           # 'N'
-    stop(sprintf("secure_session: byte 0x%02x (server may require TLS)", sec))
+  # Steps 1 to 3: open the socket, negotiate the version, send the database
+  # and agree on the secure session. (#988) A connection that can become TLS
+  # uses the compiled transport from its first byte: R cannot hand a base
+  # socket to OpenSSL. At level 0 or 1 the driver starts on a base R socket;
+  # when the server then asks for TLS ('S'), .sw_login_start() closes that
+  # socket and gives NULL, and the login starts once more on the compiled
+  # transport.
+  hs_version <- .sw_login_start(con, tls, native = security_level >= 2L)
+  if (is.null(hs_version)) hs_version <- .sw_login_start(con, tls, native = TRUE)
 
   # 4. HSV2 handshake
   .sw_send(con, c(.pack_i16(.SW$HSV2_USER), charToRaw(user), as.raw(0)))
@@ -185,11 +217,43 @@ sw_connect <- function(host, database, user, password,
 
   # 5. authenticate: 'R' + int32 code; MD5/SHA-256 of salt||password,
   # base64 with trailing '=' stripped.
+  # (#988) After a TLS upgrade the server sends one more 'N' (its answer to
+  # SSL_CONNECT, inside TLS). Each step above then read the 'N' of the step
+  # before it, and the last 'N' arrives here, as in the SmartWire C driver.
   t <- .sw_byte(con)
   if (t == 0x4E) t <- .sw_byte(con)                          # skip a notice
   if (t != 0x52) stop(sprintf("auth: expected 'R' got 0x%02x", t))
   code <- .unpack_i32(.sw_read(con, 4))
-  if (code == .SW$AUTH_PASSWORD) {
+  if (code == .SW$AUTH_KRB5 || code == .SW$AUTH_GSS) {
+    # A Kerberos-mapped user gets code 2 or 7. Without kerberos = TRUE the
+    # driver stops: a Kerberos exchange in silence would hide that the
+    # password was never used. (#753, #786) NPS sends this code also when
+    # the user name does not exist, so the text names both causes.
+    if (!tls$kerberos)
+      stop("the server asks for Kerberos login for user '", user,
+           "' (authentication code ", code, "). NPS sends this code also when the ",
+           "user name does not exist: check the user name, or connect with Kerberos ",
+           "(kerberos = TRUE; see the Kerberos section of the R README)", call. = FALSE)
+    gss <- .sw_gss_open(host)
+    on.exit(gss$free(), add = TRUE)
+    if (code == .SW$AUTH_KRB5) .sw_krb_sendauth(con, gss) else .sw_krb_gss(con, gss)
+  } else if (tls$kerberos && code == .SW$AUTH_OK) {
+    # AUTH_OK with no Kerberos exchange: the server proved nothing, and a
+    # false server needs no keytab to send it.
+    stop("Kerberos requested but the server sent AUTH_OK without any Kerberos ",
+         "exchange, so it did not prove its identity; refusing the connection",
+         call. = FALSE)
+  } else if (tls$kerberos) {
+    # The caller asked for Kerberos and the server offers a password code.
+    # The driver never sends a password that the caller did not ask it to use.
+    stop("Kerberos requested but the server offered password auth code ", code,
+         " for user '", user, "': this user is not Kerberos-mapped on this appliance",
+         call. = FALSE)
+  } else if (code %in% c(.SW$AUTH_PASSWORD, .SW$AUTH_MD5, .SW$AUTH_SHA256) &&
+             (!is.character(password) || length(password) != 1L || is.na(password))) {
+    stop("the server asks for a password (auth code ", code, ") for user '", user,
+         "', but password is not one string", call. = FALSE)
+  } else if (code == .SW$AUTH_PASSWORD) {
     .sw_send(con, c(charToRaw(password), as.raw(0)))
   } else if (code == .SW$AUTH_MD5 || code == .SW$AUTH_SHA256) {
     salt  <- .sw_read(con, 2)
@@ -197,15 +261,13 @@ sw_connect <- function(host, database, user, password,
     digest <- if (code == .SW$AUTH_MD5) .md5(input) else .sha256(input)
     b64 <- sub("=+$", "", .base64(digest))
     .sw_send(con, c(charToRaw(b64), as.raw(0)))
-  } else if (code == 1L || code == 2L) {
-    # #753: NPS asks for Kerberos (code 1 Kerberos 4, code 2 Kerberos 5) for a
-    # Kerberos-mapped user, and also for a user that does not exist. The text
-    # "unsupported auth code 2" named neither cause. Say what the server asks
-    # for, that this driver lacks it, and who supports it.
-    stop("the server asks for Kerberos (GSS) login (authentication code ", code,
-         "), which this driver does not support (see the Kerberos section of the R README); ",
-         "use the C, Python, Python-async, JDBC, .NET, Rust, Ruby, Julia or PHP driver for ",
-         "Kerberos. NPS also asks for it when the user does not exist on the server")
+  } else if (code == 1L) {
+    # (#753) Code 1 is Kerberos 4. No SmartWire driver has it. The text
+    # "unsupported auth code 1" named no cause; NPS asks for Kerberos also
+    # for a user that does not exist.
+    stop("the server asks for Kerberos 4 login (authentication code 1), which this ",
+         "driver does not support (see the Kerberos section of the R README). NPS also ",
+         "asks for Kerberos when the user does not exist on the server", call. = FALSE)
   } else if (code != .SW$AUTH_OK) stop("unsupported auth code ", code)
   # consume the auth response stream up to ReadyForQuery
   repeat {
@@ -224,10 +286,14 @@ sw_connect <- function(host, database, user, password,
     }
   }
 
-  # 6. session bootstrap: UTF-8 for frontend-computed text (dbos tuples keep
-  # the stored encoding — see decode paths) + ISO dates.
+  # 6. session bootstrap. (#1024) SET CLIENT_VERSION goes first, so that
+  # every later statement of the session runs with it. Then UTF-8 for
+  # frontend-computed text (dbos tuples keep the stored encoding — see decode
+  # paths) + ISO dates. A refused statement fails the connect.
+  .sw_run(con, paste0("SET CLIENT_VERSION = '", .SW$CLIENT_VERSION, "'"))
   sw_query(con, "set nz_encoding to 'utf8'")
   .sw_run(con, "set DateStyle to 'ISO'")  # (#488) past the user guard
+  .sw_session_apply(con, sess)            # (#988) after the bootstrap, under its 60 s limit
   con$query_timeout <- query_timeout
   # (#263) R closes the socket of an unreachable connection in garbage
   # collection, also while a statement runs (for example after an interrupt).
@@ -241,6 +307,370 @@ sw_connect <- function(host, database, user, password,
   reg.finalizer(con, .sw_finalize, onexit = TRUE)
   ok <- TRUE
   con
+}
+
+# ---- TLS and Kerberos (#988) ---------------------------------------------------
+# Base R has no TLS socket and no GSS-API, so both need the compiled code of
+# the installed package (src/smartwire.c, linked with OpenSSL and krb5).
+#
+# DESIGN: socket I/O moves to the compiled transport only for a connection
+# that can become TLS (security_level 2 or 3, or a server that answers 'S' at
+# a lower level). Every other connection stays on the base R socket, which
+# also works when this file is loaded with source() and no package is
+# installed. All I/O of the driver goes through .sw_sel(), .sw_rd(), .sw_wr()
+# and .sw_sock_close(), so the cancel, timeout and drain rules are the same
+# code on both transports.
+#
+# A build with no OpenSSL or no krb5 (see the configure script), Windows, and
+# a source()d file have no such feature. The driver then refuses it here,
+# before any network I/O. It never gives an unsecured session to a caller
+# who asked for a secured one.
+
+# What the compiled code of this build can do.
+.sw_caps <- function() {
+  if (!is.loaded("sw_r_caps", PACKAGE = "smartwire"))
+    return(c(native = FALSE, tls = FALSE, kerberos = FALSE))
+  .Call("sw_r_caps", PACKAGE = "smartwire")
+}
+
+# Why a feature is missing, and what to do, for the refusal texts.
+.sw_caps_hint <- function(what) {
+  libs <- if (identical(what, "TLS")) "OpenSSL (libssl-dev or openssl-devel)"
+          else "the krb5 GSS-API library (libkrb5-dev or krb5-devel)"
+  if (!isTRUE(.sw_caps()[["native"]]))
+    return(paste0("this R session uses the driver without its compiled code ",
+                  "(R/smartwire.R was loaded with source()); install the smartwire ",
+                  "package on a host with ", libs))
+  if (.Platform$OS.type == "windows")
+    return(paste0("the Windows build of the smartwire package has no ", what,
+                  "; use Linux or macOS, or another SmartWire driver"))
+  paste0("the smartwire package was built without ", what, "; install ", libs,
+         ", then install the package again")
+}
+
+# TRUE or FALSE only: a value such as "no" or NA must not read as a choice.
+.sw_flag <- function(name, v) {
+  if (!is.logical(v) || length(v) != 1L || is.na(v))
+    stop("smartwire: ", name, " must be TRUE or FALSE (got ",
+         paste(deparse(v), collapse = " "), ")", call. = FALSE)
+  v
+}
+
+# Check the TLS and Kerberos options before any network I/O (the rules of
+# the SmartWire C driver). The result holds the level to send, the verify
+# mode (0 none, 1 ca, 2 full) and the checked options.
+.sw_tls_options <- function(level, ssl_verify, ssl_root_cert,
+                            require_forward_secrecy, kerberos) {
+  fs <- .sw_flag("require_forward_secrecy", require_forward_secrecy)
+  krb <- .sw_flag("kerberos", kerberos)
+  if (!is.null(ssl_verify) &&
+      (!is.character(ssl_verify) || length(ssl_verify) != 1L || is.na(ssl_verify) ||
+       !(ssl_verify %in% c("", "none", "ca", "full"))))
+    stop("smartwire: ssl_verify must be \"none\", \"ca\" or \"full\" (got ",
+         paste(deparse(ssl_verify), collapse = " "), "). Use \"ca\" with ssl_root_cert ",
+         "for a self-signed appliance; \"full\" also checks the host name and cannot ",
+         "pass against a stock appliance certificate (CN=dashDB, no SAN)", call. = FALSE)
+  if (identical(ssl_verify, "")) ssl_verify <- NULL
+  if (!is.null(ssl_root_cert)) {
+    if (!is.character(ssl_root_cert) || length(ssl_root_cert) != 1L || is.na(ssl_root_cert) ||
+        !nzchar(ssl_root_cert))
+      stop("smartwire: ssl_root_cert must be the path of one PEM file", call. = FALSE)
+    # A named root certificate that cannot be read is a caller error at every
+    # level, and it never means "do not verify".
+    ssl_root_cert <- path.expand(ssl_root_cert)
+    if (!file.exists(ssl_root_cert) || dir.exists(ssl_root_cert) ||
+        file.access(ssl_root_cert, 4L) != 0L)
+      stop("smartwire: ssl_root_cert=\"", ssl_root_cert, "\" cannot be read ",
+           "(no connection was opened)", call. = FALSE)
+  }
+  # ssl_root_cert alone means "ca": to name a certificate and then not to
+  # verify against it is never the intent.
+  verify <- if (is.null(ssl_verify)) (if (is.null(ssl_root_cert)) 0L else 1L)
+            else match(ssl_verify, c("none", "ca", "full")) - 1L
+  cert_check <- verify > 0L || !is.null(ssl_root_cert)
+  # (#134) require_forward_secrecy demands TLS: cleartext is worse than a TLS
+  # session without forward secrecy. Level 1 never asks for TLS.
+  if (fs && level == 1L)
+    stop("smartwire: require_forward_secrecy needs a TLS session, but security_level 1 ",
+         "never asks for TLS; use security_level 3 (no connection was opened)", call. = FALSE)
+  # (#752) A certificate check needs a TLS session too.
+  if (cert_check && level == 1L)
+    stop("smartwire: ssl_verify or ssl_root_cert needs TLS, but security_level=1 allows ",
+         "only cleartext; use security_level 2 or 3, or remove the certificate setting ",
+         "(no connection was opened)", call. = FALSE)
+  # At "prefer unsecured" the server answers 'N' even when it offers TLS. So
+  # an option that demands TLS asks like "prefer secured" (2).
+  if ((fs || cert_check) && level == 0L) level <- 2L
+  caps <- .sw_caps()
+  if (level >= 2L && !isTRUE(caps[["tls"]]))
+    stop("smartwire: security_level ", level, " asks for TLS, but ", .sw_caps_hint("TLS"),
+         ". The driver does not fall back to an unsecured session (no connection was opened)",
+         call. = FALSE)
+  if (krb && !isTRUE(caps[["kerberos"]]))
+    stop("smartwire: kerberos = TRUE asks for Kerberos login, but ",
+         .sw_caps_hint("Kerberos"), " (no connection was opened)", call. = FALSE)
+  list(level = level, verify = verify,
+       verify_name = c("none", "ca", "full")[verify + 1L],
+       root_cert = ssl_root_cert, require_fs = fs, kerberos = krb)
+}
+
+.SW_IO_SECS <- 60                      # the limit of one read, write or handshake
+
+# Steps 1 to 3 of the login on a new socket: version negotiation, database,
+# secure session. The handshake version; NULL when the base R socket cannot
+# go on because the server asks for TLS (the socket is closed then, and the
+# caller starts again with native = TRUE).
+.sw_login_start <- function(con, tls, native) {
+  con$sock_closed <- NULL; con$s <- NULL; con$nio <- NULL; con$tls <- NULL
+  if (native)
+    con$nio <- .Call("sw_r_io_connect", .sw_cancel_target(con), con$port,
+                     .SW_IO_SECS * 1000L, PACKAGE = "smartwire")
+  else
+    con$s <- socketConnection(.sw_cancel_target(con), con$port, open = "r+b",
+                              blocking = TRUE, timeout = .SW_IO_SECS)
+
+  # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
+  version <- 6L
+  .sw_send(con, c(.pack_i16(.SW$HSV2_CLIENT_BEGIN), .pack_i16(version)))
+  hs_version <- NULL
+  repeat {
+    r <- .sw_byte(con)
+    if (r == 0x4E) { hs_version <- version; break }          # 'N'
+    else if (r == 0x4D) {                                    # 'M'
+      version <- .sw_byte(con) - 0x30
+      .sw_send(con, c(.pack_i16(.SW$HSV2_CLIENT_BEGIN), .pack_i16(version)))
+    } else stop(sprintf("version negotiation: byte 0x%02x", r))
+  }
+
+  # 2. database (string payloads are NUL-terminated)
+  .sw_send(con, c(.pack_i16(.SW$HSV2_DB), charToRaw(con$database), as.raw(0)))
+  .sw_expect_n(con, "send_database")
+
+  # 3. secure session: 'S' = TLS (send SSL_CONNECT, then upgrade in place);
+  # 'N' = go on in the clear.
+  .sw_send(con, c(.pack_i16(.SW$HSV2_SSL_NEGOTIATE), .pack_i32(tls$level)))
+  sec <- .sw_byte(con)
+  if (sec == 0x53) {                                         # 'S'
+    if (!native) {
+      # The base R socket cannot do TLS. Nothing secret was sent, and no
+      # statement runs, so close it and start again on the compiled transport.
+      .sw_sock_close(con)
+      if (!isTRUE(.sw_caps()[["tls"]]))
+        stop("the server requires TLS ('S' at security_level ", tls$level, "), but ",
+             .sw_caps_hint("TLS"), call. = FALSE)
+      return(NULL)
+    }
+    .sw_send(con, c(.pack_i16(.SW$HSV2_SSL_CONNECT), .pack_i32(0L)))
+    # The handshake, the certificate check and (with "full") the host name
+    # check. A failure stops here; there is no fallback to cleartext at any
+    # level, because the server already switched to TLS.
+    info <- .Call("sw_r_io_tls", con$nio, con$host, con$port, tls$verify, tls$root_cert,
+                  .SW_IO_SECS * 1000L, PACKAGE = "smartwire")
+    con$tls <- info
+    if (tls$verify == 0L) .sw_warn_unverified_tls()
+    # (#134) Forward secrecy, checked HERE: after the handshake and before
+    # the user name, the password or the Kerberos token goes out.
+    if (!isTRUE(info$forward_secret)) {
+      if (tls$require_fs)
+        stop("TLS session has no forward secrecy (protocol ", info$protocol, ", cipher ",
+             info$cipher, "); require_forward_secrecy refuses it. No authentication ",
+             "message was sent.", call. = FALSE)
+      message("smartwire: WARNING - TLS session without forward secrecy (", info$protocol,
+              " ", info$cipher, "): a recorded session can be decrypted later with the ",
+              "server's RSA key; set require_forward_secrecy = TRUE to refuse such sessions")
+    }
+  } else if (sec == 0x4E) {                                  # 'N'
+    # The answer byte arrives in CLEARTEXT, before any TLS exists, so an
+    # on-path attacker can change 'S' to 'N' and remove the encryption that
+    # the caller demanded. Level 3, a certificate check and
+    # require_forward_secrecy each demand TLS: fail closed (#39).
+    why <- if (tls$level >= 3L) "security_level 3"
+           else if (tls$verify > 0L) "ssl_verify"
+           else if (!is.null(tls$root_cert)) "ssl_root_cert" else NULL
+    if (!is.null(why))
+      stop("server (or an on-path attacker) refused TLS ('N') but ", why,
+           " requires a secured session; refusing to continue in cleartext", call. = FALSE)
+    if (tls$require_fs)
+      stop("require_forward_secrecy needs a TLS session, but the server declined TLS; ",
+           "the connection was closed before authentication.", call. = FALSE)
+  } else {
+    stop(sprintf("secure_session: byte 0x%02x (security_level %d)", sec, tls$level))
+  }
+  hs_version
+}
+
+# Said once in each R session, not once for each connection: a pool that
+# opens many connections must not hide every other message.
+.sw_warn_unverified_tls <- function() {
+  if (isTRUE(.SW$warned_unverified_tls)) return(invisible())
+  .SW$warned_unverified_tls <- TRUE
+  message("smartwire: WARNING - TLS is encrypting this connection but NOT verifying the ",
+          "server certificate, so it is not protected against an active ",
+          "man-in-the-middle. Fix: set ssl_verify = \"ca\" and ssl_root_cert = <pem>, ",
+          "with the appliance certificate from <data-dir>/security/server-cert.pem.")
+}
+
+# The TLS facts of a connection: NULL for an unsecured session; else
+# list(protocol, cipher, forward_secret, peer_cert_pem, min_protocol).
+# min_protocol is the lowest protocol version that the session accepted.
+sw_tls_info <- function(con) {
+  if (isTRUE(con$closed) || isTRUE(con$sock_closed))
+    stop("smartwire: connection is closed", call. = FALSE)
+  if (is.null(con$nio) || is.null(con$tls)) return(NULL)
+  .Call("sw_r_io_info", con$nio, PACKAGE = "smartwire")
+}
+
+# ---- Kerberos: the two exchanges (the tokens come from src/smartwire.c) ------
+# gss is list(step = function(token) list(token, complete, mutual), free =
+# function()). The tests give a false one to .sw_krb_sendauth() and
+# .sw_krb_gss(); sw_connect() always uses .sw_gss_open().
+.sw_gss_open <- function(host) {
+  ctx <- .Call("sw_r_gss_new", host, PACKAGE = "smartwire")
+  list(step = function(token = NULL) .Call("sw_r_gss_step", ctx, token, PACKAGE = "smartwire"),
+       free = function() invisible(.Call("sw_r_gss_free", ctx, PACKAGE = "smartwire")))
+}
+
+# One BER definite length at b[pos] (pos counts from 1). c(length, next pos);
+# NULL for a truncated or indefinite length.
+.sw_asn1_len <- function(b, pos) {
+  if (pos > length(b)) return(NULL)
+  first <- as.integer(b[pos]); pos <- pos + 1L
+  if (first < 128L) return(c(first, pos))
+  cnt <- first - 128L
+  if (cnt == 0L || cnt > 4L || pos + cnt - 1L > length(b)) return(NULL)
+  len <- 0
+  for (i in seq_len(cnt)) { len <- len * 256 + as.integer(b[pos]); pos <- pos + 1L }
+  c(len, pos)
+}
+
+# gss_init_sec_context() gives a GSS-API InitialContextToken:
+#   0x60 <BER length> 06 <oid length> <mechanism OID> <2-byte token id> <AP-REQ>
+# The krb5_sendauth exchange wants the AP-REQ alone. The BER lengths are
+# parsed, not skipped by a fixed offset, and the AP-REQ tag check at the end
+# proves that the parse ended at the right byte.
+.SW_OID_KRB5 <- as.raw(c(0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02))
+.sw_krb_strip_gss <- function(tok) {
+  n <- length(tok)
+  if (n < 2L || tok[1] != as.raw(0x60))
+    stop(sprintf("Kerberos: GSS token starts with 0x%02x, expected 0x60 (InitialContextToken)",
+                 if (n) as.integer(tok[1]) else 0L), call. = FALSE)
+  l <- .sw_asn1_len(tok, 2L)
+  if (is.null(l)) stop("Kerberos: bad GSS token length", call. = FALSE)
+  p <- l[2]
+  if (p > n || tok[p] != as.raw(0x06)) stop("Kerberos: GSS token has no mech OID", call. = FALSE)
+  o <- .sw_asn1_len(tok, p + 1L)
+  if (is.null(o) || o[2] + o[1] + 2 > n) stop("Kerberos: truncated GSS token", call. = FALSE)
+  p <- o[2] + o[1] + 2                  # the mechanism OID, then the 2-byte token id
+  if (tok[p] != as.raw(0x6e))
+    stop(sprintf(paste0("Kerberos: stripped token starts with 0x%02x, not the AP-REQ tag ",
+                        "0x6e; the parse of the GSS wrapper is wrong"), as.integer(tok[p])),
+         call. = FALSE)
+  tok[p:n]
+}
+
+# Wrap the AP-REP of the server as a GSS token again, so that
+# gss_init_sec_context() can complete mutual authentication with it.
+.sw_krb_wrap_gss <- function(aprep) {
+  # The length form below has two bytes. A larger reply is no AP-REP of a
+  # real server (the read limit of a field is 1 MiB, so it can arrive).
+  if (length(aprep) > 65000L)
+    stop("Kerberos: the AP-REP of the server has ", length(aprep),
+         " bytes, more than the 65000 that the driver accepts", call. = FALSE)
+  inner <- c(as.raw(0x06), as.raw(length(.SW_OID_KRB5)), .SW_OID_KRB5,
+             as.raw(c(0x02, 0x00)), aprep)             # token id AP-REP, RFC 1964
+  n <- length(inner)
+  len <- if (n < 128L) as.raw(n)
+         else if (n <= 255L) as.raw(c(0x81, n))
+         else as.raw(c(0x82, n %/% 256L, n %% 256L))
+  c(as.raw(0x60), len, inner)
+}
+
+# [int32 length][payload]: the length does NOT count itself (the sendauth
+# convention; .sw_send() counts its own 4 bytes).
+.sw_krb_write_lp <- function(con, payload) {
+  .sw_wr(con, c(.pack_i32(length(payload)), payload)); .sw_fl(con)
+}
+.sw_krb_read_lp <- function(con) {
+  n <- .unpack_i32(.sw_read(con, 4))
+  if (is.na(n) || n < 0 || n > 1048576)
+    stop("Kerberos: implausible field length ", format(n), " from server", call. = FALSE)
+  if (n == 0) raw(0) else .sw_read(con, n)
+}
+
+# Mutual authentication is a hard requirement (#42). The AP-REP is the ONLY
+# proof that the peer holds the service key: a false server never validates
+# the AP-REQ and can send any bytes. So a context that is not complete, or
+# that lacks the mutual flag, fails the connection.
+.sw_krb_require_mutual <- function(st, what) {
+  if (!isTRUE(st$complete) || !isTRUE(st$mutual))
+    stop("Kerberos: mutual authentication did not complete ", what, " (complete=",
+         as.integer(isTRUE(st$complete)), ", mutual=", as.integer(isTRUE(st$mutual)),
+         "), so the server did not prove its identity; refusing the connection",
+         call. = FALSE)
+}
+
+# Authentication code 2: the krb5_sendauth exchange. NPS offers it to a
+# client that announces the ODBC client type, as this driver does. Every
+# Kerberos step that can fail runs BEFORE the first byte goes out: half a
+# token on the wire would make the error of the server unreadable.
+.sw_krb_sendauth <- function(con, gss) {
+  ap <- .sw_krb_strip_gss(gss$step(NULL)$token)
+  # Two SEPARATE length-prefixed fields; each length counts the NUL at the end.
+  .sw_krb_write_lp(con, c(charToRaw("KRB5_SENDAUTH_V1.0"), as.raw(0)))
+  .sw_krb_write_lp(con, c(charToRaw("netezza"), as.raw(0)))
+  # The server answers the two strings with ONE byte (0 = accepted).
+  ack <- .sw_byte(con)
+  if (ack != 0L)
+    stop(sprintf(paste0("Kerberos: server rejected the sendauth handshake (ack byte 0x%02x); ",
+                        "the appliance may not have Kerberos enabled for this database or user"),
+                 ack), call. = FALSE)
+  .sw_krb_write_lp(con, ap)
+  # Then a status int32 (0 = the AP-REQ was accepted), then the AP-REP.
+  status <- .unpack_i32(.sw_read(con, 4))
+  if (status != 0L)
+    stop("Kerberos: appliance rejected the AP-REQ (status ", status, "): the ticket is for ",
+         "the wrong service principal, or the keytab of the appliance does not match the KDC",
+         call. = FALSE)
+  aprep <- .sw_krb_read_lp(con)
+  # A bare AP-REP is [APPLICATION 15]. Other bytes mean that the framing is
+  # wrong: stop here, and do not give them to GSS-API.
+  if (length(aprep) == 0L || aprep[1] != as.raw(0x6f))
+    stop(sprintf("Kerberos: expected a bare AP-REP (tag 0x6f), got %d bytes starting 0x%02x",
+                 length(aprep), if (length(aprep)) as.integer(aprep[1]) else 0L), call. = FALSE)
+  st <- tryCatch(gss$step(.sw_krb_wrap_gss(aprep)), error = function(e)
+    stop("Kerberos: the AP-REP of the server failed the mutual-authentication check, so ",
+         "the server did not prove its identity; refusing the connection (",
+         conditionMessage(e), ")", call. = FALSE))
+  .sw_krb_require_mutual(st, "after the AP-REP of the server")
+  invisible(TRUE)                      # the caller reads 'R' + AUTH_OK next
+}
+
+# Authentication code 7: the GSS-API exchange. The tokens go out in the
+# normal message framing; the tokens of the server come back as
+# 'R' + code 8 + [int32 length][token]. AUTH_OK is only the claim of the
+# server: it counts only when OUR context is complete with the mutual flag.
+# The lab appliances send AUTH_OK with no AP-REP on this path, so a login
+# there fails closed; they offer code 2 to this driver.
+.sw_krb_gss <- function(con, gss) {
+  st <- gss$step(NULL)
+  .sw_send(con, st$token)
+  repeat {
+    t <- .sw_byte(con)
+    if (t != 0x52) stop(sprintf("GSS auth: expected 'R' got 0x%02x", t), call. = FALSE)
+    code <- .unpack_i32(.sw_read(con, 4))
+    if (code == .SW$AUTH_OK) {
+      if (!isTRUE(st$complete) || !isTRUE(st$mutual))
+        stop("GSS auth: server sent AUTH_OK before mutual authentication completed ",
+             "(complete=", as.integer(isTRUE(st$complete)), ", mutual=",
+             as.integer(isTRUE(st$mutual)), "), so the server did not prove its identity; ",
+             "refusing the connection", call. = FALSE)
+      return(invisible(TRUE))
+    }
+    if (code != .SW$AUTH_GSS_CONTINUE)
+      stop("GSS auth: unexpected auth code ", code, " (expected 8 or 0)", call. = FALSE)
+    st <- gss$step(.sw_krb_read_lp(con))
+    if (length(st$token)) .sw_send(con, st$token)
+  }
 }
 
 # Close the connection. Later calls fail with "connection is closed".
@@ -325,7 +755,16 @@ sw_close <- function(con) {
     res$st$rows <- list()
     con$stream <- NULL
   }
-  if (!is.null(con$s) && !isTRUE(con$sock_closed)) {
+  if ((!is.null(con$s) || !is.null(con$nio)) && !isTRUE(con$sock_closed)) {
+    # (#1069) No cancel when the rest of the answer is already received.
+    if (isTRUE(con$busy) &&
+        isTRUE(tryCatch(.sw_cancel_gate(con, function() {
+          m <- .sw_msg(con)
+          if (is.null(m$body)) stop("an external-table message")
+          if (m$type == "Z") con$busy <- FALSE
+          m$type
+        }), interrupt = function(i) FALSE, error = function(e) FALSE)))
+      con$busy <- FALSE
     if (isTRUE(con$busy)) {
       .sw_start_drain(con)
       .sw_cancel_hold(con)
@@ -381,9 +820,57 @@ sw_close <- function(con) {
 
 # Close the socket once. R stops with "invalid connection" on a second close.
 .sw_sock_close <- function(con) {
-  if (!isTRUE(con$sock_closed)) try(close(con$s), silent = TRUE)
+  if (!isTRUE(con$sock_closed)) {
+    if (!is.null(con$nio)) try(.Call("sw_r_io_close", con$nio, PACKAGE = "smartwire"), silent = TRUE)
+    else if (!is.null(con$s)) try(close(con$s), silent = TRUE)
+  }
   con$sock_closed <- TRUE
 }
+
+# (#988) The four I/O calls of the driver. con$nio is the compiled transport
+# (a TLS session, or a plaintext session that asked for TLS); else con$s is
+# a base R socket. Both give the same answers:
+# .sw_sel(): TRUE when a read does not block (data, or end of file).
+# .sw_rd(): up to n bytes; no bytes at end of file or after 60 s.
+#
+# Interrupts (Ctrl-C). The driver reads an answer inside suspendInterrupts(),
+# and R then holds an interrupt back in R code and after a .Call(). A base R
+# socket still delivers it, because socketSelect() and readBin() open
+# interrupts inside their wait. The compiled transport must do the same, or
+# a Ctrl-C would wait for the end of the statement and send no cancel. So
+# the compiled wait runs inside allowInterrupts(), and the C code raises a
+# pending interrupt at its start and when a signal cuts its poll(). That
+# call holds no C state, so nothing is lost. The compiled read never raises:
+# with no byte it comes back, and the wait before the next try raises. With
+# bytes in hand it goes on, so an interrupt does not cut a message in two.
+# Why not R_SelectEx() of R_ext/eventloop.h, which base R uses: it is not
+# part of the documented API of R, and select() fails for a file descriptor
+# above FD_SETSIZE. allowInterrupts() and R_CheckUserInterrupt() are API.
+.sw_sel <- function(con, timeout) {
+  if (is.null(con$nio)) return(socketSelect(list(con$s), timeout = timeout))
+  nio <- con$nio; ms <- ceiling(max(0, timeout) * 1000)
+  allowInterrupts(.Call("sw_r_io_wait", nio, ms, PACKAGE = "smartwire"))
+}
+.sw_rd <- function(con, n) {
+  if (is.null(con$nio)) return(readBin(con$s, "raw", n))
+  b <- .Call("sw_r_io_read", con$nio, n, 1000L, PACKAGE = "smartwire")
+  if (length(b) == n) return(b)
+  end <- Sys.time() + .SW_IO_SECS
+  while (length(b) == 0L && !isTRUE(attr(b, "eof"))) {
+    left <- as.numeric(end - Sys.time(), units = "secs")
+    if (left <= 0) break
+    .sw_sel(con, min(left, 1))         # the wait that an interrupt can cut
+    b <- .Call("sw_r_io_read", con$nio, n, 0L, PACKAGE = "smartwire")
+  }
+  attributes(b) <- NULL
+  b
+}
+.sw_wr <- function(con, bytes) {
+  if (is.null(con$nio)) return(writeBin(bytes, con$s))
+  .Call("sw_r_io_write", con$nio, bytes, .SW_IO_SECS * 1000L, PACKAGE = "smartwire")
+  invisible()
+}
+.sw_fl <- function(con) if (is.null(con$nio)) flush(con$s)
 
 # (#263) The NPS cancel request (the PostgreSQL CancelRequest): a new plain
 # connection to the same address and port that sends int32 16, int32
@@ -396,6 +883,17 @@ sw_close <- function(con) {
   if (is.null(con$backend_pid) || is.null(con$backend_key) || is.null(con$port)) {
     .sw_warn("no cancel key for this connection; the cancel request is not sent")
     return(FALSE)
+  }
+  # (#988, rule 7 of docs/session-settings.md) On a TLS session the cancel
+  # still goes in plaintext: NPS sets up TLS only inside its own handshake,
+  # and a cancel socket does not run it. An observer on the network then
+  # learns the cancel key and can cancel statements of this session. It
+  # cannot read data. Said once for each connection.
+  if (!is.null(con$tls) && !isTRUE(con$warned_plain_cancel)) {
+    con$warned_plain_cancel <- TRUE
+    .sw_warn("the cancel request of this TLS session goes to the server in plaintext ",
+             "(NPS accepts no TLS on a cancel connection); an observer on the network ",
+             "can learn the cancel key of this session")
   }
   ok <- tryCatch({
     cs <- socketConnection(.sw_cancel_target(con), con$port, open = "r+b",
@@ -423,6 +921,105 @@ sw_close <- function(con) {
   # that came after it.
   if (isTRUE(ok)) con$cancel_acked_at <- Sys.time()
   isTRUE(ok)
+}
+
+# (#1069, rule 9.10.1 of docs/session-settings.md) A cancel request that
+# reaches NPS after the 'Z' of the statement, while the session is idle in a
+# transaction, aborts that transaction: NPS 11.2 then sends an extra 'E'
+# ("Query was cancelled.") and 'Z'. So before the first cancel of a statement
+# the driver reads the bytes that are already received, one message at a
+# time with step(), which handles the message and gives its type. It sends
+# the cancel (FALSE) at the first of: a probe finds no byte within 5 ms, 8 MiB
+# read, 1 s of reading. When it reads the 'Z', the answer is complete and the
+# driver sends nothing (TRUE). R runs one thread and the caller waits in this
+# loop, so the 30 s bound of the rule (for a caller that stopped reading)
+# cannot apply. With the stream position unknown, the cancel goes at once.
+.SW_HOLD_PROBE_SECS <- 0.005
+.SW_HOLD_MAX_BYTES <- 8 * 1048576
+.SW_HOLD_MAX_SECS <- 1
+.sw_cancel_gate <- function(con, step) {
+  if (!isTRUE(con$framing_ok) || isTRUE(con$sock_closed) || isTRUE(con$closed)) return(FALSE)
+  t0 <- Sys.time(); rx0 <- if (is.null(con$rx)) 0 else con$rx
+  repeat {
+    rx <- if (is.null(con$rx)) 0 else con$rx
+    if (rx - rx0 >= .SW_HOLD_MAX_BYTES ||
+        as.numeric(Sys.time() - t0, units = "secs") >= .SW_HOLD_MAX_SECS) return(FALSE)
+    if (!isTRUE(.sw_sel(con, .SW_HOLD_PROBE_SECS))) return(FALSE)
+    if (identical(step(), "Z")) return(TRUE)
+    if (!isTRUE(con$framing_ok)) return(FALSE)
+  }
+}
+
+# (#1069, rule 9.10.1) After a cancel that was sent, the answer ended with no
+# cancel error: the cancel can have crossed the 'Z'. Inside a transaction the
+# driver then waits at most 0.5 s for the late 'E' and its 'Z'. The text of
+# the late error when it came (the transaction is failed now); else NULL, and
+# the next statement looks for it first (.sw_late_cancel_check()).
+.SW_LATE_WAIT_SECS <- 0.5
+.sw_late_cancel_wait <- function(con, st) {
+  if (!isTRUE(con$in_tx) || isTRUE(con$closed) || isTRUE(con$sock_closed)) return(NULL)
+  if (identical(st$err_sqlstate, "57014")) return(NULL)  # the statement took the cancel
+  if (isTRUE(.sw_sel(con, .SW_LATE_WAIT_SECS)))
+    return(.sw_late_cancel_read(con))
+  con$late_watch <- TRUE
+  NULL
+}
+
+# Read the late 'E' and its 'Z' (a NOTICE may come too). Any other message
+# after a complete answer is a broken stream. The session is idle on the
+# server, so a close is safe then.
+.sw_late_cancel_read <- function(con) {
+  con$late_watch <- FALSE
+  con$deadline <- Sys.time() + .sw_drain_seconds(); con$resend_at <- NULL
+  con$draining <- TRUE
+  on.exit({ con$deadline <- NULL; con$draining <- FALSE })
+  txt <- NULL
+  r <- tryCatch({
+    repeat {
+      .sw_wait(con)
+      m <- .sw_msg(con)
+      if (is.null(m$body)) stop(sprintf("unexpected message '%s'", m$type), call. = FALSE)
+      if (m$type == "Z") break
+      if (m$type == "E") {
+        b <- m$body; z <- which(b == 0)
+        if (length(z)) b <- b[seq_len(z[1] - 1L)]
+        if (is.null(txt)) txt <- trimws(.r_utf8(b))
+      } else if (m$type != "N") stop(sprintf("unexpected message '%s'", m$type), call. = FALSE)
+    }
+    NULL
+  }, interrupt = function(i) simpleError("interrupted"), error = function(e) e)
+  if (inherits(r, "error")) {
+    msg <- paste0("unexpected data after the end of an answer (", conditionMessage(r),
+                  "); the driver closed the connection, and the server rolls back an open transaction")
+    .sw_sock_close(con)
+    con$closed <- TRUE; con$busy <- FALSE; con$broken <- msg
+    con$in_tx <- FALSE; con$tx_failed <- FALSE
+    stop(.sw_error(msg, sqlstate = "08006"))
+  }
+  if (isTRUE(con$in_tx)) con$tx_failed <- TRUE
+  if (is.null(txt)) "the server sent an error after the end of the answer" else txt
+}
+
+# (#1069, rule 9.10.1) Before a statement: a late 'E' of an earlier cancel
+# that is already received is read first, never as the answer of this
+# statement. A ROLLBACK then runs; a COMMIT becomes a ROLLBACK and raises
+# 40000 (the caller's failed-transaction rule); any other statement raises
+# 57014 and is not sent.
+.sw_late_cancel_check <- function(con, sql) {
+  if (!isTRUE(con$late_watch)) return(invisible())
+  # The watch stays on for every statement of the transaction: the late 'E'
+  # can come after the first look. Outside a transaction NPS sends none.
+  if (!isTRUE(con$in_tx) || isTRUE(con$closed) || isTRUE(con$sock_closed)) {
+    con$late_watch <- FALSE
+    return(invisible())
+  }
+  if (!isTRUE(.sw_sel(con, 0))) return(invisible())
+  txt <- .sw_late_cancel_read(con)
+  if (.sw_first_keyword_is(sql, "ROLLBACK") || .sw_first_keyword_is(sql, "COMMIT"))
+    return(invisible())
+  stop(.sw_error(paste0("a cancel request of the previous statement reached the server after ",
+                        "the end of its answer, and the server rolled back the transaction (",
+                        txt, "). Nothing was sent; call ROLLBACK"), sqlstate = "57014"))
 }
 
 # (#263) Read and discard the answer of a cancelled statement to
@@ -461,7 +1058,7 @@ sw_close <- function(con) {
       }
       left <- if (is.null(con$deadline)) 0 else as.numeric(con$deadline - now, units = "secs")
       if (left <= 0) return(FALSE)
-      if (!socketSelect(list(con$s), timeout = min(left, 0.2))) {
+      if (!.sw_sel(con, min(left, 0.2))) {
         last <- con$qd_last
         # (#318) Row data can look like ReadyForQuery too. So the bytes count
         # only when they came AFTER the server acknowledged a cancel request:
@@ -473,7 +1070,7 @@ sw_close <- function(con) {
           return(TRUE)
         next
       }
-      b <- readBin(con$s, "raw", 1L)
+      b <- .sw_rd(con, 1L)
       if (length(b) == 0L) return(TRUE)  # EOF: the server ended the session
       last <- c(con$qd_last, b)
       con$qd_last <- if (length(last) > 9L) last[-1L] else last
@@ -695,6 +1292,7 @@ sw_send_query <- function(con, sql, timeout = con$query_timeout) {
   if (length(kws) > 1L)
     stop(.sw_error(paste0("sw_send_query() takes one statement; the text has ",
                           length(kws), " (use sw_query_multi()). Nothing was sent.")))
+  .sw_late_cancel_check(con, sql)        # (#1069) a late 'E' of an earlier cancel
   if (isTRUE(con$tx_failed) && !.sw_first_keyword_is(sql, "ROLLBACK"))
     stop(.sw_error(.SW_ABORTED_MSG, sqlstate = "25P02"))
   st <- new.env(parent = emptyenv())
@@ -708,13 +1306,14 @@ sw_send_query <- function(con, sql, timeout = con$query_timeout) {
   res$state <- "open"
   res$cols <- NULL; res$oids <- NULL
   con$update_count <- -1L
+  con$notices <- character(0)            # (#988) the notices of this call only
   con$ext_load_err <- NULL; con$ext_refused <- NULL
   con$busy <- TRUE; con$framing_ok <- FALSE
   con$stream <- res
   tryCatch({
-    writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
-               .sw_utf8_bytes(sql), as.raw(0)), con$s)
-    flush(con$s)
+    .sw_wr(con, c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
+               .sw_utf8_bytes(sql), as.raw(0)))
+    .sw_fl(con)
   }, error = function(e) .sw_stream_fail(res, paste0("the send failed: ", conditionMessage(e))))
   con$framing_ok <- TRUE
   # Read to the row descriptor (or to the end of a statement with no rows),
@@ -782,6 +1381,11 @@ sw_clear_result <- function(res) {
 # (#816) Stop a streamed result on the server: the NPS cancel request, then the
 # rest of the answer is read and dropped. TRUE when the connection is usable.
 sw_cancel <- function(res) {
+  # (#988) A DBI result (dbSendQuery()) works too: its stream, if it has one.
+  if (isS4(res)) {
+    res <- res@ptr$stream
+    if (is.null(res)) return(invisible(TRUE))
+  }
   if (!identical(res$state, "open") || isTRUE(res$eof)) {
     if (identical(res$state, "open")) { res$state <- "cleared"; res$st$rows <- list() }
     return(invisible(!isTRUE(res$con$closed)))
@@ -789,9 +1393,15 @@ sw_cancel <- function(res) {
   ok <- .sw_stream_drain(res, cancel = TRUE)
   res$state <- "cancelled"
   res$st$rows <- list()
+  # (#1069) The cancel came after the end of the answer: the server rolled
+  # back the open transaction. That must not read as a clean cancel.
+  if (!is.null(res$late_cancel))
+    stop(.sw_error(paste0("the cancel request came after the end of the answer, and the server ",
+                          "rolled back the transaction (", res$late_cancel, ")"), sqlstate = "57014"))
   invisible(ok)
 }
 
+#' @export
 print.smartwire_result <- function(x, ...) {
   cat("<smartwire_result ", x$state, if (isTRUE(x$eof)) ", answer read" else "",
       ", ", length(x$st$rows), " row(s) buffered>\n", sep = "")
@@ -832,6 +1442,16 @@ print.smartwire_result <- function(x, ...) {
   .sw_wait(con)
 }
 
+# (#1069) One message of a streamed answer for .sw_cancel_gate(). keep =
+# FALSE drops the rows (sw_cancel()); TRUE keeps them (a timeout).
+.sw_stream_step <- function(res, keep) suspendInterrupts({
+  m <- .sw_msg(res$con)
+  if (is.null(m$body))
+    stop(sprintf("unexpected message '%s' in a streamed result", m$type), call. = FALSE)
+  if (keep || !(m$type %in% c("D", "Y"))) .sw_stream_handle(res, m$type, m$body)
+  m$type
+})
+
 # (#816) Read messages until `want` rows are buffered, or the answer ends.
 .sw_stream_fill <- function(res, want, until_cols = FALSE) {
   con <- res$con; st <- res$st
@@ -868,12 +1488,21 @@ print.smartwire_result <- function(x, ...) {
                                 list(message = "interrupted", call = NULL)))
       invokeRestart("abort")
     }
+    # (#1069) The timeout, but the rest of the answer is already received:
+    # read it, send no cancel; the rows stand.
+    g <- tryCatch(.sw_cancel_gate(con, function() .sw_stream_step(res, keep = TRUE)),
+                  interrupt = function(i) FALSE, error = function(e) e)
+    if (isTRUE(g)) next
+    if (inherits(g, "error")) .sw_stream_fail(res, conditionMessage(g))
     # The timeout: cancel, drain, 57014.
-    ok <- .sw_stream_drain(res, cancel = TRUE)
+    ok <- .sw_stream_drain(res, cancel = TRUE, gate = FALSE)
     res$state <- "failed"
     srv <- res$st$err
     res$why <- paste0("the statement was cancelled (", why, ")",
                       if (!is.null(srv)) paste0(": ", srv),
+                      if (!is.null(res$late_cancel))
+                        paste0("; the cancel came after the end of the answer, and the server ",
+                               "rolled back the transaction (", res$late_cancel, ")"),
                       if (!ok) "; the answer did not end in step, the connection is closed")
     res$why_sqlstate <- "57014"
     stop(.sw_error(res$why, sqlstate = "57014"))
@@ -930,10 +1559,18 @@ print.smartwire_result <- function(x, ...) {
 #     then the drain runs as for sw_query() (#263): one deadline, a second
 #     cancel request at half of it.
 # A Ctrl-C does not cut the drain. TRUE when 'Z' was read.
-.sw_stream_drain <- function(res, cancel) suspendInterrupts({
+.sw_stream_drain <- function(res, cancel, gate = TRUE) suspendInterrupts({
   con <- res$con; st <- res$st
   if (isTRUE(res$eof)) return(TRUE)
   if (isTRUE(con$closed) || isTRUE(con$sock_closed)) return(FALSE)
+  res$late_cancel <- NULL
+  if (cancel && gate) {
+    # (#1069) No cancel when the rest of the answer is already received.
+    g <- tryCatch(.sw_cancel_gate(con, function() .sw_stream_step(res, keep = FALSE)),
+                  interrupt = function(i) FALSE, error = function(e) e)
+    if (isTRUE(g)) { st$rows <- list(); return(TRUE) }
+    if (inherits(g, "error")) return(.sw_stream_drain_broken(res, g))
+  }
   if (cancel) {
     if (isTRUE(con$in_tx))
       .sw_warn("the cancel request inside a transaction makes the server roll it back")
@@ -958,7 +1595,12 @@ print.smartwire_result <- function(x, ...) {
     }, interrupt = function(i) NA,
        smartwire_timeout = function(e) "timeout",
        error = function(e) e)
-    if (isTRUE(r)) { st$rows <- list(); return(TRUE) }
+    if (isTRUE(r)) {
+      st$rows <- list()
+      # (#1069) The cancel can have crossed the end of the answer.
+      if (cancel) res$late_cancel <- .sw_late_cancel_wait(con, st)
+      return(TRUE)
+    }
     if (identical(r, "timeout")) {
       # The last resort: the server sent nothing for the whole deadline.
       # (#816, owner decision) This is an ERROR for the caller, not only a
@@ -977,23 +1619,26 @@ print.smartwire_result <- function(x, ...) {
       if (identical(con$stream, res)) con$stream <- NULL
       return(FALSE)
     }
-    if (inherits(r, "error")) {
-      # (PR #836 review) A reset or a broken message in the drain is an
-      # error for the caller, never a clean clear. The stream position is
-      # lost, so the socket closes here (it cannot leak).
-      msg <- paste0("the connection failed while the driver read the rest of a streamed ",
-                    "result (", conditionMessage(r), "); the driver closed the connection. ",
-                    "The server may still run the statement, and it rolls back an open transaction")
-      .sw_sock_close(con)
-      con$closed <- TRUE; con$busy <- FALSE
-      con$broken <- msg
-      res$drain_err <- msg
-      con$in_tx <- FALSE; con$tx_failed <- FALSE
-      if (identical(con$stream, res)) con$stream <- NULL
-      return(FALSE)
-    }
+    if (inherits(r, "error")) return(.sw_stream_drain_broken(res, r))
   }
 })
+
+# (PR #836 review) A reset or a broken message in the drain is an error for
+# the caller, never a clean clear. The stream position is lost, so the socket
+# closes here (it cannot leak). FALSE.
+.sw_stream_drain_broken <- function(res, r) {
+  con <- res$con
+  msg <- paste0("the connection failed while the driver read the rest of a streamed ",
+                "result (", conditionMessage(r), "); the driver closed the connection. ",
+                "The server may still run the statement, and it rolls back an open transaction")
+  .sw_sock_close(con)
+  con$closed <- TRUE; con$busy <- FALSE
+  con$broken <- msg
+  res$drain_err <- msg
+  con$in_tx <- FALSE; con$tx_failed <- FALSE
+  if (identical(con$stream, res)) con$stream <- NULL
+  FALSE
+}
 
 # (#488) The driver sets DateStyle ISO at connect and parses ISO date text
 # only. After a SQL SET DATESTYLE the server sends dates in another form, and
@@ -1221,6 +1866,7 @@ print.smartwire_result <- function(x, ...) {
     stop(.sw_error("sql must be one character string (not NA)"))
   if (.sw_blank(sql))
     stop(.sw_error("empty SQL statement: nothing was sent to the server"))
+  .sw_late_cancel_check(con, sql)        # (#1069) a late 'E' of an earlier cancel
   # (#237) In a failed transaction NPS ignores every statement and still
   # answers with a tag ("*ABORT STATE*"), and it answers COMMIT with "COMMIT"
   # while it rolls back. So refuse the statement here and send nothing, and
@@ -1255,6 +1901,7 @@ print.smartwire_result <- function(x, ...) {
   st$n_done <- 0L
   st$commit_ignored <- NULL              # (#282) a "COMMIT ignored" notice of this statement
   con$update_count <- -1L
+  con$notices <- character(0)            # (#988) the notices of this call only
   on.exit(if (!is.null(st$unload_fh)) try(close(st$unload_fh), silent = TRUE), add = TRUE)
   # (#237) Until 'Z' is read, the stream position is unknown. When the send or
   # the read stops early (an I/O error, a protocol error), the next call would
@@ -1275,9 +1922,9 @@ print.smartwire_result <- function(x, ...) {
   on.exit({ con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE }, add = TRUE)
   # ['P'][0xFFFFFFFF marker][sql][NUL] — the simple-query message
   tryCatch({
-    writeBin(c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
-               .sw_utf8_bytes(sql), as.raw(0)), con$s)
-    flush(con$s)
+    .sw_wr(con, c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
+               .sw_utf8_bytes(sql), as.raw(0)))
+    .sw_fl(con)
   }, error = function(e) .sw_lost(con, st, e))
   con$framing_ok <- TRUE
 
@@ -1292,13 +1939,23 @@ print.smartwire_result <- function(x, ...) {
   # tryCatch() below catches it.
   suspendInterrupts(repeat {
     why <- tryCatch({
+      complete <- FALSE
       if (!is.null(st$cancelled) && !isTRUE(st$cancel_sent)) {
-        st$cancel_sent <- TRUE
-        .sw_start_drain(con)
-        .sw_cancel(con)                  # cut by an interrupt: the resend covers it
+        # (#1069) No cancel for an answer that is already received: read
+        # it first. The 'Z' came: the statement ended, its result stands.
+        # (No return() here: it would leave .sw_run_core() with this text
+        # as the result of the call.)
+        if (!isTRUE(st$gated)) {
+          st$gated <- TRUE
+          complete <- .sw_cancel_gate(con, function() .sw_answer_step(con, st))
+        }
+        if (!complete) {
+          st$cancel_sent <- TRUE
+          .sw_start_drain(con)
+          .sw_cancel(con)                # cut by an interrupt: the resend covers it
+        }
       }
-      .sw_answer(con, st)
-      NULL
+      if (complete) "complete" else { .sw_answer(con, st); NULL }
     }, interrupt = function(i) "interrupted",
        smartwire_timeout = function(e)
          if (isTRUE(st$cancel_sent)) "the drain deadline passed"
@@ -1306,6 +1963,7 @@ print.smartwire_result <- function(x, ...) {
          else sprintf("the query_timeout of %s s passed", format(con$query_timeout)),
        error = function(e) e)
     if (is.null(why)) break
+    if (identical(why, "complete")) { st$cancelled <- NULL; break }
     # An interrupt after 'Z': the answer is complete, so report it below.
     if (identical(why, "interrupted") && !isTRUE(con$busy)) break
     if (inherits(why, "error")) {
@@ -1353,6 +2011,9 @@ print.smartwire_result <- function(x, ...) {
     st$cancelled <- why
   })
   con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE
+  # (#1069) A cancel that crossed the end of the answer inside a transaction:
+  # read the late 'E' (at most 0.5 s), so the next statement cannot take it.
+  if (isTRUE(st$cancel_sent)) st$late <- .sw_late_cancel_wait(con, st)
 
   # (#292) A failed local-file load: the local reason first, then the text
   # that the server answered ('E', usually "Transaction rolled back by client").
@@ -1373,6 +2034,10 @@ print.smartwire_result <- function(x, ...) {
     con$ext_refused <- NULL
     stop(.sw_error(why, st$results))
   }
+  if (!is.null(st$late))
+    stop(.sw_error(paste0("the statement was cancelled (", st$cancelled, ") after the end ",
+                          "of its answer, and the server rolled back the transaction (",
+                          st$late, ")"), st$results, "57014"))
   err <- st$err
   # (#237) The server failed the COMMIT itself while the transaction is
   # open by our tags. NPS (like PostgreSQL) ends the transaction there;
@@ -1505,12 +2170,18 @@ print.smartwire_result <- function(x, ...) {
 .sw_answer <- function(con, st) {
   repeat {
     .sw_wait(con)
+    if (.sw_answer_step(con, st) == "Z") return(invisible())
+  }
+}
+
+# One message of the answer, the external-table channel included. Gives the
+# message type. (#1069) .sw_cancel_gate() reads with it too.
+.sw_answer_step <- function(con, st) {
     ch <- suspendInterrupts({
       m <- .sw_msg(con)
       if (!is.null(m$body)) .sw_handle(con, st, m$type, m$body)
       m$type
     })
-    if (ch == "Z") return(invisible())
     if (ch %in% c("u", "U", "l", "x", "e")) {
       if (ch == "u") {
         st$unload_fh <- .ext_unload_init(con)
@@ -1532,7 +2203,7 @@ print.smartwire_result <- function(x, ...) {
       }
       con$framing_ok <- TRUE
     }
-  }
+    ch
 }
 
 # Append a row to the rows of the statement. The list leaves the environment
@@ -1626,8 +2297,14 @@ print.smartwire_result <- function(x, ...) {
         # failed in the middle of the answer.
         v <- if (incl > 4L) body[p:(p + incl - 5L)] else raw(0)
         p <- p + incl - 4L
-        # on our UTF-8 session every 'D'-format value is UTF-8
-        row[i] <- .sw_text_row_value(.r_utf8(v), st$oids[i])
+        # On our UTF-8 session every 'D'-format value is UTF-8. (#1004) Check
+        # it: before, invalid bytes reached the caller in silence.
+        # (#1063) Not the JSON types: the server sends their stored bytes,
+        # LATIN9 or UTF-8, in this path too (rule 9.11).
+        what <- .SW_JSON_OID_WHAT[[as.character(st$oids[i])]]
+        row[i] <- if (!is.null(what)) .sw_json_decode(v, con$json_enc, i, st$cols[i], what)
+                  else .sw_text_row_value(
+                    .sw_utf8_strict(v, i, st$cols[i], "a text-format value"), st$oids[i])
       }
     }
     row
@@ -1640,7 +2317,7 @@ print.smartwire_result <- function(x, ...) {
       stop("protocol error: dbos tuple 'Y' before a row descriptor 'T'", call. = FALSE)
     if (is.null(st$dbos)) stop("'Y' before 'X'")
     row <- .sw_decode_guard(st, .dbos_decode(st$dbos, body, length(st$cols),
-                                             con$char_enc, st$cols))
+                                             con$char_enc, st$cols, con$json_enc))
     if (!is.null(row)) .sw_push_row(st, row)
   } else if (ch == "C") {              # CommandComplete: tag like "INSERT 0 5"
     tag <- .raw_str(body)
@@ -1721,9 +2398,23 @@ print.smartwire_result <- function(x, ...) {
     # statement.
     text <- trimws(.r_utf8(.sw_cut_nul(body)))
     if (grepl("commit ignored", text, ignore.case = TRUE)) st$commit_ignored <- text
+    # (#988) Keep the notice for sw_notices(): the last 100 of the call
+    # (rule 9.7 of docs/session-settings.md). Before, every other notice was
+    # lost, and a caller could not see a "skipping" or a procedure message.
+    n <- c(con$notices, text)
+    con$notices <- if (length(n) > .SW_MAX_NOTICES) n[(length(n) - .SW_MAX_NOTICES + 1L):length(n)] else n
   }
   # 'P' portal, 'L' log: nothing to keep.
   invisible()
+}
+
+# (#988) The NOTICE texts of the last call (sw_query(), sw_execute(),
+# sw_send_query() ...), oldest first: at most the last 100. character(0)
+# when the server sent none. A DBI connection works too.
+.SW_MAX_NOTICES <- 100L
+sw_notices <- function(con) {
+  if (isS4(con)) con <- con@ptr
+  if (is.null(con$notices)) character(0) else con$notices
 }
 
 # Affected-row count of the last call: the total of its INSERT, UPDATE and
@@ -1870,8 +2561,8 @@ sw_query_params <- function(con, sql, params) {
 
 .sw_send <- function(con, payload) {
   # wire = [int32 totalLen][payload]; totalLen counts its own 4 bytes
-  writeBin(c(.pack_i32(length(payload) + 4L), as.raw(payload)), con$s)
-  flush(con$s)
+  .sw_wr(con, c(.pack_i32(length(payload) + 4L), as.raw(payload)))
+  .sw_fl(con)
 }
 
 # (#263) Wait until the socket has data, without a read. The old code read
@@ -1898,7 +2589,7 @@ sw_query_params <- function(con, sql, params) {
     }
     if (!is.null(con$resend_at))
       step <- max(0, min(step, as.numeric(con$resend_at - Sys.time(), units = "secs")))
-    if (isTRUE(socketSelect(list(con$s), timeout = step))) return(invisible())
+    if (isTRUE(.sw_sel(con, step))) return(invisible())
   }
 }
 
@@ -1914,8 +2605,8 @@ sw_query_params <- function(con, sql, params) {
       stop(structure(class = c("smartwire_timeout", "error", "condition"),
                      list(message = "smartwire: no answer before the deadline",
                           call = NULL)))
-    if (!isTRUE(socketSelect(list(con$s), timeout = min(left, 1)))) next
-    b <- readBin(con$s, "raw", 1L)
+    if (!isTRUE(.sw_sel(con, min(left, 1)))) next
+    b <- .sw_rd(con, 1L)
     if (length(b) == 0) stop("connection closed mid-message")
     if (got == cap) { cap <- min(n, cap * 2); buf <- c(buf, raw(cap - got)) }
     got <- got + 1L
@@ -1933,7 +2624,7 @@ sw_query_params <- function(con, sql, params) {
 .SW_EXT_TYPES <- charToRaw("uUlxe")       # the external-table channel
 .SW_MAX_BODY <- 1073741824                # 1 GiB: a larger length is a broken stream
 .sw_msg <- function(con) {
-  b <- readBin(con$s, "raw", 1L)
+  b <- .sw_rd(con, 1L)
   if (length(b) == 0L) {
     # Nothing runs on the server any more, so a close is safe.
     con$busy <- FALSE; con$closed <- TRUE
@@ -1957,6 +2648,8 @@ sw_query_params <- function(con, sql, params) {
          call. = FALSE)
   body <- if (len == 0) raw(0) else .sw_read(con, len)
   con$framing_ok <- TRUE
+  # (#1069) The bytes read, for the 8 MiB bound of .sw_cancel_gate().
+  con$rx <- if (is.null(con$rx)) 9 + len else con$rx + 9 + len
   list(type = rawToChar(b), body = body)
 }
 
@@ -1967,7 +2660,7 @@ sw_query_params <- function(con, sql, params) {
   if (isTRUE(con$draining) && !is.null(con$deadline)) return(.sw_read_to_deadline(con, n))
   buf <- raw(0)
   while (length(buf) < n) {
-    chunk <- readBin(con$s, "raw", n - length(buf))
+    chunk <- .sw_rd(con, n - length(buf))
     if (length(chunk) == 0) stop("connection closed mid-message")
     buf <- c(buf, chunk)
   }
@@ -2268,7 +2961,8 @@ sw_query_params <- function(con, sql, params) {
     stop("external-table path refused: '", path, "' is a FIFO with no reader; ",
          "start the reader before the statement", call. = FALSE)
   on.exit(try(close(probe), silent = TRUE), add = TRUE)
-  if (is.function(.sw_test_hook)) .sw_test_hook("after_probe", path)
+  hook <- .sw_test_hook
+  if (is.function(hook)) hook("after_probe", path)
   # (#656 re-review) The reader can leave between the probe and the open, and
   # then the blocking "ab" open would wait for ever. A read end of our own,
   # opened non-blocking (that never waits), keeps the open from blocking. It
@@ -2354,7 +3048,7 @@ sw_query_params <- function(con, sql, params) {
   }
   con$ext_new_created <- NULL
   # (#862 review) A failed acknowledgement must not leave the file open.
-  tryCatch({ writeBin(as.raw(c(0, 0, 0, 0)), con$s); flush(con$s) },
+  tryCatch({ .sw_wr(con, as.raw(c(0, 0, 0, 0))); .sw_fl(con) },
            error = function(e) { try(close(fh), silent = TRUE); stop(e) })
   fh
 }
@@ -2392,7 +3086,7 @@ sw_query_params <- function(con, sql, params) {
   .sw_read(con, 4)                         # fixed pad
   name <- .sw_read_cstr(con, "load file name")   # (#95) capped
   .sw_read(con, 4)                         # host version
-  writeBin(.pack_i32(1L), con$s); flush(con$s)   # client version = 1
+  .sw_wr(con, .pack_i32(1L)); .sw_fl(con)   # client version = 1
   .sw_read(con, 4)                         # format (unused)
   block <- .unpack_i32(.sw_read(con, 4))
   # (#44) The server picks the block size. 0 or a negative value never reaches
@@ -2423,7 +3117,7 @@ sw_query_params <- function(con, sql, params) {
       repeat {
         data <- readBin(fh, "raw", block)
         if (length(data) > 0)
-          writeBin(c(.pack_i32(.SW$EXTAB_DATA), .pack_i32(length(data)), data), con$s)
+          .sw_wr(con, c(.pack_i32(.SW$EXTAB_DATA), .pack_i32(length(data)), data))
         if (length(data) < block) break        # short block = EOF
       }
     }, error = function(e) if (is.null(err)) err <<- e),
@@ -2436,7 +3130,7 @@ sw_query_params <- function(con, sql, params) {
     return(.ext_load_fail(con, m))
   }
   close(fh)
-  writeBin(.pack_i32(.SW$EXTAB_DONE), con$s); flush(con$s)
+  .sw_wr(con, .pack_i32(.SW$EXTAB_DONE)); .sw_fl(con)
 }
 
 # (#292) The EXTAB_ERROR answer to a load request: exactly 12 bytes, the
@@ -2462,7 +3156,7 @@ sw_query_params <- function(con, sql, params) {
 # deadline, and only then closes (see the smartwire_timeout case there).
 .ext_load_fail <- function(con, msg) {
   if (is.null(con$ext_load_err)) con$ext_load_err <- msg   # keep the FIRST
-  writeBin(.SW_EXT_LOAD_ERROR_FRAME, con$s); flush(con$s)
+  .sw_wr(con, .SW_EXT_LOAD_ERROR_FRAME); .sw_fl(con)
   .sw_start_drain(con)
   invisible(NULL)
 }
@@ -2619,7 +3313,7 @@ sw_query_params <- function(con, sql, params) {
 
 # enc (#955) is the decode of CHAR, VARCHAR and VARFIXEDCHAR: "latin9" (also
 # for NULL), "latin1" or "utf8". names are the column names for the error text.
-.dbos_decode <- function(d, body, cols, enc = "latin9", names = NULL) {
+.dbos_decode <- function(d, body, cols, enc = "latin9", names = NULL, json_enc = "auto") {
   rec_len <- .unpack_i32(body[1:4])
   rec <- body[5:(4 + rec_len)]
   row <- rep(NA_character_, cols)
@@ -2662,10 +3356,19 @@ sw_query_params <- function(con, sql, params) {
         if (t == .SW$T_VARFIXEDCHAR && nchar(s) < flen)
           s <- paste0(s, strrep(" ", flen - nchar(s)))
         s
-      } else if (t %in% c(.SW$T_NCHAR, .SW$T_NVARCHAR, .SW$T_JSON,
-                          .SW$T_JSONB, .SW$T_JSONPATH)) {
+      } else if (t %in% c(.SW$T_JSON, .SW$T_JSONB, .SW$T_JSONPATH)) {
+        # (#1063, rule 9.11) No fixed encoding on the wire: UTF-8, else
+        # LATIN9, or the one decode that json_encoding forces.
+        len <- .le16(rec, pos) - 2L
+        if (len > 0L) .sw_json_decode(rec[(pos + 3):(pos + 2 + len)], json_enc, i, names[i],
+                                      .SW_UTF8_TYPE_WHAT[[as.character(t)]]) else ""
+      } else if (t %in% c(.SW$T_NCHAR, .SW$T_NVARCHAR)) {
         len <- .le16(rec, pos) - 2L                  # UTF-8 on the wire
-        s <- if (len > 0L) .r_utf8(rec[(pos + 3):(pos + 2 + len)]) else ""
+        # (#1004) These types are always UTF-8 on the wire, whatever
+        # char_varchar_encoding says. Bytes that are not valid UTF-8 are an
+        # error (22021) that names the column, never a silent bad string.
+        s <- if (len > 0L) .sw_utf8_strict(rec[(pos + 3):(pos + 2 + len)], i, names[i],
+                                            .SW_UTF8_TYPE_WHAT[[as.character(t)]]) else ""
         if (t == .SW$T_NCHAR) {                      # pad in CHARS (size = n chars)
           # (#455) Measured live on NPS 7.2 and 11.2: the size of NCHAR(n) is n
           # characters, not 4 * n bytes. flen %/% 4 padded NCHAR(6) to 1.
@@ -2719,9 +3422,17 @@ sw_query_params <- function(con, sql, params) {
         }
         s <- .big_from_words(ws)
         .fmt_decimal(s, scale, neg)
-      } else {                                        # unknown: varying text
+      } else if (t == .SW$T_UNKNOWN) {
+        # (#1004) An untyped literal (type 18). NPS sends it like VARCHAR, in
+        # the database encoding (measured 2026-12-11), so it decodes through
+        # char_varchar_encoding as the Python driver does.
         len <- max(.le16(rec, pos) - 2L, 0L)
-        if (len > 0L) .r_utf8(rec[(pos + 3):(pos + 2 + len)]) else ""
+        if (len > 0L) .sw_char_decode(rec[(pos + 3):(pos + 2 + len)], enc, i, names[i]) else ""
+      } else {                                        # another type code: varying text
+        # (#1004) Strict UTF-8: invalid bytes must never reach the caller.
+        len <- max(.le16(rec, pos) - 2L, 0L)
+        if (len > 0L) .sw_utf8_strict(rec[(pos + 3):(pos + 2 + len)], i, names[i],
+                                      sprintf("a value of type code %d", t)) else ""
       }
   }
   row
@@ -2854,16 +3565,67 @@ sw_query_params <- function(con, sql, params) {
   if (identical(enc, "latin1")) return(.latin9(bytes, .LATIN1_HIGH))
   if (!identical(enc, "utf8"))
     stop("smartwire: internal error: unknown CHAR/VARCHAR encoding ", enc, call. = FALSE)
+  .sw_utf8_strict(bytes, col, name, "a CHAR or VARCHAR value",
+                  "; set char_varchar_encoding to the encoding of the database")
+}
+
+# (#1063) The accepted values of json_encoding; the match ignores case. An
+# unknown value is an error before any network I/O, never a silent "auto".
+.SW_JSON_ENCODINGS <- c("auto" = "auto", "utf8" = "utf8", "utf-8" = "utf8",
+                        "latin9" = "latin9", "latin-9" = "latin9", "iso-8859-15" = "latin9")
+.sw_json_encoding <- function(v) {
+  if (is.character(v) && length(v) == 1L && !is.na(v)) {
+    enc <- .SW_JSON_ENCODINGS[tolower(v)]
+    if (!is.na(enc)) return(unname(enc))
+  }
+  stop("smartwire: invalid json_encoding ", paste(deparse(v), collapse = " "),
+       "; allowed values: auto (default), utf8, latin9; no connection was opened",
+       call. = FALSE)
+}
+
+# (#1063) The type OIDs of JSON, JSONB and JSONPATH in a row descriptor, for
+# the text-row path.
+.SW_JSON_OID_WHAT <- list("2652" = "a JSON value", "2653" = "a JSONB value",
+                          "2654" = "a JSONPATH value")
+
+# (#1063, rule 9.11) Decode the bytes of one JSON, JSONB or JSONPATH value.
+# auto: UTF-8 when the bytes are valid UTF-8, else LATIN9 (every byte has a
+# LATIN9 character, so this never fails). utf8: strict, 22021 for invalid
+# bytes. latin9: always LATIN9.
+.sw_json_decode <- function(bytes, json_enc, col = NA_integer_, name = NULL, what = "a JSON value") {
+  if (identical(json_enc, "latin9")) return(.latin9(bytes))
+  if (identical(json_enc, "utf8"))
+    return(.sw_utf8_strict(bytes, col, name, what,
+                           "; json_encoding is utf8, set it to auto or latin9"))
+  if (!is.null(json_enc) && !identical(json_enc, "auto"))
+    stop("smartwire: internal error: unknown JSON encoding ", json_enc, call. = FALSE)
+  s <- rawToChar(bytes)
+  if (!validUTF8(s)) return(.latin9(bytes))
+  Encoding(s) <- "UTF-8"
+  s
+}
+
+# (#1004) The words for the value in the error text of each UTF-8 type.
+.SW_UTF8_TYPE_WHAT <- list("25" = "an NCHAR value", "26" = "an NVARCHAR value",
+                           "30" = "a JSON value", "31" = "a JSONB value",
+                           "32" = "a JSONPATH value")
+
+# (#955, #1004) The bytes of one value as an R string marked UTF-8. Bytes that
+# are not valid UTF-8 stop with a "smartwire_decode_error" (SQLSTATE 22021)
+# that names the column, the kind of value and the first bad offset, never the
+# bytes (values can be personal data). An R string with such bytes would print
+# as escapes or turn into U+FFFD later, and the caller would not see the
+# fault. The caller (.sw_decode_guard) reads the answer to 'Z' before it
+# raises, and the error does not mark the transaction failed.
+.sw_utf8_strict <- function(bytes, col = NA_integer_, name = NULL, what = "a value", hint = "") {
   s <- rawToChar(bytes)
   if (!validUTF8(s)) {
     at <- .sw_utf8_bad_at(bytes)
     if (is.na(at)) at <- 0L
-    what <- if (is.null(name) || is.na(name)) sprintf("column %d", col)
-            else sprintf("column %d (%s)", col, name)
-    msg <- sprintf(paste0("%s: the bytes of a CHAR or VARCHAR value are not valid UTF-8 ",
-                          "(byte 0x%02X at byte offset %d); set char_varchar_encoding ",
-                          "to the encoding of the database (SQLSTATE 22021)"),
-                   what, as.integer(bytes[at + 1L]), at)
+    where <- if (is.null(name) || is.na(name)) sprintf("column %d", col)
+             else sprintf("column %d (%s)", col, name)
+    msg <- sprintf("%s: the bytes of %s are not valid UTF-8 (byte 0x%02X at byte offset %d)%s (SQLSTATE 22021)",
+                   where, what, as.integer(bytes[at + 1L]), at, hint)
     stop(structure(class = c("smartwire_decode_error", "error", "condition"),
                    list(message = msg, call = NULL, sqlstate = "22021")))
   }
@@ -3091,3 +3853,25 @@ sw_query_params <- function(con, sql, params) {
   }
   paste(out, collapse = "")
 }
+
+# ---- (#988) source() of this file alone ------------------------------------------
+# sw_connect() needs R/session.R (the session settings). The package loads
+# every file of R/. A script that runs source("R/smartwire.R") gets
+# R/session.R from the same folder here, into the same environment, so the
+# one source() line of the README and of the tests still gives a working
+# driver. `ofile` exists only in the frame of a source() call, so this does
+# nothing while R installs the package.
+.sw_source_siblings <- function(env) {
+  of <- NULL
+  for (i in rev(seq_len(sys.nframe()))) {
+    of <- get0("ofile", envir = sys.frame(i), inherits = FALSE)
+    if (is.character(of) && length(of) == 1L) break
+    of <- NULL
+  }
+  if (is.null(of) || !identical(basename(of), "smartwire.R")) return(invisible(FALSE))
+  sib <- file.path(dirname(of), "session.R")
+  if (!file.exists(sib)) return(invisible(FALSE))
+  source(sib, local = env)
+  invisible(TRUE)
+}
+.sw_source_siblings(environment())

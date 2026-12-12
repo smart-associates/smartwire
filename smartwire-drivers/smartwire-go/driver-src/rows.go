@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"time"
 
-	"biz.smartassociates/smartwire-go/v12/oid"
+	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/oid"
 )
 
 // The typmod of a column holds the declared size or the numeric precision and

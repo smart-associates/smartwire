@@ -14,6 +14,7 @@ from contextlib import redirect_stdout
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "smartwire-python-async"))
+sys.path.insert(0, HERE)
 import smartwire_async as sa  # noqa: E402
 from smartwire_airbyte import connector  # noqa: E402
 
@@ -29,6 +30,14 @@ class _Res:
 
 
 class _Conn:
+    def stream(self, sql, params=None, fetch_size=1000, timeout=None):
+        if params is not None:   # as smartwire_async 0.3.27 stream(sql, params)
+            sql = smartwire_async._render_params(sql, params)
+        # #992: the read streams its rows.
+        from _fake_stream import FakeRowStream
+        r = _Res()
+        return FakeRowStream(r.columns, r.rows, column_info=r.column_info)
+
     async def query(self, sql):
         return _Res()
 

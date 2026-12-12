@@ -1,0 +1,1163 @@
+{
+ "_about": "Catalog rows of the I944 test objects, recorded on NPS 11.2.1.10 by test/catalog_944_live.py objects (issue #944). The database name is replaced by TESTDB and each owner by OWNER.",
+ "calls": [
+  {
+   "key": "nps_version",
+   "params": {},
+   "rows": [
+    {
+     "version": "Release 11.2.1.10 [Build 300]"
+    }
+   ]
+  },
+  {
+   "key": "table",
+   "params": {
+    "relation": "I944_PARENT",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5276973,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_PARENT"
+    }
+   ]
+  },
+  {
+   "key": "columns",
+   "params": {
+    "relation": "I944_PARENT",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attcolleng": 4,
+     "attname": "ID",
+     "attnotnull": true,
+     "attnum": 1,
+     "atttypid": 23,
+     "coldefault": null,
+     "database": "TESTDB",
+     "description": null,
+     "format_type": "INTEGER",
+     "relation": "I944_PARENT",
+     "relation_type": "TABLE",
+     "schema": "ADMIN"
+    },
+    {
+     "attcolleng": 10,
+     "attname": "CODE",
+     "attnotnull": true,
+     "attnum": 2,
+     "atttypid": 1043,
+     "coldefault": null,
+     "database": "TESTDB",
+     "description": null,
+     "format_type": "CHARACTER VARYING(10)",
+     "relation": "I944_PARENT",
+     "relation_type": "TABLE",
+     "schema": "ADMIN"
+    }
+   ]
+  },
+  {
+   "key": "primary_key",
+   "params": {
+    "relation": "I944_PARENT",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attname": "ID",
+     "conseq": 1,
+     "constraintname": "I944_PARENT_PK",
+     "database": "TESTDB",
+     "deferrable": "NOT DEFERRABLE",
+     "deferred": "INITIALLY IMMEDIATE",
+     "relation": "I944_PARENT",
+     "schema": "ADMIN"
+    }
+   ]
+  },
+  {
+   "key": "unique_keys",
+   "params": {
+    "relation": "I944_PARENT",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attname": "CODE",
+     "conseq": 1,
+     "constraintname": "I944_PARENT_UQ",
+     "database": "TESTDB",
+     "deferrable": "NOT DEFERRABLE",
+     "deferred": "INITIALLY IMMEDIATE",
+     "relation": "I944_PARENT",
+     "schema": "ADMIN"
+    }
+   ]
+  },
+  {
+   "key": "foreign_keys",
+   "params": {
+    "relation": "I944_PARENT",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "distribution_columns",
+   "params": {
+    "relation": "I944_PARENT",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attname": "ID",
+     "database": "TESTDB",
+     "distseqno": 1,
+     "schema": "ADMIN",
+     "tablename": "I944_PARENT"
+    }
+   ]
+  },
+  {
+   "key": "organize_columns",
+   "params": {
+    "relation": "I944_PARENT",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "referencing_keys",
+   "params": {
+    "relation": "I944_PARENT",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attname": "PID",
+     "conseq": 1,
+     "constraintname": "I944_T_FK",
+     "database": "TESTDB",
+     "deferrable": "NOT DEFERRABLE",
+     "deferred": "INITIALLY IMMEDIATE",
+     "del_type": "CASCADE",
+     "match_type": "UNSPECIFIED",
+     "pkattname": "ID",
+     "pkconseq": 1,
+     "pkdatabase": "TESTDB",
+     "pkrelation": "I944_PARENT",
+     "pkschema": "ADMIN",
+     "refconstrname": "I944_PARENT_PK",
+     "relation": "I944_T",
+     "schema": "ADMIN",
+     "updt_type": "NO ACTION"
+    }
+   ]
+  },
+  {
+   "key": "table",
+   "params": {
+    "relation": "I944_R",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5276996,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_R"
+    }
+   ]
+  },
+  {
+   "key": "columns",
+   "params": {
+    "relation": "I944_R",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attcolleng": 4,
+     "attname": "X",
+     "attnotnull": false,
+     "attnum": 1,
+     "atttypid": 23,
+     "coldefault": null,
+     "database": "TESTDB",
+     "description": null,
+     "format_type": "INTEGER",
+     "relation": "I944_R",
+     "relation_type": "TABLE",
+     "schema": "ADMIN"
+    }
+   ]
+  },
+  {
+   "key": "primary_key",
+   "params": {
+    "relation": "I944_R",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "unique_keys",
+   "params": {
+    "relation": "I944_R",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "foreign_keys",
+   "params": {
+    "relation": "I944_R",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "distribution_columns",
+   "params": {
+    "relation": "I944_R",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "organize_columns",
+   "params": {
+    "relation": "I944_R",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "referencing_keys",
+   "params": {
+    "relation": "I944_R",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "table",
+   "params": {
+    "relation": "I944_T",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "description": "issue 944 table",
+     "objid": 5276979,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_T"
+    }
+   ]
+  },
+  {
+   "key": "columns",
+   "params": {
+    "relation": "I944_T",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attcolleng": 4,
+     "attname": "ID",
+     "attnotnull": true,
+     "attnum": 1,
+     "atttypid": 23,
+     "coldefault": null,
+     "database": "TESTDB",
+     "description": null,
+     "format_type": "INTEGER",
+     "relation": "I944_T",
+     "relation_type": "TABLE",
+     "schema": "ADMIN"
+    },
+    {
+     "attcolleng": 20,
+     "attname": "CUST",
+     "attnotnull": true,
+     "attnum": 2,
+     "atttypid": 1043,
+     "coldefault": "'x'::\"NVARCHAR\"",
+     "database": "TESTDB",
+     "description": "customer's name",
+     "format_type": "CHARACTER VARYING(20)",
+     "relation": "I944_T",
+     "relation_type": "TABLE",
+     "schema": "ADMIN"
+    },
+    {
+     "attcolleng": 19,
+     "attname": "AMT",
+     "attnotnull": false,
+     "attnum": 3,
+     "atttypid": 1700,
+     "coldefault": "0",
+     "database": "TESTDB",
+     "description": null,
+     "format_type": "NUMERIC(12,3)",
+     "relation": "I944_T",
+     "relation_type": "TABLE",
+     "schema": "ADMIN"
+    },
+    {
+     "attcolleng": 8,
+     "attname": "CREATED",
+     "attnotnull": false,
+     "attnum": 4,
+     "atttypid": 1184,
+     "coldefault": "NOW()",
+     "database": "TESTDB",
+     "description": null,
+     "format_type": "TIMESTAMP",
+     "relation": "I944_T",
+     "relation_type": "TABLE",
+     "schema": "ADMIN"
+    },
+    {
+     "attcolleng": 4,
+     "attname": "PID",
+     "attnotnull": false,
+     "attnum": 5,
+     "atttypid": 23,
+     "coldefault": null,
+     "database": "TESTDB",
+     "description": null,
+     "format_type": "INTEGER",
+     "relation": "I944_T",
+     "relation_type": "TABLE",
+     "schema": "ADMIN"
+    },
+    {
+     "attcolleng": 30,
+     "attname": "NOTE",
+     "attnotnull": false,
+     "attnum": 6,
+     "atttypid": 2530,
+     "coldefault": null,
+     "database": "TESTDB",
+     "description": null,
+     "format_type": "NATIONAL CHARACTER VARYING(30)",
+     "relation": "I944_T",
+     "relation_type": "TABLE",
+     "schema": "ADMIN"
+    }
+   ]
+  },
+  {
+   "key": "primary_key",
+   "params": {
+    "relation": "I944_T",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attname": "ID",
+     "conseq": 1,
+     "constraintname": "I944_T_PK",
+     "database": "TESTDB",
+     "deferrable": "NOT DEFERRABLE",
+     "deferred": "INITIALLY IMMEDIATE",
+     "relation": "I944_T",
+     "schema": "ADMIN"
+    },
+    {
+     "attname": "CUST",
+     "conseq": 2,
+     "constraintname": "I944_T_PK",
+     "database": "TESTDB",
+     "deferrable": "NOT DEFERRABLE",
+     "deferred": "INITIALLY IMMEDIATE",
+     "relation": "I944_T",
+     "schema": "ADMIN"
+    }
+   ]
+  },
+  {
+   "key": "unique_keys",
+   "params": {
+    "relation": "I944_T",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attname": "AMT",
+     "conseq": 1,
+     "constraintname": "I944_T_UQ",
+     "database": "TESTDB",
+     "deferrable": "NOT DEFERRABLE",
+     "deferred": "INITIALLY IMMEDIATE",
+     "relation": "I944_T",
+     "schema": "ADMIN"
+    },
+    {
+     "attname": "CREATED",
+     "conseq": 2,
+     "constraintname": "I944_T_UQ",
+     "database": "TESTDB",
+     "deferrable": "NOT DEFERRABLE",
+     "deferred": "INITIALLY IMMEDIATE",
+     "relation": "I944_T",
+     "schema": "ADMIN"
+    }
+   ]
+  },
+  {
+   "key": "foreign_keys",
+   "params": {
+    "relation": "I944_T",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attname": "PID",
+     "conseq": 1,
+     "constraintname": "I944_T_FK",
+     "database": "TESTDB",
+     "deferrable": "NOT DEFERRABLE",
+     "deferred": "INITIALLY IMMEDIATE",
+     "del_type": "CASCADE",
+     "match_type": "UNSPECIFIED",
+     "pkattname": "ID",
+     "pkconseq": 1,
+     "pkdatabase": "TESTDB",
+     "pkrelation": "I944_PARENT",
+     "pkschema": "ADMIN",
+     "refconstrname": "I944_PARENT_PK",
+     "relation": "I944_T",
+     "schema": "ADMIN",
+     "updt_type": "NO ACTION"
+    }
+   ]
+  },
+  {
+   "key": "distribution_columns",
+   "params": {
+    "relation": "I944_T",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attname": "CUST",
+     "database": "TESTDB",
+     "distseqno": 1,
+     "schema": "ADMIN",
+     "tablename": "I944_T"
+    },
+    {
+     "attname": "ID",
+     "database": "TESTDB",
+     "distseqno": 2,
+     "schema": "ADMIN",
+     "tablename": "I944_T"
+    }
+   ]
+  },
+  {
+   "key": "organize_columns",
+   "params": {
+    "relation": "I944_T",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attname": "CREATED",
+     "database": "TESTDB",
+     "orgseqno": 1,
+     "schema": "ADMIN",
+     "tablename": "I944_T"
+    },
+    {
+     "attname": "AMT",
+     "database": "TESTDB",
+     "orgseqno": 2,
+     "schema": "ADMIN",
+     "tablename": "I944_T"
+    }
+   ]
+  },
+  {
+   "key": "referencing_keys",
+   "params": {
+    "relation": "I944_T",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attname": "select",
+     "conseq": 1,
+     "constraintname": "i944_mixed_fk",
+     "database": "TESTDB",
+     "deferrable": "NOT DEFERRABLE",
+     "deferred": "INITIALLY IMMEDIATE",
+     "del_type": "NO ACTION",
+     "match_type": "UNSPECIFIED",
+     "pkattname": "ID",
+     "pkconseq": 1,
+     "pkdatabase": "TESTDB",
+     "pkrelation": "I944_T",
+     "pkschema": "ADMIN",
+     "refconstrname": "I944_T_PK",
+     "relation": "I944_Mixed",
+     "schema": "ADMIN",
+     "updt_type": "NO ACTION"
+    },
+    {
+     "attname": "Col Q-x",
+     "conseq": 2,
+     "constraintname": "i944_mixed_fk",
+     "database": "TESTDB",
+     "deferrable": "NOT DEFERRABLE",
+     "deferred": "INITIALLY IMMEDIATE",
+     "del_type": "NO ACTION",
+     "match_type": "UNSPECIFIED",
+     "pkattname": "CUST",
+     "pkconseq": 2,
+     "pkdatabase": "TESTDB",
+     "pkrelation": "I944_T",
+     "pkschema": "ADMIN",
+     "refconstrname": "I944_T_PK",
+     "relation": "I944_Mixed",
+     "schema": "ADMIN",
+     "updt_type": "NO ACTION"
+    }
+   ]
+  },
+  {
+   "key": "table",
+   "params": {
+    "relation": "I944_Mixed",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5276997,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_Mixed"
+    }
+   ]
+  },
+  {
+   "key": "columns",
+   "params": {
+    "relation": "I944_Mixed",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attcolleng": 4,
+     "attname": "select",
+     "attnotnull": true,
+     "attnum": 1,
+     "atttypid": 23,
+     "coldefault": null,
+     "database": "TESTDB",
+     "description": null,
+     "format_type": "INTEGER",
+     "relation": "I944_Mixed",
+     "relation_type": "TABLE",
+     "schema": "ADMIN"
+    },
+    {
+     "attcolleng": 20,
+     "attname": "Col Q-x",
+     "attnotnull": true,
+     "attnum": 2,
+     "atttypid": 1043,
+     "coldefault": null,
+     "database": "TESTDB",
+     "description": null,
+     "format_type": "CHARACTER VARYING(20)",
+     "relation": "I944_Mixed",
+     "relation_type": "TABLE",
+     "schema": "ADMIN"
+    },
+    {
+     "attcolleng": 4,
+     "attname": "lower_c",
+     "attnotnull": false,
+     "attnum": 3,
+     "atttypid": 23,
+     "coldefault": null,
+     "database": "TESTDB",
+     "description": null,
+     "format_type": "INTEGER",
+     "relation": "I944_Mixed",
+     "relation_type": "TABLE",
+     "schema": "ADMIN"
+    }
+   ]
+  },
+  {
+   "key": "primary_key",
+   "params": {
+    "relation": "I944_Mixed",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "unique_keys",
+   "params": {
+    "relation": "I944_Mixed",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "foreign_keys",
+   "params": {
+    "relation": "I944_Mixed",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attname": "select",
+     "conseq": 1,
+     "constraintname": "i944_mixed_fk",
+     "database": "TESTDB",
+     "deferrable": "NOT DEFERRABLE",
+     "deferred": "INITIALLY IMMEDIATE",
+     "del_type": "NO ACTION",
+     "match_type": "UNSPECIFIED",
+     "pkattname": "ID",
+     "pkconseq": 1,
+     "pkdatabase": "TESTDB",
+     "pkrelation": "I944_T",
+     "pkschema": "ADMIN",
+     "refconstrname": "I944_T_PK",
+     "relation": "I944_Mixed",
+     "schema": "ADMIN",
+     "updt_type": "NO ACTION"
+    },
+    {
+     "attname": "Col Q-x",
+     "conseq": 2,
+     "constraintname": "i944_mixed_fk",
+     "database": "TESTDB",
+     "deferrable": "NOT DEFERRABLE",
+     "deferred": "INITIALLY IMMEDIATE",
+     "del_type": "NO ACTION",
+     "match_type": "UNSPECIFIED",
+     "pkattname": "CUST",
+     "pkconseq": 2,
+     "pkdatabase": "TESTDB",
+     "pkrelation": "I944_T",
+     "pkschema": "ADMIN",
+     "refconstrname": "I944_T_PK",
+     "relation": "I944_Mixed",
+     "schema": "ADMIN",
+     "updt_type": "NO ACTION"
+    }
+   ]
+  },
+  {
+   "key": "distribution_columns",
+   "params": {
+    "relation": "I944_Mixed",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attname": "Col Q-x",
+     "database": "TESTDB",
+     "distseqno": 1,
+     "schema": "ADMIN",
+     "tablename": "I944_Mixed"
+    }
+   ]
+  },
+  {
+   "key": "organize_columns",
+   "params": {
+    "relation": "I944_Mixed",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attname": "lower_c",
+     "database": "TESTDB",
+     "orgseqno": 1,
+     "schema": "ADMIN",
+     "tablename": "I944_Mixed"
+    }
+   ]
+  },
+  {
+   "key": "referencing_keys",
+   "params": {
+    "relation": "I944_Mixed",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "table",
+   "params": {
+    "relation": "I944 Q-T",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5277005,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944 Q-T"
+    }
+   ]
+  },
+  {
+   "key": "columns",
+   "params": {
+    "relation": "I944 Q-T",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "attcolleng": 4,
+     "attname": "A b",
+     "attnotnull": false,
+     "attnum": 1,
+     "atttypid": 23,
+     "coldefault": null,
+     "database": "TESTDB",
+     "description": null,
+     "format_type": "INTEGER",
+     "relation": "I944 Q-T",
+     "relation_type": "TABLE",
+     "schema": "ADMIN"
+    }
+   ]
+  },
+  {
+   "key": "primary_key",
+   "params": {
+    "relation": "I944 Q-T",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "unique_keys",
+   "params": {
+    "relation": "I944 Q-T",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "foreign_keys",
+   "params": {
+    "relation": "I944 Q-T",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "distribution_columns",
+   "params": {
+    "relation": "I944 Q-T",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "organize_columns",
+   "params": {
+    "relation": "I944 Q-T",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "referencing_keys",
+   "params": {
+    "relation": "I944 Q-T",
+    "schema": "ADMIN"
+   },
+   "rows": []
+  },
+  {
+   "key": "view",
+   "params": {
+    "schema": "ADMIN",
+    "view": "I944_V"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "definition": "SELECT I944_T.\"ID\", I944_T.CUST FROM ADMIN.I944_T WHERE (I944_T.AMT > '0'::NUMERIC);",
+     "description": "issue 944 view",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "viewname": "I944_V"
+    }
+   ]
+  },
+  {
+   "key": "view",
+   "params": {
+    "schema": "ADMIN",
+    "view": "I944_vMixed"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "definition": "SELECT \"I944_Mixed\".\"select\", \"I944_Mixed\".\"Col Q-x\" FROM ADMIN.\"I944_Mixed\";",
+     "description": null,
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "viewname": "I944_vMixed"
+    }
+   ]
+  },
+  {
+   "key": "procedure_definition",
+   "params": {
+    "arguments": "(INTEGER, CHARACTER VARYING(20))",
+    "procedure": "I944_P",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "arguments": "(INTEGER, CHARACTER VARYING(20))",
+     "database": "TESTDB",
+     "description": "issue 944 procedure",
+     "executedasowner": false,
+     "owner": "OWNER",
+     "procedure": "I944_P",
+     "proceduresignature": "I944_P(INTEGER, CHARACTER VARYING(20))",
+     "proceduresource": "\nDECLARE\n  n ALIAS FOR $1;\nBEGIN\n  RETURN n + 1;\nEND;\n",
+     "returns": "INTEGER",
+     "schema": "ADMIN",
+     "varargs": false
+    }
+   ]
+  },
+  {
+   "key": "sequence_attributes",
+   "params": {
+    "database": "TESTDB",
+    "schema": "ADMIN",
+    "sequence": "I944_SEQ"
+   },
+   "rows": [
+    {
+     "cache_value": 1,
+     "data_type": "BIGINT",
+     "datatype": 20,
+     "increment_by": 3,
+     "is_called": false,
+     "is_cycled": true,
+     "last_value": 5,
+     "max_value": 1000,
+     "min_value": 1,
+     "sequence_name": "I944_SEQ",
+     "start_with": 5
+    }
+   ]
+  },
+  {
+   "key": "synonym",
+   "params": {
+    "schema": "ADMIN",
+    "synonym": "I944_S"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "description": null,
+     "owner": "OWNER",
+     "refdatabase": "TESTDB",
+     "refobjname": "I944_T",
+     "refschema": "ADMIN",
+     "schema": "ADMIN",
+     "synonym_name": "I944_S"
+    }
+   ]
+  },
+  {
+   "key": "databases",
+   "params": {
+    "database_pattern": "TESTDB"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "defschema": "ADMIN",
+     "encoding": 0,
+     "objid": 5251083,
+     "owner": "OWNER"
+    }
+   ]
+  },
+  {
+   "key": "schemas",
+   "params": {
+    "schema_pattern": "ADMIN"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "schemaid": 5251082
+    }
+   ]
+  },
+  {
+   "key": "tables",
+   "params": {
+    "schema_pattern": "ADMIN",
+    "table_pattern": "I944%"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5277005,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944 Q-T"
+    },
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5277020,
+     "objtype": "EXTERNAL TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_EXT"
+    },
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5276997,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_Mixed"
+    },
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5276973,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_PARENT"
+    },
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5276996,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_R"
+    },
+    {
+     "database": "TESTDB",
+     "description": "issue 944 table",
+     "objid": 5276979,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_T"
+    }
+   ]
+  },
+  {
+   "key": "views",
+   "params": {
+    "schema_pattern": "ADMIN",
+    "view_pattern": "I944%"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "description": "issue 944 view",
+     "objid": 5277012,
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "viewname": "I944_V"
+    },
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5277006,
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "viewname": "I944_vMixed"
+    }
+   ]
+  },
+  {
+   "key": "procedures",
+   "params": {
+    "procedure_pattern": "I944%",
+    "schema_pattern": "ADMIN"
+   },
+   "rows": [
+    {
+     "arguments": "(INTEGER, CHARACTER VARYING(20))",
+     "database": "TESTDB",
+     "description": "issue 944 procedure",
+     "executedasowner": false,
+     "numargs": 2,
+     "objid": 5277018,
+     "owner": "OWNER",
+     "procedure": "I944_P",
+     "proceduresignature": "I944_P(INTEGER, CHARACTER VARYING(20))",
+     "returns": "INTEGER",
+     "schema": "ADMIN",
+     "varargs": false
+    }
+   ]
+  },
+  {
+   "key": "synonyms",
+   "params": {
+    "schema_pattern": "ADMIN",
+    "synonym_pattern": "I944%"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5277009,
+     "owner": "OWNER",
+     "refdatabase": "TESTDB",
+     "refobjname": "I944_T",
+     "refschema": "ADMIN",
+     "schema": "ADMIN",
+     "synonym_name": "I944_S"
+    }
+   ]
+  },
+  {
+   "key": "sequences",
+   "params": {
+    "schema_pattern": "ADMIN",
+    "sequence_pattern": "I944%"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "objid": 5277015,
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "seqname": "I944_SEQ"
+    }
+   ]
+  },
+  {
+   "key": "tables",
+   "params": {
+    "database": "TESTDB",
+    "table_pattern": "I944%"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5277005,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944 Q-T"
+    },
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5277020,
+     "objtype": "EXTERNAL TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_EXT"
+    },
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5276997,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_Mixed"
+    },
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5276973,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_PARENT"
+    },
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5276996,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_R"
+    },
+    {
+     "database": "TESTDB",
+     "description": "issue 944 table",
+     "objid": 5276979,
+     "objtype": "TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_T"
+    }
+   ]
+  },
+  {
+   "key": "table",
+   "params": {
+    "relation": "I944_EXT",
+    "schema": "ADMIN"
+   },
+   "rows": [
+    {
+     "database": "TESTDB",
+     "description": null,
+     "objid": 5277020,
+     "objtype": "EXTERNAL TABLE",
+     "owner": "OWNER",
+     "schema": "ADMIN",
+     "tablename": "I944_EXT"
+    }
+   ]
+  }
+ ]
+}

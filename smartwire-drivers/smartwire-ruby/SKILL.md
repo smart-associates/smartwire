@@ -24,7 +24,12 @@ ODBC, no native client packages. `require 'smartwire'` and connect.
 All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 lab appliance (NPS 11.2, SHA-256):
 - Both result formats (PG 'D' + dbos 'X'/'Y' full type matrix; numeric ≤38
   via Ruby bignums; char/varchar decode by char_varchar_encoding, default
-  LATIN9 (#950); UTF-8 n-types); error-drain on 'E'.
+  LATIN9 (#950); UTF-8 n-types; JSON types UTF-8 else LATIN9, option
+  json_encoding (#1063)); error-drain on 'E'.
+- Catalog API and DDL reconstruction: client.catalog (lib/smartwire/catalog.rb,
+  #1017). Every query is a row of lib/smartwire/catalog-queries.json (a
+  byte-equal copy of smartwire-drivers/catalog-queries.json): no catalog SQL
+  in the code.
 - Injection-safe `?` params (hostile input inert); real update counts.
 - External tables both directions + .nzlog/.nzbad; NUL-in-path handled.
 - TLS security_level 2/3 via OpenSSL::SSL: TLS 1.2 minimum, @SECLEVEL=1,

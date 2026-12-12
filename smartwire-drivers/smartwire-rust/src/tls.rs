@@ -51,6 +51,7 @@ extern "C" {
     fn SSL_read(ssl: *mut SSL, buf: *mut c_void, num: c_int) -> c_int;
     fn SSL_write(ssl: *mut SSL, buf: *const c_void, num: c_int) -> c_int;
     fn SSL_get_error(ssl: *mut SSL, ret: c_int) -> c_int;
+    fn SSL_pending(ssl: *const SSL) -> c_int;
     // --- (#179) the reason of a failed handshake ---------------------------
     fn ERR_get_error() -> c_ulong;
     fn ERR_clear_error();
@@ -182,6 +183,8 @@ fn warn_unverified_tls_once() {
 pub struct SslStream {
     ctx: *mut SSL_CTX,
     ssl: *mut SSL,
+    /// (#1070) The SSL pointer for the pending probe; 0 after the drop.
+    live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Keeps the underlying TcpStream (and its fd) alive.
     _keep: Box<dyn ReadWriteAny>,
     /// (#134) The negotiated protocol and cipher.
@@ -193,8 +196,8 @@ pub struct SslStream {
 }
 
 /// Object-safe Read+Write bound so the stream box can be held generically.
-pub trait ReadWriteAny: Read + Write {}
-impl<T: Read + Write> ReadWriteAny for T {}
+pub trait ReadWriteAny: Read + Write + Send {}
+impl<T: Read + Write + Send> ReadWriteAny for T {}
 
 // The raw pointers are used from one thread at a time (the Connection is
 // !Sync by design of the protocol — one in-flight statement per connection).
@@ -356,7 +359,8 @@ impl SslStream {
                      require_forward_secrecy to refuse such sessions", info.protocol, info.cipher);
                 fs_warned = true;
             }
-            Ok(SslStream { ctx, ssl, _keep: keep, info, fs_warned })
+            let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(ssl as usize));
+            Ok(SslStream { ctx, ssl, live, _keep: keep, info, fs_warned })
         }
     }
 }
@@ -452,8 +456,24 @@ impl Write for SslStream {
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) } // SSL_write does not buffer
 }
 
+impl SslStream {
+    /// (#1070) The count of received bytes that OpenSSL holds and has not
+    /// given out yet. The probe gives 0 after the stream was dropped.
+    pub(crate) fn pending_probe(&self) -> Box<dyn Fn() -> usize + Send> {
+        let live = self.live.clone();
+        Box::new(move || {
+            let p = live.load(std::sync::atomic::Ordering::SeqCst);
+            if p == 0 { return 0; }
+            // SAFETY: p is the SSL of a live stream (Drop sets 0 before the
+            // free), and only the thread that holds the connection calls it.
+            unsafe { SSL_pending(p as *const SSL).max(0) as usize }
+        })
+    }
+}
+
 impl Drop for SslStream {
     fn drop(&mut self) {
+        self.live.store(0, std::sync::atomic::Ordering::SeqCst);
         unsafe {
             SSL_free(self.ssl);
             SSL_CTX_free(self.ctx);

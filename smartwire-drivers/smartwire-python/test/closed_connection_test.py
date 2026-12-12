@@ -194,18 +194,25 @@ def test_every_socket_file_is_wrapped():
     unwrapped one brings the spin back for every TLS connection."""
     src_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "..", "driver-src", "smartwire")
-    sites = 0
-    for name in ("core.py", "handshake.py"):
-        text = open(os.path.join(src_dir, name)).read()
-        for chunk in text.split(".makefile(")[:-1]:
-            sites += 1
-            assert chunk.rstrip().endswith("_usock"), name
-            assert "_ExactFile(" in chunk[-60:], (
-                "%s: a makefile() result is not wrapped in _ExactFile" % name)
+    texts = dict((name, open(os.path.join(src_dir, name)).read())
+                 for name in ("core.py", "handshake.py"))
+    # #1025: the one makefile() call is the raw stream of _socket_file,
+    # and _socket_file wraps the buffered file in _ExactFile.
+    core_text = texts["core.py"]
+    assert texts["handshake.py"].count(".makefile(") == 0
+    assert core_text.count(".makefile(") == 2
+    raw = core_text[core_text.index("class _WatchedRaw"):]
+    assert ".makefile(" in raw[:raw.index("def _socket_file")]
+    body = raw[raw.index("def _socket_file"):]
+    body = body[:body.index("\n\n\n")]
+    assert "_ExactFile(io.BufferedRWPair(" in body, body
+    # The second makefile() is the test-double fallback, also wrapped.
+    assert "return _ExactFile(sock.makefile(" in body, body
+    sites = sum(t.count("_socket_file(self._usock)") for t in texts.values())
     # The connect, the TLS upgrade, and the new reader after a socket
     # timeout at a message boundary (#188).
     assert sites == 3, sites
-    print("ok   all 3 makefile() sites are wrapped in _ExactFile")
+    print("ok   all 3 socket file sites are wrapped in _ExactFile")
 
 
 def test_timeout_zero_is_refused_before_any_socket():

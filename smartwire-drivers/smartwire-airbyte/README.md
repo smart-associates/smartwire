@@ -16,7 +16,7 @@ One executable implements the full Airbyte protocol on our pure-stdlib
 python -m smartwire_airbyte spec
 python -m smartwire_airbyte check    --config config.json
 python -m smartwire_airbyte discover --config config.json
-python -m smartwire_airbyte read     --config config.json --catalog catalog.json
+python -m smartwire_airbyte read     --config config.json --catalog catalog.json [--state state.json]
 python -m smartwire_airbyte write    --config config.json --catalog catalog.json  # RECORDs on stdin
 ```
 
@@ -24,8 +24,14 @@ python -m smartwire_airbyte write    --config config.json --catalog catalog.json
 ```json
 { "host": "nps", "port": 5480, "database": "DEV", "user": "admin",
   "password": "secret",
-  "streams": [ { "name": "SALES", "sql": "SELECT * FROM sales" } ] }
+  "batch_size": 1000,
+  "streams": [ { "name": "SALES", "sql": "SELECT * FROM sales",
+                 "cursor_field": "UPDATED_AT" } ] }
 ```
+
+`cursor_field` is optional. It is the default cursor of the stream for an
+incremental sync. `batch_size` is optional (default 1000). It is the number
+of records in each load of the destination.
 
 ## Deploy into Airbyte
 
@@ -50,10 +56,26 @@ builds it each week, scans it with Grype and runs a smoke test.
   round-trips as JSON null.
 - BYTEINT is a JSON integer. VARBINARY and BINARY are base64 text with the
   schema `{"type": ["null","string"], "contentEncoding": "base64"}` (#809).
+- The source streams the rows of each stream (`conn.stream()`, #816). It
+  writes each RECORD before it reads the next row, so the memory does not
+  grow with the size of the stream (#992).
 - The destination creates tables from the configured catalog, honours
-  `overwrite`/`append` sync modes, and loads with injection-safe batched
-  INSERTs (portable to NPS 7). Numeric lands at the destination's default
-  scale (Airbyte's `number` is scale-less) - value preserved.
+  `overwrite`/`append` sync modes, and loads each batch of `batch_size`
+  records with one transient external table statement (#992). Numeric lands
+  at the destination's default scale (Airbyte's `number` is scale-less) -
+  value preserved.
+- The text field of a non-text column in the load file is tight
+  (NUMERIC(p,s): p+3 characters, BIGINT 20, TIMESTAMP 32, DATE 16, BOOLEAN
+  5), so a wide stream stays below the 65535-byte row limit of NPS. A value
+  longer than its field fails the run before the load.
+- SIGTERM (#992): `check`, `discover`, `read` and `write` cancel the running
+  statement, read the rest of its answer, roll back and close. Then they
+  write a TRACE error and exit with code 1. The socket never closes in the
+  middle of an answer (NPS 7.2 restarts when it does). The image runs
+  python as PID 1, which has no default SIGTERM action: this handler is
+  what makes the connector stop at all before the platform kills it.
+- An error text never holds a row value: a value that does not convert
+  names the stream, the column and the type only.
 
 ## API reference
 
@@ -66,10 +88,10 @@ The connector is one executable, `python -m smartwire_airbyte <command>`. The Do
 | `spec` | both | none | One `SPEC` message with the config form. | `0` |
 | `check` | source | `--config` | One `CONNECTION_STATUS` message: `SUCCEEDED`, or `FAILED` with a `message`. It runs `SELECT 1`, then every configured stream query wrapped as `SELECT * FROM (<sql>) _sw_probe LIMIT 1`. | `0` (also for `FAILED`) |
 | `discover` | source | `--config` | One `CATALOG` message. | `0`, or `1` with a `TRACE` error |
-| `read` | source | `--config`, `--catalog` | `RECORD` messages and one `STATE` message for each selected stream. | `0`, or `1` with a `TRACE` error |
+| `read` | source | `--config`, `--catalog`, optional `--state` | `RECORD` messages and one per-stream `STATE` message for each selected stream. | `0`, or `1` with a `TRACE` error |
 | `write` | destination | `--config`, `--catalog`, `RECORD` and `STATE` lines on stdin | The `STATE` messages, after the `COMMIT`. | `0`, or `1` with a `TRACE` error |
 
-The parser also accepts `--state`. The connector does not use it. With no command, or an unknown command, the connector writes a `LOG` message of level `FATAL` and exits with `2`.
+`read` uses `--state` for the incremental streams (#992). With no command, or an unknown command, the connector writes a `LOG` message of level `FATAL` and exits with `2`.
 
 ```bash
 python -m smartwire_airbyte discover --config config.json > catalog-raw.json
@@ -129,7 +151,7 @@ Each entry of `streams` is an object with a name and a query:
 
 | Side | Value | Where |
 |---|---|---|
-| Source stream | `supported_sync_modes`: `["full_refresh"]` | Each stream of `discover`. The spec has `supportsIncremental: false`, so there is no incremental sync. |
+| Source stream | `supported_sync_modes`: `["full_refresh", "incremental"]` | Each stream of `discover`. The spec has `supportsIncremental: true`. `source_defined_cursor` is `false`, so the user selects the cursor. A stream with a `cursor_field` in the config gets it as `default_cursor_field`. |
 | Destination | `supported_destination_sync_modes`: `["overwrite", "append"]` | The spec. `destination_sync_mode` of a catalog stream defaults to `append`. Any other mode fails the run before any change. |
 
 For the load rules of both modes, see [Destination rules](#destination-rules).
@@ -139,7 +161,7 @@ For the load rules of both modes, see [Destination rules](#destination-rules).
 | Message | Written by | Content |
 |---|---|---|
 | `RECORD` | `read` | `{"stream", "data", "emitted_at"}`. `emitted_at` is the time of the run in milliseconds. |
-| `STATE` | `read` | `{"data": {<stream>: {"rows": <count>}}}`, after the records of each stream. |
+| `STATE` | `read` | A per-stream state, after the records of each stream: `{"type": "STREAM", "stream": {"stream_descriptor": {"name": <stream>}, "stream_state": <state>}}`. For an incremental stream, `<state>` is `{"cursor_field": [<column>], "cursor": <last value>}`. For a full refresh stream, it is `{"rows": <count>}`. |
 | `STATE` | `write` | The `STATE` messages of the input, echoed after the `COMMIT`. |
 | `TRACE` | `discover`, `read`, `write` | An `ERROR` trace with the message and `failure_type` `config_error`, before exit code `1`. |
 | `LOG` | all | A log line with a level and a message. Used for a usage error, an unknown command and a failed rollback. |
@@ -172,7 +194,51 @@ IBM Netezza engineering. Part of our native-drivers programme.
 - A catalog stream that is not in the config fails `read` with a TRACE
   error and exit code 1. `check` runs each stream query with `LIMIT 1`.
 
+## Incremental sync (#992)
+
+- Select `incremental` and one top-level column as the cursor. The column
+  must be one result column of the stream query. A composite or nested
+  cursor fails `read` with a TRACE error.
+- A FLOAT (REAL) or DOUBLE cursor fails `read` with a TRACE error. NPS gives
+  a float as text with 6 or 15 significant digits, so the saved cursor is
+  rounded, and a `>=` from a value that was rounded up skips the rows in
+  between. Use an integer, NUMERIC, DATE or TIMESTAMP cursor, or cast the
+  column to NUMERIC in the stream SQL.
+- `read` runs `SELECT * FROM (<sql>) _sw_inc WHERE "<cursor>" >= <saved
+  cursor> ORDER BY "<cursor>"`. The saved cursor is a bound value. The run
+  with no saved cursor reads all rows.
+- The new STATE has the cursor of the last row, as NPS text. The comparison
+  is `>=`, as in smartwire-singer (#811). A row that comes later with the
+  same cursor value is not lost. The rows with the saved cursor value come
+  again in the next run. Use `append_dedup` at the destination, or a cursor
+  with unique values, to drop the repeats.
+- NPS sorts NULL first. A row with a NULL cursor comes only in the run with
+  no saved cursor, because NULL matches no `>=`.
+- `read` accepts the per-stream state list of the platform, the
+  AirbyteMessage form of it, and the legacy `{"data": {<stream>: ...}}`
+  form. A saved state for a different cursor column is ignored, and the
+  stream reads all rows again.
+
 ## Destination rules
+
+- Each batch of `batch_size` records is one load:
+  `INSERT INTO <table> (<columns>) SELECT * FROM EXTERNAL '<file>' ... USING
+  (REMOTESOURCE 'odbc' ...)`. The connector writes the file in a private
+  temp directory and removes it at the end, also after a failure. The
+  driver can send only the files of that directory (`local_data_dir`).
+- The connector compares the row count of the server with the number of
+  records of the batch. A different count fails the run.
+- A bad value (for example `abc` for a BIGINT column) fails the load. The
+  run rolls back.
+- No error text holds a row value, because the platform keeps the error
+  texts in its logs. The TRACE error gives the expected and loaded counts,
+  the number of rejected rows, and the input row, field number and reason
+  of the first reject (from the `.nzlog` file of NPS). The connector never
+  reads the `.nzbad` file. The server text stops before its first quote,
+  because NPS quotes the bad value there.
+- The load file escapes `|`, `\`, LF and CR. A string `NULL` (any case)
+  stays a string; JSON null becomes SQL NULL. A string with a NUL character
+  fails the run. Other control characters load as they are (`CTRLCHARS`).
 
 - `destination_sync_mode` `overwrite` replaces the table. `append` adds the
   rows to the table. Two runs in `append` mode load the rows two times.
