@@ -133,7 +133,7 @@ def _is_cancel_answer(text: str) -> bool:
     return any(t in text for t in _CANCEL_ANSWERS)
 
 
-__version__ = "0.3.28"
+__version__ = "0.3.29"
 __all__ = ["connect", "create_pool", "Pool", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
