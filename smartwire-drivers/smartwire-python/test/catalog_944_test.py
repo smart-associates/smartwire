@@ -269,6 +269,23 @@ def test_row_selection_by_version_and_rule_order():
           "version wins; no row is an error")
 
 
+def test_every_nps_11_release_takes_the_row_of_11_2():
+    # Owner rule: NPS 11.0 to 11.3 are one version. A row that names a minor
+    # release would refuse an 11.x server with "no active row".
+    doc = catalog.document()
+    v112 = (11, 2, 1, 10)
+    for v in ((11, 0, 0), (11, 1, 0, 0), (11, 3, 0), (11, 3, 2, 1)):
+        for key in sorted({r["key"] for r in doc["queries"]}):
+            assert catalog._query_row(doc, key, v) \
+                is catalog._query_row(doc, key, v112), (key, v)
+        for kind in sorted({o["object"] for o in doc["ddl"]["objects"]}):
+            assert catalog._ddl_object(doc, kind, v) \
+                is catalog._ddl_object(doc, kind, v112), (kind, v)
+    assert catalog._query_row(doc, "external_table", (11, 0, 0))["min_nps"] == "11"
+    print("ok   catalog: NPS 11.0, 11.1 and 11.3 take the row of 11.2 for "
+          "every query and DDL object")
+
+
 # ---------------------------------------------------------------- reading
 
 def test_list_functions_replay():

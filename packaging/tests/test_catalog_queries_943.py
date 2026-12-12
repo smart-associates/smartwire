@@ -420,11 +420,29 @@ def test_external_table_rows_by_version(doc):
             assert "COALESCE(e.%s, '') AS %s" % (c, c) in q["sql"], c
         assert "CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim" in q["sql"]
         assert "e.nullvalue IS NOT NULL AS nullvalue_given" in q["sql"]
-    # 11.0 and 11.1 are not live-checked: no row, not a guess.
-    with pytest.raises(cq.CatalogError, match="no active row"):
-        cq.query(doc, "external_table", "11.1.0.0")
     sql, values = cq.build(q112, {"database": "DB1", "schema": "ADMIN", "relation": "E"})
     assert 'FROM "DB1".._v_external e JOIN "DB1".._v_extobject o' in sql and values == ["ADMIN", "E"]
+
+
+def test_every_nps_11_release_takes_the_row_of_11_2(doc):
+    # Owner rule: NPS 11.0, 11.1, 11.2 and 11.3 are one version. A row that names a minor
+    # release would give an 11.x server "no active row", so every 11.x must get the row of 11.2.
+    others = ("11.0.0", "11.1.0.0", "11.3.0", "11.3.2.1")
+    for key in sorted({r["key"] for r in doc["queries"]}):
+        ref = cq.query(doc, key, V112)
+        for v in others:
+            assert cq.query(doc, key, v) is ref, (key, v)
+    for name in sorted({o["object"] for o in doc["ddl"]["objects"]}):
+        ref = cq.ddl_object(doc, name, V112)
+        for v in others:
+            assert cq.ddl_object(doc, name, v) is ref, (name, v)
+    for v in others:
+        assert cq.export_rows(doc, v) == cq.export_rows(doc, V112), v
+    # The rows of this extension: the external_table query has its own 11 row.
+    assert cq.query(doc, "external_table", "11.0.0")["min_nps"] == "11"
+    for row in doc["queries"] + doc["ddl"]["objects"] + doc["ddl"]["export"]["order"]:
+        for bound in ("min_nps", "max_nps"):
+            assert row[bound] is None or not row[bound].startswith("11."), (row.get("key", row.get("object")), bound)
 
 
 # Rows of the external_table query as the live run read them (11.2), with neutral names.
