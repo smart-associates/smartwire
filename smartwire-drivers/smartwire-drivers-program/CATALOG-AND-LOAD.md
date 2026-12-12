@@ -1,0 +1,200 @@
+# Catalog extension, DDL export and bulk load: the contract for every driver
+
+Status: approved by the owner on 2026-12-12. This file is the contract. A port
+follows it. A change of the contract is a change of this file first.
+
+## 1. Goal
+
+Every SmartWire driver gets the same new capabilities, in the idiom of its
+language:
+
+1. More catalog lists: table sizes, sessions, running queries, query history,
+   users, groups, group members, functions, aggregates, and a search across
+   object types.
+2. DDL reconstruction of an external table.
+3. DDL export of a whole schema in one call.
+4. A bulk-load helper: load rows from memory, or a CSV file, into a table,
+   through an external table, on NPS 7.2 and NPS 11.2.
+5. The small API items of section 6, where the language has the concept.
+
+The rule of `CLAUDE.md` applies: full parity per language, no feature matrix.
+
+## 2. Order of work
+
+1. **Shared PR** (`module:shared`): the new rows of `catalog-queries.json`
+   (sections 3 to 5), every byte-equal copy, the gate reader
+   `packaging/catalog_queries.py`, its tests, the live proof
+   `testing/catalog_queries/`, and the Python reference reader functions.
+2. **Python PR** (`module:python`): the bulk-load helper (section 7) with the
+   shared data file `smartwire-drivers/bulk-load.json`, and the API items of
+   section 6. Python is the reference for every port.
+3. **One port PR per driver**, after 1 and 2 are on `main`: python-async, go,
+   rust, c, dotnet, jdbc, node, ruby, perl, php, julia, elixir, r.
+4. **Docs**: each PR updates its own README, SKILL.md and CHANGELOG. The
+   coordinator updates the articles and the root README.
+
+No GitHub issues. Commit messages and PR bodies name this file and the section.
+
+## 3. New catalog queries (rows of `catalog-queries.json`)
+
+Each row has every field of the existing rows: `key`, `rule_order`,
+`is_active`, `status`, `min_nps`, `max_nps`, `view`, `xdb_view`,
+`empty_means`, `sql`, `params`, `columns`, `used_by`, `source`, `first_seen`,
+`last_confirmed`, `reason_excluded`, `notes`. Every view below exists on NPS
+7.2.1.11 and 11.2.1.10 with the same columns (live check 2026-12-12).
+
+| key | view | result columns (lower case) | params | empty_means |
+|---|---|---|---|---|
+| `table_sizes` | `_v_table_storage_stat` | schema, tablename, objtype, owner, reldistmethod, allocated_bytes, used_bytes, skew, objid | database (identifier), schema_pattern, table_pattern (like), min_objid (int, 200000) | empty |
+| `sessions` | `_v_session` | id, pid, username, dbname, type, conntime, status, command, priority, ipaddr, client_os_username | user_pattern, database_pattern (like) | empty |
+| `running_queries` | `_v_qrystat` | qs_sessionid, qs_planid, qs_clientid, qs_cliipaddr, qs_sql, qs_state, qs_tsubmit, qs_tstart, qs_priority, qs_estcost, qs_snippets, qs_cursnipt, qs_resrows, qs_resbytes | none | empty |
+| `query_history` | `_v_qryhist` | qh_sessionid, qh_planid, qh_database, qh_user, qh_sql, qh_tsubmit, qh_tstart, qh_tend, qh_priority, qh_estcost, qh_snippets, qh_resrows, qh_resbytes, qh_client_application_name | user_pattern, database_pattern (like) | empty |
+| `users` | `_v_user` | username, owner, createdate, validuntil, rowlimit, acct_locked, sessiontimeout, querytimeout, def_priority, max_priority, useresourcegrpname, useauth, objid | user_pattern (like) | empty |
+| `groups` | `_v_group` | groupname, owner, createdate, rowlimit, sessiontimeout, querytimeout, def_priority, max_priority, grorsgpercent, rsgmaxpercent, collecthistory, concurrentsess, objid | group_pattern (like) | empty |
+| `group_members` | `_v_groupusers` | groupname, username | group_pattern, user_pattern (like) | empty |
+| `functions` | `_v_function` | database, schema, function, owner, createdate, description, returns, arguments, functionsignature, deterministic, fenced, externalname, objid | database (identifier), schema_pattern, function_pattern (like), min_objid (int, 200000) | empty |
+| `aggregates` | `_v_aggregate` | database, schema, aggregate, owner, createdate, description, returns, arguments, aggregatesignature, objid | database (identifier), schema_pattern, aggregate_pattern (like), min_objid (int, 200000) | empty |
+| `objects` | `_v_objects` | schema, objname, objtype, objclass, owner, createdate, description, objid | database (identifier), schema_pattern, object_pattern, objtype_pattern (like), min_objid (int, 200000) | empty |
+| `external_table` | `_v_external` joined with `{FROM:_v_extobject}` on `relid = objid` | schema, tablename, dataobject (= `extobjname`), and every option column of `_v_external` that section 4 renders | database (identifier), schema, relation (value, required) | not_found |
+
+Rules for these rows:
+
+- `_v_qryhist` and `_v_qrystat` hold only recent and running queries; the
+  system bounds their size. Order `query_history` by `qh_tsubmit DESC`.
+- A user without the ADMIN privilege sees only some rows of `_v_session`,
+  `_v_user` and `_v_qryhist`. That is a valid answer, not an error. Write it in
+  `notes`, with the live result for the lab user SWPW.
+- `external_table` normalises in SQL any option that the DDL must not repeat
+  as text, for example `CASE WHEN recorddelim = chr(10) THEN NULL ELSE
+  recorddelim END`. Check each normalisation live.
+- An `objtype` filter on `tables` already lists external tables
+  (`'EXTERNAL TABLE'`). Do not add a second list query for them.
+
+## 4. DDL object `external_table`
+
+A new row in `ddl.objects` with `object: external_table`. Sources: the
+`external_table` query (the object row) and the `columns` query.
+
+- Statement: `CREATE EXTERNAL TABLE {schema:ident}.{tablename:ident} ( columns ) USING ( DATAOBJECT ({dataobject:literal}) <options> )`.
+- Each option is one `parts` entry or one clause with `if_set` (or `if` for a
+  BOOLEAN column), so an option that is NULL is left out. Text values use
+  `:literal`. Numbers and keywords (`TRUE`, `FALSE`, `YMD`) use the raw form
+  only where the column is a number or a fixed keyword.
+- Guards: `format` in `['TEXT']` and `compress` in `['FALSE']`. Reason: "a
+  fixed-length or compressed external table needs LAYOUT or the internal
+  format; the file does not reconstruct it".
+- A table comment, if any, renders as for a table.
+- The live proof renders the DDL of two test external tables with many
+  options, drops them, runs the DDL, and compares the `_v_external` rows and
+  the columns before and after. The test objects are named `ICX_*`.
+
+If the existing clause features cannot express an option, stop and report.
+Do not add a renderer feature without a coordinator decision: every port must
+then implement it.
+
+## 5. DDL export (`ddl.export` in `catalog-queries.json`)
+
+A new section of the file, so the order of an export is data:
+
+```json
+"export": {
+  "_about": "...",
+  "order": [
+    {"rule_order": 10, "is_active": true, "object": "sequence",       "list_query": "sequences", "list_params": {"schema_pattern": "schema"}, "name_field": "seqname"},
+    {"rule_order": 20, "is_active": true, "object": "table",          "list_query": "tables",    "list_params": {"schema_pattern": "schema", "objtype_pattern": "'TABLE'"}, "name_field": "tablename"},
+    {"rule_order": 30, "is_active": true, "object": "external_table", "list_query": "tables",    "list_params": {"schema_pattern": "schema", "objtype_pattern": "'EXTERNAL TABLE'"}, "name_field": "tablename"},
+    {"rule_order": 40, "is_active": true, "object": "view",           "list_query": "views",     "list_params": {"schema_pattern": "schema"}, "name_field": "viewname", "sort_field": "objid"},
+    {"rule_order": 50, "is_active": true, "object": "procedure",      "list_query": "procedures","list_params": {"schema_pattern": "schema"}, "name_field": "procedure"},
+    {"rule_order": 60, "is_active": true, "object": "synonym",        "list_query": "synonyms",  "list_params": {"schema_pattern": "schema"}, "name_field": "synonym_name"}
+  ]
+}
+```
+
+The field names above are a sketch: the real `name_field` values are the
+column names of each list query, and the shared PR fixes the exact shape.
+`sort_field: objid` keeps the creation order, so a view that reads another
+view comes after it. An object kind whose DDL rule refuses an object (a
+guard) is an error that names the object, never a silent skip.
+
+API, in each language's idiom: `export_ddl(conn, schema, database=None,
+objects=None)` returns the statements in order. `objects` limits the kinds.
+
+## 6. Small API items (Python sync reference; ports where the concept exists)
+
+- `conn.transaction()`: a context manager. It commits on success, rolls back
+  on an exception and raises again. A nested call raises an error.
+- `cursor.callproc(name, params)`: runs `CALL name(?, ...)` with bound values.
+  The name is checked as a possibly schema-qualified identifier.
+- `cursor.rownumber`: the 0-based index of the next row, or None.
+- `cursor.statusmessage`: the last command tag, for example `INSERT 0 5`.
+- `connect(..., on_connect=callable)`: runs after the login and before
+  `connect` returns. If it raises, the connection closes and the error goes to
+  the caller.
+- `pool.stats()`: size, idle, in use, waits and timeouts, as one dict.
+
+## 7. Bulk load
+
+### 7.1 API
+
+- `load_rows(conn, table, rows, columns=None, schema=None, create="if_missing", max_errors=0)`
+- `load_csv(conn, table, path, header=True, delimiter=",", quote='"', columns=None, schema=None, create="if_missing", max_errors=0)`
+
+Both return a result with `inserted` and `rejected`. `inserted` comes from the
+command tag of the INSERT, never from the number of rows sent. With
+`max_errors=0` (the default), one bad row fails the whole load. A load never
+drops a row in silence.
+
+### 7.2 Behaviour
+
+1. Resolve the target table through the catalog `columns` query. If it does
+   not exist and `create` allows it, build `CREATE TABLE` from `columns`, or
+   from the type rules of `bulk-load.json` when `columns` is None.
+2. Write the rows to a private temporary file: a new directory with mode 0700,
+   the file with mode 0600. Encode each CHAR and VARCHAR column as LATIN9 and
+   each NCHAR and NVARCHAR column as UTF-8. A value that LATIN9 cannot hold is
+   an error that names the row and the column. Never replace a character.
+3. Run ONE statement: `INSERT INTO <table> SELECT * FROM EXTERNAL '<file>'
+   (<columns>) USING (<options of bulk-load.json>)`, with the driver's own
+   REMOTESOURCE handling, so the load works on NPS 7.2 and NPS 11.2.
+4. Delete the file and the directory in every case.
+5. The load runs in the caller's transaction. With autocommit off, the helper
+   never commits. If the helper created the table and the load fails, the
+   table must not stay.
+6. Log the row count sent and the count inserted.
+
+### 7.3 `smartwire-drivers/bulk-load.json`
+
+A shared data file with a copy gate, like `catalog-queries.json`:
+
+- `using_options`: the USING options of the load, as rows with `rule_order`,
+  `is_active`, `min_nps`, `max_nps`, `option`, `value`, `notes`.
+- `value_kinds`: how a driver maps a native value to a kind: `integer`,
+  `float`, `decimal`, `boolean`, `date`, `timestamp`, `time`, `text`,
+  `bytes`. Each language maps its own types to these kinds in code. That is
+  the only list in code.
+- `type_rules`: kind to SQL type, with `rule_order`, `is_active`,
+  `min_nps`, `max_nps`, a template such as `NUMERIC({precision},{scale})` or
+  `NVARCHAR({max_chars})`, and limits.
+- `text_rules`: the rules that read a CSV text value as a kind (patterns with
+  `rule_order`; first match wins; the last rule is `text`). The helper scans
+  every row of the file before it decides, not a sample.
+- `escape_rules`: how a text value is written: which characters are escaped
+  and how NULL is written. The live proof must show that NULL, the empty
+  string, a backslash, the delimiter, CR, LF, and the literal text of the NULL
+  marker all load back exactly.
+
+### 7.4 Live proof (each driver)
+
+On NPS 7.2 and NPS 11.2: load 3 rows that cover every kind into a new table
+and into an existing table with VARCHAR and NVARCHAR columns; load a CSV file
+with a header; prove one bad row fails the load with `max_errors=0` and is
+counted with `max_errors=1`; prove the rollback case. Names: `ICX_*`. Drop
+every object at the end.
+
+## 8. Done means
+
+- Offline tests per the driver's step in `.github/workflows/ci.yml`.
+- A live run on BOTH appliances with real output.
+- README, SKILL.md and CHANGELOG of the driver updated.
+- A changed committed binary (wheel, jar, library) rebuilt clean and
+  committed with its source. The coordinator bundles the installers.
