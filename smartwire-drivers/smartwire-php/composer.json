@@ -1,9 +1,42 @@
 {
   "name": "smart-associates/smartwire",
-  "description": "PHP driver for IBM Netezza (NPS) via FFI over the smartwire C client library (libsmartwire) — no ODBC, no PDO_ODBC bridge. The native alternative for Laravel/Symfony apps.",
+  "description": "PHP driver for IBM Netezza (NPS) through FFI over libsmartwire, the SmartWire C client library. No ODBC, no PDO_ODBC bridge, no compiled PHP extension. Tested on NPS 7.2 and NPS 11.2.",
   "type": "library",
   "license": "MIT",
-  "authors": [{"name": "Smart Associates Limited", "email": "smartwire-support@smart.associates"}],
-  "require": { "php": ">=8.0", "ext-ffi": "*" },
-  "autoload": { "psr-4": { "SmartAssociates\\SmartWire\\": "src/" } }
+  "keywords": [
+    "netezza",
+    "ibm-netezza",
+    "nps",
+    "ibm",
+    "puredata",
+    "netezza-performance-server",
+    "driver",
+    "ffi",
+    "database",
+    "pdo"
+  ],
+  "homepage": "https://github.com/smart-associates/smartwire",
+  "support": {
+    "issues": "https://github.com/smart-associates/smartwire/issues",
+    "source": "https://github.com/smart-associates/smartwire/tree/main/smartwire-drivers/smartwire-php",
+    "docs": "https://github.com/smart-associates/smartwire/blob/main/smartwire-drivers/smartwire-php/README.md"
+  },
+  "authors": [
+    {
+      "name": "Smart Associates Limited",
+      "email": "smartwire-support@smart.associates"
+    }
+  ],
+  "require": {
+    "php": ">=8.0",
+    "ext-ffi": "*"
+  },
+  "suggest": {
+    "ext-pdo": "Needed for the class SmartWirePDO. The class SmartWire works without it."
+  },
+  "autoload": {
+    "classmap": [
+      "src/"
+    ]
+  }
 }
