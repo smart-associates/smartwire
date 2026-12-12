@@ -33,7 +33,10 @@ esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-git bundle verify -q "$bundle"
+# An empty repository verifies the bundle: it must hold the whole history,
+# with no prerequisite commit.
+git init -q "$work/verify"
+git -C "$work/verify" bundle verify -q "$bundle"
 git clone -q --branch php-mirror "$bundle" "$work/mirror"
 git -C "$work/mirror" tag "v$version"
 
@@ -42,7 +45,7 @@ git -C "$work/mirror" tag "v$version"
 mkdir "$work/dist"
 git -C "$work/mirror" archive "v$version" | tar -x -C "$work/dist"
 export COMPOSER_HOME="$work/composer-home" COMPOSER_NO_INTERACTION=1 COMPOSER_ALLOW_SUPERUSER=1
-composer validate --strict --working-dir="$work/dist"
+COMPOSER_ROOT_VERSION="$version" composer validate --strict --working-dir="$work/dist"
 
 mkdir "$work/app"
 cat > "$work/app/composer.json" <<EOF
