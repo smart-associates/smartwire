@@ -306,6 +306,28 @@ def test_empty_load_needs_the_types():
           "with no type and no value")
 
 
+# N6: NPS nests block comments (live on NPS 7.2 and 11.2):
+#   SELECT 1 /* a /* nested */ abort */  -> one row
+#   SELECT 2 /* a /* b */                -> ERROR: Unterminated /* comment
+
+def test_nested_block_comments_as_the_server():
+    sql = "SELECT 1 /* a /* nested */ abort */"
+    assert core._tx_end_statements(sql, rollback_fast_path=True) == (0, 0)
+    assert core._tx_end_statements("COMMIT; /* a /* b */ */ ROLLBACK") == (1, 1)
+    assert core._first_keyword("/* a /* b */ x */ COMMIT") == "COMMIT"
+    q = "SELECT ? /* a /* ? */ ? */ , ?"
+    assert core._placeholder_positions(q) == [q.index("?"), q.rindex("?")]
+    _raises(core.ProgrammingError, core._code_positions, "SELECT 2 /* a /* b */")
+    # In a transaction() block the text runs: no false ROLLBACK refusal.
+    import api_items_test as api
+    srv, c = api._conn()
+    with c.transaction():
+        c.cursor().execute(sql)
+    assert sql in srv.sent, srv.sent
+    print("ok   N6: block comments nest as on NPS; a word in a nested "
+          "comment is no statement")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

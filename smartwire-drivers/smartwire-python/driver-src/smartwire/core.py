@@ -885,6 +885,27 @@ def _is_statement_list(query):
         if semis else False
 
 
+def _block_comment_end(text, i):
+    """The index after the end of the block comment that starts at text[i]
+    ('/*'), or -1 when it does not end. NPS nests block comments, as
+    PostgreSQL does (live on NPS 7.2 and 11.2, review of PR #1110, N6):
+    'SELECT 1 /* a /* b */ c */' gives one row, and 'SELECT 2 /* a /* b */'
+    gives "Unterminated /* comment"."""
+    depth, j, n = 1, i + 2, len(text)
+    while j < n:
+        if text.startswith("/*", j):
+            depth += 1
+            j += 2
+        elif text.startswith("*/", j):
+            depth -= 1
+            j += 2
+            if depth == 0:
+                return j
+        else:
+            j += 1
+    return -1
+
+
 def _code_positions(query):
     """Return the indexes of the code characters of the SQL text: every
     non-blank character outside comments. A literal or quoted identifier
@@ -914,15 +935,13 @@ def _code_positions(query):
             k = query.find('\n', i)
             i = n if k < 0 else k + 1
         elif c == '/' and query.startswith('/*', i):
-            k = query.find('*/', i + 2)
+            # Block comments nest, as on the server (N6 of the PR #1110
+            # review). Before, a nested comment was refused here.
+            k = _block_comment_end(query, i)
             if k < 0:
                 raise ProgrammingError(
                     "unterminated /* comment at offset %d in statement" % i)
-            if query.find('/*', i + 2, k) >= 0:
-                # Nesting rules differ between lexers; refuse, never guess.
-                raise ProgrammingError(
-                    "nested /* comment at offset %d in statement" % i)
-            i = k + 2
+            i = k
         else:
             if not c.isspace():
                 positions.append(i)
@@ -2425,10 +2444,10 @@ def _first_keyword(sql):
             e = sql.find("\n", i)
             i = n if e < 0 else e + 1
         elif sql.startswith("/*", i):
-            e = sql.find("*/", i + 2)
+            e = _block_comment_end(sql, i)
             if e < 0:
                 return ""
-            i = e + 2
+            i = e
         else:
             break
     j = i
@@ -2453,7 +2472,7 @@ def _statement_words(sql):
     """#977: the words (upper case) of each statement of the SQL text,
     outside literals and comments. A literal or quoted identifier is the
     word "'" or '"'. Raises ProgrammingError when the text cannot be split
-    (an unterminated literal, a nested comment)."""
+    (an unterminated literal or block comment)."""
     statements, words, word, last = [], [], [], -2
     for i in _code_positions(sql):
         c = sql[i]
@@ -2699,7 +2718,7 @@ def _tx_end_statements(sql, rollback_fast_path=False):
     of the SQL text. COMMIT, COMMIT WORK and END count as COMMIT; ROLLBACK
     and ABORT as ROLLBACK. Statements are split at the ';' outside
     literals, quoted identifiers and comments. When the text cannot be
-    split (an unterminated literal, a nested comment), the COMMIT count is
+    split (an unterminated literal or comment), the COMMIT count is
     the first keyword and the ROLLBACK count is every ROLLBACK or ABORT
     word, so that the check can only miss a case.
 
@@ -2720,8 +2739,8 @@ def _tx_end_statements(sql, rollback_fast_path=False):
     except ProgrammingError:
         code = None
     if code is None:
-        # The text cannot be split (for example a nested comment, which
-        # NPS accepts and the splitter refuses). Review SHOULD1: the count
+        # The text cannot be split (for example an unterminated literal;
+        # nested comments split as on NPS since PR #1110). Review SHOULD1: the count
         # may only miss a case, never invent a 40000. So the COMMIT count
         # is the first keyword only, and the ROLLBACK count is every
         # ROLLBACK or ABORT word, also in comments and literals.
