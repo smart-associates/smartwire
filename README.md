@@ -31,6 +31,42 @@ These packages are published. Each row was checked by an install from the regist
 
 The other drivers install from the [installers](installers/README.md) or from their folder in [`smartwire-drivers/`](smartwire-drivers/). This table gets a row when a driver reaches its registry.
 
+## DBeaver plug-in
+
+Use this plug-in until DBeaver includes the SmartWire driver itself. It adds the driver entry **SmartWire (Netezza)** with the SmartWire icons. DBeaver then downloads the driver jar from Maven Central. The plug-in does not change the built-in Netezza driver or existing connections.
+
+> **Not for the Microsoft Store version of DBeaver.** Windows keeps the program folder of a Store app read-only, and the plug-in install writes into it. With the Store version, use the JDBC installer `windows-smartwire-jdbc-*.msi` from [installers](installers/README.md) and the [DBeaver guide](smartwire-drivers/smartwire-jdbc/DBEAVER.md).
+
+You need DBeaver CE 26.3 or later, installed from the zip, the tar.gz or the installer of dbeaver.io.
+
+### Install
+
+1. Download [`smartwire-dbeaver-0.2.14.v20261212190655.zip`](https://github.com/smart-associates/smartwire/releases/download/dbeaver-plugin-v0.2.14/smartwire-dbeaver-0.2.14.v20261212190655.zip) from the [release page](https://github.com/smart-associates/smartwire/releases/tag/dbeaver-plugin-v0.2.14).
+2. In DBeaver, select **Help > Install New Software...**.
+3. Click **Add...**, then **Archive...**, and select the downloaded file. Click **Add**.
+4. Tick **SmartWire**. Click **Next**, then **Next** again.
+5. Select **I accept the terms of the license agreement**. Click **Finish**.
+6. If the dialog **Trust Authorities** opens, tick the listed site and click **Trust Selected**.
+7. In the dialog **Trust Artifacts**, tick the row **Unsigned** and click **Trust Selected**. The plug-in is not signed.
+8. Click **Restart Now**.
+
+### Connect
+
+1. Select **Database > New Database Connection**.
+2. Type `smartwire` in the search field, select **SmartWire (Netezza)** and click **Next**.
+3. Type the host, the database, the user name and the password. The default port is 5480.
+4. Click **Test Connection ...**. The first time, DBeaver asks to download the driver files. Click **Download**.
+
+For Kerberos, leave the password empty and read the [DBeaver guide](smartwire-drivers/smartwire-jdbc/DBEAVER.md).
+
+### Uninstall
+
+1. Delete the connections that use **SmartWire (Netezza)**.
+2. Select **Help > Installation Information**, tab **Installed Software**.
+3. Select **SmartWire (Netezza)**, click **Uninstall...**, then **Finish**, then **Restart Now**.
+
+The steps for an install without the user interface are in [`packaging/dbeaver-plugin/README.md`](packaging/dbeaver-plugin/README.md).
+
 ## What's here
 
 | Directory | Contents |
