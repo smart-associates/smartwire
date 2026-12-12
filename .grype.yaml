@@ -4,26 +4,7 @@
 exclude:
   - './scripts/ci/tests/fixtures/**'
 
-# PR #1034 review M2: module-level matches only. Grype matches go.sum by
-# module version, so it reports every advisory of these two modules. The
-# Go driver links only golang.org/x/crypto/md4, golang.org/x/crypto/pbkdf2
-# and golang.org/x/net/http2/hpack (through gokrb5). The govulncheck step
-# of the Go CI job (scripts/ci/govulncheck_gate.py) reads the call graph
-# and fails on any symbol-level finding outside the standard library, so a
-# call into vulnerable code still goes red. Each rule names the exact
-# version: a version bump ends the rule, and the new version is scanned.
-# The fixed versions need Go 1.23 or later (golang.org/x/crypto v0.35.0
-# says go 1.23.0). The Go CI job builds with Go 1.22, and the go.mod of the
-# driver says go 1.21. A bump waits for a decision on the Go floor. The
-# weekly sweep also runs the govulncheck gate (job govulncheck).
-ignore:
-  - package:
-      name: golang.org/x/crypto
-      version: v0.33.0
-      type: go-module
-    reason: "module-level only; govulncheck symbol scan clean; linked packages md4, pbkdf2, http2/hpack"
-  - package:
-      name: golang.org/x/net
-      version: v0.35.0
-      type: go-module
-    reason: "module-level only; govulncheck symbol scan clean; linked packages md4, pbkdf2, http2/hpack"
+# No ignore rules. The Go floor is 1.25 since 2026-12-12, so golang.org/x/crypto
+# and golang.org/x/net are at versions with the fixes. Grype matches go.sum by
+# module version. The govulncheck gate (scripts/ci/govulncheck_gate.py) reads
+# the call graph, in the Go CI job and in the weekly sweep.

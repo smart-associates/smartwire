@@ -409,22 +409,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with: {go-version: "1.22", cache: false}  # 8 self-hosted runners share ~/go/pkg/mod; a cache restore fails with "File exists"
+        with: {go-version: "1.25", cache: false}  # 8 self-hosted runners share ~/go/pkg/mod; a cache restore fails with "File exists"
       - run: go build ./... && go vet ./... && go test ./...
         working-directory: smartwire-drivers/smartwire-go/driver-src
       - name: govulncheck - no call into a vulnerable symbol outside the standard library
-        # PR #1034 review M2: .grype.yaml ignores the module-level matches of
-        # golang.org/x/crypto v0.33.0 and golang.org/x/net v0.35.0. This step
-        # is the other half: it reads the call graph and fails when the
-        # driver calls a vulnerable symbol of a module. Standard library
+        # PR #1034 review M2: this step reads the call graph and fails when
+        # the driver calls a vulnerable symbol of a module. Standard library
         # findings belong to the Go toolchain of this job and do not fail
-        # it. govulncheck v1.1.4 is the last release that builds with Go 1.22.
+        # it. govulncheck v1.7.0 is the last release that builds with Go 1.25.
         # The scan runs for linux, windows and darwin (review 2 N3, review 3
         # NIT 3): the files of each platform call other packages. cve-sweep.yml runs the same
         # scan each week.
         working-directory: smartwire-drivers/smartwire-go/driver-src
         run: |
-          GOBIN="$RUNNER_TEMP/govulncheck-bin" go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          GOBIN="$RUNNER_TEMP/govulncheck-bin" go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
           for os in linux windows darwin; do
             GOOS=$os "$RUNNER_TEMP/govulncheck-bin/govulncheck" -format json ./... > "$RUNNER_TEMP/govulncheck-$os.json"
             echo "GOOS=$os:"

@@ -737,7 +737,7 @@ func (cn *conn) applySession(settings []sessionSetting) error {
 // SET to its end, so the close follows the #188 rule.
 func (cn *conn) startSession(settings []sessionSetting) error {
 	if err := cn.applySession(settings); err != nil {
-		elog.Fatalf(chopPath(funName()), err.Error())
+		elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		cn.bad = true
 		cn.c.Close()
 		return err

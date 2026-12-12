@@ -23,7 +23,7 @@ go mod tidy
 
 Go ignores the version after `@` when a `replace` directive names a folder.
 `go mod tidy` adds the dependencies of the driver (`golang-jwt/jwt/v5`, and
-`jcmturner/gokrb5/v8` with `golang.org/x/crypto` for Kerberos) to your `go.mod`. Go 1.21 or later is needed. Then import the driver as shown
+`jcmturner/gokrb5/v8` with `golang.org/x/crypto` for Kerberos) to your `go.mod`. Go 1.25 or later is needed. Then import the driver as shown
 below. Or vendor the `driver-src` folder into your own tree.
 
 ## Docs
