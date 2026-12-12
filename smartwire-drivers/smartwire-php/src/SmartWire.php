@@ -5753,6 +5753,62 @@ final class SmartWireCatalog
       "notes": "A search across the object types of the database: OBJTYPE is for example 'TABLE', 'EXTERNAL TABLE', 'VIEW', 'SEQUENCE'. _v_objects lists no synonym and no procedure (live 7.2 and 11.2): use the 'synonyms' and 'procedures' queries for them. The view has no DATABASE column; \"DB\".._v_objects gives the objects of that database (live). There is no _xdb view (live 7.2 and 11.2)."
     },
     {
+      "key": "plain_views",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_view",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND viewname LIKE :view_pattern AND objtype = 'VIEW' AND objid > :min_objid ORDER BY database, schema, viewname",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "view_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "viewname",
+        "objtype",
+        "owner",
+        "description",
+        "objid"
+      ],
+      "used_by": [
+        "catalog API",
+        "DDL export"
+      ],
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md sections 3 and 5)",
+      "first_seen": "2026-12-12",
+      "last_confirmed": "2026-12-12",
+      "reason_excluded": null,
+      "notes": "The plain views of the database: OBJTYPE 'VIEW' only. _v_view also holds 'SYSTEM VIEW' and 'MANAGEMENT VIEW' rows (live 7.2 and 11.2: about 310, with objid < 200000), and this query keeps out any other OBJTYPE, so a materialized view never reaches the view DDL rule, which renders CREATE VIEW. The DDL export lists views with it. The 'views' query lists every OBJTYPE."
+    },
+    {
       "key": "external_table",
       "rule_order": 10,
       "is_active": true,
@@ -6574,7 +6630,19 @@ final class SmartWireCatalog
       }
     ],
     "export": {
-      "_about": "The order of a DDL export of one schema (CATALOG-AND-LOAD.md section 5). A reader takes the rows in rule_order that are active and whose version range holds the server version, and with an 'objects' filter only the rows of those objects; a kind in the filter with no such row is an error. For each row it runs 'list_query' with these parameters: each 'list_args' entry {param: argument} gives the export argument 'schema' or 'database' (an argument that goes to a 'like' parameter is escaped with parameter_contract.like_escape, so it matches the name exactly; an argument that is None is not given); each 'list_values' entry {param: value} gives the value as it is. With 'sort_field', the rows are sorted by that column, ascending, and rows with the same value keep the list order; without it they keep the order of the list query. For each listed row it renders the DDL object 'object' with the parameters 'ddl_params' {DDL param: list column}. The statements of every object follow one another in that order. A DDL rule that refuses an object (a guard) or does not find it is an error that names the object; the export never skips an object and never returns a partial list. Each object is at most once in the list.",
+      "_about": "The order of a DDL export of one schema (CATALOG-AND-LOAD.md section 5). The export holds six kinds: sequence, table, external_table, view, procedure and synonym. It does not export functions, aggregates, libraries, materialized views or other kinds, and it does not refuse a schema that holds them. First the reader runs 'schema_check': it runs that 'list_query' with its 'list_args' and 'list_values' (as below) and needs a row whose 'match_field' equals the schema exactly; no such row is a not-found error (a schema that does not exist, or a name in the wrong case: NPS keeps names in upper case unless they were quoted). An empty or missing schema name is an error. Then the reader takes the rows of 'order' in rule_order that are active and whose version range holds the server version. An 'objects' filter is a list of kinds; the reader folds each kind to lower case. A filter that is a plain string, holds a value that is not text, or is empty is an error, and a kind in the filter with no such row is an error. For each row it runs 'list_query' with these parameters: each 'list_args' entry {param: argument} gives the export argument 'schema' or 'database' (an argument that goes to a 'like' parameter is escaped with parameter_contract.like_escape, so it matches the name exactly; an argument that is None is not given); each 'list_values' entry {param: value} gives the value as it is. With 'sort_field', the rows are sorted by that column, ascending, and rows with the same value keep the list order; without it they keep the order of the list query. For each listed row it renders the DDL object 'object' with the parameters 'ddl_params' {DDL param: list column}. The statements of the objects follow one another in that order. A DDL rule that refuses a listed object (a guard) or does not find it is an error that names the object; the export never skips a listed object and never returns a partial list. An existing schema with no object of the six kinds gives an empty list. Each object is at most once in the list.",
+      "schema_check": {
+        "list_query": "schemas",
+        "list_args": {
+          "database": "database",
+          "schema_pattern": "schema"
+        },
+        "list_values": {
+          "min_schemaid": 0
+        },
+        "match_field": "schema",
+        "notes": "NPS compares schema names with LIKE case by case: 'admin' does not find ADMIN (live 7.2 and 11.2). min_schemaid 0 lets the check find every schema that exists."
+      },
       "order": [
         {
           "rule_order": 10,
@@ -6662,7 +6730,7 @@ final class SmartWireCatalog
           "min_nps": "7.2",
           "max_nps": null,
           "object": "view",
-          "list_query": "views",
+          "list_query": "plain_views",
           "list_args": {
             "database": "database",
             "schema_pattern": "schema"
@@ -6678,7 +6746,7 @@ final class SmartWireCatalog
           "first_seen": "2026-12-12",
           "last_confirmed": "2026-12-12",
           "reason_excluded": null,
-          "notes": "In creation order (OBJID): a view that reads another view comes after it."
+          "notes": "plain_views lists only OBJTYPE 'VIEW': a materialized view is not exported. In creation order (OBJID): a view that reads another view comes after it."
         },
         {
           "rule_order": 50,

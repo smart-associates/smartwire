@@ -567,10 +567,11 @@ print(catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
 | `functions(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The user-defined functions, one row for each signature. |
 | `aggregates(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The user-defined aggregates, one row for each signature. |
 | `objects(conn, pattern=None, schema_pattern=None, objtype_pattern=None, database=None, include_system=False)` | A search across the object types of a database. NPS lists no synonym and no procedure here: use `synonyms()` and `procedures()`. |
+| `plain_views(conn, pattern=None, schema_pattern=None, database=None)` | The plain views only (OBJTYPE `VIEW`): never a materialized, system or management view. |
 | `external_table(conn, relation, schema, database=None)` | The `DATAOBJECT` and the options of one external table, as a list with one row. |
 | `ddl(conn, kind, name, schema, database=None, **more)` | The DDL as one text. `kind` is `table`, `external_table`, `view`, `procedure`, `synonym` or `sequence`. |
 | `ddl_statements(conn, kind, name, schema, database=None, **more)` | The same DDL as a list of statements, in the order to run them. |
-| `export_ddl(conn, schema, database=None, objects=None)` | The DDL of every object of one schema, as a list of statements in the order to run them. `objects` limits the kinds, for example `["table", "view"]`. |
+| `export_ddl(conn, schema, database=None, objects=None)` | The DDL of the sequences, tables, external tables, views, procedures and synonyms of one schema, as a list of statements in the order to run them. `objects` limits the kinds, for example `["table", "view"]`. |
 | `query(conn, key, **params)` | Any query row of the file by its key, for example `query(conn, "distribution_columns", schema="ADMIN", relation="ORDERS")`. |
 | `server_version(conn)` | The NPS version as a tuple, for example `(11, 2, 1, 10)`. |
 | `escape_like(name)` | A LIKE pattern that matches the name exactly. |
@@ -626,9 +627,18 @@ DDL export:
 - `export_ddl()` gives the statements in the order of the `ddl.export`
   rows of the file: sequences, tables in creation order, external tables,
   views in creation order, procedures, synonyms.
-- An object that a rule refuses, or that another session drops during the
-  export, raises an error that names the object. The call never returns a
-  partial export. A schema with no object gives an empty list.
+- The export holds these six kinds only. It does not export functions,
+  aggregates, libraries or materialized views. A schema that holds them is
+  not an error.
+- A schema that does not exist raises `ObjectNotFoundError`. NPS keeps a
+  name in upper case unless it was quoted, so `export_ddl(conn, "admin")`
+  raises: give `"ADMIN"`.
+- `objects` is a list of kinds; the case of a kind does not matter. A plain
+  string, an empty list or an unknown kind raises `CatalogError`.
+- A listed object that a rule refuses, or that another session drops
+  during the export, raises an error that names the object. The call never
+  returns a partial export. A schema that exists but holds no object of the
+  six kinds gives an empty list.
 
 **Warning: review reconstructed DDL before you run it, if another user
 owns the object or can change it.** A column default, a view definition
