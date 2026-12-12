@@ -234,7 +234,7 @@ internal static class Catalog1015
         T.Check(noDdl.Contains("no table (schema=ADMIN, relation=GONE)") && noDdl.Contains("no such object"), $"#1015 the DDL of a missing table is an error: {noDdl}");
         T.Check(Fails(() => cat.Ddl("index", P())).Contains("no active row for DDL object 'index'"), "#1015 an unknown DDL kind is an error");
         T.Check(Fails(() => cat.Ddl("table", P(("schema", "S"), ("relation", "R"), ("bogus", 1)))).Contains("has no parameter bogus"), "#1015 an unknown DDL parameter is an error");
-        T.Check(cat.QueryKeys.Contains("tables") && cat.DdlKinds.SequenceEqual(new[] { "table", "view", "procedure", "synonym", "sequence" }), "#1015 the keys and DDL kinds come from the file");
+        T.Check(cat.QueryKeys.Contains("tables") && cat.DdlKinds.SequenceEqual(new[] { "table", "view", "procedure", "synonym", "sequence", "external_table" }), "#1015 the keys and DDL kinds come from the file");
         // The async form.
         var ta = Task.Run(async () => await cat.QueryAsync("tables", P(("table_pattern", "T%")))).GetAwaiter().GetResult();
         T.Check(ta.Rows.Count == 2, "#1015 QueryAsync gives the same rows");
