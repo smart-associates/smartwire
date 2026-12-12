@@ -74,7 +74,7 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
             tcp_keepalive_interval=15, tcp_keepalive_count=4,
             text_values=False, unload_overwrite=False,
             unload_timestamp=False, executemany_bulk_rows=20,
-            json_encoding='auto'):
+            json_encoding='auto', on_connect=None):
     # logLevel (#567): -1 (the default) or None sets no level: the driver
     # logger follows the application's logging configuration (WARNING when
     # the application configures nothing). The default is an int, so that
@@ -145,8 +145,18 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
     # codec alias for iso8859-15, matching what the server actually
     # stores. Pass char_varchar_encoding='latin' to restore the old
     # (wrong) behaviour if some consumer depended on it.
+    # on_connect (CATALOG-AND-LOAD.md section 6): a callable that gets the
+    # new connection after the login and before connect() returns, for
+    # example to set the session up. If it raises, the driver closes the
+    # connection and the error goes to the caller. It must not leave a
+    # transaction open: with autocommit off, call commit() in it.
 
-    return Connection(user, host, unix_sock, port, database, password, ssl,
+    # A wrong on_connect is refused before any network I/O.
+    if on_connect is not None and not callable(on_connect):
+        raise ProgrammingError(
+            "on_connect must be a callable that takes the connection (got "
+            "%r); no connection was opened" % (on_connect,))
+    conn = Connection(user, host, unix_sock, port, database, password, ssl,
                       securityLevel, timeout, application_name,
                       max_prepared_statements, datestyle, logLevel,
                       tcp_keepalive, char_varchar_encoding,
@@ -161,6 +171,25 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
                       unload_timestamp=unload_timestamp,
                       executemany_bulk_rows=executemany_bulk_rows,
                       json_encoding=json_encoding)
+    if on_connect is not None:
+        try:
+            on_connect(conn)
+            if conn.in_transaction or conn._tx_failed:
+                # The first statement of the caller would join this
+                # transaction, and a pool would roll back the setup.
+                raise ProgrammingError(
+                    "on_connect left a transaction open: call commit() or "
+                    "rollback() in on_connect")
+        except BaseException:
+            # A half set-up session must not reach the caller.
+            try:
+                conn.close()
+            except Exception as close_exc:
+                _logging.getLogger("smartwire").warning(
+                    "on_connect failed, and the close of the connection "
+                    "failed too: %s", close_exc)
+            raise
+    return conn
 
 
 # #258: the result of session_state().

@@ -1277,6 +1277,12 @@ _REMOTESOURCE_RE = re.compile(
 #  inside an ordinary string value, a comment or an alias stays as it is.
 _EXTERNAL_RE = re.compile(r"\bexternal\b", re.IGNORECASE)
 _NPS_VERSION_RE = re.compile(r"(\d+)")
+# CATALOG-AND-LOAD.md section 6: the procedure name of callproc(), NAME or
+# SCHEMA.NAME. A part is an unquoted identifier or a quoted one with each
+# " doubled. Nothing else may reach the SQL text.
+_PROC_NAME_PART = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\x00]|"")+")'
+_PROC_NAME_RE = re.compile(
+    r"\A" + _PROC_NAME_PART + r"(?:\." + _PROC_NAME_PART + r")?\Z")
 
 
 def _external_in_code(sql):
@@ -1362,6 +1368,54 @@ class Cursor():
         # #661: set by the reader when a statement failed after at least
         # one complete set of the same execute().
         self._sets_before_error = False
+        # CATALOG-AND-LOAD.md section 6: the rows that the caller has
+        # fetched from the current result set, and the last command tag.
+        self._rownumber = 0
+        self._status_message = None
+
+    @property
+    def rownumber(self):
+        """The 0-based index of the next row of the current result set, or
+        None when the last statement gave no result set (PEP 249
+        extension). nextset() starts the count again at 0."""
+        if self.ps is None or len(self.ps.get("row_desc") or ()) == 0:
+            return None
+        return self._rownumber
+
+    @property
+    def statusmessage(self):
+        """The last command tag of the last execute(), for example
+        'INSERT 0 5', or None. A query result gives its tag only after the
+        caller has read it to the end, because NPS sends the tag after the
+        rows. A statement that failed leaves None."""
+        return self._status_message
+
+    def callproc(self, procname, parameters=None):
+        """Run the stored procedure procname with CALL procname(?, ...) and
+        the parameters as bound values (PEP 249). procname is an identifier
+        with an optional schema: NAME, SCHEMA.NAME, or a quoted part such
+        as "My Proc". NPS has no OUT parameters, so the return value is a
+        copy of the parameters. The value that the procedure returns is
+        the result set of the cursor."""
+        # The name goes into the SQL text, so it must be a name and
+        # nothing more: a check here stops "p(); DROP TABLE t" before the
+        # send. The values never go into the text by this code: they are
+        # bound as for execute().
+        if not isinstance(procname, str) or not _PROC_NAME_RE.match(procname):
+            raise ProgrammingError(
+                "callproc: %r is not a procedure name (NAME or SCHEMA.NAME; "
+                "a quoted part may hold any character except NUL)"
+                % (procname,))
+        if parameters is None:
+            parameters = ()
+        if not isinstance(parameters, (list, tuple)):
+            raise ProgrammingError(
+                "callproc: the parameters must be a list or a tuple, not %s"
+                % type(parameters).__name__)
+        params = tuple(parameters)
+        sql = "CALL %s(%s)" % (procname, ", ".join("?" * len(params)))
+        self.execute(sql, params if params else None)
+        return params
 
     @property
     def fetch_size(self):
@@ -1483,6 +1537,19 @@ class Cursor():
             if _sets_datestyle(operation):
                 raise NotSupportedError(_DATESTYLE_REFUSED)
 
+            # CATALOG-AND-LOAD.md section 6: inside conn.transaction() the
+            # block ends the transaction. A COMMIT or ROLLBACK in the SQL
+            # text would end it in the middle, and the rest of the block
+            # would run in a new transaction that the caller did not ask
+            # for.
+            if (getattr(self._c, "_tx_block", False)
+                    and _tx_end_statements(
+                        operation, rollback_fast_path=True) != (0, 0)):
+                raise ProgrammingError(
+                    "COMMIT or ROLLBACK in the SQL text inside "
+                    "conn.transaction(): the block commits or rolls back "
+                    "at its end")
+
             # #154: the server ignores every statement of a failed
             # transaction except ROLLBACK. Refuse them here, before the
             # REMOTESOURCE version probe can run. COMMIT as SQL text acts
@@ -1515,6 +1582,9 @@ class Cursor():
                         "BEGIN did not open a transaction (last transaction "
                         "tag %r); the statement was not sent"
                         % self._c._last_tx_tag)
+                # statusmessage belongs to the caller's statement, not to
+                # the BEGIN that the driver sent before it.
+                self._status_message = None
             ends = _tx_end_statements(operation)
             if ends[0]:
                 self._execute_text_commit(operation, args, ends)
@@ -2160,6 +2230,7 @@ class Cursor():
         self.ps, self._cached_rows, self._row_count = \
             self._pending_sets.popleft()
         self._deferred_armed = False
+        self._rownumber = 0
         return True
 
     def close(self):
@@ -2206,9 +2277,12 @@ class Cursor():
             raise InterfaceError("Cursor closed")
         while True:
             try:
-                return self._cached_rows.popleft()
+                row = self._cached_rows.popleft()
             except IndexError:
                 pass
+            else:
+                self._rownumber += 1
+                return row
             if self._stream_error is not None:
                 exc, self._stream_error = self._stream_error, None
                 raise exc
@@ -2260,6 +2334,8 @@ class Cursor():
         self._deferred_armed = False
         self._sets_before_error = False
         self.notices.clear()
+        self._rownumber = 0
+        self._status_message = None
 
 
 # Message codes
@@ -2605,21 +2681,26 @@ def _sql_literal_path(p):
     return p.replace("'", "''")
 
 
-def _tx_end_statements(sql):
+def _tx_end_statements(sql, rollback_fast_path=False):
     """#243: (number of COMMIT statements, number of ROLLBACK statements)
     of the SQL text. COMMIT, COMMIT WORK and END count as COMMIT; ROLLBACK
     and ABORT as ROLLBACK. Statements are split at the ';' outside
     literals, quoted identifiers and comments. When the text cannot be
     split (an unterminated literal, a nested comment), the COMMIT count is
     the first keyword and the ROLLBACK count is every ROLLBACK or ABORT
-    word, so that the check can only miss a case."""
+    word, so that the check can only miss a case.
+
+    rollback_fast_path=True (CATALOG-AND-LOAD.md section 6): the fast path
+    also looks for a ROLLBACK or ABORT word, so that a text with only a
+    ROLLBACK is counted too. The #243 callers need only the COMMIT count."""
     if isinstance(sql, (bytes, bytearray)):
         sql = bytes(sql).decode("utf8", "replace")
     if not isinstance(sql, str):
         return (0, 0)
     # Fast path: most SQL has no COMMIT or END word, and a full scan of a
     # large statement (a long INSERT ... VALUES) costs time on every call.
-    if not _TX_END_WORD_RE.search(sql):
+    if not _TX_END_WORD_RE.search(sql) and not (
+            rollback_fast_path and _TX_ROLLBACK_WORD_RE.search(sql)):
         return (0, 0)
     try:
         code = _code_positions(sql)
@@ -3123,6 +3204,56 @@ dataType = {
 arr_trans = dict(zip(map(ord, "[] 'u"), list('{}') + [None] * 3))
 
 
+class _TransactionBlock(object):
+    """The context manager of Connection.transaction()."""
+
+    def __init__(self, conn):
+        self._c = conn
+        self._autocommit = None
+
+    def __enter__(self):
+        c = self._c
+        c._check_open()
+        if c._tx_block:
+            raise ProgrammingError(
+                "nested conn.transaction(): NPS has no savepoints, so a "
+                "block cannot hold another block")
+        if c.in_transaction or c._tx_failed:
+            # With autocommit off, a statement before the block opened a
+            # transaction. The commit at the end of the block would commit
+            # that work too.
+            raise ProgrammingError(
+                "conn.transaction(): a transaction is already open; call "
+                "commit() or rollback() before the block")
+        self._autocommit = c._autocommit
+        # The block owns the transaction: the next statement sends BEGIN.
+        c._autocommit = False
+        c._tx_block = True
+        return c
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        c = self._c
+        c._tx_block = False
+        try:
+            if exc_type is None:
+                # commit() rolls back a failed transaction and raises
+                # TransactionRolledBackError: never a false success.
+                c.commit()
+            elif c._sock is not None and (c.in_transaction or c._tx_failed):
+                try:
+                    c.rollback()
+                except Exception as rb_exc:
+                    # The error of the block is the one the caller needs.
+                    # A failed ROLLBACK closes or breaks the connection;
+                    # the server rolls back the transaction of a closed
+                    # session.
+                    c.log.warning("conn.transaction(): the ROLLBACK after "
+                                  "%s failed: %s", exc_type.__name__, rb_exc)
+        finally:
+            c._autocommit = self._autocommit
+        return False
+
+
 class Connection():
     # Class defaults for the #37 containment state, so that a Connection
     # built without __init__ (offline tests) has the unrestricted behaviour.
@@ -3162,6 +3293,8 @@ class Connection():
     in_transaction = False
     _tx_failed = False
     _autocommit = True
+    # CATALOG-AND-LOAD.md section 6: True inside conn.transaction().
+    _tx_block = False
     _last_tx_tag = None
     _interrupt_rolled_back = False
     _commit_ignored = ()
@@ -4491,6 +4624,7 @@ class Connection():
 
     @autocommit.setter
     def autocommit(self, value):
+        self._refuse_in_tx_block("setting autocommit")
         value = bool(value)
         if value and not self._autocommit and self.in_transaction:
             self.commit()
@@ -4499,6 +4633,37 @@ class Connection():
     def _check_open(self):
         if self._sock is None:
             raise ConnectionClosedError()
+
+    def _refuse_in_tx_block(self, what):
+        # Inside conn.transaction() only the end of the block commits or
+        # rolls back. An early commit() would make the rest of the block a
+        # second transaction, and an exception after it could no longer
+        # undo the committed part.
+        if self._tx_block:
+            raise ProgrammingError(
+                "%s inside conn.transaction(): the block commits or rolls "
+                "back at its end" % what)
+
+    def transaction(self):
+        """A context manager for one transaction (CATALOG-AND-LOAD.md
+        section 6)::
+
+            with conn.transaction():
+                cur.execute(...)
+                cur.execute(...)
+
+        The block commits when it ends normally. An exception in the block
+        rolls the transaction back and raises again. If a statement of the
+        block failed and the caller caught the error, the end of the block
+        raises TransactionRolledBackError: NPS rolled the transaction back.
+
+        Under autocommit the block turns autocommit off and back on at its
+        end. The block must start with no open transaction: NPS has no
+        savepoints, so a nested call or a call while a transaction is open
+        raises ProgrammingError and sends nothing. Inside the block,
+        commit(), rollback(), setting autocommit and COMMIT or ROLLBACK in
+        SQL text raise ProgrammingError."""
+        return _TransactionBlock(self)
 
     def commit(self):
         """Commits the current database transaction.
@@ -4510,6 +4675,7 @@ class Connection():
         unknown: CommitOutcomeUnknownError (sqlstate 08007) is raised (#242).
         """
         self._check_open()
+        self._refuse_in_tx_block("commit()")
         # #408: an open result can still change the transaction state (an
         # error after its rows fails the transaction). Read it first.
         self._end_stream(any_thread=True)
@@ -4613,6 +4779,7 @@ class Connection():
         transaction.
         """
         self._check_open()
+        self._refuse_in_tx_block("rollback()")
         self._end_stream(any_thread=True)
         if not self.in_transaction:
             return
@@ -7770,6 +7937,10 @@ class Connection():
         values = data[:-1].split(b' ')
         command = values[0]
         self._record_tag(data)
+        if cursor is not None:
+            # CATALOG-AND-LOAD.md section 6: Cursor.statusmessage. The
+            # load helper reads the inserted row count from this tag.
+            cursor._status_message = data[:-1].decode("ascii", "replace")
         if command in self._commands_with_count:
             row_count = int(values[-1])
             if cursor._row_count == -1:

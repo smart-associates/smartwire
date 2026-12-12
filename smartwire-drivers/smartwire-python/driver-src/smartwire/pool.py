@@ -165,6 +165,10 @@ class Pool(object):
         self._closed = False
         self._opened = False
         self.discarded = 0          # sessions closed at the return
+        # CATALOG-AND-LOAD.md section 6: acquire() calls that had to wait
+        # for a session, and the ones that ended in PoolTimeoutError.
+        self._waits = 0
+        self._timeouts = 0
 
     # -- monitoring -----------------------------------------------------
     @property
@@ -182,6 +186,20 @@ class Pool(object):
     @property
     def closed(self):
         return self._closed
+
+    def stats(self):
+        """The state of the pool as one dict, read under the pool lock
+        (CATALOG-AND-LOAD.md section 6): size (sessions open or opening),
+        idle, in_use, min_size, max_size, waits (acquire() calls that
+        waited for a session), timeouts (acquire() calls that raised
+        PoolTimeoutError), discarded (sessions closed at their return)
+        and closed."""
+        with self._cv:
+            return {"size": self._size, "idle": len(self._idle),
+                    "in_use": len(self._leases), "min_size": self._min,
+                    "max_size": self._max, "waits": self._waits,
+                    "timeouts": self._timeouts, "discarded": self.discarded,
+                    "closed": self._closed}
 
     # -- open and close ---------------------------------------------------
     def _connect(self):
@@ -252,6 +270,7 @@ class Pool(object):
         timeout = (_seconds("timeout", timeout, False) if timeout is not None
                    else self._acquire_timeout)
         deadline = None if timeout is None else time.monotonic() + timeout
+        waited = False
         while True:
             conn = None
             with self._cv:
@@ -269,9 +288,13 @@ class Pool(object):
                     left = None if deadline is None else (
                         deadline - time.monotonic())
                     if left is not None and left <= 0:
+                        self._timeouts += 1
                         raise PoolTimeoutError(
                             "no free connection in the pool within %s s "
                             "(max_size %d)" % (timeout, self._max))
+                    if not waited:
+                        waited = True
+                        self._waits += 1
                     self._cv.wait(left)
             if conn is None:
                 try:
