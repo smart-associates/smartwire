@@ -226,3 +226,23 @@ customer value story without internal test detail.
 ## Check a lost session (#258, smart.56)
 
 `conn.session_id` is the server session id (`_V_SESSION.PID`). After a lost connection, `smartwire.session_state(session_id, **connect_options)` opens a new connection with the options you pass, reads that one `_V_SESSION` row and returns `SessionCheck(state, status, command, reason)`. `state` is `running` (row found; `status` `active` = a statement still runs), `gone` (no row and the own row is readable) or `unknown` (connect or read failed, or the view is not readable; never `gone`). It stops nothing and cannot prove a COMMIT landed.
+
+## Catalog API, DDL reconstruction and DDL export (#944, CATALOG-AND-LOAD.md)
+
+`smartwire.catalog` reads the NPS catalog on an open connection. Every query
+and every DDL rule is a row of the package file `catalog-queries.json`.
+README.md, "Catalog API and DDL reconstruction", has the full list.
+
+- Lists: `tables()`, `views()`, `columns()`, `keys()`, `procedures()`,
+  `synonyms()`, `sequences()`, `table_sizes()`, `sessions()`,
+  `running_queries()`, `query_history()`, `users()`, `groups()`,
+  `group_members()`, `functions()`, `aggregates()`, `objects()`,
+  `external_table()`.
+- DDL of one object: `ddl_statements(conn, kind, name, schema)` with `kind`
+  `table`, `external_table`, `view`, `procedure`, `synonym` or `sequence`.
+- DDL of one schema: `export_ddl(conn, schema, database=None, objects=None)`
+  gives the statements in the order to run them.
+- A failed read raises. A refused or missing object raises an error that
+  names it. No call returns an empty or partial answer for a failure.
+- A user without ADMIN sees only some rows of the session, user, group and
+  query history lists. That is a valid answer.

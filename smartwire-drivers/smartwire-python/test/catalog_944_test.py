@@ -497,8 +497,8 @@ def test_ddl_guards():
     nul = ReplayConnection()
     nul.rows("table", schema=S, relation="I944_T")[0]["description"] = "a\x00b"
     expect(E, lambda: catalog.ddl(nul, "table", "I944_T", S), "NUL")
-    assert set(catalog.DDL_KINDS) == {"table", "view", "procedure",
-                                      "synonym", "sequence"}
+    assert set(catalog.DDL_KINDS) == {"table", "external_table", "view",
+                                      "procedure", "synonym", "sequence"}
     print("ok   #944 the DDL guards: external table, two object rows, an "
           "unknown sequence type, an unknown kind, missing parameters")
 
@@ -641,6 +641,182 @@ def test_a_rule_row_changes_the_ddl_with_no_code_change():
                           dict(schema=S, synonym="I944_S"), fetch)
     assert got == ['CREATE SYNONYM "I944_S" FOR "I944_T";'], got
     print("ok   #944 a new DDL rule row changes the DDL with no code change")
+
+
+# ---------------------------------------------------------------- catalog extension
+# (smartwire-drivers-program/CATALOG-AND-LOAD.md sections 3 to 5)
+
+def _replay(calls):
+    conn = ReplayConnection(calls=calls)
+    setattr(conn, catalog._VERSION_ATTR, VERSION)
+    return conn
+
+
+def _row_of(key, **values):
+    """A result row with every column of the query, NULL where not given."""
+    row = {c: None for c in catalog._query_row(catalog.document(), key,
+                                               VERSION)["columns"]}
+    row.update(values)
+    return row
+
+
+def test_new_list_functions_run_the_file_sql():
+    """Each named function sends exactly the SQL and values of its row in
+    the file, with its own filter parameters, and gives the rows back."""
+    cases = [
+        ("table_sizes", lambda c: catalog.table_sizes(c, "T%", schema_pattern=S),
+         {"schema_pattern": S, "table_pattern": "T%"}),
+        ("sessions", lambda c: catalog.sessions(c, user_pattern="U1"),
+         {"user_pattern": "U1"}),
+        ("running_queries", lambda c: catalog.running_queries(c), {}),
+        ("query_history", lambda c: catalog.query_history(
+            c, user_pattern="U1", database_pattern="DB1"),
+         {"user_pattern": "U1", "database_pattern": "DB1"}),
+        ("users", lambda c: catalog.users(c, "U%"), {"user_pattern": "U%"}),
+        ("groups", lambda c: catalog.groups(c), {}),
+        ("group_members", lambda c: catalog.group_members(c, "G1", "U1"),
+         {"group_pattern": "G1", "user_pattern": "U1"}),
+        ("functions", lambda c: catalog.functions(c, "F%", include_system=True),
+         {"function_pattern": "F%", "min_objid": 0}),
+        ("aggregates", lambda c: catalog.aggregates(c, "A%", database="DB2"),
+         {"aggregate_pattern": "A%", "database": "DB2"}),
+        ("objects", lambda c: catalog.objects(c, "O%", objtype_pattern="VIEW"),
+         {"object_pattern": "O%", "objtype_pattern": "VIEW"}),
+        ("external_table", lambda c: catalog.external_table(c, "E1", S),
+         {"schema": S, "relation": "E1"}),
+    ]
+    for key, call, params in cases:
+        rows = [_row_of(key)]
+        conn = _replay([{"key": key, "params": params, "rows": rows}])
+        assert call(conn) == rows, key
+        sql, values = gate.build(gate.query(catalog.document(), key, VERSION),
+                                 params)
+        assert conn.executed == [(sql, values)], (key, conn.executed)
+    # No such external table: ObjectNotFoundError, never an empty list.
+    conn = _replay([{"key": "external_table",
+                     "params": {"schema": S, "relation": "NONE"}, "rows": []}])
+    expect(catalog.ObjectNotFoundError,
+           lambda: catalog.external_table(conn, "NONE", S))
+    # An empty answer of a list is a valid answer.
+    conn = _replay([{"key": "running_queries", "params": {}, "rows": []}])
+    assert catalog.running_queries(conn) == []
+    print("ok   catalog extension: the 10 list functions and external_table "
+          "run the SQL of the file and give its rows")
+
+
+_EXT = dict(database="DB1", schema=S, tablename="E1", description="ext",
+            dataobject="/tmp/e1.dat", delim="\t", escape="\\", nullvalue="",
+            nullvalue_given=True, quotedvalue="NO", maxerrors=0,
+            datestyle="YMD", datedelim="", timestyle="24HOUR", timedelim=":",
+            datetimedelim=" ", meridiandelim=" ", boolstyle="1_0",
+            encoding="INTERNAL", logdir="/tmp", socketbufsize=8388608,
+            fillrecord=True, recorddelim="\\r\\n", recorddelim_given=True,
+            format="TEXT", compress="FALSE", other_options="NONE",
+            dataobject_quote="NO")
+_EXT_COLS = [{"attnum": 1, "attname": "ID", "format_type": "INTEGER",
+              "attnotnull": True, "coldefault": None, "description": None}]
+
+
+def _ext_calls(**change):
+    params = {"database": "DB1", "schema": S, "relation": "E1"}
+    return [{"key": "external_table", "params": params,
+             "rows": [_row_of("external_table", **dict(_EXT, **change))]},
+            {"key": "columns", "params": params,
+             "rows": [_row_of("columns", **c) for c in _EXT_COLS]}]
+
+
+def test_external_table_ddl_equals_the_reference():
+    calls = _ext_calls()
+    got = catalog.ddl_statements(_replay(calls), "external_table", "E1", S,
+                                 database="DB1")
+    rows = {c["key"]: c["rows"] for c in calls}
+    ref = gate.render_ddl(catalog.document(), "external_table", VERSION,
+                          {"database": "DB1", "schema": S, "relation": "E1"},
+                          lambda k, p: rows[k])
+    assert got == ref, (got, ref)
+    text = got[0]
+    for part in ("DATAOBJECT ('/tmp/e1.dat')", "DELIMITER '\t'",
+                 "NULLVALUE ''", "MAXERRORS 0", "DATEDELIM ''",
+                 "FILLRECORD TRUE", "RECORDDELIM '\\r\\n'"):
+        assert part in text, (part, text)
+    assert "TRUNCSTRING" not in text and "REMOTESOURCE" not in text, text
+    assert got[1] == """COMMENT ON TABLE "ADMIN"."E1" IS 'ext';""", got
+    assert "external_table" in catalog.DDL_KINDS
+    print("ok   catalog extension: the external table DDL equals the "
+          "reference reader; '' and 0 render, NULL options do not")
+
+
+def test_external_table_guards_refuse():
+    for change, text in (({"format": "FIXED"}, "format is 'FIXED'"),
+                         ({"compress": "TRUE"}, "compress is 'TRUE'"),
+                         ({"other_options": "SET"}, "other_options is"),
+                         ({"dataobject_quote": "YES"}, "dataobject_quote is")):
+        conn = _replay(_ext_calls(**change))
+        expect(catalog.CatalogError, lambda: catalog.ddl_statements(
+            conn, "external_table", "E1", S, database="DB1"), text)
+    print("ok   catalog extension: each guard of the external table rule "
+          "refuses (fixed, compressed, unrendered option, quote in path)")
+
+
+def _view_export_calls():
+    lst = [_row_of("views", database="DB1", schema="MY_S", viewname=n,
+                   objid=o) for n, o in (("VA", 12), ("VB", 11))]
+    calls = [{"key": "views", "params": {"schema_pattern": "MY\\_S"},
+              "rows": lst}]
+    for n, src in (("VA", "VB"), ("VB", "T")):
+        calls.append({"key": "view",
+                      "params": {"database": "DB1", "schema": "MY_S", "view": n},
+                      "rows": [_row_of("view", database="DB1", schema="MY_S",
+                                       viewname=n,
+                                       definition="SELECT ID FROM %s;" % src)]})
+    return calls
+
+
+def test_export_ddl():
+    """The public call: the schema goes to the LIKE parameter escaped, the
+    views come in OBJID order, and the result equals the reference."""
+    calls = _view_export_calls()
+    conn = _replay(calls)
+    got = catalog.export_ddl(conn, "MY_S", objects=["view"])
+    assert got == ['CREATE OR REPLACE VIEW "MY_S"."VB" AS\nSELECT ID FROM T;',
+                   'CREATE OR REPLACE VIEW "MY_S"."VA" AS\nSELECT ID FROM VB;'
+                   ], got
+    rows = {}
+    for c in calls:
+        rows[(c["key"], c["params"].get("view"))] = c["rows"]
+    ref = gate.export_ddl(catalog.document(), VERSION, "MY_S",
+                          lambda k, p: rows[(k, p.get("view"))],
+                          objects=["view"])
+    assert got == ref, (got, ref)
+    E = catalog.CatalogError
+    expect(E, lambda: catalog.export_ddl(conn, ""), "schema")
+    expect(E, lambda: catalog.export_ddl(conn, "MY_S", objects="view"),
+           "list")
+    expect(E, lambda: catalog.export_ddl(conn, "MY_S",
+                                         objects=["view", "index"]), "index")
+    # A view that is gone between the list and its DDL stops the export and
+    # names the view: a skip would give a schema with a hole.
+    calls = _view_export_calls()
+    calls[1]["rows"] = []
+    expect(catalog.ObjectNotFoundError,
+           lambda: catalog.export_ddl(_replay(calls), "MY_S",
+                                      objects=["view"]), "view='VA'")
+    # A guard stops the export and names the object.
+    ext = _ext_calls(format="FIXED")
+    for c in ext:
+        c["params"] = dict(c["params"], schema="MY_S")
+    ext.append({"key": "tables",
+                "params": {"schema_pattern": "MY\\_S",
+                           "objtype_pattern": "EXTERNAL TABLE"},
+                "rows": [_row_of("tables", database="DB1", schema="MY_S",
+                                 tablename="E1", objtype="EXTERNAL TABLE",
+                                 objid=8)]})
+    expect(E, lambda: catalog.export_ddl(_replay(ext), "MY_S",
+                                         objects=["external_table"]),
+           "DDL export of external_table")
+    print("ok   catalog extension: export_ddl orders by the file, escapes "
+          "the schema, equals the reference and stops at a refused or "
+          "missing object")
 
 
 # ---------------------------------------------------------------- the wire

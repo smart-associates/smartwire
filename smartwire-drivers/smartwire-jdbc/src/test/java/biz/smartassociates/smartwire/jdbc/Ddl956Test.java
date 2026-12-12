@@ -56,7 +56,7 @@ public class Ddl956Test {
 
     static void shippedFile() throws Exception {
         Map<String, Object> doc = CatalogQueries.shipped();
-        check(CatalogQueries.ddlKinds(doc, V112).equals(List.of("table", "view", "procedure", "synonym", "sequence")),
+        check(CatalogQueries.ddlKinds(doc, V112).equals(List.of("table", "view", "procedure", "synonym", "sequence", "external_table")),
             "the DDL kinds of the shipped file: " + CatalogQueries.ddlKinds(doc, V112));
         check(CatalogQueries.ddlKinds(doc, V72).contains("table"), "NPS 7.2 has the table rule");
         check(Arrays.equals(CatalogQueries.parseVersion("Release 7.2.1.11-P2 [Build 7]"), new int[]{7, 2, 1, 11}), "the version of NPS 7.2");

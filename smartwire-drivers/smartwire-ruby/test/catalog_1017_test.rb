@@ -117,7 +117,7 @@ check(t.include?(%("AMT" NUMERIC(12,3) DEFAULT 0,)), 'DEFAULT 0 stays in the DDL
 check(t.include?('DISTRIBUTE ON ("CUST", "ID")') && t.include?('ORGANIZE ON ("AMT")') &&
       t.include?(%q(IS 'the owner''s test table';)), 'the table DDL has DISTRIBUTE ON, ORGANIZE ON and the quoted comment')
 check(calls['ddl_q'].first.include?('DISTRIBUTE ON RANDOM'), 'no distribution row gives DISTRIBUTE ON RANDOM')
-check(cat.query_keys.include?('tables') && cat.ddl_kinds.sort == %w[procedure sequence synonym table view], 'query_keys and ddl_kinds read the file')
+check(cat.query_keys.include?('tables') && cat.ddl_kinds.sort == %w[external_table procedure sequence synonym table view], 'query_keys and ddl_kinds read the file')
 
 # ---- 3 -----------------------------------------------------------------------
 boom = FakeConn.new { |_s, _v| SmartWire::Error.new('ERROR:  Permission denied on "_V_TABLE"') }

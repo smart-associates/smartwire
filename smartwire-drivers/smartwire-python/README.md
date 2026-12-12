@@ -557,8 +557,20 @@ print(catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
 | `procedures(conn, pattern=None, schema_pattern=None, database=None)` | The stored procedures, one row for each overload. |
 | `synonyms(conn, pattern=None, schema_pattern=None, database=None)` | The synonyms. |
 | `sequences(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The sequences. |
-| `ddl(conn, kind, name, schema, database=None, **more)` | The DDL as one text. `kind` is `table`, `view`, `procedure`, `synonym` or `sequence`. |
+| `table_sizes(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The storage of each table and external table: `allocated_bytes`, `used_bytes` and `skew`. They are `None` for a table with no data on disk. |
+| `sessions(conn, user_pattern=None, database_pattern=None)` | The sessions. |
+| `running_queries(conn)` | The queries that run now. |
+| `query_history(conn, user_pattern=None, database_pattern=None)` | The recent queries, newest first. |
+| `users(conn, pattern=None)` | The users. |
+| `groups(conn, pattern=None)` | The groups. |
+| `group_members(conn, group_pattern=None, user_pattern=None)` | The group and user pairs. |
+| `functions(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The user-defined functions, one row for each signature. |
+| `aggregates(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The user-defined aggregates, one row for each signature. |
+| `objects(conn, pattern=None, schema_pattern=None, objtype_pattern=None, database=None, include_system=False)` | A search across the object types of a database. NPS lists no synonym and no procedure here: use `synonyms()` and `procedures()`. |
+| `external_table(conn, relation, schema, database=None)` | The `DATAOBJECT` and the options of one external table, as a list with one row. |
+| `ddl(conn, kind, name, schema, database=None, **more)` | The DDL as one text. `kind` is `table`, `external_table`, `view`, `procedure`, `synonym` or `sequence`. |
 | `ddl_statements(conn, kind, name, schema, database=None, **more)` | The same DDL as a list of statements, in the order to run them. |
+| `export_ddl(conn, schema, database=None, objects=None)` | The DDL of every object of one schema, as a list of statements in the order to run them. `objects` limits the kinds, for example `["table", "view"]`. |
 | `query(conn, key, **params)` | Any query row of the file by its key, for example `query(conn, "distribution_columns", schema="ADMIN", relation="ORDERS")`. |
 | `server_version(conn)` | The NPS version as a tuple, for example `(11, 2, 1, 10)`. |
 | `escape_like(name)` | A LIKE pattern that matches the name exactly. |
@@ -581,6 +593,11 @@ Rules:
   no key gives four empty lists.
 - Values go to the server as bound parameters. The module checks and
   quotes each identifier.
+- A user without the ADMIN privilege sees only some rows of `sessions()`,
+  `users()`, `groups()` and `query_history()`. That is a valid answer, not
+  an error. In `query_history()`, NPS gives the rows of other users with
+  `qh_user`, `qh_database` and `qh_sql` set to `None`. A user or database
+  pattern skips these rows.
 
 DDL:
 
@@ -590,11 +607,28 @@ DDL:
 - To run the DDL, execute each statement of `ddl_statements()` on its own.
   The body of a procedure holds `;` characters, so do not split the text
   of `ddl()`.
-- The table rule renders a permanent table only. For an external table or
-  a temporary table the call raises `catalog.CatalogError` with the reason.
+- The table rule renders a permanent table only. For an external table use
+  `kind="external_table"`. For a temporary table the call raises
+  `catalog.CatalogError` with the reason.
+- The external table rule renders every option that the catalog holds, the
+  defaults too. It refuses, with `catalog.CatalogError`, a fixed-length or
+  compressed external table, a table with an option that the catalog does
+  not give back (for example `LAYOUT`), and a table whose `DATAOBJECT` path
+  holds a single quote: NPS stores such a path one character short.
+- NPS keeps `TIMEROUNDNANOS` and `TIMEEXTRAZEROS` in one catalog column. The
+  DDL gives `TIMEEXTRAZEROS TRUE` for both.
 - The sequence DDL starts at the next value of the sequence. NPS has no
   CACHE clause.
 - A table with a foreign key needs the referred table first.
+
+DDL export:
+
+- `export_ddl()` gives the statements in the order of the `ddl.export`
+  rows of the file: sequences, tables in creation order, external tables,
+  views in creation order, procedures, synonyms.
+- An object that a rule refuses, or that another session drops during the
+  export, raises an error that names the object. The call never returns a
+  partial export. A schema with no object gives an empty list.
 
 **Warning: review reconstructed DDL before you run it, if another user
 owns the object or can change it.** A column default, a view definition

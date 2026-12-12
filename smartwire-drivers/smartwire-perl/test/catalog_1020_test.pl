@@ -115,7 +115,7 @@ fails { Smart::Wire::Catalog::quote_identifier("a\0b") } qr/NUL/, 'identifier: a
 fails { Smart::Wire::Catalog::quote_identifier(undef) } qr/must be text/, 'identifier: undef is refused';
 fails { Smart::Wire::Catalog::quote_identifier(['x']) } qr/must be text/, 'identifier: a reference is refused';
 check(Smart::Wire::Catalog::escape_like('I1020_T%\\') eq 'I1020\\_T\\%\\\\', 'escape_like: _ % and backslash get a backslash');
-check(join(',', Smart::Wire::Catalog::ddl_kinds()) eq 'table,view,procedure,synonym,sequence', 'ddl_kinds: the kinds of the file');
+check(join(',', Smart::Wire::Catalog::ddl_kinds()) eq 'table,view,procedure,synonym,sequence,external_table', 'ddl_kinds: the kinds of the file');
 {
     my $row = Smart::Wire::Catalog::_query_row($doc, 'schemas', '11.2');
     fails { Smart::Wire::Catalog::build($row, { min_schemaid => '1; DROP' }) } qr/must be an integer/, 'build: an int parameter that is not a number is refused';

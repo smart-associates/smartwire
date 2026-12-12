@@ -39,7 +39,7 @@ def test_master_has_every_query_of_the_issue(doc):
                 "procedure_definition", "synonyms", "sequences", "sequence_attributes"):
         assert key in keys, key
     objects = {o["object"] for o in doc["ddl"]["objects"]}
-    assert objects == {"table", "view", "procedure", "synonym", "sequence"}
+    assert objects == {"table", "external_table", "view", "procedure", "synonym", "sequence"}
 
 
 def test_every_tracked_copy_equals_the_master():
@@ -378,3 +378,277 @@ def test_render_synonym(doc):
     row = {"schema": "ADMIN", "synonym_name": "S", "refdatabase": "DB1", "refschema": "ADMIN", "refobjname": 'T"1'}
     stmts = cq.render_ddl(doc, "synonym", V112, {"schema": "ADMIN", "synonym": "S"}, lambda k, p: [row])
     assert stmts == ['CREATE SYNONYM "ADMIN"."S" FOR "DB1"."ADMIN"."T""1";']
+
+
+# ---------------------------------------------------------------- catalog extension (CATALOG-AND-LOAD.md 3 to 5)
+
+NEW_KEYS = ("table_sizes", "sessions", "running_queries", "query_history", "users", "groups", "group_members",
+            "functions", "aggregates", "objects", "external_table")
+
+
+def test_master_has_every_query_of_the_extension(doc):
+    keys = {q["key"] for q in doc["queries"]}
+    assert set(NEW_KEYS) <= keys
+    for key in NEW_KEYS:
+        # Every row of every new key gives SQL for both lab versions.
+        for v in (V72, V112):
+            sql, _ = cq.build(cq.query(doc, key, v), {"schema": "S", "relation": "R"} if key == "external_table"
+                              else {})
+            assert sql.startswith("SELECT"), key
+
+
+def test_masked_rows_stay_with_the_default_pattern(doc):
+    # NPS gives a user without ADMIN the history rows of other users with QH_USER NULL (live).
+    # "qh_user LIKE '%'" would drop them in silence: the filter must read COALESCE(qh_user, '').
+    for key, cols in (("query_history", ("qh_user", "qh_database")), ("sessions", ("username", "dbname"))):
+        sql = cq.query(doc, key, V112)["sql"]
+        for c in cols:
+            assert "COALESCE(%s, '') LIKE" % c in sql, (key, c)
+
+
+def test_external_table_rows_by_version(doc):
+    q72, q112 = cq.query(doc, "external_table", V72), cq.query(doc, "external_table", V112)
+    # 7.2 has no CLOUD_CONNSTRING column and reads MAXERRORS 0 back as NULL (live).
+    assert "cloud_connstring" not in q72["sql"] and "COALESCE(e.maxerrors, 0) AS maxerrors" in q72["sql"]
+    assert "e.cloud_connstring IS NULL" in q112["sql"] and "COALESCE(e.maxerrors" not in q112["sql"]
+    assert q72["columns"] == q112["columns"]
+    for q in (q72, q112):
+        # NPS reads DATEDELIM '' (and the other three) back as NULL, and fills the default when the option
+        # is absent: NULL here means '', so the SQL must give ''. The default record delimiter (a newline)
+        # must not come back as text, and '' must stay a given value.
+        for c in ("datedelim", "timedelim", "datetimedelim", "meridiandelim"):
+            assert "COALESCE(e.%s, '') AS %s" % (c, c) in q["sql"], c
+        assert "CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim" in q["sql"]
+        assert "e.nullvalue IS NOT NULL AS nullvalue_given" in q["sql"]
+    # 11.0 and 11.1 are not live-checked: no row, not a guess.
+    with pytest.raises(cq.CatalogError, match="no active row"):
+        cq.query(doc, "external_table", "11.1.0.0")
+    sql, values = cq.build(q112, {"database": "DB1", "schema": "ADMIN", "relation": "E"})
+    assert 'FROM "DB1".._v_external e JOIN "DB1".._v_extobject o' in sql and values == ["ADMIN", "E"]
+
+
+# Rows of the external_table query as the live run read them (11.2), with neutral names.
+EXT_ROW = {
+    "database": "DB1", "schema": "ADMIN", "tablename": "E1", "description": "an external table",
+    "dataobject": "/tmp/e1.dat", "delim": ";", "escape": "\\", "nullvalue": "N/A", "nullvalue_given": True,
+    "quotedvalue": "DOUBLE", "requirequotes": True, "maxerrors": 7, "maxrows": 1000, "skiprows": 1,
+    "fillrecord": True, "truncstring": True, "crinstring": True, "ctrlchars": True, "lfinstring": True,
+    "ignorezero": True, "datestyle": "DMY", "datedelim": "/", "timestyle": "12HOUR", "timedelim": ".",
+    "datetimedelim": "T", "meridiandelim": "_", "decimaldelim": ",", "boolstyle": "Y_N", "encoding": "INTERNAL",
+    "y2base": 1950, "logdir": "/tmp", "remotesource": "ODBC", "socketbufsize": 65536, "includezeroseconds": True,
+    "timeextrazeros": True, "disablenfc": True, "includeheader": True, "adjustdistzeroint": None,
+    "recorddelim": None, "recorddelim_given": False, "format": "TEXT", "compress": "FALSE",
+    "other_options": "NONE", "dataobject_quote": "NO"}
+EXT_EMPTY = dict(
+    {k: None for k in EXT_ROW}, database="DB1", schema="ADMIN", tablename="E2", dataobject="/tmp/e2.dat",
+    delim="\t", nullvalue="", nullvalue_given=True, quotedvalue="SINGLE", maxerrors=0, datestyle="YMD",
+    datedelim="", timestyle="24HOUR", timedelim="", datetimedelim="", meridiandelim="", boolstyle="1_0",
+    encoding="UTF8", logdir="/tmp", socketbufsize=8388608, recorddelim="", recorddelim_given=True, format="TEXT",
+    compress="FALSE", other_options="NONE", dataobject_quote="NO")
+EXT_COLS = [{"attnum": 1, "attname": "ID", "format_type": "INTEGER", "attnotnull": True, "coldefault": None,
+             "description": None},
+            {"attnum": 2, "attname": "NAME", "format_type": "CHARACTER VARYING(20)", "attnotnull": False,
+             "coldefault": None, "description": "the name's text"}]
+
+
+def _ext_fetch(row):
+    def fetch(key, params):
+        return {"external_table": [row], "columns": EXT_COLS}[key]
+    return fetch
+
+
+def test_render_external_table_with_many_options(doc):
+    stmts = cq.render_ddl(doc, "external_table", V112, {"schema": "ADMIN", "relation": "E1"}, _ext_fetch(EXT_ROW))
+    assert stmts == [
+        'CREATE EXTERNAL TABLE "ADMIN"."E1"\n(\n    "ID" INTEGER NOT NULL,\n    "NAME" CHARACTER VARYING(20)\n)\n'
+        "USING\n(\n    DATAOBJECT ('/tmp/e1.dat')\n    DELIMITER ';'\n    ESCAPECHAR '\\'\n    NULLVALUE 'N/A'\n"
+        "    QUOTEDVALUE 'DOUBLE'\n    REQUIREQUOTES TRUE\n    MAXERRORS 7\n    MAXROWS 1000\n    SKIPROWS 1\n"
+        "    FILLRECORD TRUE\n    TRUNCSTRING TRUE\n    CRINSTRING TRUE\n    CTRLCHARS TRUE\n    LFINSTRING TRUE\n"
+        "    IGNOREZERO TRUE\n    DATESTYLE 'DMY'\n    DATEDELIM '/'\n    TIMESTYLE '12HOUR'\n    TIMEDELIM '.'\n"
+        "    DATETIMEDELIM 'T'\n    MERIDIANDELIM '_'\n    DECIMALDELIM ','\n    BOOLSTYLE 'Y_N'\n"
+        "    ENCODING 'INTERNAL'\n    Y2BASE 1950\n    LOGDIR '/tmp'\n    REMOTESOURCE 'ODBC'\n"
+        "    SOCKETBUFSIZE 65536\n    INCLUDEZEROSECONDS TRUE\n    TIMEEXTRAZEROS TRUE\n    DISABLENFC TRUE\n"
+        "    INCLUDEHEADER TRUE\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);",
+        """COMMENT ON TABLE "ADMIN"."E1" IS 'an external table';""",
+        """COMMENT ON COLUMN "ADMIN"."E1"."NAME" IS 'the name''s text';"""]
+
+
+def test_render_external_table_keeps_empty_values(doc):
+    # '' is a real value: NULLVALUE '', RECORDDELIM '' and the four delimiters must render, MAXERRORS 0 too.
+    # A NULL BOOLEAN or a NULL optional value renders nothing.
+    stmts = cq.render_ddl(doc, "external_table", V72, {"schema": "ADMIN", "relation": "E2"}, _ext_fetch(EXT_EMPTY))
+    assert stmts == [
+        'CREATE EXTERNAL TABLE "ADMIN"."E2"\n(\n    "ID" INTEGER NOT NULL,\n    "NAME" CHARACTER VARYING(20)\n)\n'
+        "USING\n(\n    DATAOBJECT ('/tmp/e2.dat')\n    DELIMITER '\t'\n    NULLVALUE ''\n    QUOTEDVALUE 'SINGLE'\n"
+        "    MAXERRORS 0\n    DATESTYLE 'YMD'\n    DATEDELIM ''\n    TIMESTYLE '24HOUR'\n    TIMEDELIM ''\n"
+        "    DATETIMEDELIM ''\n    MERIDIANDELIM ''\n    BOOLSTYLE '1_0'\n    ENCODING 'UTF8'\n    LOGDIR '/tmp'\n"
+        "    SOCKETBUFSIZE 8388608\n    RECORDDELIM ''\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);",
+        """COMMENT ON COLUMN "ADMIN"."E2"."NAME" IS 'the name''s text';"""]
+    # The default record delimiter (a newline) reads as NULL and is not rendered.
+    stmts = cq.render_ddl(doc, "external_table", V72, {"schema": "ADMIN", "relation": "E2"},
+                          _ext_fetch(dict(EXT_EMPTY, recorddelim=None, recorddelim_given=False)))
+    assert "RECORDDELIM" not in stmts[0]
+
+
+@pytest.mark.parametrize("change, text", [
+    ({"format": "FIXED"}, "format is 'FIXED'"),
+    ({"format": "INTERNAL"}, "format is 'INTERNAL'"),
+    ({"compress": "TRUE"}, "compress is 'TRUE'"),
+    ({"other_options": "SET"}, "other_options is 'SET'"),
+    ({"dataobject_quote": "YES"}, "dataobject_quote is 'YES'"),
+])
+def test_render_external_table_guards_fire(doc, change, text):
+    # Each guard of the rule: the renderer refuses, and gives no DDL.
+    with pytest.raises(cq.CatalogError, match=text):
+        cq.render_ddl(doc, "external_table", V112, {"schema": "ADMIN", "relation": "E1"},
+                      _ext_fetch(dict(EXT_ROW, **change)))
+
+
+def test_render_external_table_refuses_a_missing_table(doc):
+    with pytest.raises(cq.CatalogError, match="no such object"):
+        cq.render_ddl(doc, "external_table", V112, {"schema": "ADMIN", "relation": "NONE"},
+                      lambda k, p: cq.check_rows(cq.query(doc, k, V112), []))
+
+
+# ---- DDL export
+
+def _export_catalog():
+    """List rows and DDL source rows of one schema MY_S, as the live run read them, with neutral names.
+    Records each list call, so a test can check the parameters."""
+    calls = []
+    lists = {
+        "sequences": [{"database": "DB1", "schema": "MY_S", "seqname": "Q", "owner": "U", "objid": 5}],
+        # Name order and creation order differ: CHILD (objid 9) refers to PARENT (objid 7).
+        "tables": {"TABLE": [{"database": "DB1", "schema": "MY_S", "tablename": "CHILD", "objtype": "TABLE",
+                              "owner": "U", "description": None, "objid": 9},
+                             {"database": "DB1", "schema": "MY_S", "tablename": "PARENT", "objtype": "TABLE",
+                              "owner": "U", "description": None, "objid": 7}],
+                   "EXTERNAL TABLE": [{"database": "DB1", "schema": "MY_S", "tablename": "E1",
+                                       "objtype": "EXTERNAL TABLE", "owner": "U", "description": None,
+                                       "objid": 8}]},
+        "views": [{"database": "DB1", "schema": "MY_S", "viewname": "VA", "owner": "U", "description": None,
+                   "objid": 12},
+                  {"database": "DB1", "schema": "MY_S", "viewname": "VB", "owner": "U", "description": None,
+                   "objid": 11}],
+        "procedures": [{"database": "DB1", "schema": "MY_S", "procedure": "P", "arguments": "(INTEGER)",
+                        "objid": 13}],
+        "synonyms": [{"database": "DB1", "schema": "MY_S", "synonym_name": "SYN", "refdatabase": "DB1",
+                      "refschema": "MY_S", "refobjname": "PARENT", "objid": 14}],
+    }
+    tab = lambda n: {"database": "DB1", "schema": "MY_S", "tablename": n, "objtype": "TABLE",  # noqa: E731
+                     "description": None, "objid": 1}
+    col = [{"attnum": 1, "attname": "ID", "format_type": "INTEGER", "attnotnull": True, "coldefault": None,
+            "description": None}]
+    ddl_rows = {
+        ("sequence_attributes", "Q"): [{"sequence_name": "Q", "data_type": "INTEGER", "start_with": 1,
+                                        "increment_by": 1, "min_value": 1, "max_value": 9, "is_cycled": False}],
+        ("table", "CHILD"): [tab("CHILD")], ("table", "PARENT"): [tab("PARENT")],
+        ("columns", "CHILD"): col, ("columns", "PARENT"): col, ("columns", "E1"): EXT_COLS,
+        ("external_table", "E1"): [dict(EXT_ROW, schema="MY_S")],
+        ("view", "VA"): [{"schema": "MY_S", "viewname": "VA", "description": None,
+                          "definition": "SELECT ID FROM MY_S.VB;"}],
+        ("view", "VB"): [{"schema": "MY_S", "viewname": "VB", "description": None,
+                          "definition": "SELECT ID FROM MY_S.PARENT;"}],
+        ("procedure_definition", "P"): [{"schema": "MY_S", "procedure": "P", "arguments": "(INTEGER)",
+                                         "returns": "INTEGER", "varargs": False, "executedasowner": False,
+                                         "description": None, "proceduresource": "\nBEGIN\n  RETURN 1;\nEND;\n"}],
+        ("synonym", "SYN"): [{"schema": "MY_S", "synonym_name": "SYN", "refdatabase": "DB1", "refschema": "MY_S",
+                              "refobjname": "PARENT"}],
+    }
+
+    def fetch(key, params):
+        if key in lists:
+            calls.append((key, dict(params)))
+            got = lists[key]
+            return got[params["objtype_pattern"]] if key == "tables" else got
+        name = params.get("relation") or params.get("view") or params.get("procedure") or params.get("synonym") \
+            or params.get("sequence")
+        return [] if key not in ("sequence_attributes", "table", "columns", "external_table", "view",
+                                 "procedure_definition", "synonym") else ddl_rows.get((key, name), [])
+    fetch.calls = calls
+    return fetch
+
+
+def _heads(stmts):
+    first = [s.split("\n")[0].split(" IS ")[0] for s in stmts]
+    return [f[:-3] if f.endswith(" AS") else f for f in first]
+
+
+def test_export_order_and_parameters(doc):
+    fetch = _export_catalog()
+    stmts = cq.export_ddl(doc, V112, "MY_S", fetch)
+    assert _heads(stmts) == [
+        'CREATE SEQUENCE "MY_S"."Q" AS INTEGER START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9 NO CYCLE;',
+        'CREATE TABLE "MY_S"."PARENT"', 'CREATE TABLE "MY_S"."CHILD"',
+        'CREATE EXTERNAL TABLE "MY_S"."E1"', 'COMMENT ON TABLE "MY_S"."E1"', 'COMMENT ON COLUMN "MY_S"."E1"."NAME"',
+        'CREATE OR REPLACE VIEW "MY_S"."VB"', 'CREATE OR REPLACE VIEW "MY_S"."VA"',
+        'CREATE OR REPLACE PROCEDURE "MY_S"."P"(INTEGER)', 'CREATE SYNONYM "MY_S"."SYN" FOR "DB1"."MY_S"."PARENT";']
+    # The schema goes to a LIKE parameter escaped (MY_S must not match MYXS); no database means no database param.
+    assert all(p["schema_pattern"] == "MY\\_S" and "database" not in p for _, p in fetch.calls), fetch.calls
+    assert [p.get("objtype_pattern") for k, p in fetch.calls if k == "tables"] == ["TABLE", "EXTERNAL TABLE"]
+    # With a database, every list query gets it.
+    fetch = _export_catalog()
+    cq.export_ddl(doc, V112, "MY_S", fetch, database="DB1")
+    assert all(p["database"] == "DB1" for _, p in fetch.calls)
+
+
+def test_export_objects_filter(doc):
+    stmts = cq.export_ddl(doc, V72, "MY_S", _export_catalog(), objects=["view"])
+    assert _heads(stmts) == ['CREATE OR REPLACE VIEW "MY_S"."VB"', 'CREATE OR REPLACE VIEW "MY_S"."VA"']
+    with pytest.raises(cq.CatalogError, match="no active row for index"):
+        cq.export_ddl(doc, V72, "MY_S", _export_catalog(), objects=["view", "index"])
+    with pytest.raises(cq.CatalogError, match="needs a schema"):
+        cq.export_ddl(doc, V72, "", _export_catalog())
+
+
+def test_export_stops_at_a_refused_object(doc):
+    fetch = _export_catalog()
+
+    def refusing(key, params):
+        rows = fetch(key, params)
+        return [dict(r, format="FIXED") for r in rows] if key == "external_table" else rows
+    with pytest.raises(cq.CatalogError, match=r"DDL export of external_table .*E1.*format is 'FIXED'"):
+        cq.export_ddl(doc, V112, "MY_S", refusing)
+
+
+def test_export_order_is_data(doc):
+    # A row change changes the export with no code change: switch the synonyms off, move views first.
+    data = copy.deepcopy(doc)
+    order = data["ddl"]["export"]["order"]
+    syn = next(r for r in order if r["object"] == "synonym")
+    syn.update(is_active=False, status="disabled", reason_excluded="test: no synonyms")
+    next(r for r in order if r["object"] == "view")["rule_order"] = 1
+    assert cq.validate(data) == []
+    heads = _heads(cq.export_ddl(data, V112, "MY_S", _export_catalog()))
+    assert heads[0] == 'CREATE OR REPLACE VIEW "MY_S"."VB"' and not any("SYNONYM" in h for h in heads)
+
+
+def _export_row(d, obj):
+    return next(r for r in d["ddl"]["export"]["order"] if r["object"] == obj)
+
+
+@pytest.mark.parametrize("change, text", [
+    (lambda d: d["ddl"].pop("export"), "ddl.export needs"),
+    (lambda d: d["ddl"]["export"].update(order=[]), "ddl.export needs"),
+    (lambda d: _export_row(d, "view").update(object="index"), "active DDL object"),
+    (lambda d: d["ddl"]["export"]["order"].append(dict(_export_row(d, "view"), rule_order=99)), "twice"),
+    (lambda d: _export_row(d, "view").update(rule_order=10), "rule_order is not unique"),
+    (lambda d: _export_row(d, "view").update(list_query="nothing"), "unknown query"),
+    (lambda d: _export_row(d, "view")["list_args"].update(nothing="schema"), "not a param of views"),
+    (lambda d: _export_row(d, "view")["list_args"].update(view_pattern="owner"), "must give one of"),
+    (lambda d: _export_row(d, "view").update(list_args={"database": "database"}), "must pass the schema"),
+    (lambda d: _export_row(d, "table")["list_values"].update(nothing="X"), "list_values names"),
+    (lambda d: _export_row(d, "table")["list_values"].update(objtype_pattern=None), "text or an integer"),
+    (lambda d: _export_row(d, "table")["list_values"].update(schema_pattern="X"), "in list_args and in list_values"),
+    (lambda d: _export_row(d, "view")["ddl_params"].update(colour="owner"), "not a param of DDL object"),
+    (lambda d: _export_row(d, "view")["ddl_params"].pop("view"), "misses the required param 'view'"),
+    (lambda d: _export_row(d, "view")["ddl_params"].update(view="nothing"), "not a column of views"),
+    (lambda d: _export_row(d, "view").update(sort_field="nothing"), "sort_field"),
+    (lambda d: _export_row(d, "view").update(is_active=False, status="disabled"), "reason_excluded"),
+    (lambda d: _export_row(d, "view").pop("source"), "provenance"),
+])
+def test_validate_export_fires(doc, change, text):
+    bad = copy.deepcopy(doc)
+    change(bad)
+    errors = cq.validate(bad)
+    assert any(text in e for e in errors), errors
