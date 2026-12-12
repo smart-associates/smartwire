@@ -112,6 +112,13 @@ class PooledConnection(object):
         self._lease.cursors.add(cur)
         return cur
 
+    def transaction(self):
+        """Connection.transaction() of the session. `with lease.transaction()
+        as conn` gives this lease, not the raw Connection, so that the
+        cursors of the block are tracked by the lease (review of PR #1110,
+        N3)."""
+        return core._TransactionBlock(self._conn(), handle=self)
+
     def close(self):
         """Give the session back to the pool (it stays open there). A
         second call does nothing."""

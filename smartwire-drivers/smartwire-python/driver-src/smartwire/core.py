@@ -3214,8 +3214,12 @@ arr_trans = dict(zip(map(ord, "[] 'u"), list('{}') + [None] * 3))
 class _TransactionBlock(object):
     """The context manager of Connection.transaction()."""
 
-    def __init__(self, conn):
+    def __init__(self, conn, handle=None):
         self._c = conn
+        # What `with ... as x` gives: the connection, or the pooled lease
+        # that wraps it (review of PR #1110, N3), so that the cursors of the
+        # block are tracked by the lease and end with it.
+        self._handle = conn if handle is None else handle
         self._autocommit = None
 
     def __enter__(self):
@@ -3236,7 +3240,7 @@ class _TransactionBlock(object):
         # The block owns the transaction: the next statement sends BEGIN.
         c._autocommit = False
         c._tx_block = True
-        return c
+        return self._handle
 
     def __exit__(self, exc_type, exc_value, traceback):
         c = self._c

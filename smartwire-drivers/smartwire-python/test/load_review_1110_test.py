@@ -215,6 +215,28 @@ def test_executemany_bulk_serves_only_its_file():
     print("ok   N2: the executemany bulk path serves only its own file")
 
 
+# N3: transaction() of a pooled connection gives the pooled connection.
+
+def test_pooled_transaction_yields_the_lease():
+    from pool_977_test import _pool
+    from smartwire import pool as pool_mod
+    pool = _pool(max_size=1)
+    lease = pool.acquire()
+    with lease.transaction() as conn:
+        assert conn is lease, "transaction() gave %r, not the lease" % (conn,)
+        assert isinstance(conn, pool_mod.PooledConnection)
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+    lease.close()
+    # The cursor of the block is tracked by the lease: it is closed now.
+    _raises(core.InterfaceError, cur.execute, "SELECT 1")
+    # A block on a returned lease raises; it never reaches the session.
+    _raises(core.InterfaceError, lease.transaction)
+    pool.close()
+    print("ok   N3: pooled.transaction() gives the lease; its cursors end "
+          "with the lease")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]
