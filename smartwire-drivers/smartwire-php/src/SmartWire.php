@@ -5255,6 +5255,674 @@ final class SmartWireCatalog
       "last_confirmed": "2026-12-11",
       "reason_excluded": null,
       "notes": "A sequence reads as a one-row relation. The lab users get 'Permission denied' on _vt_sequence. DATATYPE is the type OID: 20 BIGINT, 23 INTEGER, 21 SMALLINT, 2500 BYTEINT (live, 7.2 and 11.2); another OID gives a NULL DATA_TYPE, and the sequence DDL rule refuses it. START_WITH is LAST_VALUE before the first NEXT VALUE, else the next value; NPS hands out values from a cache, so a new sequence that starts there gives no value twice. Version difference: CACHE_VALUE of a default INTEGER sequence is 10000 on 7.2 and 100000 on 11.2. CREATE SEQUENCE has no CACHE clause, so the DDL omits it."
+    },
+    {
+      "key": "table_sizes",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_table_storage_stat",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT schema, tablename, objtype, owner, reldistmethod, allocated_bytes, used_bytes, skew, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND tablename LIKE :table_pattern AND objid > :min_objid ORDER BY schema, tablename",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "table_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "schema",
+        "tablename",
+        "objtype",
+        "owner",
+        "reldistmethod",
+        "allocated_bytes",
+        "used_bytes",
+        "skew",
+        "objid"
+      ],
+      "used_by": [
+        "catalog API"
+      ],
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)",
+      "first_seen": "2026-12-12",
+      "last_confirmed": "2026-12-12",
+      "reason_excluded": null,
+      "notes": "The storage of each table of the database: tables and external tables (OBJTYPE 'TABLE' or 'EXTERNAL TABLE'). ALLOCATED_BYTES, USED_BYTES and SKEW are NUMERIC, and NULL for a table with no data on disk and for an external table: NULL is 'no storage', never 0. RELDISTMETHOD is a number (6004 for a table, 6005 for an external table, live). The view has no DATABASE column; \"DB\".._v_table_storage_stat gives the rows of that database (live). There is no _xdb view (live 7.2 and 11.2)."
+    },
+    {
+      "key": "sessions",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_session",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT id, pid, username, dbname, type, conntime, status, command, priority, ipaddr, client_os_username FROM {FROM} WHERE COALESCE(username, '') LIKE :user_pattern AND COALESCE(dbname, '') LIKE :database_pattern ORDER BY id",
+      "params": [
+        {
+          "name": "user_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "database_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        }
+      ],
+      "columns": [
+        "id",
+        "pid",
+        "username",
+        "dbname",
+        "type",
+        "conntime",
+        "status",
+        "command",
+        "priority",
+        "ipaddr",
+        "client_os_username"
+      ],
+      "used_by": [
+        "catalog API"
+      ],
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)",
+      "first_seen": "2026-12-12",
+      "last_confirmed": "2026-12-12",
+      "reason_excluded": null,
+      "notes": "A user without the ADMIN privilege sees only some rows; that is a valid answer, not an error. The lab user without ADMIN sees only its own sessions (live: 1 row on 7.2, 2 on 11.2, all of that user). COALESCE in the WHERE clause keeps a row with a NULL name when the pattern is '%'. IPADDR is the client address; CONNTIME is the connect time."
+    },
+    {
+      "key": "running_queries",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_qrystat",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT qs_sessionid, qs_planid, qs_clientid, qs_cliipaddr, qs_sql, qs_state, qs_tsubmit, qs_tstart, qs_priority, qs_estcost, qs_snippets, qs_cursnipt, qs_resrows, qs_resbytes FROM {FROM} ORDER BY qs_tsubmit, qs_sessionid, qs_planid",
+      "params": [],
+      "columns": [
+        "qs_sessionid",
+        "qs_planid",
+        "qs_clientid",
+        "qs_cliipaddr",
+        "qs_sql",
+        "qs_state",
+        "qs_tsubmit",
+        "qs_tstart",
+        "qs_priority",
+        "qs_estcost",
+        "qs_snippets",
+        "qs_cursnipt",
+        "qs_resrows",
+        "qs_resbytes"
+      ],
+      "used_by": [
+        "catalog API"
+      ],
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)",
+      "first_seen": "2026-12-12",
+      "last_confirmed": "2026-12-12",
+      "reason_excluded": null,
+      "notes": "A user without the ADMIN privilege sees only some rows; that is a valid answer, not an error. The view holds only the queries that run now; the system bounds its size. The lab user without ADMIN saw 0 rows with no other query running (live 7.2 and 11.2): an empty list is a valid answer."
+    },
+    {
+      "key": "query_history",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_qryhist",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT qh_sessionid, qh_planid, qh_database, qh_user, qh_sql, qh_tsubmit, qh_tstart, qh_tend, qh_priority, qh_estcost, qh_snippets, qh_resrows, qh_resbytes, qh_client_application_name FROM {FROM} WHERE COALESCE(qh_user, '') LIKE :user_pattern AND COALESCE(qh_database, '') LIKE :database_pattern ORDER BY qh_tsubmit DESC, qh_sessionid, qh_planid",
+      "params": [
+        {
+          "name": "user_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "database_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        }
+      ],
+      "columns": [
+        "qh_sessionid",
+        "qh_planid",
+        "qh_database",
+        "qh_user",
+        "qh_sql",
+        "qh_tsubmit",
+        "qh_tstart",
+        "qh_tend",
+        "qh_priority",
+        "qh_estcost",
+        "qh_snippets",
+        "qh_resrows",
+        "qh_resbytes",
+        "qh_client_application_name"
+      ],
+      "used_by": [
+        "catalog API"
+      ],
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)",
+      "first_seen": "2026-12-12",
+      "last_confirmed": "2026-12-12",
+      "reason_excluded": null,
+      "notes": "A user without the ADMIN privilege sees only some rows; that is a valid answer, not an error. The view holds only the recent queries (2000 rows on both lab systems); the system bounds its size. For a user without ADMIN, NPS gives the rows of other users with QH_USER, QH_DATABASE and QH_SQL NULL (live, the lab user without ADMIN: 2000 rows, about 1900 of them with these columns NULL). COALESCE in the WHERE clause keeps these rows when the pattern is '%'; a user or database pattern skips them. Newest first."
+    },
+    {
+      "key": "users",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_user",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT username, owner, createdate, validuntil, rowlimit, acct_locked, sessiontimeout, querytimeout, def_priority, max_priority, useresourcegrpname, useauth, objid FROM {FROM} WHERE username LIKE :user_pattern ORDER BY username",
+      "params": [
+        {
+          "name": "user_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        }
+      ],
+      "columns": [
+        "username",
+        "owner",
+        "createdate",
+        "validuntil",
+        "rowlimit",
+        "acct_locked",
+        "sessiontimeout",
+        "querytimeout",
+        "def_priority",
+        "max_priority",
+        "useresourcegrpname",
+        "useauth",
+        "objid"
+      ],
+      "used_by": [
+        "catalog API"
+      ],
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)",
+      "first_seen": "2026-12-12",
+      "last_confirmed": "2026-12-12",
+      "reason_excluded": null,
+      "notes": "A user without the ADMIN privilege sees only some rows; that is a valid answer, not an error. The lab user without ADMIN sees only its own user row (live 7.2 and 11.2). ACCT_LOCKED is BOOLEAN; USEAUTH is 'LOCAL' or the external authentication; VALIDUNTIL is NULL for no limit."
+    },
+    {
+      "key": "groups",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_group",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT groupname, owner, createdate, rowlimit, sessiontimeout, querytimeout, def_priority, max_priority, grorsgpercent, rsgmaxpercent, collecthistory, concurrentsess, objid FROM {FROM} WHERE groupname LIKE :group_pattern ORDER BY groupname",
+      "params": [
+        {
+          "name": "group_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        }
+      ],
+      "columns": [
+        "groupname",
+        "owner",
+        "createdate",
+        "rowlimit",
+        "sessiontimeout",
+        "querytimeout",
+        "def_priority",
+        "max_priority",
+        "grorsgpercent",
+        "rsgmaxpercent",
+        "collecthistory",
+        "concurrentsess",
+        "objid"
+      ],
+      "used_by": [
+        "catalog API"
+      ],
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)",
+      "first_seen": "2026-12-12",
+      "last_confirmed": "2026-12-12",
+      "reason_excluded": null,
+      "notes": "A user without the ADMIN privilege sees only some rows; that is a valid answer, not an error. The lab user without ADMIN sees no group row, not even PUBLIC (live 7.2 and 11.2), although group_members lists PUBLIC for it."
+    },
+    {
+      "key": "group_members",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_groupusers",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT groupname, username FROM {FROM} WHERE groupname LIKE :group_pattern AND username LIKE :user_pattern ORDER BY groupname, username",
+      "params": [
+        {
+          "name": "group_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "user_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        }
+      ],
+      "columns": [
+        "groupname",
+        "username"
+      ],
+      "used_by": [
+        "catalog API"
+      ],
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)",
+      "first_seen": "2026-12-12",
+      "last_confirmed": "2026-12-12",
+      "reason_excluded": null,
+      "notes": "A user without the ADMIN privilege sees only some rows; that is a valid answer, not an error. The lab user without ADMIN sees one row: PUBLIC and its own name (live 7.2 and 11.2)."
+    },
+    {
+      "key": "functions",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_function",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, function, owner, createdate, description, returns, arguments, functionsignature, deterministic, fenced, externalname, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND function LIKE :function_pattern AND objid > :min_objid ORDER BY database, schema, function, functionsignature",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "function_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "function",
+        "owner",
+        "createdate",
+        "description",
+        "returns",
+        "arguments",
+        "functionsignature",
+        "deterministic",
+        "fenced",
+        "externalname",
+        "objid"
+      ],
+      "used_by": [
+        "catalog API"
+      ],
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)",
+      "first_seen": "2026-12-12",
+      "last_confirmed": "2026-12-12",
+      "reason_excluded": null,
+      "notes": "The user-defined functions (UDX) of the database, one row for each signature. min_objid 0 lists the built-in functions too. DETERMINISTIC and FENCED are BOOLEAN; EXTERNALNAME is the entry point of the object file. There is no _xdb view (live 7.2 and 11.2)."
+    },
+    {
+      "key": "aggregates",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_aggregate",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT database, schema, aggregate, owner, createdate, description, returns, arguments, aggregatesignature, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND aggregate LIKE :aggregate_pattern AND objid > :min_objid ORDER BY database, schema, aggregate, aggregatesignature",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "aggregate_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "aggregate",
+        "owner",
+        "createdate",
+        "description",
+        "returns",
+        "arguments",
+        "aggregatesignature",
+        "objid"
+      ],
+      "used_by": [
+        "catalog API"
+      ],
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)",
+      "first_seen": "2026-12-12",
+      "last_confirmed": "2026-12-12",
+      "reason_excluded": null,
+      "notes": "The user-defined aggregates (UDA) of the database, one row for each signature. min_objid 0 lists the built-in aggregates too. There is no _xdb view (live 7.2 and 11.2)."
+    },
+    {
+      "key": "objects",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": "_v_objects",
+      "xdb_view": null,
+      "empty_means": "empty",
+      "sql": "SELECT schema, objname, objtype, objclass, owner, createdate, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND objname LIKE :object_pattern AND objtype LIKE :objtype_pattern AND objid > :min_objid ORDER BY schema, objname, objtype",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "object_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "objtype_pattern",
+          "kind": "like",
+          "required": false,
+          "default": "%"
+        },
+        {
+          "name": "min_objid",
+          "kind": "int",
+          "required": false,
+          "default": 200000
+        }
+      ],
+      "columns": [
+        "schema",
+        "objname",
+        "objtype",
+        "objclass",
+        "owner",
+        "createdate",
+        "description",
+        "objid"
+      ],
+      "used_by": [
+        "catalog API"
+      ],
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)",
+      "first_seen": "2026-12-12",
+      "last_confirmed": "2026-12-12",
+      "reason_excluded": null,
+      "notes": "A search across the object types of the database: OBJTYPE is for example 'TABLE', 'EXTERNAL TABLE', 'VIEW', 'SEQUENCE'. _v_objects lists no synonym and no procedure (live 7.2 and 11.2): use the 'synonyms' and 'procedures' queries for them. The view has no DATABASE column; \"DB\".._v_objects gives the objects of that database (live). There is no _xdb view (live 7.2 and 11.2)."
+    },
+    {
+      "key": "external_table",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "11.2",
+      "max_nps": null,
+      "view": "_v_external",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, e.maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL AND e.cloud_connstring IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM {FROM} e JOIN {FROM:_v_extobject} o ON o.objid = e.relid JOIN {FROM:_v_table} t ON t.objid = e.relid WHERE e.schema = :schema AND e.tablename = :relation",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "tablename",
+        "description",
+        "dataobject",
+        "delim",
+        "escape",
+        "nullvalue",
+        "nullvalue_given",
+        "quotedvalue",
+        "requirequotes",
+        "maxerrors",
+        "maxrows",
+        "skiprows",
+        "fillrecord",
+        "truncstring",
+        "crinstring",
+        "ctrlchars",
+        "lfinstring",
+        "ignorezero",
+        "datestyle",
+        "datedelim",
+        "timestyle",
+        "timedelim",
+        "datetimedelim",
+        "meridiandelim",
+        "decimaldelim",
+        "boolstyle",
+        "encoding",
+        "y2base",
+        "logdir",
+        "remotesource",
+        "socketbufsize",
+        "includezeroseconds",
+        "timeextrazeros",
+        "disablenfc",
+        "includeheader",
+        "adjustdistzeroint",
+        "recorddelim",
+        "recorddelim_given",
+        "format",
+        "compress",
+        "other_options",
+        "dataobject_quote"
+      ],
+      "used_by": [
+        "DDL external_table"
+      ],
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)",
+      "first_seen": "2026-12-12",
+      "last_confirmed": "2026-12-12",
+      "reason_excluded": null,
+      "notes": "One external table: _v_external joined with _v_extobject (RELID = OBJID; EXTOBJNAME is the DATAOBJECT path) and _v_table (the comment). No row means no such external table. Live facts (7.2 and 11.2): NPS fills a default for an option that the CREATE does not give (DELIM '|', DATESTYLE 'YMD', NULLVALUE 'NULL', QUOTEDVALUE 'NO', BOOLSTYLE '1_0', TIMESTYLE '24HOUR', DATEDELIM '-', TIMEDELIM ':', DATETIMEDELIM ' ', MERIDIANDELIM ' ', LOGDIR '/tmp', MAXERRORS 1, SOCKETBUFSIZE 8388608, RECORDDELIM newline, FORMAT 'TEXT', COMPRESS 'FALSE', ENCODING 'INTERNAL'). A BOOLEAN option reads back true, or NULL for FALSE and for not given. REMOTESOURCE reads back upper case ('ODBC') or NULL. DELIMITER '\\t' and DELIMITER 9 both store a TAB character; RECORDDELIM '\\r\\n' stores the 4 characters as typed. Normalisations: DATEDELIM '', TIMEDELIM '', DATETIMEDELIM '' and MERIDIANDELIM '' read back as NULL, so COALESCE gives '' (NULL here means 'empty', not 'default'); NULLVALUE '' and RECORDDELIM '' read back as '', so the rule tests NULLVALUE_GIVEN and RECORDDELIM_GIVEN and not the text; the default RECORDDELIM (a newline) reads as NULL so that the DDL does not repeat a newline as text. TIMEROUNDNANOS TRUE reads back as TIMEEXTRAZEROS true: the catalog cannot tell the two options apart. OTHER_OPTIONS is 'SET' when an option that the DDL rule does not render has a value (REJECTFILE, CODESET, DISTSTATS, NULLINDICATOR, LAYOUT, LOGFILE, BADFILE, RECORDLENGTH and, on 11.2, CLOUD_CONNSTRING); NPS refuses LOGFILE and BADFILE ('not yet supported') and RECORDLENGTH for the TEXT format (live). DATAOBJECT_QUOTE is 'YES' when the path holds a single quote: NPS stores such a path one character short ('/tmp/a''b''c.dat' reads back as /tmp/a'b'c.da, live 7.2 and 11.2), so the catalog does not hold the path and the DDL rule refuses the table. NPS 11.2 adds CLOUD_CONNSTRING (a cloud data source); the lab cannot create one (11.2 needs a cloud pod: 'Mandatory arg uniqueId or env variable POD_NAMESPACE not set'), so a cloud external table makes OTHER_OPTIONS 'SET' and the DDL rule refuses it."
+    },
+    {
+      "key": "external_table",
+      "rule_order": 20,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": "7.2",
+      "view": "_v_external",
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, COALESCE(e.maxerrors, 0) AS maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM {FROM} e JOIN {FROM:_v_extobject} o ON o.objid = e.relid JOIN {FROM:_v_table} t ON t.objid = e.relid WHERE e.schema = :schema AND e.tablename = :relation",
+      "params": [
+        {
+          "name": "database",
+          "kind": "identifier",
+          "required": false,
+          "default": null
+        },
+        {
+          "name": "schema",
+          "kind": "value",
+          "required": true,
+          "default": null
+        },
+        {
+          "name": "relation",
+          "kind": "value",
+          "required": true,
+          "default": null
+        }
+      ],
+      "columns": [
+        "database",
+        "schema",
+        "tablename",
+        "description",
+        "dataobject",
+        "delim",
+        "escape",
+        "nullvalue",
+        "nullvalue_given",
+        "quotedvalue",
+        "requirequotes",
+        "maxerrors",
+        "maxrows",
+        "skiprows",
+        "fillrecord",
+        "truncstring",
+        "crinstring",
+        "ctrlchars",
+        "lfinstring",
+        "ignorezero",
+        "datestyle",
+        "datedelim",
+        "timestyle",
+        "timedelim",
+        "datetimedelim",
+        "meridiandelim",
+        "decimaldelim",
+        "boolstyle",
+        "encoding",
+        "y2base",
+        "logdir",
+        "remotesource",
+        "socketbufsize",
+        "includezeroseconds",
+        "timeextrazeros",
+        "disablenfc",
+        "includeheader",
+        "adjustdistzeroint",
+        "recorddelim",
+        "recorddelim_given",
+        "format",
+        "compress",
+        "other_options",
+        "dataobject_quote"
+      ],
+      "used_by": [
+        "DDL external_table"
+      ],
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)",
+      "first_seen": "2026-12-12",
+      "last_confirmed": "2026-12-12",
+      "reason_excluded": null,
+      "notes": "One external table: _v_external joined with _v_extobject (RELID = OBJID; EXTOBJNAME is the DATAOBJECT path) and _v_table (the comment). No row means no such external table. Live facts (7.2 and 11.2): NPS fills a default for an option that the CREATE does not give (DELIM '|', DATESTYLE 'YMD', NULLVALUE 'NULL', QUOTEDVALUE 'NO', BOOLSTYLE '1_0', TIMESTYLE '24HOUR', DATEDELIM '-', TIMEDELIM ':', DATETIMEDELIM ' ', MERIDIANDELIM ' ', LOGDIR '/tmp', MAXERRORS 1, SOCKETBUFSIZE 8388608, RECORDDELIM newline, FORMAT 'TEXT', COMPRESS 'FALSE', ENCODING 'INTERNAL'). A BOOLEAN option reads back true, or NULL for FALSE and for not given. REMOTESOURCE reads back upper case ('ODBC') or NULL. DELIMITER '\\t' and DELIMITER 9 both store a TAB character; RECORDDELIM '\\r\\n' stores the 4 characters as typed. Normalisations: DATEDELIM '', TIMEDELIM '', DATETIMEDELIM '' and MERIDIANDELIM '' read back as NULL, so COALESCE gives '' (NULL here means 'empty', not 'default'); NULLVALUE '' and RECORDDELIM '' read back as '', so the rule tests NULLVALUE_GIVEN and RECORDDELIM_GIVEN and not the text; the default RECORDDELIM (a newline) reads as NULL so that the DDL does not repeat a newline as text. TIMEROUNDNANOS TRUE reads back as TIMEEXTRAZEROS true: the catalog cannot tell the two options apart. OTHER_OPTIONS is 'SET' when an option that the DDL rule does not render has a value (REJECTFILE, CODESET, DISTSTATS, NULLINDICATOR, LAYOUT, LOGFILE, BADFILE, RECORDLENGTH and, on 11.2, CLOUD_CONNSTRING); NPS refuses LOGFILE and BADFILE ('not yet supported') and RECORDLENGTH for the TEXT format (live). DATAOBJECT_QUOTE is 'YES' when the path holds a single quote: NPS stores such a path one character short ('/tmp/a''b''c.dat' reads back as /tmp/a'b'c.da, live 7.2 and 11.2), so the catalog does not hold the path and the DDL rule refuses the table. NPS 7.2 has no CLOUD_CONNSTRING column, and it reads MAXERRORS 0 back as NULL (11.2 reads 0; both fill 1 when the option is not given, live), so COALESCE gives 0. NPS 11.0 and 11.1 are not live-checked: no row holds them, so a reader refuses with 'no active row' and does not guess."
     }
   ],
   "ddl": {
@@ -5634,8 +6302,437 @@ final class SmartWireCatalog
         "last_confirmed": "2026-12-11",
         "reason_excluded": null,
         "notes": "CREATE SEQUENCE on NPS has no CACHE clause; NPS sets the cache itself, and the default differs by version (see 'sequence_attributes')."
+      },
+      {
+        "object": "external_table",
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "min_nps": "7.2",
+        "max_nps": null,
+        "params": [
+          {
+            "name": "database",
+            "kind": "identifier",
+            "required": false,
+            "default": null
+          },
+          {
+            "name": "schema",
+            "kind": "value",
+            "required": true,
+            "default": null
+          },
+          {
+            "name": "relation",
+            "kind": "value",
+            "required": true,
+            "default": null
+          }
+        ],
+        "sources": {
+          "external_table": "external_table",
+          "columns": "columns"
+        },
+        "object_source": "external_table",
+        "guards": [
+          {
+            "field": "format",
+            "in": [
+              "TEXT"
+            ],
+            "reason": "a fixed-length or compressed external table needs LAYOUT or the internal format; the file does not reconstruct it"
+          },
+          {
+            "field": "compress",
+            "in": [
+              "FALSE"
+            ],
+            "reason": "a fixed-length or compressed external table needs LAYOUT or the internal format; the file does not reconstruct it"
+          },
+          {
+            "field": "other_options",
+            "in": [
+              "NONE"
+            ],
+            "reason": "the external table has an option that this rule does not render (a cloud connection string, LAYOUT, RECORDLENGTH, NULLINDICATOR, LOGFILE, BADFILE, REJECTFILE, CODESET or DISTSTATS): the DDL would lose it"
+          },
+          {
+            "field": "dataobject_quote",
+            "in": [
+              "NO"
+            ],
+            "reason": "the DATAOBJECT path holds a single quote: NPS stores such a path one character short, so the catalog does not hold the real path"
+          }
+        ],
+        "clause_order": [
+          "create",
+          "columns",
+          "using",
+          "table_comment",
+          "column_comments"
+        ],
+        "clauses": {
+          "create": {
+            "new_statement": true,
+            "template": "CREATE EXTERNAL TABLE {schema:ident}.{tablename:ident}\n(\n"
+          },
+          "columns": {
+            "source": "columns",
+            "template": "    {attname:ident} {format_type}{default}{not_null}",
+            "separator": ",\n",
+            "parts": {
+              "default": {
+                "if_set": "coldefault",
+                "then": " DEFAULT {coldefault}",
+                "else": ""
+              },
+              "not_null": {
+                "if": "attnotnull",
+                "then": " NOT NULL",
+                "else": ""
+              }
+            }
+          },
+          "using": {
+            "template": "\n)\nUSING\n(\n    DATAOBJECT ({dataobject:literal}){o_delimiter}{o_escapechar}{o_nullvalue}{o_quotedvalue}{o_requirequotes}{o_maxerrors}{o_maxrows}{o_skiprows}{o_fillrecord}{o_truncstring}{o_crinstring}{o_ctrlchars}{o_lfinstring}{o_ignorezero}{o_datestyle}\n    DATEDELIM {datedelim:literal}{o_timestyle}\n    TIMEDELIM {timedelim:literal}\n    DATETIMEDELIM {datetimedelim:literal}\n    MERIDIANDELIM {meridiandelim:literal}{o_decimaldelim}{o_boolstyle}{o_encoding}{o_y2base}{o_logdir}{o_remotesource}{o_socketbufsize}{o_includezeroseconds}{o_timeextrazeros}{o_disablenfc}{o_includeheader}{o_adjustdistzeroint}{o_recorddelim}{o_format}{o_compress}\n)",
+            "parts": {
+              "o_delimiter": {
+                "if_set": "delim",
+                "then": "\n    DELIMITER {delim:literal}",
+                "else": ""
+              },
+              "o_escapechar": {
+                "if_set": "escape",
+                "then": "\n    ESCAPECHAR {escape:literal}",
+                "else": ""
+              },
+              "o_nullvalue": {
+                "if": "nullvalue_given",
+                "then": "\n    NULLVALUE {nullvalue:literal}",
+                "else": ""
+              },
+              "o_quotedvalue": {
+                "if_set": "quotedvalue",
+                "then": "\n    QUOTEDVALUE {quotedvalue:literal}",
+                "else": ""
+              },
+              "o_requirequotes": {
+                "if": "requirequotes",
+                "then": "\n    REQUIREQUOTES TRUE",
+                "else": ""
+              },
+              "o_maxerrors": {
+                "if_set": "maxerrors",
+                "then": "\n    MAXERRORS {maxerrors}",
+                "else": ""
+              },
+              "o_maxrows": {
+                "if_set": "maxrows",
+                "then": "\n    MAXROWS {maxrows}",
+                "else": ""
+              },
+              "o_skiprows": {
+                "if_set": "skiprows",
+                "then": "\n    SKIPROWS {skiprows}",
+                "else": ""
+              },
+              "o_fillrecord": {
+                "if": "fillrecord",
+                "then": "\n    FILLRECORD TRUE",
+                "else": ""
+              },
+              "o_truncstring": {
+                "if": "truncstring",
+                "then": "\n    TRUNCSTRING TRUE",
+                "else": ""
+              },
+              "o_crinstring": {
+                "if": "crinstring",
+                "then": "\n    CRINSTRING TRUE",
+                "else": ""
+              },
+              "o_ctrlchars": {
+                "if": "ctrlchars",
+                "then": "\n    CTRLCHARS TRUE",
+                "else": ""
+              },
+              "o_lfinstring": {
+                "if": "lfinstring",
+                "then": "\n    LFINSTRING TRUE",
+                "else": ""
+              },
+              "o_ignorezero": {
+                "if": "ignorezero",
+                "then": "\n    IGNOREZERO TRUE",
+                "else": ""
+              },
+              "o_datestyle": {
+                "if_set": "datestyle",
+                "then": "\n    DATESTYLE {datestyle:literal}",
+                "else": ""
+              },
+              "o_timestyle": {
+                "if_set": "timestyle",
+                "then": "\n    TIMESTYLE {timestyle:literal}",
+                "else": ""
+              },
+              "o_decimaldelim": {
+                "if_set": "decimaldelim",
+                "then": "\n    DECIMALDELIM {decimaldelim:literal}",
+                "else": ""
+              },
+              "o_boolstyle": {
+                "if_set": "boolstyle",
+                "then": "\n    BOOLSTYLE {boolstyle:literal}",
+                "else": ""
+              },
+              "o_encoding": {
+                "if_set": "encoding",
+                "then": "\n    ENCODING {encoding:literal}",
+                "else": ""
+              },
+              "o_y2base": {
+                "if_set": "y2base",
+                "then": "\n    Y2BASE {y2base}",
+                "else": ""
+              },
+              "o_logdir": {
+                "if_set": "logdir",
+                "then": "\n    LOGDIR {logdir:literal}",
+                "else": ""
+              },
+              "o_remotesource": {
+                "if_set": "remotesource",
+                "then": "\n    REMOTESOURCE {remotesource:literal}",
+                "else": ""
+              },
+              "o_socketbufsize": {
+                "if_set": "socketbufsize",
+                "then": "\n    SOCKETBUFSIZE {socketbufsize}",
+                "else": ""
+              },
+              "o_includezeroseconds": {
+                "if": "includezeroseconds",
+                "then": "\n    INCLUDEZEROSECONDS TRUE",
+                "else": ""
+              },
+              "o_timeextrazeros": {
+                "if": "timeextrazeros",
+                "then": "\n    TIMEEXTRAZEROS TRUE",
+                "else": ""
+              },
+              "o_disablenfc": {
+                "if": "disablenfc",
+                "then": "\n    DISABLENFC TRUE",
+                "else": ""
+              },
+              "o_includeheader": {
+                "if": "includeheader",
+                "then": "\n    INCLUDEHEADER TRUE",
+                "else": ""
+              },
+              "o_adjustdistzeroint": {
+                "if": "adjustdistzeroint",
+                "then": "\n    ADJUSTDISTZEROINT TRUE",
+                "else": ""
+              },
+              "o_recorddelim": {
+                "if": "recorddelim_given",
+                "then": "\n    RECORDDELIM {recorddelim:literal}",
+                "else": ""
+              },
+              "o_format": {
+                "if_set": "format",
+                "then": "\n    FORMAT {format:literal}",
+                "else": ""
+              },
+              "o_compress": {
+                "if_set": "compress",
+                "then": "\n    COMPRESS {compress:literal}",
+                "else": ""
+              }
+            }
+          },
+          "table_comment": {
+            "if_set": "description",
+            "new_statement": true,
+            "template": "COMMENT ON TABLE {schema:ident}.{tablename:ident} IS {description:literal}"
+          },
+          "column_comments": {
+            "source": "columns",
+            "if_set": "description",
+            "new_statement": true,
+            "template": "COMMENT ON COLUMN {schema:ident}.{tablename:ident}.{attname:ident} IS {description:literal}"
+          }
+        },
+        "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 4)",
+        "first_seen": "2026-12-12",
+        "last_confirmed": "2026-12-12",
+        "reason_excluded": null,
+        "notes": "CREATE EXTERNAL TABLE with the columns and USING (DATAOBJECT ... options). Every option that the catalog holds is rendered, the defaults too, so the round trip gives the same _v_external row. Text values are literals (NPS accepts a quoted value for every text option, live, and a TAB or a newline inside the literal). A BOOLEAN option renders as '<OPTION> TRUE' only when it is true: FALSE reads back NULL, the same as not given. Numbers (MAXERRORS, MAXROWS, SKIPROWS, Y2BASE, SOCKETBUFSIZE) are raw. TIMEROUNDNANOS renders as TIMEEXTRAZEROS (the catalog holds the two in one column). The live round trip renders two ICX_CAT_* external tables with many options, drops them, runs the DDL and compares the external_table and columns rows."
       }
-    ]
+    ],
+    "export": {
+      "_about": "The order of a DDL export of one schema (CATALOG-AND-LOAD.md section 5). A reader takes the rows in rule_order that are active and whose version range holds the server version, and with an 'objects' filter only the rows of those objects; a kind in the filter with no such row is an error. For each row it runs 'list_query' with these parameters: each 'list_args' entry {param: argument} gives the export argument 'schema' or 'database' (an argument that goes to a 'like' parameter is escaped with parameter_contract.like_escape, so it matches the name exactly; an argument that is None is not given); each 'list_values' entry {param: value} gives the value as it is. With 'sort_field', the rows are sorted by that column, ascending, and rows with the same value keep the list order; without it they keep the order of the list query. For each listed row it renders the DDL object 'object' with the parameters 'ddl_params' {DDL param: list column}. The statements of every object follow one another in that order. A DDL rule that refuses an object (a guard) or does not find it is an error that names the object; the export never skips an object and never returns a partial list. Each object is at most once in the list.",
+      "order": [
+        {
+          "rule_order": 10,
+          "is_active": true,
+          "status": "enabled",
+          "min_nps": "7.2",
+          "max_nps": null,
+          "object": "sequence",
+          "list_query": "sequences",
+          "list_args": {
+            "database": "database",
+            "schema_pattern": "schema"
+          },
+          "list_values": {},
+          "ddl_params": {
+            "database": "database",
+            "schema": "schema",
+            "sequence": "seqname"
+          },
+          "sort_field": null,
+          "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 5)",
+          "first_seen": "2026-12-12",
+          "last_confirmed": "2026-12-12",
+          "reason_excluded": null,
+          "notes": "First: a table column DEFAULT can read a sequence. The sequence DDL needs the database: it comes from the DATABASE column of the list row."
+        },
+        {
+          "rule_order": 20,
+          "is_active": true,
+          "status": "enabled",
+          "min_nps": "7.2",
+          "max_nps": null,
+          "object": "table",
+          "list_query": "tables",
+          "list_args": {
+            "database": "database",
+            "schema_pattern": "schema"
+          },
+          "list_values": {
+            "objtype_pattern": "TABLE"
+          },
+          "ddl_params": {
+            "database": "database",
+            "schema": "schema",
+            "relation": "tablename"
+          },
+          "sort_field": "objid",
+          "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 5)",
+          "first_seen": "2026-12-12",
+          "last_confirmed": "2026-12-12",
+          "reason_excluded": null,
+          "notes": "Only OBJTYPE 'TABLE' (a TEMP TABLE is not exported). In creation order (OBJID), so that the table that a foreign key refers to comes first. A foreign key that ALTER TABLE added later can refer to a table with a higher OBJID: then the export fails when it runs."
+        },
+        {
+          "rule_order": 30,
+          "is_active": true,
+          "status": "enabled",
+          "min_nps": "7.2",
+          "max_nps": null,
+          "object": "external_table",
+          "list_query": "tables",
+          "list_args": {
+            "database": "database",
+            "schema_pattern": "schema"
+          },
+          "list_values": {
+            "objtype_pattern": "EXTERNAL TABLE"
+          },
+          "ddl_params": {
+            "database": "database",
+            "schema": "schema",
+            "relation": "tablename"
+          },
+          "sort_field": null,
+          "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 5)",
+          "first_seen": "2026-12-12",
+          "last_confirmed": "2026-12-12",
+          "reason_excluded": null,
+          "notes": "The external table rule refuses a fixed-length, compressed or cloud external table: the export then fails and names the table."
+        },
+        {
+          "rule_order": 40,
+          "is_active": true,
+          "status": "enabled",
+          "min_nps": "7.2",
+          "max_nps": null,
+          "object": "view",
+          "list_query": "views",
+          "list_args": {
+            "database": "database",
+            "schema_pattern": "schema"
+          },
+          "list_values": {},
+          "ddl_params": {
+            "database": "database",
+            "schema": "schema",
+            "view": "viewname"
+          },
+          "sort_field": "objid",
+          "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 5)",
+          "first_seen": "2026-12-12",
+          "last_confirmed": "2026-12-12",
+          "reason_excluded": null,
+          "notes": "In creation order (OBJID): a view that reads another view comes after it."
+        },
+        {
+          "rule_order": 50,
+          "is_active": true,
+          "status": "enabled",
+          "min_nps": "7.2",
+          "max_nps": null,
+          "object": "procedure",
+          "list_query": "procedures",
+          "list_args": {
+            "database": "database",
+            "schema_pattern": "schema"
+          },
+          "list_values": {},
+          "ddl_params": {
+            "database": "database",
+            "schema": "schema",
+            "procedure": "procedure",
+            "arguments": "arguments"
+          },
+          "sort_field": null,
+          "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 5)",
+          "first_seen": "2026-12-12",
+          "last_confirmed": "2026-12-12",
+          "reason_excluded": null,
+          "notes": "One DDL for each overload (ARGUMENTS)."
+        },
+        {
+          "rule_order": 60,
+          "is_active": true,
+          "status": "enabled",
+          "min_nps": "7.2",
+          "max_nps": null,
+          "object": "synonym",
+          "list_query": "synonyms",
+          "list_args": {
+            "database": "database",
+            "schema_pattern": "schema"
+          },
+          "list_values": {},
+          "ddl_params": {
+            "database": "database",
+            "schema": "schema",
+            "synonym": "synonym_name"
+          },
+          "sort_field": null,
+          "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 5)",
+          "first_seen": "2026-12-12",
+          "last_confirmed": "2026-12-12",
+          "reason_excluded": null,
+          "notes": "Last: a synonym names an object that must exist."
+        }
+      ]
+    }
   }
 }
 SMARTWIRE_CATALOG_JSON;
