@@ -50,7 +50,7 @@ The article groups every fix by topic, with the groups that matter most first. E
 
 | Group | Items |
 |---|---|
-| Security | 36 |
+| Security | 37 |
 | Data correctness | 29 |
 | Transactions and error handling | 14 |
 | Reliability | 14 |
@@ -193,6 +193,13 @@ thing between a parameter and the statement.
 - `Python` `nzpy` rendered any parameter type it did not recognise with `str()` and no
   quotes. Only `int`, `float`, `Decimal` and `bool` render bare now. Anything
   else raises.
+
+- `Python · Go` A negative number that follows a minus sign became a line comment. `nzpy`
+  renders `int` and `float` parameters bare with `str(arg)` (`core.py`, line 1794),
+  and `nzgo` does the same with `fmt.Sprintf("%d", ...)` and `"%f"` (`conn.go`,
+  lines 3883 to 3890). `SELECT 5-?` with the value `-1` became `SELECT 5--1`, and
+  NPS reads `--1` as a comment. The query returned 5 instead of 6, with no error.
+  Every number now renders with a leading space, so the text is `5- -1`.
 
 - `Python` In **nzpy**, a parameter that contained a NUL byte truncated the statement on
   the wire, because the simple-query frame is NUL-terminated. A trailing `AND`
