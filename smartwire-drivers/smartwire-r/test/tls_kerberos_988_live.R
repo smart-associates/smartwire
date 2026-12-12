@@ -175,6 +175,23 @@ for (hi in seq_along(hosts)) {
       check(hi, "TLS: after the rollback each statement reads its own answer",
             identical(sw_query(con, "SELECT 41 + 1 AS X")$X, "42") &&
               identical(sw_query(con, "SELECT COUNT(*) AS N FROM I988_TLS_T WHERE ID < 0")$N, "0"))
+      # c. (PR #1096 review H1) Ctrl-C over TLS: a SIGINT 1.5 s into a slow
+      #    statement, with no query_timeout. The driver sends the cancel
+      #    request, reads the answer to its end and raises 57014.
+      system(sprintf("(sleep 1.5; kill -INT %d) >/dev/null 2>&1 &", Sys.getpid()))
+      t0 <- Sys.time()
+      e <- suppressMessages(suppressWarnings(tryCatch(sw_query(con, paste(
+        "SELECT COUNT(*) AS N FROM I988_TLS_T A CROSS JOIN I988_TLS_T B CROSS JOIN I988_TLS_T C",
+        "CROSS JOIN I988_TLS_T D WHERE A.ID + B.ID + C.ID + D.ID < 0")),
+        error = function(e) e, interrupt = function(i) "the interrupt escaped")))
+      took <- as.numeric(Sys.time() - t0, units = "secs")
+      check(hi, "TLS: Ctrl-C cancels the slow statement with 57014 (interrupted)",
+            inherits(e, "smartwire_error") && identical(e$sqlstate, "57014") &&
+              grepl("interrupted", conditionMessage(e), fixed = TRUE) && took >= 1.2 && took < 8,
+            sprintf("(%.1f s)", took))
+      Sys.sleep(1)
+      check(hi, "TLS: the connection is usable after the Ctrl-C",
+            !isTRUE(con$closed) && identical(sw_query(con, "SELECT 6 * 7 AS X")$X, "42"))
     } else cat(sprintf("skip host%d: no cancel or timeout case (not in SMARTWIRE_TEST_CANCEL_HOSTS)\n", hi))
     TRUE
   }, error = function(e) { check(hi, "no unexpected error", FALSE, clean(conditionMessage(e))); FALSE })

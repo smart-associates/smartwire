@@ -14,7 +14,7 @@ Description: Connects R to IBM Netezza (NPS) appliances over the native wire
 License: MIT + file LICENSE
 Encoding: UTF-8
 NeedsCompilation: yes
-SystemRequirements: OpenSSL >= 1.1.0 (optional, for TLS: libssl-dev on
+SystemRequirements: OpenSSL >= 1.1.1 (optional, for TLS: libssl-dev on
     Debian and Ubuntu, openssl-devel on RHEL and Fedora, openssl on Homebrew),
     MIT Kerberos GSS-API (optional, for Kerberos login: libkrb5-dev,
     krb5-devel, krb5)

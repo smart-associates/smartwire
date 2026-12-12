@@ -283,4 +283,126 @@ must_fail(DBI::dbConnect(Smartwire(), host = "localhost", dbname = "DB", user = 
                          port = srv$port, security_level = 3, ssl_root_cert = ca2$cert),
           "TLS certificate verification failed")
 cat("ok dbi_passes_the_tls_options\n")
+# 19. (PR #1096 review H1) Ctrl-C on the compiled transport. The answer loop
+#     holds interrupts back, and only the wait of the transport can deliver
+#     one. A SIGINT 1 s into a slow statement: the cancel request goes out at
+#     once, the driver reads the answer to its end, raises 57014, and the
+#     connection stays usable. Level 3 (TLS), and level 0 against a server
+#     that requires TLS (the login moved to the compiled transport).
+for (case in list(list(s = srv, level = 3), list(s = srv_always, level = 0))) {
+  case$s$reset()
+  con <- connect(case$s, security_level = case$level)
+  stopifnot(!is.null(con$nio), !is.null(sw_tls_info(con)))
+  system(sprintf("(sleep 1; kill -INT %d) >/dev/null 2>&1 &", Sys.getpid()))
+  t0 <- Sys.time()
+  e <- suppressWarnings(tryCatch(sw_query(con, "select SLOW"), error = function(e) e,
+                                 interrupt = function(i) "the interrupt escaped"))
+  took <- as.numeric(Sys.time() - t0, units = "secs")
+  stopifnot(inherits(e, "error"), identical(e$sqlstate, "57014"),
+            grepl("interrupted", conditionMessage(e), fixed = TRUE),
+            took > 0.8, took < 4, any(grepl("^cancel", case$s$log())))
+  stopifnot(identical(sw_query(con, "select 2")$A, "1"))
+  sw_close(con)
+  cat("ok interrupt_cancels_on_the_compiled_transport level =", case$level, "\n")
+}
+
+# 19b. Ctrl-C during sw_fetch() on TLS is an early end, as on a base R socket
+#      (#816): the driver reads the rest with NO cancel, then signals the
+#      interrupt again. The connection stays usable.
+srv$reset()
+con <- connect(srv, security_level = 3)
+res <- sw_send_query(con, "select PAUSE")
+system(sprintf("(sleep 1; kill -INT %d) >/dev/null 2>&1 &", Sys.getpid()))
+got <- tryCatch({ sw_fetch(res, 100); "no interrupt" }, interrupt = function(i) "interrupt")
+stopifnot(identical(got, "interrupt"), !isTRUE(con$closed), is.null(con$stream))
+stopifnot(identical(sw_query(con, "select 4")$A, "1"))
+sw_close(con)
+stopifnot(!any(grepl("^cancel", srv$log())))
+cat("ok fetch_interrupt_on_tls_drains_without_cancel\n")
+
+# 20. (review M1) A signal that is no interrupt must not end a wait early: the
+#     driver would read it as "no data" and send a cancel request that it
+#     does not need. Rprof() installs the SIGPROF handler of R; a shell loop
+#     then sends SIGPROF every 50 ms.
+srv$reset()
+con <- connect(srv, security_level = 3)
+prof <- tempfile(); Rprof(prof)
+system(sprintf("(for i in $(seq 1 60); do kill -PROF %d 2>/dev/null; sleep 0.05; done) >/dev/null 2>&1 &",
+               Sys.getpid()))
+Sys.sleep(0.2)
+t0 <- Sys.time()
+r <- smartwire:::.sw_sel(con, 1)                       # no data comes: the full second
+took <- as.numeric(Sys.time() - t0, units = "secs")
+stopifnot(identical(r, FALSE), took >= 0.95)
+smartwire:::.sw_wr(con, c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
+                         charToRaw("select DELAY"), as.raw(0)))
+con$busy <- TRUE; con$framing_ok <- TRUE
+t0 <- Sys.time()
+r <- smartwire:::.sw_sel(con, 2)                       # the data comes after 0.6 s
+took <- as.numeric(Sys.time() - t0, units = "secs")
+stopifnot(isTRUE(r), took >= 0.4, took < 1.5)
+sw_close(con)                                          # reads the answer; no cancel
+Rprof(NULL); Sys.sleep(0.5)
+stopifnot(!any(grepl("^cancel", srv$log())))
+cat("ok other_signals_do_not_end_a_wait\n")
+
+# 21. (review M2) The write limit is the time with no progress, not the time
+#     of the whole write. 16 MiB to a peer that reads 256 KiB in each 0.1 s
+#     takes about 6 s, with a limit of 1.5 s: it must pass. A peer that
+#     reads nothing: the write stops after the limit.
+slow <- fake_tls_start("--mode sink --sink-rate 262144")
+p <- .Call("sw_r_io_connect", "127.0.0.1", slow$port, 5000L, PACKAGE = "smartwire")
+t0 <- Sys.time()
+invisible(.Call("sw_r_io_write", p, raw(16L * 1048576L), 1500L, PACKAGE = "smartwire"))
+took <- as.numeric(Sys.time() - t0, units = "secs")
+invisible(.Call("sw_r_io_close", p, PACKAGE = "smartwire"))
+l <- fake_tls_wait(slow, "^sink ", secs = 15)
+stopifnot(took > 2, any(l == paste("sink", 16L * 1048576L)))
+slow$stop()
+stuck <- fake_tls_start("--mode sink --sink-rate 0")
+p <- .Call("sw_r_io_connect", "127.0.0.1", stuck$port, 5000L, PACKAGE = "smartwire")
+t0 <- Sys.time()
+must_fail(.Call("sw_r_io_write", p, raw(64L * 1048576L), 1500L, PACKAGE = "smartwire"),
+          "the server took no data")
+took <- as.numeric(Sys.time() - t0, units = "secs")
+stopifnot(took >= 1.4, took < 5)
+invisible(.Call("sw_r_io_close", p, PACKAGE = "smartwire")); stuck$stop()
+cat("ok write_limit_counts_only_time_without_progress\n")
+
+# 22. (review L1) The TLS 1.2 floor, read back from the session. The child
+#     process runs with an EMPTY OpenSSL configuration: many systems set a
+#     TLS 1.2 floor of their own there, which would hide a driver that sets
+#     none. Without the floor of the driver the child prints "none".
+con <- connect(srv, security_level = 3)
+stopifnot(identical(sw_tls_info(con)$min_protocol, "TLSv1.2"))
+sw_close(con)
+empty_conf <- file.path(work, "openssl-empty.cnf"); writeLines("# no system defaults", empty_conf)
+child <- file.path(work, "min_protocol_child.R")
+writeLines(c(
+  sprintf("library(smartwire, lib.loc = %s)", deparse(pkg$lib)),
+  sprintf("con <- suppressMessages(sw_connect('localhost', 'DB', 'USR', 'pw-988', port = %dL, security_level = 3))",
+          srv$port),
+  "cat('MIN', sw_tls_info(con)$min_protocol, '\\n'); sw_close(con)"), child)
+out <- suppressWarnings(system2(file.path(R.home("bin"), "Rscript"), child, stdout = TRUE, stderr = TRUE,
+                                env = paste0("OPENSSL_CONF=", empty_conf)))
+if (!any(trimws(out) == "MIN TLSv1.2")) stop("the TLS 1.2 floor is not set: ", paste(out, collapse = " | "))
+cat("ok min_protocol_is_tls_1_2\n")
+
+# 23. (review L3) A server with anonymous suites only (no certificate). With
+#     a certificate check the driver must refuse it, and send no user name.
+#     Three guards stand in the way: the cipher list without aNULL, OpenSSL
+#     security level 1, and the check for a verified peer certificate.
+srv_anon <- fake_tls_start("--anon")
+for (v in c("ca", "full")) {
+  must_fail(connect(srv_anon, security_level = 3, ssl_verify = v, ssl_root_cert = ca$cert),
+            "TLS handshake failed")
+}
+r <- tryCatch({ con <- connect(srv_anon, security_level = 3); sw_close(con); "connected" },
+              error = function(e) conditionMessage(e))
+Sys.sleep(0.2)
+stopifnot(no_user(srv_anon) || identical(r, "connected"),
+          !any(grepl("^user plain", srv_anon$log())))
+srv_anon$stop()
+cat("ok anonymous_suites_refused_with_a_certificate_check\n")
+
 cat("ALL TLS TESTS PASSED\n")

@@ -22,8 +22,8 @@
 #' * TLS: `security_level` 2 prefers TLS and 3 requires it. `ssl_verify` is
 #'   "none", "ca" or "full"; `ssl_root_cert` is a PEM file with the appliance
 #'   certificate or its CA; `require_forward_secrecy = TRUE` refuses a session
-#'   without forward secrecy. `sw_tls_info(con)` gives the protocol, the cipher
-#'   and the certificate of the server. `kerberos = TRUE` logs in with the
+#'   without forward secrecy. `sw_tls_info(con)` gives the protocol, the cipher,
+#'   the lowest accepted protocol version and the certificate of the server. `kerberos = TRUE` logs in with the
 #'   Kerberos ticket of the caller. TLS and Kerberos need the compiled code of
 #'   the package (OpenSSL, krb5); without it the driver refuses them.
 #' * `sw_session_settings()` lists the session settings that the driver knows.

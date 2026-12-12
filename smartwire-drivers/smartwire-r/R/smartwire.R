@@ -261,6 +261,13 @@ sw_connect <- function(host, database, user, password = NULL,
     digest <- if (code == .SW$AUTH_MD5) .md5(input) else .sha256(input)
     b64 <- sub("=+$", "", .base64(digest))
     .sw_send(con, c(charToRaw(b64), as.raw(0)))
+  } else if (code == 1L) {
+    # (#753) Code 1 is Kerberos 4. No SmartWire driver has it. The text
+    # "unsupported auth code 1" named no cause; NPS asks for Kerberos also
+    # for a user that does not exist.
+    stop("the server asks for Kerberos 4 login (authentication code 1), which this ",
+         "driver does not support (see the Kerberos section of the R README). NPS also ",
+         "asks for Kerberos when the user does not exist on the server", call. = FALSE)
   } else if (code != .SW$AUTH_OK) stop("unsupported auth code ", code)
   # consume the auth response stream up to ReadyForQuery
   repeat {
@@ -504,7 +511,8 @@ sw_connect <- function(host, database, user, password = NULL,
 }
 
 # The TLS facts of a connection: NULL for an unsecured session; else
-# list(protocol, cipher, forward_secret, peer_cert_pem).
+# list(protocol, cipher, forward_secret, peer_cert_pem, min_protocol).
+# min_protocol is the lowest protocol version that the session accepted.
 sw_tls_info <- function(con) {
   if (isTRUE(con$closed) || isTRUE(con$sock_closed))
     stop("smartwire: connection is closed", call. = FALSE)
@@ -563,6 +571,11 @@ sw_tls_info <- function(con) {
 # Wrap the AP-REP of the server as a GSS token again, so that
 # gss_init_sec_context() can complete mutual authentication with it.
 .sw_krb_wrap_gss <- function(aprep) {
+  # The length form below has two bytes. A larger reply is no AP-REP of a
+  # real server (the read limit of a field is 1 MiB, so it can arrive).
+  if (length(aprep) > 65000L)
+    stop("Kerberos: the AP-REP of the server has ", length(aprep),
+         " bytes, more than the 65000 that the driver accepts", call. = FALSE)
   inner <- c(as.raw(0x06), as.raw(length(.SW_OID_KRB5)), .SW_OID_KRB5,
              as.raw(c(0x02, 0x00)), aprep)             # token id AP-REP, RFC 1964
   n <- length(inner)
@@ -819,19 +832,36 @@ sw_close <- function(con) {
 # a base R socket. Both give the same answers:
 # .sw_sel(): TRUE when a read does not block (data, or end of file).
 # .sw_rd(): up to n bytes; no bytes at end of file or after 60 s.
-# The compiled calls wait at most 1 s each and then come back to R, so an
-# interrupt (Ctrl-C) arrives between two of them.
+#
+# Interrupts (Ctrl-C). The driver reads an answer inside suspendInterrupts(),
+# and R then holds an interrupt back in R code and after a .Call(). A base R
+# socket still delivers it, because socketSelect() and readBin() open
+# interrupts inside their wait. The compiled transport must do the same, or
+# a Ctrl-C would wait for the end of the statement and send no cancel. So
+# the compiled wait runs inside allowInterrupts(), and the C code raises a
+# pending interrupt at its start and when a signal cuts its poll(). That
+# call holds no C state, so nothing is lost. The compiled read never raises:
+# with no byte it comes back, and the wait before the next try raises. With
+# bytes in hand it goes on, so an interrupt does not cut a message in two.
+# Why not R_SelectEx() of R_ext/eventloop.h, which base R uses: it is not
+# part of the documented API of R, and select() fails for a file descriptor
+# above FD_SETSIZE. allowInterrupts() and R_CheckUserInterrupt() are API.
 .sw_sel <- function(con, timeout) {
   if (is.null(con$nio)) return(socketSelect(list(con$s), timeout = timeout))
-  .Call("sw_r_io_wait", con$nio, ceiling(max(0, timeout) * 1000), PACKAGE = "smartwire")
+  nio <- con$nio; ms <- ceiling(max(0, timeout) * 1000)
+  allowInterrupts(.Call("sw_r_io_wait", nio, ms, PACKAGE = "smartwire"))
 }
 .sw_rd <- function(con, n) {
   if (is.null(con$nio)) return(readBin(con$s, "raw", n))
   b <- .Call("sw_r_io_read", con$nio, n, 1000L, PACKAGE = "smartwire")
   if (length(b) == n) return(b)
   end <- Sys.time() + .SW_IO_SECS
-  while (length(b) == 0L && !isTRUE(attr(b, "eof")) && Sys.time() < end)
-    b <- .Call("sw_r_io_read", con$nio, n, 1000L, PACKAGE = "smartwire")
+  while (length(b) == 0L && !isTRUE(attr(b, "eof"))) {
+    left <- as.numeric(end - Sys.time(), units = "secs")
+    if (left <= 0) break
+    .sw_sel(con, min(left, 1))         # the wait that an interrupt can cut
+    b <- .Call("sw_r_io_read", con$nio, n, 0L, PACKAGE = "smartwire")
+  }
   attributes(b) <- NULL
   b
 }

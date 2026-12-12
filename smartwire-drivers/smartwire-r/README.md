@@ -32,7 +32,7 @@ system libraries:
 
 | Feature | Debian, Ubuntu | RHEL, Fedora | macOS (Homebrew) |
 |---|---|---|---|
-| TLS (OpenSSL 1.1.0 or later) | `libssl-dev` | `openssl-devel` | `openssl` |
+| TLS (OpenSSL 1.1.1 or later) | `libssl-dev` | `openssl-devel` | `openssl` |
 | Kerberos (krb5 GSS-API) | `libkrb5-dev` | `krb5-devel` | `krb5`, or the GSS framework of the system |
 
 The `configure` script finds them with `pkg-config` (then `krb5-config`,
@@ -534,7 +534,9 @@ sw_clear_result(res)
 - `sw_connect(..., query_timeout = 30)` stops a statement after 30 s. The
   driver sends the NPS cancel request (with the key of the session), reads
   the answer to its end, and fails with SQLSTATE 57014. The connection stays
-  usable. An interrupt (Ctrl-C) does the same. A second Ctrl-C does not
+  usable. An interrupt (Ctrl-C) does the same, on a cleartext connection
+  and on a TLS connection: the driver sees it within the wait for the
+  answer, not only when the answer comes. A second Ctrl-C does not
   stop this drain: the driver reads to the end of the answer, or to the
   drain deadline (`getOption("smartwire.drain_seconds", 10)` s; the cancel
   request goes once more at half of it). Only at the deadline does it close
@@ -607,7 +609,7 @@ The rules are those of the other SmartWire drivers.
 # TLS with a certificate check: the usual choice for an appliance
 con <- sw_connect("nps-host", "DEV", "admin", "secret", security_level = 3,
                   ssl_verify = "ca", ssl_root_cert = "/etc/smartwire/nps-host.pem")
-sw_tls_info(con)   # list(protocol, cipher, forward_secret, peer_cert_pem)
+sw_tls_info(con)   # list(protocol, cipher, forward_secret, peer_cert_pem, min_protocol)
 ```
 
 - **`ssl_verify = "none"`** (the default): TLS encrypts the session, and the

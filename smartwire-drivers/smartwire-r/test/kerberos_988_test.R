@@ -57,6 +57,12 @@ local({
             grepl("bad GSS token length", err_of(.sw_krb_strip_gss(as.raw(c(0x60, 0x80)))), fixed = TRUE),
             grepl("truncated", err_of(.sw_krb_strip_gss(as.raw(c(0x60, 0x05, 0x06, 0x09, 1, 2, 3)))), fixed = TRUE),
             grepl("not the AP-REQ tag", err_of(.sw_krb_strip_gss(gss_token(APREP))), fixed = TRUE))
+  # (PR #1096 review L4) The wrap has a two-byte length: a larger reply is
+  # refused, and never wrapped with a wrong length.
+  stopifnot(grepl("more than the 65000", err_of(.sw_krb_wrap_gss(raw(65600L))), fixed = TRUE))
+  w <- .sw_krb_wrap_gss(as.raw(c(0x6f, rep(1L, 64999L))))
+  n <- 65000L + 4L + length(.SW_OID_KRB5)              # OID header, OID, token id, AP-REP
+  stopifnot(identical(w[2:4], as.raw(c(0x82, n %/% 256L, n %% 256L))), length(w) == n + 4L)
   cat("ok gss_token_strip_and_wrap\n")
 })
 

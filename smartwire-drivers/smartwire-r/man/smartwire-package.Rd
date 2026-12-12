@@ -47,8 +47,8 @@ values. \code{session} is a named list of NPS session settings.
 \item TLS: \code{security_level} 2 prefers TLS and 3 requires it. \code{ssl_verify} is
 "none", "ca" or "full"; \code{ssl_root_cert} is a PEM file with the appliance
 certificate or its CA; \code{require_forward_secrecy = TRUE} refuses a session
-without forward secrecy. \code{sw_tls_info(con)} gives the protocol, the cipher
-and the certificate of the server. \code{kerberos = TRUE} logs in with the
+without forward secrecy. \code{sw_tls_info(con)} gives the protocol, the cipher,
+the lowest accepted protocol version and the certificate of the server. \code{kerberos = TRUE} logs in with the
 Kerberos ticket of the caller. TLS and Kerberos need the compiled code of
 the package (OpenSSL, krb5); without it the driver refuses them.
 \item \code{sw_session_settings()} lists the session settings that the driver knows.

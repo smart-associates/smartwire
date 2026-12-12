@@ -18,6 +18,14 @@
  * No function here blocks longer than the timeout that R gives it, and no
  * function keeps data in a user-space buffer: after the plaintext 'S' answer
  * of the server, the next byte on the socket is the first TLS byte.
+ *
+ * Interrupts (Ctrl-C). R only notes a SIGINT; R code sees it later. The
+ * driver reads an answer with interrupts held back (suspendInterrupts), and
+ * a base R socket still delivers an interrupt inside its wait. This file
+ * does the same in ONE place: sw_r_io_wait(), which the R code calls inside
+ * allowInterrupts(). It holds no C state, so R_CheckUserInterrupt() may
+ * leave it by a long jump. A read and a write never raise: a read gives back
+ * the bytes that it has, and a write goes on to its end.
  */
 #define R_NO_REMAP
 #include <R.h>
@@ -45,6 +53,9 @@
 #include <openssl/err.h>
 #include <openssl/pem.h>
 
+#if OPENSSL_VERSION_NUMBER < 0x10101000L
+#error "OpenSSL 1.1.1 or later is required (TLS1_3_VERSION, NID_kx_any)"
+#endif
 #if OPENSSL_VERSION_NUMBER < 0x30000000L
 #define SSL_get1_peer_certificate SSL_get_peer_certificate
 #endif
@@ -201,7 +212,11 @@ static int sw_ssl_bind_fd(SSL *ssl, int fd) { return SSL_set_fd(ssl, fd) == 1; }
  * restarts when a client closes its socket under a running statement, so
  * only the R code may close: its finalizer of the connection first cancels
  * and drains a busy connection, and then calls sw_r_io_close(). A finalizer
- * here could run before that one and close the socket too early. */
+ * here could run before that one and close the socket too early.
+ * The cost: when R code drops the pointer and never calls sw_r_io_close()
+ * (only a defect in the R code can do that; sw_connect() closes on each
+ * error path and registers the finalizer of the connection), the socket, the
+ * SSL object and the SSL_CTX stay allocated until the R process ends. */
 SEXP sw_r_io_connect(SEXP host_, SEXP port_, SEXP timeout_)
 {
     const char *host = sw_str_arg(host_, "host");
@@ -297,17 +312,28 @@ static int sw_forward_secret(SSL *ssl)
 
 static SEXP sw_tls_summary(SSL *ssl, int with_cert)
 {
-    SEXP out = PROTECT(Rf_allocVector(VECSXP, 4));
-    SEXP nm = PROTECT(Rf_allocVector(STRSXP, 4));
+    SEXP out = PROTECT(Rf_allocVector(VECSXP, 5));
+    SEXP nm = PROTECT(Rf_allocVector(STRSXP, 5));
     SET_STRING_ELT(nm, 0, Rf_mkChar("protocol"));
     SET_STRING_ELT(nm, 1, Rf_mkChar("cipher"));
     SET_STRING_ELT(nm, 2, Rf_mkChar("forward_secret"));
     SET_STRING_ELT(nm, 3, Rf_mkChar("peer_cert_pem"));
+    SET_STRING_ELT(nm, 4, Rf_mkChar("min_protocol"));
     Rf_setAttrib(out, R_NamesSymbol, nm);
     SET_VECTOR_ELT(out, 0, Rf_mkString(SSL_get_version(ssl)));
     SET_VECTOR_ELT(out, 1, Rf_mkString(SSL_get_cipher_name(ssl)));
     SET_VECTOR_ELT(out, 2, Rf_ScalarLogical(sw_forward_secret(ssl)));
     SET_VECTOR_ELT(out, 3, R_NilValue);
+    /* The lowest protocol version that this session accepted in its
+     * handshake, read back from OpenSSL (not a constant of this file). */
+    {
+        long mv = SSL_get_min_proto_version(ssl);
+        SET_VECTOR_ELT(out, 4, Rf_mkString(mv == TLS1_3_VERSION ? "TLSv1.3"
+                                           : mv == TLS1_2_VERSION ? "TLSv1.2"
+                                           : mv == TLS1_1_VERSION ? "TLSv1.1"
+                                           : mv == TLS1_VERSION ? "TLSv1"
+                                           : "none"));
+    }
     if (with_cert) {
         X509 *cert = SSL_get1_peer_certificate(ssl);
         BIO *bio = cert ? BIO_new(BIO_s_mem()) : NULL;
@@ -524,29 +550,44 @@ SEXP sw_r_io_wait(SEXP ptr, SEXP timeout_)
     int timeout = sw_int_arg(timeout_, "timeout");
     if (io->dead) return Rf_ScalarLogical(1);
     int64_t end = sw_now_ms() + timeout;
-    if (!io->ssl) {
-        int pr = sw_poll(io->fd, POLLIN, timeout);
-        return Rf_ScalarLogical(pr == 1);
-    }
+    /* An interrupt that came before this call: raise it now, as the wait of
+     * a base R socket does. When the caller holds interrupts back, this
+     * call does nothing. */
+    R_CheckUserInterrupt();
     for (;;) {
-        char c;
-        ERR_clear_error();
-        int rc = SSL_peek(io->ssl, &c, 1);
-        if (rc > 0) return Rf_ScalarLogical(1);
-        int e = SSL_get_error(io->ssl, rc);
-        if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) {
-            sw_tls_read_failed(io, rc);
-            return Rf_ScalarLogical(1);
+        short want = POLLIN;
+        if (io->ssl) {
+            char c;
+            ERR_clear_error();
+            int rc = SSL_peek(io->ssl, &c, 1);
+            if (rc > 0) return Rf_ScalarLogical(1);
+            int e = SSL_get_error(io->ssl, rc);
+            if (e == SSL_ERROR_WANT_WRITE) want = POLLOUT;
+            else if (e != SSL_ERROR_WANT_READ) {
+                sw_tls_read_failed(io, rc);
+                return Rf_ScalarLogical(1);
+            }
         }
         int64_t left = end - sw_now_ms();
-        if (left <= 0) return Rf_ScalarLogical(0);
-        int pr = sw_poll(io->fd, e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, left);
-        if (pr != 1) return Rf_ScalarLogical(0);
+        if (left < 0) left = 0;
+        int pr = sw_poll(io->fd, want, left);
+        if (pr == 1 && !io->ssl) return Rf_ScalarLogical(1);
+        if (pr == -2) {
+            /* A signal cut the wait. A SIGINT leaves here as an R interrupt
+             * (no C state is held). Any other signal (a profiler tick, a
+             * child that ended) is no answer to "is there data": go on with
+             * the time that is left. To read it as "no data" made the driver
+             * send a cancel request that it did not need. */
+            R_CheckUserInterrupt();
+            if (sw_now_ms() < end) continue;
+        }
+        if (pr != 1 && sw_now_ms() >= end) return Rf_ScalarLogical(0);
     }
 }
 
 /* sw_r_io_read(ptr, n, timeout_ms): reads until n bytes are there, the
- * stream ends, the time is over or a signal comes. The result is the bytes
+ * stream ends, the time is over, or a signal comes before the first byte.
+ * It never raises an interrupt. The result is the bytes
  * read (0 to n). The attribute "eof" is TRUE when the stream ended. A TLS
  * error (a bad record, for example) stops with its text. */
 SEXP sw_r_io_read(SEXP ptr, SEXP n_, SEXP timeout_)
@@ -571,12 +612,16 @@ SEXP sw_r_io_read(SEXP ptr, SEXP n_, SEXP timeout_)
             ssize_t rc = recv(io->fd, p + got, (size_t)(n - got), 0);
             if (rc > 0) { got += (int)rc; continue; }
             if (rc == 0) { io->dead = 1; eof = 1; break; }
-            if (errno == EINTR) break;
-            if (errno != EAGAIN && errno != EWOULDBLOCK) { io->dead = 1; eof = 1; break; }
+            if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                io->dead = 1; eof = 1; break;
+            }
         }
         int64_t left = end - sw_now_ms();
         if (left <= 0) break;
-        if (sw_poll(io->fd, want, left) != 1) break;
+        /* A signal: with no byte read, go back to R (its next wait raises a
+         * pending interrupt). With bytes in hand, go on: they must not be
+         * lost in the middle of a message. */
+        if (sw_poll(io->fd, want, left) == -2 && got == 0) break;
     }
     if (eof && got == 0 && io->err[0]) {
         /* Raise the TLS error once; later reads give end of file. */
@@ -599,7 +644,9 @@ SEXP sw_r_io_read(SEXP ptr, SEXP n_, SEXP timeout_)
 
 /* sw_r_io_write(ptr, bytes, timeout_ms): writes every byte, or stops with an
  * error. A signal does not cut a write: half a message on the wire would
- * break the stream. */
+ * break the stream. The timeout is the longest time with NO progress: each
+ * partial write starts it again, so a large block on a slow link does not
+ * fail while data moves. */
 SEXP sw_r_io_write(SEXP ptr, SEXP bytes, SEXP timeout_)
 {
     sw_io *io = sw_io_get(ptr);
@@ -614,7 +661,7 @@ SEXP sw_r_io_write(SEXP ptr, SEXP bytes, SEXP timeout_)
         if (io->ssl) {
             ERR_clear_error();
             int rc = SSL_write(io->ssl, p + done, chunk);
-            if (rc > 0) { done += rc; continue; }
+            if (rc > 0) { done += rc; end = sw_now_ms() + timeout; continue; }
             int e = SSL_get_error(io->ssl, rc);
             if (e == SSL_ERROR_WANT_READ) want = POLLIN;
             else if (e != SSL_ERROR_WANT_WRITE) {
@@ -625,7 +672,7 @@ SEXP sw_r_io_write(SEXP ptr, SEXP bytes, SEXP timeout_)
             }
         } else {
             ssize_t rc = send(io->fd, p + done, (size_t)chunk, SW_SEND_FLAGS);
-            if (rc > 0) { done += rc; continue; }
+            if (rc > 0) { done += rc; end = sw_now_ms() + timeout; continue; }
             if (rc < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
                 Rf_error("write failed: %s", strerror(errno));
         }

@@ -45,7 +45,7 @@ tls_why="SMARTWIRE_R_WITHOUT_TLS is set"
 if [ -z "${SMARTWIRE_R_WITHOUT_TLS}" ]; then
   if [ -n "${OPENSSL_LIBS}" ]; then
     ssl_cflags="${OPENSSL_CFLAGS}"; ssl_libs="${OPENSSL_LIBS}"
-  elif have_pkg "openssl >= 1.1.0"; then
+  elif have_pkg "openssl >= 1.1.1"; then
     ssl_cflags=$(pkg-config --cflags openssl); ssl_libs=$(pkg-config --libs openssl)
   else
     ssl_cflags=""; ssl_libs="-lssl -lcrypto"
@@ -58,8 +58,8 @@ if [ -z "${SMARTWIRE_R_WITHOUT_TLS}" ]; then
   if try_link "$ssl_cflags" "$ssl_libs" <<'PROG'
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-#error "OpenSSL 1.1.0 or later is required"
+#if OPENSSL_VERSION_NUMBER < 0x10101000L
+#error "OpenSSL 1.1.1 or later is required"
 #endif
 int main(void) {
   SSL_CTX *c = SSL_CTX_new(TLS_client_method());
@@ -71,7 +71,7 @@ PROG
     PKG_CPPFLAGS="$PKG_CPPFLAGS -DSW_HAVE_TLS $ssl_cflags"
     PKG_LIBS="$PKG_LIBS $ssl_libs"
   else
-    tls_why="the OpenSSL development files (1.1.0 or later) were not found"
+    tls_why="the OpenSSL development files (1.1.1 or later) were not found"
   fi
 fi
 

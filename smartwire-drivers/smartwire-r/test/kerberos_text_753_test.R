@@ -44,6 +44,15 @@ local({
             grepl("user name does not exist", m, fixed = TRUE),
             !grepl("^unsupported auth code", m))
   cat("ok code_2_names_kerberos_the_option_and_the_unknown_user_cause\n")
+  # Code 1 is Kerberos 4, which no driver has: the text says so.
+  m <- conditionMessage(connect_with_code(1L))
+  stopifnot(grepl("Kerberos 4", m, fixed = TRUE),
+            grepl("authentication code 1", m, fixed = TRUE),
+            grepl("does not support", m, fixed = TRUE),
+            grepl("README", m, fixed = TRUE),
+            grepl("user does not exist", m, fixed = TRUE),
+            !grepl("^unsupported auth code", m))
+  cat("ok code_1_names_kerberos_4\n")
   m <- conditionMessage(connect_with_code(99L))
   stopifnot(identical(m, "unsupported auth code 99"))
   cat("ok an_unknown_code_keeps_its_text\n")

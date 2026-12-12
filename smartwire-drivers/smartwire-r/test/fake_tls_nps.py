@@ -15,14 +15,19 @@ Options:
   --mode always     answer 'S' to every level (a server that requires TLS)
   --mode refuse     answer 'N' to every level (a server with no TLS)
   --mode garbage    answer 'S', then send bytes that are not TLS
+  --mode sink       no protocol: read what comes, --sink-rate bytes in each
+                    0.1 s (0 = read nothing), and log "sink N" at the end
   --auth N          the authentication code to offer: 0 OK (default), 3 password,
                     2 Kerberos (the helper then only logs what it receives)
   --max-tls 1.1     offer nothing above TLS 1.1
   --static-rsa      offer only AES256-SHA256 (TLS 1.2, no forward secrecy)
+  --anon            no certificate: offer only anonymous suites (TLS 1.2)
   --lifetime N      end the process after N seconds (default 600)
 
 SQL that the helper knows:
   a text with SLOW   no answer until a cancel request comes; then 'E' and 'Z'
+  a text with DELAY  the answer of one row after 0.6 s
+  a text with PAUSE  two rows, a pause of 2.5 s, then 48 rows and the end
   a text with LATE   the complete answer at once; after a cancel request,
                      one more 'E' and 'Z' (the late cancel of NPS 11.2)
   select ...         one row with the value 1
@@ -35,6 +40,7 @@ import ssl
 import struct
 import sys
 import threading
+import time
 
 CANCEL_CODE = 80877102
 log_lock = threading.Lock()
@@ -75,6 +81,10 @@ def row_answer():
 
 def tls_context(args):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    if args.anon:
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+        ctx.set_ciphers("aNULL:@SECLEVEL=0")
+        return ctx
     ctx.load_cert_chain(args.cert, args.key)
     if args.max_tls == "1.1":
         ctx.set_ciphers("ALL:@SECLEVEL=0")
@@ -86,8 +96,30 @@ def tls_context(args):
     return ctx
 
 
+def sink(args, sock):
+    """Read slowly (or not at all) until the peer closes."""
+    total = 0
+    try:
+        if args.sink_rate <= 0:
+            time.sleep(8)                               # take no data
+        while True:
+            chunk = sock.recv(max(args.sink_rate, 65536) if args.sink_rate <= 0 else args.sink_rate)
+            if not chunk:
+                break
+            total += len(chunk)
+            if args.sink_rate > 0:
+                time.sleep(0.1)
+    except OSError:
+        pass
+    finally:
+        log(args, "sink %d" % total)
+        sock.close()
+
+
 def session(args, sock):
     how = "plain"
+    if args.mode == "sink":
+        return sink(args, sock)
     try:
         first = recv_n(sock, 8)
         n, code = struct.unpack(">ii", first)
@@ -158,6 +190,18 @@ def session(args, sock):
                     sock.sendall(frame(b"E", b"ERROR:  Query was cancelled.\n\x00") + frame(b"Z"))
                 else:
                     sock.sendall(row_answer())
+            elif "DELAY" in sql:
+                time.sleep(0.6)
+                sock.sendall(row_answer())
+            elif "PAUSE" in sql:
+                # Two rows, a pause of 2.5 s, then the rest of the answer.
+                whole = row_answer()
+                desc_end = whole.index(b"D\x00\x00\x00\x00")
+                row_end = whole.index(b"C\x00\x00\x00\x00")
+                row = whole[desc_end:row_end]
+                sock.sendall(whole[:desc_end] + row * 2)
+                time.sleep(2.5)
+                sock.sendall(row * 48 + frame(b"C", b"SELECT 50\x00") + frame(b"Z"))
             elif "LATE" in sql:
                 cancel_event.clear()
                 sock.sendall(row_answer())
@@ -184,10 +228,12 @@ def main():
     ap.add_argument("--log", required=True)
     ap.add_argument("--cert")
     ap.add_argument("--key")
-    ap.add_argument("--mode", default="tls", choices=["tls", "always", "refuse", "garbage"])
+    ap.add_argument("--mode", default="tls", choices=["tls", "always", "refuse", "garbage", "sink"])
     ap.add_argument("--auth", type=int, default=0)
     ap.add_argument("--max-tls", default=None)
     ap.add_argument("--static-rsa", action="store_true")
+    ap.add_argument("--anon", action="store_true")
+    ap.add_argument("--sink-rate", type=int, default=0)
     ap.add_argument("--lifetime", type=float, default=600.0)
     args = ap.parse_args()
     if args.mode in ("tls", "always"):
