@@ -57,6 +57,7 @@ cd "$work/app"
 # One PHP process for each class: each class must load through
 # vendor/autoload.php as the first use.
 for class in SmartWire SmartWireCatalog SmartWireException SmartWirePDO; do
+  # shellcheck disable=SC2016 # PHP code: the shell must not expand it
   php -d ffi.enable=1 -r '
     [$version, $vendor, $class] = array_slice($argv, 1);
     require "vendor/autoload.php";
@@ -73,6 +74,7 @@ for class in SmartWire SmartWireCatalog SmartWireException SmartWirePDO; do
 done
 
 # A connect to a closed local port through the library must throw.
+# shellcheck disable=SC2016 # PHP code: the shell must not expand it
 SMARTWIRE_LIB="$lib" php -d ffi.enable=1 -r '
   require "vendor/autoload.php";
   $s = stream_socket_server("tcp://127.0.0.1:0");

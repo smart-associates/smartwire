@@ -1,0 +1,251 @@
+# Publish the SmartWire PHP driver (Composer package
+# "smart-associates/smartwire") on Packagist, through the mirror repository
+# smart-associates/smartwire-php (the publishing plan).
+#
+# A tag "php-vX.Y.Z" starts it. X.Y.Z must equal SmartWire::VERSION in
+# smartwire-drivers/smartwire-php/src/SmartWire.php. Packagist reads the
+# package from the mirror, and Composer reads the version from the tag vX.Y.Z
+# of the mirror. A version on Packagist stays: users lock it. So every check
+# runs before the publish job, and the publish job waits for an approval.
+#
+# 1. The check job has no secret and no environment. It refuses a tag whose
+#    commit is not on main, and a tag whose version differs from
+#    SmartWire::VERSION. It runs the PHP test commands of the job "scripting"
+#    in ci.yml. Then "git subtree split" writes the mirror history of the
+#    folder smartwire-drivers/smartwire-php. The split is deterministic: the
+#    same history gives the same commits, so each release is a fast-forward
+#    of the mirror. The job checks that the split commit holds exactly the
+#    folder of the tagged commit. scripts/ci/registry_packages.py composer
+#    checks the dist archive (the "git archive" of the split commit, that is
+#    the files a Composer user gets): the file list, the composer.json rules
+#    and the README. test/composer_smoke.sh installs the split with Composer
+#    from a local repository and uses every class through
+#    vendor/autoload.php. The job uploads a git bundle of the split history.
+# 2. The publish job runs in the environment "packagist". An admin creates
+#    that environment: it allows only the tags php-v*, and it needs the
+#    owner's approval. The job runs no code of the repository.
+#    a. It pushes the split commit to the branch main of the mirror, and the
+#       tag vX.Y.Z (a lightweight tag on the split commit), in one atomic
+#       push with the deploy key PHP_MIRROR_DEPLOY_KEY. It never forces: a
+#       push that is not a fast-forward fails the job. A tag vX.Y.Z on the
+#       same commit is a success; on another commit the job fails before any
+#       push. ssh trusts only the host keys of github.com that GitHub
+#       publishes (https://api.github.com/meta, "ssh_keys"). The key file is
+#       0600 and the step deletes it at the end.
+#    b. It asks Packagist to read the mirror
+#       (https://packagist.org/apidoc, "Update a package"; the endpoint is
+#       SAFE, so the safe API token is enough):
+#         POST https://packagist.org/api/update-package
+#         Authorization: Bearer <PACKAGIST_USERNAME>:<PACKAGIST_API_TOKEN>
+#         Content-Type: application/json
+#         {"repository":"https://github.com/smart-associates/smartwire-php"}
+#       The documented answer is {"status": "success", "jobs": ["..."]}.
+#       An answer other than 2xx with "status": "success" fails the step. The
+#       log shows the status and the body, never the token.
+#    PACKAGIST_USERNAME is a variable and PACKAGIST_API_TOKEN a secret of
+#    the environment packagist. An empty value fails the step.
+#
+# Before the first release, the package does not exist on Packagist. The
+# first run then pushes the mirror, and Packagist answers that it does not
+# know the repository. The owner then submits
+# https://github.com/smart-associates/smartwire-php once on
+# https://packagist.org/packages/submit, and uses "Re-run failed jobs".
+#
+# If a new git version splits the same history to other commits, the push is
+# not a fast-forward and the job fails. Do not force the mirror: users and
+# Packagist hold the old commits. The owner decides the repair.
+#
+# workflow_dispatch runs the check job only. Use it for a trial before the
+# tag. A manual run never publishes.
+#
+# After a failed publish job, use "Re-run failed jobs" only. The push is
+# idempotent: a second run of the same tag changes nothing in the mirror.
+# packaging/tests/test_packagist_publish.py checks this file.
+name: packagist-publish
+
+on:
+  push:
+    tags: ["php-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Test the PHP driver, split the mirror history and check the package
+    # The PHP test commands of ci.yml run in smartwire-drivers, as in ci.yml.
+    runs-on: ubuntu-latest
+    defaults: {run: {working-directory: smartwire-drivers}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # fetch-depth 0 gets origin/main for the check below, and the full
+        # history for git subtree split.
+        with: {persist-credentials: false, fetch-depth: 0}
+      - name: The tagged commit is on main
+        if: github.event_name == 'push'
+        # A php-v* tag on a commit that never passed the main CI gate must
+        # not publish.
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on origin/main"
+            exit 1
+          fi
+      - name: The tag version must equal SmartWire::VERSION
+        if: github.event_name == 'push'
+        # An empty or a double match is not X.Y.Z, so the check fails.
+        run: |
+          version=$(sed -nE "s/^    public const VERSION = '(.*)';$/\1/p" smartwire-php/src/SmartWire.php)
+          python3 ../scripts/ci/registry_packages.py tag php-v "$GITHUB_REF_NAME" "$version"
+      - run: php --version && composer --version && git --version
+      # The PHP test commands of the job "scripting" in ci.yml, with the C
+      # library that they load and the empty session file paths (#1033).
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev
+      - run: make -C smartwire-c all
+      - run: |
+          echo "SMARTWIRE_SESSION_MACHINE_FILE=" >> "$GITHUB_ENV"
+          echo "SMARTWIRE_SESSION_USER_FILE=" >> "$GITHUB_ENV"
+      - run: php smartwire-php/test/library_resolution_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/unload_overwrite_656_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/unload_cleanup_862_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/auth_code2_786_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/text_row_types_664_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/utf8_strict_1005_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/multi_result_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/rowcount_total_635_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/tls_policy_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/cancel_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/cancel_985_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/transaction_985_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/session_985_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/prepared_985_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/pdo_985_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/catalog_952_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/json_1063_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/issue235_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/float_param_280_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/commit_sqlstate_286_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/connect_error_273_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/port_range_747_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/tls_cert_level_752_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/stream_816_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/stream_fatal_816_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/sqlstate_817_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/char_varchar_encoding_952_test.php
+      - name: Split the mirror history and check the Composer package
+        working-directory: .
+        run: |
+          set -euo pipefail
+          version=$(sed -nE "s/^    public const VERSION = '(.*)';$/\1/p" smartwire-drivers/smartwire-php/src/SmartWire.php)
+          split=$(git subtree split -q --prefix=smartwire-drivers/smartwire-php "$GITHUB_SHA")
+          echo "split commit: $split"
+          # The split commit must hold exactly the folder of the tagged commit.
+          if [ "$(git rev-parse "$split^{tree}")" != "$(git rev-parse "$GITHUB_SHA:smartwire-drivers/smartwire-php")" ]; then
+            echo "::error::The split commit $split does not hold the PHP folder of $GITHUB_SHA"
+            exit 1
+          fi
+          mkdir "$RUNNER_TEMP/dist" "$RUNNER_TEMP/mirror"
+          git archive --format=tar -o "$RUNNER_TEMP/dist/dist.tar" "$split"
+          tar -tvf "$RUNNER_TEMP/dist/dist.tar"
+          (cd smartwire-drivers/smartwire-php && python3 ../../scripts/ci/registry_packages.py composer "$RUNNER_TEMP/dist/dist.tar")
+          git branch php-mirror "$split"
+          git bundle create "$RUNNER_TEMP/mirror/php-mirror.bundle" refs/heads/php-mirror
+          echo "$split" > "$RUNNER_TEMP/mirror/split-commit"
+          bash smartwire-drivers/smartwire-php/test/composer_smoke.sh "$RUNNER_TEMP/mirror/php-mirror.bundle" "$version" smartwire-drivers/smartwire-c/build/libsmartwire.so
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: php-mirror, path: "${{ runner.temp }}/mirror/", if-no-files-found: error}
+
+  publish:
+    name: Push the mirror and update Packagist
+    needs: check
+    # A manual run stops here.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/php-v')
+    runs-on: ubuntu-latest
+    environment:
+      name: packagist
+      url: https://packagist.org/packages/smart-associates/smartwire
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: php-mirror, path: mirror}
+      - name: Push the split history and the tag to the mirror (permanent)
+        shell: bash
+        env:
+          PHP_MIRROR_DEPLOY_KEY: ${{ secrets.PHP_MIRROR_DEPLOY_KEY }}
+          MIRROR_URL: git@github.com:smart-associates/smartwire-php.git
+          GITHUB_HOST_KEYS: |
+            github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+            github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+            github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ -n "$PHP_MIRROR_DEPLOY_KEY" ] || fail "The secret PHP_MIRROR_DEPLOY_KEY of the environment packagist is empty"
+          version=${GITHUB_REF_NAME#php-v}
+          [[ "$GITHUB_REF_NAME" == "php-v$version" && "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "The tag $GITHUB_REF_NAME is not php-vX.Y.Z"
+          tag="v$version"
+          split=$(cat mirror/split-commit)
+          [[ "$split" =~ ^[0-9a-f]{40}$ ]] || fail "mirror/split-commit holds no commit ID"
+          work=$(mktemp -d)
+          # The key file goes with the folder, also after a failure.
+          trap 'rm -rf "$work"' EXIT
+          (umask 077 && printf '%s\n' "$PHP_MIRROR_DEPLOY_KEY" > "$work/key")
+          printf '%s' "$GITHUB_HOST_KEYS" > "$work/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $work/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$work/known_hosts -o GlobalKnownHostsFile=/dev/null -o BatchMode=yes"
+          git init -q --bare "$work/repo.git"
+          git -C "$work/repo.git" fetch -q "$PWD/mirror/php-mirror.bundle" refs/heads/php-mirror:refs/heads/php-mirror
+          [ "$(git -C "$work/repo.git" rev-parse refs/heads/php-mirror)" = "$split" ] || fail "The bundle does not hold the split commit $split"
+
+          # The tag of the mirror: absent, on the split commit, or on another
+          # commit (an error, before any push). read_tag runs in this shell,
+          # not in $( ), so a failed ls-remote stops the step.
+          read_tag() {
+            git -C "$work/repo.git" ls-remote --tags "$MIRROR_URL" > "$work/tags"
+            have=$(awk -v t="refs/tags/$tag" '$2 == t "^{}" {peeled = $1} $2 == t {plain = $1} END {print (peeled != "" ? peeled : plain)}' "$work/tags")
+          }
+          read_tag
+          refs=("$split:refs/heads/main")
+          if [ -z "$have" ]; then
+            refs+=("$split:refs/tags/$tag")
+          elif [ "$have" = "$split" ]; then
+            echo "The mirror has the tag $tag on $split already"
+          else
+            fail "The mirror has the tag $tag on $have, not on the split commit $split"
+          fi
+          # No "+" and no --force: a push that is not a fast-forward fails.
+          # --atomic: the branch and the tag both change, or neither does.
+          git -C "$work/repo.git" push --atomic "$MIRROR_URL" "${refs[@]}"
+
+          # Read the result back from the mirror.
+          main=$(git -C "$work/repo.git" ls-remote --heads "$MIRROR_URL" refs/heads/main | awk '{print $1}')
+          [ "$main" = "$split" ] || fail "The branch main of the mirror is ${main:-absent}, not $split"
+          read_tag
+          [ "$have" = "$split" ] || fail "The tag $tag of the mirror is on ${have:-nothing}, not on $split"
+          echo "The mirror has main and $tag on $split"
+      - name: Ask Packagist to read the mirror
+        shell: bash
+        env:
+          PACKAGIST_USERNAME: ${{ vars.PACKAGIST_USERNAME }}
+          PACKAGIST_API_TOKEN: ${{ secrets.PACKAGIST_API_TOKEN }}
+          PACKAGIST_UPDATE_URL: https://packagist.org/api/update-package
+          MIRROR_REPOSITORY: https://github.com/smart-associates/smartwire-php
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ -n "$PACKAGIST_USERNAME" ] || fail "The variable PACKAGIST_USERNAME of the environment packagist is empty"
+          [ -n "$PACKAGIST_API_TOKEN" ] || fail "The secret PACKAGIST_API_TOKEN of the environment packagist is empty"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          # curl reads the header from a 0600 file and the body from stdin,
+          # so the token is not in the process list.
+          (umask 077 && printf 'Authorization: Bearer %s:%s\n' "$PACKAGIST_USERNAME" "$PACKAGIST_API_TOKEN" > "$work/auth")
+          code=$(jq -cn --arg url "$MIRROR_REPOSITORY" '{repository: $url}' | curl -sS --max-time 60 -o "$work/answer" -w '%{http_code}' -X POST "$PACKAGIST_UPDATE_URL" -H "Content-Type: application/json" -H "User-Agent: smartwire-packagist-publish" -H "@$work/auth" --data-binary @-) || fail "No answer from packagist.org"
+          body=$(tr -d '\r\n' < "$work/answer")
+          case "$code" in
+            2??) ;;
+            *) fail "packagist.org answered HTTP $code: ${body:0:500}" ;;
+          esac
+          # An empty body, a body that is not JSON and another status all fail.
+          status=$(jq -r 'if type == "object" then .status else empty end' "$work/answer" 2>/dev/null) || status=""
+          [ "$status" = success ] || fail "packagist.org answered HTTP $code without status success: ${body:0:500}"
+          echo "packagist.org answered HTTP $code: ${body:0:500}"

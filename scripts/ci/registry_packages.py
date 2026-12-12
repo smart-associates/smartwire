@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Checks before an upload to crates.io, npm, nuget.org or rubygems.org
-(Issue #941).
+"""Checks before an upload to crates.io, npm, nuget.org, rubygems.org or
+Packagist (Issue #941 and the publishing plan).
 
-.github/workflows/crates-publish.yml, npm-publish.yml, nuget-publish.yml and
-rubygems-publish.yml call this file. An upload to these registries is permanent: a version number
-can never be used again. So each check fails closed, and a failed check stops
+.github/workflows/crates-publish.yml, npm-publish.yml, nuget-publish.yml,
+rubygems-publish.yml and packagist-publish.yml call this file. An upload to
+these registries is permanent: a version number can never be used again. So each check fails closed, and a failed check stops
 the workflow before the publish job.
 
 Commands (each one exits 1 and prints every failed rule):
@@ -38,7 +38,18 @@ Commands (each one exits 1 and prints every failed rule):
       VERSION, and its only dependency is bigdecimal. README.md must have
       the trademark notice.
 
-scripts/ci/tests/test_registry_packages_941.py tests this file.
+  composer ARCHIVE
+      ARCHIVE is the tar file of "git archive" of the split commit of the
+      mirror (the dist archive that Composer users get: GitHub leaves out
+      the export-ignore paths of .gitattributes). Run the command in
+      smartwire-drivers/smartwire-php. The archive must hold exactly
+      composer.json, README.md, LICENSE and the tracked files below src/.
+      composer.json must obey the metadata rules below and must have no
+      "version" (Packagist reads the version from the tag). README.md must
+      have the trademark notice and no relative link.
+
+scripts/ci/tests/test_registry_packages_941.py and
+packaging/tests/test_packagist_publish.py test this file.
 """
 import json
 import pathlib
@@ -86,6 +97,16 @@ puts JSON.generate(
   "executables" => s.executables, "extensions" => s.extensions, "files" => s.files,
   "cert_chain" => s.cert_chain, "signing_key" => s.signing_key.to_s)
 """
+COMPOSER_NAME = "smart-associates/smartwire"
+COMPOSER_FILES = ("LICENSE", "README.md", "composer.json")
+COMPOSER_KEYWORDS = ("netezza", "ibm-netezza", "nps", "ibm", "puredata", "driver", "ffi")
+# The driver needs ext-ffi and nothing else: libsmartwire is not a Composer
+# package (README.md tells the user how to get it).
+COMPOSER_REQUIRE = {"php": ">=8.0", "ext-ffi": "*"}
+# src/SmartWire.php declares every class of the driver in one file. PSR-4
+# would find the class SmartWire only: "new SmartWirePDO()" as the first use
+# would then fail with "class not found". The classmap finds them all.
+COMPOSER_AUTOLOAD = {"classmap": ["src/"]}
 NOTICE = ("IBM®, Netezza® and PureData® are trademarks or registered trademarks of International "
           "Business Machines Corporation. Smart Associates Limited is not affiliated with, endorsed "
           "by, or sponsored by IBM. These marks are used only to describe compatibility.")
@@ -271,6 +292,74 @@ def check_gem(path, version, tracked_lib, spec=None):
     return bad
 
 
+def check_composer_json(doc):
+    """The failed metadata rules of the composer.json of the PHP driver."""
+    bad = []
+
+    def rule(ok, sentence):
+        if not ok:
+            bad.append("composer: " + sentence)
+
+    if not isinstance(doc, dict):
+        return ["composer: composer.json is not a JSON object"]
+    support = doc.get("support") if isinstance(doc.get("support"), dict) else {}
+    rule(doc.get("name") == COMPOSER_NAME, "the name is not %s" % COMPOSER_NAME)
+    # A "version" field overrides the tag. Packagist then lists a wrong
+    # version, or refuses the tag.
+    rule("version" not in doc, "composer.json has a version field; Packagist must read the version from the tag")
+    rule(doc.get("type") == "library", "the type is not library")
+    rule(doc.get("license") == "MIT", "the licence is not MIT")
+    rule(doc.get("authors") == [{"name": "Smart Associates Limited", "email": "smartwire-support@smart.associates"}],
+         "the authors are not Smart Associates Limited")
+    rule(doc.get("homepage") == REPOSITORY, "the homepage is not %s" % REPOSITORY)
+    rule(support.get("issues") == REPOSITORY + "/issues", "support.issues is not %s/issues" % REPOSITORY)
+    rule(support.get("source") == REPOSITORY + "/tree/main/smartwire-drivers/smartwire-php",
+         "support.source is not the PHP folder of %s" % REPOSITORY)
+    rule("Tested on NPS 7.2 and NPS 11.2" in (doc.get("description") or ""),
+         "the description lacks 'Tested on NPS 7.2 and NPS 11.2'")
+    keywords = doc.get("keywords") or []
+    missing = [k for k in COMPOSER_KEYWORDS if k not in keywords]
+    rule(not missing, "the keywords lack %s" % missing)
+    rule(doc.get("require") == COMPOSER_REQUIRE, "require is not %s" % COMPOSER_REQUIRE)
+    rule(doc.get("autoload") == COMPOSER_AUTOLOAD, "autoload is not %s" % COMPOSER_AUTOLOAD)
+    # Composer runs the scripts of the root package only, but a script in a
+    # library is a surprise for the reader. The package has none.
+    rule("scripts" not in doc, "composer.json has scripts")
+    return bad
+
+
+def check_composer(path, tracked_src):
+    """The failed rules of the dist archive of the PHP driver (a tar file
+    of "git archive"). tracked_src: the tracked files below src/."""
+    tracked_src = list(tracked_src)
+    bad = []
+    if "src/SmartWire.php" not in tracked_src:
+        bad.append("composer: src/SmartWire.php is not a tracked file")
+    with tarfile.open(path) as tar:
+        members = [m for m in tar.getmembers() if not m.isdir()]
+        names = [m.name for m in members]
+        bad += _compare(names, set(COMPOSER_FILES) | set(tracked_src), "composer")
+        for m in members:
+            if not m.isfile():
+                bad.append("composer: %s is not a regular file" % m.name)
+
+        def read(name):
+            return tar.extractfile(name).read().decode("utf-8") if name in names else ""
+
+        manifest, readme = read("composer.json"), read("README.md")
+    try:
+        doc = json.loads(manifest)
+    except ValueError:
+        bad.append("composer: composer.json is not valid JSON")
+    else:
+        bad += check_composer_json(doc)
+    if NOTICE not in readme:
+        bad.append("composer: README.md lacks the trademark notice")
+    if RELATIVE_LINK.search(readme):
+        bad.append("composer: README.md has a relative link")
+    return bad
+
+
 def _tracked_src(folder="src"):
     """The tracked files below ./FOLDER. A failed git call is an error, never
     an empty list."""
@@ -300,6 +389,8 @@ def main(argv):
         bad = check_nupkg(argv[1], argv[2])
     elif len(argv) == 3 and argv[0] == "gem":
         bad = check_gem(argv[1], argv[2], _tracked_src("lib"))
+    elif len(argv) == 2 and argv[0] == "composer":
+        bad = check_composer(argv[1], _tracked_src())
     else:
         sys.stderr.write(__doc__)
         return 2
