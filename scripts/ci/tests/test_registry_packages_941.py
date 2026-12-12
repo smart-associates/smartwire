@@ -168,8 +168,9 @@ SPECS = {
         "files": "registry_packages.py crate-files", "ci_job": "rust",
         "directory": "smartwire-drivers/smartwire-rust", "checkout_in_publish": True,
     },
+    # No stored secret: npm logs in with the OIDC token (trusted publishing).
     "npm-publish.yml": {
-        "tag": "node-v", "environment": "npm", "secret": "NPM_TOKEN",
+        "tag": "node-v", "environment": "npm", "secret": None,
         "publish": "npm publish ./package/smartwire-*.tgz --provenance --access public", "upload": "publish",
         "publish_permissions": {"id-token": "write"},
         "files": "registry_packages.py npm-files", "ci_job": "node",
@@ -204,7 +205,10 @@ RUBYGEMS_ENV = {"RUBYGEMS_OWNER": "258233", "RUBYGEMS_AUDIENCE": "rubygems.org",
                 "RUBYGEMS_EXCHANGE_URL": "https://rubygems.org/api/v1/oidc/trusted_publisher/exchange_token",
                 "RUBYGEMS_HOST": "https://rubygems.org"}
 # The login settings of the last step, and the number of "${{ vars." in the file.
-LOGIN = {"nuget-publish.yml": (NUGET_ENV, 1), "rubygems-publish.yml": (RUBYGEMS_ENV, 0)}
+LOGIN = {"nuget-publish.yml": (NUGET_ENV, 1), "rubygems-publish.yml": (RUBYGEMS_ENV, 0), "npm-publish.yml": (None, 0)}
+# A line that the last step must hold, with the defect that its loss causes.
+LOGIN_GUARD = {"npm-publish.yml": ('[ "$(printf \'%s\\n\' 11.5.1 "$v" | sort -V | head -n 1)" = 11.5.1 ]',
+                                   "publish: the npm 11.5.1 check is missing")}
 for _name, _spec in SPECS.items():
     _spec["file"] = _name
 PINNED = re.compile(r"actions/[a-z-]+@[0-9a-f]{40}")
@@ -318,6 +322,9 @@ def problems(text, spec, ci_runs):
             bad.append("a secret or one more variable is used")
         if "set -euo pipefail" not in last.get("run", "").splitlines()[:1]:
             bad.append("publish: the last step does not start with set -euo pipefail")
+        guard = LOGIN_GUARD.get(spec["file"])
+        if guard and not any(line.strip().startswith(guard[0]) for line in last.get("run", "").splitlines()):
+            bad.append(guard[1])
     for st in psteps[:-1]:
         if "run" in st:
             bad.append("publish: a command runs before the upload")
@@ -388,7 +395,11 @@ MUTATIONS = [
     ("npm-publish.yml", "    permissions:\n      id-token: write\n", "", "publish: the permissions"),
     ("npm-publish.yml", "    permissions:\n      id-token: write\n", "    permissions:\n      id-token: write\n      contents: write\n",
      "publish: the permissions"),
-    ("npm-publish.yml", "secrets.NPM_TOKEN", "secrets.OTHER", "exactly the secret"),
+    ("npm-publish.yml", "          npm publish ./package/smartwire-*.tgz --provenance --access public\n",
+     "          npm publish ./package/smartwire-*.tgz --provenance --access public\n        env:\n          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}\n",
+     "the login settings"),
+    ("npm-publish.yml", "          set -euo pipefail\n", "", "set -euo pipefail"),
+    ("npm-publish.yml", "head -n 1)\" = 11.5.1 ]", "head -n 1)\" = 10.0.0 ]", "the npm 11.5.1 check is missing"),
     ("npm-publish.yml", "    steps:\n      - uses: actions/download-artifact@",
      "    steps:\n      - uses: actions/checkout@" + SHA + "\n      - uses: actions/download-artifact@", "checkout rule"),
     ("npm-publish.yml", "    runs-on: ubuntu-latest\n    environment:", "    runs-on: [self-hosted, smartwire-lab]\n    environment:",
