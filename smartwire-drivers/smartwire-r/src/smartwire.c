@@ -104,6 +104,7 @@ typedef int sw_sock;
 #endif
 #define SW_WANT_READ 1
 #define SW_WANT_WRITE 2
+#define SW_WANT_CONNECT 3   /* writable, or (Windows) a failed connect() */
 
 /* 1 when the socket error e means "try again later". */
 static int sw_sock_retry(int e)
@@ -115,15 +116,27 @@ static int sw_sock_retry(int e)
 #endif
 }
 
-/* The text of a socket error number. */
+/* The text of a socket error number. Windows: the system text comes as
+ * UTF-16 and goes to R as UTF-8 (the ANSI text of FormatMessageA depends on
+ * the code page of the host), and the text always ends with the number, so
+ * that a reader can look it up when the text is missing or localised. */
 static const char *sw_sock_strerror(int e, char *buf, size_t len)
 {
 #ifdef _WIN32
-    DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-                             NULL, (DWORD)e, 0, buf, (DWORD)len, NULL);
-    while (n > 0 && (buf[n - 1] == '\r' || buf[n - 1] == '\n' || buf[n - 1] == '.'))
-        buf[--n] = 0;
-    if (n == 0) snprintf(buf, len, "socket error %d", e);
+    WCHAR w[256];
+    char u8[512];
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                             NULL, (DWORD)e, 0, w, (DWORD)(sizeof w / sizeof w[0]), NULL);
+    while (n > 0 && (w[n - 1] == L'\r' || w[n - 1] == L'\n' || w[n - 1] == L'.'))
+        w[--n] = 0;
+    int m = n > 0 ? WideCharToMultiByte(CP_UTF8, 0, w, (int)n, u8, (int)sizeof u8 - 1,
+                                        NULL, NULL) : 0;
+    /* The system text gets the room that the number leaves: a long text is
+     * cut, the number never is. */
+    size_t room = len > 48 ? len - 48 : 0;
+    size_t k = m > 0 ? ((size_t)m < room ? (size_t)m : room) : 0;
+    if (k > 0) memcpy(buf, u8, k);
+    snprintf(buf + k, len - k, k > 0 ? " (Windows socket error %d)" : "Windows socket error %d", e);
     return buf;
 #else
     snprintf(buf, len, "%s", strerror(e));
@@ -142,16 +155,28 @@ static int sw_ssl_init_ok = 0;
  * of Rtools has a default certificate folder that Windows reads as a path on
  * the current drive (C:\usr\lib\mxe\...), and any local user can create
  * that folder. So this build never uses the OpenSSL default paths. It loads
- * the "ROOT" store of Windows, which only an administrator can change. The
- * result is the count of certificates added. */
+ * the "ROOT" store of the current user. That store shows the roots of the
+ * machine (which only an administrator can change) and the roots that this
+ * user added (Windows asks the user to confirm each one). A certificate
+ * that is also in the "Disallowed" store is skipped. Windows downloads
+ * public roots on demand, when its own TLS code first needs one; a root
+ * that Windows did not download yet is not in the store, so ssl_verify
+ * "ca" or "full" then fails closed with a verify error. The result is the
+ * count of certificates added. */
 static int sw_load_windows_roots(SSL_CTX *ctx)
 {
     HCERTSTORE st = CertOpenSystemStoreW(0, L"ROOT");
     if (!st) return 0;
+    HCERTSTORE bad = CertOpenSystemStoreW(0, L"Disallowed");
     X509_STORE *xs = SSL_CTX_get_cert_store(ctx);
     PCCERT_CONTEXT c = NULL;
     int n = 0;
     while ((c = CertEnumCertificatesInStore(st, c)) != NULL) {
+        if (bad) {
+            PCCERT_CONTEXT hit = CertFindCertificateInStore(
+                bad, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CERT_FIND_EXISTING, c, NULL);
+            if (hit) { CertFreeCertificateContext(hit); continue; }
+        }
         const unsigned char *der = c->pbCertEncoded;
         X509 *x = d2i_X509(NULL, &der, (long)c->cbCertEncoded);
         if (x) {
@@ -160,6 +185,7 @@ static int sw_load_windows_roots(SSL_CTX *ctx)
         }
     }
     ERR_clear_error();      /* a duplicate certificate is not an error */
+    if (bad) CertCloseStore(bad, 0);
     CertCloseStore(st, 0);
     return n;
 }
@@ -190,7 +216,9 @@ static int64_t sw_now_ms(void)
  * hangup: the next read or write reports it), 0 = time is over, -2 = a
  * signal came (the caller goes back to R, which then handles an interrupt).
  * Windows has no signals that cut a wait, so it never gives -2; the wait of
- * sw_r_io_wait() is cut into slices instead (SW_WAIT_SLICE_MS). */
+ * sw_r_io_wait() is cut into slices instead (SW_WAIT_SLICE_MS). A ready
+ * socket does not promise progress (a partial TLS record, a select()
+ * error), so each caller also checks its deadline after a 1. */
 static int sw_poll(sw_sock fd, int want, int64_t ms)
 {
     if (ms < 0) ms = 0;
@@ -199,7 +227,10 @@ static int sw_poll(sw_sock fd, int want, int64_t ms)
     fd_set rd, wr, ex;
     FD_ZERO(&rd); FD_ZERO(&wr); FD_ZERO(&ex);
     if (want == SW_WANT_READ) FD_SET(fd, &rd); else FD_SET(fd, &wr);
-    FD_SET(fd, &ex);     /* Windows reports a failed connect() here */
+    /* Windows reports a failed connect() in exceptfds. Only the connect wait
+     * asks for it: on a connected socket exceptfds reports out-of-band data,
+     * which is no answer to "can I read or write". */
+    if (want == SW_WANT_CONNECT) FD_SET(fd, &ex);
     struct timeval tv;
     tv.tv_sec = (long)(ms / 1000);
     tv.tv_usec = (long)((ms % 1000) * 1000);
@@ -209,7 +240,7 @@ static int sw_poll(sw_sock fd, int want, int64_t ms)
     return 1;
 #else
     struct pollfd p;
-    p.fd = fd; p.events = want == SW_WANT_READ ? POLLIN : POLLOUT; p.revents = 0;
+    p.fd = fd; p.events = want == SW_WANT_READ ? POLLIN : POLLOUT; p.revents = 0;  /* POLLOUT also for SW_WANT_CONNECT */
     int r = poll(&p, 1, (int)ms);
     if (r > 0) return 1;
     if (r == 0) return 0;
@@ -327,8 +358,10 @@ static int sw_ssl_bind_fd(SSL *ssl, sw_sock fd)
     return 1;
 }
 #else
-/* Windows: OpenSSL takes the SOCKET handle as an int. Winsock handles are
- * kernel handles, and Windows keeps their values below 2^32. */
+/* No MSG_NOSIGNAL (macOS, Windows): the stock socket BIO of OpenSSL. macOS
+ * has SO_NOSIGPIPE on the socket, and Windows has no SIGPIPE. On Windows
+ * OpenSSL takes the SOCKET handle as an int: Winsock handles are kernel
+ * handles, and Windows keeps their values below 2^32. */
 static int sw_ssl_bind_fd(SSL *ssl, sw_sock fd) { return SSL_set_fd(ssl, (int)fd) == 1; }
 #endif
 
@@ -389,7 +422,7 @@ SEXP sw_r_io_connect(SEXP host_, SEXP port_, SEXP timeout_)
         int cerr = rc < 0 ? sw_sock_errno() : 0;
         if (rc < 0 && cerr == SW_E_INPROGRESS) {
             int pr;
-            do { pr = sw_poll(s, SW_WANT_WRITE, end - sw_now_ms()); }
+            do { pr = sw_poll(s, SW_WANT_CONNECT, end - sw_now_ms()); }
             while (pr == -2 && sw_now_ms() < end);
             if (pr != 1) {
                 snprintf(why, sizeof why, "no answer within %d s", timeout / 1000);
@@ -706,6 +739,8 @@ SEXP sw_r_io_wait(SEXP ptr, SEXP timeout_)
      * a base R socket does. When the caller holds interrupts back, this
      * call does nothing. */
     R_CheckUserInterrupt();
+    int last = 0;                       /* the deadline passed on a ready socket */
+    int64_t next_check = sw_now_ms() + SW_WAIT_SLICE_MS;
     for (;;) {
         int want = SW_WANT_READ;
         if (io->ssl) {
@@ -720,6 +755,7 @@ SEXP sw_r_io_wait(SEXP ptr, SEXP timeout_)
                 return Rf_ScalarLogical(1);
             }
         }
+        if (last) return Rf_ScalarLogical(0);
         int64_t left = end - sw_now_ms();
         if (left < 0) left = 0;
         int pr = sw_poll(io->fd, want, left > SW_WAIT_SLICE_MS ? SW_WAIT_SLICE_MS : left);
@@ -735,7 +771,18 @@ SEXP sw_r_io_wait(SEXP ptr, SEXP timeout_)
             R_CheckUserInterrupt();
             if (sw_now_ms() < end) continue;
         }
-        if (pr != 1 && sw_now_ms() >= end) return Rf_ScalarLogical(0);
+        /* pr == 1 on a TLS session: the socket is ready, but it can give no
+         * whole record (a partial record, or a select() error on Windows).
+         * Then the loop must not spin past the deadline: after it, one more
+         * peek decides. While time is left, a Ctrl-C is still checked once
+         * in each slice (Windows). */
+        if (sw_now_ms() >= end) {
+            if (pr != 1) return Rf_ScalarLogical(0);
+            last = 1;
+        } else if (pr == 1 && sw_now_ms() >= next_check) {
+            R_CheckUserInterrupt();
+            next_check = sw_now_ms() + SW_WAIT_SLICE_MS;
+        }
     }
 }
 
@@ -1085,7 +1132,11 @@ void R_init_smartwire(DllInfo *dll)
      * any local user can create (see sw_load_windows_roots), and also from
      * the OPENSSL_CONF variable. A configuration file can load a provider
      * DLL or lower the TLS rules of this driver. So the Windows build never
-     * reads one. This call must come before any other OpenSSL call. */
+     * reads one. This call must come before any other OpenSSL call. The
+     * guard needs the STATIC OpenSSL of Rtools: this DLL then has its own
+     * copy of OpenSSL. With a shared OpenSSL DLL that another package
+     * already initialised, the configuration is read already, and this
+     * call changes nothing. */
     sw_ssl_init_ok = OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) == 1;
 #endif
 }

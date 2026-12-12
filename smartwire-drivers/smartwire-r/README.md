@@ -58,9 +58,14 @@ unsecured session needs no system library.
 On Windows (`configure.win`) the package links the static OpenSSL of Rtools
 (Rtools 4.5 or later), so TLS works there too. The transport uses Winsock.
 For `ssl_verify` without `ssl_root_cert` the Windows build trusts the "ROOT"
-certificate store of Windows. It never reads an OpenSSL configuration file
-or the default certificate folder of OpenSSL, because on Windows any local
-user can create that folder. Rtools has no GSS-API library, so the Windows
+certificate store of the current user, without the certificates of the
+"Disallowed" store. Windows downloads public roots on demand; a root that
+Windows did not download yet is not in that store, so the verification
+then fails closed. The Windows build never reads an OpenSSL configuration
+file or the default certificate folder of OpenSSL, because on Windows any
+local user can create that folder. This guard needs the static OpenSSL of
+Rtools: with a shared OpenSSL that another package already initialised,
+the configuration is read already. Rtools has no GSS-API library, so the Windows
 build has no Kerberos: `kerberos = TRUE` stops with a clear error. Use Linux
 or macOS for Kerberos login.
 

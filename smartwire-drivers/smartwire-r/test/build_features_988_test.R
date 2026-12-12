@@ -103,6 +103,69 @@ stopifnot(length(init) == 1L, length(dflt) == 1L, length(roots) == 1L,
           any(win_if < roots & roots < dflt),
           identical(trimws(csrc[dflt - 1L]), "#else"),
           identical(trimws(csrc[roots + 1L]), "#else"))
+# The order of the Windows guards (each check fails when its line is
+# removed or moved): the body of a C function is the text from its head to
+# the first "}" in column 1.
+fn_body <- function(head_re) {
+  h <- grep(head_re, csrc)[1L]
+  stopifnot(!is.na(h))
+  e <- h + which(csrc[(h + 1L):length(csrc)] == "}")[1L]
+  csrc[h:e]
+}
+first <- function(body, pattern) grep(pattern, body, fixed = TRUE)[1L]
+# sw_r_io_tls(): the init flag is checked before the first OpenSSL object.
+tls_body <- fn_body("^SEXP sw_r_io_tls\\(SEXP ptr")
+g <- first(tls_body, "if (!sw_ssl_init_ok) Rf_error(")
+stopifnot(!is.na(g), g < first(tls_body, "SSL_CTX_new("))
+# sw_r_io_connect(): the Winsock flag is checked before any socket call.
+con_body <- fn_body("^SEXP sw_r_io_connect\\(SEXP host_")
+g <- first(con_body, "if (!sw_wsa_ok) Rf_error(")
+stopifnot(!is.na(g), g < first(con_body, "getaddrinfo("), g < first(con_body, "socket("))
+# R_init_smartwire(): WSAStartup and OPENSSL_init_ssl run in it, on Windows,
+# and OPENSSL_init_ssl is its first OpenSSL call. No other function calls
+# OPENSSL_init_ssl.
+init_body <- fn_body("^void R_init_smartwire\\(")
+i <- first(init_body, "sw_ssl_init_ok = OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) == 1;")
+w <- first(init_body, "sw_wsa_ok = WSAStartup(")
+win <- first(init_body, "#if defined(_WIN32) && defined(SW_HAVE_TLS)")
+ossl <- grep("\\b(SSL|ERR|X509|OPENSSL|BIO|EVP)_[A-Za-z0-9_]+\\(", init_body)
+stopifnot(!is.na(i), !is.na(w), !is.na(win), win < w, win < i, min(ossl) == i,
+          length(grep("OPENSSL_init_ssl(", csrc[!grepl("^\\s*(/\\*|\\*)", csrc)],
+                      fixed = TRUE)) == 1L)
 cat("ok windows_tls_rules_in_source\n")
+
+# 8. (PR #1105) An OpenSSL folder with static libraries only: configure must
+#    ask pkg-config for the static flags, so that Libs.private (-lz here)
+#    reaches the link. A folder with a shared libssl gets the plain flags.
+#    The libraries here are empty, so the link test fails; the NOTE then
+#    names the flags that it tried.
+if (nzchar(Sys.which("pkg-config"))) {
+  ssl_flags <- function(shared) {
+    p <- file.path(work, if (shared) "ssl_shared" else "ssl_static")
+    dir.create(file.path(p, "lib", "pkgconfig"), recursive = TRUE)
+    dir.create(file.path(p, "include"))
+    for (l in c("libssl", "libcrypto"))
+      writeBin(charToRaw("!<arch>\n"), file.path(p, "lib", paste0(l, ".a")))
+    if (shared) file.create(file.path(p, "lib", "libssl.so"))
+    pc <- function(name, extra) writeLines(c(paste0("prefix=", p), "libdir=${prefix}/lib",
+      "includedir=${prefix}/include", paste0("Name: ", name), "Description: test",
+      "Version: 3.0.0", extra), file.path(p, "lib", "pkgconfig", paste0(name, ".pc")))
+    pc("openssl", "Requires: libssl libcrypto")
+    pc("libssl", c("Requires.private: libcrypto", "Libs: -L${libdir} -lssl", "Cflags: -I${includedir}"))
+    pc("libcrypto", c("Libs: -L${libdir} -lcrypto", "Libs.private: -lz", "Cflags: -I${includedir}"))
+    d <- file.path(work, if (shared) "cfg_shared" else "cfg_static"); dir.create(d)
+    file.copy(file.path(here, c("configure", "src")), d, recursive = TRUE)
+    owd <- setwd(d); on.exit(setwd(owd))
+    out <- suppressWarnings(system2("sh", "configure", stdout = TRUE, stderr = TRUE,
+      env = c(paste0("R_HOME=", R.home()), paste0("PKG_CONFIG_LIBDIR=", p, "/lib/pkgconfig"),
+              "PKG_CONFIG_PATH=", "SMARTWIRE_R_WITHOUT_KERBEROS=1")))
+    l <- grep("OpenSSL flags:|The link test used:", out, value = TRUE)
+    stopifnot(length(l) == 1L)
+    l
+  }
+  stopifnot(grepl("-lz", ssl_flags(shared = FALSE), fixed = TRUE),
+            !grepl("-lz", ssl_flags(shared = TRUE), fixed = TRUE))
+  cat("ok static_only_openssl_gets_the_static_flags\n")
+} else message("skip static_only_openssl: no pkg-config")
 
 cat("ALL BUILD TESTS PASSED\n")
