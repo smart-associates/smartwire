@@ -148,6 +148,73 @@ def test_load_writes_only_into_its_work_directory():
           "directory: no log file elsewhere, no unload")
 
 
+# N2: the executemany bulk path serves only its own file too.
+
+class BulkPathNps(bl.LoadNps):
+    """LoadNps plus the table probe and the SAMEAS INSERT of the #842
+    executemany bulk path, through the real 'l' file exchange."""
+
+    def _run(self, stmt):
+        if stmt.lower() == "select * from icx_b limit 0":
+            # One INT4 column (type 23), no row.
+            body = bl.tx.struct.pack("!h", 1) + b"I\x00" + \
+                bl.tx.struct.pack("!ihic", 23, -1, -1, b"\x00")
+            self._frame(b"T", body)
+            self._tag("SELECT 0")
+            return True
+        m = bl.re.match(r"(?is)INSERT INTO icx_b SELECT \* FROM EXTERNAL " +
+                        bl.LIT + r" SAMEAS icx_b USING \((.*)\)$", stmt)
+        if m:
+            path = bl._unlit(m.group(1))
+            opts = m.group(2)
+            self.inserts.append(stmt)
+            self.ext = {"buf": b"", "key": ("ADMIN", "ICX_B"),
+                        "defs": [("I", "INTEGER")],
+                        "maxerr": int(bl.re.search(r"MAXERRORS (\d+)", opts).group(1)),
+                        "logdir": bl._unlit(bl.re.search(r"LOGDIR " + bl.LIT, opts).group(1))}
+            asked = self.ask_path or path
+            self.out += (b"l" + bl.MARK + bl.MARK + asked.encode() + b"\x00" +
+                         bl.i32(1) + bl.i32(0) + bl.i32(65536))
+            return "ext"
+        m = bl.re.match(r"(?i)insert into icx_b values \(\s*(\d+)\)$", stmt)
+        if m:
+            if self.in_tx and self.aborted:
+                return bl.tx.FakeNps._run(self, stmt)
+            self.data[("ADMIN", "ICX_B")].append((int(m.group(1)),))
+            self._tag("INSERT 0 1")
+            return True
+        return bl.LoadNps._run(self, stmt)
+
+
+def test_executemany_bulk_serves_only_its_file():
+    sets = [(k,) for k in range(25)]
+    # The bulk path works and serves its own file.
+    srv = BulkPathNps()
+    srv.add_table("ADMIN", "ICX_B", [("I", "INTEGER")])
+    c = bl.tx._connection(srv, autocommit=True)
+    c.cursor().executemany("INSERT INTO icx_b VALUES (?)", sets)
+    assert len(srv.inserts) == 1 and len(srv.files) == 1, srv.sent
+    assert sorted(srv.data[("ADMIN", "ICX_B")]) == sets
+    assert c._ext_expected_load is None and c._ext_expected_dir is None
+    # A server that asks for another client file gets no byte of it.
+    with bl.tempfile.TemporaryDirectory() as tmp:
+        secret = os.path.join(tmp, "secret.txt")
+        with open(secret, "wb") as f:
+            f.write(b"DUMMY-SECRET-1110\n")
+        srv = BulkPathNps()
+        srv.ask_path = secret
+        srv.add_table("ADMIN", "ICX_B", [("I", "INTEGER")])
+        c = bl.tx._connection(srv, autocommit=True)
+        try:
+            c.cursor().executemany("INSERT INTO icx_b VALUES (?)", sets)
+        except core.Error:
+            pass  # a refusal may end the batch; the file is the point
+        assert not any(b"DUMMY-SECRET" in f for f in srv.files), srv.files
+        assert srv.files == [], "the driver served a file"
+        assert c._ext_expected_load is None and c._ext_expected_dir is None
+    print("ok   N2: the executemany bulk path serves only its own file")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

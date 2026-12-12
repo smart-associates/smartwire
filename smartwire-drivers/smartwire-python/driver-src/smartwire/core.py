@@ -1976,8 +1976,15 @@ class Cursor():
                    "CRINSTRING TRUE MAXERRORS %d LOGDIR '%s')"
                    % (table, _sql_literal_path(data), table, n,
                       _sql_literal_path(work)))
+            # Review of PR #1110 (N2): the guard of the load helper. The
+            # server may read only this data file and write its log files
+            # only into the work directory; any other file is refused.
+            c._ext_expect(data)
             try:
-                self.execute(sql)
+                try:
+                    self.execute(sql)
+                finally:
+                    c._ext_expect_end()
             except Error as exc:
                 # A statement error (for example a NUMERIC overflow in the
                 # INSERT) names no set. Roll back and run the sets one by
