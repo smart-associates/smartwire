@@ -642,12 +642,37 @@ def _resolve(conn, doc, version, table, schema):
     try:
         rows = catalog.query(conn, "columns", schema=schema, relation=table)
     except catalog.ObjectNotFoundError:
+        _refuse_other_case(conn, schema, table)
         return schema, None
     kind = rows[0]["relation_type"]
     if kind not in doc["target_relation_types"]:
         raise core.ProgrammingError("load: %s.%s is a %s, not a table"
                                     % (schema, table, kind))
     return schema, [(r["attname"], r["format_type"].upper()) for r in rows]
+
+
+def _refuse_other_case(conn, schema, table):
+    """Review of PR #1110 (B1): the exact name is not in the catalog. When a
+    table of the schema has the same name in another letter case, refuse:
+    load_rows(conn, "orders", ...) for the table ORDERS created a second
+    table "orders", loaded the rows there and returned success, and ORDERS
+    got no row (proven on NPS 7.2 and 11.2). The caller must pass the name
+    as NPS stores it. The catalog 'tables' query lists the tables of the
+    schema; both sides are compared with str.casefold()."""
+    folded = table.casefold()
+    rows = catalog.tables(conn, schema_pattern=catalog.escape_like(schema))
+    others = sorted({r["tablename"] for r in rows
+                     if isinstance(r.get("tablename"), str)
+                     and r["tablename"] != table
+                     and r["tablename"].casefold() == folded})
+    if others:
+        raise core.ProgrammingError(
+            "load: there is no table %s in the schema %s, but the table %s "
+            "has the same name in another letter case. Names are as NPS "
+            "stores them (an unquoted name is upper case): pass %s; the "
+            "load creates no second table"
+            % (_ident(table), schema, ", ".join(_ident(o) for o in others),
+               _ident(others[0])))
 
 
 def _plan(label, names, given, existing, schema, table):

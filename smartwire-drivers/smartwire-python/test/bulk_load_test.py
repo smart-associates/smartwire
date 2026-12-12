@@ -210,6 +210,17 @@ class LoadNps(tx.FakeNps):
                              t, "f", None, None, 0, 0])
             self._rows(COLUMN_NAMES, rows)
             return True
+        # The catalog 'tables' query (the case check of the target name).
+        m = re.match(r"(?is)select database, schema, tablename, objtype.*"
+                     r"from _v_table where schema like \s*" + LIT, stmt)
+        if m:
+            schema = _unlit(m.group(1)).replace("\\", "")
+            rows = [["DB1", s, t, "TABLE", "ADMIN", None, 200001 + k]
+                    for k, (s, t) in enumerate(sorted(self.tables))
+                    if s == schema and self.kinds[(s, t)] != "VIEW"]
+            self._rows(["DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER",
+                        "DESCRIPTION", "OBJID"], rows)
+            return True
         m = re.match(r"(?s)CREATE TABLE " + IDENT + r"\." + IDENT +
                      r" \((.*)\) DISTRIBUTE ON RANDOM$", stmt)
         if m:
