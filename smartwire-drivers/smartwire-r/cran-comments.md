@@ -53,3 +53,5 @@ policy asks for Windows and macOS.
   because it needs a reachable NPS appliance and a login; the same Rd file
   has an example that runs offline.
 * The package writes no file outside tempdir() during the checks.
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
