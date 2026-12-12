@@ -54,6 +54,20 @@ BUILD_CASES = [
     ("sequences", {"database": "DB1", "sequence_pattern": "SEQ%"}),
     ("sequence_attributes", {"database": "DB1", "schema": "S", "sequence": 'Se"q'}),
     ("sequence_attributes", {"schema": "S", "sequence": "SEQ"}),     # database is required
+    # The catalog extension (CATALOG-AND-LOAD.md section 3).
+    ("table_sizes", {}),
+    ("table_sizes", {"database": "DB1", "schema_pattern": "S%", "table_pattern": "T_%", "min_objid": 0}),
+    ("sessions", {"user_pattern": "AD%"}),
+    ("running_queries", {}),
+    ("query_history", {"database_pattern": "SW%"}),
+    ("users", {"user_pattern": "U%"}),
+    ("groups", {}),
+    ("group_members", {"group_pattern": "G%", "user_pattern": "U%"}),
+    ("functions", {"database": "DB1", "function_pattern": "F%"}),
+    ("aggregates", {"schema_pattern": "S"}),
+    ("objects", {"object_pattern": "O%", "objtype_pattern": "VIEW"}),
+    ("external_table", {"database": "DB1", "schema": "S", "relation": "X"}),
+    ("external_table", {"schema": "S"}),                             # relation is required
 ]
 BUILD_VERSIONS = ["7.2.1.11", "11.2.1.10"]
 
@@ -93,6 +107,20 @@ def reference():
             {"object": r["object"], "params": r["params"],
              "statements": cq.render_ddl(doc, r["object"], rec["version"], r["params"], fetch)}
             for r in rec["rendered"]]
+    # The list queries of an export of an empty schema: the order and the
+    # (escaped) parameters come from ddl.export.
+    out["exports"] = []
+    for version in BUILD_VERSIONS:
+        for database, schema, objects in [(None, "MY_S", None), ("DB1", "S", ["view", "table"])]:
+            calls = []
+
+            def fetch(key, params, version=version, calls=calls):
+                sql, values = cq.build(cq.query(doc, key, version), params)
+                calls.append({"sql": sql, "values": values})
+                return []
+            cq.export_ddl(doc, version, schema, fetch, database=database, objects=objects)
+            out["exports"].append({"version": version, "database": database, "schema": schema,
+                                   "objects": objects, "queries": calls})
     return json.dumps(out, indent=1, ensure_ascii=False, sort_keys=True) + "\n"
 
 

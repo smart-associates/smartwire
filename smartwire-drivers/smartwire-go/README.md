@@ -246,6 +246,32 @@ ddl, err := cat.TableDDL(ctx, "", "ADMIN", "ORDERS") // []string, one statement 
   `DISTRIBUTE ON`, `ORGANIZE ON`, comments), `ViewDDL`, `ProcedureDDL`,
   `SynonymDDL` and `SequenceDDL`. Each returns the statements in order,
   each with its `;`. `SequenceDDL` needs the database name.
+- **Administration lists:** `TableSizes` (`allocated_bytes`, `used_bytes`
+  and `skew` are `nil` for a table with no data on disk: `nil` means no
+  storage, never 0), `Sessions`, `RunningQueries`, `QueryHistory`, `Users`,
+  `Groups`, `GroupMembers`, `Functions`, `Aggregates`, `Objects` and
+  `ExternalTable` (the `DATAOBJECT` and the `USING` options of one external
+  table). A user without the `ADMIN` privilege sees only the own sessions
+  and the own user: a short list is a valid answer.
+- **External table DDL:** `ExternalTableDDL` gives `CREATE EXTERNAL TABLE`.
+  The rule refuses an external table that it cannot rebuild without loss
+  (fixed-length, compressed, cloud or `LAYOUT` tables): that is an error.
+- **Export of a schema:** `ExportDDL(ctx, database, schema, objects)` gives
+  the DDL of every object of one schema, in the order that the section
+  `ddl.export` of the file sets (sequences, tables, external tables, views,
+  procedures, synonyms). `objects` limits the kinds, for example
+  `[]string{"table", "view"}`; `nil` means all, and an empty slice is an
+  error. A kind is matched without case. A schema that does not exist is an
+  error that wraps `ErrNotFound`. A rule that refuses an object is an error
+  that names the object: the export never skips an object. The export
+  covers these six kinds only. It does not export functions, aggregates,
+  libraries or materialized views.
+
+```go
+sizes, err := cat.TableSizes(ctx, "", "ADMIN", "ORD%")
+ddl, err := cat.ExportDDL(ctx, "", "ADMIN", []string{"table", "view"})
+```
+
 - **Names.** A name is the name as NPS stores it: an unquoted name is upper
   case, and a quoted name keeps its case. The package does not fold the
   case. A database `""` means the database of the connection. A pattern is
@@ -502,6 +528,7 @@ Compared with IBM nzgo at fork point `8c25d58` (tag v12.0.12). Rows are verified
 | NEW | `AnnouncedClientType`, `NPSCLIENT_TYPE_ODBC`, `SmartVersion` | None | See above |
 | NEW | Connection methods `IsValid()`, `ResetSession()` | None | `driver.Validator` and `driver.SessionResetter` |
 | NEW | Package `catalog` | None | Catalog lists and DDL text from the shared file `catalog-queries.json` (see "Catalog and DDL") |
+| NEW | `catalog` functions `TableSizes`, `Sessions`, `RunningQueries`, `QueryHistory`, `Users`, `Groups`, `GroupMembers`, `Functions`, `Aggregates`, `Objects`, `ExternalTable`, `ExternalTableDDL`, `ExportDDL` | None | See "Catalog and DDL" |
 | REMOVED | `Sock_clear_socket()` method of the connection type (reachable only through an interface assertion) | Present | Gone. No exported package-level name of upstream is removed |
 
 ## Licence and attribution

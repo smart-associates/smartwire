@@ -171,3 +171,84 @@ func (c *Catalog) SynonymDDL(ctx context.Context, database, schema, synonym stri
 func (c *Catalog) SequenceDDL(ctx context.Context, database, schema, sequence string) ([]string, error) {
 	return c.DDL(ctx, "sequence", exact(database, schema, sequence, "sequence"))
 }
+
+// ExternalTable returns the options of one external table: the DATAOBJECT
+// and each option of the USING clause. No such external table is an error
+// that wraps ErrNotFound.
+func (c *Catalog) ExternalTable(ctx context.Context, database, schema, table string) (Row, error) {
+	rows, err := c.Query(ctx, "external_table", exact(database, schema, table, "relation"))
+	if err != nil {
+		return nil, err
+	}
+	return rows[0], nil
+}
+
+// ExternalTableDDL returns CREATE EXTERNAL TABLE with the columns and the
+// USING options. The rule of the file refuses an external table that it
+// cannot rebuild without loss (a fixed-length, compressed or cloud table,
+// or an option it does not render): that is an error, never partial DDL.
+func (c *Catalog) ExternalTableDDL(ctx context.Context, database, schema, table string) ([]string, error) {
+	return c.DDL(ctx, "external_table", exact(database, schema, table, "relation"))
+}
+
+// TableSizes lists the storage of each table and external table.
+// allocated_bytes, used_bytes and skew are NULL (nil) for a table with no
+// data on disk: nil means "no storage", never 0.
+func (c *Catalog) TableSizes(ctx context.Context, database, schemaPattern, tablePattern string) ([]Row, error) {
+	return c.Query(ctx, "table_sizes", opt(opt(opt(Params{}, "database", database), "schema_pattern", schemaPattern), "table_pattern", tablePattern))
+}
+
+// Sessions lists the sessions. A user without the ADMIN privilege sees
+// only the own sessions: a short list is a valid answer, not an error.
+func (c *Catalog) Sessions(ctx context.Context, userPattern, databasePattern string) ([]Row, error) {
+	return c.Query(ctx, "sessions", opt(opt(Params{}, "user_pattern", userPattern), "database_pattern", databasePattern))
+}
+
+// RunningQueries lists the queries that run now. An empty list is a valid
+// answer.
+func (c *Catalog) RunningQueries(ctx context.Context) ([]Row, error) {
+	return c.Query(ctx, "running_queries", Params{})
+}
+
+// QueryHistory lists the recent queries, newest first. NPS keeps only the
+// recent ones. For a user without the ADMIN privilege, NPS gives the
+// rows of other users with qh_user, qh_database and qh_sql NULL; a
+// pattern skips them.
+func (c *Catalog) QueryHistory(ctx context.Context, userPattern, databasePattern string) ([]Row, error) {
+	return c.Query(ctx, "query_history", opt(opt(Params{}, "user_pattern", userPattern), "database_pattern", databasePattern))
+}
+
+// Users lists the users. Without the ADMIN privilege NPS shows only the
+// own user.
+func (c *Catalog) Users(ctx context.Context, userPattern string) ([]Row, error) {
+	return c.Query(ctx, "users", opt(Params{}, "user_pattern", userPattern))
+}
+
+// Groups lists the groups that the user may see.
+func (c *Catalog) Groups(ctx context.Context, groupPattern string) ([]Row, error) {
+	return c.Query(ctx, "groups", opt(Params{}, "group_pattern", groupPattern))
+}
+
+// GroupMembers lists the (groupname, username) pairs of the groups.
+func (c *Catalog) GroupMembers(ctx context.Context, groupPattern, userPattern string) ([]Row, error) {
+	return c.Query(ctx, "group_members", opt(opt(Params{}, "group_pattern", groupPattern), "user_pattern", userPattern))
+}
+
+// Functions lists the user-defined functions of a database, one row for
+// each signature.
+func (c *Catalog) Functions(ctx context.Context, database, schemaPattern, functionPattern string) ([]Row, error) {
+	return c.Query(ctx, "functions", opt(opt(opt(Params{}, "database", database), "schema_pattern", schemaPattern), "function_pattern", functionPattern))
+}
+
+// Aggregates lists the user-defined aggregates of a database, one row for
+// each signature.
+func (c *Catalog) Aggregates(ctx context.Context, database, schemaPattern, aggregatePattern string) ([]Row, error) {
+	return c.Query(ctx, "aggregates", opt(opt(opt(Params{}, "database", database), "schema_pattern", schemaPattern), "aggregate_pattern", aggregatePattern))
+}
+
+// Objects searches across the object types of a database: tables,
+// external tables, views, sequences, synonyms, procedures and more. The
+// column objtype names the type; objtypePattern filters it.
+func (c *Catalog) Objects(ctx context.Context, database, schemaPattern, objectPattern, objtypePattern string) ([]Row, error) {
+	return c.Query(ctx, "objects", opt(opt(opt(opt(Params{}, "database", database), "schema_pattern", schemaPattern), "object_pattern", objectPattern), "objtype_pattern", objtypePattern))
+}

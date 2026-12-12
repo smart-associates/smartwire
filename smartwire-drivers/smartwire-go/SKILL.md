@@ -100,6 +100,16 @@ package has no catalog SQL: change a row of the shared file, copy it, and
 run `python3 catalog/testdata/gen_reference_1012.py`. See README.md,
 section "Catalog and DDL".
 
+Extension (catalog-ext): `TableSizes`, `Sessions`, `RunningQueries`,
+`QueryHistory`, `Users`, `Groups`, `GroupMembers`, `Functions`,
+`Aggregates`, `Objects`, `ExternalTable`, `ExternalTableDDL` and
+`ExportDDL(ctx, database, schema, objects)` (`catalog/export.go`). The
+export order is the section `ddl.export` of the file: the code has no list
+of kinds. It covers six kinds only (sequence, table, external_table, view,
+procedure, synonym), not functions, aggregates, libraries or materialized
+views. An empty `objects` slice, an unknown schema and a refused object are
+errors. Test: `catalog/export_1111_test.go`.
+
 ## JSON decode (#1063)
 `driver-src/jsonenc.go`: JSON, JSONB and JSONPATH decode as UTF-8, else
 LATIN9; the key `json_encoding` forces one decode.
