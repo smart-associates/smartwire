@@ -46,11 +46,24 @@ interface DdlObject extends Ranged {
 export interface CatalogDoc {
   version: number;
   queries: QueryRow[];
-  ddl: { statement_terminator: string; objects: DdlObject[] };
+  parameter_contract?: { like_escape?: string };
+  ddl: { statement_terminator: string; objects: DdlObject[]; export?: { order?: ExportRow[] } };
+}
+/** One row of ddl.export.order: which objects to list, and the DDL rule for each. */
+interface ExportRow extends Ranged {
+  object: string; list_query: string; list_args?: Record<string, string>; list_values?: Record<string, unknown>;
+  ddl_params: Record<string, string>; sort_field?: string | null;
 }
 
-function err(message: string, cause?: unknown): SmartWireError {
-  return new SmartWireError(`catalog: ${message}`, { cause });
+/** A refusal of the catalog reader: a bad call, a bad file, a missing object or a refused object. */
+export class CatalogError extends SmartWireError {
+  constructor(message: string, cause?: unknown) {
+    super(message, { cause });
+  }
+}
+
+function err(message: string, cause?: unknown): CatalogError {
+  return new CatalogError(`catalog: ${message}`, cause);
 }
 
 /** The path of the shipped copy of catalog-queries.json: next to package.json. */
@@ -567,6 +580,27 @@ export class Catalog {
   procedures(params?: CatalogParams): Promise<CatalogRow[]> { return this.run("procedures", params); }
   synonyms(params?: CatalogParams): Promise<CatalogRow[]> { return this.run("synonyms", params); }
   sequences(params?: CatalogParams, options?: { allDatabases?: boolean }): Promise<CatalogRow[]> { return this.run("sequences", params, options); }
+  /** The storage of each table: allocatedBytes, usedBytes and skew are NULL for a table with no data on disk (NULL means "no storage", never 0). */
+  tableSizes(params?: CatalogParams, options?: { allDatabases?: boolean }): Promise<CatalogRow[]> { return this.run("table_sizes", params, options); }
+  /** The sessions. A user without the ADMIN privilege sees only some of them: a short list is a valid answer. */
+  sessions(params?: CatalogParams): Promise<CatalogRow[]> { return this.run("sessions", params); }
+  /** The queries that run now. An empty list is a valid answer. */
+  runningQueries(params?: CatalogParams): Promise<CatalogRow[]> { return this.run("running_queries", params); }
+  /** The recent queries, newest first. NPS keeps only the recent ones. */
+  queryHistory(params?: CatalogParams): Promise<CatalogRow[]> { return this.run("query_history", params); }
+  /** The users. Without the ADMIN privilege: only some of them. */
+  users(params?: CatalogParams): Promise<CatalogRow[]> { return this.run("users", params); }
+  groups(params?: CatalogParams): Promise<CatalogRow[]> { return this.run("groups", params); }
+  /** The (groupname, username) pairs of the groups. */
+  groupMembers(params?: CatalogParams): Promise<CatalogRow[]> { return this.run("group_members", params); }
+  /** The user-defined functions, one row for each signature. minObjid 0 also lists the built-in ones. */
+  functions(params?: CatalogParams, options?: { allDatabases?: boolean }): Promise<CatalogRow[]> { return this.run("functions", params, options); }
+  /** The user-defined aggregates, one row for each signature. minObjid 0 also lists the built-in ones. */
+  aggregates(params?: CatalogParams, options?: { allDatabases?: boolean }): Promise<CatalogRow[]> { return this.run("aggregates", params, options); }
+  /** A search across the object types of a database (tables, views, sequences, synonyms, procedures and more). */
+  objects(params?: CatalogParams, options?: { allDatabases?: boolean }): Promise<CatalogRow[]> { return this.run("objects", params, options); }
+  /** The options of one external table: a list with one row. Raises when the external table does not exist. */
+  externalTable(params: CatalogParams): Promise<CatalogRow[]> { return this.run("external_table", params); }
   /** The distribution columns of a table, in order. No row means DISTRIBUTE ON RANDOM. */
   distributionColumns(params: CatalogParams): Promise<CatalogRow[]> { return this.run("distribution_columns", params); }
   organizeColumns(params: CatalogParams): Promise<CatalogRow[]> { return this.run("organize_columns", params); }
@@ -605,4 +639,113 @@ export class Catalog {
       return this.fetch(row, p, false);
     });
   }
+
+  /** The DDL of one external table (CREATE EXTERNAL TABLE ... USING). Raises for a fixed-length or compressed one. */
+  ddlExternalTable(params: CatalogParams): Promise<string[]> { return this.ddl("external_table", params); }
+
+  /**
+   * The DDL of every object of one schema, in the order in which the
+   * statements must run. The order is DATA: the active rows of ddl.export
+   * in the file, by rule_order, for the server version. `objects` limits
+   * the kinds, for example ["table", "view"]. A rule that refuses an
+   * object, or an object that is gone, raises an error that names the
+   * object: the call never returns a partial export. A schema that does
+   * not exist is an error. The export covers six kinds only (sequence,
+   * table, external_table, view, procedure, synonym): functions, aggregates,
+   * libraries and materialized views are not exported.
+   */
+  async exportDdl(schema: string, options: { database?: string | null; objects?: readonly string[] } = {}): Promise<string[]> {
+    if (typeof schema !== "string" || schema === "") throw err("the DDL export needs a schema name");
+    const version = await this.version();
+    const rows = exportRows(this.doc, version, options.objects);
+    const escape = this.doc.parameter_contract?.like_escape;
+    if (typeof escape !== "string" || escape === "") throw err("the file has no parameter_contract.like_escape");
+    const args: Record<string, string | null | undefined> = { schema, database: options.database };
+    const statements: string[] = [];
+    const fetchRow = (key: string, p: CatalogParams): Promise<CatalogRow[]> => {
+      const row = pick(this.doc.queries.filter((q) => q.key === key), version, `query '${key}'`);
+      return this.fetch(row, p, false);
+    };
+    // A schema that does not exist is an error. Without this check a
+    // misspelt name would give an empty export, and that reads as "no objects".
+    const found = await fetchRow("schemas", {
+      schemaPattern: escapeLike(schema, escape), minSchemaid: 0,
+      ...(options.database === null || options.database === undefined ? {} : { database: options.database }),
+    });
+    if (found.length === 0) throw err(`DDL export: no schema ${JSON.stringify(schema)}: no such schema`);
+    for (const row of rows) {
+      const listRow = pick(this.doc.queries.filter((q) => q.key === row.list_query), version, `query '${row.list_query}'`);
+      const kinds = new Map(listRow.params.map((p) => [p.name, p.kind]));
+      const params: CatalogParams = { ...(row.list_values ?? {}) } as CatalogParams;
+      for (const [pname, arg] of Object.entries(row.list_args ?? {})) {
+        const value = args[arg];
+        if (value === null || value === undefined) continue;
+        // The schema goes to a LIKE parameter: escape it, so that the
+        // schema MY_S does not also list the objects of MYXS.
+        params[pname] = kinds.get(pname) === "like" ? escapeLike(value, escape) : value;
+      }
+      let listed = await fetchRow(row.list_query, params);
+      if (row.sort_field) listed = sortedBy(listed, row.sort_field, row.object);
+      for (const item of listed) {
+        const ddlParams: Record<string, unknown> = {};
+        for (const [p, f] of Object.entries(row.ddl_params)) ddlParams[p] = item[f];
+        try {
+          statements.push(...await renderDdl(this.doc, row.object, version, ddlParams, fetchRow));
+        } catch (e) {
+          // A refused or vanished object stops the export and names the object:
+          // a skip would give a schema with a hole. Other errors (connection) pass as they are.
+          if (!(e instanceof CatalogError)) throw e;
+          throw err(`DDL export of ${row.object} ${describe(ddlParams)}: ${e.message.replace(/^catalog: /, "")}`, e);
+        }
+      }
+    }
+    return statements;
+  }
+}
+
+/** A LIKE pattern that matches `name` and nothing else: the escape character before '_', '%' and itself. */
+function escapeLike(name: string, escape: string): string {
+  if (typeof name !== "string") throw err(`a name must be text, not ${typeof name}`);
+  return [...name].map((ch) => (ch === "_" || ch === "%" || ch === escape ? escape + ch : ch)).join("");
+}
+
+function describe(params: Record<string, unknown>): string {
+  return Object.keys(params).sort().filter((k) => params[k] !== null && params[k] !== undefined)
+    .map((k) => `${k}=${JSON.stringify(String(params[k]))}`).join(", ");
+}
+
+/** The rows of ddl.export.order for the server version, in rule_order. A kind in `kinds` with no row is an error. */
+function exportRows(doc: CatalogDoc, version: number[], kinds: readonly string[] | undefined): ExportRow[] {
+  const order = doc.ddl.export?.order;
+  if (!Array.isArray(order)) throw err("the catalog file has no ddl.export order");
+  const rows = [...order].sort((a, b) => a.rule_order - b.rule_order).filter((r) => r.is_active && inRange(r, version));
+  if (kinds === undefined || kinds === null) return rows;
+  // An empty filter would give an empty export that reads as "no objects".
+  if (Array.isArray(kinds) && kinds.length === 0) throw err("objects is an empty list: give at least one DDL kind, or leave it out");
+  if (!Array.isArray(kinds) || !kinds.every((k) => typeof k === "string")) {
+    throw err("objects must be a list of DDL kinds, for example ['table', 'view']");
+  }
+  const want = kinds.map((k) => k.toLowerCase());
+  const have = new Set(rows.map((r) => r.object));
+  const missing = [...new Set(want.filter((k) => !have.has(k)))].sort();
+  if (missing.length) throw err(`the DDL export has no active row for ${missing.join(", ")} on NPS ${version.join(".")}`);
+  return rows.filter((r) => want.includes(r.object));
+}
+
+/** Sort rows by one column, ascending and stable. A whole number in text (OBJID) sorts as a number. */
+function sortedBy(rows: CatalogRow[], field: string, what: string): CatalogRow[] {
+  const keyOf = (r: CatalogRow): bigint | string => {
+    const v = r[field];
+    if (v === null || v === undefined) throw err(`DDL export of ${what}: the list has no value in the sort column '${field}'`);
+    if (typeof v === "bigint") return v;
+    if (typeof v === "number" && Number.isInteger(v)) return BigInt(v);
+    const t = String(v);
+    return /^-?\d+$/.test(t) ? BigInt(t) : t;
+  };
+  const keyed = rows.map((r) => ({ r, k: keyOf(r) }));
+  keyed.sort((a, b) => {
+    if (typeof a.k !== typeof b.k) throw err(`DDL export of ${what}: the sort column '${field}' mixes numbers and text`);
+    return a.k < b.k ? -1 : a.k > b.k ? 1 : 0;
+  });
+  return keyed.map((x) => x.r);
 }

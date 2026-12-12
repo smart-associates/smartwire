@@ -185,6 +185,46 @@ lower-case keys. `ddl(kind, params)` gives the statements that make a
 `table`, `view`, `procedure`, `synonym` or `sequence` again. `run(key,
 params)` runs one query of the file by its key.
 
+Monitoring and security lists, one call each:
+
+```js
+await cat.tableSizes({ schemaPattern: "ADMIN" });   // allocatedBytes, usedBytes, skew (NULL: no storage)
+await cat.sessions({ userPattern: "ADMIN" });       // without ADMIN: only some sessions
+await cat.runningQueries();                         // an empty list is a valid answer
+await cat.queryHistory({ userPattern: "ADMIN" });   // newest first
+await cat.users({ userPattern: "A%" });
+await cat.groups();
+await cat.groupMembers({ groupPattern: "ANALYSTS" });
+await cat.functions({ schemaPattern: "ADMIN" });    // minObjid: 0 also lists built-in ones
+await cat.aggregates();
+await cat.objects({ objtypePattern: "VIEW" });     // one search across all object types
+await cat.externalTable({ schema: "ADMIN", relation: "EXT1" }); // the options of one external table
+```
+
+A user without the ADMIN privilege sees only some rows of `sessions`,
+`users` and `queryHistory`. That is a valid answer, not an error.
+`externalTable` raises when the external table does not exist.
+
+`ddlExternalTable({ schema, relation })` gives the `CREATE EXTERNAL TABLE`
+statement of one external table. It refuses a fixed-length or compressed
+external table, and an external table with an option that the rule does not
+render. Run `exportDdl` to get the DDL of a whole schema:
+
+```js
+const statements = await cat.exportDdl("ADMIN");                           // in run order
+const only = await cat.exportDdl("ADMIN", { objects: ["table", "view"] }); // limit the kinds
+```
+
+- `exportDdl` takes its order from the rows of `ddl.export` in
+  `catalog-queries.json`: sequences, tables, external tables, views,
+  procedures and synonyms. It covers these six kinds only. Functions,
+  aggregates, libraries and materialized views are not exported.
+- A schema that does not exist is an error. An empty `objects` list is an
+  error. A kind name is not case sensitive.
+- A rule that refuses an object, or an object that is gone, is an error
+  that names the object. The call never skips an object and never returns a
+  partial export.
+
 - The catalog SQL and the DDL rules are data: the file
   `catalog-queries.json` in the package. The driver holds no catalog SQL.
   `new Catalog(conn, doc)` reads another copy of the file.
@@ -193,8 +233,9 @@ params)` runs one query of the file by its key.
   that was not quoted). `database` reads another database;
   `{ allDatabases: true }` reads all databases (lists only).
 - A failed read is an error. An object that does not exist is an error for
-  `columns` and `ddl`; it is never an empty list. `ddl` refuses an external
-  table and a temporary table.
+  `columns` and `ddl`; it is never an empty list. `ddl("table", ...)` refuses
+  an external table and a temporary table; use `ddlExternalTable` for an
+  external table.
 - `ddl` refuses an object when a column default, a type text, a view
   definition or a procedure body could end its place in the statement (for
   example a `;` outside a literal). That does not make the DDL safe to run:
