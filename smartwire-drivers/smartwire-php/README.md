@@ -9,37 +9,77 @@ Verified live against classic **NPS 7.2** (MD5 auth) and current
 **NPS 11.2** (SHA-256 auth).
 
 ## Requirements
-- PHP ≥ 8.0 with `ext-ffi` enabled (`ffi.enable=1` in php.ini, or
+- PHP 8.0 or later with `ext-ffi` (`ffi.enable=1` in php.ini, or
   `php -d ffi.enable=1`).
-- The `smartwire` C library package installed for your platform (or pass
-  an explicit path to `connect()`). See `../smartwire-c/INSTALL.md`.
-
-This driver is an FFI binding over `smartwire` — install the
-`smartwire` C library package for your platform first. The driver finds the
-library automatically at `/usr/local/lib/libsmartwire.{so,dylib}` or
-`C:\Program Files\Smart Associates\Netezza\bin\smartwire.dll`. For a
-non-standard prefix, set `SMARTWIRE_LIB` to the library's full path.
+- libsmartwire 0.2.12 or later: the SmartWire C client library. The driver
+  calls it through FFI. Composer does not install it. See
+  [Install the C library](#install-the-c-library-libsmartwire).
+- `ext-pdo` only for the class `SmartWirePDO`. The class `SmartWire` works
+  without it.
 
 ## Install
 
-The package is not on Packagist. Use one of two ways.
+### With Composer
 
-1. Install the `smartwire-php` OS package (see `INSTALL.md`). It puts the file
-   at `/usr/local/lib/smartwire/SmartWire.php`. Start your script with
-   `require '/usr/local/lib/smartwire/SmartWire.php';`.
-2. With Composer, add this folder as a path repository in the `composer.json`
-   of your project, then run `composer update`:
-
-```json
-{
-  "repositories": [{"type": "path", "url": "/path/to/smartwire-drivers/smartwire-php"}],
-  "require": {"smart-associates/smartwire": "*@dev"}
-}
+```bash
+composer require smart-associates/smartwire
 ```
 
-The Composer package name is `smart-associates/smartwire`. Composer then loads
-the class through `vendor/autoload.php`, so the example needs no `require` of
-`SmartWire.php`.
+Packagist reads the package from the mirror repository
+[smart-associates/smartwire-php](https://github.com/smart-associates/smartwire-php).
+A release workflow fills the mirror from the folder `smartwire-drivers/smartwire-php`
+of [smart-associates/smartwire](https://github.com/smart-associates/smartwire).
+Report an issue in smart-associates/smartwire.
+
+For a tagged version, Composer installs the dist archive by default. It
+holds `src/SmartWire.php`, `README.md`, `LICENSE` and `composer.json` only.
+`vendor/autoload.php` loads every class of the driver (`SmartWire`,
+`SmartWirePDO`, `SmartWireCatalog` and the others), so your script needs no
+`require` of `SmartWire.php`.
+
+### With the OS package
+
+Install the `smartwire-php` package from the
+[installers](https://github.com/smart-associates/smartwire/tree/main/installers)
+(see [INSTALL.md](https://github.com/smart-associates/smartwire/blob/main/smartwire-drivers/smartwire-php/INSTALL.md)).
+It puts the file at `/usr/local/lib/smartwire/SmartWire.php`. Start your
+script with `require '/usr/local/lib/smartwire/SmartWire.php';`. The rpm and
+deb packages also require the C library package.
+
+### Install the C library (libsmartwire)
+
+Composer installs PHP code only. Install libsmartwire with the `smartwire`
+package of the platform installers. The files are in the
+[installers](https://github.com/smart-associates/smartwire/tree/main/installers)
+folder. `<version>` is the version in the file name.
+
+| Platform | Command | Library file |
+|---|---|---|
+| RHEL, Rocky, Alma, Fedora | `sudo dnf install ./redhat_fedora-smartwire-<version>.rpm` | `/usr/local/lib/libsmartwire.so` |
+| Ubuntu, Debian | `sudo apt install ./ubuntu_debian-smartwire-<version>.deb` | `/usr/local/lib/libsmartwire.so` |
+| macOS 11 or later | `sudo installer -pkg macos-smartwire-<version>.pkg -target /` | `/usr/local/lib/libsmartwire.dylib` |
+
+No Windows build of libsmartwire exists: the C library uses POSIX sockets
+only.
+
+The driver finds the library in this order:
+
+1. The `libPath` argument of `SmartWire::connect()` or
+   `SmartWire::connectKerberos()`, or the option `SmartWirePDO::ATTR_LIB_PATH`.
+2. The environment variable `SMARTWIRE_LIB`, when it is set and not empty.
+3. The first of these files that exists: `/usr/local/lib/libsmartwire.so`,
+   `/usr/local/lib/libsmartwire.dylib`,
+   `C:\Program Files\Smart Associates\Netezza\bin\smartwire.dll`.
+
+When no file is found, `connect()` throws `SmartWireException` with the text
+`libnz not found` and the list of paths. The first connect of a PHP process
+loads the library. Later connects of the same process use that library and
+ignore `libPath`. The driver binds every C function that it uses when it
+loads the library. If the library has no such function, the first connect
+throws `SmartWireException`. The text names the library path, the version
+that the library reports (or "an unknown version"), the missing function and
+the minimum version 0.2.12. The driver does not compare version numbers: an
+older library that has every function loads.
 
 ## Quick start
 
@@ -726,11 +766,10 @@ try {
 
 Because the wire protocol lives in smartwire (a well-tested C library shared
 with our other drivers), this PHP layer stays small and stable.
-Packagist publication coming soon.
 
 ---
 Built by [Smart Associates](https://smart-associates.biz) - two decades of
 IBM Netezza engineering. Part of our native-drivers programme; the first
 FFI consumer of smartwire.
 
-IBM®, Netezza®, and PureData® are trademarks or registered trademarks of International Business Machines Corporation in the United States, other countries, or both. Smart Associates Limited is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.
+IBM®, Netezza® and PureData® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates Limited is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.
