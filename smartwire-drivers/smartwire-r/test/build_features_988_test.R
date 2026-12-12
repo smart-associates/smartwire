@@ -59,4 +59,50 @@ stopifnot(identical(sw_query(con, "select 1")$A, "1"), is.null(sw_tls_info(con))
 sw_close(con)
 stopifnot(any(srv$log() == "user plain USR"))
 cat("ok unsecured_login_works_without_the_features\n")
+# 6. The Windows mode of configure (configure.win sets SMARTWIRE_R_WINDOWS).
+#    It must write src/Makevars.win (R on Windows ignores src/Makevars), link
+#    Winsock and the certificate store API with TLS, and refuse Kerberos
+#    when no GSS-API library is named: Rtools has none. The compile test
+#    uses the compiler of this host, so this runs on Linux too.
+win <- file.path(work, "src_win"); dir.create(win)
+for (f in c("configure", "configure.win", "src")) file.copy(file.path(here, f), win, recursive = TRUE)
+unlink(file.path(win, "src", c("Makevars", "Makevars.win")))
+stopifnot(any(grepl("SMARTWIRE_R_WINDOWS=1", readLines(file.path(win, "configure.win")), fixed = TRUE)))
+run_win_configure <- function(env = character(0)) {
+  owd <- setwd(win); on.exit(setwd(owd))
+  unlink(file.path("src", c("Makevars", "Makevars.win")))
+  out <- suppressWarnings(system2("sh", "configure.win", stdout = TRUE, stderr = TRUE,
+                                  env = c(paste0("R_HOME=", R.home()), env)))
+  list(out = out, mv = if (file.exists("src/Makevars.win")) readLines("src/Makevars.win") else NULL,
+       unix_mv = file.exists("src/Makevars"))
+}
+r <- run_win_configure()
+stopifnot(any(grepl("TLS (OpenSSL): yes; Kerberos (GSS-API): no", r$out, fixed = TRUE)),
+          any(grepl("Rtools has no GSS-API library", r$out, fixed = TRUE)),
+          !is.null(r$mv), !r$unix_mv,
+          any(grepl("-DSW_HAVE_TLS", r$mv, fixed = TRUE)),
+          !any(grepl("-DSW_HAVE_GSS", r$mv, fixed = TRUE)),
+          any(grepl("-lws2_32 -lcrypt32", r$mv, fixed = TRUE)))
+# SMARTWIRE_R_REQUIRE_KERBEROS stops the Windows build that has no GSS-API.
+r <- run_win_configure("SMARTWIRE_R_REQUIRE_KERBEROS=1")
+stopifnot(identical(attr(r$out, "status"), 1L),
+          any(grepl("SMARTWIRE_R_REQUIRE_KERBEROS is set", r$out, fixed = TRUE)))
+cat("ok windows_configure_mode\n")
+
+# 7. The Windows TLS rules in the C source: OpenSSL must not read a
+#    configuration file, and the trust store is the Windows "ROOT" store,
+#    never the OpenSSL default paths (a folder that any local user can
+#    create on Windows). The live proof runs on the Windows build host.
+csrc <- readLines(file.path(here, "src", "smartwire.c"))
+init <- grep("OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG", csrc, fixed = TRUE)
+dflt <- grep("SSL_CTX_set_default_verify_paths(", csrc, fixed = TRUE)
+roots <- grep("sw_load_windows_roots(io->ctx)", csrc, fixed = TRUE)
+win_if <- grep("^#(if|ifdef) .*_WIN32", csrc)
+stopifnot(length(init) == 1L, length(dflt) == 1L, length(roots) == 1L,
+          # the default paths sit in the #else branch of the Windows check
+          any(win_if < roots & roots < dflt),
+          identical(trimws(csrc[dflt - 1L]), "#else"),
+          identical(trimws(csrc[roots + 1L]), "#else"))
+cat("ok windows_tls_rules_in_source\n")
+
 cat("ALL BUILD TESTS PASSED\n")

@@ -55,8 +55,14 @@ unsecured session needs no system library.
 | `SMARTWIRE_R_WITHOUT_TLS=1`, `SMARTWIRE_R_WITHOUT_KERBEROS=1` | Build without the feature. |
 | `SMARTWIRE_R_REQUIRE_TLS=1`, `SMARTWIRE_R_REQUIRE_KERBEROS=1` | Stop the install when the feature cannot be built. Use these in an automated build that must have the feature. |
 
-On Windows the package builds without TLS and without Kerberos: the compiled
-transport uses POSIX sockets. Use Linux or macOS for these two features.
+On Windows (`configure.win`) the package links the static OpenSSL of Rtools
+(Rtools 4.5 or later), so TLS works there too. The transport uses Winsock.
+For `ssl_verify` without `ssl_root_cert` the Windows build trusts the "ROOT"
+certificate store of Windows. It never reads an OpenSSL configuration file
+or the default certificate folder of OpenSSL, because on Windows any local
+user can create that folder. Rtools has no GSS-API library, so the Windows
+build has no Kerberos: `kerberos = TRUE` stops with a clear error. Use Linux
+or macOS for Kerberos login.
 
 Where no package can be installed, the driver still works with base R and
 one `source()` line. It gives the `sw_*` functions only (no DBI, no TLS, no
@@ -659,8 +665,9 @@ and close rules are one R code path for both.
 ## Kerberos (#988)
 
 Kerberos login needs the installed package, built with the krb5 GSS-API
-library (see [Install](#install)), on Linux or macOS. On Windows, and with
-`source()` alone, `kerberos = TRUE` stops with a clear error.
+library (see [Install](#install)), on Linux or macOS. On Windows (Rtools has
+no GSS-API library), and with `source()` alone, `kerberos = TRUE` stops with
+a clear error.
 
 ```r
 # after kinit

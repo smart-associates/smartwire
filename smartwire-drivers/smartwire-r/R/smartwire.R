@@ -321,8 +321,8 @@ sw_connect <- function(host, database, user, password = NULL,
 # and .sw_sock_close(), so the cancel, timeout and drain rules are the same
 # code on both transports.
 #
-# A build with no OpenSSL or no krb5 (see the configure script), Windows, and
-# a source()d file have no such feature. The driver then refuses it here,
+# A build with no OpenSSL or no krb5 (see the configure script), the Windows
+# build for Kerberos, and a source()d file have no such feature. The driver then refuses it here,
 # before any network I/O. It never gives an unsecured session to a caller
 # who asked for a secured one.
 
@@ -341,9 +341,16 @@ sw_connect <- function(host, database, user, password = NULL,
     return(paste0("this R session uses the driver without its compiled code ",
                   "(R/smartwire.R was loaded with source()); install the smartwire ",
                   "package on a host with ", libs))
-  if (.Platform$OS.type == "windows")
-    return(paste0("the Windows build of the smartwire package has no ", what,
-                  "; use Linux or macOS, or another SmartWire driver"))
+  # Windows: TLS uses the static OpenSSL of Rtools. Rtools has no GSS-API
+  # library, so a Windows build has no Kerberos.
+  if (.Platform$OS.type == "windows") {
+    if (identical(what, "TLS"))
+      return(paste0("the smartwire package was built without TLS; install Rtools ",
+                    "(it has OpenSSL), then install the package again from source"))
+    return(paste0("the Windows build of the smartwire package has no Kerberos ",
+                  "(Rtools has no GSS-API library); use Linux or macOS for Kerberos login, ",
+                  "or another SmartWire driver"))
+  }
   paste0("the smartwire package was built without ", what, "; install ", libs,
          ", then install the package again")
 }
