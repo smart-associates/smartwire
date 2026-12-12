@@ -43,7 +43,7 @@ go mod tidy
 
 Go ignores the version after `@` when a `replace` directive names a folder.
 `go mod tidy` adds the dependencies of the driver (`golang-jwt/jwt/v5`, and
-`jcmturner/gokrb5/v8` with `golang.org/x/crypto` for Kerberos) to your `go.mod`. Go 1.21 or later is needed. Then import the driver as shown
+`jcmturner/gokrb5/v8` with `golang.org/x/crypto` for Kerberos) to your `go.mod`. Go 1.26 or later is needed. Then import the driver as shown
 in the next section. Or vendor the `driver-src` folder into your own tree.
 
 ## Use
@@ -477,7 +477,7 @@ Compared with IBM nzgo at fork point `8c25d58` (tag v12.0.12). Rows are verified
 |---|---|---|---|
 | CHANGED | Module path and package name | `github.com/IBM/nzgo/v12`, package `nzgo` | `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12`, package `smartwire` |
 | CHANGED | `database/sql` driver name | `sql.Register("nzgo", ...)` | `sql.Register("smartwire", ...)` |
-| CHANGED | Go version in `go.mod` | `go 1.15` | `go 1.21` |
+| CHANGED | Go version in `go.mod` | `go 1.15` | `go 1.26.0` |
 | CHANGED | Default `port` | `5432` | `5480` |
 | CHANGED | Unknown connection key | Sent to the server in the startup message | Error before any network I/O (`NewConnector` and `Connect`) |
 | CHANGED | `securityLevel`, `port`, `connect_timeout`, `extra_float_digits` values | Not checked | Checked before any network I/O; `securityLevel` must be 0 to 3 |

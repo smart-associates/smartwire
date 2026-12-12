@@ -115,7 +115,7 @@ func (st *stmt) stmtQuery(args []driver.NamedValue) (string, error) {
 	}
 	query, err := nzInterpolate(st.query, list)
 	if err != nil {
-		return "", elog.Fatalf(chopPath(funName()), err.Error())
+		return "", elog.Fatalf(chopPath(funName()), "%s", err.Error())
 	}
 	return query, nil
 }

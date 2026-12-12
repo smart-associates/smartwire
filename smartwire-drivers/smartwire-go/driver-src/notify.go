@@ -68,7 +68,7 @@ func NewListenerConn(name string, notificationChan chan<- *Notification) (*Liste
 func newDialListenerConn(d Dialer, name string, c chan<- *Notification) (*ListenerConn, error) {
 	cn, err := DialOpen(d, name)
 	if err != nil {
-		return nil, elog.Fatalf(chopPath(funName()), err.Error())
+		return nil, elog.Fatalf(chopPath(funName()), "%s", err.Error())
 	}
 
 	l := &ListenerConn{
@@ -98,7 +98,7 @@ func (l *ListenerConn) acquireSenderLock() error {
 	l.connectionLock.Unlock()
 	if err != nil {
 		l.senderLock.Unlock()
-		return elog.Fatalf(chopPath(funName()), err.Error())
+		return elog.Fatalf(chopPath(funName()), "%s", err.Error())
 	}
 	return nil
 }
@@ -138,7 +138,7 @@ func (l *ListenerConn) listenerConnLoop() (err error) {
 	for {
 		t, err := l.cn.recvMessage(r)
 		if err != nil {
-			return elog.Fatalf(chopPath(funName()), err.Error())
+			return elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		}
 
 		switch t {
@@ -238,7 +238,7 @@ func (l *ListenerConn) Ping() error {
 	}
 	if err != nil {
 		// shouldn't happen
-		return elog.Fatalf(chopPath(funName()), err.Error())
+		return elog.Fatalf(chopPath(funName()), "%s", err.Error())
 	}
 	return nil
 }
@@ -280,7 +280,7 @@ func (l *ListenerConn) sendSimpleQuery(q string) (err error) {
 // all subsequently executed queries will return an error.
 func (l *ListenerConn) ExecSimpleQuery(q string) (executed bool, err error) {
 	if err = l.acquireSenderLock(); err != nil {
-		return false, elog.Fatalf(chopPath(funName()), err.Error())
+		return false, elog.Fatalf(chopPath(funName()), "%s", err.Error())
 	}
 	defer l.releaseSenderLock()
 
@@ -296,7 +296,7 @@ func (l *ListenerConn) ExecSimpleQuery(q string) (executed bool, err error) {
 		}
 		l.connectionLock.Unlock()
 		l.cn.c.Close()
-		return false, elog.Fatalf(chopPath(funName()), err.Error())
+		return false, elog.Fatalf(chopPath(funName()), "%s", err.Error())
 	}
 
 	// now we just wait for a reply..
@@ -309,7 +309,7 @@ func (l *ListenerConn) ExecSimpleQuery(q string) (executed bool, err error) {
 			err := l.err
 			l.connectionLock.Unlock()
 			if err != nil {
-				return false, elog.Fatalf(chopPath(funName()), err.Error())
+				return false, elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			}
 			return false, nil
 		}
@@ -321,7 +321,7 @@ func (l *ListenerConn) ExecSimpleQuery(q string) (executed bool, err error) {
 			}
 			// done; err might or might not be set
 			if err != nil {
-				return true, elog.Fatalf(chopPath(funName()), err.Error())
+				return true, elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			}
 			return true, nil
 
@@ -521,7 +521,7 @@ func (l *Listener) Listen(channel string) error {
 		// resync() to take care of the rest.
 		gotResponse, err := l.cn.Listen(channel)
 		if gotResponse && err != nil {
-			return elog.Fatalf(chopPath(funName()), err.Error())
+			return elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		}
 	}
 
@@ -565,7 +565,7 @@ func (l *Listener) Unlisten(channel string) error {
 		// a response to our query.
 		gotResponse, err := l.cn.Unlisten(channel)
 		if gotResponse && err != nil {
-			return elog.Fatalf(chopPath(funName()), err.Error())
+			return elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		}
 	}
 
@@ -592,7 +592,7 @@ func (l *Listener) UnlistenAll() error {
 		// a response to our query.
 		gotResponse, err := l.cn.UnlistenAll()
 		if gotResponse && err != nil {
-			return elog.Fatalf(chopPath(funName()), err.Error())
+			return elog.Fatalf(chopPath(funName()), "%s", err.Error())
 		}
 	}
 
@@ -637,7 +637,7 @@ func (l *Listener) disconnectCleanup() error {
 	l.cn.Close()
 	l.cn = nil
 	if err != nil {
-		return elog.Fatalf(chopPath(funName()), err.Error())
+		return elog.Fatalf(chopPath(funName()), "%s", err.Error())
 	}
 	return nil
 }
@@ -683,7 +683,7 @@ func (l *Listener) resync(cn *ListenerConn, notificationChan <-chan *Notificatio
 
 		case err := <-doneChan:
 			if err != nil {
-				return elog.Fatalf(chopPath(funName()), err.Error())
+				return elog.Fatalf(chopPath(funName()), "%s", err.Error())
 			}
 			return nil
 		}
@@ -702,7 +702,7 @@ func (l *Listener) connect() error {
 	notificationChan := make(chan *Notification, 32)
 	cn, err := newDialListenerConn(l.dialer, l.name, notificationChan)
 	if err != nil {
-		return elog.Fatalf(chopPath(funName()), err.Error())
+		return elog.Fatalf(chopPath(funName()), "%s", err.Error())
 	}
 
 	l.lock.Lock()
@@ -711,7 +711,7 @@ func (l *Listener) connect() error {
 	err = l.resync(cn, notificationChan)
 	if err != nil {
 		cn.Close()
-		return elog.Fatalf(chopPath(funName()), err.Error())
+		return elog.Fatalf(chopPath(funName()), "%s", err.Error())
 	}
 
 	l.cn = cn
