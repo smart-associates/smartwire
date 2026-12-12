@@ -505,7 +505,11 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     // ---- metadata / misc ---------------------------------------------------
 
     @Override public ResultSetMetaData getMetaData() { return meta; }
-    @Override public Statement getStatement() { return statement; }
+    /** #1031: through a pooled handle, the statement object of the handle (rs.getStatement() == st). */
+    @Override public Statement getStatement() {
+        Statement f = statement == null ? null : statement.facade;
+        return f != null ? f : statement;
+    }
     @Override public SQLWarning getWarnings() { return null; }
     @Override public void clearWarnings() { }
     @Override public int getType() { return TYPE_FORWARD_ONLY; }

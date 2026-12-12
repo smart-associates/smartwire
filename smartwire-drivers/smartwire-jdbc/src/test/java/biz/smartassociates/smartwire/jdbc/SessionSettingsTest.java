@@ -906,6 +906,13 @@ public class SessionSettingsTest {
                 inSend.countDown();
                 try { Thread.sleep(1500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             };
+            // #1064 (9.10.1): a cancel request goes out only while a query waits
+            // for its 'Z', so a query of the run waits on the server here.
+            Thread q = new Thread(() -> { try { c.wire().query("DELAY"); } catch (java.io.IOException e) { System.out.println("query: " + e); } });
+            q.setDaemon(true);
+            q.start();
+            for (int i = 0; i < 100 && !f.queries.contains("DELAY"); i++) Thread.sleep(10);
+            Thread.sleep(100);
             try {
                 Thread t = new Thread(() -> { try { c.cancelRun(run); } catch (SQLException e) { System.out.println("cancel: " + e); } });
                 t.start();
@@ -917,6 +924,7 @@ public class SessionSettingsTest {
                 double ms = (System.nanoTime() - t0) / 1e6;
                 check(ms < 300, "endRun and the next beginRun do not wait for the cancel socket: " + ms + " ms");
                 t.join();
+                q.join(5000);
             } finally {
                 SmartWireConnection.beforeCancelSendForTests = null;
             }
@@ -1117,7 +1125,9 @@ public class SessionSettingsTest {
 
     static void noRoundTripWithoutSettings() throws Exception {
         try (FakeServer f = new FakeServer(); SmartWireConnection c = connect(f, Collections.emptyMap(), null)) {
-            check(f.queries.size() == 2, "no setting: only the two bootstrap statements: " + f.queries);
+            check(f.queries.size() == 3, "no setting: only the three bootstrap statements: " + f.queries);
+            // #1024: the first statement after the login names the client release (NPS 11.2 then sends JSON types).
+            check(f.queries.get(0).equals("SET CLIENT_VERSION = 'Release 12.0.5.0'"), "the first session statement is SET CLIENT_VERSION: " + f.queries);
             try (Statement s = c.createStatement()) {
                 check(s.getQueryTimeout() == 0, "default query timeout is 0 (no limit)");
             }
@@ -1126,7 +1136,7 @@ public class SessionSettingsTest {
             Properties props = new Properties();
             props.setProperty("session.application_name", "x'; DROP TABLE t; --");
             try (SmartWireConnection c = connect(f, Collections.emptyMap(), props)) {
-                check(f.queries.size() == 3, "one setting: one statement: " + f.queries);
+                check(f.queries.size() == 4, "one setting: one statement: " + f.queries);
                 for (String q : f.queries)
                     check(!outsideLiterals(q).toUpperCase().contains("DROP"), "no DROP outside a literal on the wire: " + q);
             }

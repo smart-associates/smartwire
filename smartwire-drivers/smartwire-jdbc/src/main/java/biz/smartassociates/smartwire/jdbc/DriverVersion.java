@@ -11,6 +11,9 @@ final class DriverVersion {
 
     static final String VERSION = load();
 
+    /** The JDBC specification version that the driver reports (DatabaseMetaData, Cli --version). */
+    static final int JDBC_MAJOR = 4, JDBC_MINOR = 2;
+
     private static String load() {
         java.util.Properties p = new java.util.Properties();
         try (java.io.InputStream in = DriverVersion.class.getResourceAsStream("driver-version.properties")) {

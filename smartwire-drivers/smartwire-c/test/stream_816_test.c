@@ -382,8 +382,11 @@ int main(void)
     stop();
     CHECK(strstr(sentlog, "CANCEL") == NULL, "silent server: no CancelRequest");
 
-    /* 12. A real server stall still times out (own connection; the drain
-     * deadline is short, and this fake answers no cancel). */
+    /* 12. A server stall and a timeout whose cancel cannot be sent (this
+     * session has no cancel key). (#1065, session-settings 9.9.3) A failed
+     * send is a WARNING and the statement runs on: the stream ends normally
+     * when the server answers, and no error is reported as a timeout. The
+     * timeout with a cancel that is sent is in late_cancel_1065_test. */
     start();
     C->have_key = 0;
     /* as after a real login: a non-blocking socket, so the reads poll and
@@ -397,8 +400,9 @@ int main(void)
     t0 = sw_now_ms();
     r2 = smartwire_stream_next(s);
     took = sw_now_ms() - t0;
-    CHECK(r1 == 1 && r2 == -1 && strstr(smartwire_error(C), "timed out") && took < 2000,
-          "server stall: the timeout fires (%d %d, %lld ms: %s)", r1, r2, took, smartwire_error(C));
+    CHECK(r1 == 1 && r2 == 0 && s->q.timed_out == 0 && took >= 2000 && !C->closed,
+          "server stall, cancel not sendable: the statement runs on to its end "
+          "(%d %d, %lld ms: %s)", r1, r2, took, smartwire_error(C));
     smartwire_stream_close(s);
     stop();
     sw_drain_ms = 10000;

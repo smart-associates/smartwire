@@ -9,6 +9,13 @@ ownership boundary as `build.py`/`publish.py`.
 
 - [ ] If this release changes driver behaviour, bump `version` in
       `packaging/manifest.yaml` for the affected driver(s).
+- [ ] If libnz changes, set `SMARTWIRE_VERSION` in
+      `smartwire-drivers/smartwire-c/include/smartwire.h` to the libnz
+      `version` of the manifest. `smartwire_libversion()` returns it, and
+      callers check it before they use a new field (GH #1046). Set
+      `SmartWire::VERSION` in `smartwire-drivers/smartwire-php/src/SmartWire.php`
+      to the php `version`. The packaging gate
+      `tests/test_c_header_version_1046.py` fails when they differ.
 - [ ] Set `SMARTWIRE_BUILD_NUMBER` to something that has never been used
       before and will never repeat (CI run number, or `git rev-list --count
       HEAD`). **Never leave it unset for anything that leaves this machine**

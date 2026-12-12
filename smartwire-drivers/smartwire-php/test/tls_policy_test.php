@@ -120,7 +120,10 @@ function fake_server($srv, string $pem, int $crypto, string $ciphers, string $re
             fwrite($s, 'N');
         }
         if ($crypto) {
-            stream_context_set_option($s, ['ssl' => [
+            // PHP 8.3 has stream_context_set_options() for an array; PHP 8.4
+            // deprecates the array form of stream_context_set_option().
+            $set = function_exists('stream_context_set_options') ? 'stream_context_set_options' : 'stream_context_set_option';
+            $set($s, ['ssl' => [
                 'local_cert' => $pem, 'ciphers' => $ciphers, 'security_level' => 0,
                 'verify_peer' => false, 'crypto_method' => $crypto]]);
             if (@stream_socket_enable_crypto($s, true, $crypto) !== true) {
@@ -323,7 +326,7 @@ try {
         }
         check(str_contains($msg, 'is too old') && str_contains($msg, 'version 0.2.8')
               && str_contains($msg, 'no smartwire_connect_opts2()')
-              && str_contains($msg, '0.2.9 or later'),
+              && str_contains($msg, SmartWire::MIN_LIBRARY_VERSION . ' or later'),
               "library without smartwire_connect_opts2: clear SmartWireException ($msg)");
     }
     @unlink("$stubDir/libnoopts2.so");

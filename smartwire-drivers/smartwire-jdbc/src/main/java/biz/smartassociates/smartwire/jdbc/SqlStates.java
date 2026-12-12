@@ -52,6 +52,10 @@ final class SqlStates {
 
     /** A SQLException of the subclass that matches the state of the server text. */
     static SQLException exception(String message, String serverText, Throwable cause) {
+        // #1064: the late answer of a cancel request that the next statement
+        // found first. The server cancelled, so the state is 57014.
+        if (cause instanceof biz.smartassociates.smartwire.jdbc.proto.WireConnection.LateCancelAbort)
+            return new SQLException(message, "57014", cause);
         String s = of(serverText);
         switch (s.substring(0, 2)) {
             case "42": return new SQLSyntaxErrorException(message, s, cause);
