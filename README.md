@@ -28,8 +28,11 @@ These packages are published. Each row was checked by an install from the regist
 | Node.js | [npm](https://www.npmjs.com/package/smartwire) | `smartwire` | `npm install smartwire` |
 | Ruby | [RubyGems](https://rubygems.org/gems/smartwire) | `smartwire` | `gem install smartwire` |
 | R | [r-universe](https://smart-associates.r-universe.dev/smartwire) | `smartwire` | `install.packages("smartwire", repos = c("https://smart-associates.r-universe.dev", "https://cloud.r-project.org"))` |
+| PHP | [Packagist](https://packagist.org/packages/smart-associates/smartwire) | `smart-associates/smartwire` | `composer require smart-associates/smartwire` |
 
 `smartwire-python` on [PyPI](https://pypi.org/project/smartwire-python/) is an alias that installs `smartwire`.
+
+The PHP package needs `ext-ffi` and libsmartwire 0.2.12 or later. Composer installs PHP code only: get libsmartwire from the `smartwire` package in the [installers](installers/README.md).
 
 The other drivers install from the [installers](installers/README.md) or from their folder in [`smartwire-drivers/`](smartwire-drivers/). This table gets a row when a driver reaches its registry.
 
