@@ -26,8 +26,11 @@ tap-smartwire | target-snowflake), or run under Meltano. No ODBC.
   table.
 - target re-emits STATE to stdout (Singer convention) after flushing so the
   bookmark is truthful.
-- **PyPI/Meltano-hub publication is GATED** — nothing outside our GitHub
-  until told.
+- PyPI publication: the tag `py-vasync-X.Y.Z` publishes smartwire-async,
+  smartwire-arrow and smartwire-singer together through
+  `.github/workflows/pypi-publish.yml`, after the owner approves. The
+  three packages have one version. Meltano Hub publication is still GATED:
+  nothing there until told.
 
 ## Status — COMPLETE & live-tested (2026-07-22)
 Both the NPS 7.2 lab appliance (NPS 7.2) and the NPS 11.2 lab appliance (NPS 11.2): full

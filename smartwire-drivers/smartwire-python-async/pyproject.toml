@@ -1,20 +1,62 @@
 [build-system]
-requires = ["setuptools>=61"]
+# 77 or later: the SPDX licence expression and license-files below.
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "smartwire_async"
-version = "0.3.28"
-description = "Async-native (asyncio) driver for IBM Netezza — pure stdlib, no ODBC, no threads. What asyncpg is to PostgreSQL."
-readme = "README.md"
-license = {text = "MIT"}
-authors = [{name = "Smart Associates Limited", email = "smartwire-support@smart.associates"}]
+# The PyPI project name. The import name stays smartwire_async.
+name = "smartwire-async"
+# One place for the version: smartwire_async.__version__. The three packages
+# of the release group "async" (smartwire-async, smartwire-arrow,
+# smartwire-singer) have one version; scripts/ci/python_packages.py checks it.
+dynamic = ["version"]
+description = "Async (asyncio) driver for IBM Netezza Performance Server (NPS) and IBM PureData System for Analytics: pure standard library, no ODBC, no threads."
+# PYPI.md is the PyPI page. The README of the repository is the full guide;
+# it has relative links, and PyPI shows a relative link badly.
+readme = {file = "PYPI.md", content-type = "text/markdown"}
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Smart Associates", email = "smartwire-support@smart.associates"}]
+maintainers = [{name = "Smart Associates", email = "smartwire-support@smart.associates"}]
 requires-python = ">=3.9"
 # Zero dependencies by design: asyncio/hashlib/base64/ssl/ctypes are
 # stdlib. Kerberos (optional, kerberos=True) calls the system
 # libgssapi_krb5.so.2 via ctypes at runtime -- never the 'gssapi' PyPI
 # package, which needs krb5-devel and a compiler to install.
+# scripts/ci/python_packages.py refuses a Requires-Dist here.
 dependencies = []
+# The search terms of every SmartWire package, plus the async terms.
+keywords = ["netezza", "ibm-netezza", "nps", "netezza-performance-server", "puredata",
+            "puredata-system-for-analytics", "ibm", "data-warehouse", "database", "driver",
+            "dbapi", "pep-249", "sql", "kerberos", "tls", "asyncio", "async"]
+# Only valid trove classifiers (scripts/ci/python_packages.py checks them),
+# and only the Python versions that CI or the lab runs.
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Database",
+    "Topic :: Database :: Front-Ends",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[project.urls]
+Homepage = "https://smart-associates.biz"
+Source = "https://github.com/smart-associates/smartwire"
+Documentation = "https://github.com/smart-associates/smartwire/blob/main/smartwire-drivers/smartwire-python-async/README.md"
+Issues = "https://github.com/smart-associates/smartwire/issues"
+
+[tool.setuptools]
+packages = ["smartwire_async"]
+
+[tool.setuptools.dynamic]
+version = {attr = "smartwire_async.__version__"}
 
 # #817: the SQLSTATE rules ship with the package.
 [tool.setuptools.package-data]

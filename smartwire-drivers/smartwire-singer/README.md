@@ -11,17 +11,20 @@ Verified live against **NPS 7.2** and **NPS 11.2**.
 
 ## Install
 
-`smartwire_async` is not on PyPI, so `pip` does not fetch it as a dependency.
-Install it first, then smartwire-singer. Run the command from the
-`smartwire-drivers` folder of the repository:
+```bash
+pip install smartwire-singer
+```
+
+pip also installs `smartwire-async` (the driver). This puts `tap-smartwire`
+and `target-smartwire` on the path. To install from a checkout instead, run
+this command from the `smartwire-drivers` folder of the repository:
 
 ```bash
 pip install ./smartwire-python-async ./smartwire-singer
 ```
 
-This puts `tap-smartwire` and `target-smartwire` on the path. If
-`smartwire_async` is missing, both tools stop with an `ImportError` that names
-it and shows this command.
+If `smartwire_async` is missing, both tools stop with an `ImportError` that
+names it and shows the install command.
 
 ## Use
 
@@ -248,7 +251,9 @@ tap-smartwire --config tap.json --state state.json \
   it does). A target that waits for input ends at once. Send SIGTERM, not
   SIGKILL, and give the run some seconds to end.
 
-Runs standalone or under Meltano. PyPI / Meltano-hub publication coming soon.
+Runs standalone or under Meltano. PyPI:
+[smartwire-singer](https://pypi.org/project/smartwire-singer/). Meltano Hub
+publication coming soon.
 
 ---
 Built by [Smart Associates](https://smart-associates.biz) - two decades of

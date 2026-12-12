@@ -10,17 +10,21 @@ live against **NPS 7.2** and **NPS 11.2**.
 
 ## Install
 
-`smartwire_async` is not on PyPI, so `pip` does not fetch it as a dependency.
-Install it first, then smartwire-arrow. Run both commands from the
-`smartwire-drivers` folder of the repository:
+```bash
+pip install smartwire-arrow
+pip install "smartwire-arrow[polars,duckdb]"   # optional extras
+```
+
+pip also installs `smartwire-async` (the driver) and `pyarrow`. To install
+from a checkout instead, run this command from the `smartwire-drivers`
+folder of the repository:
 
 ```bash
 pip install ./smartwire-python-async ./smartwire-arrow
-pip install ./smartwire-arrow[polars,duckdb]   # optional extras
 ```
 
 If `smartwire_async` is missing, `import smartwire_arrow` raises an
-`ImportError` that names it and shows this command.
+`ImportError` that names it and shows the install command.
 
 ## Quick start
 
@@ -261,7 +265,7 @@ na.register_duckdb(con, "sales", tbl)
 con.execute("SELECT region, sum(amt) FROM sales GROUP BY 1").fetchall()
 ```
 
-`__version__` is `"0.2.0"`.
+`__version__` is `"0.3.29"`, the version of smartwire-async.
 
 ## Scope
 
@@ -272,7 +276,7 @@ our roadmap; this covers the same practical need with far less to install.
 
 Polars is an optional extra; the Arrow→Polars bridge is `pl.from_arrow`.
 
-PyPI publication coming soon.
+PyPI: [smartwire-arrow](https://pypi.org/project/smartwire-arrow/).
 
 ---
 Built by [Smart Associates](https://smart-associates.biz) - two decades of
