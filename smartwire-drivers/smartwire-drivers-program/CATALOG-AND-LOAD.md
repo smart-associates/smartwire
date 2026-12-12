@@ -63,7 +63,7 @@ Rules for these rows:
   system bounds their size. Order `query_history` by `qh_tsubmit DESC`.
 - A user without the ADMIN privilege sees only some rows of `_v_session`,
   `_v_user` and `_v_qryhist`. That is a valid answer, not an error. Write it in
-  `notes`, with the live result for the lab user SWPW.
+  `notes`, with the live result for the lab password user (no ADMIN).
 - `external_table` normalises in SQL any option that the DDL must not repeat
   as text, for example `CASE WHEN recorddelim = chr(10) THEN NULL ELSE
   recorddelim END`. Check each normalisation live.
