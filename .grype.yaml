@@ -4,7 +4,7 @@
 exclude:
   - './scripts/ci/tests/fixtures/**'
 
-# No ignore rules. The Go floor is 1.25 since 2026-12-12, so golang.org/x/crypto
+# No ignore rules. The Go floor is 1.26 since 2026-12-12, so golang.org/x/crypto
 # and golang.org/x/net are at versions with the fixes. Grype matches go.sum by
 # module version. The govulncheck gate (scripts/ci/govulncheck_gate.py) reads
 # the call graph, in the Go CI job and in the weekly sweep.
