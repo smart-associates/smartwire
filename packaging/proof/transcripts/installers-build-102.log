@@ -1,0 +1,68 @@
+Installers, build 102 (SMARTWIRE_BUILD_NUMBER=102), 2026-12-12, on branch
+release/0.2.12-build102 (release/0.2.12-installers with origin/main merged).
+Hosts are not named here (see test_no_internal_identifiers_in_repo.py).
+
+Why:
+- The C library changed (#981, #948, #1065 and others; PR #1081):
+  libnz 0.2.12, SMARTWIRE_VERSION "0.2.12" (#1046).
+- The PHP binding changed (PR #1057): php 0.2.12, needs libnz 0.2.12.
+- JDBC 0.2.14 (PR #1086, PR #1098): the same jar as on Maven Central
+  (SHA-256 of the committed jar = the Central jar).
+- .NET 0.2.14: the code changed after 0.2.11 (PR #1055). The assembly
+  version is 0.2.14, the version of the same code on NuGet.
+- LICENSE and NOTICE: the wheel names (smartwire, smartwire-sqlalchemy,
+  smartwire-pyida 0.2.13) and the Go module path (PR #1087).
+Build 102 was never used before. This build does not tag or publish a release.
+
+Linux (rpm, deb): python3 build.py --driver <d> --format <rpm|deb>, d in
+libnz php jdbc dotnet, and --format msi for jdbc dotnet (the .wxs).
+All 10 exit 0 (508 s). rpm Release: 102. The committed jar did not change.
+  verify_artifact.py: 8 of 8 OK.
+
+Windows (msi): the 2 .wxs and the 7 referenced files as one zip over WinRM
+standard input. Zip SHA-256 and all 9 file SHA-256 matched on arrival.
+wix build -arch x64 -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext
+(WiX 5): both exit 0. ProductVersion 0.2.102. The downloaded .msi SHA-256
+equal the Windows ones.
+  verify_artifact.py: jdbc OK (2 files), dotnet OK (1).
+
+macOS (pkg): from a tar of the tracked files of the working tree (with the
+Linux pins in place) plus the Linux-built .NET assembly; tar SHA-256 checked
+on arrival; a git index built from the Linux file list (2110 files). Run
+under caffeinate:
+  libnz, php:   python3 build.py --driver <d> --format pkg
+  jdbc, dotnet: python3 build.py --driver <d> --format pkg --skip-build
+  All 4 exit 0. verify_artifact.py on the Mac: 4 of 4 OK.
+  Downloaded .pkg SHA-256 equal the Mac ones.
+  The x86_64 link of libsmartwire.dylib gives the linker warning "pointer
+  not aligned" for two constants of the Kerberos code; the arm64 link gives
+  none. Both slices link and the pkg passes verify_artifact.py.
+
+packaging/native-outputs.json: linux and portable on the Linux host, darwin
+on the Mac host with the Linux result in place (update_native_pins.py). The
+linux, portable and _note sections of the Mac result equal the Linux ones.
+
+publish.py --prune: 14 published, 0 missing. sha256sum -c SHA256SUMS: 14 OK.
+verify_installers.py --strict: 14 checked, 0 failures, 0 unverified.
+
+Artifacts (bytes):
+  macos-smartwire-0.2.12.pkg                         352855
+  macos-smartwire-dotnet-0.2.14.pkg                  194304
+  macos-smartwire-jdbc-0.2.14.pkg                    397306
+  macos-smartwire-php-0.2.12.pkg                      97885
+  redhat_fedora-smartwire-0.2.12.rpm                 161781
+  redhat_fedora-smartwire-dotnet-0.2.14.rpm          167786
+  redhat_fedora-smartwire-jdbc-0.2.14.rpm            384296
+  redhat_fedora-smartwire-php-0.2.12.rpm              79277
+  ubuntu_debian-smartwire-0.2.12.deb                 143712
+  ubuntu_debian-smartwire-dotnet-0.2.14.deb          148184
+  ubuntu_debian-smartwire-jdbc-0.2.14.deb            378824
+  ubuntu_debian-smartwire-php-0.2.12.deb              70636
+  windows-smartwire-dotnet-0.2.14.msi                897024
+  windows-smartwire-jdbc-0.2.14.msi                 1150976
+
+No build process was left on the Windows or the Mac host.
+
+Not done: an install and uninstall test of every package on each platform;
+pkgutil --expand-full of the pkgs; live appliance and Kerberos checks of the
+installed packages.
