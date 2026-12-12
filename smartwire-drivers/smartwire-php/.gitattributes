@@ -1,0 +1,12 @@
+# The mirror smart-associates/smartwire-php serves this folder to Composer.
+# A "composer install --prefer-dist" user gets the GitHub archive of a tag,
+# and GitHub leaves out each path below. So the user gets only composer.json,
+# README.md, LICENSE and src/. scripts/ci/registry_packages.py composer
+# checks that file list before packagist-publish.yml pushes the mirror.
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/INSTALL.md export-ignore
+/SKILL.md export-ignore
+/blog.html export-ignore
+/blog.md export-ignore
+/test export-ignore
