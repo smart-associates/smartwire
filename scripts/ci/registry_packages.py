@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Checks before an upload to crates.io, npm, nuget.org, rubygems.org or
-Packagist (Issue #941 and the publishing plan).
+Packagist (the publishing plan).
 
 .github/workflows/crates-publish.yml, npm-publish.yml, nuget-publish.yml,
 rubygems-publish.yml and packagist-publish.yml call this file. An upload to
