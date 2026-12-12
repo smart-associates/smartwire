@@ -1,5 +1,112 @@
 # smartwire-jdbc changelog
 
+## 0.2.14 (December 2026)
+
+- No change of the driver code. The jar no longer holds a copy of `pom.xml` and `pom.properties` (`META-INF/maven`), so a change of a build plug-in version does not change the jar.
+- Build: maven-source-plugin 3.4.0, maven-javadoc-plugin 3.12.0, maven-gpg-plugin 3.2.8 (release profile only).
+
+## 0.2.13 (December 2026)
+
+- **Fixed: a cancel request could reach the server after the end of the
+  statement (#1064).** In a transaction NPS then aborts the transaction, and
+  NPS 11.2 sends a late error. The driver read that error as the answer of
+  the next statement, so each later statement read the answer of the
+  statement before it. The query timeout and `cancel()` now hold the cancel
+  request while the driver reads bytes that are already here; the end of
+  the answer voids it. The driver sends a held cancel after a read that
+  finds no byte for 5 ms, after 8 MiB or 1 s of reads, or after 30 s. When
+  a cancel still crosses the end of the answer, the driver reads the late
+  error (it waits at most 0.5 s), fails the call with 57014, marks the
+  transaction failed and keeps the connection. `commit()` then throws
+  40000. A timeout between the BEGIN of the driver and the statement sends
+  no cancel request, and the statement is not sent.
+- **Fixed: `close()` could close the socket under a metadata query
+  (#1076).** Metadata calls, `commit()`, `rollback()`, `getSchema()` and
+  the other connection-level queries are now runs, as a statement is.
+  `close()` and `abort()` from another thread, the close of a pooled
+  connection and the close of a pooled handle send a cancel request and
+  read the answer before they go on. NPS 7.2 restarts when a client closes
+  its socket under a running query.
+- **Changed: JSON, JSONB and JSONPATH values decode as UTF-8, else LATIN9
+  (#1063).** NPS 11.2 sends these values in LATIN9 when every character
+  exists in LATIN9, and in UTF-8 otherwise. Before, a LATIN9 value with an
+  accent failed with 22021. The new connection property `json_encoding`
+  (`auto`, `utf8`, `latin9`) forces one decode. With `auto`, a LATIN9 value
+  whose bytes are also valid UTF-8 reads as the UTF-8 text.
+- **Added: DDL reconstruction (#956).**
+  `connection.unwrap(SmartWireCatalog.class)` gives `getDdl`,
+  `getDdlStatements` and `getDdlKinds` for a table, view, procedure, synonym
+  and sequence. The queries and the DDL rules come from the shipped copy of
+  `catalog-queries.json`, the file that every SmartWire driver uses.
+- **Changed: the contact address** in the blog pages of the driver folder
+  is `smartwire-support@smart.associates` (#936).
+
+## 0.2.12 (December 2026)
+
+- **Changed: the Maven name and description.** They now name the two
+  supported server product lines, as the README does.
+- **Fixed: a login with an unknown user gave SQLSTATE 08001 (#1038).** NPS
+  asks for Kerberos when it does not know the user. When the caller did not
+  ask for Kerberos, the driver now gives SQLSTATE 28000 (invalid
+  authorization). A wrong password still gives 28P01.
+- **Fixed: JSON, JSONB and JSONPATH columns had the type name OTHER
+  (#1044).** `ResultSetMetaData` now gives the names `JSON`, `JSONB` and
+  `JSONPATH`, the JDBC type `LONGNVARCHAR` and the class
+  `java.lang.String`. `getColumns` gives the same JDBC type. `getTypeInfo`
+  lists each JSON type only on an NPS release that has it (11.x); the list
+  of NPS 7.2 does not change.
+- **Added: `SmartWireDataSource` and `SmartWireConnectionPoolDataSource`
+  (#989).** They implement `javax.sql.DataSource` and
+  `javax.sql.ConnectionPoolDataSource`, with the JDBC bean properties
+  (`serverName`, `portNumber`, `databaseName`, `user`, `password`), a `url`
+  form and `setProperty` for every connection property. The close of a
+  pooled logical handle closes its statements (an open result set is read
+  to its end), rolls back an open transaction and sets auto-commit on.
+  The close waits for a statement that runs on another thread, and it
+  never sends COMMIT. It restores read-only, catalog, schema and
+  `ApplicationName` when the handle changed them through the `Connection`
+  API. The driver reads the catalog and the schema from the server before
+  the first change, and it restores them together. It restores read-only
+  last, because NPS refuses `SET CATALOG` and `SET SCHEMA` in a read-only
+  session. When a statement runs on another thread, the close cancels it
+  and waits for its end. When the statement does not end in time, the
+  close throws HYT00 and the physical connection is broken. After a failed
+  cleanup, `close()` throws the error, and `getConnection()` refuses new
+  handles with 08003. A listener gets one `connectionErrorOccurred` event
+  for each physical connection. A statement or metadata object of a closed
+  handle refuses every call with 08003 (reviews of PR #1031).
+- **Fixed: NPS 11.2 refused JSON, JSONB and JSONPATH columns (#1024).** The
+  driver now sends `SET CLIENT_VERSION = 'Release 12.0.5.0'` as the first
+  session statement. NPS 11.2 then sends these types as text. NPS 7.2
+  accepts the statement.
+- **Changed: `java -jar smartwirejdbc.jar` prints a useful help.** It says
+  how to use the jar as a JDBC driver (Maven coordinates, driver class,
+  URL, the most-used properties), then the DBeaver commands. `--version`
+  prints the driver, JDBC and Java versions. A double-click on the jar
+  shows the help in a dialog. An unknown argument exits with code 2.
+- **Added: batches on `CallableStatement` (#989).** `{call ...}` batches run
+  each call in order; each element counts as `SUCCESS_NO_INFO`. A failed
+  call, a REFTABLE result and the `{? = call ...}` form give
+  `BatchUpdateException` or SQLSTATE 0A000.
+- **Fixed: invalid UTF-8 in NCHAR, NVARCHAR, JSON and text rows is an error
+  (#996).** Before, the driver put U+FFFD in place of the bytes with no
+  error. Now the statement fails with SQLSTATE 22021, and the message names
+  the column and the type. The driver reads the answer to its end first, so
+  the connection stays open, and the transaction rule of #956 applies.
+- **Added: the connection property `char_varchar_encoding` (#956).** The
+  values are `latin9` (the default and the behaviour before), `latin1` and
+  `utf8`, with the spellings of `smartwire-python`. The property sets how
+  the driver decodes the stored bytes of a CHAR or VARCHAR value of a table
+  row. On the UTF-8 session the server sends these bytes as they are stored
+  (LATIN9), and it sends a row with no table as UTF-8 (measured on NPS 7.2
+  and 11.2). With `utf8`, bytes that are not valid UTF-8 fail the read with
+  SQLSTATE 22021, and the connection stays open. An unknown value fails the
+  connect with HY024 before a socket opens. Error 22021 does not mark the
+  transaction failed: the next statement and `commit()` work. An early close
+  of a result set drops the rest of the rows without a decode. A CHAR that the server sends
+  without its trailing spaces is now padded in bytes to the declared width
+  before the decode, so a UTF-8 value gets the correct number of spaces.
+
 ## 0.2.11 (December 2026)
 
 No change in the JDBC driver. The version string follows the release. The

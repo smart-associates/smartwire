@@ -40,10 +40,15 @@ def test_every_driver_covers_every_format():
 
 
 def test_all_versions_are_0_2_3():
-    # Package version == driver version; all five drivers declare 0.2.11
-    # (bumped from 0.1.0 for the security fixes, #36-#48).
+    # Package version == driver version. The release raises each driver that
+    # changed. (#1046) The 0.2.12 integration branch raised libnz (the C API
+    # of #981) and php, which depends on that API. The JDBC driver declares
+    # 0.2.14: it goes to Maven Central before the next release of all
+    # installers (PR #1031); its version must equal the pom version
+    # (Meta228Test). dotnet is 0.2.14, the version of the same code on NuGet.
     drivers = load_manifest(REPO_MANIFEST)
-    assert {d.version for d in drivers.values()} == {"0.2.11"}
+    assert {k: d.version for k, d in drivers.items()} == {
+        "libnz": "0.2.12", "php": "0.2.12", "jdbc": "0.2.14", "dotnet": "0.2.14"}
 
 
 def test_php_depends_on_libnz():

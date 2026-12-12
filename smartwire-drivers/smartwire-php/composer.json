@@ -3,7 +3,7 @@
   "description": "PHP driver for IBM Netezza (NPS) via FFI over the smartwire C client library (libsmartwire) — no ODBC, no PDO_ODBC bridge. The native alternative for Laravel/Symfony apps.",
   "type": "library",
   "license": "MIT",
-  "authors": [{"name": "Smart Associates Limited", "email": "info@smart-associates.biz"}],
+  "authors": [{"name": "Smart Associates Limited", "email": "smartwire-support@smart.associates"}],
   "require": { "php": ">=8.0", "ext-ffi": "*" },
   "autoload": { "psr-4": { "SmartAssociates\\SmartWire\\": "src/" } }
 }

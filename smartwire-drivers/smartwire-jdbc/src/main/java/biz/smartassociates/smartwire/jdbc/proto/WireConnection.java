@@ -172,8 +172,25 @@ public final class WireConnection {
         }
         int oldTimeout=0;
         try { oldTimeout=sock.getSoTimeout(); } catch(IOException | RuntimeException e){ return false; }
-        try { if(haveBackendKey) sendCancel(); }
-        catch(IOException | RuntimeException e){ LOG.warning("cancel after the OutOfMemoryError failed: "+e); }
+        // #1064 (9.10.1): the rest of the answer can be here already ('Z'
+        // included). The cancel waits until a read must wait for the server;
+        // the reader then sends it itself (watchedRead).
+        boolean held=false;
+        if(haveBackendKey){
+            if(watched){
+                synchronized(holdLock){
+                    Hold old=hold;
+                    if(old!=null) old.settle(Hold.VOID);   // this drain sends the one cancel of the query
+                    hold=new Hold(-1,true,true); holdBytes=0; holdReadNanos=0;
+                }
+                held=true;
+            }
+            else {
+                try { sendCancel(); }
+                catch(IOException | RuntimeException e){ LOG.warning("cancel after the OutOfMemoryError failed: "+e); }
+            }
+        }
+        boolean ok=false;
         long until=System.nanoTime()+deadlineMs*1_000_000L;
         try {
             skipBytes(skip, until);
@@ -199,13 +216,15 @@ public final class WireConnection {
                     continue;
                 }
                 skipBytes(len, until);
-                if(t=='Z') return true;
+                if(t=='Z'){ ok=true; return true; }
             }
         } catch(IOException | RuntimeException | OutOfMemoryError e){
             // Any failure of the drain (also a second OutOfMemoryError): the caller closes.
             LOG.warning("the drain after the OutOfMemoryError failed: "+e);
             return false;
         } finally {
+            // #1064: the 'Z' voids the held cancel; a failed drain sends it before the caller closes.
+            if(held){ if(ok) voidHold(true); else sendHeldBeforeClose(); }
             try { if(sock!=null && !sock.isClosed()) sock.setSoTimeout(oldTimeout); } catch(IOException ignore){ }
         }
     }
@@ -257,6 +276,16 @@ public final class WireConnection {
     }
 
     /**
+     * #1038: the login failed at authentication with no server error frame:
+     * NPS asked for Kerberos (code 2 or 7), which it also does for a user
+     * name that does not exist, and the caller did not ask for Kerberos.
+     * The SQLSTATE is 28000 (class 28: a pool must not retry), not 08001.
+     */
+    public static final class AuthenticationFailedException extends IOException {
+        public AuthenticationFailedException(String text, Throwable cause){ super(text, cause); }
+    }
+
+    /**
      * #871: a local-file refusal or error of an external-table load or unload.
      * stepsBefore is the count of statements of the SQL text that were
      * complete when the refused frame came: the tag of the refused statement
@@ -265,6 +294,33 @@ public final class WireConnection {
     public static final class ExtLocalFailure extends IOException {
         public final int stepsBefore;
         public ExtLocalFailure(String text, int stepsBefore){ super(text); this.stepsBefore=stepsBefore; }
+    }
+
+    /**
+     * #956: the connection property char_varchar_encoding. It sets how the
+     * driver turns the bytes of a CHAR or VARCHAR value of a table row (a
+     * dbos tuple) into text. NPS sends these bytes as they are stored, also
+     * on the UTF-8 session (measured live on NPS 7.2 and 11.2: '\u20ac' comes
+     * as the one byte 0xA4). A row with no table (a 'D' text row) is UTF-8
+     * on the UTF-8 session for every value: the server converts it.
+     * LATIN9 (the default) is the NPS storage encoding. LATIN1 gives the
+     * ISO 8859-1 meaning of each byte. UTF8 reads UTF-8 bytes that a loader
+     * stored, and refuses bytes that are not UTF-8.
+     */
+    public enum CharEncoding { LATIN9, LATIN1, UTF8 }
+
+    /**
+     * #956: CHAR or VARCHAR bytes of a table row that are not valid in the
+     * char_varchar_encoding (only UTF8 can refuse a byte). The driver read
+     * the answer to its 'Z', so the connection stays open and in step.
+     */
+    public static final class CharDecodeFailure extends IOException {
+        final int column;
+        /** #996: the UTF-8 type of the value (NVARCHAR, JSON, ...); null for CHAR or VARCHAR. */
+        final String utf8Type;
+        public CharDecodeFailure(String text){ super(text); this.column=-1; this.utf8Type=null; }
+        CharDecodeFailure(int column){ this(column, null); }
+        CharDecodeFailure(int column, String utf8Type){ super("column "+(column+1)); this.column=column; this.utf8Type=utf8Type; }
     }
 
     /**
@@ -415,8 +471,8 @@ public final class WireConnection {
                 + "pass against one: use sslVerify=ca with the certificate "
                 + "pinned, which still defeats an active man-in-the-middle.", e);
         }
+        in = watchedStream(ssl.getInputStream(), sock.getInputStream());   // #1064
         sock = ssl;
-        in = new BufferedInputStream(ssl.getInputStream());
         out = new BufferedOutputStream(ssl.getOutputStream());
     }
 
@@ -473,8 +529,8 @@ public final class WireConnection {
             offerOnlyForwardSecret(ssl);   // #134
             try { ssl.startHandshake(); }
             catch (javax.net.ssl.SSLHandshakeException e) { belowTls12Floor(e); noCommonForwardSecretSuite(e); staticRsaDisabled(e); throw e; }
+            in=watchedStream(ssl.getInputStream(), sock.getInputStream());   // #1064
             sock=ssl;
-            in=new BufferedInputStream(ssl.getInputStream());
             out=new BufferedOutputStream(ssl.getOutputStream());
         } catch(java.security.GeneralSecurityException e){
             throw new IOException("TLS upgrade failed: "+e.getMessage(),e);
@@ -870,7 +926,7 @@ public final class WireConnection {
         sock.setTcpNoDelay(true);
         applyKeepAlive(sock);   // #257: before the first byte, so the whole session has it
         peerAddr=sock.getInetAddress(); peerPort=sock.getPort();   // #188: the cancel dials this peer
-        in=new BufferedInputStream(sock.getInputStream()); out=new BufferedOutputStream(sock.getOutputStream());
+        in=watchedStream(sock.getInputStream(), null); out=new BufferedOutputStream(sock.getOutputStream());   // #1064
 
         // 1. version negotiation
         int version=6;
@@ -957,7 +1013,7 @@ public final class WireConnection {
             catch(LoginRejectedException e){ throw e; }
             catch(IOException e){
                 if(kerberosRequested()) throw e;
-                throw new IOException("the server asks for Kerberos login for user '"+user+"'"
+                throw new AuthenticationFailedException("the server asks for Kerberos login for user '"+user+"'"
                     +" (authentication code "+code+"). NPS sends this code also when the user name"
                     +" does not exist: check the user name, or connect with kerberos=true to use"
                     +" Kerberos. The Kerberos step failed: "+e.getMessage(), e);
@@ -992,18 +1048,25 @@ public final class WireConnection {
             else if(r=='N'){ /* notice */ }
         }
         // Session bootstrap. Setting nz_encoding to 'utf8' makes the server
-        // return EVERY text type (CHAR/VARCHAR and NCHAR/NVARCHAR/TEXT alike)
-        // as UTF-8 on this connection — verified live by raw wire capture on
-        // NPS 7.2 and 11.2. This is the non-invasive, per-session equivalent
-        // of changing the server's system encoding (no nzstop/nzstart, no
-        // effect on other clients). Once it succeeds we decode all text as
-        // UTF-8; if a server ever refused it we would fall back to the LATIN9
-        // rule (CHAR/VARCHAR = LATIN9, everything else UTF-8) that applies
-        // under the default database encoding — see Latin9 and decodeText().
+        // send a row with no table ('D' text rows: a query with no FROM,
+        // catalog views) as UTF-8 for every text type. #956 (measured live
+        // on NPS 7.2 and 11.2): a table row (dbos tuple) still carries the
+        // CHAR/VARCHAR bytes as they are stored (LATIN9 by default), so
+        // decodeDbosTuple0 decodes them with char_varchar_encoding, and
+        // NCHAR/NVARCHAR as UTF-8. The setting is per session (no
+        // nzstop/nzstart, no effect on other clients). If a server ever
+        // refused it, the query below throws and the login fails.
         // #381: the login is over. Clear the read timeout BEFORE the first
         // query: a read timeout mid-query closes the socket, and that can
         // restart NPS 7.2 (#188). Query time limits use cancel and drain.
         if(loginTimeoutMs>0) sock.setSoTimeout(0);
+        // #1024 (owner decision): the first session statement names the client
+        // release. NPS 11.2 compares it and sends JSON (from 11.0.10), JSONB
+        // (from 11.1) and JSONPATH (from 11.2) only to a client of that
+        // release or later. With no CLIENT_VERSION, a read of such a column
+        // failed with "Client does not support JSON datatype". NPS 7.2 accepts
+        // the statement too (live, #1024). A refusal fails the login.
+        query("SET CLIENT_VERSION = '" + Wire.CLIENT_VERSION + "'");
         query("set nz_encoding to 'utf8'");
         utf8Session = true;
         setDateStyleAndProbeTypmod();
@@ -1176,9 +1239,387 @@ public final class WireConnection {
                 if(left<=0) throw new java.net.SocketTimeoutException("cancel: the server did not close the cancel socket within "
                     +total+" ms, so it is not certain that the cancel was applied");
                 c.setSoTimeout((int)Math.min(Integer.MAX_VALUE,left));
-                try { if(ci.read(skip)<0) return; }
+                try { if(ci.read(skip)<0){ noteCancelSent(); return; } }
                 catch(java.net.SocketTimeoutException e){ /* the loop reports the deadline */ }
             }
+        }
+    }
+
+    // ---- #1064: no cancel after the complete answer (session-settings 9.10.1) ----
+    // A CancelRequest that reaches NPS after the 'Z' of a statement, while
+    // the session is idle in a transaction, aborts that transaction. NPS 11.2
+    // then sends an extra 'E' ("Query was cancelled.") and 'Z' (#1025). If the
+    // driver read them as the answer of the next statement, every later
+    // statement read the answer of the statement before it: wrong data that
+    // looks like success. So a cancel goes out at once only while the reader
+    // waits on the server; else it is held while the reader takes the bytes
+    // that are already here, and the 'Z' voids it.
+
+    /** 9.10.1: a probe read that finds no byte within this time sends the held cancel. Tests change it. */
+    public static volatile long lateCancelProbeMs = 5;
+    /** 9.10.1: bytes read after the cancel moment with no 'Z' that send the held cancel. */
+    public static volatile long lateCancelMaxBytes = 8L << 20;
+    /** 9.10.1: time spent in reads after the cancel moment with no 'Z' that sends the held cancel. */
+    public static volatile long lateCancelMaxReadMs = 1000;
+    /** 9.10.1: the wall-clock bound of a held cancel; it applies also when nobody reads. Tests shorten it. */
+    public static volatile long lateCancelCapMs = 30_000;
+    /** 9.10.1: the longest wait for the late 'E' after a statement whose cancel went out (in a transaction). */
+    public static volatile long lateCancelErrorWaitMs = 500;
+
+    /** Tests: runs on the query thread after the query went out, before the driver reads its answer. */
+    public static volatile java.util.function.Consumer<String> afterSendForTests;
+
+    private final Object holdLock = new Object();
+    /** The held cancel of the running query, or null. Guarded by holdLock. */
+    private Hold hold;
+    /** The reader waits in a socket read with no byte here. Guarded by holdLock. */
+    private boolean sockWaiting;
+    /** An external-table load sends its file (the reader does not read). Guarded by holdLock. */
+    private boolean extSending;
+    /** The reader is inside a socket read call, and the number of that call. Guarded by holdLock. */
+    private boolean inRead;
+    private long readSeq;
+    /** Bytes and read time since the cancel moment of the held cancel. Guarded by holdLock. */
+    private long holdBytes, holdReadNanos;
+    /** The query number that a cancel went out for (-1: none). Guarded by holdLock. */
+    private long sentGen = -1;
+    /** A cancel went out, and its late answer ('E' and 'Z') can still come. Guarded by holdLock. */
+    private boolean lateArmed;
+    /** The socket reads go through WatchedIn (false for a test stream: a cancel then goes out at once). */
+    private volatile boolean watched;
+    /** TLS: the plain socket stream under the TLS layer (bytes there are not yet decrypted). */
+    private volatile InputStream plainIn;
+
+    /**
+     * #1064: a cancel that waits for the reader. await() returns true when
+     * the cancel must go out (a probe miss, a read bound, or the wall-clock
+     * cap), false when the 'Z' voided it. Only one thread sends it (claim).
+     */
+    public final class Hold {
+        static final int WAIT=0, SEND=1, VOID=2;
+        private int state;
+        private boolean claimed;
+        /** The query number that the cancel is for. */
+        public final long gen;
+        /** true: a pause of a streamed set does not void it (Statement.cancel between two batches). */
+        final boolean untilZ;
+        /** The reader sends this cancel itself at the release (the drain of an OutOfMemoryError). */
+        final boolean inline;
+        private final long start=System.nanoTime();
+        /** The read call that was in progress at the last look (-1: none). */
+        private long seenRead=-1;
+        /** True when the reader is still inside the read call of the last look. */
+        private boolean readerStuck(){
+            synchronized(holdLock){
+                if(hold!=this) return false;
+                boolean stuck=inRead && readSeq==seenRead;
+                seenRead=inRead ? readSeq : -1;
+                return stuck;
+            }
+        }
+        Hold(long gen, boolean untilZ, boolean inline){ this.gen=gen; this.untilZ=untilZ; this.inline=inline; }
+
+        /** Wait for the release or the void; at the cap the cancel goes out. */
+        public boolean await() throws InterruptedException {
+            while(true){
+                synchronized(this){
+                    if(state!=WAIT) break;
+                    long left=lateCancelCapMs-(System.nanoTime()-start)/1_000_000L;
+                    if(left<=0){
+                        // 9.10.1: the cap also applies when nobody reads (a paused set).
+                        LOG.info("a held cancel request reached the bound of "+lateCancelCapMs+" ms; the driver sends it");
+                        state=SEND;
+                        break;
+                    }
+                    wait(Math.max(1,Math.min(left,lateCancelProbeMs)));
+                    if(state!=WAIT) break;
+                }
+                // A reader that is blocked inside one socket read (a TLS
+                // record that is only partly here) takes no probe. Look at it
+                // each probe time: a read call that did not return since the
+                // last look is a wait on the server. The look takes holdLock,
+                // so it runs outside the monitor of this hold (the reader
+                // settles a hold while it has holdLock).
+                if(readerStuck() && settle(SEND))
+                    LOG.fine("the reader waits on the server inside one read; the driver sends the held cancel");
+            }
+            boolean send;
+            synchronized(this){ send=state==SEND; }
+            if(send) unhold(this);
+            return send;
+        }
+        /** True for the one thread that may send this cancel. */
+        public synchronized boolean claim(){ if(state!=SEND || claimed) return false; claimed=true; return true; }
+        /** True when the 'Z' (or the end of the read) voided the cancel. */
+        public synchronized boolean voided(){ return state==VOID; }
+        synchronized boolean settle(int s){ if(state!=WAIT) return false; state=s; notifyAll(); return true; }
+    }
+
+    /** A hold that the 'Z' voided before it started: the answer is complete, send nothing. */
+    private Hold voidedHold(){ Hold h=new Hold(-1,false,false); h.settle(Hold.VOID); return h; }
+
+    private void unhold(Hold h){ synchronized(holdLock){ if(hold==h) hold=null; } }
+
+    /**
+     * #1064 (9.10.1): may a cancel for the running query go out now? null:
+     * yes, send at once (the reader waits on the server, an external-table
+     * load sends its file, a cancel for this query already went out, or the
+     * reads are not watched). Else a Hold: call await(), and send only when
+     * it returns true and claim() gives true. A hold that is voided at once
+     * means that the answer is complete (the 'Z' was read): send nothing.
+     * untilZ: a pause of a streamed set does not void the hold.
+     */
+    public Hold holdCancel(boolean untilZ){
+        long gen=busyGeneration();
+        synchronized(holdLock){
+            if(gen<0) return voidedHold();
+            if(!watched || sockWaiting || extSending || sentGen==gen) return null;
+            if(hold!=null && hold.gen==gen) return hold;   // 9.10.1 rule 5: one cancel send per statement
+            hold=new Hold(gen,untilZ,false);
+            holdBytes=0; holdReadNanos=0;
+            return hold;
+        }
+    }
+
+    /** Release the held cancel (caller holds holdLock); returns it when the reader must send it itself. */
+    private Hold releaseLocked(){
+        Hold h=hold;
+        if(h==null) return null;
+        hold=null;
+        h.settle(Hold.SEND);
+        return h.inline && h.claim() ? h : null;
+    }
+
+    /** Void the held cancel at the 'Z' (all), or at the end of a read call (only the holds of that read). */
+    private void voidHold(boolean atZ){
+        synchronized(holdLock){
+            Hold h=hold;
+            if(h==null || (!atZ && h.untilZ)) return;
+            hold=null;
+            h.settle(Hold.VOID);
+        }
+    }
+
+    /**
+     * #1064 (9.10.1, 9.10 step 4): a drain that ends before its 'Z' closes
+     * the socket. A held cancel goes out first, in this thread, so the
+     * server stops the query before the close (a close under a running
+     * query restarts NPS 7.2).
+     */
+    private void sendHeldBeforeClose(){
+        Hold h;
+        synchronized(holdLock){
+            h=hold;
+            if(h==null) return;
+            hold=null;
+            h.settle(Hold.SEND);
+            if(!h.claim()) return;
+        }
+        try { sendCancel(); }
+        catch(IOException | RuntimeException e){ LOG.warning("the held cancel request before the close failed: "+e.getMessage()); }
+    }
+
+    /** A cancel request went out (the server closed its socket). */
+    private void noteCancelSent(){
+        long gen=busyGeneration();
+        synchronized(holdLock){ if(gen>=0) sentGen=gen; lateArmed=true; }
+    }
+
+    /** #1064: the bytes that are here and wait for a read (TLS: also the bytes that are not yet decrypted). */
+    private int bytesHere(InputStream raw) throws IOException {
+        InputStream p=plainIn;
+        return raw.available()+(p!=null ? p.available() : 0);
+    }
+
+    /**
+     * #1064: every socket read of the session goes through here (under the
+     * BufferedInputStream). While a cancel is held, a read takes the bytes
+     * that are here (probe); a probe miss or a read bound sends the cancel.
+     * Else it marks the wait on the server, so a cancel goes out at once.
+     * A probe looks with available() only: it never loses or reorders a
+     * byte, and it does not touch the read deadline of the socket.
+     */
+    private int watchedRead(InputStream raw, byte[] b, int off, int len) throws IOException {
+        Hold inline=null;
+        boolean probe;
+        synchronized(holdLock){
+            Hold h=hold;
+            probe=h!=null && holdBytes<lateCancelMaxBytes && holdReadNanos<lateCancelMaxReadMs*1_000_000L;
+            if(h!=null && !probe){
+                LOG.info("the answer did not reach its 'Z' within the read bounds after the cancel moment; the driver sends the held cancel");
+                inline=releaseLocked();
+            }
+        }
+        if(probe){
+            long t0=System.nanoTime();
+            int n=-2;
+            try {
+                long until=t0+lateCancelProbeMs*1_000_000L;
+                while(true){
+                    if(bytesHere(raw)>0){
+                        synchronized(holdLock){ inRead=true; readSeq++; }
+                        try { n=raw.read(b,off,len); }
+                        finally { synchronized(holdLock){ inRead=false; } }
+                        break;
+                    }
+                    if(System.nanoTime()-until>=0) break;
+                    java.util.concurrent.locks.LockSupport.parkNanos(250_000L);
+                }
+            } finally {
+                synchronized(holdLock){ holdReadNanos+=System.nanoTime()-t0; if(n>0) holdBytes+=n; }
+            }
+            if(n!=-2) return n;
+            synchronized(holdLock){
+                inline=releaseLocked();   // 9.10.1: no byte within the probe time: the query still runs
+            }
+        }
+        // The reader waits on the server only when no byte is here: with
+        // bytes here, the read returns at once, and the 'Z' can be in them.
+        boolean none=bytesHere(raw)<=0;
+        synchronized(holdLock){ sockWaiting=none; inRead=true; readSeq++; }
+        try {
+            if(inline!=null){
+                try { sendCancel(); }
+                catch(IOException | RuntimeException e){ LOG.warning("the held cancel request failed: "+e.getMessage()); }
+            }
+            return raw.read(b,off,len);
+        } finally {
+            synchronized(holdLock){ sockWaiting=false; inRead=false; }
+        }
+    }
+
+    /** #1064: the session socket stream; every read goes through watchedRead. */
+    private final class WatchedIn extends InputStream {
+        private final InputStream raw;
+        WatchedIn(InputStream raw){ this.raw=raw; }
+        @Override public int read() throws IOException {
+            byte[] one=new byte[1];
+            int n;
+            do { n=read(one,0,1); } while(n==0);
+            return n<0 ? -1 : one[0]&0xFF;
+        }
+        @Override public int read(byte[] b, int off, int len) throws IOException {
+            if(len==0) return 0;
+            return watchedRead(raw,b,off,len);
+        }
+        @Override public int available() throws IOException { return raw.available(); }
+        @Override public void close() throws IOException { raw.close(); }
+    }
+
+    /** #1064: the buffered session stream over the watched socket stream. plain: TLS only, the stream under it. */
+    private InputStream watchedStream(InputStream raw, InputStream plain){
+        plainIn=plain;
+        watched=true;
+        return new BufferedInputStream(new WatchedIn(raw));
+    }
+
+    /** #1064: an external-table load sends its file: the reader does not read, so a cancel goes out at once. */
+    private void setExtSending(boolean v){
+        Hold inline=null;
+        synchronized(holdLock){
+            extSending=v;
+            if(v) inline=releaseLocked();
+        }
+        if(inline!=null){
+            try { sendCancel(); }
+            catch(IOException | RuntimeException e){ LOG.warning("the held cancel request failed: "+e.getMessage()); }
+        }
+    }
+
+    /** #1064: this query went out while the late answer of an earlier cancel could still be on the way. Guarded by holdLock. */
+    private boolean lateCarry;
+    /** #1064: the count of messages of the current answer (the late answer can only be the first). */
+    private int answerMsgs;
+
+    /** #1064: an 'E' as the first message is the late answer of an earlier cancel (no cancel went out for this query). */
+    private boolean lateCarryFor(String emsg){
+        long gen;
+        synchronized(abortLock){ gen=queryGen; }
+        synchronized(holdLock){
+            if(!lateCarry || sentGen==gen || !emsg.contains("Query was cancelled")) return false;
+            lateCarry=false; lateArmed=false;
+            return true;
+        }
+    }
+
+    private void endLateCarry(){
+        long gen;
+        synchronized(abortLock){ gen=queryGen; }
+        synchronized(holdLock){
+            if(!lateCarry) return;
+            lateCarry=false;
+            if(sentGen!=gen) lateArmed=false;   // a cancel of this query keeps its own window
+        }
+    }
+
+    /** #1064: wait at most ms for a byte of the server; true when one is here. */
+    private boolean awaitBytes(long ms) throws IOException {
+        long until=System.nanoTime()+ms*1_000_000L;
+        while(in.available()<=0 && (plainIn==null || plainIn.available()<=0)){
+            if(System.nanoTime()-until>=0) return false;
+            java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+        }
+        return true;
+    }
+
+    /** #1064: a cancel went out, and its late answer can still come. */
+    public boolean lateCancelPossible(){ synchronized(holdLock){ return lateArmed; } }
+
+    /** #1064: the next byte without a read, or -1 when none is here or the stream cannot look ahead. */
+    private int peekHere() throws IOException {
+        if(!in.markSupported() || in.available()<=0) return -1;
+        in.mark(1);
+        int b=in.read();
+        in.reset();
+        return b;
+    }
+
+    /**
+     * #1064: the late answer of a cancel that crossed the 'Z': 'E' and 'Z'
+     * after the answer. Wait at most waitMs for it, read it, and return the
+     * server text; null when none came. Bytes that are not a late 'E' mean
+     * that the protocol position is unknown: the socket closes (#740).
+     */
+    public synchronized String takeLateCancel(long waitMs) throws IOException {
+        synchronized(holdLock){ if(!lateArmed) return null; }
+        if(open!=null || !isOpen()) return null;   // a paused set reads the rest first
+        if(!awaitBytes(waitMs)) return null;
+        // Only an 'E' is the late answer. Another byte (a NOTICE that the
+        // server sends by itself) stays for the next answer, as before #1064.
+        int first=peekHere();
+        if(first>=0 && first!='E') return null;
+        String text=null;
+        for(int i=0;i<2;i++){   // a cancel and its resend can both cross the 'Z'
+            int t=readByte();
+            if(t!='E') throw malformed("0x"+Integer.toHexString(t)+" after the 'Z', where only the late answer of a cancel can come; the protocol position is unknown");
+            readN(4);
+            String m=new String(readN(readLen(0, MAX_MESSAGE_BYTES, "late error length")),StandardCharsets.UTF_8).trim();
+            int z=m.indexOf('\0'); if(z>=0) m=m.substring(0,z).trim();
+            if(text==null) text=m;
+            if(readByte()!='Z') throw malformed("the late error of a cancel came without its 'Z'");
+            readN(4); readN(readI32());
+            if(peekHere()!='E') break;
+        }
+        if(in.available()>0) throw malformed(in.available()+" unread bytes after the late answer of a cancel; the protocol position is unknown");
+        synchronized(holdLock){ lateArmed=false; }
+        LOG.warning("a cancel request reached the server after the statement had ended; server: "+text);
+        return text;
+    }
+
+    /**
+     * #1064: the late answer of an earlier cancel was waiting before this
+     * query. The driver read it and did not send the query. The message
+     * starts with "query error:" (the server answered).
+     */
+    public static final class LateCancelAbort extends IOException {
+        public final String serverText;
+        public LateCancelAbort(String serverText){ this(serverText, false); }
+        /** sent: the statement went out before the late answer came; the server ignored it in the aborted transaction. */
+        public LateCancelAbort(String serverText, boolean sent){
+            super("query error: "+serverText+" (the cancel request of an earlier statement reached the server after"
+                +" that statement had ended, and the server aborted the open transaction; "
+                +(sent ? "the server did not run this statement)" : "the driver did not send this statement)"));
+            this.serverText=serverText;
         }
     }
 
@@ -1200,11 +1641,21 @@ public final class WireConnection {
     /** #188: the number of the query that waits for its 'Z' now, or -1 when none does. */
     public long busyGeneration(){ synchronized(abortLock){ return reading ? queryGen : -1; } }
 
-    private void setReading(boolean v){ synchronized(abortLock){ if(v) queryGen++; reading=v; } }
+    private void setReading(boolean v){
+        synchronized(abortLock){ if(v) queryGen++; reading=v; }
+        // #1064 (9.10.1): the 'Z' (or the end of the answer) voids a held
+        // cancel: a cancel now would reach an idle session.
+        if(!v) voidHold(true);
+    }
 
     /** #188: true while a query waits for its 'Z'. */
     public boolean isBusy(){ synchronized(abortLock){ return reading; } }
-    public void close() throws IOException { if(sock!=null) sock.close(); }
+    public void close() throws IOException {
+        // #1064 (9.10 step 4): a close while a query still waits for its 'Z'
+        // sends a held cancel first, so the server stops the query.
+        if(isBusy()) sendHeldBeforeClose();
+        if(sock!=null) sock.close();
+    }
 
     // ---- Query + result decoding (increment 1b) --------------------------
     // Minimal result: column names, type OIDs, rows as decoded Strings. NPS
@@ -1284,6 +1735,50 @@ public final class WireConnection {
     // Governs how text column bytes are turned into Java Strings.
     private boolean utf8Session = false;
 
+    /** #956: the decode of a CHAR or VARCHAR value of a table row (see CharEncoding). */
+    public CharEncoding charVarcharEncoding = CharEncoding.LATIN9;
+    /** #956: REPORT, not REPLACE: a byte that is not UTF-8 must never become U+FFFD in silence. */
+    private final java.nio.charset.CharsetDecoder utf8Strict = StandardCharsets.UTF_8.newDecoder()
+        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT);
+    /** #956: the first CHAR or VARCHAR decode error of this answer, reported at its 'Z'. */
+    private String charFailure;
+
+    /**
+     * #1063 (session-settings 9.11): the decode of a JSON, JSONB or JSONPATH
+     * value. NPS 11.2 has no fixed wire encoding for these types: it sends
+     * LATIN9 bytes when every character of the value exists in LATIN9, and
+     * the UTF-8 bytes of the whole value otherwise. The wire has no marker.
+     * AUTO reads UTF-8 and, when the bytes are not valid UTF-8, LATIN9; it
+     * never fails. UTF8 and LATIN9 force one decode (UTF8 can refuse a byte).
+     */
+    public enum JsonEncoding { AUTO, UTF8, LATIN9 }
+    /** #1063: the connection option json_encoding. */
+    public JsonEncoding jsonEncoding = JsonEncoding.AUTO;
+
+    /** #1063: the text of a JSON, JSONB or JSONPATH value by the rule of mode. */
+    public static String decodeJson(byte[] v, JsonEncoding mode) throws java.nio.charset.CharacterCodingException {
+        if(mode==JsonEncoding.LATIN9) return Latin9.decode(v);
+        if(mode==JsonEncoding.UTF8) return Latin9.utf8(v);
+        // Strict UTF-8 first: a lossy decode would never reach the LATIN9 branch.
+        try { return Latin9.utf8(v); }
+        catch(java.nio.charset.CharacterCodingException e){ return Latin9.decode(v); }
+    }
+
+    /** #1063: the row-descriptor type of a text row is JSON, JSONB or JSONPATH. */
+    static boolean isJsonOid(int oid){ return oid==Wire.OID_JSON || oid==Wire.OID_JSONB || oid==Wire.OID_JSONPATH; }
+
+    /** #956: the text of the stored bytes of a CHAR or VARCHAR field (column index col). */
+    private String decodeChar(byte[] v, int col) throws CharDecodeFailure {
+        switch(charVarcharEncoding){
+        case LATIN1: return new String(v, StandardCharsets.ISO_8859_1);
+        case UTF8:
+            try { return utf8Strict.decode(java.nio.ByteBuffer.wrap(v)).toString(); }
+            catch(java.nio.charset.CharacterCodingException e){ throw new CharDecodeFailure(col); }
+        default: return Latin9.decode(v);
+        }
+    }
+
     private byte[] rbuf; private int rpos;
     private int gI16(){ int v=((rbuf[rpos]&0xFF)<<8)|(rbuf[rpos+1]&0xFF); rpos+=2; return v; }
     private long gI32(){ long v=((rbuf[rpos]&0xFFL)<<24)|((rbuf[rpos+1]&0xFFL)<<16)|((rbuf[rpos+2]&0xFFL)<<8)|(rbuf[rpos+3]&0xFFL); rpos+=4; return v; }
@@ -1304,10 +1799,15 @@ public final class WireConnection {
      * while NCHAR/NVARCHAR/TEXT arrive as UTF-8 — so only the char family
      * needs the LATIN9 decoder.
      */
-    private String decodeText(int oid, byte[] v){ return decodeCell(oid, v, utf8Session); }
+    private String decodeText(int oid, byte[] v) throws java.nio.charset.CharacterCodingException {
+        // #1063: the JSON types follow their own rule on the text-row path too.
+        if(isJsonOid(oid)) return decodeJson(v, jsonEncoding);
+        return decodeCell(oid, v, utf8Session);
+    }
 
-    /** The same decode as a static, so a test can run it without a socket. */
-    public static String decodeCell(int oid, byte[] v, boolean utf8Session){
+    /** The same decode as a static, so a test can run it without a socket.
+     *  #996: a value that must be UTF-8 and is not throws, never gives U+FFFD. */
+    public static String decodeCell(int oid, byte[] v, boolean utf8Session) throws java.nio.charset.CharacterCodingException {
         // #331: VARBINARY is raw bytes, not text. Decoding it as text turned
         // byte 0xFF into '?' with no error. ISO-8859-1 maps each byte to one
         // char and back, so the String cell holds the bytes without loss. The
@@ -1480,25 +1980,39 @@ public final class WireConnection {
             case NZ_DOUBLE: row[i]=trimFloat(Double.toString(Double.longBitsToDouble(leI64(rec,p)))); break;
             case NZ_FLOAT:  row[i]=trimFloat(Float.toString(Float.intBitsToFloat(leI32(rec,p)))); break;
             case NZ_BOOL: row[i]= rec[p]!=0 ? "true" : "false"; break;
-            case NZ_CHAR: {              // fixed-width CHAR: LATIN9, exactly size bytes
+            case NZ_CHAR: {              // fixed-width CHAR: stored bytes (#956), exactly size bytes
                 byte[] v=new byte[flen]; System.arraycopy(rec,p,v,0,flen);
-                row[i]=Latin9.decode(v);
+                row[i]=decodeChar(v,i);
                 break;
             }
-            case NZ_VARCHAR: case NZ_VARFIXEDCHAR: {  // LATIN9, uint16 length incl. itself
+            case NZ_VARCHAR: case NZ_VARFIXEDCHAR: {  // stored bytes (#956), uint16 length incl. itself
                 int n=varLen(rec,p);
-                byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
-                String s=Latin9.decode(v);
-                if(d.type[i]==NZ_VARFIXEDCHAR){       // CHAR stored varying: pad to declared width
-                    if(s.length()<flen) s=s+" ".repeat(flen-s.length());
-                }
-                row[i]=s;
+                // CHAR stored varying: pad to the declared width. #956: the
+                // width counts bytes, so pad the bytes before the decode. A
+                // pad of the decoded text added one space too many for each
+                // extra byte of a UTF-8 character.
+                int w=(d.type[i]==NZ_VARFIXEDCHAR && n<flen) ? flen : n;
+                byte[] v=new byte[w]; System.arraycopy(rec,p+2,v,0,n);
+                for(int k=n;k<w;k++) v[k]=' ';
+                row[i]=decodeChar(v,i);
                 break;
             }
-            case NZ_NCHAR: case NZ_NVARCHAR: case NZ_JSON: case NZ_JSONB: case NZ_JSONPATH: {
+            case NZ_JSON: case NZ_JSONB: case NZ_JSONPATH: {
+                int n=varLen(rec,p);                  // #1063: UTF-8 or LATIN9 on the wire, no marker
+                byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
+                try { row[i]=decodeJson(v, jsonEncoding); }
+                // Only json_encoding=utf8 can refuse a byte (22021, reported at 'Z').
+                catch(java.nio.charset.CharacterCodingException e){ throw new CharDecodeFailure(i, utf8TypeName(d.type[i])); }
+                break;
+            }
+            case NZ_NCHAR: case NZ_NVARCHAR: {
                 int n=varLen(rec,p);                  // UTF-8 on the wire
                 byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
-                String s=Latin9.utf8(v);
+                // #996: strict. A lossy decode gave U+FFFD for a damaged
+                // value with no error; the 'Y' handler reports the failure at 'Z'.
+                String s;
+                try { s=Latin9.utf8(v); }
+                catch(java.nio.charset.CharacterCodingException e){ throw new CharDecodeFailure(i, utf8TypeName(d.type[i])); }
                 if(d.type[i]==NZ_NCHAR) s=padNchar(s,flen);
                 row[i]=s;
                 break;
@@ -1551,6 +2065,30 @@ public final class WireConnection {
             }
         }
         return row;
+    }
+
+    /** #996: the SQL name of a UTF-8 DBOS type, for the decode error text. */
+    static String utf8TypeName(int t){
+        switch(t){
+        case NZ_NCHAR: return "NCHAR";
+        case NZ_NVARCHAR: return "NVARCHAR";
+        case NZ_JSON: return "JSON";
+        case NZ_JSONB: return "JSONB";
+        case NZ_JSONPATH: return "JSONPATH";
+        default: return "text-format";
+        }
+    }
+
+    /** #956/#996: the decode error text, reported at the 'Z' of the answer. */
+    static String charFailureText(int c, String name, String utf8Type){
+        String tail=". The server completed the SQL text, and the driver read the rest of the answer; the connection stays open";
+        if(utf8Type==null)
+            return "column "+(c+1)+" ("+name+"): the bytes of a CHAR or VARCHAR value"
+                +" are not valid UTF-8 (char_varchar_encoding=utf8). Set char_varchar_encoding to the encoding of the stored"
+                +" data: latin9 is the NPS storage encoding"+tail;
+        // #996: NPS sends this type as UTF-8, so no driver option applies: the
+        // stored value or the answer is damaged.
+        return "column "+(c+1)+" ("+name+"): the bytes of a "+utf8Type+" value are not valid UTF-8"+tail;
     }
 
     /** Drop a trailing ".0" so whole floats render like the PG text format. */
@@ -1724,6 +2262,23 @@ public final class WireConnection {
         // and close() takes no lock, so neither waits for a running query.
         if(!isOpen()) throw new IOException("connection is closed");   // rule F: a broken link closed it
         bufferOpen();   // #816: never send while a streamed answer is still on the socket
+        // #1064 (9.10.1): the late answer of a cancel that crossed the 'Z' of
+        // an earlier answer. Read it here, never as the answer of this query,
+        // and do not send this query: the server aborted the transaction.
+        boolean carry=false;
+        if(lateCancelPossible()){
+            String late=takeLateCancel(0);
+            // Not here yet: it can still be on the way. Then it comes as the
+            // first message of the answer of this query (see the 'E' handler).
+            carry=late==null;
+            if(late!=null){
+                synchronized(holdLock){ lateArmed=false; }
+                // This query has no tags and no results of its own.
+                lastTxTag=null; tagsAfterTxTag=0; sawAbortState=false;
+                lastUpdateCount=-1; lastSteps.clear(); lastDroppedSteps=0; lastNotices.clear();
+                throw new LateCancelAbort(late);
+            }
+        }
         if(remoteSourceRewrite && ANNOUNCED_CLIENT_TYPE==Wire.CLIENT_TYPE_ODBC) sql=RemoteSource.rewrite(sql);   // #107
         byte[] qb=sql.getBytes(StandardCharsets.UTF_8);
         byte[] msg=new byte[6+qb.length];
@@ -1732,6 +2287,10 @@ public final class WireConnection {
         setReading(true);   // #188: from the send until the 'Z'
         try { out.write(msg); out.flush(); }
         catch (IOException e) { setReading(false); closeQuietly(); throw e; }   // rule F: a part-sent query desyncs the session
+        synchronized(holdLock){ lateCarry=carry; }
+        answerMsgs=0;
+        java.util.function.Consumer<String> sentHook=afterSendForTests;
+        if(sentHook!=null) sentHook.accept(sql);
         lastUpdateCount=-1;
         lastSteps.clear();
         lastDroppedSteps=0;
@@ -1743,6 +2302,7 @@ public final class WireConnection {
         // The connection now stays open after a failed load, so a reason
         // that an earlier call left must never fail this healthy call.
         extRefused=null; extStepMark=-1;
+        charFailure=null;          // #956: no decode error of an older call
         unlCreated=null;           // #862: no file of an older call
         loadWatchdog=null;
         lastNotices.clear();
@@ -1774,6 +2334,7 @@ public final class WireConnection {
         while(true){
             int r=readByte();
             readN(4);                 // 4-byte marker follows every control byte
+            answerMsgs++;
             switch(r){
             case 'Z': {               // ReadyForQuery: len (always 0) + empty body
                 readN(readI32());
@@ -1783,7 +2344,11 @@ public final class WireConnection {
                 // later query read the answer of the query before it, as a
                 // success. A comment-only query gets a lone 'Z' (#149), so the
                 // next answer cannot show a stray 'Z'; only this check can.
-                if(in.available()>0) throw malformed(in.available()+" unread bytes after the 'Z' (for example a duplicate 'Z'); the protocol position is unknown");
+                // #1064: the one exception is the late answer ('E', 'Z') of a
+                // cancel that went out for this answer and crossed its 'Z'.
+                // The caller reads it (takeLateCancel), before any other query.
+                if(in.available()>0 && !(lateCancelPossible() && peekHere()=='E'))
+                    throw malformed(in.available()+" unread bytes after the 'Z' (for example a duplicate 'Z'); the protocol position is unknown");
                 setReading(false);    // #188: in step; the drain deadline no longer applies
                 synced=true;
                 // #320 (choice): a load that the driver refused locally and that
@@ -1793,6 +2358,8 @@ public final class WireConnection {
                 // Do not add the prefix here. LoadOutcome320Test guards this.
                 if(extRefused!=null){ String m=extRefused; extRefused=null;
                     throw new ExtLocalFailure(m, extStepMark>=0 ? extStepMark : p.steps.size()); }
+                // #956: a CHAR or VARCHAR value that the encoding refused.
+                if(charFailure!=null){ String m=charFailure; charFailure=null; throw new CharDecodeFailure(m); }
                 // #184: an abort with no ERROR after it must not read as success.
                 if(extAborted) throw new IOException("external table: the server aborted the load (parser abort) and sent no error text");
                 if(p.streamed!=null) p.streamed.more=false;   // #816
@@ -1830,6 +2397,11 @@ public final class WireConnection {
                 if(bmBytes>rbuf.length) throw malformed("'D' row null bitmap of "+bmBytes+" bytes in a "+rbuf.length+"-byte body");
                 byte[] bm=new byte[bmBytes]; System.arraycopy(rbuf,rpos,bm,0,bmBytes); rpos+=bmBytes;
                 String[] row=new String[n];
+                // #996: the first value that is not valid UTF-8. After a decode
+                // error no row is stored, so the decode stops; the length
+                // checks still walk the whole row.
+                int badCol=-1;
+                boolean decode = charFailure==null && !(p.discard && cur==p.streamed);
                 for(int i=0;i<n;i++){
                     boolean present=((bm[i/8]>>(7-(i%8)))&1)!=0;
                     if(!present){ row[i]=null; continue; }
@@ -1839,12 +2411,18 @@ public final class WireConnection {
                         throw malformed("'D' row value length "+inclLen+" with "+(rbuf.length-rpos)+" bytes left in the body");
                     int vlen=(int)(inclLen-4);
                     byte[] v=new byte[vlen]; System.arraycopy(rbuf,rpos,v,0,vlen); rpos+=vlen;
-                    row[i]= decodeText(cur.oids[i], v);
+                    if(!decode || badCol>=0) continue;
+                    try { row[i]= decodeText(cur.oids[i], v); }
+                    catch(java.nio.charset.CharacterCodingException e){ badCol=i; }
                 }
                 // #740: bytes after the last value are values the descriptor
                 // does not have. A silent drop gives a wrong row as a success.
                 if(rpos!=rbuf.length) throw malformed("'D' row has "+(rbuf.length-rpos)+" bytes after its "+n+" values");
                 if(p.discard && cur==p.streamed) break;   // #816: an early close keeps no row (the checks above still ran)
+                // #996: as the 'Y' case (#956): no row after a decode error;
+                // read on to the 'Z', which reports the first error.
+                if(charFailure!=null) break;
+                if(badCol>=0){ charFailure=charFailureText(badCol, cur.colNames[badCol], "text-format"); break; }
                 cur.rows.add(row); stored++;
                 if(pause(p,cur)){ p.res=res; p.stored=stored; p.unloadFile=unloadFile; return cur; }
                 break;
@@ -1877,6 +2455,23 @@ public final class WireConnection {
                 // the whole session desyncs (found live: a failed DROP TABLE
                 // made every subsequent query return the wrong response).
                 drainToReady();
+                // #1064 (9.10.1): the late answer of a cancel of an EARLIER
+                // statement that was still on the way when this query went
+                // out. The server applied that cancel before this query (the
+                // cancel socket was at EOF), so this 'E' is not the answer of
+                // this query: the answer follows. Read it too, or every later
+                // statement reads the answer of the statement before it.
+                if(answerMsgs==1 && lateCarryFor(emsg)){
+                    boolean more=awaitBytes(lateCancelErrorWaitMs*4);
+                    if(more) drainToReady();
+                    else LOG.warning("after the late answer of a cancel request the server sent no answer for this statement within "
+                        +lateCancelErrorWaitMs*4+" ms");
+                    setReading(false);
+                    synced=true;
+                    if(p.streamed!=null) p.streamed.more=false;
+                    LOG.warning("a cancel request reached the server after its statement had ended; server: "+emsg);
+                    throw new LateCancelAbort(emsg, true);
+                }
                 setReading(false);    // #188
                 synced=true;
                 if(p.streamed!=null) p.streamed.more=false;   // #816
@@ -1913,7 +2508,22 @@ public final class WireConnection {
                 if(cur==null || dbos==null) throw malformed("'Y' tuple before its row descriptor");   // #160: never an NPE
                 if(p.maxRows>0 && stored>=p.maxRows){ cur.droppedRows++; cur.cap=p.maxRows; break; }   // #161: read past, never store
                 if(p.steps.size()>=MAX_STEPS) break;    // #150: a result past the cap is not stored
-                String[] tuple=decodeDbosTuple(cur.cols());
+                // #956: after a decode error no row is stored. The answer is
+                // read on to its 'Z' (tags and transaction state as usual),
+                // and the 'Z' reports the error, so the session stays in step.
+                if(charFailure!=null) break;
+                String[] tuple;
+                try { tuple=decodeDbosTuple(cur.cols()); }
+                catch(CharDecodeFailure e){
+                    // #956 review: the drain of an early close (#816) reads
+                    // rows that the caller never asked for. A value that the
+                    // caller never reads cannot fail its read.
+                    if(p.discard && cur==p.streamed) break;
+                    int c=e.column;
+                    String name=(c>=0 && c<cur.colNames.length) ? cur.colNames[c] : "?";
+                    charFailure=charFailureText(c, name, e.utf8Type);
+                    break;
+                }
                 if(p.discard && cur==p.streamed) break;   // #816: an early close keeps no row
                 cur.rows.add(tuple); stored++;
                 if(pause(p,cur)){ p.res=res; p.stored=stored; p.unloadFile=unloadFile; return cur; }
@@ -1932,7 +2542,8 @@ public final class WireConnection {
             }
             case 'l': {                // load: server asks us to stream a client-side file up
                 if(extRefused==null) extStepMark=p.steps.size();   // #871
-                extLoadFile();
+                setExtSending(true);   // #1064: the reader does not read while the file goes up
+                try { extLoadFile(); } finally { setExtSending(false); }
                 break;
             }
             case 'x': {                // external-table parser abort
@@ -1955,7 +2566,7 @@ public final class WireConnection {
         }
         } catch (IOException e) {
             e=unlCleanup(e);   // #862: the statement failed; remove the unload file that it created
-            if(!synced) closeQuietly();
+            if(!synced){ sendHeldBeforeClose(); closeQuietly(); }   // #1064: 9.10 step 4
             if(p.streamed!=null) p.streamed.more=false;   // #816: no more rows come
             // #292: the link broke after a failed load (or the load watchdog
             // closed it). Report the local reason with the I/O error, and
@@ -1979,6 +2590,8 @@ public final class WireConnection {
         } finally {
             // #816: a paused answer is still on the socket; the session stays busy (#188).
             if(!p.paused) setReading(false);
+            else voidHold(false);   // #1064: a timer or cancel of this read call ends with it
+            endLateCarry();         // #1064: the window of a late answer ends with the first answer after it
             // #292: stop the watchdog of a failed load. This waits for a
             // cancel send in progress to end (EOF of its socket), so a late
             // cancel cannot reach the next statement (#188 F2 addendum 3).

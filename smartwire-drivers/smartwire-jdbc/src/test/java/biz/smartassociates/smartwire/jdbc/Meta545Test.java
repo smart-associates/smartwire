@@ -16,6 +16,8 @@ public class Meta545Test {
         FakeWire f = new FakeWire();
         f.T("NAME", "ATTNAME", "FORMAT_TYPE", "ATTNUM", "ATTNOTNULL", "SCHEMA", "DATABASE", "DESCRIPTION", "COLDEFAULT")
             .D("T", "ID", "INTEGER", "1", "t", "ADMIN", "SWTEST", null, null).C("SELECT").Z();
+        // #1044: getTypeInfo reads the server release first; 11.2 adds the JSON rows.
+        f.T("VERSION").D("Release 11.2.1.10 [Build 300]").C("SELECT").Z();
         DatabaseMetaData md = new SmartWireDatabaseMetaData(f.connection(), null);
         eq("nullsAreSortedHigh", md.nullsAreSortedHigh(), false);
         eq("nullsAreSortedLow", md.nullsAreSortedLow(), true);

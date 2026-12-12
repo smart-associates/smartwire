@@ -54,7 +54,7 @@ Result values are UTF-8 C strings. A `NULL` pointer is SQL NULL.
 
 | Name | Kind | Meaning |
 |---|---|---|
-| `SMARTWIRE_VERSION` | macro | Version the caller compiled against, for example `"0.2.9"`. |
+| `SMARTWIRE_VERSION` | macro | Version the caller compiled against, for example `"0.2.12"`. It equals the libnz release version (#1046). |
 | `smartwire_conn` | opaque struct | An open connection. One statement in flight at a time. |
 | `smartwire_result` | opaque struct | A fully fetched result set. Free it with `smartwire_result_free()`. |
 | `smartwire_stream` | opaque struct | A row-by-row reader. See [Large results: streams](#large-results-streams-816). |
@@ -98,6 +98,9 @@ Zero the struct with `memset(&o, 0, sizeof o)` and set only what you need. Every
 | `tcp_keepalive_idle` | `int` | `0` (60 s) | Idle seconds before the first probe. Allowed 1 to 32767. |
 | `tcp_keepalive_interval` | `int` | `0` (15 s) | Seconds between probes. Allowed 1 to 32767. |
 | `tcp_keepalive_count` | `int` | `0` (4) | Unanswered probes before the OS drops the link. Allowed 1 to 127. |
+| `char_varchar_encoding` | `const char *` | `NULL` (LATIN9) | The decode of CHAR and VARCHAR table columns: `"latin9"`, `"latin1"` or `"utf8"`. Read only by `smartwire_connect_opts2()`. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-948). |
+| `session` | `const char *const *` | `NULL` (none) | Session settings of this connection: name, value pairs that end with a `NULL` name. Read only by `smartwire_connect_opts2()`. See [Session settings](#session-settings-981). |
+| `json_encoding` | `const char *` | `NULL` (auto) | The decode of JSON, JSONB and JSONPATH values: `"auto"`, `"utf8"` or `"latin9"`. Read only by `smartwire_connect_opts2()`. See [JSON, JSONB and JSONPATH encoding](#json-jsonb-and-jsonpath-encoding-1063). |
 
 A value out of range fails the connect. See [TCP keepalive](#tcp-keepalive-257), [TLS floor](#tls-floor-179) and [TLS forward secrecy](#tls-forward-secrecy-134).
 
@@ -141,7 +144,8 @@ smartwire_conn *c = smartwire_connect_opts2(&o, sizeof o,
 | `smartwire_result *smartwire_query_multi(smartwire_conn *c, const char *sql)` | first result, or `NULL` | Run SQL and read one result per statement. |
 | `smartwire_result *smartwire_next_result(smartwire_conn *c)` | next result, or `NULL` | The next result of the last `smartwire_query_multi()`. Read to `NULL`, then check `smartwire_error()`. |
 | `long long smartwire_update_count(const smartwire_conn *c)` | row count, `-1` if none | Affected rows of the last statement. For a multi-statement text it is the total of the INSERT, UPDATE and DELETE counts. `-1` for a `NULL` handle. |
-| `int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen)` | `0`, `1` or `-1` | Cancel the running statement. Thread-safe. `0` request sent, `1` no statement runs, `-1` error (`errbuf` may be `NULL`). Do not call `smartwire_close()` while another thread is in a call on `c`. |
+| `int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen)` | `0`, `1` or `-1` | Cancel the running statement. Thread-safe. `0` request sent or held, `1` no statement runs or its answer is complete, `-1` error (`errbuf` may be `NULL`). Do not call `smartwire_close()` while another thread is in a call on `c`. See [Cancel and the complete answer](#cancel-and-the-complete-answer-1065). |
+| `int smartwire_cancel_signal(smartwire_conn *c)` | `0`, or `-1` for `NULL` | The cancel for a signal handler: it sets one atomic flag (async-signal-safe). The query thread takes the flag at its next read or within 200 ms, then cancels as `smartwire_cancel()` does. |
 
 `smartwire_query()`, `smartwire_query_params()` and `smartwire_query_multi()` return `NULL` for an empty SQL text, a `NULL` `sql`, a statement in a failed transaction (SQLSTATE `25P02`) and a statement error. Read the reason with `smartwire_error()`. After a server error the connection stays usable. After an I/O error the connection closes and the error ends with `; connection closed`. The rules for COMMIT and multi-statement text are in [Multi-statement SQL, transactions and notices](#multi-statement-sql-transactions-and-notices-153).
 
@@ -179,7 +183,7 @@ The result owns every pointer it returns. The pointers stay valid until `smartwi
 | `int smartwire_ncols(const smartwire_result *r)` | count | Number of columns. |
 | `int smartwire_nrows(const smartwire_result *r)` | count | Number of rows. |
 | `const char *smartwire_col_name(const smartwire_result *r, int col)` | name, or `NULL` | Column name. |
-| `int smartwire_col_oid(const smartwire_result *r, int col)` | type OID, or `-1` | PG-style type OID (INT4 23, VARCHAR 1043, NUMERIC 1700, DATE 1082, TIMESTAMP 1114, BOOL 16). |
+| `int smartwire_col_oid(const smartwire_result *r, int col)` | type OID, or `-1` | PG-style type OID (INT4 23, VARCHAR 1043, NUMERIC 1700, DATE 1082, TIMESTAMP 1184 (as NPS 7.2 and 11.2 send it, #985), BOOL 16). |
 | `const char *smartwire_value(const smartwire_result *r, int row, int col)` | UTF-8 text, or `NULL` | Cell value. `NULL` is SQL NULL, and also a bad index. |
 | `long long smartwire_value_len(const smartwire_result *r, int row, int col)` | byte length, or `-1` | Byte length. Use it for BINARY and VARBINARY values that hold a NUL byte. `-1` is SQL NULL or a bad index. |
 | `const char *smartwire_result_tag(const smartwire_result *r)` | tag, or `NULL` | Command tag of the statement, for example `"INSERT 0 5"`. `NULL` for comment-only SQL. |
@@ -211,6 +215,64 @@ if (rc < 0) fprintf(stderr, "%s\n", smartwire_stream_error(s));
 smartwire_stream_close(s);
 ```
 
+### Transactions, typed values, prepared statements and batches (#981)
+
+The header `smartwire.h` has the full contract of each function.
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `int smartwire_begin(smartwire_conn *c)` | `0` or `-1` | Send BEGIN. With a transaction open, nothing is sent (SQLSTATE `25001`). |
+| `int smartwire_commit(smartwire_conn *c)` | `0` or `-1` | Send COMMIT. With no transaction, nothing is sent (`25P01`). A FAILED transaction is rolled back and the call fails (`40000`). |
+| `int smartwire_rollback(smartwire_conn *c)` | `0` or `-1` | Send ROLLBACK, also with no transaction open. |
+| `int smartwire_get_int64`, `_get_double`, `_get_bool`, `_get_numeric`, `_get_bytes`, `_get_datetime` | `SMARTWIRE_OK`, `SMARTWIRE_NULL`, `SMARTWIRE_EINDEX` or `SMARTWIRE_ECONVERT` | Typed value of a cell. A value that does not convert exactly is an error, never a zero. |
+| `smartwire_stream *smartwire_stream_open_params(...)` | stream, or `NULL` | A stream with `?` parameters. |
+| `smartwire_stmt *smartwire_prepare(smartwire_conn *c, const char *sql)` | statement, or `NULL` | Scan the SQL once for reuse. |
+| `smartwire_stmt_execute`, `smartwire_stmt_stream`, `smartwire_stmt_nparams`, `smartwire_stmt_free` | | Run, stream, count or free a prepared statement. |
+| `int smartwire_execute_batch(c, st, nsets, params, counts, failed_set)` | `0` or `-1` | Many parameter sets of ONE INSERT, UPDATE or DELETE. All or none: a failed set rolls back every set. Use an external table for bulk data. |
+
+### Catalog and DDL (#948)
+
+| Function | Returns | Purpose |
+|---|---|---|
+| `smartwire_result *smartwire_catalog_query(c, key, params)` | result, or `NULL` | Run one query of `catalog-queries.json` by its key. `params` is a NULL-ended list of name, value pairs. |
+| `smartwire_catalog_databases(c, pattern)` | result, or `NULL` | The databases. |
+| `smartwire_catalog_schemas(c, database, schema_pattern)` | result, or `NULL` | The schemas. |
+| `smartwire_catalog_tables`, `_views`, `_procedures`, `_synonyms`, `_sequences` `(c, database, schema_pattern, name_pattern)` | result, or `NULL` | The objects of one kind. A pattern `NULL` matches every name. |
+| `smartwire_catalog_columns(c, database, schema, relation)` | result, or `NULL` | The columns of one table or view. |
+| `smartwire_catalog_keys(c, kind, database, schema, relation)` | result, or `NULL` | The key columns of one table. `kind` is `"primary"`, `"unique"`, `"foreign"` or `"referencing"`. |
+| `smartwire_result *smartwire_catalog_ddl(c, object, params)` | result, or `NULL` | The DDL of one table, view, procedure, synonym or sequence: one row for each statement. |
+
+## Session settings (#981)
+
+The library applies NPS session settings (time zone, client name, priority, optimizer switches, query timeout and more) to every new connection. `smartwire-drivers/session-settings.json` is the list of settings, and `docs/session-settings.md` is the contract that all drivers follow. The library carries a copy of the catalog; `make check` fails when the copy differs (`tools/gen_session_catalog.py` writes it).
+
+Four sources give settings, lowest first. A higher source replaces the value of a lower one, setting by setting.
+
+1. The machine file `/etc/smartwire/session.conf`.
+2. The user file `~/.smartwire/session.conf`.
+3. The environment variables `SMARTWIRE_SESSION_<NAME>`, for example `SMARTWIRE_SESSION_TIME_ZONE=Europe/Warsaw`.
+4. The connection: `smartwire_opts.session` with `smartwire_connect_opts2()`.
+
+The files and the environment apply to every connect entry point. `SMARTWIRE_SESSION_MACHINE_FILE` and `SMARTWIRE_SESSION_USER_FILE` replace the file paths, and an empty value switches the file off. `SMARTWIRE_SESSION_CATALOG` names a site catalog that switches rows on or off or adds `SET` rows.
+
+```c
+const char *const sess[] = { "time_zone", "Europe/Warsaw",
+                             "client_application_name", "Finance ETL",
+                             "query_timeout", "600", NULL };
+o.session = sess;
+smartwire_conn *c = smartwire_connect_opts2(&o, sizeof o, 0, err, sizeof err);
+```
+
+- The library checks every name, value and file before any network I/O. An unknown name, an inactive row, a bad value, a name given twice in one source, or an unsafe file fails the connect, and no socket opens.
+- A file is unsafe when it or its folder is a symbolic link, when it is group-writable or world-writable, or when its owner is wrong. The machine file and the site catalog must be owned by root. The user file must be owned by the current user or root.
+- After the login the library runs one `SET` statement for each setting, in the `rule_order` of the catalog. A failed `SET` closes the connection, and the error gives the setting name, the server text and the source.
+- No setting means no extra statement.
+- `query_timeout` (seconds) is the default of `smartwire_set_query_timeout()`, which replaces it.
+- The file format is the Python `configparser` format, as the Python driver reads it: `[section]` headers, `key = value`, `#` and `;` comments (also after a header), and an indented line continues the value of the key above it. Text after a header that is not a comment is refused.
+- An older library ignores `smartwire_opts.session`. Check that `smartwire_libversion()` is 0.2.12 or later before you rely on it.
+- (#1024) Before the settings, the library sends `SET CLIENT_VERSION = 'Release 12.0.5.0'` as the first statement of each session. NPS 11.2 refuses JSON, JSONB and JSONPATH columns to an older or missing client version.
+- Limits: the library writes no DEBUG log of the applied settings (it has no logger), and it parses the site catalog on every connect.
+
 ## Feature matrix (all live-tested on NPS 7.2 and 11.2)
 
 | Capability | Status |
@@ -222,7 +284,7 @@ smartwire_stream_close(s);
 | Affected-row counts (`smartwire_update_count`) | ✅ |
 | External tables (bulk load AND unload) + .nzlog/.nzbad | ✅ |
 | TLS (`security_level` 2/3, incl. NPS 7 self-signed certs) | ✅ TLS 1.2 or later, OpenSSL security level 1 (#179) |
-| UTF-8 everywhere (LATIN9 transcoded in-library) | ✅ |
+| UTF-8 everywhere (LATIN9 transcoded in-library; LATIN1 or UTF-8 with `char_varchar_encoding`) | ✅ |
 | Zero-dependency build (`-DSMARTWIRE_NO_TLS`) | ✅ |
 
 ## TCP keepalive (#257)
@@ -244,6 +306,165 @@ the idle time with `TCP_KEEPALIVE`. A platform that lacks an option fails the
 connect for a non-default value of it, and keeps the OS value for a default.
 A statement in flight on a link that keepalive found dead reports a lost
 connection; a COMMIT reports that its outcome is unknown.
+
+## CHAR and VARCHAR encoding (#948)
+
+An NPS database stores CHAR, VARCHAR and VARFIXEDCHAR in one byte per
+character, normally LATIN9 (ISO 8859-15). The library decodes these bytes to
+UTF-8 with the encoding that `smartwire_opts.char_varchar_encoding` names.
+NCHAR and NVARCHAR are always UTF-8, and this option does not change
+them. JSON, JSONB and JSONPATH follow `json_encoding`
+([JSON, JSONB and JSONPATH encoding](#json-jsonb-and-jsonpath-encoding-1063)).
+
+| Value (case is ignored) | Decode |
+|---|---|
+| `NULL` (default), `"latin9"`, `"latin-9"`, `"iso-8859-15"` | LATIN9. Byte 0xA4 is `€`. |
+| `"latin1"`, `"latin"`, `"iso-8859-1"` | LATIN1 (ISO 8859-1). Byte 0xA4 is `¤`. |
+| `"utf8"`, `"utf-8"` | The bytes are UTF-8 text. Use this when an application wrote raw UTF-8 bytes into CHAR or VARCHAR columns. |
+
+- Any other value, also `""`, fails the connect before any network I/O.
+- Under `"utf8"`, a value whose bytes are not valid UTF-8 fails the
+  statement. The error names the column and the first bad byte, and starts
+  with `invalid character data (SQLSTATE 22021)`; `smartwire_sqlstate()`
+  gives `22021`. The value never becomes NULL, an empty string or a
+  replacement character. The library reads the server answer to its end
+  first, so the next statement on the same connection works.
+- When the server also sends an error after the bad value (for example a
+  division by zero in a later row), the server error comes first, with its
+  SQLSTATE, and the decode error follows after `; also: `. In a
+  transaction, the transaction is then failed, as after any server error.
+- In a stream, `smartwire_stream_next()` returns -1 at the bad row, but
+  only after it has read and dropped the rest of the statement. It sends no
+  cancel (the #816 decision: only `smartwire_cancel()` and the query timeout
+  cancel). So a bad byte early in a big stream blocks the call for the whole
+  transfer. Use `smartwire_set_query_timeout()` to limit that time.
+- Only `smartwire_connect_opts2(opts, sizeof *opts, flags, ...)` reads the
+  field, and only when the stated size covers it. The other entry points use
+  LATIN9.
+- Text rows (a SELECT with no FROM) carry the session encoding, UTF-8, so
+  the option does not apply to them.
+
+```c
+smartwire_opts o;
+memset(&o, 0, sizeof o);
+o.host = "nps.example.com"; o.port = 5480; o.database = "DEVELOPMENT";
+o.user = "admin"; o.password = "secret";
+o.char_varchar_encoding = "utf8";
+char err[512];
+smartwire_conn *c = smartwire_connect_opts2(&o, sizeof o, 0, err, sizeof err);
+```
+
+## Catalog API and DDL reconstruction (#948)
+
+The catalog queries and the DDL rules are data. The library holds a copy of
+the shared file `smartwire-drivers/catalog-queries.json` (`make check` fails
+when the copy is stale) and holds no catalog SQL of its own. For each key,
+the library takes the first active row, in `rule_order`, whose `min_nps` and
+`max_nps` hold the NPS version of the session. The library reads the version
+once for each connection, with the query `nps_version` of the file.
+
+```c
+smartwire_result *t = smartwire_catalog_tables(c, NULL, "ADMIN", "SALES%");
+for (int i = 0; t && i < smartwire_nrows(t); i++)
+    printf("%s.%s\n", smartwire_value(t, i, 1), smartwire_value(t, i, 2));
+smartwire_result_free(t);
+
+const char *p[] = { "schema", "ADMIN", "relation", "SALES_2026", NULL };
+smartwire_result *d = smartwire_catalog_ddl(c, "table", p);
+if (!d) fprintf(stderr, "%s\n", smartwire_error(c));
+for (int i = 0; d && i < smartwire_nrows(d); i++)
+    puts(smartwire_value(d, i, 0));        /* CREATE TABLE ...; COMMENT ON ...; */
+smartwire_result_free(d);
+```
+
+- A name is the name as NPS stores it: an unquoted name is upper case. Do
+  not add quotes. The library quotes an identifier and binds every other
+  value as a literal.
+- A pattern is a LIKE pattern. NPS takes the backslash as the escape
+  character: `I948\_%` matches `I948_T` and not `I948XT`.
+- `database` names another database of the same appliance. `NULL` is the
+  current database.
+- A failure is never an empty result. An unknown key or parameter, a
+  required parameter with no value and an empty identifier return `NULL`,
+  and the library sends nothing. A server error returns `NULL` with the
+  server text. A lookup of one object that finds no row returns `NULL`
+  ("no such object"). A list with no match returns a result with 0 rows.
+- The result columns of each key are the `columns` of its row in the file.
+- The DDL parameters: `table` takes `schema` and `relation`; `view` takes
+  `schema` and `view`; `procedure` takes `schema`, `procedure` and
+  `arguments` (the text of the ARGUMENTS column, for example `(INTEGER)`);
+  `synonym` takes `schema` and `synonym`; `sequence` takes `database`,
+  `schema` and `sequence`.
+- The DDL names the schema and not the database. A rule refuses an object
+  that it cannot rebuild (an EXTERNAL TABLE, a TEMP TABLE). The DDL of a
+  table with a foreign key needs the referred table first.
+- **Review the DDL of an object that another user owns before you run it.**
+  A column default, a view definition and a procedure source are text that
+  the owner wrote, and they run with your rights. The library refuses
+  catalog text that would end its statement and start another one: a `;`
+  outside a literal or a comment (one `;` at the end of a view definition
+  is allowed), a literal, a quoted name or a comment with no end, and
+  `END_PROC` in a procedure source. The library cannot judge what the text
+  itself does.
+- A list reads the view of one database. The file also names an `_xdb` view
+  for some lists; the library does not use it.
+- Live proof on NPS 7.2 and 11.2 (`build/live_948_catalog_e2e`): for a
+  table with keys, defaults, comments, DISTRIBUTE ON and ORGANIZE ON, a
+  view, a synonym, a sequence and a procedure, the library built the DDL,
+  dropped the object, ran the DDL and got the same DDL and the same catalog
+  rows again.
+
+## JSON, JSONB and JSONPATH encoding (#1063)
+
+NPS 11.2 has no fixed wire encoding for JSON, JSONB and JSONPATH values
+(measured). When every character of a value exists in LATIN9, the server
+sends the value in LATIN9. When one character does not, the server sends the
+UTF-8 bytes of the whole value. The wire has no marker. NPS 7.2 has no JSON
+types.
+
+`smartwire_opts.json_encoding` selects the decode:
+
+| Value (case is ignored) | Decode |
+|---|---|
+| `NULL`, `"auto"` | UTF-8 when the bytes are valid UTF-8, else LATIN9. Never an error. The default. |
+| `"utf8"`, `"utf-8"` | UTF-8 only. Other bytes fail the statement with `(SQLSTATE 22021)` and the column. The connection stays open, and the error alone does not fail an open transaction. |
+| `"latin9"`, `"latin-9"`, `"iso-8859-15"` | LATIN9 only. Never an error. |
+
+- Any other value, also `""`, fails the connect before any network I/O.
+- The rule is the same for table rows and for text rows (a cast with no
+  FROM).
+- Limit of the server under `auto`: a LATIN9 value whose bytes are also
+  valid UTF-8 (for example the two characters of the bytes `c3 a9`) reads as
+  the UTF-8 character. The bytes cannot show this case.
+- Only `smartwire_connect_opts2()` reads the field, and only when the stated
+  size covers it. The other entry points use `auto`.
+
+## Cancel and the complete answer (#1065)
+
+A CancelRequest that reaches NPS after the end of a statement, while a
+transaction is open, aborts that transaction (measured on NPS 11.2). The
+server then sends a late error after the answer. So the query timeout,
+`smartwire_cancel()` and `smartwire_cancel_signal()` follow these rules:
+
+- The library sends the cancel at once when the query thread waits for the
+  server, when an external-table load sends its file, or when a cancel of
+  this statement went out before.
+- When bytes of the answer are already received, the library holds the
+  cancel and reads on. It sends the held cancel at the first of: no byte for
+  5 ms; 8 MiB read; 1 s of reading; 30 s of wall-clock time. A timer thread
+  of the library keeps the 30 s bound, also when the caller does not read (a
+  paused stream).
+- When the reader reads the end of the answer first, the cancel is void:
+  nothing is sent, and the call returns its result.
+- A held cancel that cannot be sent later gives a WARNING on stderr, and the
+  statement runs on. The same holds for the cancel of a query timeout.
+- A cancel can still cross a complete answer, for example at the 30 s
+  bound. In a transaction the library then reads the late error: it waits at
+  most 0.5 s at the end of the call and looks again before the next
+  statement. The call fails as a cancelled call (SQLSTATE `57014`), the
+  transaction is FAILED, and the connection stays open. The next statement
+  fails with `25P02`. A COMMIT is rolled back and fails with `40000`.
+  ROLLBACK works.
 
 ## Failed local-file load (#292)
 

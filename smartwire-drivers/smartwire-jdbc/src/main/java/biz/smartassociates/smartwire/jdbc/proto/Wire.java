@@ -98,5 +98,8 @@ public final class Wire {
             OID_ABSTIME = 702, OID_BPCHAR = 1042, OID_VARCHAR = 1043,
             OID_DATE = 1082, OID_TIME = 1083, OID_TIMESTAMP = 1114,
             OID_NUMERIC = 1700, OID_NCHAR = 2522, OID_NVARCHAR = 2530,
-            OID_BOOL = 16, OID_BYTEA = 17;
+            OID_BOOL = 16, OID_BYTEA = 17,
+            // #1044: NPS 11.x sends these to a client of release 11.0.10 or
+            // later (SET CLIENT_VERSION, #1024). The values are UTF-8 text.
+            OID_JSON = 2652, OID_JSONB = 2653, OID_JSONPATH = 2654;
 }

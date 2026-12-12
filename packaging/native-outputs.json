@@ -1,15 +1,15 @@
 {
-  "_note": "Build 101 (0.2.11, branch fix/908-908-packaging-batch): linux and portable from the Linux build host; darwin from the Mac build host",
+  "_note": "Build 102 (libnz 0.2.12, php 0.2.12, jdbc 0.2.14, dotnet 0.2.14, branch release/0.2.12-build102): linux and portable from the Linux build host; darwin from the Mac build host",
   "darwin": {
-    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "11afce103114cdac76702cfcb7e2c3259ae48d2cfa0ca33bffbe9072f471e5e1",
-    "smartwire-drivers/smartwire-c/build/libsmartwire.dylib": "a434974e3ad29a4ec2d5cd337ca4d3d777ccea4649f3e05a663705fee7042a73"
+    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "0145500551b903d23a6c300e6d68c32d07f456e0dce851a97fcc8555f846d65a",
+    "smartwire-drivers/smartwire-c/build/libsmartwire.dylib": "7c05795f61f98636fbb24c947f0a50977af58ae51c32076435d2ef90c6a7592d"
   },
   "linux": {
-    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "2e17fe9f4b1d5cd94ee7d4941fb7128a8b00a9f4d580400115a2764a0e4762ee",
-    "smartwire-drivers/smartwire-c/build/libsmartwire.so": "992aa820137e24f6dcc5c707bda821848f75b3a63a0802b0194a16661a3ef607",
-    "smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe": "80cd0e67de21b011cf289d7275071003875064d9e86b3227249671fa47ccdf1d"
+    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "cd7c651dcd4ecac9009f4cfb86746e161be333ff51844bfba64c440cc168cc2a",
+    "smartwire-drivers/smartwire-c/build/libsmartwire.so": "dc478bf244b8bcb1fb7bf604ecc2a224746a496f99e58e3d9ce1608b4a60b58a",
+    "smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe": "46720bac22b2306fa0c60a3c67a910afc3c2a9521f28b8767f52ca4c53fc692a"
   },
   "portable": {
-    "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll": "5a6c976381158787fdd559a843e7c9186b6a6a25dc1b899a0bd1327738ddc423"
+    "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll": "33e8414e2ea9469306d376d1f4ec4bafe3ec6a9761e12b6a13475050d3696f0d"
   }
 }

@@ -45,12 +45,13 @@ function fake_server($srv, string $path): void
         fwrite($s, 'N');
     }
     fwrite($s, "R\0\0\0\0" . $z);
-    $queries = 0;
     for (;;) {
         read_n($s, 5);
-        while (read_n($s, 1) !== "\0") {}
-        $queries++;
-        if ($queries <= 2) { fwrite($s, $z); continue; }
+        $sql = '';
+        while (($ch = read_n($s, 1)) !== "\0") $sql .= $ch;
+        // session bootstrap (#1024: CLIENT_VERSION, nz_encoding, DateStyle):
+        // every SET statement gets a bare ReadyForQuery
+        if (stripos($sql, 'set ') === 0) { fwrite($s, $z); continue; }
         // 'u' marker, 4-byte header, 26 skipped bytes, int32 len, path; then 'U' data
         fwrite($s, 'u' . "\0\0\0\0" . str_repeat("\0", 26) . pack('N', strlen($path)) . $path);
         read_n($s, 4);                                   // client ack

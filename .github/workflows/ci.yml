@@ -731,6 +731,11 @@ jobs:
       # (#1020) catalog API and DDL from catalog-queries.json, equal to the reference reader
       - run: perl smartwire-perl/test/catalog_1020_test.pl
       - run: make -C smartwire-c all
+      # (#1033) every PHP connect reads the session files: the PHP steps
+      # below run with both files switched off (an empty path)
+      - run: |
+          echo "SMARTWIRE_SESSION_MACHINE_FILE=" >> "$GITHUB_ENV"
+          echo "SMARTWIRE_SESSION_USER_FILE=" >> "$GITHUB_ENV"
       - run: php -d ffi.enable=1 smartwire-php/test/local_data_dir_test.php
       # (#656) an unload never replaces a file without setUnloadOverwrite(true)
       - run: php -d ffi.enable=1 smartwire-php/test/unload_overwrite_656_test.php
@@ -740,6 +745,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/auth_code2_786_test.php
       # (#664) no-FROM BOOLEAN and VARBINARY match the table path
       - run: php -d ffi.enable=1 smartwire-php/test/text_row_types_664_test.php
+      # (#1005) invalid UTF-8 in NVARCHAR and text rows reaches PHP as SQLSTATE 22021
+      - run: php -d ffi.enable=1 smartwire-php/test/utf8_strict_1005_test.php
       # (#175) multi-statement results, notices, transaction status, SQLSTATE
       - run: php -d ffi.enable=1 smartwire-php/test/multi_result_test.php
       - run: php -d ffi.enable=1 smartwire-php/test/rowcount_total_635_test.php
@@ -747,6 +754,20 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/tls_policy_test.php
       # (#188) query timeout: cancel request and drain, not a socket close
       - run: php -d ffi.enable=1 smartwire-php/test/cancel_test.php
+      # (#985) cancel() inside a stream: CancelRequest, 57014, the connection stays usable
+      - run: php -d ffi.enable=1 smartwire-php/test/cancel_985_test.php
+      # (#985) beginTransaction/commit/rollBack/transaction(): 25001, 25P01, 40000, 22021 keeps the transaction
+      - run: php -d ffi.enable=1 smartwire-php/test/transaction_985_test.php
+      # (#985) connect(session: [...]): one SET per setting after CLIENT_VERSION; refusals before any I/O
+      - run: php -d ffi.enable=1 smartwire-php/test/session_985_test.php
+      # (#985) prepare/execute, executeBatch (set sizes checked), stream with parameters, typed values
+      - run: php -d ffi.enable=1 smartwire-php/test/prepared_985_test.php
+      # (#985) SmartWirePDO extends PDO: DSN, :name and ? placeholders, fetch modes, error modes, transactions, unbuffered
+      - run: php -d ffi.enable=1 smartwire-php/test/pdo_985_test.php
+      # (#952) catalog API and DDL: the copy of catalog-queries.json, the SQL builder, the DDL renderer, the reference reader
+      - run: php -d ffi.enable=1 smartwire-php/test/catalog_952_test.php
+      # (#1063) json_encoding: unknown values refused before I/O; auto, utf8, latin9 by what the library reads
+      - run: php -d ffi.enable=1 smartwire-php/test/json_1063_test.php
       # (#235) closed connection, NUL in SQL, duplicate column names, bool and array params
       - run: php -d ffi.enable=1 smartwire-php/test/issue235_test.php
       # (#280) a bound float round-trips exactly; NAN and INF are refused
@@ -764,6 +785,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/stream_fatal_816_test.php
       # (#817) getSqlState() of a server error from error-rules.json; no match gives null
       - run: php -d ffi.enable=1 smartwire-php/test/sqlstate_817_test.php
+      # (#952) char_varchar_encoding: each value, unknown value, invalid UTF-8 (22021)
+      - run: php -d ffi.enable=1 smartwire-php/test/char_varchar_encoding_952_test.php
 
   other-runtimes:
     needs: changes

@@ -72,15 +72,15 @@ function fake_server($srv, string $path, string $log): void
         fwrite($s, 'N');
     }
     fwrite($s, "R\0\0\0\0" . $z);
-    $queries = 0;
     $uploaded = '';
     for (;;) {
         // query: 'P' + 4 x 0xFF + sql + NUL
         $q = read_n($s, 5);
         $sql = '';
         while (($ch = read_n($s, 1)) !== "\0") $sql .= $ch;
-        $queries++;
-        if ($queries <= 2) { fwrite($s, $z); continue; }   // session bootstrap
+        // session bootstrap (#1024: CLIENT_VERSION, nz_encoding, DateStyle):
+        // every SET statement gets a bare ReadyForQuery
+        if (stripos($sql, 'set ') === 0) { fwrite($s, $z); continue; }
         // external-table LOAD frame: 'l' marker, pad, name NUL, host version, format, block size
         fwrite($s, 'l' . "\0\0\0\0" . "\0\0\0\0" . $path . "\0"
                    . pack('N', 1) . pack('N', 0) . pack('N', 16384));

@@ -1,0 +1,431 @@
+package biz.smartassociates.smartwire.jdbc;
+
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * #956: the reader of catalog-queries.json (the catalog queries and the DDL
+ * rules that every SmartWire driver shares, #943). The jar ships a
+ * byte-equal copy of smartwire-drivers/catalog-queries.json. The queries and
+ * the rules are DATA: a change of a query or of a DDL clause is a change of
+ * the file, not of this class. The reference reader is
+ * packaging/catalog_queries.py; this class follows it rule for rule.
+ *
+ * <p>The class builds SQL from values, so it is a security boundary: a
+ * 'value' or 'like' parameter becomes a string literal through the literal
+ * renderer of the PreparedStatement (quotes doubled, a NUL refused), an
+ * 'int' becomes digits, and an 'identifier' becomes a quoted name with each
+ * double quote doubled. The placeholders of one text are filled in ONE
+ * pass, so a value is never scanned again for a placeholder.
+ */
+final class CatalogQueries {
+    static final String RESOURCE = "/biz/smartassociates/smartwire/jdbc/catalog-queries.json";
+
+    /** Runs a built catalog query; gives each row as column name (lower case) to text (null for NULL). */
+    interface Fetch { List<Map<String, String>> rows(Map<String, Object> queryRow, String sql) throws SQLException; }
+
+    private static Map<String, Object> shipped;
+
+    /** The shipped file, parsed once per process. */
+    @SuppressWarnings("unchecked")
+    static synchronized Map<String, Object> shipped() throws SQLException {
+        if (shipped != null) return shipped;
+        try (InputStream in = CatalogQueries.class.getResourceAsStream(RESOURCE)) {
+            if (in == null) throw new SQLException("the driver jar has no catalog-queries.json", "XX000");
+            Object root = new SessionSettings.Json(new String(in.readAllBytes(), StandardCharsets.UTF_8)).parseDocument();
+            if (!(root instanceof Map) || !(((Map<String, Object>) root).get("queries") instanceof List)
+                    || !(((Map<String, Object>) root).get("ddl") instanceof Map))
+                throw new SQLException("catalog-queries.json has no 'queries' list or no 'ddl' object", "XX000");
+            shipped = (Map<String, Object>) root;
+            return shipped;
+        } catch (java.io.IOException | RuntimeException e) {
+            throw new SQLException("catalog-queries.json cannot be read: " + e.getMessage(), "XX000", e);
+        }
+    }
+
+    // ---- version and row choice ------------------------------------------------
+
+    private static final Pattern VERSION = Pattern.compile("(\\d+(?:\\.\\d+)*)");
+
+    /** "Release 7.2.1.11-P2 [Build 7]" or "11.2.1.10" gives {11, 2, 1, 10}. */
+    static int[] parseVersion(String text) throws SQLException {
+        String t = String.valueOf(text);
+        int rel = t.indexOf("Release");
+        Matcher m = VERSION.matcher(rel >= 0 ? t.substring(rel + 7) : t);
+        if (!m.find()) throw new SQLException("no NPS version in the text '" + t + "'", "XX000");
+        String[] parts = m.group(1).split("\\.");
+        int[] v = new int[parts.length];
+        try { for (int i = 0; i < parts.length; i++) v[i] = Integer.parseInt(parts[i]); }
+        catch (NumberFormatException e) { throw new SQLException("no NPS version in the text '" + t + "'", "XX000"); }
+        return v;
+    }
+
+    /** A bound compares on as many numbers as it has: max_nps "7.2" holds 7.2.1.11. */
+    private static int compareTo(int[] version, int[] bound) {
+        for (int i = 0; i < bound.length; i++) {
+            int have = i < version.length ? version[i] : -1;   // a shorter version sorts first, as a Python tuple does
+            if (have != bound[i]) return have < bound[i] ? -1 : 1;
+        }
+        return 0;
+    }
+
+    private static boolean inRange(Map<String, Object> row, int[] version) throws SQLException {
+        Object lo = row.get("min_nps"), hi = row.get("max_nps");
+        if (lo != null && compareTo(version, parseVersion(lo.toString())) < 0) return false;
+        if (hi != null && compareTo(version, parseVersion(hi.toString())) > 0) return false;
+        return true;
+    }
+
+    /** The first active row in rule_order whose version range holds the version. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> pick(List<?> rows, String field, String name, int[] version, String what) throws SQLException {
+        Map<String, Object> best = null;
+        for (Object o : rows) {
+            Map<String, Object> r = (Map<String, Object>) o;
+            if (!name.equals(r.get(field)) || !Boolean.TRUE.equals(r.get("is_active")) || !inRange(r, version)) continue;
+            if (best == null || order(r) < order(best)) best = r;
+        }
+        if (best == null) {
+            StringBuilder v = new StringBuilder();
+            for (int n : version) v.append(v.length() == 0 ? "" : ".").append(n);
+            throw new SQLException("catalog-queries.json has no active row for " + what + " '" + name + "' on NPS " + v, "0A000");
+        }
+        return best;
+    }
+
+    private static long order(Map<String, Object> r) { return ((Number) r.get("rule_order")).longValue(); }
+
+    static Map<String, Object> query(Map<String, Object> doc, String key, int[] version) throws SQLException {
+        return pick((List<?>) doc.get("queries"), "key", key, version, "the query");
+    }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> ddlObject(Map<String, Object> doc, String kind, int[] version) throws SQLException {
+        return pick((List<?>) ((Map<String, Object>) doc.get("ddl")).get("objects"), "object", kind, version, "the DDL object");
+    }
+
+    /** The object kinds with an active DDL rule for the version, in file order. */
+    @SuppressWarnings("unchecked")
+    static List<String> ddlKinds(Map<String, Object> doc, int[] version) throws SQLException {
+        List<String> out = new ArrayList<>();
+        for (Object o : (List<?>) ((Map<String, Object>) doc.get("ddl")).get("objects")) {
+            Map<String, Object> r = (Map<String, Object>) o;
+            String k = String.valueOf(r.get("object"));
+            if (Boolean.TRUE.equals(r.get("is_active")) && inRange(r, version) && !out.contains(k)) out.add(k);
+        }
+        return out;
+    }
+
+    // ---- SQL building ------------------------------------------------------------
+
+    static String quoteIdent(Object name) { return "\"" + String.valueOf(name).replace("\"", "\"\"") + "\""; }
+
+    static String quoteLiteral(Object text) { return "'" + String.valueOf(text).replace("'", "''") + "'"; }
+
+    /** {FROM}, {FROM:_v_view} and {IDENT:name}, found in one pass. */
+    private static final Pattern SQL_PLACEHOLDER = Pattern.compile("\\{FROM(?::(_v_[a-z0-9_]+))?\\}|\\{IDENT:([a-z_][a-z0-9_]*)\\}");
+
+    /**
+     * The SQL of a query row with its placeholders filled and each :name
+     * replaced by the literal of its value. A missing required parameter and
+     * a parameter that the row does not have are errors, never a NULL bind:
+     * "schema LIKE NULL" gives zero rows, which reads as "no tables".
+     */
+    @SuppressWarnings("unchecked")
+    static String build(Map<String, Object> row, Map<String, ?> params) throws SQLException {
+        String key = String.valueOf(row.get("key"));
+        Map<String, Map<String, Object>> defs = new LinkedHashMap<>();
+        for (Object o : (List<?>) row.get("params")) {
+            Map<String, Object> p = (Map<String, Object>) o;
+            defs.put(String.valueOf(p.get("name")), p);
+        }
+        for (String given : params.keySet())
+            if (!defs.containsKey(given)) throw new SQLException("the catalog query '" + key + "' has no parameter '" + given + "'", "HY024");
+        Map<String, Object> values = new LinkedHashMap<>();
+        for (Map.Entry<String, Map<String, Object>> e : defs.entrySet()) {
+            Map<String, Object> p = e.getValue();
+            Object v = params.get(e.getKey());
+            if (v == null) v = p.get("default");
+            if (v == null && Boolean.TRUE.equals(p.get("required")))
+                throw new SQLException("the catalog query '" + key + "' needs the parameter '" + e.getKey() + "'", "HY024");
+            String kind = String.valueOf(p.get("kind"));
+            // An empty database name must not mean "the current database" in silence.
+            if (kind.equals("identifier") && v != null && v.toString().isEmpty())
+                throw new SQLException("the catalog query '" + key + "': the identifier '" + e.getKey() + "' is empty", "HY024");
+            if (v != null && kind.equals("int")) {
+                try { v = new java.math.BigDecimal(v.toString()).toBigIntegerExact(); }
+                catch (ArithmeticException | NumberFormatException ex) {
+                    throw new SQLException("the catalog query '" + key + "': the parameter '" + e.getKey() + "' is not a whole number", "HY024");
+                }
+            }
+            values.put(e.getKey(), v);
+        }
+        Matcher m = SQL_PLACEHOLDER.matcher(String.valueOf(row.get("sql")));
+        StringBuilder filled = new StringBuilder();
+        int last = 0;
+        while (m.find()) {
+            filled.append(String.valueOf(row.get("sql")), last, m.start());
+            if (m.group(2) == null) {   // {FROM} or {FROM:_v_view}
+                Object db = values.get("database");
+                Object view = m.group(1) != null ? m.group(1) : row.get("view");
+                if (view == null) throw new SQLException("the catalog query '" + key + "' uses {FROM} and has no view", "XX000");
+                filled.append(db != null ? quoteIdent(db) + ".." : "").append(view);
+            } else {
+                Object v = values.get(m.group(2));
+                if (v == null) throw new SQLException("the catalog query '" + key + "' needs the identifier '" + m.group(2) + "'", "HY024");
+                filled.append(quoteIdent(v));
+            }
+            last = m.end();
+        }
+        filled.append(String.valueOf(row.get("sql")).substring(last));
+        // Each :name outside a literal, a quoted name and a :: cast becomes the literal of its value.
+        String sql = filled.toString();
+        StringBuilder out = new StringBuilder();
+        int i = 0, n = sql.length();
+        while (i < n) {
+            char ch = sql.charAt(i);
+            if (ch == '\'' || ch == '"') {
+                int j = i + 1;
+                while (j < n) {
+                    if (sql.charAt(j) == ch) {
+                        if (j + 1 < n && sql.charAt(j + 1) == ch) { j += 2; continue; }
+                        break;
+                    }
+                    j++;
+                }
+                int end = Math.min(n, j + 1);
+                out.append(sql, i, end);
+                i = end;
+                continue;
+            }
+            if (ch == ':') {
+                if (i + 1 < n && sql.charAt(i + 1) == ':') { out.append("::"); i += 2; continue; }
+                int j = i + 1;
+                if (j < n && (Character.isLetter(sql.charAt(j)) && sql.charAt(j) < 128 || sql.charAt(j) == '_')) {
+                    while (j < n && ((Character.isLetterOrDigit(sql.charAt(j)) && sql.charAt(j) < 128) || sql.charAt(j) == '_')) j++;
+                    String name = sql.substring(i + 1, j);
+                    Map<String, Object> def = defs.get(name);
+                    if (def == null) throw new SQLException("the catalog query '" + key + "' uses :" + name + ", which is not in its params", "XX000");
+                    Object v = values.get(name);
+                    if (v == null) throw new SQLException("the catalog query '" + key + "' has no value for :" + name, "HY024");
+                    // The literal renderer of the PreparedStatement: quotes doubled, a NUL refused.
+                    out.append("int".equals(def.get("kind")) ? " " + v : SmartWirePreparedStatement.literal(v.toString()));
+                    i = j;
+                    continue;
+                }
+            }
+            out.append(ch);
+            i++;
+        }
+        return out.toString();
+    }
+
+    // ---- DDL rendering -------------------------------------------------------------
+
+    static boolean isTrue(Object v) {
+        if (v == null) return false;
+        if (v instanceof Boolean) return (Boolean) v;
+        if (v instanceof Number) return ((Number) v).doubleValue() != 0;
+        String t = v.toString().trim().toLowerCase(Locale.ROOT);
+        return !(t.isEmpty() || t.equals("f") || t.equals("false") || t.equals("0") || t.equals("no"));
+    }
+
+    /** 'if_set': a value is there. DEFAULT 0 is set although '0' is not true. */
+    static boolean isSet(Object v) { return v != null && !v.toString().isEmpty(); }
+
+    private interface Lookup { Object get(String name) throws SQLException; }
+
+    private static boolean passes(Map<String, Object> spec, Lookup get) throws SQLException {
+        Object f = spec.get("if");
+        if (f != null && !f.toString().isEmpty() && !isTrue(get.get(f.toString()))) return false;
+        Object s = spec.get("if_set");
+        return s == null || s.toString().isEmpty() || isSet(get.get(s.toString()));
+    }
+
+    private static final Pattern PLACEHOLDER = Pattern.compile("\\{([a-z_][a-z0-9_]*)(?::(ident|literal))?\\}");
+
+    private static String fmt(String template, Lookup lookup) throws SQLException {
+        Matcher m = PLACEHOLDER.matcher(template);
+        StringBuilder out = new StringBuilder();
+        int last = 0;
+        while (m.find()) {
+            out.append(template, last, m.start());
+            Object v = lookup.get(m.group(1));
+            if ("ident".equals(m.group(2))) out.append(quoteIdent(v));
+            else if ("literal".equals(m.group(2))) out.append(quoteLiteral(v));
+            else out.append(v == null ? "" : v.toString());
+            last = m.end();
+        }
+        return out.append(template, last, template.length()).toString();
+    }
+
+    /** A field comes from the lists of the group, a part, the current row, the object row, then the parameters. */
+    @SuppressWarnings("unchecked")
+    private static Lookup lookup(Map<String, Object> clause, Map<String, String> row, Map<String, String> objRow,
+                                 Map<String, ?> params, Map<String, String> extra) {
+        Map<String, Object> parts = clause.get("parts") instanceof Map ? (Map<String, Object>) clause.get("parts") : new LinkedHashMap<>();
+        return new Lookup() {
+            @Override public Object get(String name) throws SQLException {
+                if (extra.containsKey(name)) return extra.get(name);
+                if (parts.containsKey(name)) {
+                    Map<String, Object> p = (Map<String, Object>) parts.get(name);
+                    Object t = passes(p, this) ? p.get("then") : p.get("else");
+                    return fmt(t == null ? "" : t.toString(), this);
+                }
+                if (row != null && row.containsKey(name)) return row.get(name);
+                if (objRow != null && objRow.containsKey(name)) return objRow.get(name);
+                if (params.containsKey(name)) return params.get(name);
+                throw new SQLException("the DDL field '" + name + "' is not in the row, the object row or the parameters", "XX000");
+            }
+        };
+    }
+
+    private static String text(Map<String, Object> clause, String field) {
+        Object v = clause.get(field);
+        return v == null ? "" : v.toString();
+    }
+
+    /**
+     * The DDL statements of one object, each with its terminator. An object
+     * that does not exist, more than one object row, and a guard that does
+     * not hold are errors: the result is never empty DDL.
+     */
+    @SuppressWarnings("unchecked")
+    static List<String> renderDdl(Map<String, Object> doc, String kind, int[] version, Map<String, ?> params, Fetch fetch) throws SQLException {
+        Map<String, Object> obj = ddlObject(doc, kind, version);
+        String term = String.valueOf(((Map<String, Object>) doc.get("ddl")).get("statement_terminator"));
+        String what = kind + " " + describe(params);
+        Map<String, List<Map<String, String>>> rows = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> src : ((Map<String, Object>) obj.get("sources")).entrySet()) {
+            Map<String, Object> q = query(doc, src.getValue().toString(), version);
+            Map<String, Object> mine = new LinkedHashMap<>();
+            for (Object o : (List<?>) q.get("params")) {
+                String name = String.valueOf(((Map<String, Object>) o).get("name"));
+                if (params.containsKey(name)) mine.put(name, params.get(name));
+            }
+            List<Map<String, String>> got = fetch.rows(q, build(q, mine));
+            if (got == null) throw new SQLException("the catalog query '" + q.get("key") + "' gave no result", "XX000");
+            if (got.isEmpty() && "not_found".equals(q.get("empty_means")))
+                throw new SQLException("no " + what + ": the catalog query '" + q.get("key") + "' found no row (no such object;"
+                    + " a name is the name as NPS stores it, so an unquoted name is upper case)", "42704");
+            rows.put(src.getKey(), got);
+        }
+        List<Map<String, String>> found = rows.get(String.valueOf(obj.get("object_source")));
+        if (found == null || found.size() != 1)
+            // Two object rows must not give the DDL of one of them.
+            throw new SQLException(what + ": " + (found == null ? 0 : found.size()) + " object rows, not 1", "42704");
+        Map<String, String> objRow = found.get(0);
+        if (obj.get("guards") instanceof List) for (Object o : (List<?>) obj.get("guards")) {
+            Map<String, Object> g = (Map<String, Object>) o;
+            String v = objRow.get(String.valueOf(g.get("field")));
+            boolean bad = (g.get("in") instanceof List && !((List<?>) g.get("in")).contains(v))
+                || (Boolean.TRUE.equals(g.get("set")) && !isSet(v));
+            if (bad) throw new SQLException(what + ": " + g.get("field") + " is " + (v == null ? "NULL" : "'" + v + "'") + ": " + g.get("reason"), "0A000");
+        }
+        List<String> statements = new ArrayList<>();
+        int current = -1;
+        Map<String, Object> clauses = (Map<String, Object>) obj.get("clauses");
+        for (Object cn : (List<?>) obj.get("clause_order")) {
+            Map<String, Object> clause = (Map<String, Object>) clauses.get(cn.toString());
+            if (clause == null) throw new SQLException("the DDL rule of " + kind + " has no clause '" + cn + "'", "XX000");
+            boolean hasSource = isSet(clause.get("source"));
+            List<Map<String, String>> all = hasSource ? rows.get(clause.get("source").toString()) : java.util.Collections.singletonList(objRow);
+            if (all == null) throw new SQLException("the DDL rule of " + kind + " has no source '" + clause.get("source") + "'", "XX000");
+            List<Map<String, String>> srcRows = new ArrayList<>();
+            for (Map<String, String> r : all) if (passes(clause, r::get)) srcRows.add(r);
+            List<String> items = new ArrayList<>();
+            String template = text(clause, "template");
+            Object gb = clause.get("group_by");
+            if (isSet(gb)) {
+                Map<String, List<Map<String, String>>> groups = new LinkedHashMap<>();
+                for (Map<String, String> r : srcRows)
+                    groups.computeIfAbsent("*".equals(gb) ? "*" : String.valueOf(r.get(gb.toString())), k -> new ArrayList<>()).add(r);
+                for (List<Map<String, String>> grp : groups.values()) {
+                    Map<String, String> extra = new LinkedHashMap<>();
+                    if (clause.get("lists") instanceof Map)
+                        for (Map.Entry<String, Object> l : ((Map<String, Object>) clause.get("lists")).entrySet()) {
+                            StringBuilder b = new StringBuilder();
+                            for (Map<String, String> r : grp) {
+                                if (!r.containsKey(l.getValue().toString()))
+                                    throw new SQLException("the DDL field '" + l.getValue() + "' is not in the rows of '" + clause.get("source") + "'", "XX000");
+                                b.append(b.length() == 0 ? "" : ", ").append(quoteIdent(r.get(l.getValue().toString())));
+                            }
+                            extra.put(l.getKey(), b.toString());
+                        }
+                    items.add(fmt(template, lookup(clause, grp.get(0), objRow, params, extra)));
+                }
+            } else {
+                for (Map<String, String> r : srcRows) items.add(fmt(template, lookup(clause, r, objRow, params, java.util.Collections.emptyMap())));
+            }
+            boolean newStatement = Boolean.TRUE.equals(clause.get("new_statement"));
+            String textOut;
+            if (!items.isEmpty()) {
+                if (hasSource && newStatement) {
+                    for (String t : items) statements.add(text(clause, "prefix") + t + text(clause, "suffix"));
+                    current = -1;
+                    continue;
+                }
+                textOut = text(clause, "prefix") + String.join(text(clause, "separator"), items) + text(clause, "suffix");
+            } else if (hasSource && clause.containsKey("if_empty")) {
+                textOut = text(clause, "if_empty");
+            } else continue;
+            if (newStatement || current < 0) { statements.add(textOut); current = statements.size() - 1; }
+            else statements.set(current, statements.get(current) + textOut);
+        }
+        if (statements.isEmpty()) throw new SQLException(what + ": the DDL rule gave no statement", "XX000");
+        List<String> out = new ArrayList<>();
+        for (String s : statements) {
+            String stripped = s.replaceAll("\\s+$", "");
+            out.add(stripped.endsWith(term) ? s : s.replaceAll("\\n+$", "") + term);
+        }
+        return out;
+    }
+
+    private static String describe(Map<String, ?> params) {
+        StringBuilder b = new StringBuilder();
+        for (String k : new String[]{"database", "schema"}) if (params.get(k) != null) b.append(quoteIdent(params.get(k))).append('.');
+        for (Map.Entry<String, ?> e : params.entrySet())
+            if (!e.getKey().equals("database") && !e.getKey().equals("schema") && !e.getKey().equals("arguments") && e.getValue() != null)
+                b.append(quoteIdent(e.getValue()));
+        if (params.get("arguments") != null) b.append(params.get("arguments"));
+        return b.toString();
+    }
+
+    /**
+     * The parameters of the DDL rule of kind from the JDBC arguments: the
+     * rule names its own object parameter ('relation', 'view', ...). A rule
+     * that needs the database gets the current one when the caller gave none.
+     */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> ddlParams(Map<String, Object> obj, String database, String currentDatabase, String schema, String name, String arguments) throws SQLException {
+        Map<String, Object> out = new LinkedHashMap<>();
+        boolean named = false, hasArguments = false;
+        for (Object o : (List<?>) obj.get("params")) {
+            Map<String, Object> p = (Map<String, Object>) o;
+            String n = String.valueOf(p.get("name"));
+            switch (n) {
+                case "database":
+                    if (database != null) out.put(n, database);
+                    else if (Boolean.TRUE.equals(p.get("required"))) out.put(n, currentDatabase);
+                    break;
+                case "schema": out.put(n, schema); break;
+                case "arguments": hasArguments = true; out.put(n, arguments); break;
+                default:
+                    if (named) throw new SQLException("the DDL rule of " + obj.get("object") + " has the parameter '" + n + "', which this driver cannot fill", "0A000");
+                    out.put(n, name);
+                    named = true;
+            }
+        }
+        if (arguments != null && !hasArguments)
+            throw new SQLException("the DDL of a " + obj.get("object") + " takes no arguments", "HY024");
+        return out;
+    }
+}
