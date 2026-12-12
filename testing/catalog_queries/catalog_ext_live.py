@@ -48,7 +48,7 @@ PREFIX = "ICX_CAT_"
 # The keys of section 3 that this file proves. catalog_queries_943_live.py
 # proves the other keys and reads this list.
 KEYS = ("table_sizes", "sessions", "running_queries", "query_history", "users", "groups", "group_members",
-        "functions", "aggregates", "objects", "external_table")
+        "functions", "aggregates", "objects", "external_table", "plain_views")
 
 TAB = "\t"
 EXT_TABLES = {
@@ -189,6 +189,7 @@ def query_checks(label, r, conn, db, schema, user, sid):
         "aggregates": {"aggregate_pattern": "AVG", "min_objid": 0},
         "objects": {"schema_pattern": schema, "object_pattern": pat},
         "external_table": ext,
+        "plain_views": {"schema_pattern": schema, "view_pattern": pat},
     }
     # The named function of the Python reader for each key, with the same filter.
     py = {
@@ -203,6 +204,7 @@ def query_checks(label, r, conn, db, schema, user, sid):
         "aggregates": lambda: catalog.aggregates(conn, "AVG", include_system=True),
         "objects": lambda: catalog.objects(conn, pat, schema_pattern=schema),
         "external_table": lambda: catalog.external_table(conn, "ICX_CAT_EXT1", schema),
+        "plain_views": lambda: catalog.plain_views(conn, pat, schema_pattern=schema),
     }
     col = lambda rows, f: [x[f] for x in rows]  # noqa: E731
     # _v_objects lists no synonym and no procedure (live 7.2 and 11.2; see the notes of the row).
@@ -231,6 +233,8 @@ def query_checks(label, r, conn, db, schema, user, sid):
             "datetimedelim": "T", "meridiandelim": "_"}.items())
         and cq.is_true(rows[0]["nullvalue_given"]) and not cq.is_true(rows[0]["recorddelim_given"])
         and cq.is_true(rows[0]["requirequotes"]),
+        "plain_views": lambda rows: sorted(col(rows, "viewname")) == ["ICX_CAT_VA", "ICX_CAT_VB"]
+        and set(col(rows, "objtype")) == {"VIEW"},
     }
     check(label, "every new key has a live check", set(KEYS) == set(calls) == set(expect) == set(py))
     for key in KEYS:
@@ -378,6 +382,25 @@ def export_round_trip(label, r, conn, db, schema):
     # The objects filter: only the views.
     views = cq.export_ddl(r.doc, r.version, schema, fetch, database=db, objects=["view"])
     check(label, "export objects=['view']", len(views) == 2 and all("VIEW" in s for s in views), str(len(views)))
+    # A schema that does not exist, and a name in the wrong case, are errors, never an empty export.
+    for bad in ("ICX_CAT_NO_SCHEMA", schema.lower()):
+        try:
+            got = cq.export_ddl(r.doc, r.version, bad, fetch, database=db)
+            check(label, "export of schema %r is an error" % bad, False, "%d statements" % len(got))
+        except cq.CatalogError as exc:
+            check(label, "export of schema %r is an error" % bad, "no such schema" in str(exc), str(exc)[:90])
+        try:
+            got = catalog.export_ddl(conn, bad, database=db)
+            check(label, "python export of schema %r raises ObjectNotFoundError" % bad, False,
+                  "%d statements" % len(got))
+        except catalog.ObjectNotFoundError as exc:
+            check(label, "python export of schema %r raises ObjectNotFoundError" % bad, True, str(exc)[:90])
+    # An empty objects filter is a caller error.
+    try:
+        cq.export_ddl(r.doc, r.version, schema, fetch, database=db, objects=[])
+        check(label, "export objects=[] is an error", False, "no error")
+    except cq.CatalogError as exc:
+        check(label, "export objects=[] is an error", "objects is empty" in str(exc), str(exc)[:90])
     # A guard stops the export and names the object (ICX_CAT_FIX is a fixed-length external table).
     r.cur.execute(GUARDED["ICX_CAT_FIX"][0].replace("ICX_CAT_FIX", "ICX_CAT_FIX2"))
     try:

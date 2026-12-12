@@ -47,7 +47,7 @@ __all__ = [
     "views", "columns", "procedures", "synonyms", "sequences", "keys", "ddl",
     "table_sizes", "sessions", "running_queries", "query_history", "users",
     "groups", "group_members", "functions", "aggregates", "objects",
-    "external_table", "export_ddl",
+    "plain_views", "external_table", "export_ddl",
     "ddl_statements", "query", "build", "server_version", "escape_like",
     "quote_identifier", "document", "DDL_KINDS", "FILE_NAME",
     "SUPPORTED_FILE_VERSION", "VERSION_ATTRIBUTE", "parse_version",
@@ -606,6 +606,13 @@ def objects(conn, pattern=None, schema_pattern=None, objtype_pattern=None,
         "min_objid", include_system))
 
 
+def plain_views(conn, pattern=None, schema_pattern=None, database=None):
+    """The plain views only (OBJTYPE 'VIEW'): never a materialized, system
+    or management view. The DDL export lists views with it."""
+    return query(conn, "plain_views", database=database,
+                 schema_pattern=schema_pattern, view_pattern=pattern)
+
+
 def external_table(conn, relation, schema, database=None):
     """The options of one external table: a list with one row (DATAOBJECT
     and each option of the USING clause). No such external table raises
@@ -926,6 +933,11 @@ def _export_rows(doc, version, kinds):
         raise CatalogError("objects must be a list of DDL kinds, for "
                            "example ['table', 'view']")
     kinds = [k.lower() for k in kinds]
+    if not kinds:
+        # An empty filter exports nothing: that is a caller error, not an
+        # empty schema.
+        raise CatalogError("objects is empty: give at least one DDL kind, "
+                           "or None for every kind")
     missing = sorted(set(kinds) - {r["object"] for r in rows})
     if missing:
         raise CatalogError("the DDL export has no active row for %s on NPS "
@@ -934,27 +946,47 @@ def _export_rows(doc, version, kinds):
     return [r for r in rows if r["object"] in kinds]
 
 
+def _list_params(doc, version, row, args):
+    """The parameters of the list query of an export row or of the
+    schema_check of ddl.export."""
+    kinds_of = {p["name"]: p["kind"]
+                for p in _query_row(doc, row["list_query"], version)["params"]}
+    params = dict(row.get("list_values") or {})
+    for pname, arg in (row.get("list_args") or {}).items():
+        value = args[arg]
+        if value is None:
+            continue
+        # The schema goes to a LIKE parameter: escape it, so that the schema
+        # MY_S does not also list the objects of MYXS.
+        params[pname] = escape_like(value) \
+            if kinds_of[pname] == "like" else value
+    return params
+
+
 def _export(doc, version, schema, database, kinds, fetch):
     """The export algorithm of ddl.export, on the rows that fetch(key,
     params) gives. The same algorithm as packaging/catalog_queries.py."""
     if not isinstance(schema, str) or not schema:
         raise CatalogError("the DDL export needs a schema name")
     args = {"schema": schema, "database": database}
+    rows = _export_rows(doc, version, kinds)
+    check = doc["ddl"]["export"].get("schema_check")
+    if not isinstance(check, dict):
+        raise CatalogError("the catalog file has no ddl.export schema_check")
+    found = fetch(check["list_query"],
+                  _list_params(doc, version, check, args))
+    # The list query matches with LIKE; the check needs the exact name, so
+    # an empty export never stands for a schema that is not there.
+    if not any(r[check["match_field"]] == schema for r in found):
+        raise ObjectNotFoundError(
+            "the DDL export found no schema %r%s: no such schema (NPS keeps "
+            "names in upper case unless they were quoted)"
+            % (schema, "" if database is None
+               else " in database %r" % (database,)))
     statements = []
-    for row in _export_rows(doc, version, kinds):
-        kinds_of = {p["name"]: p["kind"]
-                    for p in _query_row(doc, row["list_query"],
-                                        version)["params"]}
-        params = dict(row.get("list_values") or {})
-        for pname, arg in (row.get("list_args") or {}).items():
-            value = args[arg]
-            if value is None:
-                continue
-            # The schema goes to a LIKE parameter: escape it, so that the
-            # schema MY_S does not also list the objects of MYXS.
-            params[pname] = escape_like(value) \
-                if kinds_of[pname] == "like" else value
-        listed = fetch(row["list_query"], params)
+    for row in rows:
+        listed = fetch(row["list_query"],
+                       _list_params(doc, version, row, args))
         if row.get("sort_field"):
             # sorted() is stable: equal values keep the order of the list.
             listed = sorted(listed, key=lambda r: r[row["sort_field"]])
@@ -972,15 +1004,23 @@ def _export(doc, version, schema, database, kinds, fetch):
 
 
 def export_ddl(conn, schema, database=None, objects=None):
-    """The DDL of every object of one schema, as a list of statements in
-    the order in which they must run (the 'ddl.export' order of the file:
-    sequences, tables, external tables, views, procedures, synonyms).
+    """The DDL of the objects of one schema, as a list of statements in
+    the order in which they must run (the 'ddl.export' order of the file).
 
-    schema is the name as NPS stores it. database None is the current
-    database. objects limits the kinds, for example ['table', 'view'].
-    A rule that refuses an object, or an object that is gone, raises an
-    error that names the object: the call never returns a partial
-    export. A schema with no object gives an empty list."""
+    The export holds six kinds: sequence, table, external_table, view,
+    procedure and synonym, in that order. It does not export functions,
+    aggregates, libraries or materialized views, and a schema that holds
+    them is not an error.
+
+    schema is the name as NPS stores it (upper case unless it was quoted).
+    A schema that does not exist, or a name in the wrong case, raises
+    ObjectNotFoundError. database None is the current database. objects
+    limits the kinds, for example ['table', 'view'] (case does not
+    matter); a plain string, an empty list or an unknown kind raises
+    CatalogError. A rule that refuses a listed object, or a listed object
+    that is gone, raises an error that names the object: the call never
+    returns a partial export. An existing schema with no object of the six
+    kinds gives an empty list."""
     doc, version = document(), server_version(conn)
 
     def fetch(key, query_params):
