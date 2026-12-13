@@ -21,6 +21,11 @@
  */
 require_once __DIR__ . '/fake_nps_985.php';
 
+// GUARD TESTS NEVER HANG: some guards here are a timeout or a cancel. When a
+// guard is gone, the test must fail, not wait for ever. SIGALRM stops this
+// process (exit status 142) after 180 s. A full run takes a few seconds.
+pcntl_alarm(180);
+
 use SmartAssociates\SmartWire\SmartWire;
 use SmartAssociates\SmartWire\SmartWireCatalog;
 use SmartAssociates\SmartWire\SmartWireException;
@@ -113,6 +118,9 @@ try {
         "set session \"DateStyle\" = 'SQL'",
         "SET LOCAL DATESTYLE TO 'SQL'",
         "SET /* x */ \"DATESTYLE\" TO 'SQL'",
+        "SET/**/DATESTYLE TO 'SQL'",
+        "SET --x\n\"DATESTYLE\" TO 'SQL'",
+        "SET --x\r\"DATESTYLE\" TO 'SQL'",
         "SELECT 1 --x\r; SET DATESTYLE TO 'SQL'",
         "/* a /* b */ c */ SET DATESTYLE TO 'SQL'",
         "SELECT 1; set \"DATESTYLE\" TO 'SQL'",

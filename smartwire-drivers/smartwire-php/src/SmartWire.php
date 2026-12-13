@@ -8321,28 +8321,33 @@ final class SmartWireLoad
         if (strlen($esc['escape']) !== 1) {
             throw self::bad('escape_rules.escape must be one character');
         }
-        foreach ($doc['column_encodings'] as $r) {
+        // An inactive row may name a value that this driver does not
+        // implement yet (team rule: keep unused rows switched off). The
+        // driver never reads such a row, so only the active rows must hold
+        // known values.
+        $on = fn(array $rows): array => array_filter($rows, fn($r) => is_array($r) && ($r['is_active'] ?? false) === true);
+        foreach ($on($doc['column_encodings']) as $r) {
             if (!in_array($r['encoding'] ?? null, ['latin9', 'utf-8', 'ascii', 'binary'], true)) {
                 throw self::bad('column_encodings has the encoding ' . var_export($r['encoding'] ?? null, true)
                                 . ' (known: latin9, utf-8, ascii, binary)');
             }
         }
-        foreach ($doc['float_text_rules'] as $r) {
+        foreach ($on($doc['float_text_rules']) as $r) {
             if (!in_array($r['form'] ?? null, ['positional', 'shortest'], true)) {
                 throw self::bad('float_text_rules has the form ' . var_export($r['form'] ?? null, true) . ' (known: positional, shortest)');
             }
         }
-        foreach (array_merge($doc['type_rules'], $doc['text_rules']) as $r) {
+        foreach (array_merge($on($doc['type_rules']), $on($doc['text_rules'])) as $r) {
             if (!in_array($r['kind'] ?? null, $kinds, true)) {
                 throw self::bad('a rule has the kind ' . var_export($r['kind'] ?? null, true) . ', not a value kind');
             }
         }
-        foreach ($doc['text_rules'] as $r) {
+        foreach ($on($doc['text_rules']) as $r) {
             if ($r['kind'] === 'bytes') {
                 throw self::bad('text_rules: the kind bytes cannot come from CSV text');
             }
         }
-        foreach ($doc['using_options'] as $r) {
+        foreach ($on($doc['using_options']) as $r) {
             if (preg_match_all('/\{([a-z_]+)\}/', (string) ($r['value'] ?? ''), $m)) {
                 foreach ($m[1] as $p) {
                     if ($p !== 'maxerrors' && $p !== 'logdir') {
@@ -8797,9 +8802,28 @@ final class SmartWireLoad
                 return (string) preg_replace_callback('/\{([a-z_]+)\}/', fn($m) => (string) $stats[$m[1]], $row['template']);
             }
         }
+        // TYPE-RULE MESSAGE: min_value and max_value are field values, so
+        // the message never shows them (LOG PRIVACY). It shows only the
+        // sizes and names the limit that failed.
         $shown = [];
-        foreach ($stats as $k => $v) {
-            $shown[] = "$k=" . ($v ?? 'None');
+        foreach (['precision', 'scale', 'max_chars', 'max_bytes'] as $k) {
+            $shown[] = "$k=" . ($stats[$k] ?? 'None');
+        }
+        $failed = [];
+        foreach (self::active($doc['type_rules'], $version) as $row) {
+            if ($row['kind'] !== $kind) {
+                continue;
+            }
+            foreach ($row['limits'] as $lim) {
+                $v = $stats[$lim['stat']] ?? null;
+                if ($v === null || (isset($lim['min']) && self::cmpInt($v, (string) $lim['min']) < 0)
+                    || (isset($lim['max']) && self::cmpInt($v, (string) $lim['max']) > 0)) {
+                    $failed[$lim['stat']] = true;
+                }
+            }
+        }
+        if ($failed !== []) {
+            $shown[] = 'failed limit: ' . implode(', ', array_keys($failed));
         }
         throw self::bad("$label: no type rule fits the $kind values of column {$col['name']} (" . implode(', ', $shown)
                         . '); give its type in columns');

@@ -13,6 +13,11 @@
  */
 require_once __DIR__ . '/fake_nps_985.php';
 
+// GUARD TESTS NEVER HANG: some guards here are a timeout or a cancel. When a
+// guard is gone, the test must fail, not wait for ever. SIGALRM stops this
+// process (exit status 142) after 180 s. A full run takes a few seconds.
+pcntl_alarm(180);
+
 use SmartAssociates\SmartWire\SmartWire;
 use SmartAssociates\SmartWire\SmartWireBadRowsException;
 use SmartAssociates\SmartWire\SmartWireCsvLineMap;
@@ -69,6 +74,22 @@ foreach (['csv_rules key', 'csv encoding', 'csv unquoted_empty', 'record ends', 
     check($e instanceof SmartWireException && str_contains($e->getMessage(), 'bulk-load.json'), "RULE KEYS: an unknown $what is refused");
 }
 
+// RULE KEYS AND is_active: the strict check reads only the active rows. An
+// inactive row may name a value that the driver does not implement yet.
+foreach (['column_encodings' => ['encoding', 'utf-16'], 'float_text_rules' => ['form', 'scientific'],
+          'type_rules' => ['kind', 'money'], 'text_rules' => ['kind', 'money']] as $sec => [$key, $val]) {
+    $d = $doc;
+    $d[$sec][] = array_merge($d[$sec][0], [$key => $val, 'is_active' => false, 'rule_order' => 9999]);
+    $e = thrown(fn() => SmartWireLoad::document(json_encode($d)));
+    check($e === null, "RULE KEYS: an inactive $sec row with the unknown $key '$val' is allowed" . ($e ? ' (' . $e->getMessage() . ')' : ''));
+    $d[$sec][count($d[$sec]) - 1]['is_active'] = true;
+    $e = thrown(fn() => SmartWireLoad::document(json_encode($d)));
+    check($e instanceof SmartWireException && str_contains($e->getMessage(), $val), "RULE KEYS: the same $sec row is refused when it is active");
+}
+$d = $doc;
+$d['using_options'][] = ['option' => 'BOGUS', 'value' => '{bogus}', 'rule_order' => 9999, 'is_active' => false];
+check(thrown(fn() => SmartWireLoad::document(json_encode($d))) === null, 'RULE KEYS: an inactive using_options row with an unknown placeholder is allowed');
+
 // The four load refusals before the fold, and NAME TRIM.
 foreach (['""' => 'must not be empty', 'a"b' => 'must not hold a double quote', 'abc"' => 'must not hold a double quote',
           '"abc' => 'start and end', '"a"b"' => 'start and end', 'sales.orders' => "must not hold a '.'",
@@ -117,6 +138,14 @@ check($csv("\xEF\xBB\xBFa\r\n\r\n1\r2\n") === [[1, ['a']], [3, ['1']], [4, ['2']
 check($csv("a,b\n\"x,y\",\"say \"\"hi\"\"\"\n\"two\r\nlines\",z\nlast,\"q\"") === [[1, ['a', 'b']], [2, ['x,y', 'say "hi"']], [3, ["two\r\nlines", 'z']], [5, ['last', 'q']]],
       'CSV: a quoted field holds the delimiter, a doubled quote and a line break; the next record names its own line');
 check($csv("a\"b,c\n") === [[1, ['a"b', 'c']]], 'CSV: a quote inside an unquoted field is data');
+// RULE KEYS: strip_bom and skip_empty_lines work for both values.
+$rulesOff = $doc['csv_rules'];
+$rulesOff['strip_bom'] = false;
+$rulesOff['skip_empty_lines'] = false;
+file_put_contents("$tmp/r.csv", "\xEF\xBB\xBFa\n\n1\n");
+$off = iterator_to_array(SmartWireLoad::csvRecords("$tmp/r.csv", ',', '"', $rulesOff, 'loadCsv'), false);
+check($off === [[1, ["\xEF\xBB\xBFa"]], [2, [null]], [3, ['1']]],
+      'CSV: strip_bom false keeps the BOM; skip_empty_lines false reads an empty line as one NULL field (' . json_encode($off) . ')');
 check($csv("a\xC2\xA7b\n\"x\xC2\xA7y\"\xC2\xA7z\n", "\xC2\xA7") === [[1, ['a', 'b']], [2, ["x\xC2\xA7y", 'z']]], 'CSV: a delimiter that is not ASCII works');
 check($csv("a|\"b\n", '|', null) === [[1, ['a', '"b']]], 'CSV: quote null reads a quote as data');
 $e = thrown(fn() => $csv("\"a\"x,b\n"));
@@ -380,6 +409,16 @@ try {
     $nz->loadRows('new_big', [[SmartWireValue::decimal('123456789012345678901234567890')], [PHP_INT_MIN]], ['a']);
     check(str_contains((string) array_values(array_filter($since($m), fn($q) => str_starts_with($q, 'CREATE')))[0], '"A" NUMERIC(30,0)'),
           'an integer beyond BIGINT gives NUMERIC(p,0)');
+    // TYPE-RULE MESSAGE: no min_value or max_value (field values) in the error.
+    $big = str_repeat('9', 40);
+    file_put_contents("$tmp/big.csv", "a\n$big\n");
+    $m = $mark();
+    $e = thrown(fn() => $nz->loadCsv('new_huge', "$tmp/big.csv"));
+    check($e instanceof SmartWireException && str_contains($e->getMessage(), 'no type rule fits') && str_contains($e->getMessage(), 'precision=40')
+          && str_contains($e->getMessage(), 'failed limit') && !str_contains($e->getMessage(), '99999') && !str_contains($e->getMessage(), 'min_value=')
+          && !str_contains($e->getMessage(), 'max_value='),
+          'a 40-digit integer: the error names the precision and the failed limit, never the value (' . ($e ? get_class($e) . ': ' . $e->getMessage() : 'no error') . ')');
+    check(array_filter($since($m), fn($q) => str_starts_with($q, 'CREATE') || str_contains($q, 'EXTERNAL')) === [], 'the type rule error sends no CREATE and no INSERT');
 
     /* ---- bad rows: max_errors, the error code rule, privacy ---- */
     file_put_contents($errLog, '');
