@@ -1367,7 +1367,7 @@ sub _query_start {
     delete $self->{hold};
     # #292: the connection stays open after a failed load, so a reason or a
     # guard from an earlier statement must never reach this one.
-    delete @$self{qw(load_fail load_guard)};
+    delete @$self{qw(load_fail load_guard parser_abort)};
     delete $self->{char_err};    # #951: a decode error belongs to one text
     # #984: the notices of this text. A new array, so that a DBI statement
     # handle keeps the notices of its own execute.
@@ -1614,6 +1614,15 @@ sub _step {
             $self->{failed_statement} = @{ $rq->{results} } + 1;
             Carp::croak(_load_fail_text($lf, undef));
         }
+        # Batch B2: the server sent 'x' (parser abort) and no 'E'. The
+        # answer has ended, so the connection is in step; the statement
+        # failed all the same, and an open transaction is aborted.
+        if (delete $self->{parser_abort}) {
+            $self->{tx_failed} = 1 if $self->{in_tx};
+            $self->{server_error} = 1;
+            $self->{failed_statement} = @{ $rq->{results} } + 1;
+            Carp::croak('external table: cancelled by server (parser abort)');
+        }
         # #951: a CHAR or VARCHAR value that char_varchar_encoding cannot
         # decode. The answer has ended here, so the connection is in step
         # and needs no cancel. The error never becomes NULL or empty text.
@@ -1790,6 +1799,7 @@ sub _step {
         $self->{tx_failed} = 1 if $self->{in_tx};
         $self->{server_error} = 1;
         $self->{failed_statement} = @{ $rq->{results} } + 1;    # for query_multi
+        delete $self->{parser_abort};    # B2: the 'E' is the error of the abort
         $self->_drain_to_ready;
         # #292: after a failed local-file load, give the local reason
         # with the server text (the connection stays open).
@@ -1822,8 +1832,13 @@ sub _step {
         $self->_read(4);
         # #292: after the client's own ERROR frame the server answers 'x'
         # (abort), then 'e', 'E' and 'Z': read on to 'Z'.
-        Carp::croak('external table: cancelled by server (parser abort)')
-            unless $self->{load_fail};
+        # Batch B2 (found live by the Rust load run): a load whose bad rows
+        # reach MAXERRORS gets the same answer, with no ERROR frame of the
+        # client. A croak here stopped the read mid-answer: the recovery then
+        # sent a cancel and closed the socket, and a close mid-answer can
+        # restart NPS 7.2. So only note the abort and read on: the 'E' that
+        # follows gives the server error, and a 'Z' with no 'E' raises at 'Z'.
+        $self->{parser_abort} = 1 unless $self->{load_fail};
     }
     elsif ($r eq 'e') { $self->_ext_receive_log_file }
     else {
