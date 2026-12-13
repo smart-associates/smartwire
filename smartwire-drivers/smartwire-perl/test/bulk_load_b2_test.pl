@@ -174,13 +174,17 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
         return $r;
     });
     check($res && !grep({ $_ eq 'COMMIT' || $_ eq 'ROLLBACK' } @{ sqls($rep) }), 'caller tx: no COMMIT and no ROLLBACK (' . ($err || 'ok') . ')');
-    ($rep, $err) = run({ no_read => 1, inserted => 1 }, sub {
+    my $w2;
+    ($rep, $err, undef, $w2) = run({ no_read => 1, inserted => 1 }, sub {
         my $c = shift;
         $c->query('BEGIN');
         $L->can('load_rows')->($c, 'ICX_TX2', [[1]], columns => [['v', 'BIGINT']]);
     });
     check($err && "$err" =~ /call rollback\(\)/, "caller tx: the text names rollback() ($err)");
-    check(sql_like($rep, qr/^DROP TABLE "ADMIN"\."ICX_TX2"\z/) && !sql_like($rep, qr/^(?:COMMIT|ROLLBACK)/), 'caller tx: the created table is dropped, no COMMIT');
+    # The driver refused the result, so the transaction is failed (9a2): no DROP
+    # can run in it, and a WARNING says that rollback() removes the table.
+    check(!sql_like($rep, qr/^DROP/) && !sql_like($rep, qr/^(?:COMMIT|ROLLBACK)/) && "@$w2" =~ /rollback\(\) removes the table/,
+          'caller tx: after a refused result no DROP in the failed transaction, a WARNING, no COMMIT');
     # The server failed the INSERT: the transaction is aborted, no DROP, a WARNING.
     my $warn;
     ($rep, $err, undef, $warn) = run({ insert_error => 'disk full' }, sub {
@@ -261,6 +265,31 @@ for my $case (['unload', sub {
     check($res && $res->[2] eq 'failed', "caller tx, $what: the transaction is failed (" . ($res ? $res->[2] : '') . ')');
     check($res && $res->[3] ne 'committed' && !grep({ $_ eq 'COMMIT' } @s),
           "caller tx, $what: a COMMIT does not commit the rows (sql: @s[-2 .. -1])");
+}
+
+# ---- 9a2. FAILED LOAD IN CALLER TX: a refusal after the server's INSERT fails the transaction ----
+# The INSERT ran, then the driver refuses the result (MAXERRORS ignored, count
+# above rows sent, a strange tag, a file that was never read). The rows sit in
+# the caller's transaction: COMMIT must throw, ROLLBACK must work.
+for my $case (['ignored MAXERRORS', { inserted => 1 }, [[1], [2]]],
+              ['inserted above sent', { inserted => 5 }, [[1], [2]]],
+              ['strange tag', { tag => 'SELECT 2' }, [[1], [2]]],
+              ['file never read', { no_read => 1, inserted => 2 }, [[1], [2]]]) {
+    my ($what, $o, $rows) = @$case;
+    my ($rep, $err, $res) = run({ %$o, tables => { 'ADMIN.ICX_E' => [['V', 'BIGINT']] } }, sub {
+        my $c = shift;
+        $c->query('BEGIN');
+        my $ok = eval { $L->can('load_rows')->($c, 'ICX_E', $rows, columns => ['v']); 1 };
+        my $e = $@;
+        my $st = $c->transaction_status;
+        my $commit = eval { $c->query('COMMIT'); 1 } ? 'committed' : "$@";
+        my $rb = eval { $c->query('ROLLBACK'); 1 } ? 'rolled back' : "$@";
+        return [$ok, "$e", $st, $commit, $rb, $c->transaction_status];
+    });
+    my @s = @{ sqls($rep) };
+    check($res && !$res->[0] && $res->[2] eq 'failed', "caller tx, $what: the load fails and the transaction is failed (" . ($res ? "$res->[1] / $res->[2]" : $err) . ')');
+    check($res && $res->[3] ne 'committed' && !grep({ $_ eq 'COMMIT' } @s), "caller tx, $what: COMMIT throws and never reaches the server");
+    check($res && $res->[4] eq 'rolled back' && $res->[5] eq 'idle', "caller tx, $what: ROLLBACK works and ends the transaction");
 }
 
 # ---- 9b. the guard checks the opened file: a file swapped after the write is refused ----

@@ -1111,17 +1111,30 @@ sub _execute {
             die Smart::Wire::Load::Error->new(Smart::Wire::Client::_strip_at("$ierr") . _kept($own_tx), kind => 'operational',
                                               bad_rows => $bad, sent => $sent);
         }
+        # FAILED LOAD IN CALLER TX: from here the server's INSERT succeeded.
+        # When the driver refuses the result, the rows sit in the caller's
+        # transaction. Text that says "call rollback()" is not enough: a
+        # COMMIT would keep rows that the caller was told failed. So the
+        # transaction is marked failed, and only ROLLBACK may follow.
+        my $fail_tx = sub { $c->{tx_failed} = 1 if !$own_tx && $c->{in_tx} };
         # A count from a file that the driver did not send is no proof of a load.
-        _err("$label: the server did not read the client file of the load" . _kept($own_tx), kind => 'operational')
-            unless $x->{served};
+        unless ($x->{served}) {
+            $fail_tx->();
+            _err("$label: the server did not read the client file of the load" . _kept($own_tx), kind => 'operational');
+        }
         my $tag = $c->status_message // '';
         my ($n) = $tag =~ $TAG_RE;
-        _err("$label: the INSERT gave the command tag '$tag', not 'INSERT 0 <rows>'" . _kept($own_tx), kind => 'operational')
-            unless defined $n;
-        _err("$label: the server inserted $n rows, but $sent were sent" . _kept($own_tx), kind => 'operational')
-            if $n > $sent;
+        unless (defined $n) {
+            $fail_tx->();
+            _err("$label: the INSERT gave the command tag '$tag', not 'INSERT 0 <rows>'" . _kept($own_tx), kind => 'operational');
+        }
+        if ($n > $sent) {
+            $fail_tx->();
+            _err("$label: the server inserted $n rows, but $sent were sent" . _kept($own_tx), kind => 'operational');
+        }
         $inserted = 0 + $n;
         if ($sent - $inserted > $max_errors) {
+            $fail_tx->();
             # MAXERRORS should have failed the statement; a load never drops
             # a row in silence.
             die Smart::Wire::Load::BadRowsError->new(
