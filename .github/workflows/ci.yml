@@ -175,7 +175,7 @@ jobs:
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
-          pip install scramp looseversion numpy pandas  # numpy and pandas: #613
+          pip install scramp looseversion numpy pandas pyarrow  # numpy and pandas: #613; pyarrow: Arrow tests
           python test/closed_connection_test.py
           python test/transactions_146_test.py
           python test/rowcount_total_635_test.py
@@ -262,6 +262,7 @@ jobs:
           python test/load_review_1110_test.py
           python test/load_followup_test.py
           python test/load_rules_8_19_test.py
+          python test/arrow_load_fetch_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
