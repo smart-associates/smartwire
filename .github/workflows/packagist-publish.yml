@@ -138,6 +138,9 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/stream_fatal_816_test.php
       - run: php -d ffi.enable=1 smartwire-php/test/sqlstate_817_test.php
       - run: php -d ffi.enable=1 smartwire-php/test/char_varchar_encoding_952_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/catalog_names_b1_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/api_b1_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/line_end_b2_test.php
       - name: Split the mirror history and check the Composer package
         working-directory: .
         run: |
