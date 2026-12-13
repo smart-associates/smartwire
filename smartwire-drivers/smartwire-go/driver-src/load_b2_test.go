@@ -375,7 +375,13 @@ func TestLoadServesOnlyItsOwnFile_B2(t *testing.T) {
 	if res, err := LoadRows(bctx, c, "ICX_G", [][]any{{"y"}}, nil); err != nil || res.Inserted != 1 {
 		t.Fatalf("%+v %v", res, err)
 	}
-	if !strings.Contains(f.inserts[0], root) {
+	// The driver resolves localdatadir (on Windows a short 8.3 name of the
+	// temporary directory becomes the long name), so compare with that.
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.inserts[0], realRoot) {
 		t.Fatalf("the file is not inside localdatadir: %q", f.inserts[0])
 	}
 	if ents, _ := os.ReadDir(root); len(ents) != 1 || ents[0].Name() != "other.txt" {

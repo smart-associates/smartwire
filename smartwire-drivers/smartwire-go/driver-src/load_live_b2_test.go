@@ -327,7 +327,10 @@ func TestLiveBulkLoadB2(t *testing.T) {
 
 			// 6. localdatadir: the temporary file is inside it and removed.
 			root := t.TempDir()
-			db2 := live152OpenDSN(t, live152DSN(host)+" localdatadir="+root)
+			// A DSN value escapes '\' and a quote with '\' (as libpq does), so a
+			// Windows path goes in quotes with each '\' doubled.
+			quoted := "'" + strings.NewReplacer(`\`, `\\`, "'", `\'`).Replace(root) + "'"
+			db2 := live152OpenDSN(t, live152DSN(host)+" localdatadir="+quoted)
 			c2, err := db2.Conn(ctx)
 			if err != nil {
 				t.Fatal(err)

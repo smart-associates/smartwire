@@ -136,6 +136,15 @@ catalog fold (`resolveLoadName`). The release and `identifier_case` are
 read once per connection (`catalog.OpenKnown`). Offline tests:
 `load_b2_test.go`, `load_csv_names_b2_test.go` with the fake server in
 `load_fake_b2_test.go`. Live test: `load_live_b2_test.go` (section 7.4).
+More guards: a plain dotted name is refused before any statement; the
+bad-rows error comes only when the logged bad rows are more than
+MaxErrors; two relations of one name are refused; the work path has no
+`\\?\` prefix (`plainPath`). The driver's own time values load back
+(offset 0, TIME on 0000-01-01, DATE at midnight). `Transaction` marks the
+connection (`conn.txBlock`), and `startStatement` refuses COMMIT, END,
+ROLLBACK and ABORT in the SQL text (`txControlIn`). To run on Windows:
+`GOOS=windows go test -c`, upload, set the `SMARTWIRE_TEST_*` variables.
+A DSN value escapes `\` with `\`: quote a Windows `localdatadir`.
 
 ## JSON decode (#1063)
 `driver-src/jsonenc.go`: JSON, JSONB and JSONPATH decode as UTF-8, else

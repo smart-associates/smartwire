@@ -116,3 +116,25 @@ func TestLoadPlainPathDropsTheVerbatimPrefix_B2(t *testing.T) {
 		}
 	}
 }
+
+// WINDOWS PATHS, end to end on the fake server: the file and the LOGDIR in
+// the SQL text are plain absolute paths of the platform (on Windows with
+// '\' and a drive, never the \\?\ prefix), and the server read that file.
+func TestLoadSQLPathsArePlainPlatformPaths_B2(t *testing.T) {
+	f := newLoadFake()
+	f.addTable("ADMIN", "ICX_P", "TABLE", fakeDef{"I", "INTEGER"})
+	c := loadConn(t, f, nil)
+	if _, err := LoadRows(bctx, c, "ICX_P", [][]any{{1}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.inserts) != 1 {
+		t.Fatalf("inserts %q", f.inserts)
+	}
+	m := fakeInsertRe.FindStringSubmatch(f.inserts[0])
+	file := unlit(m[4])
+	if strings.Contains(f.inserts[0], `\\?\`) || !filepath.IsAbs(file) || filepath.Clean(file) != file ||
+		filepath.Base(file) != "rows.txt" {
+		t.Fatalf("the file %q in %q", file, f.inserts[0])
+	}
+	t.Logf("SQL file path: %s", file)
+}
