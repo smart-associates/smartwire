@@ -1,4 +1,4 @@
-# smartwire (smartwire-python) - Smart Associates build for IBM® Netezza® (`0.2.13`)
+# smartwire (smartwire-python) - Smart Associates build for IBM® Netezza® (`0.2.14`)
 
 The Python DB-API 2.0 driver for IBM Netezza Performance Server (NPS) and
 IBM PureData System for Analytics. Install it with `pip install smartwire`
@@ -251,7 +251,7 @@ wire-level design (ported from, and verified consistent with, the
 
 ```bash
 pip install smartwire                                        # from PyPI, from 0.2.12
-pip install wheels/smartwire-0.2.13-py3-none-any.whl         # the wheel in this folder
+pip install wheels/smartwire-0.2.14-py3-none-any.whl         # the wheel in this folder
 ```
 
 `smartwire-python` on PyPI is an alias: it installs `smartwire` of the same
@@ -296,7 +296,7 @@ Before 0.2.12, the SmartWire repository shipped the wheels
 `smartwire_pyida-1.2+smart.N`. The old `smartwire-python` and the new
 `smartwire` hold the same `smartwire` module files.
 
-**Warning:** if you install `smartwire-python` 0.2.13 while the old
+**Warning:** if you install `smartwire-python` 0.2.14 while the old
 `smartwire-python` is installed, pip removes the `smartwire` module and
 reports success. The same occurs if you install `smartwire` and then remove
 the old `smartwire-python`. After that, `import smartwire` fails with
@@ -310,11 +310,11 @@ Do these steps once, in this order:
    pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida
    ```
 
-2. Install the package with the version pinned. pip sorts 0.2.13 below the
+2. Install the package with the version pinned. pip sorts 0.2.14 below the
    old version numbers, so `pip install --upgrade` keeps an old wheel:
 
    ```
-   pip install "smartwire==0.2.13"
+   pip install "smartwire==0.2.14"
    ```
 
 3. Make sure that the import works:
@@ -567,10 +567,11 @@ print(catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
 | `functions(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The user-defined functions, one row for each signature. |
 | `aggregates(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The user-defined aggregates, one row for each signature. |
 | `objects(conn, pattern=None, schema_pattern=None, objtype_pattern=None, database=None, include_system=False)` | A search across the object types of a database. NPS lists no synonym and no procedure here: use `synonyms()` and `procedures()`. |
+| `plain_views(conn, pattern=None, schema_pattern=None, database=None)` | The plain views only (OBJTYPE `VIEW`): never a materialized, system or management view. |
 | `external_table(conn, relation, schema, database=None)` | The `DATAOBJECT` and the options of one external table, as a list with one row. |
 | `ddl(conn, kind, name, schema, database=None, **more)` | The DDL as one text. `kind` is `table`, `external_table`, `view`, `procedure`, `synonym` or `sequence`. |
 | `ddl_statements(conn, kind, name, schema, database=None, **more)` | The same DDL as a list of statements, in the order to run them. |
-| `export_ddl(conn, schema, database=None, objects=None)` | The DDL of every object of one schema, as a list of statements in the order to run them. `objects` limits the kinds, for example `["table", "view"]`. |
+| `export_ddl(conn, schema, database=None, objects=None)` | The DDL of the sequences, tables, external tables, views, procedures and synonyms of one schema, as a list of statements in the order to run them. `objects` limits the kinds, for example `["table", "view"]`. |
 | `query(conn, key, **params)` | Any query row of the file by its key, for example `query(conn, "distribution_columns", schema="ADMIN", relation="ORDERS")`. |
 | `server_version(conn)` | The NPS version as a tuple, for example `(11, 2, 1, 10)`. |
 | `escape_like(name)` | A LIKE pattern that matches the name exactly. |
@@ -578,8 +579,17 @@ print(catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
 Rules:
 
 - Each row is a dict. The keys are the lower-case column names of the query.
-- A name is the name as NPS stores it. An unquoted name is upper case. A
-  quoted name keeps its case. The module does not fold the case.
+- A name reads as an SQL statement reads it. A plain name folds to the
+  `identifier_case` of the server (`UPPERCASE` on NPS 7.2 and NPS 11.2), so
+  `columns(conn, "orders", "admin")` finds ORDERS in ADMIN. A name in
+  double quotes keeps its case: `'"MixedCase"'` finds MixedCase, and a
+  doubled `""` is one quote. A name that starts with a double quote must
+  end with one. The fold works on each character on its own and keeps a
+  character that has no single-character form (NPS stores `icx_straße` as
+  `ICX_STRAßE`). The same rule holds for each name and each LIKE pattern
+  of every named function. The module reads `identifier_case` once for each
+  connection, with the query `identifier_case` of the file. The generic
+  `query()` does not fold: it takes a name as NPS stores it.
 - A pattern is a LIKE pattern: `_` matches one character and `%` matches
   any text. `None` matches every name. Use `escape_like()` for an exact
   name: `catalog.tables(conn, catalog.escape_like("MY_TABLE"))`.
@@ -626,9 +636,19 @@ DDL export:
 - `export_ddl()` gives the statements in the order of the `ddl.export`
   rows of the file: sequences, tables in creation order, external tables,
   views in creation order, procedures, synonyms.
-- An object that a rule refuses, or that another session drops during the
-  export, raises an error that names the object. The call never returns a
-  partial export. A schema with no object gives an empty list.
+- The export holds these six kinds only. It does not export functions,
+  aggregates, libraries or materialized views. A schema that holds them is
+  not an error.
+- A schema that does not exist raises `ObjectNotFoundError`. A plain name
+  folds first, so `export_ddl(conn, "admin")` exports ADMIN on an UPPERCASE
+  system. A quoted name keeps its case, so `export_ddl(conn, '"admin"')`
+  raises on such a system.
+- `objects` is a list of kinds; the case of a kind does not matter. A plain
+  string, an empty list or an unknown kind raises `CatalogError`.
+- A listed object that a rule refuses, or that another session drops
+  during the export, raises an error that names the object. The call never
+  returns a partial export. A schema that exists but holds no object of the
+  six kinds gives an empty list.
 
 **Warning: review reconstructed DDL before you run it, if another user
 owns the object or can change it.** A column default, a view definition
@@ -879,7 +899,7 @@ Compared with IBM nzpy at fork point `76434bb`. Rows are verified against `git s
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire-0.2.13.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire-0.2.14.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
 `setup.py`). Four files are new: `kerberos.py`, `session.py`,

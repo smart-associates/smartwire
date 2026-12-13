@@ -157,6 +157,7 @@ def query_checks(label, r, doc, version, db, schema):
     sig = "I943_P(INTEGER, CHARACTER VARYING(20))"
     calls = {
         "nps_version": {},
+        "identifier_case": {},
         "databases": {"database_pattern": db},
         "schemas": {"schema_pattern": schema},
         "tables": {"schema_pattern": schema, "table_pattern": "I943%"},
@@ -180,6 +181,7 @@ def query_checks(label, r, doc, version, db, schema):
     col = lambda rows, f: [x[f] for x in rows]  # noqa: E731
     expect = {
         "nps_version": lambda rows: rows[0]["version"].startswith("Release"),
+        "identifier_case": lambda rows: len(rows) == 1 and rows[0]["identifier_case"] in ("UPPERCASE", "LOWERCASE"),
         "databases": lambda rows: col(rows, "database") == [db],
         "schemas": lambda rows: col(rows, "schema") == [schema],
         "tables": lambda rows: sorted(col(rows, "tablename")) == sorted(TABLES),
