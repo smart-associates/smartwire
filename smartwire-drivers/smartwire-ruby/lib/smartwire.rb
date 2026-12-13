@@ -4936,11 +4936,19 @@ module SmartWire
                          'so the unload cannot start. Start the reader first (#656)')
     end
 
-    # (#656) NONBLOCK where the platform has it (not on Windows).
-    EXT_NONBLOCK = File.const_defined?(:NONBLOCK) ? File::NONBLOCK : 0
+    # (#656) NONBLOCK only where the platform can also clear it again.
+    # (B2) Ruby on Windows defines File::NONBLOCK but has no Fcntl::F_GETFL
+    # and no F_SETFL: the clear raised NameError, and every unload and every
+    # log write failed on Windows. Windows has no FIFO, so the open needs no
+    # NONBLOCK there: without both fcntl commands the flag is 0.
+    EXT_NONBLOCK = if File.const_defined?(:NONBLOCK) && Fcntl.const_defined?(:F_GETFL) && Fcntl.const_defined?(:F_SETFL)
+                     File::NONBLOCK
+                   else
+                     0
+                   end
 
     def ext_clear_nonblock(f)
-      # Windows has no fcntl and no FIFO: nothing to clear there.
+      # No NONBLOCK in the open (Windows): nothing to clear.
       return f if EXT_NONBLOCK.zero?
 
       f.fcntl(Fcntl::F_SETFL, f.fcntl(Fcntl::F_GETFL) & ~EXT_NONBLOCK)
@@ -4994,6 +5002,19 @@ module SmartWire
       end
       f.truncate(0) if replace
       f
+    end
+
+    # (B2) True when the stat of an open handle and the lstat of a name are
+    # one file. On Linux and macOS dev and ino must both be equal. Ruby on
+    # Windows gives dev 0 for an open handle (File#stat) and the drive
+    # number for a name (File.lstat), with the same ino (the file index):
+    # the dev compare refused every local_data_dir file on Windows. There a
+    # handle dev of 0 is not compared; the ino must still be equal.
+    def ext_same_file?(handle_st, name_st)
+      return false unless handle_st.ino == name_st.ino
+      return true if handle_st.dev == name_st.dev
+
+      Gem.win_platform? && handle_st.dev.zero?
     end
 
     def open_ext_file(path, write, inside_root_check, replace: false, log: false)
@@ -5085,8 +5106,7 @@ module SmartWire
         st = f.stat
         if nofollow.zero?
           post = File.lstat(path)
-          if post.symlink? || post.dev != st.dev || post.ino != st.ino ||
-             (pre && (pre.dev != st.dev || pre.ino != st.ino))
+          if post.symlink? || !ext_same_file?(st, post) || (pre && !ext_same_file?(st, pre))
             raise ExtPathRefused, "external-table path refused: #{path.inspect} changed " \
                                   'between the check and the open (symbolic link or swapped file)'
           end

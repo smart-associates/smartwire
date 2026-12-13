@@ -212,4 +212,52 @@ Dir.mktmpdir('rb_b2_vp_') do |dir|
 end
 puts 'ok 6 a verbatim prefix goes before and after the resolve'
 
+# ---- 7 a platform with File::NONBLOCK but no fcntl (Windows) ---------------------
+# Ruby on Windows defines File::NONBLOCK but not Fcntl::F_GETFL. The Windows
+# run of B2 found that every unload and every log write raised NameError
+# there. A child Ruby removes the two Fcntl constants before it loads the
+# driver, then opens a write target through the unload path.
+Dir.mktmpdir('rb_b2_nofcntl_') do |dir|
+  target = File.join(dir, 'out.txt')
+  code = <<~RUBY
+    require 'fcntl'
+    Fcntl.send(:remove_const, :F_GETFL) if Fcntl.const_defined?(:F_GETFL)
+    Fcntl.send(:remove_const, :F_SETFL) if Fcntl.const_defined?(:F_SETFL)
+    $LOAD_PATH.unshift #{File.expand_path('../lib', __dir__).inspect}
+    require 'smartwire'
+    f = SmartWire::Client.allocate.send(:ext_open_new, #{target.inspect}, false, false)
+    f.write('x')
+    f.close
+    print File.read(#{target.inspect})
+  RUBY
+  out = IO.popen([RbConfig.ruby, '-e', code], err: %i[child out], &:read)
+  check($?.success? && out == 'x', "7: a write target opens with no Fcntl::F_GETFL (#{out.lines.first.to_s.chomp})")
+end
+puts 'ok 7 a platform with NONBLOCK but no fcntl writes its files'
+
+# ---- 8 Windows: an open handle has dev 0, the name has the drive number ----------
+# The Windows run of B2 showed: File#stat of an open file gives dev 0, and
+# File.lstat of its name gives the drive number; the ino (file index) is the
+# same. A dev compare refused every local_data_dir file on Windows, and the
+# #862 cleanup kept the file of a failed unload. Only a Windows handle dev 0
+# may differ; the ino must always be equal.
+St = Struct.new(:dev, :ino)
+cl8 = SmartWire::Client.allocate
+win = lambda do |on|
+  Gem.singleton_class.send(:define_method, :win_platform?) { on }
+end
+orig_win = Gem.method(:win_platform?)
+begin
+  win.call(true)
+  check(cl8.send(:ext_same_file?, St.new(0, 42), St.new(2, 42)), '8: Windows: handle dev 0 and name dev 2 with one ino is the same file')
+  check(!cl8.send(:ext_same_file?, St.new(0, 42), St.new(2, 43)), '8: Windows: another ino is another file')
+  check(!cl8.send(:ext_same_file?, St.new(3, 42), St.new(2, 42)), '8: Windows: a handle dev that is not 0 must be equal')
+  win.call(false)
+  check(!cl8.send(:ext_same_file?, St.new(0, 42), St.new(2, 42)), '8: not Windows: dev 0 and dev 2 are two files')
+  check(cl8.send(:ext_same_file?, St.new(2, 42), St.new(2, 42)), '8: not Windows: equal dev and ino is the same file')
+ensure
+  Gem.singleton_class.send(:define_method, :win_platform?, &orig_win)
+end
+puts 'ok 8 Windows: an open handle with dev 0 is the same file as its name'
+
 finish!

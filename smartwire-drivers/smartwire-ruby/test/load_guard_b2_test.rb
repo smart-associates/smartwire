@@ -149,7 +149,13 @@ Dir.mktmpdir('rb_b2_ldd_') do |root|
   end
   c = connect_load(fake, local_data_dir: root)
   r = c.load_rows('icx_rb_b2_g4', [[1]], columns: ['a'])
-  check(r.inserted == 1 && modes && modes[0] == 0o700 && modes[1] == 0o600, "4: the directory is 0700, the file 0600 (#{modes.inspect})")
+  if Gem.win_platform?
+    # Windows has no POSIX mode bits: Ruby derives 0755 and 0644 from the
+    # file attributes. The ACL of the parent folder protects the files there.
+    check(r.inserted == 1 && modes, "4: Windows: the load ran in a work directory (#{modes.inspect}); no POSIX mode to check")
+  else
+    check(r.inserted == 1 && modes && modes[0] == 0o700 && modes[1] == 0o600, "4: the directory is 0700, the file 0600 (#{modes.inspect})")
+  end
   check(modes[2] == File.realpath(root) && work_dirs(root).empty?, '4: the work directory is inside local_data_dir, and is gone after')
   c.close
   fake.close
