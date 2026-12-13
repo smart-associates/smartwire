@@ -341,16 +341,20 @@ fn truth_and_presence() {
 /// unknown kind and an unknown parameter.
 #[test]
 fn ddl_through_the_connection() {
-    let mut input = table(6, &[vec![Some("DB"), Some("ADMIN"), Some("V"), Some("O"), Some("a 'view'"), Some("SELECT 1;")]]);
-    input.extend(table(6, &[]));
+    let mut input = table(7, &[vec![Some("DB"), Some("ADMIN"), Some("V"), Some("O"), Some("a 'view'"), Some("SELECT 1;"), Some("VIEW")]]);
+    input.extend(table(7, &[]));
+    // _v_view also lists a materialized view for an ADMIN user: the guard of the view rule must refuse it.
+    input.extend(table(7, &[vec![Some("DB"), Some("ADMIN"), Some("M"), Some("O"), None, Some("SELECT 1;"), Some("MATERIALIZED VIEW")]]));
     let (s, mut c) = cat_conn(&input);
     assert_eq!(c.catalog().ddl_view(None, "ADMIN", "V").unwrap(),
                ["CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT 1;", "COMMENT ON VIEW \"ADMIN\".\"V\" IS 'a ''view''';"]);
     let e = c.catalog().ddl_view(None, "ADMIN", "NOPE").unwrap_err();
     assert!(e.message().contains("no view") && e.message().contains("no such object"), "{}", e.message());
+    let e = c.catalog().ddl_view(None, "ADMIN", "M").unwrap_err();
+    assert!(e.message().contains("not rendered as CREATE VIEW"), "{}", e.message());
     assert!(c.catalog().ddl("index", &[]).unwrap_err().message().contains("no active row"));
     assert!(c.catalog().ddl("view", &[("schema", "A"), ("view", "V"), ("x", "y")]).unwrap_err().message().contains("has no parameter"));
-    assert_eq!(sent_queries(s, c).len(), 2, "a refused call sends nothing");
+    assert_eq!(sent_queries(s, c).len(), 3, "a refused call sends nothing");
 }
 
 /// A raw catalog value (a column default here) is text of the owner of the

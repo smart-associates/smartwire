@@ -37,6 +37,12 @@ from smartwire import catalog  # noqa: E402
 FAILS = []
 ARGS = "(INTEGER, CHARACTER VARYING(20))"
 
+
+def Q(name):
+    """A named catalog function folds a plain name; the test objects have
+    mixed case, so the exact name goes in double quotes."""
+    return '"%s"' % name.replace('"', '""')
+
 SETUP = [
     "CREATE TABLE I944_PARENT (ID INTEGER NOT NULL, CODE VARCHAR(10) NOT NULL,"
     " CONSTRAINT I944_PARENT_PK PRIMARY KEY (ID),"
@@ -125,14 +131,14 @@ def snapshot(conn, db, schema):
     for name in TABLES:
         out[("table", name)] = stable(catalog.query(
             conn, "table", schema=schema, relation=name))
-        out[("columns", name)] = stable(catalog.columns(conn, name, schema))
-        for kind, rows in catalog.keys(conn, name, schema).items():
+        out[("columns", name)] = stable(catalog.columns(conn, Q(name), schema))
+        for kind, rows in catalog.keys(conn, Q(name), schema).items():
             out[(kind, name)] = stable(rows)
         for key in ("distribution_columns", "organize_columns"):
             out[(key, name)] = stable(catalog.query(
                 conn, key, schema=schema, relation=name))
     for name in ("I944_V", "I944_vMixed", "I944_VQ"):
-        out[("columns", name)] = stable(catalog.columns(conn, name, schema))
+        out[("columns", name)] = stable(catalog.columns(conn, Q(name), schema))
         out[("view", name)] = stable(catalog.query(
             conn, "view", schema=schema, view=name))
     out[("synonym", "I944_S")] = stable(catalog.query(
@@ -207,7 +213,7 @@ def read_checks(label, conn, db, schema):
           str(rows[1])[:100])
     check(label, "columns(database=) gives the same rows",
           catalog.columns(conn, "I944_T", schema, database=db) == rows)
-    rows = catalog.columns(conn, "I944_Mixed", schema)
+    rows = catalog.columns(conn, Q("I944_Mixed"), schema)
     check(label, "columns() of a mixed-case quoted table",
           col(rows, "attname") == ["select", "Col Q-x", "lower_c"])
     keys = catalog.keys(conn, "I944_T", schema)
@@ -244,7 +250,7 @@ def error_checks(label, conn, db, schema):
     raises(label, "columns() of a missing relation", nf,
            lambda: catalog.columns(conn, "I944_NONE", schema))
     raises(label, "columns() with a lower-case name (stored: upper)", nf,
-           lambda: catalog.columns(conn, "i944_t", schema))
+           lambda: catalog.columns(conn, Q("i944_t"), schema))
     raises(label, "keys() of a missing table", nf,
            lambda: catalog.keys(conn, "I944_NONE", schema))
     raises(label, "ddl() of a missing table", nf,
@@ -293,7 +299,7 @@ def round_trip(label, conn, db, schema):
           before[("data", "I944_Q")] == (
               [(1,) + QUOTED_DEFAULTS, (2, "q'r\\ ;s", "n"),
                (3, "d", "--;")], [1]), str(before[("data", "I944_Q")]))
-    scripts = [(kind, name, catalog.ddl_statements(conn, kind, name, schema,
+    scripts = [(kind, name, catalog.ddl_statements(conn, kind, Q(name), schema,
                                                    **more))
                for kind, name, more in plan]
     text = catalog.ddl(conn, "table", "I944_T", schema)

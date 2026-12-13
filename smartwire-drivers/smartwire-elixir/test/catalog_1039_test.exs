@@ -224,7 +224,7 @@ defmodule Catalog1039Test do
     vrow = Catalog.query_row("view", [11, 2])
     script(st, fn sql ->
       if sql =~ "_v_view",
-        do: {:send, text(vrow["columns"], [["DB", "ADMIN", "V1", "o", nil, "SELECT 1;"]])},
+        do: {:send, text(vrow["columns"], [["DB", "ADMIN", "V1", "o", nil, "SELECT 1;", "VIEW"]])},
         else: {:send, err("unexpected")}
     end)
     check("ddl/3 reads the view and gives its statement",
