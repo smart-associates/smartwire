@@ -7029,15 +7029,38 @@ class Connection():
         # (the per-field log lines come from the code below) and in
         # text_values mode.
         if _native is not None and not dbg and not self._text_values:
-            plan = getattr(tupdesc, "_native_plan", None)
-            if plan is None:
+            # The Plan holds the encodings as they were when it was built.
+            # client_encoding can change on a live connection (a
+            # ParameterStatus message), so the Plan carries its key and is
+            # rebuilt when the key differs.
+            key = (self._char_varchar_encoding, self._client_encoding,
+                   self._json_encoding)
+            cached = getattr(tupdesc, "_native_plan", None)
+            if cached is not None and cached[0] == key:
+                plan = cached[1]
+            else:
                 plan = _native_plan(self, tupdesc)
                 try:
-                    tupdesc._native_plan = plan
+                    tupdesc._native_plan = (key, plan)
                 except AttributeError:
                     pass
             if plan:
-                row = plan.decode(data)
+                try:
+                    row = plan.decode(data)
+                except (KeyboardInterrupt, SystemExit, GeneratorExit):
+                    raise
+                except BaseException as e:  # noqa: BLE001
+                    # Any failure inside the extension (a Rust panic arrives
+                    # as pyo3_runtime.PanicException, a BaseException; a
+                    # date or Decimal construction can raise): decode this
+                    # same frame in Python. One WARNING per connection.
+                    row = None
+                    if not getattr(self, "_native_warned", False):
+                        self._native_warned = True
+                        self.log.warning(
+                            "smartwire_speedups failed on a row (%s: %s); "
+                            "this row and any later failing row use the "
+                            "pure-Python decoder", type(e).__name__, e)
                 if row is not None:
                     cursor._cached_rows.append(row)
                     return

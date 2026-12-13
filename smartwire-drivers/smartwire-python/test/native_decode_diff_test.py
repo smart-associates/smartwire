@@ -378,6 +378,143 @@ def test_wrong_abi_extension_is_refused():
     print("ok   an extension with another ABI is refused with a warning")
 
 
+def run_hook(td, frame, cfg):
+    """Like run(), but with core._native as the caller set it."""
+    conn = conn_with(frame, *cfg)
+    cursor = types.SimpleNamespace(_cached_rows=deque())
+    td._native_plan = None
+    try:
+        core.Connection.Res_read_dbos_tuple(conn, cursor, td)
+    except Exception as e:  # noqa: BLE001
+        return ("error", type(e).__name__, repr(e.args))
+    return ("row", [canon(v) for v in cursor._cached_rows[0]]
+            if cursor._cached_rows else None)
+
+
+def test_fuzz_random_bytes_and_plans():
+    """Random bytes against random plans (also plans that match no frame):
+    no crash; native gives the same value as pure Python, or declines."""
+    r = random.Random(20261214)
+    runs = declined = served = 0
+    cfg = CONFIGS[0]
+    for i in range(4000):
+        tl = [r.choice(ALL_TYPES) for _ in range(r.randrange(1, 8))]
+        td, data = make_frame(r, tl, r.random() < 0.5, r.random() < 0.3)
+        mode = i % 4
+        if mode == 1:    # random bytes of random length
+            data = bytes(r.randrange(256) for _ in range(r.randrange(0, 80)))
+        elif mode == 2:  # a frame of another plan: it matches no frame
+            _, data = make_frame(r, [r.choice(ALL_TYPES) for _ in range(
+                r.randrange(1, 8))], r.random() < 0.5, False)
+        elif mode == 3 and data:  # flip a few bytes of a good frame
+            b = bytearray(data)
+            for _ in range(r.randrange(1, 4)):
+                b[r.randrange(len(b))] = r.randrange(256)
+            data = bytes(b)
+        runs += 1
+        assert run(td, data, True, cfg) == run(td, data, False, cfg), (i, tl)
+        if i % 25 == 0:  # the extension fails on this frame: Python decides
+            core._native = types.SimpleNamespace(
+                Plan=_FakeNative(ValueError("injected")).Plan)
+            try:
+                assert run_hook(td, data, cfg) == run(td, data, False, cfg), i
+            finally:
+                core._native = NATIVE
+        core._native = NATIVE
+        plan = core._native_plan(conn_with(data, *cfg), td)
+        if not plan:
+            continue
+        got = plan.decode(data)  # must not raise
+        if got is None:
+            declined += 1
+        else:
+            served += 1
+            assert run(td, data, False, cfg) == (
+                "row", [canon(v) for v in got]), (i, tl)
+    assert served > 100 and declined > 100, (served, declined)
+    print("ok   fuzz: %d runs, native served %d, declined %d, no crash"
+          % (runs, served, declined))
+
+
+class _RaisingPlan:
+    """A native Plan whose decode fails, as after a Rust panic or a Decimal
+    error inside the extension."""
+    def __init__(self, exc):
+        self.exc = exc
+
+    def decode(self, data):
+        raise self.exc
+
+
+class _FakeNative:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def Plan(self, *a):
+        return _RaisingPlan(self.exc)
+
+
+def test_native_failure_falls_back_with_one_warning():
+    class Panic(BaseException):  # pyo3_runtime.PanicException is one
+        pass
+    for exc in (Panic("boom"), ValueError("bad date"), OverflowError("x")):
+        r = random.Random(7)
+        td, data = make_frame(r, [T.NzTypeInt, T.NzTypeVarChar], False, False)
+        cfg = CONFIGS[0]
+        want = run(td, data, False, cfg)
+        # Plan.__init__ of the fake raises on decode only; the hook builds
+        # the plan with core._native_plan, which calls _native.Plan.
+        core._native = types.SimpleNamespace(Plan=_FakeNative(exc).Plan)
+        conn = conn_with(data + data + data, *cfg)
+        records = []
+        h = logging.Handler()
+        h.emit = records.append
+        conn.log.addHandler(h)
+        got = []
+        try:
+            for _ in range(3):  # three rows, one connection
+                conn._read = io.BytesIO(
+                    i_pack(0) + i_pack(len(data)) + data).read
+                cur = types.SimpleNamespace(_cached_rows=deque())
+                td._native_plan = getattr(td, "_native_plan", None)
+                core.Connection.Res_read_dbos_tuple(conn, cur, td)
+                got.append(("row", [canon(v) for v in cur._cached_rows[0]]))
+        finally:
+            core._native = NATIVE
+        assert all(g == want for g in got), (got, want)
+        warns = [x for x in records if x.levelno == logging.WARNING]
+        assert len(warns) == 1, len(warns)
+    print("ok   a failing native decode falls back to Python, one WARNING "
+          "per connection")
+
+
+def test_plan_is_rebuilt_when_an_encoding_changes():
+    if NATIVE is None:
+        return
+    r = random.Random(3)
+    td, data = make_frame(r, [T.NzTypeVarChar], False, False)
+    cfg = CONFIGS[0]
+    conn = conn_with(data, *cfg)
+    core._native = NATIVE
+    keys = []
+    orig = core._native_plan
+    def spy(c, t):
+        keys.append((c._char_varchar_encoding, c._client_encoding))
+        return orig(c, t)
+    core._native_plan = spy
+    try:
+        cur = types.SimpleNamespace(_cached_rows=deque())
+        td._native_plan = None
+        for ce in ("utf8", "utf8", "latin9"):
+            conn._client_encoding = ce  # as handle_PARAMETER_STATUS does
+            conn._read = io.BytesIO(i_pack(0) + i_pack(len(data)) + data).read
+            core.Connection.Res_read_dbos_tuple(conn, cur, td)
+    finally:
+        core._native_plan = orig
+    assert keys == [("latin9", "utf8"), ("latin9", "latin9")], keys
+    print("ok   the cached Plan is rebuilt when client_encoding changes")
+
+
 if __name__ == "__main__":
     test_no_extension_is_the_default_path()
     test_wrong_abi_extension_is_refused()
@@ -387,6 +524,9 @@ if __name__ == "__main__":
             sys.exit(1)
         print("SKIP differential checks: smartwire_speedups is not installed")
         sys.exit(0)
+    test_native_failure_falls_back_with_one_warning()
+    test_plan_is_rebuilt_when_an_encoding_changes()
+    test_fuzz_random_bytes_and_plans()
     test_known_edges()
     test_each_supported_type_is_served_natively()
     test_every_type_alone_and_mixed()
