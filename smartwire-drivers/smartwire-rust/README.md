@@ -675,6 +675,10 @@ without chain verification - the goal is wire encryption, matching every
 reference Netezza client. Without the feature the driver refuses a TLS
 request honestly instead of silently downgrading.
 
+**Windows: no TLS.** The `tls` feature hands a Unix file descriptor to
+OpenSSL, so on Windows a session that negotiates TLS fails with an error. On
+Windows use `security_level` 0 or 1 (a cleartext session).
+
 ### TLS 1.2 floor (#179)
 
 The driver offers TLS 1.2 and TLS 1.3 only, with OpenSSL security level 1

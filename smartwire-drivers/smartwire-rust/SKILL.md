@@ -37,6 +37,8 @@ the NPS 11.2 lab appliance (NPS 11.2, CP_VERSION 5, SHA-256):
   gotcha handled.
 - TLS securityLevel 2/3 (`--features tls`): OpenSSL FFI, SSL_CTX security
   level 0 to accept NPS 7's weak self-signed certs. Both gens, both levels.
+- Windows: no TLS. `upgrade_tls` takes a Unix fd (the connect passes -1 on
+  Windows), so a session that negotiates TLS fails there. Use level 0 or 1.
 
 ## Build / test
 ```bash
