@@ -493,6 +493,16 @@ sub identifier_case {
     return $c->{catalog_identifier_case} = $value;
 }
 
+# A name without the white space (ASCII space, TAB, CR, LF, FF, VT) around
+# it. The load calls it for its checks before the fold, so that both read the
+# same name.
+sub trim_name {
+    my ($text) = @_;
+    $text =~ s/\A[ \t\r\n\f\x0b]+//;
+    $text =~ s/[ \t\r\n\f\x0b]+\z//;
+    return $text;
+}
+
 # ONE name parser for the catalog and for the bulk load. A plain name folds
 # the way the server folds an unquoted name. A name in double quotes keeps its
 # case: the quotes go and a doubled quote is one quote. A name that starts
@@ -501,6 +511,10 @@ sub identifier_case {
 sub fold_name {
     my ($doc, $case, $text) = @_;
     _fail('a name must be text') unless _is_text($text);
+    # White space around a name is not part of the name, as in SQL (review
+    # of JDBC #1117): the CSV header "id, name" gives NAME, and the catalog
+    # and the load must agree on it. Spaces inside double quotes stay.
+    $text = trim_name($text);
     if (substr($text, 0, 1) eq '"') {
         # A quoted name keeps its case: it needs no identifier_case.
         my $body = length $text >= 2 && substr($text, -1) eq '"' ? substr($text, 1, -1) : undef;
