@@ -7,6 +7,7 @@ TIMESTAMP through text). No appliance is necessary.
 Run: python3 test/decode_speed_test.py
 """
 import datetime
+import decimal
 import io
 import logging
 import os
@@ -68,6 +69,78 @@ def test_numeric_falls_back_when_unsure():
                    for w in words_of(10 ** 38 + 5, 4))
     assert numeric.fast_numeric_text(big, 4, 4, 0) is None  # 39 digits
     print("ok   numeric: unusual input takes the old path")
+
+
+def raw_of(value, parts):
+    return b"".join(struct.pack("<I", w) for w in words_of(value, parts))
+
+
+def scaled(value, scale):
+    # The default Decimal context keeps 28 digits: widen it for 38.
+    return Decimal(value).scaleb(-scale, decimal.Context(prec=60))
+
+
+def fast_or_old(value, parts, scale, prec):
+    """The fast text, which must equal the old text when it is not None."""
+    got = numeric.fast_numeric_text(raw_of(value, parts), parts, parts, scale)
+    if got is not None:
+        assert got == old_numeric(words_of(value, parts), prec, scale), (
+            value, parts, scale, got)
+    return got
+
+
+def test_numeric_37_and_38_digits():
+    for digits in (37, 38):
+        top = 10 ** digits - 1
+        for value in (top, -top, 10 ** (digits - 1), -10 ** (digits - 1)):
+            for scale in (0, 1, digits // 2, digits - 1, 37):
+                got = fast_or_old(value, 4, scale, 38)
+                assert got is not None, (value, scale)
+                assert Decimal(got) == scaled(value, scale)
+    assert fast_or_old(10 ** 38 - 1, 4, 0, 38) == "9" * 38
+    assert fast_or_old(-(10 ** 38 - 1), 4, 0, 38) == "-" + "9" * 38
+    assert fast_or_old(10 ** 37, 4, 0, 38) == "1" + "0" * 37
+    print("ok   numeric: 37 and 38 digit values, both signs")
+
+
+def test_numeric_word_width_min_and_max():
+    for parts, prec in ((1, 9), (2, 18), (4, 38)):
+        bits = 32 * parts
+        for value in (-(1 << (bits - 1)), (1 << (bits - 1)) - 1,
+                      -(1 << (bits - 1)) + 1, 0, -1):
+            for scale in (0, 3, 9):
+                if parts == 4:
+                    # 2**127 has 39 digits: only the fallback may answer.
+                    if abs(value) >= 10 ** 38:
+                        assert numeric.fast_numeric_text(
+                            raw_of(value, parts), parts, parts, scale) is None
+                        continue
+                got = fast_or_old(value, parts, scale, prec)
+                assert got is not None, (parts, value, scale)
+                assert Decimal(got) == scaled(value, scale)
+    assert fast_or_old(-(1 << 31), 1, 0, 9) == "-2147483648"
+    assert fast_or_old((1 << 31) - 1, 1, 0, 9) == "2147483647"
+    assert fast_or_old(-(1 << 63), 2, 0, 18) == "-9223372036854775808"
+    assert fast_or_old((1 << 63) - 1, 2, 0, 18) == "9223372036854775807"
+    print("ok   numeric: min and max of each word width")
+
+
+def test_numeric_scale_zero_and_full_scale():
+    assert fast_or_old(5, 1, 0, 9) == "5"
+    assert fast_or_old(-5, 1, 0, 9) == "-5"
+    assert fast_or_old(5, 1, 9, 9) == "0.000000005"
+    assert fast_or_old(-5, 1, 9, 9) == "-0.000000005"
+    assert fast_or_old(123456789, 1, 9, 9) == "0.123456789"
+    assert fast_or_old(0, 1, 9, 9) == "0.000000000"
+    assert fast_or_old(1, 4, 37, 37) == "0." + "0" * 36 + "1"
+    assert fast_or_old(-(10 ** 37 - 1), 4, 37, 37) == "-0." + "9" * 37
+    print("ok   numeric: scale 0 and scale = precision")
+
+
+def test_numeric_fallback_value_takes_old_path():
+    for value in (10 ** 38, -(10 ** 38), (1 << 127) - 1, -(1 << 127)):
+        assert numeric.fast_numeric_text(raw_of(value, 4), 4, 4, 0) is None
+    print("ok   numeric: a 39 digit value takes the old path")
 
 
 def test_date_equals_text_path():
