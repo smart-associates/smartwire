@@ -1009,6 +1009,10 @@ public sealed class SmartWireConnection : DbConnection
     /// <summary>Batch B2: a statement of the open transaction failed.</summary>
     internal bool TxFailed => _txFailed;
 
+    /// <summary>Rule 18: the load helper failed a load whose INSERT ran in
+    /// the caller's transaction. Commit then throws; only Rollback runs.</summary>
+    internal void MarkTxFailedByLoad() { if (_inTx) _txFailed = true; }
+
     // ---- batch B2: the bulk load (CATALOG-AND-LOAD.md section 7) --------------
 
     /// <summary>
