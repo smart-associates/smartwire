@@ -711,6 +711,10 @@ sub _send {
 # position is not known (an external-table exchange).
 sub _fill {
     my ($self, $n) = @_;
+    # PERF: the bytes are almost always in the buffer already (one read of
+    # 64 KB holds hundreds of rows), so answer that case first.
+    return if defined $self->{rbuf} && defined $self->{rpos}
+        && length($self->{rbuf}) - $self->{rpos} >= $n;
     $self->{rbuf} //= '';
     $self->{rpos} //= 0;
     while (length($self->{rbuf}) - $self->{rpos} < $n) {
@@ -816,11 +820,21 @@ sub _buffered {
 sub _read {
     my ($self, $n) = @_;
     return '' if $n <= 0;
+    # PERF: bytes already in the buffer are taken at once, with no call.
+    if (defined $self->{rbuf} && defined $self->{rpos}
+        && length($self->{rbuf}) - $self->{rpos} >= $n) {
+        my $b = substr($self->{rbuf}, $self->{rpos}, $n);
+        $self->{rpos} += $n;
+        return $b;
+    }
     $self->_fill($n);
     return $self->_take($n);
 }
 sub _byte { my $self = shift; return $self->_read(1) }
 
+# PERF: the Julian day of 2000-01-01, the day zero of DATE and TIMESTAMP. It was
+# computed again for every date value.
+use constant JD_2000 => 2451545;
 use constant STANDARD_TYPES => 'ZCTDXYNPLEIK';
 use constant MAX_MESSAGE    => 1 << 30;
 
@@ -847,7 +861,7 @@ sub _next_type {
     return $self->_take(1);
 }
 sub _i32  { my $self = shift; return unpack('l>', $self->_read(4)) }
-sub _body { my $self = shift; return $self->_read($self->_i32) }
+sub _body { my $self = shift; my $n = unpack('l>', $self->_read(4)); return $self->_read($n) }
 
 # #273: the text of an 'E' during the handshake. NPS sends two forms
 # (measured live on NPS 7.2 and 11.2): a bad password gives bare text up to
@@ -1419,7 +1433,7 @@ sub _step {
     $self->_read(4);      # 4-byte marker follows every control byte
     # #282: a message other than a notice, a log or a tag belongs to a
     # later statement: a notice from here on is not the COMMIT's.
-    $q->{after_commit} = 0 if $r !~ /[NLC]/;
+    $q->{after_commit} = 0 if index('NLC', $r) < 0;
     if ($r eq 'Z') {      # ReadyForQuery: length (always 0) + empty body
         $self->{busy} = 0;
         delete $self->{hold};          # #1066: the answer is complete, so a held cancel is void
@@ -3114,16 +3128,19 @@ sub _dbos_decode {
     my $rec     = substr($body, 4, $rec_len);
     my @row;
     my $n = $cols < $d->{num_fields} ? $cols : $d->{num_fields};
+    # PERF: read the descriptor arrays once, not with two hash lookups for
+    # each field of each row.
+    my ($phys, $fixed, $offset, $sizes, $types, $nulls) =
+        @$d{qw(phys fixed offset size type nulls_allowed)};
     for my $i (0 .. $n - 1) {
-        my $ph = $d->{phys}[$i];
-        if ($d->{nulls_allowed}
-            && (ord(substr($rec, 2 + int($ph / 8), 1)) >> ($ph % 8)) & 1) {
+        if ($nulls
+            && (ord(substr($rec, 2 + ($phys->[$i] >> 3), 1)) >> ($phys->[$i] & 7)) & 1) {
             push @row, undef;
             next;
         }
-        my $pos  = _dbos_field_pos($d, \$rec, $i);
-        my $flen = $d->{size}[$i];
-        my $t    = $d->{type}[$i];
+        my $pos  = $fixed->[$i] ? $offset->[$i] : _dbos_field_pos($d, \$rec, $i);
+        my $flen = $sizes->[$i];
+        my $t    = $types->[$i];
         my $v;
         if    ($t == SW_INT1)  { $v = unpack('c', substr($rec, $pos, 1)) }
         elsif ($t == SW_INT2)  { $v = unpack('s<', substr($rec, $pos, 2)) }
@@ -3162,8 +3179,7 @@ sub _dbos_decode {
             $v = substr($rec, $pos + 2, $len);    # raw bytes, unmodified
         }
         elsif ($t == SW_DATE) {                   # int32 days since 2000-01-01
-            my $jd = unpack('l<', substr($rec, $pos, 4)) + _date2j(2000, 1, 1);
-            $v = _fmt_ymd(_j2date($jd));
+            $v = _day_text(unpack('l<', substr($rec, $pos, 4)));
         }
         elsif ($t == SW_TIME) { $v = _fmt_time(unpack('q<', substr($rec, $pos, 8))) }
         elsif ($t == SW_TIMESTAMP) {              # int64 µs since 2000-01-01
@@ -3171,8 +3187,10 @@ sub _dbos_decode {
             my $days = int($us / 86_400_000_000);
             my $rem  = $us - $days * 86_400_000_000;
             if ($rem < 0) { $rem += 86_400_000_000; $days-- }
-            my ($ymd, $bc) = _fmt_ymd(_j2date($days + _date2j(2000, 1, 1))) =~ /^(\S+)( BC)?\z/;
-            $v = "$ymd " . _fmt_time($rem) . ($bc // '');
+            my $day = _day_text($days);
+            # PERF: no text split by a regex. A BC date has its suffix last.
+            $v = $day =~ /^(\S+) BC\z/ ? "$1 " . _fmt_time($rem) . ' BC'
+                                        : "$day " . _fmt_time($rem);
         }
         elsif ($t == SW_INTERVAL) {               # int64 µs + int32 months
             my $us     = unpack('q<', substr($rec, $pos, 8));
@@ -3192,6 +3210,18 @@ sub _dbos_decode {
             my $prec  = ($d->{size}[$i] >> 8) & 0x7F;
             my $scale = $d->{size}[$i] & 0xFF;
             my $words = $prec <= 9 ? 1 : $prec <= 18 ? 2 : 4;
+            if ($words <= 2) {
+                # PERF: up to 18 digits fit a 64-bit integer, so no Math::BigInt
+                # object is made (it cost about 90 us a value). The top word
+                # is signed; the low word is unsigned.
+                $v = _fmt_decimal_str(
+                    $words == 1 ? unpack('l<', substr($rec, $pos, 4))
+                                : do { my ($hi, $lo) = unpack('l< V', substr($rec, $pos, 8));
+                                       $hi * 4294967296 + $lo },
+                    $scale);
+                push @row, $v;
+                next;
+            }
             my $acc   = Math::BigInt->new(0);
             my $neg   = 0;
             for my $w (0 .. $words - 1) {
@@ -3239,6 +3269,10 @@ sub _char_decode {
     # enough: it accepts surrogates and code points above U+10FFFF, and it
     # leaves invalid bytes as LATIN1 characters with no error. Bytes that are
     # not valid must raise; they never become NULL, empty text or U+FFFD.
+    # PERF: a value of ASCII bytes only is valid, and needs only the flag.
+    # The check below walks every byte with a long regex, which cost most of
+    # the time of a text column.
+    unless ($b =~ /[\x80-\xFF]/) { utf8::upgrade($b); return $b }
     # Older Perl stops a quantified group after 32766 repeats, so the loop
     # matches in steps of at most 30000 characters from the last position.
     pos($b) = 0;
@@ -3293,12 +3327,17 @@ sub _json_decode {
 }
 
 # LATIN9 (ISO 8859-15) → Perl string. LATIN9 == LATIN1 except 8 positions.
+# PERF: the map is built once, not on every call, and a value with none of
+# the eight changed bytes (nearly every value) is returned as is. Before, each
+# VARCHAR value built a hash and walked its characters one by one.
+my %LATIN9 = (0xA4 => "\x{20AC}", 0xA6 => "\x{160}", 0xA8 => "\x{161}",
+              0xB4 => "\x{17D}",  0xB8 => "\x{17E}", 0xBC => "\x{152}",
+              0xBD => "\x{153}",  0xBE => "\x{178}");
 sub _latin9 {
     my $b = shift;
-    my %m = (0xA4 => "\x{20AC}", 0xA6 => "\x{160}", 0xA8 => "\x{161}",
-             0xB4 => "\x{17D}",  0xB8 => "\x{17E}", 0xBC => "\x{152}",
-             0xBD => "\x{153}",  0xBE => "\x{178}");
-    return join '', map { $m{ord $_} // chr(ord $_) } split //, $b;
+    return $b unless $b =~ /[\xA4\xA6\xA8\xB4\xB8\xBC\xBD\xBE]/;
+    $b =~ s/([\xA4\xA6\xA8\xB4\xB8\xBC\xBD\xBE])/$LATIN9{ord $1}/g;
+    return $b;
 }
 
 sub _trim_float {
@@ -3336,6 +3375,18 @@ sub _fmt_real {
 
 # #485: a year <= 0 is a BC year (year 0 is 1 BC). The server writes
 # '0044-03-15 BC'; the old code wrote '-043-03-15'.
+# PERF: the text of the date that lies $days days after 2000-01-01. A column of
+# dates repeats a few thousand days, so the text is kept. The table holds at
+# most 20,000 days, then it starts again (a bound on memory).
+my %DAY_TEXT;
+sub _day_text {
+    my $days = shift;
+    return $DAY_TEXT{$days} //= do {
+        %DAY_TEXT = () if keys(%DAY_TEXT) >= 20_000;
+        _fmt_ymd(_j2date($days + JD_2000));
+    };
+}
+
 sub _fmt_ymd {
     my ($y, $m, $d) = @_;
     return sprintf('%04d-%02d-%02d', $y, $m, $d) if $y > 0;
@@ -3363,8 +3414,13 @@ sub _fmt_interval {
 
 sub _fmt_decimal {
     my ($acc, $scale) = @_;
-    my $s = $acc->bstr;
-    return $s unless $scale;
+    return _fmt_decimal_str($acc->bstr, $scale);
+}
+
+# The same text from an integer or a decimal string of the unscaled value.
+sub _fmt_decimal_str {
+    my ($s, $scale) = @_;
+    return "$s" unless $scale;
     my $neg = $s =~ s/^-//;
     $s = ('0' x ($scale + 1 - length $s)) . $s if length($s) <= $scale;
     my $split = length($s) - $scale;
