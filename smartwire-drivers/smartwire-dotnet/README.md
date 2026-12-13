@@ -179,8 +179,9 @@ DataTable same = conn.GetSchema("Tables", new[] { null, "ADMIN", "SALES%", null 
   `SequenceDdl` give the statements as one text. `Ddl(kind, parameters)`
   gives them as a list. The table text has the columns, the types, NOT
   NULL, DEFAULT, the primary, unique and foreign keys, `DISTRIBUTE ON`,
-  `ORGANIZE ON` and the `COMMENT` statements. The DDL rule refuses an
-  external table and a temporary table.
+  `ORGANIZE ON` and the `COMMENT` statements. The table DDL rule refuses
+  an external table and a temporary table; `ExternalTableDdl` renders an
+  external table (see below).
 - `Query(key, parameters)` and `QueryAsync` run a query of the catalog
   file by its key (`QueryKeys` lists the keys). `DdlAsync` is the async
   form of `Ddl`.
@@ -212,6 +213,55 @@ DataTable same = conn.GetSchema("Tables", new[] { null, "ADMIN", "SALES%", null 
 - Limits: the lists read the catalog views of one database. The driver
   does not use the cross-database `_xdb` views. A sequence DDL starts at
   the next value of the sequence, as the catalog file says.
+
+### Storage, sessions, accounts, routines and DDL export
+
+Each function has an `Async` form (for example `TableSizesAsync`). A
+pattern is a LIKE pattern; `null` matches every name.
+
+```csharp
+DataTable sizes = cat.TableSizes(schemaPattern: "ADMIN");   // ALLOCATED_BYTES, USED_BYTES, SKEW
+DataTable sessions = cat.Sessions(userPattern: "ADMIN");
+DataTable running = cat.RunningQueries();
+DataTable recent = cat.QueryHistory(userPattern: "ADMIN");  // newest first
+DataTable users = cat.Users();
+DataTable groups = cat.Groups();
+DataTable members = cat.GroupMembers(groupPattern: "DBA%");
+DataTable funcs = cat.Functions(schemaPattern: "ADMIN");    // includeSystem: true adds built-ins
+DataTable aggs = cat.Aggregates();
+DataTable found = cat.Objects("SALES%", objTypePattern: "TABLE");
+DataTable views = cat.PlainViews(schemaPattern: "ADMIN");   // OBJTYPE 'VIEW' only
+DataTable ext = cat.ExternalTable("ADMIN", "EXT_SALES");    // one row: DATAOBJECT and the options
+
+string extDdl = cat.ExternalTableDdl("ADMIN", "EXT_SALES"); // CREATE EXTERNAL TABLE ... USING (...)
+
+IReadOnlyList<string> stmts = cat.ExportDdl("ADMIN");       // the DDL of a whole schema
+IReadOnlyList<string> some = cat.ExportDdl("ADMIN", objects: new[] { "table", "view" });
+```
+
+- A user without the ADMIN privilege sees only some rows of `Sessions`,
+  `Users` and `QueryHistory`. That is a valid answer, not an error.
+  `RunningQueries` can be empty.
+- `TableSizes`, `Functions`, `Aggregates` and `Objects` skip the system
+  objects. Pass `includeSystem: true` to list them too.
+- `ExternalTable` throws when the external table does not exist.
+  `ExternalTableDdl` throws when the rule cannot rebuild the table: a
+  fixed-length or compressed table, a table with an option that the rule
+  does not render (a cloud connection string, LAYOUT or RECORDLENGTH), or a
+  DATAOBJECT path that NPS stores one quote short.
+- `ExportDdl(schema, database, objects)` returns the statements of one
+  schema in the order in which they must run. The order is the
+  `ddl.export` section of the catalog file: sequences, tables, external
+  tables, views, procedures and synonyms. The export holds these six kinds
+  only. It does not export functions, aggregates, libraries or
+  materialized views, and a schema that holds them is not an error.
+- `schema` is the name as NPS stores it (upper case unless quoted). A
+  schema that does not exist, or a name in the wrong case, throws; it never
+  gives an empty list. A schema with none of the six kinds gives an empty
+  list. `objects` limits the kinds (the case does not matter); an empty
+  list or an unknown kind throws.
+- A rule that refuses a listed object, or an object that is gone, throws
+  an error that names the object. The call never gives a partial export.
 
 ## ADO.NET provider parts (#982)
 

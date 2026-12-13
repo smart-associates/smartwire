@@ -108,6 +108,25 @@ internal sealed class CatalogQueries
     internal IReadOnlyList<string> DdlObjects() =>
         _doc.GetProperty("ddl").GetProperty("objects").EnumerateArray().Select(r => Str(r, "object")!).Distinct().ToList();
 
+    /// <summary>The active rows of ddl.export.order whose version range holds the version, in rule_order.</summary>
+    internal List<JsonElement> ExportOrder(int[] version)
+    {
+        if (!_doc.GetProperty("ddl").TryGetProperty("export", out var ex) || ex.ValueKind != JsonValueKind.Object
+            || !ex.TryGetProperty("order", out var order) || order.ValueKind != JsonValueKind.Array)
+            throw new SmartWireException("the catalog file has no ddl.export order");
+        return order.EnumerateArray().OrderBy(r => r.GetProperty("rule_order").GetDouble())
+            .Where(r => r.GetProperty("is_active").ValueKind == JsonValueKind.True && InRange(r, version)).ToList();
+    }
+
+    /// <summary>The schema_check of ddl.export.</summary>
+    internal JsonElement ExportSchemaCheck()
+    {
+        if (_doc.GetProperty("ddl").TryGetProperty("export", out var ex) && ex.ValueKind == JsonValueKind.Object
+            && ex.TryGetProperty("schema_check", out var c) && c.ValueKind == JsonValueKind.Object)
+            return c;
+        throw new SmartWireException("the catalog file has no ddl.export schema_check");
+    }
+
     internal static string? Str(JsonElement e, string name) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 

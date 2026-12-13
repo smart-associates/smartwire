@@ -141,6 +141,119 @@ public sealed class SmartWireCatalog
     public DataTable ReferencingKeys(string schema, string table, string? database = null)
         => Query("referencing_keys", P(("database", database), ("schema", schema), ("relation", table)));
 
+    // ---- wave 2: storage, sessions, accounts, routines, search ------------------
+
+    private static Dictionary<string, object?> Sys(Dictionary<string, object?> p, bool includeSystem)
+    {
+        // min_objid 0 lists the system objects too.
+        if (includeSystem) p["min_objid"] = 0;
+        return p;
+    }
+
+    /// <summary>The storage of each table and external table: ALLOCATED_BYTES,
+    /// USED_BYTES and SKEW. They are NULL for a table with no data on disk:
+    /// NULL means "no storage", never 0.</summary>
+    public DataTable TableSizes(string? tablePattern = null, string? schemaPattern = null, string? database = null, bool includeSystem = false)
+        => Query("table_sizes", Sys(P(("database", database), ("schema_pattern", schemaPattern), ("table_pattern", tablePattern)), includeSystem));
+
+    /// <summary>The async form of <see cref="TableSizes"/>.</summary>
+    public Task<DataTable> TableSizesAsync(string? tablePattern = null, string? schemaPattern = null, string? database = null, bool includeSystem = false, CancellationToken cancellationToken = default)
+        => QueryAsync("table_sizes", Sys(P(("database", database), ("schema_pattern", schemaPattern), ("table_pattern", tablePattern)), includeSystem), cancellationToken);
+
+    /// <summary>The sessions. A user without the ADMIN privilege sees only its
+    /// own sessions: a short list is a valid answer, not an error.</summary>
+    public DataTable Sessions(string? userPattern = null, string? databasePattern = null)
+        => Query("sessions", P(("user_pattern", userPattern), ("database_pattern", databasePattern)));
+
+    /// <summary>The async form of <see cref="Sessions"/>.</summary>
+    public Task<DataTable> SessionsAsync(string? userPattern = null, string? databasePattern = null, CancellationToken cancellationToken = default)
+        => QueryAsync("sessions", P(("user_pattern", userPattern), ("database_pattern", databasePattern)), cancellationToken);
+
+    /// <summary>The queries that run now. An empty table is a valid answer.</summary>
+    public DataTable RunningQueries() => Query("running_queries");
+
+    /// <summary>The async form of <see cref="RunningQueries"/>.</summary>
+    public Task<DataTable> RunningQueriesAsync(CancellationToken cancellationToken = default)
+        => QueryAsync("running_queries", null, cancellationToken);
+
+    /// <summary>The recent queries, newest first. NPS keeps only the recent
+    /// ones. For a user without the ADMIN privilege, NPS gives the rows of
+    /// other users with QH_USER, QH_DATABASE and QH_SQL NULL; a pattern skips them.</summary>
+    public DataTable QueryHistory(string? userPattern = null, string? databasePattern = null)
+        => Query("query_history", P(("user_pattern", userPattern), ("database_pattern", databasePattern)));
+
+    /// <summary>The async form of <see cref="QueryHistory"/>.</summary>
+    public Task<DataTable> QueryHistoryAsync(string? userPattern = null, string? databasePattern = null, CancellationToken cancellationToken = default)
+        => QueryAsync("query_history", P(("user_pattern", userPattern), ("database_pattern", databasePattern)), cancellationToken);
+
+    /// <summary>The users. Without the ADMIN privilege: only the own user.</summary>
+    public DataTable Users(string? userPattern = null) => Query("users", P(("user_pattern", userPattern)));
+
+    /// <summary>The async form of <see cref="Users"/>.</summary>
+    public Task<DataTable> UsersAsync(string? userPattern = null, CancellationToken cancellationToken = default)
+        => QueryAsync("users", P(("user_pattern", userPattern)), cancellationToken);
+
+    /// <summary>The groups that the user may see.</summary>
+    public DataTable Groups(string? groupPattern = null) => Query("groups", P(("group_pattern", groupPattern)));
+
+    /// <summary>The async form of <see cref="Groups"/>.</summary>
+    public Task<DataTable> GroupsAsync(string? groupPattern = null, CancellationToken cancellationToken = default)
+        => QueryAsync("groups", P(("group_pattern", groupPattern)), cancellationToken);
+
+    /// <summary>The (GROUPNAME, USERNAME) pairs of the groups.</summary>
+    public DataTable GroupMembers(string? groupPattern = null, string? userPattern = null)
+        => Query("group_members", P(("group_pattern", groupPattern), ("user_pattern", userPattern)));
+
+    /// <summary>The async form of <see cref="GroupMembers"/>.</summary>
+    public Task<DataTable> GroupMembersAsync(string? groupPattern = null, string? userPattern = null, CancellationToken cancellationToken = default)
+        => QueryAsync("group_members", P(("group_pattern", groupPattern), ("user_pattern", userPattern)), cancellationToken);
+
+    /// <summary>The user-defined functions, one row for each signature.
+    /// <paramref name="includeSystem"/> also lists the built-in functions.</summary>
+    public DataTable Functions(string? functionPattern = null, string? schemaPattern = null, string? database = null, bool includeSystem = false)
+        => Query("functions", Sys(P(("database", database), ("schema_pattern", schemaPattern), ("function_pattern", functionPattern)), includeSystem));
+
+    /// <summary>The async form of <see cref="Functions"/>.</summary>
+    public Task<DataTable> FunctionsAsync(string? functionPattern = null, string? schemaPattern = null, string? database = null, bool includeSystem = false, CancellationToken cancellationToken = default)
+        => QueryAsync("functions", Sys(P(("database", database), ("schema_pattern", schemaPattern), ("function_pattern", functionPattern)), includeSystem), cancellationToken);
+
+    /// <summary>The user-defined aggregates, one row for each signature.
+    /// <paramref name="includeSystem"/> also lists the built-in aggregates.</summary>
+    public DataTable Aggregates(string? aggregatePattern = null, string? schemaPattern = null, string? database = null, bool includeSystem = false)
+        => Query("aggregates", Sys(P(("database", database), ("schema_pattern", schemaPattern), ("aggregate_pattern", aggregatePattern)), includeSystem));
+
+    /// <summary>The async form of <see cref="Aggregates"/>.</summary>
+    public Task<DataTable> AggregatesAsync(string? aggregatePattern = null, string? schemaPattern = null, string? database = null, bool includeSystem = false, CancellationToken cancellationToken = default)
+        => QueryAsync("aggregates", Sys(P(("database", database), ("schema_pattern", schemaPattern), ("aggregate_pattern", aggregatePattern)), includeSystem), cancellationToken);
+
+    /// <summary>A search across the object types of a database: tables,
+    /// external tables, views, sequences, synonyms, procedures and more (OBJTYPE).</summary>
+    public DataTable Objects(string? objectPattern = null, string? schemaPattern = null, string? objTypePattern = null, string? database = null, bool includeSystem = false)
+        => Query("objects", Sys(P(("database", database), ("schema_pattern", schemaPattern), ("object_pattern", objectPattern), ("objtype_pattern", objTypePattern)), includeSystem));
+
+    /// <summary>The async form of <see cref="Objects"/>.</summary>
+    public Task<DataTable> ObjectsAsync(string? objectPattern = null, string? schemaPattern = null, string? objTypePattern = null, string? database = null, bool includeSystem = false, CancellationToken cancellationToken = default)
+        => QueryAsync("objects", Sys(P(("database", database), ("schema_pattern", schemaPattern), ("object_pattern", objectPattern), ("objtype_pattern", objTypePattern)), includeSystem), cancellationToken);
+
+    /// <summary>The plain views only (OBJTYPE 'VIEW'): never a materialized,
+    /// system or management view. The DDL export lists views with it.</summary>
+    public DataTable PlainViews(string? viewPattern = null, string? schemaPattern = null, string? database = null)
+        => Query("plain_views", P(("database", database), ("schema_pattern", schemaPattern), ("view_pattern", viewPattern)));
+
+    /// <summary>The async form of <see cref="PlainViews"/>.</summary>
+    public Task<DataTable> PlainViewsAsync(string? viewPattern = null, string? schemaPattern = null, string? database = null, CancellationToken cancellationToken = default)
+        => QueryAsync("plain_views", P(("database", database), ("schema_pattern", schemaPattern), ("view_pattern", viewPattern)), cancellationToken);
+
+    /// <summary>The options of one external table: a table with one row
+    /// (DATAOBJECT and each option of the USING clause). Throws when no such
+    /// external table exists.</summary>
+    public DataTable ExternalTable(string schema, string table, string? database = null)
+        => Query("external_table", P(("database", database), ("schema", schema), ("relation", table)));
+
+    /// <summary>The async form of <see cref="ExternalTable"/>.</summary>
+    public Task<DataTable> ExternalTableAsync(string schema, string table, string? database = null, CancellationToken cancellationToken = default)
+        => QueryAsync("external_table", P(("database", database), ("schema", schema), ("relation", table)), cancellationToken);
+
     // ---- DDL -------------------------------------------------------------------
 
     /// <summary>Reconstruct the DDL of one object. <paramref name="kind"/>
@@ -225,6 +338,171 @@ public sealed class SmartWireCatalog
     /// current database).</summary>
     public string SequenceDdl(string schema, string sequence, string? database = null)
         => Join(Ddl("sequence", P(("database", database ?? _conn.Database), ("schema", schema), ("sequence", sequence))));
+
+    /// <summary>The CREATE EXTERNAL TABLE text of an external table. Throws
+    /// when the rule cannot rebuild it (a fixed-length, compressed or cloud table).</summary>
+    public string ExternalTableDdl(string schema, string table, string? database = null)
+        => Join(Ddl("external_table", P(("database", database), ("schema", schema), ("relation", table))));
+
+    /// <summary>The DDL of the objects of one schema, as statements in the
+    /// order in which they must run (the ddl.export order of the catalog file).
+    /// The export holds six kinds: sequence, table, external_table, view,
+    /// procedure and synonym. It does not export functions, aggregates,
+    /// libraries or materialized views, and a schema that holds them is not
+    /// an error. <paramref name="schema"/> is the name as NPS stores it (upper
+    /// case unless quoted). A schema that does not exist, or a name in the wrong
+    /// case, throws. <paramref name="objects"/> limits the kinds (case does
+    /// not matter); an empty list or an unknown kind throws. A rule that
+    /// refuses a listed object, or a listed object that is gone, throws an
+    /// error that names the object: the call never gives a partial export.
+    /// An existing schema with no object of the six kinds gives an empty list.</summary>
+    public IReadOnlyList<string> ExportDdl(string schema, string? database = null, IReadOnlyList<string>? objects = null)
+        => ExportA(schema, database, objects, false, default).GetAwaiter().GetResult();
+
+    /// <summary>The async form of <see cref="ExportDdl"/>.</summary>
+    public Task<IReadOnlyList<string>> ExportDdlAsync(string schema, string? database = null, IReadOnlyList<string>? objects = null,
+        CancellationToken cancellationToken = default)
+        => ExportA(schema, database, objects, true, cancellationToken).AsTask();
+
+    private ValueTask<IReadOnlyList<string>> ExportA(string schema, string? database, IReadOnlyList<string>? objects, bool async, CancellationToken ct)
+    {
+        var version = Version();
+        return Export(_doc, version, schema, database, objects, async ? 1 : 0, ct);
+    }
+
+    // The fetch that the export uses: one catalog query, run on this connection.
+    private async ValueTask<IReadOnlyList<IReadOnlyDictionary<string, object?>>> FetchRows(string key, IReadOnlyDictionary<string, object?> p,
+        int[] version, bool async, CancellationToken ct)
+        => ToRows(await FetchA(CatalogQueries.Build(_doc.Query(key, version), p, SmartWireCommand.Literal), async, ct).ConfigureAwait(false));
+
+    private ValueTask<IReadOnlyList<string>> Export(CatalogQueries doc, int[] version, string schema, string? database,
+        IReadOnlyList<string>? kinds, int mode, CancellationToken ct)
+        => ExportCore(doc, version, schema, database, kinds,
+            (key, p) => FetchRows(key, p, version, mode == 1, ct), (obj, kind, pars, fetch) => RenderOne(doc, version, obj, kind, pars, fetch));
+
+    // Render one DDL object from rows that fetch(key, params) gives.
+    private static async ValueTask<IReadOnlyList<string>> RenderOne(CatalogQueries doc, int[] version, JsonElement obj, string kind,
+        IReadOnlyDictionary<string, object?> parameters,
+        Func<string, IReadOnlyDictionary<string, object?>, ValueTask<IReadOnlyList<IReadOnlyDictionary<string, object?>>>> fetch)
+    {
+        var known = CatalogQueries.Params(obj);
+        var unknown = parameters.Keys.Where(k => known.All(p => p.Name != k)).OrderBy(k => k, StringComparer.Ordinal).ToList();
+        if (unknown.Count > 0)
+            throw new SmartWireException($"DDL object '{kind}' has no parameter {string.Join(", ", unknown)}");
+        var rows = new Dictionary<string, IReadOnlyList<IReadOnlyDictionary<string, object?>>>();
+        foreach (var (source, key) in CatalogQueries.DdlSources(obj))
+        {
+            var qrow = doc.Query(key, version);
+            var names = CatalogQueries.Params(qrow).Select(p => p.Name).ToHashSet();
+            var own = parameters.Where(p => names.Contains(p.Key)).ToDictionary(p => p.Key, p => p.Value);
+            rows[source] = await fetch(key, own).ConfigureAwait(false);
+        }
+        return doc.RenderDdl(obj, parameters, rows, SmartWireCommand.Literal);
+    }
+
+    /// <summary>A LIKE pattern that matches the name and nothing else: a
+    /// backslash before each '_', '%' and backslash (the like_escape of the file).</summary>
+    internal static string EscapeLike(string name)
+    {
+        var sb = new System.Text.StringBuilder(name.Length + 4);
+        foreach (char c in name)
+        {
+            if (c is '_' or '%' or '\\') sb.Append('\\');
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    private static object? JsonValue(JsonElement e) => e.ValueKind switch
+    {
+        JsonValueKind.String => e.GetString(),
+        JsonValueKind.Number => e.TryGetInt64(out var l) ? (object)l : e.GetDouble(), // (object): a plain ?: would widen the long to double
+        JsonValueKind.True => true,
+        JsonValueKind.False => false,
+        _ => null,
+    };
+
+    // The parameters of the list query of an export row or of the schema_check.
+    private static Dictionary<string, object?> ListParams(CatalogQueries doc, int[] version, JsonElement row, IReadOnlyDictionary<string, string?> args)
+    {
+        var kindOf = CatalogQueries.Params(doc.Query(CatalogQueries.Str(row, "list_query")!, version)).ToDictionary(p => p.Name, p => p.Kind);
+        var pars = new Dictionary<string, object?>();
+        if (row.TryGetProperty("list_values", out var lv) && lv.ValueKind == JsonValueKind.Object)
+            foreach (var v in lv.EnumerateObject()) pars[v.Name] = JsonValue(v.Value);
+        if (row.TryGetProperty("list_args", out var la) && la.ValueKind == JsonValueKind.Object)
+            foreach (var a in la.EnumerateObject())
+            {
+                string? value = args[a.Value.GetString()!];
+                if (value is null) continue; // an argument that is null is not given
+                // The schema goes to a LIKE parameter: escape it, so that the
+                // schema MY_S does not also list the objects of MYXS.
+                pars[a.Name] = kindOf[a.Name] == "like" ? EscapeLike(value) : value;
+            }
+        return pars;
+    }
+
+    // The active rows of ddl.export.order for the server version, in rule_order.
+    internal static List<JsonElement> ExportRows(CatalogQueries doc, int[] version, IReadOnlyList<string>? kinds)
+    {
+        var rows = doc.ExportOrder(version);
+        if (kinds is null) return rows;
+        if (kinds.Any(k => k is null))
+            throw new SmartWireException("objects must be a list of DDL kinds, for example [\"table\", \"view\"]");
+        var lower = kinds.Select(k => k.ToLowerInvariant()).ToList();
+        // An empty filter exports nothing: that is a caller error, not an empty schema.
+        if (lower.Count == 0)
+            throw new SmartWireException("objects is empty: give at least one DDL kind, or null for every kind");
+        var missing = lower.Except(rows.Select(r => CatalogQueries.Str(r, "object")!)).OrderBy(k => k, StringComparer.Ordinal).ToList();
+        if (missing.Count > 0)
+            throw new SmartWireException($"the DDL export has no active row for {string.Join(", ", missing)} on NPS {string.Join(".", version)}");
+        return rows.Where(r => lower.Contains(CatalogQueries.Str(r, "object")!)).ToList();
+    }
+
+    /// <summary>The export algorithm of ddl.export, on the rows that
+    /// <paramref name="fetch"/> gives. The same algorithm as the Python reference.</summary>
+    internal static async ValueTask<IReadOnlyList<string>> ExportCore(CatalogQueries doc, int[] version, string schema, string? database,
+        IReadOnlyList<string>? kinds,
+        Func<string, IReadOnlyDictionary<string, object?>, ValueTask<IReadOnlyList<IReadOnlyDictionary<string, object?>>>> fetch,
+        Func<JsonElement, string, IReadOnlyDictionary<string, object?>,
+            Func<string, IReadOnlyDictionary<string, object?>, ValueTask<IReadOnlyList<IReadOnlyDictionary<string, object?>>>>,
+            ValueTask<IReadOnlyList<string>>> render)
+    {
+        if (string.IsNullOrEmpty(schema)) throw new SmartWireException("the DDL export needs a schema name");
+        var args = new Dictionary<string, string?> { ["schema"] = schema, ["database"] = database };
+        var rows = ExportRows(doc, version, kinds);
+        var check = doc.ExportSchemaCheck();
+        var found = await fetch(CatalogQueries.Str(check, "list_query")!, ListParams(doc, version, check, args)).ConfigureAwait(false);
+        string field = CatalogQueries.Str(check, "match_field")!;
+        // The list query matches with LIKE; the check needs the exact name, so an
+        // empty export never stands for a schema that is not there.
+        if (!found.Any(r => r.TryGetValue(field, out var v) && v is not null && Convert.ToString(v, CultureInfo.InvariantCulture) == schema))
+            throw new SmartWireException(
+                $"the DDL export found no schema '{schema}'{(database is null ? "" : $" in database '{database}'")}: no such schema (NPS keeps names in upper case unless they were quoted)");
+        var statements = new List<string>();
+        foreach (var row in rows)
+        {
+            string kind = CatalogQueries.Str(row, "object")!;
+            var listed = await fetch(CatalogQueries.Str(row, "list_query")!, ListParams(doc, version, row, args)).ConfigureAwait(false);
+            if (CatalogQueries.Str(row, "sort_field") is { } sf)
+                // OrderBy is stable: equal values keep the order of the list.
+                listed = listed.OrderBy(r => r[sf], Comparer<object?>.Default).ToList();
+            var obj = doc.DdlObject(kind, version);
+            foreach (var item in listed)
+            {
+                var ddlParams = new Dictionary<string, object?>();
+                foreach (var p in row.GetProperty("ddl_params").EnumerateObject()) ddlParams[p.Name] = item.TryGetValue(p.Value.GetString()!, out var cell) ? cell
+                        : throw new SmartWireException($"the list of {kind} has no column '{p.Value.GetString()}' (ddl.export ddl_params)");
+                try { statements.AddRange(await render(obj, kind, ddlParams, fetch).ConfigureAwait(false)); }
+                catch (SmartWireException e)
+                {
+                    // A refused or vanished object stops the export and names the
+                    // object: a skip would give a schema with a hole.
+                    throw new SmartWireException($"DDL export of {kind} {Describe(ddlParams)}: {e.Message}", e);
+                }
+            }
+        }
+        return statements;
+    }
 
     // ---- DbConnection.GetSchema ---------------------------------------------
 

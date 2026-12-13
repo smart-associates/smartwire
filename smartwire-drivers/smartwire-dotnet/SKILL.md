@@ -36,6 +36,17 @@ All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 l
   callback bypass accepts NPS 7's weak self-signed certs (no Java-style
   algorithm-constraint workaround needed). Both gens, both levels.
 
+## Catalog API (`connection.Catalog`)
+Lists, DDL and the schema export all read rows of the shared
+`catalog-queries.json`; the driver holds no catalog SQL. Wave 2 adds
+`TableSizes`, `Sessions`, `RunningQueries`, `QueryHistory`, `Users`,
+`Groups`, `GroupMembers`, `Functions`, `Aggregates`, `Objects`,
+`PlainViews`, `ExternalTable`, `ExternalTableDdl` and
+`ExportDdl(schema, database, objects)` (each with an `Async` form). The
+export order is the `ddl.export` section of the file; an unknown schema, an
+empty filter or a refused object throws. Example:
+`cat.ExportDdl("ADMIN", objects: new[] { "table", "view" })`.
+
 ## Build / test
 ```bash
 dotnet build src/SmartAssociates.SmartWire

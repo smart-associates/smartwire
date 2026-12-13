@@ -64,6 +64,8 @@ Late1055.Run();
 Json1063.Run();
 // #1015: the catalog API, GetSchema and the DDL reconstruction
 Catalog1015.Run();
+// Wave 2: the new catalog queries and the DDL export (CATALOG-AND-LOAD.md 3 to 5)
+CatalogExport.Run();
 
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;

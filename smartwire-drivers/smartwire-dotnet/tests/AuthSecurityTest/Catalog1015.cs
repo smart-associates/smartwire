@@ -178,7 +178,7 @@ internal static class Catalog1015
         T.Check(CatalogQueries.IsSet("0") && CatalogQueries.IsSet(0) && !CatalogQueries.IsSet("") && !CatalogQueries.IsSet(null), "#1015 the presence test: DEFAULT 0 is set");
     }
 
-    private static byte[] Table(string[] names, params string?[][] rows)
+    internal static byte[] Table(string[] names, params string?[][] rows)
     {
         var desc = Cat(new[] { new byte[] { (byte)(names.Length >> 8), (byte)names.Length } }
             .Concat(names.Select(n => Cat(Encoding.UTF8.GetBytes(n + "\0"), BE(1043), new byte[] { 0, 4 }, BE(-1), new byte[] { 0 }))).ToArray());
