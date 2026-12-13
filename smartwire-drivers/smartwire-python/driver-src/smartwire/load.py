@@ -221,9 +221,6 @@ def _check_name(what, name):
     return name
 
 
-_QUOTED_NAME_RE = re.compile(r'\A"((?:[^"]|"")+)"\Z', re.S)
-
-
 def _identifier_fold(conn):
     """The fold of a plain name. Contract section 5.1: ONE source for the
     rule. The load takes the section identifier_folds of
@@ -241,18 +238,25 @@ def _identifier_fold(conn):
 
 
 def _resolve_name(what, name, fold):
-    """The name as NPS stores it. A plain name folds to the case of the
-    server; a name in double quotes keeps its case, and "" inside it is one
-    double quote. The SQL then quotes the result with _ident()."""
+    """The name as NPS stores it. ONE parser: catalog.fold_name (through
+    fold) folds a plain name, and reads a name in double quotes (the quotes
+    go, "" is one quote). The load is stricter than the catalog on three
+    inputs and refuses them BEFORE the call, as a ProgrammingError: an empty
+    quoted name (""), a plain name with a double quote inside (a"b, abc"),
+    and a quoted name that is not complete (a lone quote). The catalog gives
+    a name for each of the first two. The SQL then quotes the result with
+    _ident()."""
     _check_name(what, name)
-    if name.startswith('"') or name.endswith('"'):
-        m = _QUOTED_NAME_RE.match(name)
-        if m is None:
+    if name.startswith('"'):
+        inner = name[1:-1] if len(name) >= 2 and name.endswith('"') else None
+        if inner is None or inner.replace('""', "").count('"'):
             raise core.ProgrammingError(
                 "%s %r: a quoted name must start and end with a double "
                 "quote, with \"\" for a double quote inside" % (what, name))
-        return m.group(1).replace('""', '"')
-    if '"' in name:
+        if not inner:
+            raise core.ProgrammingError(
+                "%s %r: a quoted name must not be empty" % (what, name))
+    elif '"' in name:
         raise core.ProgrammingError(
             "%s %r: a plain name must not hold a double quote; write the "
             "name in double quotes, with \"\" for a double quote inside"
@@ -700,6 +704,17 @@ def _plan(label, names, given, existing, schema, table):
     given_types = dict(given) if given else {}
     if given:
         names = [n for n, _t in given]
+    # Review of PR #1110 (N3): two names that are one column must never
+    # reach the server. Before, the CSV header a,a into an existing table
+    # gave INSERT ("A","A"). Same check for a new and an existing table, and
+    # before any temporary file exists.
+    seen = set()
+    for n in names or ():
+        _check_name("a column name", n)
+        if n in seen:
+            raise core.ProgrammingError("%s: the column %r is given twice"
+                                        % (label, n))
+        seen.add(n)
     if existing is not None:
         by_name = dict(existing)
         if names is None:
@@ -719,13 +734,6 @@ def _plan(label, names, given, existing, schema, table):
         raise core.ProgrammingError(
             "%s: %s.%s does not exist, and the rows give no column names: "
             "pass columns" % (label, schema, table))
-    seen = set()
-    for n in names:
-        _check_name("a column name", n)
-        if n in seen:
-            raise core.ProgrammingError("%s: the column %r is given twice"
-                                        % (label, n))
-        seen.add(n)
     return [_Col(n, given_types.get(n)) for n in names]
 
 
@@ -795,6 +803,15 @@ def _drop_created(conn, sql, qualified, label):
                          "%s; rollback() removes it", label, qualified, exc)
     finally:
         cur.close()
+
+
+def _kept(own_tx):
+    """The end of an error message that tells where the rows of a failed load
+    are. With autocommit off the INSERT already ran in the caller's
+    transaction (review of PR #1110, N4): the text must say so and name
+    rollback(), never "nothing is loaded"."""
+    return ("; the load is rolled back" if own_tx else
+            "; the INSERT ran in your open transaction: call rollback()")
 
 
 def _load(conn, label, table, schema, create, max_errors, given, names,
@@ -943,18 +960,18 @@ def _execute(conn, doc, version, label, qualified, cols, create_sql, data,
                         # is no proof of a load.
                         raise core.OperationalError(
                             "%s: the server did not read the client file of "
-                            "the load; nothing is loaded" % label)
+                            "the load%s" % (label, _kept(own_tx)))
                     tag = cur.statusmessage or ""
                     m = _TAG_RE.match(tag)
                     if m is None:
                         raise core.OperationalError(
                             "%s: the INSERT gave the command tag %r, not "
-                            "'INSERT 0 <rows>'" % (label, tag))
+                            "'INSERT 0 <rows>'%s" % (label, tag, _kept(own_tx)))
                     inserted = int(m.group(1))
                     if inserted > sent:
                         raise core.OperationalError(
                             "%s: the server inserted %d rows, but %d were "
-                            "sent" % (label, inserted, sent))
+                            "sent%s" % (label, inserted, sent, _kept(own_tx)))
                     bad = _bad_rows(work, cols, line_of)
                     if sent - inserted > max_errors:
                         # MAXERRORS should have failed the statement; a
@@ -964,9 +981,7 @@ def _execute(conn, doc, version, label, qualified, cols, create_sql, data,
                             "max_errors is %d: %s%s" % (
                                 label, inserted, sent, max_errors,
                                 _describe_bad(bad) or "no bad row is logged",
-                                "; the load is rolled back" if own_tx else
-                                "; the inserted rows are in your open "
-                                "transaction: call rollback()"),
+                                _kept(own_tx)),
                             bad, sent)
             finally:
                 cur.close()

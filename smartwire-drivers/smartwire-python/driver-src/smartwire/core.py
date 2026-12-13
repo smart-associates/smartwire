@@ -3957,6 +3957,15 @@ class Connection():
                 results = self._cursor.fetchall()
                 for c1, c2, c3 in results:
                     self.log.debug("c1 = %s, c2 = %s, c3 = %s" % (c1, c2, c3))
+                    # CATALOG-AND-LOAD.md 5.1: the login already asks the
+                    # server for identifier_case. Keep the value as the
+                    # catalog keeps its own read (catalog._CASE_ATTR), so
+                    # that neither a catalog function nor the bulk load
+                    # sends the same query again. A value that no
+                    # identifier_folds row knows still fails in
+                    # catalog.fold_name when a plain name needs it.
+                    if isinstance(c1, str) and c1.strip():
+                        self._catalog_identifier_case = c1.strip()
 
             return True
 

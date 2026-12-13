@@ -118,6 +118,121 @@ def test_load_folds_with_the_catalog_function():
           "one source, the mutation shows)")
 
 
+# Review of PR #1110, N2: catalog.fold_name is the ONLY parser of a quoted
+# name. The load adds three refusals BEFORE the call (a ProgrammingError,
+# no statement sent): an empty quoted name, a plain name with a double
+# quote inside, and a quoted name that is not complete. The catalog gives
+# a name for the first two, so the load must refuse them itself.
+
+def test_one_parser_for_names_and_three_extra_refusals():
+    assert not hasattr(load, "_QUOTED_NAME_RE"), "a second quoted-name parser"
+    srv, c = _conn()
+    doc = catalog.document()
+    # The catalog accepts these, the load must not.
+    assert catalog.fold_name(doc, "UPPERCASE", '""') == ""
+    assert catalog.fold_name(doc, "UPPERCASE", 'abc"') == 'ABC"'
+    assert catalog.fold_name(doc, "UPPERCASE", 'a"b') == 'A"B'
+    catalog.identifier_case(c)              # the read of the case is no write
+    sent = len(srv.sent)
+    for bad in ('""', 'abc"', 'a"b', '"abc', '"a"b"'):
+        for kw in ({"table": bad}, {"schema": bad}):
+            args = dict(table="ICX_T", schema=None, columns=["A"])
+            args.update(kw)
+            exc = _raises(core.ProgrammingError, load.load_rows, c,
+                          args["table"], [(1,)], columns=args["columns"],
+                          schema=args["schema"])
+            assert repr(bad) in str(exc) or bad in str(exc), exc
+        _raises(core.ProgrammingError, load.load_rows, c, "ICX_T", [(1,)],
+                columns=[bad])
+    assert len(srv.sent) == sent, srv.sent[sent:]
+    assert not srv.created_sql and not srv.inserts
+    # A valid quoted name is read by catalog.fold_name and by nothing else:
+    # when the catalog function changes, the load result changes.
+    real = catalog.fold_name
+    seen = []
+    try:
+        def fake(d, case, text):
+            seen.append(text)
+            return "FROM_CATALOG"
+        catalog.fold_name = fake
+        srv2, c2 = _conn()
+        res = load.load_rows(c2, '"we""ird"', [(1,)], columns=["A"])
+        assert res.table == '"ADMIN"."FROM_CATALOG"', res.table
+        assert '"we""ird"' in seen, seen
+    finally:
+        catalog.fold_name = real
+    print("ok   N2: one parser (catalog.fold_name); the load refuses \"\", "
+          "abc\" , a\"b and a lone quote before any statement")
+
+
+# N3: two names that are one column never reach the server.
+
+def test_duplicate_column_names_are_refused_before_the_file():
+    srv, c = _conn()
+    srv.add_table("ADMIN", "ICX_D", [("A", "INTEGER"), ("B", "INTEGER")])
+    before = bl._leftovers()
+    sent = len(srv.sent)
+    path = os.path.join(bl.tempfile.mkdtemp(), "d.csv")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("a,a\n1,2\n")
+        exc = _raises(core.ProgrammingError, load.load_csv, c, "icx_d", path)
+        assert "given twice" in str(exc), exc
+        # Also a new table (the check was only there before).
+        exc = _raises(core.ProgrammingError, load.load_csv, c, "icx_new", path)
+        assert "given twice" in str(exc), exc
+    finally:
+        bl.shutil.rmtree(os.path.dirname(path))
+    for cols in (["a", "A"], ["a", "a"], ["A", "a"]):
+        for table in ("icx_d", "icx_new_d"):
+            _raises(core.ProgrammingError, load.load_rows, c, table,
+                    [(1, 2)], columns=cols)
+    assert not srv.inserts and not srv.created_sql, (srv.inserts, srv.created_sql)
+    assert not [x for x in srv.sent[sent:] if x.lower().startswith(
+        ("insert", "create")) ], srv.sent[sent:]
+    assert bl._leftovers() == before, "a temporary file was written"
+    print("ok   N3: a,a (or a and A) into an existing or a new table is "
+          "refused before any file is written")
+
+
+# N4: with autocommit off the INSERT ran in the caller's transaction, so
+# the message must say that and name rollback().
+
+def test_not_served_message_names_rollback_without_autocommit():
+    srv, c = _conn(autocommit=False)
+    srv.read_file = False
+    srv.add_table("ADMIN", "ICX_NS", [("I", "INTEGER")])
+    exc = _raises(core.OperationalError, load.load_rows, c, "ICX_NS", [(1,)])
+    assert "nothing is loaded" not in str(exc), exc
+    assert "rollback()" in str(exc) and "open transaction" in str(exc), exc
+    c.rollback()
+    srv2, c2 = _conn()         # autocommit: the helper's own transaction
+    srv2.read_file = False
+    srv2.add_table("ADMIN", "ICX_NS", [("I", "INTEGER")])
+    exc = _raises(core.OperationalError, load.load_rows, c2, "ICX_NS", [(1,)])
+    assert "rolled back" in str(exc) and "nothing is loaded" not in str(exc), exc
+    print("ok   N4: the not-served message says where the rows are")
+
+
+# N6: the login read of identifier_case is kept, so the load (and the
+# catalog) send no second query. core.py names the same attribute as
+# catalog.py; a change of one name must break this test.
+
+def test_login_value_seeds_the_catalog_cache():
+    src = open(os.path.join(HERE, "..", "driver-src", "smartwire",
+                            "core.py"), encoding="utf-8").read()
+    assert "self.%s = c1.strip()" % catalog._CASE_ATTR in src, \
+        "the login does not keep identifier_case for the catalog"
+    srv, c = _conn()
+    setattr(c, catalog._CASE_ATTR, "LOWERCASE")    # what the login sets
+    res = load.load_rows(c, "Seeded", [(1,)], columns=["Id"])
+    assert ("ADMIN", "seeded") in srv.tables, srv.tables
+    assert not [x for x in srv.sent if x.lower() == "select identifier_case"], \
+        srv.sent
+    print("ok   N6: a connection that knows identifier_case sends no "
+          "second query")
+
+
 # S1: JSON, JSONB and JSONPATH take UTF-8 (a data row of bulk-load.json).
 
 def test_json_columns_take_utf8():

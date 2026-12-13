@@ -741,7 +741,7 @@ for bad in res.bad_rows:      # rows that the server left out
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `table`, `schema` | `schema=None` | The target. Names follow the SQL identifier rules: a plain name folds to the server's identifier case (upper case on default NPS), so `"orders"` loads `ORDERS`. A name written in double quotes, for example `'"orders"'`, keeps its case; `""` inside it is one double quote. Column names, dict keys and CSV header names follow the same rule. `None` is the current schema. |
+| `table`, `schema` | `schema=None` | The target. Names follow the SQL identifier rules: a plain name folds to the server's identifier case (upper case on default NPS), so `"orders"` loads `ORDERS`. A name written in double quotes, for example `'"orders"'`, keeps its case; `""` inside it is one double quote. Column names, dict keys and CSV header names follow the same rule. The load refuses, with `ProgrammingError` and before any statement, an empty quoted name (`'""'`), a plain name with a double quote inside and a quoted name that is not complete; it refuses two names that are one column (`a,a`, or `a` and `A`). `None` is the current schema. |
 | `rows` (`load_rows`) | required | A list of sequences, or a list of dicts. Every dict must have exactly the keys of the first row. |
 | `path` (`load_csv`) | required | A UTF-8 CSV file. `header=True` reads the column names from the first record. `delimiter=","` and `quote='"'` set the dialect. |
 | `columns` | `None` | Names, or `(name, type)` pairs. A pair gives the type of a new column. |
@@ -971,6 +971,7 @@ All classes are in the `smartwire` namespace and derive from PEP 249: `Warning`,
 | `ConnectionClosedError` | `InterfaceError` | The connection is closed (`smartwire.core`). |
 | `BadRowsError` | `DataError` | A bulk load had more bad rows than `max_errors`. `bad_rows` lists them. |
 | `LoadRulesError` | `Error` | The file `bulk-load.json` is missing, of another version, or has no rule for the server version. |
+| `catalog.CatalogError` | `Error` | The server gives an `identifier_case` that no active `identifier_folds` row of `catalog-queries.json` knows. A bulk load raises it before any CREATE, INSERT or BEGIN, because it folds a plain name with the catalog rule. |
 
 A server error is raised as `ServerProgrammingError`, `ServerIntegrityError`, `ServerDataError` or `ServerOperationalError` (in `smartwire.core`). Each has `sqlstate`, `sqlstate_source` and `rule` attributes. The mapping is in `error-rules.json`.
 
