@@ -1,4 +1,4 @@
-# smartwire — Smart Associates build of IBM/nzpy (`0.2.13`)
+# smartwire — Smart Associates build of IBM/nzpy (`0.2.14`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -49,7 +49,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 
 ```bash
 pip install smartwire                                    # from PyPI, from 0.2.12
-pip install /path/to/smartwire-0.2.13-py3-none-any.whl  # the wheel file
+pip install /path/to/smartwire-0.2.14-py3-none-any.whl  # the wheel file
 ```
 
 ## Verified E2E (July 2026)
@@ -62,6 +62,16 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## 0.2.14 (December 2026) — a plain name folds in the named catalog functions, new catalog queries, DDL of external tables and DDL export
+
+- Behaviour change: every named function of `smartwire.catalog` (a list, `columns`, `keys`, `external_table`, `ddl`, `ddl_statements`, `export_ddl`) now reads a name as an SQL statement reads it. A plain name or LIKE pattern folds to the `identifier_case` of the server (`UPPERCASE` on NPS 7.2 and NPS 11.2), so `columns(conn, "orders", "admin")` finds ORDERS in ADMIN. A name in double quotes keeps its case (`'"MixedCase"'`; a doubled `""` is one quote). Before, 0.2.13 took every name as NPS stores it, so `"admin"` found nothing. Code that passed a mixed-case stored name without quotes must now put it in double quotes. The generic `catalog.query()` does not fold.
+- The fold works on each character on its own and keeps a character that has no single-character form. NPS stores `icx_straße` as `ICX_STRAßE`, and Python's `str.upper()` on the whole text would give `ICX_STRASSE`.
+- A new query `identifier_case` reads the setting of the server once for each connection. An unknown value is an error, never a guess. The rule is the section `identifier_folds` of `catalog-queries.json`.
+- `export_ddl(conn, "admin")` exports ADMIN. A quoted name that does not exist (`'"admin"'` on an UPPERCASE system) still raises `ObjectNotFoundError`.
+- `ddl(conn, "view", name)` refuses a materialized, system or management view with a `CatalogError`. `_v_view` lists these kinds, and the old rule rendered a wrong `CREATE VIEW` with no error.
+- A NULL in a literal or identifier placeholder of a DDL rule raises a `CatalogError` that names the field. Before, a NULL became the text `None` or an empty literal.
+- New catalog functions: `table_sizes()`, `sessions()`, `running_queries()`, `query_history()`, `users()`, `groups()`, `group_members()`, `functions()`, `aggregates()`, `objects()`, `plain_views()`, `external_table()`, the DDL kind `external_table` and `export_ddl()`. See README.md, "Catalog API and DDL reconstruction".
 
 ## 0.2.13 (December 2026) — catalog API and DDL reconstruction (#944), JSON decode rule (#1063), no cancel request after the complete answer (#1025), a connection pool (#977)
 
