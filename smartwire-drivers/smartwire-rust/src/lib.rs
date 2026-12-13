@@ -89,6 +89,6 @@ macro_rules! params {
     () => { &[] as &[$crate::Value] };
     ($($v:expr),+ $(,)?) => { &[$($crate::Value::from($v)),+] as &[$crate::Value] };
 }
-pub use conn::{Column, CLIENT_VERSION, ConnectOpts, Connection, Error, QueryIter, Result, Rows, StatementResult, TlsInfo, Transaction, Value, MAX_NOTICES, MAX_NOTICE_BYTES};
+pub use conn::{Column, CLIENT_VERSION, ConnectOpts, Connection, Error, QueryIter, Result, Rows, StatementResult, TlsInfo, Transaction, Value, MAX_NOTICES, MAX_NOTICE_BYTES, OnConnect};
 #[cfg(feature = "tokio")]
 pub use aio::{AsyncConnection, RowStream, STREAM_BUFFER_ROWS};

@@ -401,11 +401,13 @@ impl Transaction<'_> {
     /// Commit; see [`Connection::commit`] for the failed-transaction case.
     pub fn commit(mut self) -> Result<()> {
         self.done = true;
+        self.conn.tx_guard = false;
         self.conn.commit()
     }
     /// Roll back.
     pub fn rollback(mut self) -> Result<()> {
         self.done = true;
+        self.conn.tx_guard = false;
         self.conn.rollback()
     }
 }
@@ -420,6 +422,7 @@ impl std::ops::DerefMut for Transaction<'_> {
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
+        self.conn.tx_guard = false;
         if self.done || !self.conn.in_tx || self.conn.closed { return; }
         if self.conn.rollback().is_err() {
             self.conn.close_stream();
@@ -706,6 +709,11 @@ pub struct ConnectOpts {
     /// before any network I/O, and runs the `SET` statements after the
     /// login. A statement that fails closes the connection.
     pub session: Vec<(String, String)>,
+    /// A function to run on each new connection, after the login and the
+    /// session settings, before `connect` returns. Set it with
+    /// [`ConnectOpts::with_on_connect`]. A pool that connects with these
+    /// options runs it for each connection that it opens.
+    pub on_connect: Option<OnConnect>,
 }
 
 /// (#134 review) The same defaults as [`ConnectOpts::new`] with empty host,
@@ -726,7 +734,7 @@ impl std::fmt::Debug for ConnectOpts {
             .field("tcp_keepalive_interval", &self.tcp_keepalive_interval)
             .field("tcp_keepalive_count", &self.tcp_keepalive_count).field("drain_timeout", &self.drain_timeout)
             .field("char_varchar_encoding", &self.char_varchar_encoding).field("json_encoding", &self.json_encoding)
-            .field("session", &self.session)
+            .field("session", &self.session).field("on_connect", &self.on_connect)
             .finish()
     }
 }
@@ -736,6 +744,24 @@ impl Default for ConnectOpts {
 }
 
 impl ConnectOpts {
+    /// Run `f` on each new connection, after the login and the session
+    /// settings, before [`Connection::connect`] returns: set a session
+    /// variable, check the server version, create a temporary table. A pool
+    /// that connects with these options runs it for each connection that it
+    /// opens.
+    ///
+    /// If `f` returns an error, the driver closes the connection and
+    /// `connect` returns that error. If `f` leaves a transaction open, the
+    /// driver rolls it back, closes the connection and returns `25001`: a
+    /// connection must not start its life inside a transaction. The
+    /// statements of `f` belong to the base session: they do not mark the
+    /// connection as changed, so a pool does not replace it for them.
+    pub fn with_on_connect<F>(mut self, f: F) -> Self
+    where F: Fn(&mut Connection) -> Result<()> + Send + Sync + 'static {
+        self.on_connect = Some(OnConnect(std::sync::Arc::new(f)));
+        self
+    }
+
     pub fn new(host: &str, database: &str, user: &str, password: &str) -> Self {
         ConnectOpts {
             host: host.into(),
@@ -759,6 +785,7 @@ impl ConnectOpts {
             char_varchar_encoding: "latin9".into(),
             json_encoding: "auto".into(),
             session: Vec::new(),
+            on_connect: None,
         }
     }
 
@@ -790,6 +817,7 @@ impl ConnectOpts {
             char_varchar_encoding: "latin9".into(),
             json_encoding: "auto".into(),
             session: Vec::new(),
+            on_connect: None,
         }
     }
 }
@@ -849,6 +877,12 @@ pub struct Connection {
     pub(crate) nps_version: Option<Vec<u32>>,
     /// The identifier_case of the server, read once (catalog names).
     pub(crate) identifier_case: Option<String>,
+    /// The command tag of the last statement ("INSERT 0 5"); see
+    /// [`Connection::status_message`].
+    status_message: Option<String>,
+    /// True while a [`Transaction`] guard owns the transaction: SQL text
+    /// that ends it (COMMIT, ROLLBACK, END, ABORT) is refused.
+    tx_guard: bool,
     /// (#947, #964) The first value of this call that the driver could not
     /// decode (CHAR or VARCHAR with `char_enc`; NCHAR, NVARCHAR, JSON or a
     /// text row as UTF-8), and the count of results kept before its result
@@ -942,6 +976,16 @@ const MALFORMED: &str = "malformed server message: ";
 /// (#273) The longest handshake error text, and the one deadline for reading it.
 const MAX_HS_ERROR: usize = 1 << 20;
 const HS_ERROR_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+/// A function that [`Connection::connect`] runs on a new connection, after
+/// the login and before `connect` returns; see
+/// [`ConnectOpts::with_on_connect`].
+#[derive(Clone)]
+pub struct OnConnect(std::sync::Arc<dyn Fn(&mut Connection) -> Result<()> + Send + Sync>);
+
+impl std::fmt::Debug for OnConnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("OnConnect(..)") }
+}
+
 /// (#134) Shuts the socket down when `connect` fails, so a refusal never
 /// leaves the session open at the server. `connect` disarms it on success.
 struct ShutdownOnError(Option<TcpStream>);
@@ -1732,7 +1776,7 @@ impl Connection {
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
             local_data_dir: opts.local_data_dir.clone(), unload_overwrite: opts.unload_overwrite, unload_timestamp: opts.unload_timestamp, unl_created: None, ext_refused: None,
-            ext_load_error: None, char_enc, json_enc, nps_version: None, identifier_case: None, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, char_enc, json_enc, nps_version: None, identifier_case: None, status_message: None, tx_guard: false, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
@@ -1928,6 +1972,24 @@ impl Connection {
         c.session_dirty = false;
         c.base_query_timeout = c.query_timeout;
         c.base_drain = opts.drain_timeout;
+        if let Some(OnConnect(hook)) = &opts.on_connect {
+            // The socket is still guarded: every refusal below closes it.
+            let mut r = hook(&mut c);
+            if r.is_ok() && c.in_tx {
+                let _ = c.rollback();
+                r = Err(Error::new("[25001] on_connect left a transaction open; the connection is closed \
+                                    (commit or roll back in the function)"));
+            }
+            if let Err(e) = r {
+                c.close_stream();
+                return Err(e);
+            }
+            // The function ran on every new connection: its statements are
+            // the base session, not a change by the borrower.
+            c.session_dirty = false;
+            c.base_query_timeout = c.query_timeout;
+        }
+        c.status_message = None;   // the caller starts with no tag: bootstrap tags are not theirs
         guard.0 = None;   // connected: the connection owns the socket now
         Ok(c)
     }
@@ -2235,8 +2297,17 @@ impl Connection {
     /// guard (it dereferences to the connection), then call
     /// [`Transaction::commit`]. A guard dropped without commit or rollback
     /// rolls back.
+    ///
+    /// Refused: a nested call (`25001`), a call while the open transaction
+    /// failed (`25P02`), and SQL text that ends the transaction (COMMIT,
+    /// ROLLBACK, END, ABORT) while the guard lives. Such SQL would end the
+    /// transaction under the guard, and the statements that follow would
+    /// run in autocommit with no sign. Use [`Transaction::commit`] and
+    /// [`Transaction::rollback`]. A COMMIT of a failed transaction rolls
+    /// back and returns `40000`; the guard never reports it as success.
     pub fn transaction(&mut self) -> Result<Transaction<'_>> {
         self.begin()?;
+        self.tx_guard = true;
         Ok(Transaction { conn: self, done: false })
     }
 
@@ -2254,6 +2325,12 @@ impl Connection {
         // (#158) Notices belong to one call: clear them before any refusal,
         // or a refused call shows the notices of the call before it.
         self.notices.clear();
+        // A transaction() guard owns the transaction: SQL that ends it is
+        // refused before anything is sent.
+        if self.tx_guard && crate::pool::ends_transaction(sql) {
+            return Err(Error::new("[25000] COMMIT, ROLLBACK, END and ABORT are refused inside \
+                transaction(): use Transaction::commit or Transaction::rollback; nothing was sent"));
+        }
         // (#1014) Mark before the send: a statement that fails half-way can
         // still have changed the session. A false mark costs one reconnect.
         if !self.session_dirty && crate::pool::changes_session(sql) { self.session_dirty = true; }
@@ -2819,6 +2896,7 @@ impl Connection {
         self.s.write_all(&msg)?;
         self.s.flush()?;
         self.last_update_count = -1;
+        self.status_message = None;   // never the tag of an earlier statement
         self.dbos = None; // descriptor is per-statement
         self.commit_answer = None;
         self.commit_ignored = None;
@@ -3188,6 +3266,7 @@ impl Connection {
 
     fn parse_command_tag(&mut self, tag: &str) {
         let parts: Vec<&str> = tag.trim_matches('\0').split_whitespace().collect();
+        self.status_message = Some(tag.trim_matches('\0').trim().to_string());
         // (#158) BEGIN WORK, COMMIT WORK and ROLLBACK WORK give the bare tags.
         match parts.first().map(|h| h.to_ascii_uppercase()).as_deref() {
             Some("BEGIN") => self.last_tx_tag = Some("BEGIN"),
@@ -3201,6 +3280,14 @@ impl Connection {
             _ => -1,
         };
     }
+
+    /// The command tag of the last statement that the server completed, for
+    /// example `"INSERT 0 5"` or `"CREATE TABLE"`. With several statements
+    /// in one call it is the tag of the last one. `None` before the first
+    /// statement, and after a statement that failed or sent no tag. This is
+    /// the one place to read the tag of [`Connection::execute`]; the
+    /// statements of [`Connection::query_all`] carry their own tag too.
+    pub fn status_message(&self) -> Option<&str> { self.status_message.as_deref() }
 
     /// Execute DDL/DML; returns the affected-row count (0 for tag-less
     /// statements like CREATE/DROP/SET).
@@ -4356,7 +4443,7 @@ mod tests {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
             local_data_dir: None, unload_overwrite: false, unload_timestamp: false, unl_created: None, ext_refused: None,
-            ext_load_error: None, char_enc: Default::default(), json_enc: Default::default(), nps_version: None, identifier_case: None, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, char_enc: Default::default(), json_enc: Default::default(), nps_version: None, identifier_case: None, status_message: None, tx_guard: false, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
@@ -8799,6 +8886,7 @@ END_PROC;";
     mod catalog_1013;
     /// The catalog extension and the DDL export (CATALOG-AND-LOAD.md sections 3 to 5).
     mod catalog_ext;
+    mod small_api_b1;
 }
 
 /// Adapter that lets the TLS layer own the pre-upgrade stream box (keeping

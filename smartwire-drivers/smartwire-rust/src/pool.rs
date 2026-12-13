@@ -74,6 +74,14 @@ fn statements(sql: &str) -> Option<Vec<Vec<Tok>>> {
     Some(out)
 }
 
+/// True when a statement of `sql` is COMMIT, ROLLBACK, END or ABORT (with
+/// WORK or TRANSACTION). Text that the lexer cannot read counts as true: it
+/// fails closed. Used by the `transaction()` guard.
+pub(crate) fn ends_transaction(sql: &str) -> bool {
+    let Some(stmts) = statements(sql) else { return true; };
+    stmts.iter().any(|t| matches!(word(t.first()), "COMMIT" | "ROLLBACK" | "END" | "ABORT"))
+}
+
 fn word(t: Option<&Tok>) -> &str {
     match t { Some(Tok::Word(w)) => w, _ => "" }
 }
