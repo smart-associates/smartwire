@@ -240,6 +240,75 @@ async def t_transaction_block_cancel(conn, nps):
     check(sqls[-2] == "ROLLBACK" and not conn.in_transaction, f"the block is rolled back: {sqls}")
 
 
+async def t_transaction_block_task_cancel(conn, nps):
+    # TRANSACTION GUARD RULE (review of go #1113): a task cancel inside the
+    # block, while a statement runs. The driver's own ROLLBACK after the
+    # drain must never meet the COMMIT/ROLLBACK guard of the block.
+    async def body():
+        async with conn.transaction():
+            await conn.query("HANG")
+    task = asyncio.ensure_future(body())
+    while ("sql", "HANG") not in nps.events:
+        await asyncio.sleep(0.005)
+    task.cancel()
+    try:
+        await task
+        check(False, "the block must end with CancelledError")
+    except asyncio.CancelledError:
+        pass
+    await conn._wait_recovery()
+    sqls = [e[1] for e in nps.events if e[0] == "sql"]
+    check(sqls[-1] == "ROLLBACK", f"the driver sent its ROLLBACK: {sqls}")
+    check(not conn._closed and not conn.in_transaction and not conn._tx_block,
+          "the connection is usable and no transaction is open")
+    r = await conn.query("SELECT 6")
+    check(r.rows == [["6"]], "in step after the cancelled block")
+
+
+async def t_transaction_block_cancel_outside_a_statement(conn, nps):
+    # The cancel lands while the block awaits other code (no drain): the
+    # block rolls back itself, and the guard must not refuse it.
+    async def body():
+        async with conn.transaction():
+            await conn.query("SELECT 1")
+            await asyncio.sleep(30)
+    task = asyncio.ensure_future(body())
+    while ("sql", "SELECT 1") not in nps.events:
+        await asyncio.sleep(0.005)
+    await asyncio.sleep(0.05)
+    task.cancel()
+    try:
+        await task
+        check(False, "the block must end with CancelledError")
+    except asyncio.CancelledError:
+        pass
+    sqls = [e[1] for e in nps.events if e[0] == "sql"]
+    check(sqls == ["BEGIN", "SELECT 1", "ROLLBACK"], f"the driver sent its ROLLBACK: {sqls}")
+    check(not conn._closed and not conn.in_transaction, "the connection is usable")
+    r = await conn.query("SELECT 7")
+    check(r.rows == [["7"]], "in step after the cancelled block")
+
+
+async def t_transaction_block_query_timeout(conn, nps):
+    # query_timeout fires inside the block (57014): the block rolls back,
+    # and the connection stays usable.
+    conn._query_timeout = 0.2
+    try:
+        try:
+            async with conn.transaction():
+                await conn.query("HANG")
+            check(False, "the timeout must raise")
+        except SmartWireError as e:
+            check(e.sqlstate == "57014", f"57014: {e.sqlstate} {e}")
+    finally:
+        conn._query_timeout = 0
+    sqls = [e[1] for e in nps.events if e[0] == "sql"]
+    check(sqls[-1] == "ROLLBACK", f"the driver sent its ROLLBACK: {sqls}")
+    check(not conn._closed and not conn.in_transaction, "the connection is usable")
+    r = await conn.query("SELECT 8")
+    check(r.rows == [["8"]], "in step after the timeout")
+
+
 async def t_protocol_error_closes_at_once(conn, nps):
     try:
         await conn.query("BADUTF")
@@ -342,6 +411,9 @@ async def main():
              (t_cancel_request_then_drain, True), (t_busy_until_drained, True),
              (t_drain_timeout_closes, True), (t_no_key_drains, False),
              (t_close_during_query, True), (t_transaction_block_cancel, True),
+             (t_transaction_block_task_cancel, True),
+             (t_transaction_block_cancel_outside_a_statement, True),
+             (t_transaction_block_query_timeout, True),
              (t_protocol_error_closes_at_once, True)]
     failed = 0
     only = sys.argv[1:]

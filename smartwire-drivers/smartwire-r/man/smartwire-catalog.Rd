@@ -17,6 +17,13 @@
 \alias{sw_like_escape}
 \alias{sw_nps_version}
 \title{Catalog API and DDL reconstruction}
+\value{
+The list functions return a data frame. \code{sw_keys()} returns a
+named list of data frames. \code{sw_ddl()} returns one character string, and
+\code{sw_ddl_statements()} a character vector. \code{sw_catalog_query()} returns a
+data frame. \code{sw_like_escape()} returns a character string.
+\code{sw_nps_version()} returns an integer vector.
+}
 \description{
 Functions that list the objects of an NPS database and that give the
 \code{CREATE} text of an object. Every query and every DDL rule comes from the

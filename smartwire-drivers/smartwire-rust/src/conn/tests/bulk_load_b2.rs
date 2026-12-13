@@ -58,6 +58,16 @@ struct St {
     files: Vec<Vec<u8>>,
     /// The modes of the data file and of its directory, read during the load.
     modes: Vec<(u32, u32)>,
+    /// Hold the answer of the INSERT until this counter shows a cancel
+    /// request (a cancel or timeout in the middle of the INSERT).
+    cancel_wait: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Remove the work directory just before the log is sent.
+    remove_dir_before_log: bool,
+    /// Whether the work directory and the data file existed when the server
+    /// began its answer (that is, during the drain after a cancel).
+    dir_seen: Option<bool>,
+    /// The fake removed the work directory (remove_dir_before_log).
+    dir_removed: Option<bool>,
 }
 
 struct Nps { st: Arc<Mutex<St>>, srv: FakeNps }
@@ -68,7 +78,7 @@ impl Nps {
             db: Db::default(), snap: None, in_tx: false, aborted: false, case: "UPPERCASE".into(), ask_path: None,
             honour_maxerrors: true, read_file: true, extra_count: 0, tag_override: None, log_dir_override: None,
             error_after_log: None, unreadable_log: false, log_name: "T.ADMIN.DB1".into(), unload_target: None, created: Vec::new(), inserts: Vec::new(),
-            files: Vec::new(), modes: Vec::new(),
+            files: Vec::new(), modes: Vec::new(), cancel_wait: None, remove_dir_before_log: false, dir_seen: None, dir_removed: None,
         }));
         let s2 = st.clone();
         let srv = fake_nps(move |q| handle(&s2, q));
@@ -103,7 +113,10 @@ fn tmpdir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("sw-b2-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    std::fs::canonicalize(&d).unwrap()
+    // The driver strips the \\?\ prefix of a Windows path (plain_path), so the
+    // path of the test must be plain too, or a comparison with the SQL text
+    // fails on Windows. On Unix this changes nothing.
+    crate::conn::load::plain_path(std::fs::canonicalize(&d).unwrap())
 }
 fn entries(d: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
@@ -294,7 +307,17 @@ fn exchange(st: &Arc<Mutex<St>>, sock: &mut TcpStream, key: Key, ext_defs: Vec<(
             other => panic!("unknown frame {other}"),
         }
     }
+    // A cancel in the middle of the INSERT: the answer waits for it.
+    let hold = st.lock().unwrap().cancel_wait.clone();
+    if let Some(c) = hold {
+        let t0 = std::time::Instant::now();
+        while c.load(std::sync::atomic::Ordering::SeqCst) == 0 && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     let mut s = st.lock().unwrap();
+    s.dir_seen = Some(Path::new(&logdir).is_dir() && Path::new(&asked).exists());
+    if s.remove_dir_before_log { s.dir_removed = Some(std::fs::remove_dir_all(&logdir).is_ok()); }
     s.files.push(data.clone());
     let (mut good, mut bad) = (Vec::new(), Vec::new());
     for (k, rec) in parse_file(&data).into_iter().enumerate() {
@@ -1070,5 +1093,138 @@ fn windows_load_with_plain_paths() {
     n.st().log_dir_override = Some(std::env::temp_dir().to_string_lossy().into_owned());
     let e = c.load_rows("ICX_E", &rows, &opts().max_errors(1)).unwrap_err();
     assert!(e.message().contains("work directory"), "{e}");
-    assert_eq!(c.query("SELECT 1").map(|_| ()).err().map(|e| e.to_string()), None, "the connection stays open");
+    assert_eq!(c.query("SELECT CURRENT_SCHEMA").map(|_| ()).err().map(|e| e.to_string()), None, "the connection stays open");
+}
+
+/// (GH #122, review of PR #1127) Windows with local_data_dir: the work
+/// directory is a subdirectory of it, and the server's log is still written
+/// there (relative to the open directory), so the bad row comes back and no
+/// WARNING is given. Nothing is left in local_data_dir. A second load into
+/// the same directory works too.
+#[cfg(windows)]
+#[test]
+fn windows_load_in_local_data_dir_reads_bad_rows() {
+    let root = tmpdir("winldd");
+    let n = Nps::new();
+    n.add("ADMIN", "ICX_E", &[("I", "INTEGER"), ("T", "VARCHAR(1)")], "TABLE");
+    let mut c = n.conn_in(&root);
+    let rows = [vec![Value::Int(1), t("a")], vec![Value::Int(2), t("toolong")]];
+    for _ in 0..2 {
+        let res = c.load_rows("ICX_E", &rows, &opts().max_errors(1)).unwrap();
+        assert_eq!((res.inserted, res.rejected), (1, 1), "{res:?}");
+        assert_eq!(res.bad_rows.iter().map(|b| (b.row, b.column.as_str())).collect::<Vec<_>>(), [(2, "T")], "{res:?}");
+        assert!(!c.notices().iter().any(|x| x.contains("log file") || x.contains("server log")), "{:?}", c.notices());
+        assert_eq!(entries(&root), Vec::<String>::new(), "a work directory is left");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+
+// ---- CANCEL CLEANUP RULE: a cancel or timeout in the middle of the INSERT ----
+// The server then sends the log frame and the error. The driver drains to 'Z'
+// with the work directory still in place, a log that cannot be written goes
+// to a sink with a WARNING, the connection stays open, and no work directory
+// is left.
+
+fn cancelled_load(n: &Nps, c: &mut Connection, by_timeout: bool) -> crate::Result<crate::LoadResult> {
+    n.st().cancel_wait = Some(n.srv.cancels.clone());
+    n.st().error_after_log = Some("ERROR:  Query was cancelled.".into());
+    let rows = [vec![Value::Int(1), t("a")], vec![Value::Int(2), t("toolong")]];
+    if by_timeout {
+        c.set_query_timeout(Some(std::time::Duration::from_millis(300)));
+        let r = c.load_rows("ICX_E", &rows, &opts().max_errors(5));
+        c.set_query_timeout(None);
+        r
+    } else {
+        let h = c.cancel_handle().expect("a cancel handle");
+        let th = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(300)); h.cancel() });
+        let r = c.load_rows("ICX_E", &rows, &opts().max_errors(5));
+        assert!(matches!(th.join().unwrap(), Ok(true)));
+        r
+    }
+}
+
+fn assert_clean_after_cancel(n: &Nps, c: &mut Connection, root: &Path) {
+    assert!(c.query("SELECT CURRENT_SCHEMA").is_ok(), "the connection must stay usable");
+    assert!(c.load_expect.is_none() && !c.in_transaction());
+    assert!(n.data("ICX_E").is_empty() && n.st().created.is_empty());
+    assert_eq!(entries(root), Vec::<String>::new(), "a work directory is left");
+}
+
+/// The work directory stays until the drain ends: the log that the server
+/// sends after the cancel is written into it and read back as bad rows.
+#[test]
+fn cancel_mid_insert_keeps_the_work_dir_until_the_drain_ends() {
+    for by_timeout in [true, false] {
+        let root = tmpdir("cancelmid");
+        let n = Nps::new();
+        n.add("ADMIN", "ICX_E", &[("I", "INTEGER"), ("T", "VARCHAR(1)")], "TABLE");
+        let mut c = n.conn_in(&root);
+        let e = cancelled_load(&n, &mut c, by_timeout).unwrap_err();
+        assert_eq!(e.sqlstate(), Some("57014"), "{e}");
+        assert!(e.message().contains("Query was cancelled") && !e.message().contains("refused"), "{e}");
+        assert_eq!(n.st().dir_seen, Some(true), "the work directory was gone during the drain");
+        // (GH #122) Windows too: the log is created relative to the open
+        // work directory, so the bad row is read back on every platform.
+        assert_eq!(e.bad_rows().iter().map(|b| b.row).collect::<Vec<_>>(), [2], "the log was not written into the work directory");
+        assert!(!c.notices().iter().any(|x| x.contains("log file")), "{:?}", c.notices());
+        assert_clean_after_cancel(&n, &mut c, &root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// The fake removes the work directory before it sends the log.
+/// - Unix: the removal works, so the log cannot be written: a WARNING and a
+///   sink, never an error, and no bad row.
+/// - Windows with local_data_dir (GH #122): the driver holds the work
+///   directory open without FILE_SHARE_DELETE, so the removal fails, the log
+///   is written and the bad row comes back.
+fn assert_gone_dir_outcome(n: &Nps, c: &Connection, bad_rows: usize) {
+    let warned = c.notices().iter().any(|x| x.starts_with("WARNING:") && x.contains("log file"));
+    if cfg!(windows) {
+        assert_eq!(n.st().dir_removed, Some(false), "the open work directory must not be removable");
+        assert!(!warned && bad_rows == 1, "bad rows {bad_rows}, notices {:?}", c.notices());
+    } else {
+        assert_eq!(n.st().dir_removed, Some(true));
+        assert!(warned, "no WARNING: {:?}", c.notices());
+    }
+}
+
+/// The log cannot be written (the work directory is gone): a WARNING and a
+/// sink, never an error, and the error of the caller is the cancel.
+#[test]
+fn log_failure_during_the_cancel_drain_is_a_warning_not_an_error() {
+    for by_timeout in [true, false] {
+        let root = tmpdir("cancelgone");
+        let n = Nps::new();
+        n.add("ADMIN", "ICX_E", &[("I", "INTEGER"), ("T", "VARCHAR(1)")], "TABLE");
+        n.st().remove_dir_before_log = true;
+        let mut c = n.conn_in(&root);
+        let e = cancelled_load(&n, &mut c, by_timeout).unwrap_err();
+        assert_eq!(e.sqlstate(), Some("57014"), "{e}");
+        assert!(e.message().contains("Query was cancelled"), "{e}");
+        assert!(!e.message().contains("refused") && !e.message().contains("outside"), "a log problem became part of the error: {e}");
+        assert_gone_dir_outcome(&n, &c, e.bad_rows().len());
+        assert!(!c.notices().iter().any(|x| x.contains("cannot remove the temporary directory")), "{:?}", c.notices());
+        assert_clean_after_cancel(&n, &mut c, &root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// The same log failure in a load that succeeds: the rows are loaded and the
+/// problem is a WARNING (a log is never an error, #513).
+#[test]
+fn log_failure_in_a_good_load_is_a_warning() {
+    let root = tmpdir("loggone");
+    let n = Nps::new();
+    n.add("ADMIN", "ICX_E", &[("I", "INTEGER"), ("T", "VARCHAR(1)")], "TABLE");
+    n.st().remove_dir_before_log = true;
+    let mut c = n.conn_in(&root);
+    let rows = [vec![Value::Int(1), t("a")], vec![Value::Int(2), t("toolong")]];
+    let res = c.load_rows("ICX_E", &rows, &opts().max_errors(1)).unwrap();
+    assert_eq!((res.inserted, res.rejected), (1, 1), "{res:?}");
+    assert_gone_dir_outcome(&n, &c, res.bad_rows.len());
+    assert!(c.query("SELECT CURRENT_SCHEMA").is_ok());
+    assert_eq!(entries(&root), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&root);
 }

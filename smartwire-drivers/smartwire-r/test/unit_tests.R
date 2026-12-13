@@ -140,6 +140,25 @@ local({
     stopifnot(inherits(try(.sw_render_params(bad, list(1)), silent = TRUE), "try-error"))
   cat("ok placeholder scanner #80\n")
 })
+# (PR #1105, CR-1) NPS ends a "--" comment at a bare CR as well as at LF (live
+# on NPS 7.2 and 11.2: 'SELECT 1 AS a --x\r, 2 AS b' gives two columns). The
+# scanners must end it there too.
+local({
+  # The '?' after the CR is code for the server, so it is a placeholder.
+  stopifnot(identical(.sw_render_params("SELECT 1 AS a --x\r, ? AS b", list(2)),
+                      "SELECT 1 AS a --x\r,  2 AS b"))
+  # The server sees a string literal open after the CR; a scanner that
+  # ended the comment at LF would see the '?' as code and put the bound
+  # literal inside the server's string, where its quote ends the string and
+  # the value becomes SQL. The text must be refused.
+  e <- try(.sw_render_params("SELECT 1 --'\r, '\n ?", list("x' OR 1=1 --")), silent = TRUE)
+  stopifnot(inherits(e, "try-error"), grepl("unterminated string literal", e, fixed = TRUE))
+  # The keyword scanner: the statement after "--x\r" is ROLLBACK.
+  stopifnot(identical(.sw_statement_keywords("--x\rROLLBACK"), "ROLLBACK"),
+            .sw_first_keyword_is("-- note\rCOMMIT", "COMMIT"),
+            identical(.sw_statement_keywords("SELECT 1 --x\r; ROLLBACK"), c("SELECT", "ROLLBACK")))
+  cat("ok comments end at a bare CR\n")
+})
 # Regression test (#93): NaN and infinity are refused, not rendered as the
 # identifiers NaN / Inf. NA (not NaN) is still NULL.
 local({

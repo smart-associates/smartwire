@@ -20,7 +20,7 @@ import java.sql.*;
  * SQLException says how many statements before it ran: in auto-commit mode
  * NPS has committed them (measured on NPS 7.2 and 11.2).
  */
-class SmartWireStatement implements Statement {
+class SmartWireStatement implements Statement, SmartWireStatus {
 
     private final SmartWireConnection connection;
     private final WireConnection wire;
@@ -120,6 +120,7 @@ class SmartWireStatement implements Statement {
 
     private WireConnection.Result run0(String sql, String failPrefix) throws SQLException {
         runSteps = null;
+        statusMessage = null;   // a failed run has no tag of its own
         final int timeout = queryTimeout;
         final java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
         connection.requireCancelKey(timeout);   // 9.6.1: before the statement is sent
@@ -160,6 +161,9 @@ class SmartWireStatement implements Statement {
             } finally {
                 notices = connection.statementNotices();   // #151: also the notices before an error
             }
+            // Section 6 (statusmessage): read the tag before the next query of
+            // the connection replaces it. A set that streams has no tag yet.
+            String tag = connection.lastCommandTag();
             runSteps = connection.lastSteps();
             // #816: a streamed set is always the last result known now.
             streamed = null;
@@ -167,6 +171,7 @@ class SmartWireStatement implements Statement {
                 WireConnection.Result last = runSteps.get(runSteps.size() - 1).rows;
                 if (last != null && last.more) streamed = last;
             }
+            statusMessage = streamed == null ? tag : null;
             notices = withCapWarnings(notices, runSteps);
             // #150 (security review): the wire layer stores at most MAX_STEPS
             // results. The statements past it ran on the server (the server
@@ -714,7 +719,16 @@ class SmartWireStatement implements Statement {
     @Override public int[] executeBatch() throws SQLException {
         try { return executeBatchImpl(); }
         catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
+        finally { statusMessage = null; }   // a batch has one tag per statement, not one status
     }
+
+    /** Section 6: the last command tag of the last execute (see SmartWireStatus). */
+    private volatile String statusMessage;
+
+    @Override public String getStatusMessage() throws SQLException { checkOpen(); return statusMessage; }
+
+    /** A batch path of a subclass ends with no status (see SmartWireStatus). */
+    void clearStatusMessage() { statusMessage = null; }
 
     private int[] executeBatchImpl() throws SQLException {
         checkOpen();

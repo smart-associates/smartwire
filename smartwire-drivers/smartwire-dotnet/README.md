@@ -172,15 +172,19 @@ DataTable same = conn.GetSchema("Tables", new[] { null, "ADMIN", "SALES%", null 
 
 - Lists: `Databases`, `Schemas`, `Tables`, `Views`, `Columns`,
   `Procedures`, `Synonyms`, `Sequences`, `PrimaryKey`, `UniqueKeys`,
-  `ForeignKeys` and `ReferencingKeys`. Each gives a `DataTable`. The
+  `ForeignKeys` and `ReferencingKeys`. Each gives a `DataTable`.
+  `Keys(schema, table)` gives the four key lists of one table in one call.
+  The key functions throw when the table does not exist, so "no keys"
+  never hides a wrong name; a table with no key gives an empty list. The
   column names are those of the catalog query, in lower case
   (`database`, `schema`, `tablename`, `attname`, `format_type`, ...).
 - DDL: `TableDdl`, `ViewDdl`, `ProcedureDdl`, `SynonymDdl` and
   `SequenceDdl` give the statements as one text. `Ddl(kind, parameters)`
   gives them as a list. The table text has the columns, the types, NOT
   NULL, DEFAULT, the primary, unique and foreign keys, `DISTRIBUTE ON`,
-  `ORGANIZE ON` and the `COMMENT` statements. The DDL rule refuses an
-  external table and a temporary table.
+  `ORGANIZE ON` and the `COMMENT` statements. The table DDL rule refuses
+  an external table and a temporary table; `ExternalTableDdl` renders an
+  external table (see below).
 - `Query(key, parameters)` and `QueryAsync` run a query of the catalog
   file by its key (`QueryKeys` lists the keys). `DdlAsync` is the async
   form of `Ddl`.
@@ -188,11 +192,24 @@ DataTable same = conn.GetSchema("Tables", new[] { null, "ADMIN", "SALES%", null 
   driver embeds a byte-equal copy of the file that all SmartWire drivers
   share, and picks the row for the version of the server. The driver code
   holds no catalog SQL.
-- A name is the name as NPS stores it: an unquoted name is upper case, a
-  quoted name keeps its case. The driver does not fold the case. A
-  pattern is a LIKE pattern: `%` and `_` match, and a backslash before
-  `_` or `%` matches that character. A `null` pattern matches every name.
-  A `null` database is the current database.
+- **Names follow the SQL rule.** Every named function (the lists,
+  `Columns`, the keys, `ExternalTable`, `Ddl` and `ExportDdl`) reads a name
+  the way an SQL statement reads it. A plain name folds to the case that
+  the server uses for an unquoted name: the driver reads `identifier_case`
+  once for each connection (`UPPERCASE` on NPS 7.2 and 11.2) and folds with
+  the `identifier_folds` rows of the catalog file. So `cat.Columns("admin",
+  "sales")` finds ADMIN.SALES. A name in double quotes keeps its exact
+  case: the C# text `"\"MixedCase\""` finds MixedCase, and a doubled quote
+  inside is one quote. A name that starts with a double quote must end with
+  one, else the call throws. The fold works on each character on its own,
+  so `icx_straße` becomes `ICX_STRAßE`, as NPS stores it. A pattern follows
+  the same rule. The generic `Query` and `GetSchema` do not fold: they take
+  a name as NPS stores it, so a tool that lists objects and then asks for
+  each one must pass the stored name (in double quotes to a named function).
+  `cat.FoldName(name)` and `cat.GetIdentifierCase()` are the public form of
+  the rule. A pattern is a LIKE pattern: `%` and `_` match, and a backslash
+  before `_` or `%` matches that character. A `null` pattern matches every
+  name. A `null` database is the current database.
 - A value goes into the SQL as a literal through the same function as a
   command parameter (quotes doubled, a NUL refused). A database, schema
   or sequence name that becomes an identifier is quoted.
@@ -212,6 +229,69 @@ DataTable same = conn.GetSchema("Tables", new[] { null, "ADMIN", "SALES%", null 
 - Limits: the lists read the catalog views of one database. The driver
   does not use the cross-database `_xdb` views. A sequence DDL starts at
   the next value of the sequence, as the catalog file says.
+
+### Storage, sessions, accounts, routines and DDL export
+
+Each function has an `Async` form (for example `TableSizesAsync`). A
+pattern is a LIKE pattern; `null` matches every name.
+
+```csharp
+DataTable sizes = cat.TableSizes(schemaPattern: "ADMIN");   // ALLOCATED_BYTES, USED_BYTES, SKEW
+DataTable sessions = cat.Sessions(userPattern: "ADMIN");
+DataTable running = cat.RunningQueries();
+DataTable recent = cat.QueryHistory(userPattern: "ADMIN");  // newest first
+DataTable users = cat.Users();
+DataTable groups = cat.Groups();
+DataTable members = cat.GroupMembers(groupPattern: "DBA%");
+DataTable funcs = cat.Functions(schemaPattern: "ADMIN");    // includeSystem: true adds built-ins
+DataTable aggs = cat.Aggregates();
+DataTable found = cat.Objects("SALES%", objTypePattern: "TABLE");
+DataTable views = cat.PlainViews(schemaPattern: "ADMIN");   // OBJTYPE 'VIEW' only
+DataTable ext = cat.ExternalTable("ADMIN", "EXT_SALES");    // one row: DATAOBJECT and the options
+
+string extDdl = cat.ExternalTableDdl("ADMIN", "EXT_SALES"); // CREATE EXTERNAL TABLE ... USING (...)
+
+IReadOnlyList<string> stmts = cat.ExportDdl("ADMIN");       // the DDL of a whole schema
+IReadOnlyList<string> some = cat.ExportDdl("ADMIN", objects: new[] { "table", "view" });
+```
+
+- A user without the ADMIN privilege sees only some rows of `Sessions`,
+  `Users` and `QueryHistory`. That is a valid answer, not an error.
+  `RunningQueries` can be empty.
+- `TableSizes`, `Functions`, `Aggregates` and `Objects` skip the system
+  objects. Pass `includeSystem: true` to list them too.
+- `ExternalTable` throws when the external table does not exist.
+  `ExternalTableDdl` throws when the rule cannot rebuild the table: a
+  fixed-length or compressed table, a table with an option that the rule
+  does not render (a cloud connection string, LAYOUT or RECORDLENGTH), or a
+  DATAOBJECT path that NPS stores one quote short.
+- `ExportDdl(schema, database, objects)` returns the statements of one
+  schema in the order in which they must run. The order is the
+  `ddl.export` section of the catalog file: sequences, tables, external
+  tables, views, procedures and synonyms. The export holds these six kinds
+  only. It does not export functions, aggregates, libraries or
+  materialized views, and a schema that holds them is not an error.
+- `schema` and `database` are names as an SQL statement reads them:
+  `ExportDdl("admin")` exports ADMIN, and `ExportDdl("\"admin\"")` finds no
+  schema on an UPPERCASE system. A schema that does not exist throws; it
+  never gives an empty list. A schema with none of the six kinds gives an empty
+  list. `objects` limits the kinds (the case does not matter); an empty
+  list or an unknown kind throws.
+- A rule that refuses a listed object, or an object that is gone, throws
+  an error that names the object. The call never gives a partial export.
+- The DDL text comes from the catalog, and another user can own the object.
+  The renderer therefore checks each raw text of the catalog (a column
+  default, a view definition, a type text, RETURNS, a procedure body) and
+  throws for: a `;` outside a literal, a quoted name or a comment; a literal,
+  quoted name or block comment that does not end; a `--` comment that runs
+  to the end of the text; a NUL character; and the word `END_PROC` inside a
+  procedure body (in any letter case and any place). Only a view definition,
+  which ends its statement, may end with one `;`. A NULL value in an
+  identifier or literal place of a rule is an error, never an empty name or
+  an empty literal. NPS block comments nest, so every SQL scanner of the
+  driver (the statement splitter, the `@name` scanner, the REMOTESOURCE
+  rewrite and this check) ends a comment at the `*/` that matches its own
+  `/*`.
 
 ## ADO.NET provider parts (#982)
 
@@ -625,6 +705,179 @@ CLR type that `GetFieldType` gives:
   skipped. The driver writes a WARNING to stderr and adds a notice to
   `Notices`. The load result does not change.
 
+## Small API items (batch B1)
+
+- **Transactions.** `BeginTransaction()` already gives the pattern: `Commit()`
+  commits, `Dispose()` without `Commit()` rolls back, a second
+  `BeginTransaction()` on the connection throws, and the commit of a failed
+  transaction throws (see Transactions above). The driver adds no second
+  helper.
+  ```csharp
+  using (var tx = conn.BeginTransaction())
+  {
+      // commands on conn
+      tx.Commit();   // without this line the Dispose rolls back
+  }
+  ```
+- **`OnConnect`.** `conn.OnConnect = c => { /* set the session up */ };` runs
+  after the login and before `Open` returns. If it throws, the driver closes
+  the session (a pool never takes it back) and the exception reaches the
+  caller of `Open`. It must not leave a transaction open: `Open` then throws
+  `InvalidOperationException`. With `Pooling=true` it runs once for each new
+  NPS session; a session that the pool lends again does not run it again.
+- **`SmartWireConnection.GetPoolStats(conn)`** gives one snapshot of the pool
+  of the connection string: `Size`, `Idle`, `InUse`, `MaxSize`, `Waits` (Open
+  calls that found no free slot and waited) and `Timeouts` (Open calls that
+  gave up after `PoolTimeout`).
+- **`cmd.StatusMessage`** and **`reader.StatusMessage`** give the command tag
+  of the last statement that the server completed, for example `INSERT 0 5`.
+  The tag of a SELECT is `SELECT`, with no count. The value is null before
+  the first run and when the first statement failed; after a failed later
+  statement it keeps the tag of the last statement that completed. For a
+  reader it is there after the last row is read. `ExecuteNonQuery` and
+  `RecordsAffected` still give the count.
+- **`CommandType.StoredProcedure`** runs `CALL name(@p1, @p2)` with the
+  parameters, in order, as bound values: `cmd.CommandText = "ADMIN.MY_PROC"`.
+  The name must be `NAME` or `SCHEMA.NAME` (a part in double quotes may hold
+  any character except NUL); any other text throws before the send. NPS has
+  no OUT parameters, so only `Input` is accepted. `CommandType.TableDirect`
+  throws `NotSupportedException`; before, it ran the text as SQL.
+- Not added: a row counter of the reader (ADO.NET has none; count the calls
+  of `Read()`).
+
+### Release notes: behaviour changes in batch B1
+
+- Plain names in the named catalog functions now fold to the server case. A
+  call that passed a mixed-case name as NPS stores it (`"MixedCase"`) must
+  put it in double quotes. The generic `Query` and `GetSchema` are unchanged.
+- The key functions throw for a table that does not exist. Before, they gave
+  an empty table.
+- The DDL renderer throws for unsafe catalog text (see the DDL export). An
+  empty identifier in a rule is an error.
+- A nested block comment is no longer refused by the `@name` scanner: it
+  ends at its own `*/`, as on NPS.
+- `CommandType.TableDirect` throws; `CommandType.StoredProcedure` works.
+
+## Bulk load (batch B2)
+
+`LoadRows` and `LoadCsv` load many rows with ONE external-table statement
+(`INSERT INTO t SELECT * FROM EXTERNAL '<file>' ... USING (...)`) from a
+private temporary file. The rules come from the embedded `bulk-load.json`, a
+copy of the file that every SmartWire driver shares. Each method has an
+`Async` form.
+
+```csharp
+// Rows from memory: a new table gets its column types from the values.
+var r = conn.LoadRows("orders",
+    new List<object?[]> { new object?[] { 1, "a", 9.5m }, new object?[] { 2, null, 12m } },
+    columns: new SmartWireLoadColumn[] { "id", "name", ("amount", "NUMERIC(12,2)") });
+Console.WriteLine($"{r.Inserted} of {r.Sent} rows into {r.Table}");
+
+// A CSV file with a header line.
+var c = conn.LoadCsv("orders", "/data/orders.csv", maxErrors: 10);
+foreach (var bad in c.BadRows) Console.WriteLine($"line {bad.Line}: {bad.Column}: {bad.Reason}");
+```
+
+- **Names.** A plain name folds to the case of the server (`orders` loads
+  ORDERS, `straße` loads STRAßE); a name in double quotes keeps its case.
+  Blanks around a name are not part of it, as in SQL (the CSV header
+  `id, name` gives ID and NAME); a quoted name keeps the blanks inside its
+  quotes. The
+  load uses `Catalog.FoldName`, the one fold of the driver. The load refuses
+  these names before any statement, with `ArgumentException`: an empty quoted
+  name, a plain name with a double quote, a quoted name that is not complete,
+  and a plain name with a `.` (`sales.orders`): give `schema: "sales"` or
+  write `"\"sales.orders\""`. Two column names that fold to one name are
+  refused before any file or statement.
+- **Rows.** `LoadRows` takes `object?[]` rows (in the order of `columns`, or
+  of the columns of an existing table) or mapping rows
+  (`IReadOnlyDictionary<string, object?>`; every row must have the same
+  keys). Values: integers, `decimal`, `float`, `double`, `bool`, `DateTime`,
+  `DateTimeOffset` with offset zero, `DateOnly`, `TimeOnly`, `TimeSpan` (a
+  time of day), `string`, `char`, `Guid` and `byte[]`. Another type, a NUL
+  character, a time with a part smaller than a microsecond, an infinite value
+  for a REAL column and a character that a VARCHAR column (LATIN9) cannot
+  hold throw a `SmartWireException` that names the row and the column. The
+  load never changes or drops a value in silence.
+- **CSV.** The file is UTF-8 (a BOM is removed). An unquoted empty field is
+  NULL; a quoted empty field (`""`) is the empty string. Empty lines are
+  skipped. For a new table the load reads every row before it picks the
+  types. An error and a bad row name the CSV line.
+- **New table.** `create: SmartWireLoadCreate.IfMissing` (the default)
+  creates a missing table, `Never` throws (SQLSTATE 42P01). A column with a
+  type in `columns` uses it; a column without one takes the type from the
+  values (`BIGINT`, `NUMERIC(p,s)`, `DOUBLE PRECISION`, `BOOLEAN`, `DATE`,
+  `TIMESTAMP`, `TIME`, `NVARCHAR(n)`, `VARBINARY(n)`). An empty load with a
+  column that has no type throws. For an existing table its types decide.
+- **Bad rows.** `maxErrors: 0` (the default): one bad row fails the load and
+  nothing is inserted. `maxErrors: n`: up to n bad rows are left out, and
+  `Rejected` and `BadRows` count and name them. When the server refuses more
+  rows than `maxErrors` allows, the error has SQLSTATE 22000 and
+  `SmartWireException.BadRows`. Any other server error (a cancel: 57014)
+  keeps its own SQLSTATE, with the logged bad rows attached. Every load
+  error also gives `RowsSent`. When the cancellation token of an Async load
+  fires, the Task is Canceled with a `SmartWireLoadCanceledException` (an
+  `OperationCanceledException`); it carries `BadRows` and `RowsSent` too.
+  A log file that the driver cannot read is a WARNING and never replaces
+  the error or the result. The WARNING about rejected rows names the row,
+  the column, the type and the error class only, and so does the message
+  of every load exception (a character that cannot load is named by its
+  code point); the server reason, which can quote the value, is in
+  `BadRows` and in `DebugLog`.
+- **Transactions.** With no open transaction the load runs CREATE TABLE and
+  the INSERT in one transaction of its own: a failure leaves neither the
+  table nor rows. In your transaction (`BeginTransaction()`) the load never
+  commits; after a failed load call `Rollback()`.
+- **Rules file.** A key or a value of `bulk-load.json` that the driver does
+  not implement (a new `csv_rules` key, an unknown encoding or float form)
+  is an error at load time, never a silent default.
+- **Files.** The temporary directory (mode 0700 on Unix; the user's
+  temporary directory on Windows) and the file (mode 0600) are inside
+  `LocalDataDir` when it is set. During the load the driver sends only that
+  file, and the server may write its log files only into that directory. A
+  request for another file, an unload and a log file in another place are
+  refused, and the load fails. The directory is deleted after the server
+  answer is read to its end, also after a cancel; a failed delete is a
+  WARNING. A log file that the driver cannot write is a WARNING, not an
+  error. The path in the SQL is a plain platform path (no `\\?\` prefix on
+  Windows). On Windows and macOS the #122 rule (no write below a
+  subdirectory of `LocalDataDir`) has one exception: the log of the load
+  may go into the load's own directory. A directory that becomes a link
+  during that write is refused. `SmartWireConnection.DebugLog` gets the
+  INSERT text of each load (names and the file path, no row value).
+- **Count.** `Inserted` comes from the command tag of the INSERT, never from
+  the number of rows sent. A tag that gives fewer rows than were sent, with
+  no bad row allowed, is an error.
+
+### Release notes: behaviour changes in batch B2
+
+- A `--` comment now ends at the first CR or LF in every SQL scanner of the
+  driver, as on NPS. Before, the scanners waited for LF: code after a bare
+  CR looked like a comment, so a `;` passed the DDL check and an `@name`
+  after a CR inside a server literal was bound. Such a text now throws as an
+  unterminated literal before it is sent.
+- When the bad rows of an external-table load reach MAXERRORS, the driver
+  now reads the server answer to its end, throws the server error and keeps
+  the connection. Before, it closed the connection in the middle of the
+  answer (on NPS 7.2 that can restart the appliance).
+- A cancel (`Cancel()`, the command timeout or a cancellation token) that
+  comes just before the reader starts to wait on the server now goes out
+  within milliseconds. Before, the driver held such a cancel until its 30 s
+  cap, so the statement ran on for up to 30 s after the cancel.
+- The driver's own COMMIT and ROLLBACK (`Commit()`, `Rollback()`, `Dispose`
+  and the rollback of a load) are never refused after a cancel or a
+  timeout. A `Commit()` of a transaction that a cancel aborted sends
+  ROLLBACK and throws SQLSTATE 40000.
+- `SET "DATESTYLE"` and `SET "datestyle"` are now refused like
+  `SET DATESTYLE`: NPS accepts the quoted name, and the driver then reads
+  dates wrongly.
+- `FoldName` (and so every catalog function) drops the blanks around a
+  name: `" id "` finds ID.
+- With `LocalDataDir` set, a server path with the Windows `\\?\` prefix is
+  checked only in its normal form (prefix removed, `..` resolved). Before,
+  a `..` in such a path could pass the check when `LocalDataDir` had the
+  prefix too.
+
 ## Client type and REMOTESOURCE (#107)
 
 Since 0.2.7 the driver announces client type 2 (ODBC), as every other
@@ -670,6 +923,7 @@ All public types are in the namespace `SmartAssociates.SmartWire` and derive fro
 | `SmartWireTransaction` | `DbTransaction` |
 | `SmartWireException` | `DbException` |
 | `SmartWireNoticeEventArgs` | `EventArgs` |
+| `SmartWirePoolStats`, `TableKeys` | `record` (result types) |
 
 ### Connection string keys
 

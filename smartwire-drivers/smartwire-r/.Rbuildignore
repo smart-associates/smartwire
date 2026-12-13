@@ -6,3 +6,6 @@
 ^.*\.Rcheck$
 ^smartwire_.*\.tar\.gz$
 ^\.gitignore$
+^cran-comments\.md$
+^src/Makevars$
+^src/Makevars\.win$

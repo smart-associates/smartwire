@@ -89,6 +89,56 @@ because today they force a manual `nzjdbc.jar` download from IBM.
     _v_database/_v_schema/_v_table/_v_view/_v_relation_column/
     _v_relation_keydata — DBeaver can browse the tree. Also real
     executeUpdate counts from command tags ("INSERT 0 5"/"UPDATE 3").
+  - **SmartWireCatalog** (`conn.unwrap(SmartWireCatalog.class)`, also on a
+    pooled handle): the queries and the DDL rules come from the shipped
+    copy of `catalog-queries.json` (data, byte-equal in every driver).
+    `getDdl(kind, schema, name)` for table, view, procedure, synonym,
+    sequence and external_table. `exportDdl(schema, database, objects)`
+    gives a whole schema in the `ddl.export` order of the file (six kinds;
+    no functions, aggregates, libraries or materialized views); a missing
+    schema is 42704, a refused object stops the export and is named.
+    Lists as in-memory `ResultSet`s with lower-case column names:
+    `getTableSizes`, `getSessions`, `getRunningQueries`, `getQueryHistory`,
+    `getUsers`, `getGroups`, `getGroupMembers`, `getFunctions`,
+    `getAggregates`, `getObjects`, `getPlainViews`, `getExternalTable`, and the generic
+    `catalogQuery(key, params)`. Example:
+    `cat.getTableSizes(null, "ADMIN", null, false)`. Offline test:
+    `CatalogExtTest`; reader: `CatalogQueries.java`.
+    Names (CATALOG-AND-LOAD.md 5.1): every named method folds a plain name
+    and a plain LIKE pattern with the `identifier_folds` rows of the file,
+    by the server's identifier_case (read once per connection with the
+    query `identifier_case`; unknown is an error). A double-quoted name keeps
+    its case (`""` is one quote). Example: `cat.exportDdl("admin", null,
+    null)` exports ADMIN. The fold works per character (`straße` gives
+    `STRAßE`). `catalogQuery` and `DatabaseMetaData` do not fold.
+    `getIdentifierCase()` and `foldName(name)` are public. #944: a raw
+    catalog field with a `;` outside a literal, unterminated text, a final
+    `--` comment, or `END_PROC` in a procedure body is refused (0A000); the
+    lexer nests block comments. A NULL in a `{f:literal}` or `{f:ident}`
+    placeholder is an error. Offline test: `CatalogB1Test`; live:
+    `CatalogB1E2E`.
+  - **Section 6 small API**: `SmartWireSession.transaction(work)` (COMMIT
+    at the end, ROLLBACK when the work throws, 40000 after a failed
+    statement; nesting, an open transaction and commit/rollback/
+    setAutoCommit/COMMIT text inside are 25000; a pooled work gets the
+    handle), `SmartWireDataSource.setOnConnect(hook)` (a failure or an open
+    transaction closes the connection) and
+    `SmartWireStatus.getStatusMessage()` (the last command tag). callproc is
+    `CallableStatement`, rownumber is `ResultSet.getRow()`. No pool stats:
+    the driver has no pool. Offline test: `SmallApiB1Test`.
+  - **Bulk load (CATALOG-AND-LOAD.md section 7)**: `SmartWireLoad`
+    (`conn.unwrap(SmartWireLoad.class)`) has `loadRows(table, rows, options)`
+    and `loadCsv(table, path, csvOptions)`. One external-table INSERT reads a
+    private temporary file (directory 0700, file 0600, always deleted). The
+    count comes from the INSERT tag; MAXERRORS is `maxErrors + 1`. The
+    rules come from `bulk-load.json` in the jar (a byte-equal copy of
+    `smartwire-drivers/bulk-load.json`). `WireConnection.FileLoad` serves
+    only that file once, refuses an unload and a log outside the work
+    directory. After a timeout the driver drains to 'Z' before the delete.
+    Example: `load.loadRows("orders", rows, new SmartWireLoad.Options()
+    .columns("id", "name"))`. Offline tests: `BulkLoadB2Test` (with the
+    fake server `LoadNps`) and `CrLineEndB2Test`. Live test:
+    `BulkLoadB2E2E` (both appliances).
   - **Error-drain fix**: on server 'E' consume to ReadyForQuery before
     throwing — otherwise every later statement on the connection reads the
     previous statement's responses (one-off desync found live).

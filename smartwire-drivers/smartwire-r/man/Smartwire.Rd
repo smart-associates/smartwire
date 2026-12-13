@@ -27,10 +27,25 @@ Smartwire()
 
 \item{obj}{An R object.}
 }
+\value{
+\code{Smartwire()} returns an object of class \code{SmartwireDriver}.
+\code{show()} prints a one-line description and returns \code{NULL} invisibly.
+\code{dbIsValid()} returns \code{TRUE}. \code{dbGetInfo()} returns a named list with
+\code{driver.version}, \code{client.version} and \code{max.connections}.
+\code{dbDataType()} returns the NPS type name of the R object as a character
+string.
+}
 \description{
 \code{Smartwire()} gives the driver object for \code{\link[DBI:dbConnect]{DBI::dbConnect()}}.
 }
 \examples{
+# These lines need no appliance.
+drv <- Smartwire()
+drv
+dbDataType(drv, 1L)
+dbDataType(drv, "text")
+
+# A connection needs a reachable NPS appliance and a login.
 \dontrun{
 library(DBI)
 con <- dbConnect(smartwire::Smartwire(), host = "nps-host", dbname = "DEV",
