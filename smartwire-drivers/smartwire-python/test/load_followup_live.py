@@ -13,6 +13,11 @@
 4. Windows paths: the INSERT of the load has no \\\\?\\ prefix in its
    paths. Set SMARTWIRE_TEST_LOCAL_DATA_DIR to a \\\\?\\C:\\... folder on
    Windows: the load then works under a prefixed directory.
+5. Review of PR #1126: SET "DATESTYLE" and SET "datestyle" are refused
+   (the server accepts both); blanks around a plain name are not part of
+   it (NAME TRIM); the message of BadRowsError, a value refusal and the
+   WARNING of a left-out row hold no field value (EXCEPTION and LOG
+   PRIVACY).
 
 Every object is named ICX_PYFU_* and dropped at the end. The loads are
 tiny (NPS 7.2 restarts when a client closes its socket during a running
@@ -25,6 +30,7 @@ SMARTWIRE_TEST_LOCAL_DATA_DIR (optional).
 Exit codes: 0 = pass on every host; 1 = a check failed; 2 = no host is set.
 """
 import datetime
+import logging
 import os
 import shutil
 import sys
@@ -88,6 +94,15 @@ def _raises(exc_class, fn, *args, **kw):
     return AssertionError("no error")
 
 
+class _ListHandler(logging.Handler):
+    def __init__(self, out):
+        logging.Handler.__init__(self, logging.DEBUG)
+        self.out = out
+
+    def emit(self, record):
+        self.out.append((record.levelno, record.getMessage()))
+
+
 class _Recorder(object):
     """Records the SQL text of every Cursor.execute."""
 
@@ -123,7 +138,9 @@ def run_datestyle(label, host):
         cur = conn.cursor()
         for sql in ("SET /* c */ DATESTYLE = 'SQL'",
                     "SET --c\rDATESTYLE = 'SQL'",
-                    "SET --c\nDATESTYLE TO 'SQL'"):
+                    "SET --c\nDATESTYLE TO 'SQL'",
+                    'SET "DATESTYLE" TO \'SQL\'',
+                    'SET "datestyle" TO \'SQL\''):
             exc = _raises(smartwire.NotSupportedError, cur.execute, sql)
             check(label, "refused: %r" % sql,
                   isinstance(exc, smartwire.NotSupportedError), exc)
@@ -133,22 +150,26 @@ def run_datestyle(label, host):
               got == datetime.date(2024, 1, 2), repr(got))
     finally:
         conn.close()
-    # The server accepts the commented form: without the guard the session
-    # DateStyle changes. A separate connection, closed at once.
-    probe = _conn(host)
-    try:
-        cur = probe.cursor()
-        with mock.patch.object(core, "_sets_datestyle", lambda _s: False):
-            cur.execute("SET /* c */ DATESTYLE TO 'GERMAN'")
+    # The server accepts the commented and the quoted forms: without the
+    # guard the session DateStyle changes. A separate connection for each,
+    # closed at once.
+    for sql in ("SET /* c */ DATESTYLE TO 'GERMAN'",
+                'SET "datestyle" TO \'GERMAN\''):
+        probe = _conn(host)
         try:
-            cur.execute("SELECT DATE '2024-01-02'")
-            got = cur.fetchone()[0]
-        except Exception as exc:  # a decode error also shows the change
-            got = "%s: %s" % (type(exc).__name__, exc)
-        check(label, "server: 'SET /* c */ DATESTYLE' changes the session",
-              got != datetime.date(2024, 1, 2), repr(got))
-    finally:
-        probe.close()
+            cur = probe.cursor()
+            with mock.patch.object(core, "_sets_datestyle",
+                                   lambda _s: False):
+                cur.execute(sql)
+            try:
+                cur.execute("SELECT DATE '2024-01-02'")
+                got = cur.fetchone()[0]
+            except Exception as exc:  # a decode error shows the change too
+                got = "%s: %s" % (type(exc).__name__, exc)
+            check(label, "server: %r changes the session" % sql,
+                  got != datetime.date(2024, 1, 2), repr(got))
+        finally:
+            probe.close()
 
 
 def run_load(label, host):
@@ -225,9 +246,62 @@ def run_load(label, host):
         check(label, "1 bad row, max_errors=0: BadRowsError",
               isinstance(exc, load.BadRowsError) and
               [b["row"] for b in exc.bad_rows] == [2], exc)
+        # 5. EXCEPTION and LOG PRIVACY: the field content goes to bad_rows
+        #    only, never to the message or to a WARNING line.
+        secret = "secretvalue"
+        exc = _raises(load.BadRowsError, load.load_rows, conn, "ICX_PYFU_E",
+                      [(1, 1), (secret, 2)], max_errors=0)
+        reason = (getattr(exc, "bad_rows", None) or [{}])[0].get("reason", "")
+        check(label, "BadRowsError message holds no field value",
+              isinstance(exc, load.BadRowsError) and secret not in str(exc)
+              and "row 2 (column ID," in str(exc), str(exc))
+        check(label, "the server reason stays in bad_rows", bool(reason),
+              "reason quotes the field: %s" % (secret in reason))
+        warned = []
+        handler = _ListHandler(warned)
+        level = conn.log.level
+        conn.log.addHandler(handler)
+        conn.log.setLevel(10)
+        try:
+            res = load.load_rows(conn, "ICX_PYFU_E", [(1, 1), (secret, 2)],
+                                 max_errors=1)
+        finally:
+            conn.log.removeHandler(handler)
+            conn.log.setLevel(level)
+        shown = [t for lv, t in warned if lv >= 20]
+        check(label, "max_errors=1: 1 inserted, the WARNING has no value",
+              res.inserted == 1 and res.rejected == 1 and shown and
+              not any(secret in t for t in shown), shown)
+        cur.execute('DELETE FROM "ICX_PYFU_E"')
+        exc = _raises(smartwire.DataError, load.load_rows, conn,
+                      "ICX_PYFU_Q", [(1, "secret\u0141")],
+                      columns=["id", '"price.usd"'])
+        check(label, "a value refusal names no value",
+              isinstance(exc, smartwire.DataError) and "secret" not in
+              str(exc) and "U+0141" in str(exc), str(exc))
         cur.execute('SELECT count(*) FROM "ICX_PYFU_E"')
         n = cur.fetchone()[0]
         check(label, "the failed loads left no row", n == 0, n)
+        # 5. NAME TRIM: blanks around a plain name go, as in SQL.
+        res = load.load_rows(conn, " icx_pyfu_t ", [(1, "a")],
+                             columns=["id ", " name"])
+        check(label, "NAME TRIM: ' icx_pyfu_t ' creates ICX_PYFU_T",
+              (res.created, res.table) == (True, '"ADMIN"."ICX_PYFU_T"'),
+              repr(res))
+        work = tempfile.mkdtemp(prefix="icx-pyfu-")
+        try:
+            path = os.path.join(work, "trim.csv")
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write("id, name\n2,b\n")
+            res = load.load_csv(conn, "icx_pyfu_t", path)
+            check(label, "NAME TRIM: CSV header 'id, name' loads ID, NAME",
+                  (res.created, res.inserted) == (False, 1), repr(res))
+        finally:
+            shutil.rmtree(work)
+        cur.execute("SELECT ID, NAME FROM ICX_PYFU_T ORDER BY ID")
+        got = [tuple(r) for r in cur.fetchall()]
+        check(label, "NAME TRIM: rows read back", got == [(1, "a"), (2, "b")],
+              got)
         cur.execute("SELECT 1")
         check(label, "the connection still works", cur.fetchone()[0] == 1)
     finally:
