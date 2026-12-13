@@ -32,7 +32,9 @@ FIX = JSON.parse(File.read(File.expand_path('catalog_fixture_1017.json', __dir__
 SCHEMA = FIX['schema']
 DB = FIX['database']
 PROC_ARGS = '(INTEGER, CHARACTER VARYING(20))'
-QUOTED = 'I1017 Mixed-Case'
+# A plain name folds to upper case (contract 5.1): a mixed-case name is given
+# in double quotes.
+QUOTED = '"I1017 Mixed-Case"'
 
 def result(columns, rows)
   r = SmartWire::Result.new
@@ -45,17 +47,28 @@ end
 # A connection that answers from a table of [sql, values] => answer. An
 # unknown statement raises, as a server does: it never gives an empty answer.
 class FakeConn
-  attr_reader :sent
+  attr_reader :sent, :case_reads
 
-  def initialize(answers = {}, &blk)
+  # server_case: what the server answers to the identifier_case query
+  # ('UPPERCASE' on both lab appliances). That read goes to case_reads, not to
+  # sent: the tests of the readers count the statements of the readers.
+  def initialize(answers = {}, server_case: 'UPPERCASE', &blk)
     @answers = answers
     @blk = blk
     @sent = []
+    @case_reads = []
+    @server_case = server_case
   end
 
   def query(sql) = query_params(sql, [])
 
   def query_params(sql, values)
+    if sql == 'SELECT identifier_case'
+      @case_reads << sql
+      raise @server_case if @server_case.is_a?(Exception)
+
+      return result([['IDENTIFIER_CASE', 25]], @server_case.nil? ? [] : [[@server_case]])
+    end
     @sent << [sql, values]
     a = @blk ? @blk.call(sql, values) : @answers[[sql, values]]
     raise SmartWire::Error, "ERROR:  the fake has no answer for #{sql} #{values.inspect}" if a.nil?
@@ -143,7 +156,7 @@ check(raises(SmartWire::CatalogError, 'has no parameter nope') { ncat.query('tab
 check(raises(SmartWire::CatalogError, 'needs the parameter "schema"') { ncat.query('columns', relation: 'T') }, 'a missing required parameter raises')
 check(raises(SmartWire::CatalogError, 'is empty') { ncat.tables(database: '') }, 'an empty database name raises')
 check(raises(SmartWire::CatalogError, 'must be an integer') { ncat.tables(min_objid: '1; DROP') }, 'a bad integer raises')
-check(raises(SmartWire::CatalogError, 'must be a String') { ncat.tables(schema: 5) }, 'a value that is not a String raises')
+check(raises(SmartWire::CatalogError, 'must be text') { ncat.tables(schema: 5) }, 'a name that is not text raises')
 check(raises(SmartWire::CatalogError, 'no active row') { ncat.query('no_such_key') }, 'an unknown key raises')
 check(raises(SmartWire::CatalogError, 'no active row') { ncat.ddl(:index, 'X', schema: 'S') }, 'an unknown DDL kind raises')
 n0 = none.sent.size
@@ -154,7 +167,7 @@ check(none.sent.last[1].last.zero?, 'an integer given as text is an Integer bind
 check(none.sent.size == n0 + 2, 'the refused calls sent nothing')
 
 # ---- 5 -----------------------------------------------------------------------
-ncat.tables("x' OR '1'='1", schema: 'S', database: 'a"b')
+ncat.tables(%("x' OR '1'='1"), schema: 'S', database: '"a""b"')
 sql, values = none.sent.last
 check(sql.include?('FROM "a""b".._v_table WHERE') && !sql.include?("OR '1'"), "the database is a quoted identifier (#{sql[0, 120]})")
 check(values[1] == "x' OR '1'='1", 'a value goes as a bound parameter, never into the text')
@@ -417,7 +430,8 @@ Dir.mktmpdir('sw_export') do |dir|
 end
 
 # The schema check: no row, a row of another case, and a row of another name are not-found errors.
-%w[admin ADMI].each do |bad|
+# (A plain admin folds to ADMIN and is found: contract 5.1. A quoted "admin" keeps its case.)
+%w["admin" ADMI].each do |bad|
   c3, l3 = scripted(data)
   check(raises(SmartWire::ObjectNotFoundError, 'no schema') { Cat.new(c3).export_ddl(bad) }, "a schema #{bad} that is not there raises, never an empty list")
   check(l3.map(&:first).none?('synonyms'), 'and the export lists no object')

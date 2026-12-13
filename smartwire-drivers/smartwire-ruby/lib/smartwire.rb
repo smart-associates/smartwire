@@ -579,11 +579,40 @@ module SmartWire
     end
   end
 
-  # Indexes of each '?' outside '...' literals, "..." identifiers (both
-  # with doubled-quote escapes), -- comments and /* */ comments (#80). An
-  # unterminated literal, identifier or block comment, or a nested /*,
-  # raises Error.
-  def self.placeholder_positions(sql)
+  # (#944) The index after the /* */ comment that starts at character i of
+  # the text sql, or nil when it does not end. NPS nests block comments
+  # ("/* a /* b */ c */" is one comment), so the scan counts the depth. This
+  # is the same rule as skip_block_comment, for a text that is indexed by
+  # characters.
+  def self.block_comment_end(sql, i)
+    depth = 1
+    j = i + 2
+    while j <= sql.length
+      open = sql.index('/*', j)
+      close = sql.index('*/', j)
+      return nil if close.nil?
+
+      if open && open < close
+        depth += 1
+        j = open + 2
+      else
+        depth -= 1
+        return close + 2 if depth.zero?
+
+        j = close + 2
+      end
+    end
+    nil
+  end
+
+  # (#944) The indexes of the code characters of a SQL text: each non-blank
+  # character outside comments. A literal or a quoted identifier counts once,
+  # at its opening quote ('...' and "..." with doubled-quote escapes). -- and
+  # nested /* */ comments are skipped. An unterminated literal, identifier or
+  # block comment raises Error. The catalog uses it to find a ';' that would
+  # start a second statement. only: a character; then only the positions of
+  # that character are kept (placeholder_positions uses it for '?').
+  def self.code_positions(sql, only: nil)
     pos = []
     i = 0
     n = sql.length
@@ -601,6 +630,7 @@ module SmartWire
             j = k + 2
             next
           end
+          pos << i if only.nil? || only == c
           i = k + 1
           break
         end
@@ -608,17 +638,26 @@ module SmartWire
         k = sql.index("\n", i)
         i = k.nil? ? n : k + 1
       elsif c == '/' && sql[i + 1] == '*'
-        k = sql.index('*/', i + 2)
+        # NPS nests /* */ comments (live, NPS 7.2 and 11.2): count the depth.
+        k = block_comment_end(sql, i)
         raise Error, "unterminated /* comment at offset #{i}" if k.nil?
-        inner = sql.index('/*', i + 2)
-        raise Error, "nested /* comment at offset #{i}" if inner && inner < k
-        i = k + 2
+
+        i = k
       else
-        pos << i if c == '?'
+        pos << i if only ? only == c : !c.match?(/\s/)
         i += 1
       end
     end
     pos
+  end
+
+  # Indexes of each '?' outside '...' literals, "..." identifiers (both
+  # with doubled-quote escapes), -- comments and /* */ comments (#80). An
+  # unterminated literal, identifier or block comment raises Error. A /*
+  # inside a comment opens a nested comment, as on NPS, so "/* a /* ? */ ? */"
+  # holds no placeholder.
+  def self.placeholder_positions(sql)
+    code_positions(sql, only: '?')
   end
 
   # (#816) The result of Client#each_row without a block: the rows of one
@@ -827,6 +866,12 @@ module SmartWire
     # DELETE statements (#635); with none of them, the count from the last
     # command tag ("INSERT 0 5"); -1 if none.
     attr_reader :last_update_count
+    # (#1121) The command tag of the last statement of the last call that
+    # completed, for example "INSERT 0 5" or "SELECT", or nil. Each call
+    # starts again at nil. When a later statement of a SQL text fails, the
+    # value keeps the tag of the last statement that completed before it; when
+    # the first one fails, it is nil. Result#tag holds the tag of each result.
+    attr_reader :status_message
     # (#298) What a Timeout or an Interrupt during COMMIT left behind: :rolled_back,
     # :unknown or :committed. nil when the last interrupt was not during COMMIT.
     attr_reader :last_commit_outcome
@@ -895,6 +940,15 @@ module SmartWire
     # Ruby sets only what the platform has: TCP_KEEPIDLE (TCP_KEEPALIVE on
     # macOS), TCP_KEEPINTVL, TCP_KEEPCNT. A missing option gives one WARNING.
     #
+    # on_connect (#1121, CATALOG-AND-LOAD.md section 6): a Proc that gets the
+    # new Client after the login and the session settings, and before
+    # connect returns, for example to set the session up. When it raises, the
+    # driver closes the connection and the error goes to the caller. It must
+    # not leave a transaction open: with autocommit false, call commit in it,
+    # or connect raises Error and closes the connection. The statements of
+    # on_connect are part of the connect: they do not count as a session
+    # change for a SmartWire::Pool.
+    #
     # connect_timeout (#271): seconds for the whole handshake (TCP connect,
     # TLS, login, authentication), default 30. nil means no deadline. A
     # server that stops in the middle of the handshake then fails the connect
@@ -906,7 +960,8 @@ module SmartWire
                      connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
                      tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
                      drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS, char_varchar_encoding: 'latin9',
-                     json_encoding: 'auto', autocommit: true, on_notice: nil, typed: false, session: nil)
+                     json_encoding: 'auto', autocommit: true, on_notice: nil, typed: false, session: nil,
+                     on_connect: nil)
       # (#748) A port outside 1..65535 reaches the OS wrapped (70000 became
       # 4464) or as a raw SocketError, so the login went to another service.
       # Refuse it here, before any network I/O. A String is refused too.
@@ -949,6 +1004,12 @@ module SmartWire
       unless on_notice.nil? || on_notice.respond_to?(:call)
         raise Error, "on_notice must respond to call (a Proc), got #{on_notice.class}; nothing was sent"
       end
+      # (#1121) CATALOG-AND-LOAD.md section 6: a wrong on_connect is refused
+      # before any network I/O.
+      unless on_connect.nil? || on_connect.respond_to?(:call)
+        raise Error, "on_connect must respond to call (a Proc that takes the connection), got #{on_connect.class}; " \
+                     'no connection was opened'
+      end
 
       # (#983) Session settings (#102): resolve and check them all before any
       # network I/O. A bad name, value or file raises Session::SettingError.
@@ -980,6 +1041,9 @@ module SmartWire
       # (#1026) The SET statements of the connect are the session that every
       # user of the connection expects: they do not count as a change.
       client.instance_variable_set(:@session_changed, false)
+      client.send(:run_on_connect, on_connect) if on_connect
+      # The tags of the connect belong to no call of the caller.
+      client.instance_variable_set(:@status_message, nil)
       client
     end
 
@@ -1179,6 +1243,8 @@ module SmartWire
     def autocommit=(value)
       raise Error, "autocommit must be true or false, got #{value.inspect}" unless [true, false].include?(value)
 
+      refuse_in_tx_block('setting autocommit')
+
       commit if value && !@autocommit && @in_tx
       @autocommit = value
     end
@@ -1247,6 +1313,7 @@ module SmartWire
     def commit
       raise Error, 'connection is closed' unless @s
 
+      refuse_in_tx_block('commit')
       settle_claimed
       return nil unless @in_tx
 
@@ -1263,6 +1330,7 @@ module SmartWire
     def rollback
       raise Error, 'connection is closed' unless @s
 
+      refuse_in_tx_block('rollback')
       settle_claimed
       return nil unless @in_tx
 
@@ -1281,17 +1349,26 @@ module SmartWire
     # The block raises, or leaves early (break, return, throw): ROLLBACK, and
     # the exception goes on. An early exit is not a success, so the work is
     # never committed by accident. A transaction that is open already raises
-    # Error and sends nothing (NPS has no SAVEPOINT).
+    # Error and sends nothing (NPS has no SAVEPOINT): this holds for a nested
+    # call, and for a transaction that autocommit false opened before the
+    # block (the COMMIT at the end of the block would commit that work too).
+    # (#1121) Inside the block, #commit, #rollback, an #autocommit= call and
+    # COMMIT or ROLLBACK in the SQL text raise Error and send nothing: only
+    # the end of the block ends the transaction. A statement of the block
+    # that failed and was rescued makes the end of the block raise
+    # TransactionRolledBackError (NPS rolled the transaction back).
     def transaction
       raise ArgumentError, 'transaction needs a block' unless block_given?
-      raise Error, 'a transaction is open already: NPS has no nested transactions; nothing was sent' if @in_tx
+      raise Error, 'a transaction is open already: NPS has no nested transactions; nothing was sent' if @in_tx || @tx_block
 
       begin_transaction
       done = false
+      @tx_block = true
       begin
         value = yield self
         done = true
       ensure
+        @tx_block = false # the end of the block is the only place that commits or rolls back
         rollback_after_block unless done
       end
       commit
@@ -1517,6 +1594,13 @@ module SmartWire
     end
 
     def execute_owned(sql, sink)
+      if @tx_block
+        ends = tx_end_statements(sql)
+        if (ends[:commits] + ends[:rollbacks]).positive?
+          raise Error, 'COMMIT or ROLLBACK in the SQL text inside Client#transaction: the block commits or ' \
+                       'rolls back at its end; nothing was sent'
+        end
+      end
       @notices = [] # (#983) each call starts a new list
       # (#1026) Mark the change before the send: a SET that fails or is
       # interrupted can still have changed the session.
@@ -2101,6 +2185,7 @@ module SmartWire
       res = nil # the result of the statement being read; nil between statements
       pending = nil # an error that this call raises at 'Z'
       @last_update_count = -1
+      @status_message = nil # (#1121) set by each statement that completes
       # (#635) The count of one call is the TOTAL of its INSERT, UPDATE and
       # DELETE statements (owner rule, as the Go driver). Before, it was the
       # count of the last statement: "insert 3; update 2; select 1" gave -1.
@@ -2267,6 +2352,7 @@ module SmartWire
           end
           res ||= Result.new
           res.tag = text
+          @status_message = text
           res.update_count = @last_update_count
           dml_total = (dml_total || 0) + [@last_update_count, 0].max if %w[INSERT UPDATE DELETE].include?(up.split.first)
           results << res unless pending || verdict
@@ -2869,6 +2955,33 @@ module SmartWire
       !!(s[i..] =~ /\A#{kw}(?![A-Za-z0-9_$])/i)
     end
 
+    # (#1121) Run the on_connect Proc of Client.connect. A half set-up session
+    # must never reach the caller: any failure closes the connection (a failed
+    # close is only logged) and goes on. The first statement of the caller
+    # would join a transaction that on_connect left open, and a pool would
+    # roll the setup back.
+    def run_on_connect(handler)
+      handler.call(self)
+      if @in_tx
+        raise Error, 'on_connect left a transaction open: call commit or rollback in on_connect'
+      end
+
+      @session_changed = false # the setup is part of the connect (#1026)
+    rescue Exception # rubocop:disable Lint/RescueException
+      close_quietly
+      raise
+    end
+
+    # (#1121) Inside Client#transaction only the end of the block commits or
+    # rolls back. An early COMMIT would make the rest of the block a second
+    # transaction, and an exception after it could no longer undo the
+    # committed part.
+    def refuse_in_tx_block(what)
+      return unless @tx_block
+
+      raise Error, "#{what} inside Client#transaction: the block commits or rolls back at its end; nothing was sent"
+    end
+
     # (#983) The block of #transaction did not end normally. Roll back when
     # the connection still can. A failed ROLLBACK must not hide the error of
     # the block: log it as a WARNING. A closed connection needs nothing: the
@@ -3348,6 +3461,30 @@ module SmartWire
     def do(sql)
       query(sql)
       [last_update_count, 0].max
+    end
+
+    # (#1121) A procedure name: NAME or SCHEMA.NAME, each part a plain name or
+    # a name in double quotes (a quote doubled, no NUL). Nothing else may reach
+    # the SQL text of call_procedure.
+    PROC_NAME_PART = /(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\0]|"")+")/.freeze
+    PROC_NAME = /\A#{PROC_NAME_PART}(?:\.#{PROC_NAME_PART})?\z/.freeze
+
+    # (#1121) CATALOG-AND-LOAD.md section 6: run the stored procedure name with
+    # CALL name(?, ...) and the params as bound values (the literal rules of
+    # #query_params). name is NAME or SCHEMA.NAME; a part in double quotes
+    # keeps its case. The name goes into the SQL text, so it must be a name and
+    # nothing more: "p(); DROP TABLE t" raises Error before the send. NPS has no
+    # OUT parameters. Returns the Result of the CALL (the value that the
+    # procedure returns is its row set), or nil when it gave no row set.
+    #
+    #   c.call_procedure('ADMIN.ADD_ONE', 41).rows   # => [['42']]
+    def call_procedure(name, *params)
+      unless name.is_a?(String) && PROC_NAME.match?(name)
+        raise Error, "call_procedure: #{name.inspect} is not a procedure name (NAME or SCHEMA.NAME; a quoted " \
+                     'part may hold any character except NUL); nothing was sent'
+      end
+
+      query_params("CALL #{name}(#{(['?'] * params.size).join(', ')})", params)
     end
 
     # Injection-safe '?' parameter binding by client-side interpolation

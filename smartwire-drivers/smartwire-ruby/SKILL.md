@@ -35,6 +35,18 @@ All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 l
   database:, objects:) (the order comes from ddl.export in the file; a
   missing schema raises ObjectNotFoundError; functions, aggregates,
   libraries and materialized views are not exported).
+- Names (contract 5.1): every named catalog function folds a plain name and a
+  plain LIKE pattern to the identifier_case of the server (read once for each
+  connection): cat.tables(schema: 'admin') lists ADMIN. A name in double
+  quotes keeps its case ('"MixedCase"'). Catalog#query does not fold. One
+  fold function: Catalog.fold_name(doc, case, text). A NULL in a literal or
+  ident placeholder raises. Raw catalog text is checked (#944): a ';' outside
+  a literal, text that does not end, a trailing -- comment and END_PROC in a
+  body are refused. NPS nests /* */ comments: every SQL scanner counts the
+  depth.
+- Small API: Client#transaction refuses nesting and COMMIT or ROLLBACK
+  inside; connect(on_connect:); Pool#stats (waits, timeouts, discarded,
+  closed); Client#status_message (last command tag); Client#call_procedure.
 - Injection-safe `?` params (hostile input inert); real update counts.
 - External tables both directions + .nzlog/.nzbad; NUL-in-path handled.
 - TLS security_level 2/3 via OpenSSL::SSL: TLS 1.2 minimum, @SECLEVEL=1,

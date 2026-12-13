@@ -648,6 +648,8 @@ jobs:
       - run: ruby smartwire-ruby/test/cancel_hold_983_test.rb
       - run: ruby smartwire-ruby/test/json_decode_1063_test.rb
       - run: ruby smartwire-ruby/test/catalog_1017_test.rb
+      - run: ruby smartwire-ruby/test/catalog_names_944_test.rb
+      - run: ruby smartwire-ruby/test/small_api_1121_test.rb
       - run: ruby smartwire-ruby/test/gem_deps_test.rb
       # The gem "smartwire": build it, check it as rubygems-publish.yml
       # does, install it alone into an empty GEM_HOME and use it outside the
