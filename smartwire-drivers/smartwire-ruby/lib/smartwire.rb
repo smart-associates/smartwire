@@ -1359,7 +1359,7 @@ module SmartWire
     # TransactionRolledBackError (NPS rolled the transaction back).
     def transaction
       raise ArgumentError, 'transaction needs a block' unless block_given?
-      raise Error, 'a transaction is open already: NPS has no nested transactions; nothing was sent' if @in_tx || @tx_block
+      raise Error, 'a transaction is open already: NPS has no nested transactions; nothing was sent' if @in_tx
 
       begin_transaction
       done = false

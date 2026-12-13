@@ -120,9 +120,11 @@ f.fake.close
 # ---- 2 on_connect -----------------------------------------------------------------
 f = Fake.new
 got = nil
-c = connect(f.fake, on_connect: ->(conn) { got = conn; conn.query('SELECT 1') })
-check(got.equal?(c) && f.seen.include?('SELECT 1'), 'on_connect gets the new connection and runs a statement')
-check(!c.session_changed?, 'the statements of on_connect are no session change')
+c = connect(f.fake, on_connect: ->(conn) { got = conn; conn.query('SET SCHEMA S1') })
+check(got.equal?(c) && f.seen.include?('SET SCHEMA S1'), 'on_connect gets the new connection and runs a statement')
+check(!c.session_changed?, 'the statements of on_connect are no session change (a SET is one for the pool, later)')
+c.query('SET SCHEMA S2')
+check(c.session_changed?, 'a SET after the connect is a session change')
 c.close
 # A failure closes the connection and goes to the caller.
 seen_conn = nil
