@@ -295,6 +295,9 @@ final class SmartWire
     /** True while transaction() runs its callable: only the end of the block commits or rolls back. */
     private bool $txBlock = false;
 
+    /** (B2) The local_data_dir of the connect: the load puts its private directory inside it. */
+    private ?string $localDataDir = null;
+
     /** @var callable|null (#175) called once per notice after each query call */
     private $noticeHandler = null;
 
@@ -639,6 +642,7 @@ final class SmartWire
                 throw new SmartWireException(\FFI::string($errbuf) ?: $fallback);
             }
             $nz = new self($conn);
+            $nz->localDataDir = $o['local_data_dir'] ?? null;
             $nz->setDrainTimeout($o['drain_timeout_ms'] ?? 60000);
             if ($onConnect !== null) {
                 try {
@@ -1774,6 +1778,71 @@ final class SmartWire
         return max(0, $this->updateCount());
     }
 
+    /* ---- (B2) bulk load (CATALOG-AND-LOAD.md section 7) ----------------- */
+
+    /**
+     * (B2) Load rows from memory into a table with ONE external-table
+     * INSERT (CATALOG-AND-LOAD.md 7.1):
+     *
+     *   $r = $nz->loadRows('orders', [[1, 'a'], [2, 'b']], ['id', 'name']);
+     *   $r->getInserted();  // from the INSERT command tag
+     *
+     * - $rows: lists (one value per column) or arrays keyed by column name
+     *   (every row must have exactly the keys of the first row). A value is
+     *   null, bool, int, float, string, a \DateTimeInterface in UTC
+     *   (TIMESTAMP), or a SmartWireValue (bytes, decimal, date, time).
+     * - $columns: names, or [name, type] pairs. For a new table a pair
+     *   gives the type; a bare name takes the type from the type rules of
+     *   bulk-load.json, read from EVERY value. For an existing table the
+     *   types of the table decide.
+     * - Names read as SQL reads them: a plain name folds to the case of the
+     *   server ('orders' loads ORDERS); '"orders"' keeps its case. A plain
+     *   name with a '.' is refused: give $schema, or quote the name.
+     * - $schema null is the current schema. $create: 'if_missing' or 'never'.
+     * - $maxErrors: the bad rows that the load may leave out (0: one bad row
+     *   fails the load). A row is never dropped in silence.
+     * - Transactions: with no transaction open the load runs CREATE TABLE
+     *   and the INSERT in one transaction of its own. In your transaction it
+     *   never commits; after a failure call rollBack().
+     * - The rows go through a private temporary directory (mode 0700, inside
+     *   local_data_dir when it is set) that is deleted in every case.
+     * @param iterable<array<int|string, mixed>> $rows
+     * @param list<string|array{0: string, 1: ?string}>|null $columns
+     * @throws \InvalidArgumentException a wrong argument, before any statement
+     * @throws SmartWireBadRowsException the server refused more rows than $maxErrors (SQLSTATE 22000)
+     * @throws SmartWireLoadException another failure of the load, with the SQLSTATE of the server
+     * @throws SmartWireException a failure before the INSERT (a missing table with create 'never': 42704)
+     */
+    public function loadRows(string $table, iterable $rows, ?array $columns = null, ?string $schema = null,
+                             string $create = 'if_missing', int $maxErrors = 0): SmartWireLoadResult
+    {
+        $this->requireOpen();
+        return SmartWireLoad::rows($this, $this->localDataDir, $table, $rows, $columns, $schema, $create, $maxErrors);
+    }
+
+    /**
+     * (B2) Load a CSV file into a table (CATALOG-AND-LOAD.md 7.1), with the
+     * rules of loadRows():
+     *
+     *   $nz->loadCsv('orders', '/data/orders.csv');
+     *
+     * The file is UTF-8 (a BOM is removed). $header true: the first record
+     * names the columns; $columns replaces those names. An unquoted empty
+     * field is NULL, a quoted empty field ("") is the empty string. Empty
+     * lines are skipped. For a new table the type of each column comes from
+     * the text rules and type rules of bulk-load.json, read from every row.
+     * A bad row names its CSV line. $quote null reads no quotes.
+     * @param list<string|array{0: string, 1: ?string}>|null $columns
+     */
+    public function loadCsv(string $table, string $path, bool $header = true, string $delimiter = ',',
+                            ?string $quote = '"', ?array $columns = null, ?string $schema = null,
+                            string $create = 'if_missing', int $maxErrors = 0): SmartWireLoadResult
+    {
+        $this->requireOpen();
+        return SmartWireLoad::csv($this, $this->localDataDir, $table, $path, $header, $delimiter, $quote, $columns,
+                                  $schema, $create, $maxErrors);
+    }
+
     /* ---- (#952) catalog API and DDL reconstruction ---------------------- */
 
     /** (#952) The catalog document of this connection; null = the shipped copy. */
@@ -1823,7 +1892,8 @@ final class SmartWire
     {
         $this->requireOpen();
         $doc = $this->catalogDoc();
-        return $doc->foldName(is_string($name) && $name !== '' && $name[0] === '"' ? null : $this->caseFor($name), $name);
+        $quoted = is_string($name) && strncmp(SmartWireCatalog::trimName($name), '"', 1) === 0;
+        return $doc->foldName($quoted ? null : $this->caseFor($name), $name);
     }
 
     /** The identifier_case for a plain name; null for a value that is not text (foldName() refuses it). */
@@ -4477,6 +4547,12 @@ final class SmartWireCatalog
         return $ch === ';' ? [';', ';'] : ['char', $ch];
     }
 
+    /** (B2) A name without the blanks around it (space, TAB, CR, LF, FF, VT). */
+    public static function trimName(string $text): string
+    {
+        return trim($text, " \t\r\n\f\v");
+    }
+
     /**
      * (names) The section identifier_folds of the document.
      * @return array<string, mixed>
@@ -4566,6 +4642,10 @@ final class SmartWireCatalog
         if (!is_string($text)) {
             throw new SmartWireException('a name must be text, not ' . get_debug_type($text));
         }
+        // NAME TRIM (review of jdbc #1117): blanks around a name are not part
+        // of it, as in SQL ('id, name' gives NAME). A quoted name keeps the
+        // blanks inside its quotes.
+        $text = self::trimName($text);
         if ($text !== '' && $text[0] === '"') {
             $body = strlen($text) >= 2 && substr($text, -1) === '"' ? substr($text, 1, -1) : null;
             if ($body === null || strpos(str_replace('""', '', $body), '"') !== false) {
@@ -4595,7 +4675,7 @@ final class SmartWireCatalog
             if ($v === null || !in_array($k, $names, true)) {
                 continue;
             }
-            if ($case === null && !(is_string($v) && $v !== '' && $v[0] === '"')) {
+            if ($case === null && !(is_string($v) && strncmp(self::trimName($v), '"', 1) === 0)) {
                 $case = $caseOf();
             }
             $out[$k] = $this->foldName($case, $v);
@@ -7938,4 +8018,1894 @@ final class SmartWireCatalog
   }
 }
 SMARTWIRE_CATALOG_JSON;
+}
+
+/**
+ * (B2, CATALOG-AND-LOAD.md 7.3) A load value that PHP has no own type for:
+ * bytes (VARBINARY), an exact decimal (NUMERIC), a date or a time of day.
+ * The load reads a PHP null, bool, int, float, string and
+ * \DateTimeInterface by itself (SmartWireLoad::valueKind()).
+ *
+ *   SmartWireValue::bytes("\x01\xff"), SmartWireValue::decimal('12.50'),
+ *   SmartWireValue::date('2024-02-29'), SmartWireValue::time('13:45:00.5')
+ */
+final class SmartWireValue
+{
+    private string $kind;
+    private string $text;
+
+    private function __construct(string $kind, string $text)
+    {
+        $this->kind = $kind;
+        $this->text = $text;
+    }
+
+    /** Bytes for a VARBINARY column (the kind bytes). */
+    public static function bytes(string $bytes): self
+    {
+        return new self('bytes', $bytes);
+    }
+
+    /**
+     * An exact decimal (the kind decimal): digits with an optional sign and
+     * an optional fraction, no exponent. An integer beyond the range of a
+     * PHP int is a decimal with no fraction: it gives NUMERIC(p,0).
+     */
+    public static function decimal(string $text): self
+    {
+        if (!preg_match('/\A[+-]?[0-9]+(\.[0-9]+)?\z/', $text)) {
+            throw new \InvalidArgumentException(
+                'SmartWireValue::decimal() takes digits with an optional sign and fraction, no exponent');
+        }
+        return new self('decimal', ltrim($text, '+'));
+    }
+
+    /** A date (the kind date): 'YYYY-MM-DD', or the date of a \DateTimeInterface. */
+    public static function date($value): self
+    {
+        if ($value instanceof \DateTimeInterface) {
+            $value = $value->format('Y-m-d');
+        }
+        if (!is_string($value) || !preg_match('/\A([0-9]{4})-([0-9]{2})-([0-9]{2})\z/', $value, $m)
+            || (int) $m[1] < 1 || !checkdate((int) $m[2], (int) $m[3], (int) $m[1])) {
+            throw new \InvalidArgumentException('SmartWireValue::date() takes a valid date YYYY-MM-DD (year 1 to 9999)');
+        }
+        return new self('date', $value);
+    }
+
+    /**
+     * A time of day with no time zone (the kind time): 'HH:MM:SS' with up
+     * to 6 fraction digits, or the wall-clock time of a \DateTimeInterface.
+     */
+    public static function time($value): self
+    {
+        if ($value instanceof \DateTimeInterface) {
+            $us = (int) $value->format('u');
+            $value = $value->format('H:i:s') . ($us !== 0 ? '.' . $value->format('u') : '');
+        }
+        if (!is_string($value) || !preg_match('/\A([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]{1,6})?\z/', $value, $m)
+            || (int) $m[1] > 23 || (int) $m[2] > 59 || (int) $m[3] > 59) {
+            throw new \InvalidArgumentException('SmartWireValue::time() takes a time HH:MM:SS[.ffffff] with no time zone');
+        }
+        return new self('time', $value);
+    }
+
+    /** The value kind of bulk-load.json: bytes, decimal, date or time. */
+    public function kind(): string { return $this->kind; }
+
+    /** The text form (the raw bytes for the kind bytes). */
+    public function text(): string { return $this->text; }
+}
+
+/**
+ * (B2) The result of SmartWire::loadRows() and SmartWire::loadCsv().
+ * getInserted() comes from the command tag of the INSERT, never from the
+ * number of rows sent; getRejected() is sent - inserted.
+ */
+final class SmartWireLoadResult
+{
+    private string $table;
+    private int $sent;
+    private int $inserted;
+    private bool $created;
+    /** @var list<array<string, mixed>> */
+    private array $badRows;
+
+    /** @param list<array<string, mixed>> $badRows */
+    public function __construct(string $table, int $sent, int $inserted, bool $created, array $badRows)
+    {
+        $this->table = $table;
+        $this->sent = $sent;
+        $this->inserted = $inserted;
+        $this->created = $created;
+        $this->badRows = $badRows;
+    }
+
+    /** The loaded table as SQL text: "SCHEMA"."TABLE". */
+    public function getTable(): string { return $this->table; }
+    /** The number of rows written to the file. */
+    public function getSent(): int { return $this->sent; }
+    /** The number of rows that the server inserted (the INSERT command tag). */
+    public function getInserted(): int { return $this->inserted; }
+    /** sent - inserted: the rows that the server refused (at most max_errors). */
+    public function getRejected(): int { return $this->sent - $this->inserted; }
+    /** True when the load created the table. */
+    public function isCreated(): bool { return $this->created; }
+    /**
+     * The rows that the server logged as bad: arrays with 'row' (1-based
+     * record of the load), 'line' (CSV line or null), 'column', 'type' and
+     * 'reason' (the full server text; it can quote the field value).
+     * @return list<array<string, mixed>>
+     */
+    public function getBadRows(): array { return $this->badRows; }
+}
+
+/**
+ * (B2) A failed load after the INSERT went to the server. getSqlState() is
+ * the SQLSTATE of the server error, or '22000' for
+ * SmartWireBadRowsException. getBadRows() lists the rows that the server
+ * logged as bad (it may be empty), getRowsSent() the rows of the file. The
+ * message names a bad row by its number, line, column and error class only;
+ * the full server reason (it can quote the field value) is in getBadRows().
+ */
+class SmartWireLoadException extends SmartWireException
+{
+    /** @var list<array<string, mixed>> */
+    private array $badRows;
+    private int $rowsSent;
+
+    /** @param list<array<string, mixed>> $badRows */
+    public function __construct(string $message, ?string $sqlState, array $badRows, int $rowsSent,
+                                ?\Throwable $previous = null)
+    {
+        parent::__construct($message, $sqlState, [], $previous);
+        $this->badRows = $badRows;
+        $this->rowsSent = $rowsSent;
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function getBadRows(): array { return $this->badRows; }
+    public function getRowsSent(): int { return $this->rowsSent; }
+}
+
+/**
+ * (B2) The server refused more rows than max_errors allows. With
+ * max_errors 0 one bad row fails the load, and no row is loaded. SQLSTATE
+ * 22000.
+ */
+final class SmartWireBadRowsException extends SmartWireLoadException
+{
+}
+
+/**
+ * (B2, CATALOG-AND-LOAD.md section 7) The bulk load of SmartWire::loadRows()
+ * and SmartWire::loadCsv(). Both load through ONE external-table statement
+ * INSERT INTO t SELECT * FROM EXTERNAL '<file>' (...) USING (...) from a
+ * private temporary client file. libsmartwire sends the file (its
+ * REMOTESOURCE 'odbc' handling), so the load works on NPS 7.2 and NPS 11.2.
+ *
+ * Every rule is DATA: SHIPPED_JSON, a byte-equal copy of
+ * smartwire-drivers/bulk-load.json (test/bulk_load_b2_test.php proves it).
+ * The SQL text, the USING options, the type of a new column, the CSV
+ * reading of a value, the encoding of a column and the escaping of a value
+ * come from it. The only list in this class is the map from a PHP value to
+ * a kind (valueKind()). The reference is smartwire/load.py of the Python
+ * driver.
+ * @internal use SmartWire::loadRows() and SmartWire::loadCsv()
+ */
+final class SmartWireLoad
+{
+    /** The 'version' of the file layout that this reader knows. */
+    public const SUPPORTED_FILE_VERSION = 1;
+    /** The SQLSTATE of SmartWireBadRowsException. */
+    public const BAD_ROWS_STATE = '22000';
+    private const CREATE_VALUES = ['if_missing', 'never'];
+    /** A caller's column type goes into the SQL text: words and an optional (n) or (n,m). */
+    private const SQL_TYPE_RE = '/\A[A-Za-z][A-Za-z0-9_]*(?: [A-Za-z][A-Za-z0-9_]*)*(?:\(\s*[0-9]+\s*(?:,\s*[0-9]+\s*)?\))?\z/';
+    private const TAG_RE = '/\AINSERT [0-9]+ ([0-9]+)\z/';
+    /** A line of the "Found bad records" list of an .nzlog file: 1: 6(16) [3, DATE] month greater than 12, "2024-13-45". */
+    private const BAD_RE = '/^\s*\d+:\s+(\d+)\(\d+\)\s+\[(\d+),\s*([^\]]*)\]\s*(.*)$/';
+
+    /** @var array<string, mixed>|null the parsed shipped file */
+    private static ?array $shipped = null;
+
+    /** @var (\Closure(string): void)|null test seam: runs before the INSERT with the work directory */
+    public static ?\Closure $beforeInsertHook = null;
+
+    /**
+     * The parsed bulk-load file: the shipped copy, or the JSON text $json.
+     * A file that does not parse, or that has a key or value that this
+     * reader does not know, throws.
+     * @return array<string, mixed>
+     */
+    public static function document(?string $json = null): array
+    {
+        if ($json === null && self::$shipped !== null) {
+            return self::$shipped;
+        }
+        $doc = json_decode($json ?? self::SHIPPED_JSON, true, 512, JSON_BIGINT_AS_STRING);
+        if (!is_array($doc)) {
+            throw new SmartWireException('bulk-load.json does not parse: ' . json_last_error_msg());
+        }
+        self::checkDocument($doc);
+        if ($json === null) {
+            self::$shipped = $doc;
+        }
+        return $doc;
+    }
+
+    private static function bad(string $what): SmartWireException
+    {
+        return new SmartWireException("bulk-load.json: $what");
+    }
+
+    /**
+     * The structure that this reader relies on. RULE KEYS (review of jdbc
+     * #1117): a key of csv_rules or escape_rules, an encoding, a float form
+     * or a kind that this reader does not implement is an error, never a
+     * silent default (an unknown encoding must not read as ASCII).
+     */
+    private static function checkDocument(array $doc): void
+    {
+        if (($doc['version'] ?? null) !== self::SUPPORTED_FILE_VERSION) {
+            throw self::bad('file version ' . var_export($doc['version'] ?? null, true)
+                            . ' is not supported (this driver reads version ' . self::SUPPORTED_FILE_VERSION . ')');
+        }
+        foreach (['statements', 'using_options', 'kind_merge', 'type_rules', 'text_rules', 'column_encodings',
+                  'float_text_rules', 'value_refusals', 'target_relation_types', 'value_kinds'] as $k) {
+            if (!is_array($doc[$k] ?? null) || !self::isList($doc[$k])) {
+                throw self::bad("'$k' must be a list");
+            }
+        }
+        foreach (['escape_rules', 'csv_rules'] as $k) {
+            if (!is_array($doc[$k] ?? null) || self::isList($doc[$k])) {
+                throw self::bad("'$k' must be an object");
+            }
+        }
+        $kinds = [];
+        foreach ($doc['value_kinds'] as $r) {
+            $kinds[] = $r['kind'] ?? null;
+        }
+        foreach (array_merge(['integer', 'float', 'decimal', 'boolean', 'date', 'timestamp', 'time', 'text', 'bytes'], $kinds) as $k) {
+            if (!in_array($k, ['integer', 'float', 'decimal', 'boolean', 'date', 'timestamp', 'time', 'text', 'bytes'], true)
+                || !in_array($k, $kinds, true)) {
+                throw self::bad('value_kinds has ' . var_export($k, true) . ' (the reader knows integer, float, decimal, '
+                                . 'boolean, date, timestamp, time, text, bytes, and needs each of them)');
+            }
+        }
+        $csv = $doc['csv_rules'];
+        foreach (array_keys($csv) as $k) {
+            if (!in_array($k, ['encoding', 'strip_bom', 'unquoted_empty', 'quoted_empty', 'record_ends',
+                               'skip_empty_lines', 'conflict_kind', 'about'], true)) {
+                throw self::bad("csv_rules has the key '$k' that this reader does not know");
+            }
+        }
+        if (($csv['encoding'] ?? null) !== 'utf-8') {
+            throw self::bad('csv_rules.encoding is ' . var_export($csv['encoding'] ?? null, true) . ' (only utf-8 is known)');
+        }
+        if (($csv['unquoted_empty'] ?? null) !== 'null' || ($csv['quoted_empty'] ?? null) !== 'empty_string') {
+            throw self::bad('csv_rules.unquoted_empty must be null and quoted_empty empty_string (the only values that the reader knows)');
+        }
+        if (!is_bool($csv['strip_bom'] ?? null) || !is_bool($csv['skip_empty_lines'] ?? null)) {
+            throw self::bad('csv_rules.strip_bom and skip_empty_lines must be true or false');
+        }
+        $ends = $csv['record_ends'] ?? null;
+        if (!is_array($ends) || count($ends) !== 3 || array_diff(["\r\n", "\n", "\r"], $ends) !== []) {
+            throw self::bad('csv_rules.record_ends is not CR LF, LF and CR (the only record ends that the reader knows)');
+        }
+        if (!in_array($csv['conflict_kind'] ?? null, $kinds, true) || !in_array($doc['null_kind'] ?? null, $kinds, true)) {
+            throw self::bad('csv_rules.conflict_kind and null_kind must be value kinds');
+        }
+        $esc = $doc['escape_rules'];
+        foreach (array_keys($esc) as $k) {
+            if (!in_array($k, ['delimiter', 'escape', 'null_marker', 'record_end', 'escaped_characters',
+                               'refused_characters', 'about', 'proof'], true)) {
+                throw self::bad("escape_rules has the key '$k' that this reader does not know");
+            }
+        }
+        foreach (['delimiter', 'escape', 'null_marker', 'record_end'] as $k) {
+            if (!is_string($esc[$k] ?? null) || $esc[$k] === '' || preg_match('/[^\x01-\x7f]/', $esc[$k])) {
+                throw self::bad("escape_rules.$k must be ASCII text");
+            }
+        }
+        foreach (['escaped_characters', 'refused_characters'] as $k) {
+            if (!is_array($esc[$k] ?? null)) {
+                throw self::bad("escape_rules.$k must be a list");
+            }
+            foreach ($esc[$k] as $c) {
+                if (!is_string($c) || strlen($c) !== 1 || ord($c) > 0x7f) {
+                    throw self::bad("escape_rules.$k holds a value that is not one ASCII character");
+                }
+            }
+        }
+        if (strlen($esc['escape']) !== 1) {
+            throw self::bad('escape_rules.escape must be one character');
+        }
+        foreach ($doc['column_encodings'] as $r) {
+            if (!in_array($r['encoding'] ?? null, ['latin9', 'utf-8', 'ascii', 'binary'], true)) {
+                throw self::bad('column_encodings has the encoding ' . var_export($r['encoding'] ?? null, true)
+                                . ' (known: latin9, utf-8, ascii, binary)');
+            }
+        }
+        foreach ($doc['float_text_rules'] as $r) {
+            if (!in_array($r['form'] ?? null, ['positional', 'shortest'], true)) {
+                throw self::bad('float_text_rules has the form ' . var_export($r['form'] ?? null, true) . ' (known: positional, shortest)');
+            }
+        }
+        foreach (array_merge($doc['type_rules'], $doc['text_rules']) as $r) {
+            if (!in_array($r['kind'] ?? null, $kinds, true)) {
+                throw self::bad('a rule has the kind ' . var_export($r['kind'] ?? null, true) . ', not a value kind');
+            }
+        }
+        foreach ($doc['text_rules'] as $r) {
+            if ($r['kind'] === 'bytes') {
+                throw self::bad('text_rules: the kind bytes cannot come from CSV text');
+            }
+        }
+        foreach ($doc['using_options'] as $r) {
+            if (preg_match_all('/\{([a-z_]+)\}/', (string) ($r['value'] ?? ''), $m)) {
+                foreach ($m[1] as $p) {
+                    if ($p !== 'maxerrors' && $p !== 'logdir') {
+                        throw self::bad("using_options: the value of {$r['option']} has the unknown placeholder {{$p}}");
+                    }
+                }
+            }
+        }
+    }
+
+    /** True for an array with the keys 0, 1, 2, ... (array_is_list() of PHP 8.1). */
+    private static function isList(array $a): bool
+    {
+        $i = 0;
+        foreach ($a as $k => $_) {
+            if ($k !== $i++) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------ rows of the file
+
+    /** A bound "7.2" holds 7.2.1.11: it compares on as many numbers as it has. */
+    private static function inRange(array $row, array $version): bool
+    {
+        foreach (['min_nps' => 1, 'max_nps' => -1] as $key => $dir) {
+            $b = $row[$key] ?? null;
+            if ($b === null) {
+                continue;
+            }
+            $bound = array_map('intval', explode('.', (string) $b));
+            $cmp = array_slice($version, 0, count($bound)) <=> $bound;
+            if ($cmp * $dir < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** The active rows in the version range, in rule_order. */
+    private static function active(array $rows, array $version): array
+    {
+        $out = array_values(array_filter($rows, fn($r) => ($r['is_active'] ?? false) === true && self::inRange($r, $version)));
+        usort($out, fn($a, $b) => ($a['rule_order'] ?? 0) <=> ($b['rule_order'] ?? 0));
+        return $out;
+    }
+
+    /** @param array<string, string> $values */
+    private static function statement(array $doc, string $key, array $version, array $values): string
+    {
+        foreach (self::active($doc['statements'], $version) as $row) {
+            if (($row['key'] ?? null) === $key) {
+                return (string) preg_replace_callback('/\{([a-z_]+)\}/', function (array $m) use ($values, $key) {
+                    if (!array_key_exists($m[1], $values)) {
+                        throw self::bad("statement '$key': unknown placeholder {{$m[1]}}");
+                    }
+                    return $values[$m[1]];
+                }, $row['sql']);
+            }
+        }
+        throw self::bad("no active statement '$key' for NPS " . implode('.', $version));
+    }
+
+    /** A PCRE of a pattern of the file: '.' matches every character, '$' only at the end. */
+    public static function pcre(string $pattern, bool $ignoreCase = false): string
+    {
+        return '~' . str_replace('~', '\~', $pattern) . '~sDu' . ($ignoreCase ? 'i' : '');
+    }
+
+    private static function firstMatch(array $rows, array $version, string $field, string $text, string $what): array
+    {
+        foreach (self::active($rows, $version) as $row) {
+            if (preg_match(self::pcre($row[$field]), $text)) {
+                return $row;
+            }
+        }
+        throw self::bad("no active $what row for " . var_export($text, true));
+    }
+
+    // ------------------------------------------------------------ names
+
+    /**
+     * The load uses the catalog fold (SmartWire::foldName()) as its ONLY
+     * parser of a name. Before the fold, and before any statement, it
+     * refuses four inputs as a programming error (contract 7.2 rule 5 and
+     * the review of PR #1118): an empty quoted name (""), a plain name with
+     * a double quote inside (a"b), a quoted name that is not complete (a
+     * lone quote), and a plain name with a '.' (sales.orders: the load
+     * would make a table named SALES.ORDERS; quote the name or give the
+     * schema). A quoted "a.b" stays allowed. Blanks around a plain name are
+     * not part of it (NAME TRIM, the same trim as the fold).
+     */
+    public static function checkLoadName(string $what, $name): string
+    {
+        if (!is_string($name) || $name === '' || strpos($name, "\0") !== false) {
+            throw new \InvalidArgumentException("$what must be a non-empty name with no NUL character");
+        }
+        $name = SmartWireCatalog::trimName($name);
+        if ($name === '') {
+            throw new \InvalidArgumentException("$what must be a non-empty name, not only blanks");
+        }
+        if ($name[0] === '"') {
+            $inner = strlen($name) >= 2 && substr($name, -1) === '"' ? substr($name, 1, -1) : null;
+            if ($inner === null || strpos(str_replace('""', '', $inner), '"') !== false) {
+                throw new \InvalidArgumentException("$what $name: a quoted name must start and end with a double quote, "
+                    . 'with "" for a double quote inside');
+            }
+            if ($inner === '') {
+                throw new \InvalidArgumentException("$what $name: a quoted name must not be empty");
+            }
+        } elseif (strpos($name, '"') !== false) {
+            throw new \InvalidArgumentException("$what $name: a plain name must not hold a double quote; write the "
+                . 'name in double quotes, with "" for a double quote inside');
+        } elseif (strpos($name, '.') !== false) {
+            throw new \InvalidArgumentException("$what $name: a plain name must not hold a '.'; give the schema in the "
+                . 'schema argument, or write the name in double quotes');
+        }
+        return $name;
+    }
+
+    private static function ident(string $name): string
+    {
+        return '"' . str_replace('"', '""', $name) . '"';
+    }
+
+    private static function literal(string $text): string
+    {
+        return "'" . str_replace("'", "''", $text) . "'";
+    }
+
+    /**
+     * [[name, TYPE or null], ...] from the given columns (names, or [name,
+     * type] pairs), or null.
+     * @return list<array{0: string, 1: ?string}>|null
+     */
+    private static function parseColumns(?array $columns, string $label): ?array
+    {
+        if ($columns === null) {
+            return null;
+        }
+        if ($columns === [] || !self::isList($columns)) {
+            throw new \InvalidArgumentException("$label: columns must be a non-empty list of names or [name, type] pairs");
+        }
+        $out = [];
+        foreach ($columns as $item) {
+            if (is_string($item)) {
+                $out[] = [$item, null];
+                continue;
+            }
+            if (!is_array($item) || count($item) !== 2 || !self::isList($item) || !is_string($item[0])
+                || !($item[1] === null || is_string($item[1]))) {
+                throw new \InvalidArgumentException("$label: columns holds an item that is not a name or a [name, type] pair");
+            }
+            $type = $item[1];
+            if ($type !== null) {
+                $type = trim((string) preg_replace('/\s+/', ' ', $type));
+                if (!preg_match(self::SQL_TYPE_RE, $type)) {
+                    throw new \InvalidArgumentException("$label: columns: '$type' is not a column type such as INTEGER, "
+                        . 'NUMERIC(12,2) or NVARCHAR(40)');
+                }
+                $type = strtoupper($type);
+            }
+            $out[] = [$item[0], $type];
+        }
+        return $out;
+    }
+
+    // ------------------------------------------------------------ value kinds
+
+    /**
+     * The kind of a PHP value (bulk-load.json value_kinds), or null for
+     * null. The only list of types in this class.
+     * @throws \InvalidArgumentException for a value of another type
+     */
+    public static function valueKind($value): ?string
+    {
+        if ($value === null) {
+            return null;
+        }
+        if (is_bool($value)) {
+            return 'boolean';
+        }
+        if (is_int($value)) {
+            return 'integer';
+        }
+        if (is_float($value)) {
+            return 'float';
+        }
+        if (is_string($value)) {
+            return 'text';
+        }
+        if ($value instanceof SmartWireValue) {
+            return $value->kind();
+        }
+        if ($value instanceof \DateTimeInterface) {
+            return 'timestamp';
+        }
+        throw new \InvalidArgumentException('a ' . get_debug_type($value) . ' value cannot load; give null, bool, int, '
+            . 'float, string, a DateTimeInterface in UTC or a SmartWireValue');
+    }
+
+    /** The shortest digits of a finite float: [sign, digits, exponent of the first digit]. */
+    private static function floatDigits(float $f): array
+    {
+        for ($d = 1; $d <= 17; $d++) {
+            $e = sprintf('%.' . ($d - 1) . 'e', $f);
+            if ((float) $e === $f) {
+                break;
+            }
+        }
+        preg_match('/^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/', $e, $m);
+        $digits = rtrim($m[2] . ($m[3] ?? ''), '0');
+        return [$m[1], $digits === '' ? '0' : $digits, (int) $m[4]];
+    }
+
+    /**
+     * The text of a float. 'shortest': the shortest text that reads back as
+     * the same float (an exponent is allowed; inf, -inf, nan). 'positional':
+     * no exponent (the external-table reader refuses one in NUMERIC, #842).
+     */
+    public static function floatText(float $f, string $form): string
+    {
+        if (is_nan($f) || is_infinite($f)) {
+            if ($form === 'positional') {
+                throw new \DomainException('NaN or infinity cannot load into a NUMERIC column');
+            }
+            return is_nan($f) ? 'nan' : ($f > 0 ? 'inf' : '-inf');
+        }
+        if ($f == 0.0) {
+            return fdiv(1.0, $f) < 0 ? '-0' : '0';
+        }
+        [$sign, $digits, $exp] = self::floatDigits($f);
+        if ($form === 'shortest' && ($exp < -4 || $exp >= 16)) {
+            return $sign . $digits[0] . (strlen($digits) > 1 ? '.' . substr($digits, 1) : '') . 'e' . ($exp < 0 ? '-' : '+')
+                   . str_pad((string) abs($exp), 2, '0', STR_PAD_LEFT);
+        }
+        if ($exp < 0) {
+            return $sign . '0.' . str_repeat('0', -$exp - 1) . $digits;
+        }
+        $int = str_pad(substr($digits, 0, $exp + 1), $exp + 1, '0');
+        $frac = substr($digits, $exp + 1);
+        return $sign . $int . ($frac !== '' ? '.' . $frac : '');
+    }
+
+    /**
+     * The text of a PHP value of a kind, or the bytes for the kind bytes.
+     * @throws \DomainException why the value cannot load (no value in the text)
+     */
+    private static function phpText($value, string $kind, string $floatForm): string
+    {
+        switch ($kind) {
+            case 'boolean':
+                return $value ? '1' : '0';
+            case 'integer':
+                return (string) $value;
+            case 'float':
+                return self::floatText($value, $floatForm);
+            case 'timestamp':
+                /** @var \DateTimeInterface $value */
+                $zone = $value->getTimezone();
+                $name = $zone === false ? '' : $zone->getName();
+                if ($value->getOffset() !== 0 || !in_array(strtoupper($name), ['UTC', 'Z', '+00:00', 'ETC/UTC', 'GMT', 'ETC/GMT'], true)) {
+                    throw new \DomainException("a DateTimeInterface in the time zone $name: NPS TIMESTAMP has no time zone, "
+                        . 'so the load takes only UTC (->setTimezone(new DateTimeZone(\'UTC\'))); for a DATE or TIME '
+                        . 'value use SmartWireValue::date() or ::time()');
+                }
+                $us = (int) $value->format('u');
+                return $value->format('Y-m-d H:i:s') . ($us !== 0 ? '.' . $value->format('u') : '');
+            case 'text':
+                return $value;
+            default:                                  // SmartWireValue: bytes, decimal, date, time
+                return $value->text();
+        }
+    }
+
+    /** The characters of a UTF-8 text (code points). */
+    private static function chars(string $s): int
+    {
+        return strlen($s) - (int) preg_match_all('/[\x80-\xbf]/', $s);
+    }
+
+    // ------------------------------------------------------------ CSV kinds
+
+    /**
+     * load_csv: after a text_rules pattern matches, the value must also
+     * convert to its kind; otherwise the next rule is tried ("2024-13-45"
+     * stays text).
+     */
+    private static function converts(string $kind, string $t): bool
+    {
+        switch ($kind) {
+            case 'integer':
+            case 'decimal':
+                return (bool) preg_match('/\A[+-]?[0-9]+(\.[0-9]+)?\z/', $t);
+            case 'float':
+                return is_numeric($t);
+            case 'boolean':
+                return $t === '1' || $t === '0';
+            case 'date':
+                return (bool) preg_match('/\A([0-9]{4})-([0-9]{2})-([0-9]{2})\z/', $t, $m)
+                       && (int) $m[1] >= 1 && checkdate((int) $m[2], (int) $m[3], (int) $m[1]);
+            case 'timestamp':
+                return (bool) preg_match('/\A([0-9]{4}-[0-9]{2}-[0-9]{2}) ([0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?)\z/', $t, $m)
+                       && self::converts('date', $m[1]) && self::converts('time', $m[2]);
+            case 'time':
+                return (bool) preg_match('/\A([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]{1,6})?\z/', $t, $m)
+                       && (int) $m[1] <= 23 && (int) $m[2] <= 59 && (int) $m[3] <= 59;
+            default:
+                return true;
+        }
+    }
+
+    /** @return list<array{0: string, 1: string}> [[pcre, kind], ...] */
+    private static function textRules(array $doc, array $version): array
+    {
+        $out = [];
+        foreach (self::active($doc['text_rules'], $version) as $r) {
+            $out[] = [self::pcre($r['pattern']), $r['kind']];
+        }
+        return $out;
+    }
+
+    private static function csvKind(array $rules, string $text): string
+    {
+        foreach ($rules as [$re, $kind]) {
+            if (preg_match($re, $text) && self::converts($kind, $text)) {
+                return $kind;
+            }
+        }
+        throw self::bad('text_rules: no rule reads a value of ' . self::chars($text) . ' characters');
+    }
+
+    // ------------------------------------------------------------ columns
+
+    /** One loaded column: name, SQL type, write rules, and the statistics of a new column. */
+    private static function newCol(string $name, ?string $type): array
+    {
+        return ['name' => $name, 'key' => $name, 'type' => $type, 'kinds' => [], 'min' => null, 'max' => null,
+                'int_digits' => 0, 'scale' => 0, 'max_chars' => 0, 'max_bytes' => 0,
+                'encoding' => null, 'float_form' => null, 'refusals' => []];
+    }
+
+    /** Compare two integer texts (canonical: no leading zero, an optional '-'). */
+    private static function cmpInt(string $a, string $b): int
+    {
+        $na = $a[0] === '-';
+        $nb = $b[0] === '-';
+        if ($na !== $nb) {
+            return $na ? -1 : 1;
+        }
+        $x = ltrim($a, '-');
+        $y = ltrim($b, '-');
+        $c = strlen($x) <=> strlen($y) ?: strcmp($x, $y) <=> 0;
+        return $na ? -$c : $c;
+    }
+
+    /** Collect the kind and the statistics of one value (pass 1). $text: the integer/decimal text, or the CSV text. */
+    private static function observe(array &$col, string $kind, $value, ?string $csvText = null): void
+    {
+        $col['kinds'][$kind] = true;
+        if ($csvText !== null) {
+            // load_csv: a conflict of kinds makes the column text, so the
+            // length of every value counts.
+            $col['max_chars'] = max($col['max_chars'], self::chars($csvText));
+        }
+        switch ($kind) {
+            case 'integer':
+                $t = (string) $value;
+                $t = ltrim($t, '+');
+                $neg = $t[0] === '-';
+                $t = ($neg ? '-' : '') . (ltrim(ltrim($t, '-'), '0') ?: '0');
+                if ($t === '-0') {
+                    $t = '0';
+                }
+                $col['min'] = $col['min'] === null || self::cmpInt($t, $col['min']) < 0 ? $t : $col['min'];
+                $col['max'] = $col['max'] === null || self::cmpInt($t, $col['max']) > 0 ? $t : $col['max'];
+                $col['int_digits'] = max($col['int_digits'], strlen(ltrim($t, '-')));
+                break;
+            case 'decimal':
+                $t = ltrim(ltrim((string) $value, '+'), '-');
+                [$whole, $frac] = array_pad(explode('.', $t, 2), 2, '');
+                $col['int_digits'] = max($col['int_digits'], strlen(ltrim($whole, '0')));
+                $col['scale'] = max($col['scale'], strlen($frac));
+                break;
+            case 'text':
+                $col['max_chars'] = max($col['max_chars'], self::chars($value));
+                break;
+            case 'bytes':
+                $col['max_bytes'] = max($col['max_bytes'], strlen($value));
+                break;
+        }
+    }
+
+    private static function stats(array $col): array
+    {
+        return ['min_value' => $col['min'], 'max_value' => $col['max'],
+                'precision' => (string) max(1, $col['int_digits'] + $col['scale']), 'scale' => (string) $col['scale'],
+                'max_chars' => (string) max(1, $col['max_chars']), 'max_bytes' => (string) max(1, $col['max_bytes'])];
+    }
+
+    private static function mergeKind(array $doc, array $version, array $col, ?string $conflictKind, string $label): string
+    {
+        $kinds = array_keys($col['kinds']);
+        sort($kinds, SORT_STRING);
+        if ($kinds === []) {
+            return $doc['null_kind'];
+        }
+        $kind = $kinds[0];
+        foreach (array_slice($kinds, 1) as $other) {
+            $merged = null;
+            foreach (self::active($doc['kind_merge'], $version) as $row) {
+                $pair = $row['kinds'];
+                sort($pair, SORT_STRING);
+                $want = [$kind, $other];
+                sort($want, SORT_STRING);
+                if ($pair === $want) {
+                    $merged = $row['result'];
+                    break;
+                }
+            }
+            if ($merged === null) {
+                if ($conflictKind === null) {
+                    throw new \InvalidArgumentException("$label: column {$col['name']} holds $kind and $other values; "
+                        . 'give its type in columns');
+                }
+                return $conflictKind;
+            }
+            $kind = $merged;
+        }
+        return $kind;
+    }
+
+    private static function typeFor(array $doc, array $version, array $col, string $kind, string $label): string
+    {
+        $stats = self::stats($col);
+        foreach (self::active($doc['type_rules'], $version) as $row) {
+            if ($row['kind'] !== $kind) {
+                continue;
+            }
+            $ok = true;
+            foreach ($row['limits'] as $lim) {
+                $v = $stats[$lim['stat']] ?? null;
+                if ($v === null || (isset($lim['min']) && self::cmpInt($v, (string) $lim['min']) < 0)
+                    || (isset($lim['max']) && self::cmpInt($v, (string) $lim['max']) > 0)) {
+                    $ok = false;
+                    break;
+                }
+            }
+            if ($ok) {
+                return (string) preg_replace_callback('/\{([a-z_]+)\}/', fn($m) => (string) $stats[$m[1]], $row['template']);
+            }
+        }
+        $shown = [];
+        foreach ($stats as $k => $v) {
+            $shown[] = "$k=" . ($v ?? 'None');
+        }
+        throw self::bad("$label: no type rule fits the $kind values of column {$col['name']} (" . implode(', ', $shown)
+                        . '); give its type in columns');
+    }
+
+    /** The write rules of the column type (column_encodings, float_text_rules, value_refusals). */
+    private static function bindRules(array &$col, array $doc, array $version): void
+    {
+        $t = strtoupper($col['type']);
+        $col['encoding'] = self::firstMatch($doc['column_encodings'], $version, 'format_type_pattern', $t, 'column_encodings')['encoding'];
+        $col['float_form'] = self::firstMatch($doc['float_text_rules'], $version, 'format_type_pattern', $t, 'float_text_rules')['form'];
+        $col['refusals'] = [];
+        foreach (self::active($doc['value_refusals'], $version) as $r) {
+            if (preg_match(self::pcre($r['format_type_pattern']), $t)) {
+                $col['refusals'][] = [self::pcre($r['text_pattern'], ($r['ignore_case'] ?? false) === true), $r['reason']];
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ the writer
+
+    /** The LATIN9 bytes of a UTF-8 text, or null when a character has no LATIN9 byte. */
+    private static function latin9(string $s): ?string
+    {
+        if (!preg_match('/[\x80-\xff]/', $s)) {
+            return $s;
+        }
+        static $map = null;
+        if ($map === null) {
+            $map = [];
+            for ($b = 0x80; $b <= 0xff; $b++) {
+                $map[self::utf8($b)] = chr($b);
+            }
+            foreach ([0xa4 => 0x20ac, 0xa6 => 0x160, 0xa8 => 0x161, 0xb4 => 0x17d, 0xb8 => 0x17e,
+                      0xbc => 0x152, 0xbd => 0x153, 0xbe => 0x178] as $b => $cp) {
+                unset($map[self::utf8($b)]);
+                $map[self::utf8($cp)] = chr($b);
+            }
+        }
+        $chars = preg_split('//u', $s, -1, PREG_SPLIT_NO_EMPTY);
+        $out = '';
+        foreach ($chars as $c) {
+            if (strlen($c) === 1) {
+                $out .= $c;
+            } elseif (isset($map[$c])) {
+                $out .= $map[$c];
+            } else {
+                return null;
+            }
+        }
+        return $out;
+    }
+
+    /** The UTF-8 bytes of a code point below U+10000. */
+    private static function utf8(int $cp): string
+    {
+        if ($cp < 0x80) {
+            return chr($cp);
+        }
+        if ($cp < 0x800) {
+            return chr(0xc0 | ($cp >> 6)) . chr(0x80 | ($cp & 0x3f));
+        }
+        return chr(0xe0 | ($cp >> 12)) . chr(0x80 | (($cp >> 6) & 0x3f)) . chr(0x80 | ($cp & 0x3f));
+    }
+
+    /** The escape rules as a writer: [null bytes, delimiter, record end, escape map, refused characters]. */
+    private static function writer(array $rules): array
+    {
+        $map = [];
+        foreach ($rules['escaped_characters'] as $c) {
+            $map[$c] = $rules['escape'] . $c;
+        }
+        return ['null' => $rules['null_marker'], 'delim' => $rules['delimiter'], 'end' => $rules['record_end'],
+                'map' => $map, 'refused' => $rules['refused_characters']];
+    }
+
+    /**
+     * The bytes of one field. $value is null or the text form (bytes for a
+     * binary column). $isBytes says that the value came as bytes.
+     * @throws \DomainException why the value cannot load; the text names no value
+     */
+    private static function field(array $w, array $col, ?string $value, bool $isBytes): string
+    {
+        if ($value === null) {
+            return $w['null'];
+        }
+        if ($col['encoding'] === 'binary') {
+            if (!$isBytes) {
+                throw new \DomainException("the column type {$col['type']} takes bytes (SmartWireValue::bytes()), not text");
+            }
+            foreach ($w['refused'] as $c) {
+                if (strpos($value, $c) !== false) {
+                    throw new \DomainException(sprintf('the byte 0x%02x cannot load (the server refuses it)', ord($c)));
+                }
+            }
+            return strtr($value, $w['map']);
+        }
+        if ($isBytes) {
+            throw new \DomainException("bytes cannot load into the column type {$col['type']}");
+        }
+        if (!preg_match('//u', $value)) {
+            throw new \DomainException('the text is not valid UTF-8');
+        }
+        foreach ($w['refused'] as $c) {
+            if (strpos($value, $c) !== false) {
+                throw new \DomainException(sprintf('the character U+%04X cannot load (the server refuses it)', ord($c)));
+            }
+        }
+        foreach ($col['refusals'] as [$re, $reason]) {
+            if (preg_match($re, $value)) {
+                throw new \DomainException("the value cannot load into {$col['type']}: $reason");
+            }
+        }
+        $text = strtr($value, $w['map']);
+        switch ($col['encoding']) {
+            case 'utf-8':
+                return $text;
+            case 'latin9':
+                $b = self::latin9($text);
+                if ($b === null) {
+                    // Never replace a character: the caller must see the value.
+                    throw new \DomainException('LATIN9 cannot hold a character of the value');
+                }
+                return $b;
+            case 'ascii':
+                if (preg_match('/[\x80-\xff]/', $text)) {
+                    throw new \DomainException("the column type {$col['type']} takes ASCII text; the value has another character");
+                }
+                return $text;
+        }
+        throw self::bad("unknown column encoding '{$col['encoding']}'");
+    }
+
+    // ------------------------------------------------------------ CSV reader
+
+    /**
+     * The physical lines of a file with their line end (CR LF, LF or CR),
+     * read in blocks, so the memory stays flat.
+     * @param resource $h
+     */
+    private static function physicalLines($h, string $label): \Generator
+    {
+        $pending = '';
+        while (!feof($h)) {
+            $chunk = fread($h, 1 << 20);
+            if ($chunk === false) {
+                throw new SmartWireException("$label: the CSV file cannot be read");
+            }
+            $pending .= $chunk;
+            $len = strlen($pending);
+            $start = 0;
+            while (true) {
+                $p = $start + strcspn($pending, "\r\n", $start);
+                if ($p >= $len) {
+                    break;
+                }
+                if ($pending[$p] === "\r") {
+                    if ($p + 1 >= $len && !feof($h)) {
+                        break;                        // CR at the end of a block: LF may follow
+                    }
+                    $end = ($p + 1 < $len && $pending[$p + 1] === "\n") ? $p + 2 : $p + 1;
+                } else {
+                    $end = $p + 1;
+                }
+                yield substr($pending, $start, $end - $start);
+                $start = $end;
+            }
+            $pending = (string) substr($pending, $start);
+        }
+        if ($pending !== '') {
+            yield $pending;
+        }
+    }
+
+    /**
+     * The records of a CSV file (csv_rules of bulk-load.json):
+     * [line of the record start, [field, ...]]. A field is null for an
+     * unquoted empty field and '' for a quoted empty field ("").
+     */
+    public static function csvRecords(string $path, string $delim, ?string $quote, array $rules, string $label): \Generator
+    {
+        $h = @fopen($path, 'rb');
+        if ($h === false) {
+            $err = error_get_last();
+            throw new SmartWireException("$label: cannot open the CSV file $path: " . ($err['message'] ?? 'unknown error'));
+        }
+        try {
+            $START = 0; $UNQUOTED = 1; $QUOTED = 2; $AFTER = 3;
+            $fields = [];
+            $buf = '';
+            $state = $START;
+            $wasQuoted = false;
+            $recLine = 0;
+            $lineNo = 0;
+            $dl = strlen($delim);
+            $ql = $quote === null ? 0 : strlen($quote);
+            foreach (self::physicalLines($h, $label) as $line) {
+                $lineNo++;
+                if ($lineNo === 1 && $rules['strip_bom'] && strncmp($line, "\xEF\xBB\xBF", 3) === 0) {
+                    $line = (string) substr($line, 3);
+                }
+                if (!preg_match('//u', $line)) {
+                    throw new SmartWireException("$label: line $lineNo of the CSV file is not UTF-8", '22021');
+                }
+                if ($state === $START && $fields === []) {
+                    $recLine = $lineNo;
+                    if ($rules['skip_empty_lines'] && ($line === "\n" || $line === "\r" || $line === "\r\n" || $line === '')) {
+                        continue;
+                    }
+                    if ($quote === null || strpos($line, $quote) === false) {
+                        // The fast path: a record on one line with no quote.
+                        $body = rtrim($line, "\r\n");
+                        yield [$recLine, array_map(fn($f) => $f === '' ? null : $f, explode($delim, $body))];
+                        continue;
+                    }
+                }
+                $n = strlen($line);
+                $i = 0;
+                while ($i < $n) {
+                    if ($state === $QUOTED) {
+                        $k = strpos($line, $quote, $i);
+                        if ($k === false) {
+                            $buf .= substr($line, $i);
+                            break;
+                        }
+                        $buf .= substr($line, $i, $k - $i);
+                        $i = $k + $ql;
+                        $state = $AFTER;
+                        continue;
+                    }
+                    if ($state === $AFTER && substr_compare($line, $quote, $i, $ql) === 0) {
+                        $buf .= $quote;                       // "" inside a quoted field
+                        $i += $ql;
+                        $state = $QUOTED;
+                        continue;
+                    }
+                    $c = $line[$i];
+                    $isDelim = substr_compare($line, $delim, $i, $dl) === 0;
+                    if ($isDelim || $c === "\r" || $c === "\n") {
+                        $fields[] = ($buf !== '' || $wasQuoted) ? $buf : null;
+                        $buf = '';
+                        $wasQuoted = false;
+                        $state = $START;
+                        if ($isDelim) {
+                            $i += $dl;
+                            continue;
+                        }
+                        yield [$recLine, $fields];
+                        $fields = [];
+                        $i += ($c === "\r" && $i + 1 < $n && $line[$i + 1] === "\n") ? 2 : 1;
+                        $recLine = $lineNo + 1;
+                        continue;
+                    }
+                    if ($state === $AFTER) {
+                        throw new \InvalidArgumentException("$label: line $lineNo: a character other than the delimiter or "
+                            . 'a line end follows a closing quote');
+                    }
+                    if ($state === $START && $quote !== null && substr_compare($line, $quote, $i, $ql) === 0) {
+                        $state = $QUOTED;
+                        $wasQuoted = true;
+                        $i += $ql;
+                        continue;
+                    }
+                    // Unquoted data up to the next delimiter or line end (a
+                    // quote inside an unquoted field is data).
+                    $state = $UNQUOTED;
+                    $k = $i + 1 + strcspn($line, "\r\n" . $delim[0], $i + 1);
+                    $buf .= substr($line, $i, $k - $i);
+                    $i = $k;
+                }
+            }
+            if ($state === $QUOTED) {
+                throw new \InvalidArgumentException("$label: the quoted field that starts on line $recLine has no closing quote");
+            }
+            if ($buf !== '' || $fields !== [] || $wasQuoted) {
+                $fields[] = ($buf !== '' || $wasQuoted) ? $buf : null;
+                yield [$recLine, $fields];
+            }
+        } finally {
+            fclose($h);
+        }
+    }
+
+    // ------------------------------------------------------------ the load
+
+    private static function checkCommon(string $label, string $table, ?string $schema, string $create, int $maxErrors): void
+    {
+        if (!in_array($create, self::CREATE_VALUES, true)) {
+            throw new \InvalidArgumentException("$label: create must be 'if_missing' or 'never' (got " . var_export($create, true) . ')');
+        }
+        if ($maxErrors < 0) {
+            throw new \InvalidArgumentException("$label: max_errors must be 0 or more (got $maxErrors)");
+        }
+    }
+
+    /** Strip a \\?\ verbatim prefix (Windows): it must never reach SQL text or a containment check. */
+    private static function noVerbatim(string $p): string
+    {
+        return strncmp($p, '\\\\?\\', 4) === 0 ? substr($p, 4) : $p;
+    }
+
+    /**
+     * Load rows from memory (SmartWire::loadRows()).
+     * @param iterable<array<int|string, mixed>> $rows
+     */
+    public static function rows(SmartWire $nz, ?string $localDataDir, string $table, iterable $rows, ?array $columns,
+                                ?string $schema, string $create, int $maxErrors): SmartWireLoadResult
+    {
+        $label = 'loadRows';
+        self::checkCommon($label, $table, $schema, $create, $maxErrors);
+        $given = self::parseColumns($columns, $label);
+        if (!is_array($rows)) {
+            $rows = iterator_to_array($rows, false);
+        }
+        $rows = array_values($rows);
+        $mapping = $rows !== [] && is_array($rows[0]) && $rows[0] !== [] && !self::isList($rows[0]);
+        $names = null;
+        if ($mapping && $given === null) {
+            $names = [];
+            foreach (array_keys($rows[0]) as $k) {
+                if (!is_string($k)) {
+                    throw new \InvalidArgumentException("$label: row 1 mixes names and positions as keys");
+                }
+                $names[] = $k;
+            }
+        }
+        $valuesOf = function (int $k, $row, array $cols) use ($mapping, $label): array {
+            if (!is_array($row)) {
+                throw new \InvalidArgumentException("$label: row $k is not an array");
+            }
+            if ($mapping) {
+                $keys = array_keys($row);
+                $want = array_column($cols, 'key');
+                $a = array_map('strval', $keys);
+                $b = $want;
+                sort($a, SORT_STRING);
+                sort($b, SORT_STRING);
+                if ($a !== $b) {
+                    // An extra key would be a value that the load drops.
+                    throw new \InvalidArgumentException("$label: row $k has the keys " . implode(', ', $a)
+                        . ', and the loaded columns are ' . implode(', ', $want));
+                }
+                $out = [];
+                foreach ($want as $key) {
+                    $out[] = $row[$key];
+                }
+                return $out;
+            }
+            if (!self::isList($row)) {
+                throw new \InvalidArgumentException("$label: row $k is not a list like row 1");
+            }
+            if (count($row) !== count($cols)) {
+                throw new \InvalidArgumentException("$label: row $k has " . count($row) . ' values, and ' . count($cols)
+                    . ' columns are loaded');
+            }
+            return $row;
+        };
+        $kindOf = function (int $k, array $col, $value) use ($label): ?string {
+            try {
+                return self::valueKind($value);
+            } catch (\InvalidArgumentException $e) {
+                throw new \InvalidArgumentException("$label: row $k, column {$col['name']}: " . $e->getMessage());
+            }
+        };
+        $pass1 = function (array &$cols) use ($rows, $valuesOf, $kindOf): int {
+            foreach ($rows as $i => $row) {
+                foreach ($valuesOf($i + 1, $row, $cols) as $c => $v) {
+                    $kind = $kindOf($i + 1, $cols[$c], $v);
+                    if ($kind !== null) {
+                        self::observe($cols[$c], $kind, $v instanceof SmartWireValue ? $v->text() : $v);
+                    }
+                }
+            }
+            return count($rows);
+        };
+        $pass2 = function (array $cols, array $w, $out) use ($rows, $valuesOf, $kindOf, $label): int {
+            $n = 0;
+            foreach ($rows as $i => $row) {
+                $fields = [];
+                foreach ($valuesOf($i + 1, $row, $cols) as $c => $v) {
+                    $col = $cols[$c];
+                    $kind = $kindOf($i + 1, $col, $v);
+                    try {
+                        $text = $kind === null ? null : self::phpText($v, $kind, $col['float_form']);
+                        $fields[] = self::field($w, $col, $text, $kind === 'bytes');
+                    } catch (\DomainException $e) {
+                        throw new SmartWireLoadException("$label: row " . ($i + 1) . ", column {$col['name']}: "
+                            . $e->getMessage() . '; nothing was sent', '22000', [], 0);
+                    }
+                }
+                self::write($out, implode($w['delim'], $fields) . $w['end'], $label);
+                $n++;
+            }
+            return $n;
+        };
+        return self::load($nz, $localDataDir, $label, $table, $schema, $create, $maxErrors, $given, $names,
+                          $pass1, $pass2, null, null);
+    }
+
+    /** Load a CSV file (SmartWire::loadCsv()). */
+    public static function csv(SmartWire $nz, ?string $localDataDir, string $table, string $path, bool $header,
+                               string $delimiter, ?string $quote, ?array $columns, ?string $schema, string $create,
+                               int $maxErrors): SmartWireLoadResult
+    {
+        $label = 'loadCsv';
+        self::checkCommon($label, $table, $schema, $create, $maxErrors);
+        $given = self::parseColumns($columns, $label);
+        foreach (['delimiter' => $delimiter, 'quote' => $quote] as $what => $ch) {
+            if ($ch === null && $what === 'quote') {
+                continue;
+            }
+            if (!preg_match('/\A[^\r\n]\z/u', (string) $ch)) {
+                throw new \InvalidArgumentException("$label: $what must be one character, not CR or LF");
+            }
+        }
+        if ($quote === $delimiter) {
+            throw new \InvalidArgumentException("$label: the quote and the delimiter must differ");
+        }
+        $doc = self::document();
+        $rules = $doc['csv_rules'];
+        $records = function () use ($path, $delimiter, $quote, $rules, $label, $header): \Generator {
+            $it = self::csvRecords($path, $delimiter, $quote, $rules, $label);
+            if ($header) {
+                if (!$it->valid()) {
+                    throw new \InvalidArgumentException("$label: the CSV file $path has no header line");
+                }
+                $it->next();
+            }
+            yield from $it;
+        };
+        $names = null;
+        if ($header) {
+            $it = self::csvRecords($path, $delimiter, $quote, $rules, $label);
+            if (!$it->valid()) {
+                throw new \InvalidArgumentException("$label: the CSV file $path has no header line");
+            }
+            [$hl, $first] = $it->current();
+            unset($it);
+            if ($given === null) {
+                foreach ($first as $f) {
+                    if ($f === null || $f === '') {
+                        throw new \InvalidArgumentException("$label: the header on line $hl has an empty name");
+                    }
+                }
+                $names = $first;
+            }
+        }
+        $lineOf = new SmartWireCsvLineMap();
+        $checked = function (int $line, array $fields, array $cols) use ($label): array {
+            if (count($fields) !== count($cols)) {
+                throw new \InvalidArgumentException("$label: line $line has " . count($fields) . ' fields, and '
+                    . count($cols) . ' columns are loaded');
+            }
+            return $fields;
+        };
+        $pass1 = function (array &$cols) use ($records, $checked, $doc, $nz): int {
+            $tr = self::textRules($doc, $nz->npsVersion());
+            $n = 0;
+            foreach ($records() as [$line, $fields]) {
+                $n++;
+                foreach ($checked($line, $fields, $cols) as $c => $text) {
+                    if ($text !== null) {
+                        self::observe($cols[$c], self::csvKind($tr, $text), $text, $text);
+                    }
+                }
+            }
+            return $n;
+        };
+        $pass2 = function (array $cols, array $w, $out) use ($records, $checked, $label, $lineOf): int {
+            $lineOf->clear();
+            $n = 0;
+            foreach ($records() as [$line, $fields]) {
+                $row = [];
+                foreach ($checked($line, $fields, $cols) as $c => $text) {
+                    try {
+                        $row[] = self::field($w, $cols[$c], $text, false);
+                    } catch (\DomainException $e) {
+                        throw new SmartWireLoadException("$label: row " . ($n + 1) . " (line $line), column {$cols[$c]['name']}: "
+                            . $e->getMessage() . '; nothing was sent', '22000', [], 0);
+                    }
+                }
+                self::write($out, implode($w['delim'], $row) . $w['end'], $label);
+                $lineOf->add($line);
+                $n++;
+            }
+            return $n;
+        };
+        return self::load($nz, $localDataDir, $label, $table, $schema, $create, $maxErrors, $given, $names,
+                          $pass1, $pass2, $rules['conflict_kind'], $lineOf);
+    }
+
+    /** @param resource $out */
+    private static function write($out, string $bytes, string $label): void
+    {
+        if (fwrite($out, $bytes) !== strlen($bytes)) {
+            throw new SmartWireException("$label: the write of the temporary data file failed (disk full?)");
+        }
+    }
+
+    /**
+     * The common load. $pass1(&$cols) collects the statistics of every
+     * value and gives the row count; $pass2($cols, $writer, $out) writes the
+     * records and gives the count.
+     */
+    private static function load(SmartWire $nz, ?string $localDataDir, string $label, string $table, ?string $schema,
+                                 string $create, int $maxErrors, ?array $given, ?array $names, \Closure $pass1,
+                                 \Closure $pass2, ?string $conflictKind, ?SmartWireCsvLineMap $lineOf): SmartWireLoadResult
+    {
+        $doc = self::document();
+        // Every name is checked before any statement of the load: the four
+        // refusals first, then the ONE fold of the catalog.
+        $table = self::checkLoadName('table', $table);
+        if ($schema !== null) {
+            $schema = self::checkLoadName('schema', $schema);
+        }
+        $raw = $given !== null ? array_column($given, 0) : ($names ?? []);
+        foreach ($raw as $n) {
+            self::checkLoadName('a column name', $n);
+        }
+        $version = $nz->npsVersion();
+        $table = $nz->foldName($table);
+        if ($schema !== null) {
+            $schema = $nz->foldName($schema);
+        }
+        // Two names that are one column never reach the server (review of
+        // PR #1110, N3): the CSV header a,a or a and A, two mapping keys,
+        // two given columns. Checked before any temporary file or statement.
+        $givenBy = [];
+        $resolve = function (string $n) use ($nz, &$givenBy, $label): string {
+            $r = $nz->foldName($n);
+            if (array_key_exists($r, $givenBy)) {
+                throw new \InvalidArgumentException("$label: the column names {$givenBy[$r]} and $n are the same name "
+                    . self::ident($r));
+            }
+            $givenBy[$r] = $n;
+            return $r;
+        };
+        if ($given !== null) {
+            foreach ($given as $i => [$n, $t]) {
+                $given[$i] = [$resolve($n), $t];
+            }
+        } elseif ($names !== null) {
+            $names = array_map($resolve, $names);
+        }
+        if ($schema === null) {
+            $rows = $nz->queryResult(self::statement($doc, 'current_schema', $version, []))->getValues();
+            $s = $rows[0][0] ?? null;
+            if (!is_string($s) || $s === '') {
+                throw new SmartWireException("$label: the server gave no current schema");
+            }
+            $schema = $s;
+        }
+        $existing = null;
+        try {
+            $crow = $nz->catalogQuery('columns', ['schema' => $schema, 'relation' => $table]);
+            $kind = $crow[0]['relation_type'] ?? null;
+            if (!in_array($kind, $doc['target_relation_types'], true)) {
+                throw new \InvalidArgumentException("$label: $schema.$table is a $kind, not a table");
+            }
+            $existing = [];
+            foreach ($crow as $r) {
+                $existing[(string) $r['attname']] = strtoupper((string) $r['format_type']);
+            }
+        } catch (SmartWireException $e) {
+            if ($e->getSqlState() !== '42704') {
+                throw $e;
+            }
+        }
+        if ($existing === null && $create === 'never') {
+            throw new SmartWireException("$label: the table $schema.$table does not exist and create is 'never'", '42704');
+        }
+        // The columns in load order.
+        $givenTypes = [];
+        if ($given !== null) {
+            $names = [];
+            foreach ($given as [$n, $t]) {
+                $names[] = $n;
+                $givenTypes[$n] = $t;
+            }
+        }
+        $cols = [];
+        if ($existing !== null) {
+            foreach ($names ?? array_keys($existing) as $n) {
+                if (!array_key_exists($n, $existing)) {
+                    throw new \InvalidArgumentException("$label: $schema.$table has no column $n (a plain name folds to "
+                        . 'the case of the server; the columns are ' . implode(', ', array_keys($existing)) . ')');
+                }
+                // The type of the table decides, also when columns gives one.
+                $cols[] = self::newCol($n, $existing[$n]);
+            }
+        } else {
+            if ($names === null) {
+                throw new \InvalidArgumentException("$label: $schema.$table does not exist, and the rows give no column "
+                    . 'names: pass columns');
+            }
+            foreach ($names as $n) {
+                $cols[] = self::newCol($n, $givenTypes[$n] ?? null);
+            }
+        }
+        foreach ($cols as $i => $col) {
+            $cols[$i]['key'] = $givenBy[$col['name']] ?? $col['name'];
+        }
+        $qualified = self::ident($schema) . '.' . self::ident($table);
+        $createSql = null;
+        if ($existing === null) {
+            $untyped = array_filter($cols, fn($c) => $c['type'] === null);
+            if ($untyped !== []) {
+                // Every value of the file or of the rows, never a sample.
+                $seen = $pass1($cols);
+                foreach ($cols as $i => $col) {
+                    if ($col['type'] !== null) {
+                        continue;
+                    }
+                    if ($seen === 0) {
+                        // Review of PR #1110 (N5): no row, so no rule can
+                        // choose the type.
+                        throw new \InvalidArgumentException("$label: the load has no row, so column {$col['name']} has no "
+                            . "value to take its type from; give its type in columns, for example ['{$col['name']}', 'INTEGER']");
+                    }
+                    $kind = self::mergeKind($doc, $version, $col, $conflictKind, $label);
+                    $cols[$i]['type'] = self::typeFor($doc, $version, $col, $kind, $label);
+                }
+            }
+            $createSql = self::statement($doc, 'create_table', $version, [
+                'table' => $qualified,
+                'columns' => implode(', ', array_map(fn($c) => self::ident($c['name']) . ' ' . $c['type'], $cols)),
+            ]);
+        }
+        foreach ($cols as $i => $col) {
+            self::bindRules($cols[$i], $doc, $version);
+        }
+        $w = self::writer($doc['escape_rules']);
+
+        $work = self::makeWorkDir($localDataDir, $label);
+        try {
+            $data = $work . DIRECTORY_SEPARATOR . 'rows.txt';
+            $out = @fopen($data, 'xb');                  // O_CREAT | O_EXCL: never an existing file or link
+            if ($out === false) {
+                throw new SmartWireException("$label: cannot create the temporary data file: "
+                    . (error_get_last()['message'] ?? 'unknown error'));
+            }
+            try {
+                @chmod($data, 0600);
+                $sent = $pass2($cols, $w, $out);
+                if (!fflush($out)) {
+                    throw new SmartWireException("$label: the write of the temporary data file failed");
+                }
+            } finally {
+                fclose($out);
+            }
+            return self::execute($nz, $doc, $version, $label, $qualified, $cols, $createSql, $data, $work, $sent,
+                                 $maxErrors, $lineOf);
+        } finally {
+            self::removeWorkDir($work, $label);
+        }
+    }
+
+    /**
+     * A private directory (mode 0700) for the data file and the server
+     * logs. Inside realpath(local_data_dir) when it is set, so that the
+     * containment check of libsmartwire passes unchanged.
+     */
+    private static function makeWorkDir(?string $localDataDir, string $label): string
+    {
+        $root = $localDataDir !== null && $localDataDir !== '' ? $localDataDir : sys_get_temp_dir();
+        // WINDOWS CONTAINMENT: strip a \\?\ prefix before and after the resolve.
+        $real = realpath(self::noVerbatim($root));
+        if ($real === false) {
+            throw new SmartWireException("$label: the directory $root for the temporary file cannot be resolved");
+        }
+        $real = self::noVerbatim($real);
+        for ($try = 0; $try < 100; $try++) {
+            $dir = $real . DIRECTORY_SEPARATOR . 'smartwire-load-' . bin2hex(random_bytes(8));
+            if (@mkdir($dir, 0700)) {
+                if (!@chmod($dir, 0700)) {
+                    @rmdir($dir);
+                    throw new SmartWireException("$label: cannot set the mode 0700 of the temporary directory");
+                }
+                return $dir;
+            }
+            if (!file_exists($dir)) {
+                throw new SmartWireException("$label: cannot create the temporary directory in $real: "
+                    . (error_get_last()['message'] ?? 'unknown error'));
+            }
+        }
+        throw new SmartWireException("$label: cannot create a temporary directory with a new name in $real");
+    }
+
+    /** Delete the work directory and every file in it. A failure is a WARNING, never the error of the load. */
+    private static function removeWorkDir(string $work, string $label): void
+    {
+        $left = [];
+        foreach (scandir($work) ?: [] as $f) {
+            if ($f === '.' || $f === '..') {
+                continue;
+            }
+            $p = $work . DIRECTORY_SEPARATOR . $f;
+            if (!(is_link($p) || is_file($p) ? @unlink($p) : @rmdir($p))) {
+                $left[] = $f;
+            }
+        }
+        if (!@rmdir($work)) {
+            error_log("SmartWire WARNING: $label: cannot remove the temporary directory $work"
+                      . ($left !== [] ? ' (left: ' . implode(', ', $left) . ')' : '') . ': '
+                      . (error_get_last()['message'] ?? 'unknown error'));
+        }
+    }
+
+    /**
+     * The bad rows that the server logged in the .nzlog file of the load
+     * ("Found bad records"); 'row' is the 1-based record of the file. A log
+     * that cannot be read is a WARNING; it never replaces the error or the
+     * result of the load.
+     */
+    private static function badRows(string $work, array $cols, ?SmartWireCsvLineMap $lineOf): array
+    {
+        $bad = [];
+        $files = @scandir($work);
+        if ($files === false) {
+            error_log("SmartWire WARNING: cannot list the load work directory $work");
+            return $bad;
+        }
+        foreach ($files as $f) {
+            if (!str_ends_with($f, '.nzlog') && strpos($f, '.nzlog.') === false) {
+                continue;
+            }
+            $h = @fopen($work . DIRECTORY_SEPARATOR . $f, 'rb');
+            if ($h === false) {
+                error_log("SmartWire WARNING: cannot read the server load log $f; the bad rows in it are not named");
+                continue;
+            }
+            while (($line = fgets($h)) !== false) {
+                if (preg_match(self::BAD_RE, rtrim($line, "\r\n"), $m)) {
+                    $row = (int) $m[1];
+                    $colNo = (int) $m[2];
+                    $bad[] = ['row' => $row, 'line' => $lineOf !== null ? $lineOf->lineOf($row) : null,
+                              'column' => $colNo > 0 && $colNo <= count($cols) ? $cols[$colNo - 1]['name'] : $colNo,
+                              'type' => trim($m[3]), 'reason' => trim($m[4])];
+                }
+            }
+            fclose($h);
+        }
+        return $bad;
+    }
+
+    /**
+     * The error class of an NPS bad-row reason: the text before the quoted
+     * field ('month greater than 12, "2024-13-45"' gives 'month greater
+     * than 12').
+     */
+    public static function errorClass(string $reason): string
+    {
+        $q = strcspn($reason, "\"'[");
+        return rtrim(substr($reason, 0, $q), ' ,:');
+    }
+
+    /**
+     * The bad rows for a WARNING or an exception message: row, line,
+     * column, type and error class, never the field content (LOG and
+     * EXCEPTION PRIVACY, review of jdbc #1117). The full reason stays in
+     * getBadRows().
+     */
+    public static function describeBad(array $bad): string
+    {
+        $shown = [];
+        foreach (array_slice($bad, 0, 10) as $b) {
+            $class = self::errorClass($b['reason']);
+            $shown[] = "row {$b['row']}" . ($b['line'] !== null ? " line {$b['line']}" : '')
+                       . " (column {$b['column']}, {$b['type']})" . ($class !== '' ? ": $class" : '');
+        }
+        return implode('; ', $shown) . (count($bad) > 10 ? '; and ' . (count($bad) - 10) . ' more' : '');
+    }
+
+    /**
+     * Where the rows of a failed load are. With a transaction of the caller
+     * the INSERT ran in it (review of PR #1110, N4): the text names
+     * rollBack(), never "nothing is loaded".
+     */
+    private static function kept(bool $ownTx): string
+    {
+        return $ownTx ? '; the load is rolled back' : '; the INSERT ran in your open transaction: call rollBack()';
+    }
+
+    private static function execute(SmartWire $nz, array $doc, array $version, string $label, string $qualified,
+                                    array $cols, ?string $createSql, string $data, string $work, int $sent,
+                                    int $maxErrors, ?SmartWireCsvLineMap $lineOf): SmartWireLoadResult
+    {
+        $options = [];
+        $seen = [];
+        foreach (self::active($doc['using_options'], $version) as $r) {
+            if (isset($seen[$r['option']])) {
+                continue;
+            }
+            $seen[$r['option']] = true;
+            // NPS fails the statement when the bad rows REACH MAXERRORS, and
+            // MAXERRORS 0 means no limit: send max_errors + 1.
+            $options[] = $r['option'] . ' ' . str_replace(['{maxerrors}', '{logdir}'],
+                [(string) ($maxErrors + 1), self::literal($work)], (string) $r['value']);
+        }
+        $insertSql = self::statement($doc, 'insert', $version, [
+            'table' => $qualified,
+            'target_columns' => implode(', ', array_map(fn($c) => self::ident($c['name']), $cols)),
+            'file' => self::literal($data),
+            'external_columns' => implode(', ', array_map(fn($c) => self::ident($c['name']) . ' ' . $c['type'], $cols)),
+            'options' => implode(' ', $options),
+        ]);
+        // With no open transaction the load owns one for CREATE TABLE and
+        // the INSERT, so that a failure leaves neither a table nor rows. In
+        // the caller's transaction it never commits.
+        $ownTx = !$nz->inTransaction();
+        $created = false;
+        $commitTried = false;
+        $bad = [];
+        $inserted = 0;
+        try {
+            if ($ownTx) {
+                $nz->beginTransaction();
+            }
+            if ($createSql !== null) {
+                $nz->execute($createSql);
+                $created = true;
+            }
+            if ($sent > 0) {
+                if (self::$beforeInsertHook !== null) {
+                    (self::$beforeInsertHook)($work);
+                }
+                try {
+                    $tag = $nz->queryResult($insertSql)->getTag();
+                } catch (SmartWireException $e) {
+                    $logged = self::badRows($work, $cols, $lineOf);
+                    // Review of PR #1118: the bad-rows error only when the
+                    // server logged more bad rows than max_errors allows. Any
+                    // other server error (a cancel, a lost link) keeps its own
+                    // SQLSTATE, with the bad rows attached.
+                    if (count($logged) > $maxErrors) {
+                        throw new SmartWireBadRowsException(
+                            "$label: the server refused " . count($logged) . " of $sent rows, and max_errors is $maxErrors, "
+                            . 'so nothing is loaded: ' . self::describeBad($logged) . self::kept($ownTx),
+                            self::BAD_ROWS_STATE, $logged, $sent, $e);
+                    }
+                    throw new SmartWireLoadException(
+                        $e->getMessage() . ($logged !== [] ? ' (the server also logged bad rows: ' . self::describeBad($logged) . ')' : ''),
+                        $e->getSqlState(), $logged, $sent, $e);
+                }
+                if ($tag === null || !preg_match(self::TAG_RE, $tag, $m)) {
+                    throw new SmartWireLoadException("$label: the INSERT gave the command tag " . var_export($tag, true)
+                        . ", not 'INSERT 0 <rows>'" . self::kept($ownTx), null, [], $sent);
+                }
+                if (strlen($m[1]) > 18 || (int) $m[1] > $sent) {
+                    throw new SmartWireLoadException("$label: the server inserted {$m[1]} rows, but $sent were sent"
+                        . self::kept($ownTx), null, [], $sent);
+                }
+                $inserted = (int) $m[1];
+                $bad = self::badRows($work, $cols, $lineOf);
+                if ($sent - $inserted > $maxErrors) {
+                    // MAXERRORS should have failed the statement; a load never
+                    // drops a row in silence.
+                    throw new SmartWireBadRowsException("$label: the server inserted $inserted of $sent rows, and max_errors "
+                        . "is $maxErrors: " . ($bad !== [] ? self::describeBad($bad) : 'no bad row is logged') . self::kept($ownTx),
+                        self::BAD_ROWS_STATE, $bad, $sent);
+                }
+            }
+            if ($ownTx) {
+                $commitTried = true;
+                $nz->commit();
+            }
+        } catch (\Throwable $e) {
+            if ($ownTx && !$commitTried) {
+                // A failed ROLLBACK is a WARNING; the error of the load goes to the caller.
+                try {
+                    if ($nz->inTransaction()) {
+                        $nz->rollBack();
+                    }
+                } catch (\Throwable $r) {
+                    error_log("SmartWire WARNING: $label: the ROLLBACK after the failed load failed: " . $r->getMessage());
+                }
+            } elseif ($created && !$ownTx) {
+                self::dropCreated($nz, self::statement($doc, 'drop_table', $version, ['table' => $qualified]), $qualified, $label);
+            }
+            throw $e;
+        }
+        $result = new SmartWireLoadResult($qualified, $sent, $inserted, $created, $bad);
+        if ($result->getRejected() > 0) {
+            // LOG PRIVACY: the server reason can quote the field, so the
+            // WARNING names the row, the column, the type and the error class.
+            error_log("SmartWire WARNING: $label: $qualified: {$result->getRejected()} rows rejected (max_errors $maxErrors): "
+                      . ($bad !== [] ? self::describeBad($bad) : 'no bad row is logged'));
+        }
+        return $result;
+    }
+
+    /** A table that the load created in the caller's transaction must not stay after a failed load. */
+    private static function dropCreated(SmartWire $nz, string $sql, string $qualified, string $label): void
+    {
+        try {
+            $status = $nz->transactionStatus();
+        } catch (\Throwable $e) {
+            return;
+        }
+        if ($status === SmartWire::TX_FAILED) {
+            error_log("SmartWire WARNING: $label: the load failed and the transaction is aborted; rollBack() removes the "
+                      . "table $qualified that the load created");
+            return;
+        }
+        if ($status !== SmartWire::TX_ACTIVE) {
+            return;                        // a closed session: the server rolled back
+        }
+        try {
+            $nz->execute($sql);
+        } catch (\Throwable $e) {
+            error_log("SmartWire WARNING: $label: DROP TABLE $qualified after the failed load failed: " . $e->getMessage()
+                      . '; rollBack() removes it');
+        }
+    }
+
+    /**
+     * The shipped bulk-load file: a byte-equal copy of
+     * smartwire-drivers/bulk-load.json (test/bulk_load_b2_test.php checks
+     * it; run that test with --update after a change of the master file).
+     */
+    public const SHIPPED_JSON = <<<'SMARTWIRE_BULK_LOAD_JSON'
+{
+  "_about": "The rules of the bulk-load helper (load_rows, load_csv) that the SmartWire drivers share (CATALOG-AND-LOAD.md section 7.3). Rows are data: add or change a row, not code. A driver ships a byte-equal copy; the gate packaging/bulk_load.py validates the file and compares every copy. Row selection: rows with is_active=true whose min_nps..max_nps range holds the server version (a bound compares on as many numbers as it has; null means no limit), in rule_order; 'first match wins' where a section says so. The Python driver (smartwire/load.py) is the reference reader.",
+  "version": 1,
+  "identifier_folds_about": "No rows here. The load takes the identifier fold from the section identifier_folds of catalog-queries.json and the function smartwire.catalog.fold_name, the same one that the catalog uses, and reads identifier_case once for each connection through the query identifier_case of that file (CATALOG-AND-LOAD.md section 5.1: one source for the rule). A name in double quotes keeps its case, with a doubled quote for a quote inside; the gate packaging/bulk_load.py refuses a second copy of the rows in this file.",
+  "statements": [
+    {
+      "key": "current_schema", "rule_order": 10, "is_active": true, "status": "enabled",
+      "min_nps": "7.2", "max_nps": null,
+      "sql": "SELECT CURRENT_SCHEMA",
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null,
+      "notes": "Gives the schema of the session (ADMIN for the lab password-login user on both appliances) when the caller gives no schema. The first column of the one row is the schema name as NPS stores it."
+    },
+    {
+      "key": "create_table", "rule_order": 10, "is_active": true, "status": "enabled",
+      "min_nps": "7.2", "max_nps": null,
+      "sql": "CREATE TABLE {table} ({columns}) DISTRIBUTE ON RANDOM",
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null,
+      "notes": "{table} is \"SCHEMA\".\"TABLE\"; {columns} is '\"NAME\" TYPE' for each column, joined with ', '. RANDOM distribution: the helper does not know a good distribution key, and the first column (the NPS default) can skew. NPS runs CREATE TABLE inside a transaction: a ROLLBACK removes the table (live 7.2 and 11.2)."
+    },
+    {
+      "key": "insert", "rule_order": 10, "is_active": true, "status": "enabled",
+      "min_nps": "7.2", "max_nps": null,
+      "sql": "INSERT INTO {table} ({target_columns}) SELECT * FROM EXTERNAL {file} ({external_columns}) USING ({options})",
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null,
+      "notes": "ONE statement for the whole load. {target_columns} is '\"NAME\"' for each loaded column; {external_columns} is '\"NAME\" TYPE' with the type of the target column; {file} is the client file as an SQL string literal; {options} is the using_options rows, joined with ' '. The command tag 'INSERT 0 <n>' gives the inserted row count."
+    },
+    {
+      "key": "drop_table", "rule_order": 10, "is_active": true, "status": "enabled",
+      "min_nps": "7.2", "max_nps": null,
+      "sql": "DROP TABLE {table}",
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null,
+      "notes": "Only for a table that the helper created in the caller's transaction, when the load failed on the client side and the transaction is not aborted. Under autocommit the helper runs CREATE TABLE and the INSERT in one transaction of its own, and a failure rolls both back."
+    }
+  ],
+  "target_relation_types": ["TABLE", "TEMP TABLE"],
+  "target_relation_types_about": "The RELATION_TYPE values of the catalog 'columns' query that the helper loads into (live 7.2 and 11.2: a temporary table of the session gives 'TEMP TABLE'). A view or a sequence is an error.",
+  "using_options": [
+    {"rule_order": 10, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "REMOTESOURCE", "value": "'odbc'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "The file is on the client. Each driver rewrites the value to what the server accepts from its announced client type (the REMOTESOURCE handling of the driver); 'odbc' is the value for the default ODBC client type on 7.2 and 11.2."},
+    {"rule_order": 20, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "DELIMITER", "value": "'|'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "Must equal escape_rules.delimiter."},
+    {"rule_order": 30, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "ESCAPECHAR", "value": "'\\'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "Must equal escape_rules.escape."},
+    {"rule_order": 40, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "NULLVALUE", "value": "'\\N'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "Must equal escape_rules.null_marker. The server compares the field with the marker before it removes the escapes, so the text \\N (written \\\\N) loads as text."},
+    {"rule_order": 50, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "ENCODING", "value": "'internal'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "The server takes the bytes of each field as they are: LATIN9 bytes for CHAR and VARCHAR, UTF-8 bytes for NCHAR and NVARCHAR, in the same file (live: euro sign and S caron round-trip in both)."},
+    {"rule_order": 60, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "CTRLCHARS", "value": "TRUE", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "A control character (TAB, CR, LF) in a text value loads as data."},
+    {"rule_order": 70, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "CRINSTRING", "value": "TRUE", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "A CR in a text value loads as data."},
+    {"rule_order": 80, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "DATESTYLE", "value": "'YMD'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "Dates are written YYYY-MM-DD."},
+    {"rule_order": 90, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "DATEDELIM", "value": "'-'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": null},
+    {"rule_order": 100, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "TIMESTYLE", "value": "'24HOUR'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "Times are written HH:MM:SS[.ffffff]. A timestamp has a space between date and time; the server refuses 'T' (live)."},
+    {"rule_order": 110, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "BOOLSTYLE", "value": "'1_0'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "A boolean is written 1 or 0. The server refuses t, f, true and false with this style (live)."},
+    {"rule_order": 120, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "TRUNCSTRING", "value": "FALSE", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "A text value that is longer than its column is a bad row, never cut."},
+    {"rule_order": 130, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "MAXERRORS", "value": "{maxerrors}", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "{maxerrors} is max_errors + 1. NPS fails the statement when the count of bad rows REACHES MAXERRORS, and MAXERRORS 0 means NO limit (live 7.2 and 11.2). So max_errors=0 sends MAXERRORS 1: one bad row fails the load. Never send 0."},
+    {"rule_order": 140, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "LOGDIR", "value": "{logdir}", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "{logdir} is the private temporary directory of the load as an SQL string literal. The server sends the .nzlog and .nzbad files there; the helper reads the bad rows from the .nzlog and deletes the directory."}
+  ],
+  "value_kinds": [
+    {"kind": "integer", "text": "decimal digits with an optional '-', no exponent"},
+    {"kind": "float", "text": "the form of float_text_rules: 'shortest' (the shortest text that reads back as the same double, exponent allowed, inf, -inf, nan) or 'positional' (no exponent)"},
+    {"kind": "decimal", "text": "positional digits with an optional '-' and '.', no exponent; NaN and infinity are an error"},
+    {"kind": "boolean", "text": "1 or 0 (BOOLSTYLE '1_0')"},
+    {"kind": "date", "text": "YYYY-MM-DD"},
+    {"kind": "timestamp", "text": "YYYY-MM-DD HH:MM:SS[.ffffff]; a value with a time zone or with nanoseconds is an error"},
+    {"kind": "time", "text": "HH:MM:SS[.ffffff]; a value with a time zone is an error"},
+    {"kind": "text", "text": "the characters, escaped by escape_rules, encoded by column_encodings"},
+    {"kind": "bytes", "text": "the bytes, escaped by escape_rules; only for a column whose column_encodings row says binary"}
+  ],
+  "value_kinds_about": "Each language maps its own value types to these kinds in code; that is the only list in code. A value of another type is an error that names the row and the column.",
+  "kind_merge": [
+    {"rule_order": 10, "is_active": true, "kinds": ["integer", "decimal"], "result": "decimal", "notes": null},
+    {"rule_order": 20, "is_active": true, "kinds": ["integer", "float"], "result": "float", "notes": null},
+    {"rule_order": 30, "is_active": true, "kinds": ["decimal", "float"], "result": "float", "notes": null}
+  ],
+  "kind_merge_about": "When one column holds values of two kinds, the first active row with the two kinds (in any order) gives the kind of the column. With no row: load_rows raises an error that names the column; load_csv uses csv_rules.conflict_kind.",
+  "null_kind": "text",
+  "null_kind_about": "The kind of a new column whose values are all NULL.",
+  "type_rules": [
+    {"rule_order": 10, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "integer", "template": "BIGINT", "limits": [{"stat": "min_value", "min": -9223372036854775808}, {"stat": "max_value", "max": 9223372036854775807}], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "BIGINT, not a type sized to the values: a later load with larger values must fit too."},
+    {"rule_order": 20, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "integer", "template": "NUMERIC({precision},0)", "limits": [{"stat": "precision", "max": 38}], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": null},
+    {"rule_order": 30, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "float", "template": "DOUBLE PRECISION", "limits": [], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "DOUBLE PRECISION holds inf and -inf from an external table; the server refuses NaN (a bad row, live)."},
+    {"rule_order": 40, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "decimal", "template": "NUMERIC({precision},{scale})", "limits": [{"stat": "precision", "max": 38}], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": null},
+    {"rule_order": 50, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "boolean", "template": "BOOLEAN", "limits": [], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": null},
+    {"rule_order": 60, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "date", "template": "DATE", "limits": [], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": null},
+    {"rule_order": 70, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "timestamp", "template": "TIMESTAMP", "limits": [], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": null},
+    {"rule_order": 80, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "time", "template": "TIME", "limits": [], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": null},
+    {"rule_order": 90, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "text", "template": "NVARCHAR({max_chars})", "limits": [{"stat": "max_chars", "max": 16000}], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "NVARCHAR holds every Unicode character that NPS stores; VARCHAR holds only LATIN9."},
+    {"rule_order": 100, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "bytes", "template": "VARBINARY({max_bytes})", "limits": [{"stat": "max_bytes", "max": 64000}], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "The server takes the escaped bytes as they are (live: 0x00 is a bad row, every other byte round-trips)."}
+  ],
+  "type_rules_about": "For a new column of a kind, the first active row of that kind (in rule_order, in the version range) whose limits all hold gives the SQL type. No row: an error that names the column. A limit {stat, min} needs stat >= min; {stat, max} needs stat <= max. The statistics come from EVERY value of the column: min_value and max_value (integer), precision (digits before the point + scale, at least 1), scale (digits after the point), max_chars (characters of the text form, at least 1), max_bytes (bytes, at least 1). The template placeholders are {precision}, {scale}, {max_chars} and {max_bytes}.",
+  "text_rules": [
+    {"rule_order": 10, "is_active": true, "kind": "integer", "pattern": "^[+-]?(0|[1-9][0-9]*)$", "notes": "No leading zero: 00123 stays text, so a code like a postal code keeps its zeros."},
+    {"rule_order": 20, "is_active": true, "kind": "decimal", "pattern": "^[+-]?(0|[1-9][0-9]*)\\.[0-9]+$", "notes": null},
+    {"rule_order": 30, "is_active": true, "kind": "float", "pattern": "^[+-]?(0|[1-9][0-9]*)(\\.[0-9]+)?[eE][+-]?[0-9]+$", "notes": "An exponent makes a float."},
+    {"rule_order": 40, "is_active": true, "kind": "timestamp", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?$", "notes": null},
+    {"rule_order": 50, "is_active": true, "kind": "date", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "notes": null},
+    {"rule_order": 60, "is_active": true, "kind": "time", "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?$", "notes": null},
+    {"rule_order": 1000, "is_active": true, "kind": "text", "pattern": "^.*$", "notes": "The last rule: everything else is text."}
+  ],
+  "text_rules_about": "load_csv reads each CSV value of a NEW column as a kind: the first active row whose pattern matches the WHOLE value (full match: '$' must not match before a final newline; '.' matches every character, newlines too) AND whose kind converts the value (a valid date, time or number) gives the kind of the value. The kind of the column comes from EVERY value of the file (kind_merge), never from a sample. Use only regex features that every language has: no lookaround, no backreference, no \\d (it matches non-ASCII digits in some languages).",
+  "csv_rules": {
+    "encoding": "utf-8",
+    "strip_bom": true,
+    "unquoted_empty": "null",
+    "quoted_empty": "empty_string",
+    "record_ends": ["\r\n", "\n", "\r"],
+    "skip_empty_lines": true,
+    "conflict_kind": "text",
+    "about": "The CSV reader of load_csv. A field that starts with the quote character is quoted: a doubled quote inside it is one quote, and it may hold the delimiter and record ends. After the closing quote only the delimiter or a record end may follow. A quote inside an unquoted field is data. An unquoted empty field is NULL; a quoted empty field (\"\") is the empty string. A line with no characters is skipped. Every record must have as many fields as the header. The file is UTF-8 (a BOM is removed); a byte that is not UTF-8 is an error."
+  },
+  "column_encodings": [
+    {"rule_order": 10, "is_active": true, "format_type_pattern": "^(NATIONAL CHARACTER|NCHAR|NVARCHAR)", "encoding": "utf-8", "notes": "NCHAR and NVARCHAR take UTF-8."},
+    {"rule_order": 15, "is_active": true, "format_type_pattern": "^(JSON|JSONB|JSONPATH)$", "encoding": "utf-8", "notes": "JSON, JSONB and JSONPATH (NPS 11.2; NPS 7.2 has no JSON type) take UTF-8 under ENCODING 'internal'. Live run 2026-12-13 on NPS 11.2.1.10: e acute, euro, CJK, an emoji, a backslash and the delimiter round-trip in each type; LATIN9 bytes give the bad row 'invalid UTF-8 sequence'. JSONB stores its own text form (a space after the colon), as a bound INSERT does. Review of PR #1110 (S1): before this row, JSON matched the ascii row and a non-ASCII value was refused."},
+    {"rule_order": 20, "is_active": true, "format_type_pattern": "^(CHARACTER|CHAR|VARCHAR)", "encoding": "latin9", "notes": "CHAR and VARCHAR take LATIN9. A character that LATIN9 cannot hold is an error that names the row and the column; the helper never replaces a character."},
+    {"rule_order": 30, "is_active": true, "format_type_pattern": "^(BINARY VARYING|VARBINARY|ST_GEOMETRY)", "encoding": "binary", "notes": "Only a bytes value; a text value is an error."},
+    {"rule_order": 1000, "is_active": true, "format_type_pattern": "^.*$", "encoding": "ascii", "notes": "Numbers, dates, times and booleans: ASCII text. A non-ASCII character is an error that names the row and the column."}
+  ],
+  "column_encodings_about": "The first active row whose pattern matches the start of the column type (the FORMAT_TYPE of the catalog 'columns' query, or the type of a new column, in upper case) gives how the helper writes the values of the column: latin9, utf-8, ascii (text), or binary (bytes).",
+  "float_text_rules": [
+    {"rule_order": 10, "is_active": true, "format_type_pattern": "^(NUMERIC|DECIMAL)", "form": "positional", "notes": "The external-table reader refuses an exponent in a NUMERIC column (live, #842): 1e-07 is written 0.0000001."},
+    {"rule_order": 1000, "is_active": true, "format_type_pattern": "^.*$", "form": "shortest", "notes": "DOUBLE PRECISION and REAL read an exponent (live: 1e-07, 1.5E+300, 5e-324)."}
+  ],
+  "value_refusals": [
+    {"rule_order": 10, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "format_type_pattern": "^REAL", "text_pattern": "^[+-]?(inf|infinity)$", "ignore_case": true, "reason": "NPS stores 0.0 for an infinite REAL value from an external table", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "The server takes inf into REAL with no error and stores 0.0. The helper refuses the value on the client: an error that names the row and the column."}
+  ],
+  "value_refusals_about": "A value whose text form matches text_pattern (full match) for a column whose type matches format_type_pattern is an error on the client that names the row, the column and the reason: the server would change the value with no error.",
+  "escape_rules": {
+    "delimiter": "|",
+    "escape": "\\",
+    "null_marker": "\\N",
+    "record_end": "\n",
+    "escaped_characters": ["\\", "|", "\r", "\n"],
+    "refused_characters": ["\u0000"],
+    "about": "How the helper writes one field. NULL is the null marker \\N with no escape. Every other value is its text form with the escape character put before each escaped character (the escape character itself first, in one pass). So the empty string is an empty field, and the text \\N is written \\\\N and loads as text. A refused character is an error that names the row and the column. A record ends with record_end.",
+    "proof": "Live on NPS 7.2.1.11-P2 and 11.2.1.10 (2026-12-12), in one file with ENCODING 'internal', a VARCHAR column (LATIN9 bytes) and an NVARCHAR column (UTF-8 bytes): NULL, the empty string, \\, |, CR, LF, CR LF, the text \\N, the text \\\\N, the text NULL, TAB, ' a ' and the euro sign with S caron all loaded back equal. VARBINARY: every byte except 0x00 round-trips; 0x00 is a bad row."
+  }
+}
+SMARTWIRE_BULK_LOAD_JSON;
+}
+
+/**
+ * (B2) SPARSE CSV LINE MAP (review of jdbc #1117): the CSV line of each
+ * record of a load, for the bad rows. It keeps only the records whose line
+ * is not the line of the record before plus one (after a skipped empty line
+ * or a quoted line break), so a load of 200 million one-line records keeps
+ * one entry, not 200 million.
+ * @internal
+ */
+final class SmartWireCsvLineMap
+{
+    /** @var list<array{0: int, 1: int}> [record, line] where the run of lines breaks */
+    private array $breaks = [];
+    private int $count = 0;
+
+    public function clear(): void
+    {
+        $this->breaks = [];
+        $this->count = 0;
+    }
+
+    /** Record count + 1 starts on $line. */
+    public function add(int $line): void
+    {
+        $this->count++;
+        $last = end($this->breaks);
+        if ($last !== false && $last[1] + ($this->count - $last[0]) === $line) {
+            return;
+        }
+        $this->breaks[] = [$this->count, $line];
+    }
+
+    /** The number of kept entries (for the tests). */
+    public function entries(): int { return count($this->breaks); }
+
+    /** The line of the 1-based record, or null when it is unknown. */
+    public function lineOf(int $record): ?int
+    {
+        if ($record < 1 || $record > $this->count || $this->breaks === []) {
+            return null;
+        }
+        $lo = 0;
+        $hi = count($this->breaks) - 1;
+        while ($lo < $hi) {
+            $mid = intdiv($lo + $hi + 1, 2);
+            if ($this->breaks[$mid][0] <= $record) {
+                $lo = $mid;
+            } else {
+                $hi = $mid - 1;
+            }
+        }
+        return $this->breaks[$lo][1] + ($record - $this->breaks[$lo][0]);
+    }
 }
