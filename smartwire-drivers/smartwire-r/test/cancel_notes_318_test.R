@@ -38,8 +38,9 @@ local({
   took <- as.numeric(Sys.time() - t0, units = "secs")
   stopifnot(identical(e$sqlstate, "57014"), isTRUE(f$con$sock_closed))
   # The drain deadline of 8 s began before the 3 s cancel wait: about 1 + 8 s
-  # in all, and never the 1 s of silence after the look-alike.
-  stopifnot(took >= 6)
+  # in all. Without the guard, the 1 s of silence after the look-alike ends
+  # the drain: about 1 + 3 + 1 s. 8 s splits the two with a margin.
+  stopifnot(took >= 8)
   cat(sprintf("ok look_alike_ready_for_query_needs_an_acknowledged_cancel (%.1f s)\n", took))
 })
 
