@@ -899,12 +899,12 @@ def _load(conn, label, table, schema, create, max_errors, given, names,
         # A private directory (mode 0700), inside local_data_dir when it
         # is set, so that the driver's containment checks pass unchanged.
         work = tempfile.mkdtemp(prefix="smartwire-load-",
-                                dir=os.path.realpath(root) if root else None)
+                                dir=core._realpath(root) if root else None)
     except OSError as exc:
         raise core.ClientFileError("%s: cannot create the temporary "
                                    "directory: %s" % (label, exc), exc) from exc
     try:
-        work = os.path.realpath(work)
+        work = core._realpath(work)
         data = os.path.join(work, "rows.txt")
         try:
             fd = os.open(data, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
@@ -938,7 +938,7 @@ def _sql_path(path):
 
 def _insert_sql(doc, version, qualified, cols, data, work, max_errors):
     """The INSERT of the load. data is the file and work its directory,
-    both already resolved (os.path.realpath) by _load."""
+    both already resolved (core._realpath) by _load."""
     return _statement(doc, "insert", version, {
         "table": qualified,
         "target_columns": ", ".join(_ident(c.name) for c in cols),

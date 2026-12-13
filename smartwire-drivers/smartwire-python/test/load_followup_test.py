@@ -159,15 +159,18 @@ WIN_WORK = "\\\\?\\C:\\Users\\a\\AppData\\Local\\Temp\\smartwire-load-1"
 WIN_DATA = WIN_WORK + "\\rows.txt"
 
 
-def _windows_path_module():
-    """ntpath, with a realpath that gives the verbatim prefix, as Windows
-    does for a long path or under a prefixed local_data_dir."""
+def _windows_path_module(add_prefix=True):
+    """ntpath, with the realpath of Windows: a prefixed path keeps the
+    verbatim prefix; add_prefix=True also gives the prefix to a plain path,
+    as Windows does for a long path."""
     def realpath(p):
-        p = p if p.startswith("\\\\?\\") else ntpath.normpath(p)
-        return p if p.startswith("\\\\?\\") else "\\\\?\\" + p
+        if p.startswith("\\\\?\\"):
+            return p
+        p = ntpath.normpath(p)
+        return "\\\\?\\" + p if add_prefix else p
     return types.SimpleNamespace(
         join=ntpath.join, dirname=ntpath.dirname, basename=ntpath.basename,
-        realpath=realpath, sep="\\")
+        isabs=ntpath.isabs, realpath=realpath, sep="\\")
 
 
 def test_no_verbatim_prefix_in_sql_paths():
@@ -226,6 +229,26 @@ def test_no_hard_coded_posix_paths():
     print("ok   no hard-coded /dev/null and no '/' path joins")
 
 
+def test_local_data_dir_containment_compares_one_form_on_windows():
+    # Found by the live run on Windows: with local_data_dir \\?\D:\data the
+    # load's own file D:\data\smartwire-load-1\rows.txt (the form in the SQL
+    # and in the server's request) was "outside the configured
+    # local_data_dir \\?\D:\data", and the load failed.
+    srv, c = _conn(root="\\\\?\\D:\\data")
+    asked = "D:\\data\\smartwire-load-1\\rows.txt"
+    with mock.patch.object(core.os, "path", _windows_path_module(False)), \
+            mock.patch.object(core.os, "sep", "\\"):
+        c._extab_refused = None
+        got = c._checked_ext_path(asked)
+        assert got == asked and c._extab_refused is None, \
+            (got, c._extab_refused)
+        assert c._inside_root(core._realpath(asked))
+        # A path outside the root stays refused.
+        assert c._checked_ext_path("D:\\other\\rows.txt") is None
+        assert "local_data_dir" in c._extab_refused, c._extab_refused
+    print("ok   Windows: the local_data_dir check compares one form")
+
+
 if __name__ == "__main__":
     test_datestyle_guard_reads_comments_as_blanks()
     test_cursor_refuses_commented_datestyle_before_send()
@@ -234,3 +257,4 @@ if __name__ == "__main__":
     test_no_verbatim_prefix_in_sql_paths()
     test_file_guard_compares_one_form_on_windows()
     test_no_hard_coded_posix_paths()
+    test_local_data_dir_containment_compares_one_form_on_windows()

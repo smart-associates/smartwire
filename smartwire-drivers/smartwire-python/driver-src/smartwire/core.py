@@ -1958,7 +1958,7 @@ class Cursor():
             # it is set; the data file is created with O_EXCL (#656).
             work = tempfile.mkdtemp(
                 prefix="smartwire-bulk-",
-                dir=os.path.realpath(root) if root else None)
+                dir=_realpath(root) if root else None)
         except OSError as exc:
             c.log.warning("executemany: the bulk path cannot create its "
                           "temporary directory (%s); the sets run one by "
@@ -2737,6 +2737,17 @@ def _no_verbatim_prefix(p):
     if p.startswith("\\\\?\\"):
         return p[4:]
     return p
+
+
+def _realpath(p):
+    """os.path.realpath without the Windows verbatim prefix. The driver
+    compares a path that it resolves with the path in the SQL and with
+    the path that NPS sends back, and those never have the prefix. Every
+    containment and file check resolves its paths here, so both sides of
+    each compare have one form. Found live on Windows: with local_data_dir
+    \\\\?\\D:\\data the load's own file D:\\data\\...\\rows.txt was "outside
+    local_data_dir"."""
+    return _no_verbatim_prefix(os.path.realpath(p))
 
 
 def _sql_literal_path(p):
@@ -4729,7 +4740,7 @@ class Connection():
         of PR #1110, N1 and N2). _ext_expect_end() ends it."""
         # The same form as the path in the SQL and as the compare of the
         # file request (_is_expected_load): no Windows verbatim prefix.
-        real = _no_verbatim_prefix(os.path.realpath(path))
+        real = _realpath(path)
         self._ext_expected_load = real
         self._ext_expected_dir = os.path.dirname(real)
         self._ext_expected_served = False
@@ -7343,7 +7354,7 @@ class Connection():
                                       else None)
 
     def _inside_root(self, resolved):
-        root = os.path.realpath(self._local_data_dir)
+        root = _realpath(self._local_data_dir)
         return resolved == root or resolved.startswith(
             root.rstrip(os.sep) + os.sep)
 
@@ -7431,7 +7442,7 @@ class Connection():
         else:
             flags = os.O_RDONLY
         flags |= nofollow | getattr(os, "O_CLOEXEC", 0)
-        root = os.path.realpath(self._local_data_dir)
+        root = _realpath(self._local_data_dir)
         before = None
         walk = nofollow and os.open in os.supports_dir_fd
         if walk:
@@ -7464,7 +7475,7 @@ class Connection():
         why = None
         real = self._fd_real_path(fd)
         if real is None and not walk:
-            real = os.path.realpath(target)
+            real = _realpath(target)
         if real is not None and not self._inside_root(real):
             why = "the opened file is %r, outside local_data_dir" % (real,)
         elif before is not None and (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
@@ -7512,7 +7523,7 @@ class Connection():
             target = self._checked_ext_path(asked)
             if target is None:
                 self._extab_refused = before
-                root = os.path.realpath(self._local_data_dir)
+                root = _realpath(self._local_data_dir)
                 target = self._checked_ext_path(
                     os.path.join(root, os.path.basename(asked)))
                 if target is not None:
@@ -7601,7 +7612,7 @@ class Connection():
         if not root_cfg:
             return candidate
         try:
-            root = os.path.realpath(root_cfg)
+            root = _realpath(root_cfg)
         except OSError as e:
             self._ext_refuse("external-table containment: local_data_dir "
                              "%r cannot be resolved: %s" % (root_cfg, e))
@@ -7618,7 +7629,7 @@ class Connection():
             candidate = os.path.join(root, candidate)
         parent = os.path.dirname(candidate) or "."
         try:
-            resolved = os.path.join(os.path.realpath(parent), base)
+            resolved = os.path.join(_realpath(parent), base)
         except OSError as e:
             self._ext_refuse("external-table path refused: the server asked "
                              "for %r, whose directory cannot be resolved: %s"
@@ -7670,7 +7681,7 @@ class Connection():
             # component. A load only reads an existing file, so resolve the
             # full path too: a link inside the root that points out of it is
             # refused (#37).
-            real = os.path.realpath(load_from)
+            real = _realpath(load_from)
             if not self._inside_root(real):
                 self._ext_refuse(
                     "external-table path refused: the server asked for %r, "
@@ -7935,8 +7946,7 @@ class Connection():
     def _is_expected_load(self, filename):
         """True when the file that the server asks for is the file of
         _ext_expect(). Both sides have no Windows verbatim prefix."""
-        return _no_verbatim_prefix(os.path.realpath(filename)) == \
-            self._ext_expected_load
+        return _realpath(filename) == self._ext_expected_load
 
     def _in_expected_dir(self, path):
         """True when the file `path` is directly in the work directory of
@@ -7945,8 +7955,7 @@ class Connection():
         if not base or base in (".", ".."):
             return False
         try:
-            parent = _no_verbatim_prefix(
-                os.path.realpath(os.path.dirname(path) or "."))
+            parent = _realpath(os.path.dirname(path) or ".")
         except OSError:
             return False
         return parent == self._ext_expected_dir
