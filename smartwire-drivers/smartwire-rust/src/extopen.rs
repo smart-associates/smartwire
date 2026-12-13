@@ -272,6 +272,25 @@ pub fn is_fifo(path: &str) -> bool {
     { let _ = path; false }
 }
 
+/// (LOCAL_DATA_DIR LOGS OFF LINUX, review of jdbc #1117) True when a write
+/// below a subdirectory of local_data_dir can be made safely here: Linux
+/// with /proc/self/fd (walk_beneath) and macOS (openat). Elsewhere such a
+/// write is refused (GH #122). Windows has its own way for the load
+/// (WorkDir).
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn has_secure_walk() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(test)]
+        if test_hook::NO_PROC.with(|n| n.get()) { return false; }
+        Path::new("/proc/self/fd").is_dir()
+    }
+    #[cfg(target_os = "macos")]
+    { true }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    { false }
+}
+
 /// `open_checked`. With `exclusive` set, a write creates the file with
 /// O_EXCL (#656): the server names the unload file, so it must never replace
 /// a client file that exists. An existing FIFO still opens, because a reader
