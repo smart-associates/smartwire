@@ -1276,6 +1276,7 @@ func (cn *conn) runLoad(ctx context.Context, r *loadRun) (_ *LoadResult, err err
 	created := false
 	var bad []BadRow
 	var inserted int64
+	insertRan := false
 	defer func() {
 		if err == nil {
 			return
@@ -1291,6 +1292,15 @@ func (cn *conn) runLoad(ctx context.Context, r *loadRun) (_ *LoadResult, err err
 		if created {
 			cn.dropCreated(r)
 		}
+		// Failed load in the caller's transaction (contract 7.5 rule 18):
+		// once the INSERT may have run, a driver-side failure (log outside
+		// the work directory, MAXERRORS ignored, file never read, count
+		// above the rows sent) leaves rows of unknown state in the caller's
+		// transaction. Mark it failed so that only ROLLBACK can end it and
+		// COMMIT cannot keep a doubtful load.
+		if insertRan && cn.isInTransaction() && !cn.bad {
+			cn.txnStatus = txnStatusInFailedTransaction
+		}
 	}()
 	if r.createSQL != "" {
 		if _, err := cn.ExecContext(ctx, r.createSQL, nil); err != nil {
@@ -1300,6 +1310,7 @@ func (cn *conn) runLoad(ctx context.Context, r *loadRun) (_ *LoadResult, err err
 	}
 	if r.sent > 0 {
 		cn.loadFile, cn.loadDir, cn.loadServed = r.data, r.work, false
+		insertRan = true
 		_, xerr := cn.ExecContext(ctx, r.insertSQL, nil)
 		served := cn.loadServed
 		tag := cn.lastTag
