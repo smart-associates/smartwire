@@ -14,3 +14,16 @@ test_that("a Windows build has TLS", {
   skip_if(nzchar(Sys.getenv("SMARTWIRE_R_WITHOUT_TLS")), "SMARTWIRE_R_WITHOUT_TLS is set")
   expect_true(isTRUE(smartwire:::.sw_caps()[["tls"]]))
 })
+
+test_that("a macOS build with the CRAN OpenSSL has TLS", {
+  # The CRAN macOS toolchain puts a static OpenSSL in /opt/R/<arch> (the
+  # folder that configure scans, with the arch of uname -m). When that
+  # OpenSSL is there and the build still has no TLS, configure lost it in
+  # silence (a changed folder, a failed link test): R CMD check must fail.
+  # A Mac without that folder may build without TLS, as on Linux.
+  skip_if_not(Sys.info()[["sysname"]] == "Darwin", "not macOS")
+  skip_if(nzchar(Sys.getenv("SMARTWIRE_R_WITHOUT_TLS")), "SMARTWIRE_R_WITHOUT_TLS is set")
+  ssl_h <- file.path("/opt/R", Sys.info()[["machine"]], "include", "openssl", "ssl.h")
+  skip_if_not(file.exists(ssl_h), paste("no", ssl_h))
+  expect_true(isTRUE(smartwire:::.sw_caps()[["tls"]]))
+})
