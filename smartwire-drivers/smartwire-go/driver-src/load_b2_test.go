@@ -573,3 +573,40 @@ func TestLoadWrongCommandTagFails_B2(t *testing.T) {
 		}
 	}
 }
+
+// Contract 7.5 rule 18: a driver-side failure after the INSERT ran, inside
+// the caller's transaction, marks the transaction failed: COMMIT throws and
+// ROLLBACK works.
+func TestLoadFailedInCallerTxMarksTxFailed_FU(t *testing.T) {
+	cases := map[string]func(f *loadFakeNPS){
+		"count above sent": func(f *loadFakeNPS) { f.extraCount = 1 },
+		"file never read":  func(f *loadFakeNPS) { f.readFile = false },
+		"bad tag":          func(f *loadFakeNPS) { f.tagOverride = "SELECT 1" },
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newLoadFake()
+			setup(f)
+			f.addTable("ADMIN", "ICX_FU", "TABLE", fakeDef{"I", "INTEGER"})
+			c := loadConn(t, f, nil)
+			tx, err := c.BeginTx(bctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadRows(bctx, c, "ICX_FU", [][]any{{1}, {2}}, nil); err == nil {
+				t.Fatal("the load must fail")
+			}
+			if err := tx.Commit(); err == nil || !errors.Is(err, ErrInFailedTransaction) {
+				t.Fatalf("COMMIT must throw, got %v", err)
+			}
+			if f.inTx {
+				t.Fatal("COMMIT of a failed load must roll back")
+			}
+			for _, w := range f.sentWords() {
+				if w == "commit" {
+					t.Fatalf("COMMIT reached the server: %q", f.sent)
+				}
+			}
+		})
+	}
+}
