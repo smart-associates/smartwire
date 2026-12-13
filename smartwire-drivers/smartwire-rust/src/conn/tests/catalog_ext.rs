@@ -411,16 +411,16 @@ fn named_functions_fold_a_plain_name() {
     let (s, mut c) = fresh_conn(&input);
     {
         let mut cat = c.catalog();
-        cat.tables(Some("swtest"), Some("my_s%"), Some("icx_straße")).unwrap();
+        cat.tables(Some("mydb"), Some("my_s%"), Some("icx_straße")).unwrap();
         cat.tables(None, Some("a"), None).unwrap();
-        cat.tables(Some("\"swtest\""), Some("\"my_s%\""), None).unwrap();
+        cat.tables(Some("\"mydb\""), Some("\"my_s%\""), None).unwrap();
     }
     let sent = sent_queries(s, c);
     assert_eq!(sent.len(), 4, "identifier_case once, then three lists: {sent:?}");
     assert!(sent[0].to_ascii_lowercase().contains("identifier_case"), "{}", sent[0]);
-    assert!(sent[1].contains("\"SWTEST\"..") && sent[1].contains("'MY_S%'") && sent[1].contains("'ICX_STRAßE'"), "{}", sent[1]);
+    assert!(sent[1].contains("\"MYDB\"..") && sent[1].contains("'MY_S%'") && sent[1].contains("'ICX_STRAßE'"), "{}", sent[1]);
     assert!(sent[2].contains("'A'"), "{}", sent[2]);
-    assert!(sent[3].contains("\"swtest\"..") && sent[3].contains("'my_s%'"), "{}", sent[3]);
+    assert!(sent[3].contains("\"mydb\"..") && sent[3].contains("'my_s%'"), "{}", sent[3]);
 }
 
 /// A fully quoted call sends no identifier_case query.
